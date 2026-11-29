@@ -18,7 +18,7 @@ use super::{
     install_operation::{
         InstallOperation, InstallOperationError, OperationFailure, OperationStage,
     },
-    layer::valid_segment,
+    valid_segment,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

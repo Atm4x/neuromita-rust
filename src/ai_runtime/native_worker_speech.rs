@@ -43,6 +43,11 @@ impl IndexedSpeechSession {
     }
 
     pub fn snapshot(&self, service: NativeSpeechKind) -> NativeServiceWorkerSnapshot {
+        if let Ok(mut guard) = self.worker.try_lock()
+            && let Some(worker) = guard.as_mut()
+        {
+            self.observed.send_replace(worker.poll_liveness());
+        }
         NativeServiceWorkerSnapshot {
             service,
             choice: self.choice.clone(),

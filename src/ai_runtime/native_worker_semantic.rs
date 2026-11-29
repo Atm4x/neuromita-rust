@@ -39,6 +39,11 @@ impl IndexedSemanticWorker {
     }
 
     pub fn observed(&self) -> (&ServiceModel, Option<NativeModelSnapshot>) {
+        if let Ok(mut guard) = self.worker.try_lock()
+            && let Some(worker) = guard.as_mut()
+        {
+            self.observed.send_replace(Some(worker.poll_liveness()));
+        }
         (&self.identity, self.observed.borrow().clone())
     }
 

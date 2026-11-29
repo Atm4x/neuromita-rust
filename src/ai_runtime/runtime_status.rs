@@ -1,4 +1,4 @@
-//! Observable snapshots of real Python worker lifecycle; not an install inventory.
+//! Observable snapshots of native worker lifecycle; not an install inventory.
 
 use std::collections::HashMap;
 

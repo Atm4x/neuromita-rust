@@ -488,10 +488,6 @@ impl SettingsPresenter {
     }
 
     pub(crate) fn new(owner: Arc<SettingsOwner>) -> Self {
-        Self::with_python_provider(owner, true)
-    }
-
-    pub(crate) fn with_python_provider(owner: Arc<SettingsOwner>, python_enabled: bool) -> Self {
         Self {
             owner: Arc::clone(&owner),
             knowledge_runtime: None,
@@ -604,14 +600,11 @@ impl SettingsPresenter {
                     Arc::clone(&owner),
                     |settings| settings.speech.model_for(crate::ai_runtime::AiService::Tts),
                     move |owner, model: Option<SpeechModelReference>| {
-                        if !python_enabled
-                            && model.as_ref().is_some_and(|model| {
-                                model.implementation
-                                    == crate::settings::WorkerImplementation::Python
-                            })
-                        {
+                        if model.as_ref().is_some_and(|model| {
+                            model.implementation == crate::settings::WorkerImplementation::Python
+                        }) {
                             return Err(SettingsError::Validation(
-                                "Python model provider is disabled".into(),
+                                "Legacy Python model is no longer supported".into(),
                             ));
                         }
                         owner
@@ -636,14 +629,11 @@ impl SettingsPresenter {
                     Arc::clone(&owner),
                     |settings| settings.speech.model_for(crate::ai_runtime::AiService::Asr),
                     move |owner, model: Option<SpeechModelReference>| {
-                        if !python_enabled
-                            && model.as_ref().is_some_and(|model| {
-                                model.implementation
-                                    == crate::settings::WorkerImplementation::Python
-                            })
-                        {
+                        if model.as_ref().is_some_and(|model| {
+                            model.implementation == crate::settings::WorkerImplementation::Python
+                        }) {
                             return Err(SettingsError::Validation(
-                                "Python model provider is disabled".into(),
+                                "Legacy Python model is no longer supported".into(),
                             ));
                         }
                         owner

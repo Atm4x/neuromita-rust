@@ -1,9 +1,0 @@
-{
-  "id": "edge_tts_rvc_cuda",
-  "name": "Edge Tts Rvc Cuda",
-  "description": "Сетевой синтез Edge TTS с локальной конверсией голоса RVC на CUDA.",
-  "version": "0.1.0",
-  "kind": "tts",
-  "entrypoint": "plugin.py",
-  "api_version": 1
-}

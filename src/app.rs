@@ -21,16 +21,11 @@ pub use crate::runtime::ApplicationStatus;
 use crate::{
     ai_runtime::{
         AiService,
-        application::{AiApplicationConfig, AiApplicationError, RunningAiApplication},
         installation_owner::InstallationOwner,
-        live_speech::{
-            LiveSpeechRuntime, LiveSpeechTranscriber, LiveSpeechVoice, watch_speech_settings,
-        },
-        model_identity::{AiModelIdentity, WorkerImplementation},
+        live_speech::{LiveSpeechRuntime, watch_speech_settings},
         native_service::AiHubNativeService,
         native_speech::{RoutedSpeechTranscriber, RoutedSpeechVoice},
-        semantic_workers::{ServiceEmbeddingProvider, ServiceRerankProvider},
-        service_workers::{ServiceModel, ServiceWorkerRegistry, WorkerClaim},
+        service_workers::ServiceWorkerRegistry,
     },
     character::{CharacterHandle, CharacterId, CharacterRegistry, ReminderBridge},
     finetune::{FineTuneCollector, FineTuneError, FineTuneSettings},
@@ -42,14 +37,7 @@ use crate::{
     },
     identity::EventId,
     interaction::{TurnIntent, UserInput},
-    knowledge::{
-        KnowledgeRetrieval,
-        embedding::{EmbeddingError, EmbeddingProvider, EmbeddingSpace},
-        reranking::{RerankPolicy, RerankProvider},
-        retrieval_fusion::FusionMode,
-        runtime::KnowledgeRuntime,
-        semantic_memory::SemanticMemoryRetriever,
-    },
+    knowledge::{KnowledgeRetrieval, embedding::EmbeddingError, runtime::KnowledgeRuntime},
     lifecycle::Lifecycle,
     migration::{MigrationError, StartupMigrationError, StartupMigrations},
     presentation::{
@@ -106,19 +94,6 @@ pub struct RuntimeLimits {
     pub retained_finished: NonZeroUsize,
 }
 
-pub struct AiKnowledgeSelection {
-    pub space: EmbeddingSpace,
-    pub cache_entries: usize,
-    pub fusion: FusionMode,
-    pub reranker: Option<AiRerankSelection>,
-}
-
-pub struct AiRerankSelection {
-    pub model_id: String,
-    pub protocol: String,
-    pub policy: RerankPolicy,
-}
-
 pub struct ApplicationConfig {
     pub releases: Arc<dyn crate::releases::ReleaseFeed>,
     pub migrations: StartupMigrations,
@@ -132,13 +107,7 @@ pub struct ApplicationConfig {
     /// Optional dedicated remote voice catalog; enabled only by the desktop host.
     pub remote_voice_store: Option<std::path::PathBuf>,
     pub telegram_admin: Option<Arc<crate::telegram_admin::TelegramAdmin>>,
-    pub ai_runtime: Option<AiApplicationConfig>,
     pub ai_hub_install_root: Option<std::path::PathBuf>,
-    pub ai_speech_inventory: Option<crate::ai_runtime::speech_catalog::SpeechInventory>,
-    pub ai_installed_speech:
-        Option<crate::ai_runtime::installed_speech::InstalledSpeechEnvironment>,
-    pub ai_hardware: Option<std::path::PathBuf>,
-    pub ai_knowledge: Option<AiKnowledgeSelection>,
     pub settings: SettingsConfig,
     settings_instance: Option<Arc<SettingsInstanceLease>>,
     pub timeline: TimelineConfig,
@@ -188,12 +157,7 @@ impl ApplicationConfig {
             voice: Arc::new(UnavailableVoiceProvider),
             remote_voice_store: None,
             telegram_admin: None,
-            ai_runtime: None,
             ai_hub_install_root: None,
-            ai_speech_inventory: None,
-            ai_installed_speech: None,
-            ai_hardware: None,
-            ai_knowledge: None,
             settings: SettingsConfig {
                 source: SettingsSource::initial(AppSettings::initial_profile()),
                 repository: Arc::new(MemorySettingsRepository::new()),
@@ -223,29 +187,6 @@ impl ApplicationConfig {
     /// Enable Core-owned installation admission for an explicitly configured data root.
     pub fn with_ai_hub_install_root(mut self, root: std::path::PathBuf) -> Self {
         self.ai_hub_install_root = Some(root);
-        self
-    }
-
-    /// Attach an already prepared AI plan and an authoritative read-only speech catalog.
-    /// Persisted TTS/ASR settings are validated before any worker starts.
-    /// This does not prepare or install models.
-    pub fn with_prepared_speech_runtime(
-        mut self,
-        plan: AiApplicationConfig,
-        inventory: crate::ai_runtime::speech_catalog::SpeechInventory,
-    ) -> Self {
-        self.ai_runtime = Some(plan);
-        self.ai_speech_inventory = Some(inventory);
-        self
-    }
-
-    /// Resolve already installed speech workers after settings migration.
-    /// Missing dependencies never cause installs, downloads or backend substitution.
-    pub fn with_installed_speech_runtime(
-        mut self,
-        environment: crate::ai_runtime::installed_speech::InstalledSpeechEnvironment,
-    ) -> Self {
-        self.ai_installed_speech = Some(environment);
         self
     }
 
@@ -360,14 +301,6 @@ pub enum ApplicationError {
     #[error(transparent)]
     Assets(#[from] crate::timeline::storage::assets::TimelineAssetError),
     #[error(transparent)]
-    Ai(#[from] AiApplicationError),
-    #[error(transparent)]
-    SpeechBinding(#[from] crate::ai_runtime::application::AiSpeechBindingError),
-    #[error("AI knowledge selection requires an activated embedding worker")]
-    MissingEmbeddingWorker,
-    #[error("AI reranking selection requires an activated reranker worker")]
-    MissingRerankerWorker,
-    #[error(transparent)]
     Knowledge(#[from] EmbeddingError),
     #[error("server: {0}")]
     Server(#[from] std::io::Error),
@@ -470,9 +403,6 @@ pub struct ApplicationLifecycle {
     audio_input: Arc<crate::audio::input_owner::AudioInputOwner>,
     speech_controller: Arc<tokio::sync::Mutex<crate::audio::controller::SpeechSessionController>>,
     speech_capture: SharedSpeechCapture,
-    speech_startup_warning: Option<String>,
-    ai_recovery: Option<crate::ai_runtime::application::AiRecoveryHandle>,
-    recovery_workers: Arc<ServiceWorkerRegistry>,
     ai_hub_native: Option<Arc<AiHubNativeService>>,
     installation: Option<Arc<InstallationOwner>>,
     id: Uuid,
@@ -895,12 +825,9 @@ struct ApplicationOwner {
     game_link_task: Option<JoinHandle<std::io::Result<()>>>,
     lease: RuntimeLease,
     _settings_instance: Option<Arc<SettingsInstanceLease>>,
-    ai_runtime: Option<RunningAiApplication>,
-    prepared_claims: Vec<WorkerClaim>,
     ai_hub_native: Option<Arc<AiHubNativeService>>,
     telegram_admin: Option<Arc<crate::telegram_admin::TelegramAdmin>>,
     installation: Option<Arc<InstallationOwner>>,
-    live_speech: Option<Arc<LiveSpeechRuntime>>,
     speech_watch_task: Option<JoinHandle<()>>,
 }
 
@@ -924,12 +851,7 @@ impl ApplicationLifecycle {
             voice,
             remote_voice_store,
             telegram_admin,
-            ai_runtime,
             ai_hub_install_root,
-            ai_speech_inventory,
-            ai_installed_speech,
-            ai_hardware,
-            ai_knowledge,
             mut settings,
             settings_instance,
             timeline,
@@ -988,21 +910,6 @@ impl ApplicationLifecycle {
                 .into());
             }
         }
-        if let (Some(instance), Some(environment)) = (&settings_instance, &ai_installed_speech)
-            && !instance
-                .matches_root(&environment.data_directory)
-                .map_err(|error| SettingsError::Storage(error.to_string()))?
-        {
-            return Err(SettingsError::Storage(
-                "installed speech and persisted settings must share the same owned data root"
-                    .into(),
-            )
-            .into());
-        }
-        let python_ai_enabled = ai_runtime.is_some()
-            || ai_installed_speech
-                .as_ref()
-                .is_some_and(|environment| environment.python_enabled());
         let service_workers = ServiceWorkerRegistry::new();
         let installation = ai_hub_install_root
             .as_ref()
@@ -1034,154 +941,21 @@ impl ApplicationLifecycle {
                     Some(Arc::clone(&settings_owner)),
                 )
             });
-        let mut speech_startup_warning = None;
-        let live_environment = ai_installed_speech.as_ref().cloned();
-        let auto_speech = live_environment.is_some();
-        let ai_runtime = match (ai_runtime, ai_speech_inventory, ai_installed_speech) {
-            (Some(plan), Some(inventory), None) => {
-                let saved = settings_owner.snapshot_all()?.values.speech.clone();
-                Some(plan.with_speech_settings(&saved, &inventory).await?)
-            }
-            (Some(plan), None, None) => Some(plan),
-            (None, None, Some(environment)) => {
-                let mut saved = settings_owner.snapshot_all()?.values.speech.clone();
-                if !saved.tts.local_auto_load {
-                    saved.tts.enabled = false;
-                }
-                match environment.prepare_from_saved(&saved).await {
-                    Ok(plan) => plan,
-                    Err(error) => {
-                        speech_startup_warning = Some(error.to_string());
-                        None
-                    }
-                }
-            }
-            (None, None, None) => None,
-            _ => return Err(AiApplicationError::Invalid(
-                "speech runtime must use either an explicit prepared plan or installed discovery"
-                    .into(),
-            )
-            .into()),
-        };
-        if ai_runtime
-            .as_ref()
-            .is_some_and(|plan| plan.topology != crate::ai_runtime::ProcessTopology::Split)
-        {
-            return Err(AiApplicationError::Invalid(
-                "Core requires one independent worker process per AI service".into(),
-            )
-            .into());
-        }
         let (server_lifecycle, server) = ServerLifecycle::bind(server).await?;
         let game_link = match game_link {
             Some(config) => Some(GameLinkLifecycle::bind_with_beats(config, game_beats).await?),
             None => None,
         };
         let timeline = Arc::new(Mutex::new(SessionTimeline::from_config(timeline)?));
-        let mut prepared_claims = Vec::new();
-        if !(auto_speech && ai_hardware.is_some())
-            && let Some(configuration) = ai_runtime.as_ref()
-        {
-            for worker in &configuration.workers {
-                for selected in &worker.models {
-                    if matches!(
-                        selected.service,
-                        AiService::Embedding | AiService::Reranker | AiService::Beats
-                    ) {
-                        prepared_claims.push(
-                            service_workers
-                                .claim(ServiceModel {
-                                    service: selected.service,
-                                    model: AiModelIdentity {
-                                        model_id: selected.plugin_id.clone(),
-                                        implementation: WorkerImplementation::Python,
-                                        revision: selected.asset_revision.clone(),
-                                    },
-                                })
-                                .map_err(|error| AiApplicationError::Invalid(error.to_string()))?,
-                        );
-                    }
-                }
-            }
-        }
-        let mut ai_runtime = match (ai_runtime, ai_hardware) {
-            (Some(configuration), Some(path)) if auto_speech => {
-                speech_startup_warning = Some(format!(
-                    "automatic speech activation cannot combine with hardware selection at {}",
-                    path.display()
-                ));
-                let _ = configuration;
-                None
-            }
-            (Some(configuration), Some(path)) => {
-                let store = crate::ai_runtime::hardware::HardwareConfigStore::new(path);
-                let selected = store.load().map_err(|error| {
-                    crate::ai_runtime::application::AiApplicationError::Invalid(error.to_string())
-                })?;
-                Some(Box::pin(configuration.activate_with_hardware(&selected, &store)).await?)
-            }
-            (Some(configuration), None) if auto_speech => {
-                match Box::pin(configuration.activate()).await {
-                    Ok(running) => Some(running),
-                    Err(error) => {
-                        speech_startup_warning = Some(error.to_string());
-                        None
-                    }
-                }
-            }
-            (Some(configuration), None) => Some(Box::pin(configuration.activate()).await?),
-            (None, Some(_)) => {
-                return Err(crate::ai_runtime::application::AiApplicationError::Invalid(
-                    "hardware selection requires an explicit AI application plan".into(),
-                )
-                .into());
-            }
-            (None, None) => None,
-        };
-        if let Some(runtime) = ai_runtime.as_ref() {
-            for service in [AiService::Embedding, AiService::Reranker, AiService::Beats] {
-                if runtime.has_service(service) {
-                    let loaded = runtime
-                        .status_snapshot()
-                        .service(service)
-                        .active_model
-                        .ok_or_else(|| {
-                            AiApplicationError::Invalid(format!(
-                                "running {service:?} worker has no active model"
-                            ))
-                        })?;
-                    let actual = ServiceModel {
-                        service,
-                        model: AiModelIdentity {
-                            model_id: loaded.plugin_id,
-                            implementation: WorkerImplementation::Python,
-                            revision: loaded.asset_revision,
-                        },
-                    };
-                    if service_workers
-                        .active(service)
-                        .map_err(|error| AiApplicationError::Invalid(error.to_string()))?
-                        != Some(actual)
-                    {
-                        return Err(AiApplicationError::Invalid(format!(
-                            "{service:?} activation did not match its pre-spawn worker claim"
-                        ))
-                        .into());
-                    }
-                }
-            }
-        } else {
-            prepared_claims.clear();
-        }
         let native_knowledge = settings_owner
             .snapshot_all()?
             .values
             .native_knowledge
             .0
             .clone();
-        let knowledge = match (ai_knowledge, native_knowledge.clone()) {
-            (None, None) => Ok(knowledge),
-            (None, Some(selection)) => {
+        let knowledge = match native_knowledge.clone() {
+            None => Ok(knowledge),
+            Some(selection) => {
                 let result = match ai_hub_native.as_ref() {
                     Some(native) => native.knowledge_retrieval(selection).await,
                     None => Err(EmbeddingError::Configuration(
@@ -1192,49 +966,6 @@ impl ApplicationLifecycle {
                     tracing::warn!(%error, "selected native knowledge unavailable at startup");
                 }
                 result
-            }
-            (Some(_), Some(_)) => {
-                return Err(EmbeddingError::Configuration(
-                    "Python and native knowledge selections cannot share a service".into(),
-                )
-                .into());
-            }
-            (Some(selection), None) => {
-                let runtime = ai_runtime
-                    .as_ref()
-                    .ok_or(ApplicationError::MissingEmbeddingWorker)?;
-                let adapter = runtime
-                    .embedding_provider(selection.space)
-                    .ok_or(ApplicationError::MissingEmbeddingWorker)?;
-                let provider: Arc<dyn EmbeddingProvider> = Arc::new(ServiceEmbeddingProvider::new(
-                    Arc::clone(&service_workers),
-                    service_workers
-                        .active(AiService::Embedding)
-                        .map_err(|error| EmbeddingError::Transport(error.to_string()))?
-                        .ok_or(ApplicationError::MissingEmbeddingWorker)?,
-                    Arc::new(adapter),
-                )?);
-                let mut retriever =
-                    SemanticMemoryRetriever::new(provider, selection.cache_entries)?;
-                if let Some(reranker) = selection.reranker {
-                    let adapter = runtime
-                        .reranker(reranker.model_id, reranker.protocol)
-                        .ok_or(ApplicationError::MissingRerankerWorker)?
-                        .map_err(|error| EmbeddingError::Configuration(error.to_string()))?;
-                    let scorer: Arc<dyn RerankProvider> = Arc::new(ServiceRerankProvider::new(
-                        Arc::clone(&service_workers),
-                        service_workers
-                            .active(AiService::Reranker)
-                            .map_err(|error| EmbeddingError::Transport(error.to_string()))?
-                            .ok_or(ApplicationError::MissingRerankerWorker)?,
-                        Arc::new(adapter),
-                    )?);
-                    retriever = retriever.with_reranker(scorer, reranker.policy)?;
-                }
-                Ok(KnowledgeRetrieval::semantic_fusion(
-                    Arc::new(retriever),
-                    selection.fusion,
-                )?)
             }
         };
         let knowledge = KnowledgeRuntime::new(knowledge, native_knowledge, {
@@ -1270,92 +1001,22 @@ impl ApplicationLifecycle {
         })?;
         // A stable speech boundary is needed even if no worker was installed at
         // startup. The worker may appear or change after settings are edited.
-        let initial_speech = settings_owner.snapshot_all()?.values.speech.clone();
-        let live_speech = live_environment.map(|environment| {
-            Arc::new(
-                LiveSpeechRuntime::new_with_registry(
-                    environment,
-                    ai_runtime
-                        .as_mut()
-                        .map(|runtime| runtime.take_services(&[AiService::Tts, AiService::Asr])),
-                    &initial_speech,
-                    speech_startup_warning.as_deref(),
-                    Arc::clone(&service_workers),
-                )
-                .expect("no native worker can be active before application startup finishes")
-                .with_native(ai_hub_native.clone()),
-            )
+        let live_speech = ai_hub_native.as_ref().map(|native| {
+            Arc::new(LiveSpeechRuntime::new(
+                native.clone(),
+                service_workers.clone(),
+            ))
         });
-        if live_speech.is_none()
-            && let Some(runtime) = ai_runtime.as_ref()
-        {
-            for service in [AiService::Tts, AiService::Asr] {
-                if runtime.has_service(service) {
-                    let model = runtime
-                        .status_snapshot()
-                        .service(service)
-                        .active_model
-                        .map(|loaded| {
-                            crate::settings::SpeechModelReference::python(loaded.plugin_id)
-                        })
-                        .ok_or_else(|| {
-                            AiApplicationError::Invalid(
-                                "running Python worker has no active model".into(),
-                            )
-                        })?;
-                    prepared_claims.push(
-                        service_workers
-                            .claim(ServiceModel {
-                                service,
-                                model: model.into(),
-                            })
-                            .map_err(|error| AiApplicationError::Invalid(error.to_string()))?,
-                    );
-                }
-            }
-        }
-        let ai_recovery = ai_runtime
-            .as_ref()
-            .map(RunningAiApplication::recovery_handle);
         let speech: Option<Arc<dyn crate::audio::session::SpeechTranscriber>> =
-            if !python_ai_enabled {
-                None
-            } else if let Some(live) = &live_speech {
-                Some(Arc::new(LiveSpeechTranscriber(Arc::clone(live))))
-            } else {
-                ai_runtime
-                    .as_ref()
-                    .and_then(|running| running.speech_recognizer())
-                    .map(|recognizer| {
-                        Arc::new(recognizer) as Arc<dyn crate::audio::session::SpeechTranscriber>
-                    })
-            };
-        let python_voice: Option<Arc<dyn VoiceProvider>> = if !python_ai_enabled {
-            None
-        } else if let Some(live) = &live_speech {
-            Some(Arc::new(LiveSpeechVoice(Arc::clone(live))))
-        } else {
-            match &ai_runtime {
-                Some(running) if running.has_service(AiService::Tts) => {
-                    Some(running.voice_provider())
-                }
-                _ => Some(voice.clone()),
-            }
-        };
-        let speech: Option<Arc<dyn crate::audio::session::SpeechTranscriber>> =
-            if speech.is_some() || ai_hub_native.is_some() {
-                Some(Arc::new(RoutedSpeechTranscriber::new(
+            ai_hub_native.as_ref().map(|native| {
+                Arc::new(RoutedSpeechTranscriber::new(
                     Arc::clone(&settings_owner),
-                    speech,
-                    ai_hub_native.clone(),
+                    Some(native.clone()),
                     Arc::clone(&service_workers),
-                )))
-            } else {
-                None
-            };
-        let voice: Arc<dyn VoiceProvider> = Arc::new(RoutedSpeechVoice::with_providers(
+                )) as Arc<dyn crate::audio::session::SpeechTranscriber>
+            });
+        let voice: Arc<dyn VoiceProvider> = Arc::new(RoutedSpeechVoice::new(
             Arc::clone(&settings_owner),
-            python_voice,
             voice,
             ai_hub_native.clone(),
             Arc::clone(&service_workers),
@@ -1506,7 +1167,7 @@ impl ApplicationLifecycle {
         );
         let presenter_task = Some(tokio::spawn(runner.run(presenter_stop.clone())));
         let settings_presenter = Arc::new(
-            SettingsPresenter::with_python_provider(Arc::clone(&settings_owner), python_ai_enabled)
+            SettingsPresenter::new(Arc::clone(&settings_owner))
                 .with_knowledge_runtime(Arc::clone(&knowledge)),
         );
         let settings_stop = CancellationToken::new();
@@ -1525,67 +1186,12 @@ impl ApplicationLifecycle {
             game_link: game_link.as_ref().map(|(_, handle)| handle.clone()),
             reminders,
         });
-        let mut ai_runtime_status = if let Some(live) = &live_speech {
-            let mut speech = live.observe();
-            let updates = if let Some(runtime) = &ai_runtime {
-                let mut other = runtime.observe_status();
-                let merge = |speech: &crate::ai_runtime::runtime_status::RuntimeSnapshot, other: &crate::ai_runtime::runtime_status::RuntimeSnapshot| {
-                    let mut combined = other.clone();
-                    combined.services.retain(|service, _| !matches!(service, AiService::Tts | AiService::Asr));
-                    combined.services.extend(speech.services.clone());
-                    combined
-                };
-                let (send, receive) =
-                    tokio::sync::watch::channel(merge(&speech.borrow(), &other.borrow()));
-                let stop = owners_stop.clone();
-                owners.push(tokio::spawn(async move {
-                    loop {
-                        tokio::select! {
-                            _ = stop.cancelled() => break,
-                            changed = speech.changed() => if changed.is_err() { break; },
-                            changed = other.changed() => if changed.is_err() { break; },
-                        }
-                        let combined =
-                            merge(&speech.borrow_and_update(), &other.borrow_and_update());
-                        send.send_if_modified(|current| {
-                            if *current == combined {
-                                false
-                            } else {
-                                *current = combined;
-                                true
-                            }
-                        });
-                    }
-                }));
-                receive
-            } else {
-                speech
-            };
-            crate::presentation::RuntimeStatePresenter::new(Some(updates))
+        let ai_runtime_status = if let Some(live) = &live_speech {
+            crate::presentation::RuntimeStatePresenter::new(Some(live.observe()))
                 .with_live_speech(Arc::downgrade(live))
         } else {
-            crate::presentation::RuntimeStatePresenter::new(
-                ai_runtime.as_ref().map(|runtime| runtime.observe_status()),
-            )
+            crate::presentation::RuntimeStatePresenter::new(None)
         };
-        if let Some(runtime) = &ai_runtime {
-            ai_runtime_status = ai_runtime_status.with_supervisor(runtime.supervisor_weak());
-        } else if live_speech.is_none()
-            && let Some(reason) = &speech_startup_warning
-        {
-            let speech = bindings.settings.snapshot_all()?.values.speech.clone();
-            let mut services = Vec::new();
-            if speech.tts.enabled
-                && speech.tts.local_auto_load
-                && speech.tts.backend == crate::settings::TtsBackend::Local
-            {
-                services.push(crate::ai_runtime::AiService::Tts);
-            }
-            if !speech.asr.recognizer_id.is_empty() {
-                services.push(crate::ai_runtime::AiService::Asr);
-            }
-            ai_runtime_status = ai_runtime_status.with_startup_failure(&services, reason);
-        }
         let speech_controller = Arc::new(tokio::sync::Mutex::new(
             crate::audio::controller::SpeechSessionController::default(),
         ));
@@ -1610,7 +1216,6 @@ impl ApplicationLifecycle {
                 Arc::clone(&bindings.settings),
                 Arc::clone(&speech_controller),
                 bindings.settings.subscribe(),
-                initial_speech.clone(),
                 owners_stop.child_token(),
             ))
         });
@@ -1635,12 +1240,9 @@ impl ApplicationLifecycle {
             game_link_task: None,
             lease,
             _settings_instance: settings_instance,
-            ai_runtime,
-            prepared_claims,
             ai_hub_native: ai_hub_native.clone(),
             telegram_admin: telegram_admin.clone(),
             installation,
-            live_speech,
             speech_watch_task,
         };
         owner.lease.publish(Arc::clone(&bindings));
@@ -1759,36 +1361,12 @@ impl ApplicationLifecycle {
             audio_input,
             speech_controller,
             speech_capture,
-            speech_startup_warning,
-            ai_recovery,
-            recovery_workers: Arc::clone(&service_workers),
             ai_hub_native,
             installation: installation_view,
             id,
             stop,
             completion: Some(completion),
         })
-    }
-
-    /// Explicitly restore a failed prepared Python worker, checked against its
-    /// original generation and selected model plan. Does not auto-retry requests.
-    pub async fn restart_failed_ai_worker(
-        &self,
-        service: AiService,
-        expected_generation: Uuid,
-    ) -> Result<Uuid, AiApplicationError> {
-        if self.stop.is_cancelled() {
-            return Err(AiApplicationError::Invalid(
-                "application is stopping".into(),
-            ));
-        }
-        let recovery = self.ai_recovery.as_ref().ok_or_else(|| {
-            AiApplicationError::Invalid("no explicit AI worker recovery is available".into())
-        })?;
-        let _transition = self.recovery_workers.transition_gate(service).await;
-        recovery
-            .restart_failed_worker(service, expected_generation)
-            .await
     }
 
     /// An ASR-powered microphone session is available only when ASR was explicitly activated.
@@ -1886,10 +1464,6 @@ impl ApplicationLifecycle {
         pressed: bool,
     ) -> Result<(), crate::audio::controller::SpeechCaptureError> {
         self.speech_controller.lock().await.press(pressed).await
-    }
-
-    pub fn speech_startup_warning(&self) -> Option<&str> {
-        self.speech_startup_warning.as_deref()
     }
 
     pub fn ai_hub_native(&self) -> Option<&Arc<AiHubNativeService>> {
@@ -2211,17 +1785,6 @@ impl ApplicationOwner {
         if let Some(native) = self.ai_hub_native.take() {
             native.shutdown().await;
         }
-        if let Some(runtime) = self.ai_runtime.take()
-            && let Err(error) = runtime.shutdown().await
-        {
-            failure = Some(ApplicationError::Ai(error));
-        }
-        if let Some(live) = self.live_speech.take()
-            && let Err(error) = live.shutdown().await
-        {
-            failure = Some(ApplicationError::Ai(error));
-        }
-        self.prepared_claims.clear();
         self.settings_stop.cancel();
         if let Some(task) = self.settings_task.take() {
             match task.await {

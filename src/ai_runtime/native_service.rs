@@ -482,7 +482,6 @@ impl AiHubNativeService {
         use crate::audio::session::SpeechTranscriber;
         let router = super::native_speech::RoutedSpeechTranscriber::new(
             self.settings.as_ref().expect("profile settings").clone(),
-            None,
             Some(self.clone()),
             self.registry.clone(),
         );

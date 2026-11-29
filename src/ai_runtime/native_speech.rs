@@ -272,8 +272,6 @@ mod tests {
     }
 }
 
-use std::collections::HashMap;
-
 use super::{
     native_service::AiHubNativeService,
     service_workers::{ServiceInferencePermit, ServiceModel, ServiceWorkerRegistry},
@@ -310,30 +308,8 @@ trait AsrWorker: Send + Sync {
     ) -> SpeechFuture<'a, Transcript>;
 }
 
-struct PythonTtsWorker(Arc<dyn VoiceProvider>);
 struct RustTtsWorker(Arc<AiHubNativeService>);
-struct PythonAsrWorker(Arc<dyn SpeechTranscriber>);
 struct RustAsrWorker(Arc<AiHubNativeService>);
-
-impl TtsWorker for PythonTtsWorker {
-    fn synthesize<'a>(
-        &'a self,
-        model: &'a SpeechModelReference,
-        speech: &'a SpeechSettings,
-        _permit: &'a ServiceInferencePermit<'_>,
-        text: Arc<str>,
-        options: VoiceOptions,
-    ) -> VoiceFuture<'a> {
-        Box::pin(async move {
-            if speech.tts.backend == TtsBackend::Local
-                && model.model_id != speech.tts.local_model_id
-            {
-                return Err(VoiceError::Unavailable);
-            }
-            self.0.synthesize(text, options).await
-        })
-    }
-}
 
 impl TtsWorker for RustTtsWorker {
     fn synthesize<'a>(
@@ -377,25 +353,6 @@ impl TtsWorker for RustTtsWorker {
     }
 }
 
-impl AsrWorker for PythonAsrWorker {
-    fn transcribe<'a>(
-        &'a self,
-        model: &'a SpeechModelReference,
-        speech: &'a SpeechSettings,
-        _permit: &'a ServiceInferencePermit<'_>,
-        wav: &'a [u8],
-    ) -> SpeechFuture<'a, Transcript> {
-        Box::pin(async move {
-            if model.model_id != speech.asr.recognizer_id {
-                return Err(SpeechSessionError::Asr(
-                    "selected ASR model differs from the loaded Python plugin".into(),
-                ));
-            }
-            self.0.transcribe(wav).await
-        })
-    }
-}
-
 impl AsrWorker for RustAsrWorker {
     fn transcribe<'a>(
         &'a self,
@@ -424,42 +381,21 @@ impl AsrWorker for RustAsrWorker {
 pub(crate) struct RoutedSpeechVoice {
     pub settings: Arc<SettingsOwner>,
     registry: Arc<ServiceWorkerRegistry>,
-    implementations: HashMap<WorkerImplementation, Arc<dyn TtsWorker>>,
+    worker: Option<Arc<dyn TtsWorker>>,
     nonlocal: Arc<dyn VoiceProvider>,
 }
 
 impl RoutedSpeechVoice {
-    #[cfg(test)]
     pub fn new(
         settings: Arc<SettingsOwner>,
-        python: Arc<dyn VoiceProvider>,
-        native: Option<Arc<AiHubNativeService>>,
-        registry: Arc<ServiceWorkerRegistry>,
-    ) -> Self {
-        Self::with_providers(settings, Some(python.clone()), python, native, registry)
-    }
-
-    pub fn with_providers(
-        settings: Arc<SettingsOwner>,
-        python: Option<Arc<dyn VoiceProvider>>,
         nonlocal: Arc<dyn VoiceProvider>,
         native: Option<Arc<AiHubNativeService>>,
         registry: Arc<ServiceWorkerRegistry>,
     ) -> Self {
-        let mut implementations: HashMap<WorkerImplementation, Arc<dyn TtsWorker>> = HashMap::new();
-        if let Some(python) = python {
-            implementations.insert(
-                WorkerImplementation::Python,
-                Arc::new(PythonTtsWorker(python)),
-            );
-        }
-        if let Some(owner) = native {
-            implementations.insert(WorkerImplementation::Rust, Arc::new(RustTtsWorker(owner)));
-        }
         Self {
             settings,
             registry,
-            implementations,
+            worker: native.map(|owner| Arc::new(RustTtsWorker(owner)) as Arc<dyn TtsWorker>),
             nonlocal,
         }
     }
@@ -496,10 +432,10 @@ impl VoiceProvider for RoutedSpeechVoice {
             let selected = speech
                 .model_for(super::AiService::Tts)
                 .ok_or(VoiceError::Unavailable)?;
-            let worker = self
-                .implementations
-                .get(&selected.implementation)
-                .ok_or(VoiceError::Unavailable)?;
+            if selected.implementation != WorkerImplementation::Rust {
+                return Err(VoiceError::Unavailable);
+            }
+            let worker = self.worker.as_ref().ok_or(VoiceError::Unavailable)?;
             let binding = self
                 .registry
                 .connect(
@@ -530,30 +466,19 @@ impl VoiceProvider for RoutedSpeechVoice {
 pub(crate) struct RoutedSpeechTranscriber {
     pub settings: Arc<SettingsOwner>,
     registry: Arc<ServiceWorkerRegistry>,
-    implementations: HashMap<WorkerImplementation, Arc<dyn AsrWorker>>,
+    worker: Option<Arc<dyn AsrWorker>>,
 }
 
 impl RoutedSpeechTranscriber {
     pub fn new(
         settings: Arc<SettingsOwner>,
-        python: Option<Arc<dyn SpeechTranscriber>>,
         native: Option<Arc<AiHubNativeService>>,
         registry: Arc<ServiceWorkerRegistry>,
     ) -> Self {
-        let mut implementations: HashMap<WorkerImplementation, Arc<dyn AsrWorker>> = HashMap::new();
-        if let Some(owner) = python {
-            implementations.insert(
-                WorkerImplementation::Python,
-                Arc::new(PythonAsrWorker(owner)),
-            );
-        }
-        if let Some(owner) = native {
-            implementations.insert(WorkerImplementation::Rust, Arc::new(RustAsrWorker(owner)));
-        }
         Self {
             settings,
             registry,
-            implementations,
+            worker: native.map(|owner| Arc::new(RustAsrWorker(owner)) as Arc<dyn AsrWorker>),
         }
     }
 }
@@ -569,12 +494,14 @@ impl SpeechTranscriber for RoutedSpeechTranscriber {
             let selected = speech
                 .model_for(super::AiService::Asr)
                 .ok_or_else(|| SpeechSessionError::Asr("no ASR model selected".into()))?;
-            let worker = self
-                .implementations
-                .get(&selected.implementation)
-                .ok_or_else(|| {
-                    SpeechSessionError::Asr("selected ASR model worker is not installed".into())
-                })?;
+            if selected.implementation != WorkerImplementation::Rust {
+                return Err(SpeechSessionError::Asr(
+                    "Legacy model is no longer supported".into(),
+                ));
+            }
+            let worker = self.worker.as_ref().ok_or_else(|| {
+                SpeechSessionError::Asr("selected ASR model worker is not installed".into())
+            })?;
             let binding = self
                 .registry
                 .connect(
@@ -619,7 +546,6 @@ mod routing_tests {
     use super::*;
     use crate::{
         ai_runtime::AiService,
-        presentation::SettingsPresenter,
         settings::{
             AppSettings, MemorySettingsRepository, SettingsConfig, SettingsLifecycle,
             SettingsSource,
@@ -681,10 +607,7 @@ mod routing_tests {
             None,
             registry,
         );
-        routed.implementations.insert(
-            WorkerImplementation::Rust,
-            Arc::new(CountedTts(Arc::clone(&calls))),
-        );
+        routed.worker = Some(Arc::new(CountedTts(Arc::clone(&calls))));
         let options = VoiceOptions {
             voice: "speaker".into(),
             character: None,
@@ -698,10 +621,10 @@ mod routing_tests {
                 .bytes,
             b"fixture"
         );
-        SettingsPresenter::new(owner)
-            .tts
-            .model
-            .set(Some(SpeechModelReference::python("shared")))
+        owner
+            .edit_checked::<SpeechSettings>(|speech| {
+                speech.select_model(AiService::Tts, Some(SpeechModelReference::python("shared")))
+            })
             .unwrap();
         assert!(
             routed

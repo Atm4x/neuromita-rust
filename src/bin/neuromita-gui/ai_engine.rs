@@ -106,14 +106,14 @@ mod tests {
         assert!(!absent.failed);
         let failed = worker_label(Some(&ServiceRuntimeStatus {
             phase: RuntimePhase::Failed,
-            last_error: Some("Python worker timeout during infer".into()),
+            last_error: Some("Native worker timeout during infer".into()),
             ..Default::default()
         }));
         assert!(failed.failed);
         assert!(
             failed
                 .description
-                .contains("Python worker timeout during infer")
+                .contains("Native worker timeout during infer")
         );
         let ready = worker_label(Some(&ServiceRuntimeStatus {
             phase: RuntimePhase::ModelReady,

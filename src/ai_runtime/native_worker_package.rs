@@ -921,6 +921,10 @@ impl IndexedWorkerSession {
         self.process.snapshot()
     }
 
+    pub(super) fn poll_liveness(&mut self) -> NativeModelSnapshot {
+        self.process.poll_liveness()
+    }
+
     pub(super) async fn probe(&mut self, probe: WorkerProbe) -> Result<Value, String> {
         match (self.process.vendor_contract(), probe) {
             (Some(VendorWorkerContract::Beats), WorkerProbe::Beats { wav_path }) => {
@@ -1039,7 +1043,11 @@ impl IndexedWorkerSession {
     }
 
     pub(super) async fn stop(mut self) -> Result<(), super::native_model::NativeModelError> {
-        self.process.unload().await?;
+        if self.process.poll_liveness().phase == super::native_model::NativePhase::Failed
+            || self.process.unload().await.is_err()
+        {
+            return self.process.terminate().await;
+        }
         self.process.shutdown().await
     }
 }

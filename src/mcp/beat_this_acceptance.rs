@@ -128,12 +128,7 @@ async fn open_worker_acceptance(
         root,
     )
     .unwrap()
-    .with_ai_hub_install_root(root.to_owned())
-    .with_installed_speech_runtime(
-        crate::ai_runtime::installed_speech::InstalledSpeechEnvironment::native_only(
-            root.to_owned(),
-        ),
-    );
+    .with_ai_hub_install_root(root.to_owned());
     let app = ApplicationLifecycle::start(config).await.unwrap();
     let port_probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}/mcp", port_probe.local_addr().unwrap());

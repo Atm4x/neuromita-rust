@@ -449,6 +449,30 @@ impl NativeModelProcess {
         }
     }
 
+    pub fn poll_liveness(&mut self) -> NativeModelSnapshot {
+        if !matches!(self.phase, NativePhase::Failed | NativePhase::Stopped) {
+            match self.child.try_wait() {
+                Ok(None) => (),
+                Ok(Some(_)) | Err(_) => {
+                    self.phase = NativePhase::Failed;
+                    self.last_failure = Some(NativeFailure::Process);
+                    let _ = self.child.start_kill();
+                }
+            }
+        }
+        self.snapshot()
+    }
+
+    pub(super) async fn terminate(mut self) -> Result<(), NativeModelError> {
+        if self.child.try_wait()?.is_none() {
+            self.child.start_kill()?;
+            timeout(Duration::from_secs(2), self.child.wait())
+                .await
+                .map_err(|_| NativeModelError::Timeout)??;
+        }
+        Ok(())
+    }
+
     pub fn process_id(&self) -> Option<u32> {
         self.child.id()
     }

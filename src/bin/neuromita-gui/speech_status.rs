@@ -80,7 +80,7 @@ mod tests {
         let state = ServiceRuntimeStatus {
             phase: RuntimePhase::Failed,
             generation: Some(generation),
-            last_error: Some("Python worker exited".into()),
+            last_error: Some("Native worker exited".into()),
             recovery: Some(RecoveryAttempts {
                 generation,
                 attempted: 2,
@@ -90,7 +90,7 @@ mod tests {
             ..Default::default()
         };
         let output = describe(&state);
-        assert!(output.contains("Python worker exited"));
+        assert!(output.contains("Native worker exited"));
         assert!(output.contains("восстановление исчерпано (2/2)"));
     }
 }

@@ -1,1 +1,0 @@
-{"id":"google","name":"Google ASR","description":"Сетевое распознавание речи через сервис Google.","version":"0.1.0","kind":"asr","entrypoint":"plugin.py","api_version":1}

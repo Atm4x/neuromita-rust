@@ -1,9 +1,0 @@
-{
-  "id": "fish_speech_compiled",
-  "name": "Fish Speech Compiled",
-  "description": "Локальный Fish Speech с компилируемым исполнением PyTorch.",
-  "version": "0.1.0",
-  "kind": "tts",
-  "entrypoint": "plugin.py",
-  "api_version": 1
-}

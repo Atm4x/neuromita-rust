@@ -1,9 +1,0 @@
-{
-  "id": "omnivoice",
-  "name": "Omnivoice",
-  "description": "Локальный многоязычный синтез речи OmniVoice через Python.",
-  "version": "0.1.0",
-  "kind": "tts",
-  "entrypoint": "plugin.py",
-  "api_version": 1
-}

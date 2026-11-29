@@ -27,7 +27,7 @@ pub struct VoiceDecision {
 }
 
 /// One detector per 16 kHz mono PCM16 stream. Capture/resampling belongs to the
-/// audio input adapter; no device or Python worker is opened by this component.
+/// audio input adapter; no device or inference worker is opened by this component.
 pub struct EarshotVad {
     detector: earshot::Detector,
     threshold: VoiceThreshold,

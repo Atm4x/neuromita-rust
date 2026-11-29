@@ -256,15 +256,6 @@ async fn run_main() -> ExitCode {
             }
         };
     }
-    if command.as_deref() == Some(std::ffi::OsStr::new("hardware")) {
-        return match neuromita::ai_runtime::hardware::run_cli(arguments.collect::<Vec<_>>()).await {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                tracing::error!(error = %error, "application failed");
-                ExitCode::FAILURE
-            }
-        };
-    }
     let result = Box::pin(run(&logging)).await;
     neuromita::diagnostics::boundary(
         neuromita::diagnostics::Boundary::CliFinish,
@@ -292,7 +283,7 @@ fn fail(error: impl std::fmt::Display) -> ExitCode {
 async fn run(logging: &neuromita::diagnostics::DiagnosticBootstrap) -> Result<(), Box<dyn Error>> {
     let mut arguments = std::env::args_os().skip(1);
     let command = arguments.next();
-    if matches!(command.as_deref(), Some(command) if command == "dataset" || command == "launcher" || command == "hardware")
+    if matches!(command.as_deref(), Some(command) if command == "dataset" || command == "launcher")
     {
         let root = neuromita::portable::PortableDataRoot::resolve(None)?;
         logging.attach(&root)?;
@@ -314,8 +305,6 @@ async fn run(logging: &neuromita::diagnostics::DiagnosticBootstrap) -> Result<()
             neuromita::finetune::cli::run(parameters)?;
         } else if command.as_deref() == Some(std::ffi::OsStr::new("launcher")) {
             neuromita::launcher::run_cli(arguments.collect())?;
-        } else {
-            neuromita::ai_runtime::hardware::run_cli(arguments.collect()).await?;
         }
         return Ok(());
     }
@@ -393,18 +382,9 @@ async fn run(logging: &neuromita::diagnostics::DiagnosticBootstrap) -> Result<()
         } else {
             std::env::current_dir()?.join(&options.data_dir)
         };
-        config = config
-            .with_installed_speech_runtime(
-                neuromita::ai_runtime::installed_speech::InstalledSpeechEnvironment::native_only(
-                    directory.clone(),
-                ),
-            )
-            .with_ai_hub_install_root(directory);
+        config = config.with_ai_hub_install_root(directory);
     }
     let app = ApplicationLifecycle::start(config).await?;
-    if let Some(warning) = app.speech_startup_warning() {
-        eprintln!("Installed speech activation failed: {warning}");
-    }
     tracing::info!(address = %app.server().address(), "server listening");
     let result = terminal::run(&app, options, app.finetune()).await;
     let stopped = app.shutdown().await;

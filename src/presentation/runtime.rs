@@ -4,17 +4,18 @@ use std::sync::Weak;
 
 use tokio::sync::watch;
 
+use crate::ai_runtime::runtime_status::RuntimeSnapshot;
+#[cfg(test)]
 use crate::ai_runtime::{
-    AiService, AiSupervisor,
-    runtime_status::{RuntimePhase, RuntimeSnapshot, ServiceRuntimeStatus},
+    AiService,
+    runtime_status::{RuntimePhase, ServiceRuntimeStatus},
 };
 
-/// Read-only presenter-facing view of the supervisor's latest state.
+/// Read-only presenter-facing view of the native speech owner’s latest state.
 /// Subscribers receive coalesced snapshots rather than an event history.
 #[derive(Clone)]
 pub struct RuntimeStatePresenter {
     updates: Option<watch::Receiver<RuntimeSnapshot>>,
-    supervisor: Weak<AiSupervisor>,
     live_speech: Weak<crate::ai_runtime::live_speech::LiveSpeechRuntime>,
     startup_failure: Option<RuntimeSnapshot>,
 }
@@ -23,13 +24,13 @@ impl RuntimeStatePresenter {
     pub(crate) fn new(updates: Option<watch::Receiver<RuntimeSnapshot>>) -> Self {
         Self {
             updates,
-            supervisor: Weak::new(),
             live_speech: Weak::new(),
             startup_failure: None,
         }
     }
 
     /// An unsuccessful automatic activation is a real failed startup, not an active model.
+    #[cfg(test)]
     pub(crate) fn with_startup_failure(mut self, services: &[AiService], reason: &str) -> Self {
         let mut snapshot = RuntimeSnapshot::default();
         for service in services {
@@ -46,11 +47,6 @@ impl RuntimeStatePresenter {
         self
     }
 
-    pub(crate) fn with_supervisor(mut self, supervisor: Weak<AiSupervisor>) -> Self {
-        self.supervisor = supervisor;
-        self
-    }
-
     pub(crate) fn with_live_speech(
         mut self,
         runtime: Weak<crate::ai_runtime::live_speech::LiveSpeechRuntime>,
@@ -63,16 +59,9 @@ impl RuntimeStatePresenter {
     /// No new process or model is created by this call.
     pub async fn refresh_status(&self) -> RuntimeSnapshot {
         if let Some(runtime) = self.live_speech.upgrade() {
-            if let Some(supervisor) = self.supervisor.upgrade() {
-                supervisor.refresh_status().await;
-            }
             runtime.refresh().await;
-            self.snapshot()
-        } else if let Some(supervisor) = self.supervisor.upgrade() {
-            supervisor.refresh_status().await
-        } else {
-            self.snapshot()
         }
+        self.snapshot()
     }
 
     pub fn snapshot(&self) -> RuntimeSnapshot {
@@ -81,15 +70,6 @@ impl RuntimeStatePresenter {
             |updates| updates.borrow().clone(),
         );
         if let Some(live) = self.live_speech.upgrade() {
-            if let Some(supervisor) = self.supervisor.upgrade() {
-                snapshot.services.extend(
-                    supervisor
-                        .status_snapshot()
-                        .services
-                        .into_iter()
-                        .filter(|(service, _)| !matches!(service, AiService::Tts | AiService::Asr)),
-                );
-            }
             snapshot.services.extend(live.snapshot().services);
         }
         snapshot

@@ -16,7 +16,7 @@ use tokio::{sync::mpsc, time::timeout};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    ai_runtime::speech::{PythonSpeechRecognizer, SpeechRecognitionError, Transcript},
+    ai_runtime::speech::Transcript,
     character::CharacterId,
     interaction::UserInput,
     request::{
@@ -54,16 +54,6 @@ pub type SpeechFuture<'a, T> =
 
 pub trait SpeechTranscriber: Send + Sync {
     fn transcribe<'a>(&'a self, wav: &'a [u8]) -> SpeechFuture<'a, Transcript>;
-}
-
-impl SpeechTranscriber for PythonSpeechRecognizer {
-    fn transcribe<'a>(&'a self, wav: &'a [u8]) -> SpeechFuture<'a, Transcript> {
-        Box::pin(async move {
-            self.transcribe_wav(wav)
-                .await
-                .map_err(|error: SpeechRecognitionError| SpeechSessionError::Asr(error.to_string()))
-        })
-    }
 }
 
 pub trait SpeechConversation: Send + Sync {

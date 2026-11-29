@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 use thiserror::Error;
 use tokio::io::AsyncReadExt;
 
-use super::layer::valid_segment;
+use super::valid_segment;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]

@@ -119,6 +119,9 @@ impl NativeSpeechSession {
     }
 
     fn snapshot(&self) -> NativeServiceWorkerSnapshot {
+        if let Ok(mut controller) = self.controller.try_lock() {
+            self.observed.send_replace(controller.poll_liveness());
+        }
         NativeServiceWorkerSnapshot {
             service: self.service,
             choice: self.choice.clone(),

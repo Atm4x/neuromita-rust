@@ -2,8 +2,10 @@ use super::*;
 use crate::{
     character::memory_access::{edit_memory_snapshot, read_memory_snapshot},
     knowledge::{
-        embedding::{Embedding, EmbeddingFuture, EmbeddingPurpose},
-        semantic_memory::SemanticRetrievalFilter,
+        embedding::{
+            Embedding, EmbeddingFuture, EmbeddingProvider, EmbeddingPurpose, EmbeddingSpace,
+        },
+        semantic_memory::{SemanticMemoryRetriever, SemanticRetrievalFilter},
     },
     memory::MemoryCommand,
     timeline::domain::{BranchId, MemoryPriority, SessionId},

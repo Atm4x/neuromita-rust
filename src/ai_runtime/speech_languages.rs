@@ -1,4 +1,4 @@
-//! Single embedded language catalog shared with the Python ASR install contracts.
+//! Built-in speech language labels. Worker-specific capabilities are validated at inference.
 
 use std::{collections::BTreeMap, sync::OnceLock};
 
@@ -23,7 +23,7 @@ pub fn asr_language_capability(plugin_id: &str) -> Option<&'static AsrLanguageCa
         .get_or_init(|| {
             serde_json::from_str(include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/python/neuromita_asr/languages.json"
+                "/resources/native-workers/asr-languages.json"
             )))
             .expect("bundled ASR languages must be valid")
         })
@@ -35,7 +35,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn language_catalog_matches_python_options() {
+    fn language_catalog_has_valid_options() {
         let google = asr_language_capability("google").unwrap();
         assert_eq!(google.default, "ru-RU");
         assert_eq!(google.choices.len(), 102);

@@ -1,1 +1,0 @@
-{"id":"local_cross_encoder","name":"Local Cross Encoder","description":"Локальное ранжирование результатов поиска моделью cross-encoder.","version":"0.1.0","kind":"reranker","entrypoint":"plugin.py","api_version":1}

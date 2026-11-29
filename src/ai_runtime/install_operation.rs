@@ -188,12 +188,12 @@ fn open_owner(path: &Path) -> Result<File, InstallOperationError> {
 fn valid_models(models: &[OperationModel]) -> bool {
     models.len() <= 5
         && models.iter().all(|model| {
-            super::layer::valid_segment(&model.plugin_id)
-                && super::layer::valid_segment(&model.package_revision)
+            super::valid_segment(&model.plugin_id)
+                && super::valid_segment(&model.package_revision)
                 && model
                     .asset_revision
                     .as_deref()
-                    .is_none_or(super::layer::valid_segment)
+                    .is_none_or(super::valid_segment)
         })
         && models.iter().enumerate().all(|(index, model)| {
             !models[..index]

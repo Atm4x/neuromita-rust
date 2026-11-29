@@ -577,9 +577,6 @@ async fn run(
         }
     };
     publish(Update::SpeechDevices(devices));
-    if let Some(problem) = app.speech_startup_warning() {
-        publish(Update::AdminError(format!("Speech runtime: {problem}")));
-    }
     publish(hardware_snapshot().await);
     publish(Update::CharacterCatalog(
         app.presenter().characters.catalog(),

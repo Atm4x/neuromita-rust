@@ -53,11 +53,6 @@ pub async fn start(
         None => ApplicationConfig::persistent_unconfigured(generator, limits, bind, directory),
     }
     .map_err(|e| e.to_string())?
-    .with_installed_speech_runtime(
-        crate::ai_runtime::installed_speech::InstalledSpeechEnvironment::native_only(
-            directory.to_path_buf(),
-        ),
-    )
     .with_ai_hub_install_root(directory.to_path_buf());
     let prompts = crate::prompts::PromptCatalog::open_portable(directory).map_err(|error| {
         format!(
