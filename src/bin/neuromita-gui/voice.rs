@@ -3,13 +3,11 @@ use std::rc::Rc;
 use super::runtime::Command;
 use super::{
     sandbox,
-    view::{AppWindow, SettingsUi, VoiceUi},
+    view::{AppWindow, LocalVoiceChoice, SettingsUi, VoiceUi},
 };
 use neuromita::{
     ai_runtime::{
-        AiService,
-        runtime_status::RuntimeSnapshot,
-        speech_catalog::{REMOTE_TTS_TEMPLATES, SpeechInventory},
+        AiService, runtime_status::RuntimeSnapshot, speech_catalog::REMOTE_TTS_TEMPLATES,
     },
     character::character_catalog,
     remote_voice::{RemoteVoiceConfig, RemoteVoicePreset},
@@ -43,13 +41,6 @@ impl VoicePreviewMode {
     }
 }
 
-fn model_id(label: &str) -> String {
-    label
-        .split_once(" · ")
-        .map_or(label, |(id, _)| id)
-        .to_owned()
-}
-
 fn current_preset(ui: &VoiceUi) -> Result<RemoteVoicePreset, String> {
     let id: String = ui.get_api_preset_id().into();
     if id.is_empty() {
@@ -81,7 +72,7 @@ fn current_preset(ui: &VoiceUi) -> Result<RemoteVoicePreset, String> {
 
 fn read(window: &AppWindow) -> Result<TtsPreferences, String> {
     let ui = window.global::<VoiceUi>();
-    let mut value = TtsPreferences {
+    let value = TtsPreferences {
         enabled: ui.get_enabled(),
         backend: match ui.get_backend() {
             0 => TtsBackend::Telegram,
@@ -99,7 +90,7 @@ fn read(window: &AppWindow) -> Result<TtsPreferences, String> {
             .get_telegram_interval()
             .parse()
             .map_err(|_| "Некорректный интервал Telegram")?,
-        local_model_id: model_id(&ui.get_local_model()),
+        local_model_id: ui.get_selected_model_id().into(),
         local_language: ui.get_local_language().into(),
         local_auto_load: ui.get_local_auto_load(),
         local_lazy_init: ui.get_local_lazy_init(),
@@ -112,9 +103,6 @@ fn read(window: &AppWindow) -> Result<TtsPreferences, String> {
         default_voice_id: String::new(),
         character_voice_ids: Default::default(),
     };
-    if value.local_model_id == "Выберите модель" {
-        value.local_model_id.clear();
-    }
     value.validate_for_ui()?;
     Ok(value)
 }
@@ -137,6 +125,27 @@ impl ValidateTtsUi for TtsPreferences {
 
 pub fn bind(window: &AppWindow, dispatch: Rc<dyn Fn(Command)>) {
     let ui = window.global::<VoiceUi>();
+    let weak = window.as_weak();
+    let send = dispatch.clone();
+    ui.on_select_local_model(move |label| {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let ui = window.global::<VoiceUi>();
+        if let Some(choice) = ui
+            .get_local_choices()
+            .iter()
+            .find(|choice| choice.label == label)
+        {
+            send(Command::SelectSpeechModel(
+                AiService::Tts,
+                neuromita::settings::SpeechModelReference::rust(
+                    choice.model_id.as_str(),
+                    choice.revision.as_str(),
+                ),
+            ));
+        }
+    });
     let weak = window.as_weak();
     let send = dispatch.clone();
     ui.on_persist(move || {
@@ -347,24 +356,24 @@ pub fn render(window: &AppWindow, speech: &neuromita::settings::SpeechSettings) 
     ui.set_telegram_service(settings.telegram_service.clone().into());
     ui.set_telegram_wait(settings.telegram_wait_seconds.to_string().into());
     ui.set_telegram_interval(settings.telegram_interval_seconds.to_string().into());
-    let local = ui
-        .get_local_models()
-        .iter()
-        .find(|entry| model_id(entry) == settings.local_model_id);
-    if let Some(label) = &local {
-        if let Some((_, status)) = label.rsplit_once(" (") {
-            ui.set_local_status(status.trim_end_matches(')').into());
-        }
-    } else if speech.model_for(AiService::Tts).is_some_and(|model| {
+    let selected = speech.model_for(AiService::Tts).filter(|model| {
         model.implementation == neuromita::ai_runtime::model_identity::WorkerImplementation::Rust
-    }) {
-        ui.set_local_status("Выбран Rust-воркер".into());
-    } else if !settings.local_model_id.is_empty() {
-        ui.set_local_status("Модель не обнаружена в каталоге".into());
-    } else {
-        ui.set_local_status("Модель не выбрана".into());
-    }
-    ui.set_local_model(local.unwrap_or_default());
+    });
+    ui.set_selected_model_id(
+        selected
+            .as_ref()
+            .map(|model| model.model_id.as_str())
+            .unwrap_or_default()
+            .into(),
+    );
+    ui.set_selected_revision(
+        selected
+            .as_ref()
+            .and_then(|model| model.revision.as_deref())
+            .unwrap_or_default()
+            .into(),
+    );
+    reconcile_local_choice(&ui);
     ui.set_local_language(settings.local_language.clone().into());
     ui.set_local_auto_load(settings.local_auto_load);
     ui.set_local_lazy_init(settings.local_lazy_init);
@@ -401,40 +410,59 @@ pub fn render(window: &AppWindow, speech: &neuromita::settings::SpeechSettings) 
     }
 }
 
-pub fn inventory(window: &AppWindow, models: &SpeechInventory) {
+fn reconcile_local_choice(ui: &VoiceUi) {
+    let selected = ui.get_local_choices().iter().find(|choice| {
+        choice.model_id == ui.get_selected_model_id()
+            && choice.revision == ui.get_selected_revision()
+    });
+    ui.set_local_model(
+        selected
+            .as_ref()
+            .map(|choice| choice.label.clone())
+            .unwrap_or_default(),
+    );
+    ui.set_local_status(if selected.is_some() {
+        "Установлена · Rust".into()
+    } else if ui.get_local_choices().row_count() == 0 {
+        "Нет установленных моделей. Установите модель в AI Hub.".into()
+    } else {
+        "Модель не выбрана или недоступна".into()
+    });
+}
+
+pub fn indexed_inventory(
+    window: &AppWindow,
+    catalog: &neuromita::ai_runtime::native_worker_package::IndexedCatalog,
+) {
     let ui = window.global::<VoiceUi>();
-    ui.set_local_models(ModelRc::new(VecModel::from(
-        models
-            .tts
-            .iter()
-            .filter(|entry| entry.package_detected && entry.verified_assets)
-            .map(|entry| {
-                format!(
-                    "{} · {} ({})",
-                    entry.id,
-                    entry.name,
-                    entry.installation_label()
-                )
-                .into()
+    let choices =
+        neuromita::presentation::ai_hub_catalog::indexed_speech_choices(catalog, AiService::Tts)
+            .into_iter()
+            .filter_map(|choice| {
+                let revision = choice.identity.revision?;
+                Some(LocalVoiceChoice {
+                    label: format!(
+                        "{} · {} · {}",
+                        choice.title, choice.identity.model_id, revision
+                    )
+                    .into(),
+                    model_id: choice.identity.model_id.into(),
+                    revision: revision.into(),
+                })
             })
+            .collect::<Vec<_>>();
+    ui.set_local_models(ModelRc::new(VecModel::from(
+        choices
+            .iter()
+            .map(|choice| choice.label.clone())
             .collect::<Vec<_>>(),
     )));
-    let chosen = model_id(&ui.get_local_model());
-    ui.set_local_status(
-        models
-            .tts
-            .iter()
-            .find(|entry| entry.id == chosen)
-            .map(|entry| entry.installation_label().to_owned())
-            .unwrap_or_else(|| {
-                if ui.get_local_models().row_count() == 0 {
-                    "Нет установленных моделей. Установите модель в AI Hub.".into()
-                } else {
-                    "Модель не выбрана".into()
-                }
-            })
-            .into(),
-    );
+    ui.set_local_choices(ModelRc::new(VecModel::from(choices)));
+    reconcile_local_choice(&ui);
+}
+
+pub fn initialize_options(window: &AppWindow) {
+    let ui = window.global::<VoiceUi>();
     ui.set_local_languages(ModelRc::new(VecModel::from(vec![
         "ru".into(),
         "en".into(),

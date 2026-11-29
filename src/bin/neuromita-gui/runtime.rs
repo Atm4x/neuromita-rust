@@ -6,7 +6,7 @@ use neuromita::{
         native_model::{NativeBackend, NativeModelSnapshot},
         native_revisions::NativeRevisionOverview,
         native_trust::NativeAuthorizedRelease,
-        native_worker_package::{SavedWorkerExecution, WorkerPackage, WorkerPackagePlan},
+        native_worker_package::{SavedWorkerExecution, WorkerPackagePlan},
         native_worker_runtime::TensorRtRuntime,
         native_worker_weights::{WorkerModelRequest, WorkerWeightsPlan},
         native_workflow::NativeWorkflowSnapshot,
@@ -187,7 +187,6 @@ pub enum Command {
 }
 
 pub enum WorkerBrowserCommand {
-    List,
     Plan {
         id: String,
         digest: String,
@@ -195,7 +194,7 @@ pub enum WorkerBrowserCommand {
     Install {
         id: String,
         digest: String,
-        backend: NativeBackend,
+        backend: Option<NativeBackend>,
     },
     InstallCuda,
     ImportTensorRt {
@@ -221,7 +220,6 @@ pub enum WorkerBrowserCommand {
 }
 
 pub enum WorkerBrowserUpdate {
-    List(Vec<(WorkerPackage, bool)>),
     Plan(Box<WorkerPackagePlan>),
     Installed {
         id: String,
@@ -261,9 +259,6 @@ impl WorkerBrowserSelection {
         action: WorkerBrowserCommand,
     ) -> Result<WorkerBrowserUpdate, String> {
         match action {
-            WorkerBrowserCommand::List => {
-                owner.worker_packages().await.map(WorkerBrowserUpdate::List)
-            }
             WorkerBrowserCommand::Plan { id, digest } => owner
                 .worker_package_plan(&id, &digest)
                 .await
@@ -658,31 +653,10 @@ pub fn native_download_configured() -> bool {
     neuromita::ai_runtime::native_service::native_download_configured()
 }
 
-async fn publish_native_release_catalog(native: &NativeHubApi, publish: &impl Fn(Update)) {
+async fn publish_indexed_catalog(native: &NativeHubApi, publish: &impl Fn(Update)) {
     match native.indexed_catalog().await {
         Ok(catalog) => publish(Update::IndexedCatalog(Box::new(catalog))),
         Err(error) => publish(Update::NativeError(error)),
-    }
-    let overview = match native.snapshot().await {
-        Ok(snapshot) => snapshot.inventory,
-        Err(error) => {
-            publish(Update::NativeError(format!(
-                "Каталог установленных ревизий отклонён: {error}"
-            )));
-            NativeRevisionOverview {
-                revisions: vec![],
-                selections: vec![],
-            }
-        }
-    };
-    match native.authorized_releases() {
-        Ok(releases) => publish(Update::NativeReleaseCatalog(releases, overview)),
-        Err(error) => {
-            publish(Update::NativeReleaseCatalog(vec![], overview));
-            publish(Update::NativeError(format!(
-                "Каталог подписанных релизов отклонён: {error}"
-            )));
-        }
     }
 }
 
@@ -798,12 +772,7 @@ async fn observe(
         ));
     }
     publish_native(native_owner, publish).await;
-    publish_native_release_catalog(native_owner, publish).await;
-    let refresh_releases = || {
-        let owner = native_owner.clone();
-        tokio::spawn(async move { owner.refresh_releases().await })
-    };
-    let mut native_release_refresh = Some(refresh_releases());
+    publish_indexed_catalog(native_owner, publish).await;
     let mut worker_browser = tokio::task::JoinSet::new();
     let mut worker_selection = WorkerBrowserSelection::default();
     let mut refresh_views = true;
@@ -1074,14 +1043,11 @@ async fn observe(
                     if let Err(error) = result { publish(Update::AdminError(error.to_string())); }
                 },
                 Some(Command::RefreshNativeModels) => {
-                    if native_release_refresh.is_none() {
-                        native_release_refresh = Some(refresh_releases());
-                    }
                     if let Err(error) = native_owner.refresh().await {
                         publish(Update::NativeError(format!("Ошибка при обнаружении нативных моделей: {error}")));
                     }
                     publish_native(native_owner, publish).await;
-                    publish_native_release_catalog(native_owner, publish).await;
+                    publish_indexed_catalog(native_owner, publish).await;
                     refresh_views = false;
                 },
                 Some(Command::BrowseWorkers(action)) => {
@@ -1202,6 +1168,7 @@ async fn observe(
                         }
                     };
                     publish(Update::SpeechInventory(Box::new(SpeechInventory::default()), devices));
+                    publish_indexed_catalog(native_owner, publish).await;
                 },
                 Some(Command::RefreshReleases) => { if let Err(error) = administration.releases.refresh() { publish(Update::ReleaseError(error.to_string())); } },
                 None => return Ok(()),
@@ -1491,20 +1458,6 @@ async fn observe(
             } => {
                 if result.is_err() { runtime_status = None; }
             },
-            result = async {
-                match native_release_refresh.as_mut() {
-                    Some(task) => task.await.map_err(|error| error.to_string()).and_then(|result| result),
-                    None => std::future::pending().await,
-                }
-            } => {
-                native_release_refresh = None;
-                publish_native(native_owner, publish).await;
-                publish_native_release_catalog(native_owner, publish).await;
-                if let Err(error) = result {
-                    publish(Update::NativeError(format!("Не удалось обновить каталог Vendor-for-burn: {error}")));
-                }
-                refresh_views = false;
-            },
             Some(result) = worker_browser.join_next(), if !worker_browser.is_empty() => {
                 let result = result.map_err(|error| error.to_string()).and_then(|result| result);
                 match &result {
@@ -1515,7 +1468,7 @@ async fn observe(
                 }
                 let changed = matches!(&result, Ok(WorkerBrowserUpdate::Installed { .. } | WorkerBrowserUpdate::CudaInstalled(_) | WorkerBrowserUpdate::TensorRtInstalled(..) | WorkerBrowserUpdate::ExecutionSaved(..)));
                 publish(Update::WorkerBrowser(result));
-                if changed { publish_native_release_catalog(native_owner, publish).await; }
+                if changed { publish_indexed_catalog(native_owner, publish).await; }
                 refresh_views = false;
             },
             changed = native_download_updates.changed() => {
@@ -1524,7 +1477,7 @@ async fn observe(
                 publish_native_download(&status, publish);
                 if status.phase == "installed" {
                     publish_native(native_owner, publish).await;
-                    publish_native_release_catalog(native_owner, publish).await;
+                    publish_indexed_catalog(native_owner, publish).await;
                 }
                 refresh_views = false;
             },

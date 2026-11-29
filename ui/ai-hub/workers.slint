@@ -1,14 +1,7 @@
-import { ComboBox, ScrollView } from "std-widgets.slint";
+import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { Label } from "../components/controls.slint";
 import { HubAction } from "components.slint";
-
-export struct WorkerPackageItem {
-    id: string,
-    digest: string,
-    version: string,
-    installed: bool,
-}
 
 export struct WorkerDeviceItem {
     name: string,
@@ -51,13 +44,10 @@ export struct WorkerPackageDetail {
     url: string,
     backends: [WorkerBackendItem],
     models: [WorkerModelItem],
-    model-titles: [string],
 }
 
-export component WorkerPackagePage inherits Rectangle {
-    in property <bool> embedded: false;
+export component WorkerModelPanel inherits Rectangle {
     in property <string> model-filter;
-    in property <[WorkerPackageItem]> packages;
     in property <WorkerPackageDetail> detail;
     in property <bool> busy;
     in property <string> status;
@@ -74,20 +64,14 @@ export component WorkerPackagePage inherits Rectangle {
     private property <int> execution-index;
     private property <bool> saved-unavailable;
     private property <string> opened-model-files;
-    private property <string> tensorrt-library-path;
-    private property <string> tensorrt-cuda-path;
     private property <WorkerBackendItem> backend: root.selected-backend >= 0
         && root.selected-backend < root.detail.backends.length ? root.detail.backends[root.selected-backend] : {};
     callback find-model-index(string) -> int;
-    callback close();
     callback refresh();
     callback open-url(string);
-    callback inspect(string, string);
     callback install(string, string, string);
-    callback install-cuda();
-    callback pick-file() -> string;
+    callback open-dependency(string);
     callback select-artifact(string, string, bool);
-    callback import-tensorrt(string, string);
     callback preview-weights(string, string, string);
     callback install-weights(string, string, string);
     callback save-execution(string, string, string, string, string);
@@ -111,7 +95,7 @@ export component WorkerPackagePage inherits Rectangle {
     }
 
     function reset-model() {
-        root.execution-index = root.model-filter == "" ? 0 : root.find-model-index(root.model-filter);
+        root.execution-index = root.find-model-index(root.model-filter);
         root.select-model(root.execution-index);
         root.opened-model-files = "";
     }
@@ -124,8 +108,7 @@ export component WorkerPackagePage inherits Rectangle {
         HorizontalLayout {
             height: 46px;
             spacing: 12px;
-            if !root.embedded: HubAction { caption: "Назад"; compact: true; activated => { root.close(); } }
-            Label { text: root.embedded ? "Исполнение и установка" : "Windows-воркеры"; font-size: 22px; font-weight: 800; horizontal-stretch: 1; }
+            Label { text: "Исполнение и установка"; font-size: 22px; font-weight: 800; horizontal-stretch: 1; }
             HubAction { caption: "Обновить"; compact: true; enabled: !root.busy; activated => { root.refresh(); } }
         }
         if root.busy || root.status != "": Label {
@@ -144,40 +127,13 @@ export component WorkerPackagePage inherits Rectangle {
             VerticalLayout {
                 padding-right: 10px;
                 spacing: 8px;
-                for package in root.packages: Rectangle {
-                    height: 48px;
-                    border-radius: 10px;
-                    border-width: 1px;
-                    border-color: Theme.border;
-                    background: Theme.panel;
-                    HorizontalLayout {
-                        padding-left: 12px;
-                        padding-right: 8px;
-                        spacing: 12px;
-                        Label { text: package.id; font-weight: 700; horizontal-stretch: 1; overflow: elide; }
-                        Label { text: package.version; color: Theme.muted; }
-                        if package.installed: Label { text: "Пакет установлен"; color: Theme.muted; }
-                        HubAction {
-                            caption: root.detail.id == package.id && root.detail.digest == package.digest ? "Обновить план" : "План";
-                            compact: true;
-                            enabled: !root.busy && !root.downloading;
-                            activated => { root.inspect(package.id, package.digest); }
-                        }
-                    }
-                }
-                if root.detail.id != "": VerticalLayout {
+                if root.detail.id != "" && root.execution-model != "": VerticalLayout {
                     padding-top: 8px;
                     spacing: 8px;
                     HorizontalLayout {
                         height: 36px;
                         Label { text: root.detail.id; font-size: 16px; font-weight: 700; horizontal-stretch: 1; }
                         HubAction { caption: "ZIP релиза"; compact: true; activated => { root.open-url(root.detail.url); } }
-                    }
-                    if root.model-filter == "" && root.detail.models.length > 1: ComboBox {
-                        model: root.detail.model-titles;
-                        current-index <=> root.execution-index;
-                        enabled: !root.busy;
-                        selected => { root.select-model(self.current-index); }
                     }
                     if root.execution-model != "": Label { text: "Бэкенд"; color: Theme.muted; }
                     for backend[i] in root.detail.backends: HorizontalLayout {
@@ -234,47 +190,18 @@ export component WorkerPackagePage inherits Rectangle {
                             activated => { root.install(root.detail.id, root.detail.digest, root.backend.id); }
                         }
                         if root.backend.needs-cuda-runtime: HubAction {
-                            caption: "Установить CUDA runtime";
+                            caption: "CUDA Runtime · Core";
                             enabled: !root.busy;
-                            activated => { root.install-cuda(); }
+                            activated => { root.open-dependency("cuda-runtime"); }
                         }
                     }
-                    if root.backend.id == "trt": VerticalLayout {
-                        spacing: 6px;
-                        for library in [
-                            { title: "TensorRT-RTX DLL", path: root.tensorrt-library-path, runtime: false },
-                            { title: "CUDA Runtime DLL", path: root.tensorrt-cuda-path, runtime: true },
-                        ]: HorizontalLayout {
-                            min-height: 34px;
-                            spacing: 10px;
-                            Label { text: library.title; }
-                            Label { text: library.path; color: Theme.muted; horizontal-stretch: 1; overflow: elide; }
-                            HubAction {
-                                caption: "Обзор…"; compact: true; enabled: !root.busy;
-                                activated => {
-                                    let path = root.pick-file();
-                                    if path != "" {
-                                        if library.runtime { root.tensorrt-cuda-path = path; }
-                                        else { root.tensorrt-library-path = path; }
-                                    }
-                                }
-                            }
-                        }
-                        HorizontalLayout {
-                            spacing: 10px;
-                            alignment: start;
-                            HubAction {
-                                caption: "Установить TensorRT"; compact: true;
-                                enabled: !root.busy && root.tensorrt-library-path != "" && root.tensorrt-cuda-path != "";
-                                activated => {
-                                    root.import-tensorrt(root.tensorrt-library-path, root.tensorrt-cuda-path);
-                                }
-                            }
-                            if root.tensorrt-installed: Label { text: "Runtime установлен"; color: Theme.muted; }
-                        }
+                    if root.backend.id == "trt": HubAction {
+                        caption: root.tensorrt-installed ? "TensorRT-RTX · установлен · Core" : "TensorRT-RTX · требуется · Core";
+                        enabled: !root.busy;
+                        activated => { root.open-dependency("tensorrt-rtx"); }
                     }
                     for model in root.detail.models: VerticalLayout {
-                        visible: root.model-filter == "" || model.id == root.model-filter;
+                        visible: model.id == root.model-filter;
                         min-height: 32px;
                         spacing: 6px;
                         HorizontalLayout {

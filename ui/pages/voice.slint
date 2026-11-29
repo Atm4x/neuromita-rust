@@ -9,6 +9,12 @@ import { ScrollView } from "std-widgets.slint";
 import { VoiceMethodSelector } from "../components/voice-method-selector.slint";
 import { CharacterVoiceTabs } from "../components/character-voice-tabs.slint";
 
+export struct LocalVoiceChoice {
+    label: string,
+    model-id: string,
+    revision: string,
+}
+
 export global VoiceUi {
     in-out property <int> backend: 0;
     in-out property <bool> enabled: false;
@@ -24,6 +30,9 @@ export global VoiceUi {
     in-out property <string> telegram-code;
     in-out property <string> telegram-password;
     in-out property <[string]> local-models;
+    in property <[LocalVoiceChoice]> local-choices;
+    in property <string> selected-model-id;
+    in property <string> selected-revision;
     in-out property <string> local-model;
     in-out property <[string]> local-languages;
     in-out property <string> local-language;
@@ -51,6 +60,7 @@ export global VoiceUi {
     callback toggle-enabled(bool);
     callback persist();
     callback refresh-models();
+    callback select-local-model(string);
     callback select-character(int);
     callback voice-id-changed(int, string);
     callback voice-test(string, int);
@@ -294,7 +304,8 @@ export component VoiceSettingsPage inherits VerticalLayout {
         if VoiceUi.backend == 1: VoiceCard { width: root.width >= 1050px ? root.column-space * 0.6 : max(0px, root.width - 12px); horizontal-stretch: 0;
             VerticalLayout { padding: 17px; spacing: 12px; alignment: start;
                 VoiceCardHeading { title: I18n.i18n("voice.local.title", "Локальный движок озвучки"); description: I18n.i18n("voice.local.description", "Выберите установленную модель и способ её загрузки."); glyph: "\u{f2db}"; }
-                VoiceSelectField { title: I18n.i18n("voice.local.model", "Локальная модель"); options: VoiceUi.local-models; value: VoiceUi.local-model == "" ? I18n.i18n("voice.local.choose", "Выберите модель") : VoiceUi.local-model; chosen(v) => { VoiceUi.local-model = v; VoiceUi.persist(); } }
+                if VoiceUi.local-models.length == 0: SettingsText { text: "Нет установленных моделей. Установите модель в AI Hub."; wrap: word-wrap; }
+                if VoiceUi.local-models.length > 0: VoiceSelectField { title: I18n.i18n("voice.local.model", "Локальная модель"); options: VoiceUi.local-models; value: VoiceUi.local-model == "" ? I18n.i18n("voice.local.choose", "Выберите модель") : VoiceUi.local-model; chosen(v) => { VoiceUi.select-local-model(v); } }
                 VoiceSelectField { title: I18n.i18n("voice.local.language", "Язык локальной озвучки"); options: VoiceUi.local-languages; value: VoiceUi.local-language; chosen(v) => { VoiceUi.local-language = v; VoiceUi.persist(); } }
                 SettingsToggleRow { title: I18n.i18n("voice.local.auto", "Автозагрузка модели"); checked: VoiceUi.local-auto-load; changed(v) => { VoiceUi.local-auto-load = v; VoiceUi.persist(); } }
                 SettingsToggleRow { title: I18n.i18n("voice.local.lazy", "Инициализировать модель при запросе"); checked: VoiceUi.local-lazy-init; changed(v) => { VoiceUi.local-lazy-init = v; VoiceUi.persist(); } }

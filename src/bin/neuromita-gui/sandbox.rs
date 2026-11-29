@@ -732,7 +732,7 @@ fn apply_with_catalog(
             active,
         } => super::ai_hub::native_download_status(window, summary, percent, active),
         Update::SpeechInventory(catalog, devices) => {
-            super::voice::inventory(window, &catalog);
+            super::voice::initialize_options(window);
             super::asr::inventory(window, &catalog, &devices);
             super::ai_hub::inventory(window, hub, &catalog);
         }

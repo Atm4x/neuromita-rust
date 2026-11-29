@@ -1420,11 +1420,12 @@ fn project_plan(
 pub(super) async fn install(
     root: &Path,
     package: &WorkerPackage,
-    backend: NativeBackend,
+    backend: Option<NativeBackend>,
     stop: &CancellationToken,
 ) -> Result<bool, NativeHttpsError> {
     let staged = prepare(root, package, stop).await?;
-    if !package_backends(&staged.manifest)?.contains(&backend) {
+    let backends = package_backends(&staged.manifest)?;
+    if backend.is_some_and(|backend| !backends.contains(&backend)) {
         return Err(NativeHttpsError::Invalid(
             "worker package does not support the selected backend",
         ));
@@ -1500,6 +1501,42 @@ pub(super) fn installed(root: &Path, package: &WorkerPackage) -> bool {
 mod tests {
     use super::*;
     use crate::ai_runtime::system_hardware::{CudaDevice, SystemAdapter};
+
+    #[test]
+    fn clean_profile_exposes_pending_packages_without_inventing_models() {
+        use crate::presentation::ai_hub_catalog::UnifiedHubCatalog;
+        let indexed = IndexedCatalog {
+            issues: bundled_index()
+                .unwrap()
+                .into_iter()
+                .map(|package| CatalogIssue {
+                    package,
+                    error: "missing metadata".into(),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let catalog = UnifiedHubCatalog::from_indexed(&indexed);
+        assert_eq!(catalog.entries.len(), 2);
+        assert!(catalog.entries.iter().all(|entry| entry.service == "core"));
+        assert_eq!(catalog.pending_packages.len(), 9);
+        for (category, count) in [("tts", 4), ("asr", 2), ("rag", 1), ("else", 2)] {
+            assert_eq!(
+                catalog
+                    .pending_packages
+                    .iter()
+                    .filter(|p| p.category == category)
+                    .count(),
+                count
+            );
+        }
+        assert!(
+            catalog
+                .pending_packages
+                .iter()
+                .all(|p| p.package_id != "dettato")
+        );
+    }
 
     #[test]
     fn gpu_arguments_follow_driver_identity_and_worker_backend() {

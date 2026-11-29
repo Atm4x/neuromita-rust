@@ -223,7 +223,7 @@ pub(crate) enum PresenterAction {
     NativeWorkerPackageInstall {
         package_id: String,
         archive_sha256: String,
-        backend: crate::ai_runtime::native_model::NativeBackend,
+        backend: Option<crate::ai_runtime::native_model::NativeBackend>,
     },
     AiHubPreviewInstall {
         category: String,

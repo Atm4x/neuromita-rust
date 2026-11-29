@@ -28,8 +28,7 @@ use super::{
     view::{
         AppWindow, HubInstallOperation, HubInstallPreview, HubModel, NativeInstallPreview,
         NativeReleaseRow, NativeRevisionRow, WorkerArtifactItem, WorkerBackendItem,
-        WorkerDeviceItem, WorkerModelItem, WorkerPackageDetail, WorkerPackageItem,
-        WorkerSpeechInstallationItem,
+        WorkerDeviceItem, WorkerModelItem, WorkerPackageDetail, WorkerSpeechInstallationItem,
     },
 };
 
@@ -43,12 +42,35 @@ pub struct HubCatalogState {
 }
 
 fn render_catalog(window: &AppWindow, state: &HubCatalogState) {
-    let catalog = UnifiedHubCatalog::project(&state.speech, &state.native);
     let catalog = if let Some(indexed) = &state.indexed {
-        catalog.include_indexed(indexed)
+        UnifiedHubCatalog::from_indexed(indexed)
     } else {
-        catalog
+        UnifiedHubCatalog::project(&state.speech, &state.native)
     };
+    window.set_ai_hub_pending_counts(ModelRc::new(VecModel::from(
+        ["tts", "asr", "core", "rag", "else"]
+            .map(|category| {
+                catalog
+                    .pending_packages
+                    .iter()
+                    .filter(|package| package.category == category)
+                    .count() as i32
+            })
+            .to_vec(),
+    )));
+    window.set_ai_hub_pending_packages(ModelRc::new(VecModel::from(
+        catalog
+            .pending_packages
+            .into_iter()
+            .map(|package| super::view::HubPendingPackage {
+                id: package.package_id.into(),
+                digest: package.archive_sha256.into(),
+                version: package.package_version.into(),
+                category: package.category.into(),
+                error: package.metadata_error.into(),
+            })
+            .collect::<Vec<_>>(),
+    )));
     window.set_ai_hub_entries(ModelRc::new(VecModel::from(
         catalog.entries.into_iter().map(model).collect::<Vec<_>>(),
     )));
@@ -65,6 +87,7 @@ pub fn indexed_catalog(
     state: &mut HubCatalogState,
     catalog: neuromita::ai_runtime::native_worker_package::IndexedCatalog,
 ) {
+    super::voice::indexed_inventory(window, &catalog);
     state.indexed = Some(catalog);
     render_catalog(window, state);
 }
@@ -84,8 +107,6 @@ pub fn bind(window: &AppWindow, send: Rc<dyn Fn(Command)>) {
             }
         }
     });
-    let refresh = Rc::clone(&submit);
-    window.on_worker_package_refresh(move || refresh(WorkerBrowserCommand::List));
     let weak = window.as_weak();
     window.on_worker_model_index(move |id| {
         weak.upgrade()
@@ -105,13 +126,21 @@ pub fn bind(window: &AppWindow, send: Rc<dyn Fn(Command)>) {
             digest: digest.into(),
         });
     });
+    let install_pending = Rc::clone(&submit);
+    window.on_worker_package_install_pending(move |id, digest| {
+        install_pending(WorkerBrowserCommand::Install {
+            id: id.into(),
+            digest: digest.into(),
+            backend: None,
+        });
+    });
     let install = Rc::clone(&submit);
     window.on_worker_package_install(move |id, digest, backend| {
         if let Some(backend) = super::runtime::native_backend(&backend) {
             install(WorkerBrowserCommand::Install {
                 id: id.into(),
                 digest: digest.into(),
-                backend,
+                backend: Some(backend),
             });
         }
     });
@@ -497,32 +526,6 @@ pub fn worker_browser(window: &AppWindow, result: Result<WorkerBrowserUpdate, St
         }
     };
     let status = match result {
-        WorkerBrowserUpdate::List(items) => {
-            let rows = items
-                .into_iter()
-                .map(|(package, installed)| WorkerPackageItem {
-                    id: package.package_id.into(),
-                    digest: package.archive.sha256.into(),
-                    version: package.package_version.into(),
-                    installed,
-                })
-                .collect::<Vec<_>>();
-            let detail = window.get_worker_package_detail();
-            if !rows
-                .iter()
-                .any(|row| row.id == detail.id && row.digest == detail.digest)
-            {
-                window.set_worker_package_detail(WorkerPackageDetail::default());
-                window.set_worker_reviewed_model("".into());
-            }
-            let empty = rows.is_empty();
-            window.set_worker_packages(ModelRc::new(VecModel::from(rows)));
-            if empty {
-                "Нет опубликованных пакетов для этой платформы"
-            } else {
-                ""
-            }
-        }
         WorkerBrowserUpdate::Plan(plan) => {
             if plan.backends.iter().any(|backend| {
                 backend.backend == neuromita::ai_runtime::native_model::NativeBackend::Trt
@@ -624,26 +627,11 @@ pub fn worker_browser(window: &AppWindow, result: Result<WorkerBrowserUpdate, St
                 digest: plan.package.archive.sha256.into(),
                 url: plan.url.into(),
                 backends: ModelRc::new(VecModel::from(backends)),
-                model_titles: ModelRc::new(VecModel::from(
-                    models
-                        .iter()
-                        .map(|model| model.title.clone())
-                        .collect::<Vec<_>>(),
-                )),
                 models: ModelRc::new(VecModel::from(models)),
             });
             ""
         }
-        WorkerBrowserUpdate::Installed { id, digest, reused } => {
-            let rows = window.get_worker_packages();
-            if let Some((index, mut row)) = rows
-                .iter()
-                .enumerate()
-                .find(|(_, row)| row.id == id && row.digest == digest)
-            {
-                row.installed = true;
-                rows.set_row_data(index, row);
-            }
+        WorkerBrowserUpdate::Installed { reused, .. } => {
             if reused {
                 "Установленный пакет проверен"
             } else {

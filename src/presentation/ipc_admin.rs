@@ -789,8 +789,7 @@ impl PresenterProbe {
                     .map(|(package, present)| json!({"package":package,"present":present}))
                     .collect::<Vec<_>>();
                 let indexed = native.indexed_catalog().await?;
-                let catalog =
-                    super::ai_hub_catalog::UnifiedHubCatalog::default().include_indexed(&indexed);
+                let catalog = super::ai_hub_catalog::UnifiedHubCatalog::from_indexed(&indexed);
                 Ok(
                     json!({"schema_version":1,"packages":packages,"catalog":catalog,"metadata_issues":indexed.issues}),
                 )

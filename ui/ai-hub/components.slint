@@ -22,6 +22,14 @@ export struct HubInstallOperation {
 
 export enum HubImplementation { unknown, python, rust }
 
+export struct HubPendingPackage {
+    id: string,
+    digest: string,
+    version: string,
+    category: string,
+    error: string,
+}
+
 export struct HubModelIdentity {
     category: string,
     id: string,
@@ -174,12 +182,13 @@ export component HubModelCard inherits Rectangle {
             alignment: center;
             HubAction {
                 compact: true;
-                caption: root.entry.state == "ready" ? "Установлено"
-                    : root.entry.state == "package-assets" || root.entry.state == "package-only"
-                        || root.entry.state == "assets-only" || root.entry.state == "discovered" ? "Нет операции"
-                    : root.entry.state == "incompatible" ? "Недоступно" : "Нет операции";
-                primary: root.entry.state != "ready";
-                enabled: false;
+                caption: root.entry.state == "package-assets" ? "Веса готовы"
+                    : root.entry.state == "package-only" ? "Пакет готов"
+                    : root.entry.state == "ready" ? "Установлено"
+                    : root.entry.state == "incompatible" ? "Недоступно" : "Установка";
+                primary: root.entry.state == "discovered";
+                enabled: root.entry.state != "incompatible";
+                activated => { root.open-settings(); }
             }
         }
         VerticalLayout {

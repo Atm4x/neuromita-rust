@@ -10,11 +10,11 @@ import { GuideNavigator, GuideContentsEntry } from "components/guide-navigator.s
 import { Sidebar, PageId } from "components/sidebar.slint";
 import { HomePage, ComponentCard, ReleaseItem } from "pages/home.slint";
 import { AiHubPage } from "pages/ai-hub.slint";
-import { HubImplementation, HubModel, HubModelIdentity, HubInstallPreview, HubInstallOperation } from "ai-hub/components.slint";
+import { HubImplementation, HubModel, HubPendingPackage, HubModelIdentity, HubInstallPreview, HubInstallOperation } from "ai-hub/components.slint";
 import { NativeRevisionRow, NativeReleaseRow, NativeInstallPreview } from "ai-hub/native.slint";
-import { WorkerPackageItem, WorkerPackageDetail, WorkerBackendItem, WorkerDeviceItem, WorkerModelItem, WorkerArtifactItem, WorkerSpeechInstallationItem } from "ai-hub/workers.slint";
+import { WorkerPackageDetail, WorkerBackendItem, WorkerDeviceItem, WorkerModelItem, WorkerArtifactItem, WorkerSpeechInstallationItem } from "ai-hub/workers.slint";
 import { SettingsPage, SettingsUi, PresetItem, PresetTemplateItem, CharacterPresets, CharacterDebugItem, AiEngineUi, AiHardwareDevice } from "pages/settings.slint";
-import { VoiceUi } from "pages/voice.slint";
+import { VoiceUi, LocalVoiceChoice } from "pages/voice.slint";
 import { AsrUi } from "pages/asr.slint";
 import { PlaceholderPage } from "pages/placeholder.slint";
 import { WikiReader, WikiArticleEntry, WikiSection, WikiHomeCardEntry } from "pages/wiki.slint";
@@ -28,9 +28,9 @@ import { ChessUi, ChessCell } from "settings/chess.slint";
 export { NativeRevisionRow, NativeReleaseRow, HubModel, AiEngineUi, AiHardwareDevice, VoiceUi, AsrUi, CharacterCatalog, MemoryUi, MemoryItem, ConversationUi, SettingsUi, PresetItem, PresetTemplateItem, CharacterPresets, CharacterDebugItem, PageId, ComponentCard, ReleaseItem, ReleaseEntry, LauncherMenuAction, I18n, LocaleOption, ChatRow, ChatStatus, GuideFocusTarget, GuideContentsEntry, WikiArticleEntry, WikiSection, WikiHomeCardEntry }
 
 export struct GuideSectionEntry { first: int, last: int, title: string }
-export { HubImplementation }
+export { HubImplementation, LocalVoiceChoice, HubPendingPackage }
 export { NativeInstallPreview }
-export { WorkerPackageItem, WorkerPackageDetail, WorkerBackendItem, WorkerDeviceItem, WorkerModelItem, WorkerArtifactItem, WorkerSpeechInstallationItem }
+export { WorkerPackageDetail, WorkerBackendItem, WorkerDeviceItem, WorkerModelItem, WorkerArtifactItem, WorkerSpeechInstallationItem }
 export { ChessUi, ChessCell }
 export { CaptureUi }
 
@@ -153,8 +153,10 @@ export component AppWindow inherits Window {
     in property <string> native-download-summary;
     in property <int> native-download-progress: -1;
     in property <NativeInstallPreview> native-install-preview;
-    in property <[WorkerPackageItem]> worker-packages;
     in property <WorkerPackageDetail> worker-package-detail;
+    in property <[HubPendingPackage]> ai-hub-pending-packages;
+    in property <[int]> ai-hub-pending-counts;
+    callback worker-package-install-pending(string, string);
     in property <bool> worker-package-busy;
     in property <string> worker-package-status;
     in property <bool> worker-package-error;
@@ -162,7 +164,6 @@ export component AppWindow inherits Window {
     in property <string> worker-weights-summary;
     in property <string> worker-session;
     in property <bool> worker-tensorrt-installed;
-    callback worker-package-refresh();
     callback worker-package-inspect(string, string);
     callback worker-model-index(string) -> int;
     callback worker-package-install(string, string, string);
@@ -247,8 +248,10 @@ export component AppWindow inherits Window {
         Rectangle {
             horizontal-stretch: 1; min-width: 0px; max-width: 10000px; clip: true;
             if root.page == PageId.ai-hub: AiHubPage {
-                worker-packages: root.worker-packages;
                 worker-package-detail: root.worker-package-detail;
+                pending-packages: root.ai-hub-pending-packages;
+                pending-counts: root.ai-hub-pending-counts;
+                worker-package-install-pending(id, digest) => { root.worker-package-install-pending(id, digest); }
                 worker-package-busy: root.worker-package-busy;
                 worker-package-status: root.worker-package-status;
                 worker-package-error: root.worker-package-error;
@@ -256,7 +259,6 @@ export component AppWindow inherits Window {
                 worker-weights-summary: root.worker-weights-summary;
                 worker-session: root.worker-session;
                 worker-tensorrt-installed: root.worker-tensorrt-installed;
-                worker-package-refresh => { root.worker-package-refresh(); }
                 worker-package-inspect(id, digest) => { root.worker-package-inspect(id, digest); }
                 worker-model-index(id) => { return root.worker-model-index(id); }
                 worker-package-install(id, digest, backend) => { root.worker-package-install(id, digest, backend); }

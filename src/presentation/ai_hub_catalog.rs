@@ -153,6 +153,72 @@ fn entry(category: SpeechHubCategory, option: &SpeechModelOption) -> SpeechHubEn
     }
 }
 
+/// An installed speech model is identified by its verified installation receipt,
+/// not by the archive digest or the display name of the package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledSpeechChoice {
+    pub identity: crate::settings::SpeechModelReference,
+    pub title: String,
+}
+
+pub fn indexed_speech_choices(
+    indexed: &crate::ai_runtime::native_worker_package::IndexedCatalog,
+    service: AiService,
+) -> Vec<InstalledSpeechChoice> {
+    use crate::ai_runtime::native_model::NativeBackend;
+    let mut choices = Vec::new();
+    for plan in &indexed.packages {
+        if !plan.package_verified {
+            continue;
+        }
+        for receipt in &plan.service_installations {
+            if receipt.service != service {
+                continue;
+            }
+            let Some(model) = plan
+                .models
+                .iter()
+                .find(|model| model.model_id == receipt.model_id)
+            else {
+                continue;
+            };
+            let Some(execution) = plan
+                .saved_execution
+                .get(&receipt.model_id)
+                .filter(|choice| choice.available)
+            else {
+                continue;
+            };
+            if !plan.backends.iter().any(|backend| {
+                backend.backend == execution.backend
+                    && backend.hardware_errors.is_empty()
+                    && (!backend.needs_cuda_runtime || indexed.cuda_ready)
+                    && (backend.backend != NativeBackend::Trt || indexed.tensorrt_ready)
+            }) {
+                continue;
+            }
+            choices.push(InstalledSpeechChoice {
+                identity: crate::settings::SpeechModelReference::rust(
+                    &receipt.model_id,
+                    &receipt.revision,
+                ),
+                title: model
+                    .display_name
+                    .clone()
+                    .unwrap_or_else(|| model.model_id.clone()),
+            });
+        }
+    }
+    choices.sort_by(|a, b| {
+        a.title
+            .cmp(&b.title)
+            .then(a.identity.model_id.cmp(&b.identity.model_id))
+            .then(a.identity.revision.cmp(&b.identity.revision))
+    });
+    choices.dedup_by(|a, b| a.identity == b.identity);
+    choices
+}
+
 /// Service-scoped, implementation-aware read model. The display name and the
 /// model id are never sufficient to resolve a user operation.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -166,14 +232,43 @@ pub struct UnifiedHubEntry {
     pub dependency: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PendingWorkerPackage {
+    pub package_id: String,
+    pub archive_sha256: String,
+    pub package_version: String,
+    pub category: String,
+    pub metadata_error: String,
+}
+
+impl PendingWorkerPackage {
+    fn category(package: &str) -> Option<&'static str> {
+        match package {
+            "f5-tts" | "fish-speech-1.5" | "omnivoice" | "silero-tts" => Some("tts"),
+            "gigaam-v3" | "whisper" => Some("asr"),
+            "semantic" => Some("rag"),
+            "beat-this" | "rvc-v2" => Some("else"),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct UnifiedHubCatalog {
     pub entries: Vec<UnifiedHubEntry>,
+    pub pending_packages: Vec<PendingWorkerPackage>,
     pub category_counts: [i32; 5],
     pub discovery_error_count: usize,
 }
 
 impl UnifiedHubCatalog {
+    /// Active Rust-only catalog, shared by the desktop and MCP.
+    pub fn from_indexed(
+        indexed: &crate::ai_runtime::native_worker_package::IndexedCatalog,
+    ) -> Self {
+        Self::default().include_indexed(indexed)
+    }
+
     pub fn include_indexed(
         mut self,
         indexed: &crate::ai_runtime::native_worker_package::IndexedCatalog,
@@ -251,6 +346,18 @@ impl UnifiedHubCatalog {
                 dependency: Some(id.into()),
             });
         }
+        self.pending_packages
+            .extend(indexed.issues.iter().filter_map(|issue| {
+                Some(PendingWorkerPackage {
+                    package_id: issue.package.package_id.clone(),
+                    archive_sha256: issue.package.archive.sha256.clone(),
+                    package_version: issue.package.package_version.clone(),
+                    category: PendingWorkerPackage::category(&issue.package.package_id)?.into(),
+                    metadata_error: issue.error.clone(),
+                })
+            }));
+        self.pending_packages
+            .sort_by(|a, b| a.package_id.cmp(&b.package_id));
         self.discovery_error_count += indexed.issues.len();
         self.category_counts = ["tts", "asr", "core", "rag", "else"].map(|category| {
             i32::try_from(
@@ -379,6 +486,7 @@ impl UnifiedHubCatalog {
             entries,
             category_counts: counts,
             discovery_error_count: speech_catalog.discovery_error_count + rejected,
+            pending_packages: Vec::new(),
         }
     }
 }

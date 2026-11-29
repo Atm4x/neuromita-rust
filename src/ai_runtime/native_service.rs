@@ -733,7 +733,7 @@ impl AiHubNativeService {
         &self,
         package_id: &str,
         archive_sha256: &str,
-        backend: NativeBackend,
+        backend: Option<NativeBackend>,
     ) -> Result<bool, String> {
         let package = self
             .resolve_worker_package(package_id, archive_sha256)

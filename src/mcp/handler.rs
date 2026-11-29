@@ -417,17 +417,17 @@ impl ServerHandler for NeuroMita {
                 "Import pinned local TensorRT-RTX 1.7 and CUDA 12 DLLs from the NVIDIA SDK. Requires both write and content access.",
                 &["library","cuda_runtime"], json!({"library":local_artifact,"cuda_runtime":local_artifact})),
             inspection_tool("presenter_worker_package_plan",
-                "Read a verified worker ZIP manifest and model and backend requirements.",
+                "Read local worker metadata without downloading the archive; distinguish supplied metadata from verified archive metadata.",
                 &["package_id", "archive_sha256"], json!({
                     "package_id":{"type":"string","maxLength":128},
                     "archive_sha256":{"type":"string","minLength":64,"maxLength":64}
                 })),
             admin_write_tool("presenter_worker_package_install",
-                "Install an exact worker ZIP and bundled runtime. Model weights and external GPU libraries are separate.",
-                &["package_id", "archive_sha256", "backend"], json!({
+                "Install an exact shared worker ZIP and bundled runtime; backend is an optional validation constraint. Model weights and external GPU libraries are separate.",
+                &["package_id", "archive_sha256"], json!({
                     "package_id":{"type":"string","maxLength":128},
                     "archive_sha256":{"type":"string","minLength":64,"maxLength":64},
-                    "backend":{"type":"string","enum":["cpu","flex","cuda","wgpu","trt"]}
+                    "backend":{"type":"string","enum":["cpu","flex","cuda","wgpu","trt","onnx"]}
                 })),
             inspection_tool("presenter_native_plan",
                 "Read the verified install plan for an exact native model revision and backend, without installing or running it.",
@@ -1844,7 +1844,14 @@ fn command_for_tool(name: &str, mut args: Map<String, Value>) -> Result<Value, E
                 json!({"command":"presenter_admin_read","query":{"query":"native_worker_package_plan",
                     "package_id":package_id,"archive_sha256":archive_sha256}})
             } else {
-                let backend = string(&mut args, "backend")?;
+                let backend = args
+                    .remove("backend")
+                    .map(|value| {
+                        value.as_str().map(str::to_owned).ok_or_else(|| {
+                            ErrorData::invalid_params("backend must be a string", None)
+                        })
+                    })
+                    .transpose()?;
                 json!({"command":"presenter_action","action":{"action":"native_worker_package_install",
                     "package_id":package_id,"archive_sha256":archive_sha256,"backend":backend}})
             }
