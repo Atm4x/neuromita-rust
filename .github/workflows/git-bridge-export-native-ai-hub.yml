@@ -1,0 +1,38 @@
+name: Git Bridge - export native AI Hub
+on:
+  push:
+    branches:
+      - git-bridge/export-native-ai-hub-20261129
+    paths:
+      - .github/workflows/git-bridge-export-native-ai-hub.yml
+permissions:
+  contents: read
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 3fa90294f9b8dfeb1fe5a80ba705178abd8482ed
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Create and verify branch bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 3fa90294f9b8dfeb1fe5a80ba705178abd8482ed
+          test "$(git rev-parse --is-shallow-repository)" = false
+          git update-ref refs/heads/codex/native-ai-hub-cutover-20261129 HEAD
+          mkdir -p bridge-output
+          git bundle create bridge-output/repository.bundle refs/heads/codex/native-ai-hub-cutover-20261129
+          git bundle verify bridge-output/repository.bundle
+          git bundle list-heads bridge-output/repository.bundle
+          (cd bridge-output && sha256sum repository.bundle > repository.bundle.sha256)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: git-bridge-native-ai-hub-3fa90294
+          path: bridge-output/
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
