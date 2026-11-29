@@ -46,7 +46,7 @@ const BUNDLED_INDEX: &[u8] =
 
 pub(super) fn bundled_index() -> Result<Vec<WorkerPackage>, NativeHttpsError> {
     let mut packages = parse_index(BUNDLED_INDEX)?;
-    packages.retain(|package| package.package_id != "dettato");
+    packages.retain(WorkerPackage::is_official);
     Ok(packages)
 }
 
@@ -613,7 +613,7 @@ pub(super) async fn list(stop: &CancellationToken) -> Result<Vec<WorkerPackage>,
         result = get_document(&client, &url, MAX_METADATA_BYTES as usize) => result?,
     };
     let mut packages = parse_index(&bytes)?;
-    packages.retain(|package| package.package_id != "dettato");
+    packages.retain(WorkerPackage::is_official);
     Ok(packages)
 }
 
@@ -640,6 +640,12 @@ fn parse_index(bytes: &[u8]) -> Result<Vec<WorkerPackage>, NativeHttpsError> {
 }
 
 impl WorkerPackage {
+    pub(super) fn is_official(&self) -> bool {
+        [None, Some("embedding"), Some("voice_conversion")]
+            .into_iter()
+            .any(|service| WorkerPurpose::from_declaration(&self.package_id, service).is_some())
+    }
+
     pub(super) fn validate(&self) -> Result<(), NativeHttpsError> {
         let stem = format!("{}_v{}_win_x86_64", self.package_id, self.package_version);
         let digest = &self.archive.sha256;
@@ -1272,6 +1278,11 @@ fn project_model(
     if entries.next().is_some() {
         return Err(NativeHttpsError::Invalid("duplicate worker model ID"));
     }
+    if WorkerPurpose::from_declaration(&package.package_id, declared.service.as_deref()).is_none() {
+        return Err(NativeHttpsError::Invalid(
+            "unsupported official worker purpose",
+        ));
+    }
     let external = matches!(
         package.package_id.as_str(),
         "f5-tts" | "fish-speech-1.5" | "gigaam-v3" | "rvc-v2"
@@ -1793,6 +1804,17 @@ mod tests {
         plan.host_supported = false;
         assert!(!plan.readiness(&plan.models[0]).execution_configured);
         assert!(!plan.readiness(&plan.models[0]).selectable);
+    }
+
+    #[test]
+    fn only_supported_worker_families_enter_the_catalog() {
+        let packages = bundled_index().unwrap();
+        assert_eq!(packages.len(), 9);
+        assert!(packages.iter().all(WorkerPackage::is_official));
+        let mut arbitrary = packages[0].clone();
+        arbitrary.package_id = "community-tts".into();
+        assert!(!arbitrary.is_official());
+        assert!(WorkerPurpose::from_declaration("community-tts", Some("tts")).is_none());
     }
 
     #[test]

@@ -99,7 +99,7 @@ impl WorkerInstallation {
             let Ok(Some(record)) = Self::read(root, revision) else {
                 continue;
             };
-            if record.package.package_id != "dettato" && !result.contains(&record.package) {
+            if record.package.is_official() && !result.contains(&record.package) {
                 result.push(record.package);
             }
         }

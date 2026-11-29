@@ -11,7 +11,6 @@ use neuromita::{
         native_worker_weights::{WorkerModelRequest, WorkerWeightsPlan},
         native_workflow::NativeWorkflowSnapshot,
         runtime_status::RuntimeSnapshot,
-        speech_catalog::SpeechInventory,
     },
     app::ApplicationLifecycle,
     audio::{
@@ -140,16 +139,6 @@ pub enum Command {
         backend: String,
     },
     CancelNativePackageInstall,
-    PreviewAiHubInstall {
-        category: String,
-        id: String,
-        token: i32,
-    },
-    ConfirmAiHubInstall {
-        category: String,
-        id: String,
-        token: i32,
-    },
     RefreshHardware,
     SectionVisibility(neuromita::settings::SettingsArea, bool),
     HidePrivate(bool),
@@ -377,7 +366,7 @@ pub enum Update {
     SpeechDraft(neuromita::presentation::SpeechDraftSnapshot),
     Hardware(neuromita::presentation::hardware::HardwareView),
     CharacterCatalog(Vec<neuromita::character::CharacterDefinition>),
-    SpeechInventory(Box<SpeechInventory>, Vec<AudioInputDevice>),
+    SpeechDevices(Vec<AudioInputDevice>),
     NativeModels(Box<NativeWorkflowSnapshot>),
     WorkerBrowser(Result<WorkerBrowserUpdate, String>),
     NativeReleaseCatalog(Vec<NativeAuthorizedRelease>, NativeRevisionOverview),
@@ -389,23 +378,6 @@ pub enum Update {
         summary: String,
         percent: i32,
         active: bool,
-    },
-    AiHubInstallOperation {
-        operation_id: String,
-        category: String,
-        id: String,
-        stage: String,
-        summary: String,
-    },
-    AiHubInstallPreview {
-        category: String,
-        id: String,
-        token: i32,
-        summary: String,
-        error: String,
-        stage: String,
-        can_install: bool,
-        operation_id: String,
     },
     Releases(Arc<neuromita::presentation::ReleasesSnapshot>),
     ReleaseError(String),
@@ -604,10 +576,7 @@ async fn run(
             Vec::new()
         }
     };
-    publish(Update::SpeechInventory(
-        Box::new(SpeechInventory::default()),
-        devices,
-    ));
+    publish(Update::SpeechDevices(devices));
     if let Some(problem) = app.speech_startup_warning() {
         publish(Update::AdminError(format!("Speech runtime: {problem}")));
     }
@@ -760,11 +729,6 @@ async fn observe(
     let mut runtime_status = administration.ai_runtime.observe();
     let mut speech_status = administration.speech.observe();
     let mut microphone_test = administration.audio_input.observe_test();
-    let install_owner = administration.ai_install.as_ref();
-    let mut install_updates = install_owner.map(|owner| owner.observe());
-    if let Some(owner) = install_owner {
-        publish_ai_install(&owner.status(), publish);
-    }
     let mut draft_updates = administration.speech_chat.observe();
     publish(Update::SpeechDraft(
         draft_updates.borrow_and_update().clone(),
@@ -1164,32 +1128,7 @@ async fn observe(
                     }
                 },
                 Some(Command::RefreshHardware) => publish(hardware_snapshot().await),
-                Some(Command::PreviewAiHubInstall { category, id, token }) => {
-                    if let Some(owner) = install_owner {
-                        owner.preview(category, id, token).await;
-                    } else {
-                        publish(Update::AdminError("Python model provider is disabled".into()));
-                    }
-                    refresh_views = false;
-                },
-                Some(Command::ConfirmAiHubInstall { category, id, token }) => {
-                    let result = match install_owner {
-                        Some(owner) => owner.confirm(category.clone(), id.clone(), token).await,
-                        None => Err("Python model provider is disabled".into()),
-                    };
-                    if let Err(error) = result {
-                        publish(Update::AiHubInstallPreview {
-                            category, id, token, summary: String::new(), error: error.into(),
-                            stage: "failed".into(), can_install: false, operation_id: String::new(),
-                        });
-                    }
-                    refresh_views = false;
-                },
                 Some(Command::RefreshSpeechInventory) => {
-                    if let Some(owner) = install_owner {
-                        owner.invalidate().await;
-                    }
-
                     let devices = match administration.audio_input.devices().await {
                         Ok(devices) => devices,
                         Err(error) => {
@@ -1197,7 +1136,7 @@ async fn observe(
                             Vec::new()
                         }
                     };
-                    publish(Update::SpeechInventory(Box::new(SpeechInventory::default()), devices));
+                    publish(Update::SpeechDevices(devices));
                     publish_indexed_catalog(native_owner, publish).await;
                 },
                 Some(Command::RefreshReleases) => { if let Err(error) = administration.releases.refresh() { publish(Update::ReleaseError(error.to_string())); } },
@@ -1427,18 +1366,6 @@ async fn observe(
             result = recall_results.recv() => {
                 if let Some(result) = result { publish(result); }
             },
-            changed = async {
-                match install_updates.as_mut() {
-                    Some(updates) => updates.changed().await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                changed.map_err(|_| "AI Hub install observer closed")?;
-                if let Some(updates) = install_updates.as_mut() {
-                    publish_ai_install(&updates.borrow_and_update().clone(), publish);
-                }
-                refresh_views = false;
-            },
             changed = remote_updates.changed() => {
                 changed.map_err(|_| "Remote Voice observer closed")?;
                 let state = remote_updates.borrow_and_update().clone();
@@ -1522,32 +1449,6 @@ async fn observe(
             },
         }
     }
-}
-
-fn publish_ai_install(
-    status: &neuromita::ai_runtime::install_coordinator::InstallStatus,
-    publish: &impl Fn(Update),
-) {
-    let view = neuromita::presentation::AiHubInstallPresenter::project(status);
-    if !view.operation_id.is_empty() {
-        publish(Update::AiHubInstallOperation {
-            operation_id: view.operation_id.clone(),
-            category: view.category.clone(),
-            id: view.id.clone(),
-            stage: view.stage.clone(),
-            summary: view.operation_summary,
-        });
-    }
-    publish(Update::AiHubInstallPreview {
-        category: view.category,
-        id: view.id,
-        token: view.token,
-        summary: view.summary,
-        error: view.error,
-        stage: view.stage,
-        can_install: view.can_install,
-        operation_id: view.operation_id,
-    });
 }
 
 fn publish_native_download(

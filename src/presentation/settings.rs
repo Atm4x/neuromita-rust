@@ -103,13 +103,11 @@ pub struct TtsSettingsPresenter {
     owner: Arc<SettingsOwner>,
     pub model: BoundProperty<Option<SpeechModelReference>>,
     pub preferences: BoundProperty<TtsPreferences>,
-    pub model_options: BoundProperty<BTreeMap<String, serde_json::Value>>,
 }
 
 pub struct AsrSettingsPresenter {
     pub model: BoundProperty<Option<SpeechModelReference>>,
     pub preferences: BoundProperty<AsrPreferences>,
-    pub model_options: BoundProperty<BTreeMap<String, serde_json::Value>>,
 }
 
 impl TtsSettingsPresenter {
@@ -373,12 +371,13 @@ impl SettingsPresenter {
             _ => return Err("Not a speech service".into()),
         };
         if let Some(model) = &model {
-            if model.implementation == crate::settings::WorkerImplementation::Rust {
-                native
-                    .ok_or("Native AI Hub is not configured")?
-                    .validate_speech_selection(service, model)
-                    .await?;
+            if model.implementation != crate::settings::WorkerImplementation::Rust {
+                return Err("Local speech selection requires an official native model; use the external voice API for custom engines".into());
             }
+            native
+                .ok_or("Native AI Hub is not configured")?
+                .validate_speech_selection(service, model)
+                .await?;
         }
         slot.set(model).map_err(|error| error.to_string())
     }
@@ -631,15 +630,6 @@ impl SettingsPresenter {
                             .map(|_| ())
                     },
                 ),
-                model_options: BoundProperty::new(
-                    Arc::clone(&owner),
-                    |settings| settings.speech.tts_model_options.clone(),
-                    |owner, value| {
-                        owner
-                            .edit::<SpeechSettings>(|settings| settings.tts_model_options = value)
-                            .map(|_| ())
-                    },
-                ),
             },
             asr: AsrSettingsPresenter {
                 model: BoundProperty::new(
@@ -669,15 +659,6 @@ impl SettingsPresenter {
                     |owner, value| {
                         owner
                             .edit::<SpeechSettings>(|settings| settings.asr = value)
-                            .map(|_| ())
-                    },
-                ),
-                model_options: BoundProperty::new(
-                    Arc::clone(&owner),
-                    |settings| settings.speech.asr_model_options.clone(),
-                    |owner, value| {
-                        owner
-                            .edit::<SpeechSettings>(|settings| settings.asr_model_options = value)
                             .map(|_| ())
                     },
                 ),

@@ -1347,6 +1347,9 @@ impl AiHubNativeService {
         &self,
         mut record: WorkerInstallation,
     ) -> Result<PreparedIndexedWorker, String> {
+        if !record.package.is_official() {
+            return Err("Unsupported worker family; use an external API for custom engines".into());
+        }
         let packages = self.worker_package_root();
         if !record.package.has_retained_archive(&packages) {
             return Err(

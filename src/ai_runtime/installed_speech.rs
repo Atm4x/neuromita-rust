@@ -21,9 +21,7 @@ use super::{
     layer::valid_segment,
     overlay::{LockedOverlay, OverlayInstaller, load_installed_overlay},
     sdk::SdkPublisher,
-    speech_catalog::{
-        SpeechInventory, SpeechModelCatalog, executable_plugin_root, verify_executable_plugin,
-    },
+    speech_catalog::{SpeechInventory, SpeechModelCatalog, verify_executable_plugin},
     speech_selection::{inspect_speech_selection, select_speech_model},
 };
 
@@ -59,12 +57,13 @@ pub struct InstalledSpeechEnvironment {
 }
 
 impl InstalledSpeechEnvironment {
-    pub fn for_desktop(data_directory: PathBuf) -> Self {
+    #[cfg(test)]
+    pub(crate) fn for_desktop(data_directory: PathBuf) -> Self {
         let publisher = SdkPublisher::new(data_directory.join("AIData"));
         let sdk_root = publisher
             .resolve_active()
             .unwrap_or_else(|_| publisher.sdk_directory().join(".unavailable"));
-        let plugins_directory = executable_plugin_root(&data_directory);
+        let plugins_directory = super::speech_catalog::executable_plugin_root(&data_directory);
         Self {
             data_directory,
             sdk_root,

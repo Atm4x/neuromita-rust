@@ -226,16 +226,6 @@ pub(crate) enum PresenterAction {
         archive_sha256: String,
         backend: Option<crate::ai_runtime::native_model::NativeBackend>,
     },
-    AiHubPreviewInstall {
-        category: String,
-        id: String,
-        token: i32,
-    },
-    AiHubConfirmInstall {
-        category: String,
-        id: String,
-        token: i32,
-    },
     PresetUpdateConnection {
         preset_id: u32,
         expected_revision: u64,
@@ -281,7 +271,6 @@ pub(crate) enum PresenterSurface {
     Voice,
     Guide,
     Presets,
-    AiHubInstall,
     TelegramAuth,
     RemoteVoice,
 }
@@ -306,9 +295,7 @@ pub(crate) struct PresenterProbe {
     pub(super) guide_persistence: super::GuidePersistencePresenter,
     pub(super) prompt_folder: super::PromptFolderPresenter,
     pub(super) native: Option<super::NativeHubApi>,
-    pub(super) speech_catalog: Option<crate::ai_runtime::speech_catalog::SpeechModelCatalog>,
     pub(super) speech_capture: crate::app::SharedSpeechCapture,
-    pub(super) ai_hub_install: Option<super::AiHubInstallPresenter>,
     pub(super) telegram_admin: Option<super::TelegramPresenter>,
     pub(super) remote_voice_admin: Option<super::RemoteVoicePresenter>,
 }
@@ -367,7 +354,6 @@ pub(super) fn request_status_json(row: &super::RequestView) -> Value {
 impl PresenterProbe {
     pub(crate) fn new(
         presenter: &super::GuiPresenter,
-        speech_catalog: Option<crate::ai_runtime::speech_catalog::SpeechModelCatalog>,
         speech_capture: crate::app::SharedSpeechCapture,
     ) -> Self {
         Self {
@@ -389,9 +375,7 @@ impl PresenterProbe {
             guide_persistence: presenter.guide_persistence.clone(),
             prompt_folder: presenter.prompt_folder.clone(),
             native: presenter.native_hub.clone(),
-            speech_catalog,
             speech_capture,
-            ai_hub_install: presenter.ai_install.clone(),
             telegram_admin: presenter.telegram.clone(),
             remote_voice_admin: presenter.remote_voice.clone(),
         }
@@ -1155,51 +1139,6 @@ impl PresenterProbe {
                 let requested = native.cancel_download().await;
                 json!({"action":"native_cancel_install","cancel_requested":requested})
             }
-            AiHubPreviewInstall {
-                category,
-                id,
-                token,
-            } => {
-                if !matches!(category.as_str(), "tts" | "asr")
-                    || id.is_empty()
-                    || id.len() > 256
-                    || !id.is_ascii()
-                {
-                    return Err("invalid AI Hub installation category or ID".into());
-                }
-                let owner = self
-                    .ai_hub_install
-                    .as_ref()
-                    .ok_or("AI Hub install coordinator is unavailable")?;
-                owner.preview(category, id, token).await;
-                json!({"action":"ai_hub_preview_install", "status":owner.status()})
-            }
-            AiHubConfirmInstall {
-                category,
-                id,
-                token,
-            } => {
-                if !matches!(category.as_str(), "tts" | "asr")
-                    || id.is_empty()
-                    || id.len() > 256
-                    || !id.is_ascii()
-                {
-                    return Err("invalid AI Hub installation category or ID".into());
-                }
-                let owner = self
-                    .ai_hub_install
-                    .as_ref()
-                    .ok_or("AI Hub install coordinator is unavailable")?;
-                let (operation, action) = owner
-                    .confirm(category, id, token)
-                    .await
-                    .map_err(str::to_owned)?;
-                json!({"action":"ai_hub_confirm_install", "operation_id":operation,
-                    "install_action":match action {
-                        crate::ai_runtime::install_admission::InstallAction::Overlay=>"overlay",
-                        crate::ai_runtime::install_admission::InstallAction::Wheel { .. }=>"wheel",
-                    },"status":owner.status()})
-            }
             PresetUpdateConnection {
                 preset_id,
                 expected_revision,
@@ -1430,18 +1369,6 @@ impl PresenterProbe {
                     "device":status.device,"has_error":status.error.is_some(),
                     "privacy":"no audio samples or error text"}),
                 )
-            }
-            PresenterSurface::AiHubInstall => {
-                if character.is_some() {
-                    return Err("ai_hub_install does not accept character");
-                }
-                let owner = self
-                    .ai_hub_install
-                    .as_ref()
-                    .ok_or("AI Hub installation is not configured")?;
-                Ok(json!({"schema_version":1,"surface":"ai_hub_install",
-                    "source":"ai_hub_install_coordinator", "status":owner.status(),
-                    "privacy":"no installer plan, environment paths or credentials"}))
             }
             PresenterSurface::Presets => {
                 if character.is_some() {

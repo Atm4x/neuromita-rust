@@ -61,7 +61,7 @@ impl ServerHandler for NeuroMita {
                 "Read a live sanitized Presenter snapshot. Chat requires character.",
                 &["surface"],
                 json!({
-                    "surface": {"type":"string", "enum":["chat","ai_runtime","connections","speech","releases","audio_input","voice","guide","presets","ai_hub_install","telegram_auth","remote_voice"]},
+                    "surface": {"type":"string", "enum":["chat","ai_runtime","connections","speech","releases","audio_input","voice","guide","presets","telegram_auth","remote_voice"]},
                     "character": {"type":"string", "description":"Canonical character ID for surface=chat"}
                 }),
             ),
@@ -239,7 +239,7 @@ impl ServerHandler for NeuroMita {
             ).with_annotations(ToolAnnotations::new().read_only(false)),
             inspection_tool(
                 "presenter_speech_inventory",
-                "Rescan the application's authoritative AIData speech catalog and attached microphone devices. Same source as GUI RefreshSpeechInventory; read-only, no worker activation.",
+                "Read prepared official native speech models and attached microphone devices. Same source as GUI; read-only, no worker activation.",
                 &[],json!({}),
             ),
             Tool::new("presenter_telegram",
@@ -319,24 +319,11 @@ impl ServerHandler for NeuroMita {
                     ("properties".into(),json!({
                         "action":{"type":"string","enum":["select_model","save_tts","save_asr","save_character_voice"]},
                         "service":{"type":"string","enum":["tts","asr"]},
-                        "model":{"type":["object","null"],"description":"SpeechModelReference {model_id,implementation,revision?}; null clears selection"},
+                        "model":{"type":["object","null"],"description":"Exact official Rust receipt; null clears selection","additionalProperties":false,"required":["model_id","implementation","revision"],"properties":{"model_id":{"type":"string"},"implementation":{"const":"rust"},"revision":{"type":"string","pattern":"^[0-9a-f]{64}$"}}},
                         "preferences":{"type":"object","description":"Complete TtsPreferences or AsrPreferences from presenter_settings_read; all fields required"},
                         "language":{"type":"string","maxLength":32},
                         "character":{"type":"string","description":"Canonical character ID; omitted for default voice"},
                         "voice_id":{"type":"string","maxLength":512}
-                    })),
-                ])
-            ).with_annotations(ToolAnnotations::new().read_only(false)),
-            Tool::new("presenter_ai_hub_install",
-                "Preview a verified Python AI Hub installation, then confirm the EXACT admitted token after the owner reports can_install=true. Uses GUI's installation coordinator; requires --allow-write.",
-                serde_json::Map::from_iter([
-                    ("type".into(),json!("object")),("additionalProperties".into(),json!(false)),
-                    ("required".into(),json!(["action","category","id","token"])),
-                    ("properties".into(),json!({
-                        "action":{"type":"string","enum":["preview","confirm"]},
-                        "category":{"type":"string","enum":["tts","asr"]},
-                        "id":{"type":"string","minLength":1,"maxLength":256},
-                        "token":{"type":"integer","minimum":0,"maximum":2147483647}
                     })),
                 ])
             ).with_annotations(ToolAnnotations::new().read_only(false)),
@@ -450,7 +437,7 @@ impl ServerHandler for NeuroMita {
                 })),
             inspection_tool("presenter_wait",
                 "Wait for an actual Settings/Chat/CharacterMemory observer change (no polling). Timeout max 30s.",
-                &["target"],json!({"target":{"type":"string","enum":["settings","chat","memory","native_download","ai_hub_install","speech_transcript","telegram_auth","remote_voice"]},
+                &["target"],json!({"target":{"type":"string","enum":["settings","chat","memory","native_download","speech_transcript","telegram_auth","remote_voice"]},
                     "character":{"type":"string"},"after_revision":{"type":"integer","minimum":0},
                     "after_version":{"type":"string","minLength":64,"maxLength":64},
                     "timeout_ms":{"type":"integer","minimum":1,"maximum":30000}})),
@@ -701,7 +688,6 @@ impl ServerHandler for NeuroMita {
                 | "presenter_worker_model_start"
                 | "presenter_worker_model_stop"
                 | "presenter_worker_probe"
-                | "presenter_ai_hub_install"
                 | "presenter_speech_settings"
                 | "presenter_speech_session"
                 | "presenter_speech_capture"
@@ -1011,7 +997,6 @@ fn command_for_tool(name: &str, mut args: Map<String, Value>) -> Result<Value, E
                     | "voice"
                     | "guide"
                     | "presets"
-                    | "ai_hub_install"
                     | "telegram_auth"
                     | "remote_voice"
             ) {
@@ -1686,12 +1671,32 @@ fn command_for_tool(name: &str, mut args: Map<String, Value>) -> Result<Value, E
                         ));
                     }
                     payload["service"] = json!(service);
-                    payload["model"] = args.remove("model").ok_or_else(|| {
+                    let model = args.remove("model").ok_or_else(|| {
                         ErrorData::invalid_params(
                             "missing model (use null to clear selection)",
                             None,
                         )
                     })?;
+                    if !model.is_null() {
+                        let reference: crate::settings::SpeechModelReference =
+                            serde_json::from_value(model.clone()).map_err(|_| {
+                                ErrorData::invalid_params("invalid speech model reference", None)
+                            })?;
+                        if reference.implementation != crate::settings::WorkerImplementation::Rust
+                            || !reference.revision.as_deref().is_some_and(|revision| {
+                                revision.len() == 64
+                                    && revision
+                                        .bytes()
+                                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                            })
+                        {
+                            return Err(ErrorData::invalid_params(
+                                "official native model with exact revision required",
+                                None,
+                            ));
+                        }
+                    }
+                    payload["model"] = model;
                 }
                 "save_tts" | "save_asr" => {
                     let preferences = args
@@ -1734,34 +1739,6 @@ fn command_for_tool(name: &str, mut args: Map<String, Value>) -> Result<Value, E
                 ));
             }
             json!({"command":"presenter_action","action":payload})
-        }
-        "presenter_ai_hub_install" => {
-            let action = string(&mut args, "action")?;
-            if !matches!(action.as_str(), "preview" | "confirm") {
-                return Err(ErrorData::invalid_params(
-                    "unknown AI Hub install action",
-                    None,
-                ));
-            }
-            let category = string(&mut args, "category")?;
-            if !matches!(category.as_str(), "tts" | "asr") {
-                return Err(ErrorData::invalid_params(
-                    "AI Hub category must be tts or asr",
-                    None,
-                ));
-            }
-            let id = string(&mut args, "id")?;
-            if id.is_empty() || id.len() > 256 || !id.is_ascii() {
-                return Err(ErrorData::invalid_params("invalid AI Hub model ID", None));
-            }
-            let token = args
-                .remove("token")
-                .and_then(|v| v.as_i64())
-                .filter(|n| (0..=i32::MAX as i64).contains(n))
-                .ok_or_else(|| ErrorData::invalid_params("token must be nonnegative i32", None))?;
-            json!({"command":"presenter_action","action":{
-                "action":format!("ai_hub_{action}_install"),"category":category,"id":id,"token":token
-            }})
         }
         "presenter_worker_packages" => json!({
             "command":"presenter_admin_read","query":{"query":"native_worker_packages"}
@@ -2299,34 +2276,20 @@ mod tests {
         assert_eq!(update["action"]["expected_revision"], 7);
         assert!(update["action"].get("api_key").is_none());
         assert!(command_for_tool("inspect_presenter", args(json!({"surface":"presets"}))).is_ok());
-        let preview = command_for_tool(
-            "presenter_ai_hub_install",
-            args(json!({"action":"preview","category":"tts","id":"demo","token":19})),
-        )
-        .unwrap();
-        assert_eq!(preview["action"]["action"], "ai_hub_preview_install");
-        assert_eq!(preview["action"]["token"], 19);
-        let confirm = command_for_tool(
-            "presenter_ai_hub_install",
-            args(json!({"action":"confirm","category":"asr","id":"demo","token":19})),
-        )
-        .unwrap();
-        assert_eq!(confirm["action"]["action"], "ai_hub_confirm_install");
+        assert!(
+            command_for_tool(
+                "presenter_ai_hub_install",
+                args(json!({"action":"preview","category":"tts","id":"demo","token":19}))
+            )
+            .is_err()
+        );
         assert!(
             command_for_tool(
                 "inspect_presenter",
                 args(json!({"surface":"ai_hub_install"}))
             )
-            .is_ok()
+            .is_err()
         );
-        for payload in [
-            json!({"action":"confirm","category":"asr","id":"demo","token":-1}),
-            json!({"action":"preview","category":"other","id":"demo","token":5}),
-            json!({"action":"preview","category":"tts","id":"","token":5}),
-            json!({"action":"confirm","category":"tts","id":"demo","token":5,"shell":"rm -rf /"}),
-        ] {
-            assert!(command_for_tool("presenter_ai_hub_install", args(payload)).is_err());
-        }
         let inventory =
             command_for_tool("presenter_native_inventory", args(json!({"refresh":true}))).unwrap();
         assert_eq!(inventory["command"], "presenter_admin_read");
@@ -2409,10 +2372,12 @@ mod speech_admin_tests {
     #[test]
     fn speech_settings_tool_maps_typed_actions_and_rejects_unknown_fields() {
         let asr=command_for_tool("presenter_speech_settings",args(json!({
-            "action":"select_model","service":"asr","model":{"model_id":"demo_asr","implementation":"python"}
+            "action":"select_model","service":"asr","model":{"model_id":"demo_asr","implementation":"rust","revision":"a".repeat(64)}
         }))).unwrap();
         assert_eq!(asr["action"]["action"], "speech_select_model");
         assert_eq!(asr["action"]["model"]["model_id"], "demo_asr");
+        assert!(command_for_tool("presenter_speech_settings", args(json!({"action":"select_model","service":"asr","model":{"model_id":"custom","implementation":"python"}}))).is_err());
+        assert!(command_for_tool("presenter_speech_settings", args(json!({"action":"select_model","service":"tts","model":{"model_id":"custom","implementation":"rust"}}))).is_err());
         let clear = command_for_tool(
             "presenter_speech_settings",
             args(json!({

@@ -1,7 +1,5 @@
 pub mod ai_hub_catalog;
-mod ai_install;
 pub mod ai_install_operation;
-pub use ai_install::{AiHubInstallPresenter, AiHubInstallView};
 pub use native_hub::NativeHubApi;
 pub mod native_download;
 pub mod native_hub;
@@ -70,7 +68,6 @@ pub use settings::{
 pub use speech::SpeechSessionPresenter;
 
 pub struct GuiPresenter {
-    pub ai_install: Option<AiHubInstallPresenter>,
     pub native_hub: Option<NativeHubApi>,
     pub selection: std::sync::Arc<ChatSelectionPresenter>,
     pub audio_input: AudioInputPresenter,

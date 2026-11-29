@@ -22,7 +22,7 @@ use super::{
     runtime::{ChatOrigin, Command, DesktopRuntime, Update},
     view::{
         AppWindow, CaptureUi, CharacterCatalog, CharacterOption, ChatRow, ChatStatus,
-        ConversationUi, HubInstallPreview, MemoryUi, SettingsUi,
+        ConversationUi, MemoryUi, SettingsUi,
     },
 };
 
@@ -688,36 +688,9 @@ fn apply_with_catalog(
             super::voice::runtime_status(window, &snapshot);
             super::asr::runtime_status(window, &snapshot);
             super::ai_engine::runtime_status(window, &snapshot);
-            super::ai_hub::runtime_status(window, &snapshot);
         }
         Update::CharacterCatalog(catalog) => render_catalog(window, catalog),
         Update::NativeRuntimeCleaned(result) => super::ai_engine::runtime_cleaned(window, result),
-        Update::AiHubInstallOperation {
-            operation_id,
-            category,
-            id,
-            stage,
-            summary,
-        } => super::ai_hub::install_operation(window, operation_id, category, id, stage, summary),
-        Update::AiHubInstallPreview {
-            category,
-            id,
-            token,
-            summary,
-            error,
-            stage,
-            can_install,
-            operation_id,
-        } => window.set_ai_hub_install_preview(HubInstallPreview {
-            category: category.into(),
-            id: id.into(),
-            token,
-            summary: summary.into(),
-            error: error.into(),
-            stage: stage.into(),
-            can_install,
-            operation_id: operation_id.into(),
-        }),
         Update::NativeModels(snapshot) => super::ai_hub::native_models(window, *snapshot),
         Update::IndexedCatalog(catalog) => super::ai_hub::indexed_catalog(window, hub, *catalog),
         Update::WorkerBrowser(result) => super::ai_hub::worker_browser(window, result),
@@ -731,10 +704,10 @@ fn apply_with_catalog(
             percent,
             active,
         } => super::ai_hub::native_download_status(window, summary, percent, active),
-        Update::SpeechInventory(catalog, devices) => {
+        Update::SpeechDevices(devices) => {
             super::voice::initialize_options(window);
             super::asr::inventory(window, &devices);
-            super::ai_hub::inventory(window, hub, &catalog);
+            window.set_ai_hub_can_refresh(true);
         }
         Update::Releases(snapshot) => super::releases::render(window, &snapshot),
         Update::ReleaseError(error) => window.set_release_error(error.into()),

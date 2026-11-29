@@ -14,6 +14,7 @@ use crate::ai_runtime::{
     module_contract::{ModelModuleDeclaration, PythonPluginManifest},
 };
 
+#[cfg(test)]
 include!(concat!(env!("OUT_DIR"), "/speech-plugin-manifests.rs"));
 
 pub struct RemoteTtsTemplate {
@@ -310,6 +311,7 @@ impl SpeechModelCatalog {
                 }
             }
         }
+        #[cfg(test)]
         for text in BUNDLED_SPEECH_MANIFESTS {
             let Ok(manifest) = serde_json::from_str::<PluginManifest>(text) else {
                 continue;

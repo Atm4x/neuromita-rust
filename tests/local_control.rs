@@ -2826,56 +2826,36 @@ async fn presenter_admin_preset_revision_and_native_service_boundary() {
 }
 
 #[tokio::test]
-async fn mcp_ai_hub_preview_confirm_observes_real_owner_and_rejects_stale_plan() {
+async fn removed_plugin_install_routes_are_rejected_even_with_an_ai_hub() {
     let root = std::env::temp_dir().join(format!("nm-ipc-ai-hub-{}", Uuid::new_v4()));
     let fixture = Fixture::with_ai_hub(root.clone()).await;
     let mut client = fixture.connect().await;
-
-    let mut inspect = command("presenter_inspect");
-    inspect["surface"] = json!("ai_hub_install");
-    client.send(inspect.clone()).await;
-    let initial = client
-        .until(|r| r["command_id"] == inspect["command_id"])
-        .await;
-    assert_eq!(initial["type"], "presenter_inspect", "{initial}");
-    assert_eq!(initial["snapshot"]["status"]["stage"], "idle");
-    let revision = initial["snapshot"]["status"]["revision"].as_u64().unwrap();
-
-    let mut preview = command("presenter_action");
-    preview["action"] = json!({"action":"ai_hub_preview_install", "category":"tts",
-        "id":"unknown-model", "token":910});
-    client.send(preview.clone()).await;
-    let response = client
-        .until(|r| r["command_id"] == preview["command_id"])
-        .await;
-    assert_eq!(response["type"], "presenter_action", "{response}");
-    assert_eq!(response["result"]["result"]["status"]["stage"], "failed");
-    assert_eq!(
-        response["result"]["result"]["status"]["error_code"],
-        "invalid_selection"
-    );
-
-    let mut wait = command("presenter_admin_read");
-    wait["query"] = json!({"query":"wait", "target":"ai_hub_install",
-        "after_revision":revision,"timeout_ms":1000});
-    client.send(wait.clone()).await;
-    let observed = client
-        .until(|r| r["command_id"] == wait["command_id"])
-        .await;
-    assert_eq!(observed["type"], "presenter_admin_read", "{observed}");
-    assert_eq!(observed["snapshot"]["changed"], true, "{observed}");
-    assert_eq!(observed["snapshot"]["status"]["can_install"], false);
-
-    let mut confirm = command("presenter_action");
-    confirm["action"] = json!({"action":"ai_hub_confirm_install", "category":"tts",
-        "id":"unknown-model", "token":910});
-    client.send(confirm.clone()).await;
-    let denied = client
-        .until(|r| r["command_id"] == confirm["command_id"])
-        .await;
-    assert_eq!(denied["type"], "error", "{denied}");
-    assert_eq!(denied["code"], "invalid_value");
-
+    for (kind, field, value) in [
+        ("presenter_inspect", "surface", json!("ai_hub_install")),
+        (
+            "presenter_action",
+            "action",
+            json!({"action":"ai_hub_preview_install","category":"tts","id":"custom","token":910}),
+        ),
+        (
+            "presenter_action",
+            "action",
+            json!({"action":"ai_hub_confirm_install","category":"tts","id":"custom","token":910}),
+        ),
+        (
+            "presenter_admin_read",
+            "query",
+            json!({"query":"wait","target":"ai_hub_install","after_revision":0}),
+        ),
+    ] {
+        let mut request = command(kind);
+        request[field] = value;
+        client.send(request.clone()).await;
+        let response = client
+            .until(|r| r["command_id"] == request["command_id"])
+            .await;
+        assert_eq!(response["type"], "error", "{response}");
+    }
     fixture.shutdown().await;
     let _ = std::fs::remove_dir_all(root);
 }
@@ -3677,25 +3657,13 @@ async fn presenter_speech_settings_share_gui_owner_and_preserve_selection_fields
             .enabled
     );
 
-    let choose = command_action(json!({"action":"speech_select_model","service":"asr",
-        "model":{"model_id":"demo_asr","implementation":"python"}}));
-    client.send(choose.clone()).await;
-    let receipt = client
-        .until(|r| r["command_id"] == choose["command_id"])
-        .await;
-    assert_eq!(receipt["type"], "presenter_action", "{receipt}");
-    assert_eq!(
-        fixture
-            .app
-            .presenter()
-            .settings
-            .asr
-            .preferences
-            .get()
-            .recognizer_id,
-        "demo_asr"
-    );
-
+    let pinned = neuromita::settings::SpeechModelReference::rust("demo_asr", "a".repeat(64));
+    SettingsApi::edit::<neuromita::settings::SpeechSettings>(|speech| {
+        speech
+            .select_model(neuromita::ai_runtime::AiService::Asr, Some(pinned.clone()))
+            .unwrap();
+    })
+    .unwrap();
     let mut asr =
         serde_json::to_value(fixture.app.presenter().settings.asr.preferences.get()).unwrap();
     asr["input_mode"] = json!("push_to_talk");
@@ -3722,17 +3690,14 @@ async fn presenter_speech_settings_share_gui_owner_and_preserve_selection_fields
     let receipt = client
         .until(|r| r["command_id"] == choose["command_id"])
         .await;
-    assert_eq!(receipt["type"], "presenter_action", "{receipt}");
+    assert_eq!(receipt["type"], "error", "{receipt}");
+    assert_eq!(receipt["code"], "invalid_value");
     assert_eq!(
-        fixture
-            .app
-            .presenter()
-            .settings
-            .asr
-            .preferences
-            .get()
-            .recognizer_id,
-        "new_recognizer"
+        SettingsApi::snapshot::<neuromita::settings::SpeechSettings>()
+            .unwrap()
+            .value
+            .asr_model,
+        Some(pinned)
     );
 
     let invalid =
@@ -3759,7 +3724,7 @@ async fn mcp_speech_inventory_reads_shared_ai_data_and_push_to_talk_uses_real_co
         .until(|r| r["command_id"] == inventory["command_id"])
         .await;
     assert_eq!(response["type"], "presenter_admin_read", "{response}");
-    assert_eq!(response["snapshot"]["source"], "speech_model_catalog");
+    assert_eq!(response["snapshot"]["source"], "indexed_native_catalog");
     assert!(response["snapshot"]["tts"].is_array());
     assert!(response["snapshot"]["asr"].is_array());
     assert_eq!(response["snapshot"]["model_activation_attempted"], false);

@@ -8,11 +8,9 @@ use neuromita::{
         native_trust::{NativeAuthorizedRelease, NativeTrustVerdict},
         native_worker_weights::WorkerModelRequest,
         native_workflow::NativeWorkflowSnapshot,
-        runtime_status::RuntimeSnapshot,
-        speech_catalog::SpeechInventory,
     },
     presentation::{
-        ai_hub_catalog::{SpeechHubLoadedModels, UnifiedHubCatalog, UnifiedHubEntry},
+        ai_hub_catalog::{UnifiedHubCatalog, UnifiedHubEntry},
         native_hub::NativeHubPresenter,
         native_release_catalog::NativeReleaseCatalogPresenter,
     },
@@ -26,9 +24,9 @@ use super::view::HubImplementation;
 use super::{
     runtime::{Command, WorkerBrowserCommand, WorkerBrowserUpdate},
     view::{
-        AppWindow, HubInstallOperation, HubInstallPreview, HubModel, NativeInstallPreview,
-        NativeReleaseRow, NativeRevisionRow, WorkerArtifactItem, WorkerBackendItem,
-        WorkerDeviceItem, WorkerModelItem, WorkerPackageDetail, WorkerSpeechInstallationItem,
+        AppWindow, HubModel, NativeInstallPreview, NativeReleaseRow, NativeRevisionRow,
+        WorkerArtifactItem, WorkerBackendItem, WorkerDeviceItem, WorkerModelItem,
+        WorkerPackageDetail, WorkerSpeechInstallationItem,
     },
 };
 
@@ -36,7 +34,6 @@ use super::{
 /// Updates from the two sources can arrive in either order.
 #[derive(Default)]
 pub struct HubCatalogState {
-    speech: SpeechInventory,
     indexed: Option<neuromita::ai_runtime::native_worker_package::IndexedCatalog>,
     native: Vec<neuromita::presentation::native_release_catalog::NativeReleaseRow>,
 }
@@ -45,7 +42,7 @@ fn render_catalog(window: &AppWindow, state: &HubCatalogState) {
     let catalog = if let Some(indexed) = &state.indexed {
         UnifiedHubCatalog::from_indexed(indexed)
     } else {
-        UnifiedHubCatalog::project(&state.speech, &state.native)
+        UnifiedHubCatalog::project(&state.native)
     };
     window.set_ai_hub_pending_counts(ModelRc::new(VecModel::from(
         ["tts", "asr", "core", "rag", "else"]
@@ -335,9 +332,6 @@ pub fn bind(window: &AppWindow, send: Rc<dyn Fn(Command)>) {
             _ => return,
         };
         let model = match identity.implementation {
-            HubImplementation::Python => {
-                neuromita::settings::SpeechModelReference::python(identity.id.as_str())
-            }
             HubImplementation::Rust => neuromita::settings::SpeechModelReference::rust(
                 identity.id.as_str(),
                 identity.revision.as_str(),
@@ -435,76 +429,6 @@ pub fn bind(window: &AppWindow, send: Rc<dyn Fn(Command)>) {
                 _ => -1,
             }
         })
-    });
-    let weak = window.as_weak();
-    let send_preview = send.clone();
-    window.on_ai_hub_preview_install(move |identity, token| {
-        let Some(window) = weak.upgrade() else {
-            return;
-        };
-        let entries = window.get_ai_hub_entries();
-        let matches = entries
-            .iter()
-            .filter(|entry| {
-                entry.category == identity.category
-                    && entry.id == identity.id
-                    && entry.implementation == identity.implementation
-                    && entry.revision == identity.revision
-            })
-            .count();
-        if matches == 1
-            && identity.implementation == HubImplementation::Python
-            && (identity.category.as_str() == "tts" || identity.category.as_str() == "asr")
-        {
-            send_preview(Command::PreviewAiHubInstall {
-                category: identity.category.into(),
-                id: identity.id.into(),
-                token,
-            });
-        } else {
-            window.set_ai_hub_install_preview(HubInstallPreview {
-                category: identity.category,
-                id: identity.id,
-                token,
-                summary: "".into(),
-                error: "Модель отсутствует или неоднозначна".into(),
-                stage: "failed".into(),
-                can_install: false,
-                operation_id: "".into(),
-            });
-        }
-    });
-    let weak = window.as_weak();
-    let send_install = send.clone();
-    window.on_ai_hub_confirm_install(move |identity, token| {
-        let Some(window) = weak.upgrade() else {
-            return;
-        };
-        let preview = window.get_ai_hub_install_preview();
-        let count = window
-            .get_ai_hub_entries()
-            .iter()
-            .filter(|entry| {
-                entry.category == identity.category
-                    && entry.id == identity.id
-                    && entry.implementation == identity.implementation
-                    && entry.revision == identity.revision
-            })
-            .count();
-        if count == 1
-            && preview.can_install
-            && identity.implementation == HubImplementation::Python
-            && (preview.stage == "review" || preview.stage == "wheel-review")
-            && preview.token == token
-            && preview.category == identity.category
-            && preview.id == identity.id
-        {
-            send_install(Command::ConfirmAiHubInstall {
-                category: identity.category.into(),
-                id: identity.id.into(),
-                token,
-            });
-        }
     });
     let weak = window.as_weak();
     window.on_ai_hub_refresh(move || {
@@ -783,32 +707,8 @@ pub fn native_install_plan(window: &AppWindow, result: Result<NativeInstallPlan,
     window.set_native_install_preview(preview);
 }
 
-pub fn inventory(window: &AppWindow, state: &mut HubCatalogState, inventory: &SpeechInventory) {
-    window.set_ai_hub_install_preview(HubInstallPreview::default());
-    state.speech = inventory.clone();
-    render_catalog(window, state);
-    window.set_ai_hub_can_refresh(true);
-}
-
-pub fn runtime_status(window: &AppWindow, snapshot: &RuntimeSnapshot) {
-    let loaded = SpeechHubLoadedModels::from_runtime(snapshot);
-    window.set_ai_hub_loaded_tts_id(loaded.tts.unwrap_or_default().into());
-    window.set_ai_hub_loaded_asr_id(loaded.asr.unwrap_or_default().into());
-}
-
 pub fn stopped(window: &AppWindow) {
-    let current = window.get_ai_hub_install_operation();
-    if current.stage == "installing" {
-        window.set_ai_hub_install_operation(HubInstallOperation {
-            stage: "unknown".into(),
-            summary: "Core остановлен: результат публикации overlay не подтверждён. Проверьте установку после повторного запуска.".into(),
-            ..current
-        });
-    }
-    window.set_ai_hub_install_preview(HubInstallPreview::default());
     window.set_ai_hub_can_refresh(false);
-    window.set_ai_hub_loaded_tts_id("".into());
-    window.set_ai_hub_loaded_asr_id("".into());
 }
 
 fn model(entry: UnifiedHubEntry) -> HubModel {
@@ -820,7 +720,7 @@ fn model(entry: UnifiedHubEntry) -> HubModel {
         id: entry.identity.model_id.into(),
         category: entry.service.into(),
         implementation: match entry.identity.implementation {
-            WorkerImplementation::Python => HubImplementation::Python,
+            WorkerImplementation::Python => HubImplementation::Unknown,
             WorkerImplementation::Rust => HubImplementation::Rust,
         },
         revision: entry
@@ -856,23 +756,6 @@ fn model(entry: UnifiedHubEntry) -> HubModel {
         setting_two: "".into(),
         setting_two_value: "".into(),
     }
-}
-
-pub fn install_operation(
-    window: &AppWindow,
-    operation_id: String,
-    category: String,
-    id: String,
-    stage: String,
-    summary: String,
-) {
-    window.set_ai_hub_install_operation(HubInstallOperation {
-        operation_id: operation_id.into(),
-        category: category.into(),
-        id: id.into(),
-        stage: stage.into(),
-        summary: summary.into(),
-    });
 }
 
 /// Translates releases authorized by Core and its installed revision inventory.

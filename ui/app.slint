@@ -10,7 +10,7 @@ import { GuideNavigator, GuideContentsEntry } from "components/guide-navigator.s
 import { Sidebar, PageId } from "components/sidebar.slint";
 import { HomePage, ComponentCard, ReleaseItem } from "pages/home.slint";
 import { AiHubPage } from "pages/ai-hub.slint";
-import { HubImplementation, HubModel, HubPendingPackage, HubModelIdentity, HubInstallPreview, HubInstallOperation } from "ai-hub/components.slint";
+import { HubImplementation, HubModel, HubPendingPackage, HubModelIdentity } from "ai-hub/components.slint";
 import { NativeRevisionRow, NativeReleaseRow, NativeInstallPreview } from "ai-hub/native.slint";
 import { WorkerPackageDetail, WorkerBackendItem, WorkerDeviceItem, WorkerModelItem, WorkerArtifactItem, WorkerSpeechInstallationItem } from "ai-hub/workers.slint";
 import { SettingsPage, SettingsUi, PresetItem, PresetTemplateItem, CharacterPresets, CharacterDebugItem, AiEngineUi, AiHardwareDevice } from "pages/settings.slint";
@@ -188,14 +188,6 @@ export component AppWindow inherits Window {
     in property <[int]> ai-hub-category-counts;
     in property <bool> ai-hub-can-refresh: false;
     in property <int> ai-hub-discovery-warning-count: 0;
-    in property <string> ai-hub-loaded-tts-id: "";
-    in property <string> ai-hub-loaded-asr-id: "";
-    in-out property <int> ai-hub-review-token: 0;
-    in property <HubInstallPreview> ai-hub-install-preview;
-    in property <HubInstallOperation> ai-hub-install-operation;
-    in-out property <string> ai-hub-dismissed-operation-id: "";
-    callback ai-hub-preview-install(HubModelIdentity, int);
-    callback ai-hub-confirm-install(HubModelIdentity, int);
     callback ai-hub-refresh();
     callback ai-hub-find-selection-index(HubModelIdentity) -> int;
     callback ai-hub-use-model(HubModelIdentity);
@@ -296,14 +288,6 @@ export component AppWindow inherits Window {
                 category-counts: root.ai-hub-category-counts;
                 can-refresh: root.ai-hub-can-refresh;
                 discovery-warning-count: root.ai-hub-discovery-warning-count;
-                loaded-tts-id: root.ai-hub-loaded-tts-id;
-                loaded-asr-id: root.ai-hub-loaded-asr-id;
-                review-token <=> root.ai-hub-review-token;
-                install-preview: root.ai-hub-install-preview;
-                install-operation: root.ai-hub-install-operation;
-                dismissed-operation-id <=> root.ai-hub-dismissed-operation-id;
-                preview-install-requested(identity, token) => { root.ai-hub-preview-install(identity, token); }
-                confirm-install-requested(identity, token) => { root.ai-hub-confirm-install(identity, token); }
                 refresh-requested => { root.ai-hub-refresh(); }
                 find-selection-index(identity) => { root.ai-hub-find-selection-index(identity) }
                 use-model-requested(identity) => { root.ai-hub-use-model(identity); }

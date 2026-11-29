@@ -200,7 +200,6 @@ pub(crate) enum WaitTarget {
     Chat,
     Memory,
     NativeDownload,
-    AiHubInstall,
     SpeechTranscript,
     TelegramAuth,
     RemoteVoice,
@@ -730,23 +729,23 @@ impl PresenterProbe {
                 Ok(record)
             }
             PresenterRead::SpeechInventory {} => {
-                let inventory = match self.speech_catalog.as_ref() {
-                    Some(catalog) => catalog.snapshot().await,
-                    None if self.native.is_some() => Default::default(),
-                    None => {
-                        return Err(
-                            "speech inventory is unavailable without an owned data root".into()
-                        );
-                    }
-                };
-                let options = |records: Vec<
-                    crate::ai_runtime::speech_catalog::SpeechModelOption,
-                >| {
-                    records.into_iter().take(128).map(|m|json!({
-                        "model_id":m.id,"name":m.name,"package_detected":m.package_detected,
-                        "verified_assets":m.verified_assets,
-                        "installed_revisions":m.installed_revisions.into_iter().take(64).collect::<Vec<_>>()
-                    })).collect::<Vec<_>>()
+                let indexed = self
+                    .native
+                    .as_ref()
+                    .ok_or("speech inventory is unavailable without an owned data root")?
+                    .indexed_catalog()
+                    .await?;
+                let options = |service| {
+                    super::ai_hub_catalog::indexed_speech_choices(&indexed, service)
+                        .into_iter()
+                        .take(128)
+                        .map(|choice| {
+                            json!({
+                                "identity":choice.identity,"model_id":choice.identity.model_id,
+                                "name":choice.title,
+                            })
+                        })
+                        .collect::<Vec<_>>()
                 };
                 let (devices, device_error) = match self.audio_input.devices().await {
                     Ok(devices) => (
@@ -764,8 +763,8 @@ impl PresenterProbe {
                     Err(_) => (Vec::new(), true),
                 };
                 Ok(
-                    json!({"source":"speech_model_catalog","tts":options(inventory.tts),
-                    "asr":options(inventory.asr),"discovery_error_count":inventory.errors.len(),
+                    json!({"source":"indexed_native_catalog","tts":options(crate::ai_runtime::AiService::Tts),
+                    "asr":options(crate::ai_runtime::AiService::Asr),"discovery_error_count":indexed.issues.len(),
                     "devices":devices,"device_discovery_failed":device_error,
                     "model_activation_attempted":false,"evidence_level":"presenter_catalog_snapshot"}),
                 )
@@ -1026,40 +1025,6 @@ impl PresenterProbe {
                             Ok(result) => result,
                             Err(_) => Ok(
                                 json!({"target":"speech_transcript","changed":false,"timed_out":true}),
-                            ),
-                        }
-                    }
-                    WaitTarget::AiHubInstall => {
-                        if character.is_some()
-                            || after_version.is_some()
-                            || after_revision.is_none()
-                        {
-                            return Err("ai_hub_install wait needs after_revision without character/version".into());
-                        }
-                        let owner = self
-                            .ai_hub_install
-                            .as_ref()
-                            .ok_or("AI Hub installation is not configured")?;
-                        let mut updates = owner.observe();
-                        let threshold = after_revision.expect("validated");
-                        let wait = async {
-                            loop {
-                                let status = updates.borrow_and_update().clone();
-                                if status.revision != threshold || status.stage == "closed" {
-                                    return Ok::<_, String>(
-                                        json!({"changed":status.revision!=threshold,
-                                        "target":"ai_hub_install","status":status}),
-                                    );
-                                }
-                                updates.changed().await.map_err(|_| {
-                                    "AI Hub installation observer stopped".to_string()
-                                })?;
-                            }
-                        };
-                        match tokio::time::timeout(deadline, wait).await {
-                            Ok(result) => result,
-                            Err(_) => Ok(
-                                json!({"changed":false,"timed_out":true,"target":"ai_hub_install"}),
                             ),
                         }
                     }

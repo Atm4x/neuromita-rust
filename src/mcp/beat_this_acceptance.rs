@@ -130,7 +130,7 @@ async fn open_worker_acceptance(
     .unwrap()
     .with_ai_hub_install_root(root.to_owned())
     .with_installed_speech_runtime(
-        crate::ai_runtime::installed_speech::InstalledSpeechEnvironment::for_desktop(
+        crate::ai_runtime::installed_speech::InstalledSpeechEnvironment::native_only(
             root.to_owned(),
         ),
     );

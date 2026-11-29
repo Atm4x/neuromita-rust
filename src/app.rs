@@ -22,7 +22,6 @@ use crate::{
     ai_runtime::{
         AiService,
         application::{AiApplicationConfig, AiApplicationError, RunningAiApplication},
-        install_coordinator::AiHubInstallCoordinator,
         installation_owner::InstallationOwner,
         live_speech::{
             LiveSpeechRuntime, LiveSpeechTranscriber, LiveSpeechVoice, watch_speech_settings,
@@ -474,7 +473,6 @@ pub struct ApplicationLifecycle {
     speech_startup_warning: Option<String>,
     ai_recovery: Option<crate::ai_runtime::application::AiRecoveryHandle>,
     recovery_workers: Arc<ServiceWorkerRegistry>,
-    ai_hub_install: Option<Arc<AiHubInstallCoordinator>>,
     ai_hub_native: Option<Arc<AiHubNativeService>>,
     installation: Option<Arc<InstallationOwner>>,
     id: Uuid,
@@ -899,7 +897,6 @@ struct ApplicationOwner {
     _settings_instance: Option<Arc<SettingsInstanceLease>>,
     ai_runtime: Option<RunningAiApplication>,
     prepared_claims: Vec<WorkerClaim>,
-    ai_hub_install: Option<Arc<AiHubInstallCoordinator>>,
     ai_hub_native: Option<Arc<AiHubNativeService>>,
     telegram_admin: Option<Arc<crate::telegram_admin::TelegramAdmin>>,
     installation: Option<Arc<InstallationOwner>>,
@@ -1002,26 +999,14 @@ impl ApplicationLifecycle {
             )
             .into());
         }
-        let python_ai_enabled = ai_installed_speech
-            .as_ref()
-            .is_none_or(|environment| environment.python_enabled());
+        let python_ai_enabled = ai_runtime.is_some()
+            || ai_installed_speech
+                .as_ref()
+                .is_some_and(|environment| environment.python_enabled());
         let service_workers = ServiceWorkerRegistry::new();
         let installation = ai_hub_install_root
             .as_ref()
             .map(|root| InstallationOwner::new(root.join("AIData")));
-        let ai_hub_install = ai_hub_install_root
-            .as_ref()
-            .filter(|_| python_ai_enabled)
-            .zip(installation.as_ref())
-            .map(|(root, owner)| {
-                AiHubInstallCoordinator::with_installation_owner(root.clone(), Arc::clone(owner))
-            });
-        let speech_model_catalog = ai_hub_install_root
-            .as_ref()
-            .filter(|_| python_ai_enabled)
-            .map(|root| {
-                crate::ai_runtime::speech_catalog::SpeechModelCatalog::for_desktop(root.clone())
-            });
         let finetune = finetune
             .map(|settings| FineTuneCollector::from_settings(&settings))
             .transpose()?;
@@ -1652,7 +1637,6 @@ impl ApplicationLifecycle {
             _settings_instance: settings_instance,
             ai_runtime,
             prepared_claims,
-            ai_hub_install: ai_hub_install.clone(),
             ai_hub_native: ai_hub_native.clone(),
             telegram_admin: telegram_admin.clone(),
             installation,
@@ -1716,14 +1700,10 @@ impl ApplicationLifecycle {
         let remote_voice_presenter = remote_voice_admin
             .as_ref()
             .map(|owner| crate::presentation::RemoteVoicePresenter::new(Arc::clone(owner)));
-        let ai_install_presenter = ai_hub_install
-            .as_ref()
-            .map(|owner| crate::presentation::AiHubInstallPresenter::new(Arc::clone(owner)));
         let native_hub_presenter = ai_hub_native
             .as_ref()
             .map(|owner| crate::presentation::NativeHubApi::new(Arc::clone(owner)));
         let presenter = GuiPresenter {
-            ai_install: ai_install_presenter,
             native_hub: native_hub_presenter,
             selection: selection_presenter,
             audio_input: crate::presentation::AudioInputPresenter::new(Arc::clone(&audio_input)),
@@ -1749,7 +1729,6 @@ impl ApplicationLifecycle {
             Arc::clone(&bindings),
             Some(crate::presentation::PresenterProbe::new(
                 &presenter,
-                speech_model_catalog,
                 speech_capture.clone(),
             )),
         )));
@@ -1783,7 +1762,6 @@ impl ApplicationLifecycle {
             speech_startup_warning,
             ai_recovery,
             recovery_workers: Arc::clone(&service_workers),
-            ai_hub_install,
             ai_hub_native,
             installation: installation_view,
             id,
@@ -1918,11 +1896,7 @@ impl ApplicationLifecycle {
         self.ai_hub_native.as_ref()
     }
 
-    pub fn ai_hub_install(&self) -> Option<&Arc<AiHubInstallCoordinator>> {
-        self.ai_hub_install.as_ref()
-    }
-
-    /// One Core-owned read/command boundary shared by Python/native installation.
+    /// One Core-owned read/command boundary for official native installation.
     pub fn installation_owner(&self) -> Option<&Arc<InstallationOwner>> {
         self.installation.as_ref()
     }
@@ -2236,9 +2210,6 @@ impl ApplicationOwner {
         }
         if let Some(native) = self.ai_hub_native.take() {
             native.shutdown().await;
-        }
-        if let Some(hub) = self.ai_hub_install.take() {
-            hub.shutdown().await;
         }
         if let Some(runtime) = self.ai_runtime.take()
             && let Err(error) = runtime.shutdown().await

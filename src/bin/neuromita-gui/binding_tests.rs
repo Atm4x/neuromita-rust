@@ -1119,15 +1119,18 @@ fn memory_render_and_contract(window: &AppWindow) {
         ))
         .await
         .unwrap();
-        app.presenter()
-            .settings
-            .select_speech_model(
-                None,
-                neuromita::ai_runtime::AiService::Asr,
-                Some(neuromita::settings::SpeechModelReference::python("whisper")),
-            )
-            .await
-            .unwrap();
+        neuromita::settings::SettingsApi::edit::<neuromita::settings::SpeechSettings>(|speech| {
+            speech
+                .select_model(
+                    neuromita::ai_runtime::AiService::Asr,
+                    Some(neuromita::settings::SpeechModelReference::rust(
+                        "whisper",
+                        "a".repeat(64),
+                    )),
+                )
+                .unwrap();
+        })
+        .unwrap();
         let mut absent_dropdown = app.presenter().settings.asr.preferences.get();
         absent_dropdown.recognizer_id.clear();
         super::super::settings::execute(
@@ -2410,28 +2413,16 @@ fn chat_retry_callback_preserves_original_request_identity_and_selection() {
 }
 
 #[test]
-fn ai_hub_preserves_model_identity_when_inventory_updates_arrive_in_either_order() {
+fn ai_hub_preserves_native_model_revision_identity() {
     use crate::desktop::{ai_hub, runtime::Command, view::HubModelIdentity};
     use neuromita::ai_runtime::{
         native_model::NativeBackend,
         native_revisions::{NativeRevisionMetadata, NativeRevisionOverview},
         native_speech::NativeSpeechKind,
         native_trust::NativeAuthorizedRelease,
-        speech_catalog::{SpeechInventory, SpeechModelOption},
     };
 
     slint::platform::set_platform(Box::new(TestPlatform)).unwrap();
-    let speech = SpeechInventory {
-        tts: vec![SpeechModelOption {
-            id: "shared".into(),
-            name: "Shared Voice".into(),
-            description: None,
-            package_detected: true,
-            verified_assets: false,
-            installed_revisions: vec![],
-        }],
-        ..Default::default()
-    };
     let releases = [0x11, 0x22].map(|byte| NativeAuthorizedRelease {
         model_id: "shared".into(),
         manifest_sha256: [byte; 32],
@@ -2452,7 +2443,7 @@ fn ai_hub_preserves_model_identity_when_inventory_updates_arrive_in_either_order
             .collect(),
         selections: vec![],
     };
-    for native_first in [true, false] {
+    {
         let window = AppWindow::new().unwrap();
         let commands = Rc::new(RefCell::new(Vec::new()));
         let captured = Rc::clone(&commands);
@@ -2461,26 +2452,10 @@ fn ai_hub_preserves_model_identity_when_inventory_updates_arrive_in_either_order
             Rc::new(move |command| captured.borrow_mut().push(command)),
         );
         let mut state = ai_hub::HubCatalogState::default();
-        if native_first {
-            ai_hub::native_release_catalog(
-                &window,
-                &mut state,
-                releases.to_vec(),
-                overview.clone(),
-            );
-            ai_hub::inventory(&window, &mut state, &speech);
-        } else {
-            ai_hub::inventory(&window, &mut state, &speech);
-            ai_hub::native_release_catalog(
-                &window,
-                &mut state,
-                releases.to_vec(),
-                overview.clone(),
-            );
-        }
+        ai_hub::native_release_catalog(&window, &mut state, releases.to_vec(), overview.clone());
         let entries = window.get_ai_hub_entries();
-        assert_eq!(entries.row_count(), 3);
-        assert_eq!(window.get_ai_hub_category_counts().row_data(0), Some(3));
+        assert_eq!(entries.row_count(), 2);
+        assert_eq!(window.get_ai_hub_category_counts().row_data(0), Some(2));
         for (index, entry) in entries.iter().enumerate() {
             let identity = HubModelIdentity {
                 category: entry.category,
