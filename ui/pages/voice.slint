@@ -45,9 +45,7 @@ export global VoiceUi {
     in property <string> selected-set-id;
     in property <string> selected-set-revision;
     in property <string> voice-set-label;
-    in property <bool> voice-conversion;
     callback select-voice-set(LocalModelChoice);
-    callback set-voice-conversion(bool);
     in property <string> selected-model-id;
     in property <string> selected-revision;
     in-out property <string> local-model;
@@ -340,7 +338,6 @@ export component VoiceSettingsPage inherits VerticalLayout {
                     VoiceButton { text: "Импорт"; enabled: VoiceUi.archive-path != "" && !VoiceUi.distribution-busy && !VoiceUi.distribution-download-active; activated => { VoiceUi.import-voice-set(); } }
                     VoiceButton { text: "Экспорт выбранного"; enabled: VoiceUi.archive-path != "" && VoiceUi.selected-set-id != "" && !VoiceUi.distribution-busy && !VoiceUi.distribution-download-active; activated => { VoiceUi.export-voice-set(); } }
                 }
-                SettingsToggleRow { title: "Преобразование голоса Fish Speech через RVC"; checked: VoiceUi.voice-conversion; changed(v) => { VoiceUi.set-voice-conversion(v); } }
                 VoiceSelectField { title: I18n.i18n("voice.local.language", "Язык локальной озвучки"); options: VoiceUi.local-languages; value: VoiceUi.local-language; chosen(v) => { VoiceUi.local-language = v; VoiceUi.persist(); } }
                 SettingsToggleRow { title: I18n.i18n("voice.local.auto", "Автозагрузка модели"); checked: VoiceUi.local-auto-load; changed(v) => { VoiceUi.local-auto-load = v; VoiceUi.persist(); } }
                 SettingsToggleRow { title: I18n.i18n("voice.local.lazy", "Инициализировать модель при запросе"); checked: VoiceUi.local-lazy-init; changed(v) => { VoiceUi.local-lazy-init = v; VoiceUi.persist(); } }

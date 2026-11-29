@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -185,8 +185,12 @@ pub struct SpeechSettings {
     pub voice_set: Option<crate::ai_runtime::voice_set::VoiceSetReference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rvc_model: Option<super::InstalledWorkerReference>,
-    #[serde(default)]
-    pub tts_voice_conversion: bool,
+    #[serde(
+        default,
+        alias = "tts_voice_conversion",
+        deserialize_with = "deserialize_rvc_revisions"
+    )]
+    pub tts_rvc_revisions: BTreeSet<String>,
     pub tts: TtsPreferences,
     pub asr: AsrPreferences,
     pub tts_model_options: BTreeMap<String, serde_json::Value>,
@@ -197,7 +201,50 @@ pub struct SpeechSettings {
     pub asr_model: Option<SpeechModelReference>,
 }
 
+fn deserialize_rvc_revisions<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeSet<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Stored {
+        Revisions(BTreeSet<String>),
+        Legacy(bool),
+    }
+    match Stored::deserialize(deserializer)? {
+        Stored::Revisions(revisions) => Ok(revisions),
+        Stored::Legacy(_enabled) => Ok(BTreeSet::new()),
+    }
+}
+
 impl SpeechSettings {
+    pub fn rvc_enabled_for(&self, model: &SpeechModelReference) -> bool {
+        model.implementation == WorkerImplementation::Rust
+            && model
+                .revision
+                .as_ref()
+                .is_some_and(|revision| self.tts_rvc_revisions.contains(revision))
+    }
+
+    pub fn set_rvc_enabled(
+        &mut self,
+        model: &SpeechModelReference,
+        enabled: bool,
+    ) -> Result<(), SettingsError> {
+        model.validate()?;
+        if model.implementation != WorkerImplementation::Rust {
+            return Err(SettingsError::Validation(
+                "RVC requires an exact native TTS receipt".into(),
+            ));
+        }
+        let revision = model.revision.as_ref().expect("validated native revision");
+        if enabled {
+            self.tts_rvc_revisions.insert(revision.clone());
+        } else {
+            self.tts_rvc_revisions.remove(revision);
+        }
+        Ok(())
+    }
+
     pub fn select_model(
         &mut self,
         service: crate::ai_runtime::AiService,
@@ -236,6 +283,18 @@ impl SpeechSettings {
 
 impl SpeechSettings {
     pub fn validate(&self) -> Result<(), SettingsError> {
+        if self.tts_rvc_revisions.len() > 64
+            || self.tts_rvc_revisions.iter().any(|revision| {
+                revision.len() != 64
+                    || !revision
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+        {
+            return Err(SettingsError::Validation(
+                "invalid TTS RVC receipt preferences".into(),
+            ));
+        }
         if self.voice_set.as_ref().is_some_and(|set| !set.valid())
             || self
                 .rvc_model
@@ -404,6 +463,33 @@ mod tests {
         assert_eq!(presenter.asr.model.get(), None);
         assert_eq!(presenter.tts.model.get(), None);
     }
+    #[test]
+    fn rvc_preferences_are_pinned_to_exact_revisions() {
+        let first = SpeechModelReference::rust("voice", "a".repeat(64));
+        let second = SpeechModelReference::rust("voice", "b".repeat(64));
+        let mut settings = SpeechSettings::default();
+        settings.set_rvc_enabled(&first, true).unwrap();
+        assert!(settings.rvc_enabled_for(&first));
+        assert!(!settings.rvc_enabled_for(&second));
+        assert!(
+            settings
+                .set_rvc_enabled(&SpeechModelReference::python("voice"), true)
+                .is_err()
+        );
+        let encoded = serde_json::to_value(&settings).unwrap();
+        let decoded: SpeechSettings = serde_json::from_value(encoded.clone()).unwrap();
+        assert!(decoded.rvc_enabled_for(&first));
+        let mut legacy = encoded;
+        legacy.as_object_mut().unwrap().remove("tts_rvc_revisions");
+        legacy["tts_voice_conversion"] = serde_json::json!(true);
+        let decoded: SpeechSettings = serde_json::from_value(legacy).unwrap();
+        assert!(!decoded.rvc_enabled_for(&first));
+        settings.set_rvc_enabled(&second, true).unwrap();
+        settings.set_rvc_enabled(&first, false).unwrap();
+        assert!(settings.rvc_enabled_for(&second));
+        assert!(!settings.rvc_enabled_for(&first));
+    }
+
     #[test]
     fn same_named_implementations_are_distinct_models() {
         let mut saved = SpeechSettings::default();

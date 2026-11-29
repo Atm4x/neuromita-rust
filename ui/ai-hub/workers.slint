@@ -30,6 +30,9 @@ export struct WorkerSpeechInstallationItem {
     worker-ready: bool,
     weights-ready: bool,
     diagnostic: string,
+    rvc-available: bool,
+    rvc-required: bool,
+    rvc-enabled: bool,
 }
 
 export struct WorkerModelItem {
@@ -81,6 +84,7 @@ export component WorkerModelPanel inherits Rectangle {
     callback install-weights(string, string, string);
     callback save-execution(string, string, string, string, string);
     callback select-speech(string, string, string);
+    callback set-voice-conversion(string, string, bool);
     callback launch-worker(string, string, string, string, string);
     callback stop(string);
 
@@ -240,18 +244,34 @@ export component WorkerModelPanel inherits Rectangle {
                                 activated => { root.select-artifact(model.id, artifact.argument, true); }
                             }
                         }
-                        for receipt in model.speech-installations: HorizontalLayout {
-                            spacing: 10px;
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                Label { text: (receipt.selected ? "Выбрана · " : "") + (receipt.worker-ready ? "Worker готов · " : receipt.weights-ready ? "Веса проверены · " : "Ресурсы недоступны · ") + receipt.revision; color: Theme.muted; overflow: elide; }
-                                if receipt.diagnostic != "": Label { text: receipt.diagnostic; color: Theme.warning; overflow: elide; }
+                        for receipt in model.speech-installations: VerticalLayout {
+                            spacing: 6px;
+                            HorizontalLayout {
+                                spacing: 10px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    Label { text: (receipt.selected ? "Выбрана · " : "") + (receipt.worker-ready ? "Worker готов · " : receipt.weights-ready ? "Веса проверены · " : "Ресурсы недоступны · ") + receipt.revision; color: Theme.muted; overflow: elide; }
+                                    if receipt.diagnostic != "": Label { text: receipt.diagnostic; color: Theme.warning; overflow: elide; }
+                                }
+                                HubAction {
+                                    caption: receipt.selected && (receipt.service == "embedding" || receipt.service == "reranker") && !receipt.worker-ready ? "Повторить запуск" : receipt.service == "tts" ? "Выбрать для озвучки" : receipt.service == "asr" ? "Выбрать для ASR" : receipt.service == "embedding" ? "Выбрать Embedding" : receipt.service == "voice_conversion" ? "Использовать RVC" : "Выбрать Reranker";
+                                    compact: true;
+                                    enabled: !root.busy && receipt.selectable && (!receipt.selected || ((receipt.service == "embedding" || receipt.service == "reranker") && !receipt.worker-ready));
+                                    activated => { root.select-speech(receipt.service, model.id, receipt.revision); }
+                                }
                             }
-                            HubAction {
-                                caption: receipt.selected && (receipt.service == "embedding" || receipt.service == "reranker") && !receipt.worker-ready ? "Повторить запуск" : receipt.service == "tts" ? "Выбрать для озвучки" : receipt.service == "asr" ? "Выбрать для ASR" : receipt.service == "embedding" ? "Выбрать Embedding" : receipt.service == "voice_conversion" ? "Использовать RVC" : "Выбрать Reranker";
-                                compact: true;
-                                enabled: !root.busy && receipt.selectable && (!receipt.selected || ((receipt.service == "embedding" || receipt.service == "reranker") && !receipt.worker-ready));
-                                activated => { root.select-speech(receipt.service, model.id, receipt.revision); }
+                            if receipt.service == "voice_conversion": Label { text: "Запускается автоматически при синтезе с RVC"; color: Theme.muted; }
+                            if receipt.rvc-available: HorizontalLayout {
+                                spacing: 10px;
+                                Label { text: "Параметры синтеза · RVC"; horizontal-stretch: 1; color: Theme.muted; }
+                                if receipt.rvc-required: Label { text: "Обязательно"; color: Theme.accent-hover; }
+                                if !receipt.rvc-required: HubAction {
+                                    caption: receipt.rvc-enabled ? "Включено" : "Выключено";
+                                    primary: receipt.rvc-enabled;
+                                    compact: true;
+                                    enabled: !root.busy;
+                                    activated => { root.set-voice-conversion(model.id, receipt.revision, !receipt.rvc-enabled); }
+                                }
                             }
                         }
                         if root.reviewed-model == model.id: HorizontalLayout {
@@ -261,7 +281,7 @@ export component WorkerModelPanel inherits Rectangle {
                                 caption: "Установить веса"; compact: true; enabled: !root.busy && !root.downloading;
                                 activated => { root.install-weights(root.detail.id, root.detail.digest, model.id); }
                             }
-                            if root.execution-model == model.id && !root.saved-unavailable
+                            if root.detail.id != "rvc-v2" && root.execution-model == model.id && !root.saved-unavailable
                                 && root.backend.id != "" && (root.backend.id != "trt" || root.tensorrt-installed): HubAction {
                                 caption: "Запустить"; compact: true; enabled: !root.busy && !root.downloading && root.session == "";
                                 activated => {

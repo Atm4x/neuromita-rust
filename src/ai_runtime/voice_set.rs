@@ -318,7 +318,7 @@ impl VoiceRequirements {
             },
             "f5-tts" | "omnivoice" => Self {
                 reference: Some(ReferenceKind::Short),
-                rvc: false,
+                rvc: conversion,
             },
             _ => return None,
         })

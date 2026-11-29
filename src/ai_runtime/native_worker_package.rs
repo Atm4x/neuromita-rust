@@ -401,6 +401,7 @@ pub struct WorkerPackagePlan {
     model_install_plan: Option<serde_json::Value>,
     pub backends: Vec<WorkerBackend>,
     pub saved_execution: BTreeMap<String, SavedWorkerExecution>,
+    pub tts_rvc_revisions: std::collections::BTreeSet<String>,
     pub service_installations: Vec<super::native_worker_installation::InstalledServiceWorker>,
     pub metadata_origin: WorkerMetadataOrigin,
     pub package_verified: bool,
@@ -920,6 +921,14 @@ pub(super) struct IndexedWorkerSession {
 }
 
 impl IndexedWorkerSession {
+    #[cfg(all(test, unix))]
+    pub(super) fn fixture(process: NativeModelProcess, directories: DownloadStage) -> Self {
+        Self {
+            process,
+            directories,
+        }
+    }
+
     pub(super) fn snapshot(&self) -> NativeModelSnapshot {
         self.process.snapshot()
     }
@@ -1610,6 +1619,7 @@ fn project_plan(
         model_install_plan: parsed,
         backends,
         saved_execution: BTreeMap::new(),
+        tts_rvc_revisions: Default::default(),
         service_installations: Vec::new(),
         metadata_origin: origin,
         package_verified: false,

@@ -31,6 +31,7 @@ export component AiHubPage inherits Rectangle {
     callback worker-start(string, string, string, string, string);
     callback worker-save-execution(string, string, string, string, string);
     callback worker-select-speech(string, string, string);
+    callback worker-set-voice-conversion(string, string, bool);
     callback worker-stop(string);
     private property <string> category: "tts";
     private property <string> search-text: "";
@@ -498,6 +499,7 @@ export component AiHubPage inherits Rectangle {
                             launch-worker(id, digest, model, backend, luid) => { root.worker-start(id, digest, model, backend, luid); }
                             save-execution(id, digest, model, backend, luid) => { root.worker-save-execution(id, digest, model, backend, luid); }
                             select-speech(service, model, revision) => { root.worker-select-speech(service, model, revision); }
+                            set-voice-conversion(model, revision, enabled) => { root.worker-set-voice-conversion(model, revision, enabled); }
                             stop(session) => { root.worker-stop(session); }
                         }
                         if root.selected-model.implementation == HubImplementation.rust && root.selected-model.indexed-package == "" && root.selected-model.dependency == "": NativeRevisionPanel {
@@ -525,7 +527,7 @@ export component AiHubPage inherits Rectangle {
                             activate-requested(id, service, revision) => { root.native-activate-requested(id, service, revision); }
                             stop-requested(service, id, revision) => { root.native-stop-requested(service, id, revision); }
                         }
-                        Label { text: "ПАРАМЕТРЫ"; color: Theme.accent-hover; font-size: 11px; font-weight: 750; }
+                        if root.selected-model.indexed-package == "" && root.selected-model.dependency == "": Label { text: "ПАРАМЕТРЫ"; color: Theme.accent-hover; font-size: 11px; font-weight: 750; }
                         if root.selected-model.setting-one != "" && root.selected-model.setting-two != "": Rectangle { min-height: 152px; border-radius: 10px; border-width: 1px; border-color: Theme.border; background: Theme.text.with-alpha(0.028);
                             VerticalLayout { padding: 15px; spacing: 12px;
                                 VerticalLayout { spacing: 5px;
@@ -550,12 +552,12 @@ export component AiHubPage inherits Rectangle {
                                 }
                             }
                         }
-                        Text { text: root.selected-model.setting-one == "" ? "Параметры не загружены: модель обнаружена в каталоге, но схема настроек и сохранение ещё не подключены." : "Демонстрационная форма. Поля и валидаторы будут построены из settings_schema установленного плагина; сейчас значения не сохраняются.";
+                        if root.selected-model.indexed-package == "" && root.selected-model.dependency == "": Text { text: "Для этой ревизии дополнительные параметры синтеза недоступны.";
                             color: Theme.muted; font-size: 11px; wrap: word-wrap;
                         }
                     }
                 }
-                HorizontalLayout { height: 42px; spacing: 10px;
+                if root.selected-model.indexed-package == "" && root.selected-model.dependency == "": HorizontalLayout { height: 42px; spacing: 10px;
                     Label { text: root.dirty ? "Черновик изменён · не сохранён" : "Демо без подключения к каталогу"; color: Theme.muted; font-size: 11px; horizontal-stretch: 1; }
                     HubAction { caption: "Сбросить"; enabled: root.selected-model.setting-one != ""; activated => { root.field-one = root.selected-model.setting-one-value; root.field-two = root.selected-model.setting-two-value; root.dirty = false; } }
                     HubAction { caption: "Сохранить"; primary: true; enabled: false; }

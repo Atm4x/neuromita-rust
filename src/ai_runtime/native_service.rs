@@ -706,28 +706,19 @@ impl AiHubNativeService {
             .ok_or("VoiceSet installation requires profile settings")?
             .snapshot_all()
             .map_err(|e| e.to_string())?;
-        let speech = &snapshot.values.speech;
+        self.voice_requirements_for(&snapshot.values.speech)
+    }
+
+    fn voice_requirements_for(
+        &self,
+        speech: &crate::settings::SpeechSettings,
+    ) -> Result<super::voice_set::VoiceRequirements, String> {
         let selected = speech
             .tts_model
             .as_ref()
             .filter(|m| m.implementation == WorkerImplementation::Rust)
             .ok_or("Select an installed native TTS model first")?;
-        let revision = selected.revision.as_deref().ok_or("TTS revision missing")?;
-        let record =
-            WorkerInstallation::read(&self.root.join("AIData/WorkerInstallations"), revision)
-                .map_err(|e| e.to_string())?
-                .ok_or("TTS receipt not found")?;
-        if record.service != Some(AiService::Tts)
-            || record.request.model_id != selected.model_id
-            || !record.package.is_official()
-        {
-            return Err("Selected receipt is not a supported TTS model".into());
-        }
-        super::voice_set::VoiceRequirements::for_package(
-            &record.package.package_id,
-            speech.tts_voice_conversion,
-        )
-        .ok_or("No VoiceSet contract for selected TTS".into())
+        self.voice_requirements_of(selected, speech.rvc_enabled_for(selected))
     }
 
     pub async fn voice_set_plan(
@@ -999,6 +990,19 @@ impl AiHubNativeService {
             };
             receipt.weights_ready = result.is_ok();
             receipt.verification_error = result.err();
+        }
+        if let Some(settings) = &observed.settings {
+            plan.tts_rvc_revisions = receipts
+                .iter()
+                .filter(|receipt| {
+                    receipt.service == AiService::Tts
+                        && settings
+                            .speech
+                            .tts_rvc_revisions
+                            .contains(&receipt.revision)
+                })
+                .map(|receipt| receipt.revision.clone())
+                .collect();
         }
         plan.service_installations = receipts;
         Ok(plan)
@@ -1550,6 +1554,44 @@ impl AiHubNativeService {
             .await
     }
 
+    fn voice_requirements_of(
+        &self,
+        model: &crate::settings::SpeechModelReference,
+        enabled: bool,
+    ) -> Result<super::voice_set::VoiceRequirements, String> {
+        if model.implementation != WorkerImplementation::Rust {
+            return Err("RVC requires an exact native TTS receipt".into());
+        }
+        let revision = model
+            .revision
+            .as_deref()
+            .ok_or("Exact model revision required")?;
+        let record =
+            WorkerInstallation::read(&self.root.join("AIData/WorkerInstallations"), revision)
+                .map_err(|error| error.to_string())?
+                .ok_or("TTS installation receipt not found")?;
+        if record.service != Some(AiService::Tts)
+            || record.request.model_id != model.model_id
+            || !record.package.is_official()
+        {
+            return Err("Receipt does not identify a supported native TTS".into());
+        }
+        super::voice_set::VoiceRequirements::for_package(&record.package.package_id, enabled)
+            .ok_or("TTS does not support VoiceSet conversion".into())
+    }
+
+    pub(crate) fn validate_tts_conversion(
+        &self,
+        model: &crate::settings::SpeechModelReference,
+        enabled: bool,
+    ) -> Result<(), String> {
+        let requirements = self.voice_requirements_of(model, enabled)?;
+        if !enabled && requirements.rvc {
+            return Err("Silero requires RVC for character speech".into());
+        }
+        Ok(())
+    }
+
     async fn prepare_indexed_speech(
         &self,
         service: NativeSpeechKind,
@@ -1659,23 +1701,94 @@ impl AiHubNativeService {
         .map_err(|error| error.to_string())?
     }
 
-    fn rvc_preference(
+    fn current_rvc_settings(
         &self,
-        model: &InstalledWorkerReference,
-    ) -> Result<WorkerExecutionPreference, String> {
-        let settings = self
+    ) -> Result<
+        (
+            crate::settings::SpeechModelReference,
+            super::voice_set::VoiceSetReference,
+            InstalledWorkerReference,
+            WorkerExecutionPreference,
+        ),
+        String,
+    > {
+        use crate::settings::TtsBackend;
+        let snapshot = self
             .settings
             .as_ref()
             .ok_or("RVC requires profile settings")?
             .snapshot_all()
             .map_err(|error| error.to_string())?;
-        settings
+        let speech = &snapshot.values.speech;
+        if !speech.tts.enabled
+            || speech.tts.backend != TtsBackend::Local
+            || !self.voice_requirements_for(speech)?.rvc
+        {
+            return Err("RVC is not enabled for the selected TTS".into());
+        }
+        let model = speech.tts_model.clone().ok_or("TTS is not selected")?;
+        let voice_set = speech.voice_set.clone().ok_or("VoiceSet is not selected")?;
+        let rvc = speech
+            .rvc_model
+            .clone()
+            .ok_or("RVC engine is not selected")?;
+        let execution = snapshot
             .values
             .native_workers
             .for_package("rvc-v2")
-            .and_then(|models| models.get(&model.model_id))
+            .and_then(|models| models.get(&rvc.model_id))
             .copied()
-            .ok_or("Configure RVC backend and GPU in AI Hub".into())
+            .ok_or("Configure RVC backend and GPU in AI Hub")?;
+        Ok((model, voice_set, rvc, execution))
+    }
+
+    fn current_rvc_execution(
+        &self,
+        context: &super::native_worker_rvc::TtsExtensionContext,
+    ) -> Result<WorkerExecutionPreference, String> {
+        let (source, voice_set, rvc, execution) = self.current_rvc_settings()?;
+        if source != context.source
+            || voice_set != context.voice_set
+            || rvc != context.model
+            || !self.registry.active(AiService::Tts).is_ok_and(|active| {
+                active.is_some_and(|active| active.model == source.clone().into())
+            })
+        {
+            return Err("Speech selection changed before voice conversion".into());
+        }
+        Ok(execution)
+    }
+
+    pub(super) async fn reconcile_rvc(&self) {
+        // A busy conversion owns the gate until its correlated IPC exchange finishes.
+        // The next settings update or liveness tick will reconcile it.
+        let Ok(slot) = self.rvc.try_lock() else {
+            return;
+        };
+        if slot.is_none() {
+            return;
+        }
+        drop(slot);
+        let _transition = self
+            .registry
+            .transition_gate(AiService::VoiceConversion)
+            .await;
+        let mut slot = self.rvc.lock().await;
+        let desired = self.current_rvc_settings();
+        let keep = slot.as_mut().is_some_and(|session| {
+            desired.as_ref().is_ok_and(|(source, _, rvc, execution)| {
+                self.registry.active(AiService::Tts).is_ok_and(|active| {
+                    active.is_some_and(|active| active.model == source.clone().into())
+                }) && session.matches(rvc, *execution)
+                    && session.poll_ready()
+            })
+        });
+        if !keep
+            && let Some(session) = slot.take()
+            && let Err(error) = session.stop().await
+        {
+            tracing::warn!(%error, "unused RVC session shutdown failed");
+        }
     }
 
     pub(super) async fn convert_rvc(
@@ -1691,19 +1804,24 @@ impl AiHubNativeService {
             return Err("Application is shutting down".into());
         }
         let mut slot = self.rvc.lock().await;
-        let execution = self.rvc_preference(&context.model)?;
+        let execution = self.current_rvc_execution(&context)?;
         if slot.as_mut().is_some_and(|session| {
             !session.matches(&context.model, execution) || !session.poll_ready()
         }) {
             slot.take().unwrap().stop().await?;
         }
-        let voice = context.voice.clone();
-        tokio::task::spawn_blocking(move || voice.verify().map_err(|error| error.to_string()))
-            .await
-            .map_err(|error| error.to_string())??;
+        if slot
+            .as_ref()
+            .is_none_or(|session| !session.uses_voice(&context.voice))
+        {
+            let voice = context.voice.clone();
+            tokio::task::spawn_blocking(move || voice.verify().map_err(|error| error.to_string()))
+                .await
+                .map_err(|error| error.to_string())??;
+        }
         if slot.is_none() {
             let prepared = self.prepare_rvc(&context.model).await?;
-            if self.rvc_preference(&context.model)? != execution {
+            if self.current_rvc_execution(&context)? != execution {
                 return Err("RVC execution selection changed during preparation".into());
             }
             let claim = self
@@ -1731,17 +1849,24 @@ impl AiHubNativeService {
             .map_err(|_| "RVC worker setup exceeded its deadline")??;
             *slot = Some(super::native_worker_rvc::RvcSession::new(
                 worker,
-                context.model,
+                context.model.clone(),
                 execution,
                 context.voice.clone(),
                 claim,
             ));
         }
-        let session = slot.as_mut().expect("RVC session initialized");
-        let result = tokio::select! {
+        let result = if self
+            .current_rvc_execution(&context)
+            .is_ok_and(|current| current == execution)
+        {
+            let session = slot.as_mut().expect("RVC session initialized");
+            tokio::select! {
             biased;
             _ = self.stop.cancelled() => Err("Application is shutting down".into()),
-            result = session.convert(input, context.voice) => result,
+                result = session.convert(input, context.voice) => result,
+            }
+        } else {
+            Err("Speech or RVC execution changed during preparation".into())
         };
         if result.is_err()
             && let Some(session) = slot.take()
@@ -2186,6 +2311,16 @@ impl AiHubNativeService {
                 .voice_set
                 .ok_or("Select a VoiceSet for local speech")?
                 .clone();
+            let source_model = crate::settings::SpeechModelReference::rust(
+                request.model_id,
+                request.manifest_sha256,
+            );
+            let selected_set = selection.clone();
+            indexed.check(
+                request.model_id,
+                super::native_registry::parse_sha256(request.manifest_sha256)
+                    .map_err(|error| error.to_string())?,
+            )?;
             let root = self.root.join("AIData/VoiceSets");
             let kind = indexed.reference_kind();
             let conversion = indexed.requires_conversion(request.voice_conversion);
@@ -2199,7 +2334,6 @@ impl AiHubNativeService {
                     let voice = set
                         .rvc_voice(character)
                         .map_err(|error| error.to_string())?;
-                    voice.verify().map_err(|error| error.to_string())?;
                     Some(voice)
                 } else {
                     None
@@ -2218,12 +2352,23 @@ impl AiHubNativeService {
                 source.volume_percent = 100;
                 let audio = indexed.synthesize(source, reference).await?;
                 let converted = RvcTtsExtension(self.clone())
-                    .infer(audio, &TtsExtensionContext { model, voice })
+                    .infer(
+                        audio,
+                        &TtsExtensionContext {
+                            model,
+                            voice,
+                            source: source_model,
+                            voice_set: selected_set,
+                        },
+                    )
                     .await
                     .map_err(|error| error.to_string())?;
                 return super::native_worker_speech::scale_volume(converted, volume);
             }
             return indexed.synthesize(request, reference).await;
+        }
+        if request.voice_conversion {
+            return Err("RVC requires an indexed native TTS installation".into());
         }
         let session = {
             let state = self.state.lock().await;
@@ -2620,6 +2765,10 @@ impl AiHubNativeService {
         state.claims.clear();
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "native_service/rvc_tests.rs"]
+mod rvc_tests;
 
 #[cfg(test)]
 mod tests {

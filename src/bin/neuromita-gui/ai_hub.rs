@@ -327,6 +327,31 @@ pub fn bind(window: &AppWindow, send: Rc<dyn Fn(Command)>) {
         ));
     });
     let weak = window.as_weak();
+    let configure = send.clone();
+    window.on_worker_set_voice_conversion(move |model, revision, enabled| {
+        let Some(window) = weak
+            .upgrade()
+            .filter(|window| !window.get_worker_package_busy())
+        else {
+            return;
+        };
+        let detail = window.get_worker_package_detail();
+        if !detail.models.iter().any(|entry| {
+            entry.id == model
+                && entry.speech_installations.iter().any(|receipt| {
+                    receipt.revision == revision && receipt.rvc_available && !receipt.rvc_required
+                })
+        }) {
+            return;
+        }
+        window.set_worker_package_busy(true);
+        window.set_worker_package_error(false);
+        configure(Command::SetVoiceConversion(
+            neuromita::settings::SpeechModelReference::rust(model.as_str(), revision.as_str()),
+            enabled,
+        ));
+    });
+    let weak = window.as_weak();
     let choose = send.clone();
     window.on_ai_hub_use_model(move |identity| {
         let Some(window) = weak.upgrade() else {
@@ -510,7 +535,21 @@ fn worker_installations(
                     _ => return None,
                 };
                 let readiness = plan.receipt_readiness(model, receipt);
+                let requirements = |enabled| {
+                    neuromita::ai_runtime::voice_set::VoiceRequirements::for_package(
+                        &plan.package.package_id,
+                        enabled,
+                    )
+                };
+                let rvc_available = receipt.service == AiService::Tts
+                    && requirements(true).is_some_and(|value| value.rvc);
+                let rvc_required =
+                    rvc_available && requirements(false).is_some_and(|value| value.rvc);
                 Some(WorkerSpeechInstallationItem {
+                    rvc_available,
+                    rvc_required,
+                    rvc_enabled: rvc_available
+                        && (rvc_required || plan.tts_rvc_revisions.contains(&receipt.revision)),
                     service: service.into(),
                     revision: receipt.revision.as_str().into(),
                     selectable: readiness.selectable,
@@ -674,6 +713,7 @@ pub fn worker_browser(window: &AppWindow, result: Result<WorkerBrowserUpdate, St
             "Выбор для модели сохранён"
         }
         WorkerBrowserUpdate::KnowledgeSelected => "Модель RAG выбрана и применяется",
+        WorkerBrowserUpdate::VoiceConversionSaved => "Параметр RVC сохранён для модели",
         WorkerBrowserUpdate::Started(worker) => {
             window.set_worker_session(worker.session_id.to_string().into());
             window.set_worker_package_status(

@@ -177,6 +177,7 @@ export component AppWindow inherits Window {
     callback worker-start(string, string, string, string, string);
     callback worker-save-execution(string, string, string, string, string);
     callback worker-select-speech(string, string, string);
+    callback worker-set-voice-conversion(string, string, bool);
     callback worker-stop(string);
     callback native-preview(string, string, string);
     callback native-download(string, string, string);
@@ -264,6 +265,7 @@ export component AppWindow inherits Window {
                 worker-start(id, digest, model, backend, luid) => { root.worker-start(id, digest, model, backend, luid); }
                 worker-save-execution(id, digest, model, backend, luid) => { root.worker-save-execution(id, digest, model, backend, luid); }
                 worker-select-speech(service, model, revision) => { root.worker-select-speech(service, model, revision); }
+                worker-set-voice-conversion(model, revision, enabled) => { root.worker-set-voice-conversion(model, revision, enabled); }
                 worker-stop(session) => { root.worker-stop(session); }
                 width: parent.width; height: parent.height;
                 entries: root.ai-hub-entries;

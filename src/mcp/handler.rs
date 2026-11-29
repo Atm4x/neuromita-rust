@@ -1761,6 +1761,27 @@ fn command_for_tool(name: &str, mut args: Map<String, Value>) -> Result<Value, E
                         })?;
                 }
                 "set_voice_conversion" => {
+                    let model = args.remove("model").ok_or_else(|| {
+                        ErrorData::invalid_params("exact TTS model required", None)
+                    })?;
+                    let reference: crate::settings::SpeechModelReference =
+                        serde_json::from_value(model.clone()).map_err(|_| {
+                            ErrorData::invalid_params("invalid TTS model reference", None)
+                        })?;
+                    if reference.implementation != crate::settings::WorkerImplementation::Rust
+                        || !reference.revision.as_deref().is_some_and(|revision| {
+                            revision.len() == 64
+                                && revision
+                                    .bytes()
+                                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                        })
+                    {
+                        return Err(ErrorData::invalid_params(
+                            "exact native TTS model required",
+                            None,
+                        ));
+                    }
+                    payload["model"] = model;
                     payload["enabled"] = args
                         .remove("enabled")
                         .filter(Value::is_boolean)
@@ -2466,6 +2487,26 @@ mod speech_admin_tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn voice_conversion_requires_exact_native_tts_selection() {
+        let model = json!({"model_id":"voice","implementation":"rust","revision":"a".repeat(64)});
+        let action = command_for_tool(
+            "presenter_speech_settings",
+            args(json!({"action":"set_voice_conversion","model":model,"enabled":true})),
+        )
+        .unwrap();
+        assert_eq!(action["action"]["model"], model);
+        assert_eq!(action["action"]["enabled"], true);
+        assert!(
+            command_for_tool(
+                "presenter_speech_settings",
+                args(json!({"action":"set_voice_conversion","enabled":true}))
+            )
+            .is_err()
+        );
+        assert!(command_for_tool("presenter_speech_settings", args(json!({"action":"set_voice_conversion","model":{"model_id":"voice","implementation":"python"},"enabled":true}))).is_err());
     }
 
     #[test]

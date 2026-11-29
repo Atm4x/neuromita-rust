@@ -757,6 +757,16 @@ mod tests {
         let rvc = VoiceRequirements::for_package("silero-tts", false).unwrap();
         let next = release.plan(&f.root, rvc).unwrap();
         assert_eq!(next.download_bytes, WEIGHTS.len() as u64);
+        for family in ["fish-speech-1.5", "f5-tts", "omnivoice"] {
+            let combined = release
+                .plan(
+                    &f.root,
+                    VoiceRequirements::for_package(family, true).unwrap(),
+                )
+                .unwrap();
+            assert_eq!(combined.missing_files, next.missing_files);
+            assert_eq!(combined.download_bytes, next.download_bytes);
+        }
         let stage = DownloadStage::new(&f.root, "fixture").unwrap();
         for item in &next.missing_files {
             let path = stage.package.join(&item.path);

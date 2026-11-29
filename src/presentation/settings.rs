@@ -390,12 +390,15 @@ impl SettingsPresenter {
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
-    pub fn set_tts_voice_conversion(&self, enabled: bool) -> Result<(), String> {
+    pub fn set_tts_voice_conversion(
+        &self,
+        native: &super::NativeHubApi,
+        model: &SpeechModelReference,
+        enabled: bool,
+    ) -> Result<(), String> {
+        native.validate_tts_conversion(model, enabled)?;
         self.owner
-            .edit_checked::<SpeechSettings>(|speech| {
-                speech.tts_voice_conversion = enabled;
-                Ok(())
-            })
+            .edit_checked::<SpeechSettings>(|speech| speech.set_rvc_enabled(model, enabled))
             .map(|_| ())
             .map_err(|e| e.to_string())
     }

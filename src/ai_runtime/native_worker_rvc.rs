@@ -21,6 +21,8 @@ use crate::{
 pub(super) struct TtsExtensionContext {
     pub model: InstalledWorkerReference,
     pub voice: ResolvedRvcVoice,
+    pub source: crate::settings::SpeechModelReference,
+    pub voice_set: super::voice_set::VoiceSetReference,
 }
 
 pub(super) trait Wav2WavTtsExtension: Send + Sync {
@@ -83,6 +85,10 @@ impl RvcSession {
         &self.model == model && self.execution == execution
     }
 
+    pub fn uses_voice(&self, voice: &ResolvedRvcVoice) -> bool {
+        &self.voice == voice
+    }
+
     pub fn identity(&self) -> AiModelIdentity {
         AiModelIdentity {
             model_id: self.model.model_id.clone(),
@@ -111,12 +117,18 @@ impl RvcSession {
             self.worker.set_rvc_voice(&voice).await?;
             self.voice = voice;
         }
+        let input_rate = u32::from_le_bytes(input.bytes[24..28].try_into().unwrap());
+        let channels = u16::from_le_bytes(input.bytes[22..24].try_into().unwrap()) as usize;
+        let input_samples = (input.bytes.len() - 44) / (channels * 2);
         let result = self
             .worker
             .infer_wav(json!({}), "input", &input.bytes)
             .await?;
-        if result["sample_rate_hz"] != 40_000 {
-            return Err("Invalid RVC sample rate".into());
+        if result["sample_rate_hz"] != 40_000
+            || result["input_sample_rate_hz"] != input_rate
+            || result["input_samples"].as_u64() != Some(input_samples as u64)
+        {
+            return Err("Invalid RVC input/output sample metadata".into());
         }
         let wav = self.worker.read_output(&result["output"])?;
         if !valid_wav(&wav, 40_000)

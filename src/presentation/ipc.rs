@@ -136,6 +136,7 @@ pub(crate) enum PresenterAction {
         model: Option<crate::settings::InstalledWorkerReference>,
     },
     SpeechSetVoiceConversion {
+        model: crate::settings::SpeechModelReference,
         enabled: bool,
     },
     SpeechSaveTts {
@@ -790,9 +791,13 @@ impl PresenterProbe {
                     .await?;
                 json!({"action":"speech_select_rvc","model":model})
             }
-            SpeechSetVoiceConversion { enabled } => {
-                self.settings.set_tts_voice_conversion(enabled)?;
-                json!({"action":"speech_set_voice_conversion","enabled":enabled})
+            SpeechSetVoiceConversion { model, enabled } => {
+                self.settings.set_tts_voice_conversion(
+                    self.native.as_ref().ok_or("Native AI Hub unavailable")?,
+                    &model,
+                    enabled,
+                )?;
+                json!({"action":"speech_set_voice_conversion","model":model,"enabled":enabled})
             }
             SpeechSaveTts { mut preferences } => {
                 let current = self.settings.tts.preferences.get();

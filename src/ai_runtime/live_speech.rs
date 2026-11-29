@@ -344,6 +344,7 @@ pub(crate) async fn watch_speech_settings(
                 &stop
             ),
         );
+        runtime.native.reconcile_rvc().await;
         tokio::select! {
             biased;
             _ = stop.cancelled() => break,

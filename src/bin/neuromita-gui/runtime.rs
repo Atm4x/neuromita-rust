@@ -59,7 +59,7 @@ pub enum Command {
     ),
     SelectRvcModel(neuromita::settings::InstalledWorkerReference),
     SelectVoiceSet(neuromita::ai_runtime::voice_set::VoiceSetReference),
-    SetVoiceConversion(bool),
+    SetVoiceConversion(neuromita::settings::SpeechModelReference, bool),
     RefreshVoiceSets,
     ImportVoiceSet(PathBuf),
     ExportVoiceSet(neuromita::ai_runtime::voice_set::VoiceSetReference, PathBuf),
@@ -232,6 +232,7 @@ pub enum WorkerBrowserUpdate {
     WeightsRequested,
     ExecutionSaved(String, SavedWorkerExecution),
     KnowledgeSelected,
+    VoiceConversionSaved,
     Started(NativeModelSnapshot),
     Stopped,
 }
@@ -732,7 +733,7 @@ async fn observe(
             values.speech.asr_model.clone(),
             values.speech.voice_set.clone(),
             values.speech.rvc_model.clone(),
-            values.speech.tts_voice_conversion,
+            values.speech.tts_rvc_revisions.clone(),
             values.native_knowledge.clone(),
             values.native_workers.clone(),
             values.tensorrt.clone(),
@@ -949,8 +950,10 @@ async fn observe(
                     }
                     refresh_views = false;
                 },
-                Some(Command::SetVoiceConversion(enabled)) => {
-                    match administration.settings.set_tts_voice_conversion(enabled) { Ok(()) => publish(Update::AdminSaved), Err(error) => publish(Update::AdminError(error)) }
+                Some(Command::SetVoiceConversion(model, enabled)) => {
+                    let result = administration.settings.set_tts_voice_conversion(native_owner, &model, enabled).map(|_| WorkerBrowserUpdate::VoiceConversionSaved);
+                    publish(Update::WorkerBrowser(result));
+                    publish_indexed_catalog(native_owner, publish).await;
                 },
                 Some(Command::SelectKnowledgeModel(service, model)) => {
                     if worker_browser.is_empty() {

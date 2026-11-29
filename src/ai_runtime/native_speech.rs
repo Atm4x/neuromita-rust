@@ -348,7 +348,7 @@ impl TtsWorker for RustTtsWorker {
                         character: options.character,
                         voice_set: speech.voice_set.as_ref(),
                         rvc_model: speech.rvc_model.as_ref(),
-                        voice_conversion: speech.tts_voice_conversion,
+                        voice_conversion: speech.rvc_enabled_for(model),
                     },
                 )
                 .await
@@ -415,7 +415,9 @@ impl RoutedSpeechVoice {
             || current.values.speech.tts_model_options != speech.tts_model_options
             || current.values.speech.voice_set != speech.voice_set
             || current.values.speech.rvc_model != speech.rvc_model
-            || current.values.speech.tts_voice_conversion != speech.tts_voice_conversion
+            || speech.tts_model.as_ref().is_some_and(|model| {
+                current.values.speech.rvc_enabled_for(model) != speech.rvc_enabled_for(model)
+            })
         {
             return Err(VoiceError::Unavailable);
         }

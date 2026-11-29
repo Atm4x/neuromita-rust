@@ -300,7 +300,7 @@ async fn import_tensorrt(mcp: &mut McpClient) -> Value {
     imported["result"]["result"]["runtime"].clone()
 }
 
-async fn start_local_worker(
+async fn install_local_worker(
     mcp: &mut McpClient,
     native: &NativeHubApi,
     plan: &Value,
@@ -308,7 +308,7 @@ async fn start_local_worker(
     backend: &str,
     gpu_luid: Option<&str>,
     paths: BTreeMap<String, PathBuf>,
-) -> uuid::Uuid {
+) -> Value {
     let package_id = plan["package"]["package_id"].as_str().unwrap();
     let sha = plan["package"]["sha256"].as_str().unwrap();
     let model = model_id.unwrap_or_else(|| plan["models"][0]["model_id"].as_str().unwrap());
@@ -370,6 +370,20 @@ async fn start_local_worker(
     if let Some(luid) = gpu_luid {
         selector["gpu_luid"] = json!(luid);
     }
+    selector
+}
+
+async fn start_local_worker(
+    mcp: &mut McpClient,
+    native: &NativeHubApi,
+    plan: &Value,
+    model_id: Option<&str>,
+    backend: &str,
+    gpu_luid: Option<&str>,
+    paths: BTreeMap<String, PathBuf>,
+) -> uuid::Uuid {
+    let selector =
+        install_local_worker(mcp, native, plan, model_id, backend, gpu_luid, paths).await;
     let started = mcp.call("presenter_worker_model_start", selector).await;
     let worker = &started["result"]["result"];
     assert_eq!(worker["phase"], "Ready", "{started}");
@@ -400,7 +414,7 @@ async fn indexed_rvc_imports_weights_and_uses_selected_gpu_through_mcp() {
         .unwrap();
     let luid = adapter["luid"].as_str().unwrap();
     let native = app.ai_hub_native().unwrap();
-    let session_id = start_local_worker(
+    let rvc = install_local_worker(
         &mut mcp,
         &NativeHubApi::new(native.clone()),
         &plan,
@@ -408,35 +422,92 @@ async fn indexed_rvc_imports_weights_and_uses_selected_gpu_through_mcp() {
         &backend,
         Some(luid),
         [
-            ("--voice".into(), inputs.join("Models/MitaKind.pth")),
             ("--hubert".into(), inputs.join("hubert_base.pt")),
             ("--rmvpe".into(), inputs.join("rmvpe.pt")),
         ]
         .into(),
     )
     .await;
-    let result = native
-        .probe_indexed_worker(
-            session_id,
-            json!({}),
-            Some(("input", include_bytes!("../../assets/eval/ru-01.wav"))),
-        )
-        .await
+    mcp.call("presenter_worker_execution_save", json!({"package_id":"rvc-v2","archive_sha256":rvc["archive_sha256"],"model_id":rvc["model_id"],"backend":backend,"gpu_luid":luid})).await;
+    let installed = package_plan(&mut mcp, "rvc-v2").await;
+    let receipt = installed["service_installations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|receipt| receipt["model_id"] == rvc["model_id"])
         .unwrap();
-    assert_eq!(result["sample_rate_hz"], 40000, "{result}");
-    assert!(
-        result["output"]["size_bytes"].as_u64().unwrap() > 44,
-        "{result}"
-    );
-    println!(
-        "RVC: local weights imported; {backend}, adapter {}, generated 40 kHz WAV",
-        adapter["name"]
-    );
+    mcp.call("presenter_speech_settings",json!({"action":"select_rvc","rvc_model":{"model_id":receipt["model_id"],"revision":receipt["revision"]}})).await;
+    let archive = root.join("rvc-fixture.tar");
+    // The fixture explicitly maps the available checkpoint to the probe's character.
+    let created = mcp.call("presenter_speech_settings",json!({"action":"create_voice_set_archive","path":archive,"draft":{"id":"rvc-acceptance","version":"1","name":"RVC acceptance","locale":"ru","authors":["Test"],"license":"test","characters":[{"character":"Crazy","rvc_v2":{"checkpoint":inputs.join("Models/MitaKind.pth")}}]}})).await;
+    let identity = created["result"]["result"]["identity"].clone();
+    let imported = mcp
+        .call(
+            "presenter_speech_settings",
+            json!({"action":"import_voice_set","path":archive}),
+        )
+        .await;
+    wait_for_native_install(&mut mcp, &imported, Duration::from_secs(300)).await;
     mcp.call(
-        "presenter_worker_model_stop",
-        json!({"session_id":session_id}),
+        "presenter_speech_settings",
+        json!({"action":"select_voice_set","selection":identity}),
     )
     .await;
+    let silero = package_plan(&mut mcp, "silero-tts").await;
+    let sha = &silero["package"]["sha256"];
+    mcp.call(
+        "presenter_worker_package_install",
+        json!({"package_id":"silero-tts","archive_sha256":sha,"backend":"flex"}),
+    )
+    .await;
+    install_weights(
+        &mut mcp,
+        json!({"package_id":"silero-tts","archive_sha256":sha,"model_id":"v3_en"}),
+        Duration::from_secs(300),
+    )
+    .await;
+    mcp.call(
+        "presenter_worker_execution_save",
+        json!({"package_id":"silero-tts","archive_sha256":sha,"model_id":"v3_en","backend":"flex"}),
+    )
+    .await;
+    let installed = package_plan(&mut mcp, "silero-tts").await;
+    let receipt = installed["service_installations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|receipt| receipt["model_id"] == "v3_en")
+        .unwrap();
+    let mut tts = app.presenter().settings.tts.preferences.get();
+    tts.enabled = true;
+    tts.local_auto_load = true;
+    tts.backend = crate::settings::TtsBackend::Local;
+    app.presenter().settings.tts.preferences.set(tts).unwrap();
+    mcp.call("presenter_speech_settings",json!({"action":"select_model","service":"tts","model":{"model_id":"v3_en","implementation":"rust","revision":receipt["revision"]}})).await;
+    wait_for_service_model(&app, "v3_en", Duration::from_secs(180)).await;
+    let audio = native
+        .probe_routed_tts("Hello, world!", "en_0")
+        .await
+        .unwrap();
+    assert_eq!(
+        u32::from_le_bytes(audio.bytes[24..28].try_into().unwrap()),
+        40000
+    );
+    assert!(audio.bytes.len() > 44);
+    let ready = package_plan(&mut mcp, "rvc-v2").await;
+    assert!(
+        ready["service_installations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(
+                |receipt| receipt["model_id"] == rvc["model_id"] && receipt["worker_ready"] == true
+            )
+    );
+    println!(
+        "Silero + RVC: separate engine and voice resources, {backend}, adapter {}, generated 40 kHz WAV through production routing",
+        adapter["name"]
+    );
     app.shutdown().await.unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }

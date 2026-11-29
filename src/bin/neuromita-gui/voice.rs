@@ -249,8 +249,6 @@ pub fn bind(window: &AppWindow, dispatch: Rc<dyn Fn(Command)>) {
             }
         }
     });
-    let send = dispatch.clone();
-    ui.on_set_voice_conversion(move |enabled| send(Command::SetVoiceConversion(enabled)));
     let weak = window.as_weak();
     let send = dispatch.clone();
     ui.on_persist(move || {
@@ -495,7 +493,6 @@ pub fn render(window: &AppWindow, speech: &neuromita::settings::SpeechSettings) 
             .unwrap_or_default()
             .into(),
     );
-    ui.set_voice_conversion(speech.tts_voice_conversion);
     reconcile_voice_set(&ui);
     ui.set_local_language(settings.local_language.clone().into());
     ui.set_local_auto_load(settings.local_auto_load);
