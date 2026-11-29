@@ -26,6 +26,10 @@ export struct WorkerSpeechInstallationItem {
     service: string,
     revision: string,
     selectable: bool,
+    selected: bool,
+    worker-ready: bool,
+    weights-ready: bool,
+    diagnostic: string,
 }
 
 export struct WorkerModelItem {
@@ -238,11 +242,15 @@ export component WorkerModelPanel inherits Rectangle {
                         }
                         for receipt in model.speech-installations: HorizontalLayout {
                             spacing: 10px;
-                            Label { text: "Установлено · " + receipt.revision; color: Theme.muted; horizontal-stretch: 1; overflow: elide; }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                Label { text: (receipt.selected ? "Выбрана · " : "") + (receipt.worker-ready ? "Worker готов · " : receipt.weights-ready ? "Веса проверены · " : "Ресурсы недоступны · ") + receipt.revision; color: Theme.muted; overflow: elide; }
+                                if receipt.diagnostic != "": Label { text: receipt.diagnostic; color: Theme.warning; overflow: elide; }
+                            }
                             HubAction {
                                 caption: receipt.service == "tts" ? "Выбрать для озвучки" : receipt.service == "asr" ? "Выбрать для ASR" : receipt.service == "embedding" ? "Выбрать Embedding" : "Выбрать Reranker";
                                 compact: true;
-                                enabled: !root.busy && receipt.selectable;
+                                enabled: !root.busy && receipt.selectable && !receipt.selected;
                                 activated => { root.select-speech(receipt.service, model.id, receipt.revision); }
                             }
                         }

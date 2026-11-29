@@ -66,7 +66,6 @@ fn main() {
     }
     speech_manifests.push_str("];\n");
     std::fs::write(output.join("speech-plugin-manifests.rs"), speech_manifests).unwrap();
-    #[cfg(feature = "gui")]
     bundle_prompts(&root.join("Prompts"), &output);
     #[cfg(feature = "gui")]
     slint_build::compile_with_config(
@@ -77,7 +76,6 @@ fn main() {
     .expect("compile desktop interface");
 }
 
-#[cfg(feature = "gui")]
 fn bundle_prompts(root: &std::path::Path, output: &std::path::Path) {
     use std::fmt::Write;
 

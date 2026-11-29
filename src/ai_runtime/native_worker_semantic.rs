@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 
 use crate::knowledge::{
     embedding::{
@@ -12,37 +12,52 @@ use crate::knowledge::{
     reranking::{RerankFuture, RerankProvider},
 };
 
-use super::{native_worker_package::IndexedWorkerSession, service_workers::WorkerClaim};
+use super::{
+    native_model::NativeModelSnapshot,
+    native_worker_package::IndexedWorkerSession,
+    service_workers::{ServiceModel, WorkerClaim},
+};
 
 const MAX_BATCH: usize = 32;
 const EMBEDDING_PROTOCOL: &str = "local-transformers-v1";
 
 pub(super) struct IndexedSemanticWorker {
     worker: Mutex<Option<IndexedWorkerSession>>,
+    identity: ServiceModel,
+    observed: watch::Sender<Option<NativeModelSnapshot>>,
     _claim: WorkerClaim,
 }
 
 impl IndexedSemanticWorker {
-    pub fn new(worker: IndexedWorkerSession, claim: WorkerClaim) -> Self {
+    pub fn new(worker: IndexedWorkerSession, identity: ServiceModel, claim: WorkerClaim) -> Self {
         Self {
+            observed: watch::channel(Some(worker.snapshot())).0,
             worker: Mutex::new(Some(worker)),
+            identity,
             _claim: claim,
         }
     }
 
+    pub fn observed(&self) -> (&ServiceModel, Option<NativeModelSnapshot>) {
+        (&self.identity, self.observed.borrow().clone())
+    }
+
     async fn infer(&self, payload: Value) -> Result<Value, EmbeddingError> {
-        self.worker
-            .lock()
-            .await
+        let mut guard = self.worker.lock().await;
+        let worker = guard
             .as_mut()
-            .ok_or_else(|| EmbeddingError::Transport("semantic worker is stopped".into()))?
+            .ok_or_else(|| EmbeddingError::Transport("semantic worker is stopped".into()))?;
+        let result = worker
             .infer(payload)
             .await
-            .map_err(EmbeddingError::Transport)
+            .map_err(EmbeddingError::Transport);
+        self.observed.send_replace(Some(worker.snapshot()));
+        result
     }
 
     pub async fn stop(&self) -> Result<(), String> {
         if let Some(worker) = self.worker.lock().await.take() {
+            self.observed.send_replace(None);
             worker.stop().await.map_err(|error| error.to_string())?;
         }
         Ok(())

@@ -3,7 +3,7 @@ use std::rc::Rc;
 use super::runtime::Command;
 use super::{
     sandbox,
-    view::{AppWindow, LocalVoiceChoice, SettingsUi, VoiceUi},
+    view::{AppWindow, LocalModelChoice, SettingsUi, VoiceUi},
 };
 use neuromita::{
     ai_runtime::{
@@ -127,16 +127,14 @@ pub fn bind(window: &AppWindow, dispatch: Rc<dyn Fn(Command)>) {
     let ui = window.global::<VoiceUi>();
     let weak = window.as_weak();
     let send = dispatch.clone();
-    ui.on_select_local_model(move |label| {
+    ui.on_select_local_model(move |choice| {
         let Some(window) = weak.upgrade() else {
             return;
         };
         let ui = window.global::<VoiceUi>();
-        if let Some(choice) = ui
-            .get_local_choices()
-            .iter()
-            .find(|choice| choice.label == label)
-        {
+        if ui.get_local_choices().iter().any(|current| {
+            current.model_id == choice.model_id && current.revision == choice.revision
+        }) {
             send(Command::SelectSpeechModel(
                 AiService::Tts,
                 neuromita::settings::SpeechModelReference::rust(
@@ -423,6 +421,12 @@ fn reconcile_local_choice(ui: &VoiceUi) {
     );
     ui.set_local_status(if selected.is_some() {
         "Установлена · Rust".into()
+    } else if !ui.get_selected_model_id().is_empty() {
+        format!(
+            "Выбранная модель недоступна: {}. Проверьте ресурсы в AI Hub.",
+            ui.get_selected_model_id()
+        )
+        .into()
     } else if ui.get_local_choices().row_count() == 0 {
         "Нет установленных моделей. Установите модель в AI Hub.".into()
     } else {
@@ -433,13 +437,13 @@ fn reconcile_local_choice(ui: &VoiceUi) {
 pub fn installed_choices(
     catalog: &neuromita::ai_runtime::native_worker_package::IndexedCatalog,
     service: AiService,
-) -> ModelRc<LocalVoiceChoice> {
+) -> ModelRc<LocalModelChoice> {
     ModelRc::new(VecModel::from(
         neuromita::presentation::ai_hub_catalog::indexed_speech_choices(catalog, service)
             .into_iter()
             .filter_map(|choice| {
                 let revision = choice.identity.revision?;
-                Some(LocalVoiceChoice {
+                Some(LocalModelChoice {
                     label: format!(
                         "{} · {} · {}",
                         choice.title, choice.identity.model_id, revision
@@ -459,12 +463,6 @@ pub fn indexed_inventory(
 ) {
     let ui = window.global::<VoiceUi>();
     let choices = installed_choices(catalog, AiService::Tts);
-    ui.set_local_models(ModelRc::new(VecModel::from(
-        choices
-            .iter()
-            .map(|choice| choice.label)
-            .collect::<Vec<_>>(),
-    )));
     ui.set_local_choices(choices);
     reconcile_local_choice(&ui);
 }
@@ -490,9 +488,15 @@ pub fn preview(window: &AppWindow, mode: VoicePreviewMode) {
     ui.set_telegram_wait("12".into());
     ui.set_telegram_interval("2".into());
     ui.set_telegram_status("Telegram не подключён".into());
-    ui.set_local_models(ModelRc::new(VecModel::from(vec![
-        "Edge-TTS + RVC (CUDA)".into(),
-        "Edge-TTS".into(),
+    ui.set_local_choices(ModelRc::new(VecModel::from(vec![
+        LocalModelChoice {
+            label: "Edge-TTS + RVC (CUDA)".into(),
+            ..Default::default()
+        },
+        LocalModelChoice {
+            label: "Edge-TTS".into(),
+            ..Default::default()
+        },
     ])));
     ui.set_local_model("Edge-TTS + RVC (CUDA)".into());
     ui.set_local_languages(ModelRc::new(VecModel::from(vec!["ru".into(), "en".into()])));

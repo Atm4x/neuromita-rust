@@ -39,6 +39,8 @@ export struct HubModelIdentity {
 
 export struct HubModel {
     indexed-package: string,
+    indexed-selected: bool,
+    indexed-worker-ready: bool,
     dependency: string,
     id: string,
     category: string,
@@ -142,6 +144,7 @@ export component HubModelCard inherits Rectangle {
                 HubPill { caption: root.entry.implementation-label; accent: true; }
                 if root.entry.language != "": HubPill { caption: root.entry.language; }
                 if root.entry.size != "": HubPill { caption: root.entry.size; }
+                if root.entry.indexed-selected: HubPill { caption: "Выбрана"; }
             }
         }
 

@@ -615,7 +615,17 @@ pub fn worker_browser(window: &AppWindow, result: Result<WorkerBrowserUpdate, St
                                         }
                                         .into(),
                                         revision: receipt.revision.as_str().into(),
-                                        selectable: plan.readiness(model).selectable,
+                                        selectable: plan
+                                            .receipt_readiness(model, receipt)
+                                            .selectable,
+                                        selected: receipt.selected,
+                                        worker_ready: receipt.worker_ready,
+                                        weights_ready: receipt.weights_ready,
+                                        diagnostic: plan
+                                            .receipt_readiness(model, receipt)
+                                            .diagnostics
+                                            .join(" · ")
+                                            .into(),
                                     })
                                 })
                                 .collect::<Vec<_>>(),
@@ -786,8 +796,26 @@ fn model(entry: UnifiedHubEntry) -> HubModel {
             WorkerImplementation::Python => HubImplementation::Python,
             WorkerImplementation::Rust => HubImplementation::Rust,
         },
-        revision: entry.identity.revision.unwrap_or_default().into(),
-        indexed_package: entry.indexed_package.unwrap_or_default().into(),
+        revision: entry
+            .indexed_key
+            .as_ref()
+            .map(|key| key.archive_sha256.clone())
+            .or(entry.identity.revision)
+            .unwrap_or_default()
+            .into(),
+        indexed_package: entry
+            .indexed_key
+            .map(|key| key.package_id)
+            .unwrap_or_default()
+            .into(),
+        indexed_selected: entry
+            .indexed_readiness
+            .as_ref()
+            .is_some_and(|state| state.selected),
+        indexed_worker_ready: entry
+            .indexed_readiness
+            .as_ref()
+            .is_some_and(|state| state.worker_ready),
         dependency: entry.dependency.unwrap_or_default().into(),
         title: entry.title.into(),
         description: entry.description.into(),

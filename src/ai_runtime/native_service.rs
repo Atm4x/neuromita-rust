@@ -17,8 +17,8 @@ use crate::{
         KnowledgeRetrieval, embedding::EmbeddingError, semantic_memory::SemanticMemoryRetriever,
     },
     settings::{
-        InstalledWorkerReference, NativeKnowledgeSelection, NativeWorkerSettings, SettingsOwner,
-        TensorRtSettings, WorkerExecutionPreference,
+        AppSettings, InstalledWorkerReference, NativeKnowledgeSelection, NativeWorkerSettings,
+        SettingsOwner, TensorRtSettings, WorkerExecutionPreference,
     },
 };
 
@@ -36,7 +36,7 @@ use super::{
         NativeHttpsError, NativeHttpsOrigin, NativeHttpsPackageRequest, NativeHttpsPackageTransfer,
         NativeInstallPlan, NativeTransferPhase,
     },
-    native_model::{NativeBackend, NativeModelSnapshot},
+    native_model::{NativeBackend, NativeModelSnapshot, NativePhase},
     native_revisions::{NativeRevisionChoice, NativeRevisionOverview, NativeRevisionStore},
     native_speech::NativeSpeechKind,
     native_trust::{
@@ -45,8 +45,8 @@ use super::{
     native_vendor_release::{self, VendorReleaseCatalog},
     native_worker_installation::WorkerInstallation,
     native_worker_package::{
-        self, IndexedWorkerModel, IndexedWorkerSession, SavedWorkerExecution, WorkerPackage,
-        WorkerPackagePlan,
+        self, IndexedWorkerModel, IndexedWorkerSession, PackageMetadata, SavedWorkerExecution,
+        WorkerPackage, WorkerPackagePlan, WorkerPurpose,
     },
     native_worker_runtime::{self, CudaRuntimePlan, TensorRtRuntime, TensorRtRuntimeImport},
     native_worker_semantic::{
@@ -67,6 +67,43 @@ struct NativeState {
     claims: HashMap<NativeSpeechKind, WorkerClaim>,
     indexed_speech: HashMap<NativeSpeechKind, Arc<IndexedSpeechSession>>,
     indexed_semantic: HashMap<AiService, Arc<IndexedSemanticWorker>>,
+}
+
+struct CatalogObservation {
+    hardware: super::system_hardware::SystemHardware,
+    settings: Option<AppSettings>,
+    cuda_ready: bool,
+    nvrtc_ready: bool,
+    tensorrt: Option<TensorRtRuntime>,
+    ready: HashMap<AiService, AiModelIdentity>,
+}
+
+impl CatalogObservation {
+    fn populate_execution(&self, plan: &mut WorkerPackagePlan) {
+        plan.cuda_ready = self.cuda_ready;
+        plan.nvrtc_ready = self.nvrtc_ready;
+        if plan
+            .backends
+            .iter()
+            .any(|backend| backend.backend == NativeBackend::Trt)
+        {
+            plan.tensorrt.clone_from(&self.tensorrt);
+        }
+        if let Some(preferences) = self.settings.as_ref().and_then(|settings| {
+            settings
+                .native_workers
+                .for_package(&plan.package.package_id)
+        }) {
+            plan.saved_execution = plan
+                .models
+                .iter()
+                .filter_map(|model| {
+                    let choice = *preferences.get(&model.model_id)?;
+                    Some((model.model_id.clone(), plan.resolve_execution(choice)))
+                })
+                .collect();
+        }
+    }
 }
 
 struct PreparedIndexedWorker {
@@ -540,11 +577,9 @@ impl AiHubNativeService {
             .read()
             .map_err(|_| "Worker index lock poisoned")?
             .clone()?;
-        for package in WorkerInstallation::retained_packages(
-            &self.root.join("AIData/WorkerInstallations"),
-            &self.worker_package_root(),
-        )
-        .map_err(|error| error.to_string())?
+        for package in
+            WorkerInstallation::recorded_packages(&self.root.join("AIData/WorkerInstallations"))
+                .map_err(|error| error.to_string())?
         {
             if !packages.iter().any(|current| {
                 current.package_id == package.package_id
@@ -599,26 +634,85 @@ impl AiHubNativeService {
         self.root.join("AIData/WorkerPackages")
     }
 
+    async fn observe_catalog(&self) -> Result<CatalogObservation, String> {
+        let settings = self
+            .settings
+            .as_ref()
+            .map(|owner| owner.snapshot_all().map(|snapshot| snapshot.values.clone()))
+            .transpose()
+            .map_err(|error| error.to_string())?;
+        let hardware = tokio::task::spawn_blocking(super::system_hardware::SystemHardware::detect)
+            .await
+            .map_err(|error| error.to_string())?;
+        let runtime = self.root.join("AIData/WorkerRuntimes");
+        let cuda_ready = native_worker_runtime::cuda_arguments(&runtime).is_ok();
+        let nvrtc_ready = native_worker_runtime::nvrtc_arguments(&runtime).is_ok();
+        let tensorrt = settings
+            .as_ref()
+            .and_then(|settings| settings.tensorrt.0.clone())
+            .filter(|runtime_choice| runtime_choice.arguments(&runtime).is_ok());
+        let mut ready = HashMap::new();
+        let state = self.state.lock().await;
+        for (&kind, session) in &state.indexed_speech {
+            let observation = session.snapshot(kind);
+            if observation
+                .worker
+                .is_some_and(|worker| worker.phase == NativePhase::Ready)
+            {
+                let service = match kind {
+                    NativeSpeechKind::Tts => AiService::Tts,
+                    NativeSpeechKind::Asr => AiService::Asr,
+                };
+                let revision: String = observation
+                    .choice
+                    .manifest_sha256
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect();
+                ready.insert(
+                    service,
+                    AiModelIdentity {
+                        model_id: observation.choice.model_id,
+                        implementation: WorkerImplementation::Rust,
+                        revision: Some(revision),
+                    },
+                );
+            }
+        }
+        for (&service, session) in &state.indexed_semantic {
+            let (identity, observation) = session.observed();
+            if observation.is_some_and(|worker| worker.phase == NativePhase::Ready) {
+                ready.insert(service, identity.model.clone());
+            }
+        }
+        drop(state);
+        Ok(CatalogObservation {
+            hardware,
+            settings,
+            cuda_ready,
+            nvrtc_ready,
+            tensorrt,
+            ready,
+        })
+    }
+
     pub async fn indexed_catalog(
         &self,
     ) -> Result<super::native_worker_package::IndexedCatalog, String> {
-        let mut catalog = super::native_worker_package::IndexedCatalog::default();
+        let observed = self.observe_catalog().await?;
+        let mut catalog = super::native_worker_package::IndexedCatalog {
+            cuda_ready: observed.cuda_ready,
+            tensorrt_ready: observed.tensorrt.is_some(),
+            ..Default::default()
+        };
         for package in self.known_worker_packages()? {
-            match self.plan_for_package(package.clone()).await {
+            match self.plan_for_package(package.clone(), &observed).await {
                 Ok(plan) => catalog.packages.push(plan),
                 Err(error) => catalog
                     .issues
                     .push(super::native_worker_package::CatalogIssue { package, error }),
             }
         }
-        let runtime = self.root.join("AIData/WorkerRuntimes");
-        catalog.cuda_ready = native_worker_runtime::cuda_arguments(&runtime).is_ok();
-        catalog.tensorrt_ready = self
-            .settings
-            .as_ref()
-            .and_then(|owner| owner.snapshot_all().ok())
-            .and_then(|snapshot| snapshot.values.tensorrt.0.clone())
-            .is_some_and(|trt| trt.arguments(&runtime).is_ok());
         Ok(catalog)
     }
 
@@ -630,90 +724,89 @@ impl AiHubNativeService {
         let package = self
             .resolve_worker_package(package_id, archive_sha256)
             .await?;
-        self.plan_for_package(package).await
+        let observed = self.observe_catalog().await?;
+        self.plan_for_package(package, &observed).await
     }
 
-    async fn plan_for_package(&self, package: WorkerPackage) -> Result<WorkerPackagePlan, String> {
-        let package_id = package.package_id.clone();
+    async fn plan_for_package(
+        &self,
+        package: WorkerPackage,
+        observed: &CatalogObservation,
+    ) -> Result<WorkerPackagePlan, String> {
         let root = self.worker_package_root();
-        let hardware = tokio::task::spawn_blocking(super::system_hardware::SystemHardware::detect)
-            .await
-            .map_err(|error| error.to_string())?;
-        let mut plan = native_worker_package::catalog_plan(
+        let (mut plan, metadata) = native_worker_package::catalog_plan(
             &root,
             &self.root.join("AIData/WorkerMetadata"),
             package,
-            &hardware,
+            &observed.hardware,
             &self.stop,
         )
         .await
         .map_err(|error| error.to_string())?;
-        let runtime = self.root.join("AIData/WorkerRuntimes");
-        plan.cuda_ready = native_worker_runtime::cuda_arguments(&runtime).is_ok();
-        plan.nvrtc_ready = native_worker_runtime::nvrtc_arguments(&runtime).is_ok();
-        if let Some(settings) = &self.settings {
-            let snapshot = settings.snapshot_all().map_err(|error| error.to_string())?;
-            if plan
-                .backends
-                .iter()
-                .any(|backend| backend.backend == NativeBackend::Trt)
-            {
-                plan.tensorrt = snapshot.values.tensorrt.0.clone().filter(|runtime| {
-                    runtime
-                        .arguments(&self.root.join("AIData/WorkerRuntimes"))
-                        .is_ok()
-                });
-            }
-            if let Some(preferences) = snapshot.values.native_workers.for_package(&package_id) {
-                plan.saved_execution = plan
-                    .models
-                    .iter()
-                    .filter_map(|model| {
-                        let choice = *preferences.get(&model.model_id)?;
-                        Some((model.model_id.clone(), plan.resolve_execution(choice)))
-                    })
-                    .collect();
-            }
+        observed.populate_execution(&mut plan);
+        let receipts_root = self.root.join("AIData/WorkerInstallations");
+        let mut receipts = WorkerInstallation::services_for_package(&receipts_root, &plan.package)
+            .map_err(|error| error.to_string())?;
+        for receipt in &mut receipts {
+            receipt.selected = observed
+                .settings
+                .as_ref()
+                .is_some_and(|settings| receipt.is_selected(settings));
+            receipt.worker_ready = observed.ready.get(&receipt.service).is_some_and(|model| {
+                model.implementation == WorkerImplementation::Rust
+                    && model
+                        .revision
+                        .as_deref()
+                        .is_some_and(|revision| receipt.matches(&model.model_id, revision))
+            });
+            let result = match WorkerInstallation::read(&receipts_root, &receipt.revision) {
+                Ok(Some(record))
+                    if record.package == plan.package
+                        && record.request.model_id == receipt.model_id
+                        && record.service == Some(receipt.service) =>
+                {
+                    self.verify_receipt_model(&metadata, &record)
+                        .await
+                        .map(|_| ())
+                }
+                Ok(_) => Err("Installation receipt changed; refresh the catalog".into()),
+                Err(error) => Err(error.to_string()),
+            };
+            receipt.weights_ready = result.is_ok();
+            receipt.verification_error = result.err();
         }
-        if plan.package_verified {
-            plan.service_installations = WorkerInstallation::services_for_package(
-                &self.root.join("AIData/WorkerInstallations"),
-                &plan.package,
+        plan.service_installations = receipts;
+        Ok(plan)
+    }
+
+    async fn verify_receipt_model(
+        &self,
+        metadata: &PackageMetadata,
+        record: &WorkerInstallation,
+    ) -> Result<IndexedWorkerModel, String> {
+        let model = metadata
+            .installed_model(
+                &self.worker_package_root(),
+                &record.package,
+                &record.request,
             )
             .map_err(|error| error.to_string())?;
-            let mut ready = Vec::new();
-            for receipt in std::mem::take(&mut plan.service_installations) {
-                let Some(record) = WorkerInstallation::read(
-                    &self.root.join("AIData/WorkerInstallations"),
-                    &receipt.revision,
-                )
-                .map_err(|error| error.to_string())?
-                else {
-                    continue;
-                };
-                let Ok(model) = native_worker_package::installed_model(
-                    &root,
-                    &record.package,
-                    &record.request,
-                    &self.stop,
-                )
-                .await
-                else {
-                    continue;
-                };
-                let weights = self.root.join("AIData/WorkerModels");
-                if model
-                    .weights
-                    .directory(&weights)
-                    .and_then(|directory| model.weights.verify_installed(&directory))
-                    .is_ok()
-                {
-                    ready.push(receipt);
-                }
-            }
-            plan.service_installations = ready;
+        let purpose =
+            WorkerPurpose::from_declaration(&record.package.package_id, model.service.as_deref());
+        if purpose.and_then(WorkerPurpose::service) != record.service {
+            return Err("Installed receipt does not match the declared model service".into());
         }
-        Ok(plan)
+        let weights = self.root.join("AIData/WorkerModels");
+        tokio::task::spawn_blocking(move || {
+            model
+                .weights
+                .directory(&weights)
+                .and_then(|directory| model.weights.verify_installed(&directory))
+                .map_err(|error| error.to_string())?;
+            Ok(model)
+        })
+        .await
+        .map_err(|error| error.to_string())?
     }
 
     pub async fn save_worker_execution(
@@ -791,7 +884,14 @@ impl AiHubNativeService {
             })
             .map_err(|error| error.to_string())?;
         ensure_storage(&root)?;
-        match native_worker_package::install(&root, &package, backend, permit.cancellation()).await
+        match native_worker_package::install(
+            &root,
+            &self.root.join("AIData/WorkerMetadata"),
+            &package,
+            backend,
+            permit.cancellation(),
+        )
+        .await
         {
             Ok(reused) => {
                 permit.complete().map_err(|error| error.to_string())?;
@@ -1215,32 +1315,11 @@ impl AiHubNativeService {
             .revision
             .as_deref()
             .ok_or("Exact model revision required")?;
-        if self
-            .prepare_indexed_speech(kind, &model.model_id, revision)
-            .await?
-            .is_some()
-        {
-            return Ok(());
+        if model.implementation != WorkerImplementation::Rust {
+            return Err("Expected a Rust speech model".into());
         }
-        let digest =
-            super::native_registry::parse_sha256(revision).map_err(|error| error.to_string())?;
-        let state = self.state.lock().await;
-        let workflow = state
-            .workflow
-            .as_ref()
-            .ok_or("Native model is not installed")?;
-        let choice = workflow
-            .selected_choice(&model.model_id)
-            .map_err(|error| error.to_string())?;
-        if choice.manifest_sha256 != digest
-            || !workflow
-                .selected_speech_services(&model.model_id)
-                .map_err(|error| error.to_string())?
-                .contains(&kind)
-        {
-            return Err("Selected native revision does not provide this speech service".into());
-        }
-        Ok(())
+        self.validate_service_selection(kind, &model.model_id, revision)
+            .await
     }
 
     async fn prepare_indexed_speech(
@@ -1271,79 +1350,36 @@ impl AiHubNativeService {
                 "Reinstall the exact worker package in AI Hub before using this model".into(),
             );
         }
-        let settings = self
-            .settings
-            .as_ref()
-            .ok_or("Worker execution settings require a profile")?;
-        let snapshot = settings.snapshot_all().map_err(|error| error.to_string())?;
-        let choice = snapshot
-            .values
-            .native_workers
-            .for_package(&record.package.package_id)
-            .and_then(|models| models.get(&record.request.model_id))
-            .copied()
-            .ok_or("Save a backend and optional GPU for this model in AI Hub")?;
-        let hardware = tokio::task::spawn_blocking(super::system_hardware::SystemHardware::detect)
-            .await
-            .map_err(|error| error.to_string())?;
-        let plan = native_worker_package::catalog_plan(
+        let observed = self.observe_catalog().await?;
+        let (mut plan, metadata) = native_worker_package::catalog_plan(
             &packages,
             &packages,
             record.package.clone(),
-            &hardware,
+            &observed.hardware,
             &self.stop,
         )
         .await
         .map_err(|error| error.to_string())?;
-        let execution = plan.resolve_execution(choice);
-        let backend = plan
-            .backends
-            .iter()
-            .find(|backend| backend.backend == choice.backend)
-            .ok_or("Saved backend is not declared by the package")?;
-        if !execution.available || !backend.hardware_errors.is_empty() {
-            return Err("Saved backend or physical GPU is unavailable for this model".into());
-        }
+        observed.populate_execution(&mut plan);
         if !plan.package_verified {
             return Err("Installed worker package failed verification".into());
         }
-        let runtime = self.root.join("AIData/WorkerRuntimes");
-        if choice.backend == NativeBackend::Cuda {
-            native_worker_runtime::cuda_arguments(&runtime).map_err(|error| error.to_string())?;
-        } else if backend.needs_cuda_runtime {
-            native_worker_runtime::nvrtc_arguments(&runtime).map_err(|error| error.to_string())?;
+        let execution = plan
+            .saved_execution
+            .get(&record.request.model_id)
+            .cloned()
+            .ok_or("Save a backend and optional GPU for this model in AI Hub")?;
+        let (execution_configured, dependencies_ready) = plan.execution_facts(Some(&execution));
+        if !execution_configured {
+            return Err("Saved backend or physical GPU is unavailable for this model".into());
         }
-        if choice.backend == NativeBackend::Trt {
-            record.request.tensorrt =
-                Some(snapshot.values.tensorrt.0.clone().ok_or(
-                    "Import the exact TensorRT runtime in AI Hub before starting this model",
-                )?);
+        if !dependencies_ready {
+            return Err("Selected backend dependencies are unavailable".into());
         }
-        if let Some(tensorrt) = &record.request.tensorrt {
-            tensorrt
-                .arguments(&runtime)
-                .map_err(|error| error.to_string())?;
+        let model = self.verify_receipt_model(&metadata, &record).await?;
+        if execution.backend == NativeBackend::Trt {
+            record.request.tensorrt = plan.tensorrt;
         }
-        let model = native_worker_package::installed_model(
-            &packages,
-            &record.package,
-            &record.request,
-            &self.stop,
-        )
-        .await
-        .map_err(|error| error.to_string())?;
-        let purpose = native_worker_package::WorkerPurpose::from_declaration(
-            &record.package.package_id,
-            model.service.as_deref(),
-        );
-        if purpose.and_then(native_worker_package::WorkerPurpose::service) != record.service {
-            return Err("Installed receipt does not match the declared model service".into());
-        }
-        model
-            .weights
-            .directory(&self.root.join("AIData/WorkerModels"))
-            .and_then(|directory| model.weights.verify_installed(&directory))
-            .map_err(|error| error.to_string())?;
         Ok(PreparedIndexedWorker {
             model,
             request: record.request,
@@ -1431,9 +1467,9 @@ impl AiHubNativeService {
         })?
         .map_err(EmbeddingError::Transport)?;
         Ok((
-            model,
+            model.clone(),
             backend,
-            Arc::new(IndexedSemanticWorker::new(worker, claim)),
+            Arc::new(IndexedSemanticWorker::new(worker, model, claim)),
         ))
     }
 

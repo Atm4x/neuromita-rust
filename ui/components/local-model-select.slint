@@ -1,0 +1,43 @@
+import { SettingsTheme } from "../settings/theme.slint";
+import { SettingsText, SettingsGlyph } from "settings-kit.slint";
+import { ActionSurface } from "controls.slint";
+import { ScrollView } from "std-widgets.slint";
+
+export struct LocalModelChoice {
+    label: string,
+    model-id: string,
+    revision: string,
+}
+
+export component LocalModelSelect inherits Rectangle {
+    in property <[LocalModelChoice]> choices;
+    in property <string> selected;
+    in property <string> placeholder;
+    in property <bool> available: true;
+    callback chosen(LocalModelChoice);
+    height: 38px; min-width: 0px; preferred-width: 0px;
+    background: SettingsTheme.field;
+    border-color: SettingsTheme.field-border; border-width: 1px; border-radius: 9px;
+    HorizontalLayout {
+        padding-left: 11px; padding-right: 10px; spacing: 8px;
+        SettingsText { text: root.selected == "" ? root.placeholder : root.selected; min-width: 0px; horizontal-stretch: 1; color: root.selected == "" ? SettingsTheme.muted : SettingsTheme.text; overflow: elide; }
+        SettingsGlyph { text: "\u{f078}"; width: 14px; color: SettingsTheme.accent; font-size: 11px; }
+    }
+    TouchArea { enabled: root.available && root.choices.length > 0; mouse-cursor: pointer; clicked => { choices-popup.show(); } }
+    choices-popup := PopupWindow {
+        y: root.height + 3px; width: root.width; height: min(240px, root.choices.length * 36px + 8px);
+        close-policy: close-on-click-outside;
+        Rectangle { width: 100%; height: 100%; background: SettingsTheme.popup; border-color: SettingsTheme.border; border-width: 1px; border-radius: 9px;
+            ScrollView {
+                width: 100%; height: 100%; content-width: self.visible-width;
+                VerticalLayout { padding: 4px; spacing: 2px; alignment: start;
+                    for choice in root.choices: ActionSurface { label: choice.label; height: 32px; border-radius: 6px;
+                        background: self.hovered ? SettingsTheme.button-hover : transparent;
+                        HorizontalLayout { padding-left: 10px; SettingsText { text: choice.label; overflow: elide; min-width: 0px; } }
+                        activated => { root.chosen(choice); choices-popup.close(); }
+                    }
+                }
+            }
+        }
+    }
+}

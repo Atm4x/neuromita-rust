@@ -14,11 +14,55 @@ use super::{
 
 const MAX_RECEIPT_BYTES: usize = 32 * 1024;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct InstalledServiceWorker {
     pub model_id: String,
     pub revision: String,
     pub service: AiService,
+    pub weights_ready: bool,
+    pub selected: bool,
+    pub worker_ready: bool,
+    pub verification_error: Option<String>,
+}
+
+impl InstalledServiceWorker {
+    pub(super) fn matches(&self, model_id: &str, revision: &str) -> bool {
+        self.model_id == model_id && self.revision == revision
+    }
+
+    pub(super) fn is_selected(&self, settings: &crate::settings::AppSettings) -> bool {
+        use super::model_identity::WorkerImplementation;
+        match self.service {
+            AiService::Tts | AiService::Asr => {
+                settings
+                    .speech
+                    .model_for(self.service)
+                    .is_some_and(|model| {
+                        model.implementation == WorkerImplementation::Rust
+                            && model
+                                .revision
+                                .as_deref()
+                                .is_some_and(|revision| self.matches(&model.model_id, revision))
+                    })
+            }
+            AiService::Embedding => settings
+                .native_knowledge
+                .0
+                .as_ref()
+                .is_some_and(|selection| {
+                    self.matches(&selection.embedding.model_id, &selection.embedding.revision)
+                }),
+            AiService::Reranker => settings
+                .native_knowledge
+                .0
+                .as_ref()
+                .and_then(|selection| selection.reranker.as_ref())
+                .is_some_and(|selection| {
+                    self.matches(&selection.model.model_id, &selection.model.revision)
+                }),
+            AiService::Beats => false,
+        }
+    }
 }
 
 /// Installed model input pins. Origins used to import external weights are never retained.
@@ -40,10 +84,7 @@ impl WorkerInstallation {
         }
     }
 
-    pub fn retained_packages(
-        root: &Path,
-        packages_root: &Path,
-    ) -> Result<Vec<WorkerPackage>, NativeHttpsError> {
+    pub fn recorded_packages(root: &Path) -> Result<Vec<WorkerPackage>, NativeHttpsError> {
         if !root.try_exists()? {
             return Ok(Vec::new());
         }
@@ -58,10 +99,7 @@ impl WorkerInstallation {
             let Ok(Some(record)) = Self::read(root, revision) else {
                 continue;
             };
-            if record.package.package_id != "dettato"
-                && record.package.has_retained_archive(packages_root)
-                && !result.contains(&record.package)
-            {
+            if record.package.package_id != "dettato" && !result.contains(&record.package) {
                 result.push(record.package);
             }
         }
@@ -98,6 +136,10 @@ impl WorkerInstallation {
                     model_id: record.request.model_id,
                     revision: revision.into(),
                     service,
+                    weights_ready: false,
+                    selected: false,
+                    worker_ready: false,
+                    verification_error: None,
                 });
             }
         }
@@ -203,4 +245,84 @@ fn revision(bytes: &[u8]) -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::{AppSettings, SpeechModelReference};
+
+    #[test]
+    fn selection_is_exact_and_rust_only() {
+        let revision = "a".repeat(64);
+        let receipt = InstalledServiceWorker {
+            model_id: "same".into(),
+            revision: revision.clone(),
+            service: AiService::Asr,
+            weights_ready: true,
+            selected: false,
+            worker_ready: false,
+            verification_error: None,
+        };
+        let mut settings = AppSettings::initial_profile();
+        settings
+            .speech
+            .select_model(AiService::Asr, Some(SpeechModelReference::python("same")))
+            .unwrap();
+        assert!(!receipt.is_selected(&settings));
+        settings
+            .speech
+            .select_model(
+                AiService::Asr,
+                Some(SpeechModelReference::rust("same", "b".repeat(64))),
+            )
+            .unwrap();
+        assert!(!receipt.is_selected(&settings));
+        settings
+            .speech
+            .select_model(
+                AiService::Asr,
+                Some(SpeechModelReference::rust("same", &revision)),
+            )
+            .unwrap();
+        assert!(receipt.is_selected(&settings));
+    }
+
+    #[tokio::test]
+    async fn historical_receipt_survives_absent_archive() {
+        let root =
+            std::env::temp_dir().join(format!("native-receipt-fixture-{}", uuid::Uuid::new_v4()));
+        let package = super::super::native_worker_package::bundled_index()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.package_id == "silero-tts")
+            .unwrap();
+        let record = WorkerInstallation::new(
+            package.clone(),
+            WorkerModelRequest {
+                package_id: package.package_id.clone(),
+                archive_sha256: package.archive.sha256.clone(),
+                model_id: "fixture".into(),
+                local_artifacts: Default::default(),
+                tensorrt: None,
+            },
+            Some("tts"),
+        );
+        fs::create_dir(&root).unwrap();
+        record
+            .publish(&root, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            WorkerInstallation::recorded_packages(&root).unwrap(),
+            vec![package.clone()]
+        );
+        assert_eq!(
+            WorkerInstallation::services_for_package(&root, &package)
+                .unwrap()
+                .len(),
+            1
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
 }

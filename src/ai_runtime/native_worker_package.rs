@@ -67,7 +67,7 @@ struct Index {
     packages: Vec<WorkerPackage>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExternalRuntime {
     backends: Vec<NativeBackend>,
     backend_path: String,
@@ -269,7 +269,7 @@ pub enum WorkerMetadataOrigin {
     SuppliedManifest,
 }
 
-struct PackageMetadata {
+pub(super) struct PackageMetadata {
     manifest_path: &'static str,
     manifest_bytes: Vec<u8>,
     manifest: WorkerManifest,
@@ -341,9 +341,18 @@ async fn read_catalog_metadata(
             .map_err(|_| NativeHttpsError::InstallerTask)??;
         return read_archive_metadata(&archive, package, stop).await;
     }
-    let directory = metadata_root
-        .join(&package.package_id)
-        .join(&package.archive.sha256);
+    read_supplied_metadata(metadata_root, package)
+}
+
+fn supplied_metadata_directory(root: &Path, package: &WorkerPackage) -> PathBuf {
+    root.join(&package.package_id).join(&package.archive.sha256)
+}
+
+fn read_supplied_metadata(
+    metadata_root: &Path,
+    package: &WorkerPackage,
+) -> Result<PackageMetadata, NativeHttpsError> {
+    let directory = supplied_metadata_directory(metadata_root, package);
     let manifest_path = manifest_path(package);
     let manifest_bytes = read_metadata_file(&directory, manifest_path)?;
     let manifest = parse_manifest(&manifest_bytes, package)?;
@@ -392,6 +401,7 @@ pub struct WorkerPackagePlan {
     pub service_installations: Vec<super::native_worker_installation::InstalledServiceWorker>,
     pub metadata_origin: WorkerMetadataOrigin,
     pub package_verified: bool,
+    pub host_supported: bool,
     pub cuda_ready: bool,
     pub nvrtc_ready: bool,
     pub tensorrt: Option<super::native_worker_runtime::TensorRtRuntime>,
@@ -412,15 +422,14 @@ pub struct IndexedModelReadiness {
     pub execution_configured: bool,
     pub dependencies_ready: bool,
     pub selectable: bool,
+    pub selected: bool,
+    pub worker_ready: bool,
     pub diagnostics: Vec<String>,
 }
 
 impl WorkerPackagePlan {
-    pub fn readiness(&self, model: &WorkerModel) -> IndexedModelReadiness {
-        let purpose =
-            WorkerPurpose::from_declaration(&self.package.package_id, model.service.as_deref());
-        let service = purpose.and_then(WorkerPurpose::service);
-        let supported = matches!(
+    fn supports_selection(service: Option<super::AiService>) -> bool {
+        matches!(
             service,
             Some(
                 super::AiService::Tts
@@ -428,22 +437,18 @@ impl WorkerPackagePlan {
                     | super::AiService::Embedding
                     | super::AiService::Reranker
             )
-        );
-        let weights_ready = self
-            .service_installations
-            .iter()
-            .any(|receipt| receipt.model_id == model.model_id && Some(receipt.service) == service);
-        let backend = self
-            .saved_execution
-            .get(&model.model_id)
-            .filter(|choice| choice.available)
-            .and_then(|choice| {
-                self.backends
-                    .iter()
-                    .find(|backend| backend.backend == choice.backend)
-            });
-        let execution_configured =
-            backend.is_some_and(|backend| backend.hardware_errors.is_empty());
+        )
+    }
+
+    pub(super) fn execution_facts(&self, choice: Option<&SavedWorkerExecution>) -> (bool, bool) {
+        let backend = choice.and_then(|choice| {
+            self.backends
+                .iter()
+                .find(|backend| backend.backend == choice.backend)
+        });
+        let execution_configured = self.host_supported
+            && choice.is_some_and(|choice| choice.available)
+            && backend.is_some_and(|backend| backend.hardware_errors.is_empty());
         let dependencies_ready = backend.is_some_and(|backend| {
             (!backend.needs_cuda_runtime
                 || if backend.backend == NativeBackend::Cuda {
@@ -453,8 +458,46 @@ impl WorkerPackagePlan {
                 })
                 && (backend.backend != NativeBackend::Trt || self.tensorrt.is_some())
         });
+        (execution_configured, dependencies_ready)
+    }
+
+    pub fn receipt_readiness(
+        &self,
+        model: &WorkerModel,
+        receipt: &super::native_worker_installation::InstalledServiceWorker,
+    ) -> IndexedModelReadiness {
+        self.readiness_for(model, Some(receipt))
+    }
+
+    pub fn readiness(&self, model: &WorkerModel) -> IndexedModelReadiness {
+        self.readiness_for(model, None)
+    }
+
+    fn readiness_for(
+        &self,
+        model: &WorkerModel,
+        exact: Option<&super::native_worker_installation::InstalledServiceWorker>,
+    ) -> IndexedModelReadiness {
+        let purpose =
+            WorkerPurpose::from_declaration(&self.package.package_id, model.service.as_deref());
+        let service = purpose.and_then(WorkerPurpose::service);
+        let receipts = self.service_installations.iter().filter(|receipt| {
+            receipt.model_id == model.model_id
+                && Some(receipt.service) == service
+                && exact.is_none_or(|exact| {
+                    exact.revision == receipt.revision
+                        && exact.service == receipt.service
+                        && exact.model_id == receipt.model_id
+                })
+        });
+        let weights_ready = receipts.clone().any(|receipt| receipt.weights_ready);
+        let selected = receipts.clone().any(|receipt| receipt.selected);
+        let worker_ready = receipts.clone().any(|receipt| receipt.worker_ready);
+        let (execution_configured, dependencies_ready) =
+            self.execution_facts(self.saved_execution.get(&model.model_id));
         let available = purpose.is_some();
         let package_installed = self.package_verified;
+        let supported = Self::supports_selection(service);
         let selectable = supported
             && package_installed
             && weights_ready
@@ -470,7 +513,10 @@ impl WorkerPackagePlan {
         if !weights_ready {
             diagnostics.push("No verified installation receipt for this service".into());
         }
-        if !execution_configured {
+        if !self.host_supported {
+            diagnostics
+                .push("Published worker package targets Windows x86_64, not this host".into());
+        } else if !execution_configured {
             diagnostics.push("Saved backend or physical GPU is unavailable".into());
         }
         if !dependencies_ready {
@@ -479,6 +525,11 @@ impl WorkerPackagePlan {
         if !supported {
             diagnostics.push("No selectable production service adapter".into());
         }
+        for receipt in receipts {
+            if let Some(error) = &receipt.verification_error {
+                diagnostics.push(format!("{}: {error}", receipt.revision));
+            }
+        }
         IndexedModelReadiness {
             available,
             package_installed,
@@ -486,6 +537,8 @@ impl WorkerPackagePlan {
             execution_configured,
             dependencies_ready,
             selectable,
+            selected,
+            worker_ready,
             diagnostics,
         }
     }
@@ -659,6 +712,14 @@ fn parse_manifest(
 
 fn package_backends(manifest: &WorkerManifest) -> Result<Vec<NativeBackend>, NativeHttpsError> {
     if !manifest.backends.is_empty() {
+        let mut unique = HashSet::new();
+        if manifest
+            .backends
+            .iter()
+            .any(|backend| !unique.insert(backend.as_str()))
+        {
+            return Err(NativeHttpsError::Invalid("duplicate worker backend"));
+        }
         return Ok(manifest.backends.clone());
     }
     let variants = match &manifest.execution_variants {
@@ -1145,22 +1206,6 @@ fn model_arguments(plan: &WorkerWeightsPlan) -> Result<Vec<OsString>, &'static s
     Ok(plan.launch_arguments.iter().map(OsString::from).collect())
 }
 
-pub(super) async fn model(
-    root: &Path,
-    package: &WorkerPackage,
-    request: &WorkerModelRequest,
-    stop: &CancellationToken,
-) -> Result<IndexedWorkerModel, NativeHttpsError> {
-    let staged = prepare(root, package, stop).await?;
-    project_model(
-        root,
-        package,
-        request,
-        &staged.manifest,
-        staged.model_plan.as_deref(),
-    )
-}
-
 pub(super) async fn installed_model(
     root: &Path,
     package: &WorkerPackage,
@@ -1171,13 +1216,27 @@ pub(super) async fn installed_model(
         return Err(NativeHttpsError::Invalid("worker archive not installed"));
     }
     let metadata = read_catalog_metadata(root, root, package, stop).await?;
-    project_model(
-        root,
-        package,
-        request,
-        &metadata.manifest,
-        metadata.model_plan.as_deref(),
-    )
+    metadata.installed_model(root, package, request)
+}
+
+impl PackageMetadata {
+    pub(super) fn installed_model(
+        &self,
+        root: &Path,
+        package: &WorkerPackage,
+        request: &WorkerModelRequest,
+    ) -> Result<IndexedWorkerModel, NativeHttpsError> {
+        if self.origin != WorkerMetadataOrigin::VerifiedArchive {
+            return Err(NativeHttpsError::Invalid("worker archive not verified"));
+        }
+        project_model(
+            root,
+            package,
+            request,
+            &self.manifest,
+            self.model_plan.as_deref(),
+        )
+    }
 }
 
 fn project_model(
@@ -1385,36 +1444,18 @@ async fn prepare(
     })
 }
 
-pub(super) async fn plan(
-    root: &Path,
-    package: WorkerPackage,
-    stop: &CancellationToken,
-) -> Result<WorkerPackagePlan, NativeHttpsError> {
-    let staged = prepare(root, &package, stop).await?;
-    let hardware = tokio::task::spawn_blocking(SystemHardware::detect)
-        .await
-        .map_err(|_| NativeHttpsError::InstallerTask)?;
-    project_plan(
-        package,
-        staged.manifest,
-        staged.model_plan,
-        WorkerMetadataOrigin::VerifiedArchive,
-        &hardware,
-    )
-}
-
 pub(super) async fn catalog_plan(
     root: &Path,
     metadata_root: &Path,
     package: WorkerPackage,
     hardware: &SystemHardware,
     stop: &CancellationToken,
-) -> Result<WorkerPackagePlan, NativeHttpsError> {
+) -> Result<(WorkerPackagePlan, PackageMetadata), NativeHttpsError> {
     let metadata = read_catalog_metadata(root, metadata_root, &package, stop).await?;
     let mut plan = project_plan(
         package,
-        metadata.manifest,
-        metadata.model_plan,
+        &metadata.manifest,
+        metadata.model_plan.as_deref(),
         metadata.origin,
         hardware,
     )?;
@@ -1432,17 +1473,17 @@ pub(super) async fn catalog_plan(
         .await
         .map_err(|_| NativeHttpsError::InstallerTask)?;
     }
-    Ok(plan)
+    Ok((plan, metadata))
 }
 
 fn project_plan(
     package: WorkerPackage,
-    manifest: WorkerManifest,
-    model_plan: Option<Vec<u8>>,
+    manifest: &WorkerManifest,
+    model_plan: Option<&[u8]>,
     origin: WorkerMetadataOrigin,
     hardware: &SystemHardware,
 ) -> Result<WorkerPackagePlan, NativeHttpsError> {
-    let backends = package_backends(&manifest)?
+    let backends = package_backends(manifest)?
         .into_iter()
         .map(|backend| {
             backend_view(
@@ -1453,12 +1494,9 @@ fn project_plan(
             )
         })
         .collect();
-    let parsed = model_plan
-        .as_deref()
-        .map(serde_json::from_slice)
-        .transpose()?;
+    let parsed = model_plan.map(serde_json::from_slice).transpose()?;
     let m = manifest;
-    let voice_converter = rvc_model(&m);
+    let voice_converter = rvc_model(m);
     let mut ids = HashSet::new();
     for model in m
         .models
@@ -1483,17 +1521,17 @@ fn project_plan(
     Ok(WorkerPackagePlan {
         url: asset_url(TAG, &package.archive.path),
         package,
-        executable: m.executable,
-        bundled_runtime: m.runtime_files,
-        external_runtime: m.native_runtime,
-        backend_arguments: m.backend_arguments,
-        required_launch_arguments: m.required_launch_arguments,
-        external_files: m.external_files,
+        executable: m.executable.clone(),
+        bundled_runtime: m.runtime_files.clone(),
+        external_runtime: m.native_runtime.clone(),
+        backend_arguments: m.backend_arguments.clone(),
+        required_launch_arguments: m.required_launch_arguments.clone(),
+        external_files: m.external_files.clone(),
         models: m
             .models
-            .into_iter()
+            .iter()
             .filter_map(|entry| match entry {
-                ModelEntry::Model(model) => Some(model),
+                ModelEntry::Model(model) => Some(model.clone()),
                 ModelEntry::Diagnostic(line) => {
                     tracing::debug!(%line, "worker package model list contained CI output");
                     None
@@ -1507,6 +1545,7 @@ fn project_plan(
         service_installations: Vec::new(),
         metadata_origin: origin,
         package_verified: false,
+        host_supported: supported(),
         cuda_ready: false,
         nvrtc_ready: false,
         tensorrt: None,
@@ -1515,11 +1554,27 @@ fn project_plan(
 
 pub(super) async fn install(
     root: &Path,
+    metadata_root: &Path,
     package: &WorkerPackage,
     backend: Option<NativeBackend>,
     stop: &CancellationToken,
 ) -> Result<bool, NativeHttpsError> {
+    let supplied = if !package.has_retained_archive(root)
+        && supplied_metadata_directory(metadata_root, package)
+            .join(manifest_path(package))
+            .try_exists()?
+    {
+        Some(read_supplied_metadata(metadata_root, package)?)
+    } else {
+        None
+    };
     let staged = prepare(root, package, stop).await?;
+    if let Some(supplied) = supplied
+        && (supplied.manifest_bytes != staged.manifest_bytes
+            || supplied.model_plan != staged.model_plan)
+    {
+        return Err(NativeHttpsError::Integrity);
+    }
     let backends = package_backends(&staged.manifest)?;
     if backend.is_some_and(|backend| !backends.contains(&backend)) {
         return Err(NativeHttpsError::Invalid(
@@ -1597,6 +1652,139 @@ pub(super) fn installed(root: &Path, package: &WorkerPackage) -> bool {
 mod tests {
     use super::*;
     use crate::ai_runtime::system_hardware::{CudaDevice, SystemAdapter};
+
+    fn synthetic_plan(family: &str, backend: NativeBackend, service: &str) -> WorkerPackagePlan {
+        let package = bundled_index()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.package_id == family)
+            .unwrap();
+        let manifest = parse_manifest(&serde_json::to_vec(&json!({
+            "schema_version":1,"worker_protocol":1,"package_id":package.package_id,
+            "package_version":package.package_version,"source_revision":package.source_revision,
+            "os":"windows","arch":"x86_64","executable":{"path":"fixture.exe","size_bytes":1,"sha256":"a".repeat(64)},
+            "backends":[backend],"models":[{"model_id":"fixture","display_name":"Fixture","service":service}]
+        })).unwrap(), &package).unwrap();
+        let hardware = SystemHardware {
+            adapters: vec![],
+            errors: vec![],
+        };
+        let mut plan = project_plan(
+            package,
+            &manifest,
+            None,
+            WorkerMetadataOrigin::VerifiedArchive,
+            &hardware,
+        )
+        .unwrap();
+        plan.host_supported = true;
+        plan.package_verified = true;
+        plan.saved_execution.insert(
+            "fixture".into(),
+            SavedWorkerExecution {
+                backend,
+                gpu_luid: None,
+                available: true,
+            },
+        );
+        plan
+    }
+
+    fn receipt(
+        revision: &str,
+        service: super::super::AiService,
+        weights_ready: bool,
+    ) -> super::super::native_worker_installation::InstalledServiceWorker {
+        super::super::native_worker_installation::InstalledServiceWorker {
+            model_id: "fixture".into(),
+            revision: revision.into(),
+            service,
+            weights_ready,
+            selected: false,
+            worker_ready: false,
+            verification_error: (!weights_ready).then(|| "fixture weights missing".into()),
+        }
+    }
+
+    #[test]
+    fn receipt_readiness_never_borrows_weights_from_another_installation() {
+        use crate::{
+            ai_runtime::AiService,
+            presentation::ai_hub_catalog::{UnifiedHubCatalog, indexed_speech_choices},
+        };
+        let mut plan = synthetic_plan("silero-tts", NativeBackend::Cpu, "tts");
+        let healthy = "b".repeat(64);
+        let missing = "c".repeat(64);
+        let mut failed = receipt(&missing, AiService::Tts, false);
+        failed.selected = true;
+        let mut verified = receipt(&healthy, AiService::Tts, true);
+        verified.worker_ready = true;
+        plan.service_installations = vec![failed, verified];
+        let model = &plan.models[0];
+        assert!(plan.readiness(model).selectable);
+        assert!(
+            !plan
+                .receipt_readiness(model, &plan.service_installations[0])
+                .selectable
+        );
+        assert!(
+            plan.receipt_readiness(model, &plan.service_installations[0])
+                .selected
+        );
+        assert!(
+            !plan
+                .receipt_readiness(model, &plan.service_installations[0])
+                .worker_ready
+        );
+        assert!(
+            plan.receipt_readiness(model, &plan.service_installations[1])
+                .worker_ready
+        );
+        let archive = plan.package.archive.sha256.clone();
+        let indexed = IndexedCatalog {
+            packages: vec![plan],
+            ..Default::default()
+        };
+        let choices = indexed_speech_choices(&indexed, AiService::Tts);
+        assert_eq!(choices.len(), 1);
+        assert_eq!(
+            choices[0].identity.revision.as_deref(),
+            Some(healthy.as_str())
+        );
+        let catalog = UnifiedHubCatalog::from_indexed(&indexed);
+        let entry = catalog
+            .entries
+            .iter()
+            .find(|entry| entry.service == "tts")
+            .unwrap();
+        assert!(entry.identity.revision.is_none());
+        assert_eq!(entry.indexed_key.as_ref().unwrap().archive_sha256, archive);
+        assert_eq!(entry.installations.len(), 2);
+        assert_eq!(entry.installations[0].model.revision, missing);
+        assert!(!entry.installations[0].readiness.selectable);
+        assert_eq!(entry.installations[1].model.revision, healthy);
+        assert!(entry.installations[1].readiness.selectable);
+    }
+
+    #[test]
+    fn readiness_keeps_resources_execution_dependencies_and_host_independent() {
+        use crate::ai_runtime::AiService;
+        let mut plan = synthetic_plan("fish-speech-1.5", NativeBackend::Cuda, "tts");
+        plan.service_installations
+            .push(receipt(&"b".repeat(64), AiService::Tts, true));
+        assert!(plan.readiness(&plan.models[0]).weights_ready);
+        assert!(!plan.readiness(&plan.models[0]).dependencies_ready);
+        assert!(!plan.readiness(&plan.models[0]).selectable);
+        plan.cuda_ready = true;
+        assert!(plan.readiness(&plan.models[0]).selectable);
+        plan.package_verified = false;
+        assert!(plan.readiness(&plan.models[0]).weights_ready);
+        assert!(!plan.readiness(&plan.models[0]).selectable);
+        plan.package_verified = true;
+        plan.host_supported = false;
+        assert!(!plan.readiness(&plan.models[0]).execution_configured);
+        assert!(!plan.readiness(&plan.models[0]).selectable);
+    }
 
     #[test]
     fn clean_profile_exposes_pending_packages_without_inventing_models() {

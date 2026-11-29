@@ -459,7 +459,7 @@ export component AiHubPage inherits Rectangle {
                             if root.matches(model): HubModelCard {
                                 horizontal-stretch: 1;
                                 entry: model;
-                                inference-ready: (model.implementation == HubImplementation.python && model.category == "tts" && root.loaded-tts-id != "" && model.id == root.loaded-tts-id)
+                                inference-ready: model.indexed-worker-ready || (model.implementation == HubImplementation.python && model.category == "tts" && root.loaded-tts-id != "" && model.id == root.loaded-tts-id)
                                     || (model.implementation == HubImplementation.python && model.category == "asr" && root.loaded-asr-id != "" && model.id == root.loaded-asr-id);
                                 open-settings => { root.open-details(index); }
                             }

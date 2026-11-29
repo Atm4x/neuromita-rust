@@ -181,7 +181,7 @@ pub fn indexed_speech_choices(
             else {
                 continue;
             };
-            if !plan.readiness(model).selectable {
+            if !plan.receipt_readiness(model, receipt).selectable {
                 continue;
             }
             choices.push(InstalledSpeechChoice {
@@ -215,9 +215,25 @@ pub struct UnifiedHubEntry {
     pub title: String,
     pub description: String,
     pub state: SpeechHubResourceState,
-    pub indexed_package: Option<String>,
+    pub indexed_key: Option<PublishedIndexedModelKey>,
     pub indexed_readiness: Option<crate::ai_runtime::native_worker_package::IndexedModelReadiness>,
+    pub installations: Vec<IndexedInstallationView>,
     pub dependency: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PublishedIndexedModelKey {
+    pub package_id: String,
+    pub archive_sha256: String,
+    pub model_id: String,
+    pub purpose: crate::ai_runtime::native_worker_package::WorkerPurpose,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct IndexedInstallationView {
+    pub model: crate::settings::InstalledWorkerReference,
+    pub service: AiService,
+    pub readiness: crate::ai_runtime::native_worker_package::IndexedModelReadiness,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -280,7 +296,7 @@ impl UnifiedHubCatalog {
                     identity: AiModelIdentity {
                         model_id: model.model_id.clone(),
                         implementation: WorkerImplementation::Rust,
-                        revision: Some(plan.package.archive.sha256.clone()),
+                        revision: None,
                     },
                     title: model
                         .display_name
@@ -298,14 +314,34 @@ impl UnifiedHubCatalog {
                             "Доступна установка"
                         }
                     ),
-                    state: if weights_ready {
-                        SpeechHubResourceState::PackageAndAssets
-                    } else if plan.package_verified {
-                        SpeechHubResourceState::PackageOnly
-                    } else {
-                        SpeechHubResourceState::Discovered
+                    state: match (plan.package_verified, weights_ready) {
+                        (true, true) => SpeechHubResourceState::PackageAndAssets,
+                        (true, false) => SpeechHubResourceState::PackageOnly,
+                        (false, true) => SpeechHubResourceState::AssetsOnly,
+                        (false, false) => SpeechHubResourceState::Discovered,
                     },
-                    indexed_package: Some(plan.package.package_id.clone()),
+                    indexed_key: Some(PublishedIndexedModelKey {
+                        package_id: plan.package.package_id.clone(),
+                        archive_sha256: plan.package.archive.sha256.clone(),
+                        model_id: model.model_id.clone(),
+                        purpose,
+                    }),
+                    installations: plan
+                        .service_installations
+                        .iter()
+                        .filter(|receipt| {
+                            receipt.model_id == model.model_id
+                                && Some(receipt.service) == purpose.service()
+                        })
+                        .map(|receipt| IndexedInstallationView {
+                            model: crate::settings::InstalledWorkerReference {
+                                model_id: receipt.model_id.clone(),
+                                revision: receipt.revision.clone(),
+                            },
+                            service: receipt.service,
+                            readiness: plan.receipt_readiness(model, receipt),
+                        })
+                        .collect(),
                     indexed_readiness: Some(readiness),
                     dependency: None,
                 });
@@ -329,7 +365,8 @@ impl UnifiedHubCatalog {
                 } else {
                     SpeechHubResourceState::Discovered
                 },
-                indexed_package: None,
+                indexed_key: None,
+                installations: Vec::new(),
                 indexed_readiness: None,
                 dependency: Some(id.into()),
             });
@@ -383,7 +420,8 @@ impl UnifiedHubCatalog {
                 title: entry.title,
                 description: entry.description,
                 state: entry.state,
-                indexed_package: None,
+                indexed_key: None,
+                installations: Vec::new(),
                 indexed_readiness: None,
                 dependency: None,
             })
@@ -433,7 +471,8 @@ impl UnifiedHubCatalog {
                             release.publisher_id
                         )
                     },
-                    indexed_package: None,
+                    indexed_key: None,
+                    installations: Vec::new(),
                     indexed_readiness: None,
                     dependency: None,
                     state: if release.installed {

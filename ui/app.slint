@@ -14,7 +14,8 @@ import { HubImplementation, HubModel, HubPendingPackage, HubModelIdentity, HubIn
 import { NativeRevisionRow, NativeReleaseRow, NativeInstallPreview } from "ai-hub/native.slint";
 import { WorkerPackageDetail, WorkerBackendItem, WorkerDeviceItem, WorkerModelItem, WorkerArtifactItem, WorkerSpeechInstallationItem } from "ai-hub/workers.slint";
 import { SettingsPage, SettingsUi, PresetItem, PresetTemplateItem, CharacterPresets, CharacterDebugItem, AiEngineUi, AiHardwareDevice } from "pages/settings.slint";
-import { VoiceUi, LocalVoiceChoice } from "pages/voice.slint";
+import { VoiceUi } from "pages/voice.slint";
+import { LocalModelChoice } from "components/local-model-select.slint";
 import { AsrUi } from "pages/asr.slint";
 import { PlaceholderPage } from "pages/placeholder.slint";
 import { WikiReader, WikiArticleEntry, WikiSection, WikiHomeCardEntry } from "pages/wiki.slint";
@@ -28,7 +29,7 @@ import { ChessUi, ChessCell } from "settings/chess.slint";
 export { NativeRevisionRow, NativeReleaseRow, HubModel, AiEngineUi, AiHardwareDevice, VoiceUi, AsrUi, CharacterCatalog, MemoryUi, MemoryItem, ConversationUi, SettingsUi, PresetItem, PresetTemplateItem, CharacterPresets, CharacterDebugItem, PageId, ComponentCard, ReleaseItem, ReleaseEntry, LauncherMenuAction, I18n, LocaleOption, ChatRow, ChatStatus, GuideFocusTarget, GuideContentsEntry, WikiArticleEntry, WikiSection, WikiHomeCardEntry }
 
 export struct GuideSectionEntry { first: int, last: int, title: string }
-export { HubImplementation, LocalVoiceChoice, HubPendingPackage }
+export { HubImplementation, LocalModelChoice, HubPendingPackage }
 export { NativeInstallPreview }
 export { WorkerPackageDetail, WorkerBackendItem, WorkerDeviceItem, WorkerModelItem, WorkerArtifactItem, WorkerSpeechInstallationItem }
 export { ChessUi, ChessCell }
