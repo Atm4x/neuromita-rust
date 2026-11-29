@@ -733,7 +733,7 @@ fn apply_with_catalog(
         } => super::ai_hub::native_download_status(window, summary, percent, active),
         Update::SpeechInventory(catalog, devices) => {
             super::voice::initialize_options(window);
-            super::asr::inventory(window, &catalog, &devices);
+            super::asr::inventory(window, &devices);
             super::ai_hub::inventory(window, hub, &catalog);
         }
         Update::Releases(snapshot) => super::releases::render(window, &snapshot),
@@ -833,6 +833,12 @@ fn apply_with_catalog(
             }
         }
         Update::AdminSaved => super::settings::saved(window, None),
+        Update::KnowledgeSelectionSaved => {
+            window.set_worker_package_error(false);
+            window.set_worker_package_status(
+                "Модель RAG выбрана. Применится после перезапуска приложения.".into(),
+            );
+        }
         Update::InterfaceLanguage(language) => {
             window.invoke_apply_language(language.locale().as_str().into())
         }

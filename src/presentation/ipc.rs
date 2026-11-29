@@ -121,9 +121,6 @@ pub(crate) enum PresenterAction {
         #[serde(default)]
         language: Option<String>,
     },
-    SpeechSelectAsrRecognizer {
-        model_id: String,
-    },
     SpeechSaveCharacterVoice {
         character: Option<CharacterId>,
         voice_id: String,
@@ -198,6 +195,10 @@ pub(crate) enum PresenterAction {
         model_id: String,
         backend: crate::ai_runtime::native_model::NativeBackend,
         gpu_luid: Option<String>,
+    },
+    NativeWorkerKnowledgeSelect {
+        service: AiService,
+        model: crate::settings::InstalledWorkerReference,
     },
     NativeWorkerKnowledgeSave {
         selection: Option<crate::settings::NativeKnowledgeSelection>,
@@ -710,12 +711,9 @@ impl PresenterProbe {
                     "phase":format!("{:?}",self.speech.snapshot().phase)})
             }
             SpeechSelectModel { service, model } => {
-                match service {
-                    AiService::Tts => self.settings.tts.model.set(model.clone()),
-                    AiService::Asr => self.settings.asr.model.set(model.clone()),
-                    _ => return Err("speech model service must be tts or asr".into()),
-                }
-                .map_err(|e| e.to_string())?;
+                self.settings
+                    .select_speech_model(self.native.as_ref(), service, model.clone())
+                    .await?;
                 json!({"action":"speech_select_model","service":service,
                     "model":model,"settings_revision":self.settings.snapshot().map_err(|e|e.to_string())?.revision})
             }
@@ -725,7 +723,7 @@ impl PresenterProbe {
                 preferences.default_voice_id = current.default_voice_id;
                 self.settings
                     .tts
-                    .save_python_preferences(preferences)
+                    .save_preferences(preferences)
                     .map_err(|e| e.to_string())?;
                 let telegram = if let Some(owner) = &self.telegram_admin {
                     json!(owner.refresh_voice().await?)
@@ -757,19 +755,6 @@ impl PresenterProbe {
                     .set(preferences)
                     .map_err(|e| e.to_string())?;
                 json!({"action":"speech_save_asr","settings_revision":self.settings.snapshot().map_err(|e|e.to_string())?.revision})
-            }
-            SpeechSelectAsrRecognizer { model_id } => {
-                if model_id.len() > 128 {
-                    return Err("invalid ASR recognizer ID".into());
-                }
-                let model = (!model_id.is_empty()).then(|| SpeechModelReference::python(model_id));
-                self.settings
-                    .asr
-                    .model
-                    .set(model.clone())
-                    .map_err(|e| e.to_string())?;
-                json!({"action":"speech_select_asr_recognizer","model":model,
-                    "settings_revision":self.settings.snapshot().map_err(|e|e.to_string())?.revision})
             }
             SpeechSaveCharacterVoice {
                 character,
@@ -1062,18 +1047,20 @@ impl PresenterProbe {
                     .await?;
                 json!({"action":"native_worker_execution_save","model_id":model_id,"saved":saved})
             }
-            NativeWorkerKnowledgeSave { selection } => {
-                if let Some(value) = &selection {
-                    let native = self
-                        .native
-                        .as_ref()
-                        .ok_or("native AI Hub is not configured")?;
-                    native.validate_knowledge_selection(value).await?;
-                }
+            NativeWorkerKnowledgeSelect { service, model } => {
+                let native = self
+                    .native
+                    .as_ref()
+                    .ok_or("native AI Hub is not configured")?;
                 self.settings
-                    .save_native_knowledge(selection)
-                    .await
-                    .map_err(|error| error.to_string())?;
+                    .select_indexed_knowledge_model(native, service, model)
+                    .await?;
+                json!({"action":"native_worker_knowledge_select","restart_required":true})
+            }
+            NativeWorkerKnowledgeSave { selection } => {
+                self.settings
+                    .save_native_knowledge(self.native.as_ref(), selection)
+                    .await?;
                 json!({"action":"native_worker_knowledge_save","restart_required":true})
             }
             NativeIndexedWorkerStart {

@@ -4,7 +4,6 @@ use neuromita::{
     ai_runtime::{
         AiService,
         runtime_status::{RuntimePhase, RuntimeSnapshot},
-        speech_catalog::SpeechInventory,
         speech_languages::asr_language_capability,
     },
     audio::{
@@ -19,10 +18,6 @@ use super::{
     runtime::Command,
     view::{AppWindow, AsrUi, AudioDeviceEntry, SettingsUi},
 };
-
-fn model_id(label: &str) -> String {
-    label.split_once(" · ").map_or(label, |(id, _)| id).into()
-}
 
 fn millis(value: &str, field: &str) -> Result<u32, String> {
     let number: f64 = value
@@ -75,7 +70,7 @@ fn mode_name(id: &str) -> String {
 
 fn read(window: &AppWindow) -> Result<(AsrPreferences, Option<String>), String> {
     let ui = window.global::<AsrUi>();
-    let model = model_id(&ui.get_recognizer());
+    let model = ui.get_selected_model_id().into();
     let options = AsrPreferences {
         recognizer_id: model,
         device_id: ui.get_device().into(),
@@ -175,13 +170,21 @@ pub fn bind(window: &AppWindow, dispatch: Rc<dyn Fn(Command)>) {
     });
     let send = dispatch.clone();
     let selection_window = window.as_weak();
-    ui.on_recognizer_changed(move |value| {
+    ui.on_recognizer_changed(move |choice| {
         if let Some(window) = selection_window.upgrade() {
             let ui = window.global::<AsrUi>();
-            ui.set_recognition_available(false);
-            ui.set_language("".into());
+            if ui.get_recognizers().iter().any(|current| {
+                current.model_id == choice.model_id && current.revision == choice.revision
+            }) {
+                send(Command::SelectSpeechModel(
+                    AiService::Asr,
+                    neuromita::settings::SpeechModelReference::rust(
+                        choice.model_id.as_str(),
+                        choice.revision.as_str(),
+                    ),
+                ));
+            }
         }
-        send(Command::SelectAsrRecognizer(model_id(&value)));
     });
     let send = dispatch.clone();
     ui.on_refresh_models(move || send(Command::RefreshSpeechInventory));
@@ -210,18 +213,22 @@ pub fn render(window: &AppWindow, speech: &neuromita::settings::SpeechSettings) 
     let native = speech.model_for(AiService::Asr).filter(|model| {
         model.implementation == neuromita::ai_runtime::model_identity::WorkerImplementation::Rust
     });
-    let chosen = ui
-        .get_recognizers()
-        .iter()
-        .find(|entry| model_id(entry) == settings.recognizer_id)
-        .or_else(|| {
-            native
-                .as_ref()
-                .map(|model| format!("{} · Rust", model.model_id).into())
-        });
-    let available = chosen.is_some();
-    ui.set_recognition_available(available);
-    ui.set_recognizer(chosen.unwrap_or_else(|| "".into()));
+    ui.set_selected_model_id(
+        native
+            .as_ref()
+            .map(|model| model.model_id.as_str())
+            .unwrap_or_default()
+            .into(),
+    );
+    ui.set_selected_revision(
+        native
+            .as_ref()
+            .and_then(|model| model.revision.as_deref())
+            .unwrap_or_default()
+            .into(),
+    );
+    reconcile_choice(&ui);
+    let available = ui.get_recognition_available();
     ui.set_device(settings.device_id.clone().into());
     ui.set_device_caption(
         ui.get_device_entries()
@@ -278,24 +285,25 @@ pub fn render(window: &AppWindow, speech: &neuromita::settings::SpeechSettings) 
     ui.set_min_speech(format!("{:.2}", settings.min_speech_ms as f64 / 1000.0).into());
 }
 
-pub fn inventory(window: &AppWindow, inventory: &SpeechInventory, devices: &[AudioInputDevice]) {
+fn reconcile_choice(ui: &AsrUi) {
+    let choice = ui.get_recognizers().iter().find(|entry| {
+        entry.model_id == ui.get_selected_model_id() && entry.revision == ui.get_selected_revision()
+    });
+    ui.set_recognition_available(choice.is_some());
+    ui.set_recognizer(choice.map(|entry| entry.label).unwrap_or_default());
+}
+
+pub fn indexed_inventory(
+    window: &AppWindow,
+    catalog: &neuromita::ai_runtime::native_worker_package::IndexedCatalog,
+) {
     let ui = window.global::<AsrUi>();
-    ui.set_recognizers(ModelRc::new(VecModel::from(
-        inventory
-            .asr
-            .iter()
-            .filter(|entry| entry.package_detected && entry.verified_assets)
-            .map(|entry| {
-                format!(
-                    "{} · {} ({})",
-                    entry.id,
-                    entry.name,
-                    entry.installation_label()
-                )
-                .into()
-            })
-            .collect::<Vec<_>>(),
-    )));
+    ui.set_recognizers(super::voice::installed_choices(catalog, AiService::Asr));
+    reconcile_choice(&ui);
+}
+
+pub fn inventory(window: &AppWindow, devices: &[AudioInputDevice]) {
+    let ui = window.global::<AsrUi>();
     ui.set_devices(ModelRc::new(VecModel::from(
         devices
             .iter()

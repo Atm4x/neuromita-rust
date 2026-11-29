@@ -430,13 +430,12 @@ fn reconcile_local_choice(ui: &VoiceUi) {
     });
 }
 
-pub fn indexed_inventory(
-    window: &AppWindow,
+pub fn installed_choices(
     catalog: &neuromita::ai_runtime::native_worker_package::IndexedCatalog,
-) {
-    let ui = window.global::<VoiceUi>();
-    let choices =
-        neuromita::presentation::ai_hub_catalog::indexed_speech_choices(catalog, AiService::Tts)
+    service: AiService,
+) -> ModelRc<LocalVoiceChoice> {
+    ModelRc::new(VecModel::from(
+        neuromita::presentation::ai_hub_catalog::indexed_speech_choices(catalog, service)
             .into_iter()
             .filter_map(|choice| {
                 let revision = choice.identity.revision?;
@@ -450,14 +449,23 @@ pub fn indexed_inventory(
                     revision: revision.into(),
                 })
             })
-            .collect::<Vec<_>>();
+            .collect::<Vec<_>>(),
+    ))
+}
+
+pub fn indexed_inventory(
+    window: &AppWindow,
+    catalog: &neuromita::ai_runtime::native_worker_package::IndexedCatalog,
+) {
+    let ui = window.global::<VoiceUi>();
+    let choices = installed_choices(catalog, AiService::Tts);
     ui.set_local_models(ModelRc::new(VecModel::from(
         choices
             .iter()
-            .map(|choice| choice.label.clone())
+            .map(|choice| choice.label)
             .collect::<Vec<_>>(),
     )));
-    ui.set_local_choices(ModelRc::new(VecModel::from(choices)));
+    ui.set_local_choices(choices);
     reconcile_local_choice(&ui);
 }
 

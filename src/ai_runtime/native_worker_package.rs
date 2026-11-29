@@ -392,6 +392,8 @@ pub struct WorkerPackagePlan {
     pub service_installations: Vec<super::native_worker_installation::InstalledServiceWorker>,
     pub metadata_origin: WorkerMetadataOrigin,
     pub package_verified: bool,
+    pub cuda_ready: bool,
+    pub nvrtc_ready: bool,
     pub tensorrt: Option<super::native_worker_runtime::TensorRtRuntime>,
 }
 
@@ -402,7 +404,92 @@ pub struct SavedWorkerExecution {
     pub available: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct IndexedModelReadiness {
+    pub available: bool,
+    pub package_installed: bool,
+    pub weights_ready: bool,
+    pub execution_configured: bool,
+    pub dependencies_ready: bool,
+    pub selectable: bool,
+    pub diagnostics: Vec<String>,
+}
+
 impl WorkerPackagePlan {
+    pub fn readiness(&self, model: &WorkerModel) -> IndexedModelReadiness {
+        let purpose =
+            WorkerPurpose::from_declaration(&self.package.package_id, model.service.as_deref());
+        let service = purpose.and_then(WorkerPurpose::service);
+        let supported = matches!(
+            service,
+            Some(
+                super::AiService::Tts
+                    | super::AiService::Asr
+                    | super::AiService::Embedding
+                    | super::AiService::Reranker
+            )
+        );
+        let weights_ready = self
+            .service_installations
+            .iter()
+            .any(|receipt| receipt.model_id == model.model_id && Some(receipt.service) == service);
+        let backend = self
+            .saved_execution
+            .get(&model.model_id)
+            .filter(|choice| choice.available)
+            .and_then(|choice| {
+                self.backends
+                    .iter()
+                    .find(|backend| backend.backend == choice.backend)
+            });
+        let execution_configured =
+            backend.is_some_and(|backend| backend.hardware_errors.is_empty());
+        let dependencies_ready = backend.is_some_and(|backend| {
+            (!backend.needs_cuda_runtime
+                || if backend.backend == NativeBackend::Cuda {
+                    self.cuda_ready
+                } else {
+                    self.nvrtc_ready
+                })
+                && (backend.backend != NativeBackend::Trt || self.tensorrt.is_some())
+        });
+        let available = purpose.is_some();
+        let package_installed = self.package_verified;
+        let selectable = supported
+            && package_installed
+            && weights_ready
+            && execution_configured
+            && dependencies_ready;
+        let mut diagnostics = Vec::new();
+        if !available {
+            diagnostics.push("Unknown model purpose".into());
+        }
+        if !package_installed {
+            diagnostics.push("Worker package is not verified".into());
+        }
+        if !weights_ready {
+            diagnostics.push("No verified installation receipt for this service".into());
+        }
+        if !execution_configured {
+            diagnostics.push("Saved backend or physical GPU is unavailable".into());
+        }
+        if !dependencies_ready {
+            diagnostics.push("Selected backend dependencies are unavailable".into());
+        }
+        if !supported {
+            diagnostics.push("No selectable production service adapter".into());
+        }
+        IndexedModelReadiness {
+            available,
+            package_installed,
+            weights_ready,
+            execution_configured,
+            dependencies_ready,
+            selectable,
+            diagnostics,
+        }
+    }
+
     pub(super) fn resolve_execution(
         &self,
         choice: WorkerExecutionPreference,
@@ -420,7 +507,14 @@ impl WorkerPackagePlan {
         });
         SavedWorkerExecution {
             backend: choice.backend,
-            available: backend.is_some() && (choice.gpu.is_none() || gpu_luid.is_some()),
+            available: backend.is_some_and(|backend| {
+                backend.hardware_errors.is_empty()
+                    && if choice.gpu.is_some() {
+                        gpu_luid.is_some()
+                    } else {
+                        !backend.gpu_default_supported || !backend.adapters.is_empty()
+                    }
+            }),
             gpu_luid,
         }
     }
@@ -1413,6 +1507,8 @@ fn project_plan(
         service_installations: Vec::new(),
         metadata_origin: origin,
         package_verified: false,
+        cuda_ready: false,
+        nvrtc_ready: false,
         tensorrt: None,
     })
 }

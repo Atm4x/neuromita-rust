@@ -88,6 +88,7 @@ pub fn indexed_catalog(
     catalog: neuromita::ai_runtime::native_worker_package::IndexedCatalog,
 ) {
     super::voice::indexed_inventory(window, &catalog);
+    super::asr::indexed_inventory(window, &catalog);
     state.indexed = Some(catalog);
     render_catalog(window, state);
 }
@@ -270,6 +271,21 @@ pub fn bind(window: &AppWindow, send: Rc<dyn Fn(Command)>) {
         let service = match service.as_str() {
             "tts" => AiService::Tts,
             "asr" => AiService::Asr,
+            "embedding" | "reranker" => {
+                let service = if service == "embedding" {
+                    AiService::Embedding
+                } else {
+                    AiService::Reranker
+                };
+                choose_worker(Command::SelectKnowledgeModel(
+                    service,
+                    neuromita::settings::InstalledWorkerReference {
+                        model_id: model.into(),
+                        revision: revision.into(),
+                    },
+                ));
+                return;
+            }
             _ => return,
         };
         choose_worker(Command::SelectSpeechModel(
@@ -589,10 +605,17 @@ pub fn worker_browser(window: &AppWindow, result: Result<WorkerBrowserUpdate, St
                                         service: match receipt.service {
                                             neuromita::ai_runtime::AiService::Tts => "tts",
                                             neuromita::ai_runtime::AiService::Asr => "asr",
+                                            neuromita::ai_runtime::AiService::Embedding => {
+                                                "embedding"
+                                            }
+                                            neuromita::ai_runtime::AiService::Reranker => {
+                                                "reranker"
+                                            }
                                             _ => return None,
                                         }
                                         .into(),
                                         revision: receipt.revision.as_str().into(),
+                                        selectable: plan.readiness(model).selectable,
                                     })
                                 })
                                 .collect::<Vec<_>>(),

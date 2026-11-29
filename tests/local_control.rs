@@ -3716,7 +3716,7 @@ async fn presenter_speech_settings_share_gui_owner_and_preserve_selection_fields
     );
 
     let choose = command_action(
-        json!({"action":"speech_select_asr_recognizer","model_id":"new_recognizer"}),
+        json!({"action":"speech_select_model","service":"asr","model":{"model_id":"new_recognizer","implementation":"python"}}),
     );
     client.send(choose.clone()).await;
     let receipt = client

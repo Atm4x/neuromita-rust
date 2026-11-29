@@ -101,7 +101,6 @@ pub struct VoiceSettingsPresenter {
 
 pub struct TtsSettingsPresenter {
     owner: Arc<SettingsOwner>,
-    python_enabled: bool,
     pub model: BoundProperty<Option<SpeechModelReference>>,
     pub preferences: BoundProperty<TtsPreferences>,
     pub model_options: BoundProperty<BTreeMap<String, serde_json::Value>>,
@@ -120,23 +119,6 @@ impl TtsSettingsPresenter {
                 value
                     .local_model_id
                     .clone_from(&settings.tts.local_model_id);
-                settings.tts = value;
-                Ok(())
-            })
-            .map(|_| ())
-    }
-
-    pub fn save_python_preferences(&self, value: TtsPreferences) -> Result<(), SettingsError> {
-        if !self.python_enabled {
-            return self.save_preferences(value);
-        }
-        self.owner
-            .edit_checked::<SpeechSettings>(|settings| {
-                if settings.tts.local_model_id != value.local_model_id {
-                    let model = (!value.local_model_id.is_empty())
-                        .then(|| SpeechModelReference::python(value.local_model_id.clone()));
-                    settings.select_model(crate::ai_runtime::AiService::Tts, model)?;
-                }
                 settings.tts = value;
                 Ok(())
             })
@@ -377,13 +359,109 @@ pub struct SettingsPresenter {
     pub characters: CharactersSettingsPresenter,
 }
 impl SettingsPresenter {
+    pub async fn select_speech_model(
+        &self,
+        native: Option<&super::NativeHubApi>,
+        service: crate::ai_runtime::AiService,
+        model: Option<SpeechModelReference>,
+    ) -> Result<(), String> {
+        use crate::ai_runtime::AiService;
+        let slot = match service {
+            AiService::Tts => &self.tts.model,
+            AiService::Asr => &self.asr.model,
+            _ => return Err("Not a speech service".into()),
+        };
+        if let Some(model) = &model {
+            if model.implementation == crate::settings::WorkerImplementation::Rust {
+                native
+                    .ok_or("Native AI Hub is not configured")?
+                    .validate_speech_selection(service, model)
+                    .await?;
+            }
+        }
+        slot.set(model).map_err(|error| error.to_string())
+    }
+
+    pub async fn select_indexed_knowledge_model(
+        &self,
+        native: &super::NativeHubApi,
+        service: crate::ai_runtime::AiService,
+        model: crate::settings::InstalledWorkerReference,
+    ) -> Result<(), String> {
+        use crate::{
+            ai_runtime::AiService,
+            knowledge::retrieval_fusion::FusionMode,
+            settings::{
+                NativeKnowledgeSelection, NativeKnowledgeSettings, NativeRerankerSelection,
+            },
+        };
+        let before = self
+            .snapshot()
+            .map_err(|error| error.to_string())?
+            .values
+            .native_knowledge
+            .0
+            .clone();
+        let mut selection = match (service, before.clone()) {
+            (AiService::Embedding, None) => NativeKnowledgeSelection {
+                embedding: model.clone(),
+                cache_entries: 1024,
+                fusion: FusionMode::VectorOnly,
+                reranker: None,
+            },
+            (AiService::Embedding | AiService::Reranker, Some(selection)) => selection,
+            (AiService::Reranker, None) => {
+                return Err(
+                    "Select an installed embedding model before selecting a reranker".into(),
+                );
+            }
+            _ => return Err("Not a semantic service".into()),
+        };
+        match service {
+            AiService::Embedding => selection.embedding = model,
+            AiService::Reranker => {
+                if let Some(reranker) = &mut selection.reranker {
+                    reranker.model = model;
+                } else {
+                    selection.reranker = Some(NativeRerankerSelection {
+                        model,
+                        weight_per_mille: 500,
+                        limit: 8,
+                    });
+                }
+            }
+            _ => unreachable!(),
+        }
+        native.validate_knowledge_selection(&selection).await?;
+        self.owner
+            .edit_checked::<NativeKnowledgeSettings>(|settings| {
+                if settings.0 != before {
+                    return Err(SettingsError::Validation(
+                        "Knowledge selection changed; refresh and retry".into(),
+                    ));
+                }
+                settings.0 = Some(selection);
+                Ok(())
+            })
+            .map_err(|error| error.to_string())?;
+        self.owner.flush().await.map_err(|error| error.to_string())
+    }
+
     pub(crate) async fn save_native_knowledge(
         &self,
+        native: Option<&super::NativeHubApi>,
         value: Option<crate::settings::NativeKnowledgeSelection>,
-    ) -> Result<(), SettingsError> {
+    ) -> Result<(), String> {
+        if let Some(selection) = &value {
+            native
+                .ok_or("Native AI Hub is not configured")?
+                .validate_knowledge_selection(selection)
+                .await?;
+        }
         self.owner
-            .edit::<crate::settings::NativeKnowledgeSettings>(|settings| settings.0 = value)?;
-        self.owner.flush().await
+            .edit::<crate::settings::NativeKnowledgeSettings>(|settings| settings.0 = value)
+            .map_err(|error| error.to_string())?;
+        self.owner.flush().await.map_err(|error| error.to_string())
     }
 
     pub fn set_mcp(&self, value: crate::settings::McpSettings) -> Result<(), SettingsError> {
@@ -505,7 +583,6 @@ impl SettingsPresenter {
             characters: CharactersSettingsPresenter::new(Arc::clone(&owner)),
             tts: TtsSettingsPresenter {
                 owner: Arc::clone(&owner),
-                python_enabled,
                 model: BoundProperty::new(
                     Arc::clone(&owner),
                     |settings| settings.speech.model_for(crate::ai_runtime::AiService::Tts),

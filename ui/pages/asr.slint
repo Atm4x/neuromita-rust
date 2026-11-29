@@ -3,6 +3,7 @@ import { SettingsText, SettingsGlyph, SettingsSectionHeading, SettingsTextField,
 import { ActionSurface } from "../components/controls.slint";
 import { ScrollView } from "std-widgets.slint";
 import { I18n } from "../i18n.slint";
+import { LocalVoiceChoice } from "voice.slint";
 
 component AsrMiddle inherits VerticalLayout {
     padding: 0px;
@@ -37,7 +38,9 @@ export global AsrUi {
     in-out property <bool> active;
     in-out property <bool> draft-enabled;
     in-out property <bool> runtime-ready;
-    in-out property <[string]> recognizers;
+    in property <[LocalVoiceChoice]> recognizers;
+    in property <string> selected-model-id;
+    in property <string> selected-revision;
     in-out property <string> recognizer;
     in-out property <[string]> devices;
     in-out property <string> device;
@@ -66,7 +69,7 @@ export global AsrUi {
     in-out property <bool> testing;
     callback step-number(string, float, float, float, int, bool) -> string;
     callback persist();
-    callback recognizer-changed(string);
+    callback recognizer-changed(LocalVoiceChoice);
     callback refresh-models();
     callback refresh-devices();
     callback session-toggle(bool);
@@ -140,6 +143,39 @@ component AsrSelect inherits Rectangle {
                     for choice in root.choices: ActionSurface { label: choice; height: 32px; border-radius: 6px;
                         background: self.hovered ? SettingsTheme.button-hover : transparent;
                         HorizontalLayout { padding-left: 10px; SettingsText { text: choice; overflow: elide; min-width: 0px; } }
+                        activated => { root.chosen(choice); choices-popup.close(); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component AsrModelSelect inherits Rectangle {
+    in property <[LocalVoiceChoice]> choices;
+    in property <string> selected;
+    in property <string> placeholder;
+    in property <bool> available: true;
+    callback chosen(LocalVoiceChoice);
+    height: 38px; min-width: 0px; preferred-width: 0px;
+    background: SettingsTheme.field;
+    border-color: SettingsTheme.field-border; border-width: 1px; border-radius: 9px;
+    HorizontalLayout {
+        padding-left: 11px; padding-right: 10px; spacing: 8px;
+        SettingsText { text: root.selected == "" ? root.placeholder : root.selected; min-width: 0px; horizontal-stretch: 1; color: root.selected == "" ? SettingsTheme.muted : SettingsTheme.text; overflow: elide; }
+        SettingsGlyph { text: "\u{f078}"; width: 14px; color: SettingsTheme.accent; font-size: 11px; }
+    }
+    TouchArea { enabled: root.available && root.choices.length > 0; mouse-cursor: pointer; clicked => { choices-popup.show(); } }
+    choices-popup := PopupWindow {
+        y: root.height + 3px; width: root.width; height: min(240px, root.choices.length * 36px + 8px);
+        close-policy: close-on-click-outside;
+        Rectangle { width: 100%; height: 100%; background: SettingsTheme.popup; border-color: SettingsTheme.border; border-width: 1px; border-radius: 9px;
+            ScrollView {
+                width: 100%; height: 100%; content-width: self.visible-width;
+                VerticalLayout { padding: 4px; spacing: 2px; alignment: start;
+                    for choice in root.choices: ActionSurface { label: choice.label; height: 32px; border-radius: 6px;
+                        background: self.hovered ? SettingsTheme.button-hover : transparent;
+                        HorizontalLayout { padding-left: 10px; SettingsText { text: choice.label; overflow: elide; min-width: 0px; } }
                         activated => { root.chosen(choice); choices-popup.close(); }
                     }
                 }
@@ -304,7 +340,7 @@ component AsrToolbar inherits AsrCard {
         if root.width >= AsrTheme.column-breakpoint: HorizontalLayout { spacing: 14px; vertical-stretch: 0;
             AsrTopField { horizontal-stretch: 3; title: I18n.i18n("asr.recognizer", "Модель распознавания");
                 HorizontalLayout { spacing: 7px;
-                    AsrSelect { horizontal-stretch: 1; choices: AsrUi.recognizers; selected: AsrUi.recognizer; placeholder: AsrUi.recognizers.length == 0 ? I18n.i18n("asr.models.empty", "Нет установленных моделей") : I18n.i18n("asr.models.choose", "Выберите модель распознавания"); chosen(v) => { AsrUi.recognizer = v; AsrUi.recognizer-changed(v); } }
+                    AsrModelSelect { horizontal-stretch: 1; choices: AsrUi.recognizers; selected: AsrUi.recognizer; placeholder: AsrUi.recognizers.length == 0 ? I18n.i18n("asr.models.empty", "Нет установленных моделей") : I18n.i18n("asr.models.choose", "Выберите модель распознавания"); chosen(v) => { AsrUi.recognizer-changed(v); } }
                     AsrButton { width: 38px; title: ""; glyph: "\u{f021}"; enabled: true; activated => { AsrUi.refresh-models(); } }
                     AsrButton { title: I18n.i18n("asr.catalog", "Каталог моделей"); glyph: "\u{f1b3}"; enabled: false; }
                 }
@@ -322,7 +358,7 @@ component AsrToolbar inherits AsrCard {
         if root.width < AsrTheme.column-breakpoint: VerticalLayout { spacing: 12px;
             AsrTopField { title: I18n.i18n("asr.recognizer", "Модель распознавания");
                 HorizontalLayout { spacing: 7px;
-                    AsrSelect { horizontal-stretch: 1; choices: AsrUi.recognizers; selected: AsrUi.recognizer; placeholder: AsrUi.recognizers.length == 0 ? I18n.i18n("asr.models.empty", "Нет установленных моделей") : I18n.i18n("asr.models.choose", "Выберите модель распознавания"); chosen(v) => { AsrUi.recognizer = v; AsrUi.recognizer-changed(v); } }
+                    AsrModelSelect { horizontal-stretch: 1; choices: AsrUi.recognizers; selected: AsrUi.recognizer; placeholder: AsrUi.recognizers.length == 0 ? I18n.i18n("asr.models.empty", "Нет установленных моделей") : I18n.i18n("asr.models.choose", "Выберите модель распознавания"); chosen(v) => { AsrUi.recognizer-changed(v); } }
                     AsrButton { width: 38px; title: ""; glyph: "\u{f021}"; enabled: true; activated => { AsrUi.refresh-models(); } }
                     AsrButton { title: I18n.i18n("asr.catalog", "Каталог моделей"); glyph: "\u{f1b3}"; enabled: false; }
                 }

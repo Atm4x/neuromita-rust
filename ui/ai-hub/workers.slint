@@ -25,6 +25,7 @@ export struct WorkerArtifactItem {
 export struct WorkerSpeechInstallationItem {
     service: string,
     revision: string,
+    selectable: bool,
 }
 
 export struct WorkerModelItem {
@@ -239,9 +240,9 @@ export component WorkerModelPanel inherits Rectangle {
                             spacing: 10px;
                             Label { text: "Установлено · " + receipt.revision; color: Theme.muted; horizontal-stretch: 1; overflow: elide; }
                             HubAction {
-                                caption: receipt.service == "tts" ? "Выбрать для озвучки" : "Выбрать для ASR";
+                                caption: receipt.service == "tts" ? "Выбрать для озвучки" : receipt.service == "asr" ? "Выбрать для ASR" : receipt.service == "embedding" ? "Выбрать Embedding" : "Выбрать Reranker";
                                 compact: true;
-                                enabled: !root.busy && model.saved-backend >= 0 && !model.saved-unavailable;
+                                enabled: !root.busy && receipt.selectable;
                                 activated => { root.select-speech(receipt.service, model.id, receipt.revision); }
                             }
                         }

@@ -58,6 +58,10 @@ pub enum Command {
         neuromita::ai_runtime::AiService,
         neuromita::settings::SpeechModelReference,
     ),
+    SelectKnowledgeModel(
+        neuromita::ai_runtime::AiService,
+        neuromita::settings::InstalledWorkerReference,
+    ),
     RefreshReleases,
     MemorySelect(CharacterId),
     MemoryEdit(
@@ -106,7 +110,6 @@ pub enum Command {
     RemoteVoice(RemoteVoiceAction),
     SaveCharacterVoice(Option<CharacterId>, String),
     SaveAsr(AsrPreferences, Option<String>),
-    SelectAsrRecognizer(String),
     RefreshSpeechInventory,
     RefreshNativeModels,
     BrowseWorkers(WorkerBrowserCommand),
@@ -426,6 +429,7 @@ pub enum Update {
     },
     PresetCreated(PresetId, PresetRecord),
     AdminSaved,
+    KnowledgeSelectionSaved,
     InterfaceLanguage(neuromita::settings::Language),
     Chess(Result<Option<Box<neuromita::games::chess::ChessProjection>>, String>),
     GuidePersisted {
@@ -913,19 +917,21 @@ async fn observe(
                             publish(Update::GuideRejected { request_id, error }),
                     }
                 },
-                Some(command @ (Command::DeletePreset(_) | Command::MovePreset(..) | Command::ActivePreset(_) | Command::AssignPreset(..) | Command::AssignAllPresets(..) | Command::SelectPromptSet(..) | Command::VoiceInLauncher(_) | Command::VoiceInGame(_) | Command::VoiceName(_) | Command::SectionVisibility(..) | Command::HidePrivate(_) | Command::StructuredDisplay(_) | Command::SetToolOption(..) | Command::SetToolDepth(_) | Command::SetMemoryDedupEnabled(_) | Command::SetMemoryDedupThreshold(_) | Command::SaveAsr(..) | Command::SaveCharacterVoice(..) | Command::SelectAsrRecognizer(_))) => {
+                Some(command @ (Command::DeletePreset(_) | Command::MovePreset(..) | Command::ActivePreset(_) | Command::AssignPreset(..) | Command::AssignAllPresets(..) | Command::SelectPromptSet(..) | Command::VoiceInLauncher(_) | Command::VoiceInGame(_) | Command::VoiceName(_) | Command::SectionVisibility(..) | Command::HidePrivate(_) | Command::StructuredDisplay(_) | Command::SetToolOption(..) | Command::SetToolDepth(_) | Command::SetMemoryDedupEnabled(_) | Command::SetMemoryDedupThreshold(_) | Command::SaveAsr(..) | Command::SaveCharacterVoice(..))) => {
                     match super::settings::execute(administration, command) {
                         Ok(()) => publish(Update::AdminSaved),
                         Err(error) => publish(Update::AdminError(error)),
                     }
                 },
                 Some(Command::SelectSpeechModel(service, model)) => {
-                    let result = match service {
-                        neuromita::ai_runtime::AiService::Tts => administration.settings.tts.model.set(Some(model)),
-                        neuromita::ai_runtime::AiService::Asr => administration.settings.asr.model.set(Some(model)),
-                        _ => Err(neuromita::settings::SettingsError::Validation("not a speech service".into())),
-                    };
+                    let result = administration.settings.select_speech_model(Some(native_owner), service, Some(model)).await;
                     match result { Ok(()) => publish(Update::AdminSaved), Err(error) => publish(Update::AdminError(error.to_string())) }
+                },
+                Some(Command::SelectKnowledgeModel(service, model)) => {
+                    match administration.settings.select_indexed_knowledge_model(native_owner, service, model).await {
+                        Ok(()) => publish(Update::KnowledgeSelectionSaved),
+                        Err(error) => publish(Update::AdminError(error.to_string())),
+                    }
                 },
                 Some(Command::SaveTts(value)) => {
                     match super::settings::execute(administration, Command::SaveTts(value)) {
@@ -1043,6 +1049,7 @@ async fn observe(
                     if let Err(error) = result { publish(Update::AdminError(error.to_string())); }
                 },
                 Some(Command::RefreshNativeModels) => {
+                    if let Err(error) = native_owner.refresh_worker_index().await { publish(Update::NativeError(error)); }
                     if let Err(error) = native_owner.refresh().await {
                         publish(Update::NativeError(format!("Ошибка при обнаружении нативных моделей: {error}")));
                     }

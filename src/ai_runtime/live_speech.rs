@@ -221,6 +221,20 @@ impl RecoveryBudget {
     }
 }
 
+fn python_claim_reference(
+    settings: &SpeechSettings,
+    service: AiService,
+) -> Option<crate::settings::SpeechModelReference> {
+    settings.model_for(service).or_else(|| {
+        let id = match service {
+            AiService::Tts => &settings.tts.local_model_id,
+            AiService::Asr => &settings.asr.recognizer_id,
+            _ => return None,
+        };
+        (!id.is_empty()).then(|| crate::settings::SpeechModelReference::python(id.clone()))
+    })
+}
+
 fn service_settings(settings: &SpeechSettings, service: AiService) -> SpeechSettings {
     let mut selected = settings.clone();
     match service {
@@ -560,7 +574,7 @@ impl SpeechServiceRuntime {
         if let Some(runtime) = initial.as_ref() {
             for service in [AiService::Tts, AiService::Asr] {
                 if runtime.has_service(service)
-                    && let Some(model) = settings.model_for(service)
+                    && let Some(model) = python_claim_reference(settings, service)
                 {
                     claims.push(registry.claim(ServiceModel {
                         service,
@@ -762,7 +776,7 @@ impl SpeechServiceRuntime {
                     .workers
                     .iter()
                     .any(|worker| worker.models.iter().any(|model| model.service == service))
-                    && let Some(model) = desired.model_for(service)
+                    && let Some(model) = python_claim_reference(desired, service)
                 {
                     match self.registry.claim(ServiceModel {
                         service,

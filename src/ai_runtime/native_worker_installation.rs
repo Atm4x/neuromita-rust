@@ -40,6 +40,39 @@ impl WorkerInstallation {
         }
     }
 
+    pub fn retained_packages(
+        root: &Path,
+        packages_root: &Path,
+    ) -> Result<Vec<WorkerPackage>, NativeHttpsError> {
+        if !root.try_exists()? {
+            return Ok(Vec::new());
+        }
+        check_path(root, true)?;
+        let mut result = Vec::new();
+        for entry in fs::read_dir(root)?.take(1024) {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(revision) = name.to_str().and_then(|name| name.strip_suffix(".json")) else {
+                continue;
+            };
+            let Ok(Some(record)) = Self::read(root, revision) else {
+                continue;
+            };
+            if record.package.package_id != "dettato"
+                && record.package.has_retained_archive(packages_root)
+                && !result.contains(&record.package)
+            {
+                result.push(record.package);
+            }
+        }
+        result.sort_by(|a, b| {
+            a.package_id
+                .cmp(&b.package_id)
+                .then(a.archive.sha256.cmp(&b.archive.sha256))
+        });
+        Ok(result)
+    }
+
     pub fn services_for_package(
         root: &Path,
         package: &WorkerPackage,
@@ -85,13 +118,12 @@ impl WorkerInstallation {
         for artifact in request.local_artifacts.values_mut() {
             artifact.source = None;
         }
-        let service = match (package.package_id.as_str(), declared_service) {
-            ("silero-tts" | "f5-tts" | "fish-speech-1.5" | "omnivoice", _) => Some(AiService::Tts),
-            ("gigaam-v3" | "whisper", _) => Some(AiService::Asr),
-            ("semantic", Some("embedding")) => Some(AiService::Embedding),
-            ("semantic", Some("reranker")) => Some(AiService::Reranker),
-            _ => None,
-        };
+        let service = super::native_worker_package::WorkerPurpose::from_declaration(
+            &package.package_id,
+            declared_service,
+        )
+        .and_then(super::native_worker_package::WorkerPurpose::service)
+        .filter(|service| *service != AiService::Beats);
         Self {
             schema_version: 1,
             package,

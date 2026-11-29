@@ -220,14 +220,11 @@ impl SpeechSettings {
 
     /// A model card supplies this identity; implementation is the card's metadata.
     pub fn model_for(&self, service: crate::ai_runtime::AiService) -> Option<SpeechModelReference> {
-        let (selected, id) = match service {
-            crate::ai_runtime::AiService::Tts => (&self.tts_model, &self.tts.local_model_id),
-            crate::ai_runtime::AiService::Asr => (&self.asr_model, &self.asr.recognizer_id),
-            _ => return None,
-        };
-        selected
-            .clone()
-            .or_else(|| (!id.is_empty()).then(|| SpeechModelReference::python(id.clone())))
+        match service {
+            crate::ai_runtime::AiService::Tts => self.tts_model.clone(),
+            crate::ai_runtime::AiService::Asr => self.asr_model.clone(),
+            _ => None,
+        }
     }
 }
 
@@ -396,10 +393,7 @@ mod tests {
         let mut saved = SpeechSettings::default();
         saved.tts.local_model_id = "voice".into();
         saved.asr.recognizer_id = "recognizer".into();
-        assert_eq!(
-            saved.model_for(crate::ai_runtime::AiService::Tts),
-            Some(SpeechModelReference::python("voice"))
-        );
+        assert_eq!(saved.model_for(crate::ai_runtime::AiService::Tts), None);
         let python = SpeechModelReference::python("voice");
         let rust = SpeechModelReference::rust("voice", "a".repeat(64));
         assert_ne!(python, rust);

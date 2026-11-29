@@ -1119,11 +1119,15 @@ fn memory_render_and_contract(window: &AppWindow) {
         ))
         .await
         .unwrap();
-        super::super::settings::execute(
-            app.presenter(),
-            super::super::runtime::Command::SelectAsrRecognizer("whisper".into()),
-        )
-        .unwrap();
+        app.presenter()
+            .settings
+            .select_speech_model(
+                None,
+                neuromita::ai_runtime::AiService::Asr,
+                Some(neuromita::settings::SpeechModelReference::python("whisper")),
+            )
+            .await
+            .unwrap();
         let mut absent_dropdown = app.presenter().settings.asr.preferences.get();
         absent_dropdown.recognizer_id.clear();
         super::super::settings::execute(

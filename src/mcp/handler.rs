@@ -312,17 +312,16 @@ impl ServerHandler for NeuroMita {
                 ])
             ).with_annotations(ToolAnnotations::new().read_only(false)),
             Tool::new("presenter_speech_settings",
-                "Select TTS/ASR model, save typed TTS/ASR preferences, assign per-character voice, or select ASR recognizer through the same SettingsPresenter as GUI. Changes require --allow-write. Read current values with presenter_settings_read first; saving TTS/ASR preserves GUI-owned selection and voice fields.",
+                "Select an exact TTS/ASR model, save typed TTS/ASR preferences, or assign per-character voice through the same SettingsPresenter as GUI. Changes require --allow-write. Read current values with presenter_settings_read first; saving TTS/ASR preserves GUI-owned selection and voice fields.",
                 serde_json::Map::from_iter([
                     ("type".into(),json!("object")),("additionalProperties".into(),json!(false)),
                     ("required".into(),json!(["action"])),
                     ("properties".into(),json!({
-                        "action":{"type":"string","enum":["select_model","save_tts","save_asr","select_asr_recognizer","save_character_voice"]},
+                        "action":{"type":"string","enum":["select_model","save_tts","save_asr","save_character_voice"]},
                         "service":{"type":"string","enum":["tts","asr"]},
                         "model":{"type":["object","null"],"description":"SpeechModelReference {model_id,implementation,revision?}; null clears selection"},
                         "preferences":{"type":"object","description":"Complete TtsPreferences or AsrPreferences from presenter_settings_read; all fields required"},
                         "language":{"type":"string","maxLength":32},
-                        "model_id":{"type":"string","maxLength":128},
                         "character":{"type":"string","description":"Canonical character ID; omitted for default voice"},
                         "voice_id":{"type":"string","maxLength":512}
                     })),
@@ -375,6 +374,9 @@ impl ServerHandler for NeuroMita {
                     "tensorrt":{"type":"object","additionalProperties":false,"required":["library","cuda_runtime"],
                         "properties":{"library":file_ref,"cuda_runtime":file_ref}}
                 })),
+            admin_write_tool("presenter_worker_knowledge_select",
+                "Select an exact installed embedding or reranker receipt using the same owner as AI Hub. Applies after restart; embedding must be selected first.",
+                &["service","model"], json!({"service":{"type":"string","enum":["embedding","reranker"]},"model":{"type":"object","additionalProperties":false,"required":["model_id","revision"],"properties":{"model_id":{"type":"string"},"revision":{"type":"string","pattern":"^[0-9a-f]{64}$"}}}})),
             admin_write_tool("presenter_worker_knowledge_save",
                 "Save an exact installed embedding model and optional reranker for Core RAG. Set selection to null to clear it. Applies after restarting the application.",
                 &["selection"], json!({"selection":{
@@ -694,6 +696,7 @@ impl ServerHandler for NeuroMita {
                 | "presenter_worker_tensorrt_runtime_import"
                 | "presenter_worker_model_install"
                 | "presenter_worker_execution_save"
+                | "presenter_worker_knowledge_select"
                 | "presenter_worker_knowledge_save"
                 | "presenter_worker_model_start"
                 | "presenter_worker_model_stop"
@@ -1707,13 +1710,6 @@ fn command_for_tool(name: &str, mut args: Map<String, Value>) -> Result<Value, E
                         payload["language"] = language;
                     }
                 }
-                "select_asr_recognizer" => {
-                    let model_id = string(&mut args, "model_id")?;
-                    if model_id.len() > 128 {
-                        return Err(ErrorData::invalid_params("model_id too long", None));
-                    }
-                    payload["model_id"] = json!(model_id);
-                }
                 "save_character_voice" => {
                     let voice_id = string(&mut args, "voice_id")?;
                     if voice_id.len() > 512 {
@@ -1778,6 +1774,19 @@ fn command_for_tool(name: &str, mut args: Map<String, Value>) -> Result<Value, E
             "backend":string(&mut args, "backend")?,
             "gpu_luid":args.remove("gpu_luid")
         }}),
+        "presenter_worker_knowledge_select" => {
+            let service = string(&mut args, "service")?;
+            if !matches!(service.as_str(), "embedding" | "reranker") {
+                return Err(ErrorData::invalid_params(
+                    "service must be embedding or reranker",
+                    None,
+                ));
+            }
+            let model = args
+                .remove("model")
+                .ok_or_else(|| ErrorData::invalid_params("missing model", None))?;
+            json!({"command":"presenter_action","action":{"action":"native_worker_knowledge_select","service":service,"model":model}})
+        }
         "presenter_worker_knowledge_save" => {
             let selection = args
                 .remove("selection")

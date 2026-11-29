@@ -165,7 +165,6 @@ pub fn indexed_speech_choices(
     indexed: &crate::ai_runtime::native_worker_package::IndexedCatalog,
     service: AiService,
 ) -> Vec<InstalledSpeechChoice> {
-    use crate::ai_runtime::native_model::NativeBackend;
     let mut choices = Vec::new();
     for plan in &indexed.packages {
         if !plan.package_verified {
@@ -182,19 +181,7 @@ pub fn indexed_speech_choices(
             else {
                 continue;
             };
-            let Some(execution) = plan
-                .saved_execution
-                .get(&receipt.model_id)
-                .filter(|choice| choice.available)
-            else {
-                continue;
-            };
-            if !plan.backends.iter().any(|backend| {
-                backend.backend == execution.backend
-                    && backend.hardware_errors.is_empty()
-                    && (!backend.needs_cuda_runtime || indexed.cuda_ready)
-                    && (backend.backend != NativeBackend::Trt || indexed.tensorrt_ready)
-            }) {
+            if !plan.readiness(model).selectable {
                 continue;
             }
             choices.push(InstalledSpeechChoice {
@@ -229,6 +216,7 @@ pub struct UnifiedHubEntry {
     pub description: String,
     pub state: SpeechHubResourceState,
     pub indexed_package: Option<String>,
+    pub indexed_readiness: Option<crate::ai_runtime::native_worker_package::IndexedModelReadiness>,
     pub dependency: Option<String>,
 }
 
@@ -285,10 +273,8 @@ impl UnifiedHubCatalog {
                 ) else {
                     continue;
                 };
-                let weights_ready = plan
-                    .service_installations
-                    .iter()
-                    .any(|receipt| receipt.model_id == model.model_id);
+                let readiness = plan.readiness(model);
+                let weights_ready = readiness.weights_ready;
                 self.entries.push(UnifiedHubEntry {
                     service: purpose.category().into(),
                     identity: AiModelIdentity {
@@ -320,6 +306,7 @@ impl UnifiedHubCatalog {
                         SpeechHubResourceState::Discovered
                     },
                     indexed_package: Some(plan.package.package_id.clone()),
+                    indexed_readiness: Some(readiness),
                     dependency: None,
                 });
             }
@@ -343,6 +330,7 @@ impl UnifiedHubCatalog {
                     SpeechHubResourceState::Discovered
                 },
                 indexed_package: None,
+                indexed_readiness: None,
                 dependency: Some(id.into()),
             });
         }
@@ -396,6 +384,7 @@ impl UnifiedHubCatalog {
                 description: entry.description,
                 state: entry.state,
                 indexed_package: None,
+                indexed_readiness: None,
                 dependency: None,
             })
             .collect::<Vec<_>>();
@@ -445,6 +434,7 @@ impl UnifiedHubCatalog {
                         )
                     },
                     indexed_package: None,
+                    indexed_readiness: None,
                     dependency: None,
                     state: if release.installed {
                         SpeechHubResourceState::PackageOnly

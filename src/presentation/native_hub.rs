@@ -41,6 +41,14 @@ pub struct NativeHubApi {
 }
 
 impl NativeHubApi {
+    pub(crate) async fn validate_speech_selection(
+        &self,
+        service: crate::ai_runtime::AiService,
+        model: &crate::settings::SpeechModelReference,
+    ) -> Result<(), String> {
+        self.owner.validate_speech_selection(service, model).await
+    }
+
     pub(crate) async fn validate_knowledge_selection(
         &self,
         selection: &crate::settings::NativeKnowledgeSelection,
@@ -140,6 +148,10 @@ impl NativeHubApi {
         id: uuid::Uuid,
     ) -> Option<crate::ai_runtime::native_service::NativeDownloadStatus> {
         self.owner.download_operation(id).await
+    }
+
+    pub async fn refresh_worker_index(&self) -> Result<(), String> {
+        self.owner.refresh_worker_index().await
     }
 
     pub async fn indexed_catalog(
