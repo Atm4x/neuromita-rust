@@ -1,0 +1,39 @@
+name: Git Bridge export
+on:
+  push:
+    branches:
+      - git-bridge/export-python-preset-20261129
+    paths:
+      - '.github/workflows/git-bridge-export.yml'
+permissions:
+  contents: read
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: '0bc6e041a76cedb28482b4f5a5537ae561b39465'
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Export and verify target history
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "0bc6e041a76cedb28482b4f5a5537ae561b39465"
+          test "$(git rev-parse --is-shallow-repository)" = false
+          ref=refs/heads/codex/python-preset-numeric-import-20261116
+          git update-ref "$ref" HEAD
+          mkdir -p "$RUNNER_TEMP/git-bridge"
+          cd "$RUNNER_TEMP/git-bridge"
+          git -C "$GITHUB_WORKSPACE" bundle create "$PWD/repository.bundle" "$ref"
+          git -C "$GITHUB_WORKSPACE" bundle verify "$PWD/repository.bundle"
+          git bundle list-heads repository.bundle
+          sha256sum repository.bundle > repository.bundle.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: neuromita-rust-python-preset-bundle
+          path: ${{ runner.temp }}/git-bridge/
+          if-no-files-found: error
+          retention-days: 3
