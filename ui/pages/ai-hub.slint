@@ -3,11 +3,35 @@ import { Label, Icon, ActionSurface } from "../components/controls.slint";
 import { HubImplementation, HubModelIdentity, HubInstallPreview, HubInstallOperation, HubModel, HubPill, HubAction, HubModelCard, HubStat } from "../ai-hub/components.slint";
 import { ScrollView } from "std-widgets.slint";
 import { I18n } from "../i18n.slint";
-import { NativeRevisionPanel, NativeRevisionRow, NativeReleaseRow } from "../ai-hub/native.slint";
+import { NativeRevisionPanel, NativeRevisionRow, NativeReleaseRow, NativeInstallPreview } from "../ai-hub/native.slint";
+import { WorkerPackagePage, WorkerPackageItem, WorkerPackageDetail } from "../ai-hub/workers.slint";
 
 export component AiHubPage inherits Rectangle {
     background: Theme.background;
     clip: true;
+    private property <bool> show-worker-packages: false;
+    in property <[WorkerPackageItem]> worker-packages;
+    in property <WorkerPackageDetail> worker-package-detail;
+    in property <bool> worker-package-busy;
+    in property <string> worker-package-status;
+    in property <bool> worker-package-error;
+    in property <string> worker-reviewed-model;
+    in property <string> worker-weights-summary;
+    in property <string> worker-session;
+    in property <bool> worker-tensorrt-installed;
+    callback worker-package-refresh();
+    callback worker-package-inspect(string, string);
+    callback worker-package-install(string, string, string);
+    callback worker-package-install-cuda();
+    callback worker-pick-file() -> string;
+    callback worker-select-artifact(string, string, bool);
+    callback worker-import-tensorrt(string, string);
+    callback worker-preview-weights(string, string, string);
+    callback worker-install-weights(string, string, string);
+    callback worker-start(string, string, string, string, string);
+    callback worker-save-execution(string, string, string, string, string);
+    callback worker-select-speech(string, string, string);
+    callback worker-stop(string);
     private property <string> category: "tts";
     private property <HubImplementation> runtime-filter: unknown;
     private property <string> search-text: "";
@@ -33,6 +57,9 @@ export component AiHubPage inherits Rectangle {
     in property <bool> native-download-active: false;
     in property <string> native-download-summary;
     in property <int> native-download-progress: -1;
+    in property <NativeInstallPreview> native-install-preview;
+    callback native-preview-requested(string, string, string);
+    callback open-url(string);
     callback native-download-requested(string, string, string);
     callback native-cancel-download-requested();
     callback native-refresh-requested();
@@ -151,7 +178,36 @@ export component AiHubPage inherits Rectangle {
         if root.pending-category != "" { root.category = root.pending-category; }
         root.pending-category = "";
     }
-    VerticalLayout {
+    if root.show-worker-packages: WorkerPackagePage {
+        width: 100%; height: 100%;
+        packages: root.worker-packages;
+        detail: root.worker-package-detail;
+        busy: root.worker-package-busy;
+        status: root.worker-package-status;
+        has-error: root.worker-package-error;
+        reviewed-model: root.worker-reviewed-model;
+        weights-summary: root.worker-weights-summary;
+        downloading: root.native-download-active;
+        download-status: root.native-download-summary;
+        session: root.worker-session;
+        tensorrt-installed: root.worker-tensorrt-installed;
+        close => { root.show-worker-packages = false; }
+        refresh => { root.worker-package-refresh(); }
+        open-url(url) => { root.open-url(url); }
+        inspect(id, digest) => { root.worker-package-inspect(id, digest); }
+        install(id, digest, backend) => { root.worker-package-install(id, digest, backend); }
+        install-cuda => { root.worker-package-install-cuda(); }
+        pick-file => { return root.worker-pick-file(); }
+        select-artifact(model, argument, clear) => { root.worker-select-artifact(model, argument, clear); }
+        import-tensorrt(library, runtime) => { root.worker-import-tensorrt(library, runtime); }
+        preview-weights(id, digest, model) => { root.worker-preview-weights(id, digest, model); }
+        install-weights(id, digest, model) => { root.worker-install-weights(id, digest, model); }
+        launch-worker(id, digest, model, backend, luid) => { root.worker-start(id, digest, model, backend, luid); }
+        save-execution(id, digest, model, backend, luid) => { root.worker-save-execution(id, digest, model, backend, luid); }
+        select-speech(service, model, revision) => { root.worker-select-speech(service, model, revision); }
+        stop(session) => { root.worker-stop(session); }
+    }
+    if !root.show-worker-packages: VerticalLayout {
         width: 100%; height: 100%;
         padding-left: 24px; padding-right: 24px; padding-top: 20px; padding-bottom: 16px;
         spacing: 13px;
@@ -167,6 +223,13 @@ export component AiHubPage inherits Rectangle {
             VerticalLayout { spacing: 3px; horizontal-stretch: 1; alignment: center;
                 Label { text: "AI Hub"; font-size: 22px; font-weight: 800; }
                 Label { text: "Установка, обслуживание и управление локальными AI-компонентами"; color: Theme.muted; font-size: 12px; }
+            }
+            HubAction {
+                caption: "Windows-воркеры"; compact: true; enabled: !root.dirty;
+                activated => {
+                    root.show-worker-packages = true;
+                    if root.worker-packages.length == 0 && !root.worker-package-busy { root.worker-package-refresh(); }
+                }
             }
             if root.discovery-warning-count > 0: HubPill {
                 caption: "Ошибки каталога: " + root.discovery-warning-count;
@@ -553,7 +616,8 @@ export component AiHubPage inherits Rectangle {
                             activated => { root.use-model-requested(root.selected-key); }
                         }
                         if root.selected-model.implementation == HubImplementation.rust: NativeRevisionPanel {
-                            height: 540px;
+                            height: root.native-install-preview.model-id == root.selected-model.id
+                                && root.native-install-preview.manifest-sha256 == root.selected-model.revision ? 716px : 540px;
                             model-filter-id: root.selected-model.id;
                             model-filter-revision: root.selected-model.revision;
                             model-service: root.selected-model.category;
@@ -566,6 +630,9 @@ export component AiHubPage inherits Rectangle {
                             download-active: root.native-download-active;
                             download-summary: root.native-download-summary;
                             download-progress: root.native-download-progress;
+                            install-preview: root.native-install-preview;
+                            preview-requested(id, sha, backend) => { root.native-preview-requested(id, sha, backend); }
+                            open-url(url) => { root.open-url(url); }
                             download-requested(id, sha, backend) => { root.native-download-requested(id, sha, backend); }
                             cancel-download-requested => { root.native-cancel-download-requested(); }
                             refresh-requested => { root.native-refresh-requested(); }

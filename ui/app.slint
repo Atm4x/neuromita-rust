@@ -11,7 +11,8 @@ import { Sidebar, PageId } from "components/sidebar.slint";
 import { HomePage, ComponentCard, ReleaseItem } from "pages/home.slint";
 import { AiHubPage } from "pages/ai-hub.slint";
 import { HubImplementation, HubModel, HubModelIdentity, HubInstallPreview, HubInstallOperation } from "ai-hub/components.slint";
-import { NativeRevisionRow, NativeReleaseRow } from "ai-hub/native.slint";
+import { NativeRevisionRow, NativeReleaseRow, NativeInstallPreview } from "ai-hub/native.slint";
+import { WorkerPackageItem, WorkerPackageDetail, WorkerBackendItem, WorkerDeviceItem, WorkerModelItem, WorkerArtifactItem, WorkerSpeechInstallationItem } from "ai-hub/workers.slint";
 import { SettingsPage, SettingsUi, PresetItem, PresetTemplateItem, CharacterPresets, CharacterDebugItem, AiEngineUi, AiHardwareDevice } from "pages/settings.slint";
 import { VoiceUi } from "pages/voice.slint";
 import { AsrUi } from "pages/asr.slint";
@@ -28,6 +29,8 @@ export { NativeRevisionRow, NativeReleaseRow, HubModel, AiEngineUi, AiHardwareDe
 
 export struct GuideSectionEntry { first: int, last: int, title: string }
 export { HubImplementation }
+export { NativeInstallPreview }
+export { WorkerPackageItem, WorkerPackageDetail, WorkerBackendItem, WorkerDeviceItem, WorkerModelItem, WorkerArtifactItem, WorkerSpeechInstallationItem }
 export { ChessUi, ChessCell }
 export { CaptureUi }
 
@@ -149,6 +152,30 @@ export component AppWindow inherits Window {
     in property <bool> native-download-active: false;
     in property <string> native-download-summary;
     in property <int> native-download-progress: -1;
+    in property <NativeInstallPreview> native-install-preview;
+    in property <[WorkerPackageItem]> worker-packages;
+    in property <WorkerPackageDetail> worker-package-detail;
+    in property <bool> worker-package-busy;
+    in property <string> worker-package-status;
+    in property <bool> worker-package-error;
+    in property <string> worker-reviewed-model;
+    in property <string> worker-weights-summary;
+    in property <string> worker-session;
+    in property <bool> worker-tensorrt-installed;
+    callback worker-package-refresh();
+    callback worker-package-inspect(string, string);
+    callback worker-package-install(string, string, string);
+    callback worker-package-install-cuda();
+    callback worker-pick-file() -> string;
+    callback worker-select-artifact(string, string, bool);
+    callback worker-import-tensorrt(string, string);
+    callback worker-preview-weights(string, string, string);
+    callback worker-install-weights(string, string, string);
+    callback worker-start(string, string, string, string, string);
+    callback worker-save-execution(string, string, string, string, string);
+    callback worker-select-speech(string, string, string);
+    callback worker-stop(string);
+    callback native-preview(string, string, string);
     callback native-download(string, string, string);
     callback native-cancel-download();
     callback native-refresh();
@@ -219,6 +246,28 @@ export component AppWindow inherits Window {
         Rectangle {
             horizontal-stretch: 1; min-width: 0px; max-width: 10000px; clip: true;
             if root.page == PageId.ai-hub: AiHubPage {
+                worker-packages: root.worker-packages;
+                worker-package-detail: root.worker-package-detail;
+                worker-package-busy: root.worker-package-busy;
+                worker-package-status: root.worker-package-status;
+                worker-package-error: root.worker-package-error;
+                worker-reviewed-model: root.worker-reviewed-model;
+                worker-weights-summary: root.worker-weights-summary;
+                worker-session: root.worker-session;
+                worker-tensorrt-installed: root.worker-tensorrt-installed;
+                worker-package-refresh => { root.worker-package-refresh(); }
+                worker-package-inspect(id, digest) => { root.worker-package-inspect(id, digest); }
+                worker-package-install(id, digest, backend) => { root.worker-package-install(id, digest, backend); }
+                worker-package-install-cuda => { root.worker-package-install-cuda(); }
+                worker-pick-file => { return root.worker-pick-file(); }
+                worker-select-artifact(model, argument, clear) => { root.worker-select-artifact(model, argument, clear); }
+                worker-import-tensorrt(library, runtime) => { root.worker-import-tensorrt(library, runtime); }
+                worker-preview-weights(id, digest, model) => { root.worker-preview-weights(id, digest, model); }
+                worker-install-weights(id, digest, model) => { root.worker-install-weights(id, digest, model); }
+                worker-start(id, digest, model, backend, luid) => { root.worker-start(id, digest, model, backend, luid); }
+                worker-save-execution(id, digest, model, backend, luid) => { root.worker-save-execution(id, digest, model, backend, luid); }
+                worker-select-speech(service, model, revision) => { root.worker-select-speech(service, model, revision); }
+                worker-stop(session) => { root.worker-stop(session); }
                 width: parent.width; height: parent.height;
                 entries: root.ai-hub-entries;
                 native-revisions: root.native-revisions;
@@ -230,6 +279,9 @@ export component AppWindow inherits Window {
                 native-download-active: root.native-download-active;
                 native-download-summary: root.native-download-summary;
                 native-download-progress: root.native-download-progress;
+                native-install-preview: root.native-install-preview;
+                native-preview-requested(id, sha, backend) => { root.native-preview(id, sha, backend); }
+                open-url(url) => { root.external-link(url); }
                 native-download-requested(id, sha, backend) => { root.native-download(id, sha, backend); }
                 native-cancel-download-requested => { root.native-cancel-download(); }
                 native-refresh-requested => { root.native-refresh(); }
@@ -303,6 +355,7 @@ export component AppWindow inherits Window {
             if root.page == PageId.settings: SettingsPage {
                 width: parent.width; height: parent.height; connected: root.core-connected; connecting: root.core-connecting; active-character: root.chat-character;
                 home => { root.navigate(PageId.home); }
+                open-ai-hub => { root.navigate(PageId.ai-hub); }
                 wiki => { root.wiki-return-to-guide = false; root.wiki-open-article("index.md"); root.navigate(PageId.wiki); }
                 guide => { root.onboarding-guide-reopen(); }
                 language-selected(code) => { root.language-selected(code); }

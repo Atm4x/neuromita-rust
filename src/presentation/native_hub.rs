@@ -41,6 +41,153 @@ pub struct NativeHubApi {
 }
 
 impl NativeHubApi {
+    pub(crate) async fn validate_knowledge_selection(
+        &self,
+        selection: &crate::settings::NativeKnowledgeSelection,
+    ) -> Result<(), String> {
+        self.owner.validate_knowledge_selection(selection).await
+    }
+
+    pub async fn preview_worker_weights(
+        &self,
+        request: crate::ai_runtime::native_worker_weights::WorkerModelRequest,
+        paths: std::collections::BTreeMap<String, std::path::PathBuf>,
+    ) -> Result<
+        (
+            crate::ai_runtime::native_worker_weights::WorkerModelRequest,
+            crate::ai_runtime::native_worker_weights::WorkerWeightsPlan,
+        ),
+        String,
+    > {
+        self.owner.preview_worker_weights(request, paths).await
+    }
+
+    pub async fn import_tensorrt_paths(
+        &self,
+        library: std::path::PathBuf,
+        cuda_runtime: std::path::PathBuf,
+    ) -> Result<
+        (
+            crate::ai_runtime::native_worker_runtime::TensorRtRuntime,
+            bool,
+        ),
+        String,
+    > {
+        self.owner
+            .import_tensorrt_paths(library, cuda_runtime)
+            .await
+    }
+    pub async fn worker_weights_plan(
+        &self,
+        request: &crate::ai_runtime::native_worker_weights::WorkerModelRequest,
+    ) -> Result<crate::ai_runtime::native_worker_weights::WorkerWeightsPlan, String> {
+        self.owner.worker_weights_plan(request).await
+    }
+
+    pub async fn start_worker_weights(
+        &self,
+        request: &crate::ai_runtime::native_worker_weights::WorkerModelRequest,
+    ) -> Result<uuid::Uuid, String> {
+        self.owner.start_worker_weights(request).await
+    }
+
+    pub async fn start_indexed_worker(
+        &self,
+        request: &crate::ai_runtime::native_worker_weights::WorkerModelRequest,
+        backend: NativeBackend,
+        gpu_luid: Option<&str>,
+    ) -> Result<crate::ai_runtime::native_model::NativeModelSnapshot, String> {
+        self.owner
+            .start_indexed_worker(request, backend, gpu_luid)
+            .await
+    }
+
+    pub async fn stop_indexed_worker(&self, session_id: uuid::Uuid) -> Result<(), String> {
+        self.owner.stop_indexed_worker(session_id).await
+    }
+
+    pub(crate) async fn infer_worker_probe(
+        &self,
+        session_id: uuid::Uuid,
+        probe: crate::ai_runtime::native_worker_package::WorkerProbe,
+    ) -> Result<serde_json::Value, String> {
+        self.owner.infer_worker_probe(session_id, probe).await
+    }
+
+    pub fn cuda_runtime_plan(&self) -> crate::ai_runtime::native_worker_runtime::CudaRuntimePlan {
+        self.owner.cuda_runtime_plan()
+    }
+
+    pub async fn import_tensorrt_runtime(
+        &self,
+        inputs: crate::ai_runtime::native_worker_runtime::TensorRtRuntimeImport,
+    ) -> Result<
+        (
+            crate::ai_runtime::native_worker_runtime::TensorRtRuntime,
+            bool,
+        ),
+        String,
+    > {
+        self.owner.import_tensorrt_runtime(inputs).await
+    }
+
+    pub async fn start_cuda_runtime_install(&self, revision: &str) -> Result<uuid::Uuid, String> {
+        self.owner.start_cuda_runtime_install(revision).await
+    }
+
+    pub async fn download_operation(
+        &self,
+        id: uuid::Uuid,
+    ) -> Option<crate::ai_runtime::native_service::NativeDownloadStatus> {
+        self.owner.download_operation(id).await
+    }
+
+    pub async fn worker_packages(
+        &self,
+    ) -> Result<
+        Vec<(
+            crate::ai_runtime::native_worker_package::WorkerPackage,
+            bool,
+        )>,
+        String,
+    > {
+        self.owner.worker_packages().await
+    }
+
+    pub async fn worker_package_plan(
+        &self,
+        package_id: &str,
+        archive_sha256: &str,
+    ) -> Result<crate::ai_runtime::native_worker_package::WorkerPackagePlan, String> {
+        self.owner
+            .worker_package_plan(package_id, archive_sha256)
+            .await
+    }
+
+    pub async fn save_worker_execution(
+        &self,
+        package_id: &str,
+        archive_sha256: &str,
+        model_id: &str,
+        backend: NativeBackend,
+        gpu_luid: Option<&str>,
+    ) -> Result<crate::ai_runtime::native_worker_package::SavedWorkerExecution, String> {
+        self.owner
+            .save_worker_execution(package_id, archive_sha256, model_id, backend, gpu_luid)
+            .await
+    }
+
+    pub async fn install_worker_package(
+        &self,
+        package_id: &str,
+        archive_sha256: &str,
+        backend: NativeBackend,
+    ) -> Result<bool, String> {
+        self.owner
+            .install_worker_package(package_id, archive_sha256, backend)
+            .await
+    }
+
     pub fn new(
         owner: std::sync::Arc<crate::ai_runtime::native_service::AiHubNativeService>,
     ) -> Self {
@@ -55,10 +202,25 @@ impl NativeHubApi {
         self.owner.refresh().await
     }
 
+    pub async fn cleanup_runtime(&self) -> Result<usize, String> {
+        self.owner.cleanup_runtime().await
+    }
+
+    pub async fn preview_download(
+        &self,
+        request: &crate::ai_runtime::native_download_operation::NativeDownloadSelection,
+    ) -> Result<crate::ai_runtime::native_https::NativeInstallPlan, String> {
+        self.owner.preview_download(request).await
+    }
+
     pub fn authorized_releases(
         &self,
     ) -> Result<Vec<crate::ai_runtime::native_trust::NativeAuthorizedRelease>, String> {
         self.owner.authorized_releases()
+    }
+
+    pub async fn refresh_releases(&self) -> Result<(), String> {
+        self.owner.refresh_releases().await
     }
 
     pub async fn select(
@@ -79,6 +241,22 @@ impl NativeHubApi {
         self.owner
             .activate_exact_for_service(service, model, revision)
             .await
+    }
+
+    pub async fn activate_generic_exact(
+        &self,
+        model: &str,
+        revision: &str,
+    ) -> Result<crate::ai_runtime::native_model::NativeModelSnapshot, String> {
+        self.owner.activate_generic_exact(model, revision).await
+    }
+
+    pub async fn deactivate_generic_exact(
+        &self,
+        model: &str,
+        revision: &str,
+    ) -> Result<(), String> {
+        self.owner.deactivate_generic_exact(model, revision).await
     }
 
     pub async fn deactivate_exact_for_service(

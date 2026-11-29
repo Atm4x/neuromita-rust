@@ -46,6 +46,43 @@ pub struct ResolvedVoiceProfile {
     pub settings: Map<String, Value>,
     pub reference_audio: Option<PathBuf>,
     pub reference_text: Option<String>,
+    reference_audio_sha256: Option<String>,
+}
+
+impl ResolvedVoiceProfile {
+    pub(crate) async fn read_reference_audio(
+        &self,
+        limit: u64,
+    ) -> Result<Vec<u8>, VoiceProfileError> {
+        let path = self.reference_audio.as_deref().ok_or_else(|| {
+            VoiceProfileError::Invalid("the voice profile needs reference audio".into())
+        })?;
+        let expected = self
+            .reference_audio_sha256
+            .as_deref()
+            .expect("audio file fingerprint");
+        reject_symlinks(path).await?;
+        let mut bytes = Vec::new();
+        tokio::fs::File::open(path)
+            .await?
+            .take(limit.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .await?;
+        if bytes.len() as u64 > limit {
+            return Err(VoiceProfileError::Invalid(
+                "reference audio exceeds the worker limit".into(),
+            ));
+        }
+        let sha256: String = ring::digest::digest(&SHA256, &bytes)
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        if !sha256.eq_ignore_ascii_case(expected) {
+            return Err(VoiceProfileError::Checksum(path.display().to_string()));
+        }
+        Ok(bytes)
+    }
 }
 
 #[derive(Debug, Error)]
@@ -193,6 +230,7 @@ impl VoiceProfileStore {
             settings: profile.settings,
             reference_audio,
             reference_text,
+            reference_audio_sha256: profile.reference_audio.map(|reference| reference.sha256),
         })
     }
 }

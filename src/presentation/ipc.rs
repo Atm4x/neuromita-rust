@@ -175,12 +175,12 @@ pub(crate) enum PresenterAction {
     },
     NativeActivate {
         model_id: String,
-        service: crate::ai_runtime::native_speech::NativeSpeechKind,
+        service: Option<crate::ai_runtime::native_speech::NativeSpeechKind>,
         revision: String,
     },
     NativeStop {
         model_id: String,
-        service: crate::ai_runtime::native_speech::NativeSpeechKind,
+        service: Option<crate::ai_runtime::native_speech::NativeSpeechKind>,
         revision: String,
     },
     NativeInstall {
@@ -189,6 +189,42 @@ pub(crate) enum PresenterAction {
         backend: crate::ai_runtime::native_model::NativeBackend,
     },
     NativeCancelInstall {},
+    NativeWorkerWeightsInstall {
+        request: crate::ai_runtime::native_worker_weights::WorkerModelRequest,
+    },
+    NativeWorkerExecutionSave {
+        package_id: String,
+        archive_sha256: String,
+        model_id: String,
+        backend: crate::ai_runtime::native_model::NativeBackend,
+        gpu_luid: Option<String>,
+    },
+    NativeWorkerKnowledgeSave {
+        selection: Option<crate::settings::NativeKnowledgeSelection>,
+    },
+    NativeIndexedWorkerStart {
+        request: crate::ai_runtime::native_worker_weights::WorkerModelRequest,
+        backend: crate::ai_runtime::native_model::NativeBackend,
+        gpu_luid: Option<String>,
+    },
+    NativeIndexedWorkerStop {
+        session_id: uuid::Uuid,
+    },
+    NativeIndexedWorkerProbe {
+        session_id: uuid::Uuid,
+        probe: crate::ai_runtime::native_worker_package::WorkerProbe,
+    },
+    NativeCudaRuntimeInstall {
+        revision: String,
+    },
+    NativeTensorRtRuntimeImport {
+        inputs: crate::ai_runtime::native_worker_runtime::TensorRtRuntimeImport,
+    },
+    NativeWorkerPackageInstall {
+        package_id: String,
+        archive_sha256: String,
+        backend: crate::ai_runtime::native_model::NativeBackend,
+    },
     AiHubPreviewInstall {
         category: String,
         id: String,
@@ -278,6 +314,17 @@ pub(crate) struct PresenterProbe {
 
 pub(super) fn request_status_json(row: &super::RequestView) -> Value {
     use crate::request::{ProcessingStage, RequestOutcome};
+    let audio = match &row.snapshot.state {
+        RequestState::Finished(RequestOutcome::Success(response)) => {
+            response.audio.as_ref().map(|audio| {
+                let format = match audio.format {
+                    crate::voice::AudioFormat::Wave => "wave",
+                };
+                json!({"format": format, "size_bytes": audio.bytes.len()})
+            })
+        }
+        _ => None,
+    };
     let (state, stage, outcome, event_id) = match &row.snapshot.state {
         RequestState::Pending => ("pending", None, None, None),
         RequestState::Processing(stage) => {
@@ -310,6 +357,7 @@ pub(super) fn request_status_json(row: &super::RequestView) -> Value {
         "stage": stage,
         "outcome": outcome,
         "event_id": event_id,
+        "audio": audio,
         "terminal": row.snapshot.state.is_terminal(),
         "observation_error_present": row.observation_error.is_some(),
     })
@@ -921,6 +969,7 @@ impl PresenterProbe {
                     .native
                     .as_ref()
                     .ok_or("native AI Hub is not configured")?;
+                native.refresh_releases().await?;
                 let snapshot = native.refresh().await?;
                 json!({"action":"native_refresh","revision_count":snapshot.inventory.revisions.len(),
                     "selection_count":snapshot.inventory.selections.len()})
@@ -947,9 +996,14 @@ impl PresenterProbe {
                     .native
                     .as_ref()
                     .ok_or("native AI Hub is not configured")?;
-                let worker = native
-                    .activate_exact_for_service(service, &model_id, &revision)
-                    .await?;
+                let worker = match service {
+                    Some(service) => {
+                        native
+                            .activate_exact_for_service(service, &model_id, &revision)
+                            .await?
+                    }
+                    None => native.activate_generic_exact(&model_id, &revision).await?,
+                };
                 json!({"action":"native_activate","model_id":worker.model_id,
                     "session_id":worker.session_id,"phase":format!("{:?}",worker.phase),
                     "service":service})
@@ -963,10 +1017,126 @@ impl PresenterProbe {
                     .native
                     .as_ref()
                     .ok_or("native AI Hub is not configured")?;
-                native
-                    .deactivate_exact_for_service(service, &model_id, &revision)
-                    .await?;
+                match service {
+                    Some(service) => {
+                        native
+                            .deactivate_exact_for_service(service, &model_id, &revision)
+                            .await?
+                    }
+                    None => {
+                        native
+                            .deactivate_generic_exact(&model_id, &revision)
+                            .await?
+                    }
+                }
                 json!({"action":"native_stop","model_id":model_id,"service":service})
+            }
+            NativeWorkerWeightsInstall { request } => {
+                let native = self
+                    .native
+                    .as_ref()
+                    .ok_or("native AI Hub is not configured")?;
+                let operation = native.start_worker_weights(&request).await?;
+                json!({"action":"native_worker_weights_install","operation_id":operation,
+                    "model_id":request.model_id,"accepted":true})
+            }
+            NativeWorkerExecutionSave {
+                package_id,
+                archive_sha256,
+                model_id,
+                backend,
+                gpu_luid,
+            } => {
+                let native = self
+                    .native
+                    .as_ref()
+                    .ok_or("native AI Hub is not configured")?;
+                let saved = native
+                    .save_worker_execution(
+                        &package_id,
+                        &archive_sha256,
+                        &model_id,
+                        backend,
+                        gpu_luid.as_deref(),
+                    )
+                    .await?;
+                json!({"action":"native_worker_execution_save","model_id":model_id,"saved":saved})
+            }
+            NativeWorkerKnowledgeSave { selection } => {
+                if let Some(value) = &selection {
+                    let native = self
+                        .native
+                        .as_ref()
+                        .ok_or("native AI Hub is not configured")?;
+                    native.validate_knowledge_selection(value).await?;
+                }
+                self.settings
+                    .save_native_knowledge(selection)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                json!({"action":"native_worker_knowledge_save","restart_required":true})
+            }
+            NativeIndexedWorkerStart {
+                request,
+                backend,
+                gpu_luid,
+            } => {
+                let native = self
+                    .native
+                    .as_ref()
+                    .ok_or("native AI Hub is not configured")?;
+                let worker = native
+                    .start_indexed_worker(&request, backend, gpu_luid.as_deref())
+                    .await?;
+                json!({"action":"native_indexed_worker_start","model_id":worker.model_id,
+                    "session_id":worker.session_id,"phase":format!("{:?}",worker.phase),"backend":worker.backend})
+            }
+            NativeIndexedWorkerStop { session_id } => {
+                let native = self
+                    .native
+                    .as_ref()
+                    .ok_or("native AI Hub is not configured")?;
+                native.stop_indexed_worker(session_id).await?;
+                json!({"action":"native_indexed_worker_stop","session_id":session_id})
+            }
+            NativeIndexedWorkerProbe { session_id, probe } => {
+                let native = self
+                    .native
+                    .as_ref()
+                    .ok_or("native AI Hub is not configured")?;
+                let result = native.infer_worker_probe(session_id, probe).await?;
+                json!({"action":"native_indexed_worker_probe","session_id":session_id,"probe":result})
+            }
+            NativeCudaRuntimeInstall { revision } => {
+                let native = self
+                    .native
+                    .as_ref()
+                    .ok_or("native AI Hub is not configured")?;
+                let operation_id = native.start_cuda_runtime_install(&revision).await?;
+                json!({"action":"native_cuda_runtime_install","revision":revision,"operation_id":operation_id})
+            }
+            NativeTensorRtRuntimeImport { inputs } => {
+                let native = self
+                    .native
+                    .as_ref()
+                    .ok_or("native AI Hub is not configured")?;
+                let (runtime, reused) = native.import_tensorrt_runtime(inputs).await?;
+                json!({"action":"native_tensor_rt_runtime_import","runtime":runtime,"reused":reused})
+            }
+            NativeWorkerPackageInstall {
+                package_id,
+                archive_sha256,
+                backend,
+            } => {
+                let native = self
+                    .native
+                    .as_ref()
+                    .ok_or("native AI Hub is not configured")?;
+                let reused = native
+                    .install_worker_package(&package_id, &archive_sha256, backend)
+                    .await?;
+                json!({"action":"native_worker_package_install","package_id":package_id,
+                    "archive_sha256":archive_sha256,"backend":backend,"reused":reused})
             }
             NativeInstall {
                 model_id,

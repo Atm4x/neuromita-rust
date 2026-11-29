@@ -204,12 +204,21 @@ pub fn bind(window: &AppWindow, dispatch: Rc<dyn Fn(Command)>) {
     ui.on_push_to_talk(move |pressed| dispatch(Command::SpeechPushToTalk(pressed)));
 }
 
-pub fn render(window: &AppWindow, settings: &AsrPreferences) {
+pub fn render(window: &AppWindow, speech: &neuromita::settings::SpeechSettings) {
+    let settings = &speech.asr;
     let ui = window.global::<AsrUi>();
+    let native = speech.model_for(AiService::Asr).filter(|model| {
+        model.implementation == neuromita::ai_runtime::model_identity::WorkerImplementation::Rust
+    });
     let chosen = ui
         .get_recognizers()
         .iter()
-        .find(|entry| model_id(entry) == settings.recognizer_id);
+        .find(|entry| model_id(entry) == settings.recognizer_id)
+        .or_else(|| {
+            native
+                .as_ref()
+                .map(|model| format!("{} · Rust", model.model_id).into())
+        });
     let available = chosen.is_some();
     ui.set_recognition_available(available);
     ui.set_recognizer(chosen.unwrap_or_else(|| "".into()));
@@ -287,13 +296,6 @@ pub fn inventory(window: &AppWindow, inventory: &SpeechInventory, devices: &[Aud
             })
             .collect::<Vec<_>>(),
     )));
-    if !ui
-        .get_recognizers()
-        .iter()
-        .any(|entry| entry == ui.get_recognizer())
-    {
-        ui.set_recognizer("".into());
-    }
     ui.set_devices(ModelRc::new(VecModel::from(
         devices
             .iter()

@@ -1,0 +1,417 @@
+//! Artifact plans from verified worker archives and atomic publication of model weights.
+
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use reqwest::{Url, redirect::Policy};
+use serde::{Deserialize, Serialize};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::mpsc,
+};
+use tokio_util::sync::CancellationToken;
+
+use super::{
+    native_https::{
+        DownloadSize, DownloadStage, NativeHttpsError, NativeHttpsPackageTransfer,
+        NativeTransferPhase, NativeTransferProgress, ensure_not_cancelled,
+    },
+    native_package_install::NativePackageInstallResult,
+    native_registry::{NativeFileRef, check_path, parse_sha256, safe_relative, verify_file},
+    native_worker_runtime::TensorRtRuntime,
+};
+
+const MAX_MODEL_BYTES: u64 = 128 * 1024 * 1024 * 1024;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WorkerModelRequest {
+    pub package_id: String,
+    pub archive_sha256: String,
+    pub model_id: String,
+    #[serde(default)]
+    pub local_artifacts: BTreeMap<String, LocalWorkerArtifact>,
+    pub tensorrt: Option<TensorRtRuntime>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalWorkerArtifact {
+    pub(super) file: NativeFileRef,
+    pub(super) source: Option<PathBuf>,
+}
+
+impl LocalWorkerArtifact {
+    pub(super) async fn fingerprint(
+        source: PathBuf,
+        folder: Option<&str>,
+        max_size: u64,
+        stop: &CancellationToken,
+    ) -> Result<Self, NativeHttpsError> {
+        check_path(&source, false)?;
+        let name = source
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or(NativeHttpsError::Invalid("invalid local artifact filename"))?;
+        let path = folder.map_or_else(|| name.to_owned(), |folder| format!("{folder}/{name}"));
+        if !safe_relative(&path) || name.ends_with('.') {
+            return Err(NativeHttpsError::Invalid("invalid local artifact filename"));
+        }
+        let mut input = tokio::fs::File::open(&source).await?;
+        let expected = input.metadata().await?.len();
+        if !(1..=max_size).contains(&expected) {
+            return Err(NativeHttpsError::TooLarge);
+        }
+        let mut bytes = 0;
+        let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+        let mut buffer = vec![0; 1024 * 1024];
+        loop {
+            let read = tokio::select! {
+                biased;
+                _ = stop.cancelled() => return Err(NativeHttpsError::Canceled),
+                read = input.read(&mut buffer) => read?,
+            };
+            if read == 0 {
+                break;
+            }
+            bytes += read as u64;
+            if bytes > expected {
+                return Err(NativeHttpsError::Integrity);
+            }
+            digest.update(&buffer[..read]);
+        }
+        if bytes != expected {
+            return Err(NativeHttpsError::Integrity);
+        }
+        let sha256 = digest
+            .finish()
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        Ok(Self {
+            file: NativeFileRef {
+                path,
+                size_bytes: bytes,
+                sha256,
+            },
+            source: Some(source),
+        })
+    }
+}
+
+pub(super) async fn prepare_sources(
+    paths: BTreeMap<String, PathBuf>,
+    stop: &CancellationToken,
+) -> Result<BTreeMap<String, LocalWorkerArtifact>, NativeHttpsError> {
+    if paths.len() > 128 {
+        return Err(NativeHttpsError::Invalid("too many local model artifacts"));
+    }
+    let mut artifacts = BTreeMap::new();
+    let mut remaining = MAX_MODEL_BYTES;
+    for (argument, source) in paths {
+        let folder = argument
+            .strip_prefix("--")
+            .filter(|name| {
+                !name.is_empty()
+                    && name
+                        .bytes()
+                        .all(|byte| byte.is_ascii_lowercase() || byte == b'-')
+            })
+            .ok_or(NativeHttpsError::Invalid("invalid local artifact role"))?;
+        let artifact =
+            LocalWorkerArtifact::fingerprint(source, Some(folder), remaining, stop).await?;
+        remaining -= artifact.file.size_bytes;
+        artifacts.insert(argument, artifact);
+    }
+    Ok(artifacts)
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct ModelArtifact {
+    pub(super) role: String,
+    pub(super) argument: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) url: Option<String>,
+    #[serde(flatten)]
+    pub(super) file: NativeFileRef,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct PublishedModel {
+    pub(super) model_id: String,
+    pub(super) service: String,
+    pub(super) source_revision: String,
+    pub(super) launch_arguments: Vec<String>,
+    pub(super) downloads: Vec<ModelArtifact>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct PublishedModelPlans {
+    pub(super) schema_version: u32,
+    pub(super) models: Vec<PublishedModel>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WorkerWeightsPlan {
+    pub(super) model_id: String,
+    pub(super) source_revision: String,
+    pub(super) launch_arguments: Vec<String>,
+    pub(super) downloads: Vec<ModelArtifact>,
+}
+
+impl WorkerWeightsPlan {
+    pub fn model_id(&self) -> &str {
+        &self.model_id
+    }
+
+    pub fn size_bytes(&self) -> u64 {
+        self.downloads.iter().map(|item| item.file.size_bytes).sum()
+    }
+
+    pub(super) fn validate_sources(
+        &self,
+        sources: &BTreeMap<String, LocalWorkerArtifact>,
+    ) -> Result<(), NativeHttpsError> {
+        for (argument, source) in sources {
+            let expected = self
+                .downloads
+                .iter()
+                .find(|item| &item.argument == argument)
+                .ok_or(NativeHttpsError::Invalid(
+                    "local artifact is not in the model plan",
+                ))?;
+            if expected.file.size_bytes != source.file.size_bytes
+                || parse_sha256(&expected.file.sha256)? != parse_sha256(&source.file.sha256)?
+            {
+                return Err(NativeHttpsError::Invalid(
+                    "local artifact does not match the published model plan",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate(
+        &self,
+        required: &[String],
+        optional: &[&str],
+    ) -> Result<(), NativeHttpsError> {
+        if self.model_id.len() > 192
+            || !safe_relative(&self.model_id)
+            || self.source_revision.len() != 40
+            || !self.source_revision.bytes().all(|b| b.is_ascii_hexdigit())
+            || self.downloads.is_empty()
+            || self.downloads.len() > 128
+        {
+            return Err(NativeHttpsError::Invalid(
+                "invalid worker model plan identity",
+            ));
+        }
+        let mut paths = HashSet::new();
+        let mut flags = HashSet::new();
+        let mut total = 0_u64;
+        for item in &self.downloads {
+            if let Some(url) = &item.url {
+                let url = Url::parse(url)
+                    .map_err(|_| NativeHttpsError::Invalid("invalid model artifact URL"))?;
+                if !allowed_url(&url, false) {
+                    return Err(NativeHttpsError::Invalid("invalid model artifact URL"));
+                }
+            }
+            if !safe_relative(&item.file.path)
+                || item.file.path.split('/').any(|part| part.ends_with('.'))
+                || !paths.insert(item.file.path.to_ascii_lowercase())
+                || !item.argument.starts_with("--")
+                || !flags.insert(item.argument.as_str())
+                || !(required.contains(&item.argument)
+                    || optional.contains(&item.argument.as_str()))
+                || item.file.size_bytes == 0
+            {
+                return Err(NativeHttpsError::Invalid("invalid worker model artifact"));
+            }
+            parse_sha256(&item.file.sha256)?;
+            total = total
+                .checked_add(item.file.size_bytes)
+                .filter(|bytes| *bytes <= MAX_MODEL_BYTES)
+                .ok_or(NativeHttpsError::TooLarge)?;
+        }
+        if required.iter().any(|flag| !flags.contains(flag.as_str())) {
+            return Err(NativeHttpsError::Invalid(
+                "published model plan is missing required artifacts",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn digest(&self) -> Result<[u8; 32], NativeHttpsError> {
+        let bytes = serde_json::to_vec(self)?;
+        Ok(ring::digest::digest(&ring::digest::SHA256, &bytes)
+            .as_ref()
+            .try_into()
+            .expect("SHA-256 digest length"))
+    }
+
+    pub(super) fn directory(&self, root: &Path) -> Result<PathBuf, NativeHttpsError> {
+        let id: String = self.digest()?.iter().map(|b| format!("{b:02x}")).collect();
+        Ok(root.join(id))
+    }
+
+    pub(super) fn verify_installed(&self, directory: &Path) -> Result<(), NativeHttpsError> {
+        check_path(directory, true)?;
+        for download in &self.downloads {
+            verify_file(directory, &download.file)?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn install(
+        self,
+        root: &Path,
+        sources: &BTreeMap<String, LocalWorkerArtifact>,
+        stop: &CancellationToken,
+        progress: &mpsc::UnboundedSender<NativeTransferProgress>,
+    ) -> Result<NativePackageInstallResult, NativeHttpsError> {
+        let digest = self.digest()?;
+        let destination = self.directory(root)?;
+        let reused = destination.try_exists()?;
+        if reused {
+            let plan = self;
+            return tokio::task::spawn_blocking(move || {
+                plan.verify_installed(&destination)?;
+                Ok(NativePackageInstallResult {
+                    model_id: plan.model_id,
+                    manifest_sha256: digest,
+                    reused_package: true,
+                    new_runtime_files: 0,
+                })
+            })
+            .await
+            .map_err(|_| NativeHttpsError::InstallerTask)?;
+        }
+        let stage = DownloadStage::new(root, "weights")?;
+        let redirect = Policy::custom(|attempt| {
+            if attempt.previous().len() < 5 && allowed_url(attempt.url(), true) {
+                attempt.follow()
+            } else {
+                attempt.error("unexpected model artifact redirect")
+            }
+        });
+        let client =
+            NativeHttpsPackageTransfer::with_redirect_policy(Duration::from_secs(3600), redirect)?;
+        let mut transferred = 0;
+        let total = self.size_bytes();
+        for item in &self.downloads {
+            let dest = stage.package.join(&item.file.path);
+            tokio::fs::create_dir_all(dest.parent().expect("verified model artifact path")).await?;
+            if let Some(input) = sources.get(&item.argument) {
+                let source = input.source.as_deref().ok_or(NativeHttpsError::Invalid(
+                    "missing local model artifact source",
+                ))?;
+                copy_local(source, &dest, &item.file, stop).await?;
+            } else if let Some(url) = &item.url {
+                let url = Url::parse(url)
+                    .map_err(|_| NativeHttpsError::Invalid("invalid model artifact URL"))?;
+                client
+                    .fetch_verified(
+                        url,
+                        &dest,
+                        &parse_sha256(&item.file.sha256)?,
+                        DownloadSize::exact(item.file.size_bytes),
+                        stop,
+                        Some((progress, transferred, total)),
+                    )
+                    .await?;
+            } else {
+                return Err(NativeHttpsError::Invalid(
+                    "missing local model artifact source",
+                ));
+            }
+            transferred += item.file.size_bytes;
+            let _ = progress.send(NativeTransferProgress {
+                phase: NativeTransferPhase::Downloading,
+                transferred_bytes: transferred,
+                planned_bytes: Some(total),
+            });
+        }
+        ensure_not_cancelled(stop)?;
+        let _ = progress.send(NativeTransferProgress {
+            phase: NativeTransferPhase::Publishing,
+            transferred_bytes: total,
+            planned_bytes: Some(total),
+        });
+        std::fs::rename(&stage.package, destination)?;
+        Ok(NativePackageInstallResult {
+            model_id: self.model_id,
+            manifest_sha256: digest,
+            reused_package: false,
+            new_runtime_files: 0,
+        })
+    }
+}
+
+pub(super) async fn copy_local(
+    source: &Path,
+    destination: &Path,
+    descriptor: &NativeFileRef,
+    stop: &CancellationToken,
+) -> Result<(), NativeHttpsError> {
+    check_path(source, false)?;
+    let mut input = tokio::fs::File::open(source).await?;
+    if input.metadata().await?.len() != descriptor.size_bytes {
+        return Err(NativeHttpsError::Integrity);
+    }
+    let mut output = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)
+        .await?;
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut bytes = 0_u64;
+    let mut buffer = vec![0; 1024 * 1024];
+    loop {
+        let read = tokio::select! {
+            biased;
+            _ = stop.cancelled() => return Err(NativeHttpsError::Canceled),
+            read = input.read(&mut buffer) => read?,
+        };
+        if read == 0 {
+            break;
+        }
+        bytes += read as u64;
+        if bytes > descriptor.size_bytes {
+            return Err(NativeHttpsError::Integrity);
+        }
+        digest.update(&buffer[..read]);
+        output.write_all(&buffer[..read]).await?;
+    }
+    if bytes != descriptor.size_bytes
+        || digest.finish().as_ref() != parse_sha256(&descriptor.sha256)?
+    {
+        return Err(NativeHttpsError::Integrity);
+    }
+    output.sync_all().await?;
+    Ok(())
+}
+
+fn allowed_url(url: &Url, redirect: bool) -> bool {
+    url.scheme() == "https"
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none()
+        && match url.host_str() {
+            Some("huggingface.co" | "models.silero.ai" | "cloud.cp.jku.at") => true,
+            Some(
+                "cas-bridge.xethub.hf.co"
+                | "cdn-lfs.huggingface.co"
+                | "cdn-lfs.hf.co"
+                | "cdn-lfs-us-1.hf.co"
+                | "cdn-lfs-eu-1.hf.co"
+                | "us.aws.cdn.hf.co",
+            ) => redirect,
+            _ => false,
+        }
+}

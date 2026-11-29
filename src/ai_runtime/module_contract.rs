@@ -113,9 +113,11 @@ pub struct ModuleModel {
 pub struct ModelModuleDeclaration {
     pub id: ModuleId,
     pub name: String,
+    pub description: Option<String>,
     pub service: AiService,
     pub manifest_sha256: String,
     pub bootstrap: ModuleBootstrap,
+    pub fixture: bool,
     pub models: Vec<ModuleModel>,
 }
 
@@ -147,6 +149,7 @@ pub(crate) struct DeclaredModel {
 pub(crate) struct PythonPluginManifest {
     pub id: String,
     pub name: String,
+    pub description: Option<String>,
     pub kind: String,
     pub api_version: u32,
     pub entrypoint: String,
@@ -156,6 +159,8 @@ pub(crate) struct PythonPluginManifest {
     #[serde(default)]
     pub models: Vec<DeclaredModel>,
     pub bootstrap: Option<ModuleBootstrap>,
+    #[serde(default)]
+    pub fixture: bool,
 }
 
 impl ModelModuleDeclaration {
@@ -168,6 +173,11 @@ impl ModelModuleDeclaration {
             || original.len() > 64 * 1024
             || manifest.name.trim().is_empty()
             || manifest.name.len() > 128
+            || manifest.description.as_ref().is_some_and(|description| {
+                description.trim().is_empty()
+                    || description.len() > 1024
+                    || description.chars().any(char::is_control)
+            })
         {
             return Err(ModuleContractError::InvalidManifest);
         }
@@ -217,6 +227,7 @@ impl ModelModuleDeclaration {
         Ok(Self {
             id: ModuleId::try_from(manifest.id.clone())?,
             name: manifest.name.clone(),
+            description: manifest.description.clone(),
             service,
             manifest_sha256: digest(&SHA256, original)
                 .as_ref()
@@ -224,6 +235,7 @@ impl ModelModuleDeclaration {
                 .map(|b| format!("{b:02x}"))
                 .collect(),
             bootstrap,
+            fixture: manifest.fixture,
             models,
         })
     }
@@ -388,8 +400,10 @@ mod tests {
         let adapter = SystemAdapter {
             name: "GPU".into(),
             vendor_id: 0x10de,
+            device_id: 1,
             dedicated_memory_bytes: 16 * 1024 * 1024 * 1024,
             luid: [1, 2, 3, 4, 5, 6, 7, 8],
+            pci_address: None,
             cuda: Some(CudaDevice {
                 ordinal: 4,
                 major: 9,

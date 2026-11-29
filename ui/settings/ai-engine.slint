@@ -23,11 +23,8 @@ export global AiEngineUi {
     in-out property <bool> process-managed: false;
     in-out property <bool> process-busy: false;
     in-out property <bool> mode-locked: true;
-    in-out property <string> environment-path;
-    in-out property <string> environment-size;
     in-out property <string> maintenance-status;
-    in-out property <bool> maintenance-enabled: false;
-    in-out property <bool> hub-available: false;
+    in-out property <bool> maintenance-busy: false;
     in-out property <bool> maintenance-open: true;
     in-out property <string> backend-notice;
     in-out property <string> embedding-status: "Не настроен";
@@ -35,9 +32,8 @@ export global AiEngineUi {
     in-out property <bool> embedding-failed: false;
     in-out property <bool> reranker-failed: false;
     callback refresh-hardware();
-    callback open-hub();
     callback apply-mode(string);
-    callback reset-environments();
+    callback cleanup-runtime();
 }
 
 component EngineIcon inherits Rectangle {
@@ -85,6 +81,8 @@ component EngineCardSubtitle inherits SettingsLabel {
 }
 
 export component AiEngineWorkspace inherits VerticalLayout {
+    in property <bool> connected;
+    callback open-hub();
     spacing: 12px;
 
     engine-scroll := SettingsScrollView {
@@ -154,8 +152,7 @@ export component AiEngineWorkspace inherits VerticalLayout {
                                 text: I18n.i18n("settings.ai-engine.ai-hub", "Открыть AI Hub");
                                 glyph: "\u{f35d}";
                                 background: @linear-gradient(90deg, SettingsTheme.primary-start, SettingsTheme.primary-end);
-                                enabled: AiEngineUi.hub-available;
-                                activated => { AiEngineUi.open-hub(); }
+                                activated => { root.open-hub(); }
                             }
                             Rectangle { horizontal-stretch: 1; }
                         }
@@ -263,20 +260,14 @@ export component AiEngineWorkspace inherits VerticalLayout {
                     }
                     Rectangle { height: 1px; background: SettingsTheme.divider; }
                     if AiEngineUi.maintenance-open: VerticalLayout { padding-left: 28px; padding-right: 10px; padding-top: 2px; spacing: 10px;
-                    EngineCardSubtitle { text: I18n.i18n("settings.ai-engine.maintenance-detail", "Полный сброс установленных AI-зависимостей. Основное окружение приложения Lib/core не затрагивается."); }
-                    Rectangle { height: 50px; border-radius: 9px; border-width: 1px; border-color: SettingsTheme.field-border; background: #ffffff06;
-                        VerticalLayout { padding-left: 12px; padding-top: 5px; spacing: 2px;
-                            EngineCardSubtitle { text: AiEngineUi.environment-path == "" ? "—" : AiEngineUi.environment-path; overflow: elide; }
-                            EngineCardSubtitle { text: AiEngineUi.environment-size == "" ? "—" : AiEngineUi.environment-size; }
-                        }
-                    }
-                    EngineCardSubtitle { text: AiEngineUi.maintenance-status == "" ? I18n.i18n("settings.ai-engine.maintenance-unavailable", "Обслуживание недоступно") : AiEngineUi.maintenance-status; }
+                    EngineCardSubtitle { text: I18n.i18n("settings.ai-engine.cleanup-runtime-detail", "Удаляет неиспользуемые нативные зависимости и временные файлы незавершённых установок."); }
+                    if AiEngineUi.maintenance-status != "": EngineCardSubtitle { text: AiEngineUi.maintenance-status; }
                     SettingsButton {
                         width: parent.width - 48px; height: 35px;
-                        text: I18n.i18n("settings.ai-engine.delete-env", "Удалить все AI-окружения");
+                        text: I18n.i18n("settings.ai-engine.cleanup-runtime", "Очистить неиспользуемые зависимости");
                         background: #db4348;
-                        enabled: AiEngineUi.maintenance-enabled;
-                        activated => { AiEngineUi.reset-environments(); }
+                        enabled: root.connected && !AiEngineUi.maintenance-busy;
+                        activated => { AiEngineUi.cleanup-runtime(); }
                     }
                     }
                 }

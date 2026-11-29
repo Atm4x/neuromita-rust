@@ -68,6 +68,23 @@ pub(crate) enum PresenterRead {
         #[serde(default)]
         refresh: bool,
     },
+    NativeWorkerPackages {},
+    NativeWorkerWeightsPlan {
+        request: crate::ai_runtime::native_worker_weights::WorkerModelRequest,
+    },
+    NativeCudaRuntime {},
+    NativeDownloadOperation {
+        operation_id: uuid::Uuid,
+    },
+    NativeWorkerPackagePlan {
+        package_id: String,
+        archive_sha256: String,
+    },
+    NativeInstallPlan {
+        model_id: String,
+        manifest_sha256: String,
+        backend: crate::ai_runtime::native_model::NativeBackend,
+    },
     Settings {
         area: SettingsArea,
         #[serde(default)]
@@ -199,6 +216,7 @@ pub(crate) enum SettingsArea {
     Interface,
     Voice,
     Memory,
+    NativeKnowledge,
     Capture,
     Onboarding,
     Tts,
@@ -748,19 +766,92 @@ impl PresenterProbe {
                     "model_activation_attempted":false,"evidence_level":"presenter_catalog_snapshot"}),
                 )
             }
+            PresenterRead::NativeWorkerWeightsPlan { request } => {
+                let native = self
+                    .native
+                    .as_ref()
+                    .ok_or("native AI Hub is not configured")?;
+                Ok(json!({"schema_version":1,"plan":native.worker_weights_plan(&request).await?}))
+            }
+            PresenterRead::NativeWorkerPackages {} => {
+                let native = self
+                    .native
+                    .as_ref()
+                    .ok_or("native AI Hub is not configured")?;
+                let packages = native
+                    .worker_packages()
+                    .await?
+                    .into_iter()
+                    .map(|(package, present)| json!({"package":package,"present":present}))
+                    .collect::<Vec<_>>();
+                Ok(json!({"schema_version":1,"packages":packages}))
+            }
+            PresenterRead::NativeCudaRuntime {} => {
+                let native = self
+                    .native
+                    .as_ref()
+                    .ok_or("native AI Hub is not configured")?;
+                Ok(json!({"schema_version":1,"plan":native.cuda_runtime_plan()}))
+            }
+            PresenterRead::NativeDownloadOperation { operation_id } => {
+                let native = self
+                    .native
+                    .as_ref()
+                    .ok_or("native AI Hub is not configured")?;
+                let status = native
+                    .download_operation(operation_id)
+                    .await
+                    .ok_or("Native download operation is unknown or no longer retained")?;
+                Ok(json!({"schema_version":1,"operation":status}))
+            }
+            PresenterRead::NativeWorkerPackagePlan {
+                package_id,
+                archive_sha256,
+            } => {
+                let native = self
+                    .native
+                    .as_ref()
+                    .ok_or("native AI Hub is not configured")?;
+                let plan = native
+                    .worker_package_plan(&package_id, &archive_sha256)
+                    .await?;
+                Ok(json!({"schema_version":1,"plan":plan}))
+            }
+            PresenterRead::NativeInstallPlan {
+                model_id,
+                manifest_sha256,
+                backend,
+            } => {
+                let native = self
+                    .native
+                    .as_ref()
+                    .ok_or("native AI Hub is not configured")?;
+                let plan = native
+                    .preview_download(
+                        &crate::ai_runtime::native_download_operation::NativeDownloadSelection {
+                            model_id,
+                            manifest_sha256,
+                            backend,
+                        },
+                    )
+                    .await?;
+                Ok(json!({"schema_version":1,"plan":plan}))
+            }
             PresenterRead::NativeModels { refresh } => {
                 let native = self
                     .native
                     .as_ref()
                     .ok_or("native AI Hub is not configured")?;
+                let mut catalog_error = None;
                 let snapshot = if refresh {
+                    catalog_error = native.refresh_releases().await.err();
                     native.refresh().await?
                 } else {
                     native.snapshot().await?
                 };
                 let transfer = native.download_snapshot();
                 let authorized = native.authorized_releases();
-                let authorized_error = authorized.is_err();
+                let authorized_error = authorized.is_err() || catalog_error.is_some();
                 let digest = |bytes: &[u8; 32]| -> String {
                     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
                 };
@@ -769,8 +860,14 @@ impl PresenterProbe {
                     .into_iter()
                     .take(256)
                     .map(|r| {
+                        let vendor = r.vendor.map(|v| {
+                            json!({
+                                "name":v.display_name,"description":v.description,
+                                "version":v.package_version,"download_url":v.download_url
+                            })
+                        });
                         json!({"model_id":r.model_id,"manifest_sha256":digest(&r.manifest_sha256),
-                        "publisher_id":r.publisher_id})
+                        "publisher_id":r.publisher_id,"vendor":vendor})
                     })
                     .collect::<Vec<_>>();
                 let revisions = snapshot.inventory.revisions.iter().take(256).map(|r| {
@@ -794,10 +891,18 @@ impl PresenterProbe {
                             "phase":format!("{:?}",w.phase),"failed":w.last_failure.is_some()}))})
                     })
                     .collect::<Vec<_>>();
+                let active_worker = snapshot.active_revision.as_ref().zip(snapshot.worker.as_ref())
+                    .map(|(choice, worker)| json!({
+                        "model_id":choice.model_id,"manifest_sha256":digest(&choice.manifest_sha256),
+                        "backend":choice.backend.as_str(),"session_id":worker.session_id,
+                        "phase":format!("{:?}",worker.phase)
+                    }));
                 Ok(
                     json!({"source":"ai_hub_native_service","revision_count":snapshot.inventory.revisions.len(),
                     "revisions":revisions,"selections":selections,"active_service_workers":active,
+                    "active_worker":active_worker,
                     "authorized_releases":approved_releases,"authorized_catalog_error":authorized_error,
+                    "vendor_catalog_error":catalog_error,
                     "download":{"revision":transfer.revision,"operation_id":transfer.operation_id,"phase":transfer.phase,
                         "transferred_bytes":transfer.transferred_bytes,"planned_bytes":transfer.planned_bytes,
                         "succeeded":transfer.succeeded},
@@ -1101,6 +1206,7 @@ impl PresenterProbe {
                     SettingsArea::Interface => json!(v.interface),
                     SettingsArea::Voice => json!(v.voice),
                     SettingsArea::Memory => json!(v.memory),
+                    SettingsArea::NativeKnowledge => json!(v.native_knowledge),
                     SettingsArea::Capture => json!(v.capture),
                     SettingsArea::Onboarding => json!(v.onboarding),
                     SettingsArea::HistoryGeneration => json!(v.history_generation),
@@ -1109,6 +1215,7 @@ impl PresenterProbe {
                         json!({"enabled":v.speech.tts.enabled,"backend":v.speech.tts.backend,
                         "local_model_id":v.speech.tts.local_model_id,"local_language":v.speech.tts.local_language,
                         "local_auto_load":v.speech.tts.local_auto_load,"api_model":v.speech.tts.api_model,
+                        "preferences":v.speech.tts,
                         "model":v.speech.model_for(crate::ai_runtime::AiService::Tts)})
                     }
                     SettingsArea::Asr => json!({"preferences":v.speech.asr,

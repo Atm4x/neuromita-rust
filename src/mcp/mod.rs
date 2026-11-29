@@ -1,3 +1,5 @@
+#[cfg(all(test, windows, target_arch = "x86_64"))]
+mod beat_this_acceptance;
 mod handler;
 
 pub use handler::run_stdio;

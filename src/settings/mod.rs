@@ -9,6 +9,7 @@ mod python_schemas;
 mod speech;
 mod storage;
 mod transfer;
+mod workers;
 
 pub use crate::generation::PresetId;
 pub(crate) use instance_lease::SettingsInstanceLease;
@@ -31,6 +32,11 @@ pub use speech::*;
 pub(crate) use storage::LeasedJsonSettingsRepository;
 pub use storage::*;
 pub use transfer::{SettingsImportFormat, SettingsTransfer, SettingsTransferError};
+pub use workers::{
+    InstalledWorkerReference, NativeKnowledgeSelection, NativeKnowledgeSettings,
+    NativeRerankerSelection, NativeWorkerSettings, TensorRtSettings, WorkerExecutionPreference,
+    WorkerGpuIdentity,
+};
 
 use std::{
     path::PathBuf,

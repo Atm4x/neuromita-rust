@@ -897,10 +897,6 @@ pub fn render(window: &AppWindow, model: &AdministrationSnapshot) {
             )
             .collect::<Vec<_>>(),
     )));
-    window.set_mcp_enabled(settings.values.mcp.enabled);
-    window.set_mcp_endpoint(settings.values.mcp.endpoint.clone().into());
-    window.set_mcp_allow_write(settings.values.mcp.allow_write);
-    window.set_mcp_allow_content(settings.values.mcp.allow_content);
     window.set_hide_private(settings.values.interface.hide_private);
     window.set_structured_mode(match settings.values.interface.structured_display {
         StructuredDisplayMode::Off => 0,

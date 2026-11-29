@@ -18,7 +18,7 @@ use super::{
     native_model::NativeBackend,
     native_package_install::{
         ManagedLock, NativePackageInstallError, NativePackageInstallResult, NativePackageInstaller,
-        sync_dir,
+        runtime_path_key, sync_dir,
     },
     native_registry::{
         NativeModelRegistration, NativeModelRegistry, NativeRegistryError, check_path,
@@ -115,6 +115,23 @@ pub struct NativeRevisionStore {
 impl NativeRevisionStore {
     pub fn new(root: PathBuf, runtime_root: PathBuf) -> Self {
         Self { root, runtime_root }
+    }
+
+    pub(super) fn maintain_runtime(&self) -> Result<usize, NativeRevisionError> {
+        NativePackageInstaller::maintain_runtime(&self.runtime_root, || {
+            self.verify_roots()?;
+            Ok(self
+                .all_registrations()?
+                .iter()
+                .flat_map(|(_, registration)| {
+                    registration
+                        .manifest()
+                        .runtime_files
+                        .iter()
+                        .map(|runtime| runtime_path_key(&runtime.file.path))
+                })
+                .collect())
+        })
     }
 
     /// Signed admission uses a key independently pinned by the caller.

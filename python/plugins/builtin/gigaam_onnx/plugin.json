@@ -1,1 +1,1 @@
-{"id":"gigaam_onnx","name":"GigaAM ONNX ASR","version":"0.1.0","kind":"asr","entrypoint":"plugin.py","api_version":1}
+{"id":"gigaam_onnx","name":"GigaAM ONNX ASR","description":"Локальное распознавание русской речи GigaAM через ONNX Runtime.","version":"0.1.0","kind":"asr","entrypoint":"plugin.py","api_version":1}

@@ -1,7 +1,7 @@
 //! Application-owned cancellable native package installation operation.
 //! The download task owns its stage through durable publication or cleanup.
 
-use std::{path::PathBuf, time::Duration};
+use std::{future::Future, path::PathBuf, time::Duration};
 
 use tokio::{sync::mpsc, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
@@ -17,6 +17,7 @@ use super::{
     native_registry::{parse_sha256, valid_identifier},
     native_revisions::NativeRevisionStore,
     native_trust::NativeReleaseTrust,
+    native_vendor_release::VendorRelease,
 };
 
 #[derive(Debug, Clone)]
@@ -101,15 +102,9 @@ impl NativeDownloadOperation {
         trust.verify(&request.model_id, &digest)?;
         store.verify_download_staging_root(&staging_root)?;
         let transfer = NativeHttpsPackageTransfer::new(file_timeout)?;
-        let NativeDownloadControl {
-            id,
-            cancellation,
-            events,
-        } = control;
-        let task_cancel = cancellation.clone();
-        let task = tokio::spawn(async move {
-            let (progress_tx, mut progress_rx) = mpsc::unbounded_channel();
-            let worker = tokio::spawn(async move {
+        Ok(Self::spawn(
+            control,
+            move |task_cancel, progress_tx| async move {
                 transfer
                     .download_and_install_observed(
                         &store,
@@ -125,7 +120,44 @@ impl NativeDownloadOperation {
                         &progress_tx,
                     )
                     .await
-            });
+            },
+        ))
+    }
+
+    pub(super) fn start_vendor(
+        store: NativeRevisionStore,
+        release: VendorRelease,
+        backend: NativeBackend,
+        staging_root: PathBuf,
+        control: NativeDownloadControl,
+    ) -> Result<Self, NativeHttpsError> {
+        release.preview(backend)?;
+        store.verify_download_staging_root(&staging_root)?;
+        Ok(Self::spawn(control, move |cancel, progress| async move {
+            release
+                .install(store, staging_root, backend, cancel, progress)
+                .await
+        }))
+    }
+
+    pub(super) fn spawn<F>(
+        control: NativeDownloadControl,
+        transfer: impl FnOnce(CancellationToken, mpsc::UnboundedSender<NativeTransferProgress>) -> F
+        + Send
+        + 'static,
+    ) -> Self
+    where
+        F: Future<Output = Result<NativePackageInstallResult, NativeHttpsError>> + Send + 'static,
+    {
+        let NativeDownloadControl {
+            id,
+            cancellation,
+            events,
+        } = control;
+        let task_cancel = cancellation.clone();
+        let task = tokio::spawn(async move {
+            let (progress_tx, mut progress_rx) = mpsc::unbounded_channel();
+            let worker = tokio::spawn(transfer(task_cancel, progress_tx));
             while let Some(progress) = progress_rx.recv().await {
                 let _ = events.send(NativeDownloadEvent::Progress { id, progress });
             }
@@ -137,11 +169,11 @@ impl NativeDownloadOperation {
             let _ = events.send(NativeDownloadEvent::Finished { id, result });
             succeeded
         });
-        Ok(Self {
+        Self {
             id,
             cancellation,
             task: Some(task),
-        })
+        }
     }
 
     pub fn id(&self) -> Uuid {
@@ -155,22 +187,50 @@ impl NativeDownloadOperation {
     /// Await release of the staging owner before application shutdown. Dropping
     /// the operation alone is not a confirmation that publication has ended.
     pub async fn join(&mut self) -> bool {
-        match self.task.take() {
-            Some(task) => task.await.unwrap_or(false),
-            None => false,
-        }
+        let Some(task) = self.task.as_mut() else {
+            return false;
+        };
+        let result = task.await.unwrap_or(false);
+        self.task.take();
+        result
     }
 }
 
 impl Drop for NativeDownloadOperation {
     fn drop(&mut self) {
-        self.cancellation.cancel();
+        if self.task.is_some() {
+            self.cancellation.cancel();
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn joined_download_does_not_cancel_the_owning_installation() {
+        let token = CancellationToken::new();
+        let (events, _receiver) = mpsc::unbounded_channel();
+        let mut operation = NativeDownloadOperation::spawn(
+            NativeDownloadControl {
+                id: Uuid::new_v4(),
+                cancellation: token.clone(),
+                events,
+            },
+            |_, _| async {
+                Ok(NativePackageInstallResult {
+                    model_id: "worker".into(),
+                    manifest_sha256: [0; 32],
+                    reused_package: false,
+                    new_runtime_files: 0,
+                })
+            },
+        );
+        assert!(operation.join().await);
+        drop(operation);
+        assert!(!token.is_cancelled());
+    }
 
     #[tokio::test]
     async fn unapproved_release_is_denied_before_creating_an_operation() {

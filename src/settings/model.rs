@@ -481,6 +481,12 @@ pub struct AppSettings {
     pub reminders: RemindersSettings,
     pub speech: SpeechSettings,
     #[serde(default)]
+    pub native_workers: super::NativeWorkerSettings,
+    #[serde(default)]
+    pub native_knowledge: super::NativeKnowledgeSettings,
+    #[serde(default)]
+    pub tensorrt: super::TensorRtSettings,
+    #[serde(default)]
     pub memory: MemorySettings,
     #[serde(default)]
     pub history_generation: HistoryGenerationSettings,
@@ -517,6 +523,9 @@ impl AppSettings {
             },
             reminders: RemindersSettings::initial_profile(),
             speech: SpeechSettings::default(),
+            native_workers: super::NativeWorkerSettings::default(),
+            native_knowledge: super::NativeKnowledgeSettings::default(),
+            tensorrt: super::TensorRtSettings::default(),
             memory: MemorySettings::default(),
             history_generation: HistoryGenerationSettings::default(),
             document_generation: DocumentGenerationSettings::default(),
@@ -549,6 +558,9 @@ impl AppSettings {
             }
         }
         self.speech.validate()?;
+        self.native_workers.validate()?;
+        self.native_knowledge.validate()?;
+        self.tensorrt.validate()?;
         self.memory.validate()?;
         self.history_generation.validate()?;
         self.document_generation.validate()?;
@@ -600,6 +612,9 @@ section!(OnboardingSettings, onboarding);
 section!(CharactersSettings, characters);
 section!(VoiceSettings, voice);
 section!(SpeechSettings, speech);
+section!(super::NativeWorkerSettings, native_workers);
+section!(super::NativeKnowledgeSettings, native_knowledge);
+section!(super::TensorRtSettings, tensorrt);
 section!(MemorySettings, memory);
 section!(HistoryGenerationSettings, history_generation);
 section!(DocumentGenerationSettings, document_generation);

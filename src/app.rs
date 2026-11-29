@@ -1015,15 +1015,6 @@ impl ApplicationLifecycle {
         let speech_model_catalog = ai_hub_install_root.as_ref().map(|root| {
             crate::ai_runtime::speech_catalog::SpeechModelCatalog::for_desktop(root.clone())
         });
-        let ai_hub_native = ai_hub_install_root
-            .zip(installation.as_ref())
-            .map(|(root, owner)| {
-                AiHubNativeService::with_registry_and_installation(
-                    root,
-                    Arc::clone(&service_workers),
-                    Arc::clone(owner),
-                )
-            });
         let finetune = finetune
             .map(|settings| FineTuneCollector::from_settings(&settings))
             .transpose()?;
@@ -1041,6 +1032,16 @@ impl ApplicationLifecycle {
         migrated?;
         let settings = SettingsLifecycle::prepare(settings).await?;
         let settings_owner = settings.owner();
+        let ai_hub_native = ai_hub_install_root
+            .zip(installation.as_ref())
+            .map(|(root, owner)| {
+                AiHubNativeService::with_profile_settings(
+                    root,
+                    Arc::clone(&service_workers),
+                    Arc::clone(owner),
+                    Some(Arc::clone(&settings_owner)),
+                )
+            });
         let mut speech_startup_warning = None;
         let live_environment = ai_installed_speech.as_ref().cloned();
         let auto_speech = live_environment.is_some();
@@ -1180,9 +1181,28 @@ impl ApplicationLifecycle {
         } else {
             prepared_claims.clear();
         }
-        let knowledge = match ai_knowledge {
-            None => knowledge,
-            Some(selection) => {
+        let native_knowledge = settings_owner
+            .snapshot_all()?
+            .values
+            .native_knowledge
+            .0
+            .clone();
+        let knowledge = match (ai_knowledge, native_knowledge) {
+            (None, None) => knowledge,
+            (None, Some(selection)) => {
+                ai_hub_native
+                    .as_ref()
+                    .ok_or(ApplicationError::MissingEmbeddingWorker)?
+                    .knowledge_retrieval(selection)
+                    .await?
+            }
+            (Some(_), Some(_)) => {
+                return Err(EmbeddingError::Configuration(
+                    "Python and native knowledge selections cannot share a service".into(),
+                )
+                .into());
+            }
+            (Some(selection), None) => {
                 let runtime = ai_runtime
                     .as_ref()
                     .ok_or(ApplicationError::MissingEmbeddingWorker)?;

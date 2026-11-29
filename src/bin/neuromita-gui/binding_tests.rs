@@ -2182,6 +2182,101 @@ fn chat_copy_selection_dialog_scopes_text_to_active_character() {
 }
 
 #[test]
+fn ai_engine_hub_button_navigates_to_the_hub_page() {
+    use super::super::view::SettingsUi;
+    use slint::platform::{PointerEventButton, WindowEvent};
+
+    slint::platform::set_platform(Box::new(TestPlatform)).unwrap();
+    let window = AppWindow::new().unwrap();
+    window.set_page(PageId::Settings);
+    window.global::<SettingsUi>().set_section(6);
+    let weak = window.as_weak();
+    window.on_navigate(move |page| weak.unwrap().set_page(page));
+    window.show().unwrap();
+    window
+        .window()
+        .set_size(slint::PhysicalSize::new(1560, 918));
+    window.window().take_snapshot().unwrap();
+
+    let position = slint::LogicalPosition { x: 420., y: 446. };
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerMoved { position });
+    window.window().dispatch_event(WindowEvent::PointerPressed {
+        position,
+        button: PointerEventButton::Left,
+    });
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerReleased {
+            position,
+            button: PointerEventButton::Left,
+        });
+    assert_eq!(window.get_page(), PageId::AiHub);
+}
+
+#[test]
+fn mcp_settings_pointer_actions_send_the_edited_configuration() {
+    use super::super::{runtime::Command, settings, view::SettingsUi};
+    use neuromita::settings::McpSettings;
+    use slint::platform::{PointerEventButton, WindowEvent};
+
+    slint::platform::set_platform(Box::new(TestPlatform)).unwrap();
+    let window = AppWindow::new().unwrap();
+    let ui = window.global::<SettingsUi>();
+    let initial = McpSettings::default();
+    ui.set_mcp_endpoint(initial.endpoint.clone().into());
+    ui.set_section(12);
+    window.set_page(PageId::Settings);
+    window.set_core_connected(true);
+    let commands = Rc::new(RefCell::new(Vec::new()));
+    let collected = commands.clone();
+    settings::bind(
+        &window,
+        Rc::new(move |command| collected.borrow_mut().push(command)),
+    );
+    window.show().unwrap();
+    window
+        .window()
+        .set_size(slint::PhysicalSize::new(1560, 918));
+    window.window().take_snapshot().unwrap();
+
+    let click = |x, y| {
+        let position = slint::LogicalPosition { x, y };
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerMoved { position });
+        window.window().dispatch_event(WindowEvent::PointerPressed {
+            position,
+            button: PointerEventButton::Left,
+        });
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerReleased {
+                position,
+                button: PointerEventButton::Left,
+            });
+    };
+    click(1490.0, 249.0);
+    assert!(ui.get_mcp_enabled());
+    click(1490.0, 352.0);
+    assert!(ui.get_mcp_allow_write());
+    click(1490.0, 390.0);
+    assert!(ui.get_mcp_allow_content());
+    assert!(commands.borrow().is_empty());
+    click(1490.0, 436.0);
+    assert!(matches!(
+        commands.borrow().as_slice(),
+        [Command::SaveMcp(saved)] if *saved == McpSettings {
+            enabled: true,
+            allow_write: true,
+            allow_content: true,
+            ..initial
+        }
+    ));
+}
+
+#[test]
 fn chat_composer_cancel_and_microphone_actions_follow_selection_and_speech_state() {
     use super::super::{
         runtime::{ChatOrigin, Command, Update},
@@ -2326,6 +2421,7 @@ fn ai_hub_preserves_model_identity_when_inventory_updates_arrive_in_either_order
         tts: vec![SpeechModelOption {
             id: "shared".into(),
             name: "Shared Voice".into(),
+            description: None,
             package_detected: true,
             verified_assets: false,
             installed_revisions: vec![],
@@ -2336,6 +2432,7 @@ fn ai_hub_preserves_model_identity_when_inventory_updates_arrive_in_either_order
         model_id: "shared".into(),
         manifest_sha256: [byte; 32],
         publisher_id: "test-publisher".into(),
+        vendor: None,
     });
     let overview = NativeRevisionOverview {
         revisions: releases

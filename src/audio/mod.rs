@@ -10,3 +10,4 @@ pub mod session;
 pub mod ticket;
 pub mod transcript_bridge;
 pub mod vad;
+pub(crate) mod wave;

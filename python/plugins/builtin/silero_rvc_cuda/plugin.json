@@ -1,6 +1,7 @@
 {
   "id": "silero_rvc_cuda",
   "name": "Silero Rvc Cuda",
+  "description": "Локальный синтез Silero с конверсией голоса RVC на CUDA.",
   "version": "0.1.0",
   "kind": "tts",
   "entrypoint": "plugin.py",

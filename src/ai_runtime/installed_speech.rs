@@ -668,6 +668,7 @@ mod tests {
             asr: vec![super::super::speech_catalog::SpeechModelOption {
                 id: "custom_asr".into(),
                 name: "ASR".into(),
+                description: None,
                 package_detected: true,
                 verified_assets: false,
                 installed_revisions: vec![],
@@ -722,6 +723,7 @@ mod tests {
             asr: vec![super::super::speech_catalog::SpeechModelOption {
                 id: "gigaam".into(),
                 name: "GigaAM".into(),
+                description: None,
                 package_detected: false,
                 verified_assets: false,
                 installed_revisions: vec![],

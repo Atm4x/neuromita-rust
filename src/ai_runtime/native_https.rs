@@ -9,6 +9,7 @@ use std::{
 
 use reqwest::{Client, Url, header::ACCEPT_ENCODING, redirect::Policy};
 use ring::digest::{Context, SHA256};
+use serde::Serialize;
 use serde_json::from_slice;
 use thiserror::Error;
 use tokio::{fs::OpenOptions, io::AsyncWriteExt, sync::mpsc, time::timeout};
@@ -19,8 +20,8 @@ use super::{
     native_model::NativeBackend,
     native_package_install::NativePackageInstallResult,
     native_registry::{
-        NativeModelManifest, NativeRegistryError, check_path, parse_sha256, valid_identifier,
-        validate_manifest,
+        NativeFileRef, NativeModelManifest, NativeRegistryError, check_path, parse_sha256,
+        valid_identifier, validate_manifest,
     },
     native_revisions::{NativeRevisionError, NativeRevisionStore},
     native_trust::{NativeReleaseTrust, NativeTrustError},
@@ -125,6 +126,32 @@ pub struct NativeHttpsPackageRequest<'a> {
     pub origin: &'a NativeHttpsOrigin,
 }
 
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeInstallComponentRole {
+    Archive,
+    Worker,
+    ModelAsset,
+    RuntimeLibrary,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NativeInstallComponent {
+    pub role: NativeInstallComponentRole,
+    pub file: NativeFileRef,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NativeInstallPlan {
+    pub model_id: String,
+    pub display_name: String,
+    pub package_version: String,
+    pub manifest_sha256: String,
+    pub backend: NativeBackend,
+    pub components: Vec<NativeInstallComponent>,
+}
+
 #[derive(Clone, Copy)]
 struct DownloadSpec<'a> {
     model_id: &'a str,
@@ -137,13 +164,13 @@ struct DownloadControl<'a> {
     progress: Option<&'a mpsc::UnboundedSender<NativeTransferProgress>>,
 }
 
-struct DownloadSize {
+pub(super) struct DownloadSize {
     exact: Option<u64>,
     maximum: u64,
 }
 
 impl DownloadSize {
-    fn exact(bytes: u64) -> Self {
+    pub(super) fn exact(bytes: u64) -> Self {
         Self {
             exact: Some(bytes),
             maximum: bytes,
@@ -157,21 +184,149 @@ impl DownloadSize {
 /// synchronous publication begins; publication itself is deliberately atomic.
 pub struct NativeHttpsPackageTransfer {
     client: Client,
-    file_timeout: Duration,
+    file_timeout: Option<Duration>,
 }
 
 impl NativeHttpsPackageTransfer {
     pub fn new(file_timeout: Duration) -> Result<Self, NativeHttpsError> {
+        Self::with_redirect_policy(file_timeout, Policy::none())
+    }
+
+    pub(super) fn with_redirect_policy(
+        file_timeout: Duration,
+        redirect: Policy,
+    ) -> Result<Self, NativeHttpsError> {
         if file_timeout.is_zero() || file_timeout > Duration::from_secs(3600) {
             return Err(NativeHttpsError::Invalid("invalid per-file timeout"));
         }
         let client = Client::builder()
-            .redirect(Policy::none())
+            .redirect(redirect)
             .timeout(file_timeout)
             .build()?;
         Ok(Self {
             client,
-            file_timeout,
+            file_timeout: Some(file_timeout),
+        })
+    }
+
+    pub(super) fn with_idle_timeout(idle_timeout: Duration) -> Result<Self, NativeHttpsError> {
+        let client = Client::builder()
+            .redirect(Policy::none())
+            .connect_timeout(idle_timeout)
+            .read_timeout(idle_timeout)
+            .build()?;
+        Ok(Self {
+            client,
+            file_timeout: None,
+        })
+    }
+
+    async fn transfer<T>(
+        &self,
+        future: impl std::future::Future<Output = Result<T, NativeHttpsError>>,
+    ) -> Result<T, NativeHttpsError> {
+        if let Some(deadline) = self.file_timeout {
+            timeout(deadline, future)
+                .await
+                .map_err(|_| NativeHttpsError::Timeout)?
+        } else {
+            future.await
+        }
+    }
+
+    pub async fn preview(
+        &self,
+        trust: &NativeReleaseTrust,
+        request: NativeHttpsPackageRequest<'_>,
+        cancellation: &CancellationToken,
+    ) -> Result<NativeInstallPlan, NativeHttpsError> {
+        let NativeHttpsPackageRequest {
+            model_id,
+            manifest_sha256,
+            backend,
+            origin,
+        } = request;
+        if !valid_identifier(model_id) {
+            return Err(NativeHttpsError::Invalid("invalid native model ID"));
+        }
+        ensure_not_cancelled(cancellation)?;
+        trust.verify(model_id, &manifest_sha256)?;
+        let url = revision_url(
+            origin.url(),
+            model_id,
+            &manifest_sha256,
+            "native-model.json",
+        )?;
+        let fetch = async {
+            let mut response = self
+                .client
+                .get(url)
+                .header(ACCEPT_ENCODING, "identity")
+                .send()
+                .await?;
+            if response.status() != reqwest::StatusCode::OK {
+                return Err(NativeHttpsError::HttpStatus);
+            }
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response.chunk().await? {
+                if (bytes.len() + chunk.len()) as u64 > MAX_MANIFEST_BYTES {
+                    return Err(NativeHttpsError::TooLarge);
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(bytes)
+        };
+        let bytes = tokio::select! {
+            _ = cancellation.cancelled() => return Err(NativeHttpsError::Canceled),
+            result = self.transfer(fetch) => result?,
+        };
+        if ring::digest::digest(&SHA256, &bytes).as_ref() != manifest_sha256 {
+            return Err(NativeHttpsError::Integrity);
+        }
+        let manifest = install_manifest(&bytes, model_id, backend)?;
+        trust.verify(model_id, &manifest_sha256)?;
+        let mut components = Vec::new();
+        let mut total = 0;
+        for (role, file) in
+            std::iter::once((NativeInstallComponentRole::Worker, manifest.executable)).chain(
+                manifest
+                    .assets
+                    .into_iter()
+                    .map(|file| (NativeInstallComponentRole::ModelAsset, file)),
+            )
+        {
+            total = budget(total, file.size_bytes)?;
+            let url = revision_url(origin.url(), model_id, &manifest_sha256, &file.path)?;
+            components.push(NativeInstallComponent {
+                role,
+                file,
+                url: url.to_string(),
+            });
+        }
+        for runtime in manifest
+            .runtime_files
+            .into_iter()
+            .filter(|file| file.backends.contains(&backend))
+        {
+            total = budget(total, runtime.file.size_bytes)?;
+            let digest = parse_sha256(&runtime.file.sha256)?;
+            let url = runtime_url(origin.url(), &digest, &runtime.file.path)?;
+            components.push(NativeInstallComponent {
+                role: NativeInstallComponentRole::RuntimeLibrary,
+                file: runtime.file,
+                url: url.to_string(),
+            });
+        }
+        Ok(NativeInstallPlan {
+            model_id: manifest.model_id,
+            display_name: manifest.display_name,
+            package_version: manifest.package_version,
+            manifest_sha256: manifest_sha256
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+            backend,
+            components,
         })
     }
 
@@ -299,15 +454,7 @@ impl NativeHttpsPackageTransfer {
         )
         .await?;
         let bytes = tokio::fs::read(&manifest_path).await?;
-        let manifest: NativeModelManifest = from_slice(&bytes)?;
-        validate_manifest(&manifest)?;
-        if manifest.model_id != model_id
-            || manifest.os != std::env::consts::OS
-            || manifest.arch != std::env::consts::ARCH
-            || !manifest.backends.contains(&backend)
-        {
-            return Err(NativeHttpsError::Invalid("model/backend/platform mismatch"));
-        }
+        let manifest = install_manifest(&bytes, model_id, backend)?;
         let manifest_len = bytes.len() as u64;
         let mut total_bytes = manifest_len;
         for file in std::iter::once(&manifest.executable).chain(manifest.assets.iter()) {
@@ -390,7 +537,7 @@ impl NativeHttpsPackageTransfer {
         .map_err(|_| NativeHttpsError::InstallerTask)?
     }
 
-    async fn fetch_verified(
+    pub(super) async fn fetch_verified(
         &self,
         url: Url,
         dest: &Path,
@@ -472,11 +619,26 @@ impl NativeHttpsPackageTransfer {
         tokio::select! {
             biased;
             _ = cancellation.cancelled() => Err(NativeHttpsError::Canceled),
-            result = timeout(self.file_timeout, future) => {
-                result.map_err(|_| NativeHttpsError::Timeout)?
-            }
+            result = self.transfer(future) => result,
         }
     }
+}
+
+pub(super) fn install_manifest(
+    bytes: &[u8],
+    model_id: &str,
+    backend: NativeBackend,
+) -> Result<NativeModelManifest, NativeHttpsError> {
+    let manifest: NativeModelManifest = from_slice(bytes)?;
+    validate_manifest(&manifest)?;
+    if manifest.model_id != model_id
+        || manifest.os != std::env::consts::OS
+        || manifest.arch != std::env::consts::ARCH
+        || !manifest.backends.contains(&backend)
+    {
+        return Err(NativeHttpsError::Invalid("model/backend/platform mismatch"));
+    }
+    Ok(manifest)
 }
 
 fn budget(accumulated: u64, added: u64) -> Result<u64, NativeHttpsError> {
@@ -489,7 +651,7 @@ fn budget(accumulated: u64, added: u64) -> Result<u64, NativeHttpsError> {
     Ok(new_size)
 }
 
-fn ensure_not_cancelled(token: &CancellationToken) -> Result<(), NativeHttpsError> {
+pub(super) fn ensure_not_cancelled(token: &CancellationToken) -> Result<(), NativeHttpsError> {
     if token.is_cancelled() {
         Err(NativeHttpsError::Canceled)
     } else {
@@ -572,15 +734,15 @@ fn set_executable_permissions(path: &Path) -> Result<(), io::Error> {
     Ok(())
 }
 
-struct DownloadStage {
-    root: PathBuf,
-    packages_root: PathBuf,
-    package: PathBuf,
-    runtime: PathBuf,
+pub(super) struct DownloadStage {
+    pub(super) root: PathBuf,
+    pub(super) packages_root: PathBuf,
+    pub(super) package: PathBuf,
+    pub(super) runtime: PathBuf,
 }
 
 impl DownloadStage {
-    fn new(parent: &Path, model_id: &str) -> Result<Self, NativeHttpsError> {
+    pub(super) fn new(parent: &Path, model_id: &str) -> Result<Self, NativeHttpsError> {
         let root = parent.join(format!(".native-download-{}", Uuid::new_v4()));
         crate::portable::create_private_directory(&root)?;
         let stage = Self {
@@ -781,6 +943,39 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[tokio::test]
+    async fn preview_lists_only_exact_verified_backend_components_without_installing() {
+        let fixture = Fixture::new();
+        let server = LocalServer::start(fixture.responses.clone(), false).await;
+        let origin = NativeHttpsOrigin(server.base.clone());
+        let plan = NativeHttpsPackageTransfer::new(Duration::from_secs(3))
+            .unwrap()
+            .preview(
+                &fixture.trust,
+                NativeHttpsPackageRequest {
+                    model_id: "voice",
+                    manifest_sha256: fixture.manifest_sha256,
+                    backend: NativeBackend::Cpu,
+                    origin: &origin,
+                },
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(plan.package_version, "1.0");
+        assert_eq!(plan.manifest_sha256, hex(&fixture.manifest_sha256));
+        assert_eq!(
+            plan.components
+                .iter()
+                .map(|component| component.file.path.as_str())
+                .collect::<Vec<_>>(),
+            ["bin/worker", "weights/model.bin", "lib/runtime.so"],
+        );
+        assert!(plan.components[0].url.ends_with("/bin/worker"));
+        assert!(fixture.no_staging());
+        assert!(fixture.store.list("voice").unwrap().is_empty());
     }
 
     struct LocalServer {

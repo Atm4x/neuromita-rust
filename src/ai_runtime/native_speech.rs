@@ -83,7 +83,7 @@ pub fn capability<'a>(
         .ok_or(NativeSpeechError::Capability)
 }
 
-fn valid_wav(wav: &[u8], sample_rate_hz: u32) -> bool {
+pub(super) fn valid_wav(wav: &[u8], sample_rate_hz: u32) -> bool {
     if wav.len() < 44
         || wav.len() > MAX_WAV_BYTES
         || &wav[0..4] != b"RIFF"
@@ -349,6 +349,16 @@ impl TtsWorker for RustTtsWorker {
                 return Err(VoiceError::Unavailable);
             }
             let revision = model.revision.as_deref().ok_or(VoiceError::Unavailable)?;
+            let voice = options
+                .character
+                .and_then(|character| speech.tts.character_voice_ids.get(&character))
+                .map(String::as_str)
+                .filter(|voice| !voice.is_empty())
+                .or_else(|| {
+                    let default = speech.tts.default_voice_id.as_str();
+                    (!default.is_empty()).then_some(default)
+                })
+                .unwrap_or(&options.voice);
             self.0
                 .synthesize_speech(
                     permit,
@@ -356,7 +366,7 @@ impl TtsWorker for RustTtsWorker {
                         model_id: &model.model_id,
                         manifest_sha256: revision,
                         text: &text,
-                        voice: &options.voice,
+                        voice,
                         language: &speech.tts.local_language,
                         volume_percent: options.volume.get(),
                     },
@@ -466,9 +476,14 @@ impl VoiceProvider for RoutedSpeechVoice {
             let selected = speech
                 .model_for(super::AiService::Tts)
                 .unwrap_or_else(|| SpeechModelReference::python(speech.tts.local_model_id.clone()));
+            let implementation = if speech.tts.backend == TtsBackend::Local {
+                selected.implementation
+            } else {
+                WorkerImplementation::Python
+            };
             let worker = self
                 .implementations
-                .get(&selected.implementation)
+                .get(&implementation)
                 .ok_or(VoiceError::Unavailable)?;
 
             let audio = if speech.tts.backend == TtsBackend::Local {

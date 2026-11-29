@@ -1,5 +1,6 @@
 {
   "id": "mock_tts",
+  "fixture": true,
   "name": "Mock TTS",
   "version": "0.1.0",
   "kind": "tts",

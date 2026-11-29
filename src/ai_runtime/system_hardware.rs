@@ -4,9 +4,30 @@
 pub struct SystemAdapter {
     pub name: String,
     pub vendor_id: u32,
+    pub device_id: u32,
     pub dedicated_memory_bytes: u64,
     pub luid: [u8; 8],
+    pub pci_address: Option<PciAddress>,
     pub cuda: Option<CudaDevice>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PciAddress {
+    pub domain: u16,
+    pub bus: u8,
+    pub device: u8,
+    pub function: u8,
+}
+
+impl std::fmt::Display for PciAddress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{:04x}:{:02x}:{:02x}.{:x}",
+            self.domain, self.bus, self.device, self.function
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +59,14 @@ impl SystemHardware {
 mod windows {
     use super::*;
     use std::ffi::{c_char, c_void};
+    use windows_sys::{
+        Wdk::Graphics::Direct3D::{
+            D3DKMT_ADAPTERADDRESS, D3DKMT_CLOSEADAPTER, D3DKMT_OPENADAPTERFROMLUID,
+            D3DKMT_QUERYADAPTERINFO, D3DKMTCloseAdapter, D3DKMTOpenAdapterFromLuid,
+            D3DKMTQueryAdapterInfo, KMTQAITYPE_ADAPTERADDRESS,
+        },
+        Win32::Foundation::LUID,
+    };
 
     #[repr(C)]
     struct Guid {
@@ -138,14 +167,60 @@ mod windows {
                 result.adapters.push(SystemAdapter {
                     name: String::from_utf16_lossy(&desc.description[..length]),
                     vendor_id: desc.vendor,
+                    device_id: desc.device,
                     dedicated_memory_bytes: desc.video as u64,
                     luid: desc.luid,
+                    pci_address: pci_address(desc.luid),
                     cuda: None,
                 });
             }
             attach_cuda(&mut result);
         }
         result
+    }
+
+    fn pci_address(luid: [u8; 8]) -> Option<PciAddress> {
+        let mut open = D3DKMT_OPENADAPTERFROMLUID {
+            AdapterLuid: LUID {
+                LowPart: u32::from_le_bytes(luid[..4].try_into().ok()?),
+                HighPart: i32::from_le_bytes(luid[4..].try_into().ok()?),
+            },
+            hAdapter: 0,
+        };
+        // The handle is owned here from a successful open through the query.
+        if unsafe { D3DKMTOpenAdapterFromLuid(&mut open) } < 0 {
+            return None;
+        }
+        let mut address = D3DKMT_ADAPTERADDRESS::default();
+        let mut request = D3DKMT_QUERYADAPTERINFO {
+            hAdapter: open.hAdapter,
+            Type: KMTQAITYPE_ADAPTERADDRESS,
+            pPrivateDriverData: std::ptr::from_mut(&mut address).cast(),
+            PrivateDriverDataSize: std::mem::size_of::<D3DKMT_ADAPTERADDRESS>() as u32,
+        };
+        let status = unsafe { D3DKMTQueryAdapterInfo(&mut request) };
+        unsafe {
+            D3DKMTCloseAdapter(&D3DKMT_CLOSEADAPTER {
+                hAdapter: open.hAdapter,
+            })
+        };
+        if status < 0
+            || address.DeviceNumber > 31
+            || address.FunctionNumber > 7
+            || (
+                address.BusNumber,
+                address.DeviceNumber,
+                address.FunctionNumber,
+            ) == (0, 0, 0)
+        {
+            return None;
+        }
+        Some(PciAddress {
+            domain: 0,
+            bus: u8::try_from(address.BusNumber).ok()?,
+            device: address.DeviceNumber as u8,
+            function: address.FunctionNumber as u8,
+        })
     }
 
     unsafe fn attach_cuda(result: &mut SystemHardware) {

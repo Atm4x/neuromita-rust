@@ -13,6 +13,16 @@ use slint::{ComponentHandle, ModelRc, VecModel};
 use std::rc::Rc;
 
 pub fn bind(window: &AppWindow, send: Rc<dyn Fn(Command)>) {
+    let cleanup = send.clone();
+    let weak = window.as_weak();
+    window.global::<AiEngineUi>().on_cleanup_runtime(move || {
+        if let Some(window) = weak.upgrade() {
+            let status = window.global::<AiEngineUi>();
+            status.set_maintenance_busy(true);
+            status.set_maintenance_status("Выполняется очистка…".into());
+            cleanup(Command::CleanupNativeRuntime);
+        }
+    });
     let weak = window.as_weak();
     window.global::<AiEngineUi>().on_refresh_hardware(move || {
         if let Some(window) = weak.upgrade() {
@@ -20,6 +30,19 @@ pub fn bind(window: &AppWindow, send: Rc<dyn Fn(Command)>) {
         }
         send(Command::RefreshHardware);
     });
+}
+
+pub fn runtime_cleaned(window: &AppWindow, result: Result<usize, String>) {
+    let ui = window.global::<AiEngineUi>();
+    ui.set_maintenance_status(
+        match result {
+            Ok(0) => "Неиспользуемые зависимости и временные каталоги не найдены".into(),
+            Ok(removed) => format!("Удалено файлов и временных каталогов — {removed}"),
+            Err(error) => error,
+        }
+        .into(),
+    );
+    ui.set_maintenance_busy(false);
 }
 
 pub fn render(window: &AppWindow, snapshot: HardwareView) {

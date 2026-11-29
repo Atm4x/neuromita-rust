@@ -34,6 +34,8 @@ const PYTHON_GATE_BOOTSTRAP: &str = concat!(
 pub(super) fn gated_module(command: &mut Command, module: &str) {
     command
         .arg("-I")
+        .arg("-X")
+        .arg("utf8")
         .arg("-S")
         .arg("-c")
         .arg(PYTHON_GATE_BOOTSTRAP)

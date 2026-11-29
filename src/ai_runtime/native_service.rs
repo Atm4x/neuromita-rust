@@ -2,7 +2,7 @@
 //! The desktop sends commands and observes read models, but never holds a worker or download task.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -12,20 +12,50 @@ use tokio::sync::{Mutex, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::{
+    knowledge::{
+        KnowledgeRetrieval, embedding::EmbeddingError, semantic_memory::SemanticMemoryRetriever,
+    },
+    settings::{
+        InstalledWorkerReference, NativeKnowledgeSelection, NativeWorkerSettings, SettingsOwner,
+        TensorRtSettings, WorkerExecutionPreference,
+    },
+};
+
 use super::{
+    AiService,
     installation_owner::{
         InstallComponentKind, InstallationOwner, InstallationPermit, InstallationTarget,
     },
+    model_identity::{AiModelIdentity, WorkerImplementation},
     native_download_operation::{
         NativeDownloadControl, NativeDownloadEvent, NativeDownloadOperation,
         NativeDownloadSelection,
     },
-    native_https::{NativeHttpsOrigin, NativeTransferPhase},
+    native_https::{
+        NativeHttpsError, NativeHttpsOrigin, NativeHttpsPackageRequest, NativeHttpsPackageTransfer,
+        NativeInstallPlan, NativeTransferPhase,
+    },
     native_model::{NativeBackend, NativeModelSnapshot},
-    native_revisions::{NativeRevisionOverview, NativeRevisionStore},
+    native_revisions::{NativeRevisionChoice, NativeRevisionOverview, NativeRevisionStore},
     native_speech::NativeSpeechKind,
-    native_trust::{NativeAuthorizedRelease, NativePolicyPin, NativeReleaseTrust},
+    native_trust::{
+        NativeAuthorizedRelease, NativePolicyPin, NativeReleaseTrust, NativeTrustError,
+    },
+    native_vendor_release::{self, VendorReleaseCatalog},
+    native_worker_installation::WorkerInstallation,
+    native_worker_package::{
+        self, IndexedWorkerModel, IndexedWorkerSession, SavedWorkerExecution, WorkerPackage,
+        WorkerPackagePlan,
+    },
+    native_worker_runtime::{self, CudaRuntimePlan, TensorRtRuntime, TensorRtRuntimeImport},
+    native_worker_semantic::{
+        IndexedEmbeddingProvider, IndexedRerankProvider, IndexedSemanticWorker,
+    },
+    native_worker_speech::IndexedSpeechSession,
+    native_worker_weights::{WorkerModelRequest, WorkerWeightsPlan, prepare_sources},
     native_workflow::{NativeModelWorkflow, NativeWorkflowSnapshot},
+    semantic_workers::{ServiceEmbeddingProvider, ServiceRerankProvider},
     service_workers::{ServiceInferencePermit, ServiceModel, ServiceWorkerRegistry, WorkerClaim},
 };
 
@@ -33,8 +63,20 @@ struct NativeState {
     workflow: Option<NativeModelWorkflow>,
     download: Option<NativeDownloadOperation>,
     installation: Option<InstallationPermit>,
+    recent_downloads: VecDeque<NativeDownloadStatus>,
     claims: HashMap<NativeSpeechKind, WorkerClaim>,
+    indexed_speech: HashMap<NativeSpeechKind, Arc<IndexedSpeechSession>>,
+    indexed_semantic: HashMap<AiService, Arc<IndexedSemanticWorker>>,
 }
+
+struct PreparedIndexedWorker {
+    model: IndexedWorkerModel,
+    request: WorkerModelRequest,
+    execution: SavedWorkerExecution,
+}
+
+pub(crate) const INDEXED_WORKER_START_DEADLINE: Duration = Duration::from_secs(270);
+const RECENT_DOWNLOADS: usize = 16;
 
 pub(crate) struct NativeSynthesisRequest<'a> {
     pub model_id: &'a str,
@@ -45,7 +87,7 @@ pub(crate) struct NativeSynthesisRequest<'a> {
     pub volume_percent: u8,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct NativeDownloadStatus {
     pub revision: u64,
     pub operation_id: Option<Uuid>,
@@ -53,6 +95,8 @@ pub struct NativeDownloadStatus {
     pub transferred_bytes: u64,
     pub planned_bytes: Option<u64>,
     pub succeeded: Option<bool>,
+    pub reused: Option<bool>,
+    pub failure_code: Option<&'static str>,
 }
 
 impl Default for NativeDownloadStatus {
@@ -64,6 +108,8 @@ impl Default for NativeDownloadStatus {
             transferred_bytes: 0,
             planned_bytes: None,
             succeeded: None,
+            reused: None,
+            failure_code: None,
         }
     }
 }
@@ -71,16 +117,25 @@ impl Default for NativeDownloadStatus {
 pub struct AiHubNativeService {
     root: PathBuf,
     state: Mutex<NativeState>,
+    indexed_worker: Mutex<Option<IndexedWorkerSession>>,
     stop: CancellationToken,
     registry: Arc<ServiceWorkerRegistry>,
     installation: Arc<InstallationOwner>,
     download_status: watch::Sender<NativeDownloadStatus>,
+    vendor: Arc<VendorReleaseCatalog>,
+    settings: Option<Arc<SettingsOwner>>,
 }
 
 pub fn native_download_configured() -> bool {
-    publisher_policy_pin().is_ok_and(|pin| pin.is_some())
-        && option_env!("NEUROMITA_NATIVE_PACKAGE_ORIGIN")
-            .is_some_and(|origin| NativeHttpsOrigin::parse(origin).is_ok())
+    native_vendor_release::supported()
+        || (publisher_policy_pin().is_ok_and(|pin| pin.is_some())
+            && native_download_origin().is_ok())
+}
+
+fn native_download_origin() -> Result<NativeHttpsOrigin, String> {
+    let origin = option_env!("NEUROMITA_NATIVE_PACKAGE_ORIGIN")
+        .ok_or("Источник нативных пакетов не закреплён в сборке")?;
+    NativeHttpsOrigin::parse(origin).map_err(|error| error.to_string())
 }
 
 fn publisher_policy_pin() -> Result<Option<NativePolicyPin>, String> {
@@ -111,7 +166,10 @@ fn empty_snapshot() -> NativeWorkflowSnapshot {
     }
 }
 
-fn open_workflow(root: &Path) -> Result<Option<NativeModelWorkflow>, String> {
+fn open_workflow(
+    root: &Path,
+    vendor: Arc<VendorReleaseCatalog>,
+) -> Result<Option<NativeModelWorkflow>, String> {
     let revisions = root.join("AIData/NativeModels/revisions");
     let runtime = root.join("AIData/NativeRuntime");
     let revisions_exist = revisions.try_exists().map_err(|error| error.to_string())?;
@@ -122,8 +180,10 @@ fn open_workflow(root: &Path) -> Result<Option<NativeModelWorkflow>, String> {
     if !revisions_exist || !runtime_exists {
         return Err("Нативное хранилище установлено не полностью".into());
     }
-    let workflow =
-        NativeModelWorkflow::with_trust(NativeRevisionStore::new(revisions, runtime), trust(root)?);
+    let workflow = NativeModelWorkflow::with_trust(
+        NativeRevisionStore::new(revisions, runtime),
+        trust(root)?.with_vendor(vendor),
+    );
     workflow.snapshot().map_err(|error| error.to_string())?;
     Ok(Some(workflow))
 }
@@ -140,6 +200,505 @@ fn ensure_storage(path: &Path) -> Result<(), String> {
 }
 
 impl AiHubNativeService {
+    async fn indexed_model(
+        &self,
+        request: &WorkerModelRequest,
+    ) -> Result<IndexedWorkerModel, String> {
+        let package = self
+            .resolve_worker_package(&request.package_id, &request.archive_sha256)
+            .await?;
+        let packages = self.worker_package_root();
+        ensure_storage(&packages)?;
+        native_worker_package::model(&packages, &package, request, &self.stop)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    pub async fn worker_weights_plan(
+        &self,
+        request: &WorkerModelRequest,
+    ) -> Result<WorkerWeightsPlan, String> {
+        Ok(self.indexed_model(request).await?.weights)
+    }
+
+    pub async fn preview_worker_weights(
+        &self,
+        mut request: WorkerModelRequest,
+        paths: BTreeMap<String, PathBuf>,
+    ) -> Result<(WorkerModelRequest, WorkerWeightsPlan), String> {
+        if !paths.is_empty() {
+            request.local_artifacts = prepare_sources(paths, &self.stop)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        let plan = self.worker_weights_plan(&request).await?;
+        Ok((request, plan))
+    }
+
+    pub async fn import_tensorrt_paths(
+        &self,
+        library: PathBuf,
+        cuda_runtime: PathBuf,
+    ) -> Result<(TensorRtRuntime, bool), String> {
+        let inputs = TensorRtRuntimeImport::from_paths(library, cuda_runtime, &self.stop)
+            .await
+            .map_err(|error| error.to_string())?;
+        self.import_tensorrt_runtime(inputs).await
+    }
+
+    pub async fn start_worker_weights(
+        self: &Arc<Self>,
+        request: &WorkerModelRequest,
+    ) -> Result<Uuid, String> {
+        let model = self.indexed_model(request).await?;
+        let weights = self.root.join("AIData/WorkerModels");
+        ensure_storage(&weights)?;
+        let installations = self.root.join("AIData/WorkerInstallations");
+        ensure_storage(&installations)?;
+        let receipt = WorkerInstallation::new(
+            model.package.clone(),
+            request.clone(),
+            model.service.as_deref(),
+        );
+        let mut state = self.state.lock().await;
+        if self.stop.is_cancelled() || state.download.is_some() {
+            return Err("Native download is busy or the application is shutting down".into());
+        }
+        let permit = self
+            .installation
+            .begin(InstallationTarget {
+                kind: InstallComponentKind::Resource,
+                service: None,
+                module_id: request.package_id.replace('.', "_"),
+                revision: model
+                    .weights
+                    .digest()
+                    .map_err(|error| error.to_string())?
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect(),
+                component: "weights".into(),
+            })
+            .map_err(|error| error.to_string())?;
+        let (events, receiver) = mpsc::unbounded_channel();
+        let control = NativeDownloadControl {
+            id: permit.operation(),
+            cancellation: permit.cancellation().clone(),
+            events,
+        };
+        let sources = request.local_artifacts.clone();
+        let operation =
+            NativeDownloadOperation::spawn(control, move |cancel, progress| async move {
+                let result = model
+                    .weights
+                    .install(&weights, &sources, &cancel, &progress)
+                    .await?;
+                receipt.publish(&installations, &cancel).await?;
+                Ok(result)
+            });
+        Ok(self.track_download(&mut state, permit, operation, receiver))
+    }
+
+    pub async fn start_indexed_worker(
+        &self,
+        request: &WorkerModelRequest,
+        backend: NativeBackend,
+        gpu_luid: Option<&str>,
+    ) -> Result<NativeModelSnapshot, String> {
+        tokio::time::timeout(
+            INDEXED_WORKER_START_DEADLINE,
+            self.launch_indexed_worker(request, backend, gpu_luid),
+        )
+        .await
+        .map_err(|_| "Indexed worker setup exceeded its deadline".to_owned())?
+    }
+
+    async fn launch_indexed_worker(
+        &self,
+        request: &WorkerModelRequest,
+        backend: NativeBackend,
+        gpu_luid: Option<&str>,
+    ) -> Result<NativeModelSnapshot, String> {
+        let mut active = self
+            .indexed_worker
+            .try_lock()
+            .map_err(|_| "An indexed worker operation is already running")?;
+        if self.stop.is_cancelled() || active.is_some() {
+            return Err("An indexed worker is active or the application is shutting down".into());
+        }
+        let model = self.indexed_model(request).await?;
+        let (session, snapshot) = self
+            .launch_prepared_worker(model, request, backend, gpu_luid)
+            .await?;
+        *active = Some(session);
+        Ok(snapshot)
+    }
+
+    async fn launch_prepared_worker(
+        &self,
+        model: IndexedWorkerModel,
+        request: &WorkerModelRequest,
+        backend: NativeBackend,
+        gpu_luid: Option<&str>,
+    ) -> Result<(IndexedWorkerSession, NativeModelSnapshot), String> {
+        let sessions = self.root.join("AIData/WorkerSessions");
+        ensure_storage(&sessions)?;
+        let weights = self.root.join("AIData/WorkerModels");
+        let runtime = self.root.join("AIData/WorkerRuntimes");
+        let launch = native_worker_package::launch_model(
+            model, request, backend, gpu_luid, &weights, &runtime, &sessions,
+        );
+        tokio::select! {
+            biased;
+            _ = self.stop.cancelled() => Err("Application is shutting down".into()),
+            outcome = launch => outcome,
+        }
+    }
+
+    pub async fn stop_indexed_worker(&self, session_id: Uuid) -> Result<(), String> {
+        let mut active = self.indexed_worker.lock().await;
+        if active
+            .as_ref()
+            .is_none_or(|worker| worker.snapshot().session_id != session_id)
+        {
+            return Err("No matching indexed worker is active".into());
+        }
+        let worker = active.take().ok_or("No indexed worker is active")?;
+        worker.stop().await.map_err(|error| error.to_string())
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn probe_indexed_worker(
+        &self,
+        session_id: Uuid,
+        payload: serde_json::Value,
+        wav: Option<(&str, &[u8])>,
+    ) -> Result<serde_json::Value, String> {
+        let mut active = self.indexed_worker.lock().await;
+        let worker = active
+            .as_mut()
+            .filter(|worker| worker.snapshot().session_id == session_id)
+            .ok_or("No matching indexed worker is active")?;
+        if let Some((field, wav)) = wav {
+            worker.infer_wav(payload, field, wav).await
+        } else {
+            worker.infer(payload).await
+        }
+    }
+
+    pub(crate) async fn infer_worker_probe(
+        &self,
+        session_id: Uuid,
+        probe: native_worker_package::WorkerProbe,
+    ) -> Result<serde_json::Value, String> {
+        let mut active = self
+            .indexed_worker
+            .try_lock()
+            .map_err(|_| "An indexed worker operation is already running")?;
+        let worker = active
+            .as_mut()
+            .filter(|worker| worker.snapshot().session_id == session_id)
+            .ok_or("No matching indexed worker is active")?;
+        tokio::select! {
+            biased;
+            _ = self.stop.cancelled() => Err("Application is shutting down".into()),
+            result = worker.probe(probe) => result,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn probe_routed_tts(
+        self: &Arc<Self>,
+        text: &str,
+        voice: &str,
+    ) -> Result<crate::voice::AudioArtifact, crate::voice::VoiceError> {
+        use crate::voice::{VoiceOptions, VoiceProvider};
+        let router = super::native_speech::RoutedSpeechVoice::new(
+            self.settings.as_ref().expect("profile settings").clone(),
+            Arc::new(crate::voice::UnavailableVoiceProvider),
+            Some(self.clone()),
+            self.registry.clone(),
+        );
+        router
+            .synthesize(
+                Arc::from(text),
+                VoiceOptions {
+                    voice: voice.into(),
+                    volume: crate::settings::Volume::new(100).unwrap(),
+                    character: None,
+                },
+            )
+            .await
+    }
+
+    pub fn cuda_runtime_plan(&self) -> CudaRuntimePlan {
+        native_worker_runtime::plan(&self.root.join("AIData/WorkerRuntimes"))
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn probe_routed_asr(
+        self: &Arc<Self>,
+        wav: &[u8],
+    ) -> Result<super::speech::Transcript, crate::audio::session::SpeechSessionError> {
+        use crate::audio::session::SpeechTranscriber;
+        let router = super::native_speech::RoutedSpeechTranscriber::new(
+            self.settings.as_ref().expect("profile settings").clone(),
+            None,
+            Some(self.clone()),
+            self.registry.clone(),
+        );
+        router.transcribe(wav).await
+    }
+
+    pub async fn import_tensorrt_runtime(
+        &self,
+        inputs: TensorRtRuntimeImport,
+    ) -> Result<(TensorRtRuntime, bool), String> {
+        let runtime = inputs.plan();
+        let revision = runtime.revision().map_err(|error| error.to_string())?;
+        let root = self.root.join("AIData/WorkerRuntimes");
+        ensure_storage(&root)?;
+        let permit = self
+            .installation
+            .begin(InstallationTarget {
+                kind: InstallComponentKind::RuntimeLibrary,
+                service: None,
+                module_id: "tensorrt_rtx".into(),
+                revision,
+                component: "windows-runtime".into(),
+            })
+            .map_err(|error| error.to_string())?;
+        match native_worker_runtime::import_tensorrt(
+            &root,
+            &inputs,
+            &runtime,
+            permit.cancellation(),
+        )
+        .await
+        {
+            Ok(reused) => {
+                if let Some(settings) = &self.settings {
+                    settings
+                        .edit::<TensorRtSettings>(|value| value.0 = Some(runtime.clone()))
+                        .map_err(|error| error.to_string())?;
+                    settings.flush().await.map_err(|error| error.to_string())?;
+                }
+                permit.complete().map_err(|error| error.to_string())?;
+                Ok((runtime, reused))
+            }
+            Err(error) => {
+                permit.fail().map_err(|error| error.to_string())?;
+                Err(error.to_string())
+            }
+        }
+    }
+
+    pub async fn start_cuda_runtime_install(
+        self: &Arc<Self>,
+        revision: &str,
+    ) -> Result<Uuid, String> {
+        if revision != native_worker_runtime::REVISION {
+            return Err(
+                "CUDA runtime plan changed. Refresh and confirm the current revision.".into(),
+            );
+        }
+        if !native_vendor_release::supported() {
+            return Err("CUDA worker runtime requires Windows x64".into());
+        }
+        let root = self.root.join("AIData/WorkerRuntimes");
+        ensure_storage(&root)?;
+        let mut state = self.state.lock().await;
+        if self.stop.is_cancelled() || state.download.is_some() {
+            return Err("Native download is busy or the application is shutting down".into());
+        }
+        let permit = self
+            .installation
+            .begin(InstallationTarget {
+                kind: InstallComponentKind::RuntimeLibrary,
+                service: None,
+                module_id: "cuda".into(),
+                revision: revision.into(),
+                component: "windows-runtime".into(),
+            })
+            .map_err(|error| error.to_string())?;
+        let (events, receiver) = mpsc::unbounded_channel();
+        let control = NativeDownloadControl {
+            id: permit.operation(),
+            cancellation: permit.cancellation().clone(),
+            events,
+        };
+        let operation =
+            NativeDownloadOperation::spawn(control, move |cancel, progress| async move {
+                native_worker_runtime::install(&root, &cancel, &progress).await
+            });
+        Ok(self.track_download(&mut state, permit, operation, receiver))
+    }
+
+    pub async fn worker_packages(&self) -> Result<Vec<(WorkerPackage, bool)>, String> {
+        let root = self.worker_package_root();
+        Ok(native_worker_package::list(&self.stop)
+            .await
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .map(|package| {
+                let present = native_worker_package::installed(&root, &package);
+                (package, present)
+            })
+            .collect())
+    }
+
+    async fn resolve_worker_package(
+        &self,
+        package_id: &str,
+        archive_sha256: &str,
+    ) -> Result<WorkerPackage, String> {
+        native_worker_package::list(&self.stop)
+            .await
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .find(|p| p.package_id == package_id && p.archive.sha256 == archive_sha256)
+            .ok_or_else(|| {
+                "Worker archive is absent or has changed. Refresh and confirm the new plan.".into()
+            })
+    }
+
+    fn worker_package_root(&self) -> PathBuf {
+        self.root.join("AIData/WorkerPackages")
+    }
+
+    pub async fn worker_package_plan(
+        &self,
+        package_id: &str,
+        archive_sha256: &str,
+    ) -> Result<WorkerPackagePlan, String> {
+        let package = self
+            .resolve_worker_package(package_id, archive_sha256)
+            .await?;
+        let root = self.worker_package_root();
+        ensure_storage(&root)?;
+        let mut plan = native_worker_package::plan(&root, package, &self.stop)
+            .await
+            .map_err(|error| error.to_string())?;
+        if let Some(settings) = &self.settings {
+            let snapshot = settings.snapshot_all().map_err(|error| error.to_string())?;
+            if plan
+                .backends
+                .iter()
+                .any(|backend| backend.backend == NativeBackend::Trt)
+            {
+                plan.tensorrt = snapshot.values.tensorrt.0.clone().filter(|runtime| {
+                    runtime
+                        .arguments(&self.root.join("AIData/WorkerRuntimes"))
+                        .is_ok()
+                });
+            }
+            if let Some(preferences) = snapshot.values.native_workers.for_package(package_id) {
+                plan.saved_execution = plan
+                    .models
+                    .iter()
+                    .filter_map(|model| {
+                        let choice = *preferences.get(&model.model_id)?;
+                        Some((model.model_id.clone(), plan.resolve_execution(choice)))
+                    })
+                    .collect();
+            }
+        }
+        if plan.package.has_retained_archive(&root) {
+            plan.service_installations = WorkerInstallation::services_for_package(
+                &self.root.join("AIData/WorkerInstallations"),
+                &plan.package,
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        Ok(plan)
+    }
+
+    pub async fn save_worker_execution(
+        &self,
+        package_id: &str,
+        archive_sha256: &str,
+        model_id: &str,
+        backend: NativeBackend,
+        gpu_luid: Option<&str>,
+    ) -> Result<SavedWorkerExecution, String> {
+        let settings = self
+            .settings
+            .as_ref()
+            .ok_or("Worker execution settings require a profile")?;
+        let plan = self.worker_package_plan(package_id, archive_sha256).await?;
+        if !plan.models.iter().any(|model| model.model_id == model_id) {
+            return Err("Worker model is not listed in the approved package".into());
+        }
+        let backend_plan = plan
+            .backends
+            .iter()
+            .find(|item| item.backend == backend)
+            .ok_or("Worker backend is not listed in the approved package")?;
+        let gpu = gpu_luid
+            .map(|luid| {
+                let mut matches = backend_plan
+                    .adapters
+                    .iter()
+                    .filter(|adapter| adapter.luid == luid);
+                let adapter = matches
+                    .next()
+                    .ok_or("Selected GPU is unavailable for this backend")?;
+                if matches.next().is_some() || adapter.device_argument.is_none() {
+                    return Err("Worker cannot select this physical GPU on the chosen backend");
+                }
+                adapter
+                    .identity
+                    .ok_or("Selected GPU has no persistent physical identifier")
+            })
+            .transpose()?;
+        let choice = WorkerExecutionPreference { backend, gpu };
+        let resolved = plan.resolve_execution(choice);
+        debug_assert!(resolved.available);
+        settings
+            .edit::<NativeWorkerSettings>(|settings| {
+                settings.set(package_id.into(), model_id.into(), choice);
+            })
+            .map_err(|error| error.to_string())?;
+        settings.flush().await.map_err(|error| error.to_string())?;
+        Ok(resolved)
+    }
+
+    /// Installs the reusable worker binary and bundled libraries for the explicitly
+    /// confirmed archive. Model weights and external GPU libraries are planned separately.
+    pub async fn install_worker_package(
+        &self,
+        package_id: &str,
+        archive_sha256: &str,
+        backend: NativeBackend,
+    ) -> Result<bool, String> {
+        let package = self
+            .resolve_worker_package(package_id, archive_sha256)
+            .await?;
+        let root = self.worker_package_root();
+        let permit = self
+            .installation
+            .begin(InstallationTarget {
+                kind: InstallComponentKind::Package,
+                service: None,
+                module_id: package_id.replace('.', "_"),
+                revision: package.archive.sha256.clone(),
+                component: "native-worker".into(),
+            })
+            .map_err(|error| error.to_string())?;
+        ensure_storage(&root)?;
+        match native_worker_package::install(&root, &package, backend, permit.cancellation()).await
+        {
+            Ok(reused) => {
+                permit.complete().map_err(|error| error.to_string())?;
+                Ok(reused)
+            }
+            Err(error) => {
+                permit.fail().map_err(|error| error.to_string())?;
+                Err(error.to_string())
+            }
+        }
+    }
+
     pub fn new(root: PathBuf) -> Arc<Self> {
         let installation = InstallationOwner::new(root.join("AIData"));
         Self::with_registry_and_installation(root, ServiceWorkerRegistry::new(), installation)
@@ -155,6 +714,15 @@ impl AiHubNativeService {
         registry: Arc<ServiceWorkerRegistry>,
         installation: Arc<InstallationOwner>,
     ) -> Arc<Self> {
+        Self::with_profile_settings(root, registry, installation, None)
+    }
+
+    pub(crate) fn with_profile_settings(
+        root: PathBuf,
+        registry: Arc<ServiceWorkerRegistry>,
+        installation: Arc<InstallationOwner>,
+        settings: Option<Arc<SettingsOwner>>,
+    ) -> Arc<Self> {
         let (download_status, _) = watch::channel(NativeDownloadStatus::default());
         Arc::new(Self {
             root,
@@ -162,17 +730,36 @@ impl AiHubNativeService {
                 workflow: None,
                 download: None,
                 installation: None,
+                recent_downloads: VecDeque::new(),
                 claims: HashMap::new(),
+                indexed_speech: HashMap::new(),
+                indexed_semantic: HashMap::new(),
             }),
+            indexed_worker: Mutex::new(None),
             stop: CancellationToken::new(),
             registry,
             installation,
             download_status,
+            vendor: Arc::new(VendorReleaseCatalog::default()),
+            settings,
         })
     }
 
     pub fn download_snapshot(&self) -> NativeDownloadStatus {
         self.download_status.borrow().clone()
+    }
+
+    pub(crate) async fn download_operation(&self, id: Uuid) -> Option<NativeDownloadStatus> {
+        let state = self.state.lock().await;
+        let current = self.download_snapshot();
+        if current.operation_id == Some(id) {
+            return Some(current);
+        }
+        state
+            .recent_downloads
+            .iter()
+            .find(|status| status.operation_id == Some(id))
+            .cloned()
     }
 
     pub fn observe_download(&self) -> watch::Receiver<NativeDownloadStatus> {
@@ -181,10 +768,21 @@ impl AiHubNativeService {
 
     pub async fn snapshot(&self) -> Result<NativeWorkflowSnapshot, String> {
         let state = self.state.lock().await;
-        match &state.workflow {
+        Self::runtime_snapshot(&state)
+    }
+
+    fn runtime_snapshot(state: &NativeState) -> Result<NativeWorkflowSnapshot, String> {
+        let mut snapshot = match &state.workflow {
             Some(workflow) => workflow.snapshot().map_err(|error| error.to_string()),
             None => Ok(empty_snapshot()),
-        }
+        }?;
+        snapshot.service_workers.extend(
+            state
+                .indexed_speech
+                .iter()
+                .map(|(&service, worker)| worker.snapshot(service)),
+        );
+        Ok(snapshot)
     }
 
     pub async fn refresh(&self) -> Result<NativeWorkflowSnapshot, String> {
@@ -193,17 +791,80 @@ impl AiHubNativeService {
             return Err("Приложение завершает работу".into());
         }
         if state.workflow.is_none() {
-            state.workflow = open_workflow(&self.root)?;
+            state.workflow = open_workflow(&self.root, Arc::clone(&self.vendor))?;
         }
-        match &state.workflow {
-            Some(workflow) => workflow.snapshot().map_err(|error| error.to_string()),
-            None => Ok(empty_snapshot()),
-        }
+        Self::runtime_snapshot(&state)
     }
 
     pub fn authorized_releases(&self) -> Result<Vec<NativeAuthorizedRelease>, String> {
-        trust(&self.root)?
-            .available_releases()
+        let mut authorized = match trust(&self.root)?.available_releases() {
+            Ok(authorized) => authorized,
+            Err(NativeTrustError::NotAuthorized) => Vec::new(),
+            Err(error) => return Err(error.to_string()),
+        };
+        for release in self.vendor.releases() {
+            if !authorized.iter().any(|item| {
+                item.model_id == release.model_id() && item.manifest_sha256 == release.digest()
+            }) {
+                authorized.push(NativeAuthorizedRelease {
+                    model_id: release.model_id().to_owned(),
+                    manifest_sha256: release.digest(),
+                    publisher_id: native_vendor_release::PUBLISHER.into(),
+                    vendor: Some(release.metadata()),
+                });
+            }
+        }
+        Ok(authorized)
+    }
+
+    pub async fn refresh_releases(&self) -> Result<(), String> {
+        self.vendor
+            .refresh(&self.stop)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    pub async fn cleanup_runtime(&self) -> Result<usize, String> {
+        let state = self.state.lock().await;
+        if self.stop.is_cancelled() || state.download.is_some() {
+            return Err("Очистка недоступна во время установки или завершения работы".into());
+        }
+        let store = NativeRevisionStore::new(
+            self.root.join("AIData/NativeModels/revisions"),
+            self.root.join("AIData/NativeRuntime"),
+        );
+        tokio::task::spawn_blocking(move || store.maintain_runtime())
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())
+    }
+
+    pub async fn preview_download(
+        &self,
+        request: &NativeDownloadSelection,
+    ) -> Result<NativeInstallPlan, String> {
+        let manifest_sha256 = super::native_registry::parse_sha256(&request.manifest_sha256)
+            .map_err(|e| e.to_string())?;
+        if let Some(release) = self.vendor.find(&request.model_id, &manifest_sha256) {
+            return release
+                .preview(request.backend)
+                .map_err(|error| error.to_string());
+        }
+        let origin = native_download_origin()?;
+        let transfer = NativeHttpsPackageTransfer::new(Duration::from_secs(15))
+            .map_err(|error| error.to_string())?;
+        transfer
+            .preview(
+                &trust(&self.root)?,
+                NativeHttpsPackageRequest {
+                    model_id: &request.model_id,
+                    manifest_sha256,
+                    backend: request.backend,
+                    origin: &origin,
+                },
+                &self.stop,
+            )
+            .await
             .map_err(|error| error.to_string())
     }
 
@@ -334,6 +995,43 @@ impl AiHubNativeService {
         Ok(snapshot)
     }
 
+    pub async fn activate_generic_exact(
+        &self,
+        model_id: &str,
+        revision: &str,
+    ) -> Result<NativeModelSnapshot, String> {
+        let digest =
+            super::native_registry::parse_sha256(revision).map_err(|error| error.to_string())?;
+        let mut state = self.state.lock().await;
+        if self.stop.is_cancelled() {
+            return Err("Приложение завершает работу".into());
+        }
+        state
+            .workflow
+            .as_mut()
+            .ok_or("Нативная ревизия недоступна")?
+            .activate_generic_exact(model_id, digest, Duration::from_secs(30))
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    pub async fn deactivate_generic_exact(
+        &self,
+        model_id: &str,
+        revision: &str,
+    ) -> Result<(), String> {
+        let digest =
+            super::native_registry::parse_sha256(revision).map_err(|error| error.to_string())?;
+        let mut state = self.state.lock().await;
+        state
+            .workflow
+            .as_mut()
+            .ok_or("Нативная сессия недоступна")?
+            .deactivate_generic_exact(model_id, digest)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
     pub async fn activate_for_service(
         &self,
         service: NativeSpeechKind,
@@ -350,8 +1048,242 @@ impl AiHubNativeService {
         revision: &str,
     ) -> Result<NativeModelSnapshot, String> {
         let digest = super::native_registry::parse_sha256(revision).map_err(|e| e.to_string())?;
+        if let Some(prepared) = self
+            .prepare_indexed_speech(service, model_id, revision)
+            .await?
+        {
+            let service_id = match service {
+                NativeSpeechKind::Tts => super::AiService::Tts,
+                NativeSpeechKind::Asr => super::AiService::Asr,
+            };
+            let _transition = self.registry.transition_gate(service_id).await;
+            let claim = self
+                .registry
+                .claim(ServiceModel {
+                    service: service_id,
+                    model: crate::settings::SpeechModelReference::rust(model_id, revision).into(),
+                })
+                .map_err(|error| error.to_string())?;
+            let (worker, snapshot) = tokio::time::timeout(
+                INDEXED_WORKER_START_DEADLINE,
+                self.launch_prepared_worker(
+                    prepared.model,
+                    &prepared.request,
+                    prepared.execution.backend,
+                    prepared.execution.gpu_luid.as_deref(),
+                ),
+            )
+            .await
+            .map_err(|_| "Indexed speech worker setup exceeded its deadline")??;
+            let choice = NativeRevisionChoice {
+                model_id: model_id.into(),
+                manifest_sha256: digest,
+                backend: prepared.execution.backend,
+            };
+            let active =
+                IndexedSpeechSession::new(worker, choice, prepared.request.package_id, claim);
+            self.state
+                .lock()
+                .await
+                .indexed_speech
+                .insert(service, Arc::new(active));
+            return Ok(snapshot);
+        }
         self.activate_for_service_pinned(service, model_id, Some(digest))
             .await
+    }
+
+    async fn prepare_indexed_speech(
+        &self,
+        service: NativeSpeechKind,
+        model_id: &str,
+        revision: &str,
+    ) -> Result<Option<PreparedIndexedWorker>, String> {
+        let root = self.root.join("AIData/WorkerInstallations");
+        let Some(record) =
+            WorkerInstallation::read(&root, revision).map_err(|error| error.to_string())?
+        else {
+            return Ok(None);
+        };
+        if record.speech_kind() != Some(service) || record.request.model_id != model_id {
+            return Err("Installed worker receipt does not match the speech selection".into());
+        }
+        Ok(Some(self.prepare_registered_worker(record).await?))
+    }
+
+    async fn prepare_registered_worker(
+        &self,
+        mut record: WorkerInstallation,
+    ) -> Result<PreparedIndexedWorker, String> {
+        let packages = self.worker_package_root();
+        if !record.package.has_retained_archive(&packages) {
+            return Err(
+                "Reinstall the exact worker package in AI Hub before using this model".into(),
+            );
+        }
+        let settings = self
+            .settings
+            .as_ref()
+            .ok_or("Worker execution settings require a profile")?;
+        let snapshot = settings.snapshot_all().map_err(|error| error.to_string())?;
+        let choice = snapshot
+            .values
+            .native_workers
+            .for_package(&record.package.package_id)
+            .and_then(|models| models.get(&record.request.model_id))
+            .copied()
+            .ok_or("Save a backend and optional GPU for this model in AI Hub")?;
+        let plan = native_worker_package::plan(&packages, record.package.clone(), &self.stop)
+            .await
+            .map_err(|error| error.to_string())?;
+        let execution = plan.resolve_execution(choice);
+        if !execution.available {
+            return Err("Saved backend or physical GPU is unavailable for this model".into());
+        }
+        if choice.backend == NativeBackend::Trt {
+            record.request.tensorrt =
+                Some(snapshot.values.tensorrt.0.clone().ok_or(
+                    "Import the exact TensorRT runtime in AI Hub before starting this model",
+                )?);
+        }
+        let model =
+            native_worker_package::model(&packages, &record.package, &record.request, &self.stop)
+                .await
+                .map_err(|error| error.to_string())?;
+        Ok(PreparedIndexedWorker {
+            model,
+            request: record.request,
+            execution,
+        })
+    }
+
+    async fn prepare_semantic(
+        &self,
+        reference: &InstalledWorkerReference,
+        service: AiService,
+    ) -> Result<PreparedIndexedWorker, String> {
+        let record = WorkerInstallation::read(
+            &self.root.join("AIData/WorkerInstallations"),
+            &reference.revision,
+        )
+        .map_err(|error| error.to_string())?
+        .ok_or("Semantic worker is not installed")?;
+        if record.request.model_id != reference.model_id
+            || record.service != Some(service)
+            || record.package.package_id != "semantic"
+        {
+            return Err("Installed worker does not match the selected semantic service".into());
+        }
+        let prepared = self.prepare_registered_worker(record).await?;
+        let expected = match service {
+            AiService::Embedding => "embedding",
+            AiService::Reranker => "reranker",
+            _ => unreachable!("semantic service"),
+        };
+        if prepared.model.service.as_deref() != Some(expected) {
+            return Err("Published model does not support the selected semantic service".into());
+        }
+        Ok(prepared)
+    }
+
+    pub(crate) async fn validate_knowledge_selection(
+        &self,
+        selection: &NativeKnowledgeSelection,
+    ) -> Result<(), String> {
+        self.prepare_semantic(&selection.embedding, AiService::Embedding)
+            .await?;
+        if let Some(reranker) = &selection.reranker {
+            self.prepare_semantic(&reranker.model, AiService::Reranker)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn start_semantic(
+        &self,
+        reference: &InstalledWorkerReference,
+        service: AiService,
+    ) -> Result<(ServiceModel, NativeBackend, Arc<IndexedSemanticWorker>), EmbeddingError> {
+        let prepared = self
+            .prepare_semantic(reference, service)
+            .await
+            .map_err(EmbeddingError::Configuration)?;
+        let backend = prepared.execution.backend;
+        let model = ServiceModel {
+            service,
+            model: AiModelIdentity {
+                model_id: reference.model_id.clone(),
+                implementation: WorkerImplementation::Rust,
+                revision: Some(reference.revision.clone()),
+            },
+        };
+        let _transition = self.registry.transition_gate(service).await;
+        let claim = self
+            .registry
+            .claim(model.clone())
+            .map_err(|error| EmbeddingError::Transport(error.to_string()))?;
+        let (worker, _) = tokio::time::timeout(
+            INDEXED_WORKER_START_DEADLINE,
+            self.launch_prepared_worker(
+                prepared.model,
+                &prepared.request,
+                backend,
+                prepared.execution.gpu_luid.as_deref(),
+            ),
+        )
+        .await
+        .map_err(|_| {
+            EmbeddingError::Transport("Semantic worker setup exceeded its deadline".into())
+        })?
+        .map_err(EmbeddingError::Transport)?;
+        Ok((
+            model,
+            backend,
+            Arc::new(IndexedSemanticWorker::new(worker, claim)),
+        ))
+    }
+
+    pub(crate) async fn knowledge_retrieval(
+        &self,
+        selection: NativeKnowledgeSelection,
+    ) -> Result<KnowledgeRetrieval, EmbeddingError> {
+        let (model, backend, embedding) = self
+            .start_semantic(&selection.embedding, AiService::Embedding)
+            .await?;
+        let adapter = IndexedEmbeddingProvider::open(
+            embedding.clone(),
+            &selection.embedding.model_id,
+            &selection.embedding.revision,
+            backend.as_str(),
+        )
+        .await?;
+        let provider = Arc::new(ServiceEmbeddingProvider::new(
+            self.registry.clone(),
+            model,
+            Arc::new(adapter),
+        )?);
+        let mut retriever = SemanticMemoryRetriever::new(provider, selection.cache_entries)?;
+        let mut workers = HashMap::from([(AiService::Embedding, embedding)]);
+        if let Some(selected) = selection.reranker {
+            let policy = selected.policy();
+            let (model, _, worker) = self
+                .start_semantic(&selected.model, AiService::Reranker)
+                .await?;
+            let adapter = IndexedRerankProvider {
+                worker: worker.clone(),
+                model_id: selected.model.model_id,
+            };
+            let scorer = Arc::new(ServiceRerankProvider::new(
+                self.registry.clone(),
+                model,
+                Arc::new(adapter),
+            )?);
+            retriever = retriever.with_reranker(scorer, policy)?;
+            workers.insert(AiService::Reranker, worker);
+        }
+        let retrieval = KnowledgeRetrieval::semantic_fusion(Arc::new(retriever), selection.fusion)?;
+        self.state.lock().await.indexed_semantic.extend(workers);
+        Ok(retrieval)
     }
 
     pub(crate) async fn validate_service_selection(
@@ -360,6 +1292,13 @@ impl AiHubNativeService {
         model_id: &str,
         revision: &str,
     ) -> Result<(), String> {
+        if self
+            .prepare_indexed_speech(service, model_id, revision)
+            .await?
+            .is_some()
+        {
+            return Ok(());
+        }
         let digest =
             super::native_registry::parse_sha256(revision).map_err(|error| error.to_string())?;
         let state = self.state.lock().await;
@@ -432,6 +1371,21 @@ impl AiHubNativeService {
             NativeSpeechKind::Asr => super::AiService::Asr,
         };
         let _transition = self.registry.transition_gate(ai_service).await;
+        let indexed = self
+            .state
+            .lock()
+            .await
+            .indexed_speech
+            .get(&service)
+            .cloned();
+        if let Some(indexed) = indexed {
+            if let Some((id, digest)) = expected {
+                indexed.check(id, digest)?;
+            }
+            let outcome = indexed.stop().await;
+            self.state.lock().await.indexed_speech.remove(&service);
+            return outcome;
+        }
         let session = {
             let state = self.state.lock().await;
             if self.stop.is_cancelled() {
@@ -474,6 +1428,16 @@ impl AiHubNativeService {
         if !permit.authorizes(self.registry.as_ref(), super::AiService::Tts) {
             return Err("Inference permit does not belong to the TTS owner".into());
         }
+        let indexed = self
+            .state
+            .lock()
+            .await
+            .indexed_speech
+            .get(&NativeSpeechKind::Tts)
+            .cloned();
+        if let Some(indexed) = indexed {
+            return indexed.synthesize(request, &self.root).await;
+        }
         let session = {
             let state = self.state.lock().await;
             if self.stop.is_cancelled() {
@@ -510,6 +1474,18 @@ impl AiHubNativeService {
         if !permit.authorizes(self.registry.as_ref(), super::AiService::Asr) {
             return Err("Inference permit does not belong to the ASR owner".into());
         }
+        let indexed = self
+            .state
+            .lock()
+            .await
+            .indexed_speech
+            .get(&NativeSpeechKind::Asr)
+            .cloned();
+        if let Some(indexed) = indexed {
+            return indexed
+                .transcribe(model_id, manifest_sha256, wav, language)
+                .await;
+        }
         let session = {
             let state = self.state.lock().await;
             if self.stop.is_cancelled() {
@@ -535,15 +1511,23 @@ impl AiHubNativeService {
         if self.stop.is_cancelled() {
             return Err("Приложение завершает работу".into());
         }
-        state
-            .workflow
-            .as_mut()
-            .ok_or("Нативная сессия недоступна")?
-            .deactivate_all()
-            .await
-            .map_err(|error| error.to_string())?;
+        if state.workflow.is_none() && state.indexed_speech.is_empty() {
+            return Err("Нативная сессия недоступна".into());
+        }
+        let mut failure = None;
+        for (_, session) in state.indexed_speech.drain() {
+            if let Err(error) = session.stop().await {
+                failure = Some(error);
+            }
+        }
+        if let Some(workflow) = state.workflow.as_mut() {
+            workflow
+                .deactivate_all()
+                .await
+                .map_err(|error| error.to_string())?;
+        }
         state.claims.clear();
-        Ok(())
+        failure.map_or(Ok(()), Err)
     }
 
     pub async fn refresh_worker(&self) -> Result<(), String> {
@@ -589,19 +1573,22 @@ impl AiHubNativeService {
         if state.download.is_some() {
             return Err("Установка уже выполняется".into());
         }
-        let origin = option_env!("NEUROMITA_NATIVE_PACKAGE_ORIGIN")
-            .ok_or_else(|| "Источник нативных пакетов не закреплён в сборке".to_owned())
-            .and_then(|value| NativeHttpsOrigin::parse(value).map_err(|error| error.to_string()))?;
-        let pin =
-            publisher_policy_pin()?.ok_or("В сборке отсутствует доверенная политика издателей")?;
-        let trust = NativeReleaseTrust::new(
-            self.root.join("Config/native-publisher-keys.json"),
-            self.root.join("AIData/NativeApprovals"),
-            Some(pin),
-        );
-        trust
-            .verify_hex(&request.model_id, &request.manifest_sha256)
+        let digest = super::native_registry::parse_sha256(&request.manifest_sha256)
             .map_err(|error| error.to_string())?;
+        let vendor = self.vendor.find(&request.model_id, &digest);
+        let trust = trust(&self.root)?;
+        let origin = if let Some(release) = &vendor {
+            release
+                .preview(request.backend)
+                .map_err(|error| error.to_string())?;
+            None
+        } else {
+            let origin = native_download_origin()?;
+            trust
+                .verify(&request.model_id, &digest)
+                .map_err(|error| error.to_string())?;
+            Some(origin)
+        };
         let revisions = self.root.join("AIData/NativeModels/revisions");
         let runtime = self.root.join("AIData/NativeRuntime");
         let staging = self.root.join("AIData/NativeDownloads");
@@ -618,36 +1605,66 @@ impl AiHubNativeService {
                 component: "package".into(),
             })
             .map_err(|error| error.to_string())?;
-        let (inner_events, mut inner_receiver) = mpsc::unbounded_channel();
-        let operation = NativeDownloadOperation::start_with_cancellation(
-            NativeRevisionStore::new(revisions, runtime),
-            trust,
-            origin,
-            request,
-            staging,
-            Duration::from_secs(3600),
-            NativeDownloadControl {
-                id: permit.operation(),
-                cancellation: permit.cancellation().clone(),
-                events: inner_events,
-            },
-        )
+        let (inner_events, inner_receiver) = mpsc::unbounded_channel();
+        let store = NativeRevisionStore::new(revisions, runtime);
+        let control = NativeDownloadControl {
+            id: permit.operation(),
+            cancellation: permit.cancellation().clone(),
+            events: inner_events,
+        };
+        let operation = match origin {
+            Some(origin) => NativeDownloadOperation::start_with_cancellation(
+                store,
+                trust,
+                origin,
+                request,
+                staging,
+                Duration::from_secs(3600),
+                control,
+            ),
+            None => NativeDownloadOperation::start_vendor(
+                store,
+                vendor.expect("vendor release validated above"),
+                request.backend,
+                staging,
+                control,
+            ),
+        }
         .map_err(|error| error.to_string())?;
+        Ok(self.track_download(&mut state, permit, operation, inner_receiver))
+    }
+
+    fn track_download(
+        self: &Arc<Self>,
+        state: &mut NativeState,
+        permit: InstallationPermit,
+        operation: NativeDownloadOperation,
+        mut inner_receiver: mpsc::UnboundedReceiver<NativeDownloadEvent>,
+    ) -> Uuid {
         let id = operation.id();
         state.installation = Some(permit);
         state.download = Some(operation);
+        let revision = self.download_status.borrow().revision.saturating_add(1);
         self.download_status.send_replace(NativeDownloadStatus {
-            revision: self.download_status.borrow().revision.saturating_add(1),
+            revision,
             operation_id: Some(id),
             phase: "starting",
             transferred_bytes: 0,
             planned_bytes: None,
             succeeded: None,
+            reused: None,
+            failure_code: None,
         });
         let updates = self.download_status.clone();
         let owner = Arc::downgrade(self);
         tokio::spawn(async move {
             while let Some(event) = inner_receiver.recv().await {
+                if let NativeDownloadEvent::Finished {
+                    result: Err(error), ..
+                } = &event
+                {
+                    tracing::warn!(%error, "native package install failed");
+                }
                 let terminal = matches!(event, NativeDownloadEvent::Finished { .. });
                 let snapshot = match &event {
                     NativeDownloadEvent::Progress { id, progress } => NativeDownloadStatus {
@@ -661,6 +1678,8 @@ impl AiHubNativeService {
                         transferred_bytes: progress.transferred_bytes,
                         planned_bytes: progress.planned_bytes,
                         succeeded: None,
+                        reused: None,
+                        failure_code: None,
                     },
                     NativeDownloadEvent::Finished { id, result } => NativeDownloadStatus {
                         revision: updates.borrow().revision.saturating_add(1),
@@ -673,24 +1692,35 @@ impl AiHubNativeService {
                         transferred_bytes: updates.borrow().transferred_bytes,
                         planned_bytes: updates.borrow().planned_bytes,
                         succeeded: None,
+                        reused: result.as_ref().ok().map(|result| result.reused_package),
+                        failure_code: result.as_ref().err().map(|error| match error {
+                            NativeHttpsError::Canceled => "cancelled",
+                            NativeHttpsError::Transport(error) if error.is_timeout() => {
+                                "network_timeout"
+                            }
+                            NativeHttpsError::Transport(_) | NativeHttpsError::HttpStatus => {
+                                "network_error"
+                            }
+                            NativeHttpsError::Timeout => "transfer_timeout",
+                            NativeHttpsError::Integrity | NativeHttpsError::TooLarge => {
+                                "integrity_error"
+                            }
+                            _ => "install_failed",
+                        }),
                     },
                 };
                 updates.send_replace(snapshot);
                 if terminal {
-                    if let Some(owner) = owner.upgrade() {
-                        if let Err(error) = owner.finish_download(event.id()).await {
-                            tracing::warn!(%error, "native package finalization failed");
-                        } else if owner.download_snapshot().succeeded == Some(true)
-                            && let Err(error) = owner.refresh().await
-                        {
-                            tracing::warn!(%error, "native package inventory refresh failed");
-                        }
+                    if let Some(owner) = owner.upgrade()
+                        && let Err(error) = owner.finish_download(event.id()).await
+                    {
+                        tracing::warn!(%error, "native package finalization failed");
                     }
                     break;
                 }
             }
         });
-        Ok(id)
+        id
     }
 
     pub async fn cancel_download(&self) -> bool {
@@ -733,18 +1763,39 @@ impl AiHubNativeService {
         } else {
             Ok(())
         };
-        let installed = succeeded && finalized.is_ok();
+        let ready_inventory = if succeeded && finalized.is_ok() && state.workflow.is_none() {
+            open_workflow(&self.root, Arc::clone(&self.vendor)).map(|workflow| {
+                state.workflow = workflow;
+            })
+        } else {
+            Ok(())
+        };
+        let installed = succeeded && finalized.is_ok() && ready_inventory.is_ok();
         let mut status = self.download_status.borrow().clone();
         status.phase = if installed { "installed" } else { "failed" };
         status.succeeded = Some(installed);
+        if !installed {
+            status.reused = None;
+            status.failure_code.get_or_insert("install_failed");
+        }
         status.revision = status.revision.saturating_add(1);
+        if state.recent_downloads.len() == RECENT_DOWNLOADS {
+            state.recent_downloads.pop_front();
+        }
+        state.recent_downloads.push_back(status.clone());
         self.download_status.send_replace(status);
         finalized?;
+        ready_inventory?;
         Ok(true)
     }
 
     pub async fn shutdown(&self) {
         self.stop.cancel();
+        if let Some(worker) = self.indexed_worker.lock().await.take()
+            && let Err(error) = worker.stop().await
+        {
+            tracing::warn!(%error, "indexed worker shutdown failed");
+        }
         let _tts_gate = self.registry.transition_gate(super::AiService::Tts).await;
         let _asr_gate = self.registry.transition_gate(super::AiService::Asr).await;
         let mut state = self.state.lock().await;
@@ -756,6 +1807,16 @@ impl AiHubNativeService {
             let _ = operation.join().await;
         }
         state.installation.take();
+        for session in state.indexed_speech.drain().map(|(_, session)| session) {
+            if let Err(error) = session.stop().await {
+                tracing::warn!(%error, "indexed speech worker shutdown failed");
+            }
+        }
+        for session in state.indexed_semantic.drain().map(|(_, session)| session) {
+            if let Err(error) = session.stop().await {
+                tracing::warn!(%error, "indexed semantic worker shutdown failed");
+            }
+        }
         if let Some(workflow) = state.workflow.as_mut()
             && let Err(error) = workflow.deactivate_all().await
         {

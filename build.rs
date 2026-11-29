@@ -1,3 +1,5 @@
+#[path = "localization/build_check.rs"]
+mod build_check;
 #[path = "localization/extract.rs"]
 mod extract;
 
@@ -9,11 +11,8 @@ fn main() {
     println!("cargo:rerun-if-changed=localization");
     println!("cargo:rerun-if-changed=src/character/model.rs");
     let messages = extract::extract_sources(&root).expect("extract localization declarations");
-    std::fs::write(
-        output.join("localization-messages.json"),
-        serde_json::to_string_pretty(&messages).unwrap(),
-    )
-    .unwrap();
+    let message_json = serde_json::to_string_pretty(&messages).unwrap();
+    let mut catalogs = Vec::new();
     let mut bundled = String::new();
     for (constant, folder) in [
         ("BUNDLED_LEGACY", "localization/python"),
@@ -33,6 +32,7 @@ fn main() {
             {
                 continue;
             }
+            catalogs.push((name.to_owned(), std::fs::read_to_string(&path).unwrap()));
             bundled.push_str(&format!(
                 "({:?}, include_str!({:?})),\n",
                 name,
@@ -41,6 +41,11 @@ fn main() {
         }
         bundled.push_str("];\n");
     }
+    if let Err(error) = build_check::validate(messages, &catalogs) {
+        eprintln!("bundled translations failed validation: {error}");
+        std::process::exit(1);
+    }
+    std::fs::write(output.join("localization-messages.json"), message_json).unwrap();
     std::fs::write(output.join("localization-bundled.rs"), bundled).unwrap();
     let mut speech_manifests = String::from("const BUNDLED_SPEECH_MANIFESTS: &[&str] = &[\n");
     let builtin_plugins = root.join("python/plugins/builtin");

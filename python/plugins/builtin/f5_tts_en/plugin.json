@@ -1,6 +1,7 @@
 {
   "id": "f5_tts_en",
   "name": "F5 Tts En",
+  "description": "Локальный синтез речи F5-TTS на английском.",
   "version": "0.1.0",
   "kind": "tts",
   "entrypoint": "plugin.py",

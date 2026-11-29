@@ -33,6 +33,7 @@ pub const REMOTE_TTS_TEMPLATES: &[RemoteTtsTemplate] = &[RemoteTtsTemplate {
 pub struct SpeechModelOption {
     pub id: String,
     pub name: String,
+    pub description: Option<String>,
     pub package_detected: bool,
     pub verified_assets: bool,
     pub installed_revisions: Vec<String>,
@@ -316,7 +317,15 @@ impl SpeechModelCatalog {
             if let Ok(module) =
                 ModelModuleDeclaration::from_python_manifest(&manifest, text.as_bytes())
             {
-                models.entry((manifest.kind, manifest.id)).or_insert(module);
+                models
+                    .entry((manifest.kind, manifest.id))
+                    .and_modify(|existing| {
+                        existing.fixture |= module.fixture;
+                        if existing.description.is_none() {
+                            existing.description.clone_from(&module.description);
+                        }
+                    })
+                    .or_insert(module);
             }
         }
         discovery.modules = models
@@ -334,7 +343,11 @@ impl SpeechModelCatalog {
             ..SpeechInventory::default()
         };
         let mut models = BTreeMap::<(String, String), SpeechModelOption>::new();
-        for module in discovered.modules {
+        for module in discovered
+            .modules
+            .into_iter()
+            .filter(|module| !module.fixture)
+        {
             let kind = match module.service {
                 AiService::Tts => "tts",
                 AiService::Asr => "asr",
@@ -346,6 +359,7 @@ impl SpeechModelCatalog {
                 SpeechModelOption {
                     id,
                     name: module.name,
+                    description: module.description,
                     package_detected: false,
                     verified_assets: false,
                     installed_revisions: Vec::new(),
@@ -464,6 +478,26 @@ mod tests {
                 .iter()
                 .any(|module| module.id.as_str() == "mock_embedding")
         );
+    }
+
+    #[tokio::test]
+    async fn public_inventory_excludes_bundled_fixtures_even_with_old_installed_manifests() {
+        let root = std::env::temp_dir().join(format!("nm-hidden-fixture-{}", uuid::Uuid::new_v4()));
+        let plugins = root.join("AIData/plugins");
+        fixture(&plugins, "", "mock_asr", "asr", &[]);
+        let catalog = SpeechModelCatalog::for_desktop(root.clone());
+        assert!(
+            catalog
+                .module_declarations()
+                .modules
+                .iter()
+                .any(|module| { module.id.as_str() == "mock_asr" && module.fixture })
+        );
+        let visible = catalog.snapshot().await;
+        assert!(visible.asr.iter().any(|model| model.id == "gigaam"));
+        assert!(visible.asr.iter().all(|model| model.id != "mock_asr"));
+        assert!(visible.tts.iter().all(|model| model.id != "mock_tts"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

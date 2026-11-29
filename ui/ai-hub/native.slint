@@ -25,6 +25,16 @@ export struct NativeReleaseRow {
     installed: bool,
     display-name: string,
     package-version: string,
+    download-url: string,
+}
+
+export struct NativeInstallPreview {
+    model-id: string,
+    manifest-sha256: string,
+    backend: string,
+    pending: bool,
+    verified: bool,
+    summary: string,
 }
 
 export component NativeRevisionPanel inherits Rectangle {
@@ -41,7 +51,14 @@ export component NativeRevisionPanel inherits Rectangle {
     in property <bool> download-active: false;
     in property <string> download-summary;
     in property <int> download-progress: -1;
+    in property <NativeInstallPreview> install-preview;
     private property <string> install-backend: "cpu";
+    private property <bool> preview-selected: root.install-preview.model-id != ""
+        && root.install-preview.model-id == root.model-filter-id
+        && root.install-preview.manifest-sha256 == root.model-filter-revision
+        && root.install-preview.backend == root.install-backend;
+    callback preview-requested(string, string, string);
+    callback open-url(string);
     callback download-requested(string, string, string);
     callback cancel-download-requested();
     callback refresh-requested();
@@ -56,7 +73,7 @@ export component NativeRevisionPanel inherits Rectangle {
             spacing: 12px;
             VerticalLayout { horizontal-stretch: 1; alignment: center; spacing: 2px;
                 Label { text: "Нативные модели · EXE"; font-size: 18px; font-weight: 700; }
-                Label { text: "Нужна подпись доверенного издателя; проверка файлов выполняется перед запуском"; font-size: 11px; color: Theme.muted; }
+                Label { text: "Источник проверяется Core. Целостность файлов проверяется перед запуском."; font-size: 11px; color: Theme.muted; }
             }
             HubAction { caption: "Обновить"; compact: true; activated => { root.refresh-requested(); } }
         }
@@ -75,7 +92,7 @@ export component NativeRevisionPanel inherits Rectangle {
                 padding: 12px; spacing: 8px;
                 HorizontalLayout {
                     height: 24px;
-                    Label { text: "Доступные релизы · подписаны издателем"; font-size: 13px; font-weight: 650; horizontal-stretch: 1; }
+                    Label { text: "Доступные релизы"; font-size: 13px; font-weight: 650; horizontal-stretch: 1; }
                     Label {
                         text: root.download-configured ? "Доверенный HTTPS-источник" : "Источник или ключ не закреплены";
                         font-size: 10px; color: root.download-configured ? Theme.muted : Theme.warning;
@@ -99,7 +116,7 @@ export component NativeRevisionPanel inherits Rectangle {
                     Rectangle { horizontal-stretch: 1; background: transparent; }
                 }
                 if root.releases.length == 0: Label {
-                    text: "Подписанных релизов нет. Добавьте одобренные издателем документы через доверенный канал.";
+                    text: "Релизы для этой платформы не найдены.";
                     color: Theme.muted; font-size: 11px; wrap: word-wrap; horizontal-stretch: 1;
                 }
                 if root.releases.length > 0: ScrollView {
@@ -119,10 +136,14 @@ export component NativeRevisionPanel inherits Rectangle {
                                         font-size: 10px; color: Theme.muted; overflow: elide; }
                                 }
                                 if release.installed: HubPill { caption: "На диске"; accent: true; }
+                                if release.download-url != "": HubAction {
+                                    caption: "EXE на GitHub"; compact: true;
+                                    activated => { root.open-url(release.download-url); }
+                                }
                                 if !release.installed: HubAction {
-                                    caption: "Скачать"; compact: true; primary: true;
-                                    enabled: root.download-configured && !root.download-active;
-                                    activated => { root.download-requested(release.model-id, release.manifest-sha256, root.install-backend); }
+                                    caption: "План установки"; compact: true; primary: true;
+                                    enabled: root.download-configured && !root.download-active && !root.install-preview.pending;
+                                    activated => { root.preview-requested(release.model-id, release.manifest-sha256, root.install-backend); }
                                 }
                             }
                         }
@@ -130,13 +151,35 @@ export component NativeRevisionPanel inherits Rectangle {
                 }
                 Label {
                     text: root.download-summary != "" ? root.download-summary
-                        : "Релизы подтверждены подписью; файлы и поддержка backend проверяются при установке";
+                        : "Версия, целостность файлов и поддержка backend проверяются при установке";
                     font-size: 11px; color: Theme.muted; overflow: elide; height: 18px;
                 }
                 if root.download-progress >= 0: Rectangle {
                     height: 5px; border-radius: 3px; background: Theme.text.with-alpha(0.09);
                     Rectangle { height: parent.height; width: parent.width * root.download-progress / 100;
                         border-radius: 3px; background: Theme.accent; }
+                }
+            }
+        }
+        if root.preview-selected: Rectangle {
+            height: 176px;
+            border-width: 1px; border-color: Theme.border; border-radius: 12px; background: Theme.panel;
+            VerticalLayout {
+                padding: 12px; spacing: 8px;
+                ScrollView {
+                    vertical-stretch: 1; content-width: self.visible-width;
+                    Text {
+                        width: parent.width;
+                        text: root.install-preview.summary; font-size: 11px; color: Theme.text; wrap: word-wrap;
+                    }
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    HubAction {
+                        caption: "Установить"; compact: true; primary: true;
+                        enabled: root.install-preview.verified && !root.download-active;
+                        activated => { root.download-requested(root.install-preview.model-id, root.install-preview.manifest-sha256, root.install-preview.backend); }
+                    }
                 }
             }
         }
@@ -172,12 +215,13 @@ export component NativeRevisionPanel inherits Rectangle {
                             caption: "Выбрать"; compact: true;
                             activated => { root.select-requested(revision.model-id, revision.manifest-sha256, revision.backend); }
                         }
-                        if revision.selected && revision.trusted && (root.model-service == "tts" || root.model-service == "asr")
-                            && !(root.model-service == "tts" ? revision.running-tts : revision.running-asr): HubAction {
+                        if revision.selected && revision.trusted && (root.model-service == "tts" ? !revision.running-tts
+                            : root.model-service == "asr" ? !revision.running-asr : root.model-service == "else" && !revision.running): HubAction {
                             caption: "Запустить"; compact: true; primary: true;
                             activated => { root.activate-requested(revision.model-id, root.model-service, revision.manifest-sha256); }
                         }
-                        if root.model-service == "tts" ? revision.running-tts : root.model-service == "asr" ? revision.running-asr : false: HubAction {
+                        if root.model-service == "tts" ? revision.running-tts : root.model-service == "asr" ? revision.running-asr
+                            : root.model-service == "else" && revision.running: HubAction {
                             caption: "Остановить"; compact: true;
                             activated => { root.stop-requested(root.model-service, revision.model-id, revision.manifest-sha256); }
                         }

@@ -2,6 +2,7 @@
 //! This owner does not install runtimes, interpret tensors, or infer model readiness from disk.
 
 use std::{
+    ffi::OsString,
     io::Read,
     path::{Path, PathBuf},
     process::Stdio,
@@ -30,6 +31,8 @@ pub enum NativeBackend {
     Cuda,
     Wgpu,
     Onnx,
+    Flex,
+    Trt,
 }
 
 impl NativeBackend {
@@ -39,6 +42,8 @@ impl NativeBackend {
             Self::Cuda => "cuda",
             Self::Wgpu => "wgpu",
             Self::Onnx => "onnx",
+            Self::Flex => "flex",
+            Self::Trt => "trt",
         }
     }
 }
@@ -164,6 +169,10 @@ impl NativeModelLaunch {
         if !valid_model_id(&self.model_id) || self.request_timeout.is_zero() {
             return Err(NativeModelError::Invalid("model id or deadline"));
         }
+        self.validate_files()
+    }
+
+    fn validate_files(&self) -> Result<(), NativeModelError> {
         check_path(&self.executable, false)?;
         let mut input = std::fs::File::open(&self.executable)?;
         if input.metadata()?.len() > 512 * 1024 * 1024 {
@@ -255,38 +264,56 @@ pub struct NativeModelProcess {
     session_id: Uuid,
     phase: NativePhase,
     last_failure: Option<NativeFailure>,
+    vendor_contract: Option<VendorWorkerContract>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum VendorWorkerContract {
+    Beats,
+    Silero,
+    OmniVoice,
+    Whisper,
+    Semantic,
+    GigaAm,
+    F5,
+    FishSpeech,
+    Rvc,
+}
+
+impl VendorWorkerContract {
+    fn advertises_contract(self, capabilities: &Value) -> bool {
+        let field = match self {
+            Self::Beats => "beats_contract_version",
+            Self::Silero => "silero_contract_version",
+            Self::OmniVoice | Self::F5 | Self::FishSpeech => "tts_contract_version",
+            Self::Whisper => "asr_contract_version",
+            Self::Semantic => "semantic_contract_version",
+            Self::GigaAm => "gigaam_contract_version",
+            Self::Rvc => return capabilities["rvc_capability"]["kind"] == "voice_conversion",
+        };
+        capabilities.get(field).and_then(Value::as_u64) == Some(1)
+    }
+
+    fn identity_key(self) -> &'static str {
+        match self {
+            Self::Rvc => "name",
+            _ => "model_id",
+        }
+    }
 }
 
 impl NativeModelProcess {
     pub async fn start(launch: NativeModelLaunch) -> Result<Self, NativeModelError> {
         launch.validate()?;
-        let mut command = Command::new(&launch.executable);
-        command
-            .arg("--ipc-stdio")
-            .arg("--model-dir")
-            .arg(&launch.model_directory)
-            .arg("--runtime-dir")
-            .arg(&launch.runtime_directory)
-            .arg("--backend")
-            .arg(launch.backend.as_str())
-            .current_dir(&launch.model_directory)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        let mut child = command.spawn()?;
-        let stdin = child.stdin.take().ok_or(NativeModelError::Protocol)?;
-        let stdout = child.stdout.take().ok_or(NativeModelError::Protocol)?;
-        let mut process = Self {
-            child,
-            stdin: BufWriter::new(stdin),
-            stdout: BufReader::new(stdout),
-            launch,
-            session_id: Uuid::new_v4(),
-            phase: NativePhase::Started,
-            last_failure: None,
-        };
-        let capabilities = process.request("capabilities", json!({})).await?;
+        let arguments = vec![
+            "--model-dir".into(),
+            launch.model_directory.as_os_str().into(),
+            "--runtime-dir".into(),
+            launch.runtime_directory.as_os_str().into(),
+            "--backend".into(),
+            launch.backend.as_str().into(),
+        ];
+        let (mut process, capabilities) = Self::spawn(launch, arguments, None).await?;
         let supported = capabilities
             .get("backends")
             .and_then(Value::as_array)
@@ -325,8 +352,91 @@ impl NativeModelProcess {
         Ok(process)
     }
 
+    pub(super) async fn start_vendor(
+        launch: NativeModelLaunch,
+        arguments: Vec<OsString>,
+        contract: VendorWorkerContract,
+        service: Option<&str>,
+    ) -> Result<Self, NativeModelError> {
+        launch.validate_files()?;
+        let mut args = vec![OsString::from("--backend"), launch.backend.as_str().into()];
+        args.extend(arguments);
+        let (mut process, caps) = Self::spawn(launch, args, Some(contract)).await?;
+        let backend = process.launch.backend.as_str();
+        let backend_matches = caps.get("backend").map_or_else(
+            || {
+                caps.get("backends")
+                    .and_then(Value::as_array)
+                    .is_some_and(|list| list.iter().any(|value| value.as_str() == Some(backend)))
+            },
+            |value| value.as_str() == Some(backend),
+        );
+        let model_matches = matches!(contract, VendorWorkerContract::Silero)
+            || caps.get(contract.identity_key()).and_then(Value::as_str)
+                == Some(process.launch.model_id.as_str());
+        if !contract.advertises_contract(&caps)
+            || !backend_matches
+            || !model_matches
+            || service.is_some_and(|expected| {
+                caps.get("service").and_then(Value::as_str) != Some(expected)
+            })
+        {
+            process.invalidate(NativeFailure::Protocol).await;
+            return Err(NativeModelError::Protocol);
+        }
+        Ok(process)
+    }
+
+    fn silero(&self) -> bool {
+        matches!(self.vendor_contract, Some(VendorWorkerContract::Silero))
+    }
+
+    fn empty_tts_ack(&self) -> bool {
+        matches!(
+            self.vendor_contract,
+            Some(VendorWorkerContract::F5 | VendorWorkerContract::FishSpeech)
+        )
+    }
+
+    async fn spawn(
+        launch: NativeModelLaunch,
+        arguments: Vec<OsString>,
+        vendor_contract: Option<VendorWorkerContract>,
+    ) -> Result<(Self, Value), NativeModelError> {
+        let mut command = Command::new(&launch.executable);
+        #[cfg(windows)]
+        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        command
+            .arg("--ipc-stdio")
+            .args(arguments)
+            .current_dir(&launch.model_directory)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let mut child = command.spawn()?;
+        let stdin = child.stdin.take().ok_or(NativeModelError::Protocol)?;
+        let stdout = child.stdout.take().ok_or(NativeModelError::Protocol)?;
+        let mut process = Self {
+            child,
+            stdin: BufWriter::new(stdin),
+            stdout: BufReader::new(stdout),
+            launch,
+            session_id: Uuid::new_v4(),
+            phase: NativePhase::Started,
+            last_failure: None,
+            vendor_contract,
+        };
+        let capabilities = process.request("capabilities", json!({})).await?;
+        Ok((process, capabilities))
+    }
+
     pub fn speech_capabilities(&self) -> &[NativeSpeechCapability] {
         &self.launch.speech_capabilities
+    }
+
+    pub(super) fn vendor_contract(&self) -> Option<VendorWorkerContract> {
+        self.vendor_contract
     }
 
     pub fn snapshot(&self) -> NativeModelSnapshot {
@@ -376,8 +486,17 @@ impl NativeModelProcess {
         } else {
             MAX_FRAME_BYTES
         };
+        let deadline = if matches!(command, "warmup" | "infer")
+            && (matches!(self.vendor_contract, Some(VendorWorkerContract::F5))
+                || (self.launch.backend == NativeBackend::Trt
+                    && matches!(self.vendor_contract, Some(VendorWorkerContract::FishSpeech))))
+        {
+            self.launch.request_timeout.max(Duration::from_secs(180))
+        } else {
+            self.launch.request_timeout
+        };
         match timeout(
-            self.launch.request_timeout,
+            deadline,
             exchange(&mut self.stdin, &mut self.stdout, command, payload, limit),
         )
         .await
@@ -398,10 +517,23 @@ impl NativeModelProcess {
         if self.phase != NativePhase::Started {
             return Err(NativeModelError::Phase);
         }
-        let result = self
-            .request("load", json!({"model_id":self.launch.model_id}))
-            .await?;
-        if result.get("loaded").and_then(Value::as_bool) != Some(true) {
+        let payload = if self.silero()
+            || self.empty_tts_ack()
+            || matches!(self.vendor_contract, Some(VendorWorkerContract::Rvc))
+        {
+            json!({})
+        } else {
+            json!({"model_id":self.launch.model_id})
+        };
+        let result = self.request("load", payload).await?;
+        let loaded = if self.empty_tts_ack() {
+            result == json!({})
+        } else if self.silero() {
+            result["phase"] == "loaded"
+        } else {
+            result["loaded"] == true
+        };
+        if !loaded {
             self.invalidate(NativeFailure::Protocol).await;
             return Err(NativeModelError::Protocol);
         }
@@ -414,7 +546,14 @@ impl NativeModelProcess {
             return Err(NativeModelError::Phase);
         }
         let result = self.request("warmup", json!({})).await?;
-        if result.get("warm").and_then(Value::as_bool) != Some(true) {
+        let warmed = if self.empty_tts_ack() {
+            result == json!({})
+        } else if self.silero() {
+            result["phase"] == "ready"
+        } else {
+            result["warm"] == true
+        };
+        if !warmed {
             self.invalidate(NativeFailure::Protocol).await;
             return Err(NativeModelError::Protocol);
         }
@@ -425,9 +564,21 @@ impl NativeModelProcess {
     pub async fn refresh(&mut self) -> Result<NativeModelSnapshot, NativeModelError> {
         let result = self.request("status", json!({})).await?;
         if self.phase == NativePhase::Warm || self.phase == NativePhase::Ready {
+            let identity_optional = matches!(
+                self.vendor_contract,
+                Some(VendorWorkerContract::Silero | VendorWorkerContract::FishSpeech)
+            );
+            let identity_key = self
+                .vendor_contract
+                .map_or("model_id", VendorWorkerContract::identity_key);
             if result.get("phase").and_then(Value::as_str) != Some("ready")
-                || result.get("model_id").and_then(Value::as_str)
-                    != Some(self.launch.model_id.as_str())
+                || (!identity_optional
+                    && result.get(identity_key).and_then(Value::as_str)
+                        != Some(self.launch.model_id.as_str()))
+                || (self.vendor_contract.is_some()
+                    && result
+                        .get("backend")
+                        .is_some_and(|value| value != self.launch.backend.as_str()))
             {
                 self.invalidate(NativeFailure::Protocol).await;
                 return Err(NativeModelError::Protocol);

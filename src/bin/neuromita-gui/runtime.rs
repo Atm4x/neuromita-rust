@@ -1,11 +1,14 @@
-use std::{path::PathBuf, sync::Arc, thread, time::Duration};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc, thread, time::Duration};
 
 use neuromita::{
     ai_runtime::{
         native_download_operation::NativeDownloadSelection,
-        native_model::NativeBackend,
+        native_model::{NativeBackend, NativeModelSnapshot},
         native_revisions::NativeRevisionOverview,
         native_trust::NativeAuthorizedRelease,
+        native_worker_package::{SavedWorkerExecution, WorkerPackage, WorkerPackagePlan},
+        native_worker_runtime::TensorRtRuntime,
+        native_worker_weights::{WorkerModelRequest, WorkerWeightsPlan},
         native_workflow::NativeWorkflowSnapshot,
         runtime_status::RuntimeSnapshot,
         speech_catalog::{SpeechInventory, SpeechModelCatalog},
@@ -106,6 +109,8 @@ pub enum Command {
     SelectAsrRecognizer(String),
     RefreshSpeechInventory,
     RefreshNativeModels,
+    BrowseWorkers(WorkerBrowserCommand),
+    CleanupNativeRuntime,
     SelectNativeRevision {
         model_id: String,
         manifest_sha256: String,
@@ -122,6 +127,11 @@ pub enum Command {
         revision: String,
     },
     InstallNativePackage {
+        model_id: String,
+        manifest_sha256: String,
+        backend: String,
+    },
+    PreviewNativePackage {
         model_id: String,
         manifest_sha256: String,
         backend: String,
@@ -176,6 +186,172 @@ pub enum Command {
     MicrophoneTest(bool, String, String),
 }
 
+pub enum WorkerBrowserCommand {
+    List,
+    Plan {
+        id: String,
+        digest: String,
+    },
+    Install {
+        id: String,
+        digest: String,
+        backend: NativeBackend,
+    },
+    InstallCuda,
+    ImportTensorRt {
+        library: PathBuf,
+        cuda_runtime: PathBuf,
+    },
+    PreviewWeights {
+        request: WorkerModelRequest,
+        paths: BTreeMap<String, PathBuf>,
+    },
+    InstallWeights(WorkerModelRequest),
+    SaveExecution {
+        request: WorkerModelRequest,
+        backend: NativeBackend,
+        gpu_luid: Option<String>,
+    },
+    Start {
+        request: WorkerModelRequest,
+        backend: NativeBackend,
+        gpu_luid: Option<String>,
+    },
+    Stop(uuid::Uuid),
+}
+
+pub enum WorkerBrowserUpdate {
+    List(Vec<(WorkerPackage, bool)>),
+    Plan(Box<WorkerPackagePlan>),
+    Installed {
+        id: String,
+        digest: String,
+        reused: bool,
+    },
+    CudaInstalled(bool),
+    TensorRtInstalled(TensorRtRuntime, bool),
+    WeightsPlan(WorkerWeightsPlan, Box<WorkerModelRequest>),
+    WeightsRequested,
+    ExecutionSaved(String, SavedWorkerExecution),
+    Started(NativeModelSnapshot),
+    Stopped,
+}
+
+#[derive(Clone, Default)]
+struct WorkerBrowserSelection {
+    reviewed: Option<Box<WorkerModelRequest>>,
+    tensorrt: Option<TensorRtRuntime>,
+}
+
+impl WorkerBrowserSelection {
+    fn reviewed(&self, request: &WorkerModelRequest) -> Result<&WorkerModelRequest, String> {
+        self.reviewed
+            .as_deref()
+            .filter(|reviewed| {
+                reviewed.package_id == request.package_id
+                    && reviewed.archive_sha256 == request.archive_sha256
+                    && reviewed.model_id == request.model_id
+            })
+            .ok_or_else(|| "Сначала проверьте план весов этой модели".to_owned())
+    }
+
+    async fn run(
+        self,
+        owner: NativeHubApi,
+        action: WorkerBrowserCommand,
+    ) -> Result<WorkerBrowserUpdate, String> {
+        match action {
+            WorkerBrowserCommand::List => {
+                owner.worker_packages().await.map(WorkerBrowserUpdate::List)
+            }
+            WorkerBrowserCommand::Plan { id, digest } => owner
+                .worker_package_plan(&id, &digest)
+                .await
+                .map(|plan| WorkerBrowserUpdate::Plan(Box::new(plan))),
+            WorkerBrowserCommand::Install {
+                id,
+                digest,
+                backend,
+            } => owner
+                .install_worker_package(&id, &digest, backend)
+                .await
+                .map(|reused| WorkerBrowserUpdate::Installed { id, digest, reused }),
+            WorkerBrowserCommand::InstallCuda => {
+                let revision = owner.cuda_runtime_plan().revision;
+                let mut updates = owner.observe_download();
+                let operation = owner.start_cuda_runtime_install(revision).await?;
+                loop {
+                    if let Some(status) = owner.download_operation(operation).await {
+                        match status.succeeded {
+                            Some(true) => {
+                                return Ok(WorkerBrowserUpdate::CudaInstalled(
+                                    status.reused.unwrap_or(false),
+                                ));
+                            }
+                            Some(false) => return Err("Не удалось установить CUDA runtime".into()),
+                            None => {}
+                        }
+                    }
+                    updates.changed().await.map_err(|error| error.to_string())?;
+                }
+            }
+            WorkerBrowserCommand::ImportTensorRt {
+                library,
+                cuda_runtime,
+            } => owner
+                .import_tensorrt_paths(library, cuda_runtime)
+                .await
+                .map(|(runtime, reused)| WorkerBrowserUpdate::TensorRtInstalled(runtime, reused)),
+            WorkerBrowserCommand::PreviewWeights { request, paths } => {
+                let (request, plan) = owner.preview_worker_weights(request, paths).await?;
+                Ok(WorkerBrowserUpdate::WeightsPlan(plan, Box::new(request)))
+            }
+            WorkerBrowserCommand::InstallWeights(request) => owner
+                .start_worker_weights(self.reviewed(&request)?)
+                .await
+                .map(|_| WorkerBrowserUpdate::WeightsRequested),
+            WorkerBrowserCommand::SaveExecution {
+                request,
+                backend,
+                gpu_luid,
+            } => {
+                let choice = owner
+                    .save_worker_execution(
+                        &request.package_id,
+                        &request.archive_sha256,
+                        &request.model_id,
+                        backend,
+                        gpu_luid.as_deref(),
+                    )
+                    .await?;
+                Ok(WorkerBrowserUpdate::ExecutionSaved(
+                    request.model_id,
+                    choice,
+                ))
+            }
+            WorkerBrowserCommand::Start {
+                request,
+                backend,
+                gpu_luid,
+            } => {
+                let mut request = self.reviewed(&request)?.clone();
+                if backend == NativeBackend::Trt {
+                    request.tensorrt =
+                        Some(self.tensorrt.ok_or("Сначала установите DLL TensorRT-RTX")?);
+                }
+                owner
+                    .start_indexed_worker(&request, backend, gpu_luid.as_deref())
+                    .await
+                    .map(WorkerBrowserUpdate::Started)
+            }
+            WorkerBrowserCommand::Stop(session) => owner
+                .stop_indexed_worker(session)
+                .await
+                .map(|()| WorkerBrowserUpdate::Stopped),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GraphPreviewReport {
     pub count: usize,
@@ -193,6 +369,7 @@ pub enum RemoteVoiceAction {
 
 pub enum Update {
     Mcp(neuromita::mcp::McpStatus),
+    McpConfiguration(neuromita::settings::McpSettings),
     RuntimeStatus(RuntimeSnapshot),
     RemoteVoices(RemoteVoiceConfig),
     RemoteVoiceState(String, bool),
@@ -203,8 +380,11 @@ pub enum Update {
     CharacterCatalog(Vec<neuromita::character::CharacterDefinition>),
     SpeechInventory(Box<SpeechInventory>, Vec<AudioInputDevice>),
     NativeModels(Box<NativeWorkflowSnapshot>),
+    WorkerBrowser(Result<WorkerBrowserUpdate, String>),
     NativeReleaseCatalog(Vec<NativeAuthorizedRelease>, NativeRevisionOverview),
     NativeError(String),
+    NativeRuntimeCleaned(Result<usize, String>),
+    NativeInstallPlan(Result<neuromita::ai_runtime::native_https::NativeInstallPlan, String>),
     NativeDownloadStatus {
         summary: String,
         percent: i32,
@@ -511,12 +691,14 @@ async fn publish_native(native: &NativeHubApi, publish: &impl Fn(Update)) {
     }
 }
 
-fn native_backend(value: &str) -> Option<NativeBackend> {
+pub(super) fn native_backend(value: &str) -> Option<NativeBackend> {
     match value {
         "cpu" => Some(NativeBackend::Cpu),
         "cuda" => Some(NativeBackend::Cuda),
         "wgpu" => Some(NativeBackend::Wgpu),
         "onnx" => Some(NativeBackend::Onnx),
+        "flex" => Some(NativeBackend::Flex),
+        "trt" => Some(NativeBackend::Trt),
         _ => None,
     }
 }
@@ -576,7 +758,12 @@ async fn observe(
     publish(Update::Selection(current));
     let mut debug_character = CharacterId::Crazy;
     let mut requests = presenter.observe_requests();
-    let mut settings = presenter.observe_settings().map_err(|e| e.to_string())?;
+    let mut settings = administration
+        .settings
+        .observe()
+        .map_err(|e| e.to_string())?;
+    let mut mcp_configuration = settings.borrow().values.mcp.clone();
+    publish(Update::McpConfiguration(mcp_configuration.clone()));
     let mut presets = presenter.observe_presets();
     let mut selection = presenter.observe_selection().map_err(|e| e.to_string())?;
     let mut runtime_status = administration.ai_runtime.observe();
@@ -610,6 +797,13 @@ async fn observe(
     }
     publish_native(native_owner, publish).await;
     publish_native_release_catalog(native_owner, publish).await;
+    let refresh_releases = || {
+        let owner = native_owner.clone();
+        tokio::spawn(async move { owner.refresh_releases().await })
+    };
+    let mut native_release_refresh = Some(refresh_releases());
+    let mut worker_browser = tokio::task::JoinSet::new();
+    let mut worker_selection = WorkerBrowserSelection::default();
     let mut refresh_views = true;
     loop {
         if refresh_views {
@@ -620,13 +814,20 @@ async fn observe(
             presets.borrow_and_update();
             selection.borrow_and_update();
             match administration.settings.snapshot() {
-                Ok(settings) => publish(Update::Administration(Box::new(
-                    super::settings::AdministrationSnapshot {
-                        settings,
-                        presets: administration.presets.snapshot(),
-                        prompt_sets: administration.prompt_folder.inventory().sets,
-                    },
-                ))),
+                Ok(settings) => {
+                    let mcp = &settings.values.mcp;
+                    if &mcp_configuration != mcp {
+                        mcp_configuration = mcp.clone();
+                        publish(Update::McpConfiguration(mcp_configuration.clone()));
+                    }
+                    publish(Update::Administration(Box::new(
+                        super::settings::AdministrationSnapshot {
+                            settings,
+                            presets: administration.presets.snapshot(),
+                            prompt_sets: administration.prompt_folder.inventory().sets,
+                        },
+                    )));
+                }
                 Err(error) => publish(Update::AdminError(error.to_string())),
             }
             publish(character_debug_snapshot(administration, debug_character).await);
@@ -871,11 +1072,25 @@ async fn observe(
                     if let Err(error) = result { publish(Update::AdminError(error.to_string())); }
                 },
                 Some(Command::RefreshNativeModels) => {
+                    if native_release_refresh.is_none() {
+                        native_release_refresh = Some(refresh_releases());
+                    }
                     if let Err(error) = native_owner.refresh().await {
                         publish(Update::NativeError(format!("Ошибка при обнаружении нативных моделей: {error}")));
                     }
                     publish_native(native_owner, publish).await;
                     publish_native_release_catalog(native_owner, publish).await;
+                    refresh_views = false;
+                },
+                Some(Command::BrowseWorkers(action)) => {
+                    if worker_browser.is_empty() {
+                        worker_browser.spawn(worker_selection.clone().run(native_owner.clone(), action));
+                    }
+                    refresh_views = false;
+                },
+                Some(Command::CleanupNativeRuntime) => {
+                    let result = native_owner.cleanup_runtime().await;
+                    publish(Update::NativeRuntimeCleaned(result));
                     refresh_views = false;
                 },
                 Some(Command::SelectNativeRevision { model_id, manifest_sha256, backend }) => {
@@ -885,7 +1100,7 @@ async fn observe(
                     };
                     publish_native(native_owner, publish).await;
                     if result.is_err() {
-                        publish(Update::NativeError("Выбор отклонён: необходимы подтверждённая подпись издателя и целостный совместимый пакет".into()));
+                        publish(Update::NativeError("Выбор отклонён: требуется проверенный источник и совместимый пакет".into()));
                     }
                     refresh_views = false;
                 },
@@ -893,11 +1108,12 @@ async fn observe(
                     let result = match service.as_str() {
                         "tts" => native_owner.activate_exact_for_service(neuromita::ai_runtime::native_speech::NativeSpeechKind::Tts, &model_id, &revision).await,
                         "asr" => native_owner.activate_exact_for_service(neuromita::ai_runtime::native_speech::NativeSpeechKind::Asr, &model_id, &revision).await,
+                        "else" => native_owner.activate_generic_exact(&model_id, &revision).await,
                         _ => Err("Модель не объявляет типизированный сервис".into()),
                     };
                     publish_native(native_owner, publish).await;
                     if result.is_err() {
-                        publish(Update::NativeError("Запуск отклонён: подпись издателя, сервис, ревизия, файлы или ответ worker не подтверждены".into()));
+                        publish(Update::NativeError("Не удалось подтвердить источник, целостность пакета или готовность worker".into()));
                     }
                     refresh_views = false;
                 },
@@ -905,6 +1121,7 @@ async fn observe(
                     let result = match service.as_str() {
                         "tts" => native_owner.deactivate_exact_for_service(neuromita::ai_runtime::native_speech::NativeSpeechKind::Tts, &model_id, &revision).await,
                         "asr" => native_owner.deactivate_exact_for_service(neuromita::ai_runtime::native_speech::NativeSpeechKind::Asr, &model_id, &revision).await,
+                        "else" => native_owner.deactivate_generic_exact(&model_id, &revision).await,
                         _ => Err("Невозможно остановить сервис с неизвестным типом".into()),
                     };
                     publish_native(native_owner, publish).await;
@@ -924,6 +1141,16 @@ async fn observe(
                         publish(Update::NativeError(error));
                     }
                     publish_native_download(&native_owner.download_snapshot(), publish);
+                    refresh_views = false;
+                },
+                Some(Command::PreviewNativePackage { model_id, manifest_sha256, backend }) => {
+                    let plan = match native_backend(&backend) {
+                        Some(backend) => native_owner.preview_download(
+                            &NativeDownloadSelection { model_id, manifest_sha256, backend }
+                        ).await,
+                        None => Err("Неизвестный native backend".into()),
+                    };
+                    publish(Update::NativeInstallPlan(plan));
                     refresh_views = false;
                 },
                 Some(Command::CancelNativePackageInstall) => {
@@ -1244,6 +1471,31 @@ async fn observe(
                 }
             } => {
                 if result.is_err() { runtime_status = None; }
+            },
+            result = async {
+                match native_release_refresh.as_mut() {
+                    Some(task) => task.await.map_err(|error| error.to_string()).and_then(|result| result),
+                    None => std::future::pending().await,
+                }
+            } => {
+                native_release_refresh = None;
+                publish_native(native_owner, publish).await;
+                publish_native_release_catalog(native_owner, publish).await;
+                if let Err(error) = result {
+                    publish(Update::NativeError(format!("Не удалось обновить каталог Vendor-for-burn: {error}")));
+                }
+                refresh_views = false;
+            },
+            Some(result) = worker_browser.join_next(), if !worker_browser.is_empty() => {
+                let result = result.map_err(|error| error.to_string()).and_then(|result| result);
+                match &result {
+                    Ok(WorkerBrowserUpdate::WeightsPlan(_, request)) => worker_selection.reviewed = Some(request.clone()),
+                    Ok(WorkerBrowserUpdate::TensorRtInstalled(runtime, _)) => worker_selection.tensorrt = Some(runtime.clone()),
+                    Ok(WorkerBrowserUpdate::Plan(plan)) if plan.backends.iter().any(|backend| backend.backend == NativeBackend::Trt) => worker_selection.tensorrt.clone_from(&plan.tensorrt),
+                    _ => {}
+                }
+                publish(Update::WorkerBrowser(result));
+                refresh_views = false;
             },
             changed = native_download_updates.changed() => {
                 changed.map_err(|_| "Native download observer closed")?;

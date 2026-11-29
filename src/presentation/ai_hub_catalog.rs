@@ -47,7 +47,7 @@ pub struct SpeechHubEntry {
     pub id: String,
     pub category: SpeechHubCategory,
     pub title: String,
-    pub description: &'static str,
+    pub description: String,
     pub state: SpeechHubResourceState,
 }
 
@@ -144,7 +144,10 @@ fn entry(category: SpeechHubCategory, option: &SpeechModelOption) -> SpeechHubEn
         id: option.id.clone(),
         category,
         title: option.name.clone(),
-        description: option.installation_label(),
+        description: match &option.description {
+            Some(description) => format!("{description} · {}", option.installation_label()),
+            None => option.installation_label().into(),
+        },
         state,
     }
 }
@@ -190,7 +193,7 @@ impl UnifiedHubCatalog {
                     revision: None,
                 },
                 title: entry.title,
-                description: entry.description.to_string(),
+                description: entry.description,
                 state: entry.state,
             })
             .collect::<Vec<_>>();
@@ -219,7 +222,12 @@ impl UnifiedHubCatalog {
                         .display_name
                         .clone()
                         .unwrap_or_else(|| release.model_id.clone()),
-                    description: if release.installed {
+                    description: if let Some(vendor) = &release.vendor {
+                        format!(
+                            "{} · {} · {}",
+                            vendor.description, release.publisher_id, vendor.package_version
+                        )
+                    } else if release.installed {
                         format!(
                             "Manifest обнаружен, файлы не проверены · издатель {} · {}",
                             release.publisher_id,
@@ -286,6 +294,7 @@ mod tests {
         SpeechModelOption {
             id: id.to_owned(),
             name: format!("{id} engine"),
+            description: None,
             package_detected,
             verified_assets,
             installed_revisions: if verified_assets {
@@ -538,6 +547,7 @@ mod unified_tests {
         SpeechModelOption {
             id: id.into(),
             name: "Shared Voice".into(),
+            description: None,
             package_detected: true,
             verified_assets: true,
             installed_revisions: vec!["python-assets-v1".into()],
@@ -557,6 +567,7 @@ mod unified_tests {
             } else {
                 vec![]
             },
+            vendor: None,
         }
     }
 

@@ -1,6 +1,7 @@
 {
   "id": "silero_rvc_onnx",
   "name": "Silero Rvc Onnx",
+  "description": "Локальный синтез Silero с конверсией голоса RVC через ONNX Runtime.",
   "version": "0.1.0",
   "kind": "tts",
   "entrypoint": "plugin.py",

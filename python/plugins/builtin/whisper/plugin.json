@@ -1,1 +1,1 @@
-{"id":"whisper","name":"Whisper ASR","version":"0.1.0","kind":"asr","entrypoint":"plugin.py","api_version":1}
+{"id":"whisper","name":"Whisper ASR","description":"Локальное многоязычное распознавание речи через faster-whisper.","version":"0.1.0","kind":"asr","entrypoint":"plugin.py","api_version":1}

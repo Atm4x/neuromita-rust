@@ -1,0 +1,1356 @@
+//! Installable worker distributions from the fixed Vendor-for-burn Windows release.
+
+use std::{
+    collections::{BTreeMap, HashSet},
+    ffi::OsString,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use reqwest::{Client, Url};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::io::AsyncReadExt;
+use tokio_util::sync::CancellationToken;
+
+use crate::settings::{WorkerExecutionPreference, WorkerGpuIdentity};
+
+use super::{
+    native_https::{
+        DownloadSize, DownloadStage, NativeHttpsError, NativeHttpsPackageTransfer,
+        ensure_not_cancelled,
+    },
+    native_model::{
+        NativeBackend, NativeModelLaunch, NativeModelProcess, NativeModelSnapshot,
+        VendorWorkerContract,
+    },
+    native_registry::{NativeFileRef, check_path, parse_sha256, safe_relative, verify_file},
+    native_vendor_release::{
+        archive_member, asset_url, bounded_archive_member, get_document, redirects, supported,
+        version_key,
+    },
+    native_worker_runtime,
+    native_worker_weights::{
+        ModelArtifact, PublishedModelPlans, WorkerModelRequest, WorkerWeightsPlan,
+    },
+    system_hardware::{PciAddress, SystemHardware},
+};
+
+const TAG: &str = "native-workers-v1.0.0";
+const MAX_PACKAGE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_METADATA_BYTES: u64 = 512 * 1024;
+const INSTALLED_ARCHIVE: &str = "worker-package.zip";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerPackage {
+    pub package_id: String,
+    pub package_version: String,
+    pub source_revision: String,
+    #[serde(flatten)]
+    pub archive: NativeFileRef,
+}
+
+#[derive(Deserialize)]
+struct Index {
+    schema_version: u32,
+    os: String,
+    arch: String,
+    packages: Vec<WorkerPackage>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ExternalRuntime {
+    backends: Vec<NativeBackend>,
+    backend_path: String,
+    runtime_dll: String,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct BackendArguments {
+    required: Vec<String>,
+    optional: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WorkerAdapter {
+    pub luid: String,
+    pub name: String,
+    pub vendor_id: u32,
+    pub dedicated_memory_bytes: u64,
+    pub cuda_ordinal: Option<i32>,
+    pub pci_address: Option<String>,
+    pub device_argument: Option<[String; 2]>,
+    #[serde(skip)]
+    pub(super) identity: Option<WorkerGpuIdentity>,
+}
+
+impl WorkerAdapter {
+    pub fn selectable(&self) -> bool {
+        self.identity.is_some() && self.device_argument.is_some()
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum DeviceSelector {
+    Luid,
+    Pci,
+    CudaOrdinal,
+}
+
+impl DeviceSelector {
+    fn argument(
+        self,
+        luid: &str,
+        pci: Option<PciAddress>,
+        cuda_ordinal: Option<i32>,
+    ) -> Option<[String; 2]> {
+        match self {
+            Self::Luid => Some(["--gpu-id".into(), format!("luid:{luid}")]),
+            Self::Pci => pci.map(|address| ["--gpu-id".into(), format!("pci:{address}")]),
+            Self::CudaOrdinal => {
+                cuda_ordinal.map(|index| ["--gpu-index".into(), index.to_string()])
+            }
+        }
+    }
+}
+
+pub(super) fn resolve_device_arguments(
+    package: &str,
+    backend: NativeBackend,
+    declared: &BTreeMap<String, BackendArguments>,
+    gpu_luid: &str,
+    hardware: &SystemHardware,
+) -> Result<[String; 2], NativeHttpsError> {
+    let mut adapters = backend_view(package, backend, declared, hardware)
+        .adapters
+        .into_iter()
+        .filter(|adapter| adapter.luid == gpu_luid);
+    let selected = adapters.next().ok_or(NativeHttpsError::Invalid(
+        "GPU is not available for the selected backend",
+    ))?;
+    if adapters.next().is_some() {
+        return Err(NativeHttpsError::Invalid("ambiguous physical GPU identity"));
+    }
+    selected.device_argument.ok_or(NativeHttpsError::Invalid(
+        "worker cannot select this physical GPU on the chosen backend",
+    ))
+}
+
+#[derive(Debug, Serialize)]
+pub struct WorkerBackend {
+    pub backend: NativeBackend,
+    pub needs_cuda_runtime: bool,
+    device_selector: Option<DeviceSelector>,
+    gpu_default_supported: bool,
+    pub adapters: Vec<WorkerAdapter>,
+    pub hardware_errors: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WorkerModel {
+    pub model_id: String,
+    pub display_name: Option<String>,
+    pub service: Option<String>,
+    #[serde(default, alias = "arguments")]
+    launch_arguments: Vec<String>,
+    #[serde(default)]
+    pub artifact_arguments: Vec<String>,
+    #[serde(default)]
+    external_files: Vec<serde_json::Value>,
+    weights: Option<serde_json::Value>,
+    checkpoint: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ModelEntry {
+    Model(WorkerModel),
+    Diagnostic(String),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Variants {
+    One(String),
+    Many(Vec<String>),
+}
+
+#[derive(Deserialize)]
+struct WorkerManifest {
+    schema_version: u32,
+    package_id: String,
+    package_version: String,
+    source_revision: String,
+    os: String,
+    arch: String,
+    worker_protocol: u32,
+    executable: NativeFileRef,
+    #[serde(default)]
+    backends: Vec<NativeBackend>,
+    #[serde(alias = "execution_variant")]
+    execution_variants: Option<Variants>,
+    #[serde(default)]
+    runtime_files: Vec<NativeFileRef>,
+    native_runtime: Option<ExternalRuntime>,
+    #[serde(default)]
+    backend_arguments: BTreeMap<String, BackendArguments>,
+    #[serde(default)]
+    required_launch_arguments: Vec<String>,
+    #[serde(default)]
+    external_files: Vec<serde_json::Value>,
+    #[serde(default)]
+    models: Vec<ModelEntry>,
+    install_plan: Option<String>,
+    name: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WorkerPackagePlan {
+    pub package: WorkerPackage,
+    pub url: String,
+    executable: NativeFileRef,
+    bundled_runtime: Vec<NativeFileRef>,
+    external_runtime: Option<ExternalRuntime>,
+    backend_arguments: BTreeMap<String, BackendArguments>,
+    required_launch_arguments: Vec<String>,
+    external_files: Vec<serde_json::Value>,
+    pub models: Vec<WorkerModel>,
+    model_install_plan: Option<serde_json::Value>,
+    pub backends: Vec<WorkerBackend>,
+    pub saved_execution: BTreeMap<String, SavedWorkerExecution>,
+    pub service_installations: Vec<super::native_worker_installation::InstalledServiceWorker>,
+    pub tensorrt: Option<super::native_worker_runtime::TensorRtRuntime>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SavedWorkerExecution {
+    pub backend: NativeBackend,
+    pub gpu_luid: Option<String>,
+    pub available: bool,
+}
+
+impl WorkerPackagePlan {
+    pub(super) fn resolve_execution(
+        &self,
+        choice: WorkerExecutionPreference,
+    ) -> SavedWorkerExecution {
+        let backend = self
+            .backends
+            .iter()
+            .find(|backend| backend.backend == choice.backend);
+        let gpu_luid = choice.gpu.and_then(|gpu| {
+            let mut matching = backend?.adapters.iter().filter(|adapter| {
+                adapter.identity == Some(gpu) && adapter.device_argument.is_some()
+            });
+            let adapter = matching.next()?;
+            matching.next().is_none().then(|| adapter.luid.clone())
+        });
+        SavedWorkerExecution {
+            backend: choice.backend,
+            available: backend.is_some() && (choice.gpu.is_none() || gpu_luid.is_some()),
+            gpu_luid,
+        }
+    }
+
+    pub fn uses_local_artifacts(&self, model: &WorkerModel) -> bool {
+        self.model_install_plan.is_none() && model.weights.is_none() && model.checkpoint.is_none()
+    }
+
+    pub fn optional_artifacts(&self) -> &'static [&'static str] {
+        optional_artifacts(&self.package.package_id)
+    }
+}
+
+fn optional_artifacts(package: &str) -> &'static [&'static str] {
+    match package {
+        "rvc-v2" => &["--index"],
+        "gigaam-v3" => &["--config"],
+        _ => &[],
+    }
+}
+
+pub(super) async fn list(stop: &CancellationToken) -> Result<Vec<WorkerPackage>, NativeHttpsError> {
+    if !supported() {
+        return Ok(Vec::new());
+    }
+    let client = Client::builder()
+        .redirect(redirects(true))
+        .timeout(Duration::from_secs(15))
+        .build()?;
+    let url = asset_url(TAG, "staged-release-index.json");
+    let (_, bytes) = tokio::select! {
+        _ = stop.cancelled() => return Err(NativeHttpsError::Canceled),
+        result = get_document(&client, &url, MAX_METADATA_BYTES as usize) => result?,
+    };
+    let mut packages = parse_index(&bytes)?;
+    packages.retain(|package| package.package_id != "dettato");
+    Ok(packages)
+}
+
+fn parse_index(bytes: &[u8]) -> Result<Vec<WorkerPackage>, NativeHttpsError> {
+    let index: Index = serde_json::from_slice(bytes)?;
+    if index.schema_version != 2
+        || index.os != "windows"
+        || index.arch != "x86_64"
+        || index.packages.is_empty()
+        || index.packages.len() > 128
+    {
+        return Err(NativeHttpsError::Invalid(
+            "unexpected Vendor worker release index",
+        ));
+    }
+    let mut ids = HashSet::new();
+    for entry in &index.packages {
+        entry.validate()?;
+        if !ids.insert(&entry.package_id) {
+            return Err(NativeHttpsError::Invalid("duplicate worker package"));
+        }
+    }
+    Ok(index.packages)
+}
+
+impl WorkerPackage {
+    pub(super) fn validate(&self) -> Result<(), NativeHttpsError> {
+        let stem = format!("{}_v{}_win_x86_64", self.package_id, self.package_version);
+        let digest = &self.archive.sha256;
+        parse_sha256(digest)?;
+        let valid_name = self.archive.path == format!("{stem}.zip")
+            || self.archive.path == format!("{stem}-{}.zip", &digest[..12]);
+        if !safe_relative(&self.package_id)
+            || self.package_id.contains('/')
+            || self.package_id.ends_with('.')
+            || !digest
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            || version_key(&self.package_version).is_none()
+            || !valid_commit(&self.source_revision)
+            || !valid_name
+            || !(1..=MAX_PACKAGE_BYTES).contains(&self.archive.size_bytes)
+        {
+            return Err(NativeHttpsError::Invalid("invalid worker package"));
+        }
+        Ok(())
+    }
+
+    fn installed_dir(&self, root: &Path) -> PathBuf {
+        root.join(&self.package_id).join(&self.archive.sha256)
+    }
+
+    pub(super) fn has_retained_archive(&self, root: &Path) -> bool {
+        check_path(&self.installed_dir(root).join(INSTALLED_ARCHIVE), false).is_ok()
+    }
+}
+
+fn valid_commit(commit: &str) -> bool {
+    commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn parse_manifest(
+    bytes: &[u8],
+    package: &WorkerPackage,
+) -> Result<WorkerManifest, NativeHttpsError> {
+    let manifest: WorkerManifest = serde_json::from_slice(bytes)?;
+    if manifest.schema_version != 1
+        || manifest.worker_protocol != 1
+        || manifest.package_id != package.package_id
+        || manifest.package_version != package.package_version
+        || manifest.source_revision != package.source_revision
+        || manifest.os != "windows"
+        || manifest.arch != "x86_64"
+        || !manifest.executable.path.ends_with(".exe")
+        || manifest.runtime_files.len() > 128
+        || manifest.models.len() > 256
+    {
+        return Err(NativeHttpsError::Invalid(
+            "worker manifest does not match the release index",
+        ));
+    }
+    let mut paths = HashSet::new();
+    for file in std::iter::once(&manifest.executable).chain(&manifest.runtime_files) {
+        if !safe_relative(&file.path)
+            || file.path.split('/').any(|part| part.ends_with('.'))
+            || file.size_bytes == 0
+            || file.size_bytes > MAX_PACKAGE_BYTES
+            || !paths.insert(file.path.to_ascii_lowercase())
+        {
+            return Err(NativeHttpsError::Invalid("unsafe bundled worker file"));
+        }
+        parse_sha256(&file.sha256)?;
+    }
+    if let Some(plan) = &manifest.install_plan
+        && (!safe_relative(plan)
+            || !plan.ends_with(".json")
+            || paths.contains(&plan.to_ascii_lowercase()))
+    {
+        return Err(NativeHttpsError::Invalid(
+            "unsafe worker model install plan path",
+        ));
+    }
+    Ok(manifest)
+}
+
+fn package_backends(manifest: &WorkerManifest) -> Result<Vec<NativeBackend>, NativeHttpsError> {
+    if !manifest.backends.is_empty() {
+        return Ok(manifest.backends.clone());
+    }
+    let variants = match &manifest.execution_variants {
+        Some(Variants::One(v)) => std::slice::from_ref(v),
+        Some(Variants::Many(v)) => v.as_slice(),
+        None => &[],
+    };
+    let mut backends = Vec::new();
+    for variant in variants {
+        let backend = match variant.as_str() {
+            "burn_flex_cpu_fp32" | "candle_cpu_fp32" => NativeBackend::Cpu,
+            "burn_cubecl_cuda_fp32" => NativeBackend::Cuda,
+            "burn_cubecl_wgpu_fp32" => NativeBackend::Wgpu,
+            _ => {
+                return Err(NativeHttpsError::Invalid(
+                    "unknown compiled worker execution variant",
+                ));
+            }
+        };
+        if !backends.contains(&backend) {
+            backends.push(backend);
+        }
+    }
+    if backends.is_empty() {
+        return Err(NativeHttpsError::Invalid(
+            "worker package has no execution variants",
+        ));
+    }
+    Ok(backends)
+}
+
+fn backend_view(
+    package: &str,
+    backend: NativeBackend,
+    declared: &BTreeMap<String, BackendArguments>,
+    hardware: &SystemHardware,
+) -> WorkerBackend {
+    let gpu_default_supported = matches!(
+        backend,
+        NativeBackend::Cuda | NativeBackend::Wgpu | NativeBackend::Trt
+    );
+    let device_selector = if !gpu_default_supported {
+        None
+    } else if declared.get(backend.as_str()).is_some_and(|arguments| {
+        arguments
+            .required
+            .iter()
+            .chain(&arguments.optional)
+            .any(|flag| flag == "--gpu-id")
+    }) {
+        Some(DeviceSelector::Pci)
+    } else {
+        // RVC's published manifest omits its optional arguments. Previously
+        // installed F5 and Fish archives also retain their original selectors.
+        match (package, backend) {
+            ("rvc-v2", NativeBackend::Cuda | NativeBackend::Wgpu)
+            | ("f5-tts", NativeBackend::Wgpu) => Some(DeviceSelector::Pci),
+            ("f5-tts", NativeBackend::Cuda) => Some(DeviceSelector::Luid),
+            ("fish-speech-1.5", NativeBackend::Cuda | NativeBackend::Trt) => {
+                Some(DeviceSelector::CudaOrdinal)
+            }
+            _ => None,
+        }
+    };
+    let adapters = hardware
+        .adapters
+        .iter()
+        .filter(|adapter| match backend {
+            NativeBackend::Cuda | NativeBackend::Trt => adapter.cuda.is_some(),
+            NativeBackend::Wgpu => true,
+            _ => false,
+        })
+        .map(|adapter| {
+            let luid: String = adapter
+                .luid
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            let cuda_ordinal = adapter.cuda.as_ref().map(|cuda| cuda.ordinal);
+            let pci = adapter.pci_address.filter(|address| {
+                hardware
+                    .adapters
+                    .iter()
+                    .filter(|other| other.pci_address.as_ref() == Some(address))
+                    .count()
+                    == 1
+            });
+            let device_argument =
+                device_selector.and_then(|selector| selector.argument(&luid, pci, cuda_ordinal));
+            WorkerAdapter {
+                luid,
+                name: adapter.name.clone(),
+                vendor_id: adapter.vendor_id,
+                dedicated_memory_bytes: adapter.dedicated_memory_bytes,
+                cuda_ordinal,
+                pci_address: adapter.pci_address.map(|address| address.to_string()),
+                device_argument,
+                identity: pci.map(|pci_address| WorkerGpuIdentity {
+                    pci_address,
+                    vendor_id: adapter.vendor_id,
+                    device_id: adapter.device_id,
+                }),
+            }
+        })
+        .collect();
+    WorkerBackend {
+        needs_cuda_runtime: needs_cuda_runtime(package, backend),
+        backend,
+        device_selector,
+        gpu_default_supported,
+        adapters,
+        hardware_errors: if gpu_default_supported {
+            hardware.errors.clone()
+        } else {
+            Vec::new()
+        },
+    }
+}
+
+fn needs_cuda_runtime(package: &str, backend: NativeBackend) -> bool {
+    backend == NativeBackend::Cuda
+        || (package == "fish-speech-1.5" && backend == NativeBackend::Trt)
+}
+
+struct PreparedPackage {
+    stage: DownloadStage,
+    archive: PathBuf,
+    manifest_path: &'static str,
+    manifest_bytes: Vec<u8>,
+    manifest: WorkerManifest,
+    model_plan: Option<Vec<u8>>,
+}
+
+#[derive(Deserialize)]
+struct BeatWeights {
+    role: String,
+    argument: String,
+    url: String,
+    file: NativeFileRef,
+}
+
+#[derive(Deserialize)]
+struct SileroCheckpoint {
+    url: String,
+    size_bytes: u64,
+    sha256: String,
+}
+
+pub(super) struct IndexedWorkerModel {
+    pub(super) package: WorkerPackage,
+    pub(super) weights: WorkerWeightsPlan,
+    pub(super) backends: Vec<NativeBackend>,
+    pub(super) executable: NativeFileRef,
+    pub(super) installed_package: PathBuf,
+    pub(super) bundled_runtime: Vec<NativeFileRef>,
+    pub(super) service: Option<String>,
+    backend_arguments: BTreeMap<String, BackendArguments>,
+}
+
+impl IndexedWorkerModel {
+    pub(super) fn verify_package(&self) -> Result<(), NativeHttpsError> {
+        check_path(&self.installed_package, true)?;
+        for file in std::iter::once(&self.executable).chain(&self.bundled_runtime) {
+            verify_file(&self.installed_package, file)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum WorkerProbe {
+    Beats { wav_path: PathBuf },
+    Silero { text: String, speaker: String },
+}
+
+pub(super) struct IndexedWorkerSession {
+    process: NativeModelProcess,
+    directories: DownloadStage,
+}
+
+impl IndexedWorkerSession {
+    pub(super) fn snapshot(&self) -> NativeModelSnapshot {
+        self.process.snapshot()
+    }
+
+    pub(super) async fn probe(&mut self, probe: WorkerProbe) -> Result<Value, String> {
+        match (self.process.vendor_contract(), probe) {
+            (Some(VendorWorkerContract::Beats), WorkerProbe::Beats { wav_path }) => {
+                const MAX_WAV_BYTES: usize = 1024 * 1024;
+                check_path(&wav_path, false).map_err(|error| error.to_string())?;
+                let input = tokio::fs::File::open(wav_path)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let mut wav = Vec::new();
+                input
+                    .take(MAX_WAV_BYTES as u64 + 1)
+                    .read_to_end(&mut wav)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if wav.len() > MAX_WAV_BYTES {
+                    return Err("Beat probe WAV exceeds 1 MiB".into());
+                }
+                crate::audio::wave::mono_pcm16(&wav, 16_000)?;
+                self.infer_wav(json!({"beats_version":1,"kind":"beats"}), "input", &wav)
+                    .await
+            }
+            (Some(VendorWorkerContract::Silero), WorkerProbe::Silero { text, speaker }) => {
+                if text.trim().is_empty()
+                    || text.len() > 4096
+                    || text.contains('\0')
+                    || speaker.is_empty()
+                    || speaker.len() > 128
+                    || speaker.contains('\0')
+                {
+                    return Err("Invalid text or speaker for Silero probe".into());
+                }
+                let response = self
+                    .infer(json!({
+                        "silero_version":1,"input":{"kind":"text","text":text},
+                        "speaker":speaker,"sample_rate":8000
+                    }))
+                    .await?;
+                let wav = self.read_output(&response["audio"])?;
+                let samples = crate::audio::wave::mono_pcm16(&wav, 8_000)?
+                    .as_chunks::<2>()
+                    .0;
+                let peak = samples
+                    .iter()
+                    .map(|sample| i16::from_le_bytes(*sample).unsigned_abs())
+                    .max();
+                Ok(
+                    json!({"kind":"silero","sample_rate_hz":8000,"sample_count":samples.len(),"peak_pcm16":peak}),
+                )
+            }
+            _ => Err("Probe does not match the active indexed worker contract".into()),
+        }
+    }
+
+    pub(super) async fn infer(
+        &mut self,
+        payload: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        self.process
+            .infer(payload)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    pub(super) fn write_input(&self, wav: &[u8]) -> Result<NativeFileRef, String> {
+        let file_name = format!("{}.wav", uuid::Uuid::new_v4());
+        std::fs::write(self.directories.package.join(&file_name), wav)
+            .map_err(|error| error.to_string())?;
+        let sha256: String = ring::digest::digest(&ring::digest::SHA256, wav)
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        Ok(NativeFileRef {
+            path: file_name,
+            size_bytes: wav.len() as u64,
+            sha256,
+        })
+    }
+
+    pub(super) async fn infer_wav(
+        &mut self,
+        mut payload: serde_json::Value,
+        field: &str,
+        wav: &[u8],
+    ) -> Result<serde_json::Value, String> {
+        let file = self.write_input(wav)?;
+        payload[field] = serde_json::json!({"file_name":file.path,"size_bytes":file.size_bytes,"sha256":file.sha256});
+        let result = self.infer(payload).await;
+        let path = self.directories.package.join(file.path);
+        if let Err(error) = std::fs::remove_file(path) {
+            tracing::debug!(%error, "cannot remove native worker input snapshot");
+        }
+        result
+    }
+
+    pub(super) fn read_output(&self, audio: &serde_json::Value) -> Result<Vec<u8>, String> {
+        let file = NativeFileRef {
+            path: audio["file_name"]
+                .as_str()
+                .ok_or("No WAV file name")?
+                .into(),
+            size_bytes: audio["size_bytes"].as_u64().ok_or("No WAV file size")?,
+            sha256: audio["sha256"]
+                .as_str()
+                .ok_or("No WAV file checksum")?
+                .into(),
+        };
+        if !(44..=8 * 1024 * 1024).contains(&file.size_bytes) || file.path.contains(['/', '\\']) {
+            return Err("Invalid native worker WAV output".into());
+        }
+        verify_file(&self.directories.runtime, &file).map_err(|error| error.to_string())?;
+        let path = self.directories.runtime.join(&file.path);
+        let bytes = std::fs::read(&path).map_err(|error| error.to_string())?;
+        let _ = std::fs::remove_file(path);
+        Ok(bytes)
+    }
+
+    pub(super) async fn stop(mut self) -> Result<(), super::native_model::NativeModelError> {
+        self.process.unload().await?;
+        self.process.shutdown().await
+    }
+}
+
+pub(super) async fn launch_model(
+    model: IndexedWorkerModel,
+    request: &WorkerModelRequest,
+    backend: NativeBackend,
+    gpu_luid: Option<&str>,
+    weights_root: &Path,
+    runtime_root: &Path,
+    session_root: &Path,
+) -> Result<(IndexedWorkerSession, NativeModelSnapshot), String> {
+    let package = request.package_id.as_str();
+    if !model.backends.contains(&backend) {
+        return Err("Worker package does not support the selected backend".into());
+    }
+    if (backend == NativeBackend::Trt) != request.tensorrt.is_some() {
+        return Err(
+            "TensorRT launch requires its exact installed runtime. Select it only for trt.".into(),
+        );
+    }
+    let (contract, service) = match package {
+        "beat-this" => (VendorWorkerContract::Beats, None),
+        "silero-tts" => (VendorWorkerContract::Silero, Some("tts")),
+        "whisper" => (VendorWorkerContract::Whisper, Some("asr")),
+        "omnivoice" => (VendorWorkerContract::OmniVoice, Some("tts")),
+        "semantic" => (VendorWorkerContract::Semantic, model.service.as_deref()),
+        "gigaam-v3" => (VendorWorkerContract::GigaAm, None),
+        "rvc-v2" => (VendorWorkerContract::Rvc, None),
+        "f5-tts" => (VendorWorkerContract::F5, Some("tts")),
+        "fish-speech-1.5" => (VendorWorkerContract::FishSpeech, Some("tts")),
+        _ => return Err("No launch contract for this worker package".into()),
+    };
+    let weights_dir = model
+        .weights
+        .directory(weights_root)
+        .map_err(|e| e.to_string())?;
+    let mut args = model_arguments(&model.weights).map_err(str::to_string)?;
+    for file in &model.weights.downloads {
+        args.push(file.argument.clone().into());
+        args.push(weights_dir.join(&file.file.path).into_os_string());
+    }
+    let dirs = DownloadStage::new(session_root, "ipc").map_err(|e| e.to_string())?;
+    if matches!(
+        package,
+        "beat-this"
+            | "whisper"
+            | "omnivoice"
+            | "silero-tts"
+            | "gigaam-v3"
+            | "rvc-v2"
+            | "f5-tts"
+            | "fish-speech-1.5"
+    ) {
+        args.extend([
+            OsString::from("--input-dir"),
+            dirs.package.as_os_str().into(),
+        ]);
+    }
+    if matches!(
+        package,
+        "omnivoice" | "silero-tts" | "rvc-v2" | "f5-tts" | "fish-speech-1.5"
+    ) {
+        args.extend([
+            OsString::from("--output-dir"),
+            dirs.runtime.as_os_str().into(),
+        ]);
+    }
+    if package == "beat-this" {
+        args.extend([
+            OsString::from("--runtime-dir"),
+            model.installed_package.join("runtime").into_os_string(),
+        ]);
+    }
+    if package == "fish-speech-1.5" && backend == NativeBackend::Trt {
+        let cache = dirs.root.join("tensorrt-cache");
+        crate::portable::create_private_directory(&cache).map_err(|e| e.to_string())?;
+        args.extend([OsString::from("--trt-cache-dir"), cache.into_os_string()]);
+    }
+    let gpu_luid = gpu_luid.map(str::to_owned);
+    let family = package.to_owned();
+    let runtime_root = runtime_root.to_owned();
+    let service = service.map(str::to_owned);
+    let tensorrt = request.tensorrt.clone();
+    let (launch, args) = tokio::task::spawn_blocking(move || {
+        model.verify_package().map_err(|e| e.to_string())?;
+        model
+            .weights
+            .verify_installed(&weights_dir)
+            .map_err(|e| e.to_string())?;
+        if backend == NativeBackend::Cuda {
+            args.extend(
+                native_worker_runtime::cuda_arguments(&runtime_root).map_err(|e| e.to_string())?,
+            );
+        } else if needs_cuda_runtime(&family, backend) {
+            args.extend(
+                native_worker_runtime::nvrtc_arguments(&runtime_root).map_err(|e| e.to_string())?,
+            );
+        }
+        if let Some(runtime) = tensorrt {
+            args.extend(
+                runtime
+                    .arguments(&runtime_root)
+                    .map_err(|e| e.to_string())?,
+            );
+        }
+        if let Some(id) = &gpu_luid {
+            let arguments = resolve_device_arguments(
+                &family,
+                backend,
+                &model.backend_arguments,
+                id,
+                &SystemHardware::detect(),
+            )
+            .map_err(|e| e.to_string())?;
+            args.extend(arguments.into_iter().map(OsString::from));
+        }
+        let launch = NativeModelLaunch {
+            model_id: model.weights.model_id,
+            executable: model.installed_package.join(&model.executable.path),
+            executable_sha256: parse_sha256(&model.executable.sha256).map_err(|e| e.to_string())?,
+            model_directory: weights_dir,
+            runtime_directory: model.installed_package,
+            backend,
+            request_timeout: Duration::from_secs(45),
+            speech_contract_version: None,
+            speech_capabilities: Vec::new(),
+        };
+        Ok::<_, String>((launch, args))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let mut process = NativeModelProcess::start_vendor(launch, args, contract, service.as_deref())
+        .await
+        .map_err(|e| format!("worker capabilities: {e}"))?;
+    process
+        .load()
+        .await
+        .map_err(|e| format!("worker load: {e}"))?;
+    process
+        .warmup()
+        .await
+        .map_err(|e| format!("worker warmup: {e}"))?;
+    let snapshot = process
+        .refresh()
+        .await
+        .map_err(|e| format!("worker status: {e}"))?;
+    Ok((
+        IndexedWorkerSession {
+            process,
+            directories: dirs,
+        },
+        snapshot,
+    ))
+}
+
+fn model_arguments(plan: &WorkerWeightsPlan) -> Result<Vec<OsString>, &'static str> {
+    let (pairs, remainder) = plan.launch_arguments.as_chunks::<2>();
+    let mut flags = HashSet::new();
+    if !remainder.is_empty() || pairs.len() > 16 {
+        return Err("Invalid model launch argument pairs");
+    }
+    for pair in pairs {
+        let (flag, value) = (&pair[0], &pair[1]);
+        if !flags.insert(flag.as_str())
+            || value.len() > 8192
+            || value.starts_with("--")
+            || !match flag.as_str() {
+                "--model-id" | "--name" => value == &plan.model_id,
+                "--task" | "--pooling" | "--max-tokens" | "--query-prefix"
+                | "--document-prefix" => true,
+                _ => false,
+            }
+        {
+            return Err("Unexpected published model launch argument");
+        }
+    }
+    Ok(plan.launch_arguments.iter().map(OsString::from).collect())
+}
+
+pub(super) async fn model(
+    root: &Path,
+    package: &WorkerPackage,
+    request: &WorkerModelRequest,
+    stop: &CancellationToken,
+) -> Result<IndexedWorkerModel, NativeHttpsError> {
+    let staged = prepare(root, package, stop).await?;
+    let m = &staged.manifest;
+    let id = request.model_id.as_str();
+    let voice_converter = rvc_model(m);
+    let mut entries = m
+        .models
+        .iter()
+        .filter_map(|entry| match entry {
+            ModelEntry::Model(model) => Some(model),
+            ModelEntry::Diagnostic(_) => None,
+        })
+        .chain(voice_converter.as_ref())
+        .filter(|model| model.model_id == id);
+    let declared = entries.next().ok_or(NativeHttpsError::Invalid(
+        "model is not declared in this worker package",
+    ))?;
+    if entries.next().is_some() {
+        return Err(NativeHttpsError::Invalid("duplicate worker model ID"));
+    }
+    let external = matches!(
+        package.package_id.as_str(),
+        "f5-tts" | "fish-speech-1.5" | "gigaam-v3" | "rvc-v2"
+    );
+    let optional = optional_artifacts(&package.package_id);
+    let weights = if let Some(raw) = &staged.model_plan {
+        let plans: PublishedModelPlans = serde_json::from_slice(raw)?;
+        if plans.schema_version != 1 || plans.models.len() > 256 {
+            return Err(NativeHttpsError::Invalid(
+                "unsupported worker weight plan schema",
+            ));
+        }
+        let mut plans = plans
+            .models
+            .into_iter()
+            .filter(|model| model.model_id == id);
+        let plan = plans.next().ok_or(NativeHttpsError::Invalid(
+            "published weight plan is missing the model",
+        ))?;
+        if plans.next().is_some()
+            || declared.service.as_deref() != Some(&plan.service)
+            || declared.launch_arguments != plan.launch_arguments
+        {
+            return Err(NativeHttpsError::Invalid(
+                "weight plan does not match the worker model declaration",
+            ));
+        }
+        WorkerWeightsPlan {
+            model_id: plan.model_id,
+            source_revision: plan.source_revision,
+            launch_arguments: plan.launch_arguments,
+            downloads: plan.downloads,
+        }
+    } else if external {
+        let downloads = request
+            .local_artifacts
+            .iter()
+            .map(|(argument, artifact)| ModelArtifact {
+                role: argument.trim_start_matches("--").into(),
+                argument: argument.clone(),
+                url: None,
+                file: artifact.file.clone(),
+            })
+            .collect();
+        WorkerWeightsPlan {
+            model_id: id.into(),
+            source_revision: package.source_revision.clone(),
+            launch_arguments: declared.launch_arguments.clone(),
+            downloads,
+        }
+    } else {
+        let download = match package.package_id.as_str() {
+            "beat-this" => {
+                let data: BeatWeights = serde_json::from_value(
+                    declared
+                        .weights
+                        .clone()
+                        .ok_or(NativeHttpsError::Invalid("missing Beat This weights"))?,
+                )?;
+                ModelArtifact {
+                    role: data.role,
+                    argument: data.argument,
+                    url: Some(data.url),
+                    file: data.file,
+                }
+            }
+            "silero-tts" => {
+                let data: SileroCheckpoint = serde_json::from_value(
+                    declared
+                        .checkpoint
+                        .clone()
+                        .ok_or(NativeHttpsError::Invalid("missing Silero checkpoint"))?,
+                )?;
+                ModelArtifact {
+                    role: "checkpoint".into(),
+                    argument: "--checkpoint".into(),
+                    url: Some(data.url),
+                    file: NativeFileRef {
+                        path: "checkpoint.pt".into(),
+                        size_bytes: data.size_bytes,
+                        sha256: data.sha256,
+                    },
+                }
+            }
+            _ => {
+                return Err(NativeHttpsError::Invalid(
+                    "worker model requires an external artifact plan",
+                ));
+            }
+        };
+        WorkerWeightsPlan {
+            model_id: id.into(),
+            source_revision: package.source_revision.clone(),
+            launch_arguments: declared.launch_arguments.clone(),
+            downloads: vec![download],
+        }
+    };
+    weights.validate(&declared.artifact_arguments, optional)?;
+    weights.validate_sources(&request.local_artifacts)?;
+    Ok(IndexedWorkerModel {
+        package: package.clone(),
+        backend_arguments: m.backend_arguments.clone(),
+        weights,
+        backends: package_backends(m)?,
+        executable: m.executable.clone(),
+        bundled_runtime: m.runtime_files.clone(),
+        service: declared.service.clone(),
+        installed_package: package.installed_dir(root),
+    })
+}
+
+fn rvc_model(manifest: &WorkerManifest) -> Option<WorkerModel> {
+    if manifest.package_id != "rvc-v2" {
+        return None;
+    }
+    let name = manifest.name.as_ref()?;
+    Some(WorkerModel {
+        model_id: name.clone(),
+        display_name: Some("RVC v2".into()),
+        service: Some("voice_conversion".into()),
+        launch_arguments: vec!["--name".into(), name.clone()],
+        artifact_arguments: manifest
+            .required_launch_arguments
+            .iter()
+            .filter(|flag| matches!(flag.as_str(), "--voice" | "--hubert" | "--rmvpe"))
+            .cloned()
+            .collect(),
+        external_files: Vec::new(),
+        weights: None,
+        checkpoint: None,
+    })
+}
+
+async fn prepare(
+    root: &Path,
+    package: &WorkerPackage,
+    stop: &CancellationToken,
+) -> Result<PreparedPackage, NativeHttpsError> {
+    let stage = DownloadStage::new(root, &package.package_id)?;
+    let target = package.installed_dir(root);
+    let installed_archive = target.join(INSTALLED_ARCHIVE);
+    let archive = if tokio::fs::try_exists(&installed_archive).await? {
+        let file = NativeFileRef {
+            path: INSTALLED_ARCHIVE.into(),
+            ..package.archive.clone()
+        };
+        tokio::task::spawn_blocking(move || verify_file(&target, &file))
+            .await
+            .map_err(|_| NativeHttpsError::InstallerTask)??;
+        installed_archive
+    } else {
+        let archive = stage.root.join("package.zip");
+        let url = Url::parse(&asset_url(TAG, &package.archive.path))
+            .map_err(|_| NativeHttpsError::Invalid("invalid worker archive URL"))?;
+        let transport = NativeHttpsPackageTransfer::with_redirect_policy(
+            Duration::from_secs(40),
+            redirects(true),
+        )?;
+        transport
+            .fetch_verified(
+                url,
+                &archive,
+                &parse_sha256(&package.archive.sha256)?,
+                DownloadSize::exact(package.archive.size_bytes),
+                stop,
+                None,
+            )
+            .await?;
+        archive
+    };
+    let manifest_path = if package.package_id == "rvc-v2" {
+        "worker-manifest.json"
+    } else {
+        "worker-package.json"
+    };
+    let manifest_bytes =
+        bounded_archive_member(&archive, manifest_path, MAX_METADATA_BYTES, stop).await?;
+    let manifest = parse_manifest(&manifest_bytes, package)?;
+    let model_plan = match &manifest.install_plan {
+        Some(path) => Some(bounded_archive_member(&archive, path, MAX_METADATA_BYTES, stop).await?),
+        None => None,
+    };
+    Ok(PreparedPackage {
+        stage,
+        archive,
+        manifest_path,
+        manifest_bytes,
+        manifest,
+        model_plan,
+    })
+}
+
+pub(super) async fn plan(
+    root: &Path,
+    package: WorkerPackage,
+    stop: &CancellationToken,
+) -> Result<WorkerPackagePlan, NativeHttpsError> {
+    let staged = prepare(root, &package, stop).await?;
+    let hardware = tokio::task::spawn_blocking(SystemHardware::detect)
+        .await
+        .map_err(|_| NativeHttpsError::InstallerTask)?;
+    let backends = package_backends(&staged.manifest)?
+        .into_iter()
+        .map(|backend| {
+            backend_view(
+                &package.package_id,
+                backend,
+                &staged.manifest.backend_arguments,
+                &hardware,
+            )
+        })
+        .collect();
+    let parsed = staged
+        .model_plan
+        .as_deref()
+        .map(serde_json::from_slice)
+        .transpose()?;
+    let m = staged.manifest;
+    let voice_converter = rvc_model(&m);
+    Ok(WorkerPackagePlan {
+        url: asset_url(TAG, &package.archive.path),
+        package,
+        executable: m.executable,
+        bundled_runtime: m.runtime_files,
+        external_runtime: m.native_runtime,
+        backend_arguments: m.backend_arguments,
+        required_launch_arguments: m.required_launch_arguments,
+        external_files: m.external_files,
+        models: m
+            .models
+            .into_iter()
+            .filter_map(|entry| match entry {
+                ModelEntry::Model(model) => Some(model),
+                ModelEntry::Diagnostic(line) => {
+                    tracing::debug!(%line, "worker package model list contained CI output");
+                    None
+                }
+            })
+            .chain(voice_converter)
+            .collect(),
+        model_install_plan: parsed,
+        backends,
+        saved_execution: BTreeMap::new(),
+        service_installations: Vec::new(),
+        tensorrt: None,
+    })
+}
+
+pub(super) async fn install(
+    root: &Path,
+    package: &WorkerPackage,
+    backend: NativeBackend,
+    stop: &CancellationToken,
+) -> Result<bool, NativeHttpsError> {
+    let staged = prepare(root, package, stop).await?;
+    if !package_backends(&staged.manifest)?.contains(&backend) {
+        return Err(NativeHttpsError::Invalid(
+            "worker package does not support the selected backend",
+        ));
+    }
+    let family = root.join(&package.package_id);
+    if !family.try_exists()? {
+        std::fs::create_dir(&family)?;
+    }
+    check_path(&family, true)?;
+    let target = family.join(&package.archive.sha256);
+    let files = std::iter::once(&staged.manifest.executable).chain(&staged.manifest.runtime_files);
+    if target.try_exists()? {
+        check_path(&target, true)?;
+        for file in files {
+            verify_file(&target, file)?;
+        }
+        if tokio::fs::read(target.join(staged.manifest_path)).await? != staged.manifest_bytes {
+            return Err(NativeHttpsError::Integrity);
+        }
+        if let (Some(path), Some(bytes)) = (&staged.manifest.install_plan, &staged.model_plan)
+            && tokio::fs::read(target.join(path)).await? != *bytes
+        {
+            return Err(NativeHttpsError::Integrity);
+        }
+        let cached = target.join(INSTALLED_ARCHIVE);
+        if staged.archive != cached {
+            ensure_not_cancelled(stop)?;
+            std::fs::rename(&staged.archive, cached)?;
+        }
+        return Ok(true);
+    }
+    for file in files {
+        let bytes = archive_member(&staged.archive, &file.path, file, stop).await?;
+        write_member(&staged.stage.package, &file.path, &bytes).await?;
+    }
+    write_member(
+        &staged.stage.package,
+        staged.manifest_path,
+        &staged.manifest_bytes,
+    )
+    .await?;
+    if let (Some(path), Some(bytes)) = (&staged.manifest.install_plan, &staged.model_plan) {
+        write_member(&staged.stage.package, path, bytes).await?;
+    }
+    ensure_not_cancelled(stop)?;
+    std::fs::rename(
+        &staged.archive,
+        staged.stage.package.join(INSTALLED_ARCHIVE),
+    )?;
+    std::fs::rename(&staged.stage.package, target)?;
+    Ok(false)
+}
+
+async fn write_member(root: &Path, path: &str, bytes: &[u8]) -> Result<(), NativeHttpsError> {
+    use tokio::io::AsyncWriteExt as _;
+    let target = root.join(path);
+    tokio::fs::create_dir_all(target.parent().expect("verified relative path")).await?;
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target)
+        .await?;
+    file.write_all(bytes).await?;
+    file.sync_all().await?;
+    Ok(())
+}
+
+pub(super) fn installed(root: &Path, package: &WorkerPackage) -> bool {
+    check_path(&package.installed_dir(root), true).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ai_runtime::system_hardware::{CudaDevice, SystemAdapter};
+
+    #[test]
+    fn gpu_arguments_follow_driver_identity_and_worker_backend() {
+        let hardware = SystemHardware {
+            adapters: vec![
+                SystemAdapter {
+                    name: "GPU A".into(),
+                    vendor_id: 0x1002,
+                    device_id: 1,
+                    dedicated_memory_bytes: 0,
+                    luid: [1, 2, 3, 4, 5, 6, 7, 8],
+                    pci_address: Some(PciAddress {
+                        domain: 0,
+                        bus: 2,
+                        device: 0,
+                        function: 0,
+                    }),
+                    cuda: None,
+                },
+                SystemAdapter {
+                    name: "GPU B".into(),
+                    vendor_id: 0x10de,
+                    device_id: 2,
+                    dedicated_memory_bytes: 0,
+                    luid: [9, 8, 7, 6, 5, 4, 3, 2],
+                    pci_address: Some(PciAddress {
+                        domain: 0,
+                        bus: 1,
+                        device: 0,
+                        function: 0,
+                    }),
+                    cuda: Some(CudaDevice {
+                        ordinal: 0,
+                        major: 8,
+                        minor: 9,
+                    }),
+                },
+            ],
+            errors: vec![],
+        };
+        let legacy = BTreeMap::new();
+        let rvc = backend_view("rvc-v2", NativeBackend::Wgpu, &legacy, &hardware);
+        assert_eq!(
+            rvc.adapters[1].device_argument.as_ref().unwrap(),
+            &["--gpu-id", "pci:0000:01:00.0"]
+        );
+        let rvc_cuda = backend_view("rvc-v2", NativeBackend::Cuda, &legacy, &hardware);
+        assert_eq!(
+            rvc_cuda.adapters[0].device_argument.as_ref().unwrap(),
+            &["--gpu-id", "pci:0000:01:00.0"]
+        );
+        let fish = backend_view("fish-speech-1.5", NativeBackend::Cuda, &legacy, &hardware);
+        assert_eq!(fish.adapters.len(), 1);
+        assert_eq!(
+            fish.adapters[0].device_argument.as_ref().unwrap(),
+            &["--gpu-index", "0"]
+        );
+        let fish_wgpu = backend_view("fish-speech-1.5", NativeBackend::Wgpu, &legacy, &hardware);
+        assert!(
+            fish_wgpu
+                .adapters
+                .iter()
+                .all(|adapter| adapter.device_argument.is_none())
+        );
+        let exact = ["cuda", "wgpu", "trt", "flex"]
+            .map(|backend| {
+                (
+                    backend.into(),
+                    BackendArguments {
+                        optional: vec!["--gpu-id".into()],
+                        ..Default::default()
+                    },
+                )
+            })
+            .into();
+        for (luid, pci) in [
+            ("0102030405060708", "pci:0000:02:00.0"),
+            ("0908070605040302", "pci:0000:01:00.0"),
+        ] {
+            assert_eq!(
+                resolve_device_arguments(
+                    "fish-speech-1.5",
+                    NativeBackend::Wgpu,
+                    &exact,
+                    luid,
+                    &hardware
+                )
+                .unwrap(),
+                ["--gpu-id", pci]
+            );
+        }
+        for package in [
+            "f5-tts",
+            "fish-speech-1.5",
+            "gigaam-v3",
+            "whisper",
+            "omnivoice",
+            "semantic",
+        ] {
+            for backend in [NativeBackend::Cuda, NativeBackend::Wgpu, NativeBackend::Trt] {
+                assert_eq!(
+                    resolve_device_arguments(
+                        package,
+                        backend,
+                        &exact,
+                        "0908070605040302",
+                        &hardware
+                    )
+                    .unwrap(),
+                    ["--gpu-id", "pci:0000:01:00.0"],
+                );
+            }
+            assert!(
+                backend_view(package, NativeBackend::Flex, &exact, &hardware)
+                    .device_selector
+                    .is_none()
+            );
+        }
+    }
+}

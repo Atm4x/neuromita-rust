@@ -289,7 +289,7 @@ impl NativeModelWorkflow {
     }
 
     /// Product-facing entrypoint: the untrusted GUI digest is only a lookup key.
-    /// A release must be signed by a currently enrolled independent publisher.
+    /// A release is authorized by the application-configured publication source.
     pub fn select_trusted(
         &self,
         model_id: &str,
@@ -298,8 +298,8 @@ impl NativeModelWorkflow {
     ) -> Result<(), NativeWorkflowError> {
         let digest = parse_sha256(manifest_sha256)?;
         let policy = self.trust.as_ref().ok_or(NativeTrustError::NotAuthorized)?;
-        let approved = policy.verify(model_id, &digest)?;
-        self.select_verified(&approved, backend)
+        policy.verify_for_launch(model_id, &digest)?;
+        self.select(model_id, manifest_sha256, backend)
     }
 
     /// The digest must come from a separately approved, already published package.
@@ -368,6 +368,41 @@ impl NativeModelWorkflow {
         }
     }
 
+    pub(super) async fn activate_generic_exact(
+        &mut self,
+        model_id: &str,
+        digest: [u8; 32],
+        deadline: Duration,
+    ) -> Result<NativeModelSnapshot, NativeWorkflowError> {
+        let (controller, selection) = self.prepared_selected(model_id, deadline)?;
+        if selection.approved_manifest_sha256 != digest {
+            return Err(NativeWorkflowError::ModelMismatch);
+        }
+        let registration = controller
+            .discover()?
+            .into_iter()
+            .find(|entry| entry.manifest().model_id == model_id)
+            .ok_or(NativeControllerError::NotFound)?;
+        if !registration.manifest().speech_capabilities.is_empty() {
+            return Err(NativeWorkflowError::AmbiguousService);
+        }
+        self.activate_generic(controller, selection).await
+    }
+
+    pub(super) async fn deactivate_generic_exact(
+        &mut self,
+        model_id: &str,
+        digest: [u8; 32],
+    ) -> Result<(), NativeWorkflowError> {
+        let session = self.active.as_mut().ok_or(NativeWorkflowError::NotActive)?;
+        if session.choice.model_id != model_id || session.choice.manifest_sha256 != digest {
+            return Err(NativeWorkflowError::ModelMismatch);
+        }
+        session.controller.deactivate().await?;
+        self.active = None;
+        Ok(())
+    }
+
     /// Only the service owner may activate a prepared worker. Its transition
     /// permit stays alive from preparation through process startup and commit.
     pub(crate) fn prepare_for_service(
@@ -433,14 +468,14 @@ impl NativeModelWorkflow {
                 .revisions
                 .selection_hint(model_id)?
                 .ok_or(NativeWorkflowError::NotSelected)?;
-            policy.verify(&choice.model_id, &choice.manifest_sha256)?;
+            policy.verify_for_launch(&choice.model_id, &choice.manifest_sha256)?;
         }
         let (controller, selection) = self
             .revisions
             .controller_for_selected(model_id, deadline)?
             .ok_or(NativeWorkflowError::NotSelected)?;
         if let Some(policy) = &self.trust {
-            policy.verify(&selection.model_id, &selection.approved_manifest_sha256)?;
+            policy.verify_for_launch(&selection.model_id, &selection.approved_manifest_sha256)?;
         }
         Ok((controller, selection))
     }

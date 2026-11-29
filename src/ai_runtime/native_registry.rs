@@ -208,7 +208,7 @@ pub(super) fn check_path(path: &Path, directory: bool) -> Result<(), NativeRegis
     Ok(())
 }
 
-fn safe_relative(path: &str) -> bool {
+pub(super) fn safe_relative(path: &str) -> bool {
     !path.is_empty()
         && path.len() <= 256
         && path.split('/').count() <= 12

@@ -334,7 +334,8 @@ pub fn bind(window: &AppWindow, dispatch: Rc<dyn Fn(Command)>) {
     });
 }
 
-pub fn render(window: &AppWindow, settings: &TtsPreferences) {
+pub fn render(window: &AppWindow, speech: &neuromita::settings::SpeechSettings) {
+    let settings = &speech.tts;
     let ui = window.global::<VoiceUi>();
     ui.set_enabled(settings.enabled);
     ui.set_backend(match settings.backend {
@@ -354,6 +355,10 @@ pub fn render(window: &AppWindow, settings: &TtsPreferences) {
         if let Some((_, status)) = label.rsplit_once(" (") {
             ui.set_local_status(status.trim_end_matches(')').into());
         }
+    } else if speech.model_for(AiService::Tts).is_some_and(|model| {
+        model.implementation == neuromita::ai_runtime::model_identity::WorkerImplementation::Rust
+    }) {
+        ui.set_local_status("Выбран Rust-воркер".into());
     } else if !settings.local_model_id.is_empty() {
         ui.set_local_status("Модель не обнаружена в каталоге".into());
     } else {

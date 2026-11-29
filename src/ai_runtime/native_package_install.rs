@@ -2,6 +2,7 @@
 //! This module copies packages; it never interprets or runs model code.
 
 use std::{
+    collections::HashSet,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -16,11 +17,12 @@ use super::{
     native_model::NativeBackend,
     native_registry::{
         NativeFileRef, NativeModelRegistry, NativeRegistryError, check_path, parse_sha256,
-        read_manifest, verify_file,
+        read_manifest, safe_relative, verify_file,
     },
 };
 
 const MANIFEST_NAME: &str = "native-model.json";
+const RUNTIME_RECEIPTS: &str = "owned-runtime";
 
 #[derive(Debug, Error)]
 pub enum NativePackageInstallError {
@@ -59,6 +61,24 @@ impl NativePackageInstaller {
             packages_root,
             runtime_root,
         }
+    }
+
+    pub(super) fn maintain_runtime<E>(
+        runtime_root: &Path,
+        references: impl FnOnce() -> Result<HashSet<String>, E>,
+    ) -> Result<usize, E>
+    where
+        E: From<NativePackageInstallError>,
+    {
+        if !present(runtime_root).map_err(NativePackageInstallError::from)? {
+            return Ok(0);
+        }
+        check_path(runtime_root, true).map_err(NativePackageInstallError::from)?;
+        let staging = stage_root(runtime_root)?;
+        let _owner = ManagedLock::acquire(&staging)?;
+        let referenced = references()?;
+        let removed = remove_unreferenced_runtime(runtime_root, &staging, &referenced)?;
+        Ok(removed + reclaim(&staging)?)
     }
 
     /// `approved_manifest_sha256` must come from an external trusted source.
@@ -205,6 +225,7 @@ impl NativePackageInstaller {
             }
             ensure_subdirectories(&self.runtime_root, &file.path)?;
             let staged = runtime_stage.path.join(&file.path);
+            record_runtime_file(&runtime_stages, file)?;
             match fs::hard_link(&staged, &dest) {
                 Ok(()) => {
                     sync_dir(
@@ -248,6 +269,108 @@ impl NativePackageInstaller {
             new_runtime_files,
         })
     }
+}
+
+pub(super) fn runtime_path_key(path: &str) -> String {
+    path.split('/')
+        .map(|part| part.trim_end_matches('.').to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn receipt_name(path: &str) -> String {
+    let digest = ring::digest::digest(&SHA256, runtime_path_key(path).as_bytes());
+    format!(
+        "{}.json",
+        digest
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    )
+}
+
+fn record_runtime_file(
+    staging: &Path,
+    file: &NativeFileRef,
+) -> Result<(), NativePackageInstallError> {
+    let receipts = staging.join(RUNTIME_RECEIPTS);
+    ensure_subdirectories(staging, &format!("{RUNTIME_RECEIPTS}/entry"))?;
+    let receipt = receipts.join(receipt_name(&file.path));
+    let temporary = staging.join(format!("{}.receipt.tmp", Uuid::new_v4()));
+    let bytes = serde_json::to_vec(file).map_err(io::Error::other)?;
+    let mut output = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&temporary)?;
+    let write = output.write_all(&bytes).and_then(|()| output.sync_all());
+    drop(output);
+    let result = write.and_then(|()| fs::rename(&temporary, &receipt));
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result?;
+    sync_dir(&receipts)?;
+    Ok(())
+}
+
+fn remove_unreferenced_runtime(
+    root: &Path,
+    staging: &Path,
+    referenced: &HashSet<String>,
+) -> Result<usize, NativePackageInstallError> {
+    let receipts = staging.join(RUNTIME_RECEIPTS);
+    if !present(&receipts)? {
+        return Ok(0);
+    }
+    check_path(&receipts, true)?;
+    let managed = root.canonicalize()?;
+    let mut candidates = Vec::new();
+    for (index, entry) in fs::read_dir(&receipts)?.enumerate() {
+        if index >= 32_768 {
+            return Err(NativePackageInstallError::Invalid(
+                "too many runtime receipts",
+            ));
+        }
+        let entry = entry?;
+        let receipt = entry.path();
+        check_path(&receipt, false)?;
+        let mut bytes = Vec::new();
+        File::open(&receipt)?.take(1025).read_to_end(&mut bytes)?;
+        if bytes.len() > 1024 {
+            return Err(NativePackageInstallError::Invalid(
+                "oversized runtime receipt",
+            ));
+        }
+        let file: NativeFileRef = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+        if !safe_relative(&file.path)
+            || entry.file_name() != std::ffi::OsStr::new(&receipt_name(&file.path))
+        {
+            return Err(NativePackageInstallError::Invalid(
+                "invalid runtime receipt",
+            ));
+        }
+        if referenced.contains(&runtime_path_key(&file.path)) {
+            continue;
+        }
+        let path = root.join(&file.path);
+        if !present(&path)? {
+            candidates.push((receipt, None));
+        } else if path.canonicalize()?.starts_with(&managed) && verify_file(root, &file).is_ok() {
+            candidates.push((receipt, Some(path)));
+        }
+    }
+    let mut removed = 0;
+    for (receipt, file) in candidates {
+        if let Some(file) = file {
+            fs::remove_file(&file)?;
+            sync_dir(file.parent().expect("managed runtime file"))?;
+            removed += 1;
+        }
+        fs::remove_file(receipt)?;
+    }
+    sync_dir(&receipts)?;
+    Ok(removed)
 }
 
 pub(super) struct ManagedLock {
@@ -335,7 +458,8 @@ fn stage_root(managed: &Path) -> Result<PathBuf, NativePackageInstallError> {
     Ok(root)
 }
 
-fn reclaim(root: &Path) -> Result<(), NativePackageInstallError> {
+fn reclaim(root: &Path) -> Result<usize, NativePackageInstallError> {
+    let mut removed = 0;
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -351,9 +475,10 @@ fn reclaim(root: &Path) -> Result<(), NativePackageInstallError> {
             ));
         }
         fs::remove_dir_all(entry.path())?;
+        removed += 1;
     }
     sync_dir(root)?;
-    Ok(())
+    Ok(removed)
 }
 
 fn present(path: &Path) -> io::Result<bool> {
@@ -457,4 +582,113 @@ pub(super) fn sync_dir(path: &Path) -> io::Result<()> {
 #[cfg(not(unix))]
 pub(super) fn sync_dir(_path: &Path) -> io::Result<()> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "requires the verified Beat This Windows release package and official checkpoint"]
+    async fn beat_this_release_installs_and_warms_up_through_native_controller() {
+        use crate::ai_runtime::native_controller::{NativeModelController, NativeModelSelection};
+
+        let source = PathBuf::from(
+            std::env::var_os("NEUROMITA_BEAT_THIS_TEST_PACKAGE").expect("absolute package path"),
+        );
+        let sha256 = std::env::var("NEUROMITA_BEAT_THIS_TEST_MANIFEST_SHA256")
+            .expect("independently verified manifest SHA-256");
+        let digest = parse_sha256(&sha256).unwrap();
+        let root = std::env::temp_dir().join(format!("nm-beat-this-install-{}", Uuid::new_v4()));
+        let packages = root.join("models");
+        let runtime = root.join("runtime");
+        fs::create_dir_all(&packages).unwrap();
+        fs::create_dir(&runtime).unwrap();
+        let installer = NativePackageInstaller::new(packages.clone(), runtime.clone());
+        let install = || {
+            installer.install_local(
+                &source.join("models"),
+                &source.join("runtime"),
+                "beat_this_small1",
+                digest,
+                NativeBackend::Cpu,
+            )
+        };
+        let installed = install().unwrap();
+        assert!(!installed.reused_package);
+        assert_eq!(installed.new_runtime_files, 1);
+        assert!(install().unwrap().reused_package);
+
+        let mut controller = NativeModelController::new(packages, runtime);
+        let state = controller
+            .activate(&NativeModelSelection {
+                model_id: installed.model_id,
+                approved_manifest_sha256: digest,
+                backend: NativeBackend::Cpu,
+                request_timeout: Duration::from_secs(30),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            state.phase,
+            crate::ai_runtime::native_model::NativePhase::Ready
+        );
+        controller.deactivate().await.unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn maintenance_removes_only_owned_orphans_and_respects_owner() {
+        let root = std::env::temp_dir().join(format!("nm-runtime-cleanup-{}", Uuid::new_v4()));
+        let runtime = root.join("NativeRuntime");
+        fs::create_dir_all(&runtime).unwrap();
+        let installed = runtime.join("installed.dll");
+        fs::write(&installed, b"installed").unwrap();
+        let staging = stage_root(&runtime).unwrap();
+        let new_file = |name: &str| {
+            let body = name.as_bytes();
+            fs::write(runtime.join(name), body).unwrap();
+            let sha = ring::digest::digest(&SHA256, body);
+            record_runtime_file(
+                &staging,
+                &NativeFileRef {
+                    path: name.into(),
+                    size_bytes: body.len() as u64,
+                    sha256: sha
+                        .as_ref()
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect(),
+                },
+            )
+            .unwrap();
+        };
+        new_file("orphan.dll");
+        new_file("shared.dll");
+        new_file("overwritten.dll");
+        fs::write(runtime.join("overwritten.dll"), b"user file").unwrap();
+        let cleanup = || {
+            NativePackageInstaller::maintain_runtime::<NativePackageInstallError>(&runtime, || {
+                Ok(HashSet::from(["shared.dll".into()]))
+            })
+        };
+        let abandoned = staging.join(Uuid::new_v4().to_string());
+        fs::create_dir(&abandoned).unwrap();
+        fs::write(abandoned.join("temporary.dll"), b"interrupted").unwrap();
+        let guard = ManagedLock::acquire(&staging).unwrap();
+        assert!(matches!(cleanup(), Err(NativePackageInstallError::Busy)));
+        assert!(abandoned.exists());
+        drop(guard);
+        assert_eq!(cleanup().unwrap(), 2);
+        assert_eq!(fs::read(installed).unwrap(), b"installed");
+        assert_eq!(fs::read(runtime.join("shared.dll")).unwrap(), b"shared.dll");
+        assert_eq!(
+            fs::read(runtime.join("overwritten.dll")).unwrap(),
+            b"user file"
+        );
+        assert!(!runtime.join("orphan.dll").exists());
+        assert!(!abandoned.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
 }

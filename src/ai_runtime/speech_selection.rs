@@ -235,6 +235,7 @@ mod tests {
         SpeechModelOption {
             id: id.into(),
             name: id.into(),
+            description: None,
             package_detected: false,
             verified_assets: !revisions.is_empty(),
             installed_revisions: revisions.iter().map(|s| (*s).into()).collect(),

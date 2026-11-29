@@ -677,6 +677,13 @@ fn apply_with_catalog(
             ui.set_mcp_active(status.active);
             ui.set_mcp_error(status.error.unwrap_or_default().into());
         }
+        Update::McpConfiguration(settings) => {
+            let ui = window.global::<SettingsUi>();
+            ui.set_mcp_enabled(settings.enabled);
+            ui.set_mcp_endpoint(settings.endpoint.into());
+            ui.set_mcp_allow_write(settings.allow_write);
+            ui.set_mcp_allow_content(settings.allow_content);
+        }
         Update::RuntimeStatus(snapshot) => {
             super::voice::runtime_status(window, &snapshot);
             super::asr::runtime_status(window, &snapshot);
@@ -684,6 +691,7 @@ fn apply_with_catalog(
             super::ai_hub::runtime_status(window, &snapshot);
         }
         Update::CharacterCatalog(catalog) => render_catalog(window, catalog),
+        Update::NativeRuntimeCleaned(result) => super::ai_engine::runtime_cleaned(window, result),
         Update::AiHubInstallOperation {
             operation_id,
             category,
@@ -711,10 +719,12 @@ fn apply_with_catalog(
             operation_id: operation_id.into(),
         }),
         Update::NativeModels(snapshot) => super::ai_hub::native_models(window, *snapshot),
+        Update::WorkerBrowser(result) => super::ai_hub::worker_browser(window, result),
         Update::NativeReleaseCatalog(releases, overview) => {
             super::ai_hub::native_release_catalog(window, hub, releases, overview)
         }
         Update::NativeError(error) => super::ai_hub::native_error(window, error),
+        Update::NativeInstallPlan(plan) => super::ai_hub::native_install_plan(window, plan),
         Update::NativeDownloadStatus {
             summary,
             percent,
@@ -804,8 +814,8 @@ fn apply_with_catalog(
                 );
             }
             super::settings::render(window, &snapshot);
-            super::voice::render(window, &snapshot.settings.values.speech.tts);
-            super::asr::render(window, &snapshot.settings.values.speech.asr);
+            super::voice::render(window, &snapshot.settings.values.speech);
+            super::asr::render(window, &snapshot.settings.values.speech);
         }
         Update::PresetCreated(id, record) => super::settings::created(window, id, &record),
         Update::AdminError(error) => {

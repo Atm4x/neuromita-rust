@@ -10,8 +10,6 @@ use super::{
     message::{format_template, placeholders},
 };
 
-include!(concat!(env!("OUT_DIR"), "/localization-bundled.rs"));
-
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct LocaleId(String);
 
@@ -109,17 +107,31 @@ pub struct Localizer {
 }
 
 impl Localizer {
-    pub fn bundled(fallback: FallbackPolicy) -> Result<Self, LocalizationError> {
-        let sources = serde_json::from_str(include_str!(concat!(
-            env!("OUT_DIR"),
-            "/localization-messages.json"
-        )))
-        .map_err(|e| LocalizationError::Catalog(e.to_string()))?;
+    pub(super) fn from_bundles<'a>(
+        sources: BTreeMap<String, String>,
+        bundles: impl IntoIterator<Item = (&'a str, &'a str)>,
+        fallback: FallbackPolicy,
+    ) -> Result<Self, LocalizationError> {
         let mut localizer = Self::from_sources(sources, fallback)?;
-        for (locale, json) in BUNDLED_LEGACY.iter().chain(BUNDLED_OVERRIDES) {
-            localizer.merge_json(LocaleId::new(locale)?, json)?;
+        let mut errors = Vec::new();
+        for (locale, json) in bundles {
+            if let Err(error) = LocaleId::new(locale).and_then(|id| localizer.merge_json(id, json))
+            {
+                errors.push(format!("{locale}: {error}"));
+            }
         }
-        localizer.validate()?;
+        errors.extend(
+            localizer
+                .validation_errors()
+                .into_iter()
+                .map(|(locale, error)| format!("{locale}: {error}")),
+        );
+        if !errors.is_empty() {
+            return Err(LocalizationError::Catalog(format!(
+                "\n  {}",
+                errors.join("\n  ")
+            )));
+        }
         localizer.bundled = localizer.catalogs.clone();
         Ok(localizer)
     }
@@ -311,19 +323,35 @@ impl Localizer {
     }
 
     fn validate(&self) -> Result<(), LocalizationError> {
+        if let Some((_, error)) = self.validation_errors().into_iter().next() {
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn validation_errors(&self) -> Vec<(&LocaleId, LocalizationError)> {
+        let mut errors = Vec::new();
         for (locale, catalog) in &self.catalogs {
             for (id, entry) in &catalog.entries {
-                self.check_source(id, &entry.source)?;
+                if let Err(error) = self.check_source(id, &entry.source) {
+                    errors.push((locale, error));
+                }
             }
             for (id, source) in &self.sources {
-                if placeholders(self.template(locale, id, source))? != placeholders(source)? {
-                    return Err(LocalizationError::Arguments(format!(
-                        "translation parameters differ for {id} / {locale}"
-                    )));
+                let template = self.template(locale, id, source);
+                match placeholders(template) {
+                    Ok(names) if placeholders(source).is_ok_and(|required| names == required) => {}
+                    Ok(_) => errors.push((
+                        locale,
+                        LocalizationError::Arguments(format!(
+                            "translation parameters differ for {id} / {locale}"
+                        )),
+                    )),
+                    Err(error) => errors.push((locale, error)),
                 }
             }
         }
-        Ok(())
+        errors
     }
 }
 

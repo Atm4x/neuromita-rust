@@ -1,0 +1,335 @@
+import { ComboBox, ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { Label } from "../components/controls.slint";
+import { HubAction } from "components.slint";
+
+export struct WorkerPackageItem {
+    id: string,
+    digest: string,
+    version: string,
+    installed: bool,
+}
+
+export struct WorkerDeviceItem {
+    name: string,
+    luid: string,
+    selectable: bool,
+}
+
+export struct WorkerBackendItem {
+    id: string,
+    adapters: [WorkerDeviceItem],
+    error: string,
+    needs-cuda-runtime: bool,
+}
+
+export struct WorkerArtifactItem {
+    argument: string,
+    path: string,
+    optional: bool,
+}
+
+export struct WorkerSpeechInstallationItem {
+    service: string,
+    revision: string,
+}
+
+export struct WorkerModelItem {
+    id: string,
+    title: string,
+    artifacts: [WorkerArtifactItem],
+    preview-available: bool,
+    saved-backend: int,
+    saved-adapter: string,
+    saved-unavailable: bool,
+    speech-installations: [WorkerSpeechInstallationItem],
+}
+
+export struct WorkerPackageDetail {
+    id: string,
+    digest: string,
+    url: string,
+    backends: [WorkerBackendItem],
+    models: [WorkerModelItem],
+    model-titles: [string],
+}
+
+export component WorkerPackagePage inherits Rectangle {
+    in property <[WorkerPackageItem]> packages;
+    in property <WorkerPackageDetail> detail;
+    in property <bool> busy;
+    in property <string> status;
+    in property <bool> has-error;
+    in property <string> reviewed-model;
+    in property <string> weights-summary;
+    in property <bool> downloading;
+    in property <string> download-status;
+    in property <string> session;
+    in property <bool> tensorrt-installed;
+    private property <int> selected-backend: -1;
+    private property <string> selected-adapter;
+    private property <string> execution-model;
+    private property <int> execution-index;
+    private property <bool> saved-unavailable;
+    private property <string> opened-model-files;
+    private property <string> tensorrt-library-path;
+    private property <string> tensorrt-cuda-path;
+    private property <WorkerBackendItem> backend: root.selected-backend >= 0
+        && root.selected-backend < root.detail.backends.length ? root.detail.backends[root.selected-backend] : {};
+    callback close();
+    callback refresh();
+    callback open-url(string);
+    callback inspect(string, string);
+    callback install(string, string, string);
+    callback install-cuda();
+    callback pick-file() -> string;
+    callback select-artifact(string, string, bool);
+    callback import-tensorrt(string, string);
+    callback preview-weights(string, string, string);
+    callback install-weights(string, string, string);
+    callback save-execution(string, string, string, string, string);
+    callback select-speech(string, string, string);
+    callback launch-worker(string, string, string, string, string);
+    callback stop(string);
+
+    function select-model(index: int) {
+        if index >= 0 && index < root.detail.models.length {
+            let model = root.detail.models[index];
+            root.execution-model = model.id;
+            root.selected-backend = model.saved-backend;
+            root.selected-adapter = model.saved-adapter;
+            root.saved-unavailable = model.saved-unavailable;
+        } else {
+            root.execution-model = "";
+            root.selected-backend = -1;
+            root.selected-adapter = "";
+            root.saved-unavailable = false;
+        }
+    }
+
+    changed detail => {
+        root.execution-index = 0;
+        root.select-model(0);
+        root.opened-model-files = "";
+    }
+
+    VerticalLayout {
+        padding: 24px;
+        spacing: 12px;
+        HorizontalLayout {
+            height: 46px;
+            spacing: 12px;
+            HubAction { caption: "Назад"; compact: true; activated => { root.close(); } }
+            Label { text: "Windows-воркеры"; font-size: 22px; font-weight: 800; horizontal-stretch: 1; }
+            HubAction { caption: "Обновить"; compact: true; enabled: !root.busy; activated => { root.refresh(); } }
+        }
+        if root.busy || root.status != "": Label {
+            text: root.busy ? "Выполняется операция…" : root.status;
+            color: root.has-error ? Theme.warning : Theme.muted;
+            wrap: word-wrap;
+        }
+        if root.downloading: Label { text: root.download-status; color: Theme.muted; }
+        if root.session != "": HubAction {
+            caption: "Остановить воркер"; compact: true; enabled: !root.busy;
+            activated => { root.stop(root.session); }
+        }
+        ScrollView {
+            vertical-stretch: 1;
+            content-width: self.visible-width;
+            VerticalLayout {
+                padding-right: 10px;
+                spacing: 8px;
+                for package in root.packages: Rectangle {
+                    height: 48px;
+                    border-radius: 10px;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    background: Theme.panel;
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 8px;
+                        spacing: 12px;
+                        Label { text: package.id; font-weight: 700; horizontal-stretch: 1; overflow: elide; }
+                        Label { text: package.version; color: Theme.muted; }
+                        if package.installed: Label { text: "Пакет установлен"; color: Theme.muted; }
+                        HubAction {
+                            caption: root.detail.id == package.id && root.detail.digest == package.digest ? "Обновить план" : "План";
+                            compact: true;
+                            enabled: !root.busy && !root.downloading;
+                            activated => { root.inspect(package.id, package.digest); }
+                        }
+                    }
+                }
+                if root.detail.id != "": VerticalLayout {
+                    padding-top: 8px;
+                    spacing: 8px;
+                    HorizontalLayout {
+                        height: 36px;
+                        Label { text: root.detail.id; font-size: 16px; font-weight: 700; horizontal-stretch: 1; }
+                        HubAction { caption: "ZIP релиза"; compact: true; activated => { root.open-url(root.detail.url); } }
+                    }
+                    if root.detail.models.length > 1: ComboBox {
+                        model: root.detail.model-titles;
+                        current-index <=> root.execution-index;
+                        enabled: !root.busy;
+                        selected => { root.select-model(self.current-index); }
+                    }
+                    if root.execution-model != "": Label { text: "Бэкенд"; color: Theme.muted; }
+                    for backend[i] in root.detail.backends: HorizontalLayout {
+                        height: 38px;
+                        spacing: 10px;
+                        HubAction {
+                            caption: backend.id;
+                            primary: root.selected-backend == i;
+                            compact: true;
+                            enabled: !root.busy;
+                            activated => {
+                                root.selected-backend = i;
+                                root.selected-adapter = "";
+                                root.saved-unavailable = false;
+                            }
+                        }
+                        Label { text: backend.error; horizontal-stretch: 1; color: Theme.muted; overflow: elide; }
+                    }
+                    if root.backend.adapters.length > 0: Label { text: "Видеокарта"; color: Theme.muted; }
+                    for adapter in root.backend.adapters: HorizontalLayout {
+                        height: 35px;
+                        spacing: 10px;
+                        Label { text: adapter.name; horizontal-stretch: 1; overflow: elide; }
+                        if adapter.selectable: HubAction {
+                            caption: "Выбрать"; compact: true; primary: root.selected-adapter == adapter.luid;
+                            enabled: !root.busy;
+                            activated => { root.selected-adapter = adapter.luid; root.saved-unavailable = false; }
+                        }
+                    }
+                    if root.selected-adapter != "" || (root.saved-unavailable && root.backend.id != ""): HubAction {
+                        caption: "GPU по умолчанию"; compact: true; enabled: !root.busy;
+                        activated => { root.selected-adapter = ""; root.saved-unavailable = false; }
+                    }
+                    if root.saved-unavailable: Label {
+                        text: "Сохранённый бэкенд или видеокарта недоступны. Выберите доступную конфигурацию.";
+                        color: Theme.warning;
+                        wrap: word-wrap;
+                    }
+                    if root.backend.id != "": HorizontalLayout {
+                        height: 38px;
+                        spacing: 10px;
+                        alignment: start;
+                        HubAction {
+                            caption: "Сохранить выбор для модели";
+                            enabled: !root.busy && !root.saved-unavailable && root.execution-model != "";
+                            activated => {
+                                root.save-execution(root.detail.id, root.detail.digest, root.execution-model, root.backend.id, root.selected-adapter);
+                            }
+                        }
+                        HubAction {
+                            caption: "Установить пакет";
+                            primary: true;
+                            enabled: !root.busy;
+                            activated => { root.install(root.detail.id, root.detail.digest, root.backend.id); }
+                        }
+                        if root.backend.needs-cuda-runtime: HubAction {
+                            caption: "Установить CUDA runtime";
+                            enabled: !root.busy;
+                            activated => { root.install-cuda(); }
+                        }
+                    }
+                    if root.backend.id == "trt": VerticalLayout {
+                        spacing: 6px;
+                        for library in [
+                            { title: "TensorRT-RTX DLL", path: root.tensorrt-library-path, runtime: false },
+                            { title: "CUDA Runtime DLL", path: root.tensorrt-cuda-path, runtime: true },
+                        ]: HorizontalLayout {
+                            min-height: 34px;
+                            spacing: 10px;
+                            Label { text: library.title; }
+                            Label { text: library.path; color: Theme.muted; horizontal-stretch: 1; overflow: elide; }
+                            HubAction {
+                                caption: "Обзор…"; compact: true; enabled: !root.busy;
+                                activated => {
+                                    let path = root.pick-file();
+                                    if path != "" {
+                                        if library.runtime { root.tensorrt-cuda-path = path; }
+                                        else { root.tensorrt-library-path = path; }
+                                    }
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            alignment: start;
+                            HubAction {
+                                caption: "Установить TensorRT"; compact: true;
+                                enabled: !root.busy && root.tensorrt-library-path != "" && root.tensorrt-cuda-path != "";
+                                activated => {
+                                    root.import-tensorrt(root.tensorrt-library-path, root.tensorrt-cuda-path);
+                                }
+                            }
+                            if root.tensorrt-installed: Label { text: "Runtime установлен"; color: Theme.muted; }
+                        }
+                    }
+                    for model in root.detail.models: VerticalLayout {
+                        min-height: 32px;
+                        spacing: 6px;
+                        HorizontalLayout {
+                            spacing: 12px;
+                            Label { text: model.title; font-weight: 650; horizontal-stretch: 1; overflow: elide; }
+                            if model.artifacts.length > 0: HubAction {
+                                caption: model.id == root.opened-model-files ? "Скрыть файлы" : "Файлы";
+                                compact: true;
+                                activated => { root.opened-model-files = model.id == root.opened-model-files ? "" : model.id; }
+                            }
+                            HubAction {
+                                caption: "План весов"; compact: true;
+                                enabled: model.preview-available && !root.busy && !root.downloading;
+                                activated => { root.preview-weights(root.detail.id, root.detail.digest, model.id); }
+                            }
+                        }
+                        for artifact in (model.id == root.opened-model-files ? model.artifacts : []): HorizontalLayout {
+                            min-height: 34px;
+                            spacing: 10px;
+                            Label {
+                                text: artifact.argument + (artifact.optional ? " (необязательно)" : "");
+                                color: Theme.muted;
+                            }
+                            Label { text: artifact.path; horizontal-stretch: 1; overflow: elide; }
+                            HubAction {
+                                caption: "Обзор…"; compact: true; enabled: !root.busy && !root.downloading;
+                                activated => { root.select-artifact(model.id, artifact.argument, false); }
+                            }
+                            if artifact.path != "": HubAction {
+                                caption: "Убрать"; compact: true; enabled: !root.busy && !root.downloading;
+                                activated => { root.select-artifact(model.id, artifact.argument, true); }
+                            }
+                        }
+                        for receipt in model.speech-installations: HorizontalLayout {
+                            spacing: 10px;
+                            Label { text: "Установлено · " + receipt.revision; color: Theme.muted; horizontal-stretch: 1; overflow: elide; }
+                            HubAction {
+                                caption: receipt.service == "tts" ? "Выбрать для озвучки" : "Выбрать для ASR";
+                                compact: true;
+                                enabled: !root.busy && model.saved-backend >= 0 && !model.saved-unavailable;
+                                activated => { root.select-speech(receipt.service, model.id, receipt.revision); }
+                            }
+                        }
+                        if root.reviewed-model == model.id: HorizontalLayout {
+                            height: 36px; spacing: 10px;
+                            Label { text: root.weights-summary; color: Theme.muted; horizontal-stretch: 1; }
+                            HubAction {
+                                caption: "Установить веса"; compact: true; enabled: !root.busy && !root.downloading;
+                                activated => { root.install-weights(root.detail.id, root.detail.digest, model.id); }
+                            }
+                            if root.execution-model == model.id && !root.saved-unavailable
+                                && root.backend.id != "" && (root.backend.id != "trt" || root.tensorrt-installed): HubAction {
+                                caption: "Запустить"; compact: true; enabled: !root.busy && !root.downloading && root.session == "";
+                                activated => {
+                                    root.launch-worker(root.detail.id, root.detail.digest, model.id, root.backend.id, root.selected-adapter);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

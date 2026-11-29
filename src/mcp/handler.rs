@@ -32,6 +32,20 @@ impl ServerHandler for NeuroMita {
         _: Option<PaginatedRequestParams>,
         _: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
+        let file_ref = json!({
+            "type":"object","additionalProperties":false,"required":["path","size_bytes","sha256"],
+            "properties":{"path":{"type":"string"},"size_bytes":{"type":"integer","minimum":1},
+                "sha256":{"type":"string","minLength":64,"maxLength":64}}
+        });
+        let local_artifact = json!({
+            "type":"object","additionalProperties":false,"required":["file"],
+            "properties":{
+                "source":{"type":"string","description":"Absolute local path. Required only for installation."},
+                "file":file_ref
+            }
+        });
+        let local_artifacts =
+            json!({"type":"object","maxProperties":128,"additionalProperties":local_artifact});
         Ok(ListToolsResult::with_all_items(vec![
             inspection_tool(
                 "inspect_core",
@@ -330,8 +344,100 @@ impl ServerHandler for NeuroMita {
             inspection_tool("presenter_native_inventory",
                 "Read exact native model revisions, selections and worker state from the same AI Hub service used by GUI.",
                 &[],json!({"refresh":{"type":"boolean"}})),
+            inspection_tool("presenter_worker_packages",
+                "List indexed Vendor-for-burn worker ZIP revisions and local package presence.",
+                &[], json!({})),
+            inspection_tool("presenter_worker_model_plan",
+                "Read the model weight plan from the exact Vendor-for-burn worker archive. Models with external weights require pinned local_artifacts keyed by the declared CLI argument.",
+                &["package_id","archive_sha256","model_id"], json!({
+                    "package_id":{"type":"string"},"archive_sha256":{"type":"string","minLength":64,"maxLength":64},
+                    "model_id":{"type":"string"},"local_artifacts":local_artifacts
+                })),
+            admin_write_tool("presenter_worker_model_install",
+                "Start downloading or importing verified model weights. Local paths require content access. Observe native_download for progress.",
+                &["package_id","archive_sha256","model_id"], json!({
+                    "package_id":{"type":"string"},"archive_sha256":{"type":"string","minLength":64,"maxLength":64},
+                    "model_id":{"type":"string"},"local_artifacts":local_artifacts
+                })),
+            admin_write_tool("presenter_worker_execution_save",
+                "Save a backend and optional physical adapter for this model through the same settings owner as AI Hub.",
+                &["package_id","archive_sha256","model_id","backend"], json!({
+                    "package_id":{"type":"string"},"archive_sha256":{"type":"string","minLength":64,"maxLength":64},
+                    "model_id":{"type":"string"},"backend":{"type":"string","enum":["cpu","flex","cuda","wgpu","trt"]},
+                    "gpu_luid":{"type":"string","pattern":"^[0-9a-f]{16}$"}
+                })),
+            admin_write_tool("presenter_worker_model_start",
+                "Start and warm up an installed indexed model with its selected backend and optional physical adapter LUID.",
+                &["package_id","archive_sha256","model_id","backend"], json!({
+                    "package_id":{"type":"string"},"archive_sha256":{"type":"string","minLength":64,"maxLength":64},
+                    "model_id":{"type":"string"},"backend":{"type":"string","enum":["cpu","flex","cuda","wgpu","trt"]},
+                    "gpu_luid":{"type":"string","pattern":"^[0-9a-f]{16}$"},"local_artifacts":local_artifacts,
+                    "tensorrt":{"type":"object","additionalProperties":false,"required":["library","cuda_runtime"],
+                        "properties":{"library":file_ref,"cuda_runtime":file_ref}}
+                })),
+            admin_write_tool("presenter_worker_knowledge_save",
+                "Save an exact installed embedding model and optional reranker for Core RAG. Set selection to null to clear it. Applies after restarting the application.",
+                &["selection"], json!({"selection":{
+                    "type":["object","null"],"additionalProperties":false,
+                    "required":["embedding","cache_entries","fusion"],
+                    "properties":{
+                        "embedding":{"type":"object","additionalProperties":false,"required":["model_id","revision"],
+                            "properties":{"model_id":{"type":"string"},"revision":{"type":"string","pattern":"^[0-9a-f]{64}$"}}},
+                        "cache_entries":{"type":"integer","minimum":1,"maximum":32768},
+                        "fusion":{"type":["string","object"],"description":"vector_only, union, two_stage, or a typed intersect/rrf policy"},
+                        "reranker":{"type":["object","null"],"description":"Optional model reference, weight_per_mille (0-1000) and limit (1-32)"}
+                    }
+                }})),
+            admin_write_tool("presenter_worker_model_stop",
+                "Stop the matching indexed model session.",
+                &["session_id"], json!({"session_id":{"type":"string","format":"uuid"}})),
+            admin_write_tool("presenter_worker_probe",
+                "Run a diagnostic inference in the active Beat This! or Silero session. Requires write and content access.",
+                &["session_id","probe"], json!({
+                    "session_id":{"type":"string","format":"uuid"},
+                    "probe":{"oneOf":[
+                        {"type":"object","additionalProperties":false,"required":["kind","wav_path"],
+                         "properties":{"kind":{"const":"beats"},"wav_path":{"type":"string",
+                            "description":"Absolute local path to a mono PCM16 WAV at 16 kHz, up to 1 MiB"}}},
+                        {"type":"object","additionalProperties":false,"required":["kind","text","speaker"],
+                         "properties":{"kind":{"const":"silero"},"text":{"type":"string","maxLength":4096},
+                           "speaker":{"type":"string","maxLength":128}}}
+                    ]}
+                })),
+            inspection_tool("presenter_worker_cuda_runtime",
+                "Read the pinned CUDA redistributable plan for Windows native workers.",
+                &[], json!({})),
+            admin_write_tool("presenter_worker_cuda_runtime_install",
+                "Start installing the exact CUDA runtime revision. Returns an operation ID for presenter_worker_install_status.",
+                &["revision"], json!({"revision":{"type":"string","minLength":64,"maxLength":64}})),
+            inspection_tool("presenter_worker_install_status",
+                "Read current or recent native download progress and terminal outcome by operation ID.",
+                &["operation_id"], json!({"operation_id":{"type":"string","format":"uuid"}})),
+            admin_write_tool("presenter_worker_tensorrt_runtime_import",
+                "Import pinned local TensorRT-RTX 1.7 and CUDA 12 DLLs from the NVIDIA SDK. Requires both write and content access.",
+                &["library","cuda_runtime"], json!({"library":local_artifact,"cuda_runtime":local_artifact})),
+            inspection_tool("presenter_worker_package_plan",
+                "Read a verified worker ZIP manifest and model and backend requirements.",
+                &["package_id", "archive_sha256"], json!({
+                    "package_id":{"type":"string","maxLength":128},
+                    "archive_sha256":{"type":"string","minLength":64,"maxLength":64}
+                })),
+            admin_write_tool("presenter_worker_package_install",
+                "Install an exact worker ZIP and bundled runtime. Model weights and external GPU libraries are separate.",
+                &["package_id", "archive_sha256", "backend"], json!({
+                    "package_id":{"type":"string","maxLength":128},
+                    "archive_sha256":{"type":"string","minLength":64,"maxLength":64},
+                    "backend":{"type":"string","enum":["cpu","flex","cuda","wgpu","trt"]}
+                })),
+            inspection_tool("presenter_native_plan",
+                "Read the verified install plan for an exact native model revision and backend, without installing or running it.",
+                &["model_id","manifest_sha256","backend"], json!({
+                    "model_id":{"type":"string","maxLength":128},
+                    "manifest_sha256":{"type":"string","minLength":64,"maxLength":64},
+                    "backend":{"type":"string","enum":["cpu","cuda","wgpu","onnx"]}
+                })),
             admin_write_tool("presenter_native",
-                "Execute native AI Hub operations through the application's existing native service. Requires --allow-write.",
+                "Execute native AI Hub operations. For activate and stop, omit service for a generic worker or supply tts/asr for speech. Requires write access.",
                 &["action"],json!({
                     "action":{"type":"string","enum":["refresh","select","activate","stop","install","cancel_install"]},
                     "model_id":{"type":"string","maxLength":256},
@@ -348,7 +454,7 @@ impl ServerHandler for NeuroMita {
                     "timeout_ms":{"type":"integer","minimum":1,"maximum":30000}})),
             inspection_tool("presenter_settings_read",
                 "Read an allowlisted settings area from the actual SettingsPresenter. Credentials withheld.",
-                &["area"], json!({"area":{"type":"string","enum":["interface","voice","memory","capture","onboarding","tts","asr","history_generation","document_generation","tools","persistence"]}})),
+                &["area"], json!({"area":{"type":"string","enum":["interface","voice","memory","native_knowledge","capture","onboarding","tts","asr","history_generation","document_generation","tools","persistence"]}})),
             inspection_tool("presenter_character_profile",
                 "Read one character's actual persisted preset assignments and optional prompt; prompt requires --allow-content.",
                 &["character"],json!({"character":{"type":"string"},"include_content":{"type":"boolean"}})),
@@ -486,6 +592,16 @@ impl ServerHandler for NeuroMita {
         _: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let args = request.arguments.unwrap_or_default();
+        if !self.allow_content
+            && (request.name == "presenter_worker_tensorrt_runtime_import"
+                || (request.name == "presenter_worker_model_install"
+                    && args.contains_key("local_artifacts")))
+        {
+            return Err(ErrorData::invalid_params(
+                "local model artifacts require --allow-content",
+                None,
+            ));
+        }
         if matches!(
             request.name.as_ref(),
             "presenter_memory_recall"
@@ -573,6 +689,15 @@ impl ServerHandler for NeuroMita {
                 | "presenter_conversation_edit"
                 | "presenter_retry_failed"
                 | "presenter_native"
+                | "presenter_worker_package_install"
+                | "presenter_worker_cuda_runtime_install"
+                | "presenter_worker_tensorrt_runtime_import"
+                | "presenter_worker_model_install"
+                | "presenter_worker_execution_save"
+                | "presenter_worker_knowledge_save"
+                | "presenter_worker_model_start"
+                | "presenter_worker_model_stop"
+                | "presenter_worker_probe"
                 | "presenter_ai_hub_install"
                 | "presenter_speech_settings"
                 | "presenter_speech_session"
@@ -798,6 +923,12 @@ impl ServerHandler for NeuroMita {
                 None,
             ));
         }
+        if request.name == "presenter_worker_probe" && !self.allow_content {
+            return Err(ErrorData::invalid_params(
+                "Worker probes require --allow-content",
+                None,
+            ));
+        }
         let mut command = command_for_tool(request.name.as_ref(), args)?;
         if request.name == "presenter_select_character" {
             let token = std::env::var("NEUROMITA_LOCAL_CHAT_SELECTION_TOKEN")
@@ -821,7 +952,14 @@ impl ServerHandler for NeuroMita {
             }
             command["query"]["authorization"] = json!(token);
         }
-        let response = match call_local_control(self.core, self.timeout, command).await {
+        use crate::ai_runtime::native_service::INDEXED_WORKER_START_DEADLINE;
+        let timeout = match request.name.as_ref() {
+            "presenter_worker_model_start" => self
+                .timeout
+                .max(INDEXED_WORKER_START_DEADLINE + Duration::from_secs(5)),
+            _ => self.timeout,
+        };
+        let response = match call_local_control(self.core, timeout, command).await {
             Ok(response) if response["type"] != "error" => CallToolResult::structured(response),
             Ok(response) => CallToolResult::structured_error(json!({"code": response["code"]})),
             Err(error) => CallToolResult::structured_error(json!({"error": error.to_string()})),
@@ -1629,6 +1767,88 @@ fn command_for_tool(name: &str, mut args: Map<String, Value>) -> Result<Value, E
                 "action":format!("ai_hub_{action}_install"),"category":category,"id":id,"token":token
             }})
         }
+        "presenter_worker_packages" => json!({
+            "command":"presenter_admin_read","query":{"query":"native_worker_packages"}
+        }),
+        "presenter_worker_execution_save" => json!({"command":"presenter_action","action":{
+            "action":"native_worker_execution_save",
+            "package_id":string(&mut args, "package_id")?,
+            "archive_sha256":string(&mut args, "archive_sha256")?,
+            "model_id":string(&mut args, "model_id")?,
+            "backend":string(&mut args, "backend")?,
+            "gpu_luid":args.remove("gpu_luid")
+        }}),
+        "presenter_worker_knowledge_save" => {
+            let selection = args
+                .remove("selection")
+                .ok_or_else(|| ErrorData::invalid_params("missing selection", None))?;
+            json!({"command":"presenter_action","action":{"action":"native_worker_knowledge_save","selection":selection}})
+        }
+        "presenter_worker_model_plan"
+        | "presenter_worker_model_install"
+        | "presenter_worker_model_start" => {
+            let request = json!({
+                "package_id":string(&mut args, "package_id")?,
+                "archive_sha256":string(&mut args, "archive_sha256")?,
+                "model_id":string(&mut args, "model_id")?,
+                "local_artifacts":args.remove("local_artifacts").unwrap_or_else(|| json!({})),
+                "tensorrt":args.remove("tensorrt")
+            });
+            match name {
+                "presenter_worker_model_plan" => json!({"command":"presenter_admin_read",
+                    "query":{"query":"native_worker_weights_plan","request":request}}),
+                "presenter_worker_model_install" => json!({"command":"presenter_action",
+                    "action":{"action":"native_worker_weights_install","request":request}}),
+                _ => {
+                    json!({"command":"presenter_action","action":{"action":"native_indexed_worker_start",
+                    "request":request,"backend":string(&mut args, "backend")?, "gpu_luid":args.remove("gpu_luid")}})
+                }
+            }
+        }
+        "presenter_worker_model_stop" => json!({"command":"presenter_action",
+            "action":{"action":"native_indexed_worker_stop","session_id":string(&mut args, "session_id")?}}),
+        "presenter_worker_probe" => {
+            let session_id = string(&mut args, "session_id")?;
+            let probe = args
+                .remove("probe")
+                .ok_or_else(|| ErrorData::invalid_params("missing probe", None))?;
+            json!({"command":"presenter_action", "action":{
+                "action":"native_indexed_worker_probe", "session_id":session_id, "probe":probe
+            }})
+        }
+        "presenter_worker_cuda_runtime" => json!({
+            "command":"presenter_admin_read","query":{"query":"native_cuda_runtime"}
+        }),
+        "presenter_worker_cuda_runtime_install" => {
+            let revision = string(&mut args, "revision")?;
+            json!({"command":"presenter_action","action":{"action":"native_cuda_runtime_install","revision":revision}})
+        }
+        "presenter_worker_install_status" => {
+            let operation_id = string(&mut args, "operation_id")?;
+            json!({"command":"presenter_admin_read","query":{"query":"native_download_operation","operation_id":operation_id}})
+        }
+        "presenter_worker_tensorrt_runtime_import" => {
+            let library = args
+                .remove("library")
+                .ok_or_else(|| ErrorData::invalid_params("missing library", None))?;
+            let cuda_runtime = args
+                .remove("cuda_runtime")
+                .ok_or_else(|| ErrorData::invalid_params("missing cuda_runtime", None))?;
+            json!({"command":"presenter_action","action":{"action":"native_tensor_rt_runtime_import",
+                "inputs":{"library":library,"cuda_runtime":cuda_runtime}}})
+        }
+        "presenter_worker_package_plan" | "presenter_worker_package_install" => {
+            let package_id = string(&mut args, "package_id")?;
+            let archive_sha256 = string(&mut args, "archive_sha256")?;
+            if name == "presenter_worker_package_plan" {
+                json!({"command":"presenter_admin_read","query":{"query":"native_worker_package_plan",
+                    "package_id":package_id,"archive_sha256":archive_sha256}})
+            } else {
+                let backend = string(&mut args, "backend")?;
+                json!({"command":"presenter_action","action":{"action":"native_worker_package_install",
+                    "package_id":package_id,"archive_sha256":archive_sha256,"backend":backend}})
+            }
+        }
         "presenter_native_inventory" => {
             let refresh = args.remove("refresh").map_or(Ok(false), |v| {
                 v.as_bool()
@@ -1636,13 +1856,27 @@ fn command_for_tool(name: &str, mut args: Map<String, Value>) -> Result<Value, E
             })?;
             json!({"command":"presenter_admin_read","query":{"query":"native_models","refresh":refresh}})
         }
+        "presenter_native_plan" => {
+            let model_id = string(&mut args, "model_id")?;
+            let manifest_sha256 = string(&mut args, "manifest_sha256")?;
+            let backend = string(&mut args, "backend")?;
+            json!({"command":"presenter_admin_read","query":{
+                "query":"native_install_plan","model_id":model_id,
+                "manifest_sha256":manifest_sha256,"backend":backend
+            }})
+        }
         "presenter_native" => {
             let action = string(&mut args, "action")?;
             let mut payload = json!({"action":format!("native_{action}")});
             let required: &[&str] = match action.as_str() {
                 "refresh" | "cancel_install" => &[],
                 "select" | "install" => &["model_id", "manifest_sha256", "backend"],
-                "activate" | "stop" => &["model_id", "service", "revision"],
+                "activate" | "stop" => {
+                    if let Some(service) = args.remove("service") {
+                        payload["service"] = service;
+                    }
+                    &["model_id", "revision"]
+                }
                 _ => return Err(ErrorData::invalid_params("unknown native operation", None)),
             };
             for key in required {

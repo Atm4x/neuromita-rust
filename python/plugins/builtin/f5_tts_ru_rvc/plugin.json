@@ -1,6 +1,7 @@
 {
   "id": "f5_tts_ru_rvc",
   "name": "F5 Tts Ru Rvc",
+  "description": "Русский синтез F5-TTS с конверсией голоса RVC.",
   "version": "0.1.0",
   "kind": "tts",
   "entrypoint": "plugin.py",

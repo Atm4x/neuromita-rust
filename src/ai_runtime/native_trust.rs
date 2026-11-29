@@ -31,7 +31,10 @@ pub struct NativeAuthorizedRelease {
     pub model_id: String,
     pub manifest_sha256: [u8; 32],
     pub publisher_id: String,
+    pub vendor: Option<VendorReleaseMetadata>,
 }
+
+pub use super::native_vendor_release::VendorReleaseMetadata;
 
 #[derive(Debug, Error)]
 pub enum NativeTrustError {
@@ -54,6 +57,7 @@ pub enum NativeTrustError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeTrustVerdict {
     Authorized { publisher_id: String },
+    VendorRelease,
     Missing,
     Rejected,
 }
@@ -97,6 +101,7 @@ pub struct NativeReleaseTrust {
     policy_file: PathBuf,
     approvals_root: PathBuf,
     policy_pin: Option<NativePolicyPin>,
+    vendor: Option<std::sync::Arc<super::native_vendor_release::VendorReleaseCatalog>>,
 }
 
 impl NativeReleaseTrust {
@@ -109,7 +114,34 @@ impl NativeReleaseTrust {
             policy_file,
             approvals_root,
             policy_pin,
+            vendor: None,
         }
+    }
+
+    pub(super) fn with_vendor(
+        mut self,
+        catalog: std::sync::Arc<super::native_vendor_release::VendorReleaseCatalog>,
+    ) -> Self {
+        self.vendor = Some(catalog);
+        self
+    }
+
+    pub(super) fn verify_for_launch(
+        &self,
+        model_id: &str,
+        digest: &[u8; 32],
+    ) -> Result<NativeTrustVerdict, NativeTrustError> {
+        if self
+            .vendor
+            .as_ref()
+            .is_some_and(|catalog| catalog.find(model_id, digest).is_some())
+        {
+            return Ok(NativeTrustVerdict::VendorRelease);
+        }
+        self.verify(model_id, digest)
+            .map(|approved| NativeTrustVerdict::Authorized {
+                publisher_id: approved.publisher_id().to_owned(),
+            })
     }
 
     /// Treats a user-supplied digest only as a lookup key, never as approval.
@@ -182,6 +214,7 @@ impl NativeReleaseTrust {
                     model_id: model_id.clone(),
                     manifest_sha256: expected,
                     publisher_id: approved.publisher_id().to_owned(),
+                    vendor: None,
                 });
             }
         }
@@ -196,10 +229,8 @@ impl NativeReleaseTrust {
     /// Metadata-only trust indication for UI. This never hashes weights and never
     /// equates publisher approval with installed-artifact integrity or worker Ready.
     pub fn verdict(&self, model_id: &str, digest: &[u8; 32]) -> NativeTrustVerdict {
-        match self.verify(model_id, digest) {
-            Ok(approved) => NativeTrustVerdict::Authorized {
-                publisher_id: approved.publisher_id().to_owned(),
-            },
+        match self.verify_for_launch(model_id, digest) {
+            Ok(verdict) => verdict,
             Err(NativeTrustError::NotAuthorized) => NativeTrustVerdict::Missing,
             Err(_) => NativeTrustVerdict::Rejected,
         }

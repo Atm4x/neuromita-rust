@@ -361,6 +361,15 @@ pub struct SettingsPresenter {
     pub characters: CharactersSettingsPresenter,
 }
 impl SettingsPresenter {
+    pub(crate) async fn save_native_knowledge(
+        &self,
+        value: Option<crate::settings::NativeKnowledgeSelection>,
+    ) -> Result<(), SettingsError> {
+        self.owner
+            .edit::<crate::settings::NativeKnowledgeSettings>(|settings| settings.0 = value)?;
+        self.owner.flush().await
+    }
+
     pub fn set_mcp(&self, value: crate::settings::McpSettings) -> Result<(), SettingsError> {
         value.validate()?;
         self.owner
