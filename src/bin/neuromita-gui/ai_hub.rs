@@ -38,11 +38,17 @@ use super::{
 #[derive(Default)]
 pub struct HubCatalogState {
     speech: SpeechInventory,
+    indexed: Option<neuromita::ai_runtime::native_worker_package::IndexedCatalog>,
     native: Vec<neuromita::presentation::native_release_catalog::NativeReleaseRow>,
 }
 
 fn render_catalog(window: &AppWindow, state: &HubCatalogState) {
     let catalog = UnifiedHubCatalog::project(&state.speech, &state.native);
+    let catalog = if let Some(indexed) = &state.indexed {
+        catalog.include_indexed(indexed)
+    } else {
+        catalog
+    };
     window.set_ai_hub_entries(ModelRc::new(VecModel::from(
         catalog.entries.into_iter().map(model).collect::<Vec<_>>(),
     )));
@@ -52,6 +58,15 @@ fn render_catalog(window: &AppWindow, state: &HubCatalogState) {
     window.set_ai_hub_discovery_warning_count(
         i32::try_from(catalog.discovery_error_count).unwrap_or(i32::MAX),
     );
+}
+
+pub fn indexed_catalog(
+    window: &AppWindow,
+    state: &mut HubCatalogState,
+    catalog: neuromita::ai_runtime::native_worker_package::IndexedCatalog,
+) {
+    state.indexed = Some(catalog);
+    render_catalog(window, state);
 }
 
 pub fn bind(window: &AppWindow, send: Rc<dyn Fn(Command)>) {
@@ -71,6 +86,18 @@ pub fn bind(window: &AppWindow, send: Rc<dyn Fn(Command)>) {
     });
     let refresh = Rc::clone(&submit);
     window.on_worker_package_refresh(move || refresh(WorkerBrowserCommand::List));
+    let weak = window.as_weak();
+    window.on_worker_model_index(move |id| {
+        weak.upgrade()
+            .and_then(|window| {
+                let models = window.get_worker_package_detail().models;
+                models
+                    .iter()
+                    .position(|model| model.id == id)
+                    .and_then(|index| i32::try_from(index).ok())
+            })
+            .unwrap_or(-1)
+    });
     let inspect = Rc::clone(&submit);
     window.on_worker_package_inspect(move |id, digest| {
         inspect(WorkerBrowserCommand::Plan {
@@ -749,6 +776,8 @@ fn model(entry: UnifiedHubEntry) -> HubModel {
             WorkerImplementation::Rust => HubImplementation::Rust,
         },
         revision: entry.identity.revision.unwrap_or_default().into(),
+        indexed_package: entry.indexed_package.unwrap_or_default().into(),
+        dependency: entry.dependency.unwrap_or_default().into(),
         title: entry.title.into(),
         description: entry.description.into(),
         implementation_label: implementation.into(),

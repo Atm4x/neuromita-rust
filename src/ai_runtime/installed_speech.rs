@@ -55,6 +55,7 @@ pub struct InstalledSpeechEnvironment {
     pub sdk_root: PathBuf,
     pub plugins_directory: PathBuf,
     pub timeout: Duration,
+    python_enabled: bool,
 }
 
 impl InstalledSpeechEnvironment {
@@ -69,7 +70,22 @@ impl InstalledSpeechEnvironment {
             sdk_root,
             plugins_directory,
             timeout: Duration::from_secs(30),
+            python_enabled: true,
         }
+    }
+
+    pub fn native_only(data_directory: PathBuf) -> Self {
+        Self {
+            data_directory,
+            sdk_root: PathBuf::new(),
+            plugins_directory: PathBuf::new(),
+            timeout: Duration::from_secs(30),
+            python_enabled: false,
+        }
+    }
+
+    pub(crate) fn python_enabled(&self) -> bool {
+        self.python_enabled
     }
 
     /// Resolve selected TTS/ASR overlays from the actual executable manifests
@@ -80,6 +96,12 @@ impl InstalledSpeechEnvironment {
         &self,
         speech: &SpeechSettings,
     ) -> Result<PersistedSpeechOverlayInventory, InstalledSpeechError> {
+        if !self.python_enabled {
+            return Ok(PersistedSpeechOverlayInventory {
+                selected: Vec::new(),
+                unresolved_backends: Vec::new(),
+            });
+        }
         let inventory = SpeechModelCatalog::for_desktop(self.data_directory.clone())
             .snapshot()
             .await;
@@ -184,6 +206,9 @@ impl InstalledSpeechEnvironment {
         &self,
         speech: &SpeechSettings,
     ) -> Result<Option<AiApplicationConfig>, InstalledSpeechError> {
+        if !self.python_enabled {
+            return Ok(None);
+        }
         let inventory = SpeechModelCatalog::for_desktop(self.data_directory.clone())
             .snapshot()
             .await;
@@ -195,6 +220,9 @@ impl InstalledSpeechEnvironment {
         speech: &SpeechSettings,
         inventory: &SpeechInventory,
     ) -> Result<Option<AiApplicationConfig>, InstalledSpeechError> {
+        if !self.python_enabled {
+            return Ok(None);
+        }
         let mut selected = Vec::new();
         for service in [AiService::Tts, AiService::Asr] {
             if let Some(selection) = select_speech_model(speech, inventory, service)? {
@@ -716,6 +744,7 @@ mod tests {
             sdk_root: PathBuf::from("/nonexistent"),
             plugins_directory: PathBuf::from("/nonexistent"),
             timeout: Duration::from_secs(5),
+            python_enabled: true,
         };
         let mut settings = SpeechSettings::default();
         settings.asr.recognizer_id = "gigaam".into();
@@ -742,6 +771,7 @@ mod tests {
             sdk_root: PathBuf::from("/nonexistent"),
             plugins_directory: PathBuf::from("/nonexistent"),
             timeout: Duration::from_secs(5),
+            python_enabled: true,
         };
         assert!(
             cfg.prepare(&SpeechSettings::default(), &SpeechInventory::default())

@@ -10,7 +10,7 @@ pub enum WorkerImplementation {
     Rust,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct AiModelIdentity {
     pub model_id: String,
     pub implementation: WorkerImplementation,

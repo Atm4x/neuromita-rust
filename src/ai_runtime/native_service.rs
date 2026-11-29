@@ -124,6 +124,7 @@ pub struct AiHubNativeService {
     download_status: watch::Sender<NativeDownloadStatus>,
     vendor: Arc<VendorReleaseCatalog>,
     settings: Option<Arc<SettingsOwner>>,
+    worker_index: Result<Vec<WorkerPackage>, String>,
 }
 
 pub fn native_download_configured() -> bool {
@@ -208,8 +209,7 @@ impl AiHubNativeService {
             .resolve_worker_package(&request.package_id, &request.archive_sha256)
             .await?;
         let packages = self.worker_package_root();
-        ensure_storage(&packages)?;
-        native_worker_package::model(&packages, &package, request, &self.stop)
+        native_worker_package::installed_model(&packages, &package, request, &self.stop)
             .await
             .map_err(|error| error.to_string())
     }
@@ -536,9 +536,9 @@ impl AiHubNativeService {
 
     pub async fn worker_packages(&self) -> Result<Vec<(WorkerPackage, bool)>, String> {
         let root = self.worker_package_root();
-        Ok(native_worker_package::list(&self.stop)
-            .await
-            .map_err(|error| error.to_string())?
+        Ok(self
+            .worker_index
+            .clone()?
             .into_iter()
             .map(|package| {
                 let present = native_worker_package::installed(&root, &package);
@@ -552,9 +552,8 @@ impl AiHubNativeService {
         package_id: &str,
         archive_sha256: &str,
     ) -> Result<WorkerPackage, String> {
-        native_worker_package::list(&self.stop)
-            .await
-            .map_err(|error| error.to_string())?
+        self.worker_index
+            .clone()?
             .into_iter()
             .find(|p| p.package_id == package_id && p.archive.sha256 == archive_sha256)
             .ok_or_else(|| {
@@ -566,6 +565,32 @@ impl AiHubNativeService {
         self.root.join("AIData/WorkerPackages")
     }
 
+    pub async fn indexed_catalog(
+        &self,
+    ) -> Result<super::native_worker_package::IndexedCatalog, String> {
+        let mut catalog = super::native_worker_package::IndexedCatalog::default();
+        for package in self.worker_index.clone()? {
+            match self
+                .worker_package_plan(&package.package_id, &package.archive.sha256)
+                .await
+            {
+                Ok(plan) => catalog.packages.push(plan),
+                Err(error) => catalog
+                    .issues
+                    .push(super::native_worker_package::CatalogIssue { package, error }),
+            }
+        }
+        let runtime = self.root.join("AIData/WorkerRuntimes");
+        catalog.cuda_ready = native_worker_runtime::cuda_arguments(&runtime).is_ok();
+        catalog.tensorrt_ready = self
+            .settings
+            .as_ref()
+            .and_then(|owner| owner.snapshot_all().ok())
+            .and_then(|snapshot| snapshot.values.tensorrt.0.clone())
+            .is_some_and(|trt| trt.arguments(&runtime).is_ok());
+        Ok(catalog)
+    }
+
     pub async fn worker_package_plan(
         &self,
         package_id: &str,
@@ -575,10 +600,18 @@ impl AiHubNativeService {
             .resolve_worker_package(package_id, archive_sha256)
             .await?;
         let root = self.worker_package_root();
-        ensure_storage(&root)?;
-        let mut plan = native_worker_package::plan(&root, package, &self.stop)
+        let hardware = tokio::task::spawn_blocking(super::system_hardware::SystemHardware::detect)
             .await
             .map_err(|error| error.to_string())?;
+        let mut plan = native_worker_package::catalog_plan(
+            &root,
+            &self.root.join("AIData/WorkerMetadata"),
+            package,
+            &hardware,
+            &self.stop,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
         if let Some(settings) = &self.settings {
             let snapshot = settings.snapshot_all().map_err(|error| error.to_string())?;
             if plan
@@ -603,12 +636,43 @@ impl AiHubNativeService {
                     .collect();
             }
         }
-        if plan.package.has_retained_archive(&root) {
+        if plan.package_verified {
             plan.service_installations = WorkerInstallation::services_for_package(
                 &self.root.join("AIData/WorkerInstallations"),
                 &plan.package,
             )
             .map_err(|error| error.to_string())?;
+            let mut ready = Vec::new();
+            for receipt in std::mem::take(&mut plan.service_installations) {
+                let Some(record) = WorkerInstallation::read(
+                    &self.root.join("AIData/WorkerInstallations"),
+                    &receipt.revision,
+                )
+                .map_err(|error| error.to_string())?
+                else {
+                    continue;
+                };
+                let Ok(model) = native_worker_package::installed_model(
+                    &root,
+                    &record.package,
+                    &record.request,
+                    &self.stop,
+                )
+                .await
+                else {
+                    continue;
+                };
+                let weights = self.root.join("AIData/WorkerModels");
+                if model
+                    .weights
+                    .directory(&weights)
+                    .and_then(|directory| model.weights.verify_installed(&directory))
+                    .is_ok()
+                {
+                    ready.push(receipt);
+                }
+            }
+            plan.service_installations = ready;
         }
         Ok(plan)
     }
@@ -741,6 +805,7 @@ impl AiHubNativeService {
             installation,
             download_status,
             vendor: Arc::new(VendorReleaseCatalog::default()),
+            worker_index: native_worker_package::bundled_index().map_err(|error| error.to_string()),
             settings,
         })
     }

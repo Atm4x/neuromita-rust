@@ -799,6 +799,9 @@ impl SpeechServiceRuntime {
             RuntimeSnapshot::default,
             RunningAiApplication::status_snapshot,
         ));
+        if !self.installed.python_enabled() && key.services().contains(&self.service) {
+            self.failed(&key, "Python model provider is disabled");
+        }
         *self.applied_selection.lock().await = key;
         *self.claims.lock().await = new_claims;
         Ok(())

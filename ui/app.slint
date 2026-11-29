@@ -164,6 +164,7 @@ export component AppWindow inherits Window {
     in property <bool> worker-tensorrt-installed;
     callback worker-package-refresh();
     callback worker-package-inspect(string, string);
+    callback worker-model-index(string) -> int;
     callback worker-package-install(string, string, string);
     callback worker-package-install-cuda();
     callback worker-pick-file() -> string;
@@ -257,6 +258,7 @@ export component AppWindow inherits Window {
                 worker-tensorrt-installed: root.worker-tensorrt-installed;
                 worker-package-refresh => { root.worker-package-refresh(); }
                 worker-package-inspect(id, digest) => { root.worker-package-inspect(id, digest); }
+                worker-model-index(id) => { return root.worker-model-index(id); }
                 worker-package-install(id, digest, backend) => { root.worker-package-install(id, digest, backend); }
                 worker-package-install-cuda => { root.worker-package-install-cuda(); }
                 worker-pick-file => { return root.worker-pick-file(); }

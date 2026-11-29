@@ -21,6 +21,7 @@ export component AiHubPage inherits Rectangle {
     in property <bool> worker-tensorrt-installed;
     callback worker-package-refresh();
     callback worker-package-inspect(string, string);
+    callback worker-model-index(string) -> int;
     callback worker-package-install(string, string, string);
     callback worker-package-install-cuda();
     callback worker-pick-file() -> string;
@@ -153,6 +154,7 @@ export component AiHubPage inherits Rectangle {
             root.confirm-discard = false;
             root.pending-category = "";
             root.settings-open = true;
+            if root.selected-model.indexed-package != "" { root.worker-package-inspect(root.selected-model.indexed-package, root.selected-model.revision); }
         }
     }
     function close-details() {
@@ -611,11 +613,53 @@ export component AiHubPage inherits Rectangle {
                                 }
                             }
                         }
-                        if root.selected-model.category == "tts" || root.selected-model.category == "asr": HubAction {
+                        if root.selected-model.indexed-package == "" && (root.selected-model.category == "tts" || root.selected-model.category == "asr"): HubAction {
                             label: I18n.i18n("ai-hub.use-model", "Использовать выбранную модель");
                             activated => { root.use-model-requested(root.selected-key); }
                         }
-                        if root.selected-model.implementation == HubImplementation.rust: NativeRevisionPanel {
+                        if root.selected-model.dependency == "cuda-runtime": HubAction {
+                            caption: "Установить CUDA Runtime";
+                            enabled: !root.worker-package-busy && !root.native-download-active;
+                            activated => { root.worker-package-install-cuda(); }
+                        }
+                        if root.selected-model.dependency == "tensorrt-rtx": VerticalLayout {
+                            spacing: 8px;
+                            HubAction { caption: "Импортировать TensorRT-RTX и CUDA DLL"; enabled: !root.worker-package-busy;
+                                activated => { let library = root.worker-pick-file(); if library != "" { let runtime = root.worker-pick-file(); if runtime != "" { root.worker-import-tensorrt(library, runtime); } } }
+                            }
+                        }
+                        if root.selected-model.indexed-package != "": WorkerPackagePage {
+                            height: 640px;
+                            embedded: true;
+                            model-filter: root.selected-model.id;
+                            find-model-index(id) => { return root.worker-model-index(id); }
+                            packages: [];
+                            detail: root.worker-package-detail.id == root.selected-model.indexed-package && root.worker-package-detail.digest == root.selected-model.revision ? root.worker-package-detail : {};
+                            busy: root.worker-package-busy;
+                            status: root.worker-package-status;
+                            has-error: root.worker-package-error;
+                            reviewed-model: root.worker-reviewed-model;
+                            weights-summary: root.worker-weights-summary;
+                            downloading: root.native-download-active;
+                            download-status: root.native-download-summary;
+                            session: root.worker-session;
+                            tensorrt-installed: root.worker-tensorrt-installed;
+                            refresh => { root.worker-package-inspect(root.selected-model.indexed-package, root.selected-model.revision); }
+                            open-url(url) => { root.open-url(url); }
+                            inspect(id, digest) => { root.worker-package-inspect(id, digest); }
+                            install(id, digest, backend) => { root.worker-package-install(id, digest, backend); }
+                            install-cuda => { root.worker-package-install-cuda(); }
+                            pick-file => { return root.worker-pick-file(); }
+                            select-artifact(model, argument, clear) => { root.worker-select-artifact(model, argument, clear); }
+                            import-tensorrt(library, runtime) => { root.worker-import-tensorrt(library, runtime); }
+                            preview-weights(id, digest, model) => { root.worker-preview-weights(id, digest, model); }
+                            install-weights(id, digest, model) => { root.worker-install-weights(id, digest, model); }
+                            launch-worker(id, digest, model, backend, luid) => { root.worker-start(id, digest, model, backend, luid); }
+                            save-execution(id, digest, model, backend, luid) => { root.worker-save-execution(id, digest, model, backend, luid); }
+                            select-speech(service, model, revision) => { root.worker-select-speech(service, model, revision); }
+                            stop(session) => { root.worker-stop(session); }
+                        }
+                        if root.selected-model.implementation == HubImplementation.rust && root.selected-model.indexed-package == "" && root.selected-model.dependency == "": NativeRevisionPanel {
                             height: root.native-install-preview.model-id == root.selected-model.id
                                 && root.native-install-preview.manifest-sha256 == root.selected-model.revision ? 716px : 540px;
                             model-filter-id: root.selected-model.id;

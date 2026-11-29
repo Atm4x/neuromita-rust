@@ -998,23 +998,26 @@ impl ApplicationLifecycle {
             )
             .into());
         }
+        let python_ai_enabled = ai_installed_speech
+            .as_ref()
+            .is_none_or(|environment| environment.python_enabled());
         let service_workers = ServiceWorkerRegistry::new();
         let installation = ai_hub_install_root
             .as_ref()
             .map(|root| InstallationOwner::new(root.join("AIData")));
-        let ai_hub_install =
-            ai_hub_install_root
-                .as_ref()
-                .zip(installation.as_ref())
-                .map(|(root, owner)| {
-                    AiHubInstallCoordinator::with_installation_owner(
-                        root.clone(),
-                        Arc::clone(owner),
-                    )
-                });
-        let speech_model_catalog = ai_hub_install_root.as_ref().map(|root| {
-            crate::ai_runtime::speech_catalog::SpeechModelCatalog::for_desktop(root.clone())
-        });
+        let ai_hub_install = ai_hub_install_root
+            .as_ref()
+            .filter(|_| python_ai_enabled)
+            .zip(installation.as_ref())
+            .map(|(root, owner)| {
+                AiHubInstallCoordinator::with_installation_owner(root.clone(), Arc::clone(owner))
+            });
+        let speech_model_catalog = ai_hub_install_root
+            .as_ref()
+            .filter(|_| python_ai_enabled)
+            .map(|root| {
+                crate::ai_runtime::speech_catalog::SpeechModelCatalog::for_desktop(root.clone())
+            });
         let finetune = finetune
             .map(|settings| FineTuneCollector::from_settings(&settings))
             .transpose()?;
@@ -1318,7 +1321,9 @@ impl ApplicationLifecycle {
             .as_ref()
             .map(RunningAiApplication::recovery_handle);
         let speech: Option<Arc<dyn crate::audio::session::SpeechTranscriber>> =
-            if let Some(live) = &live_speech {
+            if !python_ai_enabled {
+                None
+            } else if let Some(live) = &live_speech {
                 Some(Arc::new(LiveSpeechTranscriber(Arc::clone(live))))
             } else {
                 ai_runtime
@@ -1328,12 +1333,16 @@ impl ApplicationLifecycle {
                         Arc::new(recognizer) as Arc<dyn crate::audio::session::SpeechTranscriber>
                     })
             };
-        let voice: Arc<dyn VoiceProvider> = if let Some(live) = &live_speech {
-            Arc::new(LiveSpeechVoice(Arc::clone(live)))
+        let python_voice: Option<Arc<dyn VoiceProvider>> = if !python_ai_enabled {
+            None
+        } else if let Some(live) = &live_speech {
+            Some(Arc::new(LiveSpeechVoice(Arc::clone(live))))
         } else {
             match &ai_runtime {
-                Some(running) if running.has_service(AiService::Tts) => running.voice_provider(),
-                _ => voice,
+                Some(running) if running.has_service(AiService::Tts) => {
+                    Some(running.voice_provider())
+                }
+                _ => Some(voice.clone()),
             }
         };
         let speech: Option<Arc<dyn crate::audio::session::SpeechTranscriber>> =
@@ -1347,8 +1356,9 @@ impl ApplicationLifecycle {
             } else {
                 None
             };
-        let voice: Arc<dyn VoiceProvider> = Arc::new(RoutedSpeechVoice::new(
+        let voice: Arc<dyn VoiceProvider> = Arc::new(RoutedSpeechVoice::with_providers(
             Arc::clone(&settings_owner),
+            python_voice,
             voice,
             ai_hub_native.clone(),
             Arc::clone(&service_workers),
@@ -1498,7 +1508,10 @@ impl ApplicationLifecycle {
             limits.retained_finished.get(),
         );
         let presenter_task = Some(tokio::spawn(runner.run(presenter_stop.clone())));
-        let settings_presenter = Arc::new(SettingsPresenter::new(Arc::clone(&settings_owner)));
+        let settings_presenter = Arc::new(SettingsPresenter::with_python_provider(
+            Arc::clone(&settings_owner),
+            python_ai_enabled,
+        ));
         let settings_stop = CancellationToken::new();
         let settings_task = Some(tokio::spawn(settings.run(settings_stop.clone())));
         let server_stop = CancellationToken::new();

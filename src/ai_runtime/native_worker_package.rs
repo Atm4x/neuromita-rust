@@ -3,6 +3,7 @@
 use std::{
     collections::{BTreeMap, HashSet},
     ffi::OsString,
+    io::Read,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -40,6 +41,14 @@ const TAG: &str = "native-workers-v1.0.0";
 const MAX_PACKAGE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_METADATA_BYTES: u64 = 512 * 1024;
 const INSTALLED_ARCHIVE: &str = "worker-package.zip";
+const BUNDLED_INDEX: &[u8] =
+    include_bytes!("../../resources/native-workers/staged-release-index.json");
+
+pub(super) fn bundled_index() -> Result<Vec<WorkerPackage>, NativeHttpsError> {
+    let mut packages = parse_index(BUNDLED_INDEX)?;
+    packages.retain(|package| package.package_id != "dettato");
+    Ok(packages)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerPackage {
@@ -147,7 +156,7 @@ pub struct WorkerBackend {
     pub hardware_errors: Vec<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerModel {
     pub model_id: String,
     pub display_name: Option<String>,
@@ -205,6 +214,167 @@ struct WorkerManifest {
     name: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerPurpose {
+    Tts,
+    Asr,
+    Embedding,
+    Reranker,
+    Beats,
+    VoiceConversion,
+}
+
+impl WorkerPurpose {
+    pub fn from_declaration(package: &str, service: Option<&str>) -> Option<Self> {
+        match (package, service) {
+            ("f5-tts" | "fish-speech-1.5" | "omnivoice" | "silero-tts", Some("tts") | None) => {
+                Some(Self::Tts)
+            }
+            ("gigaam-v3" | "whisper", Some("asr") | None) => Some(Self::Asr),
+            ("semantic", Some("embedding")) => Some(Self::Embedding),
+            ("semantic", Some("reranker")) => Some(Self::Reranker),
+            ("beat-this", Some("beats") | None) => Some(Self::Beats),
+            ("rvc-v2", Some("voice_conversion")) => Some(Self::VoiceConversion),
+            _ => None,
+        }
+    }
+
+    pub fn category(self) -> &'static str {
+        match self {
+            Self::Tts => "tts",
+            Self::Asr => "asr",
+            Self::Embedding | Self::Reranker => "rag",
+            Self::Beats | Self::VoiceConversion => "else",
+        }
+    }
+
+    pub fn service(self) -> Option<super::AiService> {
+        use super::AiService;
+        match self {
+            Self::Tts => Some(AiService::Tts),
+            Self::Asr => Some(AiService::Asr),
+            Self::Embedding => Some(AiService::Embedding),
+            Self::Reranker => Some(AiService::Reranker),
+            Self::Beats => Some(AiService::Beats),
+            Self::VoiceConversion => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerMetadataOrigin {
+    VerifiedArchive,
+    SuppliedManifest,
+}
+
+struct PackageMetadata {
+    manifest_path: &'static str,
+    manifest_bytes: Vec<u8>,
+    manifest: WorkerManifest,
+    model_plan: Option<Vec<u8>>,
+    origin: WorkerMetadataOrigin,
+}
+
+fn manifest_path(package: &WorkerPackage) -> &'static str {
+    if package.package_id == "rvc-v2" {
+        "worker-manifest.json"
+    } else {
+        "worker-package.json"
+    }
+}
+
+fn read_metadata_file(root: &Path, path: &str) -> Result<Vec<u8>, NativeHttpsError> {
+    if !safe_relative(path) {
+        return Err(NativeHttpsError::Invalid("unsafe metadata path"));
+    }
+    let file = root.join(path);
+    check_path(&file, false)?;
+    let mut bytes = Vec::new();
+    std::fs::File::open(file)?
+        .take(MAX_METADATA_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_METADATA_BYTES {
+        return Err(NativeHttpsError::TooLarge);
+    }
+    Ok(bytes)
+}
+
+async fn read_archive_metadata(
+    archive: &Path,
+    package: &WorkerPackage,
+    stop: &CancellationToken,
+) -> Result<PackageMetadata, NativeHttpsError> {
+    let manifest_path = manifest_path(package);
+    let manifest_bytes =
+        bounded_archive_member(archive, manifest_path, MAX_METADATA_BYTES, stop).await?;
+    let manifest = parse_manifest(&manifest_bytes, package)?;
+    let model_plan = match &manifest.install_plan {
+        Some(path) => Some(bounded_archive_member(archive, path, MAX_METADATA_BYTES, stop).await?),
+        None => None,
+    };
+    Ok(PackageMetadata {
+        manifest_path,
+        manifest_bytes,
+        manifest,
+        model_plan,
+        origin: WorkerMetadataOrigin::VerifiedArchive,
+    })
+}
+
+async fn read_catalog_metadata(
+    root: &Path,
+    metadata_root: &Path,
+    package: &WorkerPackage,
+    stop: &CancellationToken,
+) -> Result<PackageMetadata, NativeHttpsError> {
+    if package.has_retained_archive(root) {
+        let directory = package.installed_dir(root);
+        let archive = directory.join(INSTALLED_ARCHIVE);
+        let expected = NativeFileRef {
+            path: INSTALLED_ARCHIVE.into(),
+            ..package.archive.clone()
+        };
+        tokio::task::spawn_blocking(move || verify_file(&directory, &expected))
+            .await
+            .map_err(|_| NativeHttpsError::InstallerTask)??;
+        return read_archive_metadata(&archive, package, stop).await;
+    }
+    let directory = metadata_root
+        .join(&package.package_id)
+        .join(&package.archive.sha256);
+    let manifest_path = manifest_path(package);
+    let manifest_bytes = read_metadata_file(&directory, manifest_path)?;
+    let manifest = parse_manifest(&manifest_bytes, package)?;
+    let model_plan = manifest
+        .install_plan
+        .as_deref()
+        .map(|path| read_metadata_file(&directory, path))
+        .transpose()?;
+    Ok(PackageMetadata {
+        manifest_path,
+        manifest_bytes,
+        manifest,
+        model_plan,
+        origin: WorkerMetadataOrigin::SuppliedManifest,
+    })
+}
+
+#[derive(Debug, Serialize)]
+pub struct CatalogIssue {
+    pub package: WorkerPackage,
+    pub error: String,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct IndexedCatalog {
+    pub packages: Vec<WorkerPackagePlan>,
+    pub issues: Vec<CatalogIssue>,
+    pub cuda_ready: bool,
+    pub tensorrt_ready: bool,
+}
+
 #[derive(Debug, Serialize)]
 pub struct WorkerPackagePlan {
     pub package: WorkerPackage,
@@ -220,6 +390,8 @@ pub struct WorkerPackagePlan {
     pub backends: Vec<WorkerBackend>,
     pub saved_execution: BTreeMap<String, SavedWorkerExecution>,
     pub service_installations: Vec<super::native_worker_installation::InstalledServiceWorker>,
+    pub metadata_origin: WorkerMetadataOrigin,
+    pub package_verified: bool,
     pub tensorrt: Option<super::native_worker_runtime::TensorRtRuntime>,
 }
 
@@ -270,6 +442,7 @@ fn optional_artifacts(package: &str) -> &'static [&'static str] {
     }
 }
 
+#[allow(dead_code)]
 pub(super) async fn list(stop: &CancellationToken) -> Result<Vec<WorkerPackage>, NativeHttpsError> {
     if !supported() {
         return Ok(Vec::new());
@@ -885,7 +1058,41 @@ pub(super) async fn model(
     stop: &CancellationToken,
 ) -> Result<IndexedWorkerModel, NativeHttpsError> {
     let staged = prepare(root, package, stop).await?;
-    let m = &staged.manifest;
+    project_model(
+        root,
+        package,
+        request,
+        &staged.manifest,
+        staged.model_plan.as_deref(),
+    )
+}
+
+pub(super) async fn installed_model(
+    root: &Path,
+    package: &WorkerPackage,
+    request: &WorkerModelRequest,
+    stop: &CancellationToken,
+) -> Result<IndexedWorkerModel, NativeHttpsError> {
+    if !package.has_retained_archive(root) {
+        return Err(NativeHttpsError::Invalid("worker archive not installed"));
+    }
+    let metadata = read_catalog_metadata(root, root, package, stop).await?;
+    project_model(
+        root,
+        package,
+        request,
+        &metadata.manifest,
+        metadata.model_plan.as_deref(),
+    )
+}
+
+fn project_model(
+    root: &Path,
+    package: &WorkerPackage,
+    request: &WorkerModelRequest,
+    m: &WorkerManifest,
+    model_plan: Option<&[u8]>,
+) -> Result<IndexedWorkerModel, NativeHttpsError> {
     let id = request.model_id.as_str();
     let voice_converter = rvc_model(m);
     let mut entries = m
@@ -908,7 +1115,7 @@ pub(super) async fn model(
         "f5-tts" | "fish-speech-1.5" | "gigaam-v3" | "rvc-v2"
     );
     let optional = optional_artifacts(&package.package_id);
-    let weights = if let Some(raw) = &staged.model_plan {
+    let weights = if let Some(raw) = model_plan {
         let plans: PublishedModelPlans = serde_json::from_slice(raw)?;
         if plans.schema_version != 1 || plans.models.len() > 256 {
             return Err(NativeHttpsError::Invalid(
@@ -1073,25 +1280,14 @@ async fn prepare(
             .await?;
         archive
     };
-    let manifest_path = if package.package_id == "rvc-v2" {
-        "worker-manifest.json"
-    } else {
-        "worker-package.json"
-    };
-    let manifest_bytes =
-        bounded_archive_member(&archive, manifest_path, MAX_METADATA_BYTES, stop).await?;
-    let manifest = parse_manifest(&manifest_bytes, package)?;
-    let model_plan = match &manifest.install_plan {
-        Some(path) => Some(bounded_archive_member(&archive, path, MAX_METADATA_BYTES, stop).await?),
-        None => None,
-    };
+    let metadata = read_archive_metadata(&archive, package, stop).await?;
     Ok(PreparedPackage {
         stage,
         archive,
-        manifest_path,
-        manifest_bytes,
-        manifest,
-        model_plan,
+        manifest_path: metadata.manifest_path,
+        manifest_bytes: metadata.manifest_bytes,
+        manifest: metadata.manifest,
+        model_plan: metadata.model_plan,
     })
 }
 
@@ -1104,24 +1300,92 @@ pub(super) async fn plan(
     let hardware = tokio::task::spawn_blocking(SystemHardware::detect)
         .await
         .map_err(|_| NativeHttpsError::InstallerTask)?;
-    let backends = package_backends(&staged.manifest)?
+    project_plan(
+        package,
+        staged.manifest,
+        staged.model_plan,
+        WorkerMetadataOrigin::VerifiedArchive,
+        &hardware,
+    )
+}
+
+pub(super) async fn catalog_plan(
+    root: &Path,
+    metadata_root: &Path,
+    package: WorkerPackage,
+    hardware: &SystemHardware,
+    stop: &CancellationToken,
+) -> Result<WorkerPackagePlan, NativeHttpsError> {
+    let metadata = read_catalog_metadata(root, metadata_root, &package, stop).await?;
+    let mut plan = project_plan(
+        package,
+        metadata.manifest,
+        metadata.model_plan,
+        metadata.origin,
+        hardware,
+    )?;
+    if plan.metadata_origin == WorkerMetadataOrigin::VerifiedArchive {
+        let directory = plan.package.installed_dir(root);
+        let files = std::iter::once(&plan.executable)
+            .chain(&plan.bundled_runtime)
+            .cloned()
+            .collect::<Vec<_>>();
+        plan.package_verified = tokio::task::spawn_blocking(move || {
+            files
+                .iter()
+                .all(|file| verify_file(&directory, file).is_ok())
+        })
+        .await
+        .map_err(|_| NativeHttpsError::InstallerTask)?;
+    }
+    Ok(plan)
+}
+
+fn project_plan(
+    package: WorkerPackage,
+    manifest: WorkerManifest,
+    model_plan: Option<Vec<u8>>,
+    origin: WorkerMetadataOrigin,
+    hardware: &SystemHardware,
+) -> Result<WorkerPackagePlan, NativeHttpsError> {
+    let backends = package_backends(&manifest)?
         .into_iter()
         .map(|backend| {
             backend_view(
                 &package.package_id,
                 backend,
-                &staged.manifest.backend_arguments,
-                &hardware,
+                &manifest.backend_arguments,
+                hardware,
             )
         })
         .collect();
-    let parsed = staged
-        .model_plan
+    let parsed = model_plan
         .as_deref()
         .map(serde_json::from_slice)
         .transpose()?;
-    let m = staged.manifest;
+    let m = manifest;
     let voice_converter = rvc_model(&m);
+    let mut ids = HashSet::new();
+    for model in m
+        .models
+        .iter()
+        .filter_map(|entry| match entry {
+            ModelEntry::Model(model) => Some(model),
+            _ => None,
+        })
+        .chain(voice_converter.as_ref())
+    {
+        if model.model_id.is_empty()
+            || model.model_id.len() > 128
+            || !ids.insert(&model.model_id)
+            || WorkerPurpose::from_declaration(&package.package_id, model.service.as_deref())
+                .is_none()
+        {
+            return Err(NativeHttpsError::Invalid(
+                "invalid or ambiguous worker model declaration",
+            ));
+        }
+    }
     Ok(WorkerPackagePlan {
         url: asset_url(TAG, &package.archive.path),
         package,
@@ -1147,6 +1411,8 @@ pub(super) async fn plan(
         backends,
         saved_execution: BTreeMap::new(),
         service_installations: Vec::new(),
+        metadata_origin: origin,
+        package_verified: false,
         tensorrt: None,
     })
 }

@@ -142,6 +142,12 @@ impl NativeHubApi {
         self.owner.download_operation(id).await
     }
 
+    pub async fn indexed_catalog(
+        &self,
+    ) -> Result<crate::ai_runtime::native_worker_package::IndexedCatalog, String> {
+        self.owner.indexed_catalog().await
+    }
+
     pub async fn worker_packages(
         &self,
     ) -> Result<

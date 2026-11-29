@@ -1,0 +1,87 @@
+{
+  "schema_version": 2,
+  "os": "windows",
+  "arch": "x86_64",
+  "packages": [
+    {
+      "package_id": "beat-this",
+      "package_version": "1.0.1",
+      "source_revision": "d74153c6808411493e9bd4982737bc0333d44c8d",
+      "path": "beat-this_v1.0.1_win_x86_64.zip",
+      "size_bytes": 4387287,
+      "sha256": "33c5479dbf1f499463b7981869774e051080897d71f02d008015730684bfb576"
+    },
+    {
+      "package_id": "dettato",
+      "package_version": "1.0.1",
+      "source_revision": "d74153c6808411493e9bd4982737bc0333d44c8d",
+      "path": "dettato_v1.0.1_win_x86_64.zip",
+      "size_bytes": 40164903,
+      "sha256": "540bf4f323e2cb97cfd0ea8169a85263e60e07b5d99599de6764ee12cd5388b0"
+    },
+    {
+      "package_id": "f5-tts",
+      "package_version": "1.0.1",
+      "source_revision": "d74153c6808411493e9bd4982737bc0333d44c8d",
+      "path": "f5-tts_v1.0.1_win_x86_64.zip",
+      "size_bytes": 43375799,
+      "sha256": "5da70865871cb2d70136c74d42e0db77e1a8ddd85947c3483b9db8aaec9cadb9"
+    },
+    {
+      "package_id": "fish-speech-1.5",
+      "package_version": "1.0.2",
+      "source_revision": "d74153c6808411493e9bd4982737bc0333d44c8d",
+      "path": "fish-speech-1.5_v1.0.2_win_x86_64.zip",
+      "size_bytes": 33684491,
+      "sha256": "b9ac4f64ce0b46b9fb09990e5ba90e4ecc0f12c000ee3cca21460ee32b89acc1"
+    },
+    {
+      "package_id": "gigaam-v3",
+      "package_version": "1.0.1",
+      "source_revision": "d74153c6808411493e9bd4982737bc0333d44c8d",
+      "path": "gigaam-v3_v1.0.1_win_x86_64.zip",
+      "size_bytes": 37985794,
+      "sha256": "9f0f54f283ce3b5c5a7b155058b889a7250362eda5cfda9fef4d42366774af7b"
+    },
+    {
+      "package_id": "omnivoice",
+      "package_version": "1.1.1",
+      "source_revision": "d74153c6808411493e9bd4982737bc0333d44c8d",
+      "path": "omnivoice_v1.1.1_win_x86_64.zip",
+      "size_bytes": 39701590,
+      "sha256": "11505ad694166e4c4e481131d48a4f31a81b7ac3c181fdbd3d973ae59f5c0ad3"
+    },
+    {
+      "package_id": "rvc-v2",
+      "package_version": "1.0.1",
+      "source_revision": "d74153c6808411493e9bd4982737bc0333d44c8d",
+      "path": "rvc-v2_v1.0.1_win_x86_64.zip",
+      "size_bytes": 38738860,
+      "sha256": "88eb1527bcd951698f25003c3a47134bcbf55be969e3253e62cd00eb9e9d12a9"
+    },
+    {
+      "package_id": "semantic",
+      "package_version": "1.1.1",
+      "source_revision": "d74153c6808411493e9bd4982737bc0333d44c8d",
+      "path": "semantic_v1.1.1_win_x86_64.zip",
+      "size_bytes": 38829241,
+      "sha256": "f0f69435369fa0eb0c5566f30b4bca75dec82694411d4e232c956a5e6c55f330"
+    },
+    {
+      "package_id": "silero-tts",
+      "package_version": "1.0.1",
+      "source_revision": "d74153c6808411493e9bd4982737bc0333d44c8d",
+      "path": "silero-tts_v1.0.1_win_x86_64.zip",
+      "size_bytes": 4010361,
+      "sha256": "312fd7f19c70c5aeffd36ef0413889ac82c20aea3b53b1d3521cc7ac7576db8e"
+    },
+    {
+      "package_id": "whisper",
+      "package_version": "1.1.1",
+      "source_revision": "d74153c6808411493e9bd4982737bc0333d44c8d",
+      "path": "whisper_v1.1.1_win_x86_64.zip",
+      "size_bytes": 37892669,
+      "sha256": "bc87c22fcf3205335c1c7f0eb9c29172a1264fd1716816e94d047312b5a47153"
+    }
+  ]
+}

@@ -730,11 +730,15 @@ impl PresenterProbe {
                 Ok(record)
             }
             PresenterRead::SpeechInventory {} => {
-                let catalog = self
-                    .speech_catalog
-                    .as_ref()
-                    .ok_or("speech inventory is unavailable without an owned data root")?;
-                let inventory = catalog.snapshot().await;
+                let inventory = match self.speech_catalog.as_ref() {
+                    Some(catalog) => catalog.snapshot().await,
+                    None if self.native.is_some() => Default::default(),
+                    None => {
+                        return Err(
+                            "speech inventory is unavailable without an owned data root".into()
+                        );
+                    }
+                };
                 let options = |records: Vec<
                     crate::ai_runtime::speech_catalog::SpeechModelOption,
                 >| {
@@ -784,7 +788,12 @@ impl PresenterProbe {
                     .into_iter()
                     .map(|(package, present)| json!({"package":package,"present":present}))
                     .collect::<Vec<_>>();
-                Ok(json!({"schema_version":1,"packages":packages}))
+                let indexed = native.indexed_catalog().await?;
+                let catalog =
+                    super::ai_hub_catalog::UnifiedHubCatalog::default().include_indexed(&indexed);
+                Ok(
+                    json!({"schema_version":1,"packages":packages,"catalog":catalog,"metadata_issues":indexed.issues}),
+                )
             }
             PresenterRead::NativeCudaRuntime {} => {
                 let native = self

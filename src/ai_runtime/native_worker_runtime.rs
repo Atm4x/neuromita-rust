@@ -297,7 +297,7 @@ pub(super) fn plan(root: &Path) -> CudaRuntimePlan {
         version: VERSION,
         revision: REVISION,
         supported: supported(),
-        published: check_path(&root.join(DIRECTORY), true).is_ok(),
+        published: cuda_arguments(root).is_ok(),
         system_driver_required: true,
         archives: COMPONENTS
             .iter()

@@ -55,6 +55,8 @@ export struct WorkerPackageDetail {
 }
 
 export component WorkerPackagePage inherits Rectangle {
+    in property <bool> embedded: false;
+    in property <string> model-filter;
     in property <[WorkerPackageItem]> packages;
     in property <WorkerPackageDetail> detail;
     in property <bool> busy;
@@ -76,6 +78,7 @@ export component WorkerPackagePage inherits Rectangle {
     private property <string> tensorrt-cuda-path;
     private property <WorkerBackendItem> backend: root.selected-backend >= 0
         && root.selected-backend < root.detail.backends.length ? root.detail.backends[root.selected-backend] : {};
+    callback find-model-index(string) -> int;
     callback close();
     callback refresh();
     callback open-url(string);
@@ -107,11 +110,13 @@ export component WorkerPackagePage inherits Rectangle {
         }
     }
 
-    changed detail => {
-        root.execution-index = 0;
-        root.select-model(0);
+    function reset-model() {
+        root.execution-index = root.model-filter == "" ? 0 : root.find-model-index(root.model-filter);
+        root.select-model(root.execution-index);
         root.opened-model-files = "";
     }
+    changed detail => { root.reset-model(); }
+    changed model-filter => { root.reset-model(); }
 
     VerticalLayout {
         padding: 24px;
@@ -119,8 +124,8 @@ export component WorkerPackagePage inherits Rectangle {
         HorizontalLayout {
             height: 46px;
             spacing: 12px;
-            HubAction { caption: "Назад"; compact: true; activated => { root.close(); } }
-            Label { text: "Windows-воркеры"; font-size: 22px; font-weight: 800; horizontal-stretch: 1; }
+            if !root.embedded: HubAction { caption: "Назад"; compact: true; activated => { root.close(); } }
+            Label { text: root.embedded ? "Исполнение и установка" : "Windows-воркеры"; font-size: 22px; font-weight: 800; horizontal-stretch: 1; }
             HubAction { caption: "Обновить"; compact: true; enabled: !root.busy; activated => { root.refresh(); } }
         }
         if root.busy || root.status != "": Label {
@@ -168,7 +173,7 @@ export component WorkerPackagePage inherits Rectangle {
                         Label { text: root.detail.id; font-size: 16px; font-weight: 700; horizontal-stretch: 1; }
                         HubAction { caption: "ZIP релиза"; compact: true; activated => { root.open-url(root.detail.url); } }
                     }
-                    if root.detail.models.length > 1: ComboBox {
+                    if root.model-filter == "" && root.detail.models.length > 1: ComboBox {
                         model: root.detail.model-titles;
                         current-index <=> root.execution-index;
                         enabled: !root.busy;
@@ -269,6 +274,7 @@ export component WorkerPackagePage inherits Rectangle {
                         }
                     }
                     for model in root.detail.models: VerticalLayout {
+                        visible: root.model-filter == "" || model.id == root.model-filter;
                         min-height: 32px;
                         spacing: 6px;
                         HorizontalLayout {

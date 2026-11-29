@@ -425,20 +425,34 @@ pub(crate) struct RoutedSpeechVoice {
     pub settings: Arc<SettingsOwner>,
     registry: Arc<ServiceWorkerRegistry>,
     implementations: HashMap<WorkerImplementation, Arc<dyn TtsWorker>>,
+    nonlocal: Arc<dyn VoiceProvider>,
 }
 
 impl RoutedSpeechVoice {
+    #[cfg(test)]
     pub fn new(
         settings: Arc<SettingsOwner>,
         python: Arc<dyn VoiceProvider>,
         native: Option<Arc<AiHubNativeService>>,
         registry: Arc<ServiceWorkerRegistry>,
     ) -> Self {
+        Self::with_providers(settings, Some(python.clone()), python, native, registry)
+    }
+
+    pub fn with_providers(
+        settings: Arc<SettingsOwner>,
+        python: Option<Arc<dyn VoiceProvider>>,
+        nonlocal: Arc<dyn VoiceProvider>,
+        native: Option<Arc<AiHubNativeService>>,
+        registry: Arc<ServiceWorkerRegistry>,
+    ) -> Self {
         let mut implementations: HashMap<WorkerImplementation, Arc<dyn TtsWorker>> = HashMap::new();
-        implementations.insert(
-            WorkerImplementation::Python,
-            Arc::new(PythonTtsWorker(python)),
-        );
+        if let Some(python) = python {
+            implementations.insert(
+                WorkerImplementation::Python,
+                Arc::new(PythonTtsWorker(python)),
+            );
+        }
         if let Some(owner) = native {
             implementations.insert(WorkerImplementation::Rust, Arc::new(RustTtsWorker(owner)));
         }
@@ -446,6 +460,7 @@ impl RoutedSpeechVoice {
             settings,
             registry,
             implementations,
+            nonlocal,
         }
     }
 
@@ -473,53 +488,40 @@ impl VoiceProvider for RoutedSpeechVoice {
                 .snapshot_all()
                 .map_err(|error| VoiceError::Generation(error.to_string()))?;
             let speech = &saved.values.speech;
+            if speech.tts.backend != TtsBackend::Local {
+                let audio = self.nonlocal.synthesize(text, options).await?;
+                self.ensure_selection_unchanged(speech)?;
+                return Ok(audio);
+            }
             let selected = speech
                 .model_for(super::AiService::Tts)
-                .unwrap_or_else(|| SpeechModelReference::python(speech.tts.local_model_id.clone()));
-            let implementation = if speech.tts.backend == TtsBackend::Local {
-                selected.implementation
-            } else {
-                WorkerImplementation::Python
-            };
+                .ok_or(VoiceError::Unavailable)?;
             let worker = self
                 .implementations
-                .get(&implementation)
+                .get(&selected.implementation)
                 .ok_or(VoiceError::Unavailable)?;
-
-            let audio = if speech.tts.backend == TtsBackend::Local {
-                let binding = self
-                    .registry
-                    .connect(
-                        ServiceModel {
-                            service: super::AiService::Tts,
-                            model: selected.clone().into(),
-                        },
-                        Arc::clone(worker),
-                    )
-                    .map_err(|_| VoiceError::Unavailable)?;
-                let call = binding.begin().await.map_err(|_| VoiceError::Unavailable)?;
-                let audio = call
-                    .dispatch(call.backend().synthesize(
-                        &selected,
-                        speech,
-                        call.permit(),
-                        text,
-                        options,
-                    ))
-                    .await
-                    .map_err(|_| VoiceError::Unavailable)??;
-                self.ensure_selection_unchanged(speech)?;
-                audio
-            } else {
-                // Telegram/API are existing non-local voice transports, not
-                // active model-backed service workers. Preserve their behavior.
-                let permit = self.registry.inference_permit(super::AiService::Tts).await;
-                let audio = worker
-                    .synthesize(&selected, speech, &permit, text, options)
-                    .await?;
-                self.ensure_selection_unchanged(speech)?;
-                audio
-            };
+            let binding = self
+                .registry
+                .connect(
+                    ServiceModel {
+                        service: super::AiService::Tts,
+                        model: selected.clone().into(),
+                    },
+                    Arc::clone(worker),
+                )
+                .map_err(|_| VoiceError::Unavailable)?;
+            let call = binding.begin().await.map_err(|_| VoiceError::Unavailable)?;
+            let audio = call
+                .dispatch(call.backend().synthesize(
+                    &selected,
+                    speech,
+                    call.permit(),
+                    text,
+                    options,
+                ))
+                .await
+                .map_err(|_| VoiceError::Unavailable)??;
+            self.ensure_selection_unchanged(speech)?;
             Ok(audio)
         })
     }

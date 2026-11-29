@@ -101,6 +101,7 @@ pub struct VoiceSettingsPresenter {
 
 pub struct TtsSettingsPresenter {
     owner: Arc<SettingsOwner>,
+    python_enabled: bool,
     pub model: BoundProperty<Option<SpeechModelReference>>,
     pub preferences: BoundProperty<TtsPreferences>,
     pub model_options: BoundProperty<BTreeMap<String, serde_json::Value>>,
@@ -113,7 +114,22 @@ pub struct AsrSettingsPresenter {
 }
 
 impl TtsSettingsPresenter {
+    pub fn save_preferences(&self, mut value: TtsPreferences) -> Result<(), SettingsError> {
+        self.owner
+            .edit_checked::<SpeechSettings>(|settings| {
+                value
+                    .local_model_id
+                    .clone_from(&settings.tts.local_model_id);
+                settings.tts = value;
+                Ok(())
+            })
+            .map(|_| ())
+    }
+
     pub fn save_python_preferences(&self, value: TtsPreferences) -> Result<(), SettingsError> {
+        if !self.python_enabled {
+            return self.save_preferences(value);
+        }
         self.owner
             .edit_checked::<SpeechSettings>(|settings| {
                 if settings.tts.local_model_id != value.local_model_id {
@@ -378,6 +394,10 @@ impl SettingsPresenter {
     }
 
     pub(crate) fn new(owner: Arc<SettingsOwner>) -> Self {
+        Self::with_python_provider(owner, true)
+    }
+
+    pub(crate) fn with_python_provider(owner: Arc<SettingsOwner>, python_enabled: bool) -> Self {
         Self {
             owner: Arc::clone(&owner),
             onboarding: OnboardingSettingsPresenter {
@@ -485,10 +505,21 @@ impl SettingsPresenter {
             characters: CharactersSettingsPresenter::new(Arc::clone(&owner)),
             tts: TtsSettingsPresenter {
                 owner: Arc::clone(&owner),
+                python_enabled,
                 model: BoundProperty::new(
                     Arc::clone(&owner),
                     |settings| settings.speech.model_for(crate::ai_runtime::AiService::Tts),
-                    |owner, model| {
+                    move |owner, model: Option<SpeechModelReference>| {
+                        if !python_enabled
+                            && model.as_ref().is_some_and(|model| {
+                                model.implementation
+                                    == crate::settings::WorkerImplementation::Python
+                            })
+                        {
+                            return Err(SettingsError::Validation(
+                                "Python model provider is disabled".into(),
+                            ));
+                        }
                         owner
                             .edit_checked::<SpeechSettings>(|settings| {
                                 settings.select_model(crate::ai_runtime::AiService::Tts, model)
@@ -519,7 +550,17 @@ impl SettingsPresenter {
                 model: BoundProperty::new(
                     Arc::clone(&owner),
                     |settings| settings.speech.model_for(crate::ai_runtime::AiService::Asr),
-                    |owner, model| {
+                    move |owner, model: Option<SpeechModelReference>| {
+                        if !python_enabled
+                            && model.as_ref().is_some_and(|model| {
+                                model.implementation
+                                    == crate::settings::WorkerImplementation::Python
+                            })
+                        {
+                            return Err(SettingsError::Validation(
+                                "Python model provider is disabled".into(),
+                            ));
+                        }
                         owner
                             .edit_checked::<SpeechSettings>(|settings| {
                                 settings.select_model(crate::ai_runtime::AiService::Asr, model)

@@ -23,7 +23,8 @@ impl SpeechHubCategory {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum SpeechHubResourceState {
     Discovered,
     PackageOnly,
@@ -154,16 +155,18 @@ fn entry(category: SpeechHubCategory, option: &SpeechModelOption) -> SpeechHubEn
 
 /// Service-scoped, implementation-aware read model. The display name and the
 /// model id are never sufficient to resolve a user operation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct UnifiedHubEntry {
     pub service: String,
     pub identity: crate::ai_runtime::model_identity::AiModelIdentity,
     pub title: String,
     pub description: String,
     pub state: SpeechHubResourceState,
+    pub indexed_package: Option<String>,
+    pub dependency: Option<String>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct UnifiedHubCatalog {
     pub entries: Vec<UnifiedHubEntry>,
     pub category_counts: [i32; 5],
@@ -171,6 +174,96 @@ pub struct UnifiedHubCatalog {
 }
 
 impl UnifiedHubCatalog {
+    pub fn include_indexed(
+        mut self,
+        indexed: &crate::ai_runtime::native_worker_package::IndexedCatalog,
+    ) -> Self {
+        use crate::ai_runtime::{
+            model_identity::{AiModelIdentity, WorkerImplementation},
+            native_worker_package::WorkerPurpose,
+        };
+        for plan in &indexed.packages {
+            for model in &plan.models {
+                let Some(purpose) = WorkerPurpose::from_declaration(
+                    &plan.package.package_id,
+                    model.service.as_deref(),
+                ) else {
+                    continue;
+                };
+                let weights_ready = plan
+                    .service_installations
+                    .iter()
+                    .any(|receipt| receipt.model_id == model.model_id);
+                self.entries.push(UnifiedHubEntry {
+                    service: purpose.category().into(),
+                    identity: AiModelIdentity {
+                        model_id: model.model_id.clone(),
+                        implementation: WorkerImplementation::Rust,
+                        revision: Some(plan.package.archive.sha256.clone()),
+                    },
+                    title: model
+                        .display_name
+                        .clone()
+                        .unwrap_or_else(|| model.model_id.clone()),
+                    description: format!(
+                        "{} · {} · {}",
+                        plan.package.package_id,
+                        plan.package.package_version,
+                        if weights_ready {
+                            "Файлы проверены"
+                        } else if plan.package_verified {
+                            "Пакет проверен"
+                        } else {
+                            "Доступна установка"
+                        }
+                    ),
+                    state: if weights_ready {
+                        SpeechHubResourceState::PackageAndAssets
+                    } else if plan.package_verified {
+                        SpeechHubResourceState::PackageOnly
+                    } else {
+                        SpeechHubResourceState::Discovered
+                    },
+                    indexed_package: Some(plan.package.package_id.clone()),
+                    dependency: None,
+                });
+            }
+        }
+        for (id, title, ready) in [
+            ("cuda-runtime", "CUDA Runtime", indexed.cuda_ready),
+            ("tensorrt-rtx", "TensorRT-RTX", indexed.tensorrt_ready),
+        ] {
+            self.entries.push(UnifiedHubEntry {
+                service: "core".into(),
+                identity: AiModelIdentity {
+                    model_id: id.into(),
+                    implementation: WorkerImplementation::Rust,
+                    revision: None,
+                },
+                title: title.into(),
+                description: "Общая зависимость нативных моделей".into(),
+                state: if ready {
+                    SpeechHubResourceState::PackageAndAssets
+                } else {
+                    SpeechHubResourceState::Discovered
+                },
+                indexed_package: None,
+                dependency: Some(id.into()),
+            });
+        }
+        self.discovery_error_count += indexed.issues.len();
+        self.category_counts = ["tts", "asr", "core", "rag", "else"].map(|category| {
+            i32::try_from(
+                self.entries
+                    .iter()
+                    .filter(|entry| entry.service == category)
+                    .count(),
+            )
+            .unwrap_or(i32::MAX)
+        });
+        self
+    }
+
     /// A signed release with no installed manifest has no trusted service
     /// metadata; keep it in Else until an installed manifest can be read.
     pub fn project(
@@ -195,6 +288,8 @@ impl UnifiedHubCatalog {
                 title: entry.title,
                 description: entry.description,
                 state: entry.state,
+                indexed_package: None,
+                dependency: None,
             })
             .collect::<Vec<_>>();
         for release in releases {
@@ -242,6 +337,8 @@ impl UnifiedHubCatalog {
                             release.publisher_id
                         )
                     },
+                    indexed_package: None,
+                    dependency: None,
                     state: if release.installed {
                         SpeechHubResourceState::PackageOnly
                     } else {

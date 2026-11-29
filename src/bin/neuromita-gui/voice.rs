@@ -364,7 +364,7 @@ pub fn render(window: &AppWindow, speech: &neuromita::settings::SpeechSettings) 
     } else {
         ui.set_local_status("Модель не выбрана".into());
     }
-    ui.set_local_model(local.unwrap_or_else(|| settings.local_model_id.clone().into()));
+    ui.set_local_model(local.unwrap_or_default());
     ui.set_local_language(settings.local_language.clone().into());
     ui.set_local_auto_load(settings.local_auto_load);
     ui.set_local_lazy_init(settings.local_lazy_init);
@@ -407,6 +407,7 @@ pub fn inventory(window: &AppWindow, models: &SpeechInventory) {
         models
             .tts
             .iter()
+            .filter(|entry| entry.package_detected && entry.verified_assets)
             .map(|entry| {
                 format!(
                     "{} · {} ({})",
@@ -425,7 +426,13 @@ pub fn inventory(window: &AppWindow, models: &SpeechInventory) {
             .iter()
             .find(|entry| entry.id == chosen)
             .map(|entry| entry.installation_label().to_owned())
-            .unwrap_or_else(|| "Модель не выбрана".into())
+            .unwrap_or_else(|| {
+                if ui.get_local_models().row_count() == 0 {
+                    "Нет установленных моделей. Установите модель в AI Hub.".into()
+                } else {
+                    "Модель не выбрана".into()
+                }
+            })
             .into(),
     );
     ui.set_local_languages(ModelRc::new(VecModel::from(vec![

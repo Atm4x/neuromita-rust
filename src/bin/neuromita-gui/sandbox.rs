@@ -719,6 +719,7 @@ fn apply_with_catalog(
             operation_id: operation_id.into(),
         }),
         Update::NativeModels(snapshot) => super::ai_hub::native_models(window, *snapshot),
+        Update::IndexedCatalog(catalog) => super::ai_hub::indexed_catalog(window, hub, *catalog),
         Update::WorkerBrowser(result) => super::ai_hub::worker_browser(window, result),
         Update::NativeReleaseCatalog(releases, overview) => {
             super::ai_hub::native_release_catalog(window, hub, releases, overview)

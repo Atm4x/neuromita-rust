@@ -54,7 +54,7 @@ pub async fn start(
     }
     .map_err(|e| e.to_string())?
     .with_installed_speech_runtime(
-        crate::ai_runtime::installed_speech::InstalledSpeechEnvironment::for_desktop(
+        crate::ai_runtime::installed_speech::InstalledSpeechEnvironment::native_only(
             directory.to_path_buf(),
         ),
     )

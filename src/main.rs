@@ -393,11 +393,13 @@ async fn run(logging: &neuromita::diagnostics::DiagnosticBootstrap) -> Result<()
         } else {
             std::env::current_dir()?.join(&options.data_dir)
         };
-        config = config.with_installed_speech_runtime(
-            neuromita::ai_runtime::installed_speech::InstalledSpeechEnvironment::for_desktop(
-                directory,
-            ),
-        );
+        config = config
+            .with_installed_speech_runtime(
+                neuromita::ai_runtime::installed_speech::InstalledSpeechEnvironment::native_only(
+                    directory.clone(),
+                ),
+            )
+            .with_ai_hub_install_root(directory);
     }
     let app = ApplicationLifecycle::start(config).await?;
     if let Some(warning) = app.speech_startup_warning() {

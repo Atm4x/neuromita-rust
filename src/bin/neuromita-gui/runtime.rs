@@ -11,7 +11,7 @@ use neuromita::{
         native_worker_weights::{WorkerModelRequest, WorkerWeightsPlan},
         native_workflow::NativeWorkflowSnapshot,
         runtime_status::RuntimeSnapshot,
-        speech_catalog::{SpeechInventory, SpeechModelCatalog},
+        speech_catalog::SpeechInventory,
     },
     app::ApplicationLifecycle,
     audio::{
@@ -382,6 +382,7 @@ pub enum Update {
     NativeModels(Box<NativeWorkflowSnapshot>),
     WorkerBrowser(Result<WorkerBrowserUpdate, String>),
     NativeReleaseCatalog(Vec<NativeAuthorizedRelease>, NativeRevisionOverview),
+    IndexedCatalog(Box<neuromita::ai_runtime::native_worker_package::IndexedCatalog>),
     NativeError(String),
     NativeRuntimeCleaned(Result<usize, String>),
     NativeInstallPlan(Result<neuromita::ai_runtime::native_https::NativeInstallPlan, String>),
@@ -569,7 +570,6 @@ async fn run(
 ) {
     tracing::debug!(directory = %directory.display(), "desktop runtime thread started");
     publish(Update::Connecting);
-    let catalog = SpeechModelCatalog::for_desktop(directory.clone());
     let telegram_voice = Arc::new(DynamicTelegramVoice::default());
     let telegram_admin = Arc::new(TelegramAdmin::new(
         directory.clone(),
@@ -606,7 +606,7 @@ async fn run(
         }
     };
     publish(Update::SpeechInventory(
-        Box::new(catalog.snapshot().await),
+        Box::new(SpeechInventory::default()),
         devices,
     ));
     if let Some(problem) = app.speech_startup_warning() {
@@ -616,7 +616,7 @@ async fn run(
     publish(Update::CharacterCatalog(
         app.presenter().characters.catalog(),
     ));
-    if let Err(error) = observe(&app, &directory, &catalog, &mut receive, &stop, &publish).await {
+    if let Err(error) = observe(&app, &directory, &mut receive, &stop, &publish).await {
         publish(Update::Error(error));
     }
     if let Err(error) = app.shutdown().await {
@@ -659,6 +659,10 @@ pub fn native_download_configured() -> bool {
 }
 
 async fn publish_native_release_catalog(native: &NativeHubApi, publish: &impl Fn(Update)) {
+    match native.indexed_catalog().await {
+        Ok(catalog) => publish(Update::IndexedCatalog(Box::new(catalog))),
+        Err(error) => publish(Update::NativeError(error)),
+    }
     let overview = match native.snapshot().await {
         Ok(snapshot) => snapshot.inventory,
         Err(error) => {
@@ -717,7 +721,6 @@ fn remote_message(phase: &str) -> &'static str {
 async fn observe(
     app: &ApplicationLifecycle,
     directory: &std::path::Path,
-    catalog: &SpeechModelCatalog,
     receive: &mut mpsc::Receiver<Command>,
     stop: &CancellationToken,
     publish: &impl Fn(Update),
@@ -769,12 +772,11 @@ async fn observe(
     let mut runtime_status = administration.ai_runtime.observe();
     let mut speech_status = administration.speech.observe();
     let mut microphone_test = administration.audio_input.observe_test();
-    let install_owner = administration
-        .ai_install
-        .as_ref()
-        .ok_or("desktop has no AI Hub install Presenter")?;
-    let mut install_updates = install_owner.observe();
-    publish_ai_install(&install_owner.status(), publish);
+    let install_owner = administration.ai_install.as_ref();
+    let mut install_updates = install_owner.map(|owner| owner.observe());
+    if let Some(owner) = install_owner {
+        publish_ai_install(&owner.status(), publish);
+    }
     let mut draft_updates = administration.speech_chat.observe();
     publish(Update::SpeechDraft(
         draft_updates.borrow_and_update().clone(),
@@ -1167,11 +1169,19 @@ async fn observe(
                 },
                 Some(Command::RefreshHardware) => publish(hardware_snapshot().await),
                 Some(Command::PreviewAiHubInstall { category, id, token }) => {
-                    install_owner.preview(category, id, token).await;
+                    if let Some(owner) = install_owner {
+                        owner.preview(category, id, token).await;
+                    } else {
+                        publish(Update::AdminError("Python model provider is disabled".into()));
+                    }
                     refresh_views = false;
                 },
                 Some(Command::ConfirmAiHubInstall { category, id, token }) => {
-                    if let Err(error) = install_owner.confirm(category.clone(), id.clone(), token).await {
+                    let result = match install_owner {
+                        Some(owner) => owner.confirm(category.clone(), id.clone(), token).await,
+                        None => Err("Python model provider is disabled".into()),
+                    };
+                    if let Err(error) = result {
                         publish(Update::AiHubInstallPreview {
                             category, id, token, summary: String::new(), error: error.into(),
                             stage: "failed".into(), can_install: false, operation_id: String::new(),
@@ -1180,7 +1190,9 @@ async fn observe(
                     refresh_views = false;
                 },
                 Some(Command::RefreshSpeechInventory) => {
-                    install_owner.invalidate().await;
+                    if let Some(owner) = install_owner {
+                        owner.invalidate().await;
+                    }
 
                     let devices = match administration.audio_input.devices().await {
                         Ok(devices) => devices,
@@ -1189,7 +1201,7 @@ async fn observe(
                             Vec::new()
                         }
                     };
-                    publish(Update::SpeechInventory(Box::new(catalog.snapshot().await), devices));
+                    publish(Update::SpeechInventory(Box::new(SpeechInventory::default()), devices));
                 },
                 Some(Command::RefreshReleases) => { if let Err(error) = administration.releases.refresh() { publish(Update::ReleaseError(error.to_string())); } },
                 None => return Ok(()),
@@ -1418,9 +1430,16 @@ async fn observe(
             result = recall_results.recv() => {
                 if let Some(result) = result { publish(result); }
             },
-            changed = install_updates.changed() => {
+            changed = async {
+                match install_updates.as_mut() {
+                    Some(updates) => updates.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => {
                 changed.map_err(|_| "AI Hub install observer closed")?;
-                publish_ai_install(&install_updates.borrow_and_update().clone(), publish);
+                if let Some(updates) = install_updates.as_mut() {
+                    publish_ai_install(&updates.borrow_and_update().clone(), publish);
+                }
                 refresh_views = false;
             },
             changed = remote_updates.changed() => {
@@ -1494,7 +1513,9 @@ async fn observe(
                     Ok(WorkerBrowserUpdate::Plan(plan)) if plan.backends.iter().any(|backend| backend.backend == NativeBackend::Trt) => worker_selection.tensorrt.clone_from(&plan.tensorrt),
                     _ => {}
                 }
+                let changed = matches!(&result, Ok(WorkerBrowserUpdate::Installed { .. } | WorkerBrowserUpdate::CudaInstalled(_) | WorkerBrowserUpdate::TensorRtInstalled(..) | WorkerBrowserUpdate::ExecutionSaved(..)));
                 publish(Update::WorkerBrowser(result));
+                if changed { publish_native_release_catalog(native_owner, publish).await; }
                 refresh_views = false;
             },
             changed = native_download_updates.changed() => {
