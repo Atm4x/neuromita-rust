@@ -1,0 +1,141 @@
+//! Resident voice conversion. The service owns the process; a voice set supplies its data.
+use std::sync::Arc;
+
+use serde_json::json;
+
+use super::{
+    model_identity::{AiModelIdentity, WorkerImplementation},
+    native_model::NativePhase,
+    native_service::AiHubNativeService,
+    native_speech::valid_wav,
+    native_worker_package::IndexedWorkerSession,
+    service_workers::WorkerClaim,
+    voice_set::ResolvedRvcVoice,
+};
+use crate::{
+    settings::{InstalledWorkerReference, WorkerExecutionPreference},
+    voice::{AudioArtifact, AudioFormat, VoiceError, VoiceFuture},
+};
+
+#[derive(Clone)]
+pub(super) struct TtsExtensionContext {
+    pub model: InstalledWorkerReference,
+    pub voice: ResolvedRvcVoice,
+}
+
+pub(super) trait Wav2WavTtsExtension: Send + Sync {
+    fn infer<'a>(
+        &'a self,
+        input: AudioArtifact,
+        context: &'a TtsExtensionContext,
+    ) -> VoiceFuture<'a>;
+}
+
+pub(super) struct RvcTtsExtension(pub Arc<AiHubNativeService>);
+impl Wav2WavTtsExtension for RvcTtsExtension {
+    fn infer<'a>(
+        &'a self,
+        input: AudioArtifact,
+        context: &'a TtsExtensionContext,
+    ) -> VoiceFuture<'a> {
+        let owner = self.0.clone();
+        let context = context.clone();
+        // Retain ownership of the complete IPC exchange even if the caller drops its future.
+        Box::pin(async move {
+            tokio::spawn(async move { owner.convert_rvc(input, context).await })
+                .await
+                .map_err(|error| VoiceError::Generation(error.to_string()))?
+                .map_err(VoiceError::Generation)
+        })
+    }
+}
+
+pub(super) struct RvcSession {
+    worker: IndexedWorkerSession,
+    model: InstalledWorkerReference,
+    execution: WorkerExecutionPreference,
+    voice: ResolvedRvcVoice,
+    _claim: WorkerClaim,
+}
+
+impl RvcSession {
+    pub fn new(
+        worker: IndexedWorkerSession,
+        model: InstalledWorkerReference,
+        execution: WorkerExecutionPreference,
+        voice: ResolvedRvcVoice,
+        claim: WorkerClaim,
+    ) -> Self {
+        Self {
+            worker,
+            model,
+            execution,
+            voice,
+            _claim: claim,
+        }
+    }
+
+    pub fn matches(
+        &self,
+        model: &InstalledWorkerReference,
+        execution: WorkerExecutionPreference,
+    ) -> bool {
+        &self.model == model && self.execution == execution
+    }
+
+    pub fn identity(&self) -> AiModelIdentity {
+        AiModelIdentity {
+            model_id: self.model.model_id.clone(),
+            implementation: WorkerImplementation::Rust,
+            revision: Some(self.model.revision.clone()),
+        }
+    }
+
+    pub fn poll_ready(&mut self) -> bool {
+        self.worker.poll_liveness().phase == NativePhase::Ready
+    }
+
+    pub async fn convert(
+        &mut self,
+        input: AudioArtifact,
+        voice: ResolvedRvcVoice,
+    ) -> Result<AudioArtifact, String> {
+        if input.format != AudioFormat::Wave
+            || !input.bytes.get(24..28).is_some_and(|rate| {
+                valid_wav(&input.bytes, u32::from_le_bytes(rate.try_into().unwrap()))
+            })
+        {
+            return Err("RVC requires bounded PCM16 WAV".into());
+        }
+        if self.voice != voice {
+            self.worker.set_rvc_voice(&voice).await?;
+            self.voice = voice;
+        }
+        let result = self
+            .worker
+            .infer_wav(json!({}), "input", &input.bytes)
+            .await?;
+        if result["sample_rate_hz"] != 40_000 {
+            return Err("Invalid RVC sample rate".into());
+        }
+        let wav = self.worker.read_output(&result["output"])?;
+        if !valid_wav(&wav, 40_000)
+            || wav[22..24] != [1, 0]
+            || result["output_samples"].as_u64() != Some(((wav.len() - 44) / 2) as u64)
+        {
+            return Err("Invalid RVC output WAV or sample count".into());
+        }
+        Ok(AudioArtifact {
+            format: AudioFormat::Wave,
+            bytes: wav.into(),
+        })
+    }
+
+    pub async fn abort(self) -> Result<(), String> {
+        self.worker.abort().await
+    }
+
+    pub async fn stop(self) -> Result<(), String> {
+        self.worker.stop().await.map_err(|error| error.to_string())
+    }
+}

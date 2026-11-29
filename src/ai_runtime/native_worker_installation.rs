@@ -60,6 +60,11 @@ impl InstalledServiceWorker {
                 .is_some_and(|selection| {
                     self.matches(&selection.model.model_id, &selection.model.revision)
                 }),
+            AiService::VoiceConversion => settings
+                .speech
+                .rvc_model
+                .as_ref()
+                .is_some_and(|selection| self.matches(&selection.model_id, &selection.revision)),
             AiService::Beats => false,
         }
     }

@@ -317,9 +317,12 @@ impl ServerHandler for NeuroMita {
                     ("type".into(),json!("object")),("additionalProperties".into(),json!(false)),
                     ("required".into(),json!(["action"])),
                     ("properties".into(),json!({
-                        "action":{"type":"string","enum":["select_model","save_tts","save_asr","save_character_voice"]},
+                        "action":{"type":"string","enum":["select_model","save_tts","save_asr","save_character_voice","select_voice_set","select_rvc","set_voice_conversion"]},
                         "service":{"type":"string","enum":["tts","asr"]},
                         "model":{"type":["object","null"],"description":"Exact official Rust receipt; null clears selection","additionalProperties":false,"required":["model_id","implementation","revision"],"properties":{"model_id":{"type":"string"},"implementation":{"const":"rust"},"revision":{"type":"string","pattern":"^[0-9a-f]{64}$"}}},
+                        "selection":{"type":["object","null"],"additionalProperties":false,"required":["id","revision"],"properties":{"id":{"type":"string"},"revision":{"type":"string"}}},
+                        "rvc_model":{"type":["object","null"],"additionalProperties":false,"required":["model_id","revision"],"properties":{"model_id":{"type":"string"},"revision":{"type":"string"}}},
+                        "enabled":{"type":"boolean"},
                         "preferences":{"type":"object","description":"Complete TtsPreferences or AsrPreferences from presenter_settings_read; all fields required"},
                         "language":{"type":"string","maxLength":32},
                         "character":{"type":"string","description":"Canonical character ID; omitted for default voice"},
@@ -1697,6 +1700,27 @@ fn command_for_tool(name: &str, mut args: Map<String, Value>) -> Result<Value, E
                         }
                     }
                     payload["model"] = model;
+                }
+                "select_voice_set" | "select_rvc" => {
+                    let (input, output) = if action == "select_voice_set" {
+                        ("selection", "selection")
+                    } else {
+                        ("rvc_model", "model")
+                    };
+                    payload[output] = args
+                        .remove(input)
+                        .filter(|v| v.is_null() || v.is_object())
+                        .ok_or_else(|| {
+                            ErrorData::invalid_params("missing or invalid exact selection", None)
+                        })?;
+                }
+                "set_voice_conversion" => {
+                    payload["enabled"] = args
+                        .remove("enabled")
+                        .filter(Value::is_boolean)
+                        .ok_or_else(|| {
+                            ErrorData::invalid_params("enabled must be boolean", None)
+                        })?;
                 }
                 "save_tts" | "save_asr" => {
                     let preferences = args

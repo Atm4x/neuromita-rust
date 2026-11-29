@@ -41,6 +41,19 @@ pub struct NativeHubApi {
 }
 
 impl NativeHubApi {
+    pub(crate) async fn validate_rvc_selection(
+        &self,
+        model: &crate::settings::InstalledWorkerReference,
+    ) -> Result<(), String> {
+        self.owner.validate_rvc_selection(model).await
+    }
+    pub(crate) async fn validate_voice_set(
+        &self,
+        selection: &crate::ai_runtime::voice_set::VoiceSetReference,
+    ) -> Result<(), String> {
+        self.owner.validate_voice_set(selection).await
+    }
+
     pub(crate) async fn validate_speech_selection(
         &self,
         service: crate::ai_runtime::AiService,

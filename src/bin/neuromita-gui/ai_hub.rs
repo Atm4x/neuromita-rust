@@ -286,6 +286,15 @@ pub fn bind(window: &AppWindow, send: Rc<dyn Fn(Command)>) {
         let service = match service.as_str() {
             "tts" => AiService::Tts,
             "asr" => AiService::Asr,
+            "voice_conversion" => {
+                choose_worker(Command::SelectRvcModel(
+                    neuromita::settings::InstalledWorkerReference {
+                        model_id: model.into(),
+                        revision: revision.into(),
+                    },
+                ));
+                return;
+            }
             "embedding" | "reranker" => {
                 let Some(window) = weak
                     .upgrade()
@@ -497,6 +506,7 @@ fn worker_installations(
                     AiService::Asr => "asr",
                     AiService::Embedding => "embedding",
                     AiService::Reranker => "reranker",
+                    AiService::VoiceConversion => "voice_conversion",
                     _ => return None,
                 };
                 let readiness = plan.receipt_readiness(model, receipt);

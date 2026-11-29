@@ -181,6 +181,12 @@ impl SpeechModelReference {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpeechSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_set: Option<crate::ai_runtime::voice_set::VoiceSetReference>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rvc_model: Option<super::InstalledWorkerReference>,
+    #[serde(default)]
+    pub tts_voice_conversion: bool,
     pub tts: TtsPreferences,
     pub asr: AsrPreferences,
     pub tts_model_options: BTreeMap<String, serde_json::Value>,
@@ -230,6 +236,16 @@ impl SpeechSettings {
 
 impl SpeechSettings {
     pub fn validate(&self) -> Result<(), SettingsError> {
+        if self.voice_set.as_ref().is_some_and(|set| !set.valid())
+            || self
+                .rvc_model
+                .as_ref()
+                .is_some_and(|model| !model.validate())
+        {
+            return Err(SettingsError::Validation(
+                "invalid voice set or voice conversion selection".into(),
+            ));
+        }
         for (model, id) in [
             (&self.tts_model, &self.tts.local_model_id),
             (&self.asr_model, &self.asr.recognizer_id),

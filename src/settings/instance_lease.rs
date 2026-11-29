@@ -15,6 +15,12 @@ pub(crate) struct SettingsInstanceLease {
     root: PathBuf,
 }
 
+impl Drop for SettingsInstanceLease {
+    fn drop(&mut self) {
+        let _ = self._file.unlock();
+    }
+}
+
 impl SettingsInstanceLease {
     pub(crate) fn acquire(root: &Path) -> io::Result<Self> {
         if !root.is_absolute() {

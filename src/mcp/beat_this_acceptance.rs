@@ -219,32 +219,24 @@ async fn wait_for_service_model(app: &ApplicationLifecycle, model: &str, deadlin
     .expect("saved selection must launch in the normal speech runtime");
 }
 
-fn fixture_voice_profile(
-    root: &std::path::Path,
-    model_id: &str,
-    revision: &str,
-    wav: &[u8],
-    transcript: &str,
-    settings: Value,
-) {
-    let directory = root.join("AIData/VoiceProfiles/worker-check");
-    std::fs::create_dir_all(&directory).unwrap();
-    let artifact = |file: &str, bytes: &[u8]| {
-        std::fs::write(directory.join(file), bytes).unwrap();
-        let sha256: String = ring::digest::digest(&ring::digest::SHA256, bytes)
+fn fixture_voice_set(root: &std::path::Path, wav: &[u8], transcript: &str) -> Value {
+    let hash = |bytes: &[u8]| {
+        ring::digest::digest(&ring::digest::SHA256, bytes)
             .as_ref()
             .iter()
             .map(|byte| format!("{byte:02x}"))
-            .collect();
-        json!({"relative_path":file,"sha256":sha256})
+            .collect::<String>()
     };
-    let profile = json!({"id":"worker-check","plugin_id":model_id,"model_revision":revision,
-        "settings":settings,"reference_audio":artifact("voice.wav",wav),"reference_text":artifact("voice.txt",transcript.as_bytes())});
-    std::fs::write(
-        directory.join("voice.json"),
-        serde_json::to_vec(&profile).unwrap(),
-    )
-    .unwrap();
+    let artifact = |path: &str, bytes: &[u8]| json!({"path":path,"size_bytes":bytes.len(),"sha256":hash(bytes)});
+    let manifest = json!({"schema_version":1,"id":"worker-check","version":"1.0.0","name":"Worker check","locale":"ru","authors":["Test"],"license":"test","characters":[{"character":"Crazy","short_reference":{"audio":artifact("voice.wav",wav),"transcript":artifact("voice.txt",transcript.as_bytes())},"long_reference":null,"rvc_v2":null}]});
+    let bytes = serde_json::to_vec(&manifest).unwrap();
+    let revision = hash(&bytes);
+    let directory = root.join("AIData/VoiceSets/worker-check").join(&revision);
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(directory.join("voice.wav"), wav).unwrap();
+    std::fs::write(directory.join("voice.txt"), transcript).unwrap();
+    std::fs::write(directory.join("manifest.json"), bytes).unwrap();
+    json!({"id":"worker-check","revision":revision})
 }
 
 async fn package_plan(mcp: &mut McpClient, id: &str) -> Value {
@@ -629,14 +621,16 @@ async fn indexed_local_f5_worker_through_mcp() {
         let receipt = &saved["snapshot"]["plan"]["service_installations"][0];
         assert_eq!(receipt["model_id"], model);
         let revision = receipt["revision"].as_str().unwrap();
-        fixture_voice_profile(
+        let selection = fixture_voice_set(
             &root,
-            model,
-            revision,
             include_bytes!("../../assets/eval/ru-01.wav"),
             "Он сказал, что создал дверной звонок, работающий от Wi-Fi.",
-            json!({"steps":4,"seed":42}),
         );
+        mcp.call(
+            "presenter_speech_settings",
+            json!({"action":"select_voice_set","selection":selection}),
+        )
+        .await;
         let mut tts = app.presenter().settings.tts.preferences.get();
         tts.enabled = true;
         tts.local_auto_load = true;
@@ -658,7 +652,7 @@ async fn indexed_local_f5_worker_through_mcp() {
             24_000
         );
         println!(
-            "F5-TTS: Core selected the saved TensorRT revision and synthesized through the exact voice profile"
+            "F5-TTS: Core selected the saved TensorRT revision and synthesized through the exact voice set"
         );
     }
     app.shutdown().await.unwrap();
@@ -967,16 +961,12 @@ async fn indexed_worker_weights_install_and_start_through_mcp() {
             .await;
             wait_for_service_model(&app, model, Duration::from_secs(90)).await;
             if service == "tts" {
-                let audio = native
-                    .probe_routed_tts("Hello, world!", "en_0")
-                    .await
-                    .unwrap();
                 assert!(
-                    audio.bytes[44..]
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .any(|sample| i16::from_le_bytes(*sample).unsigned_abs() > 100)
+                    native
+                        .probe_routed_tts("Hello, world!", "en_0")
+                        .await
+                        .is_err(),
+                    "Silero must not bypass missing VoiceSet/RVC"
                 );
             } else {
                 let transcript = native

@@ -6,9 +6,7 @@ use super::{
     view::{AppWindow, LocalModelChoice, SettingsUi, VoiceUi},
 };
 use neuromita::{
-    ai_runtime::{
-        AiService, runtime_status::RuntimeSnapshot, speech_catalog::REMOTE_TTS_TEMPLATES,
-    },
+    ai_runtime::{AiService, runtime_status::RuntimeSnapshot},
     character::character_catalog,
     remote_voice::{RemoteVoiceConfig, RemoteVoicePreset},
     settings::{TtsBackend, TtsPreferences},
@@ -144,6 +142,25 @@ pub fn bind(window: &AppWindow, dispatch: Rc<dyn Fn(Command)>) {
             ));
         }
     });
+    let weak = window.as_weak();
+    let send = dispatch.clone();
+    ui.on_select_voice_set(move |choice| {
+        if let Some(window) = weak.upgrade() {
+            let ui = window.global::<VoiceUi>();
+            if ui.get_voice_sets().iter().any(|current| {
+                current.model_id == choice.model_id && current.revision == choice.revision
+            }) {
+                send(Command::SelectVoiceSet(
+                    neuromita::ai_runtime::voice_set::VoiceSetReference {
+                        id: choice.model_id.into(),
+                        revision: choice.revision.into(),
+                    },
+                ));
+            }
+        }
+    });
+    let send = dispatch.clone();
+    ui.on_set_voice_conversion(move |enabled| send(Command::SetVoiceConversion(enabled)));
     let weak = window.as_weak();
     let send = dispatch.clone();
     ui.on_persist(move || {
@@ -372,6 +389,24 @@ pub fn render(window: &AppWindow, speech: &neuromita::settings::SpeechSettings) 
             .into(),
     );
     reconcile_local_choice(&ui);
+    ui.set_selected_set_id(
+        speech
+            .voice_set
+            .as_ref()
+            .map(|set| set.id.as_str())
+            .unwrap_or_default()
+            .into(),
+    );
+    ui.set_selected_set_revision(
+        speech
+            .voice_set
+            .as_ref()
+            .map(|set| set.revision.as_str())
+            .unwrap_or_default()
+            .into(),
+    );
+    ui.set_voice_conversion(speech.tts_voice_conversion);
+    reconcile_voice_set(&ui);
     ui.set_local_language(settings.local_language.clone().into());
     ui.set_local_auto_load(settings.local_auto_load);
     ui.set_local_lazy_init(settings.local_lazy_init);
@@ -457,6 +492,19 @@ pub fn installed_choices(
     ))
 }
 
+fn reconcile_voice_set(ui: &VoiceUi) {
+    ui.set_voice_set_label(
+        ui.get_voice_sets()
+            .iter()
+            .find(|choice| {
+                choice.model_id == ui.get_selected_set_id()
+                    && choice.revision == ui.get_selected_set_revision()
+            })
+            .map(|choice| choice.label)
+            .unwrap_or_default(),
+    );
+}
+
 pub fn indexed_inventory(
     window: &AppWindow,
     catalog: &neuromita::ai_runtime::native_worker_package::IndexedCatalog,
@@ -464,6 +512,18 @@ pub fn indexed_inventory(
     let ui = window.global::<VoiceUi>();
     let choices = installed_choices(catalog, AiService::Tts);
     ui.set_local_choices(choices);
+    ui.set_voice_sets(ModelRc::new(VecModel::from(
+        catalog
+            .voice_sets
+            .iter()
+            .map(|set| LocalModelChoice {
+                label: format!("{} · {} · {}", set.name, set.locale, set.version).into(),
+                model_id: set.identity.id.as_str().into(),
+                revision: set.identity.revision.as_str().into(),
+            })
+            .collect::<Vec<_>>(),
+    )));
+    reconcile_voice_set(&ui);
     reconcile_local_choice(&ui);
 }
 
@@ -546,8 +606,7 @@ pub fn render_remote(window: &AppWindow, config: &RemoteVoiceConfig) {
     ui.set_api_model(preset.model.clone().into());
     ui.set_api_speed(i32::from(preset.speed_percent));
     ui.set_api_models(ModelRc::new(VecModel::from(
-        REMOTE_TTS_TEMPLATES[0]
-            .models
+        neuromita::remote_voice::MODEL_IDS
             .iter()
             .copied()
             .map(Into::into)

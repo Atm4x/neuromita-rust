@@ -22,7 +22,7 @@ use crate::{
 
 const ENDPOINT: &str = "https://api.fish.audio/v1/tts";
 const MAX_PCM: usize = 64 * 1024 * 1024 - 44;
-const MODEL_IDS: &[&str] = &["s2.1-pro-free", "s1", "s2-pro", "s2.1-pro"];
+pub const MODEL_IDS: &[&str] = &["s2.1-pro-free", "s1", "s2-pro", "s2.1-pro"];
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]

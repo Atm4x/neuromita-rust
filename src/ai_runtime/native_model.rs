@@ -289,7 +289,12 @@ impl VendorWorkerContract {
             Self::Whisper => "asr_contract_version",
             Self::Semantic => "semantic_contract_version",
             Self::GigaAm => "gigaam_contract_version",
-            Self::Rvc => return capabilities["rvc_capability"]["kind"] == "voice_conversion",
+            Self::Rvc => {
+                let capability = &capabilities["rvc_capability"];
+                return capability["kind"] == "voice_conversion"
+                    && capability["hot_voice_switch"] == true
+                    && capability["output_sample_rate_hz"] == 40_000;
+            }
         };
         capabilities.get(field).and_then(Value::as_u64) == Some(1)
     }
@@ -610,6 +615,63 @@ impl NativeModelProcess {
             self.phase = NativePhase::Ready;
         }
         Ok(self.snapshot())
+    }
+
+    pub(super) async fn silero_source_speaker(
+        &mut self,
+    ) -> Result<(String, u32), NativeModelError> {
+        if !self.silero() || self.phase != NativePhase::Ready {
+            return Err(NativeModelError::Phase);
+        }
+        let result = self.request("status", json!({})).await?;
+        let speakers = result["speaker_names"]
+            .as_array()
+            .ok_or(NativeModelError::Protocol)?;
+        let speaker = speakers
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|speaker| {
+                !speaker.is_empty() && speaker.len() <= 128 && !speaker.contains('\0')
+            })
+            .min_by_key(|speaker| (*speaker != "default", *speaker))
+            .ok_or(NativeModelError::Protocol)?;
+        let rate = result["sample_rates"]
+            .as_array()
+            .ok_or(NativeModelError::Protocol)?
+            .iter()
+            .filter_map(Value::as_u64)
+            .filter(|rate| matches!(rate, 8000 | 16000 | 24000 | 48000))
+            .max()
+            .ok_or(NativeModelError::Protocol)?;
+        Ok((speaker.to_owned(), rate as u32))
+    }
+
+    pub(super) async fn set_rvc_voice(
+        &mut self,
+        voice: &Path,
+        index: Option<&Path>,
+    ) -> Result<(), NativeModelError> {
+        if !matches!(self.vendor_contract, Some(VendorWorkerContract::Rvc))
+            || self.phase != NativePhase::Ready
+        {
+            return Err(NativeModelError::Phase);
+        }
+        let voice = voice.canonicalize()?;
+        let index = index.map(Path::canonicalize).transpose()?;
+        let payload = json!({"voice":voice,"index":index});
+        let result = self.request("set_voice", payload.clone()).await?;
+        if result["loaded"] != true
+            || result["warm"] != false
+            || result["voice"] != payload["voice"]
+            || result["index"] != payload["index"]
+        {
+            self.invalidate(NativeFailure::Protocol).await;
+            return Err(NativeModelError::Protocol);
+        }
+        self.phase = NativePhase::Loaded;
+        self.warmup().await?;
+        self.refresh().await?;
+        Ok(())
     }
 
     pub async fn infer(&mut self, payload: Value) -> Result<Value, NativeModelError> {

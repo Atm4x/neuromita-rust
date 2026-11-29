@@ -113,6 +113,15 @@ pub(crate) enum PresenterAction {
         service: AiService,
         model: Option<SpeechModelReference>,
     },
+    SpeechSelectVoiceSet {
+        selection: Option<crate::ai_runtime::voice_set::VoiceSetReference>,
+    },
+    SpeechSelectRvc {
+        model: Option<crate::settings::InstalledWorkerReference>,
+    },
+    SpeechSetVoiceConversion {
+        enabled: bool,
+    },
     SpeechSaveTts {
         preferences: TtsPreferences,
     },
@@ -700,6 +709,28 @@ impl PresenterProbe {
                     .await?;
                 json!({"action":"speech_select_model","service":service,
                     "model":model,"settings_revision":self.settings.snapshot().map_err(|e|e.to_string())?.revision})
+            }
+            SpeechSelectVoiceSet { selection } => {
+                self.settings
+                    .select_voice_set(
+                        self.native.as_ref().ok_or("Native AI Hub unavailable")?,
+                        selection.clone(),
+                    )
+                    .await?;
+                json!({"action":"speech_select_voice_set","selection":selection})
+            }
+            SpeechSelectRvc { model } => {
+                self.settings
+                    .select_rvc_model(
+                        self.native.as_ref().ok_or("Native AI Hub unavailable")?,
+                        model.clone(),
+                    )
+                    .await?;
+                json!({"action":"speech_select_rvc","model":model})
+            }
+            SpeechSetVoiceConversion { enabled } => {
+                self.settings.set_tts_voice_conversion(enabled)?;
+                json!({"action":"speech_set_voice_conversion","enabled":enabled})
             }
             SpeechSaveTts { mut preferences } => {
                 let current = self.settings.tts.preferences.get();

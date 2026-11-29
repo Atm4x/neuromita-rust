@@ -57,6 +57,9 @@ pub enum Command {
         neuromita::ai_runtime::AiService,
         neuromita::settings::SpeechModelReference,
     ),
+    SelectRvcModel(neuromita::settings::InstalledWorkerReference),
+    SelectVoiceSet(neuromita::ai_runtime::voice_set::VoiceSetReference),
+    SetVoiceConversion(bool),
     SelectKnowledgeModel(
         neuromita::ai_runtime::AiService,
         neuromita::settings::InstalledWorkerReference,
@@ -714,6 +717,9 @@ async fn observe(
         (
             values.speech.tts_model.clone(),
             values.speech.asr_model.clone(),
+            values.speech.voice_set.clone(),
+            values.speech.rvc_model.clone(),
+            values.speech.tts_voice_conversion,
             values.native_knowledge.clone(),
             values.native_workers.clone(),
             values.tensorrt.clone(),
@@ -903,6 +909,16 @@ async fn observe(
                     let result = administration.settings.select_speech_model(Some(native_owner), service, Some(model)).await;
                     match result { Ok(()) => publish(Update::AdminSaved), Err(error) => publish(Update::AdminError(error.to_string())) }
                     publish_indexed_catalog(native_owner, publish).await;
+                },
+                Some(Command::SelectRvcModel(model)) => {
+                    match administration.settings.select_rvc_model(native_owner, Some(model)).await { Ok(()) => publish(Update::AdminSaved), Err(error) => publish(Update::AdminError(error)) }
+                    publish_indexed_catalog(native_owner, publish).await;
+                },
+                Some(Command::SelectVoiceSet(selection)) => {
+                    match administration.settings.select_voice_set(native_owner, Some(selection)).await { Ok(()) => publish(Update::AdminSaved), Err(error) => publish(Update::AdminError(error)) }
+                },
+                Some(Command::SetVoiceConversion(enabled)) => {
+                    match administration.settings.set_tts_voice_conversion(enabled) { Ok(()) => publish(Update::AdminSaved), Err(error) => publish(Update::AdminError(error)) }
                 },
                 Some(Command::SelectKnowledgeModel(service, model)) => {
                     if worker_browser.is_empty() {

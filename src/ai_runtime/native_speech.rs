@@ -345,6 +345,10 @@ impl TtsWorker for RustTtsWorker {
                         voice,
                         language: &speech.tts.local_language,
                         volume_percent: options.volume.get(),
+                        character: options.character,
+                        voice_set: speech.voice_set.as_ref(),
+                        rvc_model: speech.rvc_model.as_ref(),
+                        voice_conversion: speech.tts_voice_conversion,
                     },
                 )
                 .await
@@ -409,6 +413,9 @@ impl RoutedSpeechVoice {
             != speech.model_for(super::AiService::Tts)
             || current.values.speech.tts != speech.tts
             || current.values.speech.tts_model_options != speech.tts_model_options
+            || current.values.speech.voice_set != speech.voice_set
+            || current.values.speech.rvc_model != speech.rvc_model
+            || current.values.speech.tts_voice_conversion != speech.tts_voice_conversion
         {
             return Err(VoiceError::Unavailable);
         }

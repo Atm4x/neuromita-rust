@@ -358,6 +358,48 @@ pub struct SettingsPresenter {
     pub characters: CharactersSettingsPresenter,
 }
 impl SettingsPresenter {
+    pub async fn select_voice_set(
+        &self,
+        native: &super::NativeHubApi,
+        selection: Option<crate::ai_runtime::voice_set::VoiceSetReference>,
+    ) -> Result<(), String> {
+        if let Some(selection) = &selection {
+            native.validate_voice_set(selection).await?;
+        }
+        self.owner
+            .edit_checked::<SpeechSettings>(|speech| {
+                speech.voice_set = selection;
+                Ok(())
+            })
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    pub async fn select_rvc_model(
+        &self,
+        native: &super::NativeHubApi,
+        model: Option<crate::settings::InstalledWorkerReference>,
+    ) -> Result<(), String> {
+        if let Some(model) = &model {
+            native.validate_rvc_selection(model).await?;
+        }
+        self.owner
+            .edit_checked::<SpeechSettings>(|speech| {
+                speech.rvc_model = model;
+                Ok(())
+            })
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    pub fn set_tts_voice_conversion(&self, enabled: bool) -> Result<(), String> {
+        self.owner
+            .edit_checked::<SpeechSettings>(|speech| {
+                speech.tts_voice_conversion = enabled;
+                Ok(())
+            })
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
     pub async fn select_speech_model(
         &self,
         native: Option<&super::NativeHubApi>,

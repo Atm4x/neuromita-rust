@@ -257,7 +257,7 @@ impl WorkerPurpose {
             Self::Embedding => Some(AiService::Embedding),
             Self::Reranker => Some(AiService::Reranker),
             Self::Beats => Some(AiService::Beats),
-            Self::VoiceConversion => None,
+            Self::VoiceConversion => Some(AiService::VoiceConversion),
         }
     }
 }
@@ -378,6 +378,8 @@ pub struct CatalogIssue {
 
 #[derive(Debug, Default, Serialize)]
 pub struct IndexedCatalog {
+    pub voice_sets: Vec<super::voice_set::VoiceSetSummary>,
+    pub voice_set_issues: Vec<String>,
     pub packages: Vec<WorkerPackagePlan>,
     pub issues: Vec<CatalogIssue>,
     pub cuda_ready: bool,
@@ -436,6 +438,7 @@ impl WorkerPackagePlan {
                     | super::AiService::Asr
                     | super::AiService::Embedding
                     | super::AiService::Reranker
+                    | super::AiService::VoiceConversion
             )
         )
     }
@@ -592,7 +595,6 @@ impl WorkerPackagePlan {
 
 fn optional_artifacts(package: &str) -> &'static [&'static str] {
     match package {
-        "rvc-v2" => &["--index"],
         "gigaam-v3" => &["--config"],
         _ => &[],
     }
@@ -921,6 +923,30 @@ impl IndexedWorkerSession {
         self.process.snapshot()
     }
 
+    pub(super) async fn silero_source_speaker(&mut self) -> Result<(String, u32), String> {
+        self.process
+            .silero_source_speaker()
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    pub(super) async fn abort(self) -> Result<(), String> {
+        self.process
+            .terminate()
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    pub(super) async fn set_rvc_voice(
+        &mut self,
+        voice: &super::voice_set::ResolvedRvcVoice,
+    ) -> Result<(), String> {
+        self.process
+            .set_rvc_voice(&voice.checkpoint(), voice.index().as_deref())
+            .await
+            .map_err(|error| error.to_string())
+    }
+
     pub(super) fn poll_liveness(&mut self) -> NativeModelSnapshot {
         self.process.poll_liveness()
     }
@@ -1060,8 +1086,12 @@ pub(super) async fn launch_model(
     weights_root: &Path,
     runtime_root: &Path,
     session_root: &Path,
+    initial_rvc_voice: Option<&super::voice_set::ResolvedRvcVoice>,
 ) -> Result<(IndexedWorkerSession, NativeModelSnapshot), String> {
     let package = request.package_id.as_str();
+    if (package == "rvc-v2") != initial_rvc_voice.is_some() {
+        return Err("RVC requires a resolved character voice from the selected voice set".into());
+    }
     if !model.backends.contains(&backend) {
         return Err("Worker package does not support the selected backend".into());
     }
@@ -1090,6 +1120,15 @@ pub(super) async fn launch_model(
     for file in &model.weights.downloads {
         args.push(file.argument.clone().into());
         args.push(weights_dir.join(&file.file.path).into_os_string());
+    }
+    if let Some(voice) = initial_rvc_voice {
+        args.extend([
+            OsString::from("--voice"),
+            voice.checkpoint().into_os_string(),
+        ]);
+        if let Some(index) = voice.index() {
+            args.extend([OsString::from("--index"), index.into_os_string()]);
+        }
     }
     let dirs = DownloadStage::new(session_root, "ipc").map_err(|e| e.to_string())?;
     if matches!(
@@ -1415,7 +1454,7 @@ fn rvc_model(manifest: &WorkerManifest) -> Option<WorkerModel> {
         artifact_arguments: manifest
             .required_launch_arguments
             .iter()
-            .filter(|flag| matches!(flag.as_str(), "--voice" | "--hubert" | "--rmvpe"))
+            .filter(|flag| matches!(flag.as_str(), "--hubert" | "--rmvpe"))
             .cloned()
             .collect(),
         external_files: Vec::new(),

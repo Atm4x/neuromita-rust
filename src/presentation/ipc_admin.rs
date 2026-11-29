@@ -1188,7 +1188,7 @@ impl PresenterProbe {
                         json!({"enabled":v.speech.tts.enabled,"backend":v.speech.tts.backend,
                         "local_model_id":v.speech.tts.local_model_id,"local_language":v.speech.tts.local_language,
                         "local_auto_load":v.speech.tts.local_auto_load,"api_model":v.speech.tts.api_model,
-                        "preferences":v.speech.tts,
+                        "preferences":v.speech.tts,"voice_set":v.speech.voice_set,"rvc_model":v.speech.rvc_model,"tts_voice_conversion":v.speech.tts_voice_conversion,
                         "model":v.speech.model_for(crate::ai_runtime::AiService::Tts)})
                     }
                     SettingsArea::Asr => json!({"preferences":v.speech.asr,

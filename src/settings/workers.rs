@@ -50,7 +50,7 @@ pub struct InstalledWorkerReference {
 }
 
 impl InstalledWorkerReference {
-    fn validate(&self) -> bool {
+    pub(super) fn validate(&self) -> bool {
         self.revision.len() == 64
             && self
                 .revision

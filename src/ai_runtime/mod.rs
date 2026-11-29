@@ -20,6 +20,7 @@ mod native_vendor_release;
 mod native_worker_installation;
 pub mod native_worker_package;
 pub mod native_worker_runtime;
+mod native_worker_rvc;
 mod native_worker_semantic;
 mod native_worker_speech;
 pub mod native_worker_weights;
@@ -30,7 +31,7 @@ pub mod service_workers;
 pub mod speech;
 pub mod speech_languages;
 pub mod system_hardware;
-pub mod voice_profile;
+pub mod voice_set;
 
 use serde::{Deserialize, Serialize};
 
@@ -42,6 +43,7 @@ pub enum AiService {
     Embedding,
     Reranker,
     Beats,
+    VoiceConversion,
 }
 
 pub(crate) fn valid_segment(name: &str) -> bool {

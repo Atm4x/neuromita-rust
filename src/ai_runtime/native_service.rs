@@ -123,6 +123,10 @@ pub(crate) struct NativeSynthesisRequest<'a> {
     pub voice: &'a str,
     pub language: &'a str,
     pub volume_percent: u8,
+    pub character: Option<crate::character::CharacterId>,
+    pub voice_set: Option<&'a super::voice_set::VoiceSetReference>,
+    pub rvc_model: Option<&'a InstalledWorkerReference>,
+    pub voice_conversion: bool,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -156,6 +160,7 @@ pub struct AiHubNativeService {
     root: PathBuf,
     state: Mutex<NativeState>,
     indexed_worker: Mutex<Option<IndexedWorkerSession>>,
+    rvc: Mutex<Option<super::native_worker_rvc::RvcSession>>,
     knowledge_transition: Mutex<()>,
     stop: CancellationToken,
     registry: Arc<ServiceWorkerRegistry>,
@@ -365,9 +370,14 @@ impl AiHubNativeService {
         if self.stop.is_cancelled() || active.is_some() {
             return Err("An indexed worker is active or the application is shutting down".into());
         }
+        if request.package_id == "rvc-v2" {
+            return Err(
+                "RVC starts through the voice conversion service with a selected VoiceSet".into(),
+            );
+        }
         let model = self.indexed_model(request).await?;
         let (session, snapshot) = self
-            .launch_prepared_worker(model, request, backend, gpu_luid)
+            .launch_prepared_worker(model, request, backend, gpu_luid, None)
             .await?;
         *active = Some(session);
         Ok(snapshot)
@@ -379,13 +389,21 @@ impl AiHubNativeService {
         request: &WorkerModelRequest,
         backend: NativeBackend,
         gpu_luid: Option<&str>,
+        initial_rvc_voice: Option<&super::voice_set::ResolvedRvcVoice>,
     ) -> Result<(IndexedWorkerSession, NativeModelSnapshot), String> {
         let sessions = self.root.join("AIData/WorkerSessions");
         ensure_storage(&sessions)?;
         let weights = self.root.join("AIData/WorkerModels");
         let runtime = self.root.join("AIData/WorkerRuntimes");
         let launch = native_worker_package::launch_model(
-            model, request, backend, gpu_luid, &weights, &runtime, &sessions,
+            model,
+            request,
+            backend,
+            gpu_luid,
+            &weights,
+            &runtime,
+            &sessions,
+            initial_rvc_voice,
         );
         tokio::select! {
             biased;
@@ -464,7 +482,7 @@ impl AiHubNativeService {
                 VoiceOptions {
                     voice: voice.into(),
                     volume: crate::settings::Volume::new(100).unwrap(),
-                    character: None,
+                    character: Some(crate::character::CharacterId::Crazy),
                 },
             )
             .await
@@ -687,6 +705,12 @@ impl AiHubNativeService {
             }
         }
         drop(state);
+        if let Ok(mut slot) = self.rvc.try_lock()
+            && let Some(session) = slot.as_mut()
+            && session.poll_ready()
+        {
+            ready.insert(AiService::VoiceConversion, session.identity());
+        }
         Ok(CatalogObservation {
             hardware,
             settings,
@@ -706,6 +730,11 @@ impl AiHubNativeService {
             tensorrt_ready: observed.tensorrt.is_some(),
             ..Default::default()
         };
+        let root = self.root.join("AIData/VoiceSets");
+        (catalog.voice_sets, catalog.voice_set_issues) =
+            tokio::task::spawn_blocking(move || super::voice_set::installed_sets(&root))
+                .await
+                .map_err(|error| error.to_string())?;
         for package in self.known_worker_packages()? {
             match self.plan_for_package(package.clone(), &observed).await {
                 Ok(plan) => catalog.packages.push(plan),
@@ -942,6 +971,7 @@ impl AiHubNativeService {
                 indexed_semantic: HashMap::new(),
             }),
             indexed_worker: Mutex::new(None),
+            rvc: Mutex::new(None),
             knowledge_transition: Mutex::new(()),
             stop: CancellationToken::new(),
             registry,
@@ -1281,6 +1311,7 @@ impl AiHubNativeService {
                     &prepared.request,
                     prepared.execution.backend,
                     prepared.execution.gpu_luid.as_deref(),
+                    None,
                 ),
             )
             .await
@@ -1392,6 +1423,142 @@ impl AiHubNativeService {
         })
     }
 
+    async fn prepare_rvc(
+        &self,
+        reference: &InstalledWorkerReference,
+    ) -> Result<PreparedIndexedWorker, String> {
+        let record = WorkerInstallation::read(
+            &self.root.join("AIData/WorkerInstallations"),
+            &reference.revision,
+        )
+        .map_err(|error| error.to_string())?
+        .ok_or("RVC engine is not installed")?;
+        if record.request.model_id != reference.model_id
+            || record.service != Some(AiService::VoiceConversion)
+            || record.package.package_id != "rvc-v2"
+        {
+            return Err("Receipt does not identify an installed RVC engine".into());
+        }
+        self.prepare_registered_worker(record).await
+    }
+
+    pub(crate) async fn validate_rvc_selection(
+        &self,
+        model: &InstalledWorkerReference,
+    ) -> Result<(), String> {
+        self.prepare_rvc(model).await.map(|_| ())
+    }
+
+    pub(crate) async fn validate_voice_set(
+        &self,
+        reference: &super::voice_set::VoiceSetReference,
+    ) -> Result<(), String> {
+        let root = self.root.join("AIData/VoiceSets");
+        let reference = reference.clone();
+        tokio::task::spawn_blocking(move || {
+            super::voice_set::VoiceSet::open(&root, &reference)
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+
+    fn rvc_preference(
+        &self,
+        model: &InstalledWorkerReference,
+    ) -> Result<WorkerExecutionPreference, String> {
+        let settings = self
+            .settings
+            .as_ref()
+            .ok_or("RVC requires profile settings")?
+            .snapshot_all()
+            .map_err(|error| error.to_string())?;
+        settings
+            .values
+            .native_workers
+            .for_package("rvc-v2")
+            .and_then(|models| models.get(&model.model_id))
+            .copied()
+            .ok_or("Configure RVC backend and GPU in AI Hub".into())
+    }
+
+    pub(super) async fn convert_rvc(
+        &self,
+        input: crate::voice::AudioArtifact,
+        context: super::native_worker_rvc::TtsExtensionContext,
+    ) -> Result<crate::voice::AudioArtifact, String> {
+        let _transition = self
+            .registry
+            .transition_gate(AiService::VoiceConversion)
+            .await;
+        if self.stop.is_cancelled() {
+            return Err("Application is shutting down".into());
+        }
+        let mut slot = self.rvc.lock().await;
+        let execution = self.rvc_preference(&context.model)?;
+        if slot.as_mut().is_some_and(|session| {
+            !session.matches(&context.model, execution) || !session.poll_ready()
+        }) {
+            slot.take().unwrap().stop().await?;
+        }
+        let voice = context.voice.clone();
+        tokio::task::spawn_blocking(move || voice.verify().map_err(|error| error.to_string()))
+            .await
+            .map_err(|error| error.to_string())??;
+        if slot.is_none() {
+            let prepared = self.prepare_rvc(&context.model).await?;
+            if self.rvc_preference(&context.model)? != execution {
+                return Err("RVC execution selection changed during preparation".into());
+            }
+            let claim = self
+                .registry
+                .claim(ServiceModel {
+                    service: AiService::VoiceConversion,
+                    model: AiModelIdentity {
+                        model_id: context.model.model_id.clone(),
+                        implementation: WorkerImplementation::Rust,
+                        revision: Some(context.model.revision.clone()),
+                    },
+                })
+                .map_err(|error| error.to_string())?;
+            let (worker, _) = tokio::time::timeout(
+                INDEXED_WORKER_START_DEADLINE,
+                self.launch_prepared_worker(
+                    prepared.model,
+                    &prepared.request,
+                    prepared.execution.backend,
+                    prepared.execution.gpu_luid.as_deref(),
+                    Some(&context.voice),
+                ),
+            )
+            .await
+            .map_err(|_| "RVC worker setup exceeded its deadline")??;
+            *slot = Some(super::native_worker_rvc::RvcSession::new(
+                worker,
+                context.model,
+                execution,
+                context.voice.clone(),
+                claim,
+            ));
+        }
+        let session = slot.as_mut().expect("RVC session initialized");
+        let result = tokio::select! {
+            biased;
+            _ = self.stop.cancelled() => Err("Application is shutting down".into()),
+            result = session.convert(input, context.voice) => result,
+        };
+        if result.is_err()
+            && let Some(session) = slot.take()
+        {
+            // Never leave an uncertain voice or a partially consumed IPC response active.
+            if let Err(error) = session.abort().await {
+                tracing::warn!(%error, "RVC cleanup failed");
+            }
+        }
+        result
+    }
+
     async fn prepare_semantic(
         &self,
         reference: &InstalledWorkerReference,
@@ -1464,6 +1631,7 @@ impl AiHubNativeService {
                 &prepared.request,
                 backend,
                 prepared.execution.gpu_luid.as_deref(),
+                None,
             ),
         )
         .await
@@ -1797,7 +1965,7 @@ impl AiHubNativeService {
     }
 
     pub(crate) async fn synthesize_speech(
-        &self,
+        self: &Arc<Self>,
         permit: &ServiceInferencePermit<'_>,
         request: NativeSynthesisRequest<'_>,
     ) -> Result<crate::voice::AudioArtifact, String> {
@@ -1812,7 +1980,55 @@ impl AiHubNativeService {
             .get(&NativeSpeechKind::Tts)
             .cloned();
         if let Some(indexed) = indexed {
-            return indexed.synthesize(request, &self.root).await;
+            use super::native_worker_rvc::{
+                RvcTtsExtension, TtsExtensionContext, Wav2WavTtsExtension,
+            };
+            use super::voice_set::VoiceSet;
+            let character = request
+                .character
+                .ok_or("Local TTS requires a character ID")?;
+            let selection = request
+                .voice_set
+                .ok_or("Select a VoiceSet for local speech")?
+                .clone();
+            let root = self.root.join("AIData/VoiceSets");
+            let kind = indexed.reference_kind();
+            let conversion = indexed.requires_conversion(request.voice_conversion);
+            let (reference, voice) = tokio::task::spawn_blocking(move || {
+                let set = VoiceSet::open(&root, &selection).map_err(|error| error.to_string())?;
+                let reference = kind
+                    .map(|kind| set.reference(character, kind))
+                    .transpose()
+                    .map_err(|error| error.to_string())?;
+                let voice = if conversion {
+                    let voice = set
+                        .rvc_voice(character)
+                        .map_err(|error| error.to_string())?;
+                    voice.verify().map_err(|error| error.to_string())?;
+                    Some(voice)
+                } else {
+                    None
+                };
+                Ok::<_, String>((reference, voice))
+            })
+            .await
+            .map_err(|error| error.to_string())??;
+            let volume = request.volume_percent;
+            if let Some(voice) = voice {
+                let model = request
+                    .rvc_model
+                    .ok_or("Select an installed RVC engine for this TTS method")?
+                    .clone();
+                let mut source = request;
+                source.volume_percent = 100;
+                let audio = indexed.synthesize(source, reference).await?;
+                let converted = RvcTtsExtension(self.clone())
+                    .infer(audio, &TtsExtensionContext { model, voice })
+                    .await
+                    .map_err(|error| error.to_string())?;
+                return super::native_worker_speech::scale_volume(converted, volume);
+            }
+            return indexed.synthesize(request, reference).await;
         }
         let session = {
             let state = self.state.lock().await;
@@ -1883,6 +2099,15 @@ impl AiHubNativeService {
     pub async fn deactivate(&self) -> Result<(), String> {
         let _tts_gate = self.registry.transition_gate(super::AiService::Tts).await;
         let _asr_gate = self.registry.transition_gate(super::AiService::Asr).await;
+        let _rvc_gate = self
+            .registry
+            .transition_gate(AiService::VoiceConversion)
+            .await;
+        if let Some(session) = self.rvc.lock().await.take()
+            && let Err(error) = session.stop().await
+        {
+            tracing::warn!(%error, "voice conversion shutdown failed");
+        }
         let mut state = self.state.lock().await;
         if self.stop.is_cancelled() {
             return Err("Приложение завершает работу".into());

@@ -55,6 +55,7 @@ impl Default for ServiceWorkerRegistry {
             AiService::Embedding,
             AiService::Reranker,
             AiService::Beats,
+            AiService::VoiceConversion,
         ];
         Self {
             active: Arc::new(Mutex::new(HashMap::new())),
