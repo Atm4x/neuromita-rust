@@ -270,7 +270,9 @@ async fn b83_run_real_message_handler_provider(change: Option<B82ForeignKnowledg
         character: characters.get(CharacterId::Crazy).unwrap(),
         registry: Arc::clone(&fixture.api.registry),
         generator: Arc::new(generator),
-        knowledge: Arc::new(crate::knowledge::KnowledgeRetrieval::lexical()),
+        knowledge: Arc::new(crate::knowledge::runtime::KnowledgeRuntime::for_test(
+            Arc::new(crate::knowledge::KnowledgeRetrieval::lexical()),
+        )),
         voice: Arc::new(crate::voice::UnavailableVoiceProvider),
         settings: Arc::clone(&fixture.settings_owner),
         presets: Arc::clone(&fixture.presets),

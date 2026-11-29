@@ -49,11 +49,20 @@ impl NativeHubApi {
         self.owner.validate_speech_selection(service, model).await
     }
 
-    pub(crate) async fn validate_knowledge_selection(
+    pub(crate) async fn apply_knowledge_selection(
         &self,
-        selection: &crate::settings::NativeKnowledgeSelection,
+        runtime: std::sync::Arc<crate::knowledge::runtime::KnowledgeRuntime>,
+        expected: Option<crate::settings::NativeKnowledgeSelection>,
+        next: Option<crate::settings::NativeKnowledgeSelection>,
     ) -> Result<(), String> {
-        self.owner.validate_knowledge_selection(selection).await
+        let owner = self.owner.clone();
+        tokio::spawn(async move {
+            owner
+                .apply_knowledge_selection(&runtime, expected, next)
+                .await
+        })
+        .await
+        .map_err(|error| error.to_string())?
     }
 
     pub async fn preview_worker_weights(

@@ -91,7 +91,7 @@ pub struct NativeKnowledgeSelection {
 pub struct NativeKnowledgeSettings(pub Option<NativeKnowledgeSelection>);
 
 impl NativeKnowledgeSettings {
-    pub(super) fn validate(&self) -> Result<(), SettingsError> {
+    pub(crate) fn validate(&self) -> Result<(), SettingsError> {
         if self.0.as_ref().is_some_and(|selection| {
             !selection.embedding.validate()
                 || !(1..=32768).contains(&selection.cache_entries)

@@ -375,10 +375,10 @@ impl ServerHandler for NeuroMita {
                         "properties":{"library":file_ref,"cuda_runtime":file_ref}}
                 })),
             admin_write_tool("presenter_worker_knowledge_select",
-                "Select an exact installed embedding or reranker receipt using the same owner as AI Hub. Applies after restart; embedding must be selected first.",
+                "Select an exact installed embedding or reranker receipt using the same owner as AI Hub. Applies live; embedding must be selected first.",
                 &["service","model"], json!({"service":{"type":"string","enum":["embedding","reranker"]},"model":{"type":"object","additionalProperties":false,"required":["model_id","revision"],"properties":{"model_id":{"type":"string"},"revision":{"type":"string","pattern":"^[0-9a-f]{64}$"}}}})),
             admin_write_tool("presenter_worker_knowledge_save",
-                "Save an exact installed embedding model and optional reranker for Core RAG. Set selection to null to clear it. Applies after restarting the application.",
+                "Save an exact installed embedding model and optional reranker for Core RAG. Set selection to null to clear it. Applies live after the selected workers are ready.",
                 &["selection"], json!({"selection":{
                     "type":["object","null"],"additionalProperties":false,
                     "required":["embedding","cache_entries","fusion"],

@@ -14,11 +14,12 @@ use uuid::Uuid;
 
 use crate::{
     knowledge::{
-        KnowledgeRetrieval, embedding::EmbeddingError, semantic_memory::SemanticMemoryRetriever,
+        KnowledgeRetrieval, embedding::EmbeddingError, runtime::KnowledgeRuntime,
+        semantic_memory::SemanticMemoryRetriever,
     },
     settings::{
-        AppSettings, InstalledWorkerReference, NativeKnowledgeSelection, NativeWorkerSettings,
-        SettingsOwner, TensorRtSettings, WorkerExecutionPreference,
+        AppSettings, InstalledWorkerReference, NativeKnowledgeSelection, NativeKnowledgeSettings,
+        NativeWorkerSettings, SettingsOwner, TensorRtSettings, WorkerExecutionPreference,
     },
 };
 
@@ -155,6 +156,7 @@ pub struct AiHubNativeService {
     root: PathBuf,
     state: Mutex<NativeState>,
     indexed_worker: Mutex<Option<IndexedWorkerSession>>,
+    knowledge_transition: Mutex<()>,
     stop: CancellationToken,
     registry: Arc<ServiceWorkerRegistry>,
     installation: Arc<InstallationOwner>,
@@ -941,6 +943,7 @@ impl AiHubNativeService {
                 indexed_semantic: HashMap::new(),
             }),
             indexed_worker: Mutex::new(None),
+            knowledge_transition: Mutex::new(()),
             stop: CancellationToken::new(),
             registry,
             installation,
@@ -1473,47 +1476,188 @@ impl AiHubNativeService {
         ))
     }
 
+    async fn stop_semantic_workers(&self) -> Result<(), String> {
+        let _embedding = self.registry.transition_gate(AiService::Embedding).await;
+        let _reranker = self.registry.transition_gate(AiService::Reranker).await;
+        let workers = std::mem::take(&mut self.state.lock().await.indexed_semantic);
+        let mut failure = None;
+        for (service, worker) in workers {
+            if let Err(error) = worker.stop().await {
+                failure = Some(format!("{service:?} shutdown: {error}"));
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
     pub(crate) async fn knowledge_retrieval(
         &self,
         selection: NativeKnowledgeSelection,
     ) -> Result<KnowledgeRetrieval, EmbeddingError> {
-        let (model, backend, embedding) = self
-            .start_semantic(&selection.embedding, AiService::Embedding)
-            .await?;
-        let adapter = IndexedEmbeddingProvider::open(
-            embedding.clone(),
-            &selection.embedding.model_id,
-            &selection.embedding.revision,
-            backend.as_str(),
-        )
-        .await?;
-        let provider = Arc::new(ServiceEmbeddingProvider::new(
-            self.registry.clone(),
-            model,
-            Arc::new(adapter),
-        )?);
-        let mut retriever = SemanticMemoryRetriever::new(provider, selection.cache_entries)?;
-        let mut workers = HashMap::from([(AiService::Embedding, embedding)]);
-        if let Some(selected) = selection.reranker {
-            let policy = selected.policy();
-            let (model, _, worker) = self
-                .start_semantic(&selected.model, AiService::Reranker)
+        let mut workers = HashMap::new();
+        let result = async {
+            let (model, backend, embedding) = self
+                .start_semantic(&selection.embedding, AiService::Embedding)
                 .await?;
-            let adapter = IndexedRerankProvider {
-                worker: worker.clone(),
-                model_id: selected.model.model_id,
-            };
-            let scorer = Arc::new(ServiceRerankProvider::new(
+            workers.insert(AiService::Embedding, embedding.clone());
+            let adapter = IndexedEmbeddingProvider::open(
+                embedding,
+                &selection.embedding.model_id,
+                &selection.embedding.revision,
+                backend.as_str(),
+            )
+            .await?;
+            let provider = Arc::new(ServiceEmbeddingProvider::new(
                 self.registry.clone(),
                 model,
                 Arc::new(adapter),
             )?);
-            retriever = retriever.with_reranker(scorer, policy)?;
-            workers.insert(AiService::Reranker, worker);
+            let mut retriever = SemanticMemoryRetriever::new(provider, selection.cache_entries)?;
+            if let Some(selected) = selection.reranker {
+                let policy = selected.policy();
+                let (model, _, worker) = self
+                    .start_semantic(&selected.model, AiService::Reranker)
+                    .await?;
+                workers.insert(AiService::Reranker, worker.clone());
+                let adapter = IndexedRerankProvider {
+                    worker,
+                    model_id: selected.model.model_id,
+                };
+                let scorer = Arc::new(ServiceRerankProvider::new(
+                    self.registry.clone(),
+                    model,
+                    Arc::new(adapter),
+                )?);
+                retriever = retriever.with_reranker(scorer, policy)?;
+            }
+            KnowledgeRetrieval::semantic_fusion(Arc::new(retriever), selection.fusion)
         }
-        let retrieval = KnowledgeRetrieval::semantic_fusion(Arc::new(retriever), selection.fusion)?;
-        self.state.lock().await.indexed_semantic.extend(workers);
-        Ok(retrieval)
+        .await;
+        if result.is_ok() {
+            self.state.lock().await.indexed_semantic.extend(workers);
+        } else {
+            for (service, worker) in workers {
+                let _gate = self.registry.transition_gate(service).await;
+                if let Err(error) = worker.stop().await {
+                    tracing::warn!(?service, %error, "semantic activation cleanup failed");
+                }
+            }
+        }
+        result
+    }
+
+    async fn build_knowledge(
+        &self,
+        runtime: &KnowledgeRuntime,
+        selection: Option<NativeKnowledgeSelection>,
+    ) -> Result<Arc<KnowledgeRetrieval>, String> {
+        let retrieval = match selection {
+            Some(selection) => self
+                .knowledge_retrieval(selection)
+                .await
+                .map_err(|e| e.to_string())?,
+            None => KnowledgeRetrieval::lexical(),
+        };
+        runtime.bind(retrieval).map_err(|e| e.to_string())
+    }
+
+    /// The same transaction serves GUI and MCP. The persisted selection is
+    /// changed only after the replacement runtime has successfully initialized.
+    pub(crate) async fn apply_knowledge_selection(
+        &self,
+        runtime: &KnowledgeRuntime,
+        expected: Option<NativeKnowledgeSelection>,
+        next: Option<NativeKnowledgeSelection>,
+    ) -> Result<(), String> {
+        let _transition = self.knowledge_transition.lock().await;
+        if self.stop.is_cancelled() {
+            return Err("Native AI Hub is stopping".into());
+        }
+        let settings = self
+            .settings
+            .as_ref()
+            .ok_or("Knowledge selection requires a profile")?;
+        NativeKnowledgeSettings(next.clone())
+            .validate()
+            .map_err(|e| e.to_string())?;
+        if settings
+            .snapshot_all()
+            .map_err(|e| e.to_string())?
+            .values
+            .native_knowledge
+            .0
+            != expected
+        {
+            return Err("Knowledge selection changed; refresh and retry".into());
+        }
+        if let Some(selection) = &next {
+            self.validate_knowledge_selection(selection).await?;
+        }
+        let mut state = runtime.transition().await;
+        if state.selection != expected {
+            return Err("Persisted knowledge selection differs from running Core; restart before changing it".into());
+        }
+        if next.is_none() && expected.is_none() {
+            return Ok(());
+        }
+        if expected.is_none() && state.current.as_ref().is_some_and(|r| !r.is_lexical()) {
+            return Err(
+                "An explicitly configured non-native knowledge runtime already owns the service"
+                    .into(),
+            );
+        }
+        let previous = state.current.take();
+        let was_running = previous.is_some();
+        let restore = if expected.is_none() {
+            previous
+        } else {
+            drop(previous);
+            None
+        };
+        let result = async {
+            self.stop_semantic_workers().await?;
+            let replacement = self.build_knowledge(runtime, next.clone()).await?;
+            settings
+                .commit_native_knowledge(expected.clone(), next.clone())
+                .map_err(|error| error.to_string())?;
+            Ok::<_, String>(replacement)
+        }
+        .await;
+        match result {
+            Ok(replacement) => {
+                state.current = Some(replacement);
+                state.selection = next;
+                state.failure = None;
+                settings.flush().await.map_err(|error| {
+                    format!("Knowledge is active, but settings persistence failed: {error}")
+                })
+            }
+            Err(error) => {
+                if let Err(cleanup) = self.stop_semantic_workers().await {
+                    tracing::warn!(%cleanup, "semantic transition cleanup failed");
+                }
+                let restored = if let Some(restore) = restore {
+                    Ok(Some(restore))
+                } else if was_running {
+                    self.build_knowledge(runtime, expected).await.map(Some)
+                } else {
+                    Ok(None)
+                };
+                match restored {
+                    Ok(current) => {
+                        state.current = current;
+                        state.failure = state.current.is_none().then(|| error.clone());
+                        Err(error)
+                    }
+                    Err(rollback) => {
+                        let failure = format!(
+                            "Knowledge selection failed: {error}; previous runtime could not be restored: {rollback}"
+                        );
+                        state.failure = Some(failure.clone());
+                        Err(failure)
+                    }
+                }
+            }
+        }
     }
 
     pub(crate) async fn validate_service_selection(
@@ -2021,10 +2165,14 @@ impl AiHubNativeService {
 
     pub async fn shutdown(&self) {
         self.stop.cancel();
+        let _knowledge_transition = self.knowledge_transition.lock().await;
         if let Some(worker) = self.indexed_worker.lock().await.take()
             && let Err(error) = worker.stop().await
         {
             tracing::warn!(%error, "indexed worker shutdown failed");
+        }
+        if let Err(error) = self.stop_semantic_workers().await {
+            tracing::warn!(%error, "indexed semantic worker shutdown failed");
         }
         let _tts_gate = self.registry.transition_gate(super::AiService::Tts).await;
         let _asr_gate = self.registry.transition_gate(super::AiService::Asr).await;
@@ -2042,11 +2190,6 @@ impl AiHubNativeService {
                 tracing::warn!(%error, "indexed speech worker shutdown failed");
             }
         }
-        for session in state.indexed_semantic.drain().map(|(_, session)| session) {
-            if let Err(error) = session.stop().await {
-                tracing::warn!(%error, "indexed semantic worker shutdown failed");
-            }
-        }
         if let Some(workflow) = state.workflow.as_mut()
             && let Err(error) = workflow.deactivate_all().await
         {
@@ -2059,6 +2202,54 @@ impl AiHubNativeService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn invalid_semantic_selection_preserves_live_runtime_and_cannot_bypass_owner() {
+        use crate::settings::{
+            MemorySettingsRepository, SettingsConfig, SettingsLifecycle, SettingsSource,
+        };
+        let root =
+            std::env::temp_dir().join(format!("native-semantic-preflight-{}", Uuid::new_v4()));
+        let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
+            source: SettingsSource::initial(AppSettings::initial_profile()),
+            repository: Arc::new(MemorySettingsRepository::new()),
+        })
+        .await
+        .unwrap();
+        let settings = lifecycle.owner();
+        let owner = AiHubNativeService::with_profile_settings(
+            root.clone(),
+            ServiceWorkerRegistry::new(),
+            InstallationOwner::new(root.join("AIData")),
+            Some(settings.clone()),
+        );
+        let runtime = KnowledgeRuntime::for_test(Arc::new(KnowledgeRetrieval::lexical()));
+        let selection = NativeKnowledgeSelection {
+            embedding: InstalledWorkerReference {
+                model_id: "missing_embedding".into(),
+                revision: "a".repeat(64),
+            },
+            cache_entries: 128,
+            fusion: crate::knowledge::retrieval_fusion::FusionMode::VectorOnly,
+            reranker: None,
+        };
+        assert!(
+            owner
+                .apply_knowledge_selection(&runtime, None, Some(selection.clone()))
+                .await
+                .is_err()
+        );
+        assert!(runtime.read().await.unwrap().is_lexical());
+        let before = settings.snapshot_all().unwrap();
+        assert!(before.values.native_knowledge.0.is_none());
+        assert!(
+            settings
+                .replace(before.revision, NativeKnowledgeSettings(Some(selection)))
+                .is_err()
+        );
+        assert_eq!(settings.snapshot_all().unwrap().revision, before.revision);
+        owner.shutdown().await;
+    }
 
     #[tokio::test]
     async fn empty_native_owner_is_not_a_ready_worker() {

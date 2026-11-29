@@ -1055,13 +1055,13 @@ impl PresenterProbe {
                 self.settings
                     .select_indexed_knowledge_model(native, service, model)
                     .await?;
-                json!({"action":"native_worker_knowledge_select","restart_required":true})
+                json!({"action":"native_worker_knowledge_select","restart_required":false})
             }
             NativeWorkerKnowledgeSave { selection } => {
                 self.settings
                     .save_native_knowledge(self.native.as_ref(), selection)
                     .await?;
-                json!({"action":"native_worker_knowledge_save","restart_required":true})
+                json!({"action":"native_worker_knowledge_save","restart_required":false})
             }
             NativeIndexedWorkerStart {
                 request,

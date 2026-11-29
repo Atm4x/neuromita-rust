@@ -325,9 +325,35 @@ impl SettingsOwner {
             Ok(())
         })
     }
+    pub(crate) fn commit_native_knowledge(
+        &self,
+        expected: Option<NativeKnowledgeSelection>,
+        next: Option<NativeKnowledgeSelection>,
+    ) -> Result<(), SettingsError> {
+        self.try_change_owned(None, true, |values| {
+            if values.native_knowledge.0 != expected {
+                return Err(SettingsError::Validation(
+                    "Knowledge selection changed; refresh and retry".into(),
+                ));
+            }
+            values.native_knowledge.0 = next;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     fn try_change(
         &self,
         expected: Option<u64>,
+        change: impl FnOnce(&mut AppSettings) -> Result<(), SettingsError>,
+    ) -> Result<Arc<SettingsSnapshot>, SettingsError> {
+        self.try_change_owned(expected, false, change)
+    }
+
+    fn try_change_owned(
+        &self,
+        expected: Option<u64>,
+        knowledge_owner: bool,
         change: impl FnOnce(&mut AppSettings) -> Result<(), SettingsError>,
     ) -> Result<Arc<SettingsSnapshot>, SettingsError> {
         let mut state = self.state.lock().expect("settings mutex poisoned");
@@ -347,6 +373,12 @@ impl SettingsOwner {
         }
         let mut values = state.snapshot.values.clone();
         change(&mut values)?;
+        if !knowledge_owner && values.native_knowledge != state.snapshot.values.native_knowledge {
+            return Err(SettingsError::Validation(
+                "Native knowledge selection must be changed through the running AI Hub owner"
+                    .into(),
+            ));
+        }
         values.validate()?;
         if values == state.snapshot.values {
             return Ok(Arc::clone(&state.snapshot));

@@ -833,12 +833,6 @@ fn apply_with_catalog(
             }
         }
         Update::AdminSaved => super::settings::saved(window, None),
-        Update::KnowledgeSelectionSaved => {
-            window.set_worker_package_error(false);
-            window.set_worker_package_status(
-                "Модель RAG выбрана. Применится после перезапуска приложения.".into(),
-            );
-        }
         Update::InterfaceLanguage(language) => {
             window.invoke_apply_language(language.locale().as_str().into())
         }

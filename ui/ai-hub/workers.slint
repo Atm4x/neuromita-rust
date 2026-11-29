@@ -248,9 +248,9 @@ export component WorkerModelPanel inherits Rectangle {
                                 if receipt.diagnostic != "": Label { text: receipt.diagnostic; color: Theme.warning; overflow: elide; }
                             }
                             HubAction {
-                                caption: receipt.service == "tts" ? "Выбрать для озвучки" : receipt.service == "asr" ? "Выбрать для ASR" : receipt.service == "embedding" ? "Выбрать Embedding" : "Выбрать Reranker";
+                                caption: receipt.selected && (receipt.service == "embedding" || receipt.service == "reranker") && !receipt.worker-ready ? "Повторить запуск" : receipt.service == "tts" ? "Выбрать для озвучки" : receipt.service == "asr" ? "Выбрать для ASR" : receipt.service == "embedding" ? "Выбрать Embedding" : "Выбрать Reranker";
                                 compact: true;
-                                enabled: !root.busy && receipt.selectable && !receipt.selected;
+                                enabled: !root.busy && receipt.selectable && (!receipt.selected || ((receipt.service == "embedding" || receipt.service == "reranker") && !receipt.worker-ready));
                                 activated => { root.select-speech(receipt.service, model.id, receipt.revision); }
                             }
                         }

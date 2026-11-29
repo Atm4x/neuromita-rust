@@ -48,6 +48,7 @@ use crate::{
         embedding::{EmbeddingError, EmbeddingProvider, EmbeddingSpace},
         reranking::{RerankPolicy, RerankProvider},
         retrieval_fusion::FusionMode,
+        runtime::KnowledgeRuntime,
         semantic_memory::SemanticMemoryRetriever,
     },
     lifecycle::Lifecycle,
@@ -518,7 +519,7 @@ fn reconcile_semantic_knowledge(
 
 async fn run_semantic_knowledge_reconciler(
     timeline: Arc<Mutex<SessionTimeline>>,
-    knowledge: Arc<KnowledgeRetrieval>,
+    knowledge: Arc<KnowledgeRuntime>,
     character: CharacterId,
     mut memories: tokio::sync::watch::Receiver<u64>,
     mut context: tokio::sync::watch::Receiver<u64>,
@@ -534,6 +535,9 @@ async fn run_semantic_knowledge_reconciler(
             changed = context.changed() => if changed.is_err() { break; },
             _ = interval.tick() => {},
         }
+        let Some(knowledge) = knowledge.try_read() else {
+            continue;
+        };
         if let Err(error) = reconcile_semantic_knowledge(&timeline, &knowledge, character) {
             tracing::warn!(%character, %error, "authoritative semantic cache refresh deferred");
         }
@@ -1190,14 +1194,19 @@ impl ApplicationLifecycle {
             .native_knowledge
             .0
             .clone();
-        let knowledge = match (ai_knowledge, native_knowledge) {
-            (None, None) => knowledge,
+        let knowledge = match (ai_knowledge, native_knowledge.clone()) {
+            (None, None) => Ok(knowledge),
             (None, Some(selection)) => {
-                ai_hub_native
-                    .as_ref()
-                    .ok_or(ApplicationError::MissingEmbeddingWorker)?
-                    .knowledge_retrieval(selection)
-                    .await?
+                let result = match ai_hub_native.as_ref() {
+                    Some(native) => native.knowledge_retrieval(selection).await,
+                    None => Err(EmbeddingError::Configuration(
+                        "Native AI Hub unavailable".into(),
+                    )),
+                };
+                if let Err(error) = &result {
+                    tracing::warn!(%error, "selected native knowledge unavailable at startup");
+                }
+                result
             }
             (Some(_), Some(_)) => {
                 return Err(EmbeddingError::Configuration(
@@ -1237,10 +1246,13 @@ impl ApplicationLifecycle {
                     )?);
                     retriever = retriever.with_reranker(scorer, reranker.policy)?;
                 }
-                KnowledgeRetrieval::semantic_fusion(Arc::new(retriever), selection.fusion)?
+                Ok(KnowledgeRetrieval::semantic_fusion(
+                    Arc::new(retriever),
+                    selection.fusion,
+                )?)
             }
         };
-        knowledge.bind_dispatch_authority({
+        let knowledge = KnowledgeRuntime::new(knowledge, native_knowledge, {
             let timeline = Arc::clone(&timeline);
             #[cfg(feature = "sqlite-system")]
             let repository = timeline
@@ -1508,10 +1520,10 @@ impl ApplicationLifecycle {
             limits.retained_finished.get(),
         );
         let presenter_task = Some(tokio::spawn(runner.run(presenter_stop.clone())));
-        let settings_presenter = Arc::new(SettingsPresenter::with_python_provider(
-            Arc::clone(&settings_owner),
-            python_ai_enabled,
-        ));
+        let settings_presenter = Arc::new(
+            SettingsPresenter::with_python_provider(Arc::clone(&settings_owner), python_ai_enabled)
+                .with_knowledge_runtime(Arc::clone(&knowledge)),
+        );
         let settings_stop = CancellationToken::new();
         let settings_task = Some(tokio::spawn(settings.run(settings_stop.clone())));
         let server_stop = CancellationToken::new();

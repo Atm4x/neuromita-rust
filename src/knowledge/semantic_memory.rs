@@ -318,7 +318,7 @@ pub struct RetrievedMemory {
     pub cost: RetrievalCost,
 }
 
-type DispatchAuthority = dyn Fn(
+pub(crate) type DispatchAuthority = dyn Fn(
         TimelineTurn,
         Vec<KnowledgeDispatchSource>,
     ) -> super::embedding::EmbeddingFuture<'static, KnowledgeDispatchLease>

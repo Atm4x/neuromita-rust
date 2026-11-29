@@ -525,6 +525,15 @@ impl WorkerPackagePlan {
         if !supported {
             diagnostics.push("No selectable production service adapter".into());
         }
+        if selected
+            && !worker_ready
+            && matches!(
+                service,
+                Some(super::AiService::Embedding | super::AiService::Reranker)
+            )
+        {
+            diagnostics.push("Selected semantic worker is not ready; retry selection".into());
+        }
         for receipt in receipts {
             if let Some(error) = &receipt.verification_error {
                 diagnostics.push(format!("{}: {error}", receipt.revision));

@@ -234,6 +234,7 @@ pub enum WorkerBrowserUpdate {
     WeightsPlan(WorkerWeightsPlan, Box<WorkerModelRequest>),
     WeightsRequested,
     ExecutionSaved(String, SavedWorkerExecution),
+    KnowledgeSelected,
     Started(NativeModelSnapshot),
     Stopped,
 }
@@ -429,7 +430,6 @@ pub enum Update {
     },
     PresetCreated(PresetId, PresetRecord),
     AdminSaved,
-    KnowledgeSelectionSaved,
     InterfaceLanguage(neuromita::settings::Language),
     Chess(Result<Option<Box<neuromita::games::chess::ChessProjection>>, String>),
     GuidePersisted {
@@ -744,6 +744,16 @@ async fn observe(
         .observe()
         .map_err(|e| e.to_string())?;
     let mut mcp_configuration = settings.borrow().values.mcp.clone();
+    let catalog_preferences = |values: &neuromita::settings::AppSettings| {
+        (
+            values.speech.tts_model.clone(),
+            values.speech.asr_model.clone(),
+            values.native_knowledge.clone(),
+            values.native_workers.clone(),
+            values.tensorrt.clone(),
+        )
+    };
+    let mut observed_catalog_preferences = catalog_preferences(&settings.borrow().values);
     publish(Update::McpConfiguration(mcp_configuration.clone()));
     let mut presets = presenter.observe_presets();
     let mut selection = presenter.observe_selection().map_err(|e| e.to_string())?;
@@ -790,6 +800,11 @@ async fn observe(
             selection.borrow_and_update();
             match administration.settings.snapshot() {
                 Ok(settings) => {
+                    let preferences = catalog_preferences(&settings.values);
+                    if preferences != observed_catalog_preferences {
+                        observed_catalog_preferences = preferences;
+                        publish_indexed_catalog(native_owner, publish).await;
+                    }
                     let mcp = &settings.values.mcp;
                     if &mcp_configuration != mcp {
                         mcp_configuration = mcp.clone();
@@ -926,12 +941,20 @@ async fn observe(
                 Some(Command::SelectSpeechModel(service, model)) => {
                     let result = administration.settings.select_speech_model(Some(native_owner), service, Some(model)).await;
                     match result { Ok(()) => publish(Update::AdminSaved), Err(error) => publish(Update::AdminError(error.to_string())) }
+                    publish_indexed_catalog(native_owner, publish).await;
                 },
                 Some(Command::SelectKnowledgeModel(service, model)) => {
-                    match administration.settings.select_indexed_knowledge_model(native_owner, service, model).await {
-                        Ok(()) => publish(Update::KnowledgeSelectionSaved),
-                        Err(error) => publish(Update::AdminError(error.to_string())),
+                    if worker_browser.is_empty() {
+                        let settings = administration.settings.clone();
+                        let native = native_owner.clone();
+                        worker_browser.spawn(async move {
+                            settings.select_indexed_knowledge_model(&native, service, model).await?;
+                            Ok(WorkerBrowserUpdate::KnowledgeSelected)
+                        });
+                    } else {
+                        publish(Update::WorkerBrowser(Err("Другая операция AI Hub уже выполняется".into())));
                     }
+                    refresh_views = false;
                 },
                 Some(Command::SaveTts(value)) => {
                     match super::settings::execute(administration, Command::SaveTts(value)) {
@@ -1473,7 +1496,7 @@ async fn observe(
                     Ok(WorkerBrowserUpdate::Plan(plan)) if plan.backends.iter().any(|backend| backend.backend == NativeBackend::Trt) => worker_selection.tensorrt.clone_from(&plan.tensorrt),
                     _ => {}
                 }
-                let changed = matches!(&result, Ok(WorkerBrowserUpdate::Installed { .. } | WorkerBrowserUpdate::CudaInstalled(_) | WorkerBrowserUpdate::TensorRtInstalled(..) | WorkerBrowserUpdate::ExecutionSaved(..)));
+                let changed = matches!(&result, Err(_) | Ok(WorkerBrowserUpdate::Installed { .. } | WorkerBrowserUpdate::CudaInstalled(_) | WorkerBrowserUpdate::TensorRtInstalled(..) | WorkerBrowserUpdate::ExecutionSaved(..) | WorkerBrowserUpdate::KnowledgeSelected));
                 publish(Update::WorkerBrowser(result));
                 if changed { publish_indexed_catalog(native_owner, publish).await; }
                 refresh_views = false;

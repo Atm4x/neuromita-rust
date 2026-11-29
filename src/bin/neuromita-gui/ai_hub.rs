@@ -89,6 +89,23 @@ pub fn indexed_catalog(
 ) {
     super::voice::indexed_inventory(window, &catalog);
     super::asr::indexed_inventory(window, &catalog);
+    let detail = window.get_worker_package_detail();
+    if let Some(plan) = catalog.packages.iter().find(|plan| {
+        plan.package.package_id.as_str() == detail.id.as_str()
+            && plan.package.archive.sha256.as_str() == detail.digest.as_str()
+    }) {
+        let models = detail.models;
+        for (index, mut row) in models.iter().enumerate() {
+            if let Some(model) = plan
+                .models
+                .iter()
+                .find(|model| model.model_id.as_str() == row.id.as_str())
+            {
+                row.speech_installations = worker_installations(plan, model);
+                models.set_row_data(index, row);
+            }
+        }
+    }
     state.indexed = Some(catalog);
     render_catalog(window, state);
 }
@@ -266,12 +283,22 @@ pub fn bind(window: &AppWindow, send: Rc<dyn Fn(Command)>) {
         }
     });
     let choose_worker = send.clone();
+    let weak = window.as_weak();
     window.on_worker_select_speech(move |service, model, revision| {
         use neuromita::ai_runtime::AiService;
         let service = match service.as_str() {
             "tts" => AiService::Tts,
             "asr" => AiService::Asr,
             "embedding" | "reranker" => {
+                let Some(window) = weak
+                    .upgrade()
+                    .filter(|window| !window.get_worker_package_busy())
+                else {
+                    return;
+                };
+                window.set_worker_package_busy(true);
+                window.set_worker_package_error(false);
+                window.set_worker_package_status("Подготовка модели RAG…".into());
                 let service = if service == "embedding" {
                     AiService::Embedding
                 } else {
@@ -531,6 +558,38 @@ fn pick_file() -> slint::SharedString {
     "".into()
 }
 
+fn worker_installations(
+    plan: &neuromita::ai_runtime::native_worker_package::WorkerPackagePlan,
+    model: &neuromita::ai_runtime::native_worker_package::WorkerModel,
+) -> ModelRc<WorkerSpeechInstallationItem> {
+    use neuromita::ai_runtime::AiService;
+    ModelRc::new(VecModel::from(
+        plan.service_installations
+            .iter()
+            .filter(|receipt| receipt.model_id == model.model_id)
+            .filter_map(|receipt| {
+                let service = match receipt.service {
+                    AiService::Tts => "tts",
+                    AiService::Asr => "asr",
+                    AiService::Embedding => "embedding",
+                    AiService::Reranker => "reranker",
+                    _ => return None,
+                };
+                let readiness = plan.receipt_readiness(model, receipt);
+                Some(WorkerSpeechInstallationItem {
+                    service: service.into(),
+                    revision: receipt.revision.as_str().into(),
+                    selectable: readiness.selectable,
+                    selected: readiness.selected,
+                    worker_ready: readiness.worker_ready,
+                    weights_ready: readiness.weights_ready,
+                    diagnostic: readiness.diagnostics.join(" · ").into(),
+                })
+            })
+            .collect::<Vec<_>>(),
+    ))
+}
+
 pub fn worker_browser(window: &AppWindow, result: Result<WorkerBrowserUpdate, String>) {
     window.set_worker_package_busy(false);
     let result = match result {
@@ -596,40 +655,7 @@ pub fn worker_browser(window: &AppWindow, result: Result<WorkerBrowserUpdate, St
                             .unwrap_or_default()
                             .into(),
                         saved_unavailable: saved.is_some_and(|choice| !choice.available),
-                        speech_installations: ModelRc::new(VecModel::from(
-                            plan.service_installations
-                                .iter()
-                                .filter(|receipt| receipt.model_id == model.model_id)
-                                .filter_map(|receipt| {
-                                    Some(WorkerSpeechInstallationItem {
-                                        service: match receipt.service {
-                                            neuromita::ai_runtime::AiService::Tts => "tts",
-                                            neuromita::ai_runtime::AiService::Asr => "asr",
-                                            neuromita::ai_runtime::AiService::Embedding => {
-                                                "embedding"
-                                            }
-                                            neuromita::ai_runtime::AiService::Reranker => {
-                                                "reranker"
-                                            }
-                                            _ => return None,
-                                        }
-                                        .into(),
-                                        revision: receipt.revision.as_str().into(),
-                                        selectable: plan
-                                            .receipt_readiness(model, receipt)
-                                            .selectable,
-                                        selected: receipt.selected,
-                                        worker_ready: receipt.worker_ready,
-                                        weights_ready: receipt.weights_ready,
-                                        diagnostic: plan
-                                            .receipt_readiness(model, receipt)
-                                            .diagnostics
-                                            .join(" · ")
-                                            .into(),
-                                    })
-                                })
-                                .collect::<Vec<_>>(),
-                        )),
+                        speech_installations: worker_installations(&plan, model),
                     }
                 })
                 .collect::<Vec<_>>();
@@ -713,6 +739,7 @@ pub fn worker_browser(window: &AppWindow, result: Result<WorkerBrowserUpdate, St
             }
             "Выбор для модели сохранён"
         }
+        WorkerBrowserUpdate::KnowledgeSelected => "Модель RAG выбрана и применяется",
         WorkerBrowserUpdate::Started(worker) => {
             window.set_worker_session(worker.session_id.to_string().into());
             window.set_worker_package_status(

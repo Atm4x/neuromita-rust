@@ -17,7 +17,6 @@ use crate::{
     },
     interaction::TurnIntent,
     knowledge::{
-        KnowledgeRetrieval,
         document_generation::select_for_generation as select_document_generation,
         generation_fusion::{GenerationRetrieval, select_lexical_generation},
         history_generation::render_archived_history_evidence,
@@ -27,6 +26,7 @@ use crate::{
         },
         history_window::HistoryWindow,
         retrieval_fusion::{FusionMode, RetrievalMethod},
+        runtime::KnowledgeRuntime,
     },
     settings::HistoryGenerationMode,
     settings::SettingsOwner,
@@ -53,7 +53,7 @@ pub(crate) struct MessageHandler {
     pub(crate) character: CharacterHandle,
     pub(crate) registry: Arc<RequestRegistry>,
     pub(crate) generator: Arc<ResponseGenerator>,
-    pub(crate) knowledge: Arc<KnowledgeRetrieval>,
+    pub(crate) knowledge: Arc<KnowledgeRuntime>,
     pub(crate) voice: Arc<dyn VoiceProvider>,
     pub(crate) settings: Arc<SettingsOwner>,
     pub(crate) presets: Arc<PresetCatalog>,
@@ -269,21 +269,22 @@ impl MessageHandler {
                 GenerationRun::Cancelled
             }
             response = async {
+                let knowledge = self.knowledge.read().await.map_err(|error| GenerationError::Response(format!("knowledge runtime unavailable: {error}")))?;
                 let query = LlmConversation::memory_query(&context);
                 let history_policy = settings.values.history_generation;
-                let checks_knowledge = !self.knowledge.is_lexical() || history_policy.mode != HistoryGenerationMode::Off;
+                let checks_knowledge = !knowledge.is_lexical() || history_policy.mode != HistoryGenerationMode::Off;
                 let latest = matches!(message.at(), crate::timeline::ContextPosition::Latest);
                 if checks_knowledge {
                     self.dispatch_fence.validate_knowledge(context.turn, latest).map_err(GenerationError::Response)?;
                 }
-                let joint_semantic = !self.knowledge.is_lexical()
+                let joint_semantic = !knowledge.is_lexical()
                     && matches!(history_policy.mode, HistoryGenerationMode::Vector | HistoryGenerationMode::Fusion);
-                let joint_lexical = self.knowledge.is_lexical()
+                let joint_lexical = knowledge.is_lexical()
                     && matches!(history_policy.mode, HistoryGenerationMode::Keyword | HistoryGenerationMode::Fts);
                 let mut selected = if joint_lexical || joint_semantic {
                     None
                 } else {
-                    self.knowledge
+                    knowledge
                         .select_with_relations_at(context.character_id, &context.memories, &context.memory_islands, &context.memory_relations, &query, context.turn)
                         .await
                         .map_err(|error| GenerationError::Response(
@@ -315,7 +316,7 @@ impl MessageHandler {
                         bounds,
                     };
                     if joint_semantic {
-                        selected = self.knowledge.select_joint_semantic_generation(
+                        selected = knowledge.select_joint_semantic_generation(
                             retrieval,
                             history_policy.mode == HistoryGenerationMode::Fusion,
                             context.turn,
@@ -336,7 +337,7 @@ impl MessageHandler {
                                 search_archived_history_fts(context.character_id, &context.view, &window, &history_query, config)
                             }
                             HistoryGenerationMode::Vector | HistoryGenerationMode::Fusion => {
-                                self.knowledge.search_archived_history_semantic_at(
+                                knowledge.search_archived_history_semantic_at(
                                     context.character_id, &context.view, &window, &history_query,
                                     SemanticHistorySearchConfig {
                                         bounds: config,
@@ -389,6 +390,7 @@ impl MessageHandler {
                         return Err(GenerationError::Response("history Timeline prefix changed during retrieval".into()));
                     }
                 }
+                drop(knowledge);
                 if let Some(source) = settings.values.document_generation.sources.get(&context.character_id) {
                     let source = source.clone();
                     let character = context.character_id;

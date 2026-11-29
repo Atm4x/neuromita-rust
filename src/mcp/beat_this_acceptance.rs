@@ -1057,7 +1057,10 @@ async fn indexed_knowledge_workers_match_core_recall_after_restart_through_mcp()
             json!({"selection":config}),
         )
         .await;
-    assert_eq!(saved["result"]["result"]["restart_required"], true);
+    assert_eq!(saved["result"]["result"]["restart_required"], false);
+    let live_cache = crate::api::KnowledgeCacheApi::preview().unwrap();
+    assert_eq!(live_cache.space.model, embedding);
+    assert_eq!(live_cache.space.dimensions, 384);
     app.shutdown().await.unwrap();
     drop(mcp);
     let (app, mut mcp) = open_worker_acceptance(&root, true).await;

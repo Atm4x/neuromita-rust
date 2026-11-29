@@ -81,14 +81,12 @@ impl HistoricalRecallApi {
             .characters
             .get(character)
             .ok_or(HistoricalRecallApiError::CharacterUnavailable)?;
-        crate::app::historical_recall::recall_from_character(
-            &bindings.knowledge,
-            &owner,
-            selector,
-            query,
-        )
-        .await
-        .map_err(Into::into)
+        let knowledge = bindings.knowledge.read().await.map_err(|error| {
+            crate::app::historical_recall::ExplicitRecallError::Retrieval(error.into())
+        })?;
+        crate::app::historical_recall::recall_from_character(&knowledge, &owner, selector, query)
+            .await
+            .map_err(Into::into)
     }
 }
 
@@ -198,6 +196,9 @@ impl HistorySearchApi {
             } => {
                 bindings
                     .knowledge
+                    .read()
+                    .await
+                    .map_err(crate::knowledge::history_retrieval::HistorySearchError::from)?
                     .search_history_semantic(
                         character,
                         &context.view,
@@ -239,6 +240,8 @@ impl KnowledgeCacheApi {
         let bindings = runtime::current().map_err(|_| KnowledgeCacheApiError::Unavailable)?;
         bindings
             .knowledge
+            .try_read()
+            .ok_or(KnowledgeCacheApiError::BackendUnavailable)?
             .preview_embedding_cache_clear()
             .ok_or(KnowledgeCacheApiError::BackendUnavailable)
     }
@@ -252,6 +255,8 @@ impl KnowledgeCacheApi {
         let bindings = runtime::current().map_err(|_| KnowledgeCacheApiError::Unavailable)?;
         bindings
             .knowledge
+            .try_read()
+            .ok_or(KnowledgeCacheApiError::BackendUnavailable)?
             .clear_embedding_cache_confirmed(preview, confirmed)
             .map_err(Into::into)
     }

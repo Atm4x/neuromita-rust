@@ -17,6 +17,7 @@ pub mod memory_transfer;
 pub mod portable_transfer;
 pub mod reranking;
 pub mod retrieval_fusion;
+pub(crate) mod runtime;
 mod scoped_fts;
 pub mod semantic_memory;
 pub mod variable_transfer;

@@ -1468,7 +1468,7 @@ mod tests {
         let data = root.join("AIData");
         let python_path = data.join("bootstrap/python/fixture/bin/python3");
         let uv_path = data.join("bootstrap/uv/fixture/uv");
-        let plugin_path = data.join("plugins/builtin/mock_tts");
+        let plugin_path = data.join("plugins/builtin/recovery_fixture_tts");
         for path in [&python_path, &uv_path] {
             tokio::fs::create_dir_all(path.parent().unwrap())
                 .await
@@ -1490,14 +1490,24 @@ mod tests {
             .await
             .unwrap();
         let sdk = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python");
-        tokio::fs::copy(
-            sdk.join("plugins/builtin/mock_tts/plugin.json"),
+        let mut manifest: serde_json::Value = serde_json::from_slice(
+            &tokio::fs::read(sdk.join("plugins/builtin/mock_tts/plugin.json"))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        manifest["id"] = serde_json::json!("recovery_fixture_tts");
+        manifest["fixture"] = serde_json::json!(false);
+        manifest["models"][0]["id"] = serde_json::json!("recovery_fixture_tts");
+        tokio::fs::write(
             plugin_path.join("plugin.json"),
+            serde_json::to_vec(&manifest).unwrap(),
         )
         .await
         .unwrap();
         let code = tokio::fs::read_to_string(sdk.join("plugins/builtin/mock_tts/plugin.py"))
             .await.unwrap()
+            .replace("mock_tts", "recovery_fixture_tts")
             .replace("    def infer(self, input_data):\n", "    def infer(self, input_data):\n        if input_data.get('text') == 'CRASH':\n            import os\n            os._exit(43)\n");
         tokio::fs::write(plugin_path.join("plugin.py"), code)
             .await
@@ -1517,13 +1527,13 @@ mod tests {
         .await
         .unwrap();
         let overlay = LockedOverlay {
-            plugin_id: "mock_tts".into(),
+            plugin_id: "recovery_fixture_tts".into(),
             revision: "fixture".into(),
             python_version: version,
             packages: vec![],
             actions: vec![],
         };
-        let overlay_path = data.join("overlays/mock_tts/fixture");
+        let overlay_path = data.join("overlays/recovery_fixture_tts/fixture");
         tokio::fs::create_dir_all(&overlay_path).await.unwrap();
         tokio::fs::write(
             overlay_path.join(".neuromita-overlay.json"),
@@ -1535,7 +1545,15 @@ mod tests {
         saved.speech.tts.enabled = true;
         saved.speech.tts.backend = TtsBackend::Local;
         saved.speech.tts.local_auto_load = true;
-        saved.speech.tts.local_model_id = "mock_tts".into();
+        saved
+            .speech
+            .select_model(
+                AiService::Tts,
+                Some(crate::settings::SpeechModelReference::python(
+                    "recovery_fixture_tts",
+                )),
+            )
+            .unwrap();
         saved.speech.asr.recognizer_id.clear();
         let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
             source: SettingsSource::initial(saved.clone()),
@@ -1611,7 +1629,7 @@ mod tests {
                 .speech
                 .tts
                 .local_model_id,
-            "mock_tts"
+            "recovery_fixture_tts"
         );
         stop.cancel();
         task.await.unwrap();

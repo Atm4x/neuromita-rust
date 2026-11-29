@@ -348,6 +348,7 @@ impl InterfaceSettingsPresenter {
 
 pub struct SettingsPresenter {
     owner: Arc<SettingsOwner>,
+    knowledge_runtime: Option<Arc<crate::knowledge::runtime::KnowledgeRuntime>>,
     pub onboarding: OnboardingSettingsPresenter,
     pub interface: InterfaceSettingsPresenter,
     pub voice: VoiceSettingsPresenter,
@@ -391,9 +392,7 @@ impl SettingsPresenter {
         use crate::{
             ai_runtime::AiService,
             knowledge::retrieval_fusion::FusionMode,
-            settings::{
-                NativeKnowledgeSelection, NativeKnowledgeSettings, NativeRerankerSelection,
-            },
+            settings::{NativeKnowledgeSelection, NativeRerankerSelection},
         };
         let before = self
             .snapshot()
@@ -432,19 +431,23 @@ impl SettingsPresenter {
             }
             _ => unreachable!(),
         }
-        native.validate_knowledge_selection(&selection).await?;
-        self.owner
-            .edit_checked::<NativeKnowledgeSettings>(|settings| {
-                if settings.0 != before {
-                    return Err(SettingsError::Validation(
-                        "Knowledge selection changed; refresh and retry".into(),
-                    ));
-                }
-                settings.0 = Some(selection);
-                Ok(())
-            })
-            .map_err(|error| error.to_string())?;
-        self.owner.flush().await.map_err(|error| error.to_string())
+        self.apply_native_knowledge(native, before, Some(selection))
+            .await
+    }
+
+    async fn apply_native_knowledge(
+        &self,
+        native: &super::NativeHubApi,
+        expected: Option<crate::settings::NativeKnowledgeSelection>,
+        value: Option<crate::settings::NativeKnowledgeSelection>,
+    ) -> Result<(), String> {
+        let runtime = self
+            .knowledge_runtime
+            .clone()
+            .ok_or("Knowledge runtime unavailable")?;
+        native
+            .apply_knowledge_selection(runtime, expected, value)
+            .await
     }
 
     pub(crate) async fn save_native_knowledge(
@@ -452,16 +455,30 @@ impl SettingsPresenter {
         native: Option<&super::NativeHubApi>,
         value: Option<crate::settings::NativeKnowledgeSelection>,
     ) -> Result<(), String> {
-        if let Some(selection) = &value {
-            native
-                .ok_or("Native AI Hub is not configured")?
-                .validate_knowledge_selection(selection)
-                .await?;
+        let expected = self
+            .snapshot()
+            .map_err(|error| error.to_string())?
+            .values
+            .native_knowledge
+            .0
+            .clone();
+        if native.is_none() && expected.is_none() && value.is_none() {
+            return Ok(());
         }
-        self.owner
-            .edit::<crate::settings::NativeKnowledgeSettings>(|settings| settings.0 = value)
-            .map_err(|error| error.to_string())?;
-        self.owner.flush().await.map_err(|error| error.to_string())
+        self.apply_native_knowledge(
+            native.ok_or("Native AI Hub is not configured")?,
+            expected,
+            value,
+        )
+        .await
+    }
+
+    pub(crate) fn with_knowledge_runtime(
+        mut self,
+        runtime: Arc<crate::knowledge::runtime::KnowledgeRuntime>,
+    ) -> Self {
+        self.knowledge_runtime = Some(runtime);
+        self
     }
 
     pub fn set_mcp(&self, value: crate::settings::McpSettings) -> Result<(), SettingsError> {
@@ -478,6 +495,7 @@ impl SettingsPresenter {
     pub(crate) fn with_python_provider(owner: Arc<SettingsOwner>, python_enabled: bool) -> Self {
         Self {
             owner: Arc::clone(&owner),
+            knowledge_runtime: None,
             onboarding: OnboardingSettingsPresenter {
                 guide_level: BoundProperty::new(
                     Arc::clone(&owner),
