@@ -117,6 +117,17 @@ pub(crate) enum PresenterAction {
         selection: Option<crate::ai_runtime::voice_set::VoiceSetReference>,
     },
     SpeechRefreshVoiceSets {},
+    SpeechCreateVoiceSetArchive {
+        draft: crate::ai_runtime::voice_set::VoiceSetDraft,
+        path: std::path::PathBuf,
+    },
+    SpeechImportVoiceSet {
+        path: std::path::PathBuf,
+    },
+    SpeechExportVoiceSet {
+        selection: crate::ai_runtime::voice_set::VoiceSetReference,
+        path: std::path::PathBuf,
+    },
     SpeechInstallVoiceSet {
         selection: crate::ai_runtime::voice_set::VoiceSetReference,
         confirmation: String,
@@ -723,6 +734,32 @@ impl PresenterProbe {
                     )
                     .await?;
                 json!({"action":"speech_select_voice_set","selection":selection})
+            }
+            SpeechCreateVoiceSetArchive { draft, path } => {
+                let identity = self
+                    .native
+                    .as_ref()
+                    .ok_or("Native AI Hub unavailable")?
+                    .create_voice_set_archive(draft, path)
+                    .await?;
+                json!({"action":"speech_create_voice_set_archive","identity":identity})
+            }
+            SpeechImportVoiceSet { path } => {
+                let operation = self
+                    .native
+                    .as_ref()
+                    .ok_or("Native AI Hub unavailable")?
+                    .start_voice_set_import(path)
+                    .await?;
+                json!({"action":"speech_import_voice_set","operation_id":operation,"accepted":true})
+            }
+            SpeechExportVoiceSet { selection, path } => {
+                self.native
+                    .as_ref()
+                    .ok_or("Native AI Hub unavailable")?
+                    .export_voice_set(selection, path)
+                    .await?;
+                json!({"action":"speech_export_voice_set"})
             }
             SpeechRefreshVoiceSets {} => {
                 self.native

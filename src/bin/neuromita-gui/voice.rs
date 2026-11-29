@@ -214,6 +214,41 @@ pub fn bind(window: &AppWindow, dispatch: Rc<dyn Fn(Command)>) {
             }
         }
     });
+    let weak = window.as_weak();
+    let send = dispatch.clone();
+    ui.on_import_voice_set(move || {
+        if let Some(window) = weak.upgrade() {
+            let ui = window.global::<VoiceUi>();
+            if !ui.get_distribution_busy() && !window.get_native_download_active() {
+                ui.set_distribution_busy(true);
+                ui.set_distribution_confirmation("".into());
+                send(Command::ImportVoiceSet(std::path::PathBuf::from(
+                    ui.get_archive_path().as_str(),
+                )));
+            }
+        }
+    });
+    let weak = window.as_weak();
+    let send = dispatch.clone();
+    ui.on_export_voice_set(move || {
+        if let Some(window) = weak.upgrade() {
+            let ui = window.global::<VoiceUi>();
+            if !ui.get_distribution_busy()
+                && !window.get_native_download_active()
+                && !ui.get_selected_set_id().is_empty()
+            {
+                ui.set_distribution_busy(true);
+                ui.set_distribution_confirmation("".into());
+                send(Command::ExportVoiceSet(
+                    neuromita::ai_runtime::voice_set::VoiceSetReference {
+                        id: ui.get_selected_set_id().into(),
+                        revision: ui.get_selected_set_revision().into(),
+                    },
+                    std::path::PathBuf::from(ui.get_archive_path().as_str()),
+                ));
+            }
+        }
+    });
     let send = dispatch.clone();
     ui.on_set_voice_conversion(move |enabled| send(Command::SetVoiceConversion(enabled)));
     let weak = window.as_weak();
@@ -572,7 +607,18 @@ pub fn indexed_inventory(
             .voice_sets
             .iter()
             .map(|set| LocalModelChoice {
-                label: format!("{} · {} · {}", set.name, set.locale, set.version).into(),
+                label: format!(
+                    "{} · {} · {} · {}",
+                    set.name,
+                    set.locale,
+                    set.version,
+                    if set.catalog_verified {
+                        "Из каталога"
+                    } else {
+                        "Локальный"
+                    }
+                )
+                .into(),
                 model_id: set.identity.id.as_str().into(),
                 revision: set.identity.revision.as_str().into(),
             })
@@ -602,6 +648,7 @@ pub fn voice_set_update(
     ui.set_distribution_busy(false);
     ui.set_distribution_confirmation("".into());
     match result {
+        Ok(VoiceSetUpdate::Exported) => ui.set_distribution_status("Архив набора сохранён".into()),
         Ok(VoiceSetUpdate::Refreshed) => {
             ui.set_distribution_status("Каталог наборов обновлён".into())
         }

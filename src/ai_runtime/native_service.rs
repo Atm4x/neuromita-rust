@@ -610,6 +610,74 @@ impl AiHubNativeService {
         Ok(packages)
     }
 
+    pub async fn start_voice_set_import(self: &Arc<Self>, path: PathBuf) -> Result<Uuid, String> {
+        let identity = tokio::task::spawn_blocking({
+            let path = path.clone();
+            move || super::voice_set_archive::inspect(&path)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+        let root = self.root.join("AIData/VoiceSets");
+        ensure_storage(&root)?;
+        let mut state = self.state.lock().await;
+        if self.stop.is_cancelled() || state.download.is_some() {
+            return Err("Native installation is busy or shutting down".into());
+        }
+        let permit = self
+            .installation
+            .begin(InstallationTarget {
+                kind: InstallComponentKind::Resource,
+                service: Some(AiService::Tts),
+                module_id: identity.id.clone(),
+                revision: identity.revision.clone(),
+                component: "voice-set-import".into(),
+            })
+            .map_err(|e| e.to_string())?;
+        let (events, receiver) = mpsc::unbounded_channel();
+        let control = NativeDownloadControl {
+            id: permit.operation(),
+            cancellation: permit.cancellation().clone(),
+            events,
+        };
+        let operation =
+            NativeDownloadOperation::spawn(control, move |cancel, progress| async move {
+                tokio::task::spawn_blocking(move || {
+                    super::voice_set_archive::import(&root, &path, &identity, &cancel, &progress)
+                })
+                .await
+                .map_err(|_| NativeHttpsError::InstallerTask)?
+            });
+        Ok(self.track_download(&mut state, permit, operation, receiver))
+    }
+
+    pub async fn export_voice_set(
+        &self,
+        identity: super::voice_set::VoiceSetReference,
+        path: PathBuf,
+    ) -> Result<(), String> {
+        let root = self.root.join("AIData/VoiceSets");
+        let stop = self.stop.clone();
+        tokio::task::spawn_blocking(move || {
+            super::voice_set_archive::export(&root, &identity, &path, &stop)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+    }
+
+    pub async fn create_voice_set_archive(
+        &self,
+        draft: super::voice_set::VoiceSetDraft,
+        path: PathBuf,
+    ) -> Result<super::voice_set::VoiceSetReference, String> {
+        let stop = self.stop.clone();
+        tokio::task::spawn_blocking(move || super::voice_set_archive::create(draft, &path, &stop))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())
+    }
+
     pub async fn refresh_voice_sets(&self) -> Result<(), String> {
         use super::voice_set_distribution as distribution;
         let origin = distribution::origin()?;
@@ -851,7 +919,13 @@ impl AiHubNativeService {
                         .releases
                         .iter()
                         .map(|release| release.summary())
-                        .collect()
+                        .collect();
+                    for installed in &mut catalog.voice_sets {
+                        installed.catalog_verified = catalog
+                            .available_voice_sets
+                            .iter()
+                            .any(|available| available.identity == installed.identity);
+                    }
                 }
                 Err(error) => catalog.voice_set_issues.push(error),
             }

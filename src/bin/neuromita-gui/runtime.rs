@@ -61,6 +61,8 @@ pub enum Command {
     SelectVoiceSet(neuromita::ai_runtime::voice_set::VoiceSetReference),
     SetVoiceConversion(bool),
     RefreshVoiceSets,
+    ImportVoiceSet(PathBuf),
+    ExportVoiceSet(neuromita::ai_runtime::voice_set::VoiceSetReference, PathBuf),
     PreviewVoiceSet(neuromita::ai_runtime::voice_set::VoiceSetReference),
     InstallVoiceSet(neuromita::ai_runtime::voice_set::VoiceSetReference, String),
     SelectKnowledgeModel(
@@ -362,6 +364,7 @@ pub enum RemoteVoiceAction {
 }
 
 pub enum VoiceSetUpdate {
+    Exported,
     Refreshed,
     Plan(neuromita::ai_runtime::voice_set_distribution::VoiceSetInstallPlan),
     Requested,
@@ -928,12 +931,14 @@ async fn observe(
                 Some(Command::SelectVoiceSet(selection)) => {
                     match administration.settings.select_voice_set(native_owner, Some(selection)).await { Ok(()) => publish(Update::AdminSaved), Err(error) => publish(Update::AdminError(error)) }
                 },
-                Some(command @ (Command::RefreshVoiceSets | Command::PreviewVoiceSet(_) | Command::InstallVoiceSet(..))) => {
+                Some(command @ (Command::RefreshVoiceSets | Command::PreviewVoiceSet(_) | Command::InstallVoiceSet(..) | Command::ImportVoiceSet(_) | Command::ExportVoiceSet(..))) => {
                     if voice_set_tasks.is_empty() {
                         let native = native_owner.clone();
                         voice_set_tasks.spawn(async move {
                             match command {
                                 Command::RefreshVoiceSets => native.refresh_voice_sets().await.map(|_| VoiceSetUpdate::Refreshed),
+                                Command::ImportVoiceSet(path) => native.start_voice_set_import(path).await.map(|_| VoiceSetUpdate::Requested),
+                                Command::ExportVoiceSet(selection, path) => native.export_voice_set(selection, path).await.map(|_| VoiceSetUpdate::Exported),
                                 Command::PreviewVoiceSet(selection) => native.voice_set_plan(&selection).await.map(VoiceSetUpdate::Plan),
                                 Command::InstallVoiceSet(selection, confirmation) => native.start_voice_set_install(&selection, &confirmation).await.map(|_| VoiceSetUpdate::Requested),
                                 _ => unreachable!(),

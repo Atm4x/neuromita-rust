@@ -172,6 +172,28 @@ impl NativeHubApi {
         self.owner.download_operation(id).await
     }
 
+    pub async fn start_voice_set_import(
+        &self,
+        path: std::path::PathBuf,
+    ) -> Result<uuid::Uuid, String> {
+        self.owner.start_voice_set_import(path).await
+    }
+    pub async fn export_voice_set(
+        &self,
+        identity: crate::ai_runtime::voice_set::VoiceSetReference,
+        path: std::path::PathBuf,
+    ) -> Result<(), String> {
+        self.owner.export_voice_set(identity, path).await
+    }
+
+    pub async fn create_voice_set_archive(
+        &self,
+        draft: crate::ai_runtime::voice_set::VoiceSetDraft,
+        path: std::path::PathBuf,
+    ) -> Result<crate::ai_runtime::voice_set::VoiceSetReference, String> {
+        self.owner.create_voice_set_archive(draft, path).await
+    }
+
     pub async fn refresh_voice_sets(&self) -> Result<(), String> {
         self.owner.refresh_voice_sets().await
     }

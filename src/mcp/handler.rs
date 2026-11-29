@@ -317,13 +317,23 @@ impl ServerHandler for NeuroMita {
                     ("type".into(),json!("object")),("additionalProperties".into(),json!(false)),
                     ("required".into(),json!(["action"])),
                     ("properties".into(),json!({
-                        "action":{"type":"string","enum":["select_model","save_tts","save_asr","save_character_voice","select_voice_set","select_rvc","set_voice_conversion","refresh_voice_sets","install_voice_set"]},
+                        "action":{"type":"string","enum":["select_model","save_tts","save_asr","save_character_voice","select_voice_set","select_rvc","set_voice_conversion","refresh_voice_sets","install_voice_set","import_voice_set","export_voice_set","create_voice_set_archive"]},
                         "service":{"type":"string","enum":["tts","asr"]},
                         "model":{"type":["object","null"],"description":"Exact official Rust receipt; null clears selection","additionalProperties":false,"required":["model_id","implementation","revision"],"properties":{"model_id":{"type":"string"},"implementation":{"const":"rust"},"revision":{"type":"string","pattern":"^[0-9a-f]{64}$"}}},
                         "selection":{"type":["object","null"],"additionalProperties":false,"required":["id","revision"],"properties":{"id":{"type":"string"},"revision":{"type":"string"}}},
                         "rvc_model":{"type":["object","null"],"additionalProperties":false,"required":["model_id","revision"],"properties":{"model_id":{"type":"string"},"revision":{"type":"string"}}},
                         "enabled":{"type":"boolean"},
                         "confirmation":{"type":"string","pattern":"^[0-9a-f]{64}$"},
+                        "path":{"type":"string","description":"Absolute path to local VoiceSet TAR; export and creation never overwrite"},
+                        "draft":{"type":"object","additionalProperties":false,"required":["id","version","name","locale","authors","license","characters"],"properties":{
+                            "id":{"type":"string"},"version":{"type":"string"},"name":{"type":"string"},"locale":{"type":"string"},"authors":{"type":"array","items":{"type":"string"}},"license":{"type":"string"},
+                            "characters":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["character"],"properties":{
+                                "character":{"type":"string","enum":["Crazy","Kind","Cappie","ShortHair","Mila","Sleepy","Ghost","Creepy","GameMaster"]},
+                                "short_reference":{"type":["object","null"],"additionalProperties":false,"required":["audio","transcript"],"properties":{"audio":{"type":"string"},"transcript":{"type":"string"}}},
+                                "long_reference":{"type":["object","null"],"additionalProperties":false,"required":["audio","transcript"],"properties":{"audio":{"type":"string"},"transcript":{"type":"string"}}},
+                                "rvc_v2":{"type":["object","null"],"additionalProperties":false,"required":["checkpoint"],"properties":{"checkpoint":{"type":"string"},"index":{"type":["string","null"]}}}
+                            }}}
+                        }},
                         "preferences":{"type":"object","description":"Complete TtsPreferences or AsrPreferences from presenter_settings_read; all fields required"},
                         "language":{"type":"string","maxLength":32},
                         "character":{"type":"string","description":"Canonical character ID; omitted for default voice"},
@@ -1705,6 +1715,28 @@ fn command_for_tool(name: &str, mut args: Map<String, Value>) -> Result<Value, E
                     }
                     payload["model"] = model;
                 }
+                "create_voice_set_archive" => {
+                    payload["path"] = json!(string(&mut args, "path")?);
+                    let draft = args
+                        .remove("draft")
+                        .ok_or_else(|| ErrorData::invalid_params("missing VoiceSet draft", None))?;
+                    serde_json::from_value::<crate::ai_runtime::voice_set::VoiceSetDraft>(
+                        draft.clone(),
+                    )
+                    .map_err(|_| ErrorData::invalid_params("invalid VoiceSet draft", None))?;
+                    payload["draft"] = draft;
+                }
+                "import_voice_set" | "export_voice_set" => {
+                    payload["path"] = json!(string(&mut args, "path")?);
+                    if action == "export_voice_set" {
+                        payload["selection"] = args
+                            .remove("selection")
+                            .filter(Value::is_object)
+                            .ok_or_else(|| {
+                                ErrorData::invalid_params("missing exact VoiceSet selection", None)
+                            })?;
+                    }
+                }
                 "refresh_voice_sets" => {}
                 "install_voice_set" => {
                     payload["selection"] = args
@@ -2434,6 +2466,39 @@ mod speech_admin_tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn voice_set_archive_commands_are_typed_and_do_not_accept_extra_fields() {
+        let selection = json!({"id":"custom","revision":"a".repeat(64)});
+        let export = command_for_tool(
+            "presenter_speech_settings",
+            args(
+                json!({"action":"export_voice_set","selection":selection,"path":"/tmp/custom.tar"}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(export["action"]["action"], "speech_export_voice_set");
+        let import = command_for_tool(
+            "presenter_speech_settings",
+            args(json!({"action":"import_voice_set","path":"/tmp/custom.tar"})),
+        )
+        .unwrap();
+        assert_eq!(import["action"]["action"], "speech_import_voice_set");
+        let mut draft = json!({"id":"custom","version":"1","name":"Custom","locale":"ru","authors":["Test"],"license":"test","characters":[{"character":"Crazy","short_reference":{"audio":"/tmp/voice.wav","transcript":"/tmp/voice.txt"}}]});
+        let create = command_for_tool(
+            "presenter_speech_settings",
+            args(
+                json!({"action":"create_voice_set_archive","path":"/tmp/custom.tar","draft":draft}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            create["action"]["action"],
+            "speech_create_voice_set_archive"
+        );
+        draft["characters"][0]["executable"] = json!("/tmp/worker.exe");
+        assert!(command_for_tool("presenter_speech_settings", args(json!({"action":"create_voice_set_archive","path":"/tmp/custom.tar","draft":draft}))).is_err());
     }
 
     #[test]

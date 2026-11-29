@@ -3712,6 +3712,146 @@ async fn presenter_speech_settings_share_gui_owner_and_preserve_selection_fields
     fixture.shutdown().await;
 }
 
+#[cfg(feature = "mcp")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_voice_set_authoring_import_and_export_through_mcp() {
+    let root = std::env::temp_dir().join(format!("nm-voice-mcp-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let fixture = Fixture::with_ai_hub(root.clone()).await;
+    let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}/mcp", reserved.local_addr().unwrap());
+    drop(reserved);
+    let mut status = fixture.app.mcp_status();
+    fixture
+        .app
+        .presenter()
+        .settings
+        .set_mcp(neuromita::settings::McpSettings {
+            enabled: true,
+            endpoint: endpoint.clone(),
+            allow_write: true,
+            allow_content: false,
+        })
+        .unwrap();
+    bounded(async {
+        while !status.borrow_and_update().active {
+            status.changed().await.unwrap();
+        }
+    })
+    .await;
+    let request = reqwest::Client::new()
+        .post(&endpoint)
+        .header("Accept", "application/json, text/event-stream");
+    let response = request.try_clone().unwrap().json(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"voice-set-test","version":"1"}}})).send().await.unwrap().error_for_status().unwrap();
+    let session = response.headers().get("mcp-session-id").unwrap().clone();
+    let _ = response.text().await.unwrap();
+    let request = request
+        .header("mcp-session-id", session)
+        .header("mcp-protocol-version", "2025-03-26");
+    request
+        .try_clone()
+        .unwrap()
+        .json(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    async fn call(request: &reqwest::RequestBuilder, name: &str, arguments: Value) -> Value {
+        let result = request.try_clone().unwrap().json(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":name,"arguments":arguments}})).send().await.unwrap().error_for_status().unwrap().text().await.unwrap();
+        let response: Value = serde_json::from_str(&result).unwrap_or_else(|_| {
+            result
+                .lines()
+                .filter_map(|line| line.strip_prefix("data:"))
+                .find_map(|data| serde_json::from_str(data.trim()).ok())
+                .unwrap()
+        });
+        assert_ne!(response["result"]["isError"], true, "{response}");
+        assert!(response.get("error").is_none(), "{response}");
+        response["result"]["structuredContent"].clone()
+    }
+    let source = root.join("source.wav");
+    let transcript = root.join("source.txt");
+    let archive = root.join("local.tar");
+    let exported = root.join("exported.tar");
+    let mut wav = vec![0u8; 46];
+    wav[..4].copy_from_slice(b"RIFF");
+    wav[4..8].copy_from_slice(&38u32.to_le_bytes());
+    wav[8..12].copy_from_slice(b"WAVE");
+    wav[12..16].copy_from_slice(b"fmt ");
+    wav[16..20].copy_from_slice(&16u32.to_le_bytes());
+    wav[20..22].copy_from_slice(&1u16.to_le_bytes());
+    wav[22..24].copy_from_slice(&1u16.to_le_bytes());
+    wav[24..28].copy_from_slice(&24000u32.to_le_bytes());
+    wav[28..32].copy_from_slice(&48000u32.to_le_bytes());
+    wav[32..34].copy_from_slice(&2u16.to_le_bytes());
+    wav[34..36].copy_from_slice(&16u16.to_le_bytes());
+    wav[36..40].copy_from_slice(b"data");
+    wav[40..44].copy_from_slice(&2u32.to_le_bytes());
+    std::fs::write(&source, wav).unwrap();
+    std::fs::write(&transcript, "hello").unwrap();
+    let created = call(&request, "presenter_speech_settings", json!({"action":"create_voice_set_archive","path":archive,"draft":{"id":"local-fixture","version":"1","name":"Local fixture","locale":"ru","authors":["Test"],"license":"test","characters":[{"character":"Crazy","short_reference":{"audio":source,"transcript":transcript}}]}})).await;
+    let identity = created["result"]["result"]["identity"].clone();
+    assert_eq!(identity["id"], "local-fixture", "{created}");
+    let import = call(
+        &request,
+        "presenter_speech_settings",
+        json!({"action":"import_voice_set","path":archive}),
+    )
+    .await;
+    let operation = import["result"]["result"]["operation_id"].as_str().unwrap();
+    bounded(async {
+        loop {
+            let result = call(
+                &request,
+                "presenter_worker_install_status",
+                json!({"operation_id":operation}),
+            )
+            .await;
+            let state = &result["snapshot"]["operation"];
+            if state["succeeded"].is_boolean() {
+                assert_eq!(state["succeeded"], true, "{result}");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    let catalog = call(&request, "presenter_worker_packages", json!({})).await;
+    let sets = catalog["snapshot"]["installed_voice_sets"]
+        .as_array()
+        .unwrap();
+    assert!(
+        sets.iter()
+            .any(|set| set["identity"] == identity && set["catalog_verified"] == false)
+    );
+    assert!(
+        SettingsApi::snapshot::<neuromita::settings::SpeechSettings>()
+            .unwrap()
+            .value
+            .voice_set
+            .is_none()
+    );
+    call(
+        &request,
+        "presenter_speech_settings",
+        json!({"action":"select_voice_set","selection":identity}),
+    )
+    .await;
+    call(
+        &request,
+        "presenter_speech_settings",
+        json!({"action":"export_voice_set","selection":identity,"path":exported}),
+    )
+    .await;
+    assert_eq!(
+        std::fs::read(&archive).unwrap(),
+        std::fs::read(&exported).unwrap()
+    );
+    fixture.shutdown().await;
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[tokio::test]
 async fn mcp_speech_inventory_reads_shared_ai_data_and_push_to_talk_uses_real_controller() {
     let root = std::env::temp_dir().join(format!("nm-ipc-speech-{}", Uuid::new_v4()));

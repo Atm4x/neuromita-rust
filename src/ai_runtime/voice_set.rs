@@ -13,9 +13,9 @@ use super::native_registry::{NativeFileRef, check_path, safe_relative, verify_fi
 use crate::character::CharacterId;
 
 const MAX_MANIFEST: u64 = 256 * 1024;
-const MAX_REFERENCE: u64 = 8 * 1024 * 1024;
-const MAX_TRANSCRIPT: u64 = 128 * 1024;
-const MAX_VOICE_WEIGHT: u64 = 2 * 1024 * 1024 * 1024;
+pub(super) const MAX_REFERENCE: u64 = 8 * 1024 * 1024;
+pub(super) const MAX_TRANSCRIPT: u64 = 128 * 1024;
+pub(super) const MAX_VOICE_WEIGHT: u64 = 2 * 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -26,7 +26,7 @@ pub struct VoiceSetReference {
 
 impl VoiceSetReference {
     pub(crate) fn valid(&self) -> bool {
-        super::native_registry::valid_identifier(&self.id) && canonical_digest(&self.revision)
+        valid_set_id(&self.id) && canonical_digest(&self.revision)
     }
 }
 
@@ -64,6 +64,42 @@ pub struct VoiceSetManifest {
     pub authors: Vec<String>,
     pub license: String,
     pub characters: Vec<CharacterVoiceResources>,
+}
+
+/// Authoring input only. Local source paths never appear in the published manifest.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VoiceSetDraft {
+    pub id: String,
+    pub version: String,
+    pub name: String,
+    pub locale: String,
+    pub authors: Vec<String>,
+    pub license: String,
+    pub characters: Vec<CharacterVoiceDraft>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CharacterVoiceDraft {
+    pub character: CharacterId,
+    pub short_reference: Option<AudioReferenceDraft>,
+    pub long_reference: Option<AudioReferenceDraft>,
+    pub rvc_v2: Option<RvcVoiceDraft>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AudioReferenceDraft {
+    pub audio: PathBuf,
+    pub transcript: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RvcVoiceDraft {
+    pub checkpoint: PathBuf,
+    pub index: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -143,14 +179,36 @@ fn valid_text(value: &str, limit: usize) -> bool {
     !value.trim().is_empty() && value.len() <= limit && !value.chars().any(char::is_control)
 }
 
+fn portable_component(value: &str) -> bool {
+    let stem = value
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    !value.ends_with('.')
+        && !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        && !((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.len() == 4
+            && stem.as_bytes()[3].is_ascii_digit())
+}
+
+fn valid_set_id(value: &str) -> bool {
+    super::native_registry::valid_identifier(value) && portable_component(value)
+}
+
 fn validate_file<'a>(
     file: &'a NativeFileRef,
     extension: &str,
     limit: u64,
     paths: &mut BTreeMap<String, &'a NativeFileRef>,
 ) -> Result<(), VoiceSetError> {
-    if !safe_relative(&file.path)
-        || file.path.split('/').any(|part| part.ends_with('.'))
+    if file
+        .path
+        .split('/')
+        .next()
+        .is_some_and(|part| part.eq_ignore_ascii_case("manifest.json"))
+        || !safe_relative(&file.path)
+        || file.path.split('/').any(|part| !portable_component(part))
         || Path::new(&file.path)
             .extension()
             .and_then(|ext| ext.to_str())
@@ -173,9 +231,29 @@ fn validate_file<'a>(
 }
 
 impl VoiceSetManifest {
+    pub(super) fn files(&self) -> BTreeMap<String, NativeFileRef> {
+        let mut files = BTreeMap::new();
+        for character in &self.characters {
+            for reference in [&character.short_reference, &character.long_reference]
+                .into_iter()
+                .flatten()
+            {
+                for file in [&reference.audio, &reference.transcript] {
+                    files.insert(file.path.clone(), file.clone());
+                }
+            }
+            if let Some(voice) = &character.rvc_v2 {
+                for file in std::iter::once(&voice.checkpoint).chain(voice.index.iter()) {
+                    files.insert(file.path.clone(), file.clone());
+                }
+            }
+        }
+        files
+    }
+
     pub(super) fn validate(&self) -> Result<(), VoiceSetError> {
         if self.schema_version != 1
-            || !super::native_registry::valid_identifier(&self.id)
+            || !valid_set_id(&self.id)
             || !valid_text(&self.version, 64)
             || !valid_text(&self.name, 128)
             || !valid_text(&self.locale, 32)
@@ -276,7 +354,7 @@ pub struct VoiceSet {
     pub manifest: VoiceSetManifest,
 }
 
-fn bounded_read(path: &Path, limit: u64) -> Result<Vec<u8>, VoiceSetError> {
+pub(super) fn bounded_read(path: &Path, limit: u64) -> Result<Vec<u8>, VoiceSetError> {
     check_path(path, false)?;
     let mut bytes = Vec::new();
     File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
@@ -292,6 +370,7 @@ pub struct VoiceSetSummary {
     pub name: String,
     pub locale: String,
     pub version: String,
+    pub catalog_verified: bool,
 }
 
 pub fn installed_sets(root: &Path) -> (Vec<VoiceSetSummary>, Vec<String>) {
@@ -326,6 +405,7 @@ pub fn installed_sets(root: &Path) -> (Vec<VoiceSetSummary>, Vec<String>) {
                     name: set.manifest.name,
                     locale: set.manifest.locale,
                     version: set.manifest.version,
+                    catalog_verified: false,
                 }),
                 Err(error) => {
                     issues.push(format!("{}/{}: {error}", identity.id, identity.revision))

@@ -247,7 +247,7 @@ fn accept_index(
         .map_err(|e| e.to_string())
 }
 
-fn check_existing_ancestors(path: &Path) -> Result<(), NativeHttpsError> {
+pub(super) fn check_existing_ancestors(path: &Path) -> Result<(), NativeHttpsError> {
     for parent in path.ancestors() {
         match fs::symlink_metadata(parent) {
             Ok(_) => check_path(parent, true)?,
@@ -281,6 +281,7 @@ impl Release {
             name: self.manifest.name.clone(),
             locale: self.manifest.locale.clone(),
             version: self.manifest.version.clone(),
+            catalog_verified: true,
         }
     }
 
@@ -457,57 +458,73 @@ impl Release {
         stage: &DownloadStage,
         plan: &VoiceSetInstallPlan,
     ) -> Result<NativePackageInstallResult, NativeHttpsError> {
-        for file in &plan.missing_files {
-            verify_file(&stage.package, file)?;
-            validate_resource(&stage.package.join(&file.path))?;
-        }
-        let manifest_path = stage.package.join("manifest.json");
-        let mut manifest = fs::File::create(manifest_path)?;
-        manifest.write_all(&self.bytes)?;
-        manifest.sync_all()?;
-        drop(manifest);
-        let directory = self.directory(root);
-        let reused = directory.try_exists()?;
-        if reused {
-            // Each published file is complete and verified; readiness requires every declared resource.
-            for file in &plan.missing_files {
-                let target = directory.join(&file.path);
-                check_existing_ancestors(target.parent().expect("resource parent"))?;
-                fs::create_dir_all(target.parent().expect("resource parent"))?;
-                check_path(target.parent().expect("resource parent"), true)?;
-                fs::hard_link(stage.package.join(&file.path), &target)?;
-                sync_dir(target.parent().expect("resource parent"))?;
-            }
-        } else {
-            let parent = directory.parent().expect("set parent");
-            check_existing_ancestors(parent)?;
-            fs::create_dir_all(parent)?;
-            check_path(parent, true)?;
-            for file in &plan.missing_files {
-                for ancestor in stage
-                    .package
-                    .join(&file.path)
-                    .ancestors()
-                    .skip(1)
-                    .take_while(|dir| dir.starts_with(&stage.package))
-                {
-                    sync_dir(ancestor)?;
-                }
-            }
-            sync_dir(&stage.package)?;
-            fs::rename(&stage.package, &directory)?;
-            sync_dir(parent)?;
-        }
-        Ok(NativePackageInstallResult {
-            model_id: self.identity.id.clone(),
-            manifest_sha256: parse_sha256(&self.identity.revision)?,
-            reused_package: reused && plan.missing_files.is_empty(),
-            new_runtime_files: 0,
-        })
+        publish_verified(
+            root,
+            &self.identity,
+            &self.bytes,
+            stage,
+            &plan.missing_files,
+        )
     }
 }
 
-fn validate_resource(path: &Path) -> Result<(), NativeHttpsError> {
+pub(super) fn publish_verified(
+    root: &Path,
+    identity: &VoiceSetReference,
+    bytes: &[u8],
+    stage: &DownloadStage,
+    files: &[NativeFileRef],
+) -> Result<NativePackageInstallResult, NativeHttpsError> {
+    for file in files {
+        verify_file(&stage.package, file)?;
+        validate_resource(&stage.package.join(&file.path))?;
+    }
+    let manifest_path = stage.package.join("manifest.json");
+    let mut manifest = fs::File::create(manifest_path)?;
+    manifest.write_all(bytes)?;
+    manifest.sync_all()?;
+    drop(manifest);
+    let directory = root.join(&identity.id).join(&identity.revision);
+    let reused = directory.try_exists()?;
+    if reused {
+        // Each published file is complete and verified; readiness requires every declared resource.
+        for file in files {
+            let target = directory.join(&file.path);
+            check_existing_ancestors(target.parent().expect("resource parent"))?;
+            fs::create_dir_all(target.parent().expect("resource parent"))?;
+            check_path(target.parent().expect("resource parent"), true)?;
+            fs::hard_link(stage.package.join(&file.path), &target)?;
+            sync_dir(target.parent().expect("resource parent"))?;
+        }
+    } else {
+        let parent = directory.parent().expect("set parent");
+        check_existing_ancestors(parent)?;
+        fs::create_dir_all(parent)?;
+        check_path(parent, true)?;
+        for file in files {
+            for ancestor in stage
+                .package
+                .join(&file.path)
+                .ancestors()
+                .skip(1)
+                .take_while(|dir| dir.starts_with(&stage.package))
+            {
+                sync_dir(ancestor)?;
+            }
+        }
+        sync_dir(&stage.package)?;
+        fs::rename(&stage.package, &directory)?;
+        sync_dir(parent)?;
+    }
+    Ok(NativePackageInstallResult {
+        model_id: identity.id.clone(),
+        manifest_sha256: parse_sha256(&identity.revision)?,
+        reused_package: reused && files.is_empty(),
+        new_runtime_files: 0,
+    })
+}
+
+pub(super) fn validate_resource(path: &Path) -> Result<(), NativeHttpsError> {
     use std::io::Read;
     match path.extension().and_then(|ext| ext.to_str()) {
         Some("wav") => {

@@ -3112,6 +3112,7 @@ dependencies = [
  "slint",
  "slint-build",
  "subtle",
+ "tar",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",

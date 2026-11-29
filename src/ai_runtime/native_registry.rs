@@ -197,6 +197,15 @@ pub(super) fn check_path(path: &Path, directory: bool) -> Result<(), NativeRegis
     }
     for component in path.ancestors() {
         let metadata = fs::symlink_metadata(component)?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if metadata.file_attributes() & 0x400 != 0 {
+                return Err(NativeRegistryError::Invalid(
+                    "reparse point in managed path",
+                ));
+            }
+        }
         if metadata.file_type().is_symlink() {
             return Err(NativeRegistryError::Invalid("symlink in managed path"));
         }
