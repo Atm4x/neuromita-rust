@@ -27,6 +27,18 @@ export global VoiceUi {
     in-out property <string> telegram-password;
     in property <[LocalModelChoice]> local-choices;
     in property <[LocalModelChoice]> voice-sets;
+    in property <[LocalModelChoice]> available-sets;
+    in-out property <bool> distribution-busy;
+    in property <bool> distribution-download-active;
+    in property <string> distribution-download-status;
+    in-out property <string> distribution-confirmation;
+    in-out property <string> distribution-label;
+    in property <string> distribution-set-id;
+    in property <string> distribution-set-revision;
+    in property <string> distribution-status;
+    callback refresh-voice-sets();
+    callback preview-voice-set(LocalModelChoice);
+    callback install-voice-set();
     in property <string> selected-set-id;
     in property <string> selected-set-revision;
     in property <string> voice-set-label;
@@ -314,6 +326,12 @@ export component VoiceSettingsPage inherits VerticalLayout {
                 }
                 SettingsText { text: "Набор озвучки персонажей"; color: SettingsTheme.muted; }
                 LocalModelSelect { choices: VoiceUi.voice-sets; selected: VoiceUi.voice-set-label; placeholder: VoiceUi.selected-set-id != "" ? "Недоступен: " + VoiceUi.selected-set-id : "Выберите набор озвучки"; chosen(v) => { VoiceUi.select-voice-set(v); } }
+                VoiceButton { text: "Обновить каталог наборов"; enabled: !VoiceUi.distribution-busy && !VoiceUi.distribution-download-active; activated => { VoiceUi.refresh-voice-sets(); } }
+                if VoiceUi.available-sets.length > 0: LocalModelSelect { choices: VoiceUi.available-sets; selected: VoiceUi.distribution-label; placeholder: "Установить или дополнить набор"; available: !VoiceUi.distribution-busy && !VoiceUi.distribution-download-active; chosen(v) => { VoiceUi.preview-voice-set(v); } }
+                if VoiceUi.distribution-busy: SettingsText { text: "Подготовка…"; }
+                if VoiceUi.distribution-status != "": SettingsText { text: VoiceUi.distribution-status; wrap: word-wrap; }
+                if VoiceUi.distribution-confirmation != "": VoiceButton { text: "Подтвердить установку ресурсов"; accent: true; enabled: !VoiceUi.distribution-busy && !VoiceUi.distribution-download-active; activated => { VoiceUi.install-voice-set(); } }
+                if VoiceUi.distribution-download-status != "": SettingsText { text: "AI Hub: " + VoiceUi.distribution-download-status; wrap: word-wrap; }
                 SettingsToggleRow { title: "Преобразование голоса Fish Speech через RVC"; checked: VoiceUi.voice-conversion; changed(v) => { VoiceUi.set-voice-conversion(v); } }
                 VoiceSelectField { title: I18n.i18n("voice.local.language", "Язык локальной озвучки"); options: VoiceUi.local-languages; value: VoiceUi.local-language; chosen(v) => { VoiceUi.local-language = v; VoiceUi.persist(); } }
                 SettingsToggleRow { title: I18n.i18n("voice.local.auto", "Автозагрузка модели"); checked: VoiceUi.local-auto-load; changed(v) => { VoiceUi.local-auto-load = v; VoiceUi.persist(); } }

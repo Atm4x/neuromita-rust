@@ -379,6 +379,7 @@ pub struct CatalogIssue {
 #[derive(Debug, Default, Serialize)]
 pub struct IndexedCatalog {
     pub voice_sets: Vec<super::voice_set::VoiceSetSummary>,
+    pub available_voice_sets: Vec<super::voice_set::VoiceSetSummary>,
     pub voice_set_issues: Vec<String>,
     pub packages: Vec<WorkerPackagePlan>,
     pub issues: Vec<CatalogIssue>,

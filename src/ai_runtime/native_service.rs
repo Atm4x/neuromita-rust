@@ -610,6 +610,115 @@ impl AiHubNativeService {
         Ok(packages)
     }
 
+    pub async fn refresh_voice_sets(&self) -> Result<(), String> {
+        use super::voice_set_distribution as distribution;
+        let origin = distribution::origin()?;
+        let publisher = distribution::publisher()?;
+        let verifier = trust(&self.root)?
+            .load_verifier()
+            .map_err(|e| e.to_string())?;
+        let root = self.root.join("AIData/VoiceSets");
+        ensure_storage(&root)?;
+        distribution::refresh(&root, &verifier, publisher, &origin, &self.stop).await
+    }
+
+    fn voice_set_catalog(&self) -> Result<super::voice_set_distribution::Catalog, String> {
+        use super::voice_set_distribution as distribution;
+        let publisher = distribution::publisher()?;
+        let verifier = trust(&self.root)?
+            .load_verifier()
+            .map_err(|e| e.to_string())?;
+        distribution::cached(&self.root.join("AIData/VoiceSets"), &verifier, publisher)
+    }
+
+    fn voice_set_requirements(&self) -> Result<super::voice_set::VoiceRequirements, String> {
+        let snapshot = self
+            .settings
+            .as_ref()
+            .ok_or("VoiceSet installation requires profile settings")?
+            .snapshot_all()
+            .map_err(|e| e.to_string())?;
+        let speech = &snapshot.values.speech;
+        let selected = speech
+            .tts_model
+            .as_ref()
+            .filter(|m| m.implementation == WorkerImplementation::Rust)
+            .ok_or("Select an installed native TTS model first")?;
+        let revision = selected.revision.as_deref().ok_or("TTS revision missing")?;
+        let record =
+            WorkerInstallation::read(&self.root.join("AIData/WorkerInstallations"), revision)
+                .map_err(|e| e.to_string())?
+                .ok_or("TTS receipt not found")?;
+        if record.service != Some(AiService::Tts)
+            || record.request.model_id != selected.model_id
+            || !record.package.is_official()
+        {
+            return Err("Selected receipt is not a supported TTS model".into());
+        }
+        super::voice_set::VoiceRequirements::for_package(
+            &record.package.package_id,
+            speech.tts_voice_conversion,
+        )
+        .ok_or("No VoiceSet contract for selected TTS".into())
+    }
+
+    pub async fn voice_set_plan(
+        &self,
+        selection: &super::voice_set::VoiceSetReference,
+    ) -> Result<super::voice_set_distribution::VoiceSetInstallPlan, String> {
+        let release = self.voice_set_catalog()?.find(selection)?;
+        let requirements = self.voice_set_requirements()?;
+        let root = self.root.join("AIData/VoiceSets");
+        tokio::task::spawn_blocking(move || release.plan(&root, requirements))
+            .await
+            .map_err(|e| e.to_string())?
+    }
+
+    pub async fn start_voice_set_install(
+        self: &Arc<Self>,
+        selection: &super::voice_set::VoiceSetReference,
+        confirmation: &str,
+    ) -> Result<Uuid, String> {
+        let origin = super::voice_set_distribution::origin()?;
+        let release = self.voice_set_catalog()?.find(selection)?;
+        let plan = self.voice_set_plan(selection).await?;
+        if plan.confirmation() != confirmation
+            || plan.missing_characters.len() == crate::character::CharacterId::ALL.len()
+        {
+            return Err("VoiceSet plan changed or contains no compatible characters".into());
+        }
+        let root = self.root.join("AIData/VoiceSets");
+        ensure_storage(&root)?;
+        let mut state = self.state.lock().await;
+        if self.stop.is_cancelled() || state.download.is_some() {
+            return Err("Native download is busy or the application is shutting down".into());
+        }
+        if self.voice_set_requirements()? != plan.requirements {
+            return Err("TTS requirements changed; refresh the VoiceSet plan".into());
+        }
+        let permit = self
+            .installation
+            .begin(InstallationTarget {
+                kind: InstallComponentKind::Resource,
+                service: Some(AiService::Tts),
+                module_id: selection.id.replace('.', "_"),
+                revision: selection.revision.clone(),
+                component: "voice-set".into(),
+            })
+            .map_err(|e| e.to_string())?;
+        let (events, receiver) = mpsc::unbounded_channel();
+        let control = NativeDownloadControl {
+            id: permit.operation(),
+            cancellation: permit.cancellation().clone(),
+            events,
+        };
+        let operation =
+            NativeDownloadOperation::spawn(control, move |cancel, progress| async move {
+                release.install(root, origin, plan, cancel, progress).await
+            });
+        Ok(self.track_download(&mut state, permit, operation, receiver))
+    }
+
     pub async fn refresh_worker_index(&self) -> Result<(), String> {
         if !native_vendor_release::supported() {
             return Ok(());
@@ -735,6 +844,18 @@ impl AiHubNativeService {
             tokio::task::spawn_blocking(move || super::voice_set::installed_sets(&root))
                 .await
                 .map_err(|error| error.to_string())?;
+        if super::voice_set_distribution::publisher().is_ok() {
+            match self.voice_set_catalog() {
+                Ok(index) => {
+                    catalog.available_voice_sets = index
+                        .releases
+                        .iter()
+                        .map(|release| release.summary())
+                        .collect()
+                }
+                Err(error) => catalog.voice_set_issues.push(error),
+            }
+        }
         for package in self.known_worker_packages()? {
             match self.plan_for_package(package.clone(), &observed).await {
                 Ok(plan) => catalog.packages.push(plan),

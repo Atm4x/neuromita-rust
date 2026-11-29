@@ -116,6 +116,11 @@ pub(crate) enum PresenterAction {
     SpeechSelectVoiceSet {
         selection: Option<crate::ai_runtime::voice_set::VoiceSetReference>,
     },
+    SpeechRefreshVoiceSets {},
+    SpeechInstallVoiceSet {
+        selection: crate::ai_runtime::voice_set::VoiceSetReference,
+        confirmation: String,
+    },
     SpeechSelectRvc {
         model: Option<crate::settings::InstalledWorkerReference>,
     },
@@ -718,6 +723,26 @@ impl PresenterProbe {
                     )
                     .await?;
                 json!({"action":"speech_select_voice_set","selection":selection})
+            }
+            SpeechRefreshVoiceSets {} => {
+                self.native
+                    .as_ref()
+                    .ok_or("Native AI Hub unavailable")?
+                    .refresh_voice_sets()
+                    .await?;
+                json!({"action":"speech_refresh_voice_sets"})
+            }
+            SpeechInstallVoiceSet {
+                selection,
+                confirmation,
+            } => {
+                let operation = self
+                    .native
+                    .as_ref()
+                    .ok_or("Native AI Hub unavailable")?
+                    .start_voice_set_install(&selection, &confirmation)
+                    .await?;
+                json!({"action":"speech_install_voice_set","operation_id":operation,"accepted":true})
             }
             SpeechSelectRvc { model } => {
                 self.settings

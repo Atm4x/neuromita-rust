@@ -66,7 +66,8 @@ pub struct VoiceSetManifest {
     pub characters: Vec<CharacterVoiceResources>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ReferenceKind {
     Short,
     Long,
@@ -130,7 +131,7 @@ fn canonical_digest(value: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn digest(bytes: &[u8]) -> String {
+pub(super) fn digest(bytes: &[u8]) -> String {
     ring::digest::digest(&ring::digest::SHA256, bytes)
         .as_ref()
         .iter()
@@ -172,7 +173,7 @@ fn validate_file<'a>(
 }
 
 impl VoiceSetManifest {
-    fn validate(&self) -> Result<(), VoiceSetError> {
+    pub(super) fn validate(&self) -> Result<(), VoiceSetError> {
         if self.schema_version != 1
             || !super::native_registry::valid_identifier(&self.id)
             || !valid_text(&self.version, 64)
@@ -207,7 +208,64 @@ impl VoiceSetManifest {
                 }
             }
         }
+        for path in paths.keys() {
+            for (index, _) in path.match_indices('/') {
+                if paths.contains_key(&path[..index]) {
+                    return Err(VoiceSetError::Invalid(
+                        "file and directory declarations conflict",
+                    ));
+                }
+            }
+        }
         Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct VoiceRequirements {
+    pub reference: Option<ReferenceKind>,
+    pub rvc: bool,
+}
+
+impl VoiceRequirements {
+    pub fn for_package(package: &str, conversion: bool) -> Option<Self> {
+        Some(match package {
+            "silero-tts" => Self {
+                reference: None,
+                rvc: true,
+            },
+            "fish-speech-1.5" => Self {
+                reference: Some(ReferenceKind::Long),
+                rvc: conversion,
+            },
+            "f5-tts" | "omnivoice" => Self {
+                reference: Some(ReferenceKind::Short),
+                rvc: false,
+            },
+            _ => return None,
+        })
+    }
+}
+
+impl CharacterVoiceResources {
+    pub(super) fn required_files(
+        &self,
+        requirements: VoiceRequirements,
+    ) -> Option<Vec<&NativeFileRef>> {
+        let mut files = Vec::new();
+        if let Some(kind) = requirements.reference {
+            let reference = match kind {
+                ReferenceKind::Short => self.short_reference.as_ref(),
+                ReferenceKind::Long => self.long_reference.as_ref(),
+            }?;
+            files.extend([&reference.audio, &reference.transcript]);
+        }
+        if requirements.rvc {
+            let voice = self.rvc_v2.as_ref()?;
+            files.push(&voice.checkpoint);
+            files.extend(voice.index.as_ref());
+        }
+        Some(files)
     }
 }
 

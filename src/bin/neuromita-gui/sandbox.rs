@@ -693,6 +693,7 @@ fn apply_with_catalog(
         Update::NativeRuntimeCleaned(result) => super::ai_engine::runtime_cleaned(window, result),
         Update::NativeModels(snapshot) => super::ai_hub::native_models(window, *snapshot),
         Update::IndexedCatalog(catalog) => super::ai_hub::indexed_catalog(window, hub, *catalog),
+        Update::VoiceSet(result) => super::voice::voice_set_update(window, result),
         Update::WorkerBrowser(result) => super::ai_hub::worker_browser(window, result),
         Update::NativeReleaseCatalog(releases, overview) => {
             super::ai_hub::native_release_catalog(window, hub, releases, overview)
@@ -703,7 +704,12 @@ fn apply_with_catalog(
             summary,
             percent,
             active,
-        } => super::ai_hub::native_download_status(window, summary, percent, active),
+        } => {
+            let ui = window.global::<super::view::VoiceUi>();
+            ui.set_distribution_download_active(active);
+            ui.set_distribution_download_status(summary.as_str().into());
+            super::ai_hub::native_download_status(window, summary, percent, active);
+        }
         Update::SpeechDevices(devices) => {
             super::voice::initialize_options(window);
             super::asr::inventory(window, &devices);

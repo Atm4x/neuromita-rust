@@ -159,6 +159,61 @@ pub fn bind(window: &AppWindow, dispatch: Rc<dyn Fn(Command)>) {
             }
         }
     });
+    let weak = window.as_weak();
+    let send = dispatch.clone();
+    ui.on_refresh_voice_sets(move || {
+        if let Some(window) = weak.upgrade() {
+            let ui = window.global::<VoiceUi>();
+            if !ui.get_distribution_busy() {
+                ui.set_distribution_busy(true);
+                ui.set_distribution_confirmation("".into());
+                send(Command::RefreshVoiceSets);
+            }
+        }
+    });
+    let weak = window.as_weak();
+    let send = dispatch.clone();
+    ui.on_preview_voice_set(move |choice| {
+        if let Some(window) = weak.upgrade() {
+            let ui = window.global::<VoiceUi>();
+            if !ui.get_distribution_busy()
+                && ui.get_available_sets().iter().any(|current| {
+                    current.model_id == choice.model_id && current.revision == choice.revision
+                })
+            {
+                ui.set_distribution_busy(true);
+                ui.set_distribution_confirmation("".into());
+                ui.set_distribution_label(choice.label);
+                send(Command::PreviewVoiceSet(
+                    neuromita::ai_runtime::voice_set::VoiceSetReference {
+                        id: choice.model_id.into(),
+                        revision: choice.revision.into(),
+                    },
+                ));
+            }
+        }
+    });
+    let weak = window.as_weak();
+    let send = dispatch.clone();
+    ui.on_install_voice_set(move || {
+        if let Some(window) = weak.upgrade() {
+            let ui = window.global::<VoiceUi>();
+            if !ui.get_distribution_busy()
+                && !ui.get_distribution_confirmation().is_empty()
+                && !window.get_native_download_active()
+            {
+                ui.set_distribution_busy(true);
+                send(Command::InstallVoiceSet(
+                    neuromita::ai_runtime::voice_set::VoiceSetReference {
+                        id: ui.get_distribution_set_id().into(),
+                        revision: ui.get_distribution_set_revision().into(),
+                    },
+                    ui.get_distribution_confirmation().into(),
+                ));
+                ui.set_distribution_confirmation("".into());
+            }
+        }
+    });
     let send = dispatch.clone();
     ui.on_set_voice_conversion(move |enabled| send(Command::SetVoiceConversion(enabled)));
     let weak = window.as_weak();
@@ -523,8 +578,57 @@ pub fn indexed_inventory(
             })
             .collect::<Vec<_>>(),
     )));
+    ui.set_available_sets(ModelRc::new(VecModel::from(
+        catalog
+            .available_voice_sets
+            .iter()
+            .map(|set| LocalModelChoice {
+                label: format!("{} · {} · {}", set.name, set.locale, set.version).into(),
+                model_id: set.identity.id.as_str().into(),
+                revision: set.identity.revision.as_str().into(),
+            })
+            .collect::<Vec<_>>(),
+    )));
     reconcile_voice_set(&ui);
     reconcile_local_choice(&ui);
+}
+
+pub fn voice_set_update(
+    window: &AppWindow,
+    result: Result<super::runtime::VoiceSetUpdate, String>,
+) {
+    use super::runtime::VoiceSetUpdate;
+    let ui = window.global::<VoiceUi>();
+    ui.set_distribution_busy(false);
+    ui.set_distribution_confirmation("".into());
+    match result {
+        Ok(VoiceSetUpdate::Refreshed) => {
+            ui.set_distribution_status("Каталог наборов обновлён".into())
+        }
+        Ok(VoiceSetUpdate::Requested) => ui.set_distribution_status(
+            "Установка запущена. После завершения выберите установленный набор.".into(),
+        ),
+        Ok(VoiceSetUpdate::Plan(plan)) => {
+            let covered =
+                neuromita::character::CharacterId::ALL.len() - plan.missing_characters.len();
+            ui.set_distribution_status(
+                format!(
+                    "Загрузка: {} байт · файлов: {} · персонажей: {}/{}",
+                    plan.download_bytes,
+                    plan.missing_files.len(),
+                    covered,
+                    neuromita::character::CharacterId::ALL.len()
+                )
+                .into(),
+            );
+            if covered > 0 {
+                ui.set_distribution_confirmation(plan.confirmation().into());
+                ui.set_distribution_set_id(plan.identity.id.into());
+                ui.set_distribution_set_revision(plan.identity.revision.into());
+            }
+        }
+        Err(error) => ui.set_distribution_status(error.into()),
+    }
 }
 
 pub fn initialize_options(window: &AppWindow) {

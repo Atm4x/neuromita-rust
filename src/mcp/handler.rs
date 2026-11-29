@@ -317,12 +317,13 @@ impl ServerHandler for NeuroMita {
                     ("type".into(),json!("object")),("additionalProperties".into(),json!(false)),
                     ("required".into(),json!(["action"])),
                     ("properties".into(),json!({
-                        "action":{"type":"string","enum":["select_model","save_tts","save_asr","save_character_voice","select_voice_set","select_rvc","set_voice_conversion"]},
+                        "action":{"type":"string","enum":["select_model","save_tts","save_asr","save_character_voice","select_voice_set","select_rvc","set_voice_conversion","refresh_voice_sets","install_voice_set"]},
                         "service":{"type":"string","enum":["tts","asr"]},
                         "model":{"type":["object","null"],"description":"Exact official Rust receipt; null clears selection","additionalProperties":false,"required":["model_id","implementation","revision"],"properties":{"model_id":{"type":"string"},"implementation":{"const":"rust"},"revision":{"type":"string","pattern":"^[0-9a-f]{64}$"}}},
                         "selection":{"type":["object","null"],"additionalProperties":false,"required":["id","revision"],"properties":{"id":{"type":"string"},"revision":{"type":"string"}}},
                         "rvc_model":{"type":["object","null"],"additionalProperties":false,"required":["model_id","revision"],"properties":{"model_id":{"type":"string"},"revision":{"type":"string"}}},
                         "enabled":{"type":"boolean"},
+                        "confirmation":{"type":"string","pattern":"^[0-9a-f]{64}$"},
                         "preferences":{"type":"object","description":"Complete TtsPreferences or AsrPreferences from presenter_settings_read; all fields required"},
                         "language":{"type":"string","maxLength":32},
                         "character":{"type":"string","description":"Canonical character ID; omitted for default voice"},
@@ -333,6 +334,9 @@ impl ServerHandler for NeuroMita {
             inspection_tool("presenter_native_inventory",
                 "Read exact native model revisions, selections and worker state from the same AI Hub service used by GUI.",
                 &[],json!({"refresh":{"type":"boolean"}})),
+            inspection_tool("presenter_voice_set_plan",
+                "Preview the missing data assets for the exact VoiceSet and selected native TTS. Confirm using presenter_speech_settings install_voice_set.",
+                &["id","revision"],json!({"id":{"type":"string"},"revision":{"type":"string","pattern":"^[0-9a-f]{64}$"}})),
             inspection_tool("presenter_worker_packages",
                 "List indexed Vendor-for-burn worker ZIP revisions and local package presence.",
                 &[], json!({})),
@@ -1701,6 +1705,16 @@ fn command_for_tool(name: &str, mut args: Map<String, Value>) -> Result<Value, E
                     }
                     payload["model"] = model;
                 }
+                "refresh_voice_sets" => {}
+                "install_voice_set" => {
+                    payload["selection"] = args
+                        .remove("selection")
+                        .filter(Value::is_object)
+                        .ok_or_else(|| {
+                            ErrorData::invalid_params("missing exact VoiceSet selection", None)
+                        })?;
+                    payload["confirmation"] = json!(string(&mut args, "confirmation")?);
+                }
                 "select_voice_set" | "select_rvc" => {
                     let (input, output) = if action == "select_voice_set" {
                         ("selection", "selection")
@@ -1763,6 +1777,9 @@ fn command_for_tool(name: &str, mut args: Map<String, Value>) -> Result<Value, E
                 ));
             }
             json!({"command":"presenter_action","action":payload})
+        }
+        "presenter_voice_set_plan" => {
+            json!({"command":"presenter_admin_read","query":{"query":"voice_set_plan","selection":{"id":string(&mut args,"id")?,"revision":string(&mut args,"revision")?}}})
         }
         "presenter_worker_packages" => json!({
             "command":"presenter_admin_read","query":{"query":"native_worker_packages"}
@@ -2391,6 +2408,32 @@ mod speech_admin_tests {
 
     fn args(value: Value) -> Map<String, Value> {
         value.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn voice_set_plan_and_install_use_exact_typed_actions() {
+        let revision = "a".repeat(64);
+        let confirmation = "b".repeat(64);
+        let selection = json!({"id":"fixture","revision":revision});
+        let plan = command_for_tool("presenter_voice_set_plan", args(selection.clone())).unwrap();
+        assert_eq!(plan["query"]["selection"], selection);
+        let action = command_for_tool("presenter_speech_settings",args(json!({"action":"install_voice_set","selection":selection,"confirmation":confirmation}))).unwrap();
+        assert_eq!(action["action"]["action"], "speech_install_voice_set");
+        assert_eq!(action["action"]["confirmation"], confirmation);
+        assert!(
+            command_for_tool(
+                "presenter_speech_settings",
+                args(json!({"action":"install_voice_set","selection":selection}))
+            )
+            .is_err()
+        );
+        assert!(
+            command_for_tool(
+                "presenter_speech_settings",
+                args(json!({"action":"refresh_voice_sets","origin":"https://example.invalid/"}))
+            )
+            .is_err()
+        );
     }
 
     #[test]

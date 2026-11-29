@@ -60,6 +60,9 @@ pub enum Command {
     SelectRvcModel(neuromita::settings::InstalledWorkerReference),
     SelectVoiceSet(neuromita::ai_runtime::voice_set::VoiceSetReference),
     SetVoiceConversion(bool),
+    RefreshVoiceSets,
+    PreviewVoiceSet(neuromita::ai_runtime::voice_set::VoiceSetReference),
+    InstallVoiceSet(neuromita::ai_runtime::voice_set::VoiceSetReference, String),
     SelectKnowledgeModel(
         neuromita::ai_runtime::AiService,
         neuromita::settings::InstalledWorkerReference,
@@ -358,6 +361,12 @@ pub enum RemoteVoiceAction {
     Cancel,
 }
 
+pub enum VoiceSetUpdate {
+    Refreshed,
+    Plan(neuromita::ai_runtime::voice_set_distribution::VoiceSetInstallPlan),
+    Requested,
+}
+
 pub enum Update {
     Mcp(neuromita::mcp::McpStatus),
     McpConfiguration(neuromita::settings::McpSettings),
@@ -372,6 +381,7 @@ pub enum Update {
     SpeechDevices(Vec<AudioInputDevice>),
     NativeModels(Box<NativeWorkflowSnapshot>),
     WorkerBrowser(Result<WorkerBrowserUpdate, String>),
+    VoiceSet(Result<VoiceSetUpdate, String>),
     NativeReleaseCatalog(Vec<NativeAuthorizedRelease>, NativeRevisionOverview),
     IndexedCatalog(Box<neuromita::ai_runtime::native_worker_package::IndexedCatalog>),
     NativeError(String),
@@ -755,6 +765,7 @@ async fn observe(
     publish_native(native_owner, publish).await;
     publish_indexed_catalog(native_owner, publish).await;
     let mut worker_browser = tokio::task::JoinSet::new();
+    let mut voice_set_tasks = tokio::task::JoinSet::new();
     let mut worker_selection = WorkerBrowserSelection::default();
     let mut refresh_views = true;
     loop {
@@ -916,6 +927,22 @@ async fn observe(
                 },
                 Some(Command::SelectVoiceSet(selection)) => {
                     match administration.settings.select_voice_set(native_owner, Some(selection)).await { Ok(()) => publish(Update::AdminSaved), Err(error) => publish(Update::AdminError(error)) }
+                },
+                Some(command @ (Command::RefreshVoiceSets | Command::PreviewVoiceSet(_) | Command::InstallVoiceSet(..))) => {
+                    if voice_set_tasks.is_empty() {
+                        let native = native_owner.clone();
+                        voice_set_tasks.spawn(async move {
+                            match command {
+                                Command::RefreshVoiceSets => native.refresh_voice_sets().await.map(|_| VoiceSetUpdate::Refreshed),
+                                Command::PreviewVoiceSet(selection) => native.voice_set_plan(&selection).await.map(VoiceSetUpdate::Plan),
+                                Command::InstallVoiceSet(selection, confirmation) => native.start_voice_set_install(&selection, &confirmation).await.map(|_| VoiceSetUpdate::Requested),
+                                _ => unreachable!(),
+                            }
+                        });
+                    } else {
+                        publish(Update::VoiceSet(Err("Другая операция набора озвучки уже выполняется".into())));
+                    }
+                    refresh_views = false;
                 },
                 Some(Command::SetVoiceConversion(enabled)) => {
                     match administration.settings.set_tts_voice_conversion(enabled) { Ok(()) => publish(Update::AdminSaved), Err(error) => publish(Update::AdminError(error)) }
@@ -1427,6 +1454,13 @@ async fn observe(
                 }
             } => {
                 if result.is_err() { runtime_status = None; }
+            },
+            Some(result) = voice_set_tasks.join_next(), if !voice_set_tasks.is_empty() => {
+                let result = result.map_err(|error| error.to_string()).and_then(|result| result);
+                let refreshed = matches!(&result, Ok(VoiceSetUpdate::Refreshed));
+                publish(Update::VoiceSet(result));
+                if refreshed { publish_indexed_catalog(native_owner, publish).await; }
+                refresh_views = false;
             },
             Some(result) = worker_browser.join_next(), if !worker_browser.is_empty() => {
                 let result = result.map_err(|error| error.to_string()).and_then(|result| result);

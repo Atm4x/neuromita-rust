@@ -69,6 +69,9 @@ pub(crate) enum PresenterRead {
         refresh: bool,
     },
     NativeWorkerPackages {},
+    VoiceSetPlan {
+        selection: crate::ai_runtime::voice_set::VoiceSetReference,
+    },
     NativeWorkerWeightsPlan {
         request: crate::ai_runtime::native_worker_weights::WorkerModelRequest,
     },
@@ -776,6 +779,15 @@ impl PresenterProbe {
                     .ok_or("native AI Hub is not configured")?;
                 Ok(json!({"schema_version":1,"plan":native.worker_weights_plan(&request).await?}))
             }
+            PresenterRead::VoiceSetPlan { selection } => {
+                let plan = self
+                    .native
+                    .as_ref()
+                    .ok_or("Native AI Hub unavailable")?
+                    .voice_set_plan(&selection)
+                    .await?;
+                Ok(json!({"schema_version":1,"confirmation":plan.confirmation(),"plan":plan}))
+            }
             PresenterRead::NativeWorkerPackages {} => {
                 let native = self
                     .native
@@ -790,7 +802,7 @@ impl PresenterProbe {
                 let indexed = native.indexed_catalog().await?;
                 let catalog = super::ai_hub_catalog::UnifiedHubCatalog::from_indexed(&indexed);
                 Ok(
-                    json!({"schema_version":1,"packages":packages,"catalog":catalog,"metadata_issues":indexed.issues}),
+                    json!({"schema_version":1,"packages":packages,"catalog":catalog,"metadata_issues":indexed.issues,"installed_voice_sets":indexed.voice_sets,"available_voice_sets":indexed.available_voice_sets,"voice_set_issues":indexed.voice_set_issues}),
                 )
             }
             PresenterRead::NativeCudaRuntime {} => {

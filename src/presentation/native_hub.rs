@@ -172,6 +172,25 @@ impl NativeHubApi {
         self.owner.download_operation(id).await
     }
 
+    pub async fn refresh_voice_sets(&self) -> Result<(), String> {
+        self.owner.refresh_voice_sets().await
+    }
+    pub async fn voice_set_plan(
+        &self,
+        selection: &crate::ai_runtime::voice_set::VoiceSetReference,
+    ) -> Result<crate::ai_runtime::voice_set_distribution::VoiceSetInstallPlan, String> {
+        self.owner.voice_set_plan(selection).await
+    }
+    pub async fn start_voice_set_install(
+        &self,
+        selection: &crate::ai_runtime::voice_set::VoiceSetReference,
+        confirmation: &str,
+    ) -> Result<uuid::Uuid, String> {
+        self.owner
+            .start_voice_set_install(selection, confirmation)
+            .await
+    }
+
     pub async fn refresh_worker_index(&self) -> Result<(), String> {
         self.owner.refresh_worker_index().await
     }

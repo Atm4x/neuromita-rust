@@ -67,15 +67,13 @@ impl IndexedSpeechSession {
     }
 
     pub fn reference_kind(&self) -> Option<ReferenceKind> {
-        match self.family.as_str() {
-            "fish-speech-1.5" => Some(ReferenceKind::Long),
-            "f5-tts" | "omnivoice" => Some(ReferenceKind::Short),
-            _ => None,
-        }
+        super::voice_set::VoiceRequirements::for_package(&self.family, false)
+            .and_then(|requirements| requirements.reference)
     }
 
     pub fn requires_conversion(&self, enabled: bool) -> bool {
-        self.family == "silero-tts" || (self.family == "fish-speech-1.5" && enabled)
+        super::voice_set::VoiceRequirements::for_package(&self.family, enabled)
+            .is_some_and(|requirements| requirements.rvc)
     }
 
     pub async fn synthesize(

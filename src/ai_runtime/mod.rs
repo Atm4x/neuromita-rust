@@ -32,6 +32,7 @@ pub mod speech;
 pub mod speech_languages;
 pub mod system_hardware;
 pub mod voice_set;
+pub mod voice_set_distribution;
 
 use serde::{Deserialize, Serialize};
 
