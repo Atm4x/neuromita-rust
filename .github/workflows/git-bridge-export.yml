@@ -3,6 +3,7 @@ on:
   push:
     branches:
       - codex/native-ai-hub-cutover-20261129
+      - codex/rune-gui-cutover-20261130
     paths:
       - .github/workflows/git-bridge-export.yml
   workflow_dispatch:
@@ -27,7 +28,7 @@ jobs:
           sha256sum repository.bundle > repository.bundle.sha256
       - uses: actions/upload-artifact@v4
         with:
-          name: git-bridge-native-ai-hub-cutover
+          name: git-bridge-rune-gui-cutover
           path: |
             repository.bundle
             repository.bundle.sha256
