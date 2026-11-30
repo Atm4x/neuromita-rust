@@ -23,6 +23,7 @@ use uuid::Uuid;
 const PROTOCOL_VERSION: u32 = 1;
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
 const MAX_SPEECH_FRAME_BYTES: usize = 24 * 1024 * 1024;
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -696,23 +697,39 @@ impl NativeModelProcess {
     }
 
     pub async fn shutdown(mut self) -> Result<(), NativeModelError> {
-        self.request("shutdown", json!({})).await?;
-        match timeout(self.launch.request_timeout, self.child.wait()).await {
-            Ok(Ok(status)) if status.success() => {
+        if matches!(
+            self.poll_liveness().phase,
+            NativePhase::Failed | NativePhase::Stopped
+        ) {
+            return self.terminate().await;
+        }
+        let grace = self.launch.request_timeout.min(SHUTDOWN_GRACE);
+        let result = timeout(grace, async {
+            exchange(
+                &mut self.stdin,
+                &mut self.stdout,
+                "shutdown",
+                json!({}),
+                MAX_FRAME_BYTES,
+            )
+            .await?;
+            if self.child.wait().await?.success() {
+                Ok(())
+            } else {
+                Err(NativeModelError::Exited)
+            }
+        })
+        .await
+        .unwrap_or(Err(NativeModelError::Timeout));
+        match result {
+            Ok(()) => {
                 self.phase = NativePhase::Stopped;
                 Ok(())
             }
-            Ok(Ok(_)) => {
-                self.invalidate(NativeFailure::Process).await;
-                Err(NativeModelError::Exited)
-            }
-            Ok(Err(error)) => {
-                self.invalidate(NativeFailure::Process).await;
-                Err(NativeModelError::Io(error))
-            }
-            Err(_) => {
-                self.invalidate(NativeFailure::Timeout).await;
-                Err(NativeModelError::Timeout)
+            Err(error) => {
+                tracing::warn!(model = %self.launch.model_id, pid = ?self.child.id(), %error,
+                    "graceful worker shutdown failed; terminating process");
+                self.terminate().await
             }
         }
     }

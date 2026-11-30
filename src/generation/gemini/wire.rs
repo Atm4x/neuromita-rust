@@ -283,6 +283,18 @@ fn encode_prompt_with_media(
             }
         }
     }
+    // Gemini does not support assistant prefills: the text prompt must end in
+    // a user turn, even after custom transforms. Native tool exchanges are
+    // appended afterwards, each ending in its original functionResponse.
+    if tracked.last().is_none_or(|m| m.role != PromptRole::User) {
+        tracked.push(TrackedPrompt::new(
+            PromptMessage {
+                role: PromptRole::User,
+                text: "Продолжи выполнение текущей задачи с учётом контекста выше.".into(),
+            },
+            None,
+        ));
+    }
     let prompt = tracked
         .iter()
         .map(TrackedPrompt::message)
@@ -971,6 +983,33 @@ mod tests {
         );
         assert_eq!(contents[2]["parts"][0]["text"], "new question");
         assert_eq!(encoded.to_string().matches("old question").count(), 1);
+        let mut with_context = context.clone();
+        with_context.working_state.focus = "Private working state".into();
+        let encoded = encode_with_memory(
+            with_context,
+            &template,
+            &Some("Selected memory evidence".into()),
+        );
+        let wire = serde_json::to_value(encoded).unwrap();
+        let contents = wire["contents"].as_array().unwrap();
+        assert_eq!(contents.len(), 6);
+        assert_eq!(contents[3]["role"], "model");
+        assert!(
+            contents[3]["parts"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Private working state")
+        );
+        assert_eq!(contents[4]["role"], "model");
+        assert_eq!(contents[4]["parts"][0]["text"], "Selected memory evidence");
+        assert_eq!(contents[5]["role"], "user");
+        assert_eq!(wire.to_string().matches("old question").count(), 1);
+        assert!(
+            !wire["systemInstruction"]
+                .to_string()
+                .contains("Selected memory evidence")
+        );
+
         let window = crate::knowledge::history_window::HistoryWindow::capture(
             &context.view,
             Some(ids[1]),
@@ -1220,6 +1259,56 @@ mod tests {
         assert_eq!(wire["contents"][0]["parts"][0]["text"], "question");
         assert_eq!(encoded.prompt[0].text.as_ref(), "stable fragment");
         assert_eq!(encoded.prompt[1].text.as_ref(), "dynamic fragment");
+    }
+
+    #[test]
+    fn gemini_requires_a_final_user_turn_without_relabeling_history() {
+        let template = GeminiTemplate::google(
+            "test-model",
+            "test-key",
+            super::super::GenerationSettings::new(0.5, 64, std::time::Duration::from_secs(2))
+                .unwrap(),
+        )
+        .unwrap();
+        let message = |role, text: &'static str| PromptMessage {
+            role,
+            text: text.into(),
+        };
+        let system = message(PromptRole::System, "instructions");
+        let question = message(PromptRole::User, "question");
+        let previous = message(PromptRole::Assistant, "previous answer");
+        for (input, expected_extra) in [
+            (vec![], true),
+            (vec![system.clone()], true),
+            (vec![system.clone(), question.clone()], false),
+            (vec![system, question.clone(), previous.clone()], true),
+        ] {
+            let original_len = input.len();
+            let encoded = encode_prompt(
+                input.clone(),
+                &template,
+                &[],
+                &crate::generation::ToolSettings::default(),
+            );
+            assert_eq!(
+                encoded.prompt.len(),
+                original_len + if expected_extra { 1 } else { 0 }
+            );
+            assert_eq!(&encoded.prompt[..original_len], input.as_slice());
+            let last = encoded.prompt.last().unwrap();
+            assert_eq!(last.role, PromptRole::User);
+            let wire = serde_json::to_value(encoded.body).unwrap();
+            let contents = wire["contents"].as_array().unwrap();
+            assert_eq!(contents.last().unwrap()["role"], "user");
+            assert_eq!(
+                contents.last().unwrap()["parts"][0]["text"],
+                last.text.as_ref()
+            );
+            if input.last() == Some(&previous) {
+                assert_eq!(contents[1]["role"], "model");
+                assert_eq!(contents[1]["parts"][0]["text"], "previous answer");
+            }
+        }
     }
 
     #[test]

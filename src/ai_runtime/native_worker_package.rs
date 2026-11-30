@@ -1206,12 +1206,7 @@ impl IndexedWorkerSession {
         Ok(bytes)
     }
 
-    pub(super) async fn stop(mut self) -> Result<(), super::native_model::NativeModelError> {
-        if self.process.poll_liveness().phase == super::native_model::NativePhase::Failed
-            || self.process.unload().await.is_err()
-        {
-            return self.process.terminate().await;
-        }
+    pub(super) async fn stop(self) -> Result<(), super::native_model::NativeModelError> {
         self.process.shutdown().await
     }
 }

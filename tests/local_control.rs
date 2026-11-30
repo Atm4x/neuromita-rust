@@ -3976,7 +3976,12 @@ async fn mcp_speech_capture_reuses_core_owner_and_rejects_unready_asr() {
         .await;
     assert_eq!(reject["type"], "error", "{reject}");
     assert_eq!(reject["code"], "invalid_value");
-    assert!(reject["error"].as_str().unwrap().contains("ASR model"));
+    assert!(
+        reject["error"]
+            .as_str()
+            .unwrap()
+            .contains("Включите распознавание речи")
+    );
 
     let mut invalid = command("presenter_action");
     invalid["action"] = json!({"action":"speech_capture","enabled":false,"character":"Crazy"});

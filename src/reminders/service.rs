@@ -301,6 +301,9 @@ impl ReminderService {
     async fn run(mut self, stop: CancellationToken) {
         self.publish();
         loop {
+            if stop.is_cancelled() || self.settings_updates.borrow().closed {
+                break;
+            }
             let deadline = self.next_deadline();
             let clock = self.config.clock.as_ref();
             tokio::select! {
@@ -326,12 +329,15 @@ impl ReminderService {
                     tracing::warn!(%error, "reminder delivery observer failed");
                 }
             }
-            if stop.is_cancelled() {
+            if stop.is_cancelled() || self.settings_updates.borrow().closed {
                 break;
             }
             if self.config.start_scheduler
                 && let Err(error) = self.advance()
             {
+                if matches!(error, ReminderError::Stopped) {
+                    break;
+                }
                 tracing::warn!(%error, "reminder scheduler pass failed");
             }
             self.publish();
@@ -349,6 +355,7 @@ impl ReminderService {
         let now = self.config.clock.now();
         let settings = match self.read_settings() {
             Ok(settings) => settings,
+            Err(ReminderError::Stopped) => return None,
             Err(error) => {
                 tracing::warn!(%error, "reminder settings unavailable");
                 return None;
@@ -417,6 +424,7 @@ impl ReminderService {
             Ok(snapshot) => {
                 self.snapshots.send_replace(Arc::new(snapshot));
             }
+            Err(ReminderError::Stopped) => {},
             Err(error) => tracing::warn!(%error, "reminder snapshot unavailable"),
         }
     }
@@ -426,6 +434,7 @@ impl ReminderService {
         // when the final read fails during shutdown.
         let mut snapshot = match self.snapshot_value(false) {
             Ok(snapshot) => snapshot,
+            Err(ReminderError::Stopped) => (*self.snapshots.borrow()).as_ref().clone(),
             Err(error) => {
                 tracing::warn!(%error, "final reminder snapshot unavailable");
                 (*self.snapshots.borrow()).as_ref().clone()

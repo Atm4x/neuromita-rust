@@ -83,6 +83,9 @@ component SessionTab inherits ScrollView {
     in property <bool> connected;
     in property <bool> connecting;
     in property <bool> voice-enabled;
+    in property <bool> voice-ready;
+    in property <string> voice-status;
+    in property <int> microphone-phase;
     in property <string> anchor;
     in property <int> active;
     in-out property <string> model-input;
@@ -119,10 +122,16 @@ component SessionTab inherits ScrollView {
             }
             StatusRow {
                 title: I18n.i18n("sandbox.label.voice", "Голос");
-                state: root.voice-enabled ? I18n.i18n("sandbox.status.not-ready", "Не готово") : I18n.i18n("sandbox.status.off", "Выкл.");
-                active: false; checked: root.voice-enabled; settings => { root.settings(); }
+                state: root.voice-status;
+                active: root.voice-enabled && root.voice-ready; checked: root.voice-enabled; settings => { root.settings(); }
             }
-            StatusRow { title: I18n.i18n("sandbox.label.microphone", "Микрофон"); state: I18n.i18n("sandbox.status.off", "Выкл."); active: false; checked: false; settings => { root.settings(); } }
+            StatusRow {
+                title: I18n.i18n("sandbox.label.microphone", "Микрофон");
+                state: root.microphone-phase == 2 ? I18n.i18n("sandbox.mic.listening", "Слушаю микрофон…") :
+                    root.microphone-phase == 1 || root.microphone-phase == 3 ? I18n.i18n("sandbox.mic.wait", "Микрофон переключается…") :
+                    I18n.i18n("sandbox.status.off", "Выкл.");
+                active: root.microphone-phase == 2; checked: root.microphone-phase == 2; settings => { root.settings(); }
+            }
             StatusRow { title: "RAG"; state: I18n.i18n("sandbox.status.off", "Выкл."); active: false; checked: false; settings => { root.settings(); } }
         }
         Strip {
@@ -234,7 +243,7 @@ component DebugTab inherits ScrollView {
     in property <string> preset;
     in property <string> anchor;
     in property <int> message-count;
-    in property <bool> voice-enabled;
+    in property <string> voice-status;
     callback refresh();
     callback settings();
     callback logs();
@@ -253,7 +262,7 @@ component DebugTab inherits ScrollView {
             ValueRow { title: I18n.i18n("sandbox.label.character", "Персонаж"); value: CharacterCatalog.name(CharacterCatalog.entries[root.character]); right-aligned: true; }
             ValueRow { title: I18n.i18n("sandbox.debug.prompts", "Промпты"); value: root.preset; right-aligned: true; }
             ValueRow { title: I18n.i18n("sandbox.label.model", "Модель"); value: root.model; right-aligned: true; }
-            ValueRow { title: I18n.i18n("sandbox.label.voice", "Голос"); value: root.voice-enabled ? I18n.i18n("sandbox.status.not-ready", "Не готово") : I18n.i18n("sandbox.status.off", "Выкл."); right-aligned: true; }
+            ValueRow { title: I18n.i18n("sandbox.label.voice", "Голос"); value: root.voice-status; right-aligned: true; }
             ValueRow { title: "ASR"; value: "—"; right-aligned: true; }
             ValueRow { title: I18n.i18n("sandbox.debug.rag", "RAG-режим"); value: "—"; right-aligned: true; }
             ValueRow { title: I18n.i18n("sandbox.state.messages", "Сообщений в окне"); value: root.message-count; right-aligned: true; }
@@ -340,6 +349,10 @@ export component SandboxInspector inherits Rectangle {
     in property <bool> connected;
     in property <bool> connecting;
     in property <bool> voice-enabled;
+    in property <bool> voice-ready;
+    in property <int> microphone-phase;
+    property <string> voice-status: !root.voice-enabled ? I18n.i18n("sandbox.status.off", "Выкл.") :
+        root.voice-ready ? I18n.i18n("voice.local.ready", "Модель готова") : I18n.i18n("sandbox.status.not-ready", "Не готово");
     in property <string> anchor;
     in property <int> active;
     in property <string> attitude;
@@ -383,7 +396,8 @@ export component SandboxInspector inherits Rectangle {
                 width: 100%; height: 100%; character: root.character; model: root.model; preset: root.preset;
                 address: root.address; connected: root.connected; connecting: root.connecting;
                 clients: root.clients; server-running: root.server-running;
-                voice-enabled: root.voice-enabled; anchor: root.anchor; active: root.active;
+                voice-enabled: root.voice-enabled; voice-ready: root.voice-ready; voice-status: root.voice-status;
+                microphone-phase: root.microphone-phase; anchor: root.anchor; active: root.active;
                 model-input <=> root.model-input; connect(name) => { root.connect(name); }
                 selected(id) => { root.selected(id); }
                 refresh => { root.refresh(); }
@@ -398,7 +412,7 @@ export component SandboxInspector inherits Rectangle {
             }
             if root.tab == 2: DebugTab {
                 width: 100%; height: 100%; character: root.character; model: root.model; preset: root.preset;
-                anchor: root.anchor; message-count: root.message-count; voice-enabled: root.voice-enabled;
+                anchor: root.anchor; message-count: root.message-count; voice-status: root.voice-status;
                 refresh => { root.refresh(); }
                 settings => { root.settings(); }
                 logs => { root.logs(); }

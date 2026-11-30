@@ -74,7 +74,11 @@ export global VoiceUi {
     in-out property <string> voice-id;
     in-out property <[string]> character-voice-ids;
     in-out property <string> sample-text: I18n.i18n("voice.api.sample", "Привет! Я Мита. Давай проверим, как звучит мой голос.");
-    in-out property <bool> preview-available: false;
+    in property <bool> local-model-available;
+    in property <bool> local-model-starting;
+    in property <string> active-local-model-id;
+    in property <string> active-local-revision;
+    out property <bool> local-model-ready: selected-model-id != "" && selected-model-id == active-local-model-id && selected-revision == active-local-revision;
     callback toggle-enabled(bool);
     callback persist();
     callback refresh-models();
@@ -87,7 +91,6 @@ export global VoiceUi {
     callback telegram-submit-password(string);
     callback telegram-disconnect();
     callback local-initialize();
-    callback local-restart();
     callback open-engine-settings();
     callback api-profile-select(string);
     callback api-profile-save();
@@ -332,7 +335,7 @@ export component VoiceSettingsPage inherits VerticalLayout {
                 LocalModelSelect { choices: VoiceUi.voice-sets; selected: VoiceUi.voice-set-label; selected-id: VoiceUi.selected-set-id; selected-revision: VoiceUi.selected-set-revision; pending: VoiceUi.pending-voice-set; placeholder: VoiceUi.selected-set-id != "" ? "Выбранный набор недоступен" : "Выберите набор озвучки"; chosen(v) => { VoiceUi.select-voice-set(v); } }
                 SettingsToggleRow { title: I18n.i18n("voice.local.auto", "Автозагрузка модели"); checked: VoiceUi.local-auto-load; changed(v) => { VoiceUi.local-auto-load = v; VoiceUi.persist(); } }
                 SettingsToggleRow { title: I18n.i18n("voice.local.lazy", "Инициализировать модель при запросе"); checked: VoiceUi.local-lazy-init; changed(v) => { VoiceUi.local-lazy-init = v; VoiceUi.persist(); } }
-                VoiceButton { text: I18n.i18n("voice.local.restart", "Перезапустить озвучку"); glyph: "\u{f021}"; horizontal-stretch: 1; enabled: VoiceUi.preview-available; activated => { VoiceUi.local-restart(); } }
+                VoiceButton { text: I18n.i18n("voice.local.restart", "Перезапустить озвучку"); glyph: "\u{f021}"; horizontal-stretch: 1; enabled: VoiceUi.local-model-available && VoiceUi.local-model-ready && !VoiceUi.local-model-starting; activated => { VoiceUi.local-initialize(); } }
                 VoiceButton { text: I18n.i18n("voice.local.engine", "Настройки ИИ-движка"); glyph: "\u{f2db}"; horizontal-stretch: 1; activated => { VoiceUi.open-engine-settings(); } }
             }
         }
@@ -369,9 +372,9 @@ export component VoiceSettingsPage inherits VerticalLayout {
             if VoiceUi.backend == 1: VoiceCard { height: 214px;
                 VerticalLayout { padding: 17px; spacing: 9px;
                     VoiceCardHeading { title: I18n.i18n("voice.local.status-title", "Состояние модели"); description: I18n.i18n("voice.local.status-hint", "Готовность выбранной модели к синтезу."); glyph: "\u{f058}"; }
-                    StatusPill { ink: #ffb544; message: VoiceUi.local-status == "" ? I18n.i18n("voice.local.not-ready", "Требуется инициализация") : VoiceUi.local-status; }
+                    StatusPill { ink: VoiceUi.local-model-ready ? SettingsTheme.status-success : #ffb544; message: VoiceUi.local-model-ready ? I18n.i18n("voice.local.ready", "Модель готова") : VoiceUi.local-status == "" ? I18n.i18n("voice.local.not-ready", "Требуется инициализация") : VoiceUi.local-status; }
                     SettingsText { text: VoiceUi.runtime-status; color: SettingsTheme.muted; font-size: 11px; wrap: word-wrap; overflow: clip; }
-                    VoiceButton { text: I18n.i18n("voice.local.initialize", "Инициализировать"); glyph: "\u{f04b}"; horizontal-stretch: 1; accent: true; enabled: VoiceUi.preview-available; activated => { VoiceUi.local-initialize(); } }
+                    VoiceButton { text: I18n.i18n("voice.local.initialize", "Инициализировать"); glyph: "\u{f04b}"; horizontal-stretch: 1; accent: true; enabled: VoiceUi.local-model-available && !VoiceUi.local-model-ready && !VoiceUi.local-model-starting; activated => { VoiceUi.local-initialize(); } }
                     SettingsText { text: I18n.i18n("voice.local.model-hint", "Параметры синтеза и голоса — в настройках выбранной модели."); color: SettingsTheme.muted; font-size: 11px; wrap: word-wrap; overflow: clip; }
                 }
             }

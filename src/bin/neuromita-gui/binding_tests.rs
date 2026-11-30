@@ -2437,6 +2437,89 @@ fn speech_picker_shows_pending_until_the_matching_selection_completes() {
 }
 
 #[test]
+fn speech_settings_control_workers_separately_from_sandbox_capture() {
+    use super::super::{
+        asr,
+        runtime::Command,
+        view::{AsrUi, LocalModelChoice, VoiceUi},
+        voice,
+    };
+    use neuromita::{
+        ai_runtime::{
+            AiService,
+            runtime_status::{LoadedModel, RuntimePhase, RuntimeSnapshot, ServiceRuntimeStatus},
+        },
+        audio::controller::{SpeechSessionPhase, SpeechSessionSnapshot},
+        settings::{SpeechModelReference, SpeechSettings, TtsBackend},
+    };
+
+    slint::platform::set_platform(Box::new(TestPlatform)).unwrap();
+    let window = AppWindow::new().unwrap();
+    let commands = Rc::new(RefCell::new(Vec::new()));
+    let captured = commands.clone();
+    let dispatch = Rc::new(move |command| captured.borrow_mut().push(command));
+    asr::bind(&window, dispatch.clone());
+    voice::bind(&window, dispatch);
+    let asr = window.global::<AsrUi>();
+    let voice = window.global::<VoiceUi>();
+
+    let revision = "a".repeat(64);
+    voice.set_local_choices(ModelRc::new(VecModel::from(vec![LocalModelChoice {
+        model_id: "f5".into(),
+        revision: revision.clone().into(),
+        label: "F5".into(),
+        ..Default::default()
+    }])));
+    let mut settings = SpeechSettings {
+        tts_model: Some(SpeechModelReference::rust("f5", &revision)),
+        ..Default::default()
+    };
+    settings.tts.backend = TtsBackend::Local;
+    voice::render(&window, &settings);
+    assert!(voice.get_local_model_available());
+    assert!(!voice.get_local_model_ready());
+    voice.invoke_local_initialize();
+    asr.invoke_worker_toggle(true);
+    assert!(matches!(
+        commands.borrow().as_slice(),
+        [Command::StartLocalTts, Command::AsrWorkerEnabled(true)]
+    ));
+
+    settings.asr.enabled = true;
+    asr::render(&window, &settings);
+    assert!(asr.get_worker_enabled());
+    assert!(!asr.get_active());
+    asr::session_status(
+        &window,
+        &SpeechSessionSnapshot {
+            phase: SpeechSessionPhase::Listening,
+            last_error: None,
+        },
+    );
+    asr::session_status(&window, &SpeechSessionSnapshot::default());
+    assert!(asr.get_worker_enabled());
+    assert!(!asr.get_active());
+
+    let mut runtime = RuntimeSnapshot::default();
+    runtime.services.insert(
+        AiService::Tts,
+        ServiceRuntimeStatus {
+            phase: RuntimePhase::ModelReady,
+            active_model: Some(LoadedModel {
+                plugin_id: "f5".into(),
+                asset_revision: Some(revision),
+            }),
+            ..Default::default()
+        },
+    );
+    voice::runtime_status(&window, &runtime);
+    assert!(voice.get_local_model_ready());
+    settings.tts_model = Some(SpeechModelReference::rust("f5", "b".repeat(64)));
+    voice::render(&window, &settings);
+    assert!(!voice.get_local_model_ready());
+}
+
+#[test]
 fn chat_composer_cancel_and_microphone_actions_follow_selection_and_speech_state() {
     use super::super::{
         runtime::{ChatOrigin, Command, Update},

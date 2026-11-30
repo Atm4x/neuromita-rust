@@ -1090,12 +1090,14 @@ async fn presenter_to_provider_observation_cancellation_and_commit() {
 
     let cancelled_call = server.next().await;
     let cancelled_user = user_texts(&cancelled_call.body);
-    assert_eq!(cancelled_user.len(), 4);
+    assert_eq!(cancelled_user.len(), 5);
     assert_eq!(cancelled_user[0], "first");
     assert_eq!(cancelled_user[1], "never starts");
     assert!(cancelled_user[2].contains("cancel during generation"));
     assert!(cancelled_user[2].contains("на которое готовится текущий ответ"));
     assert_eq!(cancelled_user[3], "queue overflow");
+    assert!(cancelled_user[4].contains("Текущая задача"));
+    assert_eq!(cancelled_call.body["contents"][5]["role"], "user");
     assert_eq!(cancelled_call.body["contents"][4]["role"], "model");
     assert_eq!(
         cancelled_call.body["contents"][4]["parts"][0]["text"],
@@ -1387,6 +1389,15 @@ async fn working_state_is_atomic_private_and_available_only_to_its_character() {
     let call = server.next().await;
     assert!(call.body.to_string().contains("[WORKING STATE]"));
     assert!(call.body.to_string().contains("Offer some tea"));
+    let contents = call.body["contents"].as_array().unwrap();
+    assert_eq!(contents.last().unwrap()["role"], "user");
+    assert_eq!(
+        user_texts(&call.body)
+            .iter()
+            .filter(|text| **text == "Continue")
+            .count(),
+        1
+    );
     call.respond.send(Reply::Text("All right")).unwrap();
     assert!(matches!(
         finished(&second).await.state,

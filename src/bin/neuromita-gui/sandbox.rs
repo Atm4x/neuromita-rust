@@ -1100,7 +1100,6 @@ fn render(window: &AppWindow, snapshot: &ConversationSnapshot, visible: usize) {
         .into(),
     );
     window.set_chat_volume(i32::from(snapshot.settings.values.voice.volume.get()));
-    window.set_chat_voice(snapshot.settings.values.voice.in_launcher);
     window.set_chat_attitude(format!("{:.1}", snapshot.state.attitude).into());
     window.set_chat_boredom(format!("{:.1}", snapshot.state.boredom).into());
     window.set_chat_stress(format!("{:.1}", snapshot.state.stress).into());

@@ -193,12 +193,16 @@ export component WorkerModelPanel inherits VerticalLayout {
 
     min-width: 0px;
     preferred-width: 0px;
+    min-height: 0px;
+    preferred-height: 0px;
+    vertical-stretch: 1;
     spacing: 15px;
-    alignment: start;
+    alignment: stretch;
 
     ScrollView {
         horizontal-stretch: 1; vertical-stretch: 1;
         min-width: 0px; preferred-width: 0px;
+        min-height: 0px; preferred-height: 0px;
         content-width: self.width - 16px;
         VerticalLayout {
             spacing: 14px;
@@ -422,6 +426,7 @@ export component WorkerModelPanel inherits VerticalLayout {
     }
 
     if root.busy || root.downloading || root.status != "": VerticalLayout {
+        vertical-stretch: 0;
         spacing: 6px;
         Label {
             text: root.downloading ? root.download-status : root.busy ? "Выполняется операция…" : root.status;
@@ -435,7 +440,10 @@ export component WorkerModelPanel inherits VerticalLayout {
     }
 
     if root.detail.id != "": HorizontalLayout {
-        height: 45px;
+        min-height: 45px;
+        max-height: 45px;
+        preferred-height: 45px;
+        vertical-stretch: 0;
         alignment: end;
         HubAction {
             caption: "Сохранить"; primary: true;

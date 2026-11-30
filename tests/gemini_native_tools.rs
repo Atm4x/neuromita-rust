@@ -163,6 +163,8 @@ async fn scenario(streaming: bool, with_id: bool, split_thoughts: bool) {
                         })
                     })
                     .expect("functionResponse sent");
+                assert_eq!(contents.last().unwrap(), response);
+                assert_eq!(response["role"], "user");
                 let tool = &response["parts"][0]["functionResponse"];
                 assert_eq!(tool["name"], "calculator");
                 assert_eq!(tool["id"].is_string(), with_id);

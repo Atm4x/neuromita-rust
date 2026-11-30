@@ -142,7 +142,6 @@ export component AppWindow inherits Window {
     in property <string> chat-anchor;
     in property <int> chat-active;
     in property <int> chat-volume;
-    in property <bool> chat-voice;
     in property <[HubModel]> ai-hub-entries;
     in property <[NativeRevisionRow]> native-revisions;
     in property <[NativeReleaseRow]> native-releases;
@@ -328,7 +327,8 @@ export component AppWindow inherits Window {
                 generation-ready: root.chat-generation-ready; generation-error: root.chat-generation-error;
                 model: root.chat-model; preset: root.chat-preset; address: root.chat-address;
                 error: root.chat-error; anchor: root.chat-anchor; active: root.chat-active;
-                volume: root.chat-volume; voice-enabled: root.chat-voice;
+                volume: root.chat-volume; voice-enabled: VoiceUi.enabled;
+                voice-ready: VoiceUi.backend == 1 && VoiceUi.local-model-ready;
                 attitude: root.chat-attitude; boredom: root.chat-boredom; stress: root.chat-stress; accepted: root.chat-accepted;
                 draft <=> root.chat-draft; attachment-path <=> root.chat-attachment-path;
                 model-input <=> root.chat-model-input; follow-tail <=> root.chat-follow-tail;

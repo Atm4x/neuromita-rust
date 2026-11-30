@@ -812,6 +812,26 @@ impl RequestTrace {
         });
         self.usage.actual = reply.usage.as_ref().map(ActualUsage::from);
         self.redaction = self.redactor.redactions.clone();
+        if let Some(response) = &self.provider_response
+            && let Some(status) = response.status.filter(|status| !(200..300).contains(status))
+        {
+            tracing::warn!(
+                target: "neuromita::diagnostics::provider",
+                request_id = %self.metadata.id,
+                status,
+                elapsed_ms = response.elapsed_ms,
+                complete = response.complete,
+                "provider returned unsuccessful HTTP status"
+            );
+            tracing::debug!(
+                target: "neuromita::diagnostics::provider",
+                request_id = %self.metadata.id,
+                status,
+                body = ?response.raw_body.text,
+                truncated = response.raw_body.truncated,
+                "redacted provider error response"
+            );
+        }
     }
 
     pub(crate) fn provider_failed(&mut self, error: &GenerationError) {

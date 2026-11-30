@@ -7,13 +7,17 @@ use std::{
     time::Duration,
 };
 
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    audio::transcript_bridge::{RoutedTranscript, SpeechTranscriptHub},
+    audio::{
+        device::AudioPlayback,
+        monitor::NativePlayback,
+        transcript_bridge::{RoutedTranscript, SpeechTranscriptHub},
+    },
     character::CharacterId,
-    request::RequestHandle,
+    request::{RequestHandle, RequestId, RequestOutcome, RequestSource, RequestState},
 };
 
 use super::{ChatPresenter, ChatSelection, ChatSelectionPresenter, SettingsPresenter};
@@ -39,6 +43,7 @@ pub struct SpeechChatPresenter {
     chat: ChatPresenter,
     settings: Arc<SettingsPresenter>,
     stop: CancellationToken,
+    playback: mpsc::Sender<(ChatSelection, RequestHandle)>,
 }
 
 impl SpeechChatPresenter {
@@ -54,6 +59,14 @@ impl SpeechChatPresenter {
             draft: String::new(),
             revision: 0,
         });
+        let (playback, receive_playback) = mpsc::channel(32);
+        tokio::spawn(run_chat_playback(
+            receive_playback,
+            selection.observe(),
+            settings.clone(),
+            stop.clone(),
+            NativePlayback,
+        ));
         let presenter = Self {
             state: Arc::new(Mutex::new(DraftState::default())),
             updates,
@@ -61,6 +74,7 @@ impl SpeechChatPresenter {
             chat,
             settings,
             stop: stop.clone(),
+            playback,
         };
         let mut incoming = transcripts.subscribe();
         let mut selected = selection.observe();
@@ -159,9 +173,29 @@ impl SpeechChatPresenter {
                     state.revision = state.revision.saturating_add(1);
                     self.publish_locked(&state, expected);
                 }
+                self.play_admitted_reply(expected, &handle);
                 Ok(handle)
             })
             .await
+    }
+
+    /// Only locally submitted chat requests own a desktop playback job.
+    /// A snapshot refresh, game reply or direct microphone session never enqueues one.
+    pub fn play_admitted_reply(&self, expected: ChatSelection, handle: &RequestHandle) {
+        let snapshot = handle.snapshot();
+        if snapshot.metadata.source != RequestSource::Presenter
+            || snapshot.metadata.character_id != expected.character
+            || self.selection.snapshot() != expected
+        {
+            return;
+        }
+        if let Err(error) = self.playback.try_send((expected, handle.clone())) {
+            tracing::warn!(
+                request_id = %handle.id(),
+                %error,
+                "chat playback queue rejected request"
+            );
+        }
     }
 
     pub(crate) async fn ingest(&self, event: RoutedTranscript) {
@@ -232,7 +266,8 @@ impl SpeechChatPresenter {
                     return Ok(());
                 }
                 match self.chat.reply(expected.character, text) {
-                    Ok(_) => {
+                    Ok(handle) => {
+                        self.play_admitted_reply(expected, &handle);
                         state.per_character.remove(&expected.character);
                         state.revision = state.revision.saturating_add(1);
                         self.publish_locked(&state, expected);
@@ -248,6 +283,90 @@ impl SpeechChatPresenter {
     }
 }
 
+async fn run_chat_playback(
+    mut jobs: mpsc::Receiver<(ChatSelection, RequestHandle)>,
+    mut selected: watch::Receiver<ChatSelection>,
+    settings: Arc<SettingsPresenter>,
+    stop: CancellationToken,
+    playback: impl AudioPlayback,
+) {
+    loop {
+        let job = tokio::select! {
+            biased;
+            _ = stop.cancelled() => return,
+            job = jobs.recv() => job,
+        };
+        let Some((expected, handle)) = job else { return };
+        let id = handle.id();
+        let completed = while_selected(&mut selected, expected, &stop, async {
+            match handle.wait().await {
+                Ok(snapshot) => {
+                    play_chat_result(
+                        &playback,
+                        id,
+                        &snapshot.state,
+                        settings.voice.in_launcher.get(),
+                        stop.child_token(),
+                    )
+                    .await;
+                }
+                Err(error) => tracing::warn!(request_id = %id, %error, "chat reply observation failed"),
+            }
+        })
+        .await;
+        if !completed {
+            tracing::debug!(request_id = %id, "chat playback cancelled by selection or shutdown");
+        }
+    }
+}
+
+async fn while_selected(
+    selected: &mut watch::Receiver<ChatSelection>,
+    expected: ChatSelection,
+    stop: &CancellationToken,
+    action: impl std::future::Future<Output = ()>,
+) -> bool {
+    if *selected.borrow_and_update() != expected || stop.is_cancelled() {
+        return false;
+    }
+    tokio::select! {
+        biased;
+        _ = stop.cancelled() => false,
+        _ = selected.changed() => false,
+        () = action => true,
+    }
+}
+
+async fn play_chat_result(
+    playback: &impl AudioPlayback,
+    id: RequestId,
+    state: &RequestState,
+    enabled: bool,
+    stop: CancellationToken,
+) {
+    if !enabled {
+        tracing::debug!(request_id = %id, "chat playback disabled");
+        return;
+    }
+    let audio = match state {
+        RequestState::Finished(RequestOutcome::Success(response)) => response.audio.clone(),
+        RequestState::Finished(RequestOutcome::VoiceGenerationFailed { .. }) => {
+            tracing::warn!(request_id = %id, "chat voice synthesis failed; see request diagnostics");
+            return;
+        }
+        _ => return,
+    };
+    let Some(audio) = audio else {
+        tracing::warn!(request_id = %id, "chat reply has no audio artifact");
+        return;
+    };
+    tracing::info!(request_id = %id, bytes = audio.bytes.len(), "chat playback started");
+    match playback.play(audio, stop).await {
+        Ok(()) => tracing::info!(request_id = %id, "chat playback completed"),
+        Err(error) => tracing::warn!(request_id = %id, %error, "chat playback failed"),
+    }
+}
+
 fn compose(previous: &str, recognized: &str, merge: bool) -> String {
     if previous.trim().is_empty() {
         recognized.to_owned()
@@ -259,6 +378,98 @@ fn compose(previous: &str, recognized: &str, merge: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        audio::device::DeviceFuture,
+        character::{AcceptedResponse, CharacterState},
+        timeline::{ContextAnchor, EventId},
+        voice::{AudioArtifact, AudioFormat},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct RecordingPlayback(AtomicUsize);
+
+    impl AudioPlayback for RecordingPlayback {
+        fn play<'a>(
+            &'a self,
+            audio: AudioArtifact,
+            _stop: CancellationToken,
+        ) -> DeviceFuture<'a, ()> {
+            Box::pin(async move {
+                assert_eq!(audio.bytes.as_ref(), &[1, 2, 3]);
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            })
+        }
+    }
+
+    fn finished_reply(audio: Option<AudioArtifact>) -> RequestState {
+        RequestState::Finished(RequestOutcome::Success(AcceptedResponse {
+            text: Arc::from("reply"),
+            segments: Vec::new().into(),
+            effects: Vec::new().into(),
+            state_after: CharacterState {
+                accepted_replies: 1,
+                revision: 1,
+                attitude: 60.0,
+                boredom: 10.0,
+                stress: 5.0,
+            },
+            event_id: EventId::new(),
+            context: ContextAnchor {
+                branch_id: uuid::Uuid::new_v4(),
+                through: 1,
+            },
+            audio,
+            game_invite: None,
+        }))
+    }
+
+    #[tokio::test]
+    async fn accepted_chat_audio_reaches_playback_only_when_enabled() {
+        let output = RecordingPlayback::default();
+        let id = RequestId::new();
+        let reply = finished_reply(Some(AudioArtifact {
+            format: AudioFormat::Wave,
+            bytes: vec![1, 2, 3].into(),
+        }));
+        for (state, enabled) in [
+            (&reply, false),
+            (&RequestState::Cancelled, true),
+            (&finished_reply(None), true),
+        ] {
+            play_chat_result(&output, id, state, enabled, CancellationToken::new()).await;
+        }
+        assert_eq!(output.0.load(Ordering::Relaxed), 0);
+        play_chat_result(&output, id, &reply, true, CancellationToken::new()).await;
+        assert_eq!(output.0.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn chat_playback_does_not_survive_selection_revision_or_shutdown() {
+        let initial = ChatSelection {
+            character: CharacterId::Crazy,
+            revision: 0,
+        };
+        let (send, mut selected) = watch::channel(initial);
+        let stop = CancellationToken::new();
+        let action = while_selected(&mut selected, initial, &stop, std::future::pending());
+        let change = async {
+            tokio::task::yield_now().await;
+            send.send_replace(ChatSelection { revision: 1, ..initial });
+        };
+        let (completed, ()) = tokio::join!(action, change);
+        assert!(!completed);
+        assert!(!while_selected(&mut selected, initial, &stop, async {
+            panic!("stale playback must not start");
+        }).await);
+        stop.cancel();
+        let current = *selected.borrow();
+        assert!(!while_selected(&mut selected, current, &stop, async {
+            panic!("shutdown playback must not start");
+        }).await);
+    }
+
     #[test]
     fn transcript_composition_is_not_a_gui_decision() {
         assert_eq!(compose("draft", "voice", true), "draft voice");

@@ -645,8 +645,23 @@ pub fn native_download_configured() -> bool {
 
 async fn publish_indexed_catalog(native: &NativeHubApi, publish: &impl Fn(Update)) {
     match native.indexed_catalog().await {
-        Ok(catalog) => publish(Update::IndexedCatalog(Box::new(catalog))),
-        Err(error) => publish(Update::NativeError(error)),
+        Ok(catalog) => {
+            tracing::debug!(
+                packages = catalog.packages.len(),
+                tts_choices = neuromita::presentation::ai_hub_catalog::indexed_speech_choices(
+                    &catalog, neuromita::ai_runtime::AiService::Tts
+                ).len(),
+                asr_choices = neuromita::presentation::ai_hub_catalog::indexed_speech_choices(
+                    &catalog, neuromita::ai_runtime::AiService::Asr
+                ).len(),
+                "publishing worker catalog"
+            );
+            publish(Update::IndexedCatalog(Box::new(catalog)));
+        }
+        Err(error) => {
+            tracing::warn!(%error, "worker catalog refresh failed");
+            publish(Update::NativeError(error));
+        }
     }
 }
 
@@ -760,6 +775,7 @@ async fn observe(
         .native_hub
         .as_ref()
         .ok_or("desktop has no NativeHub Presenter")?;
+    let mut installed_inventory = native_owner.observe_inventory();
     let mut native_download_updates = native_owner.observe_download();
     publish_native_download(&native_download_updates.borrow().clone(), publish);
     let initial_native = native_owner.refresh().await;
@@ -1418,8 +1434,15 @@ async fn observe(
                     ) {
                         continue;
                     }
-                    if let Err(error) = presenter.retry_failed(origin.character, id).await {
-                        publish(Update::ChatError(origin, error.to_string()));
+                    match presenter.retry_failed(origin.character, id).await {
+                        Ok(handle) => administration.speech_chat.play_admitted_reply(
+                            ChatSelection {
+                                character: origin.character,
+                                revision: origin.selection_revision,
+                            },
+                            &handle,
+                        ),
+                        Err(error) => publish(Update::ChatError(origin, error.to_string())),
                     }
                 },
                 Some(Command::Volume(value)) => match Volume::new(value).and_then(|v| presenter.set_volume(v)) {
@@ -1493,7 +1516,7 @@ async fn observe(
                     Ok(WorkerBrowserUpdate::Plan(plan)) if plan.backends.iter().any(|backend| backend.backend == NativeBackend::Trt) => worker_selection.tensorrt.clone_from(&plan.tensorrt),
                     _ => {}
                 }
-                let changed = matches!(&result, Err(_) | Ok(WorkerBrowserUpdate::Installed { .. } | WorkerBrowserUpdate::RuntimeInstalled(..) | WorkerBrowserUpdate::ExecutionSaved(..) | WorkerBrowserUpdate::KnowledgeSelected));
+                let changed = matches!(&result, Err(_) | Ok(WorkerBrowserUpdate::ExecutionSaved(..) | WorkerBrowserUpdate::KnowledgeSelected));
                 publish(Update::WorkerBrowser(result));
                 if changed { publish_indexed_catalog(native_owner, publish).await; }
                 refresh_views = false;
@@ -1502,10 +1525,14 @@ async fn observe(
                 changed.map_err(|_| "Native download observer closed")?;
                 let status = native_download_updates.borrow_and_update().clone();
                 publish_native_download(&status, publish);
-                if status.phase == "installed" {
-                    publish_native(native_owner, publish).await;
-                    publish_indexed_catalog(native_owner, publish).await;
-                }
+                refresh_views = false;
+            },
+            changed = installed_inventory.changed() => {
+                changed.map_err(|_| "Installation inventory observation closed")?;
+                let revision = *installed_inventory.borrow_and_update();
+                tracing::debug!(revision, "refreshing catalog after verified installation");
+                publish_native(native_owner, publish).await;
+                publish_indexed_catalog(native_owner, publish).await;
                 refresh_views = false;
             },
             _ = liveness.tick() => {

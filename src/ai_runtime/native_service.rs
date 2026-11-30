@@ -1268,6 +1268,10 @@ impl AiHubNativeService {
             .cloned()
     }
 
+    pub fn observe_inventory(&self) -> watch::Receiver<u64> {
+        self.installation.observe_inventory()
+    }
+
     pub fn observe_download(&self) -> watch::Receiver<NativeDownloadStatus> {
         self.download_status.subscribe()
     }
@@ -2859,8 +2863,12 @@ impl AiHubNativeService {
         Ok(true)
     }
 
-    pub async fn shutdown(&self) {
+    pub(crate) fn begin_shutdown(&self) {
         self.stop.cancel();
+    }
+
+    pub async fn shutdown(&self) {
+        self.begin_shutdown();
         let _knowledge_transition = self.knowledge_transition.lock().await;
         if let Some(worker) = self.indexed_worker.lock().await.take()
             && let Err(error) = worker.stop().await
@@ -2872,6 +2880,12 @@ impl AiHubNativeService {
         }
         let _tts_gate = self.registry.transition_gate(super::AiService::Tts).await;
         let _asr_gate = self.registry.transition_gate(super::AiService::Asr).await;
+        let _rvc_gate = self.registry.transition_gate(super::AiService::VoiceConversion).await;
+        if let Some(session) = self.rvc.lock().await.take()
+            && let Err(error) = session.stop().await
+        {
+            tracing::warn!(%error, "voice conversion shutdown failed");
+        }
         let mut state = self.state.lock().await;
         if let Some(mut operation) = state.download.take() {
             if let Some(permit) = state.installation.as_ref() {

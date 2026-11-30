@@ -1,11 +1,9 @@
 //! Application-owned, revision-fenced chat selection. All GUI and MCP clients
 //! observe and change this state only through the same Presenter API.
-use std::sync::Arc;
+use std::path::PathBuf;
 use tokio::sync::{Mutex, watch};
 
 use crate::{app::SharedSpeechCapture, character::CharacterId};
-
-use super::SettingsPresenter;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct ChatSelection {
@@ -17,14 +15,15 @@ pub struct ChatSelectionPresenter {
     value: watch::Sender<ChatSelection>,
     mutation: Mutex<()>,
     speech_capture: SharedSpeechCapture,
-    settings: Arc<SettingsPresenter>,
+}
+
+enum CaptureTrigger {
+    VoiceActivity,
+    Configured { press_on_start: bool },
 }
 
 impl ChatSelectionPresenter {
-    pub(crate) fn new(
-        speech_capture: SharedSpeechCapture,
-        settings: Arc<SettingsPresenter>,
-    ) -> Self {
+    pub(crate) fn new(speech_capture: SharedSpeechCapture) -> Self {
         let selected = ChatSelection {
             character: CharacterId::Crazy,
             revision: 0,
@@ -34,7 +33,6 @@ impl ChatSelectionPresenter {
             value,
             mutation: Mutex::new(()),
             speech_capture,
-            settings,
         }
     }
 
@@ -58,16 +56,14 @@ impl ChatSelectionPresenter {
             .await
     }
 
-    /// Resolve capture behavior from the shared ASR settings, not from a GUI callback.
-    pub async fn start_capture_from_settings(
-        &self,
-        expected: ChatSelection,
-        ffmpeg: std::path::PathBuf,
-        ffplay: std::path::PathBuf,
-    ) -> Result<(), String> {
-        let mode = self.settings.asr.preferences.get().input_mode;
-        self.start_capture_and_press(expected, ffmpeg, ffplay, requires_initial_press(&mode))
-            .await
+    pub async fn start_vad_capture(&self, expected: ChatSelection) -> Result<(), String> {
+        self.start_capture_with_trigger(
+            expected,
+            PathBuf::new(),
+            PathBuf::new(),
+            CaptureTrigger::VoiceActivity,
+        )
+        .await
     }
 
     pub async fn start_capture_and_press(
@@ -77,14 +73,42 @@ impl ChatSelectionPresenter {
         ffplay: std::path::PathBuf,
         press_on_start: bool,
     ) -> Result<(), String> {
+        self.start_capture_with_trigger(
+            expected,
+            ffmpeg,
+            ffplay,
+            CaptureTrigger::Configured { press_on_start },
+        )
+        .await
+    }
+
+    async fn start_capture_with_trigger(
+        &self,
+        expected: ChatSelection,
+        ffmpeg: PathBuf,
+        ffplay: PathBuf,
+        trigger: CaptureTrigger,
+    ) -> Result<(), String> {
         let _mutation = self.mutation.lock().await;
         if self.snapshot() != expected {
             return Err("chat selection revision conflict".into());
         }
         self.speech_capture
-            .start(expected.character, expected.revision, ffmpeg, ffplay)
+            .start(
+                expected.character,
+                expected.revision,
+                ffmpeg,
+                ffplay,
+                matches!(trigger, CaptureTrigger::VoiceActivity),
+            )
             .await?;
-        if press_on_start && let Err(error) = self.speech_capture.press(true).await {
+        if matches!(
+            trigger,
+            CaptureTrigger::Configured {
+                press_on_start: true
+            }
+        ) && let Err(error) = self.speech_capture.press(true).await
+        {
             self.speech_capture.stop().await;
             return Err(error);
         }
@@ -138,22 +162,5 @@ impl ChatSelectionPresenter {
         };
         self.value.send_replace(updated);
         Ok(updated)
-    }
-}
-
-fn requires_initial_press(mode: &str) -> bool {
-    matches!(mode, "radio" | "push_to_talk")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::requires_initial_press;
-
-    #[test]
-    fn capture_input_policy_belongs_to_presenter() {
-        assert!(requires_initial_press("radio"));
-        assert!(requires_initial_press("push_to_talk"));
-        assert!(!requires_initial_press("continuous"));
-        assert!(!requires_initial_press(""));
     }
 }

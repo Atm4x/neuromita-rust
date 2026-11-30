@@ -30,6 +30,7 @@ export component SandboxPage inherits Rectangle {
     in property <int> active;
     in property <int> volume;
     in property <bool> voice-enabled;
+    in property <bool> voice-ready;
     in property <string> attitude;
     in property <string> boredom;
     in property <string> stress;
@@ -107,7 +108,8 @@ export component SandboxPage inherits Rectangle {
                 clients: root.clients; server-running: root.server-running;
                 character: root.character; model: root.model; preset: root.preset;
                 connected: root.connected; connecting: root.connecting; address: root.address;
-                voice-enabled: root.voice-enabled; anchor: root.anchor; active: root.active;
+                voice-enabled: root.voice-enabled; voice-ready: root.voice-ready; microphone-phase: root.microphone-phase;
+                anchor: root.anchor; active: root.active;
                 attitude: root.attitude; boredom: root.boredom; stress: root.stress;
                 accepted: root.accepted; message-count: root.messages.length;
                 model-input <=> root.model-input;

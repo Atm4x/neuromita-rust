@@ -6,7 +6,10 @@ use super::{
     view::{AppWindow, LocalModelChoice, SettingsUi, VoiceUi},
 };
 use neuromita::{
-    ai_runtime::{AiService, runtime_status::RuntimeSnapshot},
+    ai_runtime::{
+        AiService,
+        runtime_status::{RuntimePhase, RuntimeSnapshot},
+    },
     character::character_catalog,
     remote_voice::{RemoteVoiceConfig, RemoteVoicePreset},
     settings::{TtsBackend, TtsPreferences},
@@ -310,6 +313,16 @@ pub fn bind(window: &AppWindow, dispatch: Rc<dyn Fn(Command)>) {
             window.global::<VoiceUi>().invoke_persist();
         }
     });
+    let weak = window.as_weak();
+    let send = dispatch.clone();
+    ui.on_local_initialize(move || {
+        if let Some(window) = weak.upgrade() {
+            let ui = window.global::<VoiceUi>();
+            if ui.get_local_model_available() && !ui.get_local_model_starting() {
+                send(Command::StartLocalTts);
+            }
+        }
+    });
     let send = dispatch.clone();
     let voice_window = window.as_weak();
     ui.on_voice_id_changed(move |character, value| {
@@ -557,6 +570,7 @@ fn reconcile_local_choice(ui: &VoiceUi) {
             .map(|choice| choice.badge.clone())
             .unwrap_or_default(),
     );
+    ui.set_local_model_available(selected.as_ref().is_some_and(|choice| !choice.disabled));
     ui.set_local_status(if selected.as_ref().is_some_and(|choice| choice.disabled) {
         "Модель установлена. Настройте её бэкенд в AI Hub.".into()
     } else if selected.is_some() {
@@ -712,7 +726,6 @@ pub fn initialize_options(window: &AppWindow) {
         "auto".into(),
     ])));
     ui.set_telegram_status("Telegram не подключён".into());
-    ui.set_preview_available(false);
 }
 
 pub fn preview(window: &AppWindow, mode: VoicePreviewMode) {
@@ -753,8 +766,26 @@ pub fn preview(window: &AppWindow, mode: VoicePreviewMode) {
 }
 
 pub fn runtime_status(window: &AppWindow, snapshot: &RuntimeSnapshot) {
-    let text = super::speech_status::describe(&snapshot.service(AiService::Tts));
-    window.global::<VoiceUi>().set_runtime_status(text.into());
+    let service = snapshot.service(AiService::Tts);
+    let ui = window.global::<VoiceUi>();
+    let active = service
+        .active_model
+        .as_ref()
+        .filter(|_| service.phase == RuntimePhase::ModelReady);
+    ui.set_active_local_model_id(
+        active
+            .map(|model| model.plugin_id.as_str())
+            .unwrap_or_default()
+            .into(),
+    );
+    ui.set_active_local_revision(
+        active
+            .and_then(|model| model.asset_revision.as_deref())
+            .unwrap_or_default()
+            .into(),
+    );
+    ui.set_local_model_starting(service.phase == RuntimePhase::Starting);
+    ui.set_runtime_status(super::speech_status::describe(&service).into());
 }
 
 pub fn render_remote(window: &AppWindow, config: &RemoteVoiceConfig) {

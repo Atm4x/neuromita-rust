@@ -58,6 +58,8 @@ impl Default for TtsPreferences {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AsrPreferences {
+    #[serde(default)]
+    pub enabled: bool,
     pub recognizer_id: String,
     pub device_id: String,
     pub audio_backend: String,
@@ -79,6 +81,7 @@ pub struct AsrPreferences {
 impl Default for AsrPreferences {
     fn default() -> Self {
         Self {
+            enabled: false,
             recognizer_id: String::new(),
             device_id: String::new(),
             audio_backend: String::new(),
@@ -264,6 +267,7 @@ impl SpeechSettings {
             }
             crate::ai_runtime::AiService::Asr => {
                 self.asr.recognizer_id = id;
+                self.asr.enabled &= model.is_some();
                 self.asr_model = model;
             }
             _ => return Err(SettingsError::Validation("not a speech service".into())),
@@ -283,6 +287,15 @@ impl SpeechSettings {
 
 impl SpeechSettings {
     pub fn validate(&self) -> Result<(), SettingsError> {
+        if self.asr.enabled
+            && self.asr_model.as_ref().is_none_or(|model| {
+                model.implementation != WorkerImplementation::Rust || model.revision.is_none()
+            })
+        {
+            return Err(SettingsError::Validation(
+                "Выберите установленную модель распознавания".into(),
+            ));
+        }
         if self.tts_rvc_revisions.len() > 64
             || self.tts_rvc_revisions.iter().any(|revision| {
                 revision.len() != 64

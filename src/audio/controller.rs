@@ -74,6 +74,12 @@ pub struct SpeechCaptureConfig {
 }
 
 impl SpeechCaptureConfig {
+    pub(crate) fn with_voice_activity(mut self) -> Self {
+        self.segment.mode = SpeechMode::Automatic;
+        self.radio_mode = false;
+        self
+    }
+
     pub fn from_preferences(
         preferences: &AsrPreferences,
         ffmpeg: PathBuf,
@@ -385,6 +391,9 @@ mod tests {
                 .unwrap();
         assert!(radio.radio_mode);
         assert_eq!(radio.segment.mode, SpeechMode::PushToTalk);
+        let automatic = radio.with_voice_activity();
+        assert_eq!(automatic.segment.mode, SpeechMode::Automatic);
+        assert!(!automatic.radio_mode);
         settings.input_mode = "push_to_talk".into();
         let held = SpeechCaptureConfig::from_preferences(&settings, binary.clone(), binary.clone())
             .unwrap();

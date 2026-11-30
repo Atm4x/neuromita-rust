@@ -489,7 +489,10 @@ impl MessageHandler {
         }
         let voice_attempted = voice_options.is_some();
         let voice_result = match voice_options {
-            None => Ok(None),
+            None => {
+                tracing::debug!("voice synthesis skipped: disabled for request source");
+                Ok(None)
+            }
             Some(options) => {
                 if !record.generating_voice() {
                     self.finish_dataset_outcome(
@@ -501,6 +504,7 @@ impl MessageHandler {
                     record.finish_cancelled();
                     return;
                 }
+                tracing::info!("voice synthesis started");
                 let voice = Arc::clone(&self.voice);
                 let mut voice_task =
                     tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
@@ -562,8 +566,14 @@ impl MessageHandler {
                     result = &mut voice_task => result,
                 };
                 match result {
-                    Ok(Ok(audio)) => Ok(Some(audio)),
-                    Ok(Err(error)) => Err(error),
+                    Ok(Ok(audio)) => {
+                        tracing::info!(bytes = audio.bytes.len(), "voice synthesis completed");
+                        Ok(Some(audio))
+                    }
+                    Ok(Err(error)) => {
+                        tracing::warn!("voice synthesis failed; see request diagnostics");
+                        Err(error)
+                    }
                     Err(error) => Err(VoiceError::Generation(format!(
                         "voice worker stopped: {error}"
                     ))),

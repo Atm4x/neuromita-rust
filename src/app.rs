@@ -1717,6 +1717,12 @@ impl ApplicationLifecycle {
             if let Some(remote) = self.presenter.remote_voice.as_ref() {
                 remote.cancel();
             }
+            if let Some(native) = &self.ai_hub_native {
+                native.begin_shutdown();
+            }
+            if let Some(installation) = &self.installation {
+                installation.shutdown();
+            }
             self.bindings.chat.close();
             self.bindings.settings.close();
             runtime::begin_stopping(self.id);
@@ -1728,6 +1734,8 @@ impl ApplicationLifecycle {
 impl ApplicationOwner {
     async fn shutdown(mut self) -> Result<(), ApplicationError> {
         let mut failure = None;
+        let shutdown_started = std::time::Instant::now();
+        tracing::debug!("application shutdown started");
         self.server_stop.cancel();
         if let Some(task) = self.game_link_task.take() {
             match task.await {
@@ -1743,6 +1751,7 @@ impl ApplicationOwner {
                 Err(error) => failure = Some(ApplicationError::Task(error.to_string())),
             }
         }
+        tracing::debug!(elapsed_ms = shutdown_started.elapsed().as_millis() as u64, "server shutdown completed");
         // Stop the reminder scheduler before character workers so an in-flight
         // delivery is interrupted with the Shutdown cause and stays pending.
         self.reminders_stop.cancel();
@@ -1757,6 +1766,7 @@ impl ApplicationOwner {
                 failure = Some(ApplicationError::Task(error.to_string()));
             }
         }
+        tracing::debug!(elapsed_ms = shutdown_started.elapsed().as_millis() as u64, "request worker shutdown completed");
         if let Some(collector) = &self.finetune {
             let status = collector.drain(crate::finetune::DELIVERY_DRAIN, true).await;
             if status.pending > 0 || status.errors > 0 || status.dropped > 0 {
@@ -1798,7 +1808,9 @@ impl ApplicationOwner {
             installation.shutdown();
         }
         if let Some(native) = self.ai_hub_native.take() {
+            tracing::debug!(elapsed_ms = shutdown_started.elapsed().as_millis() as u64, "native worker shutdown started");
             native.shutdown().await;
+            tracing::debug!(elapsed_ms = shutdown_started.elapsed().as_millis() as u64, "native worker shutdown completed");
         }
         self.settings_stop.cancel();
         if let Some(task) = self.settings_task.take() {
@@ -1808,6 +1820,7 @@ impl ApplicationOwner {
                 Err(error) => failure = Some(ApplicationError::Task(error.to_string())),
             }
         }
+        tracing::debug!(elapsed_ms = shutdown_started.elapsed().as_millis() as u64, "application shutdown completed");
         match failure {
             Some(error) => Err(error),
             None => Ok(()),

@@ -33,6 +33,8 @@ export global AsrUi {
     callback select-backend(string);
     in-out property <bool> recognition-available;
     in-out property <bool> worker-idle: true;
+    in property <bool> worker-enabled;
+    in property <bool> worker-starting;
     in-out property <bool> worker-failed;
     in-out property <bool> session-failed;
     in-out property <bool> session-idle: true;
@@ -76,7 +78,7 @@ export global AsrUi {
     callback recognizer-changed(LocalModelChoice);
     callback refresh-models();
     callback refresh-devices();
-    callback session-toggle(bool);
+    callback worker-toggle(bool);
     callback restart-model();
     callback push-to-talk(bool);
     callback test-microphone(bool);
@@ -164,7 +166,7 @@ component AsrTopField inherits VerticalLayout {
 }
 
 component AsrStatus inherits Rectangle {
-    property <color> ink: AsrUi.worker-failed || AsrUi.session-failed ? AsrTheme.status-danger : AsrUi.active && AsrUi.runtime-ready ? SettingsTheme.status-success : !AsrUi.worker-idle || !AsrUi.session-idle ? SettingsTheme.accent : SettingsTheme.muted;
+    property <color> ink: AsrUi.worker-failed || AsrUi.session-failed ? AsrTheme.status-danger : AsrUi.runtime-ready ? SettingsTheme.status-success : !AsrUi.worker-idle || !AsrUi.session-idle ? SettingsTheme.accent : SettingsTheme.muted;
     height: 38px; min-width: 0px;
     background: root.ink.with-alpha(0.10); border-width: 1px; border-color: root.ink.with-alpha(0.35); border-radius: 9px;
     HorizontalLayout { padding-left: 12px; padding-right: 12px; spacing: 8px;
@@ -263,30 +265,30 @@ component AsrToolbar inherits AsrCard {
         if root.width >= AsrTheme.column-breakpoint: HorizontalLayout { height: 44px; spacing: 15px;
             HorizontalLayout { horizontal-stretch: 1; spacing: 12px;
                 AsrMiddle { width: 42px;
-                    SettingsToggle { checked: AsrUi.active; enabled: (AsrUi.recognition-available && AsrUi.runtime-ready) || AsrUi.active; toggled(v) => { AsrUi.session-toggle(v); } }
+                    SettingsToggle { checked: AsrUi.worker-enabled; enabled: AsrUi.recognition-available || AsrUi.worker-enabled; toggled(v) => { AsrUi.worker-toggle(v); } }
                 }
                 VerticalLayout { spacing: 2px; alignment: center;
-                    SettingsText { text: I18n.i18n("asr.active", "Микрофон активен"); font-size: 13px; font-weight: 650; }
-                    SettingsText { text: AsrUi.active ? I18n.i18n("asr.recognition.enabled", "Распознавание включено") : I18n.i18n("asr.recognition.disabled", "Распознавание выключено"); font-size: 12px; color: SettingsTheme.muted; }
+                    SettingsText { text: I18n.i18n("asr.active", "Распознавание речи"); font-size: 13px; font-weight: 650; }
+                    SettingsText { text: AsrUi.worker-enabled ? I18n.i18n("asr.recognition.enabled", "Распознавание включено") : I18n.i18n("asr.recognition.disabled", "Распознавание выключено"); font-size: 12px; color: SettingsTheme.muted; }
                 }
             }
             HorizontalLayout { horizontal-stretch: 2; spacing: 10px; alignment: end;
                 SettingsText { text: I18n.i18n("asr.status", "Статус"); color: SettingsTheme.muted; }
                 AsrStatus { horizontal-stretch: 1; }
-                AsrButton { title: I18n.i18n("asr.restart", "Перезапустить"); glyph: "\u{f2f9}"; enabled: AsrUi.recognition-available && (AsrUi.worker-idle || AsrUi.worker-failed); activated => { AsrUi.restart-model(); } }
+                AsrButton { title: I18n.i18n("asr.restart", "Перезапустить"); glyph: "\u{f2f9}"; enabled: AsrUi.recognition-available && AsrUi.worker-enabled && !AsrUi.worker-starting; activated => { AsrUi.restart-model(); } }
             }
         }
         if root.width < AsrTheme.column-breakpoint: VerticalLayout { spacing: 10px;
             HorizontalLayout { spacing: 12px; height: 36px;
                 AsrMiddle { width: 42px;
-                    SettingsToggle { checked: AsrUi.active; enabled: (AsrUi.recognition-available && AsrUi.runtime-ready) || AsrUi.active; toggled(v) => { AsrUi.session-toggle(v); } }
+                    SettingsToggle { checked: AsrUi.worker-enabled; enabled: AsrUi.recognition-available || AsrUi.worker-enabled; toggled(v) => { AsrUi.worker-toggle(v); } }
                 }
-                SettingsText { text: I18n.i18n("asr.active", "Микрофон активен"); font-weight: 650; horizontal-stretch: 1; }
-                SettingsText { text: AsrUi.active ? I18n.i18n("asr.recognition.enabled", "Распознавание включено") : I18n.i18n("asr.recognition.disabled", "Распознавание выключено"); color: SettingsTheme.muted; }
+                SettingsText { text: I18n.i18n("asr.active", "Распознавание речи"); font-weight: 650; horizontal-stretch: 1; }
+                SettingsText { text: AsrUi.worker-enabled ? I18n.i18n("asr.recognition.enabled", "Распознавание включено") : I18n.i18n("asr.recognition.disabled", "Распознавание выключено"); color: SettingsTheme.muted; }
             }
             HorizontalLayout { spacing: 9px;
                 AsrStatus { horizontal-stretch: 1; }
-                AsrButton { title: I18n.i18n("asr.restart", "Перезапустить"); glyph: "\u{f2f9}"; enabled: AsrUi.recognition-available && (AsrUi.worker-idle || AsrUi.worker-failed); activated => { AsrUi.restart-model(); } }
+                AsrButton { title: I18n.i18n("asr.restart", "Перезапустить"); glyph: "\u{f2f9}"; enabled: AsrUi.recognition-available && AsrUi.worker-enabled && !AsrUi.worker-starting; activated => { AsrUi.restart-model(); } }
             }
         }
         if AsrUi.input-mode == "Нажать для разговора": Rectangle {

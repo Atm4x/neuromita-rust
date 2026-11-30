@@ -72,6 +72,7 @@ fn read(window: &AppWindow) -> Result<(AsrPreferences, Option<String>), String> 
     let ui = window.global::<AsrUi>();
     let model = ui.get_selected_model_id().into();
     let options = AsrPreferences {
+        enabled: ui.get_worker_enabled(),
         recognizer_id: model,
         device_id: ui.get_device().into(),
         audio_backend: ui.get_audio_backend().into(),
@@ -232,17 +233,13 @@ pub fn bind(window: &AppWindow, dispatch: Rc<dyn Fn(Command)>) {
     ui.on_restart_model(move || {
         if let Some(window) = weak.upgrade() {
             let ui = window.global::<AsrUi>();
-            if ui.get_recognition_available() {
-                send(Command::ActivateNativeModel {
-                    service: "asr".into(),
-                    model_id: ui.get_selected_model_id().into(),
-                    revision: ui.get_selected_revision().into(),
-                });
+            if ui.get_worker_enabled() && ui.get_recognition_available() {
+                send(Command::RestartAsrWorker);
             }
         }
     });
     let send = dispatch.clone();
-    ui.on_session_toggle(move |enabled| send(Command::SpeechSessionEnabled(enabled)));
+    ui.on_worker_toggle(move |enabled| send(Command::AsrWorkerEnabled(enabled)));
     let send = dispatch.clone();
     let weak = window.as_weak();
     ui.on_test_microphone(move |enabled| {
@@ -261,6 +258,7 @@ pub fn bind(window: &AppWindow, dispatch: Rc<dyn Fn(Command)>) {
 pub fn render(window: &AppWindow, speech: &neuromita::settings::SpeechSettings) {
     let settings = &speech.asr;
     let ui = window.global::<AsrUi>();
+    ui.set_worker_enabled(settings.enabled);
     let native = speech.model_for(AiService::Asr).filter(|model| {
         model.implementation == neuromita::ai_runtime::model_identity::WorkerImplementation::Rust
     });
@@ -405,6 +403,7 @@ pub fn runtime_status(window: &AppWindow, snapshot: &RuntimeSnapshot) {
     let ui = window.global::<AsrUi>();
     ui.set_worker_failed(service.phase == RuntimePhase::Failed);
     ui.set_worker_idle(service.phase == RuntimePhase::Stopped);
+    ui.set_worker_starting(service.phase == RuntimePhase::Starting);
     ui.set_runtime_ready(service.phase == RuntimePhase::ModelReady);
     ui.set_worker_status(super::speech_status::describe(&service).into());
     display_status(&ui);

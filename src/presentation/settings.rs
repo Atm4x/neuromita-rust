@@ -358,6 +358,33 @@ pub struct SettingsPresenter {
     pub characters: CharactersSettingsPresenter,
 }
 impl SettingsPresenter {
+    pub fn set_asr_enabled(&self, enabled: bool) -> Result<(), SettingsError> {
+        self.owner
+            .edit_checked::<SpeechSettings>(|speech| {
+                speech.asr.enabled = enabled;
+                Ok(())
+            })
+            .map(|_| ())
+    }
+
+    pub fn enable_local_tts(&self) -> Result<SpeechModelReference, SettingsError> {
+        let snapshot = self.owner.edit_checked::<SpeechSettings>(|speech| {
+            if speech.tts.backend != crate::settings::TtsBackend::Local
+                || speech.tts_model.as_ref().is_none_or(|model| {
+                    model.implementation != crate::settings::WorkerImplementation::Rust
+                        || model.revision.is_none()
+                })
+            {
+                return Err(SettingsError::Validation(
+                    "Выберите установленную модель локальной озвучки".into(),
+                ));
+            }
+            speech.tts.enabled = true;
+            Ok(())
+        })?;
+        Ok(snapshot.value.tts_model.expect("validated local model"))
+    }
+
     pub async fn select_voice_set(
         &self,
         native: &super::NativeHubApi,

@@ -1665,6 +1665,10 @@
     "source": "Требуется инициализация",
     "translation": "Initialization required"
   },
+  "voice.local.ready": {
+    "source": "Модель готова",
+    "translation": "Model ready"
+  },
   "voice.local.initialize": {
     "source": "Инициализировать",
     "translation": "Initialize"
@@ -1770,8 +1774,8 @@
     "translation": "—"
   },
   "asr.active": {
-    "source": "Микрофон активен",
-    "translation": "Microphone active"
+    "source": "Распознавание речи",
+    "translation": "Speech recognition"
   },
   "asr.recognition.enabled": {
     "source": "Распознавание включено",

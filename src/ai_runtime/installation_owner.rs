@@ -98,6 +98,7 @@ pub struct InstallationOwner {
     ai_data: PathBuf,
     state: Mutex<State>,
     updates: watch::Sender<Option<InstallationStatus>>,
+    inventory_revision: watch::Sender<u64>,
 }
 
 pub struct InstallationPermit {
@@ -118,11 +119,16 @@ impl InstallationOwner {
                 stopped: false,
             }),
             updates,
+            inventory_revision: watch::channel(0).0,
         })
     }
 
     pub fn subscribe(&self) -> watch::Receiver<Option<InstallationStatus>> {
         self.updates.subscribe()
+    }
+
+    pub fn observe_inventory(&self) -> watch::Receiver<u64> {
+        self.inventory_revision.subscribe()
     }
 
     pub fn current(&self) -> Option<InstallationStatus> {
@@ -259,6 +265,9 @@ impl InstallationPermit {
             target: self.target.clone(),
             phase: InstallationPhase::Completed,
         }));
+        self.owner
+            .inventory_revision
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
         Ok(())
     }
 
@@ -374,6 +383,25 @@ mod tests {
                 .len(),
             2
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn inventory_revision_survives_coalesced_progress_and_failure() {
+        let (root, owner) = fixture();
+        let mut inventory = owner.observe_inventory();
+        assert_eq!(*inventory.borrow_and_update(), 0);
+        let first = owner.begin(target(InstallComponentKind::Package)).unwrap();
+        assert!(!inventory.has_changed().unwrap());
+        first.complete().unwrap();
+        let second = owner.begin(target(InstallComponentKind::Resource)).unwrap();
+        second.fail().unwrap();
+        assert_eq!(owner.current().unwrap().phase, InstallationPhase::Failed);
+        assert!(inventory.has_changed().unwrap());
+        assert_eq!(*inventory.borrow_and_update(), 1);
+        let third = owner.begin(target(InstallComponentKind::Bundle)).unwrap();
+        third.complete().unwrap();
+        assert_eq!(*inventory.borrow_and_update(), 2);
         std::fs::remove_dir_all(root).unwrap();
     }
 

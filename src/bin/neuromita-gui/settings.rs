@@ -182,6 +182,7 @@ pub fn execute(api: &GuiPresenter, command: Command) -> Result<(), String> {
         }
         Command::SaveAsr(mut value, language) => {
             let current = api.settings.asr.preferences.get();
+            value.enabled = current.enabled;
             value.recognizer_id = current.recognizer_id;
             value.model_languages = current.model_languages;
             if let Some(language) = language

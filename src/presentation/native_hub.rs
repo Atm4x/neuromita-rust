@@ -412,6 +412,10 @@ impl NativeHubApi {
         self.owner.download_snapshot()
     }
 
+    pub fn observe_inventory(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.owner.observe_inventory()
+    }
+
     pub fn observe_download(
         &self,
     ) -> tokio::sync::watch::Receiver<crate::ai_runtime::native_service::NativeDownloadStatus> {

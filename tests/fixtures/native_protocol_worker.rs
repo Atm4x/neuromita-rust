@@ -29,6 +29,9 @@ fn main() {
             continue;
         }
         if crash && command == "infer" { std::process::exit(71); }
+        if command == "shutdown" && model.join("hang-shutdown").exists() {
+            std::thread::sleep(Duration::from_secs(30));
+        }
         let result = match command.as_str() {
             "capabilities" => r#"{"model_id":"native-test","backends":["cpu"]}"#.to_string(),
             "load" => { loaded = true; r#"{"loaded":true}"#.to_string() },
@@ -42,6 +45,11 @@ fn main() {
         let id = if wrong_id { "00000000-0000-0000-0000-000000000000" } else { &id };
         println!(r#"{{"version":1,"id":"{id}","ok":true,"result":{result},"error":null}}"#);
         io::stdout().flush().unwrap();
-        if command == "shutdown" { break; }
+        if command == "shutdown" {
+            if model.join("hang-after-shutdown-ack").exists() {
+                std::thread::sleep(Duration::from_secs(30));
+            }
+            break;
+        }
     }
 }

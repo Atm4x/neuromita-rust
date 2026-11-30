@@ -23,6 +23,7 @@ use crate::{
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Selection {
     requested: bool,
+    preload: bool,
     model: Option<SpeechModelReference>,
     execution: std::collections::BTreeMap<String, crate::settings::WorkerExecutionPreference>,
 }
@@ -31,9 +32,7 @@ impl Selection {
     fn read(settings: &SpeechSettings, service: AiService) -> Self {
         let requested = match service {
             AiService::Tts => {
-                settings.tts.enabled
-                    && settings.tts.backend == TtsBackend::Local
-                    && settings.tts.local_auto_load
+                settings.tts.enabled && settings.tts.backend == TtsBackend::Local
             }
             AiService::Asr => {
                 settings.asr_model.is_some() || !settings.asr.recognizer_id.is_empty()
@@ -42,6 +41,7 @@ impl Selection {
         };
         Self {
             requested,
+            preload: requested && (service != AiService::Tts || settings.tts.local_auto_load),
             model: requested.then(|| settings.model_for(service)).flatten(),
             execution: Default::default(),
         }
@@ -217,13 +217,49 @@ impl LiveSpeechRuntime {
             _ => unreachable!(),
         };
         let mut applied = slot.lock().await;
-        if applied.as_ref() == Some(&desired) || stop.is_cancelled() {
+        if stop.is_cancelled() {
+            return;
+        }
+        let active = self.registry.active(service);
+        let disabled_worker = service == AiService::Tts
+            && !desired.requested
+            && active.as_ref().is_ok_and(|active| active.is_some());
+        if applied.as_ref() == Some(&desired) && !disabled_worker {
             return;
         }
         if service == AiService::Asr {
             capture.lock().await.stop().await;
         }
         let result = match desired.native_model() {
+            Ok(Some(model)) if !desired.preload => {
+                let expected = ServiceModel {
+                    service,
+                    model: model.clone().into(),
+                };
+                let execution_changed = applied.as_ref().is_some_and(|current| {
+                    current.model == desired.model && current.execution != desired.execution
+                });
+                match active {
+                    Ok(Some(active)) if active == expected && !execution_changed => {
+                        self.native.snapshot().await.map(|snapshot| {
+                            snapshot
+                                .service_workers
+                                .into_iter()
+                                .find(|session| session.service == Self::kind(service))
+                                .and_then(|session| session.worker)
+                        })
+                    }
+                    Ok(Some(active)) if active == expected => {
+                        match self.retire(service).await {
+                            Ok(()) => self.activate(service, model).await.map(Some),
+                            Err(error) => Err(error),
+                        }
+                    }
+                    Ok(Some(_)) => self.retire(service).await.map(|_| None),
+                    Ok(None) => Ok(None),
+                    Err(error) => Err(error.to_string()),
+                }
+            }
             Ok(Some(model)) => {
                 self.set_status(
                     service,
@@ -246,6 +282,9 @@ impl LiveSpeechRuntime {
                 }
             }
             Ok(None) => self.retire(service).await.map(|_| None),
+            Err(_) if !desired.preload && desired.model.is_none() => {
+                self.retire(service).await.map(|_| None)
+            }
             Err(error) => {
                 let _ = self.retire(service).await;
                 Err(error)
@@ -324,10 +363,14 @@ impl LiveSpeechRuntime {
                 } else if self.snapshot().service(service).phase == RuntimePhase::ModelReady {
                     self.set_status(
                         service,
-                        ServiceRuntimeStatus {
-                            phase: RuntimePhase::Failed,
-                            last_error: Some("Selected native speech session is missing".into()),
-                            ..Default::default()
+                        if applied.as_ref().is_some_and(|selection| selection.preload) {
+                            ServiceRuntimeStatus {
+                                phase: RuntimePhase::Failed,
+                                last_error: Some("Selected native speech session is missing".into()),
+                                ..Default::default()
+                            }
+                        } else {
+                            ServiceRuntimeStatus::default()
                         },
                     );
                 }
@@ -348,6 +391,9 @@ pub(crate) async fn watch_speech_settings(
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         let settings = updates.borrow_and_update().clone();
+        if stop.is_cancelled() || settings.closed {
+            break;
+        }
         tokio::join!(
             runtime.reconcile_service(
                 AiService::Tts,
@@ -377,6 +423,31 @@ pub(crate) async fn watch_speech_settings(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_tts_is_distinct_from_disabled_tts() {
+        let mut speech = SpeechSettings::default();
+        speech.tts.backend = TtsBackend::Local;
+        speech.tts.enabled = true;
+        speech.tts.local_auto_load = false;
+        let model = SpeechModelReference::rust("native", "a".repeat(64));
+        speech
+            .select_model(AiService::Tts, Some(model.clone()))
+            .unwrap();
+        let manual = Selection::read(&speech, AiService::Tts);
+        assert!(manual.requested);
+        assert!(!manual.preload);
+        assert_eq!(manual.native_model().unwrap(), Some(&model));
+        speech.tts.enabled = false;
+        let disabled = Selection::read(&speech, AiService::Tts);
+        assert_ne!(manual, disabled);
+        assert_eq!(disabled.native_model().unwrap(), None);
+        speech.tts.enabled = true;
+        speech.tts.local_auto_load = true;
+        let automatic = Selection::read(&speech, AiService::Tts);
+        assert!(automatic.preload);
+        assert_eq!(automatic.native_model().unwrap(), Some(&model));
+    }
 
     #[test]
     fn legacy_selection_is_not_activated_or_substituted() {

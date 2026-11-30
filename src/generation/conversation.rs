@@ -423,6 +423,15 @@ impl LlmConversation {
         }
 
         let task = match context.focus.intent {
+            TurnIntent::Reply(_)
+                if target_present
+                    && messages.last().is_some_and(|m| m.role == LlmRole::Assistant) =>
+            {
+                Some(
+                    "Текущая задача — ответить на исходное сообщение с учётом известного контекста."
+                        .to_owned(),
+                )
+            }
             TurnIntent::Reply(_) if target_present => None,
             TurnIntent::Reply(_) => {
                 Some("Текущая задача — ответить на указанное известное сообщение.".to_owned())

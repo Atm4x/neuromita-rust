@@ -388,3 +388,72 @@ async fn all_four_tts_route_through_one_rvc_session_and_release_on_disable() {
     );
     native.shutdown().await;
 }
+
+#[tokio::test]
+async fn manually_initialized_tts_is_retired_when_voice_is_disabled() {
+    use crate::ai_runtime::live_speech::{LiveSpeechRuntime, watch_speech_settings};
+    use crate::ai_runtime::runtime_status::RuntimePhase;
+    use crate::audio::controller::SpeechSessionController;
+
+    let root = FixtureRoot(std::env::temp_dir().join(format!("manual-tts-disable-{}", Uuid::new_v4())));
+    fs::create_dir_all(&root.0).unwrap();
+    let exe = root.0.join("worker");
+    assert!(std::process::Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .args(["--edition=2024", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/native_rvc_protocol_worker.rs"), "-o"])
+        .arg(&exe).status().unwrap().success());
+
+    let revision = "a".repeat(64);
+    let model = SpeechModelReference::rust("fixture", &revision);
+    let mut initial = AppSettings::initial_profile();
+    initial.speech.tts.enabled = true;
+    initial.speech.tts.backend = TtsBackend::Local;
+    initial.speech.tts.local_auto_load = false;
+    initial.speech.select_model(AiService::Tts, Some(model.clone())).unwrap();
+    let settings = SettingsLifecycle::prepare(SettingsConfig {
+        source: SettingsSource::initial(initial),
+        repository: Arc::new(MemorySettingsRepository::new()),
+    }).await.unwrap();
+    let owner = settings.owner();
+    let registry = ServiceWorkerRegistry::new();
+    let native = AiHubNativeService::with_profile_settings(
+        root.0.clone(), registry.clone(), InstallationOwner::new(root.0.join("AIData")), Some(owner.clone()),
+    );
+    let claim = registry.claim(ServiceModel { service: AiService::Tts, model: model.into() }).unwrap();
+    let session = IndexedSpeechSession::new(
+        worker(&root.0, &exe, "f5-tts", "fixture", VendorWorkerContract::F5).await,
+        NativeRevisionChoice {
+            model_id: "fixture".into(),
+            manifest_sha256: super::super::native_registry::parse_sha256(&revision).unwrap(),
+            backend: NativeBackend::Cpu,
+        },
+        "f5-tts".into(), claim,
+    );
+    native.state.lock().await.indexed_speech.insert(NativeSpeechKind::Tts, Arc::new(session));
+    let live = Arc::new(LiveSpeechRuntime::new(native.clone(), registry.clone()));
+    let mut observed = live.observe();
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(watch_speech_settings(
+        live, owner.clone(), Arc::new(Mutex::new(SpeechSessionController::default())),
+        owner.subscribe(), stop.clone(),
+    ));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if observed.borrow_and_update().service(AiService::Tts).phase == RuntimePhase::ModelReady { break; }
+            observed.changed().await.unwrap();
+        }
+    }).await.unwrap();
+    assert!(registry.active(AiService::Tts).unwrap().is_some());
+    owner.edit_checked::<SpeechSettings>(|speech| { speech.tts.enabled = false; Ok(()) }).unwrap();
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            if observed.borrow_and_update().service(AiService::Tts).phase == RuntimePhase::Stopped { break; }
+            observed.changed().await.unwrap();
+        }
+    }).await.unwrap();
+    assert!(registry.active(AiService::Tts).unwrap().is_none());
+    assert!(!native.state.lock().await.indexed_speech.contains_key(&NativeSpeechKind::Tts));
+    assert!(fs::read_to_string(root.0.join("f5-tts.log")).unwrap().contains("shutdown"));
+    stop.cancel();
+    task.await.unwrap();
+    native.shutdown().await;
+}

@@ -10,14 +10,13 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use tracing::Level;
 use tracing_subscriber::{
-    EnvFilter, Layer, filter::filter_fn, layer::SubscriberExt, util::SubscriberInitExt,
+    EnvFilter, Layer, layer::SubscriberExt, util::SubscriberInitExt,
 };
 
 use crate::portable::PortableDataRoot;
 
-const MAX_LOG_SIZE: u64 = 256 * 1024;
+const MAX_LOG_SIZE: u64 = 4 * 1024 * 1024;
 const MAX_SESSION_LOGS: usize = 5;
 static SESSION_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -73,6 +72,12 @@ pub fn init() -> Result<DiagnosticBootstrap, Box<dyn Error + Send + Sync>> {
         Err(error) => return Err(error.into()),
     };
     let filter = EnvFilter::builder().with_regex(false).parse(directives)?;
+    let file_directives = match std::env::var("NEUROMITA_FILE_LOG") {
+        Ok(value) => value,
+        Err(std::env::VarError::NotPresent) => "off,neuromita::diagnostics=info".to_owned(),
+        Err(error) => return Err(error.into()),
+    };
+    let file_filter = EnvFilter::builder().with_regex(false).parse(file_directives)?;
     let ansi = std::io::IsTerminal::is_terminal(&std::io::stderr())
         && std::env::var_os("NO_COLOR").is_none()
         && std::env::var("TERM").as_deref() != Ok("dumb");
@@ -89,12 +94,10 @@ pub fn init() -> Result<DiagnosticBootstrap, Box<dyn Error + Send + Sync>> {
     let local_file = tracing_subscriber::fmt::layer()
         .with_writer(move || file_writer.clone())
         .with_ansi(false)
-        .with_target(false)
-        .with_file(false)
-        .with_line_number(false)
-        .with_filter(filter_fn(|meta| {
-            meta.target() == "neuromita::diagnostics" && *meta.level() <= Level::INFO
-        }));
+        .with_target(true)
+        .with_file(true)
+        .with_line_number(true)
+        .with_filter(file_filter);
     tracing_subscriber::registry()
         .with(console)
         .with(local_file)

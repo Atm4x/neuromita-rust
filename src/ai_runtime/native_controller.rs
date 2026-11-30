@@ -114,14 +114,7 @@ impl NativeModelController {
     }
 
     pub async fn deactivate(&mut self) -> Result<(), NativeControllerError> {
-        let mut process = self.active.take().ok_or(NativeControllerError::NotActive)?;
-        match process.poll_liveness().phase {
-            NativePhase::Loaded | NativePhase::Warm | NativePhase::Ready => {
-                process.unload().await?;
-            }
-            NativePhase::Failed | NativePhase::Stopped => return Ok(process.terminate().await?),
-            NativePhase::Started => {}
-        }
+        let process = self.active.take().ok_or(NativeControllerError::NotActive)?;
         process.shutdown().await?;
         Ok(())
     }

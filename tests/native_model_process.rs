@@ -104,6 +104,24 @@ async fn one_executable_loads_once_and_services_multiple_requests() {
 }
 
 #[tokio::test]
+async fn shutdown_is_bounded_even_if_worker_never_replies_or_exits() {
+    for marker in ["hang-shutdown", "hang-after-shutdown-ack"] {
+        let mut fixture = Fixture::new();
+        fs::write(fixture.launch.model_directory.join(marker), "").unwrap();
+        fixture.launch.request_timeout = Duration::from_secs(45);
+        let mut process = NativeModelProcess::start(fixture.launch.clone())
+            .await
+            .unwrap();
+        process.load().await.unwrap();
+        process.warmup().await.unwrap();
+        process.refresh().await.unwrap();
+        let start = std::time::Instant::now();
+        process.shutdown().await.unwrap();
+        assert!(start.elapsed() < Duration::from_secs(6), "{marker}");
+    }
+}
+
+#[tokio::test]
 async fn backend_not_reported_by_worker_is_rejected() {
     let mut fixture = Fixture::new();
     fixture.launch.backend = NativeBackend::Cuda;

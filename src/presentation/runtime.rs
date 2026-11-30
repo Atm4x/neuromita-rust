@@ -1,4 +1,4 @@
-//! Read-only presentation of the application's AI worker lifecycle.
+//! Presentation of the AI worker lifecycle and explicit speech worker commands.
 
 use std::sync::Weak;
 
@@ -11,7 +11,7 @@ use crate::ai_runtime::{
     runtime_status::{RuntimePhase, ServiceRuntimeStatus},
 };
 
-/// Read-only presenter-facing view of the native speech owner’s latest state.
+/// Presenter-facing view of the native speech owner’s latest state.
 /// Subscribers receive coalesced snapshots rather than an event history.
 #[derive(Clone)]
 pub struct RuntimeStatePresenter {
@@ -77,6 +77,27 @@ impl RuntimeStatePresenter {
 
     pub fn observe(&self) -> Option<watch::Receiver<RuntimeSnapshot>> {
         self.updates.clone()
+    }
+
+    pub fn start_local_tts(&self, settings: &super::SettingsPresenter) -> Result<(), String> {
+        let runtime = self
+            .live_speech
+            .upgrade()
+            .ok_or("Local speech runtime is unavailable")?;
+        let model = settings
+            .enable_local_tts()
+            .map_err(|error| error.to_string())?;
+        runtime.start_local_tts(model);
+        Ok(())
+    }
+
+    pub fn restart_asr(&self) -> Result<(), String> {
+        let runtime = self
+            .live_speech
+            .upgrade()
+            .ok_or("Local speech runtime is unavailable")?;
+        runtime.restart_asr();
+        Ok(())
     }
 }
 

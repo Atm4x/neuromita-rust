@@ -24,6 +24,7 @@ fn cli_file_records_only_owned_lifecycle_events() {
         .args(["settings", "--help"])
         .env("NEUROMITA_DATA_DIR", &root.0)
         .env("RUST_LOG", "neuromita=debug")
+        .env_remove("NEUROMITA_FILE_LOG")
         .output()
         .unwrap();
     assert!(
@@ -50,4 +51,28 @@ fn cli_file_records_only_owned_lifecycle_events() {
             0o600
         );
     }
+}
+
+#[test]
+fn file_filter_can_be_enabled_independently_of_console_filter() {
+    let root = TestRoot::new();
+    let output = Command::new(env!("CARGO_BIN_EXE_neuromita"))
+        .args(["settings", "--help"])
+        .env("NEUROMITA_DATA_DIR", &root.0)
+        .env("RUST_LOG", "off")
+        .env("NEUROMITA_FILE_LOG", "neuromita=debug")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("cli_start"));
+    let path = fs::read_dir(root.0.join("logs"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let content = fs::read_to_string(path).unwrap();
+    assert!(content.contains("cli_start"));
+    assert!(content.contains("cli_finish"));
+    assert!(content.contains("neuromita::diagnostics"));
 }
