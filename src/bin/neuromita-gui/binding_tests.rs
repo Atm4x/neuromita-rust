@@ -8,9 +8,30 @@ mod probe {
         import { SettingsScrollView } from "../../../ui/settings/scroll-view.slint";
         import { SettingsToggleRow, SettingsNumberRow, SettingsButtonRow } from "../../../ui/components/settings-kit.slint";
         import { CharacterVoiceTabs } from "../../../ui/components/character-voice-tabs.slint";
+        import { LocalModelSelect } from "../../../ui/components/local-model-select.slint";
         import { CharacterCatalog, CharacterOption } from "../../../ui/characters/catalog.slint";
         export { CharacterCatalog, CharacterOption }
         export { I18n }
+        export component LocalModelSelectProbe inherits Window {
+            preferred-width: 300px; preferred-height: 200px;
+            out property <string> picked-id;
+            out property <string> picked-revision;
+            out property <int> picked-index: -1;
+            out property <int> pick-count: 0;
+            LocalModelSelect {
+                x: 20px; y: 16px; width: 240px;
+                choices: [
+                    { label: "Ru VoiceSet", model-id: "ru-voiceset", revision: "exact-revision", badge: "RU", disabled: false },
+                    { label: "Unavailable", model-id: "other", revision: "other-revision", badge: "", disabled: true }
+                ];
+                chosen(option) => {
+                    root.picked-id = option.model-id;
+                    root.picked-revision = option.revision;
+                    root.pick-count += 1;
+                }
+                chosen-index(index) => { root.picked-index = index; }
+            }
+        }
         export component VoiceTabsProbe inherits Window {
             preferred-width: 600px; preferred-height: 234px;
             background: SettingsTheme.canvas;
@@ -2281,6 +2302,138 @@ fn mcp_settings_pointer_actions_send_the_edited_configuration() {
             ..initial
         }
     ));
+}
+
+#[test]
+fn local_model_picker_dispatches_the_exact_clicked_option() {
+    use slint::platform::{PointerEventButton, WindowEvent};
+
+    slint::platform::set_platform(Box::new(TestPlatform)).unwrap();
+    let picker = probe::LocalModelSelectProbe::new().unwrap();
+    picker.show().unwrap();
+    picker.window().set_size(slint::PhysicalSize::new(300, 200));
+    picker.window().take_snapshot().unwrap();
+
+    let click = |x, y| {
+        let position = slint::LogicalPosition { x, y };
+        picker
+            .window()
+            .dispatch_event(WindowEvent::PointerMoved { position });
+        picker.window().dispatch_event(WindowEvent::PointerPressed {
+            position,
+            button: PointerEventButton::Left,
+        });
+        picker
+            .window()
+            .dispatch_event(WindowEvent::PointerReleased {
+                position,
+                button: PointerEventButton::Left,
+            });
+    };
+    click(90., 32.);
+    click(90., 75.);
+    assert_eq!(picker.get_picked_id(), "ru-voiceset");
+    assert_eq!(picker.get_picked_revision(), "exact-revision");
+    assert_eq!(picker.get_picked_index(), 0);
+    assert_eq!(picker.get_pick_count(), 1);
+
+    click(90., 32.);
+    click(90., 110.);
+    assert_eq!(picker.get_pick_count(), 1);
+    click(90., 75.);
+    assert_eq!(picker.get_pick_count(), 2);
+}
+
+#[test]
+fn speech_picker_shows_pending_until_the_matching_selection_completes() {
+    use super::super::{
+        asr,
+        runtime::{Command, SpeechSelector, Update},
+        sandbox,
+        view::{AsrUi, LocalModelChoice, SettingsUi, VoiceUi},
+        voice,
+    };
+    use neuromita::{
+        ai_runtime::{AiService, voice_set::VoiceSetReference},
+        settings::{SpeechModelReference, SpeechSettings},
+    };
+
+    slint::platform::set_platform(Box::new(TestPlatform)).unwrap();
+    let window = AppWindow::new().unwrap();
+    let commands = Rc::new(RefCell::new(Vec::new()));
+    let captured = commands.clone();
+    let dispatch = Rc::new(move |command| captured.borrow_mut().push(command));
+    asr::bind(&window, dispatch.clone());
+    voice::bind(&window, dispatch);
+
+    let asr = window.global::<AsrUi>();
+    let voice = window.global::<VoiceUi>();
+    let model = LocalModelChoice {
+        label: "GigaAM".into(),
+        model_id: "gigaam".into(),
+        revision: "1".repeat(64).into(),
+        ..Default::default()
+    };
+    let set = LocalModelChoice {
+        label: "Ru VoiceSet".into(),
+        model_id: "ru-voiceset".into(),
+        revision: "2".repeat(64).into(),
+        ..Default::default()
+    };
+    asr.set_recognizers(ModelRc::new(VecModel::from(vec![model.clone()])));
+    voice.set_voice_sets(ModelRc::new(VecModel::from(vec![set.clone()])));
+    asr.invoke_recognizer_changed(model.clone());
+    asr.invoke_recognizer_changed(model.clone());
+    voice.invoke_select_voice_set(set.clone());
+
+    let model_ref = SpeechModelReference::rust(model.model_id.as_str(), model.revision.as_str());
+    let set_ref = VoiceSetReference {
+        id: set.model_id.to_string(),
+        revision: set.revision.to_string(),
+    };
+    assert!(matches!(
+        commands.borrow().as_slice(),
+        [Command::SelectSpeechModel(AiService::Asr, model), Command::SelectVoiceSet(set)]
+            if *model == model_ref && *set == set_ref
+    ));
+    assert_eq!(asr.get_pending_recognizer(), model);
+    assert_eq!(voice.get_pending_voice_set(), set);
+    assert!(asr.get_selected_model_id().is_empty());
+    assert!(voice.get_selected_set_id().is_empty());
+
+    let editor = super::super::memory::EditorState::default();
+    let revision = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    sandbox::apply(
+        &window,
+        Update::SpeechSelection(
+            SpeechSelector::VoiceSet(set_ref.clone()),
+            Ok(Box::new(SpeechSettings {
+                voice_set: Some(set_ref),
+                ..Default::default()
+            })),
+        ),
+        &editor,
+        &revision,
+    );
+    assert_eq!(voice.get_voice_set_label(), set.label);
+    assert!(voice.get_pending_voice_set().model_id.is_empty());
+    assert_eq!(asr.get_pending_recognizer(), model);
+
+    sandbox::apply(
+        &window,
+        Update::SpeechSelection(
+            SpeechSelector::Model(AiService::Asr, model_ref),
+            Err("Worker validation failed".into()),
+        ),
+        &editor,
+        &revision,
+    );
+    assert!(asr.get_pending_recognizer().model_id.is_empty());
+    assert!(asr.get_selected_model_id().is_empty());
+    assert_eq!(
+        window.global::<SettingsUi>().get_settings_error(),
+        "Worker validation failed"
+    );
 }
 
 #[test]

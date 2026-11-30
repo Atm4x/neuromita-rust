@@ -205,9 +205,14 @@ pub fn bind(window: &AppWindow, dispatch: Rc<dyn Fn(Command)>) {
     ui.on_recognizer_changed(move |choice| {
         if let Some(window) = selection_window.upgrade() {
             let ui = window.global::<AsrUi>();
-            if ui.get_recognizers().iter().any(|current| {
-                current.model_id == choice.model_id && current.revision == choice.revision
-            }) {
+            if ui.get_pending_recognizer().model_id.is_empty()
+                && let Some(current) = ui.get_recognizers().iter().find(|current| {
+                    !current.disabled
+                        && current.model_id == choice.model_id
+                        && current.revision == choice.revision
+                })
+            {
+                ui.set_pending_recognizer(current);
                 send(Command::SelectSpeechModel(
                     AiService::Asr,
                     neuromita::settings::SpeechModelReference::rust(

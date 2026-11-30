@@ -130,9 +130,14 @@ pub fn bind(window: &AppWindow, dispatch: Rc<dyn Fn(Command)>) {
             return;
         };
         let ui = window.global::<VoiceUi>();
-        if ui.get_local_choices().iter().any(|current| {
-            current.model_id == choice.model_id && current.revision == choice.revision
-        }) {
+        if ui.get_pending_local_model().model_id.is_empty()
+            && let Some(current) = ui.get_local_choices().iter().find(|current| {
+                !current.disabled
+                    && current.model_id == choice.model_id
+                    && current.revision == choice.revision
+            })
+        {
+            ui.set_pending_local_model(current);
             send(Command::SelectSpeechModel(
                 AiService::Tts,
                 neuromita::settings::SpeechModelReference::rust(
@@ -147,9 +152,14 @@ pub fn bind(window: &AppWindow, dispatch: Rc<dyn Fn(Command)>) {
     ui.on_select_voice_set(move |choice| {
         if let Some(window) = weak.upgrade() {
             let ui = window.global::<VoiceUi>();
-            if ui.get_voice_sets().iter().any(|current| {
-                current.model_id == choice.model_id && current.revision == choice.revision
-            }) {
+            if ui.get_pending_voice_set().model_id.is_empty()
+                && let Some(current) = ui.get_voice_sets().iter().find(|current| {
+                    !current.disabled
+                        && current.model_id == choice.model_id
+                        && current.revision == choice.revision
+                })
+            {
+                ui.set_pending_voice_set(current);
                 send(Command::SelectVoiceSet(
                     neuromita::ai_runtime::voice_set::VoiceSetReference {
                         id: choice.model_id.into(),

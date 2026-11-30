@@ -798,6 +798,53 @@ fn apply_with_catalog(
             super::voice::render(window, &snapshot.settings.values.speech);
             super::asr::render(window, &snapshot.settings.values.speech);
         }
+        Update::SpeechSelection(selector, result) => {
+            use super::runtime::SpeechSelector;
+            use super::view::{AsrUi, LocalModelChoice, VoiceUi};
+            use neuromita::ai_runtime::AiService;
+
+            match result {
+                Ok(speech) => {
+                    super::voice::render(window, &speech);
+                    super::asr::render(window, &speech);
+                    super::settings::saved(window, None);
+                }
+                Err(error) => window
+                    .global::<SettingsUi>()
+                    .set_settings_error(error.into()),
+            }
+            let matches = |pending: LocalModelChoice, id: &str, revision: &str| {
+                pending.model_id == id && pending.revision == revision
+            };
+            let asr = window.global::<AsrUi>();
+            let voice = window.global::<VoiceUi>();
+            match selector {
+                SpeechSelector::Model(AiService::Asr, model)
+                    if matches(
+                        asr.get_pending_recognizer(),
+                        &model.model_id,
+                        model.revision.as_deref().unwrap_or_default(),
+                    ) =>
+                {
+                    asr.set_pending_recognizer(Default::default());
+                }
+                SpeechSelector::Model(AiService::Tts, model)
+                    if matches(
+                        voice.get_pending_local_model(),
+                        &model.model_id,
+                        model.revision.as_deref().unwrap_or_default(),
+                    ) =>
+                {
+                    voice.set_pending_local_model(Default::default());
+                }
+                SpeechSelector::VoiceSet(set)
+                    if matches(voice.get_pending_voice_set(), &set.id, &set.revision) =>
+                {
+                    voice.set_pending_voice_set(Default::default());
+                }
+                _ => {}
+            }
+        }
         Update::PresetCreated(id, record) => super::settings::created(window, id, &record),
         Update::AdminError(error) => {
             window.global::<SettingsUi>().set_preset_pending_save(false);

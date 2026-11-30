@@ -26,7 +26,7 @@ use neuromita::{
     },
     remote_voice::{RemoteVoiceCatalogAction, RemoteVoiceConfig, RemoteVoicePreset},
     request::{CancelResult, RequestId},
-    settings::{AsrPreferences, PresetId, PresetSelection, TtsPreferences, Volume},
+    settings::{AsrPreferences, PresetId, PresetSelection, SpeechSettings, TtsPreferences, Volume},
     telegram_admin::TelegramAdmin,
     telegram_voice::DynamicTelegramVoice,
 };
@@ -405,6 +405,7 @@ pub enum Update {
     SpeechSessionStatus(SpeechSessionSnapshot),
     MicrophoneTestStatus(MonitorSnapshot),
     SpeechDraft(neuromita::presentation::SpeechDraftSnapshot),
+    SpeechSelection(SpeechSelector, Result<Box<SpeechSettings>, String>),
     Hardware(neuromita::presentation::hardware::HardwareView),
     CharacterCatalog(Vec<neuromita::character::CharacterDefinition>),
     SpeechDevices(Vec<AudioInputDevice>),
@@ -479,6 +480,14 @@ pub enum Update {
     VideoCapture(super::capture::View),
     Error(String),
     ChatError(ChatOrigin, String),
+}
+
+pub enum SpeechSelector {
+    Model(
+        neuromita::ai_runtime::AiService,
+        neuromita::settings::SpeechModelReference,
+    ),
+    VoiceSet(neuromita::ai_runtime::voice_set::VoiceSetReference),
 }
 
 pub struct DesktopRuntime {
@@ -765,6 +774,16 @@ async fn observe(
     let mut voice_set_tasks = tokio::task::JoinSet::new();
     let mut worker_selection = WorkerBrowserSelection::default();
     let mut refresh_views = true;
+    let publish_speech_selection = |selector, result: Result<(), String>| {
+        let snapshot = result.and_then(|()| {
+            administration
+                .settings
+                .snapshot()
+                .map(|settings| Box::new(settings.values.speech.clone()))
+                .map_err(|error| error.to_string())
+        });
+        publish(Update::SpeechSelection(selector, snapshot));
+    };
     loop {
         if refresh_views {
             publish(Update::Releases(releases.borrow_and_update().clone()));
@@ -914,16 +933,20 @@ async fn observe(
                     }
                 },
                 Some(Command::SelectSpeechModel(service, model)) => {
-                    let result = administration.settings.select_speech_model(Some(native_owner), service, Some(model)).await;
-                    match result { Ok(()) => publish(Update::AdminSaved), Err(error) => publish(Update::AdminError(error.to_string())) }
-                    publish_indexed_catalog(native_owner, publish).await;
+                    let result = administration.settings.select_speech_model(Some(native_owner), service, Some(model.clone())).await;
+                    let failed = result.is_err();
+                    publish_speech_selection(SpeechSelector::Model(service, model), result);
+                    if failed {
+                        publish_indexed_catalog(native_owner, publish).await;
+                    }
                 },
                 Some(Command::SelectRvcModel(model)) => {
                     match administration.settings.select_rvc_model(native_owner, Some(model)).await { Ok(()) => publish(Update::AdminSaved), Err(error) => publish(Update::AdminError(error)) }
                     publish_indexed_catalog(native_owner, publish).await;
                 },
                 Some(Command::SelectVoiceSet(selection)) => {
-                    match administration.settings.select_voice_set(native_owner, Some(selection)).await { Ok(()) => publish(Update::AdminSaved), Err(error) => publish(Update::AdminError(error)) }
+                    let result = administration.settings.select_voice_set(native_owner, Some(selection.clone())).await;
+                    publish_speech_selection(SpeechSelector::VoiceSet(selection), result);
                 },
                 Some(command @ (Command::RefreshVoiceSets | Command::PreviewVoiceSet(_) | Command::InstallVoiceSet(..) | Command::ImportVoiceSet(_) | Command::ExportVoiceSet(..))) => {
                     if voice_set_tasks.is_empty() {

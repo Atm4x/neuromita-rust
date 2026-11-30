@@ -45,11 +45,13 @@ export global VoiceUi {
     in property <string> selected-set-id;
     in property <string> selected-set-revision;
     in property <string> voice-set-label;
+    in property <LocalModelChoice> pending-voice-set;
     callback select-voice-set(LocalModelChoice);
     in property <string> selected-model-id;
     in property <string> selected-revision;
     in-out property <string> local-model;
     in property <string> local-model-badge;
+    in property <LocalModelChoice> pending-local-model;
     in-out property <[string]> local-languages;
     in-out property <string> local-language;
     in-out property <bool> local-auto-load;
@@ -324,10 +326,10 @@ export component VoiceSettingsPage inherits VerticalLayout {
                 if VoiceUi.local-choices.length > 0: VerticalLayout {
                     spacing: 6px;
                     SettingsText { text: I18n.i18n("voice.local.model", "Локальная модель"); color: SettingsTheme.muted; }
-                    LocalModelSelect { choices: VoiceUi.local-choices; selected: VoiceUi.local-model; selected-badge: VoiceUi.local-model-badge; selected-id: VoiceUi.selected-model-id; selected-revision: VoiceUi.selected-revision; placeholder: VoiceUi.selected-model-id != "" ? "Выбранная модель недоступна" : I18n.i18n("voice.local.choose", "Выберите модель"); chosen(v) => { VoiceUi.select-local-model(v); } }
+                    LocalModelSelect { choices: VoiceUi.local-choices; selected: VoiceUi.local-model; selected-badge: VoiceUi.local-model-badge; selected-id: VoiceUi.selected-model-id; selected-revision: VoiceUi.selected-revision; pending: VoiceUi.pending-local-model; placeholder: VoiceUi.selected-model-id != "" ? "Выбранная модель недоступна" : I18n.i18n("voice.local.choose", "Выберите модель"); chosen(v) => { VoiceUi.select-local-model(v); } }
                 }
                 SettingsText { text: "Набор озвучки персонажей"; color: SettingsTheme.muted; }
-                LocalModelSelect { choices: VoiceUi.voice-sets; selected: VoiceUi.voice-set-label; placeholder: VoiceUi.selected-set-id != "" ? "Выбранный набор недоступен" : "Выберите набор озвучки"; chosen(v) => { VoiceUi.select-voice-set(v); } }
+                LocalModelSelect { choices: VoiceUi.voice-sets; selected: VoiceUi.voice-set-label; selected-id: VoiceUi.selected-set-id; selected-revision: VoiceUi.selected-set-revision; pending: VoiceUi.pending-voice-set; placeholder: VoiceUi.selected-set-id != "" ? "Выбранный набор недоступен" : "Выберите набор озвучки"; chosen(v) => { VoiceUi.select-voice-set(v); } }
                 SettingsToggleRow { title: I18n.i18n("voice.local.auto", "Автозагрузка модели"); checked: VoiceUi.local-auto-load; changed(v) => { VoiceUi.local-auto-load = v; VoiceUi.persist(); } }
                 SettingsToggleRow { title: I18n.i18n("voice.local.lazy", "Инициализировать модель при запросе"); checked: VoiceUi.local-lazy-init; changed(v) => { VoiceUi.local-lazy-init = v; VoiceUi.persist(); } }
                 VoiceButton { text: I18n.i18n("voice.local.restart", "Перезапустить озвучку"); glyph: "\u{f021}"; horizontal-stretch: 1; enabled: VoiceUi.preview-available; activated => { VoiceUi.local-restart(); } }

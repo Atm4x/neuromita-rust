@@ -1,8 +1,9 @@
 import { Icons } from "../theme.slint";
 import { SettingsTheme } from "../settings/theme.slint";
 import { SettingsText } from "settings-kit.slint";
-import { ActionSurface, Icon } from "controls.slint";
-import { ScrollView } from "std-widgets.slint";
+import { Icon } from "controls.slint";
+import { ListView } from "std-widgets.slint";
+import { I18n } from "../i18n.slint";
 
 export struct LocalModelChoice {
     label: string,
@@ -34,45 +35,100 @@ export component LocalModelSelect inherits Rectangle {
     in property <string> selected-revision;
     in property <string> placeholder;
     in property <bool> available: true;
+    in property <LocalModelChoice> pending;
     callback chosen(LocalModelChoice);
     callback chosen-index(int);
+    property <bool> enabled: root.available && root.pending.model-id == "" && root.choices.length > 0;
+    property <bool> popup-focused;
+    property <string> caption: root.pending.model-id != "" ? root.pending.label : root.selected;
+    property <string> badge: root.pending.model-id != "" ? root.pending.badge : root.selected-badge;
     height: 38px; min-width: 0px; preferred-width: 0px;
     background: SettingsTheme.field;
     border-color: SettingsTheme.field-border; border-width: 1px; border-radius: 9px;
+    accessible-role: combobox;
+    accessible-value: root.caption;
+    accessible-enabled: root.enabled;
+    accessible-expandable: true;
+    accessible-expanded: root.popup-focused;
+    accessible-action-expand => { if root.enabled { choices-popup.show(); } }
+    forward-focus: trigger-focus;
     HorizontalLayout {
         padding-left: 11px; padding-right: 10px; spacing: 8px;
-        SettingsText { text: root.selected == "" ? root.placeholder : root.selected; min-width: 0px; horizontal-stretch: 0; color: root.selected == "" ? SettingsTheme.muted : SettingsTheme.text; overflow: elide; }
-        if root.selected-badge != "": VerticalLayout { alignment: center;
-            ChoiceBadge { caption: root.selected-badge; }
+        SettingsText { text: root.caption == "" ? root.placeholder : root.caption; min-width: 0px; horizontal-stretch: 0; color: root.caption == "" ? SettingsTheme.muted : SettingsTheme.text; overflow: elide; }
+        if root.badge != "": VerticalLayout { alignment: center;
+            ChoiceBadge { caption: root.badge; }
         }
         Rectangle { horizontal-stretch: 1; }
+        if root.pending.model-id != "": SettingsText {
+            text: I18n.i18n("settings.saving", "Сохранение…");
+            color: SettingsTheme.muted;
+        }
         VerticalLayout { width: 14px; alignment: center;
-            Icon { source: Icons.chevron-down; width: 12px; height: 10px; colorize: root.available ? SettingsTheme.accent : SettingsTheme.muted; }
+            Icon { source: Icons.chevron-down; width: 12px; height: 10px; colorize: root.enabled ? SettingsTheme.accent : SettingsTheme.muted; }
         }
     }
-    TouchArea { enabled: root.available && root.choices.length > 0; mouse-cursor: pointer; clicked => { choices-popup.show(); } }
+    trigger-focus := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                choices-popup.show();
+                return accept;
+            }
+            return reject;
+        }
+        TouchArea {
+            enabled: root.enabled; mouse-cursor: pointer;
+            clicked => { trigger-focus.focus(); choices-popup.show(); }
+        }
+    }
+    function pick(option: LocalModelChoice, index: int) {
+        if !option.disabled {
+            root.chosen(option);
+            root.chosen-index(index);
+            choices-popup.close();
+        }
+    }
     choices-popup := PopupWindow {
         y: root.height + 3px; width: root.width; height: min(240px, root.choices.length * 36px + 8px);
         close-policy: close-on-click-outside;
-        Rectangle { width: 100%; height: 100%; background: SettingsTheme.popup; border-color: SettingsTheme.border; border-width: 1px; border-radius: 9px;
-            ScrollView {
-                width: 100%; height: 100%; content-width: self.visible-width;
-                VerticalLayout { padding: 4px; spacing: 2px; alignment: start;
-                    for choice[index] in root.choices: ActionSurface {
-                        label: choice.label; height: 32px; border-radius: 6px;
-                        selected: root.selected-id != "" && root.selected-id == choice.model-id
-                            && (root.selected-revision == "" || root.selected-revision == choice.revision);
-                        enabled: !choice.disabled;
-                        background: self.hovered || self.selected ? SettingsTheme.button-hover : SettingsTheme.popup;
-                        HorizontalLayout {
-                            padding-left: 10px; padding-right: 10px; spacing: 8px;
-                            SettingsText { text: choice.label; color: choice.disabled ? SettingsTheme.muted : SettingsTheme.text; overflow: elide; min-width: 0px; horizontal-stretch: 0; }
-                            if choice.badge != "": VerticalLayout { alignment: center;
-                                ChoiceBadge { caption: choice.badge; }
+        forward-focus: popup-focus;
+        popup-focus := FocusScope {
+            focus-changed-event => { root.popup-focused = self.has-focus; }
+            key-pressed(event) => {
+                if event.text == Key.Escape {
+                    choices-popup.close();
+                    return accept;
+                }
+                return reject;
+            }
+            Rectangle { width: 100%; height: 100%; background: SettingsTheme.popup; border-color: SettingsTheme.border; border-width: 1px; border-radius: 9px;
+                ListView {
+                    y: 3px; width: 100%; height: parent.height - 6px; content-width: self.visible-width;
+                    for choice[index] in root.choices: Rectangle {
+                        height: 34px;
+                        Rectangle {
+                            x: 4px; y: 1px; width: parent.width - 8px; height: 32px; border-radius: 6px;
+                            property <bool> selected: root.selected-id != "" && root.selected-id == choice.model-id
+                                && (root.selected-revision == "" || root.selected-revision == choice.revision);
+                            accessible-role: button;
+                            accessible-label: choice.label;
+                            accessible-enabled: !choice.disabled;
+                            accessible-action-default => { root.pick(choice, index); }
+                            background: (!choice.disabled && hit.has-hover) || self.selected ? SettingsTheme.button-hover : SettingsTheme.popup;
+                            HorizontalLayout {
+                                padding-left: 10px; padding-right: 10px; spacing: 8px;
+                                SettingsText { text: choice.label; color: choice.disabled ? SettingsTheme.muted : SettingsTheme.text; overflow: elide; min-width: 0px; horizontal-stretch: 0; }
+                                if choice.badge != "": VerticalLayout { alignment: center;
+                                    ChoiceBadge { caption: choice.badge; }
+                                }
+                                Rectangle { horizontal-stretch: 1; }
                             }
-                            Rectangle { horizontal-stretch: 1; }
+                            hit := TouchArea {
+                                enabled: !choice.disabled;
+                                mouse-cursor: pointer;
+                                clicked => { root.pick(choice, index); }
+                            }
                         }
-                        activated => { choices-popup.close(); root.chosen(choice); root.chosen-index(index); }
                     }
                 }
             }
