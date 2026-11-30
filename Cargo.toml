@@ -29,7 +29,7 @@ required-features = ["gui"]
 
 [features]
 default = ["sqlite-system", "gui", "mcp"]
-rune-ui = ["dep:rune", "dep:rune-kit"]
+rune-ui = ["dep:rune", "dep:rune-kit", "slint-fontique?/fontconfig-dlopen"]
 sqlite-system = ["dep:rusqlite"]
 gui = ["dep:slint", "dep:slint-build", "dep:slint-fontique", "mcp"]
 mcp = ["dep:rmcp", "dep:hyper", "dep:hyper-util", "dep:tower-service", "dep:http-body-util", "dep:bytes"]
@@ -76,7 +76,7 @@ thiserror = "2"
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 # Align the fontconfig-sys mode of Slint's Fontique with Rune while both GUIs coexist.
-slint-fontique = { package = "fontique", version = "=0.11.1", optional = true, default-features = false, features = ["fontconfig-dlopen"] }
+slint-fontique = { package = "fontique", version = "=0.11.1", optional = true, default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging", "Win32_UI_Controls_Dialogs", "Win32_UI_Shell", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi", "Win32_System_JobObjects", "Win32_System_RemoteDesktop", "Win32_Security", "Wdk_Graphics_Direct3D"] }
