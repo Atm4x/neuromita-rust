@@ -1011,3 +1011,543 @@ pub fn settings_failed() -> LocalizedText {
 pub fn settings_json() -> LocalizedText {
     i18n("rune.settings.json", "JSON")
 }
+
+// Shared IDs from the original Settings UI; translated by the existing catalog.
+pub fn ref_settings_subtitle() -> LocalizedText {
+    i18n(
+        "settings.subtitle",
+        "Все параметры NeuroMita в одном месте: персонажи, голос, модели ИИ, память и обновления.",
+    )
+}
+pub fn ref_settings_general_title() -> LocalizedText {
+    i18n("settings.general.title", "Общие настройки")
+}
+pub fn ref_settings_general_pyqt_description() -> LocalizedText {
+    i18n(
+        "settings.general.pyqt-description",
+        "Базовые параметры интерфейса, приватности, памяти и языка.",
+    )
+}
+pub fn ref_settings_api_heading() -> LocalizedText {
+    i18n("settings.api.heading", "Подключение к моделям")
+}
+pub fn ref_settings_api_subtitle() -> LocalizedText {
+    i18n(
+        "settings.api.subtitle",
+        "Провайдеры, пресеты, ключи и параметры генерации ответов.",
+    )
+}
+pub fn ref_settings_characters_title() -> LocalizedText {
+    i18n("settings.characters.title", "Настройки персонажей")
+}
+pub fn ref_settings_characters_description() -> LocalizedText {
+    i18n(
+        "settings.characters.description",
+        "Профили, шаблоны поведения и история выбранного персонажа.",
+    )
+}
+pub fn ref_voice_title() -> LocalizedText {
+    i18n("voice.title", "Настройки озвучки")
+}
+pub fn ref_voice_subtitle() -> LocalizedText {
+    i18n(
+        "voice.subtitle",
+        "Голоса персонажей, подключение и воспроизведение.",
+    )
+}
+pub fn ref_settings_language_title() -> LocalizedText {
+    i18n("settings.language.title", "Язык интерфейса")
+}
+pub fn ref_settings_language_subtitle() -> LocalizedText {
+    i18n(
+        "settings.language.subtitle",
+        "Выбор языка интерфейса и подключение кастомных переводов.",
+    )
+}
+pub fn ref_asr_title() -> LocalizedText {
+    i18n("asr.title", "Настройки микрофона")
+}
+pub fn ref_asr_description() -> LocalizedText {
+    i18n(
+        "asr.description",
+        "Устройства ввода, распознавание речи и проверка микрофона.",
+    )
+}
+pub fn ref_settings_ai_engine_title() -> LocalizedText {
+    i18n("settings.ai-engine.title", "Управление ИИ-движком")
+}
+pub fn ref_settings_ai_engine_description() -> LocalizedText {
+    i18n(
+        "settings.ai-engine.description",
+        "Аппаратный профиль, модели, режим workers и обслуживание AI-окружений.",
+    )
+}
+pub fn ref_settings_game_title() -> LocalizedText {
+    i18n("settings.game.title", "Связь с игрой")
+}
+pub fn ref_settings_game_subtitle() -> LocalizedText {
+    i18n(
+        "settings.game.subtitle",
+        "Параметры подключения и обмена данными с игрой.",
+    )
+}
+pub fn ref_settings_models_title() -> LocalizedText {
+    i18n("settings.models.title", "Модели и поведение")
+}
+pub fn ref_settings_models_subtitle() -> LocalizedText {
+    i18n(
+        "settings.models.subtitle",
+        "Управление логикой ответа, памятью, мышлением и RAG.",
+    )
+}
+pub fn ref_settings_images_title() -> LocalizedText {
+    i18n("settings.images.title", "Изображения и камера")
+}
+pub fn ref_settings_images_subtitle() -> LocalizedText {
+    i18n(
+        "settings.images.subtitle",
+        "Захват экрана, камера, описание изображений и хранение.",
+    )
+}
+pub fn ref_settings_section_unavailable() -> LocalizedText {
+    i18n(
+        "settings.section-unavailable",
+        "Этот раздел пока недоступен.",
+    )
+}
+pub fn ref_sandbox_header_guide() -> LocalizedText {
+    i18n("sandbox.header.guide", "Руководство")
+}
+pub fn ref_sandbox_header_wiki() -> LocalizedText {
+    i18n("sandbox.header.wiki", "Вики")
+}
+pub fn ref_sandbox_header_home() -> LocalizedText {
+    i18n("sandbox.header.home", "На главную")
+}
+pub fn ref_settings_open_updates() -> LocalizedText {
+    i18n("settings.open-updates", "Открыть обновления")
+}
+pub fn ref_settings_general_visible_sections() -> LocalizedText {
+    i18n("settings.general.visible-sections", "Видимые разделы")
+}
+pub fn ref_settings_general_visible_sections_note() -> LocalizedText {
+    i18n(
+        "settings.general.visible-sections-note",
+        "Включите только те разделы, которыми пользуетесь — остальные спрячутся из настроек и боковой панели.",
+    )
+}
+pub fn ref_settings_general_sandbox_panels() -> LocalizedText {
+    i18n("settings.general.sandbox-panels", "Панели песочницы")
+}
+pub fn ref_settings_general_sandbox_panels_note() -> LocalizedText {
+    i18n(
+        "settings.general.sandbox-panels-note",
+        "Показывайте только нужные панели в правой части Песочницы.",
+    )
+}
+pub fn ref_settings_general_panel_controls_pending() -> LocalizedText {
+    i18n(
+        "settings.general.panel-controls-pending",
+        "Управление видимостью панелей пока не предоставлено Rust-ядром.",
+    )
+}
+pub fn ref_settings_general_privacy() -> LocalizedText {
+    i18n("settings.general.privacy", "Приватность")
+}
+pub fn ref_settings_general_hide_private() -> LocalizedText {
+    i18n("settings.general.hide-private", "Скрывать приватные данные")
+}
+pub fn ref_settings_general_hide_private_note() -> LocalizedText {
+    i18n(
+        "settings.general.hide-private-note",
+        "Сохраняет предпочтение маскирования; подключение к отображению секретов ещё требуется.",
+    )
+}
+pub fn ref_settings_general_ipc() -> LocalizedText {
+    i18n("settings.general.ipc", "Локальное IPC-управление")
+}
+pub fn ref_settings_general_ipc_note() -> LocalizedText {
+    i18n(
+        "settings.general.ipc-note",
+        "Локальный IPC принимает только явно разрешённые команды на 127.0.0.1.",
+    )
+}
+pub fn ref_settings_general_ipc_pending() -> LocalizedText {
+    i18n(
+        "settings.general.ipc-pending",
+        "Настройка локального IPC пока недоступна в Rust API.",
+    )
+}
+pub fn ref_settings_general_chat() -> LocalizedText {
+    i18n("settings.general.chat", "Настройки чата")
+}
+pub fn ref_settings_voice_launcher() -> LocalizedText {
+    i18n("settings.voice.launcher", "Озвучивать в лаунчере")
+}
+pub fn ref_settings_voice_game() -> LocalizedText {
+    i18n("settings.voice.game", "Озвучивать в игре")
+}
+pub fn ref_settings_general_state() -> LocalizedText {
+    i18n("settings.general.state", "Состояние приложения")
+}
+pub fn ref_settings_general_description() -> LocalizedText {
+    i18n(
+        "settings.general.description",
+        "Состояние приложения и сохранение параметров.",
+    )
+}
+pub fn ref_settings_core_status() -> LocalizedText {
+    i18n("settings.core.status", "Состояние ядра")
+}
+pub fn ref_settings_core_ready() -> LocalizedText {
+    i18n("settings.core.ready", "Ядро работает")
+}
+pub fn ref_settings_core_starting() -> LocalizedText {
+    i18n("settings.core.starting", "Ядро запускается")
+}
+pub fn ref_settings_core_unavailable() -> LocalizedText {
+    i18n("settings.core.unavailable", "Ядро недоступно")
+}
+pub fn ref_settings_revision() -> LocalizedText {
+    i18n("settings.revision", "Версия настроек")
+}
+pub fn ref_settings_preset_active() -> LocalizedText {
+    i18n("settings.preset.active", "Активный пресет")
+}
+pub fn ref_settings_saved_state() -> LocalizedText {
+    i18n("settings.saved-state", "Сохранение")
+}
+pub fn ref_settings_saved() -> LocalizedText {
+    i18n("settings.saved", "Настройки сохранены")
+}
+pub fn ref_settings_save_failed() -> LocalizedText {
+    i18n("settings.save-failed", "Ошибка сохранения")
+}
+pub fn ref_settings_saving() -> LocalizedText {
+    i18n("settings.saving", "Сохранение…")
+}
+pub fn ref_voice_enabled() -> LocalizedText {
+    i18n("voice.enabled", "Использовать озвучку")
+}
+pub fn ref_voice_on() -> LocalizedText {
+    i18n("voice.on", "Озвучка включена")
+}
+pub fn ref_voice_off() -> LocalizedText {
+    i18n("voice.off", "Озвучка выключена")
+}
+pub fn ref_voice_local() -> LocalizedText {
+    i18n("voice.local", "Локальная")
+}
+pub fn ref_voice_local_title() -> LocalizedText {
+    i18n("voice.local.title", "Локальный движок озвучки")
+}
+pub fn ref_voice_local_description() -> LocalizedText {
+    i18n(
+        "voice.local.description",
+        "Выберите установленную модель и способ её загрузки.",
+    )
+}
+pub fn ref_voice_local_model() -> LocalizedText {
+    i18n("voice.local.model", "Локальная модель")
+}
+pub fn ref_voice_local_choose() -> LocalizedText {
+    i18n("voice.local.choose", "Выберите модель")
+}
+pub fn ref_voice_local_auto() -> LocalizedText {
+    i18n("voice.local.auto", "Автозагрузка модели")
+}
+pub fn ref_voice_local_lazy() -> LocalizedText {
+    i18n("voice.local.lazy", "Инициализировать модель при запросе")
+}
+pub fn ref_voice_local_restart() -> LocalizedText {
+    i18n("voice.local.restart", "Перезапустить озвучку")
+}
+pub fn ref_voice_local_engine() -> LocalizedText {
+    i18n("voice.local.engine", "Настройки ИИ-движка")
+}
+pub fn ref_voice_local_status_title() -> LocalizedText {
+    i18n("voice.local.status-title", "Состояние модели")
+}
+pub fn ref_voice_local_status_hint() -> LocalizedText {
+    i18n(
+        "voice.local.status-hint",
+        "Готовность выбранной модели к синтезу.",
+    )
+}
+pub fn ref_voice_local_ready() -> LocalizedText {
+    i18n("voice.local.ready", "Модель готова")
+}
+pub fn ref_voice_local_not_ready() -> LocalizedText {
+    i18n("voice.local.not-ready", "Требуется инициализация")
+}
+pub fn ref_voice_local_initialize() -> LocalizedText {
+    i18n("voice.local.initialize", "Инициализировать")
+}
+pub fn ref_voice_local_model_hint() -> LocalizedText {
+    i18n(
+        "voice.local.model-hint",
+        "Параметры синтеза и голоса — в настройках выбранной модели.",
+    )
+}
+pub fn ref_voice_output_title() -> LocalizedText {
+    i18n("voice.output.title", "Вывод и громкость")
+}
+pub fn ref_voice_output_volume() -> LocalizedText {
+    i18n("voice.output.volume", "Громкость озвучки")
+}
+pub fn ref_voice_output_chat() -> LocalizedText {
+    i18n("voice.output.chat", "Озвучивать в чате")
+}
+pub fn ref_voice_telegram_title() -> LocalizedText {
+    i18n("voice.telegram.title", "Подключение Telegram")
+}
+pub fn ref_voice_telegram_description() -> LocalizedText {
+    i18n(
+        "voice.telegram.description",
+        "Синтез через выбранного Telegram-бота.",
+    )
+}
+pub fn ref_voice_telegram_auto() -> LocalizedText {
+    i18n("voice.telegram.auto", "Автоподключение Telegram")
+}
+pub fn ref_voice_telegram_connect() -> LocalizedText {
+    i18n("voice.telegram.connect", "Подключиться к Telegram")
+}
+pub fn ref_voice_telegram_status_title() -> LocalizedText {
+    i18n("voice.telegram.status-title", "Состояние подключения")
+}
+pub fn ref_voice_telegram_disconnected() -> LocalizedText {
+    i18n("voice.telegram.disconnected", "Telegram не подключён")
+}
+pub fn ref_voice_telegram_hint() -> LocalizedText {
+    i18n(
+        "voice.telegram.hint",
+        "При первом подключении Telegram запросит код входа.",
+    )
+}
+pub fn ref_voice_api_title() -> LocalizedText {
+    i18n("voice.api.title", "Профиль API озвучки")
+}
+pub fn ref_voice_api_description() -> LocalizedText {
+    i18n(
+        "voice.api.description",
+        "Подключение к провайдеру и голоса персонажей.",
+    )
+}
+pub fn ref_voice_api_test_title() -> LocalizedText {
+    i18n("voice.api.test-title", "Проверка голоса")
+}
+pub fn ref_voice_api_test_hint() -> LocalizedText {
+    i18n(
+        "voice.api.test-hint",
+        "Прослушайте голос выбранного персонажа.",
+    )
+}
+pub fn ref_settings_language_select_description() -> LocalizedText {
+    i18n(
+        "settings.language.select.description",
+        "Выбор языка интерфейса приложения.",
+    )
+}
+pub fn ref_settings_language_custom() -> LocalizedText {
+    i18n("settings.language.custom", "Кастомные переводы")
+}
+pub fn ref_settings_language_custom_desc() -> LocalizedText {
+    i18n(
+        "settings.language.custom.desc",
+        "Внешние JSON-локали подключаются из папки языков после перезапуска.",
+    )
+}
+pub fn ref_settings_language_custom_help() -> LocalizedText {
+    i18n(
+        "settings.language.custom.help",
+        "Для добавления языка поместите файл <код>.json в каталог локализации. Ключ _name задаёт название языка. Перезапустите приложение.",
+    )
+}
+pub fn ref_settings_language_folder() -> LocalizedText {
+    i18n("settings.language.folder", "Открыть папку с языками")
+}
+pub fn ref_settings_language_folder_unavailable() -> LocalizedText {
+    i18n(
+        "settings.language.folder.unavailable",
+        "Открытие внешней папки пока не подключено к presenter.",
+    )
+}
+
+pub fn ref_voice_active_model() -> LocalizedText {
+    i18n("rune.voice.active-model", "Активна модель {model}")
+}
+
+pub fn ref_voice_api_sample() -> LocalizedText {
+    i18n(
+        "voice.api.sample",
+        "Привет! Я Мита. Давай проверим, как звучит мой голос.",
+    )
+}
+
+pub fn ref_voice_telegram_service() -> LocalizedText {
+    i18n("voice.telegram.service", "Канал/Сервис")
+}
+
+pub fn ref_voice_telegram_wait() -> LocalizedText {
+    i18n("voice.telegram.wait", "Макс. ожидание (сек)")
+}
+
+pub fn ref_voice_telegram_interval() -> LocalizedText {
+    i18n("voice.telegram.interval", "Мин. интервал запросов (сек)")
+}
+
+pub fn ref_voice_telegram_api() -> LocalizedText {
+    i18n("voice.telegram.api", "Настройки Telegram API")
+}
+
+pub fn ref_voice_telegram_api_id() -> LocalizedText {
+    i18n("voice.telegram.api-id", "api_id из my.telegram.org")
+}
+
+pub fn ref_voice_telegram_hash() -> LocalizedText {
+    i18n("voice.telegram.hash", "api_hash из my.telegram.org")
+}
+
+pub fn ref_voice_telegram_phone() -> LocalizedText {
+    i18n("voice.telegram.phone", "Номер телефона")
+}
+
+pub fn ref_voice_api_profile() -> LocalizedText {
+    i18n("voice.api.profile", "Профиль")
+}
+
+pub fn ref_voice_api_choose() -> LocalizedText {
+    i18n("voice.api.choose", "Выберите профиль")
+}
+
+pub fn ref_voice_api_key() -> LocalizedText {
+    i18n("voice.api.key", "API ключ")
+}
+
+pub fn ref_voice_api_key_hint() -> LocalizedText {
+    i18n("voice.api.key-hint", "Ключ провайдера")
+}
+
+pub fn ref_voice_api_model() -> LocalizedText {
+    i18n("voice.api.model", "Модель")
+}
+
+pub fn ref_voice_api_model_choose() -> LocalizedText {
+    i18n("voice.api.model-choose", "Выберите модель")
+}
+
+pub fn ref_voice_api_usage() -> LocalizedText {
+    i18n(
+        "voice.api.usage",
+        "Бесплатные и платные модели зависят от выбранного провайдера.",
+    )
+}
+
+pub fn ref_voice_api_speed() -> LocalizedText {
+    i18n("voice.api.speed", "Скорость")
+}
+
+pub fn ref_voice_api_all() -> LocalizedText {
+    i18n("voice.api.all", "Все персонажи")
+}
+
+pub fn ref_voice_api_test_button() -> LocalizedText {
+    i18n("voice.api.test-button", "Проверить и прослушать")
+}
+
+pub fn ref_voice_api_paid() -> LocalizedText {
+    i18n(
+        "voice.api.paid",
+        "Проверка отправляет текст провайдеру. Платные модели расходуют баланс API.",
+    )
+}
+
+pub fn ref_voice_api_default_voice() -> LocalizedText {
+    i18n("voice.api.default-voice", "Общий голос")
+}
+
+pub fn ref_voice_api_characters() -> LocalizedText {
+    i18n("voice.api.characters", "Голоса персонажей")
+}
+
+pub fn ref_voice_api_unknown() -> LocalizedText {
+    i18n("voice.api.unknown", "Не выбран")
+}
+
+pub fn ref_voice_api_voice_catalog() -> LocalizedText {
+    i18n(
+        "voice.api.voice-catalog",
+        "Где искать голос? Каталог провайдера",
+    )
+}
+
+pub fn ref_voice_api_voice_id() -> LocalizedText {
+    i18n("voice.api.voice-id", "Идентификатор голоса")
+}
+
+pub fn ref_voice_invalid_number() -> LocalizedText {
+    i18n(
+        "rune.voice.invalid-number",
+        "Некорректное числовое значение",
+    )
+}
+
+pub fn ref_voice_telegram_code() -> LocalizedText {
+    i18n("rune.voice.telegram-code", "Код Telegram")
+}
+
+pub fn ref_voice_telegram_code_hint() -> LocalizedText {
+    i18n("rune.voice.telegram-code-hint", "Код подтверждения")
+}
+
+pub fn ref_voice_telegram_confirm_code() -> LocalizedText {
+    i18n("rune.voice.telegram-confirm-code", "Подтвердить код")
+}
+
+pub fn ref_voice_telegram_password() -> LocalizedText {
+    i18n("rune.voice.telegram-password", "Пароль 2FA")
+}
+
+pub fn ref_voice_telegram_password_hint() -> LocalizedText {
+    i18n(
+        "rune.voice.telegram-password-hint",
+        "Пароль двухфакторной защиты",
+    )
+}
+
+pub fn ref_voice_telegram_confirm_password() -> LocalizedText {
+    i18n("rune.voice.telegram-confirm-password", "Подтвердить пароль")
+}
+
+pub fn ref_voice_telegram_disconnect() -> LocalizedText {
+    i18n("rune.voice.telegram-disconnect", "Отключиться")
+}
+
+pub fn ref_voice_api_profile_name() -> LocalizedText {
+    i18n("rune.voice.api-profile-name", "Название профиля")
+}
+
+pub fn ref_voice_api_save() -> LocalizedText {
+    i18n("rune.voice.api-save", "Сохранить профиль и ключ")
+}
+
+pub fn ref_voice_api_cancel() -> LocalizedText {
+    i18n("rune.voice.api-cancel", "Отменить проверку")
+}
+
+pub fn ref_voice_show_secret() -> LocalizedText {
+    i18n("rune.voice.show-secret", "Показать значение")
+}
+
+pub fn ref_voice_hide_secret() -> LocalizedText {
+    i18n("rune.voice.hide-secret", "Скрыть значение")
+}
+
+pub fn ref_voice_profile_add() -> LocalizedText {
+    i18n("rune.voice.profile-add", "Добавить профиль")
+}
+
+pub fn ref_voice_profile_delete() -> LocalizedText {
+    i18n("rune.voice.profile-delete", "Удалить профиль")
+}

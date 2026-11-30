@@ -102,6 +102,7 @@ pub struct State {
     pub releases: Arc<ReleasesSnapshot>,
     pub settings: Option<Arc<SettingsSnapshot>>,
     pub settings_ui: super::settings_state::SettingsUi,
+    pub voice_ui: super::voice_state::VoiceUi,
     pub inventory: Option<Box<IndexedCatalog>>,
     pub hub: super::hub_state::Hub,
     pub runtime_status: RuntimeSnapshot,
@@ -147,6 +148,9 @@ pub enum UiUpdate {
     AdminSaved,
     AdminError(String),
     RuntimeStatus(RuntimeSnapshot),
+    TelegramAuth(i32, String),
+    RemoteVoices(neuromita::remote_voice::RemoteVoiceConfig),
+    RemoteVoiceState(String, bool),
     Selection(ChatSelection),
     Conversation(ChatOrigin, Box<ConversationSnapshot>),
     Draft(SpeechDraftSnapshot),
@@ -181,6 +185,9 @@ impl UiUpdate {
             }
             Update::IndexedCatalog(v) => Self::Inventory(v),
             Update::RuntimeStatus(v) => Self::RuntimeStatus(v),
+            Update::TelegramAuth { phase, status } => Self::TelegramAuth(phase, status),
+            Update::RemoteVoices(v) => Self::RemoteVoices(v),
+            Update::RemoteVoiceState(status, busy) => Self::RemoteVoiceState(status, busy),
             Update::Selection(v) => Self::Selection(v),
             Update::Snapshot(o, v) => Self::Conversation(o, v),
             Update::SpeechDraft(v) => Self::Draft(v),
@@ -231,6 +238,7 @@ impl State {
             releases: Arc::default(),
             settings: None,
             settings_ui: Default::default(),
+            voice_ui: Default::default(),
             inventory: None,
             hub: super::hub_state::Hub::new(),
             runtime_status: RuntimeSnapshot::default(),
@@ -274,6 +282,27 @@ impl State {
         if state.preview {
             state.hub = super::hub_fixture::fixture();
             state.settings = Some(super::settings_state::fixture());
+            state
+                .voice_ui
+                .observe(&state.settings.as_ref().unwrap().values.speech.tts);
+            state
+                .voice_ui
+                .observe_remote(neuromita::remote_voice::RemoteVoiceConfig::default());
+            use neuromita::ai_runtime::{
+                AiService,
+                runtime_status::{LoadedModel, RuntimePhase, ServiceRuntimeStatus},
+            };
+            state.runtime_status.services.insert(
+                AiService::Tts,
+                ServiceRuntimeStatus {
+                    phase: RuntimePhase::ModelReady,
+                    active_model: Some(LoadedModel {
+                        plugin_id: "f5_tts_ru".into(),
+                        asset_revision: Some("b".repeat(64)),
+                    }),
+                    ..Default::default()
+                },
+            );
             state.launcher = Some(LauncherUpdate {
                 state: OwnedProcessState::Idle,
                 installed: true,
@@ -497,6 +526,7 @@ impl State {
                     return false;
                 }
                 self.settings_ui.observe(&v.values);
+                self.voice_ui.observe(&v.values.speech.tts);
                 self.settings = Some(v);
             }
             UiUpdate::Releases(v) => {
@@ -539,6 +569,16 @@ impl State {
                     self.hub.error = Some(e.clone());
                 }
                 self.error = Some(e);
+            }
+            UiUpdate::TelegramAuth(phase, status) => {
+                self.voice_ui.telegram_phase = phase;
+                self.voice_ui.telegram_status = status;
+            }
+            UiUpdate::RemoteVoices(v) => self.voice_ui.observe_remote(v),
+            UiUpdate::RemoteVoiceState(status, busy) => {
+                self.voice_ui.remote_status = status;
+                self.voice_ui.remote_busy = busy;
+                self.voice_ui.remote_pending = false;
             }
             UiUpdate::RuntimeStatus(v) => {
                 if v == self.runtime_status {

@@ -36,3 +36,5 @@ pub fn placeholder(s: &State, page: Page) -> El {
                 .child(body(s.t(strings::page_pending_detail())).wrap()),
         )
 }
+
+mod voice_forms;

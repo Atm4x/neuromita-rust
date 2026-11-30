@@ -76,3 +76,28 @@ pub fn kit() -> rune_kit::Kit {
     kit.radius.md = 9.0;
     kit
 }
+
+// SettingsTheme tokens: composited by Rune over the same canvas as the Slint reference.
+pub const SETTINGS_PANEL: &str = "#0E101F";
+pub const SETTINGS_WORKSPACE: &str = "#0E101FFA";
+pub const SETTINGS_BORDER: &str = "#252236E6";
+pub const SETTINGS_SECTION: &str = "#090A16B8";
+pub const SETTINGS_SECTION_CONTENT: &str = "#0809136B";
+pub const SETTINGS_FIELD: &str = "#090A16E0";
+pub const SETTINGS_FIELD_BORDER: &str = "#FFFFFF1F";
+pub const SETTINGS_HEADING_BG: &str = "#B74B7D1F";
+pub const SETTINGS_BUTTON: &str = "#FFFFFF0A";
+pub const SETTINGS_BUTTON_BORDER: &str = "#FFFFFF14";
+pub const SETTINGS_BUTTON_HOVER: &str = "#B74B7D1F";
+pub const SETTINGS_HEADER_HOVER: &str = "#FFFFFF06";
+pub const SETTINGS_ICON_BG: &str = "#B74B7D1A";
+pub const SETTINGS_ICON_BORDER: &str = "#B74B7D33";
+pub const SETTINGS_ARROW: &str = "#FF9ED3";
+pub const SETTINGS_SWITCH_OFF: &str = "#FFFFFF1E";
+pub const SETTINGS_SWITCH_ON: &str = "#79E78CEB";
+pub const SETTINGS_SWITCH_KNOB: &str = "#FFFFFFF0";
+pub const SETTINGS_SWITCH_KNOB_BORDER: &str = "#0F11212E";
+pub const SETTINGS_SWITCH_DISABLED: &str = "#090A12DC";
+pub const SETTINGS_SWITCH_DISABLED_KNOB: &str = "#848692BE";
+pub const SETTINGS_WARNING: &str = "#FFB544";
+pub const SETTINGS_HERO_ICON: &str = "#FF6DB7";

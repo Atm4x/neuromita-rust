@@ -4,10 +4,12 @@ mod hub_fixture;
 mod hub_state;
 mod options;
 mod pages;
+mod settings_kit;
 mod settings_state;
 mod state;
 mod strings;
 mod theme;
+mod voice_state;
 
 use neuromita::{
     diagnostics::{Boundary, Outcome},
@@ -67,6 +69,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         },
     };
     let mut spec = AppSpec::new("NeuroMita", (1440.0, 900.0), State::fixture, view);
+    spec.fonts = &[
+        include_bytes!("../../../vendor-rune/rune/assets/Inter-Regular.ttf"),
+        include_bytes!("../../../vendor-rune/rune/assets/Inter-Medium.ttf"),
+        include_bytes!("../../../vendor-rune/rune/assets/Inter-SemiBold.ttf"),
+        include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf"),
+    ];
     spec.min_size = Some((1120.0, 680.0));
     spec.families = (
         "Segoe UI Variable, Segoe UI, Arial, Arimo, Liberation Sans, Inter",

@@ -74,24 +74,6 @@ impl Tab {
             },
         }
     }
-    pub fn icon(self) -> &'static str {
-        match self {
-            Self::General => "settings",
-            Self::Section(area) => match area {
-                SettingsArea::Language => "globe",
-                SettingsArea::Api => "runtime",
-                SettingsArea::Characters => "extension",
-                SettingsArea::Voice => "tts",
-                SettingsArea::Asr => "asr",
-                SettingsArea::AiEngine => "runtime",
-                SettingsArea::Games => "home",
-                SettingsArea::Models => "rag",
-                SettingsArea::Images => "gallery",
-                SettingsArea::Updates => "refresh",
-                SettingsArea::Datasets => "logs",
-            },
-        }
-    }
     pub fn visible(self, values: Option<&AppSettings>) -> bool {
         match self {
             Self::General => true,
@@ -106,6 +88,10 @@ pub enum Edit {
     HidePrivate(bool),
     Structured(StructuredDisplayMode),
     TtsEnabled(bool),
+    TelegramAuto(bool),
+    TelegramService(String),
+    TelegramWait(u16),
+    TelegramInterval(u16),
     Backend(TtsBackend),
     Preload(bool),
     LazyInit(bool),
@@ -128,6 +114,10 @@ impl Edit {
             Self::Visibility(area, on) => v.interface.visibility.set_visible(*area, *on),
             Self::HidePrivate(on) => v.interface.hide_private = *on,
             Self::Structured(mode) => v.interface.structured_display = *mode,
+            Self::TelegramAuto(on) => v.speech.tts.telegram_auto_connect = *on,
+            Self::TelegramService(text) => v.speech.tts.telegram_service = text.clone(),
+            Self::TelegramWait(n) => v.speech.tts.telegram_wait_seconds = *n,
+            Self::TelegramInterval(n) => v.speech.tts.telegram_interval_seconds = *n,
             Self::TtsEnabled(on) => v.speech.tts.enabled = *on,
             Self::Backend(backend) => v.speech.tts.backend = *backend,
             Self::Preload(on) => v.speech.tts.local_auto_load = *on,
@@ -155,9 +145,14 @@ impl Edit {
             Self::Visibility(area, on) => Command::SectionVisibility(*area, *on),
             Self::HidePrivate(on) => Command::HidePrivate(*on),
             Self::Structured(mode) => Command::StructuredDisplay(*mode),
-            Self::TtsEnabled(_) | Self::Backend(_) | Self::Preload(_) | Self::LazyInit(_) => {
-                Command::SaveTts(candidate.speech.tts)
-            }
+            Self::TtsEnabled(_)
+            | Self::Backend(_)
+            | Self::Preload(_)
+            | Self::LazyInit(_)
+            | Self::TelegramAuto(_)
+            | Self::TelegramService(_)
+            | Self::TelegramWait(_)
+            | Self::TelegramInterval(_) => Command::SaveTts(candidate.speech.tts),
             Self::VoiceInChat(on) => Command::VoiceInLauncher(*on),
             Self::VoiceInGame(on) => Command::VoiceInGame(*on),
             Self::Volume(n) => Command::Volume(*n),
@@ -186,6 +181,9 @@ pub struct SettingsUi {
     pub voice_set_combo: ComboboxState,
     pub pending: Option<Edit>,
     pub volume_draft: Option<u8>,
+    pub viewport_width: f32,
+    pub expanded: std::collections::BTreeMap<&'static str, bool>,
+    pub language_combo: ComboboxState,
 }
 impl SettingsUi {
     pub fn navigate(&mut self, tab: Tab) {
@@ -193,6 +191,7 @@ impl SettingsUi {
         self.tts_combo.close();
         self.asr_combo.close();
         self.voice_set_combo.close();
+        self.language_combo.close();
         self.volume_draft = None;
     }
     pub fn observe(&mut self, values: &AppSettings) {
@@ -210,6 +209,12 @@ impl SettingsUi {
     }
 }
 impl State {
+    pub fn settings_locked(&self) -> bool {
+        self.settings_ui.pending.is_some()
+            || self.pending_language.is_some()
+            || self.settings.is_none()
+            || self.hub.busy()
+    }
     pub fn edit_settings(&mut self, edit: Edit) {
         if self.settings_ui.pending.is_some() || self.pending_language.is_some() || self.hub.busy()
         {
@@ -233,6 +238,7 @@ impl State {
         if self.preview {
             let revision = snapshot.revision + 1;
             self.settings_ui.observe(&values);
+            self.voice_ui.observe(&values.speech.tts);
             self.settings_ui.volume_draft = None;
             self.settings = Some(Arc::new(SettingsSnapshot {
                 closed: false,

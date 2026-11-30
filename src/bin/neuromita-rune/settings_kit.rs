@@ -1,0 +1,305 @@
+//! Shared settings controls; geometry and semantic colors follow Slint SettingsTheme/gui_templates.py.
+use super::{settings_state::Edit, state::State, theme::*};
+use rune::{El, Family, TextStyle, col, el, row, text};
+
+pub fn glyph(code: char, size: f32, color: &str) -> El {
+    text(code.to_string())
+        .font(TextStyle::new(size, 900.0).family(Family::Named("Font Awesome 6 Free Solid")))
+        .color(c(color))
+        .a11y_hidden()
+}
+pub fn ink(value: impl Into<String>) -> El {
+    label(value, 12.0, 400.0, TEXT)
+}
+pub fn hint(value: impl Into<String>) -> El {
+    label(value, 11.0, 400.0, MUTED).wrap()
+}
+pub fn heading(title: String, description: String, icon: char, large: bool) -> El {
+    let (size, font, glyph_size, height) = if large {
+        (48.0, 23.0, 27.0, 48.0)
+    } else {
+        (
+            45.0,
+            17.0,
+            24.0,
+            if description.is_empty() { 44.0 } else { 48.0 },
+        )
+    };
+    row()
+        .w_full()
+        .min_h(height)
+        .items_center()
+        .gap(if large { 14.0 } else { 13.0 })
+        .child(
+            el().size(size, size)
+                .radius(12.0)
+                .fill(c(SETTINGS_HEADING_BG))
+                .center()
+                .child(glyph(icon, glyph_size, ACCENT)),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(label(title, font, 700.0, TEXT).wrap())
+                .child(label(description, if large { 12.0 } else { 11.0 }, 400.0, MUTED).wrap()),
+        )
+}
+pub fn card(key: &str, padding: f32, gap: f32) -> El {
+    col()
+        .key(key)
+        .w_full()
+        .radius(14.0)
+        .border(1.0, c(SETTINGS_BORDER))
+        .fill(c(SETTINGS_PANEL))
+        .padding(padding)
+        .gap(gap)
+}
+pub fn button(key: &str, title: String, icon: Option<char>, accent: bool) -> El {
+    button_enabled(key, title, icon, accent, true)
+}
+pub fn button_enabled(
+    key: &str,
+    title: String,
+    icon: Option<char>,
+    accent: bool,
+    enabled: bool,
+) -> El {
+    let ink = if enabled { TEXT } else { MUTED };
+    let mut b = row()
+        .key(key)
+        .role("button")
+        .label(&title)
+        .focusable(enabled)
+        .disabled(!enabled)
+        .focus_ring(2.0, 1.0, c(ACCENT))
+        .h(38.0)
+        .px(12.0)
+        .gap(7.0)
+        .center()
+        .radius(9.0)
+        .fill(c(if accent { ACCENT } else { SETTINGS_BUTTON }))
+        .border(
+            1.0,
+            c(if accent {
+                ACCENT
+            } else {
+                SETTINGS_BUTTON_BORDER
+            }),
+        )
+        .hover_fill(c(if accent {
+            ACCENT_HOVER
+        } else {
+            SETTINGS_BUTTON_HOVER
+        }));
+    if let Some(icon) = icon {
+        b = b.child(glyph(icon, 13.0, ink));
+    }
+    b.child(label(title, 12.0, 650.0, ink).truncate())
+}
+pub fn switch(s: &State, key: &str, title: String, on: bool, edit: Edit, enabled: bool) -> El {
+    let enabled = enabled && !s.settings_locked();
+    el().key(key)
+        .role("switch")
+        .label(title)
+        .checked(on)
+        .focusable(enabled)
+        .disabled(!enabled)
+        .focus_ring(2.0, 1.0, c(ACCENT))
+        .size(42.0, 22.0)
+        .radius(11.0)
+        .child(
+            el().key("track")
+                .size(40.0, 20.0)
+                .absolute(1.0, 1.0)
+                .radius(10.0)
+                .fill(c(if !enabled {
+                    SETTINGS_SWITCH_DISABLED
+                } else if on {
+                    SETTINGS_SWITCH_ON
+                } else {
+                    SETTINGS_SWITCH_OFF
+                })),
+        )
+        .child(
+            el().key("knob")
+                .size(16.0, 16.0)
+                .absolute(if on { 23.0 } else { 3.0 }, 3.0)
+                .radius(8.0)
+                .fill(c(if enabled {
+                    SETTINGS_SWITCH_KNOB
+                } else {
+                    SETTINGS_SWITCH_DISABLED_KNOB
+                }))
+                .border(1.0, c(SETTINGS_SWITCH_KNOB_BORDER))
+                .motion(rune::Spring::new(0.14, 0.0)),
+        )
+        .on_press(move |s: &mut State| s.edit_settings(edit.clone()))
+}
+pub fn toggle_row(
+    s: &State,
+    key: &str,
+    title: String,
+    description: Option<String>,
+    on: bool,
+    edit: Edit,
+    enabled: bool,
+) -> El {
+    let mut copy = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .child(ink(title.clone()).wrap());
+    if let Some(description) = description {
+        copy = copy.child(hint(description));
+    }
+    row()
+        .w_full()
+        .min_h(26.0)
+        .items_center()
+        .gap(10.0)
+        .child(copy)
+        .child(switch(s, key, title, on, edit, enabled))
+}
+pub fn status_pill(key: &str, message: String, color: &str) -> El {
+    row()
+        .key(key)
+        .w_full()
+        .h(36.0)
+        .radius(9.0)
+        .border(1.0, c(SETTINGS_BORDER))
+        .fill(c(SETTINGS_FIELD))
+        .px(12.0)
+        .items_center()
+        .gap(8.0)
+        .child(el().size(8.0, 8.0).radius(4.0).fill(c(color)))
+        .child(label(message, 11.0, 400.0, color).truncate().grow(1.0))
+}
+pub fn field_trigger(s: &State, key: &str, value: String, badge: Option<String>) -> El {
+    let mut r = row()
+        .key(key)
+        .w_full()
+        .h(38.0)
+        .radius(10.0)
+        .fill(c(SETTINGS_FIELD))
+        .border(1.0, c(SETTINGS_FIELD_BORDER))
+        .px(10.0)
+        .items_center()
+        .gap(8.0)
+        .child(ink(value).truncate());
+    if let Some(b) = badge {
+        r = r.child(
+            el().radius(5.0)
+                .border(1.0, c(SETTINGS_FIELD_BORDER))
+                .fill(c(SETTINGS_BUTTON))
+                .px(6.0)
+                .py(4.0)
+                .child(label(b, 10.0, 400.0, TEXT)),
+        );
+    }
+    r.child(spacer()).child(s.assets.icon("down", 11.0, ACCENT))
+}
+pub fn collapsible(
+    s: &State,
+    key: &'static str,
+    title: String,
+    subtitle: Option<String>,
+    icon: char,
+    default_open: bool,
+    content: El,
+) -> El {
+    let open = s
+        .settings_ui
+        .expanded
+        .get(key)
+        .copied()
+        .unwrap_or(default_open);
+    let h = if subtitle.is_some() { 60.0 } else { 48.0 };
+    let mut copy =
+        col()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(2.0)
+            .child(label(title.clone(), 12.0, 800.0, TEXT));
+    if let Some(subtitle) = subtitle {
+        copy = copy.child(hint(subtitle));
+    }
+    let header = row()
+        .key(format!("settings-section-{key}"))
+        .role("button")
+        .label(title)
+        .expanded(open)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, c(ACCENT))
+        .min_h(h)
+        .px(16.0)
+        .gap(10.0)
+        .items_center()
+        .hover_fill(c(SETTINGS_HEADER_HOVER))
+        .child(
+            el().size(26.0, 26.0)
+                .radius(9.0)
+                .fill(c(SETTINGS_ICON_BG))
+                .border(1.0, c(SETTINGS_ICON_BORDER))
+                .center()
+                .child(glyph(icon, 14.0, ICON)),
+        )
+        .child(copy)
+        .child(glyph(
+            if open { '\u{f078}' } else { '\u{f054}' },
+            13.0,
+            SETTINGS_ARROW,
+        ))
+        .on_press(move |s: &mut State| {
+            s.settings_ui.expanded.insert(key, !open);
+        });
+    let root = col()
+        .key(format!("settings-group-{key}"))
+        .w_full()
+        .radius(14.0)
+        .border(1.0, c(SETTINGS_BORDER))
+        .fill(c(SETTINGS_SECTION))
+        .clip_rounded(14.0)
+        .child(header);
+    if open {
+        root.child(
+            col()
+                .w_full()
+                .fill(c(SETTINGS_SECTION_CONTENT))
+                .px(20.0)
+                .pt(8.0)
+                .pb(16.0)
+                .child(content),
+        )
+    } else {
+        root
+    }
+}
+pub fn value_row(title: String, value: String) -> El {
+    row()
+        .min_h(26.0)
+        .gap(10.0)
+        .items_center()
+        .child(ink(title).grow(1.0).wrap())
+        .child(ink(value).wrap())
+}
+
+pub fn field_row(title: String, control: El) -> El {
+    row()
+        .w_full()
+        .h(42.0)
+        .items_center()
+        .gap(8.0)
+        .child(ink(title).w(145.0).wrap())
+        .child(col().grow(1.0).min_w(0.0).child(control))
+}
+pub fn form_kit() -> rune_kit::Kit {
+    let mut k = kit();
+    k.c.bg_base = c(SETTINGS_FIELD);
+    k.c.surface_base = c(SETTINGS_FIELD);
+    k.c.border_base = c(SETTINGS_FIELD_BORDER);
+    k.c.text_faint = c(MUTED);
+    k.radius.md = 10.0;
+    k
+}

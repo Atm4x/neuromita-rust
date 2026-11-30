@@ -5,6 +5,7 @@ use std::{collections::HashMap, sync::Arc};
 pub struct Assets {
     pub background: Image,
     pub logo: Image,
+    portraits: HashMap<neuromita::character::CharacterId, Image>,
     icons: HashMap<&'static str, Image>,
 }
 
@@ -123,18 +124,64 @@ impl Assets {
                 (*key, image)
             })
             .collect();
+        use neuromita::character::CharacterId;
+        let portraits = [
+            (
+                CharacterId::Crazy,
+                &include_bytes!("../../../assets/avatars/crazy.png")[..],
+            ),
+            (
+                CharacterId::Kind,
+                &include_bytes!("../../../assets/avatars/kind.png")[..],
+            ),
+            (
+                CharacterId::Cappie,
+                &include_bytes!("../../../assets/avatars/cappie.png")[..],
+            ),
+            (
+                CharacterId::ShortHair,
+                &include_bytes!("../../../assets/avatars/shorthair.png")[..],
+            ),
+            (
+                CharacterId::Mila,
+                &include_bytes!("../../../assets/avatars/mila.png")[..],
+            ),
+            (
+                CharacterId::Sleepy,
+                &include_bytes!("../../../assets/avatars/sleepy.png")[..],
+            ),
+            (
+                CharacterId::Ghost,
+                &include_bytes!("../../../assets/avatars/ghost.png")[..],
+            ),
+        ]
+        .into_iter()
+        .map(|(id, bytes)| {
+            let image = cache.load(bytes);
+            image.wait().expect("embedded portrait");
+            (id, image)
+        })
+        .collect();
         background.wait().expect("embedded Home artwork");
         logo.wait().expect("embedded NeuroMita logo");
         Self {
             background,
             logo,
             icons,
+            portraits,
         }
     }
     pub fn icon(&self, key: &str, size: f32, color: &str) -> El {
         el().size(size, size)
             .pixels_fit(self.icons[key].pixels(), SurfaceFit::Fit)
             .pixels_tint(c(color))
+    }
+    pub fn portrait(&self, id: neuromita::character::CharacterId, size: f32) -> Option<El> {
+        self.portraits.get(&id).map(|p| {
+            el().size(size, size)
+                .clip_rounded(size / 2.0)
+                .pixels_fit(p.pixels(), SurfaceFit::Fit)
+        })
     }
     pub fn logo(&self, size: f32) -> El {
         el().size(size, size)
