@@ -1,5 +1,6 @@
 use super::strings;
 pub mod about;
+mod asr;
 pub mod home;
 pub mod hub;
 pub mod onboarding;

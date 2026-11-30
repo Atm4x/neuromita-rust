@@ -3070,5 +3070,61 @@
   "rune.voice.hide-secret": {"source": "Скрыть значение", "translation": "Hide value"},
   "rune.voice.profile-add": {"source": "Добавить профиль", "translation": "Add profile"},
   "rune.voice.profile-delete": {"source": "Удалить профиль", "translation": "Delete profile"},
-  "rune.voice.active-model": {"source": "Активна модель {model}", "translation": "Active model {model}"}
+  "rune.voice.active-model": {"source": "Активна модель {model}", "translation": "Active model {model}"},
+  "rune.voice.tabs-prev": {
+    "source": "Предыдущие персонажи",
+    "translation": "Previous characters"
+  },
+  "rune.voice.tabs-next": {
+    "source": "Следующие персонажи",
+    "translation": "Next characters"
+  },
+  "rune.asr.invalid-number": {
+    "source": "Некорректное значение параметра распознавания",
+    "translation": "Invalid speech recognition parameter"
+  },
+  "rune.asr.radio": {
+    "source": "Рация — включать кнопкой",
+    "translation": "Radio — toggle with button"
+  },
+  "rune.asr.continuous": {
+    "source": "Слушать постоянно",
+    "translation": "Listen continuously"
+  },
+  "rune.asr.push-to-talk": {
+    "source": "Нажать для разговора",
+    "translation": "Push to talk"
+  },
+  "rune.asr.unavailable-model": {
+    "source": "Выбранная модель недоступна",
+    "translation": "Selected model is unavailable"
+  },
+  "rune.asr.refresh-models": {
+    "source": "Обновить модели распознавания",
+    "translation": "Refresh recognition models"
+  },
+  "rune.asr.refresh-devices": {
+    "source": "Обновить устройства ввода",
+    "translation": "Refresh input devices"
+  },
+  "rune.asr.session-stopped": {
+    "source": "Микрофон остановлен",
+    "translation": "Microphone stopped"
+  },
+  "rune.asr.session-starting": {
+    "source": "Запуск микрофона",
+    "translation": "Starting microphone"
+  },
+  "rune.asr.session-listening": {
+    "source": "Микрофон слушает",
+    "translation": "Microphone listening"
+  },
+  "rune.asr.session-stopping": {
+    "source": "Остановка микрофона",
+    "translation": "Stopping microphone"
+  },
+  "rune.asr.session-failed": {
+    "source": "Ошибка микрофона",
+    "translation": "Microphone error"
+  }
 }

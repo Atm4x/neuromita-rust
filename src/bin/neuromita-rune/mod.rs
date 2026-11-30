@@ -1,3 +1,4 @@
+mod asr_state;
 mod assets;
 mod components;
 mod hub_fixture;

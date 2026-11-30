@@ -106,6 +106,10 @@ pub enum Edit {
     DelayedSend(bool),
     MergeChat(bool),
     PauseSpeaking(bool),
+    AsrDevice(String, String),
+    AsrBackend(String),
+    AsrLanguage(String),
+    AsrNumbers(Vec<(super::asr_state::Number, u32)>),
 }
 impl Edit {
     fn candidate(&self, before: &AppSettings) -> Result<AppSettings, String> {
@@ -136,6 +140,32 @@ impl Edit {
             Self::DelayedSend(on) => v.speech.asr.delayed_send = *on,
             Self::MergeChat(on) => v.speech.asr.merge_chat = *on,
             Self::PauseSpeaking(on) => v.speech.asr.pause_while_speaking = *on,
+            Self::AsrDevice(backend, device) => {
+                v.speech.asr.audio_backend = backend.clone();
+                v.speech.asr.device_id = device.clone();
+            }
+            Self::AsrBackend(backend) => {
+                if v.speech.asr.audio_backend != *backend {
+                    v.speech.asr.audio_backend = backend.clone();
+                    v.speech.asr.device_id.clear();
+                }
+            }
+            Self::AsrLanguage(language) => {
+                let model = v.speech.asr.recognizer_id.clone();
+                if model.is_empty() {
+                    return Err("No ASR model selected".into());
+                }
+                v.speech.asr.model_languages.insert(model, language.clone());
+            }
+            Self::AsrNumbers(values) => {
+                for &(number, value) in values {
+                    let (min, max, _) = number.range();
+                    if !(min..=max).contains(&value) {
+                        return Err("ASR parameter outside permitted range".into());
+                    }
+                    number.set(&mut v.speech.asr, value);
+                }
+            }
         }
         v.speech.validate().map_err(|e| e.to_string())?;
         Ok(v)
@@ -165,7 +195,13 @@ impl Edit {
             | Self::InstantSend(_)
             | Self::DelayedSend(_)
             | Self::MergeChat(_)
-            | Self::PauseSpeaking(_) => Command::SaveAsr(candidate.speech.asr, None),
+            | Self::PauseSpeaking(_)
+            | Self::AsrDevice(..)
+            | Self::AsrBackend(_)
+            | Self::AsrNumbers(_) => Command::SaveAsr(candidate.speech.asr, None),
+            Self::AsrLanguage(language) => {
+                Command::SaveAsr(candidate.speech.asr, Some(language.clone()))
+            }
         }
     }
     pub fn observed(&self, settings: &AppSettings) -> bool {
@@ -239,6 +275,7 @@ impl State {
             let revision = snapshot.revision + 1;
             self.settings_ui.observe(&values);
             self.voice_ui.observe(&values.speech.tts);
+            self.asr_ui.observe(&values.speech.asr);
             self.settings_ui.volume_draft = None;
             self.settings = Some(Arc::new(SettingsSnapshot {
                 closed: false,
@@ -324,6 +361,32 @@ mod tests {
             .unwrap();
         ui.observe(&next);
         assert_eq!(ui.tab, Tab::General);
+    }
+    #[test]
+    fn asr_language_and_numeric_edits_preserve_selection() {
+        let initial = fixture();
+        let model = initial.values.speech.asr.recognizer_id.clone();
+        let next = Edit::AsrLanguage("en".into())
+            .candidate(&initial.values)
+            .unwrap();
+        assert_eq!(
+            next.speech
+                .asr
+                .model_languages
+                .get(&model)
+                .map(String::as_str),
+            Some("en")
+        );
+        assert_eq!(next.speech.asr_model, initial.values.speech.asr_model);
+        assert_eq!(next.speech.tts, initial.values.speech.tts);
+        let next2 = Edit::AsrNumbers(vec![(super::super::asr_state::Number::Delay, 3500)])
+            .candidate(&next)
+            .unwrap();
+        assert_eq!(next2.speech.asr.send_delay_ms, 3500);
+        assert_eq!(
+            next2.speech.asr.model_languages,
+            next.speech.asr.model_languages
+        );
     }
     #[test]
     fn asr_cannot_be_enabled_without_a_selected_model() {

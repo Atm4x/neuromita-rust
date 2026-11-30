@@ -1551,3 +1551,307 @@ pub fn ref_voice_profile_add() -> LocalizedText {
 pub fn ref_voice_profile_delete() -> LocalizedText {
     i18n("rune.voice.profile-delete", "Удалить профиль")
 }
+
+pub fn ref_voice_tabs_prev() -> LocalizedText {
+    i18n("rune.voice.tabs-prev", "Предыдущие персонажи")
+}
+
+pub fn ref_voice_tabs_next() -> LocalizedText {
+    i18n("rune.voice.tabs-next", "Следующие персонажи")
+}
+
+pub fn ref_asr_invalid_number() -> LocalizedText {
+    i18n(
+        "rune.asr.invalid-number",
+        "Некорректное значение параметра распознавания",
+    )
+}
+
+pub fn ref_asr_radio() -> LocalizedText {
+    i18n("rune.asr.radio", "Рация — включать кнопкой")
+}
+
+pub fn ref_asr_continuous() -> LocalizedText {
+    i18n("rune.asr.continuous", "Слушать постоянно")
+}
+
+pub fn ref_asr_push_to_talk() -> LocalizedText {
+    i18n("rune.asr.push-to-talk", "Нажать для разговора")
+}
+
+pub fn ref_asr_unavailable_model() -> LocalizedText {
+    i18n("rune.asr.unavailable-model", "Выбранная модель недоступна")
+}
+
+pub fn ref_asr_refresh_models() -> LocalizedText {
+    i18n("rune.asr.refresh-models", "Обновить модели распознавания")
+}
+
+pub fn ref_asr_refresh_devices() -> LocalizedText {
+    i18n("rune.asr.refresh-devices", "Обновить устройства ввода")
+}
+
+pub fn ref_asr_device_choose() -> LocalizedText {
+    i18n("asr.device.choose", "Выберите устройство ввода")
+}
+
+pub fn ref_asr_models_choose() -> LocalizedText {
+    i18n("asr.models.choose", "Выберите модель распознавания")
+}
+
+pub fn ref_asr_ptt() -> LocalizedText {
+    i18n("asr.ptt", "Удерживайте для записи")
+}
+
+pub fn ref_asr_status_unavailable() -> LocalizedText {
+    i18n("asr.status.unavailable", "—")
+}
+
+pub fn ref_asr_active() -> LocalizedText {
+    i18n("asr.active", "Распознавание речи")
+}
+
+pub fn ref_asr_recognition_enabled() -> LocalizedText {
+    i18n("asr.recognition.enabled", "Распознавание включено")
+}
+
+pub fn ref_asr_recognition_disabled() -> LocalizedText {
+    i18n("asr.recognition.disabled", "Распознавание выключено")
+}
+
+pub fn ref_asr_status() -> LocalizedText {
+    i18n("asr.status", "Статус")
+}
+
+pub fn ref_asr_restart() -> LocalizedText {
+    i18n("asr.restart", "Перезапустить")
+}
+
+pub fn ref_asr_recognizer() -> LocalizedText {
+    i18n("asr.recognizer", "Модель распознавания")
+}
+
+pub fn ref_asr_models_empty() -> LocalizedText {
+    i18n("asr.models.empty", "Нет установленных моделей")
+}
+
+pub fn ref_asr_catalog() -> LocalizedText {
+    i18n("asr.catalog", "Каталог моделей")
+}
+
+pub fn ref_asr_input_device() -> LocalizedText {
+    i18n("asr.input-device", "Устройство ввода")
+}
+
+pub fn ref_asr_device_empty() -> LocalizedText {
+    i18n("asr.device.empty", "Нет доступных устройств")
+}
+
+pub fn ref_asr_audio_backend() -> LocalizedText {
+    i18n("asr.audio-backend", "Аудиобэкенд")
+}
+
+pub fn ref_asr_behavior() -> LocalizedText {
+    i18n("asr.behavior", "Поведение и отправка")
+}
+
+pub fn ref_asr_instant() -> LocalizedText {
+    i18n("asr.instant", "Мгновенная отправка")
+}
+
+pub fn ref_asr_instant_note() -> LocalizedText {
+    i18n("asr.instant.note", "Отправлять распознанный текст сразу.")
+}
+
+pub fn ref_asr_delay() -> LocalizedText {
+    i18n("asr.delay", "Отправлять с паузой")
+}
+
+pub fn ref_asr_delay_note() -> LocalizedText {
+    i18n(
+        "asr.delay.note",
+        "Новая речь или печать перезапускает отсчёт.",
+    )
+}
+
+pub fn ref_asr_pause() -> LocalizedText {
+    i18n("asr.pause", "Пауза до отправки")
+}
+
+pub fn ref_asr_pause_note() -> LocalizedText {
+    i18n("asr.pause.note", "В секундах")
+}
+
+pub fn ref_asr_merge_chat() -> LocalizedText {
+    i18n("asr.merge-chat", "Добавлять текст из чата")
+}
+
+pub fn ref_asr_merge_chat_note() -> LocalizedText {
+    i18n(
+        "asr.merge-chat.note",
+        "Объединять речь с текстом в поле ввода.",
+    )
+}
+
+pub fn ref_asr_pause_speaking() -> LocalizedText {
+    i18n(
+        "asr.pause-speaking",
+        "Приостанавливать распознавание, пока Мита говорит",
+    )
+}
+
+pub fn ref_asr_pause_speaking_note() -> LocalizedText {
+    i18n(
+        "asr.pause-speaking.note",
+        "Не распознавать речь во время ответа Миты.",
+    )
+}
+
+pub fn ref_asr_input_mode() -> LocalizedText {
+    i18n("asr.input-mode", "Режим ввода")
+}
+
+pub fn ref_asr_input_mode_note() -> LocalizedText {
+    i18n(
+        "asr.input-mode.note",
+        "Способ активации распознавания речи.",
+    )
+}
+
+pub fn ref_asr_parameters() -> LocalizedText {
+    i18n("asr.parameters", "Параметры распознавания")
+}
+
+pub fn ref_asr_language() -> LocalizedText {
+    i18n("asr.language", "Язык распознавания")
+}
+
+pub fn ref_asr_language_choose() -> LocalizedText {
+    i18n("asr.language.choose", "Выберите модель распознавания")
+}
+
+pub fn ref_asr_language_note() -> LocalizedText {
+    i18n(
+        "asr.language.note",
+        "Язык сохраняется отдельно для каждой модели.",
+    )
+}
+
+pub fn ref_asr_sample_rate() -> LocalizedText {
+    i18n("asr.sample-rate", "Частота дискретизации")
+}
+
+pub fn ref_asr_sample_rate_note() -> LocalizedText {
+    i18n("asr.sample-rate.note", "Фиксированная частота: 16000 Гц.")
+}
+
+pub fn ref_asr_chunk() -> LocalizedText {
+    i18n("asr.chunk", "Размер чанка")
+}
+
+pub fn ref_asr_chunk_note() -> LocalizedText {
+    i18n("asr.chunk.note", "Размер аудиоблока в сэмплах.")
+}
+
+pub fn ref_asr_threshold() -> LocalizedText {
+    i18n("asr.threshold", "Порог голосовой активности")
+}
+
+pub fn ref_asr_threshold_note() -> LocalizedText {
+    i18n("asr.threshold.note", "Порог голосовой активности.")
+}
+
+pub fn ref_asr_silence() -> LocalizedText {
+    i18n("asr.silence", "Тишина (сек)")
+}
+
+pub fn ref_asr_silence_note() -> LocalizedText {
+    i18n(
+        "asr.silence.note",
+        "Пауза для окончания фразы. Менее 0,4 с может обрезать речь.",
+    )
+}
+
+pub fn ref_asr_pre_buffer() -> LocalizedText {
+    i18n("asr.pre-buffer", "Предбуфер (сек)")
+}
+
+pub fn ref_asr_pre_buffer_note() -> LocalizedText {
+    i18n("asr.pre-buffer.note", "Аудио до начала речи.")
+}
+
+pub fn ref_asr_max_speech() -> LocalizedText {
+    i18n("asr.max-speech", "Макс. речь (сек)")
+}
+
+pub fn ref_asr_max_speech_note() -> LocalizedText {
+    i18n(
+        "asr.max-speech.note",
+        "Максимальная длительность одной фразы.",
+    )
+}
+
+pub fn ref_asr_min_speech() -> LocalizedText {
+    i18n("asr.min-speech", "Мин. речь (сек)")
+}
+
+pub fn ref_asr_min_speech_note() -> LocalizedText {
+    i18n(
+        "asr.min-speech.note",
+        "Отсеивать щелчки и короткие звуки. 0 — отключить.",
+    )
+}
+
+pub fn ref_asr_apply() -> LocalizedText {
+    i18n("asr.apply", "Применить")
+}
+
+pub fn ref_asr_reset() -> LocalizedText {
+    i18n("asr.reset", "Сбросить")
+}
+
+pub fn ref_asr_microphone_level() -> LocalizedText {
+    i18n("asr.microphone-level", "Уровень микрофона")
+}
+
+pub fn ref_asr_monitor_note() -> LocalizedText {
+    i18n(
+        "asr.monitor.note",
+        "Во время теста вы слышите себя. Распознавание временно приостановлено.",
+    )
+}
+
+pub fn ref_asr_monitor_stop() -> LocalizedText {
+    i18n("asr.monitor.stop", "Остановить тест")
+}
+
+pub fn ref_asr_monitor_start() -> LocalizedText {
+    i18n("asr.monitor.start", "Проверить микрофон")
+}
+
+pub fn ref_asr_monitor_no_device() -> LocalizedText {
+    i18n(
+        "asr.monitor.no-device",
+        "Устройство для проверки не выбрано",
+    )
+}
+
+pub fn ref_asr_session_stopped() -> LocalizedText {
+    i18n("rune.asr.session-stopped", "Микрофон остановлен")
+}
+
+pub fn ref_asr_session_starting() -> LocalizedText {
+    i18n("rune.asr.session-starting", "Запуск микрофона")
+}
+
+pub fn ref_asr_session_listening() -> LocalizedText {
+    i18n("rune.asr.session-listening", "Микрофон слушает")
+}
+
+pub fn ref_asr_session_stopping() -> LocalizedText {
+    i18n("rune.asr.session-stopping", "Остановка микрофона")
+}
+
+pub fn ref_asr_session_failed() -> LocalizedText {
+    i18n("rune.asr.session-failed", "Ошибка микрофона")
+}

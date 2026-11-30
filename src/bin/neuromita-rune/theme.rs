@@ -101,3 +101,9 @@ pub const SETTINGS_SWITCH_DISABLED: &str = "#090A12DC";
 pub const SETTINGS_SWITCH_DISABLED_KNOB: &str = "#848692BE";
 pub const SETTINGS_WARNING: &str = "#FFB544";
 pub const SETTINGS_HERO_ICON: &str = "#FF6DB7";
+
+pub const SETTINGS_VOICE_TAB_SURFACE: &str = "#171827";
+pub const SETTINGS_VOICE_TAB_OUTLINE: &str = "#55506560";
+pub const SETTINGS_ASR_ROW: &str = "#141628EB";
+pub const SETTINGS_ASR_ROW_BORDER: &str = "#FFFFFF12";
+pub const SETTINGS_ASR_DANGER: &str = "#D64545";

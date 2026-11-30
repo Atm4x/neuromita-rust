@@ -103,6 +103,7 @@ pub struct State {
     pub settings: Option<Arc<SettingsSnapshot>>,
     pub settings_ui: super::settings_state::SettingsUi,
     pub voice_ui: super::voice_state::VoiceUi,
+    pub asr_ui: super::asr_state::AsrUi,
     pub inventory: Option<Box<IndexedCatalog>>,
     pub hub: super::hub_state::Hub,
     pub runtime_status: RuntimeSnapshot,
@@ -148,6 +149,9 @@ pub enum UiUpdate {
     AdminSaved,
     AdminError(String),
     RuntimeStatus(RuntimeSnapshot),
+    SpeechDevices(Vec<neuromita::audio::input_catalog::AudioInputDevice>),
+    SpeechSession(neuromita::audio::controller::SpeechSessionSnapshot),
+    Microphone(neuromita::audio::monitor::MonitorSnapshot),
     TelegramAuth(i32, String),
     RemoteVoices(neuromita::remote_voice::RemoteVoiceConfig),
     RemoteVoiceState(String, bool),
@@ -185,6 +189,9 @@ impl UiUpdate {
             }
             Update::IndexedCatalog(v) => Self::Inventory(v),
             Update::RuntimeStatus(v) => Self::RuntimeStatus(v),
+            Update::SpeechDevices(v) => Self::SpeechDevices(v),
+            Update::SpeechSessionStatus(v) => Self::SpeechSession(v),
+            Update::MicrophoneTestStatus(v) => Self::Microphone(v),
             Update::TelegramAuth { phase, status } => Self::TelegramAuth(phase, status),
             Update::RemoteVoices(v) => Self::RemoteVoices(v),
             Update::RemoteVoiceState(status, busy) => Self::RemoteVoiceState(status, busy),
@@ -239,6 +246,7 @@ impl State {
             settings: None,
             settings_ui: Default::default(),
             voice_ui: Default::default(),
+            asr_ui: Default::default(),
             inventory: None,
             hub: super::hub_state::Hub::new(),
             runtime_status: RuntimeSnapshot::default(),
@@ -282,6 +290,14 @@ impl State {
         if state.preview {
             state.hub = super::hub_fixture::fixture();
             state.settings = Some(super::settings_state::fixture());
+            state
+                .asr_ui
+                .observe(&state.settings.as_ref().unwrap().values.speech.asr);
+            state.asr_ui.devices = vec![neuromita::audio::input_catalog::AudioInputDevice {
+                id: "preview-mic".into(),
+                name: "Microphone (Preview)".into(),
+                backend: "native".into(),
+            }];
             state
                 .voice_ui
                 .observe(&state.settings.as_ref().unwrap().values.speech.tts);
@@ -366,7 +382,20 @@ impl State {
                 text.source().to_owned()
             })
     }
+    fn close_settings_popups(&mut self) {
+        self.asr_ui.close_popups();
+        self.voice_ui.profile_combo.close();
+        self.voice_ui.model_combo.close();
+        self.voice_ui.character_hover = None;
+    }
+    pub fn select_settings_tab(&mut self, tab: super::settings_state::Tab) {
+        self.close_settings_popups();
+        self.settings_ui.navigate(tab);
+    }
     pub fn navigate(&mut self, page: Page) {
+        if self.page == Page::Settings && page != Page::Settings {
+            self.select_settings_tab(self.settings_ui.tab);
+        }
         self.page = page;
         self.menu = false;
     }
@@ -525,8 +554,13 @@ impl State {
                 }) {
                     return false;
                 }
+                let old_tab = self.settings_ui.tab;
                 self.settings_ui.observe(&v.values);
+                if old_tab != self.settings_ui.tab {
+                    self.close_settings_popups();
+                }
                 self.voice_ui.observe(&v.values.speech.tts);
+                self.asr_ui.observe(&v.values.speech.asr);
                 self.settings = Some(v);
             }
             UiUpdate::Releases(v) => {
@@ -579,6 +613,24 @@ impl State {
                 self.voice_ui.remote_status = status;
                 self.voice_ui.remote_busy = busy;
                 self.voice_ui.remote_pending = false;
+            }
+            UiUpdate::SpeechDevices(v) => {
+                if self.asr_ui.devices == v {
+                    return false;
+                }
+                self.asr_ui.devices = v;
+            }
+            UiUpdate::SpeechSession(v) => {
+                if self.asr_ui.session == v {
+                    return false;
+                }
+                self.asr_ui.session = v;
+            }
+            UiUpdate::Microphone(v) => {
+                if self.asr_ui.monitor == v {
+                    return false;
+                }
+                self.asr_ui.monitor = v;
             }
             UiUpdate::RuntimeStatus(v) => {
                 if v == self.runtime_status {

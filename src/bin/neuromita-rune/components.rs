@@ -188,7 +188,7 @@ pub fn sidebar(s: &State) -> El {
                         .child(label(s.locale.as_str().to_uppercase(), 11.0, 650.0, MUTED))
                         .on_press(|s: &mut State| {
                             s.navigate(Page::Settings);
-                            s.settings_ui.navigate(super::settings_state::Tab::Section(
+                            s.select_settings_tab(super::settings_state::Tab::Section(
                                 neuromita::settings::SettingsArea::Language,
                             ));
                         }),

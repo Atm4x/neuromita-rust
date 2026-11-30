@@ -14,3 +14,14 @@ cargo +1.100.0 build --locked --offline --bin neuromita
 All semantic colors are defined in `theme.rs`; localization declarations live in `strings.rs`. UI changes not introducing strings do not invalidate localization generation. Live language changes await the Core settings persistence acknowledgement, then rebuild the view in place. Preview language changes are synchronous and exercise the same view localization without writing settings.
 
 Home/About/desktop shell are the first visual slice. Settings, Releases, Sandbox, AI Hub and onboarding have partial real adapters. Gallery, Wiki and Logs are explicit migration placeholders. Settings model management, full voice capture, AI Hub installation/configuration and other old views remain to be ported before feature parity. No Windows run has been certified by this slice.
+
+## Reference Settings: voice and ASR
+
+Use `--ui-preview --scene settings` with the scripts `settings-cloud.json`,
+`settings-cloud-characters.json`, `settings-asr.json`, `settings-asr-interactions.json`
+and `settings-asr-delay.json`. Capture settled trees at 1560x1040 for voice,
+1560x1280 for ASR, and 1120x680 for compact ASR. The `verify_settings05.py`
+checks the six corresponding trees (`cloud`, `characters`, `asr`, `interactions`,
+`delay`, `asr-compact`). Audio hardware and actual worker lifecycle are not
+certified by preview. The voice contour is a native quadratic path, with a
+solid semantic surface color; no screenshot or embedded Slint widget is used.

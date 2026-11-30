@@ -1,5 +1,5 @@
 use super::super::{
-    components::{action, button, error_panel, primary},
+    components::error_panel,
     settings_kit as sk,
     settings_state::{Edit, Tab},
     state::{Page, State},
@@ -14,30 +14,8 @@ use neuromita::{
 use rune::{Current, El, ScrollSpec, col, el, row};
 use rune_kit::{Combobox, ComboboxOption, Slider};
 
-fn section(key: &str, title: String) -> El {
-    panel()
-        .key(key)
-        .w_full()
-        .padding(16.0)
-        .gap(12.0)
-        .child(heading(title))
-}
 fn toggle(s: &State, key: &str, title: String, on: bool, edit: Edit, enabled: bool) -> El {
     sk::toggle_row(s, key, title, None, on, edit, enabled)
-}
-fn choice(s: &State, key: &str, title: String, selected: bool, edit: Edit) -> El {
-    action(key, &title)
-        .h(36.0)
-        .disabled(s.settings_locked())
-        .fill(c(if selected { ACCENT_SOFT } else { CONTROL }))
-        .border(1.0, c(if selected { ACCENT_BORDER } else { BORDER }))
-        .child(label(
-            title,
-            13.0,
-            600.0,
-            if selected { TEXT } else { MUTED },
-        ))
-        .on_press(move |s: &mut State| s.edit_settings(edit.clone()))
 }
 fn tab_icon(tab: Tab) -> char {
     match tab {
@@ -93,7 +71,7 @@ fn tabs(s: &State, active: Tab, values: Option<&AppSettings>) -> El {
                         .h(2.0)
                         .fill(c(if selected { ACCENT } else { TRANSPARENT })),
                 )
-                .on_press(move |s: &mut State| s.settings_ui.navigate(tab));
+                .on_press(move |s: &mut State| s.select_settings_tab(tab));
             if selected {
                 item.current(Current::Page)
             } else {
@@ -323,19 +301,12 @@ fn language(s: &State, layer: &mut Vec<El>) -> El {
                 )),
         ))
 }
-fn hub_link(s: &State, service: AiService) -> El {
-    button("settings-open-hub", s.t(tr::settings_open_hub())).on_press(move |s: &mut State| {
-        s.navigate(Page::AiHub);
-        if s.hub.selected.is_none() {
-            s.hub.category = if service == AiService::Tts {
-                super::super::hub_state::Category::Tts
-            } else {
-                super::super::hub_state::Category::Asr
-            };
-        }
-    })
-}
-fn model_selector(s: &State, v: &AppSettings, service: AiService, layer: &mut Vec<El>) -> El {
+pub(super) fn model_selector(
+    s: &State,
+    v: &AppSettings,
+    service: AiService,
+    layer: &mut Vec<El>,
+) -> El {
     let selected = v.speech.model_for(service);
     let current = selected.as_ref().map(|m| m.variant_key());
     let mut models = Vec::new();
@@ -357,10 +328,12 @@ fn model_selector(s: &State, v: &AppSettings, service: AiService, layer: &mut Ve
             }
         }
     }
-    let title = s.t(tr::ref_voice_local_model());
-    if models.is_empty() {
-        return sk::hint(s.t(tr::settings_no_model()));
-    }
+    let title = s.t(if service == AiService::Asr {
+        tr::ref_asr_recognizer()
+    } else {
+        tr::ref_voice_local_model()
+    });
+    let empty = models.is_empty();
     let choices = models
         .iter()
         .map(|(id, title, _, badge)| {
@@ -378,7 +351,20 @@ fn model_selector(s: &State, v: &AppSettings, service: AiService, layer: &mut Ve
         .find(|(id, _, _, _)| Some(id) == current.as_ref());
     let (shown, badge) = shown
         .map(|(_, title, _, badge)| (title.clone(), badge.clone()))
-        .unwrap_or((s.t(tr::ref_voice_local_choose()), None));
+        .unwrap_or((
+            s.t(if service == AiService::Asr {
+                if selected.is_some() {
+                    tr::ref_asr_unavailable_model()
+                } else if empty {
+                    tr::ref_asr_models_empty()
+                } else {
+                    tr::ref_asr_models_choose()
+                }
+            } else {
+                tr::ref_voice_local_choose()
+            }),
+            None,
+        ));
     let key = if service == AiService::Tts {
         "settings-tts-model"
     } else {
@@ -412,7 +398,7 @@ fn model_selector(s: &State, v: &AppSettings, service: AiService, layer: &mut Ve
                 .search_label(s.t(tr::hub_search()))
                 .search_placeholder(s.t(tr::hub_search()))
                 .empty_message(s.t(tr::hub_empty_filter()))
-                .disabled(s.settings_locked())
+                .disabled(s.settings_locked() || empty)
                 .on_choose(move |s: &mut State, id, _| {
                     if let Some((_, _, m, _)) = models.iter().find(|(k, _, _, _)| k == id) {
                         s.edit_settings(Edit::Model(service, m.clone()));
@@ -494,63 +480,6 @@ fn voice_sets(s: &State, v: &AppSettings, layer: &mut Vec<El>) -> El {
             .build(&kit(), layer),
         )
 }
-fn status(s: &State, v: &AppSettings, service: AiService) -> El {
-    let state = s.runtime_status.service(service);
-    let (title, color) = match state.phase {
-        RuntimePhase::Stopped => (tr::settings_stopped(), MUTED),
-        RuntimePhase::Starting => (tr::settings_starting(), ACCENT_HOVER),
-        RuntimePhase::WorkerRunning => (tr::settings_worker_running(), MUTED),
-        RuntimePhase::ModelReady => (tr::settings_ready(), SUCCESS),
-        RuntimePhase::Failed => (tr::hub_not_ready(), DANGER),
-    };
-    let enabled = if service == AiService::Tts {
-        v.speech.tts.enabled && v.speech.tts.backend == TtsBackend::Local
-    } else {
-        v.speech.asr.enabled
-    };
-    let mut card = section("settings-runtime", s.t(tr::settings_runtime())).child(
-        row()
-            .items_center()
-            .gap(8.0)
-            .child(el().size(8.0, 8.0).radius(4.0).fill(c(color)))
-            .child(label(s.t(title), 14.0, 500.0, color).wrap()),
-    );
-    if let Some(m) = state.active_model {
-        card = card.child(body(m.plugin_id).wrap());
-    }
-    if let Some(e) = state.last_error {
-        card = card.child(label(e, 12.0, 400.0, DANGER).wrap());
-    }
-    card.child(
-        primary(
-            "settings-start-worker",
-            s.t(if service == AiService::Tts {
-                tr::settings_initialize()
-            } else {
-                tr::settings_restart()
-            }),
-        )
-        .disabled(
-            s.preview
-                || s.settings_locked()
-                || !enabled
-                || v.speech.model_for(service).is_none()
-                || state.phase == RuntimePhase::Starting
-                || (service == AiService::Tts
-                    && matches!(
-                        state.phase,
-                        RuntimePhase::ModelReady | RuntimePhase::WorkerRunning
-                    )),
-        )
-        .on_press(move |s: &mut State| {
-            s.dispatch(if service == AiService::Tts {
-                Command::StartLocalTts
-            } else {
-                Command::RestartAsrWorker
-            });
-        }),
-    )
-}
 fn voice(s: &State, v: &AppSettings, layer: &mut Vec<El>) -> El {
     let p = &v.speech.tts;
     let width = if s.settings_ui.viewport_width > 0.0 {
@@ -566,7 +495,7 @@ fn voice(s: &State, v: &AppSettings, layer: &mut Vec<El>) -> El {
     let use_title = s.t(tr::ref_voice_enabled());
     let methods = row()
         .key("settings-voice-methods")
-        .size(300.0, 46.0)
+        .size(332.0, 46.0)
         .padding(4.0)
         .gap(4.0)
         .radius(11.0)
@@ -599,7 +528,12 @@ fn voice(s: &State, v: &AppSettings, layer: &mut Vec<El>) -> El {
                     .focusable(true)
                     .disabled(s.settings_locked())
                     .grow(1.0)
-                    .min_w(0.0)
+                    .min_w(match backend {
+                        TtsBackend::Telegram => 104.0,
+                        TtsBackend::Local => 120.0,
+                        TtsBackend::Api => 76.0,
+                    })
+                    .px(12.0)
                     .h(36.0)
                     .radius(8.0)
                     .items_center()
@@ -639,7 +573,7 @@ fn voice(s: &State, v: &AppSettings, layer: &mut Vec<El>) -> El {
                 .child(label(enabled_hint, 10.0, 400.0, MUTED)),
         )
         .child(methods);
-    let toolbar = if width >= 804.0 {
+    let toolbar = if width >= 850.0 {
         sk::card("settings-voice-toolbar", 0.0, 0.0)
             .h(70.0)
             .px(14.0)
@@ -727,7 +661,7 @@ fn voice(s: &State, v: &AppSettings, layer: &mut Vec<El>) -> El {
                 )
                 .w_full()
                 .on_press(|s: &mut State| {
-                    s.settings_ui.navigate(Tab::Section(SettingsArea::AiEngine))
+                    s.select_settings_tab(Tab::Section(SettingsArea::AiEngine))
                 }),
             );
         let (message, color) = if ready {
@@ -863,87 +797,6 @@ fn voice(s: &State, v: &AppSettings, layer: &mut Vec<El>) -> El {
         .child(toolbar)
         .child(columns)
 }
-fn asr(s: &State, v: &AppSettings, layer: &mut Vec<El>) -> El {
-    let p = &v.speech.asr;
-    let left = section("settings-asr", s.t(tr::settings_asr_title()))
-        .child(model_selector(s, v, AiService::Asr, layer))
-        .child(toggle(
-            s,
-            "settings-asr-enabled",
-            s.t(tr::settings_asr_enabled()),
-            p.enabled,
-            Edit::AsrEnabled(!p.enabled),
-            p.enabled || v.speech.asr_model.is_some(),
-        ))
-        .child(divider())
-        .child(body(s.t(tr::settings_input_mode())))
-        .child(
-            row().gap(6.0).flex_wrap().children(
-                [
-                    ("radio", tr::settings_radio()),
-                    ("continuous", tr::settings_continuous()),
-                    ("push_to_talk", tr::settings_push_to_talk()),
-                ]
-                .into_iter()
-                .map(|(id, title)| {
-                    choice(
-                        s,
-                        &format!("settings-input-{id}"),
-                        s.t(title),
-                        p.input_mode == id,
-                        Edit::InputMode(id.into()),
-                    )
-                }),
-            ),
-        )
-        .child(hub_link(s, AiService::Asr));
-    let right = section("settings-asr-behavior", s.t(tr::settings_input_mode()))
-        .child(toggle(
-            s,
-            "settings-instant",
-            s.t(tr::settings_instant()),
-            p.instant_send,
-            Edit::InstantSend(!p.instant_send),
-            true,
-        ))
-        .child(toggle(
-            s,
-            "settings-delayed",
-            s.t(tr::settings_delayed()),
-            p.delayed_send,
-            Edit::DelayedSend(!p.delayed_send),
-            true,
-        ))
-        .child(toggle(
-            s,
-            "settings-merge",
-            s.t(tr::settings_merge()),
-            p.merge_chat,
-            Edit::MergeChat(!p.merge_chat),
-            true,
-        ))
-        .child(toggle(
-            s,
-            "settings-pause",
-            s.t(tr::settings_pause()),
-            p.pause_while_speaking,
-            Edit::PauseSpeaking(!p.pause_while_speaking),
-            true,
-        ));
-    row()
-        .w_full()
-        .items_start()
-        .gap(14.0)
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(14.0)
-                .child(left)
-                .child(status(s, v, AiService::Asr)),
-        )
-        .child(col().grow(1.0).min_w(0.0).child(right))
-}
 fn section_header(s: &State, active: Tab) -> El {
     let (title, description) = match active {
         Tab::General => (
@@ -1000,7 +853,7 @@ pub fn view(s: &State) -> El {
         (_, None) => sk::hint(s.t(tr::settings_waiting())),
         (Tab::General, Some(v)) => general(s, v),
         (Tab::Section(SettingsArea::Voice), Some(v)) => voice(s, v, &mut layer),
-        (Tab::Section(SettingsArea::Asr), Some(v)) => asr(s, v, &mut layer),
+        (Tab::Section(SettingsArea::Asr), Some(v)) => super::asr::view(s, v, &mut layer),
         _ => sk::card("settings-unmigrated", 16.0, 12.0)
             .child(sk::hint(s.t(tr::settings_not_migrated()))),
     };
@@ -1056,7 +909,7 @@ pub fn view(s: &State) -> El {
                 None,
                 true,
             )
-            .on_press(|s: &mut State| s.settings_ui.navigate(Tab::Section(SettingsArea::Updates))),
+            .on_press(|s: &mut State| s.select_settings_tab(Tab::Section(SettingsArea::Updates))),
         );
     let mut workspace = col()
         .key("settings-workspace")

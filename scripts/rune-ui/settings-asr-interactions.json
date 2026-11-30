@@ -1,0 +1,1 @@
+[{"t":0.1,"type":"tap","key":"settings-tab-asr"},{"t":0.5,"type":"tap","key":"settings-asr-delay-up"},{"t":0.9,"type":"tap","key":"settings-asr-language-value"},{"t":1.2,"type":"type","text":"Английский"},{"t":1.5,"type":"key","name":"Enter"},{"t":1.8,"type":"move","x":253,"y":100}]

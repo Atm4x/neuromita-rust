@@ -47,6 +47,9 @@ pub struct VoiceUi {
     pub profile_combo: ComboboxState,
     pub model_combo: ComboboxState,
     pub character: Option<CharacterId>,
+    pub character_offset: usize,
+    pub character_width: f32,
+    pub character_hover: Option<usize>,
     pub sample: TextEdit,
 }
 impl Default for VoiceUi {
@@ -90,6 +93,9 @@ impl Default for VoiceUi {
             profile_combo: Default::default(),
             model_combo: Default::default(),
             character: Some(CharacterId::Crazy),
+            character_offset: 0,
+            character_width: 0.0,
+            character_hover: None,
             sample: TextEdit::new(""),
         }
     }

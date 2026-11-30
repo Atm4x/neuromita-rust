@@ -303,3 +303,64 @@ pub fn form_kit() -> rune_kit::Kit {
     k.radius.md = 10.0;
     k
 }
+
+/// Original ASR-style setting row: icon, two-line copy, trailing control.
+pub fn icon_setting_row(
+    key: &str,
+    title: String,
+    hint_text: String,
+    icon: char,
+    control: El,
+) -> El {
+    row()
+        .key(key)
+        .w_full()
+        .min_h(52.0)
+        .radius(10.0)
+        .border(1.0, c(SETTINGS_ASR_ROW_BORDER))
+        .fill(c(SETTINGS_ASR_ROW))
+        .px(10.0)
+        .py(8.0)
+        .gap(10.0)
+        .items_center()
+        .child(
+            el().size(36.0, 36.0)
+                .radius(10.0)
+                .fill(c(SETTINGS_HEADING_BG))
+                .center()
+                .child(glyph(icon, 17.0, ACCENT)),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(3.0)
+                .child(label(title, 13.0, 600.0, TEXT).wrap())
+                .child(label(hint_text, 12.0, 400.0, MUTED).wrap()),
+        )
+        .child(control)
+}
+pub fn checkbox(
+    s: &State,
+    key: &str,
+    title: String,
+    checked: bool,
+    edit: Edit,
+    enabled: bool,
+) -> El {
+    let enabled = enabled && !s.settings_locked();
+    el().key(key)
+        .role("checkbox")
+        .label(title)
+        .checked(checked)
+        .focusable(enabled)
+        .disabled(!enabled)
+        .focus_ring(2.0, 1.0, c(ACCENT))
+        .size(20.0, 20.0)
+        .radius(5.0)
+        .center()
+        .border(1.0, c(if checked { ACCENT_HOVER } else { MUTED }))
+        .fill(c(if checked { ACCENT } else { SETTINGS_FIELD }))
+        .children(checked.then(|| glyph('\u{f00c}', 11.0, TEXT)))
+        .on_press(move |s: &mut State| s.edit_settings(edit.clone()))
+}
