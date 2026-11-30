@@ -121,9 +121,6 @@ impl IndexedSpeechSession {
                 } else {
                     payload["steps"] = json!(options.value(InferenceParameter::Steps));
                     payload["seed"] = json!(options.value(InferenceParameter::Seed));
-                    if self.family == "omnivoice" && !matches!(request.language, "auto" | "") {
-                        payload["language"] = json!(request.language);
-                    }
                     24000
                 };
                 (

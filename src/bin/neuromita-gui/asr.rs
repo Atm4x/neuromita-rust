@@ -191,6 +191,20 @@ pub fn bind(window: &AppWindow, dispatch: Rc<dyn Fn(Command)>) {
     let refresh = dispatch.clone();
     ui.on_refresh_devices(move || refresh(Command::RefreshSpeechInventory));
     let send = dispatch.clone();
+    let weak = window.as_weak();
+    ui.on_restart_model(move || {
+        if let Some(window) = weak.upgrade() {
+            let ui = window.global::<AsrUi>();
+            if ui.get_recognition_available() {
+                send(Command::ActivateNativeModel {
+                    service: "asr".into(),
+                    model_id: ui.get_selected_model_id().into(),
+                    revision: ui.get_selected_revision().into(),
+                });
+            }
+        }
+    });
+    let send = dispatch.clone();
     ui.on_session_toggle(move |enabled| send(Command::SpeechSessionEnabled(enabled)));
     let send = dispatch.clone();
     let weak = window.as_weak();

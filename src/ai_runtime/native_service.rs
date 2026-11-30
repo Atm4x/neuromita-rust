@@ -107,17 +107,10 @@ impl CatalogObservation {
     }
 }
 
-#[derive(Clone, Copy)]
-enum WorkerExecutionSource {
-    Saved,
-    SuggestIfUnset,
-}
-
 struct PreparedIndexedWorker {
     model: IndexedWorkerModel,
     request: WorkerModelRequest,
     execution: SavedWorkerExecution,
-    suggestion: Option<WorkerExecutionPreference>,
 }
 
 pub(crate) const INDEXED_WORKER_START_DEADLINE: Duration = Duration::from_secs(270);
@@ -629,6 +622,61 @@ impl AiHubNativeService {
             NativeDownloadOperation::spawn(control, move |cancel, progress| async move {
                 tokio::task::spawn_blocking(move || {
                     super::voice_set_archive::import(&root, &path, &identity, &cancel, &progress)
+                })
+                .await
+                .map_err(|_| NativeHttpsError::InstallerTask)?
+            });
+        Ok(self.track_download(&mut state, permit, operation, receiver))
+    }
+
+    pub async fn preview_legacy_models(
+        &self,
+        request: crate::migration::legacy_models::LegacyModelsRequest,
+    ) -> Result<crate::migration::legacy_models::LegacyModelsPlan, String> {
+        let stop = self.stop.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::migration::legacy_models::LegacyModelsMigration::scan(request, &stop)
+        })
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())
+    }
+
+    pub async fn start_legacy_models_migration(
+        self: &Arc<Self>,
+        request: crate::migration::legacy_models::LegacyModelsRequest,
+        confirmation: String,
+    ) -> Result<Uuid, String> {
+        let plan = self.preview_legacy_models(request).await?;
+        if plan.confirmation().map_err(|error| error.to_string())? != confirmation {
+            return Err("Legacy Models changed after preview; scan again".into());
+        }
+        let root = self.root.join("AIData/VoiceSets");
+        ensure_storage(&root)?;
+        let mut state = self.state.lock().await;
+        if self.stop.is_cancelled() || state.download.is_some() {
+            return Err("Native installation is busy or shutting down".into());
+        }
+        let permit = self
+            .installation
+            .begin(InstallationTarget {
+                kind: InstallComponentKind::Resource,
+                service: Some(AiService::Tts),
+                module_id: plan.draft.id.clone(),
+                revision: confirmation,
+                component: "legacy-models-migration".into(),
+            })
+            .map_err(|error| error.to_string())?;
+        let (events, receiver) = mpsc::unbounded_channel();
+        let control = NativeDownloadControl {
+            id: permit.operation(),
+            cancellation: permit.cancellation().clone(),
+            events,
+        };
+        let operation =
+            NativeDownloadOperation::spawn(control, move |cancel, progress| async move {
+                tokio::task::spawn_blocking(move || {
+                    super::voice_set_archive::publish_migration(&root, plan, &cancel, &progress)
                 })
                 .await
                 .map_err(|_| NativeHttpsError::InstallerTask)?
@@ -1591,12 +1639,15 @@ impl AiHubNativeService {
             self.validate_speech_selection(service, model).await?;
             return Ok(None);
         };
-        let prepared = self
-            .prepare_registered_worker(record, WorkerExecutionSource::SuggestIfUnset)
-            .await?;
-        Ok(prepared
-            .suggestion
-            .map(|choice| (prepared.request.package_id, choice)))
+        let (plan, _) = self.verified_registered_worker(&record).await?;
+        Ok(
+            if plan.saved_execution.contains_key(&record.request.model_id) {
+                None
+            } else {
+                plan.suggested_speech_execution()
+                    .map(|(choice, _)| (record.package.package_id, choice))
+            },
+        )
     }
 
     fn voice_requirements_of(
@@ -1644,10 +1695,7 @@ impl AiHubNativeService {
         revision: &str,
     ) -> Result<Option<PreparedIndexedWorker>, String> {
         match self.indexed_speech_record(service, model_id, revision)? {
-            Some(record) => self
-                .prepare_registered_worker(record, WorkerExecutionSource::Saved)
-                .await
-                .map(Some),
+            Some(record) => self.prepare_registered_worker(record).await.map(Some),
             None => Ok(None),
         }
     }
@@ -1670,11 +1718,10 @@ impl AiHubNativeService {
         Ok(Some(record))
     }
 
-    async fn prepare_registered_worker(
+    async fn verified_registered_worker(
         &self,
-        mut record: WorkerInstallation,
-        execution_source: WorkerExecutionSource,
-    ) -> Result<PreparedIndexedWorker, String> {
+        record: &WorkerInstallation,
+    ) -> Result<(WorkerPackagePlan, IndexedWorkerModel), String> {
         if !record.package.is_official() {
             return Err("Unsupported worker family; use an external API for custom engines".into());
         }
@@ -1697,16 +1744,20 @@ impl AiHubNativeService {
         if !plan.package_verified {
             return Err("Installed worker package failed verification".into());
         }
-        let (execution, suggestion) = match plan.saved_execution.get(&record.request.model_id) {
-            Some(execution) => (execution.clone(), None),
-            None if matches!(execution_source, WorkerExecutionSource::SuggestIfUnset) => {
-                let (choice, execution) = plan
-                    .suggested_speech_execution()
-                    .ok_or("Configure a supported backend in AI Hub before choosing this model")?;
-                (execution, Some(choice))
-            }
-            None => return Err("Save a backend and optional GPU for this model in AI Hub".into()),
-        };
+        let model = self.verify_receipt_model(&metadata, record).await?;
+        Ok((plan, model))
+    }
+
+    async fn prepare_registered_worker(
+        &self,
+        mut record: WorkerInstallation,
+    ) -> Result<PreparedIndexedWorker, String> {
+        let (plan, model) = self.verified_registered_worker(&record).await?;
+        let execution = plan
+            .saved_execution
+            .get(&record.request.model_id)
+            .cloned()
+            .ok_or("Save a backend and optional GPU for this model in AI Hub")?;
         let (execution_configured, dependencies_ready) = plan.execution_facts(Some(&execution));
         if !execution_configured {
             return Err("Saved backend or physical GPU is unavailable for this model".into());
@@ -1714,7 +1765,6 @@ impl AiHubNativeService {
         if !dependencies_ready {
             return Err("Selected backend dependencies are unavailable".into());
         }
-        let model = self.verify_receipt_model(&metadata, &record).await?;
         if execution.backend == NativeBackend::Trt {
             record.request.tensorrt = plan.tensorrt;
         }
@@ -1722,7 +1772,6 @@ impl AiHubNativeService {
             model,
             request: record.request,
             execution,
-            suggestion,
         })
     }
 
@@ -1742,8 +1791,7 @@ impl AiHubNativeService {
         {
             return Err("Receipt does not identify an installed RVC engine".into());
         }
-        self.prepare_registered_worker(record, WorkerExecutionSource::Saved)
-            .await
+        self.prepare_registered_worker(record).await
     }
 
     pub(crate) async fn validate_rvc_selection(
@@ -1963,9 +2011,7 @@ impl AiHubNativeService {
         {
             return Err("Installed worker does not match the selected semantic service".into());
         }
-        let prepared = self
-            .prepare_registered_worker(record, WorkerExecutionSource::Saved)
-            .await?;
+        let prepared = self.prepare_registered_worker(record).await?;
         let expected = match service {
             AiService::Embedding => "embedding",
             AiService::Reranker => "reranker",

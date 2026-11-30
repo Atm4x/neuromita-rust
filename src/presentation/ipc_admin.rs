@@ -69,6 +69,9 @@ pub(crate) enum PresenterRead {
         refresh: bool,
     },
     NativeWorkerPackages {},
+    LegacyModelsPlan {
+        request: crate::migration::legacy_models::LegacyModelsRequest,
+    },
     VoiceSetPlan {
         selection: crate::ai_runtime::voice_set::VoiceSetReference,
     },
@@ -779,6 +782,16 @@ impl PresenterProbe {
                     .as_ref()
                     .ok_or("native AI Hub is not configured")?;
                 Ok(json!({"schema_version":1,"plan":native.worker_weights_plan(&request).await?}))
+            }
+            PresenterRead::LegacyModelsPlan { request } => {
+                let plan = self
+                    .native
+                    .as_ref()
+                    .ok_or("Native AI Hub unavailable")?
+                    .preview_legacy_models(request)
+                    .await?;
+                let confirmation = plan.confirmation().map_err(|error| error.to_string())?;
+                Ok(json!({"schema_version":1,"confirmation":confirmation,"plan":plan}))
             }
             PresenterRead::VoiceSetPlan { selection } => {
                 let plan = self

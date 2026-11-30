@@ -524,7 +524,7 @@ pub(super) fn publish_verified(
     })
 }
 
-pub(super) fn validate_resource(path: &Path) -> Result<(), NativeHttpsError> {
+pub(crate) fn validate_resource(path: &Path) -> Result<(), NativeHttpsError> {
     use std::io::Read;
     match path.extension().and_then(|ext| ext.to_str()) {
         Some("wav") => {

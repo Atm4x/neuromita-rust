@@ -13,9 +13,9 @@ use super::native_registry::{NativeFileRef, check_path, safe_relative, verify_fi
 use crate::character::CharacterId;
 
 const MAX_MANIFEST: u64 = 256 * 1024;
-pub(super) const MAX_REFERENCE: u64 = 8 * 1024 * 1024;
-pub(super) const MAX_TRANSCRIPT: u64 = 128 * 1024;
-pub(super) const MAX_VOICE_WEIGHT: u64 = 2 * 1024 * 1024 * 1024;
+pub(crate) const MAX_REFERENCE: u64 = 8 * 1024 * 1024;
+pub(crate) const MAX_TRANSCRIPT: u64 = 128 * 1024;
+pub(crate) const MAX_VOICE_WEIGHT: u64 = 2 * 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -251,7 +251,7 @@ impl VoiceSetManifest {
         files
     }
 
-    pub(super) fn validate(&self) -> Result<(), VoiceSetError> {
+    pub(crate) fn validate(&self) -> Result<(), VoiceSetError> {
         if self.schema_version != 1
             || !valid_set_id(&self.id)
             || !valid_text(&self.version, 64)

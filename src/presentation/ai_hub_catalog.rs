@@ -51,7 +51,7 @@ pub fn indexed_speech_choices(
             else {
                 continue;
             };
-            if !plan.receipt_readiness(model, receipt).selectable {
+            if !receipt.weights_ready {
                 continue;
             }
             choices.push(InstalledSpeechChoice {
@@ -59,17 +59,7 @@ pub fn indexed_speech_choices(
                     &receipt.model_id,
                     &receipt.revision,
                 ),
-                title: if plan.saved_execution.contains_key(&model.model_id) {
-                    model.catalog_title()
-                } else if let Some((choice, _)) = plan.suggested_speech_execution() {
-                    format!(
-                        "{} · {}",
-                        model.catalog_title(),
-                        choice.backend.as_str().to_uppercase()
-                    )
-                } else {
-                    model.catalog_title()
-                },
+                title: model.catalog_title(),
             });
         }
     }

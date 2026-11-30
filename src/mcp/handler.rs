@@ -344,6 +344,12 @@ impl ServerHandler for NeuroMita {
             inspection_tool("presenter_native_inventory",
                 "Read exact native model revisions, selections and worker state from the same AI Hub service used by GUI.",
                 &[],json!({"refresh":{"type":"boolean"}})),
+            inspection_tool("presenter_legacy_models_plan",
+                "Scan a local legacy Models directory and preview its VoiceSet migration. Requires --allow-content.",
+                &["request"], json!({"request":legacy_models_request_schema()})),
+            admin_write_tool("presenter_legacy_models_migrate",
+                "Publish a confirmed legacy Models migration into VoiceSets. Requires --allow-content and --allow-write; poll presenter_worker_install_status.",
+                &["request","confirmation"], json!({"request":legacy_models_request_schema(),"confirmation":{"type":"string","pattern":"^[0-9a-f]{64}$"}})),
             inspection_tool("presenter_voice_set_plan",
                 "Preview the missing data assets for the exact VoiceSet and selected native TTS. Confirm using presenter_speech_settings install_voice_set.",
                 &["id","revision"],json!({"id":{"type":"string"},"revision":{"type":"string","pattern":"^[0-9a-f]{64}$"}})),
@@ -601,6 +607,16 @@ impl ServerHandler for NeuroMita {
         _: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let args = request.arguments.unwrap_or_default();
+        if matches!(
+            request.name.as_ref(),
+            "presenter_legacy_models_plan" | "presenter_legacy_models_migrate"
+        ) && !self.allow_content
+        {
+            return Err(ErrorData::invalid_params(
+                "Legacy Models paths require --allow-content",
+                None,
+            ));
+        }
         if !self.allow_content
             && request.name == "presenter_worker_model_install"
             && args.contains_key("local_artifacts")
@@ -701,6 +717,7 @@ impl ServerHandler for NeuroMita {
                 | "presenter_worker_cuda_runtime_install"
                 | "presenter_worker_tensorrt_runtime_install"
                 | "presenter_worker_model_install"
+                | "presenter_legacy_models_migrate"
                 | "presenter_worker_execution_save"
                 | "presenter_worker_knowledge_select"
                 | "presenter_worker_knowledge_save"
@@ -1833,6 +1850,38 @@ fn command_for_tool(name: &str, mut args: Map<String, Value>) -> Result<Value, E
             }
             json!({"command":"presenter_action","action":payload})
         }
+        "presenter_legacy_models_plan" | "presenter_legacy_models_migrate" => {
+            let request = args
+                .remove("request")
+                .ok_or_else(|| ErrorData::invalid_params("missing legacy Models request", None))?;
+            serde_json::from_value::<crate::migration::legacy_models::LegacyModelsRequest>(
+                request.clone(),
+            )
+            .map_err(|_| ErrorData::invalid_params("invalid legacy Models request", None))?;
+            let command = if name == "presenter_legacy_models_plan" {
+                json!({"command":"presenter_admin_read","query":{"query":"legacy_models_plan","request":request}})
+            } else {
+                let confirmation = string(&mut args, "confirmation")?;
+                if confirmation.len() != 64
+                    || !confirmation
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                {
+                    return Err(ErrorData::invalid_params(
+                        "invalid confirmation digest",
+                        None,
+                    ));
+                }
+                json!({"command":"presenter_action","action":{"action":"migrate_legacy_models","request":request,"confirmation":confirmation}})
+            };
+            if !args.is_empty() {
+                return Err(ErrorData::invalid_params(
+                    "unexpected legacy Models fields",
+                    None,
+                ));
+            }
+            command
+        }
         "presenter_voice_set_plan" => {
             json!({"command":"presenter_admin_read","query":{"query":"voice_set_plan","selection":{"id":string(&mut args,"id")?,"revision":string(&mut args,"revision")?}}})
         }
@@ -2105,6 +2154,14 @@ fn admin_write_tool(
         ("properties".into(), properties),
     ]);
     Tool::new(name, description, schema).with_annotations(ToolAnnotations::new().read_only(false))
+}
+
+fn legacy_models_request_schema() -> Value {
+    json!({"type":"object","additionalProperties":false,"required":["source","id","name","version","locale","authors","license"],"properties":{
+        "source":{"type":"string","description":"Absolute path to legacy Models directory"},
+        "id":{"type":"string"},"name":{"type":"string"},"version":{"type":"string"},"locale":{"type":"string"},
+        "authors":{"type":"array","items":{"type":"string"}},"license":{"type":"string"}
+    }})
 }
 
 fn inspection_tool(
@@ -2470,6 +2527,30 @@ mod speech_admin_tests {
 
     fn args(value: Value) -> Map<String, Value> {
         value.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn legacy_models_mcp_commands_use_typed_presenter_routes() {
+        let request = json!({"source":"/tmp/Models","id":"legacy","name":"Legacy","version":"1","locale":"ru","authors":["Test"],"license":"local"});
+        let plan = command_for_tool(
+            "presenter_legacy_models_plan",
+            args(json!({"request":request})),
+        )
+        .unwrap();
+        assert_eq!(plan["query"]["query"], "legacy_models_plan");
+        let migrate = command_for_tool(
+            "presenter_legacy_models_migrate",
+            args(json!({"request":request,"confirmation":"a".repeat(64)})),
+        )
+        .unwrap();
+        assert_eq!(migrate["action"]["action"], "migrate_legacy_models");
+        assert!(
+            command_for_tool(
+                "presenter_legacy_models_migrate",
+                args(json!({"request":request,"confirmation":"wrong"}))
+            )
+            .is_err()
+        );
     }
 
     #[test]

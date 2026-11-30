@@ -174,6 +174,23 @@ impl NativeHubApi {
     ) -> Result<uuid::Uuid, String> {
         self.owner.start_voice_set_import(path).await
     }
+    pub async fn preview_legacy_models(
+        &self,
+        request: crate::migration::legacy_models::LegacyModelsRequest,
+    ) -> Result<crate::migration::legacy_models::LegacyModelsPlan, String> {
+        self.owner.preview_legacy_models(request).await
+    }
+
+    pub async fn start_legacy_models_migration(
+        &self,
+        request: crate::migration::legacy_models::LegacyModelsRequest,
+        confirmation: String,
+    ) -> Result<uuid::Uuid, String> {
+        self.owner
+            .start_legacy_models_migration(request, confirmation)
+            .await
+    }
+
     pub async fn export_voice_set(
         &self,
         identity: crate::ai_runtime::voice_set::VoiceSetReference,

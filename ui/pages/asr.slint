@@ -73,6 +73,7 @@ export global AsrUi {
     callback refresh-models();
     callback refresh-devices();
     callback session-toggle(bool);
+    callback restart-model();
     callback push-to-talk(bool);
     callback test-microphone(bool);
     in-out property <string> worker-status;
@@ -268,7 +269,7 @@ component AsrToolbar inherits AsrCard {
             HorizontalLayout { horizontal-stretch: 2; spacing: 10px; alignment: end;
                 SettingsText { text: I18n.i18n("asr.status", "Статус"); color: SettingsTheme.muted; }
                 AsrStatus { horizontal-stretch: 1; }
-                AsrButton { title: I18n.i18n("asr.restart", "Перезапустить"); glyph: "\u{f2f9}"; enabled: false; }
+                AsrButton { title: I18n.i18n("asr.restart", "Перезапустить"); glyph: "\u{f2f9}"; enabled: AsrUi.recognition-available && (AsrUi.worker-idle || AsrUi.worker-failed); activated => { AsrUi.restart-model(); } }
             }
         }
         if root.width < AsrTheme.column-breakpoint: VerticalLayout { spacing: 10px;
@@ -281,7 +282,7 @@ component AsrToolbar inherits AsrCard {
             }
             HorizontalLayout { spacing: 9px;
                 AsrStatus { horizontal-stretch: 1; }
-                AsrButton { title: I18n.i18n("asr.restart", "Перезапустить"); glyph: "\u{f2f9}"; enabled: false; }
+                AsrButton { title: I18n.i18n("asr.restart", "Перезапустить"); glyph: "\u{f2f9}"; enabled: AsrUi.recognition-available && (AsrUi.worker-idle || AsrUi.worker-failed); activated => { AsrUi.restart-model(); } }
             }
         }
         if AsrUi.input-mode == "Нажать для разговора": Rectangle {
@@ -307,7 +308,7 @@ component AsrToolbar inherits AsrCard {
         if root.width >= AsrTheme.column-breakpoint: HorizontalLayout { spacing: 14px; vertical-stretch: 0;
             AsrTopField { horizontal-stretch: 3; title: I18n.i18n("asr.recognizer", "Модель распознавания");
                 HorizontalLayout { spacing: 7px;
-                    LocalModelSelect { horizontal-stretch: 1; choices: AsrUi.recognizers; selected: AsrUi.recognizer; placeholder: AsrUi.selected-model-id != "" ? "Недоступна: " + AsrUi.selected-model-id : AsrUi.recognizers.length == 0 ? I18n.i18n("asr.models.empty", "Нет установленных моделей") : I18n.i18n("asr.models.choose", "Выберите модель распознавания"); chosen(v) => { AsrUi.recognizer-changed(v); } }
+                    LocalModelSelect { horizontal-stretch: 1; choices: AsrUi.recognizers; selected: AsrUi.recognizer; placeholder: AsrUi.selected-model-id != "" ? "Выбранная модель недоступна" : AsrUi.recognizers.length == 0 ? I18n.i18n("asr.models.empty", "Нет установленных моделей") : I18n.i18n("asr.models.choose", "Выберите модель распознавания"); chosen(v) => { AsrUi.recognizer-changed(v); } }
                     AsrButton { width: 38px; title: ""; glyph: "\u{f021}"; enabled: true; activated => { AsrUi.refresh-models(); } }
                     AsrButton { title: I18n.i18n("asr.catalog", "Каталог моделей"); glyph: "\u{f1b3}"; enabled: false; }
                 }
@@ -325,7 +326,7 @@ component AsrToolbar inherits AsrCard {
         if root.width < AsrTheme.column-breakpoint: VerticalLayout { spacing: 12px;
             AsrTopField { title: I18n.i18n("asr.recognizer", "Модель распознавания");
                 HorizontalLayout { spacing: 7px;
-                    LocalModelSelect { horizontal-stretch: 1; choices: AsrUi.recognizers; selected: AsrUi.recognizer; placeholder: AsrUi.selected-model-id != "" ? "Недоступна: " + AsrUi.selected-model-id : AsrUi.recognizers.length == 0 ? I18n.i18n("asr.models.empty", "Нет установленных моделей") : I18n.i18n("asr.models.choose", "Выберите модель распознавания"); chosen(v) => { AsrUi.recognizer-changed(v); } }
+                    LocalModelSelect { horizontal-stretch: 1; choices: AsrUi.recognizers; selected: AsrUi.recognizer; placeholder: AsrUi.selected-model-id != "" ? "Выбранная модель недоступна" : AsrUi.recognizers.length == 0 ? I18n.i18n("asr.models.empty", "Нет установленных моделей") : I18n.i18n("asr.models.choose", "Выберите модель распознавания"); chosen(v) => { AsrUi.recognizer-changed(v); } }
                     AsrButton { width: 38px; title: ""; glyph: "\u{f021}"; enabled: true; activated => { AsrUi.refresh-models(); } }
                     AsrButton { title: I18n.i18n("asr.catalog", "Каталог моделей"); glyph: "\u{f1b3}"; enabled: false; }
                 }

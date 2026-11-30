@@ -544,11 +544,7 @@ fn reconcile_local_choice(ui: &VoiceUi) {
     ui.set_local_status(if selected.is_some() {
         "Установлена · Rust".into()
     } else if !ui.get_selected_model_id().is_empty() {
-        format!(
-            "Выбранная модель недоступна: {}. Проверьте ресурсы в AI Hub.",
-            ui.get_selected_model_id()
-        )
-        .into()
+        "Выбранная модель недоступна. Проверьте ресурсы в AI Hub.".into()
     } else if ui.get_local_choices().row_count() == 0 {
         "Нет готовых локальных моделей. Проверьте веса и бэкенд в AI Hub.".into()
     } else {
