@@ -121,6 +121,10 @@ pub(crate) enum PresenterAction {
         draft: crate::ai_runtime::voice_set::VoiceSetDraft,
         path: std::path::PathBuf,
     },
+    MigrateLegacyModels {
+        request: crate::migration::legacy_models::LegacyModelsRequest,
+        confirmation: String,
+    },
     SpeechImportVoiceSet {
         path: std::path::PathBuf,
     },
@@ -745,6 +749,18 @@ impl PresenterProbe {
                     .create_voice_set_archive(draft, path)
                     .await?;
                 json!({"action":"speech_create_voice_set_archive","identity":identity})
+            }
+            MigrateLegacyModels {
+                request,
+                confirmation,
+            } => {
+                let operation = self
+                    .native
+                    .as_ref()
+                    .ok_or("Native AI Hub unavailable")?
+                    .start_legacy_models_migration(request, confirmation)
+                    .await?;
+                json!({"action":"migrate_legacy_models","operation_id":operation,"accepted":true})
             }
             SpeechImportVoiceSet { path } => {
                 let operation = self
@@ -1469,7 +1485,7 @@ impl PresenterProbe {
                 let status = monitor.borrow().clone();
                 Ok(
                     json!({"schema_version":1,"surface":"audio_input", "source":"audio_input_presenter",
-                    "running":status.running,"level":status.level,
+                    "running":status.running,"level":status.level,"peak":status.peak,"level_scale":"dbfs_-60_to_0",
                     "device":status.device,"has_error":status.error.is_some(),
                     "privacy":"no audio samples or error text"}),
                 )

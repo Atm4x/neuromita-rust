@@ -349,8 +349,19 @@ impl SharedSpeechCapture {
             .snapshot()
             .map_err(|error| error.to_string())?;
         let preferences = &settings.values.speech.asr;
-        let devices = crate::presentation::AudioInputPresenter::new(Arc::clone(&self.audio_input))
-            .devices()
+        let ffmpeg = if ffmpeg.as_os_str().is_empty() {
+            self.audio_input.ffmpeg().unwrap_or_default()
+        } else {
+            ffmpeg
+        };
+        let ffplay = if ffplay.as_os_str().is_empty() {
+            self.audio_input.ffplay().unwrap_or_default()
+        } else {
+            ffplay
+        };
+        let devices = self
+            .audio_input
+            .devices(Some(&ffmpeg))
             .await
             .map_err(|error| error.to_string())?;
         if !devices.iter().any(|device| {
@@ -910,6 +921,9 @@ impl ApplicationLifecycle {
                 .into());
             }
         }
+        let audio_media_root = ai_hub_install_root
+            .clone()
+            .or_else(|| settings.repository.lifecycle_root().map(Path::to_owned));
         let service_workers = ServiceWorkerRegistry::new();
         let installation = ai_hub_install_root
             .as_ref()
@@ -1198,9 +1212,10 @@ impl ApplicationLifecycle {
         let speech_view = crate::presentation::SpeechSessionPresenter::new(
             speech_controller.lock().await.observe(),
         );
-        let audio_input = Arc::new(crate::audio::input_owner::AudioInputOwner::new(Arc::clone(
-            &speech_controller,
-        )));
+        let audio_input = Arc::new(crate::audio::input_owner::AudioInputOwner::new(
+            Arc::clone(&speech_controller),
+            audio_media_root,
+        ));
         let speech_capture = SharedSpeechCapture {
             settings: Arc::clone(&settings_presenter),
             runtime: ai_runtime_status.clone(),

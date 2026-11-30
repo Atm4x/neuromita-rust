@@ -79,18 +79,8 @@ impl SpeechCaptureConfig {
         ffmpeg: PathBuf,
         ffplay: PathBuf,
     ) -> Result<Self, SpeechCaptureError> {
-        let backend = match preferences.audio_backend.as_str() {
-            "pulse" => CaptureBackend::Pulse,
-            "alsa" => CaptureBackend::Alsa,
-            "dshow" => CaptureBackend::Dshow,
-            "avfoundation" => CaptureBackend::Avfoundation,
-            other if cpal::ALL_HOSTS.iter().any(|id| id.name() == other) => CaptureBackend::Native,
-            other => {
-                return Err(SpeechCaptureError::Invalid(format!(
-                    "unsupported backend: {other}"
-                )));
-            }
-        };
+        let backend = CaptureBackend::from_name(&preferences.audio_backend)
+            .map_err(|error| SpeechCaptureError::Invalid(error.to_string()))?;
         let mode = match preferences.input_mode.as_str() {
             "continuous" => SpeechMode::Automatic,
             "radio" | "push_to_talk" => SpeechMode::PushToTalk,

@@ -9,6 +9,7 @@ export struct LocalModelChoice {
     model-id: string,
     revision: string,
     badge: string,
+    disabled: bool,
 }
 
 component ChoiceBadge inherits Rectangle {
@@ -30,6 +31,7 @@ export component LocalModelSelect inherits Rectangle {
     in property <string> selected;
     in property <string> selected-badge;
     in property <string> selected-id;
+    in property <string> selected-revision;
     in property <string> placeholder;
     in property <bool> available: true;
     callback chosen(LocalModelChoice);
@@ -57,11 +59,13 @@ export component LocalModelSelect inherits Rectangle {
                 VerticalLayout { padding: 4px; spacing: 2px; alignment: start;
                     for choice[index] in root.choices: ActionSurface {
                         label: choice.label; height: 32px; border-radius: 6px;
-                        selected: root.selected-id != "" && root.selected-id == choice.model-id;
+                        selected: root.selected-id != "" && root.selected-id == choice.model-id
+                            && (root.selected-revision == "" || root.selected-revision == choice.revision);
+                        enabled: !choice.disabled;
                         background: self.hovered || self.selected ? SettingsTheme.button-hover : SettingsTheme.popup;
                         HorizontalLayout {
                             padding-left: 10px; padding-right: 10px; spacing: 8px;
-                            SettingsText { text: choice.label; overflow: elide; min-width: 0px; horizontal-stretch: 1; }
+                            SettingsText { text: choice.label; color: choice.disabled ? SettingsTheme.muted : SettingsTheme.text; overflow: elide; min-width: 0px; horizontal-stretch: 1; }
                             if choice.badge != "": VerticalLayout { alignment: center;
                                 ChoiceBadge { caption: choice.badge; }
                             }

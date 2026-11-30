@@ -541,14 +541,18 @@ fn reconcile_local_choice(ui: &VoiceUi) {
             .map(|choice| choice.label.clone())
             .unwrap_or_default(),
     );
-    ui.set_local_status(if selected.is_some() {
-        "Установлена · Rust".into()
+    ui.set_local_model_badge(
+        selected
+            .as_ref()
+            .map(|choice| choice.badge.clone())
+            .unwrap_or_default(),
+    );
+    ui.set_local_status(if selected.as_ref().is_some_and(|choice| choice.disabled) {
+        "Модель установлена. Настройте её бэкенд в AI Hub.".into()
+    } else if selected.is_some() {
+        "Установлена".into()
     } else if !ui.get_selected_model_id().is_empty() {
-        format!(
-            "Выбранная модель недоступна: {}. Проверьте ресурсы в AI Hub.",
-            ui.get_selected_model_id()
-        )
-        .into()
+        "Выбранная модель недоступна. Проверьте ресурсы в AI Hub.".into()
     } else if ui.get_local_choices().row_count() == 0 {
         "Нет готовых локальных моделей. Проверьте веса и бэкенд в AI Hub.".into()
     } else {
@@ -566,7 +570,21 @@ pub fn installed_choices(
             .filter_map(|choice| {
                 let revision = choice.identity.revision?;
                 Some(LocalModelChoice {
-                    badge: Default::default(),
+                    disabled: !choice.selectable,
+                    badge: if choice.selectable {
+                        choice
+                            .backend
+                            .map(|backend| match backend {
+                                neuromita::ai_runtime::native_model::NativeBackend::Flex => {
+                                    "CPU".to_owned()
+                                }
+                                other => other.as_str().to_uppercase(),
+                            })
+                            .unwrap_or_default()
+                            .into()
+                    } else {
+                        "Настроить в AI Hub".into()
+                    },
                     label: choice.title.into(),
                     model_id: choice.identity.model_id.into(),
                     revision: revision.into(),
@@ -601,9 +619,10 @@ pub fn indexed_inventory(
             .voice_sets
             .iter()
             .map(|set| LocalModelChoice {
+                disabled: false,
                 badge: Default::default(),
                 label: format!(
-                    "{} · {} · {} · {}",
+                    "{}, {}, {}, {}",
                     set.name,
                     set.locale,
                     set.version,
@@ -624,8 +643,9 @@ pub fn indexed_inventory(
             .available_voice_sets
             .iter()
             .map(|set| LocalModelChoice {
+                disabled: false,
                 badge: Default::default(),
-                label: format!("{} · {} · {}", set.name, set.locale, set.version).into(),
+                label: format!("{}, {}, {}", set.name, set.locale, set.version).into(),
                 model_id: set.identity.id.as_str().into(),
                 revision: set.identity.revision.as_str().into(),
             })
@@ -656,7 +676,7 @@ pub fn voice_set_update(
                 neuromita::character::CharacterId::ALL.len() - plan.missing_characters.len();
             ui.set_distribution_status(
                 format!(
-                    "Загрузка: {} байт · файлов: {} · персонажей: {}/{}",
+                    "Загрузка: {} байт, файлов: {}, персонажей: {}/{}",
                     plan.download_bytes,
                     plan.missing_files.len(),
                     covered,
@@ -697,11 +717,13 @@ pub fn preview(window: &AppWindow, mode: VoicePreviewMode) {
     ui.set_telegram_status("Telegram не подключён".into());
     ui.set_local_choices(ModelRc::new(VecModel::from(vec![
         LocalModelChoice {
+            disabled: false,
             badge: Default::default(),
             label: "Edge-TTS + RVC (CUDA)".into(),
             ..Default::default()
         },
         LocalModelChoice {
+            disabled: false,
             badge: Default::default(),
             label: "Edge-TTS".into(),
             ..Default::default()

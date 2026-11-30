@@ -55,6 +55,19 @@ pub enum CaptureBackend {
 }
 
 impl CaptureBackend {
+    pub fn from_name(name: &str) -> Result<Self, DeviceError> {
+        match name {
+            "pulse" => Ok(Self::Pulse),
+            "alsa" => Ok(Self::Alsa),
+            "dshow" => Ok(Self::Dshow),
+            "avfoundation" => Ok(Self::Avfoundation),
+            other if cpal::ALL_HOSTS.iter().any(|id| id.name() == other) => Ok(Self::Native),
+            other => Err(DeviceError::Invalid(format!(
+                "unsupported backend: {other}"
+            ))),
+        }
+    }
+
     fn ffmpeg_name(self) -> &'static str {
         match self {
             Self::Native => "native",

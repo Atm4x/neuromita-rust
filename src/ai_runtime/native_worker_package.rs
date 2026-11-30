@@ -184,7 +184,10 @@ pub struct WorkerModel {
 impl WorkerModel {
     pub fn catalog_title(&self) -> String {
         if let Some(title) = &self.display_name {
-            return title.clone();
+            let name = title.split(" \u{b7} ").next().unwrap_or(title).trim();
+            if !name.is_empty() && name != self.model_id {
+                return name.to_owned();
+            }
         }
         match self.model_id.as_str() {
             "f5_tts_ru" => "F5-TTS Russian".into(),
@@ -2034,10 +2037,19 @@ mod tests {
         };
         assert_eq!(
             indexed_speech_choices(&indexed, AiService::Tts)[0].title,
-            "Fixture · CUDA"
+            "Fixture"
+        );
+        assert_eq!(
+            indexed_speech_choices(&indexed, AiService::Tts)[0].backend,
+            Some(NativeBackend::Cuda)
         );
         indexed.packages[0].cuda_ready = false;
-        assert!(indexed_speech_choices(&indexed, AiService::Tts).is_empty());
+        assert!(
+            !indexed.packages[0]
+                .readiness(&indexed.packages[0].models[0])
+                .selectable
+        );
+        assert_eq!(indexed_speech_choices(&indexed, AiService::Tts).len(), 1);
     }
 
     #[test]

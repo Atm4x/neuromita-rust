@@ -19,6 +19,11 @@ pub struct AsrLanguageCapability {
 
 pub fn asr_language_capability(plugin_id: &str) -> Option<&'static AsrLanguageCapability> {
     static LANGUAGES: OnceLock<BTreeMap<String, AsrLanguageCapability>> = OnceLock::new();
+    let family = match plugin_id {
+        id if id.starts_with("whisper_") => "whisper",
+        id if id.starts_with("gigaam_") => "gigaam",
+        id => id,
+    };
     LANGUAGES
         .get_or_init(|| {
             serde_json::from_str(include_str!(concat!(
@@ -27,7 +32,7 @@ pub fn asr_language_capability(plugin_id: &str) -> Option<&'static AsrLanguageCa
             )))
             .expect("bundled ASR languages must be valid")
         })
-        .get(plugin_id)
+        .get(family)
 }
 
 #[cfg(test)]
@@ -44,6 +49,11 @@ mod tests {
         assert_eq!(whisper.choices.len(), 101);
         assert_eq!(whisper.choices[0].id, "auto");
         assert_eq!(asr_language_capability("gigaam").unwrap().choices.len(), 1);
+        assert_eq!(asr_language_capability("whisper_large_v3"), Some(whisper));
+        assert_eq!(
+            asr_language_capability("gigaam_v3_ctc").unwrap().default,
+            "ru"
+        );
         assert!(asr_language_capability("unknown").is_none());
     }
 }

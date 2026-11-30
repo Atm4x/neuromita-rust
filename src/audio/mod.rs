@@ -1,10 +1,12 @@
 pub mod controller;
 pub mod device;
+mod dsp;
 pub mod eval;
 pub mod input_catalog;
 pub mod input_owner;
 pub mod monitor;
 pub mod native;
+mod output_buffer;
 pub mod segment;
 pub mod session;
 pub mod ticket;

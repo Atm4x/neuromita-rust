@@ -604,7 +604,7 @@ fn worker_installations(
                     selected: readiness.selected,
                     worker_ready: readiness.worker_ready,
                     weights_ready: readiness.weights_ready,
-                    diagnostic: readiness.diagnostics.join(" · ").into(),
+                    diagnostic: readiness.diagnostics.join(", ").into(),
                 })
             })
             .collect::<Vec<_>>(),
@@ -634,6 +634,7 @@ fn worker_backends(plan: &WorkerPackagePlan) -> ModelRc<WorkerBackendItem> {
                 .iter()
                 .filter(|gpu| gpu.selectable())
                 .map(|gpu| LocalModelChoice {
+                    disabled: false,
                     badge: Default::default(),
                     label: gpu.name.as_str().into(),
                     model_id: gpu.luid.as_str().into(),
@@ -685,7 +686,7 @@ fn worker_backends(plan: &WorkerPackagePlan) -> ModelRc<WorkerBackendItem> {
                 .into(),
                 adapters: ModelRc::new(VecModel::from(adapters)),
                 preferred_gpu,
-                error: backend.hardware_errors.join(" · ").into(),
+                error: backend.hardware_errors.join(", ").into(),
             }
         })
         .collect::<Vec<_>>();
@@ -762,6 +763,7 @@ pub fn worker_browser(window: &AppWindow, result: Result<WorkerBrowserUpdate, St
                     let speakers = neuromita::settings::silero_speakers(&model.model_id)
                         .into_iter()
                         .map(|speaker| LocalModelChoice {
+                            disabled: false,
                             badge: Default::default(),
                             label: speaker.as_str().into(),
                             model_id: speaker.into(),
@@ -806,6 +808,7 @@ pub fn worker_browser(window: &AppWindow, result: Result<WorkerBrowserUpdate, St
                                     .iter()
                                     .find(|gpu| gpu.luid == id)?;
                                 Some(LocalModelChoice {
+                                    disabled: false,
                                     badge: Default::default(),
                                     label: adapter.name.as_str().into(),
                                     model_id: id.into(),
@@ -822,6 +825,7 @@ pub fn worker_browser(window: &AppWindow, result: Result<WorkerBrowserUpdate, St
             let model_choices = models
                 .iter()
                 .map(|model| LocalModelChoice {
+                    disabled: false,
                     label: model.title.clone(),
                     model_id: model.id.clone(),
                     badge: model.language.clone(),
@@ -901,7 +905,7 @@ pub fn worker_browser(window: &AppWindow, result: Result<WorkerBrowserUpdate, St
         WorkerBrowserUpdate::Started(worker) => {
             window.set_worker_session(worker.session_id.to_string().into());
             window.set_worker_package_status(
-                format!("{} · {} · Готов", worker.model_id, worker.backend.as_str()).into(),
+                format!("{}, {}, Готов", worker.model_id, worker.backend.as_str()).into(),
             );
             return;
         }
@@ -920,14 +924,14 @@ pub fn native_install_plan(window: &AppWindow, result: Result<NativeInstallPlan,
         Ok(plan) => {
             preview.verified = true;
             let mut lines = vec![format!(
-                "{} · {} · {}",
+                "{}, {}, {}",
                 plan.display_name,
                 plan.package_version,
                 plan.backend.as_str()
             )];
             for part in plan.components {
                 lines.push(format!(
-                    "{} · {} байт\n{}",
+                    "{}, {} байт\n{}",
                     part.file.path, part.file.size_bytes, part.url
                 ));
             }

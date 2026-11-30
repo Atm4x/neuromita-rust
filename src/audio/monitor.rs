@@ -1,9 +1,14 @@
 //! Core-owned, cancellable microphone loopback. Audio is bounded and never persisted.
 
-use super::{device::DeviceError, native::NativeMonitorCapture};
+use super::{
+    device::{AudioCapture, CaptureBackend, DeviceError, FfmpegCapture},
+    dsp::{Meter, MonitorGain},
+    native::NativeMonitorCapture,
+    output_buffer::{Consumer, Producer, Resampler, ring},
+};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::{
-    collections::VecDeque,
+    path::Path,
     sync::{Arc, Mutex},
 };
 use tokio::{sync::watch, task::JoinHandle};
@@ -13,8 +18,46 @@ use tokio_util::sync::CancellationToken;
 pub struct MonitorSnapshot {
     pub running: bool,
     pub level: u8,
+    pub peak: u8,
     pub device: String,
     pub error: Option<String>,
+}
+
+enum MonitorSource {
+    Native(NativeMonitorCapture),
+    Ffmpeg(FfmpegCapture),
+}
+
+impl MonitorSource {
+    fn start(backend: &str, identity: &str, ffmpeg: Option<&Path>) -> Result<Self, DeviceError> {
+        match CaptureBackend::from_name(backend)? {
+            CaptureBackend::Native => {
+                NativeMonitorCapture::start(backend, identity).map(Self::Native)
+            }
+            backend => FfmpegCapture::start(
+                ffmpeg
+                    .ok_or_else(|| DeviceError::Invalid("FFmpeg is unavailable".into()))?
+                    .to_owned(),
+                backend,
+                identity,
+            )
+            .map(Self::Ffmpeg),
+        }
+    }
+
+    fn sample_rate(&self) -> u32 {
+        match self {
+            Self::Native(source) => source.sample_rate(),
+            Self::Ffmpeg(_) => super::vad::SAMPLE_RATE_HZ,
+        }
+    }
+
+    async fn next_samples(&mut self) -> Result<Option<Vec<i16>>, DeviceError> {
+        match self {
+            Self::Native(source) => source.next_samples().await,
+            Self::Ffmpeg(source) => Ok(source.next_frame().await?.map(|frame| frame.to_vec())),
+        }
+    }
 }
 
 pub struct MicrophoneMonitor {
@@ -36,12 +79,18 @@ impl MicrophoneMonitor {
         self.updates.subscribe()
     }
 
-    pub async fn start(&mut self, backend: &str, identity: &str) -> Result<(), DeviceError> {
+    pub async fn start(
+        &mut self,
+        backend: &str,
+        identity: &str,
+        ffmpeg: Option<&Path>,
+    ) -> Result<(), DeviceError> {
         self.stop().await;
-        let setup = NativeMonitorCapture::start(backend, identity).and_then(|capture| {
-            NativeOutput::start(capture.sample_rate()).map(|output| (capture, output))
+        let setup = MonitorSource::start(backend, identity, ffmpeg).and_then(|capture| {
+            NativeOutput::start_with_buffer(capture.sample_rate(), true)
+                .map(|output| (capture, output))
         });
-        let (mut capture, output) = match setup {
+        let (mut capture, mut output) = match setup {
             Ok(value) => value,
             Err(error) => {
                 self.updates.send_replace(MonitorSnapshot {
@@ -61,20 +110,21 @@ impl MicrophoneMonitor {
             ..Default::default()
         });
         let task = tokio::spawn(async move {
-            let mut frames = 0;
+            let rate = capture.sample_rate();
+            let mut meter = Meter::new(rate);
+            let mut gain = MonitorGain::default();
             let result: Result<(), DeviceError> = async {
                 loop {
                     tokio::select! {
                         _ = cancelled.cancelled() => return Ok(()),
                         samples = capture.next_samples() => {
-                            let samples = samples?.ok_or_else(|| DeviceError::Stopped("microphone stream ended".into()))?;
+                            let mut samples = samples?.ok_or_else(|| DeviceError::Stopped("microphone stream ended".into()))?;
                             output.check()?;
-                            output.write(&samples);
-                            let rms = (samples.iter().map(|sample| f64::from(*sample).powi(2)).sum::<f64>() / samples.len() as f64).sqrt() / f64::from(i16::MAX);
-                            frames += 1;
-                            if frames % 6 == 0 {
-                                updates.send_replace(MonitorSnapshot { running: true, device: device.clone(), level: (rms * 100.0).round().clamp(0.0, 100.0) as u8, error: None });
+                            if let Some((level, peak)) = meter.observe(&samples) {
+                                updates.send_replace(MonitorSnapshot { running: true, device: device.clone(), level, peak, error: None });
                             }
+                            gain.apply(&mut samples, rate);
+                            output.write(&samples);
                         }
                     }
                 }
@@ -108,7 +158,8 @@ impl Drop for MicrophoneMonitor {
 
 pub struct NativeOutput {
     _stream: cpal::Stream,
-    queue: Arc<Mutex<VecDeque<i16>>>,
+    queue: Producer,
+    resampler: Resampler,
     failure: Arc<Mutex<Option<String>>>,
     capacity: usize,
 }
@@ -123,19 +174,14 @@ impl super::device::AudioPlayback for NativePlayback {
     ) -> super::device::DeviceFuture<'a, ()> {
         Box::pin(async move {
             let (rate, samples) = pcm_wave(&audio.bytes)?;
-            let output = NativeOutput::start(rate)?;
+            let mut output = NativeOutput::start(rate)?;
             for chunk in samples.chunks(256) {
                 loop {
                     if stop.is_cancelled() {
                         return Ok(());
                     }
                     output.check()?;
-                    let queued = output
-                        .queue
-                        .lock()
-                        .map_err(|_| DeviceError::Stopped("output state poisoned".into()))?
-                        .len();
-                    if queued + chunk.len() <= output.capacity {
+                    if output.queue.free() >= output.resampler.capacity_for(chunk.len()) {
                         break;
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -147,12 +193,18 @@ impl super::device::AudioPlayback for NativePlayback {
                     return Ok(());
                 }
                 output.check()?;
-                if output
-                    .queue
-                    .lock()
-                    .map_err(|_| DeviceError::Stopped("output state poisoned".into()))?
-                    .is_empty()
-                {
+                if output.queue.free() >= output.resampler.capacity_for(1) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            output.finish();
+            loop {
+                if stop.is_cancelled() {
+                    return Ok(());
+                }
+                output.check()?;
+                if output.queue.free() == output.capacity {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -224,43 +276,112 @@ fn pcm_wave(bytes: &[u8]) -> Result<(u32, Vec<i16>), DeviceError> {
 impl NativeOutput {
     /// Loopback follows the OS default output; input selection is always explicit.
     pub fn start(source_rate: u32) -> Result<Self, DeviceError> {
+        Self::start_with_buffer(source_rate, false)
+    }
+
+    fn start_with_buffer(source_rate: u32, monitoring: bool) -> Result<Self, DeviceError> {
         let device = cpal::default_host()
             .default_output_device()
             .ok_or_else(|| DeviceError::Invalid("no system output device".into()))?;
         let config = device
             .default_output_config()
             .map_err(|error| DeviceError::Invalid(error.to_string()))?;
-        let capacity = source_rate as usize / 5;
-        let queue = Arc::new(Mutex::new(VecDeque::with_capacity(capacity)));
+        let target_rate = config.sample_rate();
+        if source_rate == 0 || target_rate == 0 || config.channels() == 0 {
+            return Err(DeviceError::Invalid("invalid output stream format".into()));
+        }
+        let capacity = target_rate as usize / 5;
+        let prebuffer = if monitoring {
+            target_rate as usize / 25
+        } else {
+            0
+        };
+        let (queue, consumer) = ring(capacity);
         let failure = Arc::new(Mutex::new(None));
         let stream = match config.sample_format() {
             cpal::SampleFormat::F32 => output::<f32>(
                 &device,
                 &config.into(),
-                source_rate,
-                queue.clone(),
+                consumer,
                 failure.clone(),
+                prebuffer,
             ),
             cpal::SampleFormat::I16 => output::<i16>(
                 &device,
                 &config.into(),
-                source_rate,
-                queue.clone(),
+                consumer,
                 failure.clone(),
+                prebuffer,
             ),
             cpal::SampleFormat::I32 => output::<i32>(
                 &device,
                 &config.into(),
-                source_rate,
-                queue.clone(),
+                consumer,
                 failure.clone(),
+                prebuffer,
             ),
             cpal::SampleFormat::U16 => output::<u16>(
                 &device,
                 &config.into(),
-                source_rate,
-                queue.clone(),
+                consumer,
                 failure.clone(),
+                prebuffer,
+            ),
+            cpal::SampleFormat::I8 => output::<i8>(
+                &device,
+                &config.into(),
+                consumer,
+                failure.clone(),
+                prebuffer,
+            ),
+            cpal::SampleFormat::I24 => output::<cpal::I24>(
+                &device,
+                &config.into(),
+                consumer,
+                failure.clone(),
+                prebuffer,
+            ),
+            cpal::SampleFormat::I64 => output::<i64>(
+                &device,
+                &config.into(),
+                consumer,
+                failure.clone(),
+                prebuffer,
+            ),
+            cpal::SampleFormat::U8 => output::<u8>(
+                &device,
+                &config.into(),
+                consumer,
+                failure.clone(),
+                prebuffer,
+            ),
+            cpal::SampleFormat::U24 => output::<cpal::U24>(
+                &device,
+                &config.into(),
+                consumer,
+                failure.clone(),
+                prebuffer,
+            ),
+            cpal::SampleFormat::U32 => output::<u32>(
+                &device,
+                &config.into(),
+                consumer,
+                failure.clone(),
+                prebuffer,
+            ),
+            cpal::SampleFormat::U64 => output::<u64>(
+                &device,
+                &config.into(),
+                consumer,
+                failure.clone(),
+                prebuffer,
+            ),
+            cpal::SampleFormat::F64 => output::<f64>(
+                &device,
+                &config.into(),
+                consumer,
+                failure.clone(),
+                prebuffer,
             ),
             format => {
                 return Err(DeviceError::Invalid(format!(
@@ -275,18 +396,24 @@ impl NativeOutput {
         Ok(Self {
             _stream: stream,
             queue,
+            resampler: Resampler::new(source_rate, target_rate),
             failure,
             capacity,
         })
     }
 
-    pub fn write(&self, samples: &[i16]) {
-        if let Ok(mut queue) = self.queue.lock() {
-            let excess = (queue.len() + samples.len()).saturating_sub(self.capacity);
-            let remove = excess.min(queue.len());
-            queue.drain(..remove);
-            queue.extend(samples.iter().rev().take(self.capacity).rev());
+    pub fn write(&mut self, samples: &[i16]) {
+        for &sample in samples {
+            self.resampler.push(sample, |sample| {
+                self.queue.push(sample);
+            });
         }
+    }
+
+    fn finish(&mut self) {
+        self.resampler.finish(|sample| {
+            self.queue.push(sample);
+        });
     }
 
     pub fn check(&self) -> Result<(), DeviceError> {
@@ -305,31 +432,31 @@ impl NativeOutput {
 fn output<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
-    source_rate: u32,
-    queue: Arc<Mutex<VecDeque<i16>>>,
+    mut queue: Consumer,
     failure: Arc<Mutex<Option<String>>>,
+    prebuffer: usize,
 ) -> Result<cpal::Stream, cpal::BuildStreamError>
 where
     T: cpal::SizedSample + cpal::FromSample<f32>,
 {
     let channels = usize::from(config.channels);
-    let rate = config.sample_rate;
-    let mut phase = rate;
-    let mut current = 0.0f32;
+    let mut priming = prebuffer > 0;
     device.build_output_stream(
         config,
         move |data: &mut [T], _| {
-            let mut queue = queue.try_lock().ok();
+            if priming && queue.available() >= prebuffer {
+                priming = false;
+            }
             for frame in data.chunks_exact_mut(channels) {
-                while phase >= rate {
-                    current = queue
-                        .as_mut()
-                        .and_then(|queue| queue.pop_front())
-                        .map_or(0.0, |sample| f32::from(sample) / f32::from(i16::MAX));
-                    phase -= rate;
-                }
-                frame.fill(T::from_sample(current));
-                phase += source_rate;
+                let sample = if priming {
+                    0.0
+                } else if let Some(sample) = queue.pop() {
+                    f32::from(sample) / 32768.0
+                } else {
+                    priming = prebuffer > 0;
+                    0.0
+                };
+                frame.fill(T::from_sample(sample));
             }
         },
         move |error| {
@@ -352,7 +479,7 @@ mod tests {
         assert!(!updates.borrow().running);
         assert!(
             monitor
-                .start("missing backend", "missing device")
+                .start("missing backend", "missing device", None)
                 .await
                 .is_err()
         );

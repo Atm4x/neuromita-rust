@@ -262,7 +262,7 @@ export component WorkerModelPanel inherits VerticalLayout {
                     }
                     if root.model.description != "": Label { text: root.model.description; color: Theme.muted; wrap: word-wrap; }
                     if root.detail.installed && !root.model.weights-ready && root.reviewed-model == root.model.id:
-                        Label { text: "Размер весов · " + root.weights-summary; color: Theme.muted; }
+                        Label { text: "Размер весов: " + root.weights-summary; color: Theme.muted; }
                     if root.show-files && !root.model.preview-available:
                         Label { text: "Укажите локальные файлы весов модели."; color: Theme.muted; }
                     for receipt in root.model.speech-installations: Rectangle {
@@ -341,8 +341,8 @@ export component WorkerModelPanel inherits VerticalLayout {
                         Label {
                             width: 100%; height: 100%;
                             text: root.backend.description + (root.missing-dependency != "" && root.backend.hardware-available
-                                ? " · Загрузка " + (root.missing-dependency == "cuda" ? root.detail.cuda-size : root.tensorrt-size) : "")
-                                + (root.backend.error != "" ? " · " + root.backend.error : "");
+                                ? ". Загрузка " + (root.missing-dependency == "cuda" ? root.detail.cuda-size : root.tensorrt-size) : "")
+                                + (root.backend.error != "" ? ", " + root.backend.error : "");
                             color: root.backend.error != "" ? Theme.warning : Theme.muted;
                             wrap: word-wrap;
                             overflow: elide;

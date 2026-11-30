@@ -72,7 +72,7 @@ export component NativeRevisionPanel inherits Rectangle {
             height: 38px;
             spacing: 12px;
             VerticalLayout { horizontal-stretch: 1; alignment: center; spacing: 2px;
-                Label { text: "Нативные модели · EXE"; font-size: 18px; font-weight: 700; }
+                Label { text: "Нативные модели, EXE"; font-size: 18px; font-weight: 700; }
                 Label { text: "Источник проверяется Core. Целостность файлов проверяется перед запуском."; font-size: 11px; color: Theme.muted; }
             }
             HubAction { caption: "Обновить"; compact: true; activated => { root.refresh-requested(); } }
@@ -129,10 +129,10 @@ export component NativeRevisionPanel inherits Rectangle {
                             HorizontalLayout { padding-left: 9px; padding-right: 9px; spacing: 9px;
                                 VerticalLayout { horizontal-stretch: 1; spacing: 3px; alignment: center; min-width: 0px;
                                     Label {
-                                        text: release.display-name == "" ? release.model-id : release.display-name + " · " + release.package-version;
+                                        text: release.display-name == "" ? release.model-id : release.display-name + ", " + release.package-version;
                                         font-size: 12px; font-weight: 650; overflow: elide;
                                     }
-                                    Label { text: release.publisher-id + " · SHA-256 " + release.manifest-sha256;
+                                    Label { text: release.publisher-id + ", SHA-256 " + release.manifest-sha256;
                                         font-size: 10px; color: Theme.muted; overflow: elide; }
                                 }
                                 if release.installed: HubPill { caption: "На диске"; accent: true; }
@@ -201,8 +201,8 @@ export component NativeRevisionPanel inherits Rectangle {
                     border-radius: 12px;
                     HorizontalLayout { padding-left: 16px; padding-right: 12px; spacing: 12px;
                         VerticalLayout { horizontal-stretch: 1; alignment: center; spacing: 5px; min-width: 0px;
-                            Label { text: revision.display-name + " · " + revision.package-version; font-size: 14px; font-weight: 700; overflow: elide; }
-                            Label { text: revision.model-id + " · " + revision.backend.to-uppercase() + " · " + revision.manifest-sha256; font-size: 10px; color: Theme.muted; overflow: elide; }
+                            Label { text: revision.display-name + ", " + revision.package-version; font-size: 14px; font-weight: 700; overflow: elide; }
+                            Label { text: revision.model-id + ", " + revision.backend.to-uppercase() + ", " + revision.manifest-sha256; font-size: 10px; color: Theme.muted; overflow: elide; }
                             Label { text: revision.trust-status; font-size: 11px; color: revision.trusted ? Theme.muted : Theme.warning; overflow: elide; }
                             Label {
                                 text: revision.running ? "Worker: " + revision.observed-phase + " (последний ответ IPC)"

@@ -1637,10 +1637,6 @@
     "source": "Выберите модель",
     "translation": "Select model"
   },
-  "voice.local.language": {
-    "source": "Язык локальной озвучки",
-    "translation": "Local speech language"
-  },
   "voice.local.auto": {
     "source": "Автозагрузка модели",
     "translation": "Automatically load model"

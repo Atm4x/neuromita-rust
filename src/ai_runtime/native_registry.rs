@@ -189,7 +189,7 @@ impl NativeModelRegistry {
     }
 }
 
-pub(super) fn check_path(path: &Path, directory: bool) -> Result<(), NativeRegistryError> {
+pub(crate) fn check_path(path: &Path, directory: bool) -> Result<(), NativeRegistryError> {
     if !path.is_absolute() {
         return Err(NativeRegistryError::Invalid(
             "managed paths must be absolute",

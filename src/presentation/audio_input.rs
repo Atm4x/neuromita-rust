@@ -21,9 +21,7 @@ impl AudioInputPresenter {
         }
     }
     pub async fn devices(&self) -> Result<Vec<AudioInputDevice>, DeviceError> {
-        tokio::task::spawn_blocking(crate::audio::native::discover)
-            .await
-            .map_err(|error| DeviceError::Stopped(error.to_string()))?
+        self.owner.devices(None).await
     }
     pub fn observe_test(&self) -> watch::Receiver<MonitorSnapshot> {
         self.updates.clone()

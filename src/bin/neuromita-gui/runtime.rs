@@ -526,41 +526,10 @@ impl Drop for DesktopRuntime {
     }
 }
 
-fn find_binary(directory: &std::path::Path, variable: &str, filename: &str) -> Option<PathBuf> {
-    [
-        std::env::var_os(variable).map(PathBuf::from),
-        Some(directory.join("AIData/bin").join(filename)),
-    ]
-    .into_iter()
-    .flatten()
-    .find(|path| path.is_absolute() && path.is_file())
-}
-
 async fn enable_speech_session(
     app: &ApplicationLifecycle,
-    directory: &std::path::Path,
     origin: ChatOrigin,
 ) -> Result<(), String> {
-    let ffmpeg = find_binary(
-        directory,
-        "NEUROMITA_FFMPEG",
-        if cfg!(windows) {
-            "ffmpeg.exe"
-        } else {
-            "ffmpeg"
-        },
-    )
-    .unwrap_or_default();
-    let ffplay = find_binary(
-        directory,
-        "NEUROMITA_FFPLAY",
-        if cfg!(windows) {
-            "ffplay.exe"
-        } else {
-            "ffplay"
-        },
-    )
-    .unwrap_or_default();
     app.presenter()
         .selection
         .start_capture_from_settings(
@@ -568,8 +537,8 @@ async fn enable_speech_session(
                 character: origin.character,
                 revision: origin.selection_revision,
             },
-            ffmpeg,
-            ffplay,
+            PathBuf::new(),
+            PathBuf::new(),
         )
         .await
 }
@@ -623,7 +592,7 @@ async fn run(
     publish(Update::CharacterCatalog(
         app.presenter().characters.catalog(),
     ));
-    if let Err(error) = observe(&app, &directory, &mut receive, &stop, &publish).await {
+    if let Err(error) = observe(&app, &mut receive, &stop, &publish).await {
         publish(Update::Error(error));
     }
     if let Err(error) = app.shutdown().await {
@@ -706,7 +675,6 @@ fn remote_message(phase: &str) -> &'static str {
 
 async fn observe(
     app: &ApplicationLifecycle,
-    directory: &std::path::Path,
     receive: &mut mpsc::Receiver<Command>,
     stop: &CancellationToken,
     publish: &impl Fn(Update),
@@ -1067,7 +1035,7 @@ async fn observe(
                 },
                 Some(Command::SpeechSessionEnabled(enabled)) => {
                     let result = if enabled {
-                        enable_speech_session(app, directory, ChatOrigin {
+                        enable_speech_session(app, ChatOrigin {
                             character, selection_revision,
                         }).await
                     } else {
@@ -1087,7 +1055,7 @@ async fn observe(
                         continue;
                     }
                     let result = if enabled {
-                        enable_speech_session(app, directory, origin).await
+                        enable_speech_session(app, origin).await
                     } else {
                         administration.selection.stop_capture().await;
                         Ok(())

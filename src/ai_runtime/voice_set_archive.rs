@@ -406,6 +406,7 @@ fn stage_asset(
         .create_new(true)
         .open(&target)?;
     let sha256 = copy_exact(input, &mut output, size_bytes, stop)?;
+    output.sync_all()?;
     drop(output);
     validate_resource(&target)?;
     Ok(NativeFileRef {
@@ -415,28 +416,114 @@ fn stage_asset(
     })
 }
 
-fn stage_reference(
-    directory: &Path,
-    prefix: &str,
-    reference: AudioReferenceDraft,
-    stop: &CancellationToken,
-) -> Result<AudioReference> {
-    Ok(AudioReference {
-        audio: stage_asset(
-            directory,
-            format!("{prefix}.wav"),
-            &reference.audio,
-            MAX_REFERENCE,
-            stop,
-        )?,
-        transcript: stage_asset(
-            directory,
-            format!("{prefix}.txt"),
-            &reference.transcript,
-            MAX_TRANSCRIPT,
-            stop,
-        )?,
-    })
+struct DraftStage<'a> {
+    directory: &'a Path,
+    stop: &'a CancellationToken,
+    assets: BTreeSet<PathBuf>,
+    expected: Option<&'a crate::migration::legacy_models::LegacyModelsPlan>,
+    progress: Option<&'a mpsc::UnboundedSender<NativeTransferProgress>>,
+    transferred: u64,
+}
+
+impl DraftStage<'_> {
+    fn asset(&mut self, path: String, source: &Path, max: u64) -> Result<NativeFileRef> {
+        let file = stage_asset(self.directory, path, source, max, self.stop)?;
+        if let Some(expected) = self.expected {
+            let prior = expected
+                .files
+                .get(source)
+                .ok_or(NativeHttpsError::Integrity)?;
+            if file.size_bytes != prior.size_bytes || file.sha256 != prior.sha256 {
+                return Err(NativeHttpsError::Integrity);
+            }
+        }
+        self.transferred += file.size_bytes;
+        self.assets.insert(source.to_owned());
+        if let Some(progress) = self.progress {
+            let _ = progress.send(NativeTransferProgress {
+                phase: NativeTransferPhase::Downloading,
+                transferred_bytes: self.transferred,
+                planned_bytes: self.expected.map(|plan| plan.total_bytes),
+            });
+        }
+        Ok(file)
+    }
+
+    fn reference(
+        &mut self,
+        prefix: &str,
+        reference: AudioReferenceDraft,
+    ) -> Result<AudioReference> {
+        Ok(AudioReference {
+            audio: self.asset(format!("{prefix}.wav"), &reference.audio, MAX_REFERENCE)?,
+            transcript: self.asset(
+                format!("{prefix}.txt"),
+                &reference.transcript,
+                MAX_TRANSCRIPT,
+            )?,
+        })
+    }
+
+    fn manifest(&mut self, draft: VoiceSetDraft) -> Result<Manifest> {
+        let mut manifest = VoiceSetManifest {
+            schema_version: 1,
+            id: draft.id,
+            version: draft.version,
+            name: draft.name,
+            locale: draft.locale,
+            authors: draft.authors,
+            license: draft.license,
+            characters: draft
+                .characters
+                .iter()
+                .map(|entry| CharacterVoiceResources {
+                    character: entry.character,
+                    short_reference: None,
+                    long_reference: None,
+                    rvc_v2: None,
+                })
+                .collect(),
+        };
+        manifest
+            .validate()
+            .map_err(|_| NativeHttpsError::Invalid("invalid VoiceSet draft metadata"))?;
+        for (entry, resources) in draft.characters.into_iter().zip(&mut manifest.characters) {
+            let prefix = format!("characters/{}", entry.character.as_str());
+            resources.short_reference = entry
+                .short_reference
+                .map(|r| self.reference(&format!("{prefix}/short"), r))
+                .transpose()?;
+            resources.long_reference = entry
+                .long_reference
+                .map(|r| self.reference(&format!("{prefix}/long"), r))
+                .transpose()?;
+            if let Some(voice) = entry.rvc_v2 {
+                resources.rvc_v2 = Some(RvcVoice {
+                    checkpoint: self.asset(
+                        format!("{prefix}/voice.pth"),
+                        &voice.checkpoint,
+                        MAX_VOICE_WEIGHT,
+                    )?,
+                    index: voice
+                        .index
+                        .map(|source| {
+                            self.asset(format!("{prefix}/voice.index"), &source, MAX_VOICE_WEIGHT)
+                        })
+                        .transpose()?,
+                });
+            }
+        }
+        if self.assets.is_empty()
+            || self.expected.is_some_and(|plan| {
+                plan.files.len() != self.assets.len() || plan.total_bytes != self.transferred
+            })
+        {
+            return Err(NativeHttpsError::Invalid(
+                "No complete draft resources or migration plan changed",
+            ));
+        }
+        Manifest::parse(serde_json::to_vec(&manifest)?)
+    }
 }
 
 /// A draft is an explicit character-to-source mapping. Creation and editing both produce
@@ -446,66 +533,61 @@ pub(super) fn create(
     destination: &Path,
     stop: &CancellationToken,
 ) -> Result<VoiceSetReference> {
-    let mut manifest = VoiceSetManifest {
-        schema_version: 1,
-        id: draft.id,
-        version: draft.version,
-        name: draft.name,
-        locale: draft.locale,
-        authors: draft.authors,
-        license: draft.license,
-        characters: draft
-            .characters
-            .iter()
-            .map(|entry| CharacterVoiceResources {
-                character: entry.character,
-                short_reference: None,
-                long_reference: None,
-                rvc_v2: None,
-            })
-            .collect(),
-    };
-    manifest
-        .validate()
-        .map_err(|_| NativeHttpsError::Invalid("invalid VoiceSet draft metadata"))?;
     let stage = output_stage(destination)?;
-    for (entry, resources) in draft.characters.into_iter().zip(&mut manifest.characters) {
-        let prefix = format!("characters/{}", entry.character.as_str());
-        resources.short_reference = entry
-            .short_reference
-            .map(|r| stage_reference(&stage.package, &format!("{prefix}/short"), r, stop))
-            .transpose()?;
-        resources.long_reference = entry
-            .long_reference
-            .map(|r| stage_reference(&stage.package, &format!("{prefix}/long"), r, stop))
-            .transpose()?;
-        if let Some(voice) = entry.rvc_v2 {
-            resources.rvc_v2 = Some(RvcVoice {
-                checkpoint: stage_asset(
-                    &stage.package,
-                    format!("{prefix}/voice.pth"),
-                    &voice.checkpoint,
-                    MAX_VOICE_WEIGHT,
-                    stop,
-                )?,
-                index: voice
-                    .index
-                    .map(|source| {
-                        stage_asset(
-                            &stage.package,
-                            format!("{prefix}/voice.index"),
-                            &source,
-                            MAX_VOICE_WEIGHT,
-                            stop,
-                        )
-                    })
-                    .transpose()?,
-            });
-        }
+    let manifest = DraftStage {
+        directory: &stage.package,
+        stop,
+        assets: BTreeSet::new(),
+        expected: None,
+        progress: None,
+        transferred: 0,
     }
-    let manifest = Manifest::parse(serde_json::to_vec(&manifest)?)?;
+    .manifest(draft)?;
     write_archive(&stage, &manifest, &stage.package, destination, stop)?;
     Ok(manifest.identity)
+}
+
+/// Publish confirmed migration data directly, using the same staging and storage
+/// admission as archive import, without writing a temporary portable archive.
+pub(super) fn publish_migration(
+    root: &Path,
+    plan: crate::migration::legacy_models::LegacyModelsPlan,
+    stop: &CancellationToken,
+    progress: &mpsc::UnboundedSender<NativeTransferProgress>,
+) -> Result<NativePackageInstallResult> {
+    let _lock = ManagedLock::acquire(root)
+        .map_err(|_| NativeHttpsError::Invalid("VoiceSet storage busy"))?;
+    ensure_not_cancelled(stop)?;
+    // Use a fixed safe staging component; the draft validates its own ID before publication.
+    let stage = DownloadStage::new(root, "legacy-models")?;
+    let manifest = DraftStage {
+        directory: &stage.package,
+        stop,
+        assets: BTreeSet::new(),
+        expected: Some(&plan),
+        progress: Some(progress),
+        transferred: 0,
+    }
+    .manifest(plan.draft.clone())?;
+    let directory = manifest.directory(root);
+    check_existing_ancestors(&directory)?;
+    if directory.try_exists()? {
+        VoiceSet::open(root, &manifest.identity)
+            .map_err(|_| NativeHttpsError::Invalid("installed manifest changed"))?;
+    }
+    let mut missing = Vec::new();
+    for file in manifest.files.values() {
+        if !existing(&directory, file)? {
+            missing.push(file.clone());
+        }
+    }
+    ensure_not_cancelled(stop)?;
+    let _ = progress.send(NativeTransferProgress {
+        phase: NativeTransferPhase::Publishing,
+        transferred_bytes: plan.total_bytes,
+        planned_bytes: Some(plan.total_bytes),
+    });
+    publish_verified(root, &manifest.identity, &manifest.bytes, &stage, &missing)
 }
 
 #[cfg(test)]
@@ -592,6 +674,58 @@ mod tests {
             &CancellationToken::new(),
             &mpsc::unbounded_channel().0,
         )
+    }
+
+    #[test]
+    fn legacy_models_publish_independent_character_files_and_reuse_revision() {
+        use crate::migration::legacy_models::{LegacyModelsMigration, LegacyModelsRequest};
+        let fixture = Fixture::new();
+        let source = fixture.0.join("Models");
+        let root = fixture.0.join("VoiceSets");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        fs::write(source.join("GhostMita.pth"), b"legacy checkpoint").unwrap();
+        let request = LegacyModelsRequest {
+            source: source.clone(),
+            id: "legacy-ru".into(),
+            name: "Legacy".into(),
+            version: "1".into(),
+            locale: "ru".into(),
+            authors: vec!["Test".into()],
+            license: "local".into(),
+        };
+        let stop = CancellationToken::new();
+        let plan = LegacyModelsMigration::scan(request, &stop).unwrap();
+        let (progress, _receiver) = mpsc::unbounded_channel();
+        let result = publish_migration(&root, plan.clone(), &stop, &progress).unwrap();
+        let revision: String = result
+            .manifest_sha256
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let directory = root.join("legacy-ru").join(revision);
+        let manifest: VoiceSetManifest =
+            serde_json::from_slice(&fs::read(directory.join("manifest.json")).unwrap()).unwrap();
+        let paths: Vec<_> = manifest
+            .characters
+            .iter()
+            .map(|entry| &entry.rvc_v2.as_ref().unwrap().checkpoint.path)
+            .collect();
+        assert_eq!(paths.len(), 2);
+        assert_ne!(paths[0], paths[1]);
+        for path in paths {
+            assert_eq!(
+                fs::read(directory.join(path)).unwrap(),
+                b"legacy checkpoint"
+            );
+        }
+        assert!(
+            publish_migration(&root, plan.clone(), &stop, &progress)
+                .unwrap()
+                .reused_package
+        );
+        fs::write(source.join("GhostMita.pth"), b"changed").unwrap();
+        assert!(publish_migration(&root, plan, &stop, &progress).is_err());
     }
 
     #[test]

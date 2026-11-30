@@ -645,6 +645,7 @@ fn apply_with_catalog(
             let ui = window.global::<super::view::AsrUi>();
             ui.set_testing(snapshot.running);
             ui.set_mic_level(i32::from(snapshot.level));
+            ui.set_mic_peak(i32::from(snapshot.peak));
             ui.set_monitored_device(
                 ui.get_device_entries()
                     .iter()

@@ -29,6 +29,8 @@ impl SpeechHubResourceState {
 pub struct InstalledSpeechChoice {
     pub identity: crate::settings::SpeechModelReference,
     pub title: String,
+    pub backend: Option<crate::ai_runtime::native_model::NativeBackend>,
+    pub selectable: bool,
 }
 
 pub fn indexed_speech_choices(
@@ -51,25 +53,26 @@ pub fn indexed_speech_choices(
             else {
                 continue;
             };
-            if !plan.receipt_readiness(model, receipt).selectable {
+            if !receipt.weights_ready {
                 continue;
             }
+            let readiness = plan.receipt_readiness(model, receipt);
+            let backend = plan
+                .saved_execution
+                .get(&model.model_id)
+                .map(|execution| execution.backend)
+                .or_else(|| {
+                    plan.suggested_speech_execution()
+                        .map(|(choice, _)| choice.backend)
+                });
             choices.push(InstalledSpeechChoice {
                 identity: crate::settings::SpeechModelReference::rust(
                     &receipt.model_id,
                     &receipt.revision,
                 ),
-                title: if plan.saved_execution.contains_key(&model.model_id) {
-                    model.catalog_title()
-                } else if let Some((choice, _)) = plan.suggested_speech_execution() {
-                    format!(
-                        "{} · {}",
-                        model.catalog_title(),
-                        choice.backend.as_str().to_uppercase()
-                    )
-                } else {
-                    model.catalog_title()
-                },
+                title: model.catalog_title(),
+                backend,
+                selectable: readiness.selectable,
             });
         }
     }
@@ -236,7 +239,7 @@ impl UnifiedHubCatalog {
                     revision: None,
                 },
                 title: title.into(),
-                description: format!("{summary} · {}", plan.package.package_version),
+                description: format!("{summary} Версия {}.", plan.package.package_version),
                 state: match (plan.package_verified, weights_ready) {
                     (true, true) => SpeechHubResourceState::PackageAndAssets,
                     (true, false) => SpeechHubResourceState::PackageOnly,
@@ -345,12 +348,12 @@ impl UnifiedHubCatalog {
                         .unwrap_or_else(|| release.model_id.clone()),
                     description: if let Some(vendor) = &release.vendor {
                         format!(
-                            "{} · {} · {}",
+                            "{}, {}, {}",
                             vendor.description, release.publisher_id, vendor.package_version
                         )
                     } else if release.installed {
                         format!(
-                            "Manifest обнаружен, файлы не проверены · издатель {} · {}",
+                            "Manifest обнаружен, файлы не проверены, издатель {}, {}",
                             release.publisher_id,
                             release
                                 .package_version
@@ -359,7 +362,7 @@ impl UnifiedHubCatalog {
                         )
                     } else {
                         format!(
-                            "Подписанный релиз · издатель {} · пакет не установлен",
+                            "Подписанный релиз, издатель {}, пакет не установлен",
                             release.publisher_id
                         )
                     },
