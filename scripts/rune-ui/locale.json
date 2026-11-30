@@ -1,5 +1,6 @@
 [
   {"t":0.1,"type":"tap","key":"nav-settings"},
-  {"t":0.5,"type":"tap","key":"locale-en"},
-  {"t":0.9,"type":"tap","key":"nav-home"}
+  {"t":0.35,"type":"tap","key":"settings-tab-language"},
+  {"t":0.65,"type":"tap","key":"locale-en"},
+  {"t":1.0,"type":"tap","key":"nav-home"}
 ]

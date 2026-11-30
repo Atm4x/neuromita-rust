@@ -23,3 +23,19 @@ for name in ('catalog', 'silero', 'f5', 'cpu', 'asr', 'filter'):
         if name == 'asr': assert 'hub-card-whisper' in nodes and 'hub-card-silero-tts' not in nodes
         if name == 'filter': assert 'hub-card-silero-tts' in nodes and 'hub-card-f5-tts' not in nodes
     print(f'{name}: PASS')
+
+for name in ('catalog', 'compact', 'installed', 'model-search', 'speaker-search'):
+    data = json.loads((root / (name + '.json')).read_text(encoding='utf-8'))
+    nodes = {e['key']: e for e in data['elements'] if e.get('key')}
+    assert not data['warnings'], (name, data['warnings'])
+    assert all(f'community-{x}' in nodes for x in ('discord','github','youtube','boosty'))
+    if name in ('catalog', 'compact', 'installed'):
+        cards = [n for k,n in nodes.items() if k.startswith('hub-card-') and k != 'hub-card-controls']
+        assert len(cards) == (2 if name == 'installed' else 4), name
+        assert all(abs(n['rect'][3]-70)<.1 for n in cards), name
+        assert nodes['hub-installed-only']['role']=='checkbox'
+    elif name == 'model-search':
+        assert {k for k in nodes if k.startswith('hub-model-option-')} == {'hub-model-option-v3_en'}
+    else:
+        assert {k for k in nodes if k.startswith('hub-speaker-option-')} == {'hub-speaker-option-en_117'}
+    print(f'{name} compact/search/social: PASS')

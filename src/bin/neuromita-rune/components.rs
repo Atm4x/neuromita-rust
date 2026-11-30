@@ -147,15 +147,24 @@ pub fn sidebar(s: &State) -> El {
                 .gap(8.0)
                 .child(eyebrow(s.t(strings::sidebar_community())))
                 .child(
-                    action("community-github", "GitHub")
-                        .justify_start()
-                        .child(s.assets.icon("github", 16.0, ICON))
-                        .child(label("GitHub", 13.0, 600.0, TEXT))
-                        .child(spacer())
-                        .child(s.assets.icon("external", 12.0, SUBTLE))
-                        .on_press_tx(|_: &mut State, tx| {
-                            let _ = tx.open_url("https://github.com/Atm4x/NeuroMita");
+                    row().key("community-links").w_full().gap(7.0).children(
+                        [
+                            ("discord", "Discord", "https://discord.gg/Tu5MPFxM4P"),
+                            ("github", "GitHub", "https://github.com/VinerX/NeuroMita"),
+                            ("youtube", "YouTube", "https://www.youtube.com/@NeuroMita"),
+                            ("boosty", "Boosty", "https://boosty.to/vinerx"),
+                        ]
+                        .into_iter()
+                        .map(|(key, title, url)| {
+                            action(&format!("community-{key}"), title)
+                                .size(40.0, 38.0)
+                                .px(0.0)
+                                .child(s.assets.icon(key, 17.0, ICON))
+                                .on_press_tx(move |_: &mut State, tx| {
+                                    let _ = tx.open_url(url);
+                                })
                         }),
+                    ),
                 ),
         )
         .child(divider())
@@ -177,7 +186,12 @@ pub fn sidebar(s: &State) -> El {
                         .h(25.0)
                         .px(7.0)
                         .child(label(s.locale.as_str().to_uppercase(), 11.0, 650.0, MUTED))
-                        .on_press(|s: &mut State| s.navigate(Page::Settings)),
+                        .on_press(|s: &mut State| {
+                            s.navigate(Page::Settings);
+                            s.settings_ui.navigate(super::settings_state::Tab::Section(
+                                neuromita::settings::SettingsArea::Language,
+                            ));
+                        }),
                 )
                 .child(spacer())
                 .child(label(
@@ -200,7 +214,7 @@ pub fn language_options(s: &State) -> El {
                 action(&key, &l.name)
                     .justify_start()
                     .w_full()
-                    .disabled(s.pending_language.is_some())
+                    .disabled(s.pending_language.is_some() || s.settings_ui.pending.is_some())
                     .fill(c(if selected { ACCENT_SOFT } else { CONTROL }))
                     .border(1.0, c(if selected { ACCENT_BORDER } else { BORDER }))
                     .child(label(l.name, 14.0, 600.0, TEXT))

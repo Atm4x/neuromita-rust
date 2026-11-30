@@ -83,27 +83,23 @@ fn category_icon(key: &str) -> &'static str {
     }
 }
 fn description(s: &State, card: &Card) -> String {
-    s.t(match card.category.as_str() {
-        "tts" => tr::hub_synthesis(),
-        "asr" => tr::hub_recognition(),
-        "rag" => tr::hub_semantic(),
-        "core" => tr::hub_runtime_desc(),
-        _ if card.id == "rvc-v2" => tr::hub_conversion(),
-        _ => tr::hub_beats(),
+    s.t(match card.id.as_str() {
+        "f5-tts" => tr::hub_desc_f5(),
+        "fish-speech-1.5" => tr::hub_desc_fish(),
+        "omnivoice" => tr::hub_desc_omni(),
+        "silero-tts" => tr::hub_desc_silero(),
+        "gigaam-v3" => tr::hub_desc_gigaam(),
+        "whisper" => tr::hub_desc_whisper(),
+        "semantic" => tr::hub_desc_semantic(),
+        "beat-this" => tr::hub_desc_beat(),
+        "rvc-v2" => tr::hub_desc_rvc(),
+        _ => tr::hub_runtime_desc(),
     })
 }
-fn status(s: &State, card: &Card) -> (String, &'static str) {
-    if card.ready {
-        return (s.t(tr::hub_active()), SUCCESS);
-    }
-    if card.selected {
-        return (s.t(tr::hub_selected()), ACCENT_HOVER);
-    }
-    match card.status {
-        SpeechHubResourceState::PackageAndAssets => (s.t(tr::hub_installed()), SUCCESS),
-        SpeechHubResourceState::PackageOnly => (s.t(tr::hub_worker()), MUTED),
-        SpeechHubResourceState::AssetsOnly => (s.t(tr::hub_weights()), MUTED),
-        SpeechHubResourceState::Discovered => (s.t(tr::hub_available()), SUBTLE),
+fn language_name(value: &str) -> &str {
+    match value {
+        "MULTI" => "Multilingual",
+        other => other,
     }
 }
 fn category_bar(s: &State) -> El {
@@ -165,65 +161,79 @@ fn category_bar(s: &State) -> El {
         }))
 }
 fn card_view(s: &State, card: &Card) -> El {
-    let (state, ink) = status(s, card);
     let key = format!("hub-card-{}", card.id);
-    let mut badges = row().gap(6.0).flex_wrap().child(badge("Rust", RUST));
-    if let Some(p) = card
+    let package = card
         .key
         .as_ref()
-        .and_then(|k| s.hub.packages.iter().find(|p| &p.key == k))
-    {
+        .and_then(|k| s.hub.packages.iter().find(|p| &p.key == k));
+    let installed = card.status == SpeechHubResourceState::PackageAndAssets;
+    let mut backends = Vec::new();
+    let mut languages = Vec::new();
+    if let Some(p) = package {
         for backend in &p.backends {
-            badges = badges.child(badge(
-                backend.title(),
-                if backend.available { MUTED } else { SUBTLE },
-            ));
+            if !backends.contains(&backend.title()) {
+                backends.push(backend.title());
+            }
         }
-        let mut languages = p
-            .models
-            .iter()
-            .map(|m| m.language.as_str())
-            .filter(|v| !v.is_empty())
-            .collect::<Vec<_>>();
-        languages.sort_unstable();
-        languages.dedup();
-        for lang in languages {
-            badges = badges.child(badge(lang, ICON));
+        for model in &p.models {
+            let lang = language_name(&model.language);
+            if !lang.is_empty() && !languages.contains(&lang) {
+                languages.push(lang);
+            }
         }
-        badges = badges.child(badge(format!("v{}", p.version), SUBTLE));
     }
-    let mut info = col()
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(6.0)
-        .child(
-            row()
-                .items_center()
-                .gap(8.0)
-                .child(label(&card.title, 17.0, 700.0, TEXT))
-                .child(badge(state, ink)),
+    if languages.contains(&"Multilingual") {
+        languages.retain(|v| *v == "Multilingual");
+    }
+    let mut title = row()
+        .items_center()
+        .gap(8.0)
+        .child(label(&card.title, 15.0, 650.0, TEXT).truncate());
+    if let Some(p) = package {
+        title = title.child(label(format!("v{}", p.version), 11.0, 400.0, SUBTLE));
+    }
+    let info = col().grow(1.0).min_w(0.0).gap(4.0).child(title).child(
+        label(
+            if card.issue.is_some() {
+                s.t(tr::hub_issue())
+            } else {
+                description(s, card)
+            },
+            12.0,
+            400.0,
+            if card.issue.is_some() { DANGER } else { MUTED },
         )
-        .child(label(description(s, card), 12.0, 400.0, MUTED).wrap())
-        .child(badges);
-    if card.issue.is_some() {
-        info = info.child(label(s.t(tr::hub_issue()), 12.0, 500.0, DANGER));
-    }
-    let mut controls = col().w(156.0).gap(7.0);
-    if let Some(package) = &card.key {
-        let k = package.clone();
-        let id = format!("hub-open-{}", card.id);
-        controls = controls.child(
-            button(&id, s.t(tr::hub_open()))
-                .disabled(s.hub.locked())
-                .on_press_tx(move |s: &mut State, tx| {
-                    s.hub_open(k.clone());
-                    tx.instant();
-                }),
-        );
-        if card.status != SpeechHubResourceState::PackageAndAssets {
-            let k = package.clone();
+        .truncate(),
+    );
+    let metadata = col()
+        .w(180.0)
+        .min_w(0.0)
+        .gap(4.0)
+        .child(label(backends.join(" · "), 12.0, 600.0, ICON).truncate())
+        .child(label(languages.join(" / "), 12.0, 400.0, MUTED).truncate());
+    let mut controls = row()
+        .key("hub-card-controls")
+        .items_center()
+        .gap(6.0)
+        .w(176.0)
+        .justify_end();
+    if let Some(key) = &card.key {
+        if installed {
+            controls = controls.child(
+                row()
+                    .w(132.0)
+                    .h(36.0)
+                    .center()
+                    .gap(6.0)
+                    .child(s.assets.icon("check", 12.0, SUCCESS))
+                    .child(label(s.t(tr::hub_installed()), 12.0, 550.0, SUCCESS).truncate()),
+            );
+        } else {
+            let k = key.clone();
             controls = controls.child(
                 primary(&format!("hub-install-{}", card.id), s.t(tr::hub_install()))
+                    .w(132.0)
+                    .h(36.0)
                     .disabled(s.hub.locked())
                     .on_press(move |s: &mut State| {
                         if !s.hub.locked() {
@@ -232,17 +242,31 @@ fn card_view(s: &State, card: &Card) -> El {
                     }),
             );
         }
+        let k = key.clone();
+        controls = controls.child(
+            action(&format!("hub-open-{}", card.id), &s.t(tr::hub_open()))
+                .size(36.0, 36.0)
+                .px(0.0)
+                .disabled(s.hub.locked())
+                .child(s.assets.icon("settings", 16.0, ICON))
+                .on_press_tx(move |s: &mut State, tx| {
+                    s.hub_open(k.clone());
+                    tx.instant();
+                }),
+        );
     } else if let Some(dependency) = card.dependency {
         controls = controls.child(
             primary(
                 &format!("hub-install-{}", card.id),
-                s.t(if card.ready {
+                s.t(if installed {
                     tr::hub_installed()
                 } else {
                     tr::hub_install()
                 }),
             )
-            .disabled(card.ready || s.hub.locked())
+            .w(132.0)
+            .h(36.0)
+            .disabled(installed || s.hub.locked())
             .on_press(move |s: &mut State| {
                 if !s.hub.locked() {
                     s.hub.confirmation = Some(Confirm::Runtime(dependency));
@@ -250,18 +274,20 @@ fn card_view(s: &State, card: &Card) -> El {
             }),
         );
     }
-    panel().key(key).w_full().padding(15.0).gap(8.0).child(
+    panel().key(key).w_full().h(70.0).padding(10.0).child(
         row()
+            .h_full()
             .items_center()
-            .gap(14.0)
+            .gap(12.0)
             .child(
-                el().size(49.0, 49.0)
-                    .radius(11.0)
+                el().size(44.0, 44.0)
+                    .radius(10.0)
                     .fill(c(ACCENT_SOFT))
                     .center()
-                    .child(s.assets.icon(category_icon(&card.category), 25.0, ICON)),
+                    .child(s.assets.icon(category_icon(&card.category), 23.0, ICON)),
             )
             .child(info)
+            .child(metadata)
             .child(controls),
     )
 }
@@ -299,13 +325,38 @@ fn catalog(s: &State) -> El {
                         .on_edit(|s: &mut State| &mut s.hub.search),
                 )
                 .child(
-                    choice(
-                        "hub-installed-only",
-                        s.t(tr::hub_installed_only()),
-                        s.hub.installed_only,
-                        !s.hub.locked(),
-                    )
-                    .on_press(|s: &mut State| s.hub.installed_only = !s.hub.installed_only),
+                    action("hub-installed-only", &s.t(tr::hub_installed_only()))
+                        .role("checkbox")
+                        .checked(s.hub.installed_only)
+                        .h(38.0)
+                        .fill(c(TRANSPARENT))
+                        .border(1.0, c(TRANSPARENT))
+                        .disabled(s.hub.locked())
+                        .child(
+                            el().size(17.0, 17.0)
+                                .radius(4.0)
+                                .center()
+                                .fill(c(if s.hub.installed_only {
+                                    ACCENT
+                                } else {
+                                    CONTROL
+                                }))
+                                .border(
+                                    1.0,
+                                    c(if s.hub.installed_only {
+                                        ACCENT_HOVER
+                                    } else {
+                                        BORDER
+                                    }),
+                                )
+                                .children(
+                                    s.hub
+                                        .installed_only
+                                        .then(|| s.assets.icon("check", 12.0, TEXT)),
+                                ),
+                        )
+                        .child(label(s.t(tr::hub_installed_only()), 12.0, 500.0, TEXT))
+                        .on_press(|s: &mut State| s.hub.installed_only = !s.hub.installed_only),
                 )
                 .child(
                     action("hub-refresh", &s.t(tr::refresh()))
@@ -423,20 +474,32 @@ fn receipt(s: &State, r: &Receipt) -> El {
     }
     content
 }
-fn model_section(s: &State, p: &Package, m: &Model) -> El {
-    let mut models = row().gap(8.0).flex_wrap();
-    for model in &p.models {
-        let id = model.id.clone();
-        models = models.child(
-            choice(
-                &format!("hub-model-{id}"),
-                model.title.clone(),
-                m.id == id,
-                !s.hub.locked(),
-            )
-            .on_press(move |s: &mut State| s.hub.select_model(id.clone())),
-        );
-    }
+fn model_section(s: &State, p: &Package, m: &Model, layer: &mut Vec<El>) -> El {
+    let options = p
+        .models
+        .iter()
+        .map(|model| {
+            let mut option = rune_kit::ComboboxOption::new(&model.id, &model.title);
+            option.detail = language_name(&model.language).into();
+            option
+        })
+        .collect::<Vec<_>>();
+    let models = rune_kit::Combobox::new(
+        "hub-model",
+        &s.hub.model_combo,
+        &options,
+        |s: &mut State| &mut s.hub.model_combo,
+    )
+    .label(s.t(tr::hub_model()))
+    .current(Some(&m.id))
+    .search_placeholder(s.t(tr::hub_search()))
+    .search_label(s.t(tr::hub_search()))
+    .empty_message(s.t(tr::hub_empty_filter()))
+    .width(360.0)
+    .max_height(280.0)
+    .disabled(s.hub.locked())
+    .on_choose(|s: &mut State, id, _| s.hub.select_model(id.into()))
+    .build(&super::super::theme::kit(), layer);
     let mut result = section("hub-model-section", s.t(tr::hub_models()))
         .child(body(s.t(tr::hub_model_hint())).wrap())
         .child(models)
@@ -455,7 +518,9 @@ fn model_section(s: &State, p: &Package, m: &Model) -> El {
                         MUTED
                     },
                 ))
-                .children((!m.language.is_empty()).then(|| badge(&m.language, ICON))),
+                .children(
+                    (!m.language.is_empty()).then(|| badge(language_name(&m.language), ICON)),
+                ),
         );
     for r in &m.receipts {
         result = result.child(divider()).child(receipt(s, r));
@@ -765,20 +830,27 @@ fn inference(s: &State, p: &Package, m: &Model, layer: &mut Vec<El>) -> Option<E
             )
             .child(body(s.t(tr::hub_speaker())))
             .child(
-                rune_kit::Select::new("hub-speaker", &silero_speakers(&m.id))
-                    .appearance(rune_kit::SelectAppearance::Field)
-                    .width(260.0)
-                    .label(s.t(tr::hub_speaker()))
-                    .current(s.hub.voice_speaker.as_deref())
-                    .open(s.hub.speaker_open)
-                    .disabled(s.hub.locked())
-                    .on_toggle(|s: &mut State| s.hub.speaker_open = !s.hub.speaker_open)
-                    .on_close(|s: &mut State| s.hub.speaker_open = false)
-                    .on_choose(|s: &mut State, value: &str, _| {
-                        s.hub.voice_speaker = Some(value.into());
-                        s.hub.speaker_open = false;
-                    })
-                    .build(&super::super::theme::kit(), layer),
+                rune_kit::Combobox::new(
+                    "hub-speaker",
+                    &s.hub.speaker_combo,
+                    &silero_speakers(&m.id)
+                        .into_iter()
+                        .map(|v| rune_kit::ComboboxOption::new(&v, &v))
+                        .collect::<Vec<_>>(),
+                    |s: &mut State| &mut s.hub.speaker_combo,
+                )
+                .width(300.0)
+                .max_height(280.0)
+                .label(s.t(tr::hub_speaker()))
+                .search_placeholder(s.t(tr::hub_search()))
+                .search_label(s.t(tr::hub_search()))
+                .empty_message(s.t(tr::hub_empty_filter()))
+                .current(s.hub.voice_speaker.as_deref())
+                .disabled(s.hub.locked())
+                .on_choose(|s: &mut State, value: &str, _| {
+                    s.hub.voice_speaker = Some(value.into());
+                })
+                .build(&super::super::theme::kit(), layer),
             )
             .child(
                 row()
@@ -814,8 +886,7 @@ fn detail(s: &State, layer: &mut Vec<El>) -> El {
             row()
                 .items_center()
                 .gap(8.0)
-                .child(badge(format!("v{}", p.version), MUTED))
-                .child(badge("Rust", RUST))
+                .child(label(format!("v{}", p.version), 12.0, 400.0, SUBTLE))
                 .child(badge(
                     s.t(if p.verified {
                         tr::hub_worker()
@@ -830,7 +901,7 @@ fn detail(s: &State, layer: &mut Vec<El>) -> El {
         }
         if let Some(m) = s.hub.model() {
             content = content
-                .child(model_section(s, p, m))
+                .child(model_section(s, p, m, layer))
                 .child(execution(s, p))
                 .child(weights(s, p, m));
             if let Some(v) = inference(s, p, m, layer) {

@@ -1,0 +1,327 @@
+//! Settings navigation and typed user intents. Live settings stay owned by the Core.
+use super::{state::State, strings as tr};
+use crate::desktop_common::runtime::Command;
+use neuromita::{
+    ai_runtime::{AiService, voice_set::VoiceSetReference},
+    localization::LocalizedText,
+    settings::{
+        AppSettings, PersistenceState, SettingsArea, SettingsSnapshot, SpeechModelReference,
+        StructuredDisplayMode, TtsBackend, Volume,
+    },
+};
+use rune_kit::ComboboxState;
+use std::sync::Arc;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Tab {
+    #[default]
+    General,
+    Section(SettingsArea),
+}
+impl Tab {
+    pub fn all() -> impl Iterator<Item = Self> {
+        std::iter::once(Self::General).chain(
+            [
+                SettingsArea::Language,
+                SettingsArea::Api,
+                SettingsArea::Characters,
+                SettingsArea::Voice,
+                SettingsArea::Asr,
+                SettingsArea::AiEngine,
+                SettingsArea::Games,
+                SettingsArea::Models,
+                SettingsArea::Images,
+                SettingsArea::Updates,
+                SettingsArea::Datasets,
+            ]
+            .into_iter()
+            .map(Self::Section),
+        )
+    }
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::General => "general",
+            Self::Section(area) => match area {
+                SettingsArea::Language => "language",
+                SettingsArea::Api => "runtime",
+                SettingsArea::Characters => "characters",
+                SettingsArea::Voice => "voice",
+                SettingsArea::Asr => "asr",
+                SettingsArea::AiEngine => "engine",
+                SettingsArea::Games => "home",
+                SettingsArea::Models => "models",
+                SettingsArea::Images => "images",
+                SettingsArea::Updates => "updates",
+                SettingsArea::Datasets => "data",
+            },
+        }
+    }
+    pub fn title(self) -> LocalizedText {
+        match self {
+            Self::General => tr::settings_tab_general(),
+            Self::Section(area) => match area {
+                SettingsArea::Language => tr::settings_tab_language(),
+                SettingsArea::Api => tr::settings_tab_api(),
+                SettingsArea::Characters => tr::settings_tab_characters(),
+                SettingsArea::Voice => tr::settings_tab_voice(),
+                SettingsArea::Asr => tr::settings_tab_asr(),
+                SettingsArea::AiEngine => tr::settings_tab_engine(),
+                SettingsArea::Games => tr::settings_tab_game(),
+                SettingsArea::Models => tr::settings_tab_models(),
+                SettingsArea::Images => tr::settings_tab_images(),
+                SettingsArea::Updates => tr::settings_tab_updates(),
+                SettingsArea::Datasets => tr::settings_tab_data(),
+            },
+        }
+    }
+    pub fn icon(self) -> &'static str {
+        match self {
+            Self::General => "settings",
+            Self::Section(area) => match area {
+                SettingsArea::Language => "globe",
+                SettingsArea::Api => "runtime",
+                SettingsArea::Characters => "extension",
+                SettingsArea::Voice => "tts",
+                SettingsArea::Asr => "asr",
+                SettingsArea::AiEngine => "runtime",
+                SettingsArea::Games => "home",
+                SettingsArea::Models => "rag",
+                SettingsArea::Images => "gallery",
+                SettingsArea::Updates => "refresh",
+                SettingsArea::Datasets => "logs",
+            },
+        }
+    }
+    pub fn visible(self, values: Option<&AppSettings>) -> bool {
+        match self {
+            Self::General => true,
+            Self::Section(area) => values.is_none_or(|v| v.interface.visibility.is_visible(area)),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Edit {
+    Visibility(SettingsArea, bool),
+    HidePrivate(bool),
+    Structured(StructuredDisplayMode),
+    TtsEnabled(bool),
+    Backend(TtsBackend),
+    Preload(bool),
+    LazyInit(bool),
+    VoiceInChat(bool),
+    VoiceInGame(bool),
+    Volume(u8),
+    Model(AiService, SpeechModelReference),
+    VoiceSet(VoiceSetReference),
+    AsrEnabled(bool),
+    InputMode(String),
+    InstantSend(bool),
+    DelayedSend(bool),
+    MergeChat(bool),
+    PauseSpeaking(bool),
+}
+impl Edit {
+    fn candidate(&self, before: &AppSettings) -> Result<AppSettings, String> {
+        let mut v = before.clone();
+        match self {
+            Self::Visibility(area, on) => v.interface.visibility.set_visible(*area, *on),
+            Self::HidePrivate(on) => v.interface.hide_private = *on,
+            Self::Structured(mode) => v.interface.structured_display = *mode,
+            Self::TtsEnabled(on) => v.speech.tts.enabled = *on,
+            Self::Backend(backend) => v.speech.tts.backend = *backend,
+            Self::Preload(on) => v.speech.tts.local_auto_load = *on,
+            Self::LazyInit(on) => v.speech.tts.local_lazy_init = *on,
+            Self::VoiceInChat(on) => v.voice.in_launcher = *on,
+            Self::VoiceInGame(on) => v.voice.in_game = *on,
+            Self::Volume(n) => v.voice.volume = Volume::new(*n).map_err(|e| e.to_string())?,
+            Self::Model(service, model) => v
+                .speech
+                .select_model(*service, Some(model.clone()))
+                .map_err(|e| e.to_string())?,
+            Self::VoiceSet(reference) => v.speech.voice_set = Some(reference.clone()),
+            Self::AsrEnabled(on) => v.speech.asr.enabled = *on,
+            Self::InputMode(mode) => v.speech.asr.input_mode = mode.clone(),
+            Self::InstantSend(on) => v.speech.asr.instant_send = *on,
+            Self::DelayedSend(on) => v.speech.asr.delayed_send = *on,
+            Self::MergeChat(on) => v.speech.asr.merge_chat = *on,
+            Self::PauseSpeaking(on) => v.speech.asr.pause_while_speaking = *on,
+        }
+        v.speech.validate().map_err(|e| e.to_string())?;
+        Ok(v)
+    }
+    fn command(&self, candidate: AppSettings) -> Command {
+        match self {
+            Self::Visibility(area, on) => Command::SectionVisibility(*area, *on),
+            Self::HidePrivate(on) => Command::HidePrivate(*on),
+            Self::Structured(mode) => Command::StructuredDisplay(*mode),
+            Self::TtsEnabled(_) | Self::Backend(_) | Self::Preload(_) | Self::LazyInit(_) => {
+                Command::SaveTts(candidate.speech.tts)
+            }
+            Self::VoiceInChat(on) => Command::VoiceInLauncher(*on),
+            Self::VoiceInGame(on) => Command::VoiceInGame(*on),
+            Self::Volume(n) => Command::Volume(*n),
+            Self::Model(service, reference) => {
+                Command::SelectSpeechModel(*service, reference.clone())
+            }
+            Self::VoiceSet(reference) => Command::SelectVoiceSet(reference.clone()),
+            Self::AsrEnabled(on) => Command::AsrWorkerEnabled(*on),
+            Self::InputMode(_)
+            | Self::InstantSend(_)
+            | Self::DelayedSend(_)
+            | Self::MergeChat(_)
+            | Self::PauseSpeaking(_) => Command::SaveAsr(candidate.speech.asr, None),
+        }
+    }
+    pub fn observed(&self, settings: &AppSettings) -> bool {
+        self.candidate(settings).is_ok_and(|v| v == *settings)
+    }
+}
+
+#[derive(Default)]
+pub struct SettingsUi {
+    pub tab: Tab,
+    pub tts_combo: ComboboxState,
+    pub asr_combo: ComboboxState,
+    pub voice_set_combo: ComboboxState,
+    pub pending: Option<Edit>,
+    pub volume_draft: Option<u8>,
+}
+impl SettingsUi {
+    pub fn navigate(&mut self, tab: Tab) {
+        self.tab = tab;
+        self.tts_combo.close();
+        self.asr_combo.close();
+        self.voice_set_combo.close();
+        self.volume_draft = None;
+    }
+    pub fn observe(&mut self, values: &AppSettings) {
+        if self.pending.as_ref().is_some_and(|e| e.observed(values)) {
+            self.pending = None;
+            self.volume_draft = None;
+        }
+        if !self.tab.visible(Some(values)) {
+            self.navigate(Tab::General);
+        }
+    }
+    pub fn failed(&mut self) {
+        self.pending = None;
+        self.volume_draft = None;
+    }
+}
+impl State {
+    pub fn edit_settings(&mut self, edit: Edit) {
+        if self.settings_ui.pending.is_some() || self.pending_language.is_some() || self.hub.busy()
+        {
+            return;
+        }
+        let Some(snapshot) = self.settings.as_ref() else {
+            return;
+        };
+        let values = match edit.candidate(&snapshot.values) {
+            Ok(v) if v != snapshot.values => v,
+            Ok(_) => {
+                self.settings_ui.volume_draft = None;
+                return;
+            }
+            Err(e) => {
+                self.error = Some(e);
+                self.settings_ui.failed();
+                return;
+            }
+        };
+        if self.preview {
+            let revision = snapshot.revision + 1;
+            self.settings_ui.observe(&values);
+            self.settings_ui.volume_draft = None;
+            self.settings = Some(Arc::new(SettingsSnapshot {
+                closed: false,
+                revision,
+                values,
+                persisted_revision: Some(revision),
+                persistence: PersistenceState::Saved(revision),
+            }));
+            return;
+        }
+        if self.dispatch(edit.command(values)) {
+            self.settings_ui.pending = Some(edit);
+        } else {
+            self.settings_ui.failed();
+        }
+    }
+}
+
+pub fn fixture() -> Arc<SettingsSnapshot> {
+    let mut values = AppSettings::initial_profile();
+    values.speech.tts.enabled = true;
+    values.speech.tts.backend = TtsBackend::Local;
+    values
+        .speech
+        .select_model(
+            AiService::Tts,
+            Some(SpeechModelReference::rust("f5_tts_ru", "b".repeat(64))),
+        )
+        .unwrap();
+    values
+        .speech
+        .select_model(
+            AiService::Asr,
+            Some(SpeechModelReference::rust(
+                "whisper_large_v3_turbo",
+                "b".repeat(64),
+            )),
+        )
+        .unwrap();
+    values.speech.voice_set = Some(VoiceSetReference {
+        id: "ru-voice-set".into(),
+        revision: "c".repeat(64),
+    });
+    values.voice.in_launcher = true;
+    Arc::new(SettingsSnapshot {
+        closed: false,
+        revision: 1,
+        values,
+        persisted_revision: Some(1),
+        persistence: PersistenceState::Saved(1),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn edits_preserve_other_settings_and_wait_for_observation() {
+        let initial = fixture();
+        let edit = Edit::Preload(true);
+        assert!(!edit.observed(&initial.values));
+        let next = edit.candidate(&initial.values).unwrap();
+        assert!(edit.observed(&next));
+        assert_eq!(next.speech.tts_model, initial.values.speech.tts_model);
+        assert_eq!(next.voice, initial.values.voice);
+        let mut ui = SettingsUi {
+            pending: Some(edit),
+            ..Default::default()
+        };
+        ui.observe(&initial.values);
+        assert!(ui.pending.is_some());
+        ui.observe(&next);
+        assert!(ui.pending.is_none());
+    }
+    #[test]
+    fn hiding_a_section_returns_to_general() {
+        let mut ui = SettingsUi {
+            tab: Tab::Section(SettingsArea::Voice),
+            ..Default::default()
+        };
+        let next = Edit::Visibility(SettingsArea::Voice, false)
+            .candidate(&fixture().values)
+            .unwrap();
+        ui.observe(&next);
+        assert_eq!(ui.tab, Tab::General);
+    }
+    #[test]
+    fn asr_cannot_be_enabled_without_a_selected_model() {
+        let empty = AppSettings::initial_profile();
+        assert!(Edit::AsrEnabled(true).candidate(&empty).is_err());
+    }
+}

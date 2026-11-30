@@ -273,7 +273,8 @@ pub struct Hub {
     pub error: Option<String>,
     pub notice: Option<neuromita::localization::LocalizedText>,
     pub show_files: bool,
-    pub speaker_open: bool,
+    pub model_combo: rune_kit::ComboboxState,
+    pub speaker_combo: rune_kit::ComboboxState,
     pub review: Option<(WorkerModelRequest, u64)>,
     pub paths: BTreeMap<String, PathBuf>,
     pub parameters: BTreeMap<InferenceParameter, TextEdit>,
@@ -302,7 +303,8 @@ impl Hub {
             error: None,
             notice: None,
             show_files: false,
-            speaker_open: false,
+            model_combo: Default::default(),
+            speaker_combo: Default::default(),
             review: None,
             paths: BTreeMap::new(),
             parameters: BTreeMap::new(),
@@ -385,9 +387,10 @@ impl Hub {
     }
     fn reset_draft(&mut self, model: Option<String>) {
         self.model = model;
+        self.model_combo.close();
         self.review = None;
         self.show_files = false;
-        self.speaker_open = false;
+        self.speaker_combo.close();
         self.paths.clear();
         self.parameters.clear();
         let Some(p) = self.package() else {
@@ -510,7 +513,7 @@ impl Hub {
     }
     fn reset_voice_character(&mut self, character: CharacterId) {
         self.voice_character = character;
-        self.speaker_open = false;
+        self.speaker_combo.close();
         if let Some(m) = self.model() {
             let v = m.inference.voice(&m.id, character);
             self.voice_speaker = Some(v.speaker);

@@ -101,6 +101,7 @@ pub struct State {
     pub connection: Connection,
     pub releases: Arc<ReleasesSnapshot>,
     pub settings: Option<Arc<SettingsSnapshot>>,
+    pub settings_ui: super::settings_state::SettingsUi,
     pub inventory: Option<Box<IndexedCatalog>>,
     pub hub: super::hub_state::Hub,
     pub runtime_status: RuntimeSnapshot,
@@ -229,6 +230,7 @@ impl State {
             connection: Connection::Connecting,
             releases: Arc::default(),
             settings: None,
+            settings_ui: Default::default(),
             inventory: None,
             hub: super::hub_state::Hub::new(),
             runtime_status: RuntimeSnapshot::default(),
@@ -271,6 +273,7 @@ impl State {
         state.handle = Some(handle);
         if state.preview {
             state.hub = super::hub_fixture::fixture();
+            state.settings = Some(super::settings_state::fixture());
             state.launcher = Some(LauncherUpdate {
                 state: OwnedProcessState::Idle,
                 installed: true,
@@ -359,6 +362,7 @@ impl State {
     pub fn change_language(&mut self, locale: LocaleId) {
         if self.locale == locale
             || self.pending_language.is_some()
+            || self.settings_ui.pending.is_some()
             || !self.catalog.contains_locale(&locale)
         {
             return;
@@ -463,7 +467,10 @@ impl State {
                     self.connection = Connection::Stopped;
                 }
             }
-            UiUpdate::Failed(e) => self.connection = Connection::Failed(e),
+            UiUpdate::Failed(e) => {
+                self.settings_ui.failed();
+                self.connection = Connection::Failed(e);
+            }
             UiUpdate::Error(e) => self.error = Some(e),
             UiUpdate::LanguageError(e) => {
                 self.error = Some(e);
@@ -489,6 +496,7 @@ impl State {
                 }) {
                     return false;
                 }
+                self.settings_ui.observe(&v.values);
                 self.settings = Some(v);
             }
             UiUpdate::Releases(v) => {
@@ -507,6 +515,7 @@ impl State {
             }
             UiUpdate::HubSpeech(selector, result) => {
                 if let Err(e) = &result {
+                    self.settings_ui.failed();
                     self.error = Some(e.clone());
                 }
                 self.hub.speech_result(&selector, result);
@@ -524,6 +533,7 @@ impl State {
                 }
             }
             UiUpdate::AdminError(e) => {
+                self.settings_ui.failed();
                 if self.hub.pending == Some(super::hub_state::Pending::RvcSelection) {
                     self.hub.pending = None;
                     self.hub.error = Some(e.clone());

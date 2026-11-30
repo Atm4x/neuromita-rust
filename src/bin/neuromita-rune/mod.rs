@@ -4,6 +4,7 @@ mod hub_fixture;
 mod hub_state;
 mod options;
 mod pages;
+mod settings_state;
 mod state;
 mod strings;
 mod theme;
@@ -67,6 +68,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut spec = AppSpec::new("NeuroMita", (1440.0, 900.0), State::fixture, view);
     spec.min_size = Some((1120.0, 680.0));
+    spec.families = (
+        "Segoe UI Variable, Segoe UI, Arial, Arimo, Liberation Sans, Inter",
+        "ui-monospace",
+    );
     // Scenes are only enabled in explicit preview mode, never in the real profile.
     if options.preview {
         spec.scenes = &[

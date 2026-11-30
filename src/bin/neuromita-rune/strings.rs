@@ -739,3 +739,275 @@ pub fn hub_discard() -> LocalizedText {
         "Отменить несохранённые изменения и вернуться в каталог?",
     )
 }
+
+pub fn hub_desc_f5() -> LocalizedText {
+    i18n("rune.hub.desc-f5", "Клонирование голоса по короткой записи")
+}
+
+pub fn hub_desc_fish() -> LocalizedText {
+    i18n("rune.hub.desc-fish", "Клонирование по записи и расшифровке")
+}
+
+pub fn hub_desc_omni() -> LocalizedText {
+    i18n("rune.hub.desc-omni", "Многоязычное клонирование тембра")
+}
+
+pub fn hub_desc_silero() -> LocalizedText {
+    i18n(
+        "rune.hub.desc-silero",
+        "Встроенные голоса · преобразование RVC",
+    )
+}
+
+pub fn hub_desc_gigaam() -> LocalizedText {
+    i18n("rune.hub.desc-gigaam", "Русская речь · декодеры CTC и RNNT")
+}
+
+pub fn hub_desc_whisper() -> LocalizedText {
+    i18n(
+        "rune.hub.desc-whisper",
+        "Многоязычное распознавание Large v3",
+    )
+}
+
+pub fn hub_desc_semantic() -> LocalizedText {
+    i18n(
+        "rune.hub.desc-semantic",
+        "Векторный поиск и переранжирование",
+    )
+}
+
+pub fn hub_desc_beat() -> LocalizedText {
+    i18n("rune.hub.desc-beat", "Удары и первые доли тактов")
+}
+
+pub fn hub_desc_rvc() -> LocalizedText {
+    i18n("rune.hub.desc-rvc", "Перенос тембра на голос персонажа")
+}
+
+pub fn settings_tab_general() -> LocalizedText {
+    i18n("rune.settings.tab-general", "Общие")
+}
+
+pub fn settings_tab_language() -> LocalizedText {
+    i18n("rune.settings.tab-language", "Язык")
+}
+
+pub fn settings_tab_api() -> LocalizedText {
+    i18n("rune.settings.tab-api", "API")
+}
+
+pub fn settings_tab_characters() -> LocalizedText {
+    i18n("rune.settings.tab-characters", "Персонажи")
+}
+
+pub fn settings_tab_voice() -> LocalizedText {
+    i18n("rune.settings.tab-voice", "Озвучка")
+}
+
+pub fn settings_tab_asr() -> LocalizedText {
+    i18n("rune.settings.tab-asr", "ASR")
+}
+
+pub fn settings_tab_engine() -> LocalizedText {
+    i18n("rune.settings.tab-engine", "ИИ-движок")
+}
+
+pub fn settings_tab_game() -> LocalizedText {
+    i18n("rune.settings.tab-game", "Игра")
+}
+
+pub fn settings_tab_models() -> LocalizedText {
+    i18n("rune.settings.tab-models", "Модели")
+}
+
+pub fn settings_tab_images() -> LocalizedText {
+    i18n("rune.settings.tab-images", "Изображения")
+}
+
+pub fn settings_tab_updates() -> LocalizedText {
+    i18n("rune.settings.tab-updates", "Обновления")
+}
+
+pub fn settings_tab_data() -> LocalizedText {
+    i18n("rune.settings.tab-data", "Сбор данных")
+}
+
+pub fn settings_privacy() -> LocalizedText {
+    i18n("rune.settings.privacy", "Приватность и чат")
+}
+
+pub fn settings_hide_private() -> LocalizedText {
+    i18n("rune.settings.hide-private", "Скрывать приватные данные")
+}
+
+pub fn settings_structured() -> LocalizedText {
+    i18n("rune.settings.structured", "Структурированные сообщения")
+}
+
+pub fn settings_brief() -> LocalizedText {
+    i18n("rune.settings.brief", "Кратко")
+}
+
+pub fn settings_visibility() -> LocalizedText {
+    i18n("rune.settings.visibility", "Видимость разделов")
+}
+
+pub fn settings_visibility_hint() -> LocalizedText {
+    i18n(
+        "rune.settings.visibility-hint",
+        "Выберите разделы, которые нужны в настройках.",
+    )
+}
+
+pub fn settings_local_engine() -> LocalizedText {
+    i18n("rune.settings.local-engine", "Локальный движок озвучки")
+}
+
+pub fn settings_local_model() -> LocalizedText {
+    i18n("rune.settings.local-model", "Локальная модель")
+}
+
+pub fn settings_voice_set() -> LocalizedText {
+    i18n("rune.settings.voice-set", "Набор озвучки персонажей")
+}
+
+pub fn settings_preload() -> LocalizedText {
+    i18n("rune.settings.preload", "Автозагрузка модели")
+}
+
+pub fn settings_lazy() -> LocalizedText {
+    i18n("rune.settings.lazy", "Инициализировать при запросе")
+}
+
+pub fn settings_output() -> LocalizedText {
+    i18n("rune.settings.output", "Вывод и громкость")
+}
+
+pub fn settings_volume() -> LocalizedText {
+    i18n("rune.settings.volume", "Громкость озвучки")
+}
+
+pub fn settings_game_voice() -> LocalizedText {
+    i18n("rune.settings.game-voice", "Озвучивать в игре")
+}
+
+pub fn settings_runtime() -> LocalizedText {
+    i18n("rune.settings.runtime", "Состояние модели")
+}
+
+pub fn settings_stopped() -> LocalizedText {
+    i18n("rune.settings.stopped", "Воркер остановлен")
+}
+
+pub fn settings_starting() -> LocalizedText {
+    i18n("rune.settings.starting", "Запуск воркера…")
+}
+
+pub fn settings_worker_running() -> LocalizedText {
+    i18n("rune.settings.worker-running", "Воркер запущен")
+}
+
+pub fn settings_ready() -> LocalizedText {
+    i18n("rune.settings.ready", "Модель готова")
+}
+
+pub fn settings_initialize() -> LocalizedText {
+    i18n("rune.settings.initialize", "Инициализировать")
+}
+
+pub fn settings_restart() -> LocalizedText {
+    i18n("rune.settings.restart", "Перезапустить")
+}
+
+pub fn settings_local() -> LocalizedText {
+    i18n("rune.settings.local", "Локальная")
+}
+
+pub fn settings_no_model() -> LocalizedText {
+    i18n(
+        "rune.settings.no-model",
+        "Нет доступных установленных моделей",
+    )
+}
+
+pub fn settings_no_voice_set() -> LocalizedText {
+    i18n(
+        "rune.settings.no-voice-set",
+        "Нет установленных наборов озвучки",
+    )
+}
+
+pub fn settings_open_hub() -> LocalizedText {
+    i18n("rune.settings.open-hub", "Настройки моделей в AI Hub")
+}
+
+pub fn settings_asr_title() -> LocalizedText {
+    i18n("rune.settings.asr-title", "Распознавание речи")
+}
+
+pub fn settings_asr_enabled() -> LocalizedText {
+    i18n("rune.settings.asr-enabled", "Использовать распознавание")
+}
+
+pub fn settings_input_mode() -> LocalizedText {
+    i18n("rune.settings.input-mode", "Режим ввода")
+}
+
+pub fn settings_radio() -> LocalizedText {
+    i18n("rune.settings.radio", "Рация")
+}
+
+pub fn settings_continuous() -> LocalizedText {
+    i18n("rune.settings.continuous", "Непрерывный")
+}
+
+pub fn settings_push_to_talk() -> LocalizedText {
+    i18n("rune.settings.push-to-talk", "По удержанию")
+}
+
+pub fn settings_instant() -> LocalizedText {
+    i18n("rune.settings.instant", "Отправлять сразу")
+}
+
+pub fn settings_delayed() -> LocalizedText {
+    i18n("rune.settings.delayed", "Отправлять с задержкой")
+}
+
+pub fn settings_merge() -> LocalizedText {
+    i18n("rune.settings.merge", "Объединять с текстом чата")
+}
+
+pub fn settings_pause() -> LocalizedText {
+    i18n("rune.settings.pause", "Пауза во время озвучки")
+}
+
+pub fn settings_saved() -> LocalizedText {
+    i18n("rune.settings.saved", "Настройки сохранены")
+}
+
+pub fn settings_waiting() -> LocalizedText {
+    i18n("rune.settings.waiting", "Ожидание настроек Core…")
+}
+
+pub fn settings_not_migrated() -> LocalizedText {
+    i18n(
+        "rune.settings.not-migrated",
+        "Этот раздел пока не перенесён в Rune.",
+    )
+}
+
+pub fn settings_backend_partial() -> LocalizedText {
+    i18n(
+        "rune.settings.backend-partial",
+        "Параметры этого способа озвучки ещё не перенесены.",
+    )
+}
+
+pub fn settings_failed() -> LocalizedText {
+    i18n("rune.settings.failed", "Ошибка сохранения")
+}
+
+pub fn settings_json() -> LocalizedText {
+    i18n("rune.settings.json", "JSON")
+}

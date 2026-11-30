@@ -2792,5 +2792,253 @@
   "rune.hub.discard": {
     "source": "Отменить несохранённые изменения и вернуться в каталог?",
     "translation": "Discard unsaved changes and return to the catalog?"
+  },
+  "rune.hub.desc-f5": {
+    "source": "Клонирование голоса по короткой записи",
+    "translation": "Voice cloning from a short recording"
+  },
+  "rune.hub.desc-fish": {
+    "source": "Клонирование по записи и расшифровке",
+    "translation": "Voice cloning from audio and its transcript"
+  },
+  "rune.hub.desc-omni": {
+    "source": "Многоязычное клонирование тембра",
+    "translation": "Multilingual voice cloning"
+  },
+  "rune.hub.desc-silero": {
+    "source": "Встроенные голоса · преобразование RVC",
+    "translation": "Built-in voices · RVC conversion"
+  },
+  "rune.hub.desc-gigaam": {
+    "source": "Русская речь · декодеры CTC и RNNT",
+    "translation": "Russian speech · CTC and RNNT decoders"
+  },
+  "rune.hub.desc-whisper": {
+    "source": "Многоязычное распознавание Large v3",
+    "translation": "Multilingual Large v3 recognition"
+  },
+  "rune.hub.desc-semantic": {
+    "source": "Векторный поиск и переранжирование",
+    "translation": "Vector search and reranking"
+  },
+  "rune.hub.desc-beat": {
+    "source": "Удары и первые доли тактов",
+    "translation": "Beat and downbeat detection"
+  },
+  "rune.hub.desc-rvc": {
+    "source": "Перенос тембра на голос персонажа",
+    "translation": "Character voice timbre conversion"
+  },
+  "rune.settings.tab-general": {
+    "source": "Общие",
+    "translation": "General"
+  },
+  "rune.settings.tab-language": {
+    "source": "Язык",
+    "translation": "Language"
+  },
+  "rune.settings.tab-api": {
+    "source": "API",
+    "translation": "API"
+  },
+  "rune.settings.tab-characters": {
+    "source": "Персонажи",
+    "translation": "Characters"
+  },
+  "rune.settings.tab-voice": {
+    "source": "Озвучка",
+    "translation": "Voice"
+  },
+  "rune.settings.tab-asr": {
+    "source": "ASR",
+    "translation": "ASR"
+  },
+  "rune.settings.tab-engine": {
+    "source": "ИИ-движок",
+    "translation": "AI engine"
+  },
+  "rune.settings.tab-game": {
+    "source": "Игра",
+    "translation": "Game"
+  },
+  "rune.settings.tab-models": {
+    "source": "Модели",
+    "translation": "Models"
+  },
+  "rune.settings.tab-images": {
+    "source": "Изображения",
+    "translation": "Images"
+  },
+  "rune.settings.tab-updates": {
+    "source": "Обновления",
+    "translation": "Updates"
+  },
+  "rune.settings.tab-data": {
+    "source": "Сбор данных",
+    "translation": "Data"
+  },
+  "rune.settings.privacy": {
+    "source": "Приватность и чат",
+    "translation": "Privacy and chat"
+  },
+  "rune.settings.hide-private": {
+    "source": "Скрывать приватные данные",
+    "translation": "Hide private data"
+  },
+  "rune.settings.structured": {
+    "source": "Структурированные сообщения",
+    "translation": "Structured messages"
+  },
+  "rune.settings.brief": {
+    "source": "Кратко",
+    "translation": "Brief"
+  },
+  "rune.settings.visibility": {
+    "source": "Видимость разделов",
+    "translation": "Section visibility"
+  },
+  "rune.settings.visibility-hint": {
+    "source": "Выберите разделы, которые нужны в настройках.",
+    "translation": "Choose which sections appear in Settings."
+  },
+  "rune.settings.local-engine": {
+    "source": "Локальный движок озвучки",
+    "translation": "Local speech engine"
+  },
+  "rune.settings.local-model": {
+    "source": "Локальная модель",
+    "translation": "Local model"
+  },
+  "rune.settings.voice-set": {
+    "source": "Набор озвучки персонажей",
+    "translation": "Character voice set"
+  },
+  "rune.settings.preload": {
+    "source": "Автозагрузка модели",
+    "translation": "Preload model"
+  },
+  "rune.settings.lazy": {
+    "source": "Инициализировать при запросе",
+    "translation": "Initialize on demand"
+  },
+  "rune.settings.output": {
+    "source": "Вывод и громкость",
+    "translation": "Output and volume"
+  },
+  "rune.settings.volume": {
+    "source": "Громкость озвучки",
+    "translation": "Speech volume"
+  },
+  "rune.settings.game-voice": {
+    "source": "Озвучивать в игре",
+    "translation": "Speak in game"
+  },
+  "rune.settings.runtime": {
+    "source": "Состояние модели",
+    "translation": "Model status"
+  },
+  "rune.settings.stopped": {
+    "source": "Воркер остановлен",
+    "translation": "Worker stopped"
+  },
+  "rune.settings.starting": {
+    "source": "Запуск воркера…",
+    "translation": "Starting worker…"
+  },
+  "rune.settings.worker-running": {
+    "source": "Воркер запущен",
+    "translation": "Worker running"
+  },
+  "rune.settings.ready": {
+    "source": "Модель готова",
+    "translation": "Model ready"
+  },
+  "rune.settings.initialize": {
+    "source": "Инициализировать",
+    "translation": "Initialize"
+  },
+  "rune.settings.restart": {
+    "source": "Перезапустить",
+    "translation": "Restart"
+  },
+  "rune.settings.local": {
+    "source": "Локальная",
+    "translation": "Local"
+  },
+  "rune.settings.no-model": {
+    "source": "Нет доступных установленных моделей",
+    "translation": "No selectable installed models"
+  },
+  "rune.settings.no-voice-set": {
+    "source": "Нет установленных наборов озвучки",
+    "translation": "No installed voice sets"
+  },
+  "rune.settings.open-hub": {
+    "source": "Настройки моделей в AI Hub",
+    "translation": "Configure models in AI Hub"
+  },
+  "rune.settings.asr-title": {
+    "source": "Распознавание речи",
+    "translation": "Speech recognition"
+  },
+  "rune.settings.asr-enabled": {
+    "source": "Использовать распознавание",
+    "translation": "Enable speech recognition"
+  },
+  "rune.settings.input-mode": {
+    "source": "Режим ввода",
+    "translation": "Input mode"
+  },
+  "rune.settings.radio": {
+    "source": "Рация",
+    "translation": "Radio"
+  },
+  "rune.settings.continuous": {
+    "source": "Непрерывный",
+    "translation": "Continuous"
+  },
+  "rune.settings.push-to-talk": {
+    "source": "По удержанию",
+    "translation": "Push to talk"
+  },
+  "rune.settings.instant": {
+    "source": "Отправлять сразу",
+    "translation": "Send immediately"
+  },
+  "rune.settings.delayed": {
+    "source": "Отправлять с задержкой",
+    "translation": "Send after delay"
+  },
+  "rune.settings.merge": {
+    "source": "Объединять с текстом чата",
+    "translation": "Merge with chat text"
+  },
+  "rune.settings.pause": {
+    "source": "Пауза во время озвучки",
+    "translation": "Pause during playback"
+  },
+  "rune.settings.saved": {
+    "source": "Настройки сохранены",
+    "translation": "Settings saved"
+  },
+  "rune.settings.waiting": {
+    "source": "Ожидание настроек Core…",
+    "translation": "Waiting for Core settings…"
+  },
+  "rune.settings.not-migrated": {
+    "source": "Этот раздел пока не перенесён в Rune.",
+    "translation": "This section has not yet been migrated to Rune."
+  },
+  "rune.settings.backend-partial": {
+    "source": "Параметры этого способа озвучки ещё не перенесены.",
+    "translation": "Configuration for this speech backend has not yet been migrated."
+  },
+  "rune.settings.failed": {
+    "source": "Ошибка сохранения",
+    "translation": "Save failed"
+  },
+  "rune.settings.json": {
+    "source": "JSON",
+    "translation": "JSON"
   }
 }
