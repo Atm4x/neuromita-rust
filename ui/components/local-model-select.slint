@@ -41,10 +41,11 @@ export component LocalModelSelect inherits Rectangle {
     border-color: SettingsTheme.field-border; border-width: 1px; border-radius: 9px;
     HorizontalLayout {
         padding-left: 11px; padding-right: 10px; spacing: 8px;
-        SettingsText { text: root.selected == "" ? root.placeholder : root.selected; min-width: 0px; horizontal-stretch: 1; color: root.selected == "" ? SettingsTheme.muted : SettingsTheme.text; overflow: elide; }
+        SettingsText { text: root.selected == "" ? root.placeholder : root.selected; min-width: 0px; horizontal-stretch: 0; color: root.selected == "" ? SettingsTheme.muted : SettingsTheme.text; overflow: elide; }
         if root.selected-badge != "": VerticalLayout { alignment: center;
             ChoiceBadge { caption: root.selected-badge; }
         }
+        Rectangle { horizontal-stretch: 1; }
         VerticalLayout { width: 14px; alignment: center;
             Icon { source: Icons.chevron-down; width: 12px; height: 10px; colorize: root.available ? SettingsTheme.accent : SettingsTheme.muted; }
         }
@@ -65,10 +66,11 @@ export component LocalModelSelect inherits Rectangle {
                         background: self.hovered || self.selected ? SettingsTheme.button-hover : SettingsTheme.popup;
                         HorizontalLayout {
                             padding-left: 10px; padding-right: 10px; spacing: 8px;
-                            SettingsText { text: choice.label; color: choice.disabled ? SettingsTheme.muted : SettingsTheme.text; overflow: elide; min-width: 0px; horizontal-stretch: 1; }
+                            SettingsText { text: choice.label; color: choice.disabled ? SettingsTheme.muted : SettingsTheme.text; overflow: elide; min-width: 0px; horizontal-stretch: 0; }
                             if choice.badge != "": VerticalLayout { alignment: center;
                                 ChoiceBadge { caption: choice.badge; }
                             }
+                            Rectangle { horizontal-stretch: 1; }
                         }
                         activated => { choices-popup.close(); root.chosen(choice); root.chosen-index(index); }
                     }
