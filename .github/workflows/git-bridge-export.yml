@@ -1,0 +1,35 @@
+name: Git Bridge Export
+on:
+  push:
+    branches:
+      - codex/native-ai-hub-cutover-20261129
+    paths:
+      - .github/workflows/git-bridge-export.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.sha }}
+      - name: Export branch history
+        shell: bash
+        run: |
+          set -euo pipefail
+          git update-ref "refs/heads/$GITHUB_REF_NAME" "$GITHUB_SHA"
+          git bundle create repository.bundle "refs/heads/$GITHUB_REF_NAME"
+          git bundle verify repository.bundle
+          git bundle list-heads repository.bundle
+          sha256sum repository.bundle > repository.bundle.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: git-bridge-native-ai-hub-cutover
+          path: |
+            repository.bundle
+            repository.bundle.sha256
+          retention-days: 3
+          compression-level: 0
