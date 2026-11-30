@@ -29,6 +29,7 @@ required-features = ["gui"]
 
 [features]
 default = ["sqlite-system", "gui", "mcp"]
+rune-ui = ["dep:rune", "dep:rune-kit"]
 sqlite-system = ["dep:rusqlite"]
 gui = ["dep:slint", "dep:slint-build", "mcp"]
 mcp = ["dep:rmcp", "dep:hyper", "dep:hyper-util", "dep:tower-service", "dep:http-body-util", "dep:bytes"]
@@ -64,6 +65,9 @@ slint = { version = "=1.18.1", optional = true, default-features = false, featur
 earshot = "1.2.2"
 cpal = "0.17"
 
+rune = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91", optional = true, features = ["tooling", "native-file-dialog"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91", optional = true }
+
 [build-dependencies]
 slint-build = { version = "=1.18.1", optional = true }
 serde = { version = "1", features = ["derive"] }
@@ -72,3 +76,13 @@ thiserror = "2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging", "Win32_UI_Controls_Dialogs", "Win32_UI_Shell", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi", "Win32_System_JobObjects", "Win32_System_RemoteDesktop", "Win32_Security", "Wdk_Graphics_Direct3D"] }
+
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91" }

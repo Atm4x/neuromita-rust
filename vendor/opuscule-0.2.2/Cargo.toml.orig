@@ -1,0 +1,84 @@
+[package]
+name = "opuscule"
+version = "0.2.2"
+edition = "2024"
+authors = ["Jojo <jo@jo.zone>"]
+description = "A pure-Rust, memory-safe, no_std-capable Opus audio decoder."
+repository = "https://github.com/bryal/opuscule"
+license = "MPL-2.0"
+readme = "README.md"
+keywords = ["opus", "audio", "decoder", "codec", "no_std"]
+categories = ["multimedia::audio", "no-std::no-alloc"]
+# Dev/test assets that shouldn't ship to crates.io: the ~60 MiB RFC reference
+# vectors and their runner, the RFC text, and repo-only scaffolding.
+exclude = [
+    "opus_testvectors/",
+    "doc/",
+    ".githooks/",
+    "AGENTS.md",
+    "tests/run_vectors.sh",
+    "tests/quality_baseline.txt",
+]
+
+[[bench]]
+name = "decode"
+harness = false
+
+[[bin]]
+name = "opus_compare"
+
+[[bin]]
+name = "opus_demo"
+
+# The `release` build we want to measure, plus the debug info a sampling profiler needs.
+[profile.profiling]
+inherits = "release"
+debug = "limited"
+
+[lints.clippy]
+# Exceptions: lints we find tend to make this codebase worse, not better.
+len_zero = "allow"
+len_without_is_empty = "allow"
+too-many-arguments = "allow"
+bool_assert_comparison = "allow"
+assign_op_pattern = "allow"
+unit_arg = "allow"
+
+# Promoted to errors: a bare panic-on-failure or unchecked index hides *why*
+# it can't fail and gives no context if it ever does.
+expect_used = "deny"
+undocumented_unsafe_blocks = "deny"
+indexing_slicing = "deny"
+unwrap_used = "deny"
+
+[features]
+default = ["std"]
+# Use the standard library (and its system math for the float build). Turn off
+# (`--no-default-features`) for a no_std build; then either `fixed-point`
+# (integer kernels, no math dep) or `libm` (pure-Rust float math) is required.
+std = []
+# Fixed-point decoder: integer kernels only, no float math - no_std for free.
+fixed-point = []
+# Pure-Rust float math via the `libm` crate, for a no_std floating-point build.
+libm = ["dep:libm"]
+
+[dependencies]
+libm = { version = "0.2", optional = true }
+
+[dev-dependencies]
+# Test targets link `std` regardless (the test harness needs it), so build the
+# crate with `std` for them. This keeps `--all-targets` honest under a no_std
+# feature set (e.g. `--no-default-features --features libm`): without it the lib
+# is compiled with std present but the `std` feature off, spuriously flagging
+# `arch::FloatMath` as unused. Real *library* no_std builds don't pull
+# dev-dependencies, so they stay genuinely no_std.
+opuscule = { path = ".", features = ["std"] }
+# For `benches/decode.rs`, which times decoding the reference vectors.
+criterion = "0.8"
+# For the `play` example only (OGG demux + audio output). Dev-dependencies
+# never reach library consumers. rodio defaults pull in format decoders we
+# don't need (we feed it raw PCM), so take just the playback path.
+ogg = "0.9"
+# default features include format decoders (flac/vorbis/mp3/symphonia/...) we
+# don't use - we feed raw PCM - so take just the playback path.
+rodio = { version = "0.22", default-features = false, features = ["playback"] }
