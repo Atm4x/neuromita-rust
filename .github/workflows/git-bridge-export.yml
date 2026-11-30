@@ -33,3 +33,5 @@ jobs:
             repository.bundle.sha256
           retention-days: 3
           compression-level: 0
+
+# Re-export merged user changes (1cebf90).
