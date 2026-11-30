@@ -1,0 +1,69 @@
+{
+  "schema_version": 1,
+  "package_id": "beat-this",
+  "package_version": "1.0.1",
+  "source_revision": "d74153c6808411493e9bd4982737bc0333d44c8d",
+  "os": "windows",
+  "arch": "x86_64",
+  "execution_variant": "burn_flex_cpu_fp32",
+  "worker_protocol": 1,
+  "beats_contract_version": 1,
+  "executable": {
+    "path": "model/beat-this-rs.exe",
+    "size_bytes": 13532672,
+    "sha256": "970d8a58fdf42ad935d361b65d4f990c24a860261860738403b158fb1e2205d0"
+  },
+  "runtime_files": [
+    {
+      "path": "runtime/soxr/0.1.3/soxr.dll",
+      "size_bytes": 221696,
+      "sha256": "d94cf1943bf994cdc19e4ad52ebb7f56db7c86fe2873897108d7a7fe44496c33"
+    }
+  ],
+  "models": [
+    "Beat This! worker lifecycle, rejected inputs and two inferences passed",
+    {
+      "model_id": "beat_this_small1",
+      "display_name": "Beat This! Small1",
+      "arguments": [
+        "--model-id",
+        "beat_this_small1"
+      ],
+      "artifact_arguments": [
+        "--checkpoint"
+      ],
+      "weights": {
+        "url": "https://cloud.cp.jku.at/public.php/dav/files/7ik4RrBKTS273gp/small1.ckpt",
+        "argument": "--checkpoint",
+        "role": "checkpoint",
+        "file": {
+          "path": "small1.ckpt",
+          "size_bytes": 8451101,
+          "sha256": "edb4830efe6b93aed7266be5d7853242bada0b482614891c00e1ddc103f85360"
+        }
+      }
+    },
+    "Beat This! worker lifecycle, rejected inputs and two inferences passed",
+    {
+      "model_id": "beat_this_final1",
+      "display_name": "Beat This! Final1",
+      "arguments": [
+        "--model-id",
+        "beat_this_final1"
+      ],
+      "artifact_arguments": [
+        "--checkpoint"
+      ],
+      "weights": {
+        "url": "https://cloud.cp.jku.at/public.php/dav/files/7ik4RrBKTS273gp/final1.ckpt",
+        "argument": "--checkpoint",
+        "role": "checkpoint",
+        "file": {
+          "path": "final1.ckpt",
+          "size_bytes": 81058141,
+          "sha256": "365b553f43750717c907f32fbc42910f3b264d616654583df6e44472c93ead80"
+        }
+      }
+    }
+  ]
+}

@@ -19,7 +19,7 @@ use crate::{
     },
     settings::{
         AppSettings, InstalledWorkerReference, NativeKnowledgeSelection, NativeKnowledgeSettings,
-        NativeWorkerSettings, SettingsOwner, TensorRtSettings, WorkerExecutionPreference,
+        NativeWorkerSettings, SettingsOwner, WorkerExecutionPreference,
     },
 };
 
@@ -49,7 +49,7 @@ use super::{
         self, IndexedWorkerModel, IndexedWorkerSession, PackageMetadata, SavedWorkerExecution,
         WorkerPackage, WorkerPackagePlan, WorkerPurpose,
     },
-    native_worker_runtime::{self, CudaRuntimePlan, TensorRtRuntime, TensorRtRuntimeImport},
+    native_worker_runtime::{self, CudaRuntimePlan, TensorRtRuntime},
     native_worker_semantic::{
         IndexedEmbeddingProvider, IndexedRerankProvider, IndexedSemanticWorker,
     },
@@ -279,17 +279,6 @@ impl AiHubNativeService {
         Ok((request, plan))
     }
 
-    pub async fn import_tensorrt_paths(
-        &self,
-        library: PathBuf,
-        cuda_runtime: PathBuf,
-    ) -> Result<(TensorRtRuntime, bool), String> {
-        let inputs = TensorRtRuntimeImport::from_paths(library, cuda_runtime, &self.stop)
-            .await
-            .map_err(|error| error.to_string())?;
-        self.import_tensorrt_runtime(inputs).await
-    }
-
     pub async fn start_worker_weights(
         self: &Arc<Self>,
         request: &WorkerModelRequest,
@@ -506,47 +495,8 @@ impl AiHubNativeService {
         router.transcribe(wav).await
     }
 
-    pub async fn import_tensorrt_runtime(
-        &self,
-        inputs: TensorRtRuntimeImport,
-    ) -> Result<(TensorRtRuntime, bool), String> {
-        let runtime = inputs.plan();
-        let revision = runtime.revision().map_err(|error| error.to_string())?;
-        let root = self.root.join("AIData/WorkerRuntimes");
-        ensure_storage(&root)?;
-        let permit = self
-            .installation
-            .begin(InstallationTarget {
-                kind: InstallComponentKind::RuntimeLibrary,
-                service: None,
-                module_id: "tensorrt_rtx".into(),
-                revision,
-                component: "windows-runtime".into(),
-            })
-            .map_err(|error| error.to_string())?;
-        match native_worker_runtime::import_tensorrt(
-            &root,
-            &inputs,
-            &runtime,
-            permit.cancellation(),
-        )
-        .await
-        {
-            Ok(reused) => {
-                if let Some(settings) = &self.settings {
-                    settings
-                        .edit::<TensorRtSettings>(|value| value.0 = Some(runtime.clone()))
-                        .map_err(|error| error.to_string())?;
-                    settings.flush().await.map_err(|error| error.to_string())?;
-                }
-                permit.complete().map_err(|error| error.to_string())?;
-                Ok((runtime, reused))
-            }
-            Err(error) => {
-                permit.fail().map_err(|error| error.to_string())?;
-                Err(error.to_string())
-            }
-        }
+    pub fn tensorrt_runtime_plan(&self) -> native_worker_runtime::TensorRtRuntimePlan {
+        native_worker_runtime::tensorrt_plan(&self.root.join("AIData/WorkerRuntimes"))
     }
 
     pub async fn start_cuda_runtime_install(
@@ -558,8 +508,32 @@ impl AiHubNativeService {
                 "CUDA runtime plan changed. Refresh and confirm the current revision.".into(),
             );
         }
+        self.start_gpu_runtime_install(revision, false).await
+    }
+
+    pub async fn start_tensorrt_runtime_install(
+        self: &Arc<Self>,
+        revision: &str,
+        license_accepted: bool,
+    ) -> Result<Uuid, String> {
+        if revision != native_worker_runtime::TENSORRT_REVISION || !license_accepted {
+            return Err("Confirm the current TensorRT-RTX revision and NVIDIA license.".into());
+        }
+        if !native_worker_runtime::vc_runtime_installed() {
+            return Err(
+                "Microsoft Visual C++ Redistributable x64 is required for TensorRT-RTX.".into(),
+            );
+        }
+        self.start_gpu_runtime_install(revision, true).await
+    }
+
+    async fn start_gpu_runtime_install(
+        self: &Arc<Self>,
+        revision: &str,
+        tensorrt: bool,
+    ) -> Result<Uuid, String> {
         if !native_vendor_release::supported() {
-            return Err("CUDA worker runtime requires Windows x64".into());
+            return Err("GPU worker runtime requires Windows x64".into());
         }
         let root = self.root.join("AIData/WorkerRuntimes");
         ensure_storage(&root)?;
@@ -572,7 +546,7 @@ impl AiHubNativeService {
             .begin(InstallationTarget {
                 kind: InstallComponentKind::RuntimeLibrary,
                 service: None,
-                module_id: "cuda".into(),
+                module_id: if tensorrt { "tensorrt-rtx" } else { "cuda" }.into(),
                 revision: revision.into(),
                 component: "windows-runtime".into(),
             })
@@ -585,7 +559,11 @@ impl AiHubNativeService {
         };
         let operation =
             NativeDownloadOperation::spawn(control, move |cancel, progress| async move {
-                native_worker_runtime::install(&root, &cancel, &progress).await
+                if tensorrt {
+                    native_worker_runtime::install_tensorrt(&root, &cancel, &progress).await
+                } else {
+                    native_worker_runtime::install(&root, &cancel, &progress).await
+                }
             });
         Ok(self.track_download(&mut state, permit, operation, receiver))
     }
@@ -834,10 +812,12 @@ impl AiHubNativeService {
         let runtime = self.root.join("AIData/WorkerRuntimes");
         let cuda_ready = native_worker_runtime::cuda_arguments(&runtime).is_ok();
         let nvrtc_ready = native_worker_runtime::nvrtc_arguments(&runtime).is_ok();
-        let tensorrt = settings
-            .as_ref()
-            .and_then(|settings| settings.tensorrt.0.clone())
-            .filter(|runtime_choice| runtime_choice.arguments(&runtime).is_ok());
+        let tensorrt = native_worker_runtime::installed_tensorrt(&runtime).or_else(|| {
+            settings
+                .as_ref()
+                .and_then(|profile| profile.tensorrt.0.clone())
+                .filter(|runtime_choice| runtime_choice.arguments(&runtime).is_ok())
+        });
         let mut ready = HashMap::new();
         let state = self.state.lock().await;
         for (&kind, session) in &state.indexed_speech {
@@ -950,15 +930,10 @@ impl AiHubNativeService {
         observed: &CatalogObservation,
     ) -> Result<WorkerPackagePlan, String> {
         let root = self.worker_package_root();
-        let (mut plan, metadata) = native_worker_package::catalog_plan(
-            &root,
-            &self.root.join("AIData/WorkerMetadata"),
-            package,
-            &observed.hardware,
-            &self.stop,
-        )
-        .await
-        .map_err(|error| error.to_string())?;
+        let (mut plan, metadata) =
+            native_worker_package::catalog_plan(&root, package, &observed.hardware, &self.stop)
+                .await
+                .map_err(|error| error.to_string())?;
         observed.populate_execution(&mut plan);
         let receipts_root = self.root.join("AIData/WorkerInstallations");
         let mut receipts = WorkerInstallation::services_for_package(&receipts_root, &plan.package)
@@ -992,6 +967,18 @@ impl AiHubNativeService {
             receipt.verification_error = result.err();
         }
         if let Some(settings) = &observed.settings {
+            plan.inference_options = plan
+                .models
+                .iter()
+                .map(|model| {
+                    (
+                        model.model_id.clone(),
+                        settings
+                            .worker_inference
+                            .options(&plan.package.package_id, &model.model_id),
+                    )
+                })
+                .collect();
             plan.tts_rvc_revisions = receipts
                 .iter()
                 .filter(|receipt| {
@@ -1090,6 +1077,38 @@ impl AiHubNativeService {
         Ok(resolved)
     }
 
+    pub async fn save_worker_inference(
+        &self,
+        request: &WorkerModelRequest,
+        edit: crate::settings::WorkerInferenceEdit,
+    ) -> Result<WorkerPackagePlan, String> {
+        use crate::settings::WorkerInferenceSettings;
+        let settings = self
+            .settings
+            .as_ref()
+            .ok_or("Worker inference settings require a profile")?;
+        let plan = self
+            .worker_package_plan(&request.package_id, &request.archive_sha256)
+            .await?;
+        if !plan
+            .models
+            .iter()
+            .any(|model| model.model_id == request.model_id)
+        {
+            return Err("Worker model is not listed in the official package".into());
+        }
+        settings
+            .edit_checked::<WorkerInferenceSettings>(|options| {
+                options
+                    .edit(&request.package_id, &request.model_id, edit)
+                    .map_err(crate::settings::SettingsError::Validation)
+            })
+            .map_err(|error| error.to_string())?;
+        settings.flush().await.map_err(|error| error.to_string())?;
+        self.worker_package_plan(&request.package_id, &request.archive_sha256)
+            .await
+    }
+
     /// Installs the reusable worker binary and bundled libraries for the explicitly
     /// confirmed archive. Model weights and external GPU libraries are planned separately.
     pub async fn install_worker_package(
@@ -1113,14 +1132,7 @@ impl AiHubNativeService {
             })
             .map_err(|error| error.to_string())?;
         ensure_storage(&root)?;
-        match native_worker_package::install(
-            &root,
-            &self.root.join("AIData/WorkerMetadata"),
-            &package,
-            backend,
-            permit.cancellation(),
-        )
-        .await
+        match native_worker_package::install(&root, &package, backend, permit.cancellation()).await
         {
             Ok(reused) => {
                 permit.complete().map_err(|error| error.to_string())?;
@@ -1626,7 +1638,6 @@ impl AiHubNativeService {
         let observed = self.observe_catalog().await?;
         let (mut plan, metadata) = native_worker_package::catalog_plan(
             &packages,
-            &packages,
             record.package.clone(),
             &observed.hardware,
             &self.stop,
@@ -1863,7 +1874,7 @@ impl AiHubNativeService {
             tokio::select! {
             biased;
             _ = self.stop.cancelled() => Err("Application is shutting down".into()),
-                result = session.convert(input, context.voice) => result,
+                result = session.convert(input, context.voice, context.pitch) => result,
             }
         } else {
             Err("Speech or RVC execution changed during preparation".into())
@@ -2307,6 +2318,14 @@ impl AiHubNativeService {
             let character = request
                 .character
                 .ok_or("Local TTS requires a character ID")?;
+            let options = self
+                .settings
+                .as_ref()
+                .map(|settings| settings.snapshot::<crate::settings::WorkerInferenceSettings>())
+                .transpose()
+                .map_err(|error| error.to_string())?
+                .map(|snapshot| snapshot.value.options(indexed.family(), request.model_id))
+                .unwrap_or_default();
             let selection = request
                 .voice_set
                 .ok_or("Select a VoiceSet for local speech")?
@@ -2350,7 +2369,12 @@ impl AiHubNativeService {
                     .clone();
                 let mut source = request;
                 source.volume_percent = 100;
-                let audio = indexed.synthesize(source, reference).await?;
+                let pitch = if indexed.family() == "silero-tts" {
+                    options.voice(source.model_id, character).pitch
+                } else {
+                    0
+                };
+                let audio = indexed.synthesize(source, reference, &options).await?;
                 let converted = RvcTtsExtension(self.clone())
                     .infer(
                         audio,
@@ -2359,13 +2383,14 @@ impl AiHubNativeService {
                             voice,
                             source: source_model,
                             voice_set: selected_set,
+                            pitch,
                         },
                     )
                     .await
                     .map_err(|error| error.to_string())?;
                 return super::native_worker_speech::scale_volume(converted, volume);
             }
-            return indexed.synthesize(request, reference).await;
+            return indexed.synthesize(request, reference, &options).await;
         }
         if request.voice_conversion {
             return Err("RVC requires an indexed native TTS installation".into());

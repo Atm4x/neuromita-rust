@@ -1,3 +1,4 @@
+import { LocalModelChoice, LocalModelSelect } from "local-model-select.slint";
 import { SettingsTheme } from "../settings/theme.slint";
 import { SettingsText, SettingsGlyph, SettingsTextField } from "settings-kit.slint";
 import { ActionSurface } from "controls.slint";
@@ -78,6 +79,9 @@ component VoiceScrollButton inherits ActionSurface {
 
 export component CharacterVoiceTabs inherits VerticalLayout {
     in property <int> selected;
+    in property <bool> use-built-in: false;
+    in property <[LocalModelChoice]> speaker-options;
+    in property <bool> active: true;
     in-out property <int> offset;
     in-out property <string> voice-id;
     callback changed-id(int, string);
@@ -235,13 +239,20 @@ export component CharacterVoiceTabs inherits VerticalLayout {
                     font-size: 13px;
                     height: 18px;
                 }
-                SettingsText {
+                if !root.use-built-in: SettingsText {
                     text: I18n.i18n("voice.api.voice-catalog", "Где искать голос? Каталог провайдера");
                     font-size: 11px;
                     height: 18px;
                     color: SettingsTheme.accent;
                 }
-                HorizontalLayout {
+                if root.use-built-in && root.selected >= 0: LocalModelSelect {
+                    choices: root.speaker-options;
+                    selected: root.voice-id;
+                    placeholder: "Выберите голос";
+                    available: root.active;
+                    chosen(choice) => { root.changed-id(root.selected, choice.model-id); }
+                }
+                if !root.use-built-in: HorizontalLayout {
                     height: 38px;
                     spacing: 8px;
                     SettingsTextField {

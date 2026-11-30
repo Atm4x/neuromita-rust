@@ -59,10 +59,7 @@ pub fn indexed_speech_choices(
                     &receipt.model_id,
                     &receipt.revision,
                 ),
-                title: model
-                    .display_name
-                    .clone()
-                    .unwrap_or_else(|| model.model_id.clone()),
+                title: model.catalog_title(),
             });
         }
     }
@@ -85,18 +82,17 @@ pub struct UnifiedHubEntry {
     pub title: String,
     pub description: String,
     pub state: SpeechHubResourceState,
-    pub indexed_key: Option<PublishedIndexedModelKey>,
-    pub indexed_readiness: Option<crate::ai_runtime::native_worker_package::IndexedModelReadiness>,
+    pub indexed_key: Option<PublishedWorkerPackageKey>,
+    pub selected: bool,
+    pub worker_ready: bool,
     pub installations: Vec<IndexedInstallationView>,
     pub dependency: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct PublishedIndexedModelKey {
+pub struct PublishedWorkerPackageKey {
     pub package_id: String,
     pub archive_sha256: String,
-    pub model_id: String,
-    pub purpose: crate::ai_runtime::native_worker_package::WorkerPurpose,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -127,6 +123,21 @@ impl PendingWorkerPackage {
     }
 }
 
+pub fn worker_label(package: &str) -> (&str, &str) {
+    match package {
+        "f5-tts" => ("F5-TTS", "Синтез речи по короткому образцу голоса"),
+        "fish-speech-1.5" => ("Fish Speech 1.5", "Синтез речи по образцу голоса"),
+        "omnivoice" => ("OmniVoice", "Многоязычный синтез по образцу голоса"),
+        "silero-tts" => ("Silero TTS", "Синтез речи с предустановленными голосами"),
+        "gigaam-v3" => ("GigaAM", "Распознавание русской речи"),
+        "whisper" => ("Whisper", "Многоязычное распознавание речи"),
+        "semantic" => ("Semantic", "Векторный поиск и переранжирование для памяти"),
+        "beat-this" => ("Beat This!", "Определение ударов и долей в музыке"),
+        "rvc-v2" => ("RVC v2", "Преобразование голоса по модели персонажа"),
+        _ => (package, ""),
+    }
+}
+
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct UnifiedHubCatalog {
     pub entries: Vec<UnifiedHubEntry>,
@@ -152,56 +163,21 @@ impl UnifiedHubCatalog {
             native_worker_package::WorkerPurpose,
         };
         for plan in &indexed.packages {
+            let Some(category) = PendingWorkerPackage::category(&plan.package.package_id) else {
+                continue;
+            };
+            let mut installations = Vec::new();
             for model in &plan.models {
-                let Some(purpose) = WorkerPurpose::from_declaration(
+                let service = WorkerPurpose::from_declaration(
                     &plan.package.package_id,
                     model.service.as_deref(),
-                ) else {
-                    continue;
-                };
-                let readiness = plan.readiness(model);
-                let weights_ready = readiness.weights_ready;
-                self.entries.push(UnifiedHubEntry {
-                    service: purpose.category().into(),
-                    identity: AiModelIdentity {
-                        model_id: model.model_id.clone(),
-                        implementation: WorkerImplementation::Rust,
-                        revision: None,
-                    },
-                    title: model
-                        .display_name
-                        .clone()
-                        .unwrap_or_else(|| model.model_id.clone()),
-                    description: format!(
-                        "{} · {} · {}",
-                        plan.package.package_id,
-                        plan.package.package_version,
-                        if weights_ready {
-                            "Файлы проверены"
-                        } else if plan.package_verified {
-                            "Пакет проверен"
-                        } else {
-                            "Доступна установка"
-                        }
-                    ),
-                    state: match (plan.package_verified, weights_ready) {
-                        (true, true) => SpeechHubResourceState::PackageAndAssets,
-                        (true, false) => SpeechHubResourceState::PackageOnly,
-                        (false, true) => SpeechHubResourceState::AssetsOnly,
-                        (false, false) => SpeechHubResourceState::Discovered,
-                    },
-                    indexed_key: Some(PublishedIndexedModelKey {
-                        package_id: plan.package.package_id.clone(),
-                        archive_sha256: plan.package.archive.sha256.clone(),
-                        model_id: model.model_id.clone(),
-                        purpose,
-                    }),
-                    installations: plan
-                        .service_installations
+                )
+                .and_then(WorkerPurpose::service);
+                installations.extend(
+                    plan.service_installations
                         .iter()
                         .filter(|receipt| {
-                            receipt.model_id == model.model_id
-                                && Some(receipt.service) == purpose.service()
+                            receipt.model_id == model.model_id && Some(receipt.service) == service
                         })
                         .map(|receipt| IndexedInstallationView {
                             model: crate::settings::InstalledWorkerReference {
@@ -210,12 +186,35 @@ impl UnifiedHubCatalog {
                             },
                             service: receipt.service,
                             readiness: plan.receipt_readiness(model, receipt),
-                        })
-                        .collect(),
-                    indexed_readiness: Some(readiness),
-                    dependency: None,
-                });
+                        }),
+                );
             }
+            let (title, summary) = worker_label(&plan.package.package_id);
+            let weights_ready = installations.iter().any(|row| row.readiness.weights_ready);
+            self.entries.push(UnifiedHubEntry {
+                service: category.into(),
+                identity: AiModelIdentity {
+                    model_id: plan.package.package_id.clone(),
+                    implementation: WorkerImplementation::Rust,
+                    revision: None,
+                },
+                title: title.into(),
+                description: format!("{summary} · {}", plan.package.package_version),
+                state: match (plan.package_verified, weights_ready) {
+                    (true, true) => SpeechHubResourceState::PackageAndAssets,
+                    (true, false) => SpeechHubResourceState::PackageOnly,
+                    (false, true) => SpeechHubResourceState::AssetsOnly,
+                    (false, false) => SpeechHubResourceState::Discovered,
+                },
+                indexed_key: Some(PublishedWorkerPackageKey {
+                    package_id: plan.package.package_id.clone(),
+                    archive_sha256: plan.package.archive.sha256.clone(),
+                }),
+                selected: installations.iter().any(|row| row.readiness.selected),
+                worker_ready: installations.iter().any(|row| row.readiness.worker_ready),
+                installations,
+                dependency: None,
+            });
         }
         for (id, title, ready) in [
             ("cuda-runtime", "CUDA Runtime", indexed.cuda_ready),
@@ -237,7 +236,8 @@ impl UnifiedHubCatalog {
                 },
                 indexed_key: None,
                 installations: Vec::new(),
-                indexed_readiness: None,
+                selected: false,
+                worker_ready: false,
                 dependency: Some(id.into()),
             });
         }
@@ -259,7 +259,12 @@ impl UnifiedHubCatalog {
                 self.entries
                     .iter()
                     .filter(|entry| entry.service == category)
-                    .count(),
+                    .count()
+                    + self
+                        .pending_packages
+                        .iter()
+                        .filter(|package| package.category == category)
+                        .count(),
             )
             .unwrap_or(i32::MAX)
         });
@@ -323,7 +328,8 @@ impl UnifiedHubCatalog {
                     },
                     indexed_key: None,
                     installations: Vec::new(),
-                    indexed_readiness: None,
+                    selected: false,
+                    worker_ready: false,
                     dependency: None,
                     state: if release.installed {
                         SpeechHubResourceState::PackageOnly

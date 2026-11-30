@@ -483,6 +483,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub native_workers: super::NativeWorkerSettings,
     #[serde(default)]
+    pub worker_inference: super::WorkerInferenceSettings,
+    #[serde(default)]
     pub native_knowledge: super::NativeKnowledgeSettings,
     #[serde(default)]
     pub tensorrt: super::TensorRtSettings,
@@ -524,6 +526,7 @@ impl AppSettings {
             reminders: RemindersSettings::initial_profile(),
             speech: SpeechSettings::default(),
             native_workers: super::NativeWorkerSettings::default(),
+            worker_inference: super::WorkerInferenceSettings::default(),
             native_knowledge: super::NativeKnowledgeSettings::default(),
             tensorrt: super::TensorRtSettings::default(),
             memory: MemorySettings::default(),
@@ -559,6 +562,7 @@ impl AppSettings {
         }
         self.speech.validate()?;
         self.native_workers.validate()?;
+        self.worker_inference.validate()?;
         self.native_knowledge.validate()?;
         self.tensorrt.validate()?;
         self.memory.validate()?;
@@ -613,6 +617,7 @@ section!(CharactersSettings, characters);
 section!(VoiceSettings, voice);
 section!(SpeechSettings, speech);
 section!(super::NativeWorkerSettings, native_workers);
+section!(super::WorkerInferenceSettings, worker_inference);
 section!(super::NativeKnowledgeSettings, native_knowledge);
 section!(super::TensorRtSettings, tensorrt);
 section!(MemorySettings, memory);

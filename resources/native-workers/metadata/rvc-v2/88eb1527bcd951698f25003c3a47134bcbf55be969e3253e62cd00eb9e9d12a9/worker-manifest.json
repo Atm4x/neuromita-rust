@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "package_id": "rvc-v2",
+  "package_version": "1.0.1",
+  "source_revision": "d74153c6808411493e9bd4982737bc0333d44c8d",
+  "os": "windows",
+  "arch": "x86_64",
+  "worker_protocol": 1,
+  "name": "rvc_v2",
+  "version": "1.0.1",
+  "backends": [
+    "cpu",
+    "cuda",
+    "wgpu"
+  ],
+  "executable": {
+    "path": "rvc-worker.exe",
+    "size_bytes": 120760320,
+    "sha256": "5093c6c8b0f13dae8ebd3476e543591993536a2185c8815febbc7b2a8f8a6922"
+  },
+  "required_launch_arguments": [
+    "--backend",
+    "--voice",
+    "--hubert",
+    "--rmvpe",
+    "--input-dir",
+    "--output-dir"
+  ],
+  "private_weights_included": false,
+  "native_runtime": {
+    "backends": [
+      "cuda",
+      "wgpu"
+    ],
+    "backend_path": "--backend-path",
+    "runtime_dll": "--runtime-dll"
+  }
+}

@@ -23,6 +23,7 @@ pub(super) struct TtsExtensionContext {
     pub voice: ResolvedRvcVoice,
     pub source: crate::settings::SpeechModelReference,
     pub voice_set: super::voice_set::VoiceSetReference,
+    pub pitch: i32,
 }
 
 pub(super) trait Wav2WavTtsExtension: Send + Sync {
@@ -105,6 +106,7 @@ impl RvcSession {
         &mut self,
         input: AudioArtifact,
         voice: ResolvedRvcVoice,
+        pitch: i32,
     ) -> Result<AudioArtifact, String> {
         if input.format != AudioFormat::Wave
             || !input.bytes.get(24..28).is_some_and(|rate| {
@@ -122,7 +124,11 @@ impl RvcSession {
         let input_samples = (input.bytes.len() - 44) / (channels * 2);
         let result = self
             .worker
-            .infer_wav(json!({}), "input", &input.bytes)
+            .infer_wav(
+                json!({"pitch_shift_semitones":pitch}),
+                "input",
+                &input.bytes,
+            )
             .await?;
         if result["sample_rate_hz"] != 40_000
             || result["input_sample_rate_hz"] != input_rate

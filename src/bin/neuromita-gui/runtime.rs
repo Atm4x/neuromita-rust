@@ -196,11 +196,15 @@ pub enum WorkerBrowserCommand {
         digest: String,
         backend: Option<NativeBackend>,
     },
-    InstallCuda,
-    ImportTensorRt {
-        library: PathBuf,
-        cuda_runtime: PathBuf,
+    InstallRecipe {
+        id: String,
+        digest: String,
     },
+    SaveInference {
+        request: WorkerModelRequest,
+        edit: neuromita::settings::WorkerInferenceEdit,
+    },
+    InstallRuntime(neuromita::ai_runtime::native_worker_package::WorkerBackendDependency),
     PreviewWeights {
         request: WorkerModelRequest,
         paths: BTreeMap<String, PathBuf>,
@@ -222,12 +226,12 @@ pub enum WorkerBrowserCommand {
 pub enum WorkerBrowserUpdate {
     Plan(Box<WorkerPackagePlan>),
     Installed {
-        id: String,
-        digest: String,
         reused: bool,
     },
-    CudaInstalled(bool),
-    TensorRtInstalled(TensorRtRuntime, bool),
+    RuntimeInstalled(
+        neuromita::ai_runtime::native_worker_package::WorkerBackendDependency,
+        bool,
+    ),
     WeightsPlan(WorkerWeightsPlan, Box<WorkerModelRequest>),
     WeightsRequested,
     ExecutionSaved(String, SavedWorkerExecution),
@@ -272,33 +276,54 @@ impl WorkerBrowserSelection {
             } => owner
                 .install_worker_package(&id, &digest, backend)
                 .await
-                .map(|reused| WorkerBrowserUpdate::Installed { id, digest, reused }),
-            WorkerBrowserCommand::InstallCuda => {
-                let revision = owner.cuda_runtime_plan().revision;
+                .map(|reused| WorkerBrowserUpdate::Installed { reused }),
+            WorkerBrowserCommand::InstallRecipe { id, digest } => owner
+                .install_worker_recipe(&id, &digest)
+                .await
+                .map(|reused| WorkerBrowserUpdate::Installed { reused }),
+            WorkerBrowserCommand::SaveInference { request, edit } => owner
+                .save_worker_inference(&request, edit)
+                .await
+                .map(|plan| WorkerBrowserUpdate::Plan(Box::new(plan))),
+            WorkerBrowserCommand::InstallRuntime(dependency) => {
+                use neuromita::ai_runtime::native_worker_package::WorkerBackendDependency;
                 let mut updates = owner.observe_download();
-                let operation = owner.start_cuda_runtime_install(revision).await?;
+                let operation = match dependency {
+                    WorkerBackendDependency::CudaRuntime => {
+                        owner
+                            .start_cuda_runtime_install(owner.cuda_runtime_plan().revision)
+                            .await?
+                    }
+                    WorkerBackendDependency::TensorRtRtx => {
+                        owner
+                            .start_tensorrt_runtime_install(
+                                owner.tensorrt_runtime_plan().revision,
+                                true,
+                            )
+                            .await?
+                    }
+                };
                 loop {
                     if let Some(status) = owner.download_operation(operation).await {
                         match status.succeeded {
                             Some(true) => {
-                                return Ok(WorkerBrowserUpdate::CudaInstalled(
+                                return Ok(WorkerBrowserUpdate::RuntimeInstalled(
+                                    dependency,
                                     status.reused.unwrap_or(false),
                                 ));
                             }
-                            Some(false) => return Err("Не удалось установить CUDA runtime".into()),
+                            Some(false) => {
+                                return Err(format!(
+                                    "Установка бэкенда завершилась ошибкой: {}",
+                                    status.failure_code.unwrap_or("install_failed")
+                                ));
+                            }
                             None => {}
                         }
                     }
                     updates.changed().await.map_err(|error| error.to_string())?;
                 }
             }
-            WorkerBrowserCommand::ImportTensorRt {
-                library,
-                cuda_runtime,
-            } => owner
-                .import_tensorrt_paths(library, cuda_runtime)
-                .await
-                .map(|(runtime, reused)| WorkerBrowserUpdate::TensorRtInstalled(runtime, reused)),
             WorkerBrowserCommand::PreviewWeights { request, paths } => {
                 let (request, plan) = owner.preview_worker_weights(request, paths).await?;
                 Ok(WorkerBrowserUpdate::WeightsPlan(plan, Box::new(request)))
@@ -1474,11 +1499,10 @@ async fn observe(
                 let result = result.map_err(|error| error.to_string()).and_then(|result| result);
                 match &result {
                     Ok(WorkerBrowserUpdate::WeightsPlan(_, request)) => worker_selection.reviewed = Some(request.clone()),
-                    Ok(WorkerBrowserUpdate::TensorRtInstalled(runtime, _)) => worker_selection.tensorrt = Some(runtime.clone()),
                     Ok(WorkerBrowserUpdate::Plan(plan)) if plan.backends.iter().any(|backend| backend.backend == NativeBackend::Trt) => worker_selection.tensorrt.clone_from(&plan.tensorrt),
                     _ => {}
                 }
-                let changed = matches!(&result, Err(_) | Ok(WorkerBrowserUpdate::Installed { .. } | WorkerBrowserUpdate::CudaInstalled(_) | WorkerBrowserUpdate::TensorRtInstalled(..) | WorkerBrowserUpdate::ExecutionSaved(..) | WorkerBrowserUpdate::KnowledgeSelected));
+                let changed = matches!(&result, Err(_) | Ok(WorkerBrowserUpdate::Installed { .. } | WorkerBrowserUpdate::RuntimeInstalled(..) | WorkerBrowserUpdate::ExecutionSaved(..) | WorkerBrowserUpdate::KnowledgeSelected));
                 publish(Update::WorkerBrowser(result));
                 if changed { publish_indexed_catalog(native_owner, publish).await; }
                 refresh_views = false;

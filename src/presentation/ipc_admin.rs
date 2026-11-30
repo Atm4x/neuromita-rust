@@ -76,6 +76,7 @@ pub(crate) enum PresenterRead {
         request: crate::ai_runtime::native_worker_weights::WorkerModelRequest,
     },
     NativeCudaRuntime {},
+    NativeTensorRtRuntime {},
     NativeDownloadOperation {
         operation_id: uuid::Uuid,
     },
@@ -804,6 +805,13 @@ impl PresenterProbe {
                 Ok(
                     json!({"schema_version":1,"packages":packages,"catalog":catalog,"metadata_issues":indexed.issues,"installed_voice_sets":indexed.voice_sets,"available_voice_sets":indexed.available_voice_sets,"voice_set_issues":indexed.voice_set_issues}),
                 )
+            }
+            PresenterRead::NativeTensorRtRuntime {} => {
+                let native = self
+                    .native
+                    .as_ref()
+                    .ok_or("native AI Hub is not configured")?;
+                Ok(json!({"plan":native.tensorrt_runtime_plan()}))
             }
             PresenterRead::NativeCudaRuntime {} => {
                 let native = self

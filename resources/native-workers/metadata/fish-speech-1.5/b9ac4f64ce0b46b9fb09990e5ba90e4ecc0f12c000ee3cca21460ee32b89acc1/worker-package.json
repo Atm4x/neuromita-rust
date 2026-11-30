@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "package_id": "fish-speech-1.5",
+  "package_version": "1.0.2",
+  "source_revision": "d74153c6808411493e9bd4982737bc0333d44c8d",
+  "os": "windows",
+  "arch": "x86_64",
+  "worker_protocol": 1,
+  "tts_contract_version": 1,
+  "backends": [
+    "cuda",
+    "wgpu",
+    "trt"
+  ],
+  "backend_arguments": {
+    "cuda": {
+      "required": [],
+      "optional": [
+        "--gpu-id",
+        "--gpu-index"
+      ]
+    },
+    "trt": {
+      "required": [
+        "--trt-dll",
+        "--trt-cache-dir"
+      ],
+      "optional": [
+        "--cuda-runtime-dll",
+        "--gpu-index",
+        "--gpu-id"
+      ]
+    },
+    "wgpu": {
+      "required": [],
+      "optional": [
+        "--gpu-id",
+        "--gpu-index"
+      ]
+    }
+  },
+  "native_runtime": {
+    "backends": [
+      "cuda",
+      "wgpu",
+      "trt"
+    ],
+    "backend_path": "--backend-path",
+    "runtime_dll": "--runtime-dll"
+  },
+  "executable": {
+    "size_bytes": 93397504,
+    "path": "fish-speech-worker.exe",
+    "sha256": "f16d7c4a2ae0b0b016bf125273f0993b2a68615f24343b021eb7ecbb1a657f64"
+  },
+  "models": [
+    {
+      "artifact_arguments": [
+        "--semantic-config",
+        "--semantic-tokenizer",
+        "--semantic-manifest",
+        "--semantic-weights",
+        "--firefly-config",
+        "--firefly-manifest",
+        "--firefly-weights"
+      ],
+      "model_id": "fish_speech_1_5"
+    }
+  ]
+}

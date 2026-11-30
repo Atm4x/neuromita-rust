@@ -100,21 +100,6 @@ impl NativeHubApi {
         self.owner.preview_worker_weights(request, paths).await
     }
 
-    pub async fn import_tensorrt_paths(
-        &self,
-        library: std::path::PathBuf,
-        cuda_runtime: std::path::PathBuf,
-    ) -> Result<
-        (
-            crate::ai_runtime::native_worker_runtime::TensorRtRuntime,
-            bool,
-        ),
-        String,
-    > {
-        self.owner
-            .import_tensorrt_paths(library, cuda_runtime)
-            .await
-    }
     pub async fn worker_weights_plan(
         &self,
         request: &crate::ai_runtime::native_worker_weights::WorkerModelRequest,
@@ -156,17 +141,20 @@ impl NativeHubApi {
         self.owner.cuda_runtime_plan()
     }
 
-    pub async fn import_tensorrt_runtime(
+    pub fn tensorrt_runtime_plan(
         &self,
-        inputs: crate::ai_runtime::native_worker_runtime::TensorRtRuntimeImport,
-    ) -> Result<
-        (
-            crate::ai_runtime::native_worker_runtime::TensorRtRuntime,
-            bool,
-        ),
-        String,
-    > {
-        self.owner.import_tensorrt_runtime(inputs).await
+    ) -> crate::ai_runtime::native_worker_runtime::TensorRtRuntimePlan {
+        self.owner.tensorrt_runtime_plan()
+    }
+
+    pub async fn start_tensorrt_runtime_install(
+        &self,
+        revision: &str,
+        license_accepted: bool,
+    ) -> Result<uuid::Uuid, String> {
+        self.owner
+            .start_tensorrt_runtime_install(revision, license_accepted)
+            .await
     }
 
     pub async fn start_cuda_runtime_install(&self, revision: &str) -> Result<uuid::Uuid, String> {
@@ -251,6 +239,39 @@ impl NativeHubApi {
         self.owner
             .worker_package_plan(package_id, archive_sha256)
             .await
+    }
+
+    pub async fn install_worker_recipe(
+        &self,
+        package_id: &str,
+        archive_sha256: &str,
+    ) -> Result<bool, String> {
+        let reused = self
+            .install_worker_package(package_id, archive_sha256, None)
+            .await?;
+        let plan = self.worker_package_plan(package_id, archive_sha256).await?;
+        if let [model] = plan.models.as_slice()
+            && !plan.uses_local_artifacts(model)
+            && !plan.readiness(model).weights_ready
+        {
+            let request = crate::ai_runtime::native_worker_weights::WorkerModelRequest {
+                package_id: package_id.into(),
+                archive_sha256: archive_sha256.into(),
+                model_id: model.model_id.clone(),
+                local_artifacts: Default::default(),
+                tensorrt: None,
+            };
+            self.start_worker_weights(&request).await?;
+        }
+        Ok(reused)
+    }
+
+    pub async fn save_worker_inference(
+        &self,
+        request: &crate::ai_runtime::native_worker_weights::WorkerModelRequest,
+        edit: crate::settings::WorkerInferenceEdit,
+    ) -> Result<crate::ai_runtime::native_worker_package::WorkerPackagePlan, String> {
+        self.owner.save_worker_inference(request, edit).await
     }
 
     pub async fn save_worker_execution(

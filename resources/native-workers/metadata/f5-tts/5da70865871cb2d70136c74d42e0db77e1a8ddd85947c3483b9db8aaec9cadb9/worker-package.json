@@ -1,0 +1,79 @@
+{
+  "schema_version": 1,
+  "package_id": "f5-tts",
+  "package_version": "1.0.1",
+  "source_revision": "d74153c6808411493e9bd4982737bc0333d44c8d",
+  "os": "windows",
+  "arch": "x86_64",
+  "worker_protocol": 1,
+  "tts_contract_version": 1,
+  "backends": [
+    "cuda",
+    "wgpu",
+    "trt"
+  ],
+  "backend_arguments": {
+    "trt": {
+      "optional": [
+        "--gpu-id"
+      ],
+      "required": [
+        "--trt-dll",
+        "--cuda-runtime-dll"
+      ]
+    },
+    "cuda": {
+      "optional": [
+        "--gpu-id"
+      ],
+      "required": []
+    },
+    "wgpu": {
+      "optional": [
+        "--gpu-id"
+      ],
+      "required": []
+    }
+  },
+  "native_runtime": {
+    "backends": [
+      "cuda",
+      "wgpu",
+      "trt"
+    ],
+    "backend_path": "--backend-path",
+    "runtime_dll": "--runtime-dll"
+  },
+  "executable": {
+    "size_bytes": 130049024,
+    "sha256": "ea7a214ccff043bf49aa9c6738997d9f5e06fa903f3f8f4939a4f0b967c15a56",
+    "path": "f5-tts-worker.exe"
+  },
+  "models": [
+    {
+      "launch_arguments": [
+        "--model-id",
+        "f5_tts_ru"
+      ],
+      "model_id": "f5_tts_ru",
+      "artifact_arguments": [
+        "--dit-weights",
+        "--vocos-weights",
+        "--vocab"
+      ]
+    },
+    {
+      "launch_arguments": [
+        "--model-id",
+        "f5_tts_cross_lingual"
+      ],
+      "model_id": "f5_tts_cross_lingual",
+      "artifact_arguments": [
+        "--dit-weights",
+        "--vocos-weights",
+        "--vocab",
+        "--speed-weights"
+      ]
+    }
+  ]
+}

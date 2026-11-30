@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "package_id": "omnivoice",
+  "package_version": "1.1.1",
+  "source_revision": "d74153c6808411493e9bd4982737bc0333d44c8d",
+  "os": "windows",
+  "arch": "x86_64",
+  "worker_protocol": 1,
+  "execution_variants": [
+    "burn_flex_cpu_fp32",
+    "burn_cubecl_cuda_fp32",
+    "burn_cubecl_wgpu_fp32"
+  ],
+  "backend_arguments": {
+    "wgpu": {
+      "required": [],
+      "optional": [
+        "--gpu-id"
+      ]
+    },
+    "cuda": {
+      "required": [],
+      "optional": [
+        "--gpu-id"
+      ]
+    }
+  },
+  "native_runtime": {
+    "backends": [
+      "cuda",
+      "wgpu"
+    ],
+    "backend_path": "--backend-path",
+    "runtime_dll": "--runtime-dll"
+  },
+  "executable": {
+    "sha256": "15365694b34aff8291b84e6c103003e4ceb0b498f1e0627525af16861f5378c3",
+    "path": "omnivoice-worker.exe",
+    "size_bytes": 123022848
+  },
+  "models": [
+    {
+      "model_id": "omnivoice",
+      "service": "tts",
+      "launch_arguments": [
+        "--model-id",
+        "omnivoice"
+      ],
+      "artifact_arguments": [
+        "--checkpoint",
+        "--config",
+        "--tokenizer",
+        "--codec-checkpoint",
+        "--codec-config"
+      ]
+    }
+  ],
+  "install_plan": "install-plan.json"
+}

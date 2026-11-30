@@ -419,9 +419,12 @@ impl ServerHandler for NeuroMita {
             inspection_tool("presenter_worker_install_status",
                 "Read current or recent native download progress and terminal outcome by operation ID.",
                 &["operation_id"], json!({"operation_id":{"type":"string","format":"uuid"}})),
-            admin_write_tool("presenter_worker_tensorrt_runtime_import",
-                "Import pinned local TensorRT-RTX 1.7 and CUDA 12 DLLs from the NVIDIA SDK. Requires both write and content access.",
-                &["library","cuda_runtime"], json!({"library":local_artifact,"cuda_runtime":local_artifact})),
+            inspection_tool("presenter_worker_tensorrt_runtime",
+                "Read the pinned NVIDIA TensorRT-RTX plan and the license URL.",
+                &[], json!({})),
+            admin_write_tool("presenter_worker_tensorrt_runtime_install",
+                "Install the exact TensorRT-RTX revision after the user accepts the NVIDIA license. Returns an operation ID.",
+                &["revision","license_accepted"], json!({"revision":{"type":"string","minLength":64,"maxLength":64},"license_accepted":{"const":true}})),
             inspection_tool("presenter_worker_package_plan",
                 "Read local worker metadata without downloading the archive; distinguish supplied metadata from verified archive metadata.",
                 &["package_id", "archive_sha256"], json!({
@@ -599,9 +602,8 @@ impl ServerHandler for NeuroMita {
     ) -> Result<CallToolResponse, ErrorData> {
         let args = request.arguments.unwrap_or_default();
         if !self.allow_content
-            && (request.name == "presenter_worker_tensorrt_runtime_import"
-                || (request.name == "presenter_worker_model_install"
-                    && args.contains_key("local_artifacts")))
+            && request.name == "presenter_worker_model_install"
+            && args.contains_key("local_artifacts")
         {
             return Err(ErrorData::invalid_params(
                 "local model artifacts require --allow-content",
@@ -697,7 +699,7 @@ impl ServerHandler for NeuroMita {
                 | "presenter_native"
                 | "presenter_worker_package_install"
                 | "presenter_worker_cuda_runtime_install"
-                | "presenter_worker_tensorrt_runtime_import"
+                | "presenter_worker_tensorrt_runtime_install"
                 | "presenter_worker_model_install"
                 | "presenter_worker_execution_save"
                 | "presenter_worker_knowledge_select"
@@ -1907,15 +1909,22 @@ fn command_for_tool(name: &str, mut args: Map<String, Value>) -> Result<Value, E
             let operation_id = string(&mut args, "operation_id")?;
             json!({"command":"presenter_admin_read","query":{"query":"native_download_operation","operation_id":operation_id}})
         }
-        "presenter_worker_tensorrt_runtime_import" => {
-            let library = args
-                .remove("library")
-                .ok_or_else(|| ErrorData::invalid_params("missing library", None))?;
-            let cuda_runtime = args
-                .remove("cuda_runtime")
-                .ok_or_else(|| ErrorData::invalid_params("missing cuda_runtime", None))?;
-            json!({"command":"presenter_action","action":{"action":"native_tensor_rt_runtime_import",
-                "inputs":{"library":library,"cuda_runtime":cuda_runtime}}})
+        "presenter_worker_tensorrt_runtime" => json!({
+            "command":"presenter_admin_read","query":{"query":"native_tensor_rt_runtime"}
+        }),
+        "presenter_worker_tensorrt_runtime_install" => {
+            let revision = string(&mut args, "revision")?;
+            let license_accepted = args
+                .remove("license_accepted")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false);
+            if !license_accepted {
+                return Err(ErrorData::invalid_params(
+                    "user acceptance of the NVIDIA license is required",
+                    None,
+                ));
+            }
+            json!({"command":"presenter_action","action":{"action":"native_tensor_rt_runtime_install","revision":revision,"license_accepted":license_accepted}})
         }
         "presenter_worker_package_plan" | "presenter_worker_package_install" => {
             let package_id = string(&mut args, "package_id")?;

@@ -271,33 +271,31 @@ async fn install_cuda(mcp: &mut McpClient) {
     wait_for_native_install(mcp, &accepted, Duration::from_secs(600)).await;
 }
 
-async fn import_tensorrt(mcp: &mut McpClient) -> Value {
-    let artifact = |variable: &str| {
-        let source = PathBuf::from(std::env::var_os(variable).expect(variable));
-        let bytes = std::fs::read(&source).unwrap();
-        let sha256: String = ring::digest::digest(&ring::digest::SHA256, &bytes)
-            .as_ref()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        json!({"source":source,"file":{
-            "path":source.file_name().unwrap().to_str().unwrap(),"size_bytes":bytes.len(),"sha256":sha256
-        }})
-    };
-    let imported = mcp
+async fn install_tensorrt(mcp: &mut McpClient) -> Value {
+    assert_eq!(
+        std::env::var("NEUROMITA_TEST_TENSORRT_LICENSE_ACCEPTED").as_deref(),
+        Ok("1"),
+        "Accept the NVIDIA license before running TensorRT acceptance"
+    );
+    let plan = mcp
+        .call("presenter_worker_tensorrt_runtime", json!({}))
+        .await;
+    let revision = &plan["snapshot"]["plan"]["revision"];
+    let accepted = mcp
         .call(
-            "presenter_worker_tensorrt_runtime_import",
-            json!({
-                "library":artifact("NEUROMITA_TEST_TENSORRT_DLL"),
-                "cuda_runtime":artifact("NEUROMITA_TEST_TENSORRT_CUDART")
-            }),
+            "presenter_worker_tensorrt_runtime_install",
+            json!({"revision":revision,"license_accepted":true}),
         )
         .await;
+    wait_for_native_install(mcp, &accepted, Duration::from_secs(600)).await;
+    let installed = mcp
+        .call("presenter_worker_tensorrt_runtime", json!({}))
+        .await;
     assert!(
-        imported["result"]["result"]["runtime"].is_object(),
-        "{imported}"
+        installed["snapshot"]["plan"]["runtime"].is_object(),
+        "{installed}"
     );
-    imported["result"]["result"]["runtime"].clone()
+    installed["snapshot"]["plan"]["runtime"].clone()
 }
 
 async fn install_local_worker(
@@ -365,7 +363,7 @@ async fn install_local_worker(
     }
     selector["backend"] = json!(backend);
     if backend == "trt" {
-        selector["tensorrt"] = import_tensorrt(mcp).await;
+        selector["tensorrt"] = install_tensorrt(mcp).await;
     }
     if let Some(luid) = gpu_luid {
         selector["gpu_luid"] = json!(luid);
@@ -627,7 +625,8 @@ async fn indexed_local_f5_worker_through_mcp() {
     let (root, app, mut mcp) = start_worker_acceptance(true).await;
     let native = app.ai_hub_native().unwrap();
     let plan = package_plan(&mut mcp, "f5-tts").await;
-    let backend = if std::env::var_os("NEUROMITA_TEST_TENSORRT_DLL").is_some() {
+    let backend = if std::env::var("NEUROMITA_TEST_TENSORRT_LICENSE_ACCEPTED").as_deref() == Ok("1")
+    {
         "trt"
     } else {
         "cuda"
@@ -749,7 +748,7 @@ async fn indexed_local_fish_worker_through_mcp() {
     let plan = package_plan(&mut mcp, "fish-speech-1.5").await;
     let requested = std::env::var("NEUROMITA_TEST_FISH_BACKEND").ok();
     let backend = requested.as_deref().unwrap_or(
-        if std::env::var_os("NEUROMITA_TEST_TENSORRT_DLL").is_some() {
+        if std::env::var("NEUROMITA_TEST_TENSORRT_LICENSE_ACCEPTED").as_deref() == Ok("1") {
             "trt"
         } else {
             "cuda"

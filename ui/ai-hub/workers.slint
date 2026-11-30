@@ -1,19 +1,19 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
-import { Label } from "../components/controls.slint";
-import { HubAction } from "components.slint";
-
-export struct WorkerDeviceItem {
-    name: string,
-    luid: string,
-    selectable: bool,
-}
+import { ActionSurface, Label } from "../components/controls.slint";
+import { LocalModelChoice, LocalModelSelect } from "../components/local-model-select.slint";
+import { CharacterVoiceTabs } from "../components/character-voice-tabs.slint";
+import { SettingsNumberRow } from "../components/settings-kit.slint";
+import { HubAction, HubPill } from "components.slint";
 
 export struct WorkerBackendItem {
     id: string,
-    adapters: [WorkerDeviceItem],
+    label: string,
+    description: string,
+    adapters: [LocalModelChoice],
+    preferred-gpu: LocalModelChoice,
     error: string,
-    needs-cuda-runtime: bool,
+    missing-dependency: string,
 }
 
 export struct WorkerArtifactItem {
@@ -35,13 +35,33 @@ export struct WorkerSpeechInstallationItem {
     rvc-enabled: bool,
 }
 
+export struct WorkerInferenceField {
+    key: string,
+    title: string,
+    value: int,
+    minimum: int,
+    maximum: int,
+}
+
+export struct WorkerVoiceItem {
+    speaker: string,
+    pitch: int,
+}
+
 export struct WorkerModelItem {
     id: string,
     title: string,
+    description: string,
+    language: string,
+    weights-ready: bool,
+    running: bool,
+    parameters: [WorkerInferenceField],
+    speakers: [LocalModelChoice],
+    voices: [WorkerVoiceItem],
     artifacts: [WorkerArtifactItem],
     preview-available: bool,
     saved-backend: int,
-    saved-adapter: string,
+    saved-gpu: LocalModelChoice,
     saved-unavailable: bool,
     speech-installations: [WorkerSpeechInstallationItem],
 }
@@ -50,13 +70,37 @@ export struct WorkerPackageDetail {
     id: string,
     digest: string,
     url: string,
-    backends: [WorkerBackendItem],
+    installed: bool,
+    preferred-backend: int,
+    cuda-size: string,
     models: [WorkerModelItem],
+    backends: [WorkerBackendItem],
 }
 
-export component WorkerModelPanel inherits Rectangle {
-    in property <string> model-filter;
+component ChoiceButton inherits ActionSurface {
+    in property <string> caption;
+    label: root.caption;
+    height: 36px;
+    horizontal-stretch: 1;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: root.selected ? Theme.accent-border : Theme.border;
+    background: root.selected || root.hovered ? Theme.accent.with-alpha(0.14) : Theme.background;
+    HorizontalLayout {
+        padding-left: 10px; padding-right: 10px;
+        Label { text: root.caption; font-weight: 650; horizontal-alignment: center; overflow: elide; }
+    }
+}
+
+component SectionHeading inherits Label {
+    font-size: 15px;
+    font-weight: 750;
+}
+
+export component WorkerModelPanel inherits VerticalLayout {
     in property <WorkerPackageDetail> detail;
+    in property <string> tensorrt-size;
+    in property <string> tensorrt-license;
     in property <bool> busy;
     in property <string> status;
     in property <bool> has-error;
@@ -64,234 +108,359 @@ export component WorkerModelPanel inherits Rectangle {
     in property <string> weights-summary;
     in property <bool> downloading;
     in property <string> download-status;
-    in property <string> session;
-    in property <bool> tensorrt-installed;
-    private property <int> selected-backend: -1;
-    private property <string> selected-adapter;
-    private property <string> execution-model;
-    private property <int> execution-index;
-    private property <bool> saved-unavailable;
-    private property <string> opened-model-files;
-    private property <WorkerBackendItem> backend: root.selected-backend >= 0
-        && root.selected-backend < root.detail.backends.length ? root.detail.backends[root.selected-backend] : {};
-    callback find-model-index(string) -> int;
-    callback refresh();
-    callback open-url(string);
+    in property <int> download-progress: -1;
+    private property <string> current-package;
+    private property <int> model-index: 0;
+    private property <int> backend-index: -1;
+    private property <LocalModelChoice> adapter;
+    private property <bool> show-files;
+    private property <int> voice-character: 0;
+    private property <int> voice-offset;
+    private property <WorkerVoiceItem> character-voice: root.voice-character >= 0
+        && root.voice-character < root.model.voices.length ? root.model.voices[root.voice-character] : {};
+    private property <string> confirmation;
+    private property <WorkerModelItem> model: root.model-index < root.detail.models.length ? root.detail.models[root.model-index] : {};
+    private property <WorkerBackendItem> backend: root.backend-index >= 0
+        && root.backend-index < root.detail.backends.length ? root.detail.backends[root.backend-index] : {};
+    private property <string> missing-dependency: root.backend.missing-dependency;
+    private property <bool> locked: root.busy || root.downloading;
+    private property <bool> execution-changed: root.model.saved-unavailable || root.backend-index != root.model.saved-backend || root.adapter.model-id != root.model.saved-gpu.model-id;
     callback install(string, string, string);
-    callback open-dependency(string);
+    callback install-dependency(string);
+    callback open-license(string);
     callback select-artifact(string, string, bool);
     callback preview-weights(string, string, string);
     callback install-weights(string, string, string);
+    callback save-inference(string, string, string, string, int);
+    callback save-silero-voice(string, string, string, int, string, int);
     callback save-execution(string, string, string, string, string);
     callback select-speech(string, string, string);
     callback set-voice-conversion(string, string, bool);
-    callback launch-worker(string, string, string, string, string);
-    callback stop(string);
 
-    function select-model(index: int) {
-        if index >= 0 && index < root.detail.models.length {
-            let model = root.detail.models[index];
-            root.execution-model = model.id;
-            root.selected-backend = model.saved-backend;
-            root.selected-adapter = model.saved-adapter;
-            root.saved-unavailable = model.saved-unavailable;
-        } else {
-            root.execution-model = "";
-            root.selected-backend = -1;
-            root.selected-adapter = "";
-            root.saved-unavailable = false;
-        }
+    function restore-execution() {
+        let has-saved = root.model.saved-backend >= 0 && !root.model.saved-unavailable;
+        root.backend-index = has-saved ? root.model.saved-backend : root.detail.preferred-backend;
+        root.adapter = has-saved && root.model.saved-gpu.model-id != ""
+            ? root.model.saved-gpu : root.backend.preferred-gpu;
+        root.confirmation = "";
     }
 
-    function reset-model() {
-        root.execution-index = root.find-model-index(root.model-filter);
-        root.select-model(root.execution-index);
-        root.opened-model-files = "";
+    function reconcile-package() {
+        if root.current-package != root.detail.id + root.detail.digest {
+            root.current-package = root.detail.id + root.detail.digest;
+            root.model-index = 0;
+            root.show-files = false;
+            root.restore-execution();
+        }
     }
-    changed detail => { root.reset-model(); }
-    changed model-filter => { root.reset-model(); }
+    init => { root.reconcile-package(); }
+    changed detail => { root.reconcile-package(); }
+    changed model-index => { root.show-files = false; root.restore-execution(); }
 
-    VerticalLayout {
-        padding: 24px;
-        spacing: 12px;
-        HorizontalLayout {
-            height: 46px;
-            spacing: 12px;
-            Label { text: "Исполнение и установка"; font-size: 22px; font-weight: 800; horizontal-stretch: 1; }
-            HubAction { caption: "Обновить"; compact: true; enabled: !root.busy; activated => { root.refresh(); } }
-        }
-        if root.busy || root.status != "": Label {
-            text: root.busy ? "Выполняется операция…" : root.status;
-            color: root.has-error ? Theme.warning : Theme.muted;
-            wrap: word-wrap;
-        }
-        if root.downloading: Label { text: root.download-status; color: Theme.muted; }
-        if root.session != "": HubAction {
-            caption: "Остановить воркер"; compact: true; enabled: !root.busy;
-            activated => { root.stop(root.session); }
-        }
-        ScrollView {
-            vertical-stretch: 1;
-            content-width: self.visible-width;
-            VerticalLayout {
-                padding-right: 10px;
-                spacing: 8px;
-                if root.detail.id != "" && root.execution-model != "": VerticalLayout {
-                    padding-top: 8px;
-                    spacing: 8px;
-                    HorizontalLayout {
-                        height: 36px;
-                        Label { text: root.detail.id; font-size: 16px; font-weight: 700; horizontal-stretch: 1; }
-                        HubAction { caption: "ZIP релиза"; compact: true; activated => { root.open-url(root.detail.url); } }
+    min-width: 0px;
+    preferred-width: 0px;
+    spacing: 15px;
+    alignment: start;
+
+    if root.detail.id != "": VerticalLayout {
+        alignment: start;
+        spacing: 16px;
+
+        VerticalLayout {
+            spacing: 7px;
+            HorizontalLayout {
+                spacing: 10px;
+                SectionHeading { text: "Модель"; horizontal-stretch: 1; }
+                if !root.detail.installed: HubAction {
+                    caption: "Установить воркер"; compact: true; primary: true;
+                    enabled: !root.locked && root.confirmation == "";
+                    activated => { root.install(root.detail.id, root.detail.digest, ""); }
+                }
+            }
+            if root.detail.models.length == 1: HorizontalLayout {
+                spacing: 8px; min-height: 32px; alignment: start;
+                Label { text: root.model.title; font-weight: 650; }
+                if root.model.language != "": HubPill { caption: root.model.language; }
+            }
+            if root.detail.models.length > 1: ActionSurface {
+                label: root.model.title;
+                height: 40px; border-radius: 8px; border-width: 1px; border-color: Theme.border;
+                background: self.hovered ? Theme.hover : Theme.background;
+                enabled: !root.locked && root.confirmation == "";
+                HorizontalLayout {
+                    padding-left: 12px; padding-right: 12px; spacing: 9px;
+                    VerticalLayout { alignment: center; horizontal-stretch: 1;
+                        Label { text: root.model.title; font-weight: 650; overflow: elide; }
                     }
-                    if root.execution-model != "": Label { text: "Бэкенд"; color: Theme.muted; }
-                    for backend[i] in root.detail.backends: HorizontalLayout {
-                        height: 38px;
-                        spacing: 10px;
-                        HubAction {
-                            caption: backend.id;
-                            primary: root.selected-backend == i;
-                            compact: true;
-                            enabled: !root.busy;
-                            activated => {
-                                root.selected-backend = i;
-                                root.selected-adapter = "";
-                                root.saved-unavailable = false;
-                            }
-                        }
-                        Label { text: backend.error; horizontal-stretch: 1; color: Theme.muted; overflow: elide; }
+                    VerticalLayout { alignment: center;
+                        if root.model.language != "": HubPill { caption: root.model.language; }
                     }
-                    if root.backend.adapters.length > 0: Label { text: "Видеокарта"; color: Theme.muted; }
-                    for adapter in root.backend.adapters: HorizontalLayout {
-                        height: 35px;
-                        spacing: 10px;
-                        Label { text: adapter.name; horizontal-stretch: 1; overflow: elide; }
-                        if adapter.selectable: HubAction {
-                            caption: "Выбрать"; compact: true; primary: root.selected-adapter == adapter.luid;
-                            enabled: !root.busy;
-                            activated => { root.selected-adapter = adapter.luid; root.saved-unavailable = false; }
-                        }
-                    }
-                    if root.selected-adapter != "" || (root.saved-unavailable && root.backend.id != ""): HubAction {
-                        caption: "GPU по умолчанию"; compact: true; enabled: !root.busy;
-                        activated => { root.selected-adapter = ""; root.saved-unavailable = false; }
-                    }
-                    if root.saved-unavailable: Label {
-                        text: "Сохранённый бэкенд или видеокарта недоступны. Выберите доступную конфигурацию.";
-                        color: Theme.warning;
-                        wrap: word-wrap;
-                    }
-                    if root.backend.id != "": HorizontalLayout {
-                        height: 38px;
-                        spacing: 10px;
-                        alignment: start;
-                        HubAction {
-                            caption: "Сохранить выбор для модели";
-                            enabled: !root.busy && !root.saved-unavailable && root.execution-model != "";
-                            activated => {
-                                root.save-execution(root.detail.id, root.detail.digest, root.execution-model, root.backend.id, root.selected-adapter);
-                            }
-                        }
-                        HubAction {
-                            caption: "Установить пакет";
-                            primary: true;
-                            enabled: !root.busy;
-                            activated => { root.install(root.detail.id, root.detail.digest, root.backend.id); }
-                        }
-                        if root.backend.needs-cuda-runtime: HubAction {
-                            caption: "CUDA Runtime · Core";
-                            enabled: !root.busy;
-                            activated => { root.open-dependency("cuda-runtime"); }
-                        }
-                    }
-                    if root.backend.id == "trt": HubAction {
-                        caption: root.tensorrt-installed ? "TensorRT-RTX · установлен · Core" : "TensorRT-RTX · требуется · Core";
-                        enabled: !root.busy;
-                        activated => { root.open-dependency("tensorrt-rtx"); }
-                    }
-                    for model in root.detail.models: VerticalLayout {
-                        visible: model.id == root.model-filter;
-                        min-height: 32px;
-                        spacing: 6px;
-                        HorizontalLayout {
-                            spacing: 12px;
-                            Label { text: model.title; font-weight: 650; horizontal-stretch: 1; overflow: elide; }
-                            if model.artifacts.length > 0: HubAction {
-                                caption: model.id == root.opened-model-files ? "Скрыть файлы" : "Файлы";
-                                compact: true;
-                                activated => { root.opened-model-files = model.id == root.opened-model-files ? "" : model.id; }
-                            }
-                            HubAction {
-                                caption: "План весов"; compact: true;
-                                enabled: model.preview-available && !root.busy && !root.downloading;
-                                activated => { root.preview-weights(root.detail.id, root.detail.digest, model.id); }
-                            }
-                        }
-                        for artifact in (model.id == root.opened-model-files ? model.artifacts : []): HorizontalLayout {
-                            min-height: 34px;
-                            spacing: 10px;
-                            Label {
-                                text: artifact.argument + (artifact.optional ? " (необязательно)" : "");
-                                color: Theme.muted;
-                            }
-                            Label { text: artifact.path; horizontal-stretch: 1; overflow: elide; }
-                            HubAction {
-                                caption: "Обзор…"; compact: true; enabled: !root.busy && !root.downloading;
-                                activated => { root.select-artifact(model.id, artifact.argument, false); }
-                            }
-                            if artifact.path != "": HubAction {
-                                caption: "Убрать"; compact: true; enabled: !root.busy && !root.downloading;
-                                activated => { root.select-artifact(model.id, artifact.argument, true); }
-                            }
-                        }
-                        for receipt in model.speech-installations: VerticalLayout {
-                            spacing: 6px;
-                            HorizontalLayout {
-                                spacing: 10px;
-                                VerticalLayout {
-                                    horizontal-stretch: 1;
-                                    Label { text: (receipt.selected ? "Выбрана · " : "") + (receipt.worker-ready ? "Worker готов · " : receipt.weights-ready ? "Веса проверены · " : "Ресурсы недоступны · ") + receipt.revision; color: Theme.muted; overflow: elide; }
-                                    if receipt.diagnostic != "": Label { text: receipt.diagnostic; color: Theme.warning; overflow: elide; }
-                                }
-                                HubAction {
-                                    caption: receipt.selected && (receipt.service == "embedding" || receipt.service == "reranker") && !receipt.worker-ready ? "Повторить запуск" : receipt.service == "tts" ? "Выбрать для озвучки" : receipt.service == "asr" ? "Выбрать для ASR" : receipt.service == "embedding" ? "Выбрать Embedding" : receipt.service == "voice_conversion" ? "Использовать RVC" : "Выбрать Reranker";
-                                    compact: true;
-                                    enabled: !root.busy && receipt.selectable && (!receipt.selected || ((receipt.service == "embedding" || receipt.service == "reranker") && !receipt.worker-ready));
-                                    activated => { root.select-speech(receipt.service, model.id, receipt.revision); }
-                                }
-                            }
-                            if receipt.service == "voice_conversion": Label { text: "Запускается автоматически при синтезе с RVC"; color: Theme.muted; }
-                            if receipt.rvc-available: HorizontalLayout {
-                                spacing: 10px;
-                                Label { text: "Параметры синтеза · RVC"; horizontal-stretch: 1; color: Theme.muted; }
-                                if receipt.rvc-required: Label { text: "Обязательно"; color: Theme.accent-hover; }
-                                if !receipt.rvc-required: HubAction {
-                                    caption: receipt.rvc-enabled ? "Включено" : "Выключено";
-                                    primary: receipt.rvc-enabled;
-                                    compact: true;
-                                    enabled: !root.busy;
-                                    activated => { root.set-voice-conversion(model.id, receipt.revision, !receipt.rvc-enabled); }
-                                }
-                            }
-                        }
-                        if root.reviewed-model == model.id: HorizontalLayout {
-                            height: 36px; spacing: 10px;
-                            Label { text: root.weights-summary; color: Theme.muted; horizontal-stretch: 1; }
-                            HubAction {
-                                caption: "Установить веса"; compact: true; enabled: !root.busy && !root.downloading;
-                                activated => { root.install-weights(root.detail.id, root.detail.digest, model.id); }
-                            }
-                            if root.detail.id != "rvc-v2" && root.execution-model == model.id && !root.saved-unavailable
-                                && root.backend.id != "" && (root.backend.id != "trt" || root.tensorrt-installed): HubAction {
-                                caption: "Запустить"; compact: true; enabled: !root.busy && !root.downloading && root.session == "";
-                                activated => {
-                                    root.launch-worker(root.detail.id, root.detail.digest, model.id, root.backend.id, root.selected-adapter);
+                    Label { text: "⌄"; color: Theme.accent-hover; }
+                }
+                activated => { model-popup.show(); }
+                model-popup := PopupWindow {
+                    y: parent.height + 4px;
+                    width: parent.width;
+                    height: min(280px, root.detail.models.length * 42px + 10px);
+                    close-policy: close-on-click-outside;
+                    Rectangle {
+                        background: Theme.panel; border-color: Theme.border; border-width: 1px; border-radius: 9px;
+                        ScrollView {
+                            width: 100%; height: 100%; content-width: self.visible-width;
+                            VerticalLayout { padding: 5px; spacing: 3px; alignment: start;
+                                for option[i] in root.detail.models: ActionSurface {
+                                    label: option.title; height: 39px; border-radius: 6px;
+                                    selected: root.model-index == i;
+                                    background: self.selected || self.hovered ? Theme.accent.with-alpha(0.12) : transparent;
+                                    HorizontalLayout {
+                                        padding-left: 10px; padding-right: 10px; spacing: 8px;
+                                        Label { text: option.title; horizontal-stretch: 1; overflow: elide; }
+                                        VerticalLayout { alignment: center;
+                                            if option.language != "": HubPill { caption: option.language; }
+                                        }
+                                    }
+                                    activated => { root.model-index = i; model-popup.close(); }
                                 }
                             }
                         }
                     }
                 }
             }
+            if root.model.description != "": Label { text: root.model.description; color: Theme.muted; wrap: word-wrap; }
+            if root.detail.installed && root.model.id != "": HorizontalLayout {
+                spacing: 10px;
+                Label {
+                    text: root.model.weights-ready ? "Веса модели проверены"
+                        : root.reviewed-model == root.model.id ? "Размер весов · " + root.weights-summary
+                        : !root.model.preview-available ? "Для этой модели требуются локальные файлы" : "Веса модели не установлены";
+                    horizontal-stretch: 1; color: Theme.muted; wrap: word-wrap;
+                }
+                if !root.model.weights-ready && root.model.artifacts.length > 0: HubAction {
+                    caption: root.show-files ? "Скрыть файлы" : "Файлы…"; compact: true;
+                    enabled: !root.locked;
+                    activated => { root.show-files = !root.show-files; }
+                }
+                if !root.model.weights-ready && root.reviewed-model != root.model.id: HubAction {
+                    caption: "Размер и установка…"; compact: true;
+                    enabled: !root.locked && (root.model.preview-available || root.show-files);
+                    activated => { root.preview-weights(root.detail.id, root.detail.digest, root.model.id); }
+                }
+                if !root.model.weights-ready && root.reviewed-model == root.model.id: HubAction {
+                    caption: "Установить веса"; compact: true; primary: true; enabled: !root.locked;
+                    activated => { root.install-weights(root.detail.id, root.detail.digest, root.model.id); }
+                }
+            }
+            for artifact in root.show-files ? root.model.artifacts : []: HorizontalLayout {
+                spacing: 10px; min-height: 35px;
+                Label { text: artifact.argument; color: Theme.muted; }
+                Label { text: artifact.path; horizontal-stretch: 1; overflow: elide; }
+                HubAction {
+                    caption: "Обзор…"; compact: true; enabled: !root.locked;
+                    activated => { root.select-artifact(root.model.id, artifact.argument, false); }
+                }
+                if artifact.path != "": HubAction {
+                    caption: "Убрать"; compact: true; enabled: !root.locked;
+                    activated => { root.select-artifact(root.model.id, artifact.argument, true); }
+                }
+            }
+        }
+
+        if root.detail.backends.length > 0 && root.model.id != "": VerticalLayout {
+            spacing: 8px;
+            Rectangle { height: 1px; background: Theme.divider; }
+            SectionHeading { text: "Параметры загрузки"; }
+            HorizontalLayout {
+                spacing: 8px;
+                Label { text: "Бэкенд"; width: 120px; }
+                for backend[i] in root.detail.backends: ChoiceButton {
+                    caption: backend.label;
+                    selected: root.backend-index == i;
+                    enabled: !root.locked && root.confirmation == "";
+                    activated => {
+                        if root.backend-index != i {
+                            root.backend-index = i;
+                            root.adapter = backend.preferred-gpu;
+                        }
+                    }
+                }
+            }
+            if root.backend.adapters.length > 0: HorizontalLayout {
+                spacing: 8px;
+                Label { text: "Видеокарта"; width: 120px; }
+                LocalModelSelect {
+                    choices: root.backend.adapters;
+                    selected: root.adapter.label;
+                    placeholder: "Выберите видеокарту";
+                    available: !root.locked && root.confirmation == "";
+                    horizontal-stretch: 1;
+                    chosen(gpu) => { root.adapter = gpu; }
+                }
+            }
+            if root.backend.id != "": HorizontalLayout {
+                spacing: 9px;
+                VerticalLayout {
+                    alignment: center; spacing: 3px; horizontal-stretch: 1;
+                    Label { text: root.backend.description; color: Theme.muted; wrap: word-wrap; }
+                    if root.missing-dependency != "":
+                        Label { text: "Загрузка · " + (root.missing-dependency == "cuda" ? root.detail.cuda-size : root.tensorrt-size); color: Theme.muted; }
+                    if root.backend.error != "": Label { text: root.backend.error; color: Theme.warning; wrap: word-wrap; }
+                }
+                if root.missing-dependency != "": HubAction {
+                    caption: root.missing-dependency == "cuda" ? "Установить CUDA…" : "Установить TensorRT…";
+                    compact: true; enabled: !root.locked && root.confirmation == "";
+                    activated => {
+                        root.confirmation = root.missing-dependency;
+                        apply-dialog.show();
+                    }
+                }
+            }
+            if root.backend.id != "": HorizontalLayout {
+                alignment: end; spacing: 7px;
+                HubAction {
+                    caption: "Сохранить"; compact: true; primary: true;
+                    enabled: root.execution-changed && !root.locked && root.missing-dependency == "" && root.confirmation == "";
+                    activated => {
+                        if root.model.running {
+                            root.confirmation = "execution";
+                            apply-dialog.show();
+                        } else {
+                            root.save-execution(root.detail.id, root.detail.digest, root.model.id, root.backend.id, root.adapter.model-id);
+                        }
+                    }
+                }
+            }
+        }
+
+        if root.model.parameters.length > 0 || root.model.speakers.length > 0: VerticalLayout {
+            spacing: 8px;
+            Rectangle { height: 1px; background: Theme.divider; }
+            SectionHeading { text: "Параметры инференса"; }
+            Label { text: "Изменения применяются к следующему запросу."; color: Theme.muted; }
+            for parameter in root.model.parameters: SettingsNumberRow {
+                title: parameter.title;
+                value: parameter.value; minimum: parameter.minimum; maximum: parameter.maximum;
+                active: !root.locked;
+                changed(value) => {
+                    if value != parameter.value {
+                        root.save-inference(root.detail.id, root.detail.digest, root.model.id, parameter.key, value);
+                    }
+                }
+            }
+            if root.model.speakers.length > 0: VerticalLayout {
+                spacing: 6px;
+                Rectangle {
+                    height: 234px;
+                    CharacterVoiceTabs {
+                        width: parent.width;
+                        height: parent.height;
+                        selected: root.voice-character;
+                        offset <=> root.voice-offset;
+                        voice-id: root.character-voice.speaker;
+                        use-built-in: true;
+                        speaker-options: root.model.speakers;
+                        active: !root.locked;
+                        changed-selection(index) => { root.voice-character = index; }
+                        changed-id(index, speaker) => {
+                            if index >= 0 && speaker != root.character-voice.speaker {
+                                root.save-silero-voice(root.detail.id, root.detail.digest, root.model.id, index, speaker, root.character-voice.pitch);
+                            }
+                        }
+                    }
+                }
+                if root.voice-character >= 0: SettingsNumberRow {
+                    title: "Высота голоса RVC"; description: "В полутонах";
+                    value: root.character-voice.pitch; minimum: -24; maximum: 24;
+                    active: !root.locked;
+                    changed(value) => {
+                        if value != root.character-voice.pitch {
+                            root.save-silero-voice(root.detail.id, root.detail.digest, root.model.id, root.voice-character, root.character-voice.speaker, value);
+                        }
+                    }
+                }
+            }
+        }
+
+        for receipt in root.model.speech-installations: VerticalLayout {
+            spacing: 7px;
+            Rectangle { height: 1px; background: Theme.divider; }
+            HorizontalLayout {
+                spacing: 10px;
+                VerticalLayout {
+                    horizontal-stretch: 1; spacing: 3px;
+                    SectionHeading { text: receipt.selected ? "Выбрана для работы" : "Использование"; }
+                    Label { text: receipt.worker-ready ? "Модель загружена" : receipt.weights-ready ? "Веса проверены" : "Файлы модели недоступны"; color: Theme.muted; }
+                }
+                HubAction {
+                    property <bool> semantic: receipt.service == "embedding" || receipt.service == "reranker";
+                    caption: receipt.selected && self.semantic ? "Перезагрузить" : receipt.service == "tts" ? "Выбрать для озвучки" : receipt.service == "asr" ? "Выбрать для ASR" : receipt.service == "embedding" ? "Выбрать Embedding" : receipt.service == "voice_conversion" ? "Использовать RVC" : "Выбрать Reranker";
+                    compact: true; enabled: !root.locked && receipt.selectable && (!receipt.selected || self.semantic);
+                    activated => { root.select-speech(receipt.service, root.model.id, receipt.revision); }
+                }
+            }
+            if receipt.service == "tts" && receipt.rvc-available: HorizontalLayout {
+                spacing: 8px;
+                Label { text: "Преобразование голоса RVC"; horizontal-stretch: 1; }
+                HubAction {
+                    caption: receipt.rvc-required ? "Обязательно" : receipt.rvc-enabled ? "Включено" : "Выключено";
+                    enabled: !root.locked && !receipt.rvc-required; compact: true; primary: receipt.rvc-enabled;
+                    activated => { root.set-voice-conversion(root.model.id, receipt.revision, !receipt.rvc-enabled); }
+                }
+            }
+        }
+    }
+
+    apply-dialog := PopupWindow {
+        y: 12px;
+        x: max(0px, (root.width - self.width) / 2);
+        width: min(510px, root.width);
+        height: 132px;
+        close-policy: no-auto-close;
+        Rectangle {
+            border-radius: 9px; border-width: 1px; border-color: Theme.accent-border;
+            background: Theme.panel;
+            VerticalLayout {
+                padding: 12px; spacing: 8px;
+                Label {
+                    font-weight: 650; wrap: word-wrap;
+                    text: root.confirmation == "execution"
+                        ? "Сохранить параметры загрузки? Для применения потребуется перезагрузка активной модели."
+                        : root.confirmation == "cuda"
+                            ? "Установить CUDA Runtime? Размер загрузки: " + root.detail.cuda-size
+                            : "Установить TensorRT-RTX? Размер загрузки: " + root.tensorrt-size;
+                }
+                HorizontalLayout {
+                    alignment: end; spacing: 8px;
+                    if root.confirmation == "trt": HubAction {
+                        caption: "Лицензия NVIDIA"; compact: true;
+                        activated => { root.open-license(root.tensorrt-license); }
+                    }
+                    HubAction { caption: "Отмена"; compact: true; activated => { root.confirmation = ""; apply-dialog.close(); } }
+                    HubAction {
+                        caption: root.confirmation == "trt" ? "Принять и установить" : "Подтвердить";
+                        compact: true; primary: true;
+                        activated => {
+                            let action = root.confirmation;
+                            root.confirmation = "";
+                            apply-dialog.close();
+                            if action == "execution" { root.save-execution(root.detail.id, root.detail.digest, root.model.id, root.backend.id, root.adapter.model-id); }
+                            else { root.install-dependency(action); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if root.busy || root.downloading || root.status != "": VerticalLayout {
+        spacing: 6px;
+        Label {
+            text: root.downloading ? root.download-status : root.busy ? "Выполняется операция…" : root.status;
+            color: root.has-error ? Theme.warning : Theme.muted;
+            wrap: word-wrap;
+        }
+        if root.downloading && root.download-progress >= 0: Rectangle {
+            height: 5px; background: Theme.border; border-radius: 2px;
+            Rectangle { x: 0; width: parent.width * root.download-progress / 100; height: parent.height; background: Theme.accent; border-radius: 2px; }
         }
     }
 }

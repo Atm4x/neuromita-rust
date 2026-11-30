@@ -1,0 +1,164 @@
+{
+  "schema_version": 1,
+  "package_id": "semantic",
+  "package_version": "1.1.1",
+  "source_revision": "d74153c6808411493e9bd4982737bc0333d44c8d",
+  "os": "windows",
+  "arch": "x86_64",
+  "worker_protocol": 1,
+  "execution_variants": [
+    "burn_flex_cpu_fp32",
+    "burn_cubecl_cuda_fp32",
+    "burn_cubecl_wgpu_fp32",
+    "candle_cpu_fp32"
+  ],
+  "backend_arguments": {
+    "wgpu": {
+      "optional": [
+        "--gpu-id"
+      ],
+      "required": []
+    },
+    "cuda": {
+      "optional": [
+        "--gpu-id"
+      ],
+      "required": []
+    }
+  },
+  "native_runtime": {
+    "backends": [
+      "cuda",
+      "wgpu"
+    ],
+    "backend_path": "--backend-path",
+    "runtime_dll": "--runtime-dll"
+  },
+  "executable": {
+    "path": "semantic-worker.exe",
+    "size_bytes": 118518272,
+    "sha256": "c6aaa2e7725ea3f46230ad9b1f239f0faea362664e30db28f8dc8437d9d58c8c"
+  },
+  "models": [
+    {
+      "model_id": "qwen3_embedding_0_6b",
+      "service": "embedding",
+      "launch_arguments": [
+        "--model-id",
+        "qwen3_embedding_0_6b",
+        "--task",
+        "embedding",
+        "--pooling",
+        "last",
+        "--query-prefix",
+        "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery:"
+      ],
+      "artifact_arguments": [
+        "--checkpoint",
+        "--config",
+        "--tokenizer"
+      ]
+    },
+    {
+      "model_id": "qwen3_reranker_0_6b",
+      "service": "reranker",
+      "launch_arguments": [
+        "--model-id",
+        "qwen3_reranker_0_6b",
+        "--task",
+        "reranker"
+      ],
+      "artifact_arguments": [
+        "--checkpoint",
+        "--config",
+        "--tokenizer"
+      ]
+    },
+    {
+      "model_id": "sentence-transformers/all-MiniLM-L6-v2",
+      "service": "embedding",
+      "launch_arguments": [
+        "--model-id",
+        "sentence-transformers/all-MiniLM-L6-v2",
+        "--task",
+        "embedding",
+        "--max-tokens",
+        "256"
+      ],
+      "artifact_arguments": [
+        "--config",
+        "--tokenizer",
+        "--pooling-config",
+        "--checkpoint"
+      ]
+    },
+    {
+      "model_id": "cross-encoder/ms-marco-MiniLM-L6-v2",
+      "service": "reranker",
+      "launch_arguments": [
+        "--model-id",
+        "cross-encoder/ms-marco-MiniLM-L6-v2",
+        "--task",
+        "reranker"
+      ],
+      "artifact_arguments": [
+        "--config",
+        "--tokenizer",
+        "--checkpoint"
+      ]
+    },
+    {
+      "model_id": "intfloat/multilingual-e5-base",
+      "service": "embedding",
+      "launch_arguments": [
+        "--model-id",
+        "intfloat/multilingual-e5-base",
+        "--task",
+        "embedding",
+        "--pooling",
+        "mean",
+        "--query-prefix",
+        "query: ",
+        "--document-prefix",
+        "passage: "
+      ],
+      "artifact_arguments": [
+        "--config",
+        "--tokenizer",
+        "--checkpoint"
+      ]
+    },
+    {
+      "model_id": "sentence-transformers/msmarco-distilbert-base-v4",
+      "service": "embedding",
+      "launch_arguments": [
+        "--model-id",
+        "sentence-transformers/msmarco-distilbert-base-v4",
+        "--task",
+        "embedding"
+      ],
+      "artifact_arguments": [
+        "--config",
+        "--tokenizer",
+        "--pooling-config",
+        "--checkpoint"
+      ]
+    },
+    {
+      "model_id": "BAAI/bge-reranker-base",
+      "service": "reranker",
+      "launch_arguments": [
+        "--model-id",
+        "BAAI/bge-reranker-base",
+        "--task",
+        "reranker"
+      ],
+      "artifact_arguments": [
+        "--config",
+        "--tokenizer",
+        "--checkpoint"
+      ]
+    }
+  ],
+  "install_plan": "install-plan.json"
+}

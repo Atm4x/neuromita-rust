@@ -12,7 +12,7 @@ import { HomePage, ComponentCard, ReleaseItem } from "pages/home.slint";
 import { AiHubPage } from "pages/ai-hub.slint";
 import { HubImplementation, HubModel, HubPendingPackage, HubModelIdentity } from "ai-hub/components.slint";
 import { NativeRevisionRow, NativeReleaseRow, NativeInstallPreview } from "ai-hub/native.slint";
-import { WorkerPackageDetail, WorkerBackendItem, WorkerDeviceItem, WorkerModelItem, WorkerArtifactItem, WorkerSpeechInstallationItem } from "ai-hub/workers.slint";
+import { WorkerPackageDetail, WorkerBackendItem, WorkerModelItem, WorkerArtifactItem, WorkerSpeechInstallationItem, WorkerInferenceField, WorkerVoiceItem } from "ai-hub/workers.slint";
 import { SettingsPage, SettingsUi, PresetItem, PresetTemplateItem, CharacterPresets, CharacterDebugItem, AiEngineUi, AiHardwareDevice } from "pages/settings.slint";
 import { VoiceUi } from "pages/voice.slint";
 import { LocalModelChoice } from "components/local-model-select.slint";
@@ -31,7 +31,7 @@ export { NativeRevisionRow, NativeReleaseRow, HubModel, AiEngineUi, AiHardwareDe
 export struct GuideSectionEntry { first: int, last: int, title: string }
 export { HubImplementation, LocalModelChoice, HubPendingPackage }
 export { NativeInstallPreview }
-export { WorkerPackageDetail, WorkerBackendItem, WorkerDeviceItem, WorkerModelItem, WorkerArtifactItem, WorkerSpeechInstallationItem }
+export { WorkerPackageDetail, WorkerBackendItem, WorkerModelItem, WorkerArtifactItem, WorkerSpeechInstallationItem, WorkerInferenceField, WorkerVoiceItem }
 export { ChessUi, ChessCell }
 export { CaptureUi }
 
@@ -166,15 +166,18 @@ export component AppWindow inherits Window {
     in property <string> worker-session;
     in property <bool> worker-tensorrt-installed;
     callback worker-package-inspect(string, string);
-    callback worker-model-index(string) -> int;
     callback worker-package-install(string, string, string);
     callback worker-package-install-cuda();
     callback worker-pick-file() -> string;
     callback worker-select-artifact(string, string, bool);
-    callback worker-import-tensorrt(string, string);
+    callback worker-install-tensorrt();
+    in property <string> worker-tensorrt-size;
+    in property <string> worker-tensorrt-license;
     callback worker-preview-weights(string, string, string);
     callback worker-install-weights(string, string, string);
     callback worker-start(string, string, string, string, string);
+    callback worker-save-inference(string, string, string, string, int);
+    callback worker-save-silero-voice(string, string, string, int, string, int);
     callback worker-save-execution(string, string, string, string, string);
     callback worker-select-speech(string, string, string);
     callback worker-set-voice-conversion(string, string, bool);
@@ -254,15 +257,18 @@ export component AppWindow inherits Window {
                 worker-session: root.worker-session;
                 worker-tensorrt-installed: root.worker-tensorrt-installed;
                 worker-package-inspect(id, digest) => { root.worker-package-inspect(id, digest); }
-                worker-model-index(id) => { return root.worker-model-index(id); }
                 worker-package-install(id, digest, backend) => { root.worker-package-install(id, digest, backend); }
                 worker-package-install-cuda => { root.worker-package-install-cuda(); }
                 worker-pick-file => { return root.worker-pick-file(); }
                 worker-select-artifact(model, argument, clear) => { root.worker-select-artifact(model, argument, clear); }
-                worker-import-tensorrt(library, runtime) => { root.worker-import-tensorrt(library, runtime); }
+                worker-install-tensorrt => { root.worker-install-tensorrt(); }
+                worker-tensorrt-size: root.worker-tensorrt-size;
+                worker-tensorrt-license: root.worker-tensorrt-license;
                 worker-preview-weights(id, digest, model) => { root.worker-preview-weights(id, digest, model); }
                 worker-install-weights(id, digest, model) => { root.worker-install-weights(id, digest, model); }
                 worker-start(id, digest, model, backend, luid) => { root.worker-start(id, digest, model, backend, luid); }
+                worker-save-inference(id, digest, model, field, value) => { root.worker-save-inference(id, digest, model, field, value); }
+                worker-save-silero-voice(id, digest, model, character, speaker, pitch) => { root.worker-save-silero-voice(id, digest, model, character, speaker, pitch); }
                 worker-save-execution(id, digest, model, backend, luid) => { root.worker-save-execution(id, digest, model, backend, luid); }
                 worker-select-speech(service, model, revision) => { root.worker-select-speech(service, model, revision); }
                 worker-set-voice-conversion(model, revision, enabled) => { root.worker-set-voice-conversion(model, revision, enabled); }

@@ -9,7 +9,12 @@ mod python_schemas;
 mod speech;
 mod storage;
 mod transfer;
+mod worker_inference;
 mod workers;
+pub use worker_inference::{
+    InferenceParameter, SileroVoice, WorkerInferenceEdit, WorkerInferenceOptions,
+    WorkerInferenceSettings, silero_speakers,
+};
 
 pub use crate::generation::PresetId;
 pub(crate) use instance_lease::SettingsInstanceLease;

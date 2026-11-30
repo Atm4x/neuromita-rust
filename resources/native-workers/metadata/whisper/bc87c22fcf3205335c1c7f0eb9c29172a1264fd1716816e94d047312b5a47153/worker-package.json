@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "package_id": "whisper",
+  "package_version": "1.1.1",
+  "source_revision": "d74153c6808411493e9bd4982737bc0333d44c8d",
+  "os": "windows",
+  "arch": "x86_64",
+  "worker_protocol": 1,
+  "execution_variants": [
+    "burn_flex_cpu_fp32",
+    "burn_cubecl_cuda_fp32",
+    "burn_cubecl_wgpu_fp32"
+  ],
+  "backend_arguments": {
+    "wgpu": {
+      "required": [],
+      "optional": [
+        "--gpu-id"
+      ]
+    },
+    "cuda": {
+      "required": [],
+      "optional": [
+        "--gpu-id"
+      ]
+    }
+  },
+  "native_runtime": {
+    "backends": [
+      "cuda",
+      "wgpu"
+    ],
+    "backend_path": "--backend-path",
+    "runtime_dll": "--runtime-dll"
+  },
+  "executable": {
+    "size_bytes": 115828224,
+    "path": "whisper-worker.exe",
+    "sha256": "739c9a9dc661d83e36d37c36c26175844131b85042c11263bf010b1fc38f8543"
+  },
+  "models": [
+    {
+      "model_id": "whisper_large_v3_turbo",
+      "service": "asr",
+      "launch_arguments": [
+        "--model-id",
+        "whisper_large_v3_turbo"
+      ],
+      "artifact_arguments": [
+        "--checkpoint",
+        "--tokenizer",
+        "--generation-config"
+      ]
+    },
+    {
+      "model_id": "whisper_large_v3",
+      "service": "asr",
+      "launch_arguments": [
+        "--model-id",
+        "whisper_large_v3"
+      ],
+      "artifact_arguments": [
+        "--checkpoint",
+        "--tokenizer",
+        "--generation-config"
+      ]
+    }
+  ],
+  "install_plan": "install-plan.json"
+}

@@ -1,6 +1,6 @@
 import { Theme, Icons } from "../theme.slint";
 import { Label, Icon, ActionSurface } from "../components/controls.slint";
-import { HubImplementation, HubModelIdentity, HubModel, HubPendingPackage, HubPill, HubAction, HubModelCard, HubStat } from "../ai-hub/components.slint";
+import { HubImplementation, HubModelIdentity, HubModel, HubPendingPackage, HubPill, HubAction, HubModelCard } from "../ai-hub/components.slint";
 import { ScrollView } from "std-widgets.slint";
 import { I18n } from "../i18n.slint";
 import { NativeRevisionPanel, NativeRevisionRow, NativeReleaseRow, NativeInstallPreview } from "../ai-hub/native.slint";
@@ -20,15 +20,18 @@ export component AiHubPage inherits Rectangle {
     in property <string> worker-session;
     in property <bool> worker-tensorrt-installed;
     callback worker-package-inspect(string, string);
-    callback worker-model-index(string) -> int;
     callback worker-package-install(string, string, string);
     callback worker-package-install-cuda();
     callback worker-pick-file() -> string;
     callback worker-select-artifact(string, string, bool);
-    callback worker-import-tensorrt(string, string);
+    callback worker-install-tensorrt();
+    in property <string> worker-tensorrt-size;
+    in property <string> worker-tensorrt-license;
     callback worker-preview-weights(string, string, string);
     callback worker-install-weights(string, string, string);
     callback worker-start(string, string, string, string, string);
+    callback worker-save-inference(string, string, string, string, int);
+    callback worker-save-silero-voice(string, string, string, int, string, int);
     callback worker-save-execution(string, string, string, string, string);
     callback worker-select-speech(string, string, string);
     callback worker-set-voice-conversion(string, string, bool);
@@ -176,7 +179,7 @@ export component AiHubPage inherits Rectangle {
             text: root.worker-package-busy ? "Выполняется операция с пакетом…" : root.worker-package-status;
             color: root.worker-package-error ? Theme.warning : Theme.muted; wrap: word-wrap;
         }
-        Rectangle {
+        if !root.settings-open: Rectangle {
             height: 60px;
             background: Theme.sidebar;
             border-width: 1px; border-color: Theme.border; border-radius: 13px;
@@ -195,7 +198,7 @@ export component AiHubPage inherits Rectangle {
                     horizontal-stretch: 1;
                     min-width: 126px;
                     max-width: 10000px;
-                    label: cat.title + ", моделей: " + (root.category-counts.length > cat.order ? root.category-counts[cat.order] : 0);
+                    label: cat.title + ", компонентов: " + (root.category-counts.length > cat.order ? root.category-counts[cat.order] : 0);
                     selected: root.category == cat.id;
                     border-radius: 10px;
                     border-width: root.category == cat.id ? 1px : 0px;
@@ -303,7 +306,7 @@ export component AiHubPage inherits Rectangle {
                     width: 36px; height: 36px;
                     refresh-icon := ActionSurface {
                         width: 100%; height: 100%;
-                        label: root.can-refresh ? "Обновить список моделей" : "Обновление станет доступно после подключения каталога";
+                        label: root.can-refresh ? "Обновить каталог" : "Обновление станет доступно после подключения каталога";
                         enabled: root.can-refresh;
                         border-radius: 9px; border-width: 1px;
                         border-color: Theme.border;
@@ -333,7 +336,7 @@ export component AiHubPage inherits Rectangle {
                             border-radius: 7px; border-width: 1px; border-color: Theme.border;
                             Label {
                                 width: 100%; height: 100%;
-                                text: root.can-refresh ? "Обновить список моделей" : "Обновление доступно после подключения";
+                                text: root.can-refresh ? "Обновить каталог" : "Обновление доступно после подключения";
                                 font-size: 11px; color: Theme.muted;
                                 horizontal-alignment: center; vertical-alignment: center;
                             }
@@ -345,11 +348,11 @@ export component AiHubPage inherits Rectangle {
                 vertical-stretch: 1; background: Theme.panel; border-width: 1px; border-color: Theme.border; border-radius: 14px;
                 VerticalLayout { alignment: center; padding: 24px; spacing: 10px;
                     Label {
-                        text: root.can-refresh ? "В этой категории нет доступных моделей" : "Каталог моделей пока не подключён";
+                        text: root.can-refresh ? "В этой категории нет компонентов" : "Каталог пока не подключён";
                         font-size: 17px; font-weight: 700; horizontal-alignment: center;
                     }
                     Label {
-                        text: root.can-refresh ? "В индексе и манифестах нет моделей этой категории." : "AI Hub ожидает каталог.";
+                        text: root.can-refresh ? "В каталоге пока нет компонентов этой категории." : "AI Hub ожидает каталог.";
                         font-size: 12px; color: Theme.muted; horizontal-alignment: center; wrap: word-wrap;
                     }
                 }
@@ -401,13 +404,15 @@ export component AiHubPage inherits Rectangle {
             VerticalLayout {
                 padding: 22px; spacing: 15px;
                 HorizontalLayout { height: 38px; spacing: 10px;
-                    HubAction { caption: "← К моделям"; compact: true; activated => { root.close-details(); } }
+                    HubAction { caption: "← К каталогу"; compact: true; activated => { root.close-details(); } }
                     Rectangle { horizontal-stretch: 1; }
-                    HubPill { caption: "Параметры модели"; accent: true; }
                     if root.dirty: HubPill { caption: "Есть изменения"; warning: true; }
                 }
                 Rectangle { height: 1px; background: Theme.divider; }
-                ScrollView { horizontal-stretch: 1; vertical-stretch: 1; content-width: self.visible-width;
+                ScrollView {
+                    horizontal-stretch: 1; vertical-stretch: 1;
+                    min-width: 0px; preferred-width: 0px;
+                    content-width: self.width - 16px;
                     VerticalLayout { padding-right: 8px; spacing: 16px; alignment: start;
                         HorizontalLayout { height: 66px; spacing: 14px;
                             Rectangle { width: 54px; height: 54px; border-radius: 13px; background: Theme.accent.with-alpha(0.13);
@@ -420,11 +425,10 @@ export component AiHubPage inherits Rectangle {
                             }
                             VerticalLayout { spacing: 4px; alignment: center; horizontal-stretch: 1;
                                 Label { text: root.selected-model.title; font-size: 22px; font-weight: 700; }
-                                Label { text: "Компонент · " + root.selected-model.implementation-label + " · " + root.selected-model.id; color: Theme.muted; font-size: 11px; }
                             }
                         }
                         Text { text: root.selected-model.description; color: Theme.muted; font-size: 12px; wrap: word-wrap; }
-                        HorizontalLayout { spacing: 8px; height: 28px;
+                        if root.selected-model.indexed-package == "": HorizontalLayout { spacing: 8px; height: 28px;
                             HubPill { caption: root.selected-model.implementation-label; accent: true; }
                             if root.selected-model.language != "": HubPill { caption: root.selected-model.language; }
                             HubPill { caption: root.selected-model.state == "ready" ? "Установлено"
@@ -464,21 +468,22 @@ export component AiHubPage inherits Rectangle {
                             label: I18n.i18n("ai-hub.use-model", "Использовать выбранную модель");
                             activated => { root.use-model-requested(root.selected-key); }
                         }
-                        if root.selected-model.dependency == "cuda-runtime": HubAction {
+                        if root.selected-model.dependency == "cuda-runtime" && root.selected-model.state != "package-assets": HubAction {
                             caption: "Установить CUDA Runtime";
                             enabled: !root.worker-package-busy && !root.native-download-active;
                             activated => { root.worker-package-install-cuda(); }
                         }
-                        if root.selected-model.dependency == "tensorrt-rtx": VerticalLayout {
+                        if root.selected-model.dependency == "tensorrt-rtx" && !root.worker-tensorrt-installed: HorizontalLayout {
                             spacing: 8px;
-                            HubAction { caption: "Импортировать TensorRT-RTX и CUDA DLL"; enabled: !root.worker-package-busy;
-                                activated => { let library = root.worker-pick-file(); if library != "" { let runtime = root.worker-pick-file(); if runtime != "" { root.worker-import-tensorrt(library, runtime); } } }
+                            Label { text: "Загрузка · " + root.worker-tensorrt-size; color: Theme.muted; horizontal-stretch: 1; }
+                            HubAction { caption: "Лицензия NVIDIA"; activated => { root.open-url(root.worker-tensorrt-license); } }
+                            HubAction {
+                                caption: "Принять и установить"; primary: true;
+                                enabled: !root.worker-package-busy && !root.native-download-active;
+                                activated => { root.worker-install-tensorrt(); }
                             }
                         }
                         if root.selected-model.indexed-package != "": WorkerModelPanel {
-                            height: 640px;
-                            model-filter: root.selected-model.id;
-                            find-model-index(id) => { return root.worker-model-index(id); }
                             detail: root.worker-package-detail.id == root.selected-model.indexed-package && root.worker-package-detail.digest == root.selected-model.revision ? root.worker-package-detail : {};
                             busy: root.worker-package-busy;
                             status: root.worker-package-status;
@@ -487,20 +492,23 @@ export component AiHubPage inherits Rectangle {
                             weights-summary: root.worker-weights-summary;
                             downloading: root.native-download-active;
                             download-status: root.native-download-summary;
-                            session: root.worker-session;
-                            tensorrt-installed: root.worker-tensorrt-installed;
-                            refresh => { root.worker-package-inspect(root.selected-model.indexed-package, root.selected-model.revision); }
-                            open-url(url) => { root.open-url(url); }
+                            download-progress: root.native-download-progress;
                             install(id, digest, backend) => { root.worker-package-install(id, digest, backend); }
-                            open-dependency(id) => { root.open-dependency(id); }
+                            tensorrt-size: root.worker-tensorrt-size;
+                            tensorrt-license: root.worker-tensorrt-license;
+                            open-license(url) => { root.open-url(url); }
+                            install-dependency(id) => {
+                                if id == "cuda" { root.worker-package-install-cuda(); }
+                                if id == "trt" { root.worker-install-tensorrt(); }
+                            }
                             select-artifact(model, argument, clear) => { root.worker-select-artifact(model, argument, clear); }
                             preview-weights(id, digest, model) => { root.worker-preview-weights(id, digest, model); }
                             install-weights(id, digest, model) => { root.worker-install-weights(id, digest, model); }
-                            launch-worker(id, digest, model, backend, luid) => { root.worker-start(id, digest, model, backend, luid); }
+                            save-inference(id, digest, model, field, value) => { root.worker-save-inference(id, digest, model, field, value); }
+                            save-silero-voice(id, digest, model, character, speaker, pitch) => { root.worker-save-silero-voice(id, digest, model, character, speaker, pitch); }
                             save-execution(id, digest, model, backend, luid) => { root.worker-save-execution(id, digest, model, backend, luid); }
                             select-speech(service, model, revision) => { root.worker-select-speech(service, model, revision); }
                             set-voice-conversion(model, revision, enabled) => { root.worker-set-voice-conversion(model, revision, enabled); }
-                            stop(session) => { root.worker-stop(session); }
                         }
                         if root.selected-model.implementation == HubImplementation.rust && root.selected-model.indexed-package == "" && root.selected-model.dependency == "": NativeRevisionPanel {
                             height: root.native-install-preview.model-id == root.selected-model.id
@@ -575,11 +583,6 @@ export component AiHubPage inherits Rectangle {
                 }
             }
         }
-        HorizontalLayout { height: 68px; spacing: 10px;
-            HubStat { caption: "Установлено"; value: "—"; hint: "Не подключено"; }
-            HubStat { caption: "GPU"; value: "—"; hint: "Проверка не запускалась"; }
-            HubStat { caption: "Свободно на диске"; value: "—"; hint: "Нет данных"; }
-            HubStat { caption: "Последняя проверка"; value: "—"; hint: "Статусы не получены"; }
-        }
+
     }
 }

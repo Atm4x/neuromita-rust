@@ -619,6 +619,7 @@ impl NativeModelProcess {
 
     pub(super) async fn silero_source_speaker(
         &mut self,
+        preferred: &str,
     ) -> Result<(String, u32), NativeModelError> {
         if !self.silero() || self.phase != NativePhase::Ready {
             return Err(NativeModelError::Phase);
@@ -633,6 +634,7 @@ impl NativeModelProcess {
             .filter(|speaker| {
                 !speaker.is_empty() && speaker.len() <= 128 && !speaker.contains('\0')
             })
+            .filter(|speaker| preferred.is_empty() || *speaker == preferred)
             .min_by_key(|speaker| (*speaker != "default", *speaker))
             .ok_or(NativeModelError::Protocol)?;
         let rate = result["sample_rates"]

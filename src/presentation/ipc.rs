@@ -244,8 +244,9 @@ pub(crate) enum PresenterAction {
     NativeCudaRuntimeInstall {
         revision: String,
     },
-    NativeTensorRtRuntimeImport {
-        inputs: crate::ai_runtime::native_worker_runtime::TensorRtRuntimeImport,
+    NativeTensorRtRuntimeInstall {
+        revision: String,
+        license_accepted: bool,
     },
     NativeWorkerPackageInstall {
         package_id: String,
@@ -1184,13 +1185,18 @@ impl PresenterProbe {
                 let operation_id = native.start_cuda_runtime_install(&revision).await?;
                 json!({"action":"native_cuda_runtime_install","revision":revision,"operation_id":operation_id})
             }
-            NativeTensorRtRuntimeImport { inputs } => {
+            NativeTensorRtRuntimeInstall {
+                revision,
+                license_accepted,
+            } => {
                 let native = self
                     .native
                     .as_ref()
                     .ok_or("native AI Hub is not configured")?;
-                let (runtime, reused) = native.import_tensorrt_runtime(inputs).await?;
-                json!({"action":"native_tensor_rt_runtime_import","runtime":runtime,"reused":reused})
+                let operation_id = native
+                    .start_tensorrt_runtime_install(&revision, license_accepted)
+                    .await?;
+                json!({"action":"native_tensor_rt_runtime_install","revision":revision,"operation_id":operation_id})
             }
             NativeWorkerPackageInstall {
                 package_id,

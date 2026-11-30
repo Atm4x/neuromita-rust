@@ -66,6 +66,10 @@ impl IndexedSpeechSession {
         Ok(())
     }
 
+    pub fn family(&self) -> &str {
+        &self.family
+    }
+
     pub fn reference_kind(&self) -> Option<ReferenceKind> {
         super::voice_set::VoiceRequirements::for_package(&self.family, false)
             .and_then(|requirements| requirements.reference)
@@ -80,6 +84,7 @@ impl IndexedSpeechSession {
         &self,
         request: NativeSynthesisRequest<'_>,
         reference: Option<ResolvedAudioReference>,
+        options: &crate::settings::WorkerInferenceOptions,
     ) -> Result<AudioArtifact, String> {
         self.check(
             request.model_id,
@@ -95,10 +100,14 @@ impl IndexedSpeechSession {
         }
         let mut guard = self.worker.lock().await;
         let worker = guard.as_mut().ok_or("Indexed TTS worker stopped")?;
+        use crate::settings::InferenceParameter;
         let (result, sample_rate, version, output) = match self.family.as_str() {
             "silero-tts" => {
-                // This is the source speaker of the synthesis component, never the character voice.
-                let (speaker, rate) = worker.silero_source_speaker().await?;
+                let voice = request
+                    .character
+                    .map(|character| options.voice(request.model_id, character))
+                    .unwrap_or_default();
+                let (speaker, rate) = worker.silero_source_speaker(&voice.speaker).await?;
                 let payload = json!({"silero_version":1,"input":{"kind":"text","text":request.text},"speaker":speaker,"sample_rate":rate});
                 (worker.infer(payload).await, rate, "silero_version", "audio")
             }
@@ -106,11 +115,12 @@ impl IndexedSpeechSession {
                 let reference = reference.ok_or("VoiceSet reference audio is missing")?;
                 let mut payload = json!({"tts_version":1,"text":request.text,"reference_text":reference.transcript});
                 let rate = if self.family == "fish-speech-1.5" {
-                    payload["max_new_tokens"] = json!(1024);
+                    payload["max_new_tokens"] =
+                        json!(options.value(InferenceParameter::TokenLimit));
                     44100
                 } else {
-                    payload["steps"] = json!(32);
-                    payload["seed"] = json!(42);
+                    payload["steps"] = json!(options.value(InferenceParameter::Steps));
+                    payload["seed"] = json!(options.value(InferenceParameter::Seed));
                     if self.family == "omnivoice" && !matches!(request.language, "auto" | "") {
                         payload["language"] = json!(request.language);
                     }

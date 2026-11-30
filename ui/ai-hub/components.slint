@@ -166,8 +166,8 @@ export component HubModelCard inherits Rectangle {
             alignment: center;
             HubAction {
                 compact: true;
-                caption: root.entry.state == "package-assets" ? "Веса готовы"
-                    : root.entry.state == "package-only" ? "Пакет готов"
+                caption: root.entry.state == "package-assets" ? "Установлено"
+                    : root.entry.state == "package-only" ? "Настроить"
                     : root.entry.state == "ready" ? "Установлено"
                     : root.entry.state == "incompatible" ? "Недоступно" : "Установка";
                 primary: root.entry.state == "discovered";
@@ -180,7 +180,7 @@ export component HubModelCard inherits Rectangle {
             alignment: center;
             ActionSurface {
                 width: 34px; height: 34px;
-                label: "Параметры модели " + root.entry.title;
+                label: "Параметры " + root.entry.title;
                 border-width: 1px; border-color: Theme.border;
                 border-radius: 9px;
                 background: self.hovered ? Theme.accent.with-alpha(0.12) : Theme.panel;

@@ -6,6 +6,7 @@ use neuromita::{
         native_model::NativePhase,
         native_revisions::NativeRevisionOverview,
         native_trust::{NativeAuthorizedRelease, NativeTrustVerdict},
+        native_worker_package::{WorkerBackendDependency, WorkerPackagePlan},
         native_worker_weights::WorkerModelRequest,
         native_workflow::NativeWorkflowSnapshot,
     },
@@ -19,14 +20,15 @@ use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::rc::Rc;
 
 use neuromita::ai_runtime::model_identity::WorkerImplementation;
+use neuromita::settings::{InferenceParameter, SileroVoice, WorkerInferenceEdit};
 
 use super::view::HubImplementation;
 use super::{
     runtime::{Command, WorkerBrowserCommand, WorkerBrowserUpdate},
     view::{
-        AppWindow, HubModel, NativeInstallPreview, NativeReleaseRow, NativeRevisionRow,
-        WorkerArtifactItem, WorkerBackendItem, WorkerDeviceItem, WorkerModelItem,
-        WorkerPackageDetail, WorkerSpeechInstallationItem,
+        AppWindow, HubModel, LocalModelChoice, NativeInstallPreview, NativeReleaseRow,
+        NativeRevisionRow, WorkerArtifactItem, WorkerBackendItem, WorkerInferenceField,
+        WorkerModelItem, WorkerPackageDetail, WorkerSpeechInstallationItem, WorkerVoiceItem,
     },
 };
 
@@ -86,23 +88,32 @@ pub fn indexed_catalog(
 ) {
     super::voice::indexed_inventory(window, &catalog);
     super::asr::indexed_inventory(window, &catalog);
-    let detail = window.get_worker_package_detail();
+    let mut detail = window.get_worker_package_detail();
     if let Some(plan) = catalog.packages.iter().find(|plan| {
         plan.package.package_id.as_str() == detail.id.as_str()
             && plan.package.archive.sha256.as_str() == detail.digest.as_str()
     }) {
-        let models = detail.models;
+        detail.installed = plan.package_verified;
+        detail.backends = worker_backends(plan);
+        detail.preferred_backend = backend_index(plan, plan.preferred_backend());
+        window.set_worker_tensorrt_installed(plan.tensorrt.is_some());
+        let models = &detail.models;
         for (index, mut row) in models.iter().enumerate() {
             if let Some(model) = plan
                 .models
                 .iter()
                 .find(|model| model.model_id.as_str() == row.id.as_str())
             {
+                let readiness = plan.readiness(model);
+                row.weights_ready = readiness.weights_ready;
+                row.running = readiness.worker_ready;
                 row.speech_installations = worker_installations(plan, model);
                 models.set_row_data(index, row);
             }
         }
+        window.set_worker_package_detail(detail);
     }
+    window.set_worker_tensorrt_installed(catalog.tensorrt_ready);
     state.indexed = Some(catalog);
     render_catalog(window, state);
 }
@@ -122,18 +133,6 @@ pub fn bind(window: &AppWindow, send: Rc<dyn Fn(Command)>) {
             }
         }
     });
-    let weak = window.as_weak();
-    window.on_worker_model_index(move |id| {
-        weak.upgrade()
-            .and_then(|window| {
-                let models = window.get_worker_package_detail().models;
-                models
-                    .iter()
-                    .position(|model| model.id == id)
-                    .and_then(|index| i32::try_from(index).ok())
-            })
-            .unwrap_or(-1)
-    });
     let inspect = Rc::clone(&submit);
     window.on_worker_package_inspect(move |id, digest| {
         inspect(WorkerBrowserCommand::Plan {
@@ -143,24 +142,53 @@ pub fn bind(window: &AppWindow, send: Rc<dyn Fn(Command)>) {
     });
     let install_pending = Rc::clone(&submit);
     window.on_worker_package_install_pending(move |id, digest| {
-        install_pending(WorkerBrowserCommand::Install {
+        install_pending(WorkerBrowserCommand::InstallRecipe {
             id: id.into(),
             digest: digest.into(),
-            backend: None,
         });
     });
     let install = Rc::clone(&submit);
     window.on_worker_package_install(move |id, digest, backend| {
-        if let Some(backend) = super::runtime::native_backend(&backend) {
-            install(WorkerBrowserCommand::Install {
+        let command = if backend.is_empty() {
+            WorkerBrowserCommand::InstallRecipe {
+                id: id.into(),
+                digest: digest.into(),
+            }
+        } else if let Some(backend) = super::runtime::native_backend(&backend) {
+            WorkerBrowserCommand::Install {
                 id: id.into(),
                 digest: digest.into(),
                 backend: Some(backend),
-            });
-        }
+            }
+        } else {
+            return;
+        };
+        install(command);
     });
     let cuda = Rc::clone(&submit);
-    window.on_worker_package_install_cuda(move || cuda(WorkerBrowserCommand::InstallCuda));
+    window.on_worker_package_install_cuda(move || {
+        cuda(WorkerBrowserCommand::InstallRuntime(
+            WorkerBackendDependency::CudaRuntime,
+        ))
+    });
+    let tensorrt = Rc::clone(&submit);
+    window.on_worker_install_tensorrt(move || {
+        tensorrt(WorkerBrowserCommand::InstallRuntime(
+            WorkerBackendDependency::TensorRtRtx,
+        ))
+    });
+    window.set_worker_tensorrt_license(
+        neuromita::ai_runtime::native_worker_runtime::TENSORRT_LICENSE_URL.into(),
+    );
+    window.set_worker_tensorrt_size(
+        format!(
+            "{:.0} МиБ",
+            neuromita::ai_runtime::native_worker_runtime::TensorRtRuntimePlan::download_size_bytes()
+                as f64
+                / (1024.0 * 1024.0),
+        )
+        .into(),
+    );
     window.on_worker_pick_file(pick_file);
     let weak = window.as_weak();
     window.on_worker_select_artifact(move |model_id, argument, clear| {
@@ -199,13 +227,6 @@ pub fn bind(window: &AppWindow, send: Rc<dyn Fn(Command)>) {
                 window.set_worker_reviewed_model("".into());
             }
         }
-    });
-    let trt = Rc::clone(&submit);
-    window.on_worker_import_tensorrt(move |library, runtime| {
-        trt(WorkerBrowserCommand::ImportTensorRt {
-            library: std::path::PathBuf::from(library.as_str()),
-            cuda_runtime: std::path::PathBuf::from(runtime.as_str()),
-        });
     });
     let request =
         |id: slint::SharedString, digest: slint::SharedString, model: slint::SharedString| {
@@ -253,6 +274,33 @@ pub fn bind(window: &AppWindow, send: Rc<dyn Fn(Command)>) {
         weights(WorkerBrowserCommand::InstallWeights(request(
             id, digest, model,
         )));
+    });
+    let inference = Rc::clone(&submit);
+    window.on_worker_save_inference(move |id, digest, model, key, value| {
+        if let Some(&parameter) = InferenceParameter::parameters(&id)
+            .iter()
+            .find(|parameter| parameter.key() == key.as_str())
+        {
+            inference(WorkerBrowserCommand::SaveInference {
+                request: request(id, digest, model),
+                edit: WorkerInferenceEdit::Parameter(parameter, value),
+            });
+        }
+    });
+    let inference = Rc::clone(&submit);
+    window.on_worker_save_silero_voice(move |id, digest, model, index, speaker, pitch| {
+        if let Some(character) = neuromita::character::CharacterId::from_index(index) {
+            inference(WorkerBrowserCommand::SaveInference {
+                request: request(id, digest, model),
+                edit: WorkerInferenceEdit::SileroVoice(
+                    character,
+                    SileroVoice {
+                        speaker: speaker.into(),
+                        pitch,
+                    },
+                ),
+            });
+        }
     });
     let save_execution = Rc::clone(&submit);
     window.on_worker_save_execution(move |id, digest, model, backend, luid| {
@@ -563,6 +611,70 @@ fn worker_installations(
     ))
 }
 
+fn backend_index(
+    plan: &WorkerPackagePlan,
+    backend: Option<neuromita::ai_runtime::native_model::NativeBackend>,
+) -> i32 {
+    backend
+        .and_then(|id| {
+            plan.backends
+                .iter()
+                .position(|candidate| candidate.backend == id)
+        })
+        .map_or(-1, |index| index as i32)
+}
+
+fn worker_backends(plan: &WorkerPackagePlan) -> ModelRc<WorkerBackendItem> {
+    let backends = plan
+        .backends
+        .iter()
+        .map(|backend| {
+            let adapters = backend
+                .adapters
+                .iter()
+                .filter(|gpu| gpu.selectable())
+                .map(|gpu| LocalModelChoice {
+                    label: gpu.name.as_str().into(),
+                    model_id: gpu.luid.as_str().into(),
+                    revision: Default::default(),
+                })
+                .collect::<Vec<_>>();
+            let preferred_gpu = adapters.first().cloned().unwrap_or_default();
+            let (label, description) = match backend.backend.as_str() {
+                "cuda" => (
+                    "CUDA",
+                    "Ускорение на видеокартах NVIDIA. Требуется драйвер NVIDIA.",
+                ),
+                "wgpu" => (
+                    "WGPU",
+                    "Вычисления на совместимом GPU через системный графический драйвер.",
+                ),
+                "trt" => (
+                    "TensorRT-RTX",
+                    "Ускорение на NVIDIA RTX. Требуются библиотеки TensorRT-RTX.",
+                ),
+                "flex" | "cpu" => ("CPU", "Вычисления на процессоре."),
+                id => (id, ""),
+            };
+            WorkerBackendItem {
+                label: label.into(),
+                description: description.into(),
+                id: backend.backend.as_str().into(),
+                missing_dependency: match plan.missing_backend_dependency(backend) {
+                    Some(WorkerBackendDependency::CudaRuntime) => "cuda",
+                    Some(WorkerBackendDependency::TensorRtRtx) => "trt",
+                    None => "",
+                }
+                .into(),
+                adapters: ModelRc::new(VecModel::from(adapters)),
+                preferred_gpu,
+                error: backend.hardware_errors.join(" · ").into(),
+            }
+        })
+        .collect::<Vec<_>>();
+    ModelRc::new(VecModel::from(backends))
+}
+
 pub fn worker_browser(window: &AppWindow, result: Result<WorkerBrowserUpdate, String>) {
     window.set_worker_package_busy(false);
     let result = match result {
@@ -607,58 +719,101 @@ pub fn worker_browser(window: &AppWindow, result: Result<WorkerBrowserUpdate, St
                             ..Default::default()
                         })
                         .collect::<Vec<_>>();
+                    let options = plan
+                        .inference_options
+                        .get(&model.model_id)
+                        .cloned()
+                        .unwrap_or_default();
+                    let parameters = InferenceParameter::parameters(&plan.package.package_id)
+                        .iter()
+                        .map(|&parameter| {
+                            let title = match parameter {
+                                InferenceParameter::Steps => "Шаги синтеза",
+                                InferenceParameter::Seed => "Seed",
+                                InferenceParameter::TokenLimit => "Максимум токенов",
+                            };
+                            let (minimum, maximum, _) = parameter.range();
+                            WorkerInferenceField {
+                                key: parameter.key().into(),
+                                title: title.into(),
+                                value: options.value(parameter),
+                                minimum,
+                                maximum,
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    let speakers = neuromita::settings::silero_speakers(&model.model_id)
+                        .into_iter()
+                        .map(|speaker| LocalModelChoice {
+                            label: speaker.as_str().into(),
+                            model_id: speaker.into(),
+                            revision: Default::default(),
+                        })
+                        .collect::<Vec<_>>();
+                    let voices = if speakers.is_empty() {
+                        Vec::new()
+                    } else {
+                        neuromita::character::CharacterId::ALL
+                            .iter()
+                            .map(|&character| {
+                                let voice = options.voice(&model.model_id, character);
+                                WorkerVoiceItem {
+                                    speaker: voice.speaker.into(),
+                                    pitch: voice.pitch,
+                                }
+                            })
+                            .collect()
+                    };
                     WorkerModelItem {
-                        title: model
-                            .display_name
-                            .as_deref()
-                            .unwrap_or(&model.model_id)
-                            .into(),
+                        title: model.catalog_title().into(),
+                        description: model.catalog_description().into(),
+                        language: model.catalog_language().into(),
+                        weights_ready: plan.readiness(model).weights_ready,
+                        running: plan.readiness(model).worker_ready,
+                        parameters: ModelRc::new(VecModel::from(parameters)),
+                        speakers: ModelRc::new(VecModel::from(speakers)),
+                        voices: ModelRc::new(VecModel::from(voices)),
                         id: model.model_id.as_str().into(),
                         preview_available: artifacts.iter().all(|file| file.optional),
                         artifacts: ModelRc::new(VecModel::from(artifacts)),
-                        saved_backend: saved
+                        saved_backend: backend_index(&plan, saved.map(|choice| choice.backend)),
+                        saved_gpu: saved
                             .and_then(|choice| {
-                                plan.backends
+                                let id = choice.gpu_luid.as_deref()?;
+                                let adapter = plan
+                                    .backends
                                     .iter()
-                                    .position(|backend| backend.backend == choice.backend)
+                                    .find(|b| b.backend == choice.backend)?
+                                    .adapters
+                                    .iter()
+                                    .find(|gpu| gpu.luid == id)?;
+                                Some(LocalModelChoice {
+                                    label: adapter.name.as_str().into(),
+                                    model_id: id.into(),
+                                    revision: Default::default(),
+                                })
                             })
-                            .map_or(-1, |index| index as i32),
-                        saved_adapter: saved
-                            .and_then(|choice| choice.gpu_luid.as_deref())
-                            .unwrap_or_default()
-                            .into(),
+                            .unwrap_or_default(),
                         saved_unavailable: saved.is_some_and(|choice| !choice.available),
                         speech_installations: worker_installations(&plan, model),
                     }
                 })
                 .collect::<Vec<_>>();
-            let backends = plan
-                .backends
-                .into_iter()
-                .map(|backend| {
-                    let adapters = backend
-                        .adapters
-                        .into_iter()
-                        .map(|adapter| WorkerDeviceItem {
-                            selectable: adapter.selectable(),
-                            name: adapter.name.into(),
-                            luid: adapter.luid.into(),
-                        })
-                        .collect::<Vec<_>>();
-                    WorkerBackendItem {
-                        id: backend.backend.as_str().into(),
-                        needs_cuda_runtime: backend.needs_cuda_runtime,
-                        adapters: ModelRc::new(VecModel::from(adapters)),
-                        error: backend.hardware_errors.join(" · ").into(),
-                    }
-                })
-                .collect::<Vec<_>>();
+            let backends = worker_backends(&plan);
+            let preferred_backend = backend_index(&plan, plan.preferred_backend());
             window.set_worker_reviewed_model("".into());
             window.set_worker_package_detail(WorkerPackageDetail {
                 id: plan.package.package_id.into(),
                 digest: plan.package.archive.sha256.into(),
                 url: plan.url.into(),
-                backends: ModelRc::new(VecModel::from(backends)),
+                installed: plan.package_verified,
+                preferred_backend,
+                cuda_size: format!(
+                    "{:.0} МиБ",
+                    neuromita::ai_runtime::native_worker_runtime::CudaRuntimePlan::download_size_bytes() as f64
+                        / (1024.0 * 1024.0)
+                ).into(),
+                backends,
                 models: ModelRc::new(VecModel::from(models)),
             });
             ""
@@ -670,21 +825,12 @@ pub fn worker_browser(window: &AppWindow, result: Result<WorkerBrowserUpdate, St
                 "Пакет установлен"
             }
         }
-        WorkerBrowserUpdate::CudaInstalled(reused) => {
-            if reused {
-                "Установленный CUDA runtime проверен"
-            } else {
-                "CUDA runtime установлен"
-            }
-        }
-        WorkerBrowserUpdate::TensorRtInstalled(_, reused) => {
-            window.set_worker_tensorrt_installed(true);
-            if reused {
-                "Установленные DLL TensorRT проверены"
-            } else {
-                "DLL TensorRT установлены"
-            }
-        }
+        WorkerBrowserUpdate::RuntimeInstalled(dependency, reused) => match (dependency, reused) {
+            (WorkerBackendDependency::CudaRuntime, false) => "CUDA Runtime установлен",
+            (WorkerBackendDependency::CudaRuntime, true) => "CUDA Runtime проверен",
+            (WorkerBackendDependency::TensorRtRtx, false) => "TensorRT-RTX установлен",
+            (WorkerBackendDependency::TensorRtRtx, true) => "TensorRT-RTX проверен",
+        },
         WorkerBrowserUpdate::WeightsPlan(plan, _) => {
             window.set_worker_reviewed_model(plan.model_id().into());
             window.set_worker_weights_summary(
@@ -706,7 +852,16 @@ pub fn worker_browser(window: &AppWindow, result: Result<WorkerBrowserUpdate, St
                     .iter()
                     .position(|backend| backend.id == choice.backend.as_str())
                     .map_or(-1, |index| index as i32);
-                model.saved_adapter = choice.gpu_luid.unwrap_or_default().into();
+                model.saved_gpu = detail
+                    .backends
+                    .row_data(model.saved_backend.max(0) as usize)
+                    .and_then(|backend| {
+                        backend
+                            .adapters
+                            .iter()
+                            .find(|gpu| Some(gpu.model_id.as_str()) == choice.gpu_luid.as_deref())
+                    })
+                    .unwrap_or_default();
                 model.saved_unavailable = !choice.available;
                 detail.models.set_row_data(index, model);
             }
@@ -785,14 +940,8 @@ fn model(entry: UnifiedHubEntry) -> HubModel {
             .map(|key| key.package_id)
             .unwrap_or_default()
             .into(),
-        indexed_selected: entry
-            .indexed_readiness
-            .as_ref()
-            .is_some_and(|state| state.selected),
-        indexed_worker_ready: entry
-            .indexed_readiness
-            .as_ref()
-            .is_some_and(|state| state.worker_ready),
+        indexed_selected: entry.selected,
+        indexed_worker_ready: entry.worker_ready,
         dependency: entry.dependency.unwrap_or_default().into(),
         title: entry.title.into(),
         description: entry.description.into(),

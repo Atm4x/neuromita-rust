@@ -3,7 +3,6 @@
 use std::{
     collections::{BTreeMap, HashSet},
     ffi::OsString,
-    io::Read,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -43,6 +42,7 @@ const MAX_METADATA_BYTES: u64 = 512 * 1024;
 const INSTALLED_ARCHIVE: &str = "worker-package.zip";
 const BUNDLED_INDEX: &[u8] =
     include_bytes!("../../resources/native-workers/staged-release-index.json");
+include!(concat!(env!("OUT_DIR"), "/bundled-worker-metadata.rs"));
 
 pub(super) fn bundled_index() -> Result<Vec<WorkerPackage>, NativeHttpsError> {
     let mut packages = parse_index(BUNDLED_INDEX)?;
@@ -171,6 +171,60 @@ pub struct WorkerModel {
     checkpoint: Option<serde_json::Value>,
 }
 
+impl WorkerModel {
+    pub fn catalog_title(&self) -> String {
+        if let Some(title) = &self.display_name {
+            return title.clone();
+        }
+        match self.model_id.as_str() {
+            "f5_tts_ru" => "F5-TTS Russian".into(),
+            "f5_tts_cross_lingual" => "F5-TTS Cross-Lingual".into(),
+            "v3_en" => "Silero v3 English".into(),
+            "v5_ru" => "Silero v5 Russian".into(),
+            "fish_speech_1_5" => "Fish Speech 1.5".into(),
+            "omnivoice" => "OmniVoice".into(),
+            "whisper_large_v3" => "Whisper Large v3".into(),
+            "whisper_large_v3_turbo" => "Whisper Large v3 Turbo".into(),
+            "rvc_v2" => "RVC v2".into(),
+            id => id
+                .split('/')
+                .next_back()
+                .unwrap_or(id)
+                .replace("gigaam_", "GigaAM ")
+                .replace("qwen3_", "Qwen3 ")
+                .replace("e2e", "E2E")
+                .replace("rnnt", "RNNT")
+                .replace("ctc", "CTC")
+                .replace('_', " "),
+        }
+    }
+
+    pub fn catalog_description(&self) -> &'static str {
+        match self.model_id.as_str() {
+            "f5_tts_ru" => "Синтез русской речи по короткому образцу голоса.",
+            "f5_tts_cross_lingual" => "Синтез с сохранением тембра образца при смене языка.",
+            "v3_en" => "Английская модель Silero со встроенными голосами.",
+            "v5_ru" => "Русская модель Silero со встроенными голосами.",
+            "whisper_large_v3_turbo" => "Ускоренная версия Whisper Large v3.",
+            "whisper_large_v3" => "Полная версия многоязычной модели Whisper.",
+            _ => "",
+        }
+    }
+
+    pub fn catalog_language(&self) -> &'static str {
+        match self.model_id.as_str() {
+            "f5_tts_ru" | "v5_ru" => "RU",
+            "v3_en" => "EN",
+            "f5_tts_cross_lingual"
+            | "omnivoice"
+            | "whisper_large_v3"
+            | "whisper_large_v3_turbo" => "MULTI",
+            id if id.starts_with("gigaam_") => "RU",
+            _ => "",
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum ModelEntry {
@@ -285,22 +339,6 @@ fn manifest_path(package: &WorkerPackage) -> &'static str {
     }
 }
 
-fn read_metadata_file(root: &Path, path: &str) -> Result<Vec<u8>, NativeHttpsError> {
-    if !safe_relative(path) {
-        return Err(NativeHttpsError::Invalid("unsafe metadata path"));
-    }
-    let file = root.join(path);
-    check_path(&file, false)?;
-    let mut bytes = Vec::new();
-    std::fs::File::open(file)?
-        .take(MAX_METADATA_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_METADATA_BYTES {
-        return Err(NativeHttpsError::TooLarge);
-    }
-    Ok(bytes)
-}
-
 async fn read_archive_metadata(
     archive: &Path,
     package: &WorkerPackage,
@@ -325,7 +363,6 @@ async fn read_archive_metadata(
 
 async fn read_catalog_metadata(
     root: &Path,
-    metadata_root: &Path,
     package: &WorkerPackage,
     stop: &CancellationToken,
 ) -> Result<PackageMetadata, NativeHttpsError> {
@@ -341,33 +378,44 @@ async fn read_catalog_metadata(
             .map_err(|_| NativeHttpsError::InstallerTask)??;
         return read_archive_metadata(&archive, package, stop).await;
     }
-    read_supplied_metadata(metadata_root, package)
+    read_bundled_metadata(package)?.ok_or(NativeHttpsError::Invalid(
+        "model metadata is available after installing this package revision",
+    ))
 }
 
-fn supplied_metadata_directory(root: &Path, package: &WorkerPackage) -> PathBuf {
-    root.join(&package.package_id).join(&package.archive.sha256)
-}
-
-fn read_supplied_metadata(
-    metadata_root: &Path,
+fn read_bundled_metadata(
     package: &WorkerPackage,
-) -> Result<PackageMetadata, NativeHttpsError> {
-    let directory = supplied_metadata_directory(metadata_root, package);
+) -> Result<Option<PackageMetadata>, NativeHttpsError> {
+    let directory = Path::new(&package.package_id).join(&package.archive.sha256);
+    let bundled = |path: &str| {
+        let key = directory.join(path);
+        BUNDLED_WORKER_METADATA
+            .iter()
+            .find_map(|(name, bytes)| (Path::new(name) == key).then_some(*bytes))
+    };
     let manifest_path = manifest_path(package);
-    let manifest_bytes = read_metadata_file(&directory, manifest_path)?;
-    let manifest = parse_manifest(&manifest_bytes, package)?;
+    let Some(manifest_bytes) = bundled(manifest_path) else {
+        return Ok(None);
+    };
+    let manifest = parse_manifest(manifest_bytes, package)?;
     let model_plan = manifest
         .install_plan
         .as_deref()
-        .map(|path| read_metadata_file(&directory, path))
+        .map(|path| {
+            bundled(path)
+                .map(<[u8]>::to_vec)
+                .ok_or(NativeHttpsError::Invalid(
+                    "bundled model install plan is missing",
+                ))
+        })
         .transpose()?;
-    Ok(PackageMetadata {
+    Ok(Some(PackageMetadata {
         manifest_path,
-        manifest_bytes,
+        manifest_bytes: manifest_bytes.to_vec(),
         manifest,
         model_plan,
         origin: WorkerMetadataOrigin::SuppliedManifest,
-    })
+    }))
 }
 
 #[derive(Debug, Serialize)]
@@ -400,6 +448,7 @@ pub struct WorkerPackagePlan {
     pub models: Vec<WorkerModel>,
     model_install_plan: Option<serde_json::Value>,
     pub backends: Vec<WorkerBackend>,
+    pub inference_options: BTreeMap<String, crate::settings::WorkerInferenceOptions>,
     pub saved_execution: BTreeMap<String, SavedWorkerExecution>,
     pub tts_rvc_revisions: std::collections::BTreeSet<String>,
     pub service_installations: Vec<super::native_worker_installation::InstalledServiceWorker>,
@@ -409,6 +458,12 @@ pub struct WorkerPackagePlan {
     pub cuda_ready: bool,
     pub nvrtc_ready: bool,
     pub tensorrt: Option<super::native_worker_runtime::TensorRtRuntime>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerBackendDependency {
+    CudaRuntime,
+    TensorRtRtx,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -445,6 +500,41 @@ impl WorkerPackagePlan {
         )
     }
 
+    pub fn preferred_backend(&self) -> Option<NativeBackend> {
+        [
+            NativeBackend::Cuda,
+            NativeBackend::Wgpu,
+            NativeBackend::Cpu,
+            NativeBackend::Flex,
+            NativeBackend::Trt,
+            NativeBackend::Onnx,
+        ]
+        .into_iter()
+        .find(|&backend| {
+            let execution =
+                self.resolve_execution(WorkerExecutionPreference { backend, gpu: None });
+            let (hardware_ready, dependencies_ready) = self.execution_facts(Some(&execution));
+            hardware_ready && dependencies_ready
+        })
+        .or_else(|| self.backends.first().map(|backend| backend.backend))
+    }
+
+    pub fn missing_backend_dependency(
+        &self,
+        backend: &WorkerBackend,
+    ) -> Option<WorkerBackendDependency> {
+        if backend.backend == NativeBackend::Trt && self.tensorrt.is_none() {
+            return Some(WorkerBackendDependency::TensorRtRtx);
+        }
+        let cuda_available = if backend.backend == NativeBackend::Cuda {
+            self.cuda_ready
+        } else {
+            self.nvrtc_ready
+        };
+        (backend.needs_cuda_runtime && !cuda_available)
+            .then_some(WorkerBackendDependency::CudaRuntime)
+    }
+
     pub(super) fn execution_facts(&self, choice: Option<&SavedWorkerExecution>) -> (bool, bool) {
         let backend = choice.and_then(|choice| {
             self.backends
@@ -454,15 +544,8 @@ impl WorkerPackagePlan {
         let execution_configured = self.host_supported
             && choice.is_some_and(|choice| choice.available)
             && backend.is_some_and(|backend| backend.hardware_errors.is_empty());
-        let dependencies_ready = backend.is_some_and(|backend| {
-            (!backend.needs_cuda_runtime
-                || if backend.backend == NativeBackend::Cuda {
-                    self.cuda_ready
-                } else {
-                    self.nvrtc_ready
-                })
-                && (backend.backend != NativeBackend::Trt || self.tensorrt.is_some())
-        });
+        let dependencies_ready =
+            backend.is_some_and(|backend| self.missing_backend_dependency(backend).is_none());
         (execution_configured, dependencies_ready)
     }
 
@@ -933,9 +1016,12 @@ impl IndexedWorkerSession {
         self.process.snapshot()
     }
 
-    pub(super) async fn silero_source_speaker(&mut self) -> Result<(String, u32), String> {
+    pub(super) async fn silero_source_speaker(
+        &mut self,
+        preferred: &str,
+    ) -> Result<(String, u32), String> {
         self.process
-            .silero_source_speaker()
+            .silero_source_speaker(preferred)
             .await
             .map_err(|error| error.to_string())
     }
@@ -1287,7 +1373,7 @@ pub(super) async fn installed_model(
     if !package.has_retained_archive(root) {
         return Err(NativeHttpsError::Invalid("worker archive not installed"));
     }
-    let metadata = read_catalog_metadata(root, root, package, stop).await?;
+    let metadata = read_catalog_metadata(root, package, stop).await?;
     metadata.installed_model(root, package, request)
 }
 
@@ -1335,7 +1421,10 @@ fn project_model(
     if entries.next().is_some() {
         return Err(NativeHttpsError::Invalid("duplicate worker model ID"));
     }
-    if WorkerPurpose::from_declaration(&package.package_id, declared.service.as_deref()).is_none() {
+    if !supported_model_variant(&package.package_id, id)
+        || WorkerPurpose::from_declaration(&package.package_id, declared.service.as_deref())
+            .is_none()
+    {
         return Err(NativeHttpsError::Invalid(
             "unsupported official worker purpose",
         ));
@@ -1523,12 +1612,11 @@ async fn prepare(
 
 pub(super) async fn catalog_plan(
     root: &Path,
-    metadata_root: &Path,
     package: WorkerPackage,
     hardware: &SystemHardware,
     stop: &CancellationToken,
 ) -> Result<(WorkerPackagePlan, PackageMetadata), NativeHttpsError> {
-    let metadata = read_catalog_metadata(root, metadata_root, &package, stop).await?;
+    let metadata = read_catalog_metadata(root, &package, stop).await?;
     let mut plan = project_plan(
         package,
         &metadata.manifest,
@@ -1553,6 +1641,10 @@ pub(super) async fn catalog_plan(
     Ok((plan, metadata))
 }
 
+fn supported_model_variant(package: &str, model: &str) -> bool {
+    package != "silero-tts" || matches!(model, "v3_en" | "v5_ru")
+}
+
 fn project_plan(
     package: WorkerPackage,
     manifest: &WorkerManifest,
@@ -1560,7 +1652,7 @@ fn project_plan(
     origin: WorkerMetadataOrigin,
     hardware: &SystemHardware,
 ) -> Result<WorkerPackagePlan, NativeHttpsError> {
-    let backends = package_backends(manifest)?
+    let mut backends: Vec<_> = package_backends(manifest)?
         .into_iter()
         .map(|backend| {
             backend_view(
@@ -1571,6 +1663,12 @@ fn project_plan(
             )
         })
         .collect();
+    backends.sort_by_key(|entry| match entry.backend {
+        NativeBackend::Wgpu => 0,
+        NativeBackend::Cuda => 1,
+        NativeBackend::Trt => 2,
+        _ => 3,
+    });
     let parsed = model_plan.map(serde_json::from_slice).transpose()?;
     let m = manifest;
     let voice_converter = rvc_model(m);
@@ -1595,6 +1693,19 @@ fn project_plan(
             ));
         }
     }
+    let models = m
+        .models
+        .iter()
+        .filter_map(|entry| match entry {
+            ModelEntry::Model(model) => Some(model.clone()),
+            ModelEntry::Diagnostic(line) => {
+                tracing::debug!(%line, "worker package model list contained CI output");
+                None
+            }
+        })
+        .chain(voice_converter)
+        .filter(|model| supported_model_variant(&package.package_id, &model.model_id))
+        .collect();
     Ok(WorkerPackagePlan {
         url: asset_url(TAG, &package.archive.path),
         package,
@@ -1604,20 +1715,10 @@ fn project_plan(
         backend_arguments: m.backend_arguments.clone(),
         required_launch_arguments: m.required_launch_arguments.clone(),
         external_files: m.external_files.clone(),
-        models: m
-            .models
-            .iter()
-            .filter_map(|entry| match entry {
-                ModelEntry::Model(model) => Some(model.clone()),
-                ModelEntry::Diagnostic(line) => {
-                    tracing::debug!(%line, "worker package model list contained CI output");
-                    None
-                }
-            })
-            .chain(voice_converter)
-            .collect(),
+        models,
         model_install_plan: parsed,
         backends,
+        inference_options: BTreeMap::new(),
         saved_execution: BTreeMap::new(),
         tts_rvc_revisions: Default::default(),
         service_installations: Vec::new(),
@@ -1632,22 +1733,12 @@ fn project_plan(
 
 pub(super) async fn install(
     root: &Path,
-    metadata_root: &Path,
     package: &WorkerPackage,
     backend: Option<NativeBackend>,
     stop: &CancellationToken,
 ) -> Result<bool, NativeHttpsError> {
-    let supplied = if !package.has_retained_archive(root)
-        && supplied_metadata_directory(metadata_root, package)
-            .join(manifest_path(package))
-            .try_exists()?
-    {
-        Some(read_supplied_metadata(metadata_root, package)?)
-    } else {
-        None
-    };
     let staged = prepare(root, package, stop).await?;
-    if let Some(supplied) = supplied
+    if let Some(supplied) = read_bundled_metadata(package)?
         && (supplied.manifest_bytes != staged.manifest_bytes
             || supplied.model_plan != staged.model_plan)
     {
@@ -1731,7 +1822,12 @@ mod tests {
     use super::*;
     use crate::ai_runtime::system_hardware::{CudaDevice, SystemAdapter};
 
-    fn synthetic_plan(family: &str, backend: NativeBackend, service: &str) -> WorkerPackagePlan {
+    fn synthetic_plan(
+        family: &str,
+        model: &str,
+        backend: NativeBackend,
+        service: &str,
+    ) -> WorkerPackagePlan {
         let package = bundled_index()
             .unwrap()
             .into_iter()
@@ -1741,7 +1837,7 @@ mod tests {
             "schema_version":1,"worker_protocol":1,"package_id":package.package_id,
             "package_version":package.package_version,"source_revision":package.source_revision,
             "os":"windows","arch":"x86_64","executable":{"path":"fixture.exe","size_bytes":1,"sha256":"a".repeat(64)},
-            "backends":[backend],"models":[{"model_id":"fixture","display_name":"Fixture","service":service}]
+            "backends":[backend],"models":[{"model_id":model,"display_name":"Fixture","service":service}]
         })).unwrap(), &package).unwrap();
         let hardware = SystemHardware {
             adapters: vec![],
@@ -1758,7 +1854,7 @@ mod tests {
         plan.host_supported = true;
         plan.package_verified = true;
         plan.saved_execution.insert(
-            "fixture".into(),
+            model.into(),
             SavedWorkerExecution {
                 backend,
                 gpu_luid: None,
@@ -1769,12 +1865,13 @@ mod tests {
     }
 
     fn receipt(
+        model: &str,
         revision: &str,
         service: super::super::AiService,
         weights_ready: bool,
     ) -> super::super::native_worker_installation::InstalledServiceWorker {
         super::super::native_worker_installation::InstalledServiceWorker {
-            model_id: "fixture".into(),
+            model_id: model.into(),
             revision: revision.into(),
             service,
             weights_ready,
@@ -1790,12 +1887,13 @@ mod tests {
             ai_runtime::AiService,
             presentation::ai_hub_catalog::{UnifiedHubCatalog, indexed_speech_choices},
         };
-        let mut plan = synthetic_plan("silero-tts", NativeBackend::Cpu, "tts");
+        let id = "v3_en";
+        let mut plan = synthetic_plan("silero-tts", id, NativeBackend::Cpu, "tts");
         let healthy = "b".repeat(64);
         let missing = "c".repeat(64);
-        let mut failed = receipt(&missing, AiService::Tts, false);
+        let mut failed = receipt(id, &missing, AiService::Tts, false);
         failed.selected = true;
-        let mut verified = receipt(&healthy, AiService::Tts, true);
+        let mut verified = receipt(id, &healthy, AiService::Tts, true);
         verified.worker_ready = true;
         plan.service_installations = vec![failed, verified];
         let model = &plan.models[0];
@@ -1835,6 +1933,7 @@ mod tests {
             .iter()
             .find(|entry| entry.service == "tts")
             .unwrap();
+        assert_eq!(entry.identity.model_id, "silero-tts");
         assert!(entry.identity.revision.is_none());
         assert_eq!(entry.indexed_key.as_ref().unwrap().archive_sha256, archive);
         assert_eq!(entry.installations.len(), 2);
@@ -1847,9 +1946,10 @@ mod tests {
     #[test]
     fn readiness_keeps_resources_execution_dependencies_and_host_independent() {
         use crate::ai_runtime::AiService;
-        let mut plan = synthetic_plan("fish-speech-1.5", NativeBackend::Cuda, "tts");
+        let id = "fish_speech_1_5";
+        let mut plan = synthetic_plan("fish-speech-1.5", id, NativeBackend::Cuda, "tts");
         plan.service_installations
-            .push(receipt(&"b".repeat(64), AiService::Tts, true));
+            .push(receipt(id, &"b".repeat(64), AiService::Tts, true));
         assert!(plan.readiness(&plan.models[0]).weights_ready);
         assert!(!plan.readiness(&plan.models[0]).dependencies_ready);
         assert!(!plan.readiness(&plan.models[0]).selectable);
@@ -1865,6 +1965,32 @@ mod tests {
     }
 
     #[test]
+    fn default_execution_prefers_installed_cuda_then_usable_wgpu() {
+        let mut plan = synthetic_plan(
+            "fish-speech-1.5",
+            "fish_speech_1_5",
+            NativeBackend::Cuda,
+            "tts",
+        );
+        plan.backends[0].gpu_default_supported = false;
+        let hardware = SystemHardware {
+            adapters: vec![],
+            errors: vec![],
+        };
+        let mut wgpu = backend_view(
+            "fish-speech-1.5",
+            NativeBackend::Wgpu,
+            &BTreeMap::new(),
+            &hardware,
+        );
+        wgpu.gpu_default_supported = false;
+        plan.backends.push(wgpu);
+        assert_eq!(plan.preferred_backend(), Some(NativeBackend::Wgpu));
+        plan.cuda_ready = true;
+        assert_eq!(plan.preferred_backend(), Some(NativeBackend::Cuda));
+    }
+
+    #[test]
     fn only_supported_worker_families_enter_the_catalog() {
         let packages = bundled_index().unwrap();
         assert_eq!(packages.len(), 9);
@@ -1873,6 +1999,40 @@ mod tests {
         arbitrary.package_id = "community-tts".into();
         assert!(!arbitrary.is_official());
         assert!(WorkerPurpose::from_declaration("community-tts", Some("tts")).is_none());
+    }
+
+    #[test]
+    fn bundled_publishers_metadata_projects_every_indexed_worker() {
+        let hardware = SystemHardware {
+            adapters: vec![],
+            errors: vec![],
+        };
+        for package in bundled_index().unwrap() {
+            let metadata = read_bundled_metadata(&package)
+                .unwrap()
+                .unwrap_or_else(|| panic!("missing metadata for {}", package.package_id));
+            let id = package.package_id.clone();
+            let plan = project_plan(
+                package,
+                &metadata.manifest,
+                metadata.model_plan.as_deref(),
+                metadata.origin,
+                &hardware,
+            )
+            .unwrap_or_else(|error| panic!("invalid bundled metadata for {id}: {error}"));
+            assert!(!plan.models.is_empty(), "no models for {id}");
+            if id == "silero-tts" {
+                assert_eq!(
+                    plan.models
+                        .iter()
+                        .map(|model| model.model_id.as_str())
+                        .collect::<Vec<_>>(),
+                    ["v3_en", "v5_ru"],
+                );
+            }
+            assert!(!plan.package_verified);
+            assert!(plan.service_installations.is_empty());
+        }
     }
 
     #[test]

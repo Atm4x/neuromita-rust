@@ -47,7 +47,16 @@ fn main() {
     }
     std::fs::write(output.join("localization-messages.json"), message_json).unwrap();
     std::fs::write(output.join("localization-bundled.rs"), bundled).unwrap();
-    bundle_prompts(&root.join("Prompts"), &output);
+    bundle_files(
+        &root.join("Prompts"),
+        &output.join("bundled-prompts.rs"),
+        "BUNDLED_PROMPTS",
+    );
+    bundle_files(
+        &root.join("resources/native-workers/metadata"),
+        &output.join("bundled-worker-metadata.rs"),
+        "BUNDLED_WORKER_METADATA",
+    );
     #[cfg(feature = "gui")]
     slint_build::compile_with_config(
         "ui/app.slint",
@@ -57,13 +66,13 @@ fn main() {
     .expect("compile desktop interface");
 }
 
-fn bundle_prompts(root: &std::path::Path, output: &std::path::Path) {
+fn bundle_files(root: &std::path::Path, output: &std::path::Path, constant: &str) {
     use std::fmt::Write;
 
     fn collect(directory: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
-        for entry in std::fs::read_dir(directory).expect("read bundled prompts directory") {
-            let entry = entry.expect("read bundled prompt entry");
-            let kind = entry.file_type().expect("read bundled prompt entry type");
+        for entry in std::fs::read_dir(directory).expect("read bundled resource directory") {
+            let entry = entry.expect("read bundled resource entry");
+            let kind = entry.file_type().expect("read bundled resource entry type");
             if kind.is_dir() {
                 collect(&entry.path(), files);
             } else if kind.is_file() {
@@ -76,12 +85,12 @@ fn bundle_prompts(root: &std::path::Path, output: &std::path::Path) {
     let mut files = Vec::new();
     collect(root, &mut files);
     files.sort();
-    assert!(!files.is_empty(), "bundled prompt directory is empty");
-    let mut source = String::from("const BUNDLED_PROMPTS: &[(&str, &[u8])] = &[\n");
+    assert!(!files.is_empty(), "bundled resource directory is empty");
+    let mut source = format!("const {constant}: &[(&str, &[u8])] = &[\n");
     for path in files {
         let relative = path.strip_prefix(root).unwrap();
         writeln!(source, "({relative:?}, include_bytes!({path:?})),").unwrap();
     }
     source.push_str("];\n");
-    std::fs::write(output.join("bundled-prompts.rs"), source).expect("write bundled prompts");
+    std::fs::write(output, source).expect("write bundled resource index");
 }

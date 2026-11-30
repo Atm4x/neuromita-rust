@@ -24,6 +24,7 @@ use crate::{
 struct Selection {
     requested: bool,
     model: Option<SpeechModelReference>,
+    execution: std::collections::BTreeMap<String, crate::settings::WorkerExecutionPreference>,
 }
 
 impl Selection {
@@ -42,7 +43,16 @@ impl Selection {
         Self {
             requested,
             model: requested.then(|| settings.model_for(service)).flatten(),
+            execution: Default::default(),
         }
+    }
+
+    fn from_profile(settings: &crate::settings::AppSettings, service: AiService) -> Self {
+        let mut selection = Self::read(&settings.speech, service);
+        if let Some(model) = &selection.model {
+            selection.execution = settings.native_workers.for_model(&model.model_id);
+        }
+        selection
     }
 
     fn native_model(&self) -> Result<Option<&SpeechModelReference>, String> {
@@ -223,7 +233,17 @@ impl LiveSpeechRuntime {
                         ..Default::default()
                     },
                 );
-                self.activate(service, model).await.map(Some)
+                let execution_changed = applied.as_ref().is_some_and(|current| {
+                    current.model == desired.model && current.execution != desired.execution
+                });
+                if execution_changed {
+                    match self.retire(service).await {
+                        Ok(()) => self.activate(service, model).await.map(Some),
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    self.activate(service, model).await.map(Some)
+                }
             }
             Ok(None) => self.retire(service).await.map(|_| None),
             Err(error) => {
@@ -233,7 +253,7 @@ impl LiveSpeechRuntime {
         };
         let current = owner
             .snapshot_all()
-            .is_ok_and(|snapshot| Selection::read(&snapshot.values.speech, service) == desired);
+            .is_ok_and(|snapshot| Selection::from_profile(&snapshot.values, service) == desired);
         if stop.is_cancelled() || !current {
             if let Err(error) = self.retire(service).await {
                 tracing::warn!(?service, %error, "stale speech worker shutdown failed");
@@ -327,18 +347,18 @@ pub(crate) async fn watch_speech_settings(
     let mut poll = tokio::time::interval(Duration::from_secs(3));
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        let speech = updates.borrow_and_update().values.speech.clone();
+        let settings = updates.borrow_and_update().clone();
         tokio::join!(
             runtime.reconcile_service(
                 AiService::Tts,
-                Selection::read(&speech, AiService::Tts),
+                Selection::from_profile(&settings.values, AiService::Tts),
                 &owner,
                 &capture,
                 &stop
             ),
             runtime.reconcile_service(
                 AiService::Asr,
-                Selection::read(&speech, AiService::Asr),
+                Selection::from_profile(&settings.values, AiService::Asr),
                 &owner,
                 &capture,
                 &stop

@@ -1,0 +1,233 @@
+{
+  "schema_version": 1,
+  "package_id": "gigaam-v3",
+  "package_version": "1.0.1",
+  "source_revision": "d74153c6808411493e9bd4982737bc0333d44c8d",
+  "os": "windows",
+  "arch": "x86_64",
+  "worker_protocol": 1,
+  "gigaam_contract_version": 1,
+  "execution_variants": [
+    "burn_flex_cpu_fp32",
+    "burn_cubecl_cuda_fp32",
+    "burn_cubecl_wgpu_fp32"
+  ],
+  "backend_arguments": {
+    "cuda": {
+      "required": [],
+      "optional": [
+        "--gpu-id"
+      ]
+    },
+    "wgpu": {
+      "required": [],
+      "optional": [
+        "--gpu-id"
+      ]
+    }
+  },
+  "native_runtime": {
+    "backends": [
+      "cuda",
+      "wgpu"
+    ],
+    "backend_path": "--backend-path",
+    "runtime_dll": "--runtime-dll"
+  },
+  "executable": {
+    "sha256": "09efe1b5d552de2ef602832d73a5132e8e345c29c57f709dc4e7da3a8e6fbeb1",
+    "path": "gigaam-rs.exe",
+    "size_bytes": 115913728
+  },
+  "models": [
+    {
+      "artifact_arguments": [
+        "--checkpoint"
+      ],
+      "model_id": "gigaam_v3_ctc",
+      "arguments": [
+        "--model-id",
+        "gigaam_v3_ctc"
+      ],
+      "external_files": [
+        {
+          "argument": "--checkpoint",
+          "role": "checkpoint",
+          "name": "v3_ctc.ckpt"
+        }
+      ]
+    },
+    {
+      "artifact_arguments": [
+        "--checkpoint"
+      ],
+      "model_id": "gigaam_v3_rnnt",
+      "arguments": [
+        "--model-id",
+        "gigaam_v3_rnnt"
+      ],
+      "external_files": [
+        {
+          "argument": "--checkpoint",
+          "role": "checkpoint",
+          "name": "v3_rnnt.ckpt"
+        }
+      ]
+    },
+    {
+      "artifact_arguments": [
+        "--checkpoint",
+        "--tokenizer"
+      ],
+      "model_id": "gigaam_v3_e2e_ctc",
+      "arguments": [
+        "--model-id",
+        "gigaam_v3_e2e_ctc"
+      ],
+      "external_files": [
+        {
+          "argument": "--checkpoint",
+          "role": "checkpoint",
+          "name": "v3_e2e_ctc.ckpt"
+        },
+        {
+          "argument": "--tokenizer",
+          "role": "tokenizer",
+          "name": "v3_e2e_ctc_tokenizer.model"
+        }
+      ]
+    },
+    {
+      "artifact_arguments": [
+        "--checkpoint",
+        "--tokenizer"
+      ],
+      "model_id": "gigaam_v3_e2e_rnnt",
+      "arguments": [
+        "--model-id",
+        "gigaam_v3_e2e_rnnt"
+      ],
+      "external_files": [
+        {
+          "argument": "--checkpoint",
+          "role": "checkpoint",
+          "name": "v3_e2e_rnnt.ckpt"
+        },
+        {
+          "argument": "--tokenizer",
+          "role": "tokenizer",
+          "name": "v3_e2e_rnnt_tokenizer.model"
+        }
+      ]
+    },
+    {
+      "artifact_arguments": [
+        "--checkpoint"
+      ],
+      "model_id": "gigaam_v4_ctc",
+      "arguments": [
+        "--model-id",
+        "gigaam_v4_ctc"
+      ],
+      "external_files": [
+        {
+          "argument": "--checkpoint",
+          "role": "checkpoint",
+          "name": "v4_ctc.ckpt"
+        }
+      ]
+    },
+    {
+      "artifact_arguments": [
+        "--checkpoint",
+        "--raw-tokenizer",
+        "--e2e-tokenizer"
+      ],
+      "model_id": "gigaam_v4_rnnt",
+      "arguments": [
+        "--model-id",
+        "gigaam_v4_rnnt"
+      ],
+      "external_files": [
+        {
+          "argument": "--checkpoint",
+          "role": "checkpoint",
+          "name": "v4_rnnt.ckpt"
+        },
+        {
+          "argument": "--raw-tokenizer",
+          "role": "raw_tokenizer",
+          "name": "v4_rnnt_raw_tokenizer.model"
+        },
+        {
+          "argument": "--e2e-tokenizer",
+          "role": "e2e_tokenizer",
+          "name": "v4_rnnt_e2e_tokenizer.model"
+        }
+      ]
+    },
+    {
+      "artifact_arguments": [
+        "--checkpoint"
+      ],
+      "model_id": "gigaam_multilingual_ctc",
+      "arguments": [
+        "--model-id",
+        "gigaam_multilingual_ctc"
+      ],
+      "external_files": [
+        {
+          "argument": "--checkpoint",
+          "role": "checkpoint",
+          "name": "multilingual_ctc.ckpt"
+        }
+      ]
+    },
+    {
+      "artifact_arguments": [
+        "--checkpoint"
+      ],
+      "model_id": "gigaam_multilingual_large_ctc",
+      "arguments": [
+        "--model-id",
+        "gigaam_multilingual_large_ctc"
+      ],
+      "external_files": [
+        {
+          "argument": "--checkpoint",
+          "role": "checkpoint",
+          "name": "multilingual_large_ctc.ckpt"
+        }
+      ]
+    },
+    {
+      "artifact_arguments": [
+        "--checkpoint",
+        "--raw-tokenizer",
+        "--e2e-tokenizer"
+      ],
+      "model_id": "gigaam_multilingual_v2_rnnt",
+      "arguments": [
+        "--model-id",
+        "gigaam_multilingual_v2_rnnt"
+      ],
+      "external_files": [
+        {
+          "argument": "--checkpoint",
+          "role": "checkpoint",
+          "name": "multilingual_v2_rnnt.ckpt"
+        },
+        {
+          "argument": "--raw-tokenizer",
+          "role": "raw_tokenizer",
+          "name": "multilingual_v2_rnnt_raw_tokenizer.model"
+        },
+        {
+          "argument": "--e2e-tokenizer",
+          "role": "e2e_tokenizer",
+          "name": "multilingual_v2_rnnt_e2e_tokenizer.model"
+        }
+      ]
+    }
+  ]
+}
