@@ -1253,27 +1253,39 @@ impl AiHubNativeService {
         archive_sha256: &str,
         backend: Option<NativeBackend>,
     ) -> Result<bool, String> {
+        let rvc_package = if package_id == "silero-tts" {
+            Some(
+                self.known_worker_packages()?
+                    .into_iter()
+                    .find(|package| package.package_id == "rvc-v2")
+                    .ok_or("RVC v2 is absent from the official worker index")?,
+            )
+        } else {
+            None
+        };
+        if let Some(package) = &rvc_package {
+            self.install_worker_package("rvc-v2", &package.archive.sha256, None)
+                .await?;
+        }
         let reused = self
             .install_worker_package(package_id, archive_sha256, backend)
             .await?;
-        let plan = self.worker_package_plan(package_id, archive_sha256).await?;
-        self.install_default_weights(&plan).await?;
-        if package_id == "silero-tts" {
-            if self.ensure_rvc_selection(None).await.is_err() {
-                let package = self
-                    .known_worker_packages()?
-                    .into_iter()
-                    .find(|package| package.package_id == "rvc-v2")
-                    .ok_or("RVC v2 is absent from the official worker index")?;
-                self.install_worker_package("rvc-v2", &package.archive.sha256, None)
-                    .await?;
-                let plan = self
-                    .worker_package_plan("rvc-v2", &package.archive.sha256)
-                    .await?;
-                self.install_default_weights(&plan).await?;
-                self.ensure_rvc_selection(None).await?;
+        if let Some(package) = &rvc_package {
+            let plan = self
+                .worker_package_plan("rvc-v2", &package.archive.sha256)
+                .await?;
+            if plan.default_download_model().is_none() {
+                return Err("RVC v2 has no default engine install plan".into());
             }
-        } else if package_id == "rvc-v2" {
+            self.install_default_weights(&plan).await?;
+        }
+        let plan = self.worker_package_plan(package_id, archive_sha256).await?;
+        if matches!(package_id, "silero-tts" | "rvc-v2") && plan.default_download_model().is_none()
+        {
+            return Err(format!("{package_id} has no default model install plan"));
+        }
+        self.install_default_weights(&plan).await?;
+        if matches!(package_id, "silero-tts" | "rvc-v2") {
             self.ensure_rvc_selection(None).await?;
         }
         Ok(reused)
