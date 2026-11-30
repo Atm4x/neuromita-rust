@@ -5,6 +5,7 @@ use tokio::sync::mpsc;
 
 use super::{
     device::{AudioCapture, DeviceError, DeviceFuture},
+    dsp::{MicrophoneMixer, pcm16},
     input_catalog::AudioInputDevice,
     vad::{FRAME_SAMPLES, MonoPcm16Frame, SAMPLE_RATE_HZ},
 };
@@ -16,17 +17,25 @@ fn error(value: impl std::fmt::Display) -> DeviceError {
 pub fn discover() -> Result<Vec<AudioInputDevice>, DeviceError> {
     let mut devices = Vec::new();
     for id in cpal::available_hosts() {
-        let host = cpal::host_from_id(id).map_err(error)?;
-        for device in host.input_devices().map_err(error)? {
-            let description = device.description().map_err(error)?;
-            devices.push(AudioInputDevice {
-                id: device.id().map_err(error)?.to_string(),
-                name: description
-                    .extended()
-                    .first()
-                    .map_or_else(|| description.name().to_owned(), Clone::clone),
-                backend: id.name().to_owned(),
-            });
+        let found = (|| {
+            let host = cpal::host_from_id(id).map_err(error)?;
+            for device in host.input_devices().map_err(error)? {
+                let (Ok(description), Ok(identity)) = (device.description(), device.id()) else {
+                    continue;
+                };
+                devices.push(AudioInputDevice {
+                    id: identity.to_string(),
+                    name: description
+                        .extended()
+                        .first()
+                        .map_or_else(|| description.name().to_owned(), Clone::clone),
+                    backend: id.name().to_owned(),
+                });
+            }
+            Ok::<_, DeviceError>(())
+        })();
+        if let Err(problem) = found {
+            tracing::warn!(backend = id.name(), %problem, "audio host discovery failed");
         }
     }
     Ok(devices)
@@ -54,12 +63,23 @@ impl NativeCapture {
     pub fn start(backend: &str, identity: &str) -> Result<Self, DeviceError> {
         let device = selected(backend, identity)?;
         let config = device.default_input_config().map_err(error)?;
+        if config.channels() == 0 || config.sample_rate() == 0 {
+            return Err(error("invalid microphone stream format"));
+        }
         let (send, receive) = mpsc::channel(64);
         let stream = match config.sample_format() {
             cpal::SampleFormat::F32 => input::<f32>(&device, &config.into(), send),
             cpal::SampleFormat::I16 => input::<i16>(&device, &config.into(), send),
             cpal::SampleFormat::I32 => input::<i32>(&device, &config.into(), send),
             cpal::SampleFormat::U16 => input::<u16>(&device, &config.into(), send),
+            cpal::SampleFormat::I8 => input::<i8>(&device, &config.into(), send),
+            cpal::SampleFormat::I24 => input::<cpal::I24>(&device, &config.into(), send),
+            cpal::SampleFormat::I64 => input::<i64>(&device, &config.into(), send),
+            cpal::SampleFormat::U8 => input::<u8>(&device, &config.into(), send),
+            cpal::SampleFormat::U24 => input::<cpal::U24>(&device, &config.into(), send),
+            cpal::SampleFormat::U32 => input::<u32>(&device, &config.into(), send),
+            cpal::SampleFormat::U64 => input::<u64>(&device, &config.into(), send),
+            cpal::SampleFormat::F64 => input::<f64>(&device, &config.into(), send),
             format => {
                 return Err(error(format!(
                     "unsupported capture sample format: {format}"
@@ -98,6 +118,9 @@ impl NativeMonitorCapture {
     pub fn start(backend: &str, identity: &str) -> Result<Self, DeviceError> {
         let device = selected(backend, identity)?;
         let config = device.default_input_config().map_err(error)?;
+        if config.channels() == 0 || config.sample_rate() == 0 {
+            return Err(error("invalid microphone stream format"));
+        }
         let sample_rate = config.sample_rate();
         let (send, receive) = mpsc::channel(32);
         let stream = match config.sample_format() {
@@ -105,6 +128,14 @@ impl NativeMonitorCapture {
             cpal::SampleFormat::I16 => monitor_input::<i16>(&device, &config.into(), send),
             cpal::SampleFormat::I32 => monitor_input::<i32>(&device, &config.into(), send),
             cpal::SampleFormat::U16 => monitor_input::<u16>(&device, &config.into(), send),
+            cpal::SampleFormat::I8 => monitor_input::<i8>(&device, &config.into(), send),
+            cpal::SampleFormat::I24 => monitor_input::<cpal::I24>(&device, &config.into(), send),
+            cpal::SampleFormat::I64 => monitor_input::<i64>(&device, &config.into(), send),
+            cpal::SampleFormat::U8 => monitor_input::<u8>(&device, &config.into(), send),
+            cpal::SampleFormat::U24 => monitor_input::<cpal::U24>(&device, &config.into(), send),
+            cpal::SampleFormat::U32 => monitor_input::<u32>(&device, &config.into(), send),
+            cpal::SampleFormat::U64 => monitor_input::<u64>(&device, &config.into(), send),
+            cpal::SampleFormat::F64 => monitor_input::<f64>(&device, &config.into(), send),
             format => {
                 return Err(error(format!(
                     "unsupported capture sample format: {format}"
@@ -132,23 +163,6 @@ impl NativeMonitorCapture {
     }
 }
 
-fn mono_pcm16<T>(data: &[T], channels: usize) -> Vec<i16>
-where
-    T: cpal::SizedSample,
-    f32: cpal::FromSample<T>,
-{
-    data.chunks_exact(channels)
-        .map(|frame| {
-            let mono = frame
-                .iter()
-                .map(|sample| sample.to_sample::<f32>())
-                .sum::<f32>()
-                / channels as f32;
-            (mono.clamp(-1.0, 1.0) * f32::from(i16::MAX)).round() as i16
-        })
-        .collect()
-}
-
 fn monitor_input<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
@@ -159,6 +173,7 @@ where
     f32: cpal::FromSample<T>,
 {
     let channels = usize::from(config.channels);
+    let mut mixer = MicrophoneMixer::new(channels);
     let failure = send.clone();
     let mut overloaded = false;
     device
@@ -169,7 +184,9 @@ where
                     let _ = send.try_send(Err("microphone monitor consumer is too slow".into()));
                     return;
                 }
-                if !data.is_empty() && send.try_send(Ok(mono_pcm16(data, channels))).is_err() {
+                let mut samples = Vec::with_capacity(data.len() / channels);
+                mixer.mix(data, |mono| samples.push(pcm16(mono)));
+                if !samples.is_empty() && send.try_send(Ok(samples)).is_err() {
                     overloaded = true;
                 }
             },
@@ -233,6 +250,7 @@ where
     f32: cpal::FromSample<T>,
 {
     let channels = usize::from(config.channels);
+    let mut mixer = MicrophoneMixer::new(channels);
     let mut converter = Converter::new(config.sample_rate);
     let failure = send.clone();
     let mut overloaded = false;
@@ -240,18 +258,13 @@ where
         .build_input_stream(
             config,
             move |data: &[T], _| {
-                for samples in data.chunks_exact(channels) {
-                    let mono = samples
-                        .iter()
-                        .map(|sample| sample.to_sample::<f32>())
-                        .sum::<f32>()
-                        / channels as f32;
+                mixer.mix(data, |mono| {
                     converter.push(mono, |frame| {
                         if !overloaded && send.try_send(Ok(frame)).is_err() {
                             overloaded = true;
                         }
                     });
-                }
+                });
                 if overloaded {
                     let _ = send
                         .try_send(Err("microphone consumer is too slow; audio was lost".into()));
@@ -286,20 +299,6 @@ mod tests {
             assert_eq!(converter.filled, 128);
         }
     }
-    #[test]
-    fn monitor_preserves_native_sample_count_and_downmixes_channels() {
-        for native_rate in [44_100, 48_000, 96_000] {
-            let mut stereo = Vec::with_capacity(native_rate as usize * 2);
-            for _ in 0..native_rate {
-                stereo.extend_from_slice(&[0.25f32, -0.25f32]);
-            }
-            let monitor = mono_pcm16(&stereo, 2);
-            assert_eq!(monitor.len(), native_rate as usize);
-            assert!(monitor.iter().all(|sample| *sample == 0));
-        }
-        assert_eq!(mono_pcm16(&[0.5f32, -0.5f32], 1), [16384, -16384]);
-    }
-
     #[test]
     fn missing_backend_is_an_error() {
         assert!(NativeCapture::start("nonexistent backend", "missing").is_err());

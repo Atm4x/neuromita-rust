@@ -1,6 +1,11 @@
 //! Best-effort read-only input discovery; this does not open a microphone.
 
-use std::{path::Path, process::Stdio, time::Duration};
+use super::device::DeviceError;
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
 use tokio::{process::Command, time::timeout};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13,18 +18,33 @@ pub struct AudioInputDevice {
 pub struct AudioInputCatalog;
 
 impl AudioInputCatalog {
-    pub async fn discover(ffmpeg: Option<&Path>) -> Vec<AudioInputDevice> {
-        #[cfg(target_os = "linux")]
-        {
-            let output = Self::run("pactl", &["list", "short", "sources"]).await;
-            if let Some(output) = output {
-                return parse_pulse_sources(&output);
+    pub fn media_binary(root: Option<&Path>, variable: &str, name: &str) -> Option<PathBuf> {
+        let filename = if cfg!(windows) {
+            format!("{name}.exe")
+        } else {
+            name.to_owned()
+        };
+        [
+            std::env::var_os(variable).map(PathBuf::from),
+            root.map(|root| root.join("AIData/bin").join(filename)),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|path| path.is_absolute() && path.is_file())
+    }
+
+    pub async fn discover(ffmpeg: Option<&Path>) -> Result<Vec<AudioInputDevice>, DeviceError> {
+        let mut devices = tokio::task::spawn_blocking(super::native::discover)
+            .await
+            .map_err(|error| DeviceError::Stopped(error.to_string()))??;
+        if ffmpeg.is_some_and(|path| path.is_absolute() && path.is_file()) {
+            #[cfg(target_os = "linux")]
+            if let Some(output) = Self::run("pactl", &["list", "short", "sources"]).await {
+                devices.extend(parse_pulse_sources(&output));
             }
-        }
-        #[cfg(target_os = "windows")]
-        if let Some(exe) = ffmpeg.filter(|path| path.is_absolute() && path.is_file())
-            && let Some(output) = Self::run(
-                exe.to_string_lossy().as_ref(),
+            #[cfg(target_os = "windows")]
+            if let Some(output) = Self::run(
+                ffmpeg.unwrap().to_string_lossy().as_ref(),
                 &[
                     "-hide_banner",
                     "-list_devices",
@@ -36,16 +56,16 @@ impl AudioInputCatalog {
                 ],
             )
             .await
-        {
-            return parse_dshow_devices(&output);
+            {
+                devices.extend(parse_dshow_devices(&output));
+            }
         }
-        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-        let _ = ffmpeg;
-        #[cfg(target_os = "linux")]
-        let _ = ffmpeg;
-        Vec::new()
+        devices.sort_by(|a, b| (&a.backend, &a.name, &a.id).cmp(&(&b.backend, &b.name, &b.id)));
+        devices.dedup_by(|a, b| a.backend == b.backend && a.id == b.id);
+        Ok(devices)
     }
 
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     async fn run(binary: &str, args: &[&str]) -> Option<String> {
         let child = Command::new(binary)
             .args(args)
@@ -84,35 +104,73 @@ fn parse_pulse_sources(text: &str) -> Vec<AudioInputDevice> {
         .collect()
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 fn parse_dshow_devices(text: &str) -> Vec<AudioInputDevice> {
     let mut audio = false;
-    text.lines()
-        .take(512)
-        .filter_map(|line| {
-            if line.contains("DirectShow audio devices") {
-                audio = true;
-                return None;
+    let mut devices: Vec<AudioInputDevice> = Vec::new();
+    let mut last_audio = false;
+    for line in text.lines().take(512) {
+        if line.contains("DirectShow audio devices") {
+            audio = true;
+            last_audio = false;
+            continue;
+        }
+        if line.contains("DirectShow video devices") {
+            audio = false;
+            last_audio = false;
+            continue;
+        }
+        let Some((_, message)) = line.split_once(']') else {
+            continue;
+        };
+        let message = message.trim();
+        if let Some(alternative) = message.strip_prefix("Alternative name \"") {
+            if last_audio
+                && let Some((id, _)) = alternative.split_once('"')
+                && !id.is_empty()
+                && id.len() <= 506
+            {
+                if let Some(device) = devices.last_mut() {
+                    device.id = format!("audio={id}");
+                }
             }
-            if line.contains("DirectShow video devices") {
-                audio = false;
-                return None;
-            }
-            if !audio || line.contains("Alternative name") {
-                return None;
-            }
-            let text = line.rsplit_once(']')?.1.trim();
-            let name = text.strip_prefix('"')?.split('"').next()?.trim();
-            if name.is_empty() || name.len() > 512 {
-                return None;
-            }
-            Some(AudioInputDevice {
-                id: format!("audio={name}"),
-                name: name.into(),
-                backend: "dshow".into(),
-            })
-        })
-        .collect()
+            last_audio = false;
+            continue;
+        }
+        last_audio = false;
+        let Some((name, suffix)) = message.strip_prefix('"').and_then(|s| s.split_once('"')) else {
+            continue;
+        };
+        if !(suffix.trim() == "(audio)" || (audio && suffix.trim().is_empty()))
+            || name.is_empty()
+            || name.len() > 506
+        {
+            continue;
+        }
+        devices.push(AudioInputDevice {
+            id: format!("audio={name}"),
+            name: name.into(),
+            backend: "dshow".into(),
+        });
+        last_audio = true;
+    }
+    devices
+}
+
+#[cfg(test)]
+#[test]
+fn dshow_parses_modern_and_legacy_audio_devices_and_stable_ids() {
+    let devices = parse_dshow_devices(concat!(
+        "[dshow @ x] \"Camera\" (video)\n",
+        "[dshow @ x] Alternative name \"video-id\"\n",
+        "[dshow @ x] \"Mic\" (audio)\n",
+        "[dshow @ x] Alternative name \"mic-id\"\n",
+        "[dshow @ x] DirectShow audio devices\n",
+        "[dshow @ x] \"Other\"\n",
+    ));
+    assert_eq!(devices.len(), 2);
+    assert_eq!(devices[0].id, "audio=mic-id");
+    assert_eq!(devices[1].id, "audio=Other");
 }
 
 #[cfg(all(test, target_os = "linux"))]

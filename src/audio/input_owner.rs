@@ -3,15 +3,20 @@
 use super::{
     controller::{SpeechSessionController, SuspendedCapture},
     device::DeviceError,
+    input_catalog::{AudioInputCatalog, AudioInputDevice},
     monitor::{MicrophoneMonitor, MonitorSnapshot},
 };
-use std::sync::Arc;
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use tokio::{
     sync::{Mutex, watch},
     task::JoinHandle,
 };
 
 pub struct AudioInputOwner {
+    media_root: Option<PathBuf>,
     monitor: Mutex<MicrophoneMonitor>,
     capture: Arc<Mutex<SpeechSessionController>>,
     suspended: Arc<Mutex<Option<SuspendedCapture>>>,
@@ -21,9 +26,10 @@ pub struct AudioInputOwner {
 }
 
 impl AudioInputOwner {
-    pub fn new(capture: Arc<Mutex<SpeechSessionController>>) -> Self {
+    pub fn new(capture: Arc<Mutex<SpeechSessionController>>, media_root: Option<PathBuf>) -> Self {
         let monitor = MicrophoneMonitor::default();
         Self {
+            media_root,
             updates: monitor.observe(),
             monitor: Mutex::new(monitor),
             capture,
@@ -31,6 +37,22 @@ impl AudioInputOwner {
             operation: Arc::new(Mutex::new(())),
             watcher: Mutex::new(None),
         }
+    }
+
+    pub fn ffmpeg(&self) -> Option<PathBuf> {
+        AudioInputCatalog::media_binary(self.media_root.as_deref(), "NEUROMITA_FFMPEG", "ffmpeg")
+    }
+
+    pub fn ffplay(&self) -> Option<PathBuf> {
+        AudioInputCatalog::media_binary(self.media_root.as_deref(), "NEUROMITA_FFPLAY", "ffplay")
+    }
+
+    pub async fn devices(
+        &self,
+        ffmpeg: Option<&Path>,
+    ) -> Result<Vec<AudioInputDevice>, DeviceError> {
+        let managed = self.ffmpeg();
+        AudioInputCatalog::discover(ffmpeg.or(managed.as_deref())).await
     }
 
     pub fn observe(&self) -> watch::Receiver<MonitorSnapshot> {
@@ -58,22 +80,38 @@ impl AudioInputOwner {
 
     pub async fn start_test(&self, backend: &str, identity: &str) -> Result<(), DeviceError> {
         let _operation = self.operation.lock().await;
+        let ffmpeg = self.ffmpeg();
+        if !self
+            .devices(ffmpeg.as_deref())
+            .await?
+            .iter()
+            .any(|device| device.backend == backend && device.id == identity)
+        {
+            return Err(DeviceError::Invalid(
+                "selected microphone is unavailable for this backend".into(),
+            ));
+        }
         self.stop_watcher().await;
         self.monitor.lock().await.stop().await;
         if let Some(session) = self.capture.lock().await.suspend().await {
             *self.suspended.lock().await = Some(session);
         }
-        if let Err(error) = self.monitor.lock().await.start(backend, identity).await {
+        if let Err(error) = self
+            .monitor
+            .lock()
+            .await
+            .start(backend, identity, ffmpeg.as_deref())
+            .await
+        {
             self.restore().await?;
             return Err(error);
         }
         let mut updates = self.observe();
-        updates.borrow_and_update();
         let operation = self.operation.clone();
         let suspended = self.suspended.clone();
         let capture = self.capture.clone();
         *self.watcher.lock().await = Some(tokio::spawn(async move {
-            while updates.changed().await.is_ok() {
+            loop {
                 if !updates.borrow_and_update().running {
                     let _operation = operation.lock().await;
                     if let Some(session) = suspended.lock().await.take()
@@ -81,6 +119,9 @@ impl AudioInputOwner {
                     {
                         tracing::error!(%error, "failed to resume recognition after microphone test");
                     }
+                    break;
+                }
+                if updates.changed().await.is_err() {
                     break;
                 }
             }

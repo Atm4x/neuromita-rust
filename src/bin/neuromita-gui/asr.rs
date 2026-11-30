@@ -102,6 +102,25 @@ fn read(window: &AppWindow) -> Result<(AsrPreferences, Option<String>), String> 
     ))
 }
 
+fn refresh_device_choices(ui: &AsrUi) {
+    let backend = ui.get_audio_backend();
+    let entries = ui.get_device_entries();
+    ui.set_devices(ModelRc::new(VecModel::from(
+        entries
+            .iter()
+            .filter(|entry| backend.is_empty() || entry.backend == backend)
+            .map(|entry| entry.caption)
+            .collect::<Vec<_>>(),
+    )));
+    ui.set_device_caption(
+        entries
+            .iter()
+            .find(|entry| entry.id == ui.get_device() && entry.backend == backend)
+            .map(|entry| entry.caption)
+            .unwrap_or_default(),
+    );
+}
+
 pub fn bind(window: &AppWindow, dispatch: Rc<dyn Fn(Command)>) {
     let ui = window.global::<AsrUi>();
     let weak_device = window.as_weak();
@@ -116,6 +135,19 @@ pub fn bind(window: &AppWindow, dispatch: Rc<dyn Fn(Command)>) {
                 ui.set_device(entry.id);
                 ui.set_device_caption(entry.caption);
                 ui.set_audio_backend(entry.backend);
+                refresh_device_choices(&ui);
+                ui.invoke_persist();
+            }
+        }
+    });
+    let weak_backend = window.as_weak();
+    ui.on_select_backend(move |backend| {
+        if let Some(window) = weak_backend.upgrade() {
+            let ui = window.global::<AsrUi>();
+            if ui.get_audio_backend() != backend {
+                ui.set_audio_backend(backend);
+                ui.set_device("".into());
+                refresh_device_choices(&ui);
                 ui.invoke_persist();
             }
         }
@@ -244,14 +276,8 @@ pub fn render(window: &AppWindow, speech: &neuromita::settings::SpeechSettings) 
     reconcile_choice(&ui);
     let available = ui.get_recognition_available();
     ui.set_device(settings.device_id.clone().into());
-    ui.set_device_caption(
-        ui.get_device_entries()
-            .iter()
-            .find(|entry| entry.id == settings.device_id.as_str())
-            .map(|entry| entry.caption)
-            .unwrap_or_else(|| settings.device_id.clone().into()),
-    );
     ui.set_audio_backend(settings.audio_backend.clone().into());
+    refresh_device_choices(&ui);
     ui.set_instant_send(settings.instant_send);
     ui.set_delayed_send(settings.delayed_send);
     ui.set_merge_chat(settings.merge_chat);
@@ -318,29 +344,27 @@ pub fn indexed_inventory(
 
 pub fn inventory(window: &AppWindow, devices: &[AudioInputDevice]) {
     let ui = window.global::<AsrUi>();
-    ui.set_devices(ModelRc::new(VecModel::from(
-        devices
-            .iter()
-            .map(|device| format!("{} ({})", device.name, device.backend).into())
-            .collect::<Vec<_>>(),
-    )));
+    let mut labels = std::collections::BTreeMap::new();
     ui.set_device_entries(ModelRc::new(VecModel::from(
         devices
             .iter()
-            .map(|device| AudioDeviceEntry {
-                id: device.id.clone().into(),
-                caption: format!("{} ({})", device.name, device.backend).into(),
-                backend: device.backend.clone().into(),
+            .map(|device| {
+                let base = format!("{} ({})", device.name, device.backend);
+                let count = labels.entry(base.clone()).or_insert(0usize);
+                *count += 1;
+                AudioDeviceEntry {
+                    id: device.id.clone().into(),
+                    caption: if *count == 1 {
+                        base.into()
+                    } else {
+                        format!("{base} #{}", *count).into()
+                    },
+                    backend: device.backend.clone().into(),
+                }
             })
             .collect::<Vec<_>>(),
     )));
-    ui.set_device_caption(
-        ui.get_device_entries()
-            .iter()
-            .find(|entry| entry.id == ui.get_device())
-            .map(|entry| entry.caption)
-            .unwrap_or_else(|| ui.get_device()),
-    );
+    refresh_device_choices(&ui);
     let mut backends = devices
         .iter()
         .map(|device| device.backend.as_str())

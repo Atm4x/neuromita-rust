@@ -30,6 +30,7 @@ export global AsrUi {
     in-out property <[AudioDeviceEntry]> device-entries;
     in-out property <string> device-caption;
     callback select-device(string);
+    callback select-backend(string);
     in-out property <bool> recognition-available;
     in-out property <bool> worker-idle: true;
     in-out property <bool> worker-failed;
@@ -65,6 +66,7 @@ export global AsrUi {
     in-out property <string> max-speech;
     in-out property <string> min-speech;
     in-out property <int> mic-level;
+    in-out property <int> mic-peak;
     in-out property <string> monitored-device;
     in-out property <bool> testing;
     callback step-number(string, float, float, float, int, bool) -> string;
@@ -320,7 +322,7 @@ component AsrToolbar inherits AsrCard {
                 }
             }
             AsrTopField { horizontal-stretch: 2; title: I18n.i18n("asr.audio-backend", "Аудиобэкенд");
-                AsrSelect { choices: AsrUi.audio-backends; selected: AsrUi.audio-backend; placeholder: "—"; chosen(v) => { AsrUi.audio-backend = v; AsrUi.persist(); } }
+                AsrSelect { choices: AsrUi.audio-backends; selected: AsrUi.audio-backend; placeholder: "—"; chosen(v) => { AsrUi.select-backend(v); } }
             }
         }
         if root.width < AsrTheme.column-breakpoint: VerticalLayout { spacing: 12px;
@@ -338,7 +340,7 @@ component AsrToolbar inherits AsrCard {
                 }
             }
             AsrTopField { title: I18n.i18n("asr.audio-backend", "Аудиобэкенд");
-                AsrSelect { choices: AsrUi.audio-backends; selected: AsrUi.audio-backend; placeholder: "—"; chosen(v) => { AsrUi.audio-backend = v; AsrUi.persist(); } }
+                AsrSelect { choices: AsrUi.audio-backends; selected: AsrUi.audio-backend; placeholder: "—"; chosen(v) => { AsrUi.select-backend(v); } }
             }
         }
     }
@@ -403,7 +405,7 @@ component AsrMonitorCard inherits AsrCard {
                 SettingsText { text: I18n.i18n("asr.microphone-level", "Уровень микрофона"); font-size: 15px; font-weight: 600; }
                 SettingsText { text: I18n.i18n("asr.monitor.note", "Во время теста вы слышите себя. Распознавание временно приостановлено."); color: SettingsTheme.muted; font-size: 12px; wrap: word-wrap; overflow: clip; }
             }
-            AsrButton { title: AsrUi.testing ? I18n.i18n("asr.monitor.stop", "Остановить тест") : I18n.i18n("asr.monitor.start", "Проверить микрофон"); glyph: "\u{f025}"; enabled: AsrUi.testing || (AsrUi.draft-enabled && AsrUi.device != "" && AsrUi.audio-backend != ""); activated => { AsrUi.test-microphone(!AsrUi.testing); } }
+            AsrButton { title: AsrUi.testing ? I18n.i18n("asr.monitor.stop", "Остановить тест") : I18n.i18n("asr.monitor.start", "Проверить микрофон"); glyph: "\u{f025}"; enabled: AsrUi.testing || (AsrUi.draft-enabled && AsrUi.device-caption != "" && AsrUi.audio-backend != ""); activated => { AsrUi.test-microphone(!AsrUi.testing); } }
         }
         meter := Rectangle {
             height: 30px;
@@ -420,9 +422,10 @@ component AsrMonitorCard inherits AsrCard {
                     horizontal-stretch: 1;
                     min-width: 0px;
                     border-radius: 3px;
-                    background: (segment + 1) * 100 <= AsrUi.mic-level * meter.segments
-                        ? SettingsTheme.accent : SettingsTheme.muted;
-                    opacity: (segment + 1) * 100 <= AsrUi.mic-level * meter.segments ? 1 : 0.16;
+                    property <bool> peak-marker: segment * 100 < AsrUi.mic-peak * meter.segments && (segment + 1) * 100 >= AsrUi.mic-peak * meter.segments;
+                    property <bool> lit: (segment + 1) * 100 <= AsrUi.mic-level * meter.segments;
+                    background: self.peak-marker ? SettingsTheme.text : self.lit ? SettingsTheme.accent : SettingsTheme.muted;
+                    opacity: self.lit || self.peak-marker ? 1 : 0.16;
                 }
             }
         }

@@ -1485,7 +1485,7 @@ impl PresenterProbe {
                 let status = monitor.borrow().clone();
                 Ok(
                     json!({"schema_version":1,"surface":"audio_input", "source":"audio_input_presenter",
-                    "running":status.running,"level":status.level,
+                    "running":status.running,"level":status.level,"peak":status.peak,"level_scale":"dbfs_-60_to_0",
                     "device":status.device,"has_error":status.error.is_some(),
                     "privacy":"no audio samples or error text"}),
                 )
