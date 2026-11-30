@@ -156,6 +156,16 @@ pub struct WorkerBackend {
     pub hardware_errors: Vec<String>,
 }
 
+impl WorkerBackend {
+    pub fn uses_gpu(&self) -> bool {
+        self.gpu_default_supported
+    }
+
+    pub fn hardware_available(&self) -> bool {
+        self.hardware_errors.is_empty() && (!self.uses_gpu() || !self.adapters.is_empty())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerModel {
     pub model_id: String,
@@ -685,12 +695,7 @@ impl WorkerPackagePlan {
         SavedWorkerExecution {
             backend: choice.backend,
             available: backend.is_some_and(|backend| {
-                backend.hardware_errors.is_empty()
-                    && if choice.gpu.is_some() {
-                        gpu_luid.is_some()
-                    } else {
-                        !backend.gpu_default_supported || !backend.adapters.is_empty()
-                    }
+                backend.hardware_available() && (choice.gpu.is_none() || gpu_luid.is_some())
             }),
             gpu_luid,
         }
@@ -917,7 +922,14 @@ fn backend_view(
         .adapters
         .iter()
         .filter(|adapter| match backend {
-            NativeBackend::Cuda | NativeBackend::Trt => adapter.cuda.is_some(),
+            NativeBackend::Cuda => adapter.cuda.is_some(),
+            NativeBackend::Trt => {
+                adapter.vendor_id == 0x10de
+                    && adapter.cuda.as_ref().is_some_and(|cuda| {
+                        (cuda.major, cuda.minor) >= (8, 6)
+                            && (device_selector.is_some() || cuda.ordinal == 0)
+                    })
+            }
             NativeBackend::Wgpu => true,
             _ => false,
         })
@@ -1327,6 +1339,18 @@ pub(super) async fn launch_model(
             )
             .map_err(|e| e.to_string())?;
             args.extend(arguments.into_iter().map(OsString::from));
+        } else if backend == NativeBackend::Trt
+            && !backend_view(
+                &family,
+                backend,
+                &model.backend_arguments,
+                &SystemHardware::detect(),
+            )
+            .hardware_available()
+        {
+            return Err(
+                "TensorRT-RTX requires an available NVIDIA GPU with SM 8.6 or later".into(),
+            );
         }
         let launch = NativeModelLaunch {
             model_id: model.weights.model_id,
@@ -2014,6 +2038,37 @@ mod tests {
         );
         indexed.packages[0].cuda_ready = false;
         assert!(indexed_speech_choices(&indexed, AiService::Tts).is_empty());
+    }
+
+    #[test]
+    fn tensorrt_filters_sm_and_checks_workers_default_cuda_device() {
+        fn adapter(ordinal: i32, major: i32, minor: i32) -> SystemAdapter {
+            SystemAdapter {
+                name: format!("GPU {ordinal}"),
+                vendor_id: 0x10de,
+                device_id: 0,
+                dedicated_memory_bytes: 0,
+                luid: [ordinal as u8; 8],
+                pci_address: None,
+                cuda: Some(CudaDevice {
+                    ordinal,
+                    major,
+                    minor,
+                }),
+            }
+        }
+        let mut hardware = SystemHardware {
+            adapters: vec![adapter(0, 7, 5), adapter(1, 8, 9)],
+            errors: vec![],
+        };
+        let args = BTreeMap::new();
+        let f5 = |hardware| backend_view("f5-tts", NativeBackend::Trt, &args, hardware);
+        let fish = |hardware| backend_view("fish-speech-1.5", NativeBackend::Trt, &args, hardware);
+        assert!(!f5(&hardware).hardware_available());
+        assert_eq!(fish(&hardware).adapters[0].cuda_ordinal, Some(1));
+        hardware.adapters[0] = adapter(0, 8, 6);
+        assert!(f5(&hardware).hardware_available());
+        assert_eq!(f5(&hardware).adapters.len(), 1);
     }
 
     #[test]

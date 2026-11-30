@@ -634,6 +634,7 @@ fn worker_backends(plan: &WorkerPackagePlan) -> ModelRc<WorkerBackendItem> {
                 .iter()
                 .filter(|gpu| gpu.selectable())
                 .map(|gpu| LocalModelChoice {
+                    badge: Default::default(),
                     label: gpu.name.as_str().into(),
                     model_id: gpu.luid.as_str().into(),
                     revision: Default::default(),
@@ -657,6 +658,22 @@ fn worker_backends(plan: &WorkerPackagePlan) -> ModelRc<WorkerBackendItem> {
                 id => (id, ""),
             };
             WorkerBackendItem {
+                hardware_available: plan.host_supported && backend.hardware_available(),
+                uses_gpu: backend.uses_gpu(),
+                requirement: if backend.backend
+                    == neuromita::ai_runtime::native_model::NativeBackend::Trt
+                {
+                    "SM 8.6+"
+                } else {
+                    ""
+                }
+                .into(),
+                implicit_gpu: backend
+                    .adapters
+                    .first()
+                    .map(|gpu| gpu.name.as_str())
+                    .unwrap_or_default()
+                    .into(),
                 label: label.into(),
                 description: description.into(),
                 id: backend.backend.as_str().into(),
@@ -745,6 +762,7 @@ pub fn worker_browser(window: &AppWindow, result: Result<WorkerBrowserUpdate, St
                     let speakers = neuromita::settings::silero_speakers(&model.model_id)
                         .into_iter()
                         .map(|speaker| LocalModelChoice {
+                            badge: Default::default(),
                             label: speaker.as_str().into(),
                             model_id: speaker.into(),
                             revision: Default::default(),
@@ -788,6 +806,7 @@ pub fn worker_browser(window: &AppWindow, result: Result<WorkerBrowserUpdate, St
                                     .iter()
                                     .find(|gpu| gpu.luid == id)?;
                                 Some(LocalModelChoice {
+                                    badge: Default::default(),
                                     label: adapter.name.as_str().into(),
                                     model_id: id.into(),
                                     revision: Default::default(),
@@ -800,6 +819,15 @@ pub fn worker_browser(window: &AppWindow, result: Result<WorkerBrowserUpdate, St
                 })
                 .collect::<Vec<_>>();
             let backends = worker_backends(&plan);
+            let model_choices = models
+                .iter()
+                .map(|model| LocalModelChoice {
+                    label: model.title.clone(),
+                    model_id: model.id.clone(),
+                    badge: model.language.clone(),
+                    revision: Default::default(),
+                })
+                .collect::<Vec<_>>();
             let preferred_backend = backend_index(&plan, plan.preferred_backend());
             window.set_worker_reviewed_model("".into());
             window.set_worker_package_detail(WorkerPackageDetail {
@@ -814,6 +842,7 @@ pub fn worker_browser(window: &AppWindow, result: Result<WorkerBrowserUpdate, St
                         / (1024.0 * 1024.0)
                 ).into(),
                 backends,
+                model_choices: ModelRc::new(VecModel::from(model_choices)),
                 models: ModelRc::new(VecModel::from(models)),
             });
             ""

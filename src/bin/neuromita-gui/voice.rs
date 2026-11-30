@@ -566,6 +566,7 @@ pub fn installed_choices(
             .filter_map(|choice| {
                 let revision = choice.identity.revision?;
                 Some(LocalModelChoice {
+                    badge: Default::default(),
                     label: choice.title.into(),
                     model_id: choice.identity.model_id.into(),
                     revision: revision.into(),
@@ -600,6 +601,7 @@ pub fn indexed_inventory(
             .voice_sets
             .iter()
             .map(|set| LocalModelChoice {
+                badge: Default::default(),
                 label: format!(
                     "{} · {} · {} · {}",
                     set.name,
@@ -622,6 +624,7 @@ pub fn indexed_inventory(
             .available_voice_sets
             .iter()
             .map(|set| LocalModelChoice {
+                badge: Default::default(),
                 label: format!("{} · {} · {}", set.name, set.locale, set.version).into(),
                 model_id: set.identity.id.as_str().into(),
                 revision: set.identity.revision.as_str().into(),
@@ -694,10 +697,12 @@ pub fn preview(window: &AppWindow, mode: VoicePreviewMode) {
     ui.set_telegram_status("Telegram не подключён".into());
     ui.set_local_choices(ModelRc::new(VecModel::from(vec![
         LocalModelChoice {
+            badge: Default::default(),
             label: "Edge-TTS + RVC (CUDA)".into(),
             ..Default::default()
         },
         LocalModelChoice {
+            badge: Default::default(),
             label: "Edge-TTS".into(),
             ..Default::default()
         },

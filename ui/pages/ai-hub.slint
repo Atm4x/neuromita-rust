@@ -409,7 +409,7 @@ export component AiHubPage inherits Rectangle {
                     if root.dirty: HubPill { caption: "Есть изменения"; warning: true; }
                 }
                 Rectangle { height: 1px; background: Theme.divider; }
-                ScrollView {
+                if root.selected-model.indexed-package == "": ScrollView {
                     horizontal-stretch: 1; vertical-stretch: 1;
                     min-width: 0px; preferred-width: 0px;
                     content-width: self.width - 16px;
@@ -483,33 +483,6 @@ export component AiHubPage inherits Rectangle {
                                 activated => { root.worker-install-tensorrt(); }
                             }
                         }
-                        if root.selected-model.indexed-package != "": WorkerModelPanel {
-                            detail: root.worker-package-detail.id == root.selected-model.indexed-package && root.worker-package-detail.digest == root.selected-model.revision ? root.worker-package-detail : {};
-                            busy: root.worker-package-busy;
-                            status: root.worker-package-status;
-                            has-error: root.worker-package-error;
-                            reviewed-model: root.worker-reviewed-model;
-                            weights-summary: root.worker-weights-summary;
-                            downloading: root.native-download-active;
-                            download-status: root.native-download-summary;
-                            download-progress: root.native-download-progress;
-                            install(id, digest, backend) => { root.worker-package-install(id, digest, backend); }
-                            tensorrt-size: root.worker-tensorrt-size;
-                            tensorrt-license: root.worker-tensorrt-license;
-                            open-license(url) => { root.open-url(url); }
-                            install-dependency(id) => {
-                                if id == "cuda" { root.worker-package-install-cuda(); }
-                                if id == "trt" { root.worker-install-tensorrt(); }
-                            }
-                            select-artifact(model, argument, clear) => { root.worker-select-artifact(model, argument, clear); }
-                            preview-weights(id, digest, model) => { root.worker-preview-weights(id, digest, model); }
-                            install-weights(id, digest, model) => { root.worker-install-weights(id, digest, model); }
-                            save-inference(id, digest, model, field, value) => { root.worker-save-inference(id, digest, model, field, value); }
-                            save-silero-voice(id, digest, model, character, speaker, pitch) => { root.worker-save-silero-voice(id, digest, model, character, speaker, pitch); }
-                            save-execution(id, digest, model, backend, luid) => { root.worker-save-execution(id, digest, model, backend, luid); }
-                            select-speech(service, model, revision) => { root.worker-select-speech(service, model, revision); }
-                            set-voice-conversion(model, revision, enabled) => { root.worker-set-voice-conversion(model, revision, enabled); }
-                        }
                         if root.selected-model.implementation == HubImplementation.rust && root.selected-model.indexed-package == "" && root.selected-model.dependency == "": NativeRevisionPanel {
                             height: root.native-install-preview.model-id == root.selected-model.id
                                 && root.native-install-preview.manifest-sha256 == root.selected-model.revision ? 716px : 540px;
@@ -564,6 +537,35 @@ export component AiHubPage inherits Rectangle {
                             color: Theme.muted; font-size: 11px; wrap: word-wrap;
                         }
                     }
+                }
+                if root.selected-model.indexed-package != "": WorkerModelPanel {
+                    title: root.selected-model.title;
+                    summary: root.selected-model.description;
+                    detail: root.worker-package-detail.id == root.selected-model.indexed-package && root.worker-package-detail.digest == root.selected-model.revision ? root.worker-package-detail : {};
+                    busy: root.worker-package-busy;
+                    status: root.worker-package-status;
+                    has-error: root.worker-package-error;
+                    reviewed-model: root.worker-reviewed-model;
+                    weights-summary: root.worker-weights-summary;
+                    downloading: root.native-download-active;
+                    download-status: root.native-download-summary;
+                    download-progress: root.native-download-progress;
+                    install(id, digest, backend) => { root.worker-package-install(id, digest, backend); }
+                    tensorrt-size: root.worker-tensorrt-size;
+                    tensorrt-license: root.worker-tensorrt-license;
+                    open-license(url) => { root.open-url(url); }
+                    install-dependency(id) => {
+                        if id == "cuda" { root.worker-package-install-cuda(); }
+                        if id == "trt" { root.worker-install-tensorrt(); }
+                    }
+                    select-artifact(model, argument, clear) => { root.worker-select-artifact(model, argument, clear); }
+                    preview-weights(id, digest, model) => { root.worker-preview-weights(id, digest, model); }
+                    install-weights(id, digest, model) => { root.worker-install-weights(id, digest, model); }
+                    save-inference(id, digest, model, field, value) => { root.worker-save-inference(id, digest, model, field, value); }
+                    save-silero-voice(id, digest, model, character, speaker, pitch) => { root.worker-save-silero-voice(id, digest, model, character, speaker, pitch); }
+                    save-execution(id, digest, model, backend, luid) => { root.worker-save-execution(id, digest, model, backend, luid); }
+                    select-speech(service, model, revision) => { root.worker-select-speech(service, model, revision); }
+                    set-voice-conversion(model, revision, enabled) => { root.worker-set-voice-conversion(model, revision, enabled); }
                 }
                 if root.selected-model.indexed-package == "" && root.selected-model.dependency == "": HorizontalLayout { height: 42px; spacing: 10px;
                     Label { text: root.dirty ? "Черновик изменён · не сохранён" : "Демо без подключения к каталогу"; color: Theme.muted; font-size: 11px; horizontal-stretch: 1; }
