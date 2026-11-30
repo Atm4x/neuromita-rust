@@ -106,6 +106,9 @@ pub enum Command {
     VoiceInGame(bool),
     VoiceName(String),
     SaveTts(TtsPreferences),
+    StartLocalTts,
+    AsrWorkerEnabled(bool),
+    RestartAsrWorker,
     TelegramConnect {
         api_id: String,
         api_hash: String,
@@ -1000,6 +1003,23 @@ async fn observe(
                     }
                     refresh_views = false;
                 },
+                Some(Command::StartLocalTts) => {
+                    match administration.ai_runtime.start_local_tts(&administration.settings) {
+                        Ok(()) => publish(Update::AdminSaved),
+                        Err(error) => publish(Update::AdminError(error)),
+                    }
+                },
+                Some(Command::AsrWorkerEnabled(enabled)) => {
+                    match administration.settings.set_asr_enabled(enabled) {
+                        Ok(()) => publish(Update::AdminSaved),
+                        Err(error) => publish(Update::AdminError(error.to_string())),
+                    }
+                },
+                Some(Command::RestartAsrWorker) => {
+                    if let Err(error) = administration.ai_runtime.restart_asr() {
+                        publish(Update::AdminError(error));
+                    }
+                },
                 Some(Command::SaveTts(value)) => {
                     match super::settings::execute(administration, Command::SaveTts(value)) {
                         Ok(()) => {
@@ -1094,7 +1114,10 @@ async fn observe(
                         continue;
                     }
                     let result = if enabled {
-                        enable_speech_session(app, origin).await
+                        administration.selection.start_vad_capture(ChatSelection {
+                            character: origin.character,
+                            revision: origin.selection_revision,
+                        }).await
                     } else {
                         administration.selection.stop_capture().await;
                         Ok(())

@@ -330,9 +330,18 @@ impl SharedSpeechCapture {
         selection_revision: u64,
         ffmpeg: std::path::PathBuf,
         ffplay: std::path::PathBuf,
+        voice_activity: bool,
     ) -> Result<(), String> {
         if self.stop.is_cancelled() {
             return Err("application is stopping".into());
+        }
+        let settings = self
+            .settings
+            .snapshot()
+            .map_err(|error| error.to_string())?;
+        let preferences = &settings.values.speech.asr;
+        if !preferences.enabled {
+            return Err("Включите распознавание речи в настройках".into());
         }
         let runtime = self.runtime.refresh_status().await;
         if runtime.service(AiService::Asr).phase
@@ -344,11 +353,6 @@ impl SharedSpeechCapture {
             .recognizer
             .as_ref()
             .ok_or("ASR worker has not been activated")?;
-        let settings = self
-            .settings
-            .snapshot()
-            .map_err(|error| error.to_string())?;
-        let preferences = &settings.values.speech.asr;
         let ffmpeg = if ffmpeg.as_os_str().is_empty() {
             self.audio_input.ffmpeg().unwrap_or_default()
         } else {
@@ -375,6 +379,11 @@ impl SharedSpeechCapture {
             ffplay,
         )
         .map_err(|error| error.to_string())?;
+        let config = if voice_activity {
+            config.with_voice_activity()
+        } else {
+            config
+        };
         let handler = crate::audio::session::SpeechInputHandler::new(
             Arc::clone(recognizer),
             self.transcripts.destination(character, selection_revision),

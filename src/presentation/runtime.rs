@@ -87,8 +87,7 @@ impl RuntimeStatePresenter {
         let model = settings
             .enable_local_tts()
             .map_err(|error| error.to_string())?;
-        runtime.start_local_tts(model);
-        Ok(())
+        runtime.start_local_tts(model)
     }
 
     pub fn restart_asr(&self) -> Result<(), String> {
@@ -96,8 +95,7 @@ impl RuntimeStatePresenter {
             .live_speech
             .upgrade()
             .ok_or("Local speech runtime is unavailable")?;
-        runtime.restart_asr();
-        Ok(())
+        runtime.restart_asr()
     }
 }
 
