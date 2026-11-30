@@ -55,3 +55,24 @@ pub fn panel() -> El {
 pub const DANGER: &str = "#EE8796";
 pub const HOME_CARD_HEIGHT: f32 = 62.0;
 pub const PLAY_HEIGHT: f32 = 70.0;
+
+/// Adapt the shared NeuroMita palette to Rune Kit controls and anchored overlays.
+pub fn kit() -> rune_kit::Kit {
+    let mut kit = rune_kit::Kit::from_palette_focus(
+        rune_kit::PaletteSeed {
+            bg: c(BACKGROUND),
+            fg: c(TEXT),
+            accent: c(ACCENT),
+        },
+        rune_kit::PaletteFocus::Accent,
+    );
+    kit.c.bg_base = c(CONTROL);
+    kit.c.surface_base = c(CONTROL);
+    kit.c.border_base = c(BORDER);
+    kit.c.border_focus = c(ACCENT_HOVER);
+    kit.c.text_muted = c(MUTED);
+    kit.c.text_faint = c(SUBTLE);
+    kit.c.icon_muted = c(MUTED);
+    kit.radius.md = 9.0;
+    kit
+}

@@ -328,3 +328,414 @@ pub fn sidebar_launcher() -> LocalizedText {
 pub fn sidebar_resources() -> LocalizedText {
     i18n("rune.sidebar.resources", "РЕСУРСЫ")
 }
+
+pub fn hub_all() -> LocalizedText {
+    i18n("rune.hub.all", "Все")
+}
+
+pub fn hub_tts() -> LocalizedText {
+    i18n("rune.hub.tts", "Озвучка")
+}
+
+pub fn hub_asr() -> LocalizedText {
+    i18n("rune.hub.asr", "Распознавание")
+}
+
+pub fn hub_runtime() -> LocalizedText {
+    i18n("rune.hub.runtime", "Среда исполнения")
+}
+
+pub fn hub_rag() -> LocalizedText {
+    i18n("rune.hub.rag", "Память / RAG")
+}
+
+pub fn hub_other() -> LocalizedText {
+    i18n("rune.hub.other", "Дополнения")
+}
+
+pub fn hub_search() -> LocalizedText {
+    i18n("rune.hub.search", "Поиск моделей…")
+}
+
+pub fn hub_installed_only() -> LocalizedText {
+    i18n("rune.hub.installed-only", "Только установленные")
+}
+
+pub fn hub_catalog() -> LocalizedText {
+    i18n("rune.hub.catalog", "Каталог компонентов")
+}
+
+pub fn hub_available() -> LocalizedText {
+    i18n("rune.hub.available", "Доступно")
+}
+
+pub fn hub_installed() -> LocalizedText {
+    i18n("rune.hub.installed", "Установлено")
+}
+
+pub fn hub_active() -> LocalizedText {
+    i18n("rune.hub.active", "Активно")
+}
+
+pub fn hub_open() -> LocalizedText {
+    i18n("rune.hub.open", "Параметры")
+}
+
+pub fn hub_install() -> LocalizedText {
+    i18n("rune.hub.install", "Установить")
+}
+
+pub fn hub_back() -> LocalizedText {
+    i18n("rune.hub.back", "К каталогу")
+}
+
+pub fn hub_models() -> LocalizedText {
+    i18n("rune.hub.models", "Модели")
+}
+
+pub fn hub_model() -> LocalizedText {
+    i18n("rune.hub.model", "Модель")
+}
+
+pub fn hub_model_hint() -> LocalizedText {
+    i18n(
+        "rune.hub.model-hint",
+        "Выберите checkpoint для настройки и установки.",
+    )
+}
+
+pub fn hub_backend() -> LocalizedText {
+    i18n("rune.hub.backend", "Бэкенд")
+}
+
+pub fn hub_gpu() -> LocalizedText {
+    i18n("rune.hub.gpu", "Видеокарта")
+}
+
+pub fn hub_automatic() -> LocalizedText {
+    i18n("rune.hub.automatic", "Автоматически")
+}
+
+pub fn hub_execution() -> LocalizedText {
+    i18n("rune.hub.execution", "Параметры исполнения")
+}
+
+pub fn hub_execution_hint() -> LocalizedText {
+    i18n(
+        "rune.hub.execution-hint",
+        "Выберите поддерживаемый бэкенд и устройство. Изменения применяются после сохранения.",
+    )
+}
+
+pub fn hub_not_supported() -> LocalizedText {
+    i18n(
+        "rune.hub.not-supported",
+        "Пакет недоступен на этой платформе.",
+    )
+}
+
+pub fn hub_no_backend() -> LocalizedText {
+    i18n("rune.hub.no-backend", "Нет доступного бэкенда.")
+}
+
+pub fn hub_no_models() -> LocalizedText {
+    i18n("rune.hub.no-models", "Метаданные не содержат моделей.")
+}
+
+pub fn hub_save() -> LocalizedText {
+    i18n("rune.hub.save", "Сохранить")
+}
+
+pub fn hub_saved() -> LocalizedText {
+    i18n("rune.hub.saved", "Настройки сохранены.")
+}
+
+pub fn hub_unsaved() -> LocalizedText {
+    i18n("rune.hub.unsaved", "Есть несохранённые изменения")
+}
+
+pub fn hub_no_changes() -> LocalizedText {
+    i18n("rune.hub.no-changes", "Параметры не изменены")
+}
+
+pub fn hub_select() -> LocalizedText {
+    i18n("rune.hub.select", "Выбрать для работы")
+}
+
+pub fn hub_selected() -> LocalizedText {
+    i18n("rune.hub.selected", "Выбрана для работы")
+}
+
+pub fn hub_reload() -> LocalizedText {
+    i18n("rune.hub.reload", "Перезагрузить")
+}
+
+pub fn hub_weights_plan() -> LocalizedText {
+    i18n("rune.hub.weights-plan", "Проверить план весов")
+}
+
+pub fn hub_weights_install() -> LocalizedText {
+    i18n("rune.hub.weights-install", "Установить веса")
+}
+
+pub fn hub_weights_size() -> LocalizedText {
+    i18n("rune.hub.weights-size", "Размер проверенного плана")
+}
+
+pub fn hub_weights_local() -> LocalizedText {
+    i18n("rune.hub.weights-local", "Локальные файлы весов")
+}
+
+pub fn hub_choose_file() -> LocalizedText {
+    i18n("rune.hub.choose-file", "Выбрать файл…")
+}
+
+pub fn hub_remove_file() -> LocalizedText {
+    i18n("rune.hub.remove-file", "Убрать")
+}
+
+pub fn hub_required_file() -> LocalizedText {
+    i18n("rune.hub.required-file", "Обязательно")
+}
+
+pub fn hub_optional_file() -> LocalizedText {
+    i18n("rune.hub.optional-file", "Необязательно")
+}
+
+pub fn hub_install_complete() -> LocalizedText {
+    i18n(
+        "rune.hub.install-complete",
+        "Установка подтверждена каталогом.",
+    )
+}
+
+pub fn hub_install_started() -> LocalizedText {
+    i18n("rune.hub.install-started", "Установка запущена.")
+}
+
+pub fn hub_working() -> LocalizedText {
+    i18n("rune.hub.working", "Выполняется операция…")
+}
+
+pub fn hub_stop() -> LocalizedText {
+    i18n("rune.hub.stop", "Остановить")
+}
+
+pub fn hub_stopped() -> LocalizedText {
+    i18n("rune.hub.stopped", "Воркер остановлен.")
+}
+
+pub fn hub_start() -> LocalizedText {
+    i18n("rune.hub.start", "Запустить проверку")
+}
+
+pub fn hub_cancel() -> LocalizedText {
+    i18n("rune.hub.cancel", "Отмена")
+}
+
+pub fn hub_confirm() -> LocalizedText {
+    i18n("rune.hub.confirm", "Подтвердить")
+}
+
+pub fn hub_confirm_install() -> LocalizedText {
+    i18n(
+        "rune.hub.confirm-install",
+        "Установить пакет и его дефолтные зависимости по проверенному плану?",
+    )
+}
+
+pub fn hub_confirm_runtime() -> LocalizedText {
+    i18n(
+        "rune.hub.confirm-runtime",
+        "Установить системную зависимость?",
+    )
+}
+
+pub fn hub_confirm_execution() -> LocalizedText {
+    i18n(
+        "rune.hub.confirm-execution",
+        "Сохранить параметры? Для применения может потребоваться перезапуск активной модели.",
+    )
+}
+
+pub fn hub_license() -> LocalizedText {
+    i18n("rune.hub.license", "Лицензия NVIDIA")
+}
+
+pub fn hub_accept_install() -> LocalizedText {
+    i18n("rune.hub.accept-install", "Принять и установить")
+}
+
+pub fn hub_rvc_required() -> LocalizedText {
+    i18n("rune.hub.rvc-required", "RVC обязателен для этой модели.")
+}
+
+pub fn hub_rvc_missing() -> LocalizedText {
+    i18n(
+        "rune.hub.rvc-missing",
+        "Для голоса персонажа установите Silero вместе с RVC v2.",
+    )
+}
+
+pub fn hub_rvc_repair() -> LocalizedText {
+    i18n("rune.hub.rvc-repair", "Установить Silero + RVC")
+}
+
+pub fn hub_rvc_conversion() -> LocalizedText {
+    i18n("rune.hub.rvc-conversion", "Преобразование голоса RVC")
+}
+
+pub fn hub_rvc_on() -> LocalizedText {
+    i18n("rune.hub.rvc-on", "Включено")
+}
+
+pub fn hub_rvc_off() -> LocalizedText {
+    i18n("rune.hub.rvc-off", "Выключено")
+}
+
+pub fn hub_inference() -> LocalizedText {
+    i18n("rune.hub.inference", "Параметры синтеза")
+}
+
+pub fn hub_steps() -> LocalizedText {
+    i18n("rune.hub.steps", "Шаги синтеза")
+}
+
+pub fn hub_seed() -> LocalizedText {
+    i18n("rune.hub.seed", "Seed")
+}
+
+pub fn hub_token_limit() -> LocalizedText {
+    i18n("rune.hub.token-limit", "Максимум токенов")
+}
+
+pub fn hub_invalid_number() -> LocalizedText {
+    i18n("rune.hub.invalid-number", "Недопустимое числовое значение.")
+}
+
+pub fn hub_voices() -> LocalizedText {
+    i18n("rune.hub.voices", "Голоса Silero")
+}
+
+pub fn hub_character() -> LocalizedText {
+    i18n("rune.hub.character", "Персонаж")
+}
+
+pub fn hub_speaker() -> LocalizedText {
+    i18n("rune.hub.speaker", "Голос")
+}
+
+pub fn hub_pitch() -> LocalizedText {
+    i18n("rune.hub.pitch", "Высота тона RVC (полутоны)")
+}
+
+pub fn hub_status() -> LocalizedText {
+    i18n("rune.hub.status", "Состояние")
+}
+
+pub fn hub_empty_filter() -> LocalizedText {
+    i18n("rune.hub.empty-filter", "Нет компонентов по этому фильтру.")
+}
+
+pub fn hub_issue() -> LocalizedText {
+    i18n("rune.hub.issue", "Не удалось проверить метаданные")
+}
+
+pub fn hub_install_package() -> LocalizedText {
+    i18n("rune.hub.install-package", "Установить пакет")
+}
+
+pub fn hub_runtime_desc() -> LocalizedText {
+    i18n(
+        "rune.hub.runtime-desc",
+        "Общая зависимость нативных моделей.",
+    )
+}
+
+pub fn hub_backends() -> LocalizedText {
+    i18n("rune.hub.backends", "Бэкенды")
+}
+
+pub fn hub_package() -> LocalizedText {
+    i18n("rune.hub.package", "Пакет")
+}
+
+pub fn hub_model_count() -> LocalizedText {
+    i18n("rune.hub.model-count", "Моделей")
+}
+
+pub fn hub_selected_count() -> LocalizedText {
+    i18n("rune.hub.selected-count", "Выбрано")
+}
+
+pub fn hub_not_ready() -> LocalizedText {
+    i18n("rune.hub.not-ready", "Требуется установка или настройка")
+}
+
+pub fn hub_synthesis() -> LocalizedText {
+    i18n("rune.hub.synthesis", "Синтез речи")
+}
+
+pub fn hub_recognition() -> LocalizedText {
+    i18n("rune.hub.recognition", "Распознавание речи")
+}
+
+pub fn hub_semantic() -> LocalizedText {
+    i18n("rune.hub.semantic", "Векторный поиск и reranking")
+}
+
+pub fn hub_beats() -> LocalizedText {
+    i18n("rune.hub.beats", "Анализ ритма аудио")
+}
+
+pub fn hub_conversion() -> LocalizedText {
+    i18n("rune.hub.conversion", "Преобразование голоса")
+}
+
+pub fn hub_preview_data() -> LocalizedText {
+    i18n(
+        "rune.hub.preview-data",
+        "Демонстрационные данные · установки отключены",
+    )
+}
+
+pub fn hub_runtime_missing() -> LocalizedText {
+    i18n(
+        "rune.hub.runtime-missing",
+        "Требуется компонент среды исполнения",
+    )
+}
+
+pub fn hub_pending_catalog() -> LocalizedText {
+    i18n("rune.hub.pending-catalog", "Каталог обновляется…")
+}
+
+pub fn hub_reviewed() -> LocalizedText {
+    i18n("rune.hub.reviewed", "План проверен")
+}
+
+pub fn hub_cancel_download() -> LocalizedText {
+    i18n("rune.hub.cancel-download", "Отменить загрузку")
+}
+
+pub fn hub_manual_start_hint() -> LocalizedText {
+    i18n(
+        "rune.hub.manual-start-hint",
+        "Проверочный воркер не заменяет выбранный рабочий сервис.",
+    )
+}
+
+pub fn hub_file_required() -> LocalizedText {
+    i18n("rune.hub.file-required", "Укажите обязательные файлы.")
+}
+
+pub fn hub_settings_link() -> LocalizedText {
+    i18n("rune.hub.settings-link", "Настройки озвучки")
+}
+
+pub fn hub_discard() -> LocalizedText {
+    i18n(
+        "rune.hub.discard",
+        "Отменить несохранённые изменения и вернуться в каталог?",
+    )
+}

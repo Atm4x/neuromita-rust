@@ -7,7 +7,6 @@ use neuromita::{
         native_revisions::NativeRevisionOverview,
         native_trust::NativeAuthorizedRelease,
         native_worker_package::{SavedWorkerExecution, WorkerPackagePlan},
-        native_worker_runtime::TensorRtRuntime,
         native_worker_weights::{WorkerModelRequest, WorkerWeightsPlan},
         native_workflow::NativeWorkflowSnapshot,
         runtime_status::RuntimeSnapshot,
@@ -247,7 +246,6 @@ pub enum WorkerBrowserUpdate {
 #[derive(Clone, Default)]
 struct WorkerBrowserSelection {
     reviewed: Option<Box<WorkerModelRequest>>,
-    tensorrt: Option<TensorRtRuntime>,
 }
 
 impl WorkerBrowserSelection {
@@ -331,10 +329,29 @@ impl WorkerBrowserSelection {
                 let (request, plan) = owner.preview_worker_weights(request, paths).await?;
                 Ok(WorkerBrowserUpdate::WeightsPlan(plan, Box::new(request)))
             }
-            WorkerBrowserCommand::InstallWeights(request) => owner
-                .start_worker_weights(self.reviewed(&request)?)
-                .await
-                .map(|_| WorkerBrowserUpdate::WeightsRequested),
+            WorkerBrowserCommand::InstallWeights(request) => {
+                let mut updates = owner.observe_download();
+                let operation = owner.start_worker_weights(self.reviewed(&request)?).await?;
+                loop {
+                    if let Some(status) = owner.download_operation(operation).await {
+                        match status.succeeded {
+                            Some(true) => {
+                                return Ok(WorkerBrowserUpdate::Installed {
+                                    reused: status.reused.unwrap_or(false),
+                                });
+                            }
+                            Some(false) => {
+                                return Err(format!(
+                                    "Weights installation failed: {}",
+                                    status.failure_code.unwrap_or("install_failed")
+                                ));
+                            }
+                            None => {}
+                        }
+                    }
+                    updates.changed().await.map_err(|error| error.to_string())?;
+                }
+            }
             WorkerBrowserCommand::SaveExecution {
                 request,
                 backend,
@@ -361,8 +378,13 @@ impl WorkerBrowserSelection {
             } => {
                 let mut request = self.reviewed(&request)?.clone();
                 if backend == NativeBackend::Trt {
-                    request.tensorrt =
-                        Some(self.tensorrt.ok_or("Сначала установите DLL TensorRT-RTX")?);
+                    request.tensorrt = Some(
+                        owner
+                            .worker_package_plan(&request.package_id, &request.archive_sha256)
+                            .await?
+                            .tensorrt
+                            .ok_or("Сначала установите DLL TensorRT-RTX")?,
+                    );
                 }
                 owner
                     .start_indexed_worker(&request, backend, gpu_luid.as_deref())
@@ -1152,6 +1174,8 @@ async fn observe(
                 Some(Command::BrowseWorkers(action)) => {
                     if worker_browser.is_empty() {
                         worker_browser.spawn(worker_selection.clone().run(native_owner.clone(), action));
+                    } else {
+                        publish(Update::WorkerBrowser(Err("Another AI Hub operation is already running".into())));
                     }
                     refresh_views = false;
                 },
@@ -1538,12 +1562,11 @@ async fn observe(
                 let result = result.map_err(|error| error.to_string()).and_then(|result| result);
                 match &result {
                     Ok(WorkerBrowserUpdate::WeightsPlan(_, request)) => worker_selection.reviewed = Some(request.clone()),
-                    Ok(WorkerBrowserUpdate::Plan(plan)) if plan.backends.iter().any(|backend| backend.backend == NativeBackend::Trt) => worker_selection.tensorrt.clone_from(&plan.tensorrt),
                     _ => {}
                 }
-                let changed = matches!(&result, Err(_) | Ok(WorkerBrowserUpdate::ExecutionSaved(..) | WorkerBrowserUpdate::KnowledgeSelected));
-                publish(Update::WorkerBrowser(result));
+                let changed = !matches!(&result, Ok(WorkerBrowserUpdate::Plan(_) | WorkerBrowserUpdate::WeightsPlan(..)));
                 if changed { publish_indexed_catalog(native_owner, publish).await; }
+                publish(Update::WorkerBrowser(result));
                 refresh_views = false;
             },
             changed = native_download_updates.changed() => {

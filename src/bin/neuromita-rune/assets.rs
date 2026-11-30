@@ -31,6 +31,30 @@ impl Assets {
                 include_bytes!("../../../assets/icons/ai-hub/sparkles.svg"),
             ),
             (
+                "tts",
+                include_bytes!("../../../assets/icons/ai-hub/waveform.svg"),
+            ),
+            (
+                "asr",
+                include_bytes!("../../../assets/icons/ai-hub/microphone.svg"),
+            ),
+            (
+                "runtime",
+                include_bytes!("../../../assets/icons/ai-hub/microchip.svg"),
+            ),
+            (
+                "rag",
+                include_bytes!("../../../assets/icons/ai-hub/cube.svg"),
+            ),
+            (
+                "extension",
+                include_bytes!("../../../assets/icons/ai-hub/puzzle.svg"),
+            ),
+            (
+                "refresh",
+                include_bytes!("../../../assets/icons/fontawesome/rotate-right.svg"),
+            ),
+            (
                 "releases",
                 include_bytes!("../../../assets/icons/fontawesome/rectangle-list.svg"),
             ),

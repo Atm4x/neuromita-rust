@@ -1,5 +1,7 @@
 mod assets;
 mod components;
+mod hub_fixture;
+mod hub_state;
 mod options;
 mod pages;
 mod state;

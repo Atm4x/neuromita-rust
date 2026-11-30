@@ -2420,5 +2420,377 @@
   "rune.sidebar.resources": {
     "source": "РЕСУРСЫ",
     "translation": "RESOURCES"
+  },
+  "rune.hub.all": {
+    "source": "Все",
+    "translation": "All"
+  },
+  "rune.hub.tts": {
+    "source": "Озвучка",
+    "translation": "Speech synthesis"
+  },
+  "rune.hub.asr": {
+    "source": "Распознавание",
+    "translation": "Speech recognition"
+  },
+  "rune.hub.runtime": {
+    "source": "Среда исполнения",
+    "translation": "Runtime"
+  },
+  "rune.hub.rag": {
+    "source": "Память / RAG",
+    "translation": "Memory / RAG"
+  },
+  "rune.hub.other": {
+    "source": "Дополнения",
+    "translation": "Extensions"
+  },
+  "rune.hub.search": {
+    "source": "Поиск моделей…",
+    "translation": "Search models…"
+  },
+  "rune.hub.installed-only": {
+    "source": "Только установленные",
+    "translation": "Installed only"
+  },
+  "rune.hub.catalog": {
+    "source": "Каталог компонентов",
+    "translation": "Component catalog"
+  },
+  "rune.hub.available": {
+    "source": "Доступно",
+    "translation": "Available"
+  },
+  "rune.hub.installed": {
+    "source": "Установлено",
+    "translation": "Installed"
+  },
+  "rune.hub.active": {
+    "source": "Активно",
+    "translation": "Active"
+  },
+  "rune.hub.open": {
+    "source": "Параметры",
+    "translation": "Configure"
+  },
+  "rune.hub.install": {
+    "source": "Установить",
+    "translation": "Install"
+  },
+  "rune.hub.back": {
+    "source": "К каталогу",
+    "translation": "Back to catalog"
+  },
+  "rune.hub.models": {
+    "source": "Модели",
+    "translation": "Models"
+  },
+  "rune.hub.model": {
+    "source": "Модель",
+    "translation": "Model"
+  },
+  "rune.hub.model-hint": {
+    "source": "Выберите checkpoint для настройки и установки.",
+    "translation": "Select a checkpoint to configure or install."
+  },
+  "rune.hub.backend": {
+    "source": "Бэкенд",
+    "translation": "Backend"
+  },
+  "rune.hub.gpu": {
+    "source": "Видеокарта",
+    "translation": "GPU"
+  },
+  "rune.hub.automatic": {
+    "source": "Автоматически",
+    "translation": "Automatic"
+  },
+  "rune.hub.execution": {
+    "source": "Параметры исполнения",
+    "translation": "Execution settings"
+  },
+  "rune.hub.execution-hint": {
+    "source": "Выберите поддерживаемый бэкенд и устройство. Изменения применяются после сохранения.",
+    "translation": "Choose a supported backend and device. Changes apply after saving."
+  },
+  "rune.hub.not-supported": {
+    "source": "Пакет недоступен на этой платформе.",
+    "translation": "Package is unavailable on this platform."
+  },
+  "rune.hub.no-backend": {
+    "source": "Нет доступного бэкенда.",
+    "translation": "No available backend."
+  },
+  "rune.hub.no-models": {
+    "source": "Метаданные не содержат моделей.",
+    "translation": "No models in package metadata."
+  },
+  "rune.hub.save": {
+    "source": "Сохранить",
+    "translation": "Save"
+  },
+  "rune.hub.saved": {
+    "source": "Настройки сохранены.",
+    "translation": "Settings saved."
+  },
+  "rune.hub.unsaved": {
+    "source": "Есть несохранённые изменения",
+    "translation": "Unsaved changes"
+  },
+  "rune.hub.no-changes": {
+    "source": "Параметры не изменены",
+    "translation": "No changes"
+  },
+  "rune.hub.select": {
+    "source": "Выбрать для работы",
+    "translation": "Select for use"
+  },
+  "rune.hub.selected": {
+    "source": "Выбрана для работы",
+    "translation": "Selected for use"
+  },
+  "rune.hub.reload": {
+    "source": "Перезагрузить",
+    "translation": "Reload"
+  },
+  "rune.hub.weights-plan": {
+    "source": "Проверить план весов",
+    "translation": "Review weights plan"
+  },
+  "rune.hub.weights-install": {
+    "source": "Установить веса",
+    "translation": "Install weights"
+  },
+  "rune.hub.weights-size": {
+    "source": "Размер проверенного плана",
+    "translation": "Verified plan size"
+  },
+  "rune.hub.weights-local": {
+    "source": "Локальные файлы весов",
+    "translation": "Local weight files"
+  },
+  "rune.hub.choose-file": {
+    "source": "Выбрать файл…",
+    "translation": "Choose file…"
+  },
+  "rune.hub.remove-file": {
+    "source": "Убрать",
+    "translation": "Remove"
+  },
+  "rune.hub.required-file": {
+    "source": "Обязательно",
+    "translation": "Required"
+  },
+  "rune.hub.optional-file": {
+    "source": "Необязательно",
+    "translation": "Optional"
+  },
+  "rune.hub.install-complete": {
+    "source": "Установка подтверждена каталогом.",
+    "translation": "Installation confirmed by catalog."
+  },
+  "rune.hub.install-started": {
+    "source": "Установка запущена.",
+    "translation": "Installation started."
+  },
+  "rune.hub.working": {
+    "source": "Выполняется операция…",
+    "translation": "Operation in progress…"
+  },
+  "rune.hub.stop": {
+    "source": "Остановить",
+    "translation": "Stop"
+  },
+  "rune.hub.stopped": {
+    "source": "Воркер остановлен.",
+    "translation": "Worker stopped."
+  },
+  "rune.hub.start": {
+    "source": "Запустить проверку",
+    "translation": "Start test worker"
+  },
+  "rune.hub.cancel": {
+    "source": "Отмена",
+    "translation": "Cancel"
+  },
+  "rune.hub.confirm": {
+    "source": "Подтвердить",
+    "translation": "Confirm"
+  },
+  "rune.hub.confirm-install": {
+    "source": "Установить пакет и его дефолтные зависимости по проверенному плану?",
+    "translation": "Install the package and its default dependencies using the verified plan?"
+  },
+  "rune.hub.confirm-runtime": {
+    "source": "Установить системную зависимость?",
+    "translation": "Install the runtime dependency?"
+  },
+  "rune.hub.confirm-execution": {
+    "source": "Сохранить параметры? Для применения может потребоваться перезапуск активной модели.",
+    "translation": "Save settings? The active model may need to restart."
+  },
+  "rune.hub.license": {
+    "source": "Лицензия NVIDIA",
+    "translation": "NVIDIA license"
+  },
+  "rune.hub.accept-install": {
+    "source": "Принять и установить",
+    "translation": "Accept and install"
+  },
+  "rune.hub.rvc-required": {
+    "source": "RVC обязателен для этой модели.",
+    "translation": "RVC is required for this model."
+  },
+  "rune.hub.rvc-missing": {
+    "source": "Для голоса персонажа установите Silero вместе с RVC v2.",
+    "translation": "Install Silero with RVC v2 for character voices."
+  },
+  "rune.hub.rvc-repair": {
+    "source": "Установить Silero + RVC",
+    "translation": "Install Silero + RVC"
+  },
+  "rune.hub.rvc-conversion": {
+    "source": "Преобразование голоса RVC",
+    "translation": "RVC voice conversion"
+  },
+  "rune.hub.rvc-on": {
+    "source": "Включено",
+    "translation": "Enabled"
+  },
+  "rune.hub.rvc-off": {
+    "source": "Выключено",
+    "translation": "Disabled"
+  },
+  "rune.hub.inference": {
+    "source": "Параметры синтеза",
+    "translation": "Inference settings"
+  },
+  "rune.hub.steps": {
+    "source": "Шаги синтеза",
+    "translation": "Inference steps"
+  },
+  "rune.hub.seed": {
+    "source": "Seed",
+    "translation": "Seed"
+  },
+  "rune.hub.token-limit": {
+    "source": "Максимум токенов",
+    "translation": "Token limit"
+  },
+  "rune.hub.invalid-number": {
+    "source": "Недопустимое числовое значение.",
+    "translation": "Invalid numeric value."
+  },
+  "rune.hub.voices": {
+    "source": "Голоса Silero",
+    "translation": "Silero voices"
+  },
+  "rune.hub.character": {
+    "source": "Персонаж",
+    "translation": "Character"
+  },
+  "rune.hub.speaker": {
+    "source": "Голос",
+    "translation": "Speaker"
+  },
+  "rune.hub.pitch": {
+    "source": "Высота тона RVC (полутоны)",
+    "translation": "RVC pitch (semitones)"
+  },
+  "rune.hub.status": {
+    "source": "Состояние",
+    "translation": "Status"
+  },
+  "rune.hub.empty-filter": {
+    "source": "Нет компонентов по этому фильтру.",
+    "translation": "No components match this filter."
+  },
+  "rune.hub.issue": {
+    "source": "Не удалось проверить метаданные",
+    "translation": "Metadata verification failed"
+  },
+  "rune.hub.install-package": {
+    "source": "Установить пакет",
+    "translation": "Install package"
+  },
+  "rune.hub.runtime-desc": {
+    "source": "Общая зависимость нативных моделей.",
+    "translation": "Shared native model dependency."
+  },
+  "rune.hub.backends": {
+    "source": "Бэкенды",
+    "translation": "Backends"
+  },
+  "rune.hub.package": {
+    "source": "Пакет",
+    "translation": "Package"
+  },
+  "rune.hub.model-count": {
+    "source": "Моделей",
+    "translation": "Models"
+  },
+  "rune.hub.selected-count": {
+    "source": "Выбрано",
+    "translation": "Selected"
+  },
+  "rune.hub.not-ready": {
+    "source": "Требуется установка или настройка",
+    "translation": "Installation or configuration required"
+  },
+  "rune.hub.synthesis": {
+    "source": "Синтез речи",
+    "translation": "Speech synthesis"
+  },
+  "rune.hub.recognition": {
+    "source": "Распознавание речи",
+    "translation": "Speech recognition"
+  },
+  "rune.hub.semantic": {
+    "source": "Векторный поиск и reranking",
+    "translation": "Vector search and reranking"
+  },
+  "rune.hub.beats": {
+    "source": "Анализ ритма аудио",
+    "translation": "Audio beat analysis"
+  },
+  "rune.hub.conversion": {
+    "source": "Преобразование голоса",
+    "translation": "Voice conversion"
+  },
+  "rune.hub.preview-data": {
+    "source": "Демонстрационные данные · установки отключены",
+    "translation": "Fixture data · installation disabled"
+  },
+  "rune.hub.runtime-missing": {
+    "source": "Требуется компонент среды исполнения",
+    "translation": "Runtime dependency required"
+  },
+  "rune.hub.pending-catalog": {
+    "source": "Каталог обновляется…",
+    "translation": "Updating catalog…"
+  },
+  "rune.hub.reviewed": {
+    "source": "План проверен",
+    "translation": "Plan reviewed"
+  },
+  "rune.hub.cancel-download": {
+    "source": "Отменить загрузку",
+    "translation": "Cancel download"
+  },
+  "rune.hub.manual-start-hint": {
+    "source": "Проверочный воркер не заменяет выбранный рабочий сервис.",
+    "translation": "A test worker does not replace the selected service."
+  },
+  "rune.hub.file-required": {
+    "source": "Укажите обязательные файлы.",
+    "translation": "Choose all required files."
+  },
+  "rune.hub.settings-link": {
+    "source": "Настройки озвучки",
+    "translation": "Voice settings"
+  },
+  "rune.hub.discard": {
+    "source": "Отменить несохранённые изменения и вернуться в каталог?",
+    "translation": "Discard unsaved changes and return to the catalog?"
   }
 }

@@ -1,0 +1,927 @@
+//! UI projection and pending commands for the indexed AI Hub. Core owns all admission and receipts.
+use super::{state::State, strings};
+use crate::desktop_common::runtime::{
+    Command, SpeechSelector, WorkerBrowserCommand, WorkerBrowserUpdate,
+};
+use neuromita::{
+    ai_runtime::{
+        AiService,
+        native_model::{NativeBackend, NativeModelSnapshot},
+        native_worker_package::{
+            IndexedCatalog, IndexedModelReadiness, WorkerBackendDependency, WorkerPackagePlan,
+        },
+        native_worker_weights::WorkerModelRequest,
+        voice_set::VoiceRequirements,
+    },
+    character::CharacterId,
+    presentation::ai_hub_catalog::{
+        PublishedWorkerPackageKey, SpeechHubResourceState, UnifiedHubCatalog, worker_label,
+    },
+    settings::{
+        InferenceParameter, InstalledWorkerReference, SileroVoice, SpeechModelReference,
+        WorkerInferenceEdit, WorkerInferenceOptions, silero_speakers,
+    },
+};
+use rune::TextEdit;
+use std::{collections::BTreeMap, path::PathBuf};
+
+pub type Key = PublishedWorkerPackageKey;
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Category {
+    #[default]
+    Tts,
+    Asr,
+    Runtime,
+    Rag,
+    Other,
+}
+impl Category {
+    pub const ALL: [Self; 5] = [Self::Tts, Self::Asr, Self::Runtime, Self::Rag, Self::Other];
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Tts => "tts",
+            Self::Asr => "asr",
+            Self::Runtime => "core",
+            Self::Rag => "rag",
+            Self::Other => "else",
+        }
+    }
+    pub fn title(self) -> neuromita::localization::LocalizedText {
+        match self {
+            Self::Tts => strings::hub_tts(),
+            Self::Asr => strings::hub_asr(),
+            Self::Runtime => strings::hub_runtime(),
+            Self::Rag => strings::hub_rag(),
+            Self::Other => strings::hub_other(),
+        }
+    }
+    pub fn accepts(self, category: &str) -> bool {
+        self.key() == category
+    }
+}
+#[derive(Clone)]
+pub struct Card {
+    pub key: Option<Key>,
+    pub id: String,
+    pub category: String,
+    pub title: String,
+    pub status: SpeechHubResourceState,
+    pub ready: bool,
+    pub selected: bool,
+    pub dependency: Option<WorkerBackendDependency>,
+    pub issue: Option<String>,
+}
+#[derive(Clone, Debug)]
+pub struct Backend {
+    pub id: NativeBackend,
+    pub gpu: bool,
+    pub available: bool,
+    pub adapters: Vec<(String, String)>,
+    pub missing: Option<WorkerBackendDependency>,
+    pub errors: Vec<String>,
+}
+impl Backend {
+    pub fn title(&self) -> &'static str {
+        match self.id {
+            NativeBackend::Cpu | NativeBackend::Flex => "CPU",
+            NativeBackend::Cuda => "CUDA",
+            NativeBackend::Wgpu => "WGPU",
+            NativeBackend::Trt => "TensorRT-RTX",
+            NativeBackend::Onnx => "ONNX",
+        }
+    }
+}
+#[derive(Clone)]
+pub struct Receipt {
+    pub reference: InstalledWorkerReference,
+    pub service: AiService,
+    pub selectable: bool,
+    pub selected: bool,
+    pub ready: bool,
+    pub rvc_available: bool,
+    pub rvc_required: bool,
+    pub rvc_enabled: bool,
+}
+#[derive(Clone)]
+pub struct Model {
+    pub id: String,
+    pub title: String,
+    pub language: String,
+    pub readiness: IndexedModelReadiness,
+    pub receipts: Vec<Receipt>,
+    pub execution: Option<(NativeBackend, Option<String>, bool)>,
+    pub inference: WorkerInferenceOptions,
+    pub artifacts: Vec<(String, bool)>,
+}
+#[derive(Clone)]
+pub struct Package {
+    pub key: Key,
+    pub title: String,
+    pub version: String,
+    pub verified: bool,
+    pub supported: bool,
+    pub bytes: u64,
+    pub rvc_available: bool,
+    pub preferred_model: Option<String>,
+    pub preferred_backend: Option<NativeBackend>,
+    pub models: Vec<Model>,
+    pub backends: Vec<Backend>,
+}
+impl Package {
+    fn project(plan: &WorkerPackagePlan) -> Self {
+        let id = &plan.package.package_id;
+        let models = plan
+            .models
+            .iter()
+            .map(|model| {
+                let required = VoiceRequirements::for_package(id, false).is_some_and(|r| r.rvc);
+                let rvc = VoiceRequirements::for_package(id, true).is_some_and(|r| r.rvc);
+                let receipts = plan
+                    .service_installations
+                    .iter()
+                    .filter(|r| r.model_id == model.model_id)
+                    .map(|r| {
+                        let ready = plan.receipt_readiness(model, r);
+                        let rvc_available =
+                            r.service == AiService::Tts && rvc && plan.rvc_available;
+                        Receipt {
+                            reference: InstalledWorkerReference {
+                                model_id: r.model_id.clone(),
+                                revision: r.revision.clone(),
+                            },
+                            service: r.service,
+                            selectable: ready.selectable,
+                            selected: ready.selected,
+                            ready: ready.worker_ready,
+                            rvc_available,
+                            rvc_required: r.service == AiService::Tts && required,
+                            rvc_enabled: rvc_available
+                                && (required || plan.tts_rvc_revisions.contains(&r.revision)),
+                        }
+                    })
+                    .collect();
+                let local = plan.uses_local_artifacts(model);
+                let artifacts = model
+                    .artifact_arguments
+                    .iter()
+                    .map(|a| (a.clone(), local))
+                    .chain(
+                        plan.optional_artifacts()
+                            .iter()
+                            .filter(|a| !model.artifact_arguments.iter().any(|b| b == **a))
+                            .map(|a| (a.to_string(), false)),
+                    )
+                    .collect();
+                Model {
+                    id: model.model_id.clone(),
+                    title: model.catalog_title(),
+                    language: model.catalog_language().into(),
+                    readiness: plan.readiness(model),
+                    receipts,
+                    execution: plan
+                        .saved_execution
+                        .get(&model.model_id)
+                        .map(|e| (e.backend, e.gpu_luid.clone(), e.available)),
+                    inference: plan
+                        .inference_options
+                        .get(&model.model_id)
+                        .cloned()
+                        .unwrap_or_default(),
+                    artifacts,
+                }
+            })
+            .collect();
+        let preferred_model = plan
+            .models
+            .iter()
+            .find(|m| plan.readiness(m).selected)
+            .or_else(|| plan.default_download_model())
+            .or_else(|| plan.models.first())
+            .map(|m| m.model_id.clone());
+        Self {
+            key: Key {
+                package_id: id.clone(),
+                archive_sha256: plan.package.archive.sha256.clone(),
+            },
+            title: worker_label(id).0.into(),
+            version: plan.package.package_version.clone(),
+            verified: plan.package_verified,
+            supported: plan.host_supported,
+            bytes: plan.package.archive.size_bytes,
+            rvc_available: plan.rvc_available,
+            preferred_model,
+            preferred_backend: plan.preferred_backend(),
+            models,
+            backends: plan
+                .backends
+                .iter()
+                .map(|b| Backend {
+                    id: b.backend,
+                    gpu: b.uses_gpu(),
+                    available: plan.host_supported && b.hardware_available(),
+                    adapters: b
+                        .adapters
+                        .iter()
+                        .filter(|a| a.selectable())
+                        .map(|a| (a.luid.clone(), a.name.clone()))
+                        .collect(),
+                    missing: plan.missing_backend_dependency(b),
+                    errors: b.hardware_errors.clone(),
+                })
+                .collect(),
+        }
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Pending {
+    Inspect,
+    Install,
+    Review,
+    Weights,
+    Execution,
+    Inference,
+    Selection,
+    VoiceConversion,
+    Runtime,
+    Start,
+    Stop,
+    Refresh,
+    RvcSelection,
+}
+#[derive(Clone)]
+pub enum Confirm {
+    Package(Key),
+    Runtime(WorkerBackendDependency),
+    Execution,
+    Discard,
+    Model(String),
+    Character(CharacterId),
+}
+pub struct Hub {
+    pub cards: Vec<Card>,
+    pub packages: Vec<Package>,
+    pub loaded: bool,
+    pub category: Category,
+    pub search: TextEdit,
+    pub installed_only: bool,
+    pub selected: Option<Key>,
+    pub model: Option<String>,
+    pub backend: Option<NativeBackend>,
+    pub gpu: Option<String>,
+    pub pending: Option<Pending>,
+    pub confirmation: Option<Confirm>,
+    pub error: Option<String>,
+    pub notice: Option<neuromita::localization::LocalizedText>,
+    pub show_files: bool,
+    pub speaker_open: bool,
+    pub review: Option<(WorkerModelRequest, u64)>,
+    pub paths: BTreeMap<String, PathBuf>,
+    pub parameters: BTreeMap<InferenceParameter, TextEdit>,
+    pub voice_character: CharacterId,
+    pub voice_speaker: Option<String>,
+    pub voice_pitch: TextEdit,
+    pub download: Option<(String, i32, bool)>,
+    pub session: Option<NativeModelSnapshot>,
+    pub discovery_errors: usize,
+}
+impl Hub {
+    pub fn new() -> Self {
+        Self {
+            cards: vec![],
+            packages: vec![],
+            loaded: false,
+            category: Category::Tts,
+            search: TextEdit::new(""),
+            installed_only: false,
+            selected: None,
+            model: None,
+            backend: None,
+            gpu: None,
+            pending: None,
+            confirmation: None,
+            error: None,
+            notice: None,
+            show_files: false,
+            speaker_open: false,
+            review: None,
+            paths: BTreeMap::new(),
+            parameters: BTreeMap::new(),
+            voice_character: CharacterId::Crazy,
+            voice_speaker: None,
+            voice_pitch: TextEdit::new("0"),
+            download: None,
+            session: None,
+            discovery_errors: 0,
+        }
+    }
+    pub fn package(&self) -> Option<&Package> {
+        let key = self.selected.as_ref()?;
+        self.packages.iter().find(|p| &p.key == key)
+    }
+    pub fn model(&self) -> Option<&Model> {
+        let id = self.model.as_ref()?;
+        self.package()?.models.iter().find(|m| &m.id == id)
+    }
+    pub fn backend(&self) -> Option<&Backend> {
+        let id = self.backend?;
+        self.package()?.backends.iter().find(|b| b.id == id)
+    }
+    pub fn request(&self) -> Option<WorkerModelRequest> {
+        let p = self.package()?;
+        Some(WorkerModelRequest {
+            package_id: p.key.package_id.clone(),
+            archive_sha256: p.key.archive_sha256.clone(),
+            model_id: self.model()?.id.clone(),
+            local_artifacts: Default::default(),
+            tensorrt: None,
+        })
+    }
+    pub fn locked(&self) -> bool {
+        self.busy() || self.confirmation.is_some()
+    }
+    pub fn busy(&self) -> bool {
+        self.pending.is_some() || self.download.as_ref().is_some_and(|d| d.2)
+    }
+    pub fn dirty_execution(&self) -> bool {
+        self.model().is_some_and(|m| {
+            self.backend.is_some()
+                && m.execution
+                    .as_ref()
+                    .is_none_or(|(b, g, ok)| Some(*b) != self.backend || g != &self.gpu || !ok)
+        })
+    }
+    pub fn can_save(&self) -> bool {
+        !self.busy()
+            && self.package().is_some_and(|p| p.verified)
+            && self.dirty_execution()
+            && self.backend().is_some_and(|b| {
+                b.available
+                    && b.missing.is_none()
+                    && (!b.gpu
+                        || self
+                            .gpu
+                            .as_ref()
+                            .is_none_or(|id| b.adapters.iter().any(|(a, _)| a == id)))
+            })
+    }
+    pub fn reviewed(&self) -> bool {
+        self.request()
+            .zip(self.review.as_ref())
+            .is_some_and(|(r, (a, _))| {
+                r.package_id == a.package_id
+                    && r.archive_sha256 == a.archive_sha256
+                    && r.model_id == a.model_id
+            })
+    }
+    pub fn filter(&self, card: &Card) -> bool {
+        self.category.accepts(&card.category)
+            && (!self.installed_only || card.status != SpeechHubResourceState::Discovered)
+            && {
+                let q = self.search.text.trim().to_lowercase();
+                q.is_empty()
+                    || card.title.to_lowercase().contains(&q)
+                    || card.id.to_lowercase().contains(&q)
+            }
+    }
+    fn reset_draft(&mut self, model: Option<String>) {
+        self.model = model;
+        self.review = None;
+        self.show_files = false;
+        self.speaker_open = false;
+        self.paths.clear();
+        self.parameters.clear();
+        let Some(p) = self.package() else {
+            self.backend = None;
+            self.gpu = None;
+            return;
+        };
+        let Some(m) = self.model() else {
+            self.backend = None;
+            self.gpu = None;
+            return;
+        };
+        let backend = m.execution.as_ref().map(|e| e.0).or(p.preferred_backend);
+        let gpu = m
+            .execution
+            .as_ref()
+            .filter(|e| Some(e.0) == backend)
+            .and_then(|e| e.1.clone());
+        let parameters = InferenceParameter::parameters(&p.key.package_id)
+            .iter()
+            .map(|&k| (k, TextEdit::new(m.inference.value(k).to_string())))
+            .collect();
+        let v = m.inference.voice(&m.id, self.voice_character);
+        self.backend = backend;
+        self.gpu = gpu;
+        self.parameters = parameters;
+        if !self.backend().is_some_and(|b| b.gpu) {
+            self.gpu = None;
+        }
+        self.voice_speaker = Some(v.speaker);
+        self.voice_pitch.replace_text(v.pitch.to_string());
+    }
+    pub fn has_draft_changes(&self) -> bool {
+        let Some(m) = self.model() else {
+            return false;
+        };
+        let p = self.package().unwrap();
+        let expected_backend = m.execution.as_ref().map(|e| e.0).or(p.preferred_backend);
+        let expected_gpu = m
+            .execution
+            .as_ref()
+            .filter(|e| Some(e.0) == expected_backend)
+            .and_then(|e| e.1.clone());
+        let voice = m.inference.voice(&m.id, self.voice_character);
+        self.backend != expected_backend
+            || self.gpu != expected_gpu
+            || !self.paths.is_empty()
+            || self
+                .parameters
+                .iter()
+                .any(|(k, t)| t.text != m.inference.value(*k).to_string())
+            || (p.key.package_id == "silero-tts"
+                && (self.voice_speaker.as_ref() != Some(&voice.speaker)
+                    || self.voice_pitch.text != voice.pitch.to_string()))
+    }
+    pub fn clear_selection(&mut self) {
+        self.selected = None;
+        self.reset_draft(None);
+        self.error = None;
+        self.notice = None;
+    }
+    pub fn select_package(&mut self, key: Key) {
+        self.selected = Some(key);
+        let model = self.package().and_then(|p| p.preferred_model.clone());
+        self.reset_draft(model);
+        self.error = None;
+        self.notice = None;
+    }
+    pub fn select_model(&mut self, id: String) {
+        if !self.locked()
+            && self.model.as_ref() != Some(&id)
+            && self
+                .package()
+                .is_some_and(|p| p.models.iter().any(|m| m.id == id))
+        {
+            if self.has_draft_changes() {
+                self.confirmation = Some(Confirm::Model(id));
+            } else {
+                self.reset_draft(Some(id));
+                self.error = None;
+            }
+        }
+    }
+    pub fn choose_backend(&mut self, id: NativeBackend) {
+        if !self.busy()
+            && self
+                .package()
+                .is_some_and(|p| p.backends.iter().any(|b| b.id == id && b.available))
+        {
+            self.backend = Some(id);
+            self.gpu = None;
+        }
+    }
+    pub fn change_artifact(&mut self, key: &Key, model: &str, arg: String, path: Option<PathBuf>) {
+        if self.selected.as_ref() == Some(key)
+            && self.model.as_deref() == Some(model)
+            && !self.busy()
+        {
+            self.review = None;
+            if let Some(path) = path {
+                self.paths.insert(arg, path);
+            } else {
+                self.paths.remove(&arg);
+            }
+        }
+    }
+    pub fn change_voice_character(&mut self, character: CharacterId) {
+        if self.voice_character == character {
+            return;
+        }
+        if self.model().is_some_and(|m| {
+            let v = m.inference.voice(&m.id, self.voice_character);
+            self.voice_speaker.as_ref() != Some(&v.speaker)
+                || self.voice_pitch.text != v.pitch.to_string()
+        }) {
+            self.confirmation = Some(Confirm::Character(character));
+            return;
+        }
+        self.reset_voice_character(character);
+    }
+    fn reset_voice_character(&mut self, character: CharacterId) {
+        self.voice_character = character;
+        self.speaker_open = false;
+        if let Some(m) = self.model() {
+            let v = m.inference.voice(&m.id, character);
+            self.voice_speaker = Some(v.speaker);
+            self.voice_pitch.replace_text(v.pitch.to_string());
+        }
+    }
+    pub fn replace_catalog(&mut self, catalog: &IndexedCatalog) {
+        let projected = UnifiedHubCatalog::from_indexed(catalog);
+        self.cards = projected
+            .entries
+            .into_iter()
+            .map(|e| Card {
+                key: e.indexed_key,
+                id: e.identity.model_id,
+                category: e.service,
+                title: e.title,
+                status: e.state,
+                ready: e.worker_ready,
+                selected: e.selected,
+                dependency: match e.dependency.as_deref() {
+                    Some("cuda-runtime") => Some(WorkerBackendDependency::CudaRuntime),
+                    Some("tensorrt-rtx") => Some(WorkerBackendDependency::TensorRtRtx),
+                    _ => None,
+                },
+                issue: None,
+            })
+            .chain(projected.pending_packages.into_iter().map(|p| Card {
+                key: Some(Key {
+                    package_id: p.package_id.clone(),
+                    archive_sha256: p.archive_sha256,
+                }),
+                id: p.package_id.clone(),
+                category: p.category,
+                title: worker_label(&p.package_id).0.into(),
+                status: SpeechHubResourceState::Discovered,
+                ready: false,
+                selected: false,
+                dependency: None,
+                issue: Some(p.metadata_error),
+            }))
+            .collect();
+        self.packages = catalog.packages.iter().map(Package::project).collect();
+        self.discovery_errors = projected.discovery_error_count;
+        self.loaded = true;
+        if let Some(key) = self.selected.clone() {
+            if self.package().is_none() && !self.cards.iter().any(|c| c.key.as_ref() == Some(&key))
+            {
+                self.selected = None;
+                self.reset_draft(None);
+            } else if self.model().is_none() {
+                self.select_package(key);
+            }
+        }
+        if self.pending == Some(Pending::Refresh) {
+            self.pending = None;
+        }
+    }
+    fn replace_plan(&mut self, plan: &WorkerPackagePlan) {
+        let p = Package::project(plan);
+        let key = p.key.clone();
+        if let Some(existing) = self.packages.iter_mut().find(|old| old.key == key) {
+            *existing = p;
+        } else {
+            self.packages.push(p);
+        }
+        if self.selected.as_ref() == Some(&key) && self.model().is_none() {
+            self.select_package(key);
+        }
+    }
+    pub fn result(&mut self, result: Result<WorkerBrowserUpdate, String>) {
+        let pending = self.pending.take();
+        match result {
+            Err(e) => {
+                self.error = Some(e);
+                self.notice = None;
+            }
+            Ok(update) => {
+                self.error = None;
+                self.notice = match update {
+                    WorkerBrowserUpdate::Plan(plan) => {
+                        self.replace_plan(&plan);
+                        if pending == Some(Pending::Inspect) {
+                            let model = self.package().and_then(|p| p.preferred_model.clone());
+                            self.reset_draft(model);
+                        }
+                        if pending == Some(Pending::Inference) {
+                            Some(strings::hub_saved())
+                        } else {
+                            None
+                        }
+                    }
+                    WorkerBrowserUpdate::WeightsPlan(plan, request) => {
+                        self.review = Some((*request, plan.size_bytes()));
+                        None
+                    }
+                    WorkerBrowserUpdate::ExecutionSaved(id, choice) => {
+                        if let Some(p) = self
+                            .packages
+                            .iter_mut()
+                            .find(|p| Some(&p.key) == self.selected.as_ref())
+                        {
+                            if let Some(m) = p.models.iter_mut().find(|m| m.id == id) {
+                                m.execution = Some((
+                                    choice.backend,
+                                    choice.gpu_luid.clone(),
+                                    choice.available,
+                                ));
+                            }
+                        }
+                        Some(strings::hub_saved())
+                    }
+                    WorkerBrowserUpdate::Installed { .. }
+                    | WorkerBrowserUpdate::RuntimeInstalled(..) => {
+                        self.review = None;
+                        Some(strings::hub_install_complete())
+                    }
+                    WorkerBrowserUpdate::WeightsRequested => Some(strings::hub_install_started()),
+                    WorkerBrowserUpdate::KnowledgeSelected
+                    | WorkerBrowserUpdate::VoiceConversionSaved => Some(strings::hub_saved()),
+                    WorkerBrowserUpdate::Started(s) => {
+                        self.session = Some(s);
+                        Some(strings::hub_ready())
+                    }
+                    WorkerBrowserUpdate::Stopped => {
+                        self.session = None;
+                        Some(strings::hub_stopped())
+                    }
+                };
+            }
+        }
+    }
+    pub fn speech_result(&mut self, selector: &SpeechSelector, result: Result<(), String>) {
+        if self.pending == Some(Pending::Selection) && matches!(selector, SpeechSelector::Model(..))
+        {
+            self.pending = None;
+            match result {
+                Ok(()) => self.notice = Some(strings::hub_saved()),
+                Err(e) => self.error = Some(e),
+            }
+        }
+    }
+}
+impl State {
+    pub fn hub_submit(&mut self, pending: Pending, command: Command) {
+        if self.hub.busy() {
+            return;
+        }
+        self.hub.error = None;
+        self.hub.notice = None;
+        if self.preview {
+            self.hub.notice = Some(strings::preview_no_action());
+            return;
+        }
+        if self.dispatch(command) {
+            self.hub.pending = Some(pending);
+        } else {
+            self.hub.error = self.error.take();
+        }
+    }
+    pub fn hub_browse(&mut self, pending: Pending, command: WorkerBrowserCommand) {
+        self.hub_submit(pending, Command::BrowseWorkers(command));
+    }
+    pub fn hub_open(&mut self, key: Key) {
+        if self.hub.busy() {
+            return;
+        }
+        self.hub.select_package(key.clone());
+        if !self.preview {
+            self.hub_browse(
+                Pending::Inspect,
+                WorkerBrowserCommand::Plan {
+                    id: key.package_id,
+                    digest: key.archive_sha256,
+                },
+            );
+        }
+    }
+    pub fn hub_confirm(&mut self) {
+        let Some(confirm) = self.hub.confirmation.take() else {
+            return;
+        };
+        match confirm {
+            Confirm::Package(key) => self.hub_browse(
+                Pending::Install,
+                WorkerBrowserCommand::InstallRecipe {
+                    id: key.package_id,
+                    digest: key.archive_sha256,
+                },
+            ),
+            Confirm::Runtime(dep) => {
+                self.hub_browse(Pending::Runtime, WorkerBrowserCommand::InstallRuntime(dep))
+            }
+            Confirm::Execution => self.hub_save_execution(),
+            Confirm::Discard => self.hub.clear_selection(),
+            Confirm::Model(id) => self.hub.reset_draft(Some(id)),
+            Confirm::Character(id) => self.hub.reset_voice_character(id),
+        }
+    }
+    pub fn hub_save_execution(&mut self) {
+        if !self.hub.can_save() {
+            return;
+        }
+        if let (Some(request), Some(backend)) = (self.hub.request(), self.hub.backend) {
+            self.hub_browse(
+                Pending::Execution,
+                WorkerBrowserCommand::SaveExecution {
+                    request,
+                    backend,
+                    gpu_luid: self.hub.gpu.clone(),
+                },
+            );
+        }
+    }
+    pub fn hub_close(&mut self) {
+        if self.hub.locked() {
+            return;
+        }
+        if self.hub.has_draft_changes() {
+            self.hub.confirmation = Some(Confirm::Discard)
+        } else {
+            self.hub.clear_selection()
+        }
+    }
+    pub fn hub_review_weights(&mut self) {
+        let Some(request) = self.hub.request() else {
+            return;
+        };
+        self.hub_browse(
+            Pending::Review,
+            WorkerBrowserCommand::PreviewWeights {
+                request,
+                paths: self.hub.paths.clone(),
+            },
+        );
+    }
+    pub fn hub_install_weights(&mut self) {
+        if !self.hub.reviewed() {
+            return;
+        }
+        if let Some(request) = self.hub.request() {
+            self.hub_browse(
+                Pending::Weights,
+                WorkerBrowserCommand::InstallWeights(request),
+            );
+        }
+    }
+    pub fn hub_start_worker(&mut self) {
+        if !self.hub.reviewed()
+            || self
+                .hub
+                .package()
+                .is_some_and(|p| p.key.package_id == "rvc-v2")
+        {
+            return;
+        }
+        if let (Some(request), Some(backend)) = (self.hub.request(), self.hub.backend) {
+            self.hub_browse(
+                Pending::Start,
+                WorkerBrowserCommand::Start {
+                    request,
+                    backend,
+                    gpu_luid: self.hub.gpu.clone(),
+                },
+            );
+        }
+    }
+    pub fn hub_select(&mut self, receipt: Receipt) {
+        if !receipt.selectable {
+            return;
+        }
+        let r = receipt.reference;
+        match receipt.service {
+            AiService::Tts | AiService::Asr => self.hub_submit(
+                Pending::Selection,
+                Command::SelectSpeechModel(
+                    receipt.service,
+                    SpeechModelReference::rust(r.model_id, r.revision),
+                ),
+            ),
+            AiService::Embedding | AiService::Reranker => self.hub_submit(
+                Pending::Selection,
+                Command::SelectKnowledgeModel(receipt.service, r),
+            ),
+            AiService::VoiceConversion => {
+                self.hub_submit(Pending::RvcSelection, Command::SelectRvcModel(r))
+            }
+            _ => {}
+        }
+    }
+    pub fn hub_parameter(&mut self, k: InferenceParameter) {
+        let Some(request) = self.hub.request() else {
+            return;
+        };
+        let (min, max, _) = k.range();
+        let value = self
+            .hub
+            .parameters
+            .get(&k)
+            .and_then(|t| t.text.parse::<i32>().ok())
+            .filter(|v| (min..=max).contains(v));
+        if let Some(value) = value {
+            self.hub_browse(
+                Pending::Inference,
+                WorkerBrowserCommand::SaveInference {
+                    request,
+                    edit: WorkerInferenceEdit::Parameter(k, value),
+                },
+            );
+        } else {
+            self.hub.error = Some(self.t(strings::hub_invalid_number()));
+        }
+    }
+    pub fn hub_voice(&mut self) {
+        let Some(request) = self.hub.request() else {
+            return;
+        };
+        let Some(speaker) = self
+            .hub
+            .voice_speaker
+            .clone()
+            .filter(|s| silero_speakers(&request.model_id).contains(s))
+        else {
+            return;
+        };
+        let Some(pitch) = self
+            .hub
+            .voice_pitch
+            .text
+            .parse::<i32>()
+            .ok()
+            .filter(|v| (-24..=24).contains(v))
+        else {
+            self.hub.error = Some(self.t(strings::hub_invalid_number()));
+            return;
+        };
+        self.hub_browse(
+            Pending::Inference,
+            WorkerBrowserCommand::SaveInference {
+                request,
+                edit: WorkerInferenceEdit::SileroVoice(
+                    self.hub.voice_character,
+                    SileroVoice { speaker, pitch },
+                ),
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn open(id: &str) -> Hub {
+        let mut hub = super::super::hub_fixture::fixture();
+        let key = hub
+            .packages
+            .iter()
+            .find(|p| p.key.package_id == id)
+            .unwrap()
+            .key
+            .clone();
+        hub.select_package(key);
+        hub
+    }
+    #[test]
+    fn silero_prefers_russian_and_cpu_has_no_gpu() {
+        let hub = open("silero-tts");
+        assert_eq!(hub.model.as_deref(), Some("v5_ru"));
+        assert!(!hub.backend().unwrap().gpu);
+        assert!(hub.gpu.is_none());
+        assert!(hub.model().unwrap().receipts[0].rvc_required);
+    }
+    #[test]
+    fn backend_switch_clears_gpu_and_preserves_dirty_model_selection() {
+        let mut hub = open("f5-tts");
+        hub.gpu = Some("fixture-gpu".into());
+        hub.choose_backend(NativeBackend::Cpu);
+        assert!(hub.gpu.is_none());
+        assert!(hub.can_save());
+        hub.select_model("f5_tts_cross_lingual".into());
+        assert!(matches!(hub.confirmation, Some(Confirm::Model(_))));
+        assert_eq!(hub.model.as_deref(), Some("f5_tts_ru"));
+    }
+    #[test]
+    fn search_and_category_are_intersected() {
+        let mut hub = super::super::hub_fixture::fixture();
+        assert_eq!(hub.cards.iter().filter(|c| hub.filter(c)).count(), 4);
+        hub.search.replace_text("silero");
+        assert_eq!(hub.cards.iter().filter(|c| hub.filter(c)).count(), 1);
+        hub.category = Category::Asr;
+        assert_eq!(hub.cards.iter().filter(|c| hub.filter(c)).count(), 0);
+    }
+    #[test]
+    fn review_is_fenced_to_current_model_and_paths() {
+        let mut hub = open("f5-tts");
+        let request = hub.request().unwrap();
+        hub.review = Some((request, 10));
+        assert!(hub.reviewed());
+        let key = hub.selected.clone().unwrap();
+        hub.change_artifact(
+            &key,
+            "f5_tts_cross_lingual",
+            "--checkpoint".into(),
+            Some("foreign".into()),
+        );
+        assert!(hub.reviewed());
+        hub.change_artifact(
+            &key,
+            "f5_tts_ru",
+            "--checkpoint".into(),
+            Some("current".into()),
+        );
+        assert!(!hub.reviewed());
+    }
+}

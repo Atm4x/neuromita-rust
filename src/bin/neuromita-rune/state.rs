@@ -102,6 +102,7 @@ pub struct State {
     pub releases: Arc<ReleasesSnapshot>,
     pub settings: Option<Arc<SettingsSnapshot>>,
     pub inventory: Option<Box<IndexedCatalog>>,
+    pub hub: super::hub_state::Hub,
     pub runtime_status: RuntimeSnapshot,
     pub selection: Option<ChatSelection>,
     pub conversation: Option<Box<ConversationSnapshot>>,
@@ -135,6 +136,15 @@ pub enum UiUpdate {
     Error(String),
     LanguageError(String),
     Inventory(Box<IndexedCatalog>),
+    HubWorker(Result<crate::desktop_common::runtime::WorkerBrowserUpdate, String>),
+    HubDownload(String, i32, bool),
+    HubSpeech(
+        crate::desktop_common::runtime::SpeechSelector,
+        Result<(), String>,
+    ),
+    HubError(String),
+    AdminSaved,
+    AdminError(String),
     RuntimeStatus(RuntimeSnapshot),
     Selection(ChatSelection),
     Conversation(ChatOrigin, Box<ConversationSnapshot>),
@@ -155,8 +165,18 @@ impl UiUpdate {
             Update::InterfaceLanguage(v) => Self::Language(v),
             Update::InterfaceLanguageError(e) => Self::LanguageError(e),
             Update::Releases(v) => Self::Releases(v),
-            Update::AdminError(e) | Update::ReleaseError(e) | Update::NativeError(e) => {
-                Self::Error(e)
+            Update::ReleaseError(e) => Self::Error(e),
+            Update::NativeError(e) => Self::HubError(e),
+            Update::AdminSaved => Self::AdminSaved,
+            Update::AdminError(e) => Self::AdminError(e),
+            Update::WorkerBrowser(v) => Self::HubWorker(v),
+            Update::NativeDownloadStatus {
+                summary,
+                percent,
+                active,
+            } => Self::HubDownload(summary, percent, active),
+            Update::SpeechSelection(selector, result) => {
+                Self::HubSpeech(selector, result.map(|_| ()))
             }
             Update::IndexedCatalog(v) => Self::Inventory(v),
             Update::RuntimeStatus(v) => Self::RuntimeStatus(v),
@@ -210,6 +230,7 @@ impl State {
             releases: Arc::default(),
             settings: None,
             inventory: None,
+            hub: super::hub_state::Hub::new(),
             runtime_status: RuntimeSnapshot::default(),
             selection: None,
             conversation: None,
@@ -249,6 +270,7 @@ impl State {
         }
         state.handle = Some(handle);
         if state.preview {
+            state.hub = super::hub_fixture::fixture();
             state.launcher = Some(LauncherUpdate {
                 state: OwnedProcessState::Idle,
                 installed: true,
@@ -475,7 +497,39 @@ impl State {
                 }
                 self.releases = v;
             }
-            UiUpdate::Inventory(v) => self.inventory = Some(v),
+            UiUpdate::Inventory(v) => {
+                self.hub.replace_catalog(&v);
+                self.inventory = Some(v);
+            }
+            UiUpdate::HubWorker(v) => self.hub.result(v),
+            UiUpdate::HubDownload(summary, percent, active) => {
+                self.hub.download = Some((summary, percent, active))
+            }
+            UiUpdate::HubSpeech(selector, result) => {
+                if let Err(e) = &result {
+                    self.error = Some(e.clone());
+                }
+                self.hub.speech_result(&selector, result);
+            }
+            UiUpdate::HubError(e) => {
+                if self.hub.pending == Some(super::hub_state::Pending::Refresh) {
+                    self.hub.pending = None;
+                }
+                self.hub.error = Some(e);
+            }
+            UiUpdate::AdminSaved => {
+                if self.hub.pending == Some(super::hub_state::Pending::RvcSelection) {
+                    self.hub.pending = None;
+                    self.hub.notice = Some(strings::hub_saved());
+                }
+            }
+            UiUpdate::AdminError(e) => {
+                if self.hub.pending == Some(super::hub_state::Pending::RvcSelection) {
+                    self.hub.pending = None;
+                    self.hub.error = Some(e.clone());
+                }
+                self.error = Some(e);
+            }
             UiUpdate::RuntimeStatus(v) => {
                 if v == self.runtime_status {
                     return false;
