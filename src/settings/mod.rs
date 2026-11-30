@@ -252,6 +252,32 @@ impl SettingsOwner {
             Ok(())
         })
     }
+    pub(crate) fn commit_speech_selection(
+        &self,
+        service: crate::ai_runtime::AiService,
+        model: Option<SpeechModelReference>,
+        suggestion: Option<(String, WorkerExecutionPreference)>,
+    ) -> Result<(), SettingsError> {
+        self.try_change(None, |values| {
+            if let (Some(model), Some((package, preference))) = (&model, suggestion) {
+                if values
+                    .native_workers
+                    .for_package(&package)
+                    .is_some_and(|models| models.contains_key(&model.model_id))
+                {
+                    return Err(SettingsError::Validation(
+                        "Worker execution changed; select the model again".into(),
+                    ));
+                }
+                values
+                    .native_workers
+                    .set(package, model.model_id.clone(), preference);
+            }
+            values.speech.select_model(service, model)
+        })?;
+        Ok(())
+    }
+
     pub(crate) fn commit_native_knowledge(
         &self,
         expected: Option<NativeKnowledgeSelection>,

@@ -409,22 +409,20 @@ impl SettingsPresenter {
         service: crate::ai_runtime::AiService,
         model: Option<SpeechModelReference>,
     ) -> Result<(), String> {
-        use crate::ai_runtime::AiService;
-        let slot = match service {
-            AiService::Tts => &self.tts.model,
-            AiService::Asr => &self.asr.model,
-            _ => return Err("Not a speech service".into()),
-        };
-        if let Some(model) = &model {
+        let suggestion = if let Some(model) = &model {
             if model.implementation != crate::settings::WorkerImplementation::Rust {
-                return Err("Local speech selection requires an official native model; use the external voice API for custom engines".into());
+                return Err("Local speech selection requires an official native model".into());
             }
             native
                 .ok_or("Native AI Hub is not configured")?
-                .validate_speech_selection(service, model)
-                .await?;
-        }
-        slot.set(model).map_err(|error| error.to_string())
+                .speech_selection_suggestion(service, model)
+                .await?
+        } else {
+            None
+        };
+        self.owner
+            .commit_speech_selection(service, model, suggestion)
+            .map_err(|error| error.to_string())
     }
 
     pub async fn select_indexed_knowledge_model(

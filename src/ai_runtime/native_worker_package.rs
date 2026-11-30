@@ -479,6 +479,7 @@ pub struct IndexedModelReadiness {
     pub package_installed: bool,
     pub weights_ready: bool,
     pub execution_configured: bool,
+    pub execution_suggested: bool,
     pub dependencies_ready: bool,
     pub selectable: bool,
     pub selected: bool,
@@ -517,6 +518,25 @@ impl WorkerPackagePlan {
             hardware_ready && dependencies_ready
         })
         .or_else(|| self.backends.first().map(|backend| backend.backend))
+    }
+
+    pub(crate) fn suggested_speech_execution(
+        &self,
+    ) -> Option<(WorkerExecutionPreference, SavedWorkerExecution)> {
+        let backend = self.preferred_backend()?;
+        let choice = WorkerExecutionPreference {
+            backend,
+            gpu: self
+                .backends
+                .iter()
+                .find(|item| item.backend == backend)?
+                .adapters
+                .iter()
+                .find(|adapter| adapter.selectable())
+                .and_then(|adapter| adapter.identity),
+        };
+        let execution = self.resolve_execution(choice);
+        (self.execution_facts(Some(&execution)) == (true, true)).then_some((choice, execution))
     }
 
     pub fn missing_backend_dependency(
@@ -581,15 +601,21 @@ impl WorkerPackagePlan {
         let weights_ready = receipts.clone().any(|receipt| receipt.weights_ready);
         let selected = receipts.clone().any(|receipt| receipt.selected);
         let worker_ready = receipts.clone().any(|receipt| receipt.worker_ready);
-        let (execution_configured, dependencies_ready) =
-            self.execution_facts(self.saved_execution.get(&model.model_id));
+        let configured = self.saved_execution.get(&model.model_id);
+        let suggested = (configured.is_none()
+            && matches!(service, Some(super::AiService::Tts | super::AiService::Asr)))
+        .then(|| self.suggested_speech_execution())
+        .flatten();
+        let (execution_configured, saved_dependencies_ready) = self.execution_facts(configured);
+        let execution_suggested = suggested.is_some();
+        let dependencies_ready = saved_dependencies_ready || execution_suggested;
         let available = purpose.is_some();
         let package_installed = self.package_verified;
         let supported = Self::supports_selection(service);
         let selectable = supported
             && package_installed
             && weights_ready
-            && execution_configured
+            && (execution_configured || execution_suggested)
             && dependencies_ready;
         let mut diagnostics = Vec::new();
         if !available {
@@ -604,7 +630,7 @@ impl WorkerPackagePlan {
         if !self.host_supported {
             diagnostics
                 .push("Published worker package targets Windows x86_64, not this host".into());
-        } else if !execution_configured {
+        } else if !execution_configured && !execution_suggested {
             diagnostics.push("Saved backend or physical GPU is unavailable".into());
         }
         if !dependencies_ready {
@@ -632,6 +658,7 @@ impl WorkerPackagePlan {
             package_installed,
             weights_ready,
             execution_configured,
+            execution_suggested,
             dependencies_ready,
             selectable,
             selected,
@@ -1962,6 +1989,31 @@ mod tests {
         plan.host_supported = false;
         assert!(!plan.readiness(&plan.models[0]).execution_configured);
         assert!(!plan.readiness(&plan.models[0]).selectable);
+    }
+
+    #[test]
+    fn installed_speech_model_without_saved_execution_offers_a_usable_backend() {
+        use crate::{ai_runtime::AiService, presentation::ai_hub_catalog::indexed_speech_choices};
+        let model = "f5_tts_ru";
+        let mut plan = synthetic_plan("f5-tts", model, NativeBackend::Cuda, "tts");
+        plan.backends[0].gpu_default_supported = false;
+        plan.saved_execution.clear();
+        plan.cuda_ready = true;
+        plan.service_installations
+            .push(receipt(model, &"a".repeat(64), AiService::Tts, true));
+        let readiness = plan.readiness(&plan.models[0]);
+        assert!(readiness.selectable && readiness.execution_suggested);
+        assert!(!readiness.execution_configured);
+        let mut indexed = IndexedCatalog {
+            packages: vec![plan],
+            ..Default::default()
+        };
+        assert_eq!(
+            indexed_speech_choices(&indexed, AiService::Tts)[0].title,
+            "Fixture · CUDA"
+        );
+        indexed.packages[0].cuda_ready = false;
+        assert!(indexed_speech_choices(&indexed, AiService::Tts).is_empty());
     }
 
     #[test]

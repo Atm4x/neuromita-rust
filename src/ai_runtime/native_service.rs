@@ -107,10 +107,17 @@ impl CatalogObservation {
     }
 }
 
+#[derive(Clone, Copy)]
+enum WorkerExecutionSource {
+    Saved,
+    SuggestIfUnset,
+}
+
 struct PreparedIndexedWorker {
     model: IndexedWorkerModel,
     request: WorkerModelRequest,
     execution: SavedWorkerExecution,
+    suggestion: Option<WorkerExecutionPreference>,
 }
 
 pub(crate) const INDEXED_WORKER_START_DEADLINE: Duration = Duration::from_secs(270);
@@ -1566,6 +1573,32 @@ impl AiHubNativeService {
             .await
     }
 
+    pub(crate) async fn speech_selection_suggestion(
+        &self,
+        service: AiService,
+        model: &crate::settings::SpeechModelReference,
+    ) -> Result<Option<(String, WorkerExecutionPreference)>, String> {
+        let kind = match service {
+            AiService::Tts => NativeSpeechKind::Tts,
+            AiService::Asr => NativeSpeechKind::Asr,
+            _ => return Err("Not a speech service".into()),
+        };
+        let revision = model
+            .revision
+            .as_deref()
+            .ok_or("Exact model revision required")?;
+        let Some(record) = self.indexed_speech_record(kind, &model.model_id, revision)? else {
+            self.validate_speech_selection(service, model).await?;
+            return Ok(None);
+        };
+        let prepared = self
+            .prepare_registered_worker(record, WorkerExecutionSource::SuggestIfUnset)
+            .await?;
+        Ok(prepared
+            .suggestion
+            .map(|choice| (prepared.request.package_id, choice)))
+    }
+
     fn voice_requirements_of(
         &self,
         model: &crate::settings::SpeechModelReference,
@@ -1610,6 +1643,21 @@ impl AiHubNativeService {
         model_id: &str,
         revision: &str,
     ) -> Result<Option<PreparedIndexedWorker>, String> {
+        match self.indexed_speech_record(service, model_id, revision)? {
+            Some(record) => self
+                .prepare_registered_worker(record, WorkerExecutionSource::Saved)
+                .await
+                .map(Some),
+            None => Ok(None),
+        }
+    }
+
+    fn indexed_speech_record(
+        &self,
+        service: NativeSpeechKind,
+        model_id: &str,
+        revision: &str,
+    ) -> Result<Option<WorkerInstallation>, String> {
         let root = self.root.join("AIData/WorkerInstallations");
         let Some(record) =
             WorkerInstallation::read(&root, revision).map_err(|error| error.to_string())?
@@ -1619,12 +1667,13 @@ impl AiHubNativeService {
         if record.speech_kind() != Some(service) || record.request.model_id != model_id {
             return Err("Installed worker receipt does not match the speech selection".into());
         }
-        Ok(Some(self.prepare_registered_worker(record).await?))
+        Ok(Some(record))
     }
 
     async fn prepare_registered_worker(
         &self,
         mut record: WorkerInstallation,
+        execution_source: WorkerExecutionSource,
     ) -> Result<PreparedIndexedWorker, String> {
         if !record.package.is_official() {
             return Err("Unsupported worker family; use an external API for custom engines".into());
@@ -1648,11 +1697,16 @@ impl AiHubNativeService {
         if !plan.package_verified {
             return Err("Installed worker package failed verification".into());
         }
-        let execution = plan
-            .saved_execution
-            .get(&record.request.model_id)
-            .cloned()
-            .ok_or("Save a backend and optional GPU for this model in AI Hub")?;
+        let (execution, suggestion) = match plan.saved_execution.get(&record.request.model_id) {
+            Some(execution) => (execution.clone(), None),
+            None if matches!(execution_source, WorkerExecutionSource::SuggestIfUnset) => {
+                let (choice, execution) = plan
+                    .suggested_speech_execution()
+                    .ok_or("Configure a supported backend in AI Hub before choosing this model")?;
+                (execution, Some(choice))
+            }
+            None => return Err("Save a backend and optional GPU for this model in AI Hub".into()),
+        };
         let (execution_configured, dependencies_ready) = plan.execution_facts(Some(&execution));
         if !execution_configured {
             return Err("Saved backend or physical GPU is unavailable for this model".into());
@@ -1668,6 +1722,7 @@ impl AiHubNativeService {
             model,
             request: record.request,
             execution,
+            suggestion,
         })
     }
 
@@ -1687,7 +1742,8 @@ impl AiHubNativeService {
         {
             return Err("Receipt does not identify an installed RVC engine".into());
         }
-        self.prepare_registered_worker(record).await
+        self.prepare_registered_worker(record, WorkerExecutionSource::Saved)
+            .await
     }
 
     pub(crate) async fn validate_rvc_selection(
@@ -1907,7 +1963,9 @@ impl AiHubNativeService {
         {
             return Err("Installed worker does not match the selected semantic service".into());
         }
-        let prepared = self.prepare_registered_worker(record).await?;
+        let prepared = self
+            .prepare_registered_worker(record, WorkerExecutionSource::Saved)
+            .await?;
         let expected = match service {
             AiService::Embedding => "embedding",
             AiService::Reranker => "reranker",

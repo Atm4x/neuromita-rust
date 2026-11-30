@@ -62,12 +62,12 @@ impl NativeHubApi {
         self.owner.validate_tts_conversion(model, enabled)
     }
 
-    pub(crate) async fn validate_speech_selection(
+    pub(crate) async fn speech_selection_suggestion(
         &self,
         service: crate::ai_runtime::AiService,
         model: &crate::settings::SpeechModelReference,
-    ) -> Result<(), String> {
-        self.owner.validate_speech_selection(service, model).await
+    ) -> Result<Option<(String, crate::settings::WorkerExecutionPreference)>, String> {
+        self.owner.speech_selection_suggestion(service, model).await
     }
 
     pub(crate) async fn apply_knowledge_selection(

@@ -550,7 +550,7 @@ fn reconcile_local_choice(ui: &VoiceUi) {
         )
         .into()
     } else if ui.get_local_choices().row_count() == 0 {
-        "Нет установленных моделей. Установите модель в AI Hub.".into()
+        "Нет готовых локальных моделей. Проверьте веса и бэкенд в AI Hub.".into()
     } else {
         "Модель не выбрана или недоступна".into()
     });
@@ -566,11 +566,7 @@ pub fn installed_choices(
             .filter_map(|choice| {
                 let revision = choice.identity.revision?;
                 Some(LocalModelChoice {
-                    label: format!(
-                        "{} · {} · {}",
-                        choice.title, choice.identity.model_id, revision
-                    )
-                    .into(),
+                    label: choice.title.into(),
                     model_id: choice.identity.model_id.into(),
                     revision: revision.into(),
                 })
