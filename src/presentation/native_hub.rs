@@ -41,11 +41,20 @@ pub struct NativeHubApi {
 }
 
 impl NativeHubApi {
-    pub(crate) async fn validate_rvc_selection(
+    pub(crate) async fn select_rvc_engine(
         &self,
         model: &crate::settings::InstalledWorkerReference,
     ) -> Result<(), String> {
-        self.owner.validate_rvc_selection(model).await
+        self.owner
+            .ensure_rvc_selection(Some(model))
+            .await
+            .map(|_| ())
+    }
+    pub(crate) async fn prepare_tts_dependencies(
+        &self,
+        model: &crate::settings::SpeechModelReference,
+    ) -> Result<(), String> {
+        self.owner.prepare_tts_dependencies(model).await
     }
     pub(crate) async fn validate_voice_set(
         &self,
@@ -54,12 +63,12 @@ impl NativeHubApi {
         self.owner.validate_voice_set(selection).await
     }
 
-    pub(crate) fn validate_tts_conversion(
+    pub(crate) async fn validate_tts_conversion(
         &self,
         model: &crate::settings::SpeechModelReference,
         enabled: bool,
     ) -> Result<(), String> {
-        self.owner.validate_tts_conversion(model, enabled)
+        self.owner.prepare_tts_conversion(model, enabled).await
     }
 
     pub(crate) async fn speech_selection_suggestion(
@@ -263,24 +272,9 @@ impl NativeHubApi {
         package_id: &str,
         archive_sha256: &str,
     ) -> Result<bool, String> {
-        let reused = self
-            .install_worker_package(package_id, archive_sha256, None)
-            .await?;
-        let plan = self.worker_package_plan(package_id, archive_sha256).await?;
-        if let [model] = plan.models.as_slice()
-            && !plan.uses_local_artifacts(model)
-            && !plan.readiness(model).weights_ready
-        {
-            let request = crate::ai_runtime::native_worker_weights::WorkerModelRequest {
-                package_id: package_id.into(),
-                archive_sha256: archive_sha256.into(),
-                model_id: model.model_id.clone(),
-                local_artifacts: Default::default(),
-                tensorrt: None,
-            };
-            self.start_worker_weights(&request).await?;
-        }
-        Ok(reused)
+        self.owner
+            .install_worker_recipe(package_id, archive_sha256, None)
+            .await
     }
 
     pub async fn save_worker_inference(
@@ -310,9 +304,15 @@ impl NativeHubApi {
         archive_sha256: &str,
         backend: Option<NativeBackend>,
     ) -> Result<bool, String> {
-        self.owner
-            .install_worker_package(package_id, archive_sha256, backend)
-            .await
+        if matches!(package_id, "silero-tts" | "rvc-v2") {
+            self.owner
+                .install_worker_recipe(package_id, archive_sha256, backend)
+                .await
+        } else {
+            self.owner
+                .install_worker_package(package_id, archive_sha256, backend)
+                .await
+        }
     }
 
     pub fn new(

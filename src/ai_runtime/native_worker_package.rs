@@ -464,6 +464,7 @@ pub struct WorkerPackagePlan {
     pub inference_options: BTreeMap<String, crate::settings::WorkerInferenceOptions>,
     pub saved_execution: BTreeMap<String, SavedWorkerExecution>,
     pub tts_rvc_revisions: std::collections::BTreeSet<String>,
+    pub rvc_available: bool,
     pub service_installations: Vec<super::native_worker_installation::InstalledServiceWorker>,
     pub metadata_origin: WorkerMetadataOrigin,
     pub package_verified: bool,
@@ -512,6 +513,16 @@ impl WorkerPackagePlan {
                     | super::AiService::VoiceConversion
             )
         )
+    }
+
+    pub fn default_download_model(&self) -> Option<&WorkerModel> {
+        if self.package.package_id == "silero-tts" {
+            self.models.iter().find(|model| model.model_id == "v5_ru")
+        } else if let [model] = self.models.as_slice() {
+            Some(model)
+        } else {
+            None
+        }
     }
 
     pub fn preferred_backend(&self) -> Option<NativeBackend> {
@@ -616,12 +627,23 @@ impl WorkerPackagePlan {
         let worker_ready = receipts.clone().any(|receipt| receipt.worker_ready);
         let configured = self.saved_execution.get(&model.model_id);
         let suggested = (configured.is_none()
-            && matches!(service, Some(super::AiService::Tts | super::AiService::Asr)))
+            && matches!(
+                service,
+                Some(
+                    super::AiService::Tts
+                        | super::AiService::Asr
+                        | super::AiService::VoiceConversion
+                )
+            ))
         .then(|| self.suggested_speech_execution())
         .flatten();
         let (execution_configured, saved_dependencies_ready) = self.execution_facts(configured);
         let execution_suggested = suggested.is_some();
-        let dependencies_ready = saved_dependencies_ready || execution_suggested;
+        let rvc_required = service == Some(super::AiService::Tts)
+            && super::voice_set::VoiceRequirements::for_package(&self.package.package_id, false)
+                .is_some_and(|requirements| requirements.rvc);
+        let dependencies_ready = (saved_dependencies_ready || execution_suggested)
+            && (!rvc_required || self.rvc_available);
         let available = purpose.is_some();
         let package_installed = self.package_verified;
         let supported = Self::supports_selection(service);
@@ -646,8 +668,11 @@ impl WorkerPackagePlan {
         } else if !execution_configured && !execution_suggested {
             diagnostics.push("Saved backend or physical GPU is unavailable".into());
         }
-        if !dependencies_ready {
+        if !saved_dependencies_ready && !execution_suggested {
             diagnostics.push("Selected backend dependencies are unavailable".into());
+        }
+        if rvc_required && !self.rvc_available {
+            diagnostics.push("Install the RVC v2 engine and its shared weights".into());
         }
         if !supported {
             diagnostics.push("No selectable production service adapter".into());
@@ -705,7 +730,10 @@ impl WorkerPackagePlan {
     }
 
     pub fn uses_local_artifacts(&self, model: &WorkerModel) -> bool {
-        self.model_install_plan.is_none() && model.weights.is_none() && model.checkpoint.is_none()
+        self.package.package_id != "rvc-v2"
+            && self.model_install_plan.is_none()
+            && model.weights.is_none()
+            && model.checkpoint.is_none()
     }
 
     pub fn optional_artifacts(&self) -> &'static [&'static str] {
@@ -1511,6 +1539,13 @@ fn project_model(
             launch_arguments: plan.launch_arguments,
             downloads: plan.downloads,
         }
+    } else if package.package_id == "rvc-v2" && request.local_artifacts.is_empty() {
+        WorkerWeightsPlan {
+            model_id: id.into(),
+            source_revision: RVC_WEIGHT_REVISION.into(),
+            launch_arguments: declared.launch_arguments.clone(),
+            downloads: rvc_engine_artifacts(),
+        }
     } else if external {
         let downloads = request
             .local_artifacts
@@ -1587,6 +1622,21 @@ fn project_model(
         service: declared.service.clone(),
         installed_package: package.installed_dir(root),
     })
+}
+
+const RVC_WEIGHT_REVISION: &str = "bc7576fa9b21e8a880e37c469c23e4d3e2d76cfb";
+
+fn rvc_engine_artifacts() -> Vec<ModelArtifact> {
+    [
+        ("hubert", "--hubert", "hubert_base.pt", 189_507_909,
+            "f54b40fd2802423a5643779c4861af1e9ee9c1564dc9d32f54f20b5ffba7db96"),
+        ("rmvpe", "--rmvpe", "rmvpe.pt", 181_189_687,
+            "a5ed4719f59085d1affc5d81354c70828c740584f2d24e782523345a6a278962"),
+    ].into_iter().map(|(role, argument, path, size_bytes, sha256)| ModelArtifact {
+        role: role.into(), argument: argument.into(),
+        url: Some(format!("https://huggingface.co/lj1995/VoiceConversionWebUI/resolve/{RVC_WEIGHT_REVISION}/{path}")),
+        file: NativeFileRef { path: path.into(), size_bytes, sha256: sha256.into() },
+    }).collect()
 }
 
 fn rvc_model(manifest: &WorkerManifest) -> Option<WorkerModel> {
@@ -1770,6 +1820,7 @@ fn project_plan(
         inference_options: BTreeMap::new(),
         saved_execution: BTreeMap::new(),
         tts_rvc_revisions: Default::default(),
+        rvc_available: false,
         service_installations: Vec::new(),
         metadata_origin: origin,
         package_verified: false,
@@ -1931,6 +1982,57 @@ mod tests {
     }
 
     #[test]
+    fn silero_defaults_to_russian_and_requires_installed_rvc() {
+        use crate::ai_runtime::AiService;
+        let mut plan = synthetic_plan("silero-tts", "v5_ru", NativeBackend::Flex, "tts");
+        let mut english = plan.models[0].clone();
+        english.model_id = "v3_en".into();
+        plan.models.insert(0, english);
+        assert_eq!(plan.default_download_model().unwrap().model_id, "v5_ru");
+        plan.service_installations
+            .push(receipt("v5_ru", &"a".repeat(64), AiService::Tts, true));
+        assert!(!plan.readiness(&plan.models[1]).selectable);
+        plan.rvc_available = true;
+        assert!(plan.readiness(&plan.models[1]).selectable);
+        assert!(!plan.backends[0].uses_gpu());
+    }
+
+    #[test]
+    fn rvc_default_artifacts_are_exact_and_downloadable() {
+        let package = bundled_index()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.package_id == "rvc-v2")
+            .unwrap();
+        let metadata = read_bundled_metadata(&package).unwrap().unwrap();
+        let request = WorkerModelRequest {
+            package_id: package.package_id.clone(),
+            archive_sha256: package.archive.sha256.clone(),
+            model_id: "rvc_v2".into(),
+            local_artifacts: Default::default(),
+            tensorrt: None,
+        };
+        let model = project_model(
+            Path::new("."),
+            &package,
+            &request,
+            &metadata.manifest,
+            metadata.model_plan.as_deref(),
+        )
+        .unwrap();
+        let plan = model.weights;
+        assert_eq!(plan.size_bytes(), 370_697_596);
+        assert_eq!(plan.source_revision, RVC_WEIGHT_REVISION);
+        assert!(
+            plan.downloads.iter().all(|item| item
+                .url
+                .as_deref()
+                .unwrap()
+                .contains(RVC_WEIGHT_REVISION))
+        );
+    }
+
+    #[test]
     fn receipt_readiness_never_borrows_weights_from_another_installation() {
         use crate::{
             ai_runtime::AiService,
@@ -1938,6 +2040,7 @@ mod tests {
         };
         let id = "v3_en";
         let mut plan = synthetic_plan("silero-tts", id, NativeBackend::Cpu, "tts");
+        plan.rvc_available = true;
         let healthy = "b".repeat(64);
         let missing = "c".repeat(64);
         let mut failed = receipt(id, &missing, AiService::Tts, false);

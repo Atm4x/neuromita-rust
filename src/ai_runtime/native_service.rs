@@ -964,7 +964,37 @@ impl AiHubNativeService {
                     .push(super::native_worker_package::CatalogIssue { package, error }),
             }
         }
+        let rvc_available = catalog.packages.iter().any(Self::rvc_plan_available);
+        for plan in &mut catalog.packages {
+            plan.rvc_available = rvc_available;
+        }
         Ok(catalog)
+    }
+
+    fn rvc_plan_available(plan: &WorkerPackagePlan) -> bool {
+        plan.package.package_id == "rvc-v2"
+            && plan
+                .models
+                .iter()
+                .any(|model| plan.readiness(model).selectable)
+    }
+
+    async fn rvc_plans(
+        &self,
+        observed: &CatalogObservation,
+    ) -> Result<Vec<WorkerPackagePlan>, String> {
+        let mut plans = Vec::new();
+        for package in self
+            .known_worker_packages()?
+            .into_iter()
+            .filter(|package| package.package_id == "rvc-v2")
+        {
+            match self.plan_for_package(package, observed).await {
+                Ok(plan) => plans.push(plan),
+                Err(error) => tracing::warn!(%error, "RVC package verification failed"),
+            }
+        }
+        Ok(plans)
     }
 
     pub async fn worker_package_plan(
@@ -976,7 +1006,17 @@ impl AiHubNativeService {
             .resolve_worker_package(package_id, archive_sha256)
             .await?;
         let observed = self.observe_catalog().await?;
-        self.plan_for_package(package, &observed).await
+        let mut plan = self.plan_for_package(package, &observed).await?;
+        if super::voice_set::VoiceRequirements::for_package(package_id, true)
+            .is_some_and(|requirements| requirements.rvc)
+        {
+            plan.rvc_available = self
+                .rvc_plans(&observed)
+                .await?
+                .iter()
+                .any(Self::rvc_plan_available);
+        }
+        Ok(plan)
     }
 
     async fn plan_for_package(
@@ -1101,6 +1141,9 @@ impl AiHubNativeService {
             .iter()
             .find(|item| item.backend == backend)
             .ok_or("Worker backend is not listed in the approved package")?;
+        if !backend_plan.uses_gpu() && gpu_luid.is_some() {
+            return Err("CPU execution does not accept a GPU selection".into());
+        }
         let gpu = gpu_luid
             .map(|luid| {
                 let mut matches = backend_plan
@@ -1162,6 +1205,78 @@ impl AiHubNativeService {
         settings.flush().await.map_err(|error| error.to_string())?;
         self.worker_package_plan(&request.package_id, &request.archive_sha256)
             .await
+    }
+
+    async fn install_default_weights(
+        self: &Arc<Self>,
+        plan: &WorkerPackagePlan,
+    ) -> Result<(), String> {
+        let Some(model) = plan.default_download_model() else {
+            return Ok(());
+        };
+        if plan.uses_local_artifacts(model) || plan.readiness(model).weights_ready {
+            return Ok(());
+        }
+        let request = WorkerModelRequest {
+            package_id: plan.package.package_id.clone(),
+            archive_sha256: plan.package.archive.sha256.clone(),
+            model_id: model.model_id.clone(),
+            local_artifacts: Default::default(),
+            tensorrt: None,
+        };
+        let mut updates = self.observe_download();
+        let id = self.start_worker_weights(&request).await?;
+        loop {
+            if let Some(status) = self.download_operation(id).await {
+                match status.succeeded {
+                    Some(true) => return Ok(()),
+                    Some(false) => {
+                        return Err(format!(
+                            "{} weights installation failed: {}",
+                            request.model_id,
+                            status.failure_code.unwrap_or("install_failed")
+                        ));
+                    }
+                    None => {}
+                }
+            }
+            tokio::select! {
+                _ = self.stop.cancelled() => return Err("Application is shutting down".into()),
+                changed = updates.changed() => changed.map_err(|error| error.to_string())?,
+            }
+        }
+    }
+
+    pub async fn install_worker_recipe(
+        self: &Arc<Self>,
+        package_id: &str,
+        archive_sha256: &str,
+        backend: Option<NativeBackend>,
+    ) -> Result<bool, String> {
+        let reused = self
+            .install_worker_package(package_id, archive_sha256, backend)
+            .await?;
+        let plan = self.worker_package_plan(package_id, archive_sha256).await?;
+        self.install_default_weights(&plan).await?;
+        if package_id == "silero-tts" {
+            if self.ensure_rvc_selection(None).await.is_err() {
+                let package = self
+                    .known_worker_packages()?
+                    .into_iter()
+                    .find(|package| package.package_id == "rvc-v2")
+                    .ok_or("RVC v2 is absent from the official worker index")?;
+                self.install_worker_package("rvc-v2", &package.archive.sha256, None)
+                    .await?;
+                let plan = self
+                    .worker_package_plan("rvc-v2", &package.archive.sha256)
+                    .await?;
+                self.install_default_weights(&plan).await?;
+                self.ensure_rvc_selection(None).await?;
+            }
+        } else if package_id == "rvc-v2" {
+            self.ensure_rvc_selection(None).await?;
+        }
+        Ok(reused)
     }
 
     /// Installs the reusable worker binary and bundled libraries for the explicitly
@@ -1644,14 +1759,16 @@ impl AiHubNativeService {
             return Ok(None);
         };
         let (plan, _) = self.verified_registered_worker(&record).await?;
-        Ok(
-            if plan.saved_execution.contains_key(&record.request.model_id) {
-                None
-            } else {
-                plan.suggested_speech_execution()
-                    .map(|(choice, _)| (record.package.package_id, choice))
-            },
-        )
+        if let Some(execution) = plan.saved_execution.get(&record.request.model_id) {
+            if plan.execution_facts(Some(execution)) != (true, true) {
+                return Err("Saved backend or required runtime is unavailable; configure the model in AI Hub".into());
+            }
+            return Ok(None);
+        }
+        let (choice, _) = plan
+            .suggested_speech_execution()
+            .ok_or("No usable backend for this speech model")?;
+        Ok(Some((record.package.package_id, choice)))
     }
 
     fn voice_requirements_of(
@@ -1688,6 +1805,18 @@ impl AiHubNativeService {
         let requirements = self.voice_requirements_of(model, enabled)?;
         if !enabled && requirements.rvc {
             return Err("Silero requires RVC for character speech".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn prepare_tts_conversion(
+        &self,
+        model: &crate::settings::SpeechModelReference,
+        enabled: bool,
+    ) -> Result<(), String> {
+        self.validate_tts_conversion(model, enabled)?;
+        if enabled {
+            self.ensure_rvc_selection(None).await?;
         }
         Ok(())
     }
@@ -1798,11 +1927,96 @@ impl AiHubNativeService {
         self.prepare_registered_worker(record).await
     }
 
-    pub(crate) async fn validate_rvc_selection(
+    pub(crate) async fn ensure_rvc_selection(
         &self,
-        model: &InstalledWorkerReference,
+        requested: Option<&InstalledWorkerReference>,
+    ) -> Result<InstalledWorkerReference, String> {
+        let settings = self
+            .settings
+            .as_ref()
+            .ok_or("RVC requires profile settings")?;
+        let observed = self.observe_catalog().await?;
+        let previous = observed
+            .settings
+            .as_ref()
+            .and_then(|values| values.speech.rvc_model.clone());
+        let mut candidates = Vec::new();
+        for plan in self.rvc_plans(&observed).await? {
+            for receipt in &plan.service_installations {
+                if receipt.service != AiService::VoiceConversion {
+                    continue;
+                }
+                let Some(model) = plan
+                    .models
+                    .iter()
+                    .find(|model| model.model_id == receipt.model_id)
+                else {
+                    continue;
+                };
+                if !plan.receipt_readiness(model, receipt).selectable {
+                    continue;
+                }
+                let reference = InstalledWorkerReference {
+                    model_id: receipt.model_id.clone(),
+                    revision: receipt.revision.clone(),
+                };
+                if requested.is_some_and(|requested| requested != &reference) {
+                    continue;
+                }
+                let suggestion = if plan.saved_execution.contains_key(&receipt.model_id) {
+                    None
+                } else {
+                    plan.suggested_speech_execution().map(|(choice, _)| choice)
+                };
+                candidates.push((reference, suggestion));
+            }
+        }
+        candidates.sort_by_key(|(reference, _)| {
+            (
+                previous.as_ref() != Some(reference),
+                reference.model_id.clone(),
+                reference.revision.clone(),
+            )
+        });
+        let (reference, suggestion) = candidates.into_iter().next().ok_or(
+            "Install RVC v2 with HuBERT and RMVPE in AI Hub and configure an available backend",
+        )?;
+        if previous.as_ref() != Some(&reference) || suggestion.is_some() {
+            settings
+                .commit_rvc_selection(previous, reference.clone(), suggestion)
+                .map_err(|error| error.to_string())?;
+        }
+        settings.flush().await.map_err(|error| error.to_string())?;
+        Ok(reference)
+    }
+
+    pub(crate) async fn prepare_tts_dependencies(
+        &self,
+        model: &crate::settings::SpeechModelReference,
     ) -> Result<(), String> {
-        self.prepare_rvc(model).await.map(|_| ())
+        let enabled = self
+            .settings
+            .as_ref()
+            .and_then(|settings| settings.snapshot_all().ok())
+            .is_some_and(|snapshot| snapshot.values.speech.rvc_enabled_for(model));
+        let revision = model
+            .revision
+            .as_deref()
+            .ok_or("Exact model revision required")?;
+        if self
+            .indexed_speech_record(NativeSpeechKind::Tts, &model.model_id, revision)?
+            .is_none()
+        {
+            return if enabled {
+                Err("RVC requires an indexed native TTS installation".into())
+            } else {
+                Ok(())
+            };
+        }
+        if self.voice_requirements_of(model, enabled)?.rvc {
+            self.ensure_rvc_selection(None).await?;
+        }
+        Ok(())
     }
 
     pub(crate) async fn validate_voice_set(
@@ -2471,10 +2685,10 @@ impl AiHubNativeService {
             .map_err(|error| error.to_string())??;
             let volume = request.volume_percent;
             if let Some(voice) = voice {
-                let model = request
-                    .rvc_model
-                    .ok_or("Select an installed RVC engine for this TTS method")?
-                    .clone();
+                let model = match request.rvc_model {
+                    Some(reference) => reference.clone(),
+                    None => self.ensure_rvc_selection(None).await?,
+                };
                 let mut source = request;
                 source.volume_percent = 100;
                 let pitch = if indexed.family() == "silero-tts" {
@@ -2880,7 +3094,10 @@ impl AiHubNativeService {
         }
         let _tts_gate = self.registry.transition_gate(super::AiService::Tts).await;
         let _asr_gate = self.registry.transition_gate(super::AiService::Asr).await;
-        let _rvc_gate = self.registry.transition_gate(super::AiService::VoiceConversion).await;
+        let _rvc_gate = self
+            .registry
+            .transition_gate(super::AiService::VoiceConversion)
+            .await;
         if let Some(session) = self.rvc.lock().await.take()
             && let Err(error) = session.stop().await
         {

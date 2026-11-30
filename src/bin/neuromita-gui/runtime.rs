@@ -652,11 +652,15 @@ async fn publish_indexed_catalog(native: &NativeHubApi, publish: &impl Fn(Update
             tracing::debug!(
                 packages = catalog.packages.len(),
                 tts_choices = neuromita::presentation::ai_hub_catalog::indexed_speech_choices(
-                    &catalog, neuromita::ai_runtime::AiService::Tts
-                ).len(),
+                    &catalog,
+                    neuromita::ai_runtime::AiService::Tts
+                )
+                .len(),
                 asr_choices = neuromita::presentation::ai_hub_catalog::indexed_speech_choices(
-                    &catalog, neuromita::ai_runtime::AiService::Asr
-                ).len(),
+                    &catalog,
+                    neuromita::ai_runtime::AiService::Asr
+                )
+                .len(),
                 "publishing worker catalog"
             );
             publish(Update::IndexedCatalog(Box::new(catalog)));
@@ -953,11 +957,8 @@ async fn observe(
                 },
                 Some(Command::SelectSpeechModel(service, model)) => {
                     let result = administration.settings.select_speech_model(Some(native_owner), service, Some(model.clone())).await;
-                    let failed = result.is_err();
                     publish_speech_selection(SpeechSelector::Model(service, model), result);
-                    if failed {
-                        publish_indexed_catalog(native_owner, publish).await;
-                    }
+                    publish_indexed_catalog(native_owner, publish).await;
                 },
                 Some(Command::SelectRvcModel(model)) => {
                     match administration.settings.select_rvc_model(native_owner, Some(model)).await { Ok(()) => publish(Update::AdminSaved), Err(error) => publish(Update::AdminError(error)) }
@@ -986,7 +987,7 @@ async fn observe(
                     refresh_views = false;
                 },
                 Some(Command::SetVoiceConversion(model, enabled)) => {
-                    let result = administration.settings.set_tts_voice_conversion(native_owner, &model, enabled).map(|_| WorkerBrowserUpdate::VoiceConversionSaved);
+                    let result = administration.settings.set_tts_voice_conversion(native_owner, &model, enabled).await.map(|_| WorkerBrowserUpdate::VoiceConversionSaved);
                     publish(Update::WorkerBrowser(result));
                     publish_indexed_catalog(native_owner, publish).await;
                 },

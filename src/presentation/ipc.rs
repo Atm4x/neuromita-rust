@@ -809,11 +809,13 @@ impl PresenterProbe {
                 json!({"action":"speech_select_rvc","model":model})
             }
             SpeechSetVoiceConversion { model, enabled } => {
-                self.settings.set_tts_voice_conversion(
-                    self.native.as_ref().ok_or("Native AI Hub unavailable")?,
-                    &model,
-                    enabled,
-                )?;
+                self.settings
+                    .set_tts_voice_conversion(
+                        self.native.as_ref().ok_or("Native AI Hub unavailable")?,
+                        &model,
+                        enabled,
+                    )
+                    .await?;
                 json!({"action":"speech_set_voice_conversion","model":model,"enabled":enabled})
             }
             SpeechSaveTts { mut preferences } => {

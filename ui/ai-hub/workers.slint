@@ -75,6 +75,8 @@ export struct WorkerPackageDetail {
     digest: string,
     url: string,
     installed: bool,
+    rvc-available: bool,
+    preferred-model: int,
     preferred-backend: int,
     cuda-size: string,
     models: [WorkerModelItem],
@@ -158,7 +160,7 @@ export component WorkerModelPanel inherits VerticalLayout {
         && root.backend-index < root.detail.backends.length ? root.detail.backends[root.backend-index] : {};
     private property <string> missing-dependency: root.backend.missing-dependency;
     private property <bool> locked: root.busy || root.downloading;
-    private property <bool> execution-changed: root.model.saved-unavailable || root.backend-index != root.model.saved-backend || root.adapter.model-id != root.model.saved-gpu.model-id;
+    private property <bool> execution-changed: root.model.saved-unavailable || root.backend-index != root.model.saved-backend || (root.backend.uses-gpu && root.adapter.model-id != root.model.saved-gpu.model-id);
     callback install(string, string, string);
     callback install-dependency(string);
     callback open-license(string);
@@ -174,7 +176,7 @@ export component WorkerModelPanel inherits VerticalLayout {
     function restore-execution() {
         let has-saved = root.model.saved-backend >= 0 && !root.model.saved-unavailable;
         root.backend-index = has-saved ? root.model.saved-backend : root.detail.preferred-backend;
-        root.adapter = has-saved && root.model.saved-gpu.model-id != ""
+        root.adapter = !root.backend.uses-gpu ? {} : has-saved && root.model.saved-gpu.model-id != ""
             ? root.model.saved-gpu : root.backend.preferred-gpu;
         root.confirmation = "";
     }
@@ -182,7 +184,7 @@ export component WorkerModelPanel inherits VerticalLayout {
     function reconcile-package() {
         if root.current-package != root.detail.id + root.detail.digest {
             root.current-package = root.detail.id + root.detail.digest;
-            root.model-index = 0;
+            root.model-index = root.detail.preferred-model;
             root.show-files = false;
             root.restore-execution();
         }
@@ -247,12 +249,12 @@ export component WorkerModelPanel inherits VerticalLayout {
                             chosen-index(index) => { root.model-index = index; }
                         }
                         HubAction {
-                            caption: root.model.weights-ready ? "Установлено" : !root.detail.installed ? "Установить воркер"
+                            caption: root.model.weights-ready ? "Установлено" : !root.detail.installed || (root.detail.id == "silero-tts" && root.model.id == "v5_ru" && !root.detail.rvc-available) ? "Установить"
                                 : root.reviewed-model == root.model.id ? "Установить веса" : "Установить";
                             compact: true; primary: !root.model.weights-ready;
                             enabled: !root.model.weights-ready && !root.locked && root.confirmation == "" && root.model.id != "";
                             activated => {
-                                if !root.detail.installed {
+                                if !root.detail.installed || (root.detail.id == "silero-tts" && root.model.id == "v5_ru" && !root.detail.rvc-available) {
                                     root.install(root.detail.id, root.detail.digest, "");
                                 } else if root.reviewed-model == root.model.id {
                                     root.install-weights(root.detail.id, root.detail.digest, root.model.id);
@@ -265,10 +267,35 @@ export component WorkerModelPanel inherits VerticalLayout {
                         }
                     }
                     if root.model.description != "": Label { text: root.model.description; color: Theme.muted; wrap: word-wrap; }
+                    if root.detail.id == "silero-tts" && root.detail.installed && !root.detail.rvc-available: HorizontalLayout {
+                        spacing: 8px;
+                        Label { text: "Silero требует RVC v2 для голоса персонажа."; color: Theme.warning; wrap: word-wrap; horizontal-stretch: 1; }
+                        HubAction { caption: "Установить Silero + RVC"; compact: true; enabled: !root.locked && root.confirmation == "";
+                            activated => { root.install(root.detail.id, root.detail.digest, ""); }
+                        }
+                    }
                     if root.detail.installed && !root.model.weights-ready && root.reviewed-model == root.model.id:
                         Label { text: "Размер весов: " + root.weights-summary; color: Theme.muted; }
                     if root.show-files && !root.model.preview-available:
                         Label { text: "Укажите локальные файлы весов модели."; color: Theme.muted; }
+                    for receipt in root.model.speech-installations: VerticalLayout {
+                        spacing: 7px;
+                        Rectangle { height: 1px; background: Theme.divider; }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            VerticalLayout {
+                                horizontal-stretch: 1; spacing: 3px;
+                                SectionHeading { text: receipt.selected ? "Выбрана для работы" : "Использование"; }
+                                Label { text: receipt.worker-ready ? "Модель загружена" : receipt.weights-ready ? "Веса проверены" : "Файлы модели недоступны"; color: Theme.muted; }
+                            }
+                            HubAction {
+                                property <bool> semantic: receipt.service == "embedding" || receipt.service == "reranker";
+                                caption: receipt.selected && self.semantic ? "Перезагрузить" : receipt.service == "tts" ? "Выбрать для озвучки" : receipt.service == "asr" ? "Выбрать для ASR" : receipt.service == "embedding" ? "Выбрать Embedding" : receipt.service == "voice_conversion" ? "Использовать RVC" : "Выбрать Reranker";
+                                compact: true; enabled: !root.locked && receipt.selectable && (!receipt.selected || self.semantic);
+                                activated => { root.select-speech(receipt.service, root.model.id, receipt.revision); }
+                            }
+                        }
+                    }
                     for receipt in root.model.speech-installations: Rectangle {
                             visible: receipt.service == "tts" && receipt.rvc-available;
                             height: self.visible ? 50px : 0px; border-radius: 9px;
@@ -280,7 +307,7 @@ export component WorkerModelPanel inherits VerticalLayout {
                                 if receipt.rvc-required: VerticalLayout { alignment: center;
                                     HubPill { caption: "Обязательно"; accent: true; }
                                 }
-                                VerticalLayout { alignment: center;
+                                if !receipt.rvc-required: VerticalLayout { alignment: center;
                                     SettingsToggle {
                                         label: "Преобразование голоса RVC";
                                         checked: receipt.rvc-enabled;
@@ -319,13 +346,13 @@ export component WorkerModelPanel inherits VerticalLayout {
                             choose => {
                                 if root.backend-index != i {
                                     root.backend-index = i;
-                                    root.adapter = backend.preferred-gpu;
+                                    root.adapter = backend.uses-gpu ? backend.preferred-gpu : {};
                                 }
                             }
                             download => { root.confirmation = backend.missing-dependency; apply-dialog.show(); }
                         }
                     }
-                    HorizontalLayout {
+                    if root.backend.uses-gpu: HorizontalLayout {
                         height: 38px; spacing: 8px; alignment: start;
                         Label { text: "Видеокарта"; width: 108px; }
                         LocalModelSelect {
@@ -403,24 +430,7 @@ export component WorkerModelPanel inherits VerticalLayout {
                     }
                 }
 
-                for receipt in root.model.speech-installations: VerticalLayout {
-                    spacing: 7px;
-                    Rectangle { height: 1px; background: Theme.divider; }
-                    HorizontalLayout {
-                        spacing: 10px;
-                        VerticalLayout {
-                            horizontal-stretch: 1; spacing: 3px;
-                            SectionHeading { text: receipt.selected ? "Выбрана для работы" : "Использование"; }
-                            Label { text: receipt.worker-ready ? "Модель загружена" : receipt.weights-ready ? "Веса проверены" : "Файлы модели недоступны"; color: Theme.muted; }
-                        }
-                        HubAction {
-                            property <bool> semantic: receipt.service == "embedding" || receipt.service == "reranker";
-                            caption: receipt.selected && self.semantic ? "Перезагрузить" : receipt.service == "tts" ? "Выбрать для озвучки" : receipt.service == "asr" ? "Выбрать для ASR" : receipt.service == "embedding" ? "Выбрать Embedding" : receipt.service == "voice_conversion" ? "Использовать RVC" : "Выбрать Reranker";
-                            compact: true; enabled: !root.locked && receipt.selectable && (!receipt.selected || self.semantic);
-                            activated => { root.select-speech(receipt.service, root.model.id, receipt.revision); }
-                        }
-                    }
-                }
+
             }
         }
     }
@@ -454,7 +464,7 @@ export component WorkerModelPanel inherits VerticalLayout {
                     root.confirmation = "execution";
                     apply-dialog.show();
                 } else {
-                    root.save-execution(root.detail.id, root.detail.digest, root.model.id, root.backend.id, root.adapter.model-id);
+                    root.save-execution(root.detail.id, root.detail.digest, root.model.id, root.backend.id, root.backend.uses-gpu ? root.adapter.model-id : "");
                 }
             }
         }
@@ -493,7 +503,7 @@ export component WorkerModelPanel inherits VerticalLayout {
                             let action = root.confirmation;
                             root.confirmation = "";
                             apply-dialog.close();
-                            if action == "execution" { root.save-execution(root.detail.id, root.detail.digest, root.model.id, root.backend.id, root.adapter.model-id); }
+                            if action == "execution" { root.save-execution(root.detail.id, root.detail.digest, root.model.id, root.backend.id, root.backend.uses-gpu ? root.adapter.model-id : ""); }
                             else { root.install-dependency(action); }
                         }
                     }

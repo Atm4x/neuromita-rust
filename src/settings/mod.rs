@@ -278,6 +278,38 @@ impl SettingsOwner {
         Ok(())
     }
 
+    pub(crate) fn commit_rvc_selection(
+        &self,
+        expected: Option<InstalledWorkerReference>,
+        model: InstalledWorkerReference,
+        suggestion: Option<WorkerExecutionPreference>,
+    ) -> Result<(), SettingsError> {
+        self.try_change(None, |values| {
+            if values.speech.rvc_model != expected {
+                return Err(SettingsError::Validation(
+                    "RVC selection changed; retry".into(),
+                ));
+            }
+            if let Some(preference) = suggestion {
+                if values
+                    .native_workers
+                    .for_package("rvc-v2")
+                    .is_some_and(|models| models.contains_key(&model.model_id))
+                {
+                    return Err(SettingsError::Validation(
+                        "RVC execution changed; retry".into(),
+                    ));
+                }
+                values
+                    .native_workers
+                    .set("rvc-v2".into(), model.model_id.clone(), preference);
+            }
+            values.speech.rvc_model = Some(model);
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     pub(crate) fn commit_native_knowledge(
         &self,
         expected: Option<NativeKnowledgeSelection>,
@@ -476,6 +508,46 @@ mod tests {
     use super::*;
     use std::sync::Barrier;
     use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn rvc_selection_persists_receipt_and_execution_together() {
+        let repository = Arc::new(MemorySettingsRepository::new());
+        let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
+            source: SettingsSource::initial(AppSettings::initial_profile()),
+            repository: repository.clone(),
+        })
+        .await
+        .unwrap();
+        let model = InstalledWorkerReference {
+            model_id: "rvc_v2".into(),
+            revision: "a".repeat(64),
+        };
+        let preference = WorkerExecutionPreference {
+            backend: crate::ai_runtime::native_model::NativeBackend::Cpu,
+            gpu: None,
+        };
+        lifecycle
+            .owner
+            .commit_rvc_selection(None, model.clone(), Some(preference))
+            .unwrap();
+        assert!(
+            lifecycle
+                .owner
+                .commit_rvc_selection(None, model.clone(), None)
+                .is_err()
+        );
+        lifecycle.persist().await.unwrap();
+        let saved = repository.load().unwrap().settings;
+        assert_eq!(saved.speech.rvc_model, Some(model));
+        assert_eq!(
+            saved
+                .native_workers
+                .for_package("rvc-v2")
+                .unwrap()
+                .get("rvc_v2"),
+            Some(&preference)
+        );
+    }
 
     struct GatedFailure {
         entered: Mutex<Option<oneshot::Sender<()>>>,

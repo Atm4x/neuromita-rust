@@ -407,7 +407,7 @@ impl SettingsPresenter {
         model: Option<crate::settings::InstalledWorkerReference>,
     ) -> Result<(), String> {
         if let Some(model) = &model {
-            native.validate_rvc_selection(model).await?;
+            return native.select_rvc_engine(model).await;
         }
         self.owner
             .edit_checked::<SpeechSettings>(|speech| {
@@ -417,17 +417,17 @@ impl SettingsPresenter {
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
-    pub fn set_tts_voice_conversion(
+    pub async fn set_tts_voice_conversion(
         &self,
         native: &super::NativeHubApi,
         model: &SpeechModelReference,
         enabled: bool,
     ) -> Result<(), String> {
-        native.validate_tts_conversion(model, enabled)?;
+        native.validate_tts_conversion(model, enabled).await?;
         self.owner
             .edit_checked::<SpeechSettings>(|speech| speech.set_rvc_enabled(model, enabled))
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        self.owner.flush().await.map_err(|e| e.to_string())
     }
 
     pub async fn select_speech_model(
@@ -440,16 +440,19 @@ impl SettingsPresenter {
             if model.implementation != crate::settings::WorkerImplementation::Rust {
                 return Err("Local speech selection requires an official native model".into());
             }
-            native
-                .ok_or("Native AI Hub is not configured")?
-                .speech_selection_suggestion(service, model)
-                .await?
+            let native = native.ok_or("Native AI Hub is not configured")?;
+            let suggestion = native.speech_selection_suggestion(service, model).await?;
+            if service == crate::ai_runtime::AiService::Tts {
+                native.prepare_tts_dependencies(model).await?;
+            }
+            suggestion
         } else {
             None
         };
         self.owner
             .commit_speech_selection(service, model, suggestion)
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        self.owner.flush().await.map_err(|error| error.to_string())
     }
 
     pub async fn select_indexed_knowledge_model(

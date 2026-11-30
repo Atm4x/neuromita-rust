@@ -94,6 +94,8 @@ pub fn indexed_catalog(
             && plan.package.archive.sha256.as_str() == detail.digest.as_str()
     }) {
         detail.installed = plan.package_verified;
+        detail.rvc_available = plan.rvc_available;
+        detail.preferred_model = preferred_model_index(plan);
         detail.backends = worker_backends(plan);
         detail.preferred_backend = backend_index(plan, plan.preferred_backend());
         window.set_worker_tensorrt_installed(plan.tensorrt.is_some());
@@ -108,6 +110,10 @@ pub fn indexed_catalog(
                 row.weights_ready = readiness.weights_ready;
                 row.running = readiness.worker_ready;
                 row.speech_installations = worker_installations(plan, model);
+                let saved = plan.saved_execution.get(&model.model_id);
+                row.saved_backend = backend_index(plan, saved.map(|choice| choice.backend));
+                row.saved_gpu = saved_gpu_choice(plan, saved);
+                row.saved_unavailable = saved.is_some_and(|choice| !choice.available);
                 models.set_row_data(index, row);
             }
         }
@@ -589,10 +595,11 @@ fn worker_installations(
                         enabled,
                     )
                 };
-                let rvc_available = receipt.service == AiService::Tts
+                let rvc_supported = receipt.service == AiService::Tts
                     && requirements(true).is_some_and(|value| value.rvc);
+                let rvc_available = rvc_supported && plan.rvc_available;
                 let rvc_required =
-                    rvc_available && requirements(false).is_some_and(|value| value.rvc);
+                    rvc_supported && requirements(false).is_some_and(|value| value.rvc);
                 Some(WorkerSpeechInstallationItem {
                     rvc_available,
                     rvc_required,
@@ -609,6 +616,49 @@ fn worker_installations(
             })
             .collect::<Vec<_>>(),
     ))
+}
+
+fn preferred_model_index(plan: &WorkerPackagePlan) -> i32 {
+    plan.models
+        .iter()
+        .position(|model| {
+            plan.service_installations
+                .iter()
+                .any(|receipt| receipt.selected && receipt.model_id == model.model_id)
+        })
+        .or_else(|| {
+            plan.default_download_model().and_then(|default| {
+                plan.models
+                    .iter()
+                    .position(|model| model.model_id == default.model_id)
+            })
+        })
+        .unwrap_or(0) as i32
+}
+
+fn saved_gpu_choice(
+    plan: &WorkerPackagePlan,
+    saved: Option<&neuromita::ai_runtime::native_worker_package::SavedWorkerExecution>,
+) -> LocalModelChoice {
+    saved
+        .and_then(|choice| {
+            let id = choice.gpu_luid.as_deref()?;
+            let adapter = plan
+                .backends
+                .iter()
+                .find(|backend| backend.backend == choice.backend && backend.uses_gpu())?
+                .adapters
+                .iter()
+                .find(|gpu| gpu.luid == id)?;
+            Some(LocalModelChoice {
+                disabled: false,
+                badge: Default::default(),
+                label: adapter.name.as_str().into(),
+                model_id: id.into(),
+                revision: Default::default(),
+            })
+        })
+        .unwrap_or_default()
 }
 
 fn backend_index(
@@ -797,25 +847,7 @@ pub fn worker_browser(window: &AppWindow, result: Result<WorkerBrowserUpdate, St
                         preview_available: artifacts.iter().all(|file| file.optional),
                         artifacts: ModelRc::new(VecModel::from(artifacts)),
                         saved_backend: backend_index(&plan, saved.map(|choice| choice.backend)),
-                        saved_gpu: saved
-                            .and_then(|choice| {
-                                let id = choice.gpu_luid.as_deref()?;
-                                let adapter = plan
-                                    .backends
-                                    .iter()
-                                    .find(|b| b.backend == choice.backend)?
-                                    .adapters
-                                    .iter()
-                                    .find(|gpu| gpu.luid == id)?;
-                                Some(LocalModelChoice {
-                                    disabled: false,
-                                    badge: Default::default(),
-                                    label: adapter.name.as_str().into(),
-                                    model_id: id.into(),
-                                    revision: Default::default(),
-                                })
-                            })
-                            .unwrap_or_default(),
+                        saved_gpu: saved_gpu_choice(&plan, saved),
                         saved_unavailable: saved.is_some_and(|choice| !choice.available),
                         speech_installations: worker_installations(&plan, model),
                     }
@@ -833,12 +865,15 @@ pub fn worker_browser(window: &AppWindow, result: Result<WorkerBrowserUpdate, St
                 })
                 .collect::<Vec<_>>();
             let preferred_backend = backend_index(&plan, plan.preferred_backend());
+            let preferred_model = preferred_model_index(&plan);
             window.set_worker_reviewed_model("".into());
             window.set_worker_package_detail(WorkerPackageDetail {
                 id: plan.package.package_id.into(),
                 digest: plan.package.archive.sha256.into(),
                 url: plan.url.into(),
                 installed: plan.package_verified,
+                rvc_available: plan.rvc_available,
+                preferred_model,
                 preferred_backend,
                 cuda_size: format!(
                     "{:.0} МиБ",
