@@ -3347,6 +3347,7 @@ dependencies = [
  "ring",
  "rmcp",
  "rune",
+ "rune-core",
  "rune-kit",
  "rusqlite",
  "serde",

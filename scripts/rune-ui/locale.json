@@ -1,0 +1,5 @@
+[
+  {"t":0.1,"type":"tap","key":"nav-settings"},
+  {"t":0.5,"type":"tap","key":"locale-en"},
+  {"t":0.9,"type":"tap","key":"nav-home"}
+]

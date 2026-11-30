@@ -2092,5 +2092,333 @@
   "memory.graph.confirm": {
     "source": "Подтвердить очистку",
     "translation": "Confirm clear"
+  },
+  "rune.about.client": {
+    "source": "Нативный Rust-клиент для мира MiSide",
+    "translation": "Native Rust client for the world of MiSide"
+  },
+  "rune.about.description": {
+    "source": "NeuroMita — лаунчер и приложение для взаимодействия с персонажами MiSide. Он объединяет игру, чат, голосовые модели и настройки в едином интерфейсе.",
+    "translation": "NeuroMita is a launcher and application for interacting with MiSide characters. It brings the game, chat, voice models and settings into one interface."
+  },
+  "rune.about.links": {
+    "source": "Ссылки на проект",
+    "translation": "Project links"
+  },
+  "rune.about.main-source": {
+    "source": "Исходники NeuroMita",
+    "translation": "NeuroMita source code"
+  },
+  "rune.about.migration": {
+    "source": "Интерфейс работает на Rune. Перенос остальных страниц ещё продолжается.",
+    "translation": "The interface runs on Rune. Migration of the remaining pages is in progress."
+  },
+  "rune.about.project": {
+    "source": "О проекте",
+    "translation": "About the project"
+  },
+  "rune.about.rust-source": {
+    "source": "Rust-версия NeuroMita",
+    "translation": "NeuroMita Rust source code"
+  },
+  "rune.about.stack": {
+    "source": "Технологии",
+    "translation": "Technology"
+  },
+  "rune.about.subtitle": {
+    "source": "Версия клиента, сведения о проекте и полезные ссылки.",
+    "translation": "Client version, project information and useful links."
+  },
+  "rune.chat.cancel": {
+    "source": "Отменить",
+    "translation": "Cancel"
+  },
+  "rune.chat.empty": {
+    "source": "История пока пуста.",
+    "translation": "No conversation history yet."
+  },
+  "rune.chat.generating": {
+    "source": "Генерация ответа…",
+    "translation": "Generating response…"
+  },
+  "rune.chat.placeholder": {
+    "source": "Напишите сообщение…",
+    "translation": "Write a message…"
+  },
+  "rune.chat.send": {
+    "source": "Отправить",
+    "translation": "Send"
+  },
+  "rune.chat.subtitle": {
+    "source": "Разговор с персонажем через существующий Core.",
+    "translation": "Talk to a character through the existing Core."
+  },
+  "rune.chat.wait": {
+    "source": "Ожидание данных Core…",
+    "translation": "Waiting for Core data…"
+  },
+  "rune.chat.you": {
+    "source": "Вы",
+    "translation": "You"
+  },
+  "rune.core.connected": {
+    "source": "Ядро подключено",
+    "translation": "Core connected"
+  },
+  "rune.core.connecting": {
+    "source": "Подключение…",
+    "translation": "Connecting…"
+  },
+  "rune.core.stopped": {
+    "source": "Ядро отключено",
+    "translation": "Core disconnected"
+  },
+  "rune.core.unavailable": {
+    "source": "Ядро не подключено.",
+    "translation": "Core is not connected."
+  },
+  "rune.guide.advanced": {
+    "source": "Расширенное",
+    "translation": "Advanced"
+  },
+  "rune.guide.basic": {
+    "source": "Основное",
+    "translation": "Basic"
+  },
+  "rune.guide.close": {
+    "source": "Пропустить",
+    "translation": "Skip"
+  },
+  "rune.guide.finish": {
+    "source": "Завершить",
+    "translation": "Finish"
+  },
+  "rune.guide.full": {
+    "source": "Полное",
+    "translation": "Full"
+  },
+  "rune.guide.next": {
+    "source": "Далее",
+    "translation": "Next"
+  },
+  "rune.guide.prev": {
+    "source": "Назад",
+    "translation": "Back"
+  },
+  "rune.guide.title": {
+    "source": "Руководство",
+    "translation": "Guide"
+  },
+  "rune.home.all": {
+    "source": "Все",
+    "translation": "All"
+  },
+  "rune.home.all-releases": {
+    "source": "Все релизы",
+    "translation": "All releases"
+  },
+  "rune.home.badge": {
+    "source": "ЛАУНЧЕР · RUST",
+    "translation": "LAUNCHER · RUST"
+  },
+  "rune.home.busy": {
+    "source": "Выполняется команда лаунчера…",
+    "translation": "Running launcher command…"
+  },
+  "rune.home.external": {
+    "source": "Игра запущена вне лаунчера.",
+    "translation": "The game is running outside the launcher."
+  },
+  "rune.home.launch-settings": {
+    "source": "Настройки запуска",
+    "translation": "Launch settings"
+  },
+  "rune.home.launcher-hint": {
+    "source": "Управление игровым клиентом и обновлениями",
+    "translation": "Manage the game client and updates"
+  },
+  "rune.home.more": {
+    "source": "Дополнительно",
+    "translation": "More options"
+  },
+  "rune.home.not-installed": {
+    "source": "Не установлен",
+    "translation": "Not installed"
+  },
+  "rune.home.play": {
+    "source": "Играть",
+    "translation": "Play"
+  },
+  "rune.home.releases": {
+    "source": "ПОСЛЕДНИЕ РЕЛИЗЫ",
+    "translation": "LATEST RELEASES"
+  },
+  "rune.home.stop": {
+    "source": "Остановить",
+    "translation": "Stop"
+  },
+  "rune.home.subtitle": {
+    "source": "Погрузись в MiSide по-новому с NeuroMita.",
+    "translation": "Experience MiSide in a new way with NeuroMita."
+  },
+  "rune.home.welcome": {
+    "source": "Добро пожаловать!",
+    "translation": "Welcome!"
+  },
+  "rune.hub.empty": {
+    "source": "Каталог не содержит доступных пакетов.",
+    "translation": "No available packages in the catalog."
+  },
+  "rune.hub.ready": {
+    "source": "Модель готова",
+    "translation": "Model ready"
+  },
+  "rune.hub.remaining": {
+    "source": "Установка и полная форма параметров будут перенесены следующим этапом.",
+    "translation": "Installation and the full settings form will be migrated next."
+  },
+  "rune.hub.subtitle": {
+    "source": "Текущий каталог моделей и готовность установленных компонентов.",
+    "translation": "Current model catalog and installed component readiness."
+  },
+  "rune.hub.wait": {
+    "source": "Ожидание каталога Core…",
+    "translation": "Waiting for the Core catalog…"
+  },
+  "rune.hub.weights": {
+    "source": "Веса проверены",
+    "translation": "Weights verified"
+  },
+  "rune.hub.worker": {
+    "source": "Воркер установлен",
+    "translation": "Worker installed"
+  },
+  "rune.nav.hub": {
+    "source": "AI Hub",
+    "translation": "AI Hub"
+  },
+  "rune.nav.logs": {
+    "source": "Логи",
+    "translation": "Logs"
+  },
+  "rune.nav.releases": {
+    "source": "Релизы",
+    "translation": "Releases"
+  },
+  "rune.nav.sandbox": {
+    "source": "Песочница",
+    "translation": "Sandbox"
+  },
+  "rune.onboarding.accept": {
+    "source": "Принимаю",
+    "translation": "Accept"
+  },
+  "rune.onboarding.eula": {
+    "source": "Лицензионное соглашение",
+    "translation": "License agreement"
+  },
+  "rune.onboarding.required": {
+    "source": "Для запуска Core требуется принятие соглашения.",
+    "translation": "The license agreement must be accepted before Core starts."
+  },
+  "rune.page.pending": {
+    "source": "Страница ещё не перенесена",
+    "translation": "Page not yet migrated"
+  },
+  "rune.page.pending-detail": {
+    "source": "Перенос интерфейса выполняется поэтапно. Данные Core сохранены.",
+    "translation": "The interface is being migrated in stages. Core data is preserved."
+  },
+  "rune.preview.label": {
+    "source": "Демо",
+    "translation": "Preview"
+  },
+  "rune.preview.no-action": {
+    "source": "Демонстрационный режим: команда не отправлена.",
+    "translation": "Preview mode: no command was sent."
+  },
+  "rune.refresh": {
+    "source": "Обновить",
+    "translation": "Refresh"
+  },
+  "rune.releases.empty": {
+    "source": "Нет загруженных релизов",
+    "translation": "No releases loaded"
+  },
+  "rune.releases.failed": {
+    "source": "Не удалось загрузить релизы",
+    "translation": "Failed to load releases"
+  },
+  "rune.releases.loading": {
+    "source": "Загрузка релизов…",
+    "translation": "Loading releases…"
+  },
+  "rune.releases.open": {
+    "source": "Открыть релиз",
+    "translation": "Open release"
+  },
+  "rune.releases.subtitle": {
+    "source": "Официальные релизы NeuroMita.",
+    "translation": "Official NeuroMita releases."
+  },
+  "rune.settings.auto-save": {
+    "source": "Изменения сохраняются в Core автоматически.",
+    "translation": "Changes are saved automatically by Core."
+  },
+  "rune.settings.chat-voice": {
+    "source": "Озвучивать в чате",
+    "translation": "Speak in chat"
+  },
+  "rune.settings.language": {
+    "source": "Язык интерфейса",
+    "translation": "Interface language"
+  },
+  "rune.settings.language-hint": {
+    "source": "Изменения применяются сразу, без перезапуска приложения.",
+    "translation": "Changes apply immediately, without restarting the application."
+  },
+  "rune.settings.off": {
+    "source": "Выключено",
+    "translation": "Disabled"
+  },
+  "rune.settings.on": {
+    "source": "Включено",
+    "translation": "Enabled"
+  },
+  "rune.settings.remaining": {
+    "source": "Остальные разделы настроек ещё не перенесены.",
+    "translation": "The remaining settings sections are not yet migrated."
+  },
+  "rune.settings.saving": {
+    "source": "Сохранение настроек…",
+    "translation": "Saving settings…"
+  },
+  "rune.settings.speech": {
+    "source": "Речь",
+    "translation": "Speech"
+  },
+  "rune.settings.subtitle": {
+    "source": "Общие настройки приложения и язык интерфейса.",
+    "translation": "General application and interface language settings."
+  },
+  "rune.settings.tts": {
+    "source": "Использовать озвучку",
+    "translation": "Use voice synthesis"
+  },
+  "rune.sidebar.app": {
+    "source": "ПРИЛОЖЕНИЕ",
+    "translation": "APPLICATION"
+  },
+  "rune.sidebar.community": {
+    "source": "СООБЩЕСТВО",
+    "translation": "COMMUNITY"
+  },
+  "rune.sidebar.launcher": {
+    "source": "Лаунчер",
+    "translation": "Launcher"
+  },
+  "rune.sidebar.resources": {
+    "source": "РЕСУРСЫ",
+    "translation": "RESOURCES"
   }
 }

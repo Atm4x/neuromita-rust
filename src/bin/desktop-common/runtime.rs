@@ -440,7 +440,7 @@ pub enum Update {
     Selection(ChatSelection),
     ConversationError(ChatOrigin, String),
     Connections(std::sync::Arc<neuromita::server::ServerSnapshot>),
-    Administration(Box<super::settings::AdministrationSnapshot>),
+    Administration(Box<super::administration::AdministrationSnapshot>),
     CharacterDebug {
         character: CharacterId,
         fields: Vec<neuromita::presentation::CharacterDebugField>,
@@ -449,6 +449,7 @@ pub enum Update {
     PresetCreated(PresetId, PresetRecord),
     AdminSaved,
     InterfaceLanguage(neuromita::settings::Language),
+    InterfaceLanguageError(String),
     Chess(Result<Option<Box<neuromita::games::chess::ChessProjection>>, String>),
     GuidePersisted {
         request_id: u64,
@@ -681,7 +682,7 @@ async fn publish_native(native: &NativeHubApi, publish: &impl Fn(Update)) {
     }
 }
 
-pub(super) fn native_backend(value: &str) -> Option<NativeBackend> {
+pub(crate) fn native_backend(value: &str) -> Option<NativeBackend> {
     match value {
         "cpu" => Some(NativeBackend::Cpu),
         "cuda" => Some(NativeBackend::Cuda),
@@ -828,7 +829,7 @@ async fn observe(
                         publish(Update::McpConfiguration(mcp_configuration.clone()));
                     }
                     publish(Update::Administration(Box::new(
-                        super::settings::AdministrationSnapshot {
+                        super::administration::AdministrationSnapshot {
                             settings,
                             presets: administration.presets.snapshot(),
                             prompt_sets: administration.prompt_folder.inventory().sets,
@@ -900,13 +901,13 @@ async fn observe(
             command = receive.recv() => match command {
                 Some(command @ Command::SaveCharacterProfile(character, ..)) |
                 Some(command @ Command::RetryCharacterProfileSave(character)) => {
-                    match super::settings::execute(administration, command) {
+                    match super::administration::execute(administration, command) {
                         Ok(()) => publish(Update::AdminSaved),
                         Err(error) => publish(Update::CharacterProfileError(character, error)),
                     }
                 },
                 Some(command @ Command::UpdatePreset(id, _)) => {
-                    match super::settings::execute(administration, command) {
+                    match super::administration::execute(administration, command) {
                         Ok(()) => publish(Update::PresetSaved(id)),
                         Err(error) => publish(Update::AdminError(error)),
                     }
@@ -929,7 +930,7 @@ async fn observe(
                     let result = administration.settings.interface.save_language(language.clone()).await;
                     match result {
                         Ok(()) => publish(Update::InterfaceLanguage(language)),
-                        Err(error) => publish(Update::AdminError(error.to_string())),
+                        Err(error) => publish(Update::InterfaceLanguageError(error.to_string())),
                     }
                 },
                 Some(Command::Chess(action)) => {
@@ -950,7 +951,7 @@ async fn observe(
                     }
                 },
                 Some(command @ (Command::DeletePreset(_) | Command::MovePreset(..) | Command::ActivePreset(_) | Command::AssignPreset(..) | Command::AssignAllPresets(..) | Command::SelectPromptSet(..) | Command::VoiceInLauncher(_) | Command::VoiceInGame(_) | Command::VoiceName(_) | Command::SectionVisibility(..) | Command::HidePrivate(_) | Command::StructuredDisplay(_) | Command::SetToolOption(..) | Command::SetToolDepth(_) | Command::SetMemoryDedupEnabled(_) | Command::SetMemoryDedupThreshold(_) | Command::SaveAsr(..) | Command::SaveCharacterVoice(..))) => {
-                    match super::settings::execute(administration, command) {
+                    match super::administration::execute(administration, command) {
                         Ok(()) => publish(Update::AdminSaved),
                         Err(error) => publish(Update::AdminError(error)),
                     }
@@ -1022,7 +1023,7 @@ async fn observe(
                     }
                 },
                 Some(Command::SaveTts(value)) => {
-                    match super::settings::execute(administration, Command::SaveTts(value)) {
+                    match super::administration::execute(administration, Command::SaveTts(value)) {
                         Ok(()) => {
                             if let Err(error) = telegram_admin.refresh_voice().await {
                                 publish(Update::AdminError(error));

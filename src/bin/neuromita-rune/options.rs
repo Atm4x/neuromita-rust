@@ -1,0 +1,136 @@
+use super::state::Page;
+use crate::desktop_common::launcher_config::load_config;
+use neuromita::{
+    localization::{FallbackPolicy, LocaleId, Localizer},
+    portable::PortableDataRoot,
+    settings::{JsonSettingsRepository, SettingsRepository},
+};
+use std::{error::Error, path::PathBuf};
+
+pub struct Options {
+    pub preview: bool,
+    pub data: Option<PortableDataRoot>,
+    pub locale: LocaleId,
+    pub catalog: Localizer,
+    pub initial_page: Page,
+    pub launcher: Option<neuromita::launcher::LauncherConfig>,
+    pub model: Option<String>,
+    pub rune_args: Vec<String>,
+    pub explicit_language: bool,
+}
+
+impl Options {
+    pub fn parse(arguments: Vec<String>) -> Result<Self, Box<dyn Error>> {
+        let mut args = arguments.into_iter();
+        let (
+            mut preview,
+            mut locale,
+            mut data,
+            mut translations,
+            mut unity,
+            mut launcher,
+            mut model,
+        ) = (false, None, None, None, None, None, None);
+        let mut initial_page = Page::Home;
+        let mut rune_args = Vec::new();
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--ui-preview" => preview = true,
+                "--sandbox" => initial_page = Page::Sandbox,
+                "--language" => {
+                    locale = Some(LocaleId::new(
+                        &args.next().ok_or("--language requires a locale")?,
+                    )?)
+                }
+                "--data-dir" => {
+                    data = Some(PathBuf::from(
+                        args.next().ok_or("--data-dir requires a directory")?,
+                    ))
+                }
+                "--translations-dir" => {
+                    translations = Some(PathBuf::from(
+                        args.next()
+                            .ok_or("--translations-dir requires a directory")?,
+                    ))
+                }
+                "--unity-dir" => {
+                    unity = Some(PathBuf::from(
+                        args.next().ok_or("--unity-dir requires a directory")?,
+                    ))
+                }
+                "--launcher-config" => {
+                    launcher = Some(PathBuf::from(
+                        args.next().ok_or("--launcher-config requires a path")?,
+                    ))
+                }
+                "--model" => model = Some(args.next().ok_or("--model requires an identifier")?),
+                "--voice-preview" | "--asr-preview" => {
+                    return Err(
+                        "The legacy speech preview is not migrated; use the explicit Slint build"
+                            .into(),
+                    );
+                }
+                // Rune owns its tooling arguments, but only in the explicitly isolated mode.
+                "--snap" | "--tree" | "--script" | "--size" | "--scale" | "--scene" | "--at"
+                | "--video" | "--trace" | "--fps" | "--duration" | "--frames" | "--out"
+                | "--theme" => {
+                    rune_args.push(arg.clone());
+                    rune_args.push(
+                        args.next()
+                            .ok_or_else(|| format!("{arg} requires a value"))?,
+                    );
+                }
+                "--settle" | "--list-scenes" | "--pointer" => rune_args.push(arg),
+                _ => return Err(format!("Unknown desktop argument: {arg}").into()),
+            }
+        }
+        if !rune_args.is_empty() && !preview {
+            return Err(
+                "Rune tooling requires --ui-preview (no profile or workers are touched)".into(),
+            );
+        }
+        let mut catalog = Localizer::bundled(FallbackPolicy::EnglishThenSource)?;
+        if let Some(directory) = translations {
+            catalog.reload_directory(&directory)?;
+        }
+        let explicit_language = locale.is_some();
+        let (root, launcher) = if preview {
+            (None, None)
+        } else {
+            let root = PortableDataRoot::resolve(data.as_deref())?;
+            root.ensure_writable()?;
+            if locale.is_none() {
+                let file = root.path().join("settings.json");
+                if file.try_exists()? {
+                    locale = Some(
+                        JsonSettingsRepository::new(file)
+                            .load()?
+                            .settings
+                            .interface
+                            .language
+                            .locale(),
+                    );
+                }
+            }
+            (
+                Some(root),
+                Some(load_config(unity.as_deref(), launcher.as_deref())?),
+            )
+        };
+        let locale = locale.unwrap_or_else(LocaleId::russian);
+        if !catalog.contains_locale(&locale) {
+            return Err(format!("Unknown locale: {locale}").into());
+        }
+        Ok(Self {
+            preview,
+            data: root,
+            locale,
+            catalog,
+            initial_page,
+            launcher,
+            model,
+            rune_args,
+            explicit_language,
+        })
+    }
+}

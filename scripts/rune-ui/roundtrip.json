@@ -1,0 +1,5 @@
+[
+  {"t":0.1,"type":"tap","key":"nav-about"},
+  {"t":0.5,"type":"tap","key":"nav-home"},
+  {"t":0.9,"type":"tap","key":"play"}
+]

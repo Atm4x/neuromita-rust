@@ -28,8 +28,8 @@ name = "q2_onboarding_acceptance"
 required-features = ["gui"]
 
 [features]
-default = ["sqlite-system", "gui", "mcp"]
-rune-ui = ["dep:rune", "dep:rune-kit", "slint-fontique?/fontconfig-dlopen"]
+default = ["sqlite-system", "rune-ui", "mcp"]
+rune-ui = ["dep:rune", "dep:rune-kit", "dep:rune-core", "slint-fontique?/fontconfig-dlopen", "mcp"]
 sqlite-system = ["dep:rusqlite"]
 gui = ["dep:slint", "dep:slint-build", "dep:slint-fontique", "mcp"]
 mcp = ["dep:rmcp", "dep:hyper", "dep:hyper-util", "dep:tower-service", "dep:http-body-util", "dep:bytes"]
@@ -66,6 +66,7 @@ earshot = "1.2.2"
 cpal = "0.17"
 
 rune = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91", optional = true, features = ["tooling", "native-file-dialog"] }
+rune-core = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91", optional = true }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "45e2375524e64ba4b45ea3f1800056c8a6774f91", optional = true }
 
 [build-dependencies]

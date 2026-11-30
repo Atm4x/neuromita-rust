@@ -1,0 +1,553 @@
+use super::{assets::Assets, options::Options, strings};
+use crate::desktop_common::runtime::{ChatOrigin, Command, DesktopRuntime, Update};
+use neuromita::{
+    ai_runtime::{native_worker_package::IndexedCatalog, runtime_status::RuntimeSnapshot},
+    launcher::{LauncherCommand, LauncherController, LauncherUpdate, OwnedProcessState},
+    localization::{FallbackPolicy, LocaleId, LocalizedText, Localizer},
+    onboarding::{self, GuideChange, StartupState},
+    presentation::{ChatSelection, ConversationSnapshot, ReleasesSnapshot, SpeechDraftSnapshot},
+    settings::{Language, SettingsSnapshot},
+};
+use rune::{AppHandle, TextEdit};
+use std::sync::Arc;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Page {
+    Home,
+    Settings,
+    Sandbox,
+    AiHub,
+    Releases,
+    Gallery,
+    Wiki,
+    Logs,
+    About,
+}
+impl Page {
+    pub const ALL: [Self; 9] = [
+        Self::Home,
+        Self::Settings,
+        Self::Sandbox,
+        Self::AiHub,
+        Self::Releases,
+        Self::Gallery,
+        Self::Wiki,
+        Self::Logs,
+        Self::About,
+    ];
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Home => "home",
+            Self::Settings => "settings",
+            Self::Sandbox => "sandbox",
+            Self::AiHub => "hub",
+            Self::Releases => "releases",
+            Self::Gallery => "gallery",
+            Self::Wiki => "wiki",
+            Self::Logs => "logs",
+            Self::About => "about",
+        }
+    }
+    pub fn icon(self) -> &'static str {
+        if self == Self::About {
+            "wiki"
+        } else {
+            self.key()
+        }
+    }
+    pub fn title(self) -> LocalizedText {
+        match self {
+            Self::Home => strings::page_home_title(),
+            Self::Settings => strings::page_settings_title(),
+            Self::Sandbox => strings::page_sandbox_title(),
+            Self::AiHub => strings::page_ai_hub_title(),
+            Self::Releases => strings::page_releases_title(),
+            Self::Gallery => strings::page_gallery_title(),
+            Self::Wiki => strings::page_wiki_title(),
+            Self::Logs => strings::page_logs_title(),
+            Self::About => strings::page_about_title(),
+        }
+    }
+    pub fn nav_title(self) -> LocalizedText {
+        match self {
+            Self::Sandbox => strings::nav_sandbox(),
+            Self::AiHub => strings::nav_hub(),
+            Self::Releases => strings::nav_releases(),
+            Self::Logs => strings::nav_logs(),
+            _ => self.title(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub enum Connection {
+    #[default]
+    Connecting,
+    Connected(String),
+    Stopped,
+    Failed(String),
+}
+
+/// The UI only owns projections and input state; the owners remain in DesktopRuntime and LauncherController.
+pub struct State {
+    pub page: Page,
+    pub assets: Assets,
+    pub menu: bool,
+    pub preview: bool,
+    pub locale: LocaleId,
+    pub catalog: Localizer,
+    pub pending_language: Option<LocaleId>,
+    pub launcher: Option<LauncherUpdate>,
+    pub connection: Connection,
+    pub releases: Arc<ReleasesSnapshot>,
+    pub settings: Option<Arc<SettingsSnapshot>>,
+    pub inventory: Option<Box<IndexedCatalog>>,
+    pub runtime_status: RuntimeSnapshot,
+    pub selection: Option<ChatSelection>,
+    pub conversation: Option<Box<ConversationSnapshot>>,
+    pub draft: TextEdit,
+    pub notice: Option<LocalizedText>,
+    pub error: Option<String>,
+    pub onboarding: StartupState,
+    pub guide_pending: bool,
+    guide_request: u64,
+    explicit_language: bool,
+    config: Option<LiveConfig>,
+    handle: Option<AppHandle<State>>,
+    runtime: Option<DesktopRuntime>,
+    launcher_owner: Option<LauncherController>,
+}
+struct LiveConfig {
+    data: std::path::PathBuf,
+    launcher: neuromita::launcher::LauncherConfig,
+    model: Option<String>,
+}
+
+// Reduce high-frequency Core updates before scheduling Rune work. No Slint types or second Core.
+pub enum UiUpdate {
+    Connecting,
+    Connected(String),
+    Stopped,
+    Failed(String),
+    Settings(Arc<SettingsSnapshot>),
+    Language(Language),
+    Releases(Arc<ReleasesSnapshot>),
+    Error(String),
+    LanguageError(String),
+    Inventory(Box<IndexedCatalog>),
+    RuntimeStatus(RuntimeSnapshot),
+    Selection(ChatSelection),
+    Conversation(ChatOrigin, Box<ConversationSnapshot>),
+    Draft(SpeechDraftSnapshot),
+    Sent(ChatOrigin, String),
+    ChatError(ChatOrigin, String),
+    GuideSaved(u64, GuideChange),
+    GuideError(u64, String),
+}
+impl UiUpdate {
+    fn project(update: Update) -> Option<Self> {
+        Some(match update {
+            Update::Connecting => Self::Connecting,
+            Update::Connected(addr) => Self::Connected(addr),
+            Update::Stopped => Self::Stopped,
+            Update::Error(error) => Self::Failed(error),
+            Update::Administration(v) => Self::Settings(v.settings),
+            Update::InterfaceLanguage(v) => Self::Language(v),
+            Update::InterfaceLanguageError(e) => Self::LanguageError(e),
+            Update::Releases(v) => Self::Releases(v),
+            Update::AdminError(e) | Update::ReleaseError(e) | Update::NativeError(e) => {
+                Self::Error(e)
+            }
+            Update::IndexedCatalog(v) => Self::Inventory(v),
+            Update::RuntimeStatus(v) => Self::RuntimeStatus(v),
+            Update::Selection(v) => Self::Selection(v),
+            Update::Snapshot(o, v) => Self::Conversation(o, v),
+            Update::SpeechDraft(v) => Self::Draft(v),
+            Update::Sent(o, v) => Self::Sent(o, v),
+            Update::ChatError(o, e) | Update::ConversationError(o, e) => Self::ChatError(o, e),
+            Update::GuidePersisted { request_id, change } => Self::GuideSaved(request_id, change),
+            Update::GuideFailed { request_id, error }
+            | Update::GuideRejected { request_id, error } => Self::GuideError(request_id, error),
+            _ => return None,
+        })
+    }
+}
+impl State {
+    /// Placeholder initializer is never used by the host; App::init injects the actual profile.
+    pub fn fixture() -> Self {
+        Self::base(
+            Assets::load(),
+            Localizer::bundled(FallbackPolicy::EnglishThenSource).expect("bundled localization"),
+            LocaleId::russian(),
+            Page::Home,
+            true,
+            StartupState {
+                requires_consent: false,
+                requires_guide: false,
+                guide_level: Default::default(),
+                guide_page: 0,
+            },
+        )
+    }
+    fn base(
+        assets: Assets,
+        catalog: Localizer,
+        locale: LocaleId,
+        page: Page,
+        preview: bool,
+        onboarding: StartupState,
+    ) -> Self {
+        Self {
+            page,
+            assets,
+            menu: false,
+            preview,
+            locale,
+            catalog,
+            pending_language: None,
+            launcher: None,
+            connection: Connection::Connecting,
+            releases: Arc::default(),
+            settings: None,
+            inventory: None,
+            runtime_status: RuntimeSnapshot::default(),
+            selection: None,
+            conversation: None,
+            draft: TextEdit::new(""),
+            notice: None,
+            error: None,
+            onboarding,
+            guide_pending: false,
+            guide_request: 0,
+            explicit_language: false,
+            config: None,
+            handle: None,
+            runtime: None,
+            launcher_owner: None,
+        }
+    }
+    pub fn from_options(
+        options: Options,
+        onboarding: StartupState,
+        handle: AppHandle<Self>,
+    ) -> Self {
+        let mut state = Self::base(
+            Assets::load(),
+            options.catalog,
+            options.locale,
+            options.initial_page,
+            options.preview,
+            onboarding,
+        );
+        state.explicit_language = options.explicit_language;
+        if let (Some(root), Some(launcher)) = (options.data, options.launcher) {
+            state.config = Some(LiveConfig {
+                data: root.path().to_owned(),
+                launcher,
+                model: options.model,
+            });
+        }
+        state.handle = Some(handle);
+        if state.preview {
+            state.launcher = Some(LauncherUpdate {
+                state: OwnedProcessState::Idle,
+                installed: true,
+                installed_version: Some("v2026.10.15 · demo".into()),
+                external_running: false,
+                error: None,
+                busy: false,
+            });
+            state.releases = Arc::new(ReleasesSnapshot {
+                closed: false,
+                state: neuromita::presentation::ReleaseLoadState::Ready,
+                records: ["2026.11.01", "2026.10.22", "2026.10.15"]
+                    .into_iter()
+                    .map(|v| neuromita::releases::ReleaseRecord {
+                        id: v.into(),
+                        title: format!("NeuroMita v{v}"),
+                        date: v.replace(".", "-"),
+                        summary: "Preview data".into(),
+                        details: String::new(),
+                        url: "https://github.com/Atm4x/NeuroMita/releases".into(),
+                        prerelease: false,
+                    })
+                    .collect::<Vec<_>>()
+                    .into(),
+            });
+        }
+        if !state.onboarding.requires_consent && !state.preview {
+            state.start_services();
+        }
+        state
+    }
+    fn start_services(&mut self) {
+        if self.runtime.is_some() || self.preview || self.onboarding.requires_consent {
+            return;
+        }
+        let (Some(config), Some(handle)) = (&self.config, &self.handle) else {
+            return;
+        };
+        let h = handle.clone();
+        match DesktopRuntime::spawn(config.data.clone(), config.model.clone(), move |event| {
+            if let Some(event) = UiUpdate::project(event) {
+                h.update_if(move |s, _| s.apply(event));
+            }
+        }) {
+            Ok(owner) => self.runtime = Some(owner),
+            Err(e) => self.connection = Connection::Failed(e.to_string()),
+        }
+        let h = handle.clone();
+        match LauncherController::start(config.launcher.clone(), move |event| {
+            h.update(move |s, _| s.launcher = Some(event))
+        }) {
+            Ok(owner) => self.launcher_owner = Some(owner),
+            Err(e) => self.error = Some(e.to_string()),
+        }
+    }
+    pub fn t(&self, text: LocalizedText) -> String {
+        self.catalog
+            .resolve(&self.locale, &text)
+            .unwrap_or_else(|e| {
+                tracing::warn!(id=text.id(),error=%e,"Rune localization fallback");
+                text.source().to_owned()
+            })
+    }
+    pub fn navigate(&mut self, page: Page) {
+        self.page = page;
+        self.menu = false;
+    }
+    pub fn dispatch(&mut self, command: Command) -> bool {
+        self.error = None;
+        match self
+            .runtime
+            .as_ref()
+            .map(|owner| owner.commands.try_send(command))
+        {
+            Some(Ok(())) => true,
+            Some(Err(e)) => {
+                self.error = Some(e.to_string());
+                false
+            }
+            None => {
+                self.error = Some(self.t(strings::core_unavailable()));
+                false
+            }
+        }
+    }
+    pub fn change_language(&mut self, locale: LocaleId) {
+        if self.locale == locale
+            || self.pending_language.is_some()
+            || !self.catalog.contains_locale(&locale)
+        {
+            return;
+        }
+        if self.preview || self.onboarding.requires_consent {
+            self.locale = locale;
+            return;
+        }
+        if self.dispatch(Command::SetInterfaceLanguage(Language::from_locale(
+            locale.clone(),
+        ))) {
+            self.pending_language = Some(locale);
+        }
+    }
+    pub fn accept_consent(&mut self) {
+        let Some(config) = &self.config else {
+            return;
+        };
+        let code = if self.locale.as_str() == "ru" {
+            "ru"
+        } else {
+            "en"
+        };
+        match onboarding::accept(&config.data, code) {
+            Ok(()) => match onboarding::startup_state(&config.data) {
+                Ok(v) => {
+                    self.onboarding = v;
+                    self.start_services();
+                }
+                Err(e) => self.error = Some(e.to_string()),
+            },
+            Err(e) => self.error = Some(e.to_string()),
+        }
+    }
+    pub fn guide_change(&mut self, change: GuideChange) {
+        if self.guide_pending {
+            return;
+        }
+        self.guide_request = self.guide_request.wrapping_add(1);
+        if self.dispatch(Command::ChangeGuide {
+            request_id: self.guide_request,
+            change,
+        }) {
+            self.guide_pending = true;
+        }
+    }
+    pub fn play_enabled(&self) -> bool {
+        self.preview
+            || self.launcher.as_ref().is_some_and(|l| {
+                !l.busy
+                    && !l.external_running
+                    && (l.installed || matches!(l.state, OwnedProcessState::Running { .. }))
+            })
+    }
+    pub fn running(&self) -> bool {
+        self.launcher
+            .as_ref()
+            .is_some_and(|l| matches!(l.state, OwnedProcessState::Running { .. }))
+    }
+    pub fn launcher_command(&mut self, command: LauncherCommand) {
+        self.menu = false;
+        if self.preview {
+            self.notice = Some(strings::preview_no_action());
+            return;
+        }
+        if let Some(owner) = &self.launcher_owner {
+            if let Err(e) = owner.submit(command) {
+                self.error = Some(e);
+            } else {
+                self.notice = Some(strings::launcher_game_queued());
+            }
+        }
+    }
+    pub fn origin(&self) -> Option<ChatOrigin> {
+        self.selection.map(|s| ChatOrigin {
+            character: s.character,
+            selection_revision: s.revision,
+        })
+    }
+    fn accepts(&self, o: ChatOrigin) -> bool {
+        self.origin() == Some(o)
+    }
+    pub fn send_draft(&mut self) {
+        if let Some(o) = self.origin() {
+            let text = self.draft.text.clone();
+            if !text.trim().is_empty() {
+                self.dispatch(Command::Send(o, text));
+            }
+        }
+    }
+    pub fn draft_changed(&mut self) {
+        if let Some(o) = self.origin() {
+            self.dispatch(Command::DraftChanged(o, self.draft.text.clone()));
+        }
+    }
+    fn apply(&mut self, update: UiUpdate) -> bool {
+        match update {
+            UiUpdate::Connecting => self.connection = Connection::Connecting,
+            UiUpdate::Connected(addr) => self.connection = Connection::Connected(addr),
+            UiUpdate::Stopped => {
+                if !matches!(self.connection, Connection::Failed(_)) {
+                    self.connection = Connection::Stopped;
+                }
+            }
+            UiUpdate::Failed(e) => self.connection = Connection::Failed(e),
+            UiUpdate::Error(e) => self.error = Some(e),
+            UiUpdate::LanguageError(e) => {
+                self.error = Some(e);
+                self.pending_language = None;
+            }
+            UiUpdate::Language(v) => {
+                self.locale = v.locale();
+                self.explicit_language = false;
+                self.pending_language = None;
+            }
+            UiUpdate::Settings(v) => {
+                if !self.explicit_language && self.pending_language.is_none() {
+                    let locale = v.values.interface.language.locale();
+                    if self.catalog.contains_locale(&locale) {
+                        self.locale = locale;
+                    }
+                }
+                if self.settings.as_ref().is_some_and(|s| {
+                    s.revision == v.revision
+                        && s.persisted_revision == v.persisted_revision
+                        && s.closed == v.closed
+                        && s.persistence == v.persistence
+                }) {
+                    return false;
+                }
+                self.settings = Some(v);
+            }
+            UiUpdate::Releases(v) => {
+                if Arc::ptr_eq(&self.releases, &v) {
+                    return false;
+                }
+                self.releases = v;
+            }
+            UiUpdate::Inventory(v) => self.inventory = Some(v),
+            UiUpdate::RuntimeStatus(v) => {
+                if v == self.runtime_status {
+                    return false;
+                }
+                self.runtime_status = v;
+            }
+            UiUpdate::Selection(v) => {
+                if self.selection == Some(v) {
+                    return false;
+                }
+                self.selection = Some(v);
+                self.conversation = None;
+                self.draft.replace_text("");
+            }
+            UiUpdate::Conversation(o, v) => {
+                if !self.accepts(o) {
+                    return false;
+                }
+                self.conversation = Some(v);
+            }
+            UiUpdate::Draft(v) => {
+                if Some(v.selection) != self.selection || v.draft == self.draft.text {
+                    return false;
+                }
+                self.draft.replace_text(v.draft);
+            }
+            UiUpdate::Sent(o, v) => {
+                if !self.accepts(o) || self.draft.text != v {
+                    return false;
+                }
+                self.draft.replace_text("");
+            }
+            UiUpdate::ChatError(o, e) => {
+                if !self.accepts(o) {
+                    return false;
+                }
+                self.error = Some(e);
+            }
+            UiUpdate::GuideSaved(id, change) => {
+                if id != self.guide_request {
+                    return false;
+                }
+                self.guide_pending = false;
+                match change {
+                    GuideChange::Page(p) => self.onboarding.guide_page = p,
+                    GuideChange::Level(l) => {
+                        self.onboarding.guide_level = l;
+                        self.onboarding.guide_page = 0;
+                    }
+                    GuideChange::Complete => self.onboarding.requires_guide = false,
+                    GuideChange::MarkIncomplete => self.onboarding.requires_guide = true,
+                    GuideChange::Language(l) => self.locale = l.locale(),
+                }
+            }
+            UiUpdate::GuideError(id, e) => {
+                if id != self.guide_request {
+                    return false;
+                }
+                self.guide_pending = false;
+                self.error = Some(e);
+            }
+        }
+        true
+    }
+}
+impl Drop for State {
+    fn drop(&mut self) {
+        if let Some(mut owner) = self.launcher_owner.take() {
+            if let Err(e) = owner.shutdown() {
+                tracing::warn!(error=%e,"launcher shutdown failed");
+            }
+        }
+        drop(self.runtime.take());
+    }
+}

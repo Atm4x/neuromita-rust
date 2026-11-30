@@ -1,0 +1,97 @@
+mod assets;
+mod components;
+mod options;
+mod pages;
+mod state;
+mod strings;
+mod theme;
+
+use neuromita::{
+    diagnostics::{Boundary, Outcome},
+    localization::LocaleId,
+    onboarding::{self, StartupState},
+};
+use rune::{App, AppSpec, Cx, El, el, row};
+use state::{Page, State};
+use theme::*;
+
+fn view(s: &State, _: &mut Cx<State>) -> El {
+    if s.onboarding.requires_consent {
+        return pages::onboarding::consent(s);
+    }
+    if s.onboarding.requires_guide {
+        return pages::onboarding::guide(s);
+    }
+    let page = match s.page {
+        Page::Home => pages::home::view(s),
+        Page::About => pages::about::view(s),
+        Page::Settings => pages::settings::view(s),
+        Page::Releases => pages::releases::view(s),
+        Page::Sandbox => pages::sandbox::view(s),
+        Page::AiHub => pages::hub::view(s),
+        other => pages::placeholder(s, other),
+    };
+    row()
+        .key("app-shell")
+        .w_full()
+        .h_full()
+        .fill(c(BACKGROUND))
+        .child(components::sidebar(s))
+        .child(el().w(1.0).h_full().fill(c(BORDER)))
+        .child(
+            el().key("page-host")
+                .grow(1.0)
+                .min_w(0.0)
+                .h_full()
+                .clip_rounded(0.0)
+                .child(page),
+        )
+}
+pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let options = options::Options::parse(std::env::args().skip(1).collect())?;
+    let logging = neuromita::diagnostics::init().map_err(std::io::Error::other)?;
+    if let Some(root) = &options.data {
+        logging.attach(root)?;
+    }
+    neuromita::diagnostics::boundary(Boundary::GuiStart, Outcome::Started);
+    let onboarding = match &options.data {
+        Some(root) => onboarding::startup_state(root.path())?,
+        None => StartupState {
+            requires_consent: false,
+            requires_guide: false,
+            guide_level: Default::default(),
+            guide_page: 0,
+        },
+    };
+    let mut spec = AppSpec::new("NeuroMita", (1440.0, 900.0), State::fixture, view);
+    spec.min_size = Some((1120.0, 680.0));
+    // Scenes are only enabled in explicit preview mode, never in the real profile.
+    if options.preview {
+        spec.scenes = &[
+            ("home", |s| s.navigate(Page::Home)),
+            ("about", |s| s.navigate(Page::About)),
+            ("settings", |s| s.navigate(Page::Settings)),
+            ("english", |s| s.change_language(LocaleId::english())),
+            ("sandbox", |s| s.navigate(Page::Sandbox)),
+            ("hub", |s| s.navigate(Page::AiHub)),
+            ("consent", |s| s.onboarding.requires_consent = true),
+            ("guide", |s| s.onboarding.requires_guide = true),
+        ];
+    }
+    let app = App::new(spec);
+    let handle = app.handle();
+    let args = options.rune_args.clone();
+    let result = app
+        .args(args)
+        .init(move || State::from_options(options, onboarding, handle))
+        .try_run();
+    neuromita::diagnostics::boundary(
+        Boundary::GuiFinish,
+        if result.is_ok() {
+            Outcome::Completed
+        } else {
+            Outcome::Failed
+        },
+    );
+    result.map_err(|e| std::io::Error::other(e).into())
+}

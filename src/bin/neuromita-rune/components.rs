@@ -1,0 +1,229 @@
+use super::strings;
+use super::{
+    state::{Connection, Page, State},
+    theme::*,
+};
+use rune::{Current, El, ScrollSpec, Spring, col, el, row};
+
+pub fn action(key: &str, caption: &str) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(caption)
+        .focusable(true)
+        .focus_ring(2.0, 2.0, c(ACCENT_HOVER))
+        .radius(10.0)
+        .center()
+        .gap(8.0)
+        .px(12.0)
+        .h(40.0)
+        .fill(c(CONTROL))
+        .border(1.0, c(BORDER))
+        .hover_fill(c(ACCENT_SOFT))
+        .press_scale(0.98)
+        .motion(Spring::new(0.24, 0.1))
+}
+pub fn button(key: &str, caption: String) -> El {
+    action(key, &caption).child(label(caption, 14.0, 600.0, TEXT))
+}
+pub fn primary(key: &str, caption: String) -> El {
+    button(key, caption)
+        .fill(c(ACCENT))
+        .border(1.0, c(ACCENT))
+        .hover_fill(c(ACCENT_HOVER))
+}
+pub fn header(s: &State, page: Page, subtitle: String) -> El {
+    col()
+        .gap(7.0)
+        .child(eyebrow("NEUROMITA"))
+        .child(label(s.t(page.title()), 32.0, 750.0, TEXT).wrap())
+        .child(body(subtitle).wrap())
+}
+fn nav_item(s: &State, page: Page) -> El {
+    let selected = s.page == page;
+    let title = s.t(page.nav_title());
+    let item = row()
+        .key(format!("nav-{}", page.key()))
+        .role("button")
+        .label(&title)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, c(ACCENT_HOVER))
+        .h(34.0)
+        .w_full()
+        .radius(10.0)
+        .items_center()
+        .gap(11.0)
+        .px(12.0)
+        .fill(c(if selected { ACCENT_SOFT } else { TRANSPARENT }))
+        .hover_fill(c(ACCENT_SOFT))
+        .press_scale(0.985)
+        .motion(Spring::new(0.22, 0.0))
+        .child(
+            el().key("selection-marker")
+                .pin(Some(0.0), Some(9.0), None, Some(9.0))
+                .w(3.0)
+                .radius(2.0)
+                .fill(c(if selected { ACCENT_HOVER } else { TRANSPARENT })),
+        )
+        .child(
+            s.assets
+                .icon(page.icon(), 16.0, if selected { ICON } else { SUBTLE }),
+        )
+        .child(
+            label(
+                title,
+                14.0,
+                if selected { 650.0 } else { 500.0 },
+                if selected { TEXT } else { MUTED },
+            )
+            .truncate(),
+        )
+        .on_press(move |s: &mut State| s.navigate(page));
+    if selected {
+        item.current(Current::Page)
+    } else {
+        item
+    }
+}
+pub fn sidebar(s: &State) -> El {
+    let mut nav = col().key("nav").w_full().gap(2.0);
+    for (i, page) in Page::ALL.into_iter().enumerate() {
+        if i == 0 {
+            nav = nav.child(eyebrow(s.t(strings::sidebar_app())).pl(12.0).pb(4.0));
+        }
+        if i == 4 {
+            nav = nav.child(
+                eyebrow(s.t(strings::sidebar_resources()))
+                    .pl(12.0)
+                    .pt(10.0)
+                    .pb(4.0),
+            );
+        }
+        nav = nav.child(nav_item(s, page));
+    }
+    let (status, color) = if s.preview {
+        (s.t(strings::preview_label()), MUTED)
+    } else {
+        match &s.connection {
+            Connection::Connecting => (s.t(strings::core_connecting()), MUTED),
+            Connection::Connected(_) => (s.t(strings::core_connected()), SUCCESS),
+            Connection::Stopped | Connection::Failed(_) => (s.t(strings::core_stopped()), DANGER),
+        }
+    };
+    col()
+        .key("sidebar")
+        .w(SIDEBAR_WIDTH)
+        .h_full()
+        .padding(15.0)
+        .gap(16.0)
+        .fill(c(SIDEBAR))
+        .child(
+            row()
+                .key("brand")
+                .items_center()
+                .gap(12.0)
+                .h(54.0)
+                .px(4.0)
+                .child(s.assets.logo(44.0))
+                .child(
+                    col()
+                        .gap(3.0)
+                        .child(label("NeuroMita", 17.0, 750.0, TEXT))
+                        .child(label(s.t(strings::sidebar_launcher()), 12.0, 450.0, MUTED)),
+                ),
+        )
+        .child(divider())
+        .child(
+            col()
+                .key("nav-scroll")
+                .grow(1.0)
+                .min_h(0.0)
+                .w_full()
+                .scroll(ScrollSpec::default())
+                .child(nav),
+        )
+        .child(
+            col()
+                .gap(8.0)
+                .child(eyebrow(s.t(strings::sidebar_community())))
+                .child(
+                    action("community-github", "GitHub")
+                        .justify_start()
+                        .child(s.assets.icon("github", 16.0, ICON))
+                        .child(label("GitHub", 13.0, 600.0, TEXT))
+                        .child(spacer())
+                        .child(s.assets.icon("external", 12.0, SUBTLE))
+                        .on_press_tx(|_: &mut State, tx| {
+                            let _ = tx.open_url("https://github.com/Atm4x/NeuroMita");
+                        }),
+                ),
+        )
+        .child(divider())
+        .child(
+            row()
+                .items_center()
+                .gap(7.0)
+                .child(el().size(6.0, 6.0).radius(3.0).fill(c(color)))
+                .child(label(status, 11.0, 550.0, color).truncate()),
+        )
+        .child(
+            row()
+                .key("sidebar-footer")
+                .items_center()
+                .gap(8.0)
+                .child(s.assets.icon("globe", 14.0, SUBTLE))
+                .child(
+                    action("language-shortcut", s.locale.as_str())
+                        .h(25.0)
+                        .px(7.0)
+                        .child(label(s.locale.as_str().to_uppercase(), 11.0, 650.0, MUTED))
+                        .on_press(|s: &mut State| s.navigate(Page::Settings)),
+                )
+                .child(spacer())
+                .child(label(
+                    format!("v{}", neuromita::version::VERSION),
+                    11.0,
+                    500.0,
+                    SUBTLE,
+                )),
+        )
+}
+pub fn language_options(s: &State) -> El {
+    col().key("language-options").gap(7.0).w_full().children(
+        s.catalog
+            .languages()
+            .into_iter()
+            .filter(|l| !s.onboarding.requires_consent || matches!(l.locale.as_str(), "ru" | "en"))
+            .map(|l| {
+                let selected = l.locale == s.locale;
+                let key = format!("locale-{}", l.locale.as_str());
+                action(&key, &l.name)
+                    .justify_start()
+                    .w_full()
+                    .disabled(s.pending_language.is_some())
+                    .fill(c(if selected { ACCENT_SOFT } else { CONTROL }))
+                    .border(1.0, c(if selected { ACCENT_BORDER } else { BORDER }))
+                    .child(label(l.name, 14.0, 600.0, TEXT))
+                    .child(spacer())
+                    .child(label(l.locale.as_str().to_uppercase(), 11.0, 500.0, MUTED))
+                    .child(if selected {
+                        s.assets.icon("check", 14.0, SUCCESS)
+                    } else {
+                        el().size(14.0, 14.0)
+                    })
+                    .on_press(move |s: &mut State| s.change_language(l.locale.clone()))
+            }),
+    )
+}
+pub fn error_panel(s: &State) -> Option<El> {
+    let error = s.error.as_ref().or_else(|| match &s.connection {
+        Connection::Failed(e) => Some(e),
+        _ => None,
+    });
+    error.map(|e| {
+        panel()
+            .padding(12.0)
+            .border(1.0, c(DANGER))
+            .child(label(e, 12.0, 500.0, TEXT).wrap())
+    })
+}

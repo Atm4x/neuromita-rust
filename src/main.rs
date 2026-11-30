@@ -1,8 +1,14 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod cli_tools;
-#[cfg(feature = "gui")]
+#[cfg(any(feature = "gui", feature = "rune-ui"))]
+#[path = "bin/desktop-common/mod.rs"]
+mod desktop_common;
+#[cfg(all(feature = "gui", not(feature = "rune-ui")))]
 #[path = "bin/neuromita-gui/main.rs"]
+mod desktop;
+#[cfg(feature = "rune-ui")]
+#[path = "bin/neuromita-rune/mod.rs"]
 mod desktop;
 mod documents_cli;
 mod documents_operator;
@@ -42,13 +48,18 @@ fn main() -> ExitCode {
         println!("NeuroMita {}", neuromita::version::VERSION);
         return ExitCode::SUCCESS;
     }
-    #[cfg(feature = "gui")]
+    #[cfg(any(feature = "gui", feature = "rune-ui"))]
     if !arguments.iter().any(|argument| argument == "--headless")
         && (arguments.is_empty()
             || arguments.first().is_some_and(|argument| {
                 matches!(
                     argument.as_str(),
                     "--data-dir"
+                        | "--ui-preview"
+                        | "--snap"
+                        | "--tree"
+                        | "--script"
+                        | "--translations-dir"
                         | "--language"
                         | "--sandbox"
                         | "--voice-preview"

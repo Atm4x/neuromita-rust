@@ -846,7 +846,7 @@ fn apply_with_catalog(
             }
         }
         Update::PresetCreated(id, record) => super::settings::created(window, id, &record),
-        Update::AdminError(error) => {
+        Update::AdminError(error) | Update::InterfaceLanguageError(error) => {
             window.global::<SettingsUi>().set_preset_pending_save(false);
             window
                 .global::<SettingsUi>()
