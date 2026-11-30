@@ -14,14 +14,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 3fa90294f9b8dfeb1fe5a80ba705178abd8482ed
+          ref: 57331971c7c6aae2a968125ba2711ec003e1401e
           fetch-depth: 0
           persist-credentials: false
       - name: Create and verify branch bundle
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = 3fa90294f9b8dfeb1fe5a80ba705178abd8482ed
+          test "$(git rev-parse HEAD)" = 57331971c7c6aae2a968125ba2711ec003e1401e
           test "$(git rev-parse --is-shallow-repository)" = false
           git update-ref refs/heads/codex/native-ai-hub-cutover-20261129 HEAD
           mkdir -p bridge-output
@@ -31,7 +31,7 @@ jobs:
           (cd bridge-output && sha256sum repository.bundle > repository.bundle.sha256)
       - uses: actions/upload-artifact@v4
         with:
-          name: git-bridge-native-ai-hub-3fa90294
+          name: git-bridge-native-ai-hub-57331971
           path: bridge-output/
           if-no-files-found: error
           retention-days: 3
