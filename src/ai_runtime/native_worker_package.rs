@@ -2074,8 +2074,11 @@ mod tests {
             errors: vec![],
         };
         let args = BTreeMap::new();
-        let f5 = |hardware| backend_view("f5-tts", NativeBackend::Trt, &args, hardware);
-        let fish = |hardware| backend_view("fish-speech-1.5", NativeBackend::Trt, &args, hardware);
+        let f5 =
+            |hardware: &SystemHardware| backend_view("f5-tts", NativeBackend::Trt, &args, hardware);
+        let fish = |hardware: &SystemHardware| {
+            backend_view("fish-speech-1.5", NativeBackend::Trt, &args, hardware)
+        };
         assert!(!f5(&hardware).hardware_available());
         assert_eq!(fish(&hardware).adapters[0].cuda_ordinal, Some(1));
         hardware.adapters[0] = adapter(0, 8, 6);
