@@ -298,7 +298,8 @@ fn debug(s: &State) -> El {
     let revision = s.settings.as_ref().map(|v|v.revision.to_string()).unwrap_or_else(||"—".into());
     let diagnostics = col().w_full().gap(8.0)
         .child(action("sandbox-debug-request",local(s,"Посмотреть последний запрос","View last request"),Some('\u{f188}'),s.sandbox_live(),State::sandbox_diagnostics))
-        .child(action("sandbox-debug-api",local(s,"Открыть API-настройки","Open API settings"),None,true,|s|settings(s,SettingsArea::Api)));
+        .child(action("sandbox-debug-api",local(s,"Открыть API-настройки","Open API settings"),None,true,|s|settings(s,SettingsArea::Api)))
+        .children(s.settings.as_ref().map(|v|super::super::settings::chat_visibility(s,&v.values,"sandbox-debug-system",false)));
     col().w_full().gap(16.0)
         .child(strip(local(s,"Контекст сессии","Session context"),'\u{f0ae}',"sandbox-debug-session",col().w_full().gap(6.0)
             .child(field(s,"Персонаж","Character",character)).child(field(s,"Промпты","Prompts",prompt_name(s))).child(field(s,"Модель","Model",model_name(s)))

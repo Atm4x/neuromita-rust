@@ -8,12 +8,12 @@ use crate::desktop_common::runtime::SeaBattleView;
 use std::collections::BTreeMap;
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq,Ord,PartialOrd)]
-pub(super) enum Number { ChatFont, Interval, Quality, ToolDepth, Dedup, Results, Content, Window }
+pub(super) enum Number { ChatFont, BubbleWidth, Interval, Quality, ToolDepth, Dedup, Results, Content, Window }
 impl Number {
-    const ALL:[Self;8]=[Self::ChatFont,Self::Interval,Self::Quality,Self::ToolDepth,Self::Dedup,Self::Results,Self::Content,Self::Window];
-    pub fn key(self)->&'static str { match self {Self::ChatFont=>"chat-font",Self::Interval=>"capture-interval",Self::Quality=>"capture-quality",Self::ToolDepth=>"tool-depth",Self::Dedup=>"dedup-threshold",Self::Results=>"rag-results",Self::Content=>"rag-chars",Self::Window=>"rag-window"} }
-    fn bounds(self)->(u32,u32,u32) {match self {Self::ChatFont=>(6,96,1),Self::Interval=>(100,5000,100),Self::Quality=>(1,100,1),Self::ToolDepth=>(1,5,1),Self::Dedup=>(500,1000,10),Self::Results=>(1,8,1),Self::Content=>(64,1200,16),Self::Window=>(1,64,1)}}
-    fn value(self,v:&AppSettings)->u32 {match self {Self::ChatFont=>v.interface.font_size.into(),Self::Interval=>v.capture.interval_ms,Self::Quality=>v.capture.jpeg_quality.into(),Self::ToolDepth=>v.tools.max_depth.into(),Self::Dedup=>v.memory.threshold_per_mille.into(),Self::Results=>v.history_generation.max_results.into(),Self::Content=>v.history_generation.max_content_chars.into(),Self::Window=>v.history_generation.active_messages.into()}}
+    const ALL:[Self;9]=[Self::ChatFont,Self::BubbleWidth,Self::Interval,Self::Quality,Self::ToolDepth,Self::Dedup,Self::Results,Self::Content,Self::Window];
+    pub fn key(self)->&'static str { match self {Self::ChatFont=>"chat-font",Self::BubbleWidth=>"chat-bubble-width",Self::Interval=>"capture-interval",Self::Quality=>"capture-quality",Self::ToolDepth=>"tool-depth",Self::Dedup=>"dedup-threshold",Self::Results=>"rag-results",Self::Content=>"rag-chars",Self::Window=>"rag-window"} }
+    fn bounds(self)->(u32,u32,u32) {match self {Self::ChatFont=>(6,96,1),Self::BubbleWidth=>(0,8192,50),Self::Interval=>(100,5000,100),Self::Quality=>(1,100,1),Self::ToolDepth=>(1,5,1),Self::Dedup=>(500,1000,10),Self::Results=>(1,8,1),Self::Content=>(64,1200,16),Self::Window=>(1,64,1)}}
+    fn value(self,v:&AppSettings)->u32 {match self {Self::ChatFont=>v.interface.font_size.into(),Self::BubbleWidth=>v.interface.chat_presentation.max_bubble_width.into(),Self::Interval=>v.capture.interval_ms,Self::Quality=>v.capture.jpeg_quality.into(),Self::ToolDepth=>v.tools.max_depth.into(),Self::Dedup=>v.memory.threshold_per_mille.into(),Self::Results=>v.history_generation.max_results.into(),Self::Content=>v.history_generation.max_content_chars.into(),Self::Window=>v.history_generation.active_messages.into()}}
     fn display(self,n:u32)->String {if self==Self::Dedup {format!("{}.{:03}",n/1000,n%1000)}else{n.to_string()}}
     fn parse(self,text:&str)->Option<u32> {
         let t=text.trim();
@@ -24,6 +24,7 @@ impl Number {
     }
     fn edit(self,v:&AppSettings,n:u32)->Section {match self {
         Self::ChatFont=>Section::InterfaceFontSize(n as u16),
+        Self::BubbleWidth=>{let mut p=v.interface.chat_presentation;p.max_bubble_width=n as u16;Section::ChatPresentation(p)},
         Self::Interval|Self::Quality=>{let mut p=v.capture.clone();if self==Self::Interval{p.interval_ms=n;}else{p.jpeg_quality=n as u8;}Section::Capture(p)},
         Self::ToolDepth=>{let mut p=v.tools.clone();p.max_depth=n as u8;Section::Tools(p)},
         Self::Dedup=>{let mut p=v.memory;p.threshold_per_mille=n as u16;Section::Memory(p)},
@@ -122,6 +123,29 @@ impl DatasetDraft {
     pub fn observe(&mut self,view:&DatasetView){if self.base.as_ref()==Some(&view.config){return;}if self.base.is_none()||!self.dirty()||self.value().ok()==view.config{self.load(view)}else{self.conflict=true;}}
 }
 
+pub(super) struct DatasetBrowser {
+    pub session: uuid::Uuid,
+    pub start: TextEdit, pub end: TextEdit, pub model: TextEdit,
+    pub characters: std::collections::BTreeSet<String>,
+    pub rating: neuromita::finetune::RatingFilter, pub outcome: neuromita::finetune::OutcomeFilter,
+    pub format: neuromita::finetune::ExportFormat,
+    pub delete: Option<neuromita::finetune::SampleId>,
+    pub preview: Option<neuromita::finetune::SampleId>,
+    pub rating_combo: rune_kit::ComboboxState,
+}
+impl DatasetBrowser {
+    pub fn new(filters: &neuromita::finetune::SampleFilters) -> Self {
+        let date = |v: Option<neuromita::finetune::UtcTimestamp>| v.map(|v|v.to_rfc3339()[..10].to_owned()).unwrap_or_default();
+        Self {session:uuid::Uuid::new_v4(),start:TextEdit::new(date(filters.range.start)),end:TextEdit::new(date(filters.range.end)),model:TextEdit::new(filters.models.first().cloned().unwrap_or_default()),characters:filters.characters.iter().cloned().collect(),rating:filters.rating,outcome:filters.outcome,format:neuromita::finetune::ExportFormat::RawJsonl,delete:None,preview:None,rating_combo:Default::default()}
+    }
+    pub fn filters(&self) -> Result<neuromita::finetune::SampleFilters,String> {
+        use neuromita::finetune::{SampleFilters,TimeRange,UtcTimestamp};
+        let parse=|text:&str,end:bool|{let text=text.trim();if text.is_empty(){Ok(None)}else{UtcTimestamp::parse(&format!("{text}T{}Z",if end{"23:59:59.999999999"}else{"00:00:00"})).map(Some)}};
+        let range=TimeRange::new(parse(&self.start.text,false).map_err(|e|e.to_string())?,parse(&self.end.text,true).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+        Ok(SampleFilters{range,characters:self.characters.iter().cloned().collect(),models:(!self.model.text.trim().is_empty()).then(||self.model.text.trim().to_owned()).into_iter().collect(),rating:self.rating,outcome:self.outcome})
+    }
+}
+
 #[derive(Default)]
 pub(super) struct StandardUi {
     pub numbers:BTreeMap<Number,TextEdit>, last:BTreeMap<Number,u32>,
@@ -133,6 +157,7 @@ pub(super) struct StandardUi {
     pub reminder_zone: TextEdit,
     last_reminder_zone: Option<TimeZoneId>,
     pub checking_update:bool,pub downloading_update:bool,pub update:Option<Result<NativeUpdateResult,String>>,pub download:Option<Result<NativeDownloadResult,String>>,
+    pub dataset_browser:Option<DatasetBrowser>,
     pub dataset_busy:bool,pub dataset:Option<Result<Box<DatasetView>,String>>,pub dataset_draft:DatasetDraft,pub dataset_clear:bool,pub dataset_export:Option<Result<neuromita::finetune::ExportReport,String>>,
 }
 impl StandardUi {
@@ -154,7 +179,7 @@ impl StandardUi {
         self.sea_battle = SeaBattleUi::default();
         if self.checking_update {self.update=Some(Err(error.into()));}self.checking_update=false;
         if self.downloading_update {self.download=Some(Err(error.into()));}self.downloading_update=false;
-        if self.dataset_busy {self.dataset=Some(Err(error.into()));}self.dataset_busy=false;self.dataset_clear=false;
+        if self.dataset_busy {self.dataset=Some(Err(error.into()));}self.dataset_busy=false;self.dataset_clear=false;self.dataset_browser=None;
     }
 }
 impl State {
@@ -218,10 +243,29 @@ impl State {
         if let Some(from)=ui.selected.clone(){let prefix=format!("{from}{square}");let promotion=ui.promotion.clone();if game.view.legal_uci.iter().any(|uci|uci==&prefix||uci==&format!("{prefix}{promotion}")){self.chess_action(ChessAction::Move{from,to:square,promotion});return;}}
         if game.view.legal_uci.iter().any(|uci|uci.starts_with(&square)){ui.selected=Some(square);}
     }
-    pub fn dataset_action(&mut self,action:DatasetAction){if self.engine_live()&&!self.standard_ui.dataset_busy&&self.dispatch(Command::Dataset(action)){self.standard_ui.dataset_busy=true;self.standard_ui.dataset_clear=false;}}
+    pub fn dataset_active(&self)->Option<&crate::desktop_common::dataset::ActiveDataset>{self.standard_ui.dataset.as_ref()?.as_ref().ok()?.active.as_ref()}
+    pub fn dataset_query(&mut self,action:DatasetAction,query:crate::desktop_common::dataset::Query){
+        if self.engine_live()&&!self.standard_ui.dataset_busy&&self.dispatch(Command::Dataset(action,query)){
+            self.standard_ui.dataset_busy=true;self.standard_ui.dataset_clear=false;
+            if let Some(browser)=&mut self.standard_ui.dataset_browser{browser.delete=None;browser.preview=None;}
+        }
+    }
+    pub fn dataset_action(&mut self,action:DatasetAction){let query=self.dataset_active().map(|v|v.query.clone()).unwrap_or_default();self.dataset_query(action,query);}
     pub fn refresh_dataset(&mut self){self.dataset_action(DatasetAction::Refresh);}
     pub fn save_dataset(&mut self){let draft=&self.standard_ui.dataset_draft;if draft.conflict{return;}if let (Some(expected),Ok(next))=(draft.base.clone(),draft.value()){self.dataset_action(DatasetAction::Save{expected,next});}}
-    pub fn export_dataset(&mut self,format:neuromita::finetune::ExportFormat,path:std::path::PathBuf){if self.engine_live()&&!self.standard_ui.dataset_busy&&self.standard_ui.dataset.as_ref().is_some_and(|r|r.as_ref().is_ok_and(|v|v.active.is_some()))&&self.dispatch(Command::ExportDataset(format,path)){self.standard_ui.dataset_busy=true;self.standard_ui.dataset_export=None;}}
+    pub fn open_dataset_browser(&mut self){if !self.engine_live()||self.standard_ui.dataset_busy{return;}if let Some(active)=self.dataset_active(){self.standard_ui.dataset_browser=Some(DatasetBrowser::new(&active.query.filters));self.standard_ui.dataset_clear=false;}}
+    pub fn inspect_dataset_sample(&mut self,id:neuromita::finetune::SampleId){
+        if self.standard_ui.dataset_busy||self.standard_ui.dataset_browser.is_none(){return;}
+        let Some(active)=self.dataset_active().filter(|v|v.samples.rows.iter().any(|r|r.id==id))else{return;};
+        self.dataset_action(DatasetAction::Inspect{directory:active.directory.clone(),id});
+        if self.standard_ui.dataset_busy{if let Some(b)=&mut self.standard_ui.dataset_browser{b.preview=Some(id);}}
+    }
+    pub fn apply_dataset_filters(&mut self){if let Some(filters)=self.standard_ui.dataset_browser.as_ref().and_then(|b|b.filters().ok()){self.dataset_query(DatasetAction::Refresh,crate::desktop_common::dataset::Query{filters,offset:0});}}
+    pub fn export_dataset(&mut self,format:neuromita::finetune::ExportFormat,path:std::path::PathBuf){
+        if !self.engine_live()||self.standard_ui.dataset_busy{return;}
+        let Some(active)=self.dataset_active()else{return;};
+        if self.dispatch(Command::ExportDataset(format,path,active.directory.clone(),active.query.filters.clone())){self.standard_ui.dataset_busy=true;self.standard_ui.dataset_export=None;}
+    }
     pub fn check_update(&mut self){if self.engine_live()&&!self.standard_ui.checking_update&&!self.standard_ui.downloading_update&&self.dispatch(Command::CheckNativeUpdate){self.standard_ui.checking_update=true;self.standard_ui.download=None;}}
     pub fn download_update(&mut self){if self.engine_live()&&!self.standard_ui.checking_update&&!self.standard_ui.downloading_update&&matches!(self.standard_ui.update,Some(Ok(NativeUpdateResult::Available{..})))&&self.dispatch(Command::DownloadNativeUpdate){self.standard_ui.downloading_update=true;self.standard_ui.download=None;}}
 }

@@ -1,8 +1,10 @@
 use super::{button,local,note,sk,State,El,col,row};
 use super::super::super::theme::*;
 use crate::desktop_common::dataset::Action;
-use neuromita::finetune::{ExportFormat,Rating};
-use rune::FileDialogOptions;
+use neuromita::finetune::{ExportFormat,Rating,RatingFilter,OutcomeFilter};
+use rune::{FileDialogOptions,ScrollSpec,el};
+use rune_kit::{Combobox,ComboboxOption,Dialog};
+use crate::desktop_common::dataset::{Query,PAGE_SIZE};
 
 pub(super) fn view(s:&State)->El{
     let u=&s.standard_ui;let ready=s.engine_live()&&!u.dataset_busy;
@@ -11,6 +13,7 @@ pub(super) fn view(s:&State)->El{
     let view=match result{Ok(v)=>v,Err(e)=>return body.child(label(e,12.0,400.0,DANGER).wrap())};
     let draft=&u.dataset_draft;let edit=ready&&!draft.conflict;
     body=body.child(heading(local(s,"Конфигурация следующего запуска","Next-start configuration")))
+        .child(note(s,"Запросы и ответы с метаданными сохраняются локально. Полный контекст может занимать значительное место.","Requests, responses and metadata are stored locally. Full context can occupy substantial disk space."))
         .child(note(s,"Запись выключена по умолчанию. Изменения конфигурации применяются после перезапуска Core.","Collection is off by default. Configuration changes take effect after Core restart."))
         .child(row().w_full().items_center().child(sk::ink(local(s,"Собирать запросы и ответы","Collect requests and responses")).grow(1.0).wrap()).child(sk::switch_control("dataset-enable",local(s,"Сбор данных","Collect data"),draft.enabled,edit,|s|s.standard_ui.dataset_draft.enabled=!s.standard_ui.dataset_draft.enabled)))
         .child(row().w_full().gap(8.0).items_center().child(sk::line_edit(&draft.directory,"dataset-directory","Dataset directory","".into(),edit,false,false,|s:&mut State|&mut s.standard_ui.dataset_draft.directory).grow(1.0).min_w(0.0))
@@ -26,14 +29,89 @@ pub(super) fn view(s:&State)->El{
     body=body.child(sk::value_row(local(s,"Сбор данных","Collection"),local(s,if v.enabled{"Включён"}else{"Выключен"},if v.enabled{"Enabled"}else{"Disabled"})))
         .child(sk::value_row(local(s,"Папка","Folder"),v.directory.display().to_string())).child(sk::value_row(local(s,"Всего записей","Total records"),v.stats.total.to_string())).child(sk::value_row(local(s,"Оценено","Rated"),v.stats.rated.to_string())).child(sk::value_row(local(s,"В очереди","Queued"),v.delivery.pending.to_string()));
     if let Some(error)=&v.delivery.last_error{body=body.child(label(error,12.0,400.0,DANGER).wrap());}
-    let mut exports=row().w_full().gap(8.0).flex_wrap();
-    for (i,(format,name)) in [(ExportFormat::RawJsonl,"JSONL"),(ExportFormat::ShareGpt,"ShareGPT"),(ExportFormat::ChatMl,"ChatML")].into_iter().enumerate(){exports=exports.child(sk::button_enabled(&format!("dataset-export-{i}"),format!("{} {name}",local(s,"Экспорт","Export")),None,false,ready).on_press_tx(move|s:&mut State,tx|if ready&&!s.standard_ui.dataset_busy{tx.save_file(FileDialogOptions{title:local(s,"Экспорт набора данных","Export dataset"),file_name:Some(format!("dataset-{name}.jsonl")),..Default::default()},move|s:&mut State,result,_|match result{Ok(Some(path))=>s.export_dataset(format,path),Ok(None)=>{},Err(e)=>s.standard_ui.dataset_export=Some(Err(e.to_string()))});}));}
-    body=body.child(exports);
+    body=body.child(row().gap(8.0).child(sk::button_enabled("dataset-browser-open",local(s,"Записи и экспорт…","Records and export…"),Some('\u{f56e}'),true,ready).on_press(|s:&mut State|s.open_dataset_browser())));
     if let Some(r)=&u.dataset_export{body=body.child(sk::hint(match r{Ok(r)=>format!("{}: {} · {}",local(s,"Экспортировано","Exported"),r.written,r.output.display()),Err(e)=>e.clone()}));}
-    body=body.child(divider()).child(heading(format!("{} · {} / {}",local(s,"Записи","Records"),v.samples.rows.len(),v.samples.matched)));
-    for sample in &v.samples.rows{let id=sample.id;let directory=v.directory.clone();let model=sample.model.as_deref().unwrap_or("—");
-        body=body.child(row().w_full().gap(8.0).items_center().child(col().grow(1.0).min_w(0.0).gap(3.0).child(label(format!("{} · {model}",sample.character_id),12.0,600.0,TEXT).wrap_anywhere()).child(label(sample.timestamp.to_rfc3339(),11.0,400.0,MUTED))).children([(Rating::Positive,'\u{f164}'),(Rating::Negative,'\u{f165}')].into_iter().map(move|(rating,icon)|{let directory=directory.clone();sk::button_enabled(&format!("dataset-rate-{id}-{}",rating.as_i8()),String::new(),Some(icon),sample.rating==Some(rating),ready).w(36.0).on_press(move|s:&mut State|s.dataset_action(Action::Rate{directory:directory.clone(),id,rating}))})));}
     let clear=ready&&!v.enabled&&v.delivery.pending==0&&v.stats.total>0;
     if u.dataset_clear{let directory=v.directory.clone();let total=v.stats.total;body=body.child(panel().padding(12.0).gap(8.0).child(label(format!("{}: {total}",local(s,"Удалить все записи и оценки","Delete all records and ratings")),13.0,650.0,DANGER)).child(row().gap(8.0).child(button(s,"dataset-clear-cancel",local(s,"Отмена","Cancel"),ready,|s|s.standard_ui.dataset_clear=false)).child(sk::button_enabled("dataset-clear-confirm",local(s,"Удалить","Delete"),None,true,clear).on_press(move|s:&mut State|s.dataset_action(Action::Clear{directory:directory.clone(),total})))));}else{body=body.child(button(s,"dataset-clear",local(s,"Очистить набор данных","Clear dataset"),clear,|s|s.standard_ui.dataset_clear=true));}
     body.children((v.enabled||v.delivery.pending>0).then(||note(s,"Для очистки остановите сбор данных и перезапустите Core.","Disable collection and restart Core before clearing.")))
+}
+
+fn change(s:&mut State, f:impl FnOnce(&mut super::super::super::standard_state::DatasetBrowser)){
+    if !s.standard_ui.dataset_busy {if let Some(b)=&mut s.standard_ui.dataset_browser{b.delete=None;b.preview=None;f(b);}}
+}
+fn group(title:String,body:El)->El{
+    col().w_full().gap(6.0).padding(10.0).radius(8.0).border(1.0,c(SETTINGS_BORDER)).child(label(title,12.0,650.0,TEXT)).child(body)
+}
+fn choice(key:&str,title:String,selected:bool,enabled:bool,action:impl Fn(&mut State)+'static)->El{
+    row().key(key).role("checkbox").label(&title).checked(selected).focusable(enabled).disabled(!enabled).items_center().gap(6.0).on_press(action)
+        .child(el().size(16.0,16.0).radius(4.0).center().border(1.0,c(if selected{ACCENT_HOVER}else{MUTED})).fill(c(if selected{ACCENT}else{SETTINGS_FIELD})).children(selected.then(||sk::glyph('\u{f00c}',10.0,TEXT))))
+        .child(label(title,11.0,450.0,TEXT).wrap())
+}
+pub(in crate::desktop) fn overlay(s:&State,layer:&mut Vec<El>){
+    let Some(b)=&s.standard_ui.dataset_browser else{return;};
+    let ready=s.engine_live()&&!s.standard_ui.dataset_busy;
+    let Some(v)=s.dataset_active() else {
+        let error=s.standard_ui.dataset.as_ref().and_then(|r|r.as_ref().err()).cloned().unwrap_or_else(||local(s,"Сборщик недоступен","Collector unavailable"));
+        Dialog::new("dataset-browser",local(s,"Данные дообучения","Fine-tuning data")).open(true).fit().width(620.0).on_close(|s:&mut State|s.standard_ui.dataset_browser=None).child(col().padding(12.0).gap(8.0).child(label(error,12.0,400.0,DANGER).wrap()).child(button(s,"dataset-browser-retry",local(s,"Обновить","Refresh"),ready,|s|s.apply_dataset_filters()))).build(&sk::form_kit(),layer);return;
+    };
+    let parsed=b.filters();let applied=parsed.as_ref().is_ok_and(|f|f==&v.query.filters);let edit=ready&&b.delete.is_none()&&b.preview.is_none();let usable=edit&&applied;
+    let dates=row().w_full().items_center().gap(8.0)
+        .child(label(local(s,"С:","From:"),11.0,500.0,MUTED)).child(sk::line_edit(&b.start,"dataset-date-start","UTC date","YYYY-MM-DD".into(),edit,false,false,|s:&mut State|&mut s.standard_ui.dataset_browser.as_mut().unwrap().start).grow(1.0).min_w(0.0))
+        .child(label(local(s,"По:","To:"),11.0,500.0,MUTED)).child(sk::line_edit(&b.end,"dataset-date-end","UTC date","YYYY-MM-DD".into(),edit,false,false,|s:&mut State|&mut s.standard_ui.dataset_browser.as_mut().unwrap().end).grow(1.0).min_w(0.0));
+    let chars=v.stats.by_character.keys().chain(b.characters.iter()).cloned().collect::<std::collections::BTreeSet<_>>();
+    let char_list=col().w_full().gap(5.0).padding(7.0).h(80.0).scroll(ScrollSpec::default()).radius(6.0).fill(c(SETTINGS_FIELD)).children(chars.into_iter().enumerate().map(|(i,id)|{
+        let title=format!("{id}  ({})",v.stats.by_character.get(&id).copied().unwrap_or(0));let selected=b.characters.contains(&id);
+        choice(&format!("dataset-character-{i}"),title,selected,edit,move|s|change(s,|b|{if !b.characters.remove(&id){b.characters.insert(id.clone());}}))
+    }));
+    let mut menus=Vec::new();
+    let rating_options=[ComboboxOption::new("all",local(s,"Все записи","All records")),ComboboxOption::new("nonnegative",local(s,"Без отрицательных","No negatives")),ComboboxOption::new("positive",local(s,"Только положительные","Positive only"))];
+    let current=match b.rating{RatingFilter::All=>"all",RatingFilter::NoNegative=>"nonnegative",RatingFilter::PositiveOnly=>"positive"};
+    let shown=rating_options.iter().find(|o|o.id==current).unwrap().label.clone();
+    let rating=Combobox::new("dataset-rating",&b.rating_combo,&rating_options,|s:&mut State|&mut s.standard_ui.dataset_browser.as_mut().unwrap().rating_combo).current(Some(current)).trigger(sk::field_trigger(s,"dataset-rating-value",shown,None).w_full()).width(300.0).disabled(!edit).max_height(180.0).on_choose(|s:&mut State,id,_|change(s,|b|b.rating=match id{"positive"=>RatingFilter::PositiveOnly,"nonnegative"=>RatingFilter::NoNegative,_=>RatingFilter::All})).build(&sk::form_kit(),&mut menus);
+    let outcome=row().gap(5.0).children([(OutcomeFilter::All,"all","Все","All"),(OutcomeFilter::Accepted,"accepted","Принятые","Accepted"),(OutcomeFilter::NotAccepted,"rejected","Не принятые","Not accepted")].into_iter().map(|(r,key,ru,en)|sk::button_enabled(&format!("dataset-outcome-{key}"),local(s,ru,en),None,b.outcome==r,edit).grow(1.0).min_w(0.0).on_press(move|s:&mut State|change(s,|b|b.outcome=r))));
+    let filters=col().w_full().gap(8.0)
+        .child(group(local(s,"Диапазон дат (UTC)","Date range (UTC)"),dates))
+        .child(group(local(s,"Персонажи (ничего не отмечено = все)","Characters (none checked = all)"),char_list))
+        .child(group(local(s,"Фильтр по рейтингу","Rating filter"),rating))
+        .child(group(local(s,"Результат запроса","Request outcome"),outcome))
+        .child(sk::field_row(local(s,"Модель (точное имя)","Model (exact name)"),sk::line_edit(&b.model,"dataset-filter-model","Model","".into(),edit,false,false,|s:&mut State|&mut s.standard_ui.dataset_browser.as_mut().unwrap().model)))
+        .children(parsed.as_ref().err().map(|e|label(e,11.0,400.0,DANGER).wrap()))
+        .child(row().gap(6.0).child(sk::button_enabled("dataset-filter-apply",local(s,"Применить фильтры","Apply filters"),None,true,edit&&parsed.is_ok()).on_press(|s:&mut State|s.apply_dataset_filters())).child(sk::button_enabled("dataset-filter-reset",local(s,"Сбросить","Reset"),None,false,edit).on_press(|s:&mut State|{let next=super::super::super::standard_state::DatasetBrowser::new(&Default::default());s.standard_ui.dataset_browser=Some(next);s.apply_dataset_filters();})));
+    let count=v.samples.matched;let offset=v.query.offset;let end=offset+v.samples.rows.len();let query=v.query.clone();let prev=query.clone();let next=query.clone();
+    let mut records=col().w_full().gap(4.0);
+    for sample in &v.samples.rows{let id=sample.id;let directory=v.directory.clone();let can_delete=usable&&!v.enabled&&v.delivery.pending==0;let model=sample.model.as_deref().unwrap_or("—");
+        records=records.child(row().key(format!("dataset-record-{id}")).w_full().items_center().gap(4.0).padding(5.0).radius(5.0).fill(c(SETTINGS_FIELD)).child(col().key(format!("dataset-inspect-{id}")).grow(1.0).min_w(0.0).gap(2.0).focusable(usable).disabled(!usable).role("button").label(local(s,"Посмотреть запись","View record")).on_press(move|s:&mut State|s.inspect_dataset_sample(id)).child(label(format!("{} · {model}",sample.character_id),11.0,600.0,TEXT).truncate()).child(label(sample.timestamp.to_rfc3339(),10.0,400.0,MUTED).truncate())).children([(Rating::Positive,'\u{f164}'),(Rating::Negative,'\u{f165}')].into_iter().map(move|(rating,icon)|{let directory=directory.clone();sk::button_enabled(&format!("dataset-rate-{id}-{}",rating.as_i8()),String::new(),Some(icon),sample.rating==Some(rating),usable).w(30.0).on_press(move|s:&mut State|s.dataset_action(Action::Rate{directory:directory.clone(),id,rating}))})).child(sk::button_enabled(&format!("dataset-delete-{id}"),String::new(),Some('\u{f2ed}'),false,can_delete).w(30.0).on_press(move|s:&mut State|change(s,|b|b.delete=Some(id)))));
+    }
+    let mut right=col().w_full().gap(6.0).child(label(format!("{}: {count}",local(s,"Записей подходит","Records matched")),13.0,650.0,TEXT)).children((!applied).then(||note(s,"Примените изменённые фильтры.","Apply the modified filters.")))
+        .child(col().key("dataset-records").h(218.0).w_full().gap(4.0).scroll(ScrollSpec::default()).child(records))
+        .child(row().w_full().items_center().gap(6.0).child(sk::button_enabled("dataset-page-prev","‹".into(),None,false,usable&&offset>0).on_press(move|s:&mut State|s.dataset_query(Action::Refresh,Query{offset:prev.offset.saturating_sub(PAGE_SIZE),..prev.clone()}))).child(sk::hint(format!("{}–{end} / {count}",if end==0{0}else{offset+1}))).child(sk::button_enabled("dataset-page-next","›".into(),None,false,usable&&end<count).on_press(move|s:&mut State|s.dataset_query(Action::Refresh,Query{offset:next.offset+PAGE_SIZE,..next.clone()}))));
+    if v.enabled||v.delivery.pending>0{right=right.child(note(s,"Для удаления остановите сбор и перезапустите Core.","Disable collection and restart Core before deletion."));}
+    if v.samples.unreadable_lines+v.samples.unreadable_outcomes>0{right=right.child(sk::hint(format!("{}: {} / {}",local(s,"Нечитаемые записи / результаты","Unreadable records / outcomes"),v.samples.unreadable_lines,v.samples.unreadable_outcomes)));}
+    if let Some(id)=b.preview {
+        let mut content=col().w_full().gap(6.0).child(sk::button_enabled("dataset-preview-back",local(s,"К списку записей","Back to records"),None,false,ready).on_press(|s:&mut State|change(s,|_|{})));
+        if let Some(preview)=v.preview.as_ref().filter(|p|p.id==id) {
+            let text=preview.text.clone();
+            content=content.child(note(s,"Текстовый просмотр; точные метаданные и вложения доступны в JSONL.","Text preview; exact metadata and attachments are available in JSONL."))
+                .children(preview.truncated.then(||note(s,"Показаны первые 64 КиБ текста.","Showing the first 64 KiB of text.")))
+                .children((preview.omitted_parts>0).then(||sk::hint(format!("{}: {}",local(s,"Нетекстовых частей пропущено","Non-text parts omitted"),preview.omitted_parts))))
+                .child(col().key("dataset-preview-text").w_full().h(308.0).padding(8.0).scroll(ScrollSpec::default()).fill(c(SETTINGS_FIELD)).radius(6.0).child(label(&preview.text,11.0,400.0,TEXT).wrap_anywhere().selectable(true)))
+                .child(sk::button("dataset-preview-copy",local(s,"Копировать текст","Copy text"),None,false).on_press_tx(move|_:&mut State,tx|tx.copy(text.clone())));
+        }else{content=content.child(note(s,"Чтение записи…","Reading record…"));}
+        right=group(local(s,"Просмотр записи","Record preview"),content);
+    }else if let Some(id)=b.delete{let directory=v.directory.clone();let selected=v.samples.rows.iter().find(|r|r.id==id);let confirmed=selected.is_some()&&!v.enabled&&v.delivery.pending==0;
+        right=right.child(group(local(s,"Удалить выбранную запись?","Delete selected record?"),col().gap(6.0).children(selected.map(|r|sk::hint(format!("{} · {} · {}",r.character_id,r.model.as_deref().unwrap_or("—"),r.timestamp.to_rfc3339())))).child(label(id.to_string(),11.0,400.0,DANGER).wrap_anywhere()).child(note(s,"Это действие необратимо.","This action is irreversible.")).child(row().gap(6.0).child(sk::button_enabled("dataset-delete-cancel",local(s,"Отмена","Cancel"),None,false,ready).on_press(|s:&mut State|change(s,|_|{}))).child(sk::button_enabled("dataset-delete-confirm",local(s,"Удалить","Delete"),None,true,ready&&confirmed).on_press(move|s:&mut State|s.dataset_action(Action::Delete{directory:directory.clone(),id}))))));
+    }else{
+        right=right.child(group(local(s,"Формат экспорта","Export format"),col().gap(6.0).children([(ExportFormat::RawJsonl,"raw","Сырой JSONL (метаданные)","Raw JSONL (metadata)"),(ExportFormat::ShareGpt,"sharegpt","ShareGPT (Unsloth)","ShareGPT (Unsloth)"),(ExportFormat::ChatMl,"chatml","ChatML","ChatML")].into_iter().map(|(format,key,ru,en)|choice(&format!("dataset-format-{key}"),local(s,ru,en),b.format==format,edit,move|s|change(s,|b|b.format=format))))));
+    }
+    let session=b.session;let format=b.format;let directory=v.directory.clone();let filters_key=v.query.filters.clone();
+    let footer=row().w_full().items_center().gap(8.0).child(sk::hint(local(s,"Экспорт всех совпадений, не только текущей страницы.","Exports every matching record, not just this page.")).grow(1.0)).child(sk::button("dataset-browser-close",local(s,"Закрыть","Close"),None,false).on_press(|s:&mut State|s.standard_ui.dataset_browser=None)).child(sk::button_enabled("dataset-export",local(s,"Экспортировать…","Export…"),None,true,usable&&count>0).on_press_tx(move|s:&mut State,tx|{
+        let directory=directory.clone();let filters_key=filters_key.clone();
+        tx.save_file(FileDialogOptions{title:local(s,"Экспорт набора данных","Export dataset"),file_name:Some("finetune.jsonl".into()),..Default::default()}.filter("JSONL",&["jsonl"]),move|s:&mut State,result,_|{
+            if s.standard_ui.dataset_busy||!s.standard_ui.dataset_browser.as_ref().is_some_and(|b|b.session==session&&b.delete.is_none()&&b.preview.is_none()&&b.format==format&&b.filters().as_ref()==Ok(&filters_key))||!s.dataset_active().is_some_and(|v|v.directory==directory&&v.query.filters==filters_key){return;}
+            match result{Ok(Some(path))=>s.export_dataset(format,path),Ok(None)=>{},Err(e)=>s.standard_ui.dataset_export=Some(Err(e.to_string()))}
+        });
+    }));
+    let mut body=col().w_full().gap(8.0).padding(12.0).child(row().w_full().gap(12.0).child(filters.grow(1.0).min_w(0.0)).child(right.grow(1.0).min_w(0.0)));
+    if let Some(r)=&s.standard_ui.dataset_export{body=body.child(sk::hint(match r{Ok(r)=>format!("{}: {} · {} · {}: {}",local(s,"Экспортировано","Exported"),r.written,r.output.display(),local(s,"Отброшено нетекстовых частей","Dropped non-text parts"),r.dropped_non_text_parts),Err(e)=>e.clone()}));}
+    Dialog::new("dataset-browser",local(s,"Экспорт данных дообучения","Export fine-tuning data")).open(true).fit().width(920.0).on_close(|s:&mut State|s.standard_ui.dataset_browser=None).child(col().w_full().shrink().min_h(0.0).scroll(ScrollSpec::default()).child(body)).child(footer).build(&sk::form_kit(),layer);layer.extend(menus);
 }

@@ -68,10 +68,10 @@ pub(super) fn view(s: &State, snapshot: &ConversationSnapshot) -> Option<El> {
             let retry = turn.retryable && !busy;
             return Some(row().key("sandbox-group-progress").w_full().gap(9.0).items_start().py(5.0)
                 .child(character_avatar(s,turn.speaker,30.0))
-                .child(col().min_w(0.0).max_w(600.0).gap(5.0)
+                .child(super::messages::bubble_limit(s,col().min_w(0.0).gap(5.0)
                     .child(label(s.t(character_definition(turn.speaker).name),12.0,700.0,"#FF8FC8"))
                     .child(row().items_center().gap(7.0).child(label(status,12.0,550.0,if error.is_some(){DANGER}else{MUTED})).children(busy.then(dots)).children(retry.then(||group_retry_button(s))))
-                    .children(error.map(|e|label(e,11.0,400.0,MUTED).wrap_anywhere())))
+                    .children(error.map(|e|label(e,11.0,400.0,MUTED).wrap_anywhere())),0.0))
                 .child(spacer()));
         }
     };
@@ -101,7 +101,7 @@ pub(super) fn view(s: &State, snapshot: &ConversationSnapshot) -> Option<El> {
     let retry = snapshot.group.is_none() && !accepted && request.metadata.source == RequestSource::Presenter && matches!(request.metadata.intent,TurnIntent::Reply(event) if snapshot.messages.last().is_some_and(|m|m.event_id==event)) && matches!(r.state,RequestState::Cancelled | RequestState::Finished(RequestOutcome::TextGenerationFailed(_) | RequestOutcome::InternalError(_)));
     let origin = s.origin();
     let name=s.t(character_definition(request.metadata.character_id).name);
-    let mut body = col().min_w(0.0).max_w(600.0).gap(5.0)
+    let mut body = col().min_w(0.0).gap(5.0)
         .child(label(name,12.0,700.0,"#FF8FC8").wrap())
         .child(row().key(if error.is_some(){"sandbox-request-error"}else if busy{"sandbox-request-status"}else{"sandbox-request-stopped"}).items_center().gap(7.0)
             .children(error.as_ref().map(|_|sk::glyph('\u{f071}',12.0,DANGER)))
@@ -115,9 +115,9 @@ pub(super) fn view(s: &State, snapshot: &ConversationSnapshot) -> Option<El> {
             .child(label(format!("{} · {}",if tool.executing{local(s,"Инструмент","Tool")}else{local(s,"Подготовка инструмента","Preparing tool")},tool.name),11.0,500.0,SUBTLE).wrap()));
     }
     if let Some(text)=partial {
-        body=body.child(col().key("sandbox-streamed-text").w_fit().max_w(600.0).min_w(0.0).padding(10.0).radius(12.0).fill(c("#2E1834F4"))
+        body=body.child(col().key("sandbox-streamed-text").w_fit().min_w(0.0).padding(10.0).radius(12.0).fill(c("#2E1834F4"))
             .border(1.0,c("#FF84BF46")).clip_rounded(12.0).instant_changes()
-            .child(label(text,14.0,400.0,TEXT).key("sandbox-streamed-label").wrap_anywhere().reveal(0.20).selectable(true)));
+            .child(label(text,super::messages::font(s),400.0,TEXT).key("sandbox-streamed-label").wrap_anywhere().reveal(0.20).selectable(true)));
     }
     if let Some(error)=error {
         body=body.child(label(error,11.0,400.0,MUTED).key("sandbox-request-error-detail").wrap_anywhere().selectable(true));
@@ -125,7 +125,7 @@ pub(super) fn view(s: &State, snapshot: &ConversationSnapshot) -> Option<El> {
     Some(row().key(format!("chat-progress-{}",id.0)).w_full().gap(9.0).items_start().py(5.0)
         .transition(Transition::offset(0.0,5.0).combined(Transition::opacity()))
         .child(el().key("chat-progress").size(30.0,30.0).child(character_avatar(s,request.metadata.character_id,30.0)))
-        .child(body).child(spacer()))
+        .child(super::messages::bubble_limit(s,body,0.0)).child(spacer()))
 }
 
 fn group_retry_button(s: &State) -> El {

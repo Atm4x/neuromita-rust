@@ -43,7 +43,9 @@ pub(super) fn append(s:&State,snapshot:&ConversationSnapshot,start:usize,mut lis
             list=list.child(marker(s,if active{"sandbox-participants-current".into()}else{format!("sandbox-participants-{}",message.event_id.0)},set,active));
             boundaries.next();
         }
-        list=list.child(messages::view(s,snapshot,message,layer));
+        if message.role!=neuromita::timeline::domain::MessageRole::System || s.settings.as_ref().is_none_or(|v|v.values.interface.chat_presentation.show_system_messages) {
+            list=list.child(messages::view(s,snapshot,message,layer));
+        }
     }
     if !snapshot.messages.is_empty() && (!current_is_historical || last.is_some_and(|(i,_)|i<start)) && let Some(set)=current.as_ref() {
         list=list.child(marker(s,"sandbox-participants-current".into(),set,true));

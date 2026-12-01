@@ -89,6 +89,23 @@ pub enum StructuredDisplayMode {
     Json,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ChatPresentationSettings {
+    pub max_bubble_width: u16,
+    pub show_timestamps: bool,
+    pub show_system_messages: bool,
+}
+impl Default for ChatPresentationSettings {
+    fn default() -> Self { Self { max_bubble_width: 600, show_timestamps: true, show_system_messages: true } }
+}
+impl ChatPresentationSettings {
+    pub fn validate(self) -> Result<(), SettingsError> {
+        if self.max_bubble_width > 8192 { return Err(SettingsError::Validation("message bubble width must be 0..8192".into())); }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InterfaceSettings {
@@ -98,6 +115,8 @@ pub struct InterfaceSettings {
     pub hide_private: bool,
     #[serde(default)]
     pub structured_display: StructuredDisplayMode,
+    #[serde(default)]
+    pub chat_presentation: ChatPresentationSettings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -522,6 +541,7 @@ impl AppSettings {
                 visibility: SettingsVisibility::all_visible(),
                 hide_private: true,
                 structured_display: StructuredDisplayMode::Off,
+                chat_presentation: ChatPresentationSettings::default(),
             },
             reminders: RemindersSettings::initial_profile(),
             speech: SpeechSettings::default(),
@@ -581,6 +601,7 @@ impl AppSettings {
                 "invalid capture interval or JPEG quality".into(),
             ));
         }
+        self.interface.chat_presentation.validate()?;
         if !(6..=96).contains(&self.interface.font_size) {
             return Err(SettingsError::Validation(
                 "font size must be between 6 and 96".into(),
@@ -688,6 +709,19 @@ mod structured_display_tests {
         let mut value = serde_json::to_value(AppSettings::initial_profile()).unwrap();
         value["onboarding"]["guide_level"] = serde_json::json!("unknown");
         assert!(serde_json::from_value::<AppSettings>(value).is_err());
+    }
+
+    #[test]
+    fn chat_presentation_defaults_and_validation() {
+        let mut value = serde_json::to_value(AppSettings::initial_profile()).unwrap();
+        value["interface"].as_object_mut().unwrap().remove("chat_presentation");
+        let mut decoded: AppSettings = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.interface.chat_presentation, ChatPresentationSettings::default());
+        decoded.interface.chat_presentation = ChatPresentationSettings {max_bubble_width:0,show_timestamps:false,show_system_messages:false};
+        decoded.validate().unwrap();
+        assert_eq!(serde_json::from_value::<AppSettings>(serde_json::to_value(&decoded).unwrap()).unwrap(),decoded);
+        decoded.interface.chat_presentation.max_bubble_width = 8193;
+        assert!(decoded.validate().is_err());
     }
 
     #[test]

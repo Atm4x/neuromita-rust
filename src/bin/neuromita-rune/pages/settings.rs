@@ -103,6 +103,19 @@ fn structured_display(s: &State, v: &AppSettings) -> El {
                 .grow(1.0).min_w(0.0).on_press(move |s:&mut State|s.edit_settings(Edit::Structured(mode))))))
 }
 
+pub(super) fn chat_visibility(s: &State, v: &AppSettings, key: &str, timestamps: bool) -> El {
+    let mut next = v.interface.chat_presentation;
+    let ru = s.locale.as_str()=="ru";
+    let (title,on) = if timestamps {
+        let on=next.show_timestamps;next.show_timestamps=!on;
+        (if ru{"Показывать метки времени"}else{"Show timestamps"},on)
+    } else {
+        let on=next.show_system_messages;next.show_system_messages=!on;
+        (if ru{"Показывать системные сообщения"}else{"Show system messages"},on)
+    };
+    toggle(s,key,title.into(),on,Edit::Standard(neuromita::presentation::StandardSettingsEdit::ChatPresentation(next)),s.standard_editable())
+}
+
 fn general(s: &State, v: &AppSettings) -> El {
     let mut visibility = col().w_full().gap(6.0);
     for tab in Tab::all() {
@@ -203,6 +216,9 @@ fn general(s: &State, v: &AppSettings) -> El {
                     true,
                 ))
                 .child(super::standard::number(s,super::super::standard_state::Number::ChatFont,if s.locale.as_str()=="ru" {"Размер шрифта чата".into()} else {"Chat font size".into()},true))
+                .child(super::standard::number(s,super::super::standard_state::Number::BubbleWidth,if s.locale.as_str()=="ru" {"Макс. ширина пузыря (0 = без ограничения)".into()} else {"Max bubble width (0 = unlimited)".into()},true))
+                .child(chat_visibility(s,v,"settings-chat-timestamps",true))
+                .child(chat_visibility(s,v,"settings-chat-system",false))
                 .child(structured_display(s,v)),
         ))
         .child(sk::collapsible(
@@ -875,7 +891,7 @@ pub fn view(s: &State) -> El {
         (Tab::Section(SettingsArea::Models), Some(v)) => super::standard::models(s,v),
         (Tab::Section(SettingsArea::Images), Some(_)) => super::standard::images(s),
         (Tab::Section(SettingsArea::Updates), Some(_)) => super::standard::updates(s),
-        (Tab::Section(SettingsArea::Datasets), Some(_)) => super::standard::data(s),
+        (Tab::Section(SettingsArea::Datasets), Some(_)) => {super::standard::dataset::overlay(s,&mut layer);super::standard::data(s)},
     };
     let header = col()
         .grow(1.0)

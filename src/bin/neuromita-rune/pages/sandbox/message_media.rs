@@ -67,8 +67,9 @@ pub(super) fn series_card(s:&State,snapshot:&ConversationSnapshot,message:&Proje
                 s.queue_thumbnail();
             }
         });
-    let mut card=col().key(format!("sandbox-image-series-{}",id.0)).w_full().max_w(if expanded{600.0}else{250.0}).min_w(0.0).shrink()
+    let card=col().key(format!("sandbox-image-series-{}",id.0)).w_full().min_w(0.0).shrink()
         .padding(5.0).gap(5.0).radius(9.0).fill(c(PANEL)).border(1.0,c(BORDER)).child(header);
+    let mut card=if expanded {super::messages::bubble_limit(s,card,0.0)} else {let width=s.settings.as_ref().map_or(600,|v|v.values.interface.chat_presentation.max_bubble_width);card.max_w(if width==0{250.0}else{f32::from(width.min(250))})};
     if expanded {
         let frames=row().gap(8.0).children(keys.into_iter().enumerate().map(|(i,key)|{
             col().w(128.0).gap(4.0).items_center().child(tile(s,snapshot,key,true))

@@ -212,6 +212,10 @@ impl FineTuneStore {
         filters: &SampleFilters,
         limit: usize,
     ) -> Result<ListOutcome, FineTuneError> {
+        self.list_page(filters, 0, limit)
+    }
+
+    pub fn list_page(&self, filters: &SampleFilters, offset: usize, limit: usize) -> Result<ListOutcome, FineTuneError> {
         let _guard = self.guard()?;
         let (outcomes, unreadable_outcomes) = self.load_outcomes_locked()?;
         let mut outcome = ListOutcome {
@@ -229,7 +233,7 @@ impl FineTuneStore {
                         let record = outcomes.get(&sample.id);
                         if sample.matches(filters, record) {
                             outcome.matched += 1;
-                            if outcome.rows.len() < limit {
+                            if outcome.matched > offset && outcome.rows.len() < limit {
                                 outcome.rows.push(sample.summary(record));
                             }
                         }
@@ -239,6 +243,36 @@ impl FineTuneStore {
             })?;
         }
         Ok(outcome)
+    }
+
+    pub fn read_sample(&self, id: SampleId) -> Result<FineTuneSample, FineTuneError> {
+        let _guard = self.guard()?;
+        self.find_sample_locked(id).map(|(_,sample)|sample)
+    }
+
+    fn find_sample_locked(&self, id: SampleId) -> Result<(PathBuf,FineTuneSample), FineTuneError> {
+        let mut target = None;
+        for path in self.sample_files()? {
+            for_each_line(&path, |line| {
+                if let Parsed::Valid(sample) = parse_line::<FineTuneSample>(line) && sample.id == id {
+                    if target.is_some() { return Err(io_error(&path, io::Error::new(io::ErrorKind::InvalidData, "duplicate sample ID"))); }
+                    target = Some((path.clone(),sample));
+                }
+                Ok(())
+            })?;
+        }
+        target.ok_or(FineTuneError::SampleNotFound(id))
+    }
+
+    pub fn delete_sample(&self, id: SampleId, _confirmation: ClearConfirmation) -> Result<(), FineTuneError> {
+        let _guard = self.guard()?;
+        let (path,_) = self.find_sample_locked(id)?;
+        let removed = self.rewrite_dropping(&path, 1, |sample| sample.id == id)?;
+        if removed.removed_ids.is_empty() { return Err(FineTuneError::SampleNotFound(id)); }
+        self.invalidate_cache();
+        self.prune_outcomes(&HashSet::from([id]))?;
+        self.invalidate_cache();
+        Ok(())
     }
 
     pub fn set_rating(
@@ -569,7 +603,7 @@ impl FineTuneStore {
                 continue;
             }
             let drop = to_drop.min(valid);
-            let rewritten = self.rewrite_dropping(&path, drop)?;
+            let rewritten = self.rewrite_dropping(&path, drop, |_| true)?;
             removed_ids.extend(rewritten.removed_ids);
             removed_samples += drop;
             preserved_unreadable_lines += rewritten.unreadable;
@@ -589,6 +623,7 @@ impl FineTuneStore {
         &self,
         path: &Path,
         drop_count: usize,
+        mut matches: impl FnMut(&FineTuneSample) -> bool,
     ) -> Result<DropRewrite, FineTuneError> {
         let temporary = temporary_path(
             path.parent().unwrap_or_else(|| Path::new(".")),
@@ -618,12 +653,12 @@ impl FineTuneStore {
             }
             if removed_ids.len() < drop_count {
                 match parse_line::<FineTuneSample>(&line) {
-                    Parsed::Valid(sample) => {
+                    Parsed::Valid(sample) if matches(&sample) => {
                         removed_ids.push(sample.id);
                         continue;
                     }
                     Parsed::Invalid => unreadable += 1,
-                    Parsed::Empty => {}
+                    Parsed::Empty | Parsed::Valid(_) => {}
                 }
             } else if matches!(parse_line::<FineTuneSample>(&line), Parsed::Invalid) {
                 unreadable += 1;
@@ -641,7 +676,9 @@ impl FineTuneStore {
             .sync_all()
             .map_err(|error| io_error(&temporary, error))?;
         drop(writer);
-        if written == 0 {
+        if removed_ids.is_empty() {
+            cleanup_temporary(&temporary);
+        } else if written == 0 {
             cleanup_temporary(&temporary);
             fs::remove_file(path).map_err(|error| io_error(path, error))?;
         } else {

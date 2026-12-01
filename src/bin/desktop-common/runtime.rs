@@ -126,8 +126,8 @@ pub enum Command {
     SaveStandard(u64, neuromita::presentation::StandardSettingsEdit),
     CheckNativeUpdate,
     DownloadNativeUpdate,
-    Dataset(super::dataset::Action),
-    ExportDataset(neuromita::finetune::ExportFormat, PathBuf),
+    Dataset(super::dataset::Action, super::dataset::Query),
+    ExportDataset(neuromita::finetune::ExportFormat, PathBuf, PathBuf, neuromita::finetune::SampleFilters),
     SelectSpeechModel(
         neuromita::ai_runtime::AiService,
         neuromita::settings::SpeechModelReference,
@@ -1184,23 +1184,23 @@ async fn observe(
                     }
                     refresh_views = false;
                 },
-                Some(Command::Dataset(action)) => {
+                Some(Command::Dataset(action,query)) => {
                     if dataset_tasks.is_empty() {
                         let owner = app.finetune().cloned();let profile=directory.to_owned();
                         dataset_tasks.spawn(async move {
-                            let result = tokio::task::spawn_blocking(move || super::dataset::execute(&profile,owner.as_ref(),action)).await.map_err(|e|e.to_string()).and_then(|r|r);
+                            let result = tokio::task::spawn_blocking(move || super::dataset::execute(&profile,owner.as_ref(),action,query)).await.map_err(|e|e.to_string()).and_then(|r|r);
                             Update::Dataset(result)
                         });
                     }
                     refresh_views = false;
                 },
-                Some(Command::ExportDataset(format,path)) => {
+                Some(Command::ExportDataset(format,path,directory,filters)) => {
                     if dataset_tasks.is_empty() {
                         let owner = app.finetune().cloned();
                         dataset_tasks.spawn(async move {
                             let result = tokio::task::spawn_blocking(move || {
-                                let owner = owner.ok_or("Dataset collector is not configured")?;
-                                owner.store().export(&Default::default(),format,&path).map_err(|e|e.to_string())
+                                let owner = owner.filter(|o|o.data_dir()==directory).ok_or("The active collector changed")?;
+                                owner.store().export(&filters,format,&path).map_err(|e|e.to_string())
                             }).await.map_err(|e|e.to_string()).and_then(|r|r);
                             Update::DatasetExported(result)
                         });

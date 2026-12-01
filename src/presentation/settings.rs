@@ -355,6 +355,7 @@ impl InterfaceSettingsPresenter {
 #[derive(Debug, Clone)]
 pub enum StandardSettingsEdit {
     InterfaceFontSize(u16),
+    ChatPresentation(crate::settings::ChatPresentationSettings),
     Capture(crate::settings::CaptureSettings),
     History(crate::settings::HistoryGenerationSettings),
     Tools(ToolSettings),
@@ -366,6 +367,7 @@ impl StandardSettingsEdit {
     pub fn project(&self, values: &mut AppSettings) {
         match self {
             Self::InterfaceFontSize(v) => values.interface.font_size = *v,
+            Self::ChatPresentation(v) => values.interface.chat_presentation = *v,
             Self::Capture(v) => values.capture = v.clone(),
             Self::History(v) => values.history_generation = *v,
             Self::Tools(v) => values.tools = v.clone(),
@@ -590,6 +592,12 @@ impl SettingsPresenter {
             StandardSettingsEdit::InterfaceFontSize(v) => {
                 let mut interface = self.snapshot()?.values.interface.clone();
                 interface.font_size = v;
+                self.owner.replace(revision, interface)?;
+            }
+            StandardSettingsEdit::ChatPresentation(v) => {
+                v.validate()?;
+                let mut interface = self.snapshot()?.values.interface.clone();
+                interface.chat_presentation = v;
                 self.owner.replace(revision, interface)?;
             }
             StandardSettingsEdit::Capture(v) => { self.owner.replace(revision, v)?; }

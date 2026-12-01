@@ -873,7 +873,7 @@ impl OutcomeFilter {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SampleFilters {
     pub range: TimeRange,
     pub characters: Vec<String>,

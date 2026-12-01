@@ -7,7 +7,10 @@ use rune_kit::{Dialog, MenuItem, context_menu};
 
 const AVATAR: f32 = 36.0;
 const TAIL: f32 = 8.0;
-const MAX_BUBBLE: f32 = 600.0;
+pub(super) fn bubble_limit(s: &State, node: El, padding: f32) -> El {
+    let width=s.settings.as_ref().map_or(600,|v|v.values.interface.chat_presentation.max_bubble_width);
+    if width==0 {node} else {node.max_w((f32::from(width)-padding).max(0.0))}
+}
 
 #[derive(Clone, Copy)]
 struct Palette {
@@ -52,7 +55,7 @@ fn bubble_shape([w,h]: [f32;2], role: MessageRole, last: bool) -> Shape {
     Shape::new().fill_path(&path,c(colors.background)).stroke_path(&path,1.0,LineCap::Butt,c(colors.border))
 }
 
-fn font(s: &State) -> f32 { s.settings.as_ref().map_or(14.0, |v| v.values.interface.font_size as f32) }
+pub(super) fn font(s: &State) -> f32 { s.settings.as_ref().map_or(14.0, |v| v.values.interface.font_size as f32) }
 
 fn character_name(s: &State, id: &str) -> String {
     CharacterId::parse(id).map(|id| s.t(character_definition(id).name)).unwrap_or_else(||id.to_owned())
@@ -76,7 +79,7 @@ fn avatar(s: &State, snapshot: &ConversationSnapshot, message: &ProjectedMessage
 }
 
 fn timestamp(s: &State, message: &ProjectedMessage) -> Option<(String, String)> {
-    if message.role == MessageRole::System || message.occurred_at_unix_ms == 0 { return None; }
+    if s.settings.as_ref().is_some_and(|v|!v.values.interface.chat_presentation.show_timestamps) || message.role == MessageRole::System || message.occurred_at_unix_ms == 0 { return None; }
     crate::desktop::sandbox_messages::format_timestamp(message.occurred_at_unix_ms, s.sandbox_ui.message_timezone)
 }
 
@@ -111,7 +114,7 @@ fn bubble(s: &State, snapshot: &ConversationSnapshot, message: &ProjectedMessage
     let mut card = if series_only {
         message_media::series_card(s,snapshot,message,images.clone()).key(format!("sandbox-bubble-{key}-{index}"))
     } else {
-        col().key(format!("sandbox-bubble-{key}-{index}")).w_fit().max_w(MAX_BUBBLE).shrink().min_w(0.0).min_h(AVATAR)
+        col().key(format!("sandbox-bubble-{key}-{index}")).w_fit().shrink().min_w(0.0).min_h(AVATAR)
         .pl(12.0 + if role == MessageRole::Assistant {TAIL} else {0.0})
         .pr(12.0 + if role == MessageRole::User {TAIL} else {0.0}).py(8.0).gap(2.0)
         .shape_with(move |size,_|bubble_shape(size,role,last))
@@ -121,7 +124,7 @@ fn bubble(s: &State, snapshot: &ConversationSnapshot, message: &ProjectedMessage
     if last {
         if images.len()==1 { card=card.child(message_media::tile(s,snapshot,images.into_iter().next().unwrap(),false)); }
         card = card.children(extras).children(timestamp(s,message).map(|(time,full)|
-            row().w_full().justify_end().child(label(time,(size-3.0).max(7.0),400.0,colors.time).help(full))));
+            row().key(format!("sandbox-message-timestamp-{key}-{index}")).w_full().justify_end().child(label(time,(size-3.0).max(7.0),400.0,colors.time).help(full))));
     }
     let origin = s.origin();
     let menu_key = format!("sandbox-message-menu-{key}-{index}");
@@ -149,7 +152,7 @@ fn bubble(s: &State, snapshot: &ConversationSnapshot, message: &ProjectedMessage
             if s.origin()==origin {s.sandbox_hide_message(id,fence);}
         }));
     }
-    let card=menu.build(&sk::form_kit(),layer).shrink().min_w(0.0).max_w(MAX_BUBBLE);
+    let card=bubble_limit(s,menu.build(&sk::form_kit(),layer).shrink().min_w(0.0),0.0);
     let mut line=row().w_full().gap(8.0).items_end().py(4.0);
     match role {
         MessageRole::Assistant => {line=line.child(avatar(s,snapshot,message,&name,last)).child(card).child(spacer());}
@@ -230,7 +233,7 @@ fn structured(s: &State, message: &ProjectedMessage, segments: &[ResponseSegment
                 s.sandbox_ui.messages.toggle(id);
             }
         });
-    let mut content=col().w_full().max_w(MAX_BUBBLE-TAIL).min_w(0.0).shrink().gap(4.0).child(header);
+    let mut content=bubble_limit(s,col().w_full().min_w(0.0).shrink().gap(4.0).child(header),TAIL);
     if expanded {
         let mut detail=col().key(format!("sandbox-structured-body-{key}")).w_full().min_w(0.0).gap(4.0);
         if mode==StructuredDisplayMode::Json {

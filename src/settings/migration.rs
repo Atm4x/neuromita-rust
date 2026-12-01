@@ -127,6 +127,16 @@ impl PythonSettingsMigration {
                         .filter(|size| (6..=96).contains(size))
                         .ok_or_else(|| invalid_python(key, "expected integer in range 6..=96"))?;
                 }
+                "CHAT_MAX_BUBBLE_WIDTH" => {
+                    let width = python_u64(value, key, "expected integer in range 0..=8192")?;
+                    proposed.settings.interface.chat_presentation.max_bubble_width = u16::try_from(width).ok().filter(|v|*v<=8192).ok_or_else(||invalid_python(key,"expected integer in range 0..=8192"))?;
+                }
+                "SHOW_CHAT_TIMESTAMPS" => {
+                    proposed.settings.interface.chat_presentation.show_timestamps = python_bool(key, value)?;
+                }
+                "SHOW_SYSTEM_MESSAGES" => {
+                    proposed.settings.interface.chat_presentation.show_system_messages = python_bool(key, value)?;
+                }
                 "VOICEOVER_LOCAL_VOLUME" => {
                     let volume = python_u64(value, key, "expected integer in range 0..=100")?;
                     let volume = u8::try_from(volume)

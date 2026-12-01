@@ -5,7 +5,7 @@ use neuromita::{localization::i18n, presentation::{StandardSettingsEdit as Secti
 use rune::{El,col,row};
 mod reminders;
 mod web_tools;
-mod dataset;
+pub(super) mod dataset;
 
 fn t(s:&State,id:&str,ru:&str)->String{s.t(i18n(id,ru))}
 fn local(s:&State,ru:&str,en:&str)->String{if s.locale.as_str()=="ru"{ru.into()}else{en.into()}}

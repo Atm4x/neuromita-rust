@@ -471,6 +471,7 @@ impl State {
     }
     fn close_settings_popups(&mut self) {
         self.standard_ui.dataset_clear=false;
+        self.standard_ui.dataset_browser=None;
         self.engine_ui.close_confirmation();
         self.api_cancel_check();
         self.asr_ui.close_popups();
@@ -510,6 +511,7 @@ impl State {
         self.page = page;
         self.menu = false;
         self.refresh_resource(page);
+        if enter && self.settings_ui.tab == super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Datasets) {self.refresh_dataset();}
         if enter && self.settings_ui.tab == super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Characters) {
             self.characters_enter();
         }
@@ -1821,6 +1823,67 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         assert!(rt.find("game-square-a8").is_none());
         game_click(&mut rt,&mut game,&game_rx,"game-chess-close");wait_for(&mut rt,&rx,|s|!s.standard_ui.chess.pending);
         assert!(rt.state.standard_ui.chess.game.is_none());
+    }
+
+    #[test]
+    fn dataset_browser_pages_filters_exports_and_deletes_native_records() {
+        use neuromita::finetune::{FineTuneSettings,FineTuneStore,FineTuneSample,UtcTimestamp,Retention,Rating,RatingFilter,SampleMessage,MessageRole};
+        let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
+        let profile=Profile(std::env::temp_dir().join(format!("rune-data-browser-{}",uuid::Uuid::new_v4())));
+        std::fs::create_dir_all(&profile.0).unwrap();let directory=profile.0.join("datasets");
+        FineTuneSettings::create_new(&profile.0.join("finetune.json"),&FineTuneSettings::new(directory.clone(),false,Retention::Unlimited).unwrap()).unwrap();
+        let store=FineTuneStore::open(directory).unwrap();let mut ids=Vec::new();
+        for i in 0..45 {let mut sample=FineTuneSample::new(UtcTimestamp::parse("2026-11-30T23:59:59.999999999Z").unwrap(),if i%2==0{"Crazy"}else{"Kind"},Some("fixture".into()),vec![SampleMessage::text(MessageRole::User,"input")],"output");sample.rating=Some(if i%2==0{Rating::Positive}else{Rating::Negative});store.append_sample(&sample,Retention::Unlimited).unwrap();if i%2==0{ids.push(sample.id);}}
+        let (mut rt,rx)=open(&profile);
+        rt.update_if(|s,_|{s.select_settings_tab(super::super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Datasets));true});
+        wait_for(&mut rt,&rx,|s|!s.standard_ui.dataset_busy&&s.dataset_active().is_some());
+        fn click(rt:&mut Runtime<State>,key:&str){let target=key.to_owned();rt.update_if(move|_,tx|{tx.scroll_into_view(&target);true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);tap(rt,key);}
+        click(&mut rt,"dataset-browser-open");assert!(rt.state.standard_ui.dataset_browser.is_some());
+        assert_eq!(rt.state.dataset_active().unwrap().samples.matched,45);
+        click(&mut rt,"dataset-rating-value");tap(&mut rt,"dataset-rating-option-positive");
+        rt.update_if(|s,_|{let b=s.standard_ui.dataset_browser.as_mut().unwrap();b.start.replace_text("2026-11-30");b.end.replace_text("2026-11-30");true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        click(&mut rt,"dataset-filter-apply");wait_for(&mut rt,&rx,|s|!s.standard_ui.dataset_busy&&s.dataset_active().is_some_and(|v|v.query.filters.rating==RatingFilter::PositiveOnly));
+        assert_eq!(rt.state.dataset_active().unwrap().samples.matched,23);
+        let mut screenshots=Screenshots::new();screenshots.capture(&mut rt,"dataset-browser");
+        click(&mut rt,"dataset-page-next");wait_for(&mut rt,&rx,|s|!s.standard_ui.dataset_busy&&s.dataset_active().is_some_and(|v|v.query.offset==20));
+        assert_eq!(rt.state.dataset_active().unwrap().samples.rows.iter().map(|r|r.id).collect::<Vec<_>>(),ids[20..]);
+        click(&mut rt,"dataset-export");assert_eq!(rt.file_dialog().unwrap().0,rune::FileDialogKind::Save);
+        let output=profile.0.join("filtered.jsonl");rt.resolve_file_dialog(Some(output.clone())).unwrap();rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        wait_for(&mut rt,&rx,|s|!s.standard_ui.dataset_busy&&s.standard_ui.dataset_export.is_some());assert_eq!(rt.state.standard_ui.dataset_export.as_ref().unwrap().as_ref().unwrap().written,23);
+        assert!(std::fs::read_to_string(&output).unwrap().lines().all(|line|serde_json::from_str::<serde_json::Value>(line).unwrap()["character_id"]=="Crazy"));
+        let id=ids[20];click(&mut rt,&format!("dataset-inspect-{id}"));wait_for(&mut rt,&rx,|s|!s.standard_ui.dataset_busy&&s.dataset_active().is_some_and(|v|v.preview.as_ref().is_some_and(|p|p.id==id)));
+        let preview=rt.state.dataset_active().unwrap().preview.as_ref().unwrap();assert!(preview.text.contains("[user]\ninput")&&preview.text.contains("[response]\noutput"));
+        screenshots.capture(&mut rt,"dataset-preview");click(&mut rt,"dataset-preview-back");
+        let key=format!("dataset-delete-{id}");click(&mut rt,&key);assert_eq!(rt.state.standard_ui.dataset_browser.as_ref().unwrap().delete,Some(id));
+        click(&mut rt,"dataset-delete-cancel");assert_eq!(store.stats().unwrap().total,45);
+        click(&mut rt,&key);screenshots.capture(&mut rt,"dataset-delete");click(&mut rt,"dataset-delete-confirm");
+        wait_for(&mut rt,&rx,|s|!s.standard_ui.dataset_busy&&s.dataset_active().is_some_and(|v|v.samples.matched==22));
+        assert_eq!(store.list(&Default::default(),100).unwrap().matched,44);assert!(!rt.state.dataset_active().unwrap().samples.rows.iter().any(|r|r.id==id));
+        click(&mut rt,"dataset-browser-close");assert!(rt.state.standard_ui.dataset_browser.is_none());
+    }
+
+    #[test]
+    fn chat_presentation_settings_apply_to_sandbox_and_persist() {
+        let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
+        use neuromita::{api::ChatApi, request::UserInput,timeline::domain::MessageRole};
+        let profile=Profile(std::env::temp_dir().join(format!("rune-chat-presentation-{}",uuid::Uuid::new_v4())));std::fs::create_dir_all(&profile.0).unwrap();
+        let (mut rt,rx)=open(&profile);wait_for(&mut rt,&rx,|s|s.selection.is_some()&&s.settings.is_some());
+        rt.update_if(|s,_|{s.select_settings_tab(super::super::settings_state::Tab::General);s.settings_ui.expanded.insert("chat",true);true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        fn click(rt:&mut Runtime<State>,key:&str){let target=key.to_owned();rt.update_if(move|_,tx|{tx.scroll_into_view(&target);true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);tap(rt,key);}
+        click(&mut rt,"chat-bubble-width-down");wait_for(&mut rt,&rx,|s|s.settings.as_ref().is_some_and(|v|v.values.interface.chat_presentation.max_bubble_width==550&&v.persisted_revision==Some(v.revision))&&!s.settings_locked());
+        click(&mut rt,"settings-chat-timestamps");wait_for(&mut rt,&rx,|s|s.settings.as_ref().is_some_and(|v|!v.values.interface.chat_presentation.show_timestamps&&v.persisted_revision==Some(v.revision))&&!s.settings_locked());
+        click(&mut rt,"settings-chat-system");wait_for(&mut rt,&rx,|s|s.settings.as_ref().is_some_and(|v|!v.values.interface.chat_presentation.show_system_messages&&v.persisted_revision==Some(v.revision))&&!s.settings_locked());
+        let mut screenshots=Screenshots::new();screenshots.capture_at(&mut rt,"chat-presentation-settings",Some("settings-structured-off"));
+        let who=rt.state.selection.unwrap().character;let event=ChatApi::publish_message(who,UserInput::new("A sufficiently long message to test bubble width. ".repeat(12)).unwrap()).unwrap();
+        rt.update_if(|s,_|{s.navigate(Page::Sandbox);s.dispatch(Command::Refresh);true});wait_for(&mut rt,&rx,|s|s.conversation.as_ref().is_some_and(|v|v.messages.iter().any(|m|m.event_id==event)));
+        let key=format!("sandbox-bubble-{}-0",event.0);let timestamp=format!("sandbox-message-timestamp-{}-0",event.0);
+        assert!(rt.presented(&key).unwrap().0[2]<=550.1);assert!(rt.find(&timestamp).is_none());
+        let system=neuromita::timeline::EventId(uuid::Uuid::new_v4());
+        rt.update_if(|s,tx|{let v=s.conversation.as_mut().unwrap();let mut message=v.messages.iter().find(|m|m.event_id==event).unwrap().clone();message.event_id=system;message.role=MessageRole::System;message.content="System fixture".into();v.messages.push(message);tx.scroll_to_bottom_instant("chat-scroll");true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        let system_key=format!("sandbox-bubble-{}-0",system.0);assert!(rt.find(&system_key).is_none());
+        rt.update_if(|s,_|{std::sync::Arc::make_mut(s.settings.as_mut().unwrap()).values.interface.chat_presentation.show_system_messages=true;true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);assert!(rt.find(&system_key).is_some());
+        rt.update_if(|s,_|{let p=&mut std::sync::Arc::make_mut(s.settings.as_mut().unwrap()).values.interface.chat_presentation;p.show_timestamps=true;p.max_bubble_width=0;true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);assert!(rt.find(&timestamp).is_some());assert!(rt.presented(&key).unwrap().0[2]>550.0);
+        drop(rt);drop(rx);let (rt,rx)=open(&profile);assert_eq!(rt.state.settings.as_ref().unwrap().values.interface.chat_presentation,neuromita::settings::ChatPresentationSettings{max_bubble_width:550,show_timestamps:false,show_system_messages:false});drop(rt);drop(rx);
     }
 
     #[test]

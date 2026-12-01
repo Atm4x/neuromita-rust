@@ -83,6 +83,15 @@ fn preview_overlays_only_confirmed_python_fields_and_lists_omissions() {
 }
 
 #[test]
+fn imports_pyqt_chat_presentation_values() {
+    let current=baseline();
+    let preview=PythonSettingsMigration.preview(&source(json!({"CHAT_MAX_BUBBLE_WIDTH":"0","SHOW_CHAT_TIMESTAMPS":false,"SHOW_SYSTEM_MESSAGES":false})),&current).unwrap();
+    assert_eq!(preview.imported_keys.len(),3);
+    assert_eq!(preview.transfer.stored().settings.interface.chat_presentation,neuromita::settings::ChatPresentationSettings{max_bubble_width:0,show_timestamps:false,show_system_messages:false});
+    for input in [json!({"CHAT_MAX_BUBBLE_WIDTH":8193}),json!({"SHOW_CHAT_TIMESTAMPS":"invalid"})] {assert!(PythonSettingsMigration.preview(&source(input),&current).is_err());}
+}
+
+#[test]
 fn preview_rejects_malformed_or_invalid_known_values_without_defaults() {
     let current = baseline();
     for input in [
