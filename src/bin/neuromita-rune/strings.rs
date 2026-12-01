@@ -2650,3 +2650,13 @@ pub fn hub_recipe_update() -> LocalizedText { i18n("rune.hub.recipe-update", "О
 pub fn hub_recipe_rvc_optional() -> LocalizedText { i18n("rune.hub.recipe-rvc-optional", "Добавить RVC v2") }
 
 pub fn hub_recipe_manual() -> LocalizedText { i18n("rune.hub.recipe-manual", "Локальные файлы") }
+
+pub fn hub_recipe_no_models() -> LocalizedText { i18n("rune.hub.recipe-no-models", "Выбрать модели") }
+
+pub fn hub_recipe_cancel_question() -> LocalizedText { i18n("rune.hub.recipe-cancel-question", "Отменить установку?") }
+
+pub fn hub_recipe_cancel_warning() -> LocalizedText { i18n("rune.hub.recipe-cancel-warning", "Текущая загрузка остановится. Проверенные файлы сохранятся, установку можно будет продолжить позже.") }
+
+pub fn hub_recipe_keep() -> LocalizedText { i18n("rune.hub.recipe-keep", "Продолжить") }
+
+pub fn hub_recipe_cancel_action() -> LocalizedText { i18n("rune.hub.recipe-cancel-action", "Отменить установку") }

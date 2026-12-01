@@ -2130,6 +2130,56 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         assert!(!std::fs::read_dir(&profile.0).unwrap().any(|e|e.unwrap().file_name().to_string_lossy().ends_with(".pending")));
     }
 
+    struct RecipeVideo {
+        screenshots: Screenshots,
+        output: Option<std::path::PathBuf>,
+        target: Option<rune::render::Offscreen>,
+        clip: String,
+        frame: usize,
+    }
+    impl RecipeVideo {
+        fn new() -> Self {
+            let screenshots = Screenshots::new();
+            let output = std::env::var_os("NEUROMITA_TEST_RECIPE_VIDEO_DIR").map(std::path::PathBuf::from);
+            let target = output.as_ref().map(|_| {
+                let (_,gpu,_) = screenshots.target.as_ref().expect("video capture requires NEUROMITA_TEST_CAPTURE_DIR");
+                rune::render::Offscreen::new(&gpu.device,1440,900)
+            });
+            Self { screenshots, output, target, clip:String::new(), frame:0 }
+        }
+        fn start(&mut self, clip: &str) {
+            self.clip = clip.to_owned(); self.frame = 0;
+            if let Some(dir) = &self.output { std::fs::create_dir_all(dir.join(clip)).unwrap(); }
+        }
+        fn capture(&mut self, rt: &mut Runtime<State>, name: &str) {
+            self.screenshots.capture(rt,name);
+        }
+        fn frames(&mut self, rt: &mut Runtime<State>, count: usize) {
+            let (Some(dir),Some(target),Some((_,gpu,renderer))) = (&self.output,&self.target,&mut self.screenshots.target) else { return; };
+            for _ in 0..count {
+                rt.frame(1.0/12.0);
+                renderer.render_runtime_to_offscreen(&gpu.device,&gpu.queue,target,rt);
+                let pixels = target.read(&gpu.device);
+                rune::render::write_png(&dir.join(&self.clip).join(format!("{:05}.png",self.frame)),1440,900,&pixels).unwrap();
+                if let Some((x,y)) = rt.pointer() {
+                    use std::io::Write;
+                    let mut trace = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(&self.clip).join("pointer.tsv")).unwrap();
+                    writeln!(trace,"{}\t{}\t{}\t{}", self.frame,x,y,rt.pressing()).unwrap();
+                }
+                self.frame+=1;
+            }
+        }
+        fn tap(&mut self, rt: &mut Runtime<State>, key: &str) {
+            rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+            if self.output.is_none() { tap(rt,key); return; }
+            let (x,y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+            rt.pointer_move(x,y); self.frames(rt,2);
+            rt.pointer_down(x,y); self.frames(rt,1);
+            rt.pointer_up(x,y); self.frames(rt,5);
+            rt.settle_all(); rt.frame(0.016);
+        }
+    }
+
     #[test]
     fn hub_installation_popup_projects_background_recipe_and_requires_review() {
         use super::super::hub_state::{Confirm, Pending, RecipeStage};
@@ -2165,72 +2215,114 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         let mut rt = Runtime::new(state, super::super::view, (1440.0,900.0), Env::new(true,1.0));
         rt.add_font(include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
         rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
-        let mut screenshots = Screenshots::new();
-        tap(&mut rt, "hub-open-silero-tts");
+        let mut video = RecipeVideo::new();
+        video.start("01-preparation-cancellation");
+        let card_height = rt.presented("hub-card-silero-tts").unwrap().0[3];
+        video.frames(&mut rt,6);
+        video.tap(&mut rt, "hub-open-silero-tts");
         assert!(matches!(rt.state.hub.confirmation, Some(Confirm::Package(_))));
         assert!(rt.state.hub.recipe.is_none());
         assert!(commands.try_recv().is_err(), "information must not download anything");
-        screenshots.capture(&mut rt,"install-info");
-        tap(&mut rt, "hub-confirm-cancel");
-        tap(&mut rt, "hub-install-silero-tts");
+        video.capture(&mut rt,"install-info");
+        video.tap(&mut rt, "hub-confirm-cancel");
+        video.tap(&mut rt, "hub-install-silero-tts");
         assert!(rt.state.hub.confirmation.is_none(), "direct install stays in card");
         assert!(matches!(commands.try_recv().unwrap(), Command::BrowseWorkers(WorkerBrowserCommand::PrepareRecipe {..})));
-        rt.update_if(|s,_| { s.hub.download = Some(("Получено 16 / 24 МиБ".into(),67,true)); true });
-        screenshots.capture(&mut rt,"install-card-preparing");
-        tap(&mut rt, "hub-install-silero-tts");
-        screenshots.capture(&mut rt,"install-preparing");
-        tap(&mut rt, "hub-confirm-cancel");
+        for percent in [12,35,67] {
+            rt.update_if(|s,_| { s.hub.download = Some((format!("Получено {:.1} / 24 МиБ",24.0*percent as f32/100.0),percent,true)); true });
+            video.frames(&mut rt,4);
+        }
+        video.frames(&mut rt,8);
+        video.capture(&mut rt,"install-card-preparing");
+        video.tap(&mut rt, "hub-install-silero-tts");
+        video.capture(&mut rt,"install-preparing");
+        video.tap(&mut rt, "hub-confirm-cancel");
         assert_eq!(rt.state.hub.recipe.as_ref().unwrap().stage, RecipeStage::Preparing);
         assert!(commands.try_recv().is_err(), "closing the popup must not cancel the transfer");
         // Explicit cancellation is separate, and leaves the worker in its verified inventory state.
-        tap(&mut rt, "hub-cancel-silero-tts");
+        assert_eq!(rt.presented("hub-card-silero-tts").unwrap().0[3],card_height);
+        video.tap(&mut rt, "hub-cancel-silero-tts");
+        assert!(commands.try_recv().is_err(), "destructive action requires confirmation");
+        video.frames(&mut rt,10);
+        video.capture(&mut rt,"install-cancel-review");
+        video.tap(&mut rt, "hub-cancel-keep");
+        assert!(rt.state.hub.confirmation.is_none());
+        assert!(commands.try_recv().is_err());
+        video.tap(&mut rt, "hub-cancel-silero-tts");
+        video.tap(&mut rt, "hub-cancel-confirm");
         assert!(matches!(commands.try_recv().unwrap(),Command::CancelWorkerRecipe));
         assert_eq!(rt.state.hub.recipe.as_ref().unwrap().stage,RecipeStage::Cancelling);
         rt.update_if(|s,_| { s.hub.download = None; s.hub.result(Err("fixture cancellation".into())); true });
         assert_eq!(rt.state.hub.recipe.as_ref().unwrap().stage,RecipeStage::Cancelled);
-        assert_eq!(rt.state.hub.recipe.as_ref().unwrap().step,2);
-        tap(&mut rt,"hub-install-silero-tts");
-        screenshots.capture(&mut rt,"install-cancelled");
-        tap(&mut rt,"hub-confirm-accept");
+        assert_eq!(rt.presented("hub-card-silero-tts").unwrap().0[3],card_height);
+        video.tap(&mut rt,"hub-install-silero-tts");
+        video.capture(&mut rt,"install-cancelled");
+        video.frames(&mut rt,9);
+        video.tap(&mut rt,"hub-confirm-accept");
         assert!(matches!(commands.try_recv().unwrap(), Command::BrowseWorkers(WorkerBrowserCommand::PrepareRecipe {..})));
-        tap(&mut rt,"hub-confirm-cancel");
+        video.tap(&mut rt,"hub-confirm-cancel");
         // Project a verified archive result while the modal is closed.
         package.verified = true;
         rt.update_if(|s,_| { s.hub.packages.push(package); s.hub.cards.iter_mut().find(|c|c.key.as_ref()==Some(&key)).unwrap().status=SpeechHubResourceState::PackageOnly; s.hub.pending=None; s.hub.download=None; s.hub.recipe.as_mut().unwrap().prepared(selection.clone(),Ok(review(selection.clone()))); true });
         assert!(rt.state.hub.confirmation.is_none());
         assert_eq!(rt.state.hub.recipe.as_ref().unwrap().stage, RecipeStage::Review);
         assert!(commands.try_recv().is_err(), "model weights require confirmation");
-        screenshots.capture(&mut rt,"install-card-review");
-        tap(&mut rt,"hub-install-silero-tts");
-        screenshots.capture(&mut rt,"install-review");
-        tap(&mut rt,"hub-recipe-model-trigger");
-        screenshots.capture(&mut rt,"install-model-selector");
-        tap(&mut rt,"hub-recipe-models-option-v3_en");
+        video.start("02-selection-installation");
+        video.frames(&mut rt,9);
+        video.capture(&mut rt,"install-card-review");
+        video.tap(&mut rt,"hub-install-silero-tts");
+        video.capture(&mut rt,"install-review");
+        video.tap(&mut rt,"hub-recipe-model-trigger");
+        video.frames(&mut rt,7);
+        video.capture(&mut rt,"install-model-selector");
+        video.tap(&mut rt,"hub-recipe-models-option-v5_ru");
+        assert!(rt.state.hub.recipe.as_ref().unwrap().selection.as_ref().unwrap().model_ids.is_empty());
+        video.tap(&mut rt,"hub-recipe-models-option-v5_ru");
+        video.tap(&mut rt,"hub-recipe-models-option-v3_en");
+        assert!(commands.try_recv().is_err(), "checkbox edits are batched while the menu is open");
+        video.frames(&mut rt,7);
+        video.capture(&mut rt,"install-models-checked");
+        rt.key(rune::KeyEvent { key:rune::Key::Escape, mods:Default::default() }); rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
         let selected = match commands.try_recv().unwrap() { Command::BrowseWorkers(WorkerBrowserCommand::PreviewRecipe(selection)) => selection, _ => panic!("expected review") };
         assert_eq!(selected.model_ids,vec!["v3_en","v5_ru"]);
         rt.update_if(|s,_| { s.hub.result(Ok(WorkerBrowserUpdate::RecipePlan(review(selected.clone())))); true });
+        video.frames(&mut rt,6);
         // RVC archive discovery is its own consent boundary, never installs weights implicitly.
-        tap(&mut rt,"hub-confirm-accept");
+        video.tap(&mut rt,"hub-confirm-accept");
         assert!(matches!(commands.try_recv().unwrap(),Command::BrowseWorkers(WorkerBrowserCommand::DiscoverRecipeRvc {..})));
-        tap(&mut rt,"hub-confirm-cancel");
+        video.tap(&mut rt,"hub-confirm-cancel");
         rt.update_if(|s,_| { let mut plan=review(selected.clone()); plan.pending_rvc=None; s.hub.result(Ok(WorkerBrowserUpdate::RecipePlan(plan))); true });
         assert_eq!(rt.state.hub.recipe.as_ref().unwrap().stage,RecipeStage::Review);
         assert!(commands.try_recv().is_err());
-        tap(&mut rt,"hub-install-silero-tts");
-        tap(&mut rt,"hub-confirm-accept");
+        video.tap(&mut rt,"hub-install-silero-tts");
+        video.tap(&mut rt,"hub-confirm-accept");
         assert!(matches!(commands.try_recv().unwrap(),Command::BrowseWorkers(WorkerBrowserCommand::ConfirmRecipe {..})));
-        rt.update_if(|s,_| { s.hub.download=Some(("Загрузка весов Silero v5 Russian".into(),42,true)); true });
-        screenshots.capture(&mut rt,"install-resources");
-        tap(&mut rt,"hub-confirm-cancel");
-        screenshots.capture(&mut rt,"install-card-resources");
+        for percent in [8,22,42] {
+            rt.update_if(|s,_| { s.hub.download=Some(("Загрузка весов Silero v5 Russian".into(),percent,true)); true });
+            video.frames(&mut rt,4);
+        }
+        video.capture(&mut rt,"install-resources");
+        video.tap(&mut rt,"hub-recipe-cancel-operation");
+        assert!(commands.try_recv().is_err());
+        video.tap(&mut rt,"hub-cancel-keep");
+        assert!(matches!(rt.state.hub.confirmation, Some(Confirm::Package(_))));
+        video.tap(&mut rt,"hub-confirm-cancel");
+        video.frames(&mut rt,10);
+        video.capture(&mut rt,"install-card-resources");
+        for percent in [57,78,95] {
+            rt.update_if(|s,_| { s.hub.download=Some(("Загрузка весов Silero v5 Russian".into(),percent,true)); true });
+            video.frames(&mut rt,4);
+        }
         assert_eq!(rt.state.hub.pending,Some(Pending::RecipeInstall));
         assert!(commands.try_recv().is_err());
         // Completion is independent of modal visibility, and readiness comes from inventory.
         rt.update_if(|s,_| { s.hub.download=None; s.hub.result(Ok(WorkerBrowserUpdate::Installed {reused:false})); s.hub.cards.iter_mut().find(|c|c.key.as_ref()==Some(&key)).unwrap().status=SpeechHubResourceState::PackageAndAssets; s.hub_show_recipe(key.clone()); true });
         assert_eq!(rt.state.hub.recipe.as_ref().unwrap().stage,RecipeStage::Complete);
-        screenshots.capture(&mut rt,"install-complete");
-        tap(&mut rt,"hub-confirm-cancel");
-        screenshots.capture(&mut rt,"install-card-complete");
+        video.frames(&mut rt,18);
+        video.capture(&mut rt,"install-complete");
+        video.tap(&mut rt,"hub-confirm-cancel");
+        video.capture(&mut rt,"install-card-complete");
+        video.frames(&mut rt,9);
         assert!(commands.try_recv().is_err());
     }
 

@@ -263,6 +263,7 @@ pub enum Pending {
 #[derive(Clone)]
 pub enum Confirm {
     Package(Key),
+    CancelRecipe { key: Key, return_to_recipe: bool },
     VoiceSet(neuromita::ai_runtime::voice_set_distribution::VoiceSetInstallPlan),
     Runtime(WorkerBackendDependency),
     Execution,
@@ -295,24 +296,18 @@ impl RecipeStage {
 pub struct RecipeSession {
     pub key: Key,
     pub stage: RecipeStage,
-    pub step: u8,
     pub selection: Option<WorkerRecipeSelection>,
     pub plan: Option<Box<WorkerRecipePlan>>,
     pub error: Option<String>,
-    pub model_combo: rune_kit::ComboboxState,
+    pub model_menu: bool,
 }
 impl RecipeSession {
     pub fn new(key: Key) -> Self {
-        Self { key, stage: RecipeStage::Preparing, step: 2, selection: None, plan: None,
-            error: None, model_combo: Default::default() }
+        Self { key, stage: RecipeStage::Preparing, selection: None, plan: None,
+            error: None, model_menu: false }
     }
     pub fn transition(&mut self, stage: RecipeStage) {
-        self.step = match stage {
-            RecipeStage::Preparing => 2,
-            RecipeStage::Review | RecipeStage::Discovering => 3,
-            RecipeStage::Installing | RecipeStage::Complete => 4,
-            _ => self.step,
-        };
+        self.model_menu = false;
         self.stage = stage;
     }
     pub fn fail(&mut self, error: String) {
@@ -843,7 +838,15 @@ impl State {
         let Some(selection) = &mut recipe.selection else { return; };
         if selection.model_ids.iter().any(|m| m == id) { selection.model_ids.retain(|m| m != id); }
         else { selection.model_ids.push(id.into()); selection.model_ids.sort(); }
-        self.hub_review_recipe();
+        if !recipe.model_menu { self.hub_review_recipe(); }
+    }
+    pub fn hub_finish_recipe_models(&mut self) {
+        let Some(recipe) = &mut self.hub.recipe else { return; };
+        if !recipe.model_menu { return; }
+        recipe.model_menu = false;
+        if recipe.stage == RecipeStage::Review && recipe.plan.as_ref().map(|plan| &plan.selection) != recipe.selection.as_ref() {
+            self.hub_review_recipe();
+        }
     }
     pub fn hub_toggle_recipe_rvc(&mut self) {
         if self.hub.busy() { return; }
@@ -871,12 +874,21 @@ impl State {
             if let Some(recipe) = &mut self.hub.recipe { recipe.fail(self.hub.error.take().unwrap_or_else(|| "Could not start installation".into())); }
         }
     }
-    pub fn hub_cancel_recipe(&mut self) {
-        let Some(recipe) = &mut self.hub.recipe else { return; };
-        if recipe.stage.transferring() && recipe.stage != RecipeStage::Cancelling {
-            if self.dispatch(Command::CancelWorkerRecipe) {
-                if let Some(recipe) = &mut self.hub.recipe { recipe.transition(RecipeStage::Cancelling); }
-            }
+    pub fn hub_request_cancel_recipe(&mut self) {
+        let Some(recipe) = &self.hub.recipe else { return; };
+        if !recipe.stage.transferring() || recipe.stage == RecipeStage::Cancelling { return; }
+        let key = recipe.key.clone();
+        let return_to_recipe = match &self.hub.confirmation {
+            Some(Confirm::Package(current)) if current == &key => true,
+            None => false,
+            _ => return,
+        };
+        self.hub.confirmation = Some(Confirm::CancelRecipe { key, return_to_recipe });
+    }
+    fn hub_cancel_recipe(&mut self, key: &Key) {
+        if !self.hub.recipe_for(key).is_some_and(|r| r.stage.transferring() && r.stage != RecipeStage::Cancelling) { return; }
+        if self.dispatch(Command::CancelWorkerRecipe) {
+            if let Some(recipe) = &mut self.hub.recipe { recipe.transition(RecipeStage::Cancelling); }
         }
     }
     pub fn hub_defer_recipe(&mut self) {
@@ -886,12 +898,19 @@ impl State {
         }
     }
     pub fn hub_cancel_confirmation(&mut self) {
-        self.hub.confirmation = None;
-        if let Some(recipe) = &mut self.hub.recipe { recipe.model_combo.close(); }
+        let previous = self.hub.confirmation.take();
+        self.hub_finish_recipe_models();
+        if let Some(Confirm::CancelRecipe { key, return_to_recipe: true }) = previous {
+            self.hub.confirmation = Some(Confirm::Package(key));
+        }
     }
     pub fn hub_confirm(&mut self) {
         let Some(confirm) = self.hub.confirmation.take() else { return; };
         match confirm {
+            Confirm::CancelRecipe { key, return_to_recipe } => {
+                self.hub_cancel_recipe(&key);
+                if return_to_recipe { self.hub.confirmation = Some(Confirm::Package(key)); }
+            }
             Confirm::Package(key) => {
                 self.hub.confirmation = Some(Confirm::Package(key.clone()));
                 if self.hub.busy() { return; }

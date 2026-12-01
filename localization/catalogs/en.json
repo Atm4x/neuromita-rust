@@ -1,4 +1,9 @@
 {
+  "rune.hub.recipe-no-models": {"source":"Выбрать модели","translation":"Select models"},
+  "rune.hub.recipe-cancel-question": {"source":"Отменить установку?","translation":"Cancel installation?"},
+  "rune.hub.recipe-cancel-warning": {"source":"Текущая загрузка остановится. Проверенные файлы сохранятся, установку можно будет продолжить позже.","translation":"The current download will stop. Verified files are retained so installation can be resumed later."},
+  "rune.hub.recipe-keep": {"source":"Продолжить","translation":"Continue"},
+  "rune.hub.recipe-cancel-action": {"source":"Отменить установку","translation":"Cancel installation"},
   "rune.hub.recipe-new-release": {"source":"Новый релиз","translation":"New release"},
   "rune.hub.recipe-update": {"source":"Обновить","translation":"Update"},
   "rune.hub.recipe-rvc-optional": {"source":"Добавить RVC v2","translation":"Include RVC v2"},
