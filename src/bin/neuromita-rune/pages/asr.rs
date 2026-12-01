@@ -16,8 +16,8 @@ use neuromita::{
     localization::LocalizedText,
     settings::{AppSettings, AsrPreferences},
 };
-use rune::{El, Phase, TextStyle, col, el, row};
-use rune_kit::{Combobox, ComboboxOption, ComboboxState, TextInput};
+use rune::{El, Phase, col, el, row};
+use rune_kit::{Combobox, ComboboxOption, ComboboxState};
 
 #[derive(Clone, Copy)]
 enum Select {
@@ -450,51 +450,9 @@ fn numeric(
     let key = format!("settings-asr-{}", n.key());
     let title = s.t(title);
     let enabled = enabled && !s.settings_locked();
-    let mut k = sk::form_kit();
-    k.c.bg_base = c(TRANSPARENT);
-    k.c.surface_base = c(TRANSPARENT);
-    k.c.border_base = c(TRANSPARENT);
-    let input = TextInput::new(&s.asr_ui.numbers[&n])
-        .label(&title)
-        .width(None)
-        .height(34.0)
-        .text_style(TextStyle::new(12.0, 400.0))
-        .disabled(!enabled)
-        .on_edit(move |s: &mut State| {
-            s.asr_ui
-                .numbers
-                .get_mut(&n)
-                .expect("fixed numeric registry")
-        })
-        .on_submit(move |s: &mut State, _| s.commit_asr_number(n, 0))
-        .build(&k)
-        .key(format!("{key}-value"));
-    let control = row()
-        .w(110.0)
-        .h(36.0)
-        .radius(8.0)
-        .fill(c(SETTINGS_FIELD))
-        .border(1.0, c(SETTINGS_BORDER))
-        .items_center()
-        .child(col().grow(1.0).min_w(0.0).child(input))
-        .child(
-            col().w(18.0).gap(0.0).children(
-                [(1, "up", '\u{f077}'), (-1, "down", '\u{f078}')]
-                    .into_iter()
-                    .map(|(step, dir, glyph)| {
-                        el().key(format!("{key}-{dir}"))
-                            .role("button")
-                            .label(if step > 0 { "+" } else { "−" })
-                            .focusable(enabled)
-                            .disabled(!enabled)
-                            .size(18.0, 17.0)
-                            .center()
-                            .hover_fill(c(SETTINGS_BUTTON_HOVER))
-                            .child(sk::glyph(glyph, 8.0, MUTED))
-                            .on_press(move |s: &mut State| s.commit_asr_number(n, step))
-                    }),
-            ),
-        );
+    let control = sk::spinbox(&s.asr_ui.numbers[&n], &key, &title, enabled,
+        move |s: &mut State| s.asr_ui.numbers.get_mut(&n).expect("fixed numeric registry"),
+        move |s: &mut State, step| s.commit_asr_number(n,step));
     sk::icon_setting_row(&key, title, s.t(hint), icon, control)
 }
 fn behavior(s: &State, p: &AsrPreferences, layer: &mut Vec<El>) -> El {

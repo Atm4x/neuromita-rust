@@ -320,6 +320,34 @@ pub fn read_only_field(key: &str, title: &str, value: String, arrow: bool) -> El
         .children(arrow.then(|| glyph('\u{f078}',12.0,MUTED)))
 }
 
+/// QSpinBox-style shared control. The caller owns validation, stepping and durable writes.
+pub fn spinbox<S: 'static>(edit: &rune::TextEdit, key: &str, title: &str, enabled: bool,
+    access: impl for<'a> Fn(&'a mut S) -> &'a mut rune::TextEdit + 'static,
+    commit: impl Fn(&mut S, i32) + Clone + 'static) -> El {
+    let mut kit = form_kit();
+    kit.c.bg_base = c(TRANSPARENT);
+    kit.c.surface_base = c(TRANSPARENT);
+    kit.c.border_base = c(TRANSPARENT);
+    let submit = commit.clone();
+    let key_commit = commit.clone();
+    let input = rune_kit::TextInput::new(edit).label(title).width(None).height(34.0)
+        .text_style(TextStyle::new(12.0,400.0).lh(18.0)).disabled(!enabled).on_edit(access)
+        .on_submit(move |s: &mut S, _| submit(s,0))
+        .on_key(move |s: &mut S, e, _| match e.key {
+            rune::Key::Up if enabled => { key_commit(s,1); true }
+            rune::Key::Down if enabled => { key_commit(s,-1); true }
+            _ => false,
+        }).build(&kit).key(format!("{key}-value"));
+    row().w(110.0).h(36.0).radius(8.0).fill(c(SETTINGS_FIELD)).border(1.0,c(SETTINGS_BORDER)).items_center()
+        .child(col().grow(1.0).min_w(0.0).child(input))
+        .child(col().w(18.0).gap(0.0).children([(1,"up",'\u{f077}'),(-1,"down",'\u{f078}')].into_iter().map(|(step,dir,icon)| {
+            let commit = commit.clone();
+            el().key(format!("{key}-{dir}")).role("button").label(if step > 0 { "+" } else { "−" }).focusable(enabled).disabled(!enabled)
+                .size(18.0,17.0).center().hover_fill(c(SETTINGS_BUTTON_HOVER)).child(glyph(icon,8.0,MUTED))
+                .on_press(move |s: &mut S| commit(s,step))
+        })))
+}
+
 /// Original ASR-style setting row: icon, two-line copy, trailing control.
 pub fn icon_setting_row(
     key: &str,

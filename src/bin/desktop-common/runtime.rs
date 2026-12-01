@@ -65,6 +65,8 @@ pub struct PresetEditorOutcome {
 
 pub enum Command {
     PresetEditor(u64, PresetEditorAction),
+    CheckPreset(u64, PresetId, neuromita::generation::preset_probe::PresetProbe),
+    CancelPresetCheck,
     SaveMcp(neuromita::settings::McpSettings),
     SelectSpeechModel(
         neuromita::ai_runtime::AiService,
@@ -505,6 +507,7 @@ pub enum Update {
     },
     PresetSaved(PresetId),
     PresetEditor(u64, Result<Box<PresetEditorOutcome>, String>),
+    PresetChecked(u64, Result<Vec<neuromita::generation::preset_probe::ProbeModel>, String>),
     AdminError(String),
     CharacterProfileError(CharacterId, String),
     Stopped,
@@ -766,6 +769,7 @@ async fn observe(
     let _ = administration.releases.refresh();
     let presenter = &administration.conversation;
     let mut media = super::capture::State::new(presenter.clone());
+    let mut preset_checks = tokio::task::JoinSet::new();
     publish(Update::VideoCapture(media.view()));
     let mut connections = administration.connections.observe();
     let mut memories = MemoryWatch::start(administration, CharacterId::Crazy)?;
@@ -935,7 +939,17 @@ async fn observe(
                 publish(Update::VideoCapture(media.view()));
                 refresh_views = false;
             }
+            checked = preset_checks.join_next(), if !preset_checks.is_empty() => {
+                if let Some(Ok((ticket, result))) = checked { publish(Update::PresetChecked(ticket, result)); }
+                refresh_views = false;
+            }
             command = receive.recv() => match command {
+                Some(Command::CheckPreset(ticket, id, probe)) => {
+                    preset_checks.abort_all();
+                    let owner = administration.presets.clone();
+                    preset_checks.spawn(async move { (ticket, owner.check_connection(id, probe).await) });
+                },
+                Some(Command::CancelPresetCheck) => { preset_checks.abort_all(); },
                 Some(command @ Command::SaveCharacterProfile(character, ..)) |
                 Some(command @ Command::RetryCharacterProfileSave(character)) => {
                     match super::administration::execute(administration, command) {

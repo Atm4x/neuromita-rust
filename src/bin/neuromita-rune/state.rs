@@ -136,6 +136,7 @@ pub enum UiUpdate {
     Failed(String),
     Settings(Box<crate::desktop_common::administration::AdministrationSnapshot>),
     PresetEditor(u64, Result<Box<crate::desktop_common::runtime::PresetEditorOutcome>, String>),
+    PresetChecked(u64, Result<Vec<neuromita::generation::preset_probe::ProbeModel>, String>),
     Language(Language),
     Releases(Arc<ReleasesSnapshot>),
     Error(String),
@@ -174,6 +175,7 @@ impl UiUpdate {
             Update::Error(error) => Self::Failed(error),
             Update::Administration(v) => Self::Settings(v),
             Update::PresetEditor(ticket, result) => Self::PresetEditor(ticket, result),
+            Update::PresetChecked(ticket, result) => Self::PresetChecked(ticket, result),
             Update::InterfaceLanguage(v) => Self::Language(v),
             Update::InterfaceLanguageError(e) => Self::LanguageError(e),
             Update::Releases(v) => Self::Releases(v),
@@ -388,6 +390,7 @@ impl State {
             })
     }
     fn close_settings_popups(&mut self) {
+        self.api_cancel_check();
         self.asr_ui.close_popups();
         self.api_ui.close_popups();
         self.voice_ui.profile_combo.close();
@@ -547,6 +550,7 @@ impl State {
                 self.explicit_language = false;
                 self.pending_language = None;
             }
+            UiUpdate::PresetChecked(ticket, result) => self.api_ui.finish_check(ticket, result),
             UiUpdate::PresetEditor(ticket, result) => {
                 let next = self.api_ui.complete(ticket, result);
                 if let Some(target) = next { self.api_request_target(target); }
@@ -719,5 +723,105 @@ impl Drop for State {
             }
         }
         drop(self.runtime.take());
+    }
+}
+
+#[cfg(test)]
+mod api_acceptance {
+    use super::*;
+    use crate::desktop_common::runtime::DesktopRuntime;
+    use std::{io::{Read, Write}, net::TcpListener, sync::mpsc, time::{Duration, Instant}};
+    use rune::{Env, Runtime};
+
+    struct Profile(std::path::PathBuf);
+    impl Drop for Profile { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+
+    fn wait_for(rt: &mut Runtime<State>, rx: &mpsc::Receiver<Update>, ready: impl Fn(&State) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !ready(&rt.state) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let update = rx.recv_timeout(remaining).unwrap_or_else(|e| panic!("desktop acceptance: {e}; state error {:?}", rt.state.error));
+            if let Some(update) = UiUpdate::project(update) { rt.update_if(|s, _| s.apply(update)); }
+            if let Connection::Failed(e) = &rt.state.connection { panic!("desktop startup failed: {e}"); }
+        }
+        rt.frame(0.016);
+        rt.settle_all();
+        rt.frame(0.016);
+    }
+
+    fn tap(rt: &mut Runtime<State>, key: &str) {
+        let (x,y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        rt.pointer_down(x,y); rt.pointer_up(x,y);
+        rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+    }
+
+    fn open(profile: &Profile) -> (Runtime<State>, mpsc::Receiver<Update>) {
+        let (tx,rx) = mpsc::channel();
+        let mut state = State::fixture();
+        state.preview = false;
+        state.runtime = Some(DesktopRuntime::spawn(profile.0.clone(),None,move |u| { let _ = tx.send(u); }).unwrap());
+        state.navigate(Page::Settings);
+        state.select_settings_tab(super::super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Api));
+        let mut rt = Runtime::new(state, super::super::view, (1440.0,900.0), Env::new(true,1.0));
+        rt.add_font(include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
+        wait_for(&mut rt,&rx,|s| matches!(s.connection,Connection::Connected(_)) && s.api_ui.catalog.is_some());
+        (rt,rx)
+    }
+
+    #[test]
+    fn click_check_and_save_reopens_persisted_draft() {
+        use super::super::api_state::Field;
+        let profile = Profile(std::env::temp_dir().join(format!("rune-api-acceptance-{}",uuid::Uuid::new_v4())));
+        std::fs::create_dir(&profile.0).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now()+Duration::from_secs(30);
+            let mut socket = loop {
+                match listener.accept() { Ok((socket,_)) => break socket, Err(e) if e.kind()==std::io::ErrorKind::WouldBlock && Instant::now()<deadline => std::thread::sleep(Duration::from_millis(10)), Err(e) => panic!("fixture accept: {e}") }
+            };
+            socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut req=Vec::new();
+            while !req.ends_with(b"\r\n\r\n") { let mut byte=[0]; socket.read_exact(&mut byte).unwrap(); req.push(byte[0]); }
+            assert!(String::from_utf8_lossy(&req).starts_with("GET /v1/models HTTP/1.1"));
+            let body=r#"{"data":[{"id":"fixture-model","context_length":4096}]}"#;
+            write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+        });
+        let (mut rt, rx) = open(&profile);
+        tap(&mut rt,"api-add");
+        wait_for(&mut rt,&rx,|s| s.api_ui.selected.is_some() && !s.api_ui.busy());
+        let id=rt.state.api_ui.selected.unwrap();
+        tap(&mut rt,"api-provider-value");
+        tap(&mut rt,"api-provider-ollama");
+        assert_eq!(rt.state.api_ui.template,"ollama");
+        tap(&mut rt,"api-url-address");
+        rt.paste(format!("http://{address}/v1/chat/completions"));
+        rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+        assert_eq!(rt.state.api_ui.field(Field::Endpoint).text,address);
+        let field=rt.presented("api-url-address").unwrap().0;
+        let line=rt.text_line("api-url-address",0).unwrap().rect;
+        assert!(((line[1]+line[3]/2.0)-(field[1]+field[3]/2.0)).abs()<=2.0, "{line:?} vs {field:?}");
+        tap(&mut rt,"api-check");
+        assert!(rt.state.api_ui.checking.is_some(), "check click did not dispatch");
+        wait_for(&mut rt,&rx,|s| s.api_ui.probe_result.is_some());
+        assert!(rt.state.api_ui.probe_result.as_ref().unwrap().is_ok(), "{:?}",rt.state.api_ui.probe_result);
+        server.join().unwrap();
+        tap(&mut rt,"api-model-option-fixture-model");
+        tap(&mut rt,"api-models-use");
+        assert_eq!(rt.state.api_ui.field(Field::Model).text,"fixture-model");
+        assert!(rt.state.api_ui.dirty());
+        tap(&mut rt,"api-save");
+        assert!(rt.state.api_ui.busy(), "save click did not dispatch");
+        wait_for(&mut rt,&rx,|s| !s.api_ui.busy());
+        assert!(!rt.state.api_ui.dirty(), "{:?}",rt.state.api_ui.error);
+        assert_eq!(rt.state.api_ui.record().unwrap().model,"fixture-model");
+        assert!(std::fs::read_to_string(profile.0.join("presets.json")).unwrap().contains("fixture-model"));
+        drop(rt); drop(rx);
+        let (rt,_rx)=open(&profile);
+        let record=rt.state.api_ui.catalog.as_ref().unwrap().records.iter().find(|r| r.id==id).unwrap();
+        assert_eq!(record.model,"fixture-model");
+        assert_eq!(record.template_id,"ollama");
+        assert_eq!(record.endpoint,format!("http://{address}/v1/chat/completions"));
     }
 }

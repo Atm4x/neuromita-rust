@@ -8,6 +8,7 @@ mod live_multimodal;
 pub mod multimodal;
 pub mod openai;
 mod presets;
+pub mod preset_probe;
 pub use credentials::{ApplicationPresetCredentials, CredentialReference, SecretKey};
 pub(crate) use presets::StoredPresets;
 mod provider;

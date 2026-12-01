@@ -157,7 +157,11 @@ fn header(s: &State) -> El {
         .child(s.assets.provider(provider.map(|p| p.icon).unwrap_or(""), 38.0))
         .child(col().grow(1.0).min_w(0.0).gap(2.0).child(name)
             .child(label(provider.map(|p| p.name.to_owned()).unwrap_or_else(|| s.t(tr::api_provider_missing())),12.0,400.0,MUTED).truncate()))
-        .child(sk::button_enabled("api-check", s.t(tr::api_check()), Some('\u{f0c1}'), false, false).h(40.0));
+        .child(if s.api_ui.checking.is_some() {
+            sk::button("api-check-cancel", s.t(tr::api_check_cancel()), None, false).h(40.0).on_press(|s: &mut State| s.api_cancel_check())
+        } else {
+            sk::button_enabled("api-check", s.t(tr::api_check()), Some('\u{f0c1}'), false, live(s) && s.api_ui.can_check()).h(40.0).on_press(|s: &mut State| s.api_check())
+        });
     if dirty { h = h.child(sk::button_enabled("api-cancel", s.t(tr::api_cancel_edit()), Some('\u{f2ea}'), false, editable(s)).h(40.0).on_press(|s: &mut State| s.api_ui.discard())); }
     h.child(sk::button_enabled("api-save", s.t(tr::api_save()), Some('\u{f0c7}'), dirty, live(s) && dirty && !s.api_ui.conflict() && s.api_ui.edit().is_ok()).h(40.0).on_press(|s: &mut State| s.api_save()))
 }
@@ -174,20 +178,56 @@ fn tabs(s: &State) -> El {
             .on_press(move |s: &mut State| { s.api_ui.generation = generation; s.api_ui.close_popups(); })
     }))
 }
-fn endpoint_segment(s: &State, field: Field, key: &str, width: f32, enabled: bool) -> El {
+fn endpoint_segment(s: &State, field: Field, key: &str, enabled: bool) -> El {
     let edit = s.api_ui.field(field);
-    let mut e = text_input(edit, TextStyle::new(12.0,400.0).lh(18.0)).key(key).label(if field == Field::Scheme { "HTTPS" } else { "Server address" })
-        .single_line().h(24.0).w(width).shrink().min_w(if field == Field::Scheme { 12.0 } else { 22.0 })
+    let scheme = field == Field::Scheme;
+    let mut e = text_input(edit, TextStyle::new(12.0,400.0).lh(18.0)).key(key).label(if scheme { "HTTPS" } else { "Server address" })
+        .single_line().h(24.0).align_y(rune::Align::Center).px(1.0)
         .color(c(if enabled { TEXT } else { MUTED })).caret(c(TEXT), c(ACCENT_SOFT))
         .border_sides([0.0,0.0,1.0,0.0], c(if edit.focused { ACCENT } else { SETTINGS_FIELD_BORDER }))
-        .focusable(enabled).disabled(!enabled).on_edit(move |s: &mut State| s.api_ui.field_mut(field));
-    if field == Field::Endpoint {
-        e = e.placeholder("127.0.0.1:1234",c(MUTED)).animate_edit_layout().on_input_change(|s: &mut State, _| s.api_ui.normalize_local_paste());
+        .focusable(enabled).disabled(!enabled).on_edit(move |s: &mut State| s.api_ui.field_mut(field))
+        .on_input_paste(|s: &mut State, content, tx| {
+            if let Some((secure, address)) = PresetsPresenter::local_endpoint_parts(&s.api_ui.template, content.text().trim()) {
+                s.api_ui.field_mut(Field::Scheme).replace_text(if secure { "s" } else { "" });
+                let edit = s.api_ui.field_mut(Field::Endpoint);
+                edit.replace_text(address);
+                let end = edit.text.len();
+                edit.set_selection(end,end);
+                tx.focus("api-url-address", true);
+                true
+            } else { false }
+        })
+        .on_input_key(move |s: &mut State, event, tx| {
+            let edit = s.api_ui.field(field);
+            if edit.anchor != edit.focus { return false; }
+            if event.is_command('c') {
+                if let Some(endpoint) = s.api_ui.endpoint() { tx.copy(endpoint); }
+                return true;
+            }
+            if event.mods.cmd || event.mods.shift || event.mods.alt { return false; }
+            if !scheme && edit.focus == 0 && matches!(event.key, rune::Key::Left | rune::Key::Backspace) {
+                let edit = s.api_ui.field_mut(Field::Scheme);
+                if matches!(event.key, rune::Key::Backspace) { edit.replace_text(""); }
+                let end = edit.text.len();
+                edit.set_selection(end,end);
+                tx.focus("api-url-scheme", true);
+                return true;
+            }
+            if scheme && edit.focus == edit.text.len() && matches!(event.key,rune::Key::Right) {
+                s.api_ui.field_mut(Field::Endpoint).set_selection(0,0);
+                tx.focus("api-url-address", true);
+                return true;
+            }
+            false
+        });
+    if !scheme {
+        e = e.w_fit().min_w(22.0).max_w(360.0).shrink().placeholder("127.0.0.1:1234",c(MUTED)).animate_edit_layout()
+            .on_input_change(|s: &mut State, _| s.api_ui.normalize_local_paste());
     } else {
-        e = e.on_input_change(|s: &mut State, tx| {
+        e = e.w(12.0).align(rune::Align::Center).on_input_change(|s: &mut State, tx| {
             let secure = s.api_ui.field(Field::Scheme).text.contains('s');
             s.api_ui.field_mut(Field::Scheme).replace_text(if secure { "s" } else { "" });
-            if secure { tx.focus("api-url-address", true); }
+            if secure { s.api_ui.field_mut(Field::Endpoint).set_selection(0,0); tx.focus("api-url-address", true); }
         });
     }
     e
@@ -195,12 +235,11 @@ fn endpoint_segment(s: &State, field: Field, key: &str, width: f32, enabled: boo
 fn endpoint(s: &State, enabled: bool) -> El {
     let title = s.t(tr::api_url());
     let value = if let Some(path) = PresetsPresenter::local_request_path(&s.api_ui.template) {
-        let address_width = (s.api_ui.field(Field::Endpoint).text.chars().count() as f32 * 6.8 + 8.0).clamp(22.0, 360.0);
         row().key("api-url").w_full().min_w(0.0).h(40.0).px(11.0).items_center().radius(10.0).fill(c(SETTINGS_FIELD)).border(1.0,c(SETTINGS_BORDER))
             .child(label("http",12.0,400.0,SUBTLE))
-            .child(endpoint_segment(s, Field::Scheme,"api-url-scheme",12.0,enabled))
+            .child(endpoint_segment(s, Field::Scheme,"api-url-scheme",enabled))
             .child(label("://",12.0,400.0,SUBTLE))
-            .child(endpoint_segment(s, Field::Endpoint,"api-url-address",address_width,enabled))
+            .child(endpoint_segment(s, Field::Endpoint,"api-url-address",enabled))
             .child(label(path,12.0,400.0,SUBTLE)).child(spacer())
     } else if PresetsPresenter::endpoint_editable(&s.api_ui.template) {
         input(s,Field::Endpoint,"api-url",&title,s.t(tr::api_url_placeholder()),enabled)
@@ -222,8 +261,7 @@ fn connection(s: &State, layer: &mut Vec<El>) -> El {
         .child(field(s,Field::Model,"api-model",s.t(tr::api_model()),s.t(tr::api_model_placeholder()),provider.filter(|p| !p.models_url.is_empty()).map(|p| link(s,s.t(tr::api_models_link()),p.models_url)),enabled && configured))
         .child(field(s,Field::Key,"api-key",s.t(tr::api_key()),s.t(tr::api_key_placeholder()),provider.filter(|p| !p.credentials_url.is_empty()).map(|p| link(s,s.t(tr::api_key_link()),p.credentials_url)),enabled && configured)));
     if s.api_ui.record().is_some_and(|p| p.credential_error.is_some()) && !s.api_ui.field_dirty(Field::Key) { body = body.child(sk::hint(s.t(tr::api_credential_unavailable()))); }
-    body = body.child(sk::hint(s.t(tr::api_check_unavailable())))
-        .child(sk::collapsible(s,"api-reserve-keys",s.t(tr::api_reserve_keys()),Some(s.t(tr::api_reserve_note())),'\u{f084}',false,sk::hint(s.t(tr::api_reserve_keys_disabled()))))
+    body = body.child(sk::collapsible(s,"api-reserve-keys",s.t(tr::api_reserve_keys()),Some(s.t(tr::api_reserve_note())),'\u{f084}',false,sk::hint(s.t(tr::api_reserve_keys_disabled()))))
         .child(sk::collapsible(s,"api-advanced",s.t(tr::api_advanced()),Some(s.t(tr::api_advanced_note())),'\u{f1de}',false,
             col().w_full().gap(10.0).child(sk::value_row(s.t(tr::api_request_format()),provider.map(|p| p.schema_label).unwrap_or("—").into()))
                 .child(sk::hint(s.t(tr::api_pipeline_unavailable()))).child(sk::button_enabled("api-pipeline",s.t(tr::api_pipeline()),Some('\u{f1de}'),false,false))))
@@ -317,12 +355,61 @@ fn editor(s: &State, right_width: f32, layer: &mut Vec<El>) -> El {
     editor = editor.child(header(s)).children(confirmation(s));
     if s.api_ui.conflict() { editor = editor.child(sk::hint(s.t(tr::api_conflict()))); }
     if let Some(error) = &s.api_ui.error { editor = editor.child(label(error,12.0,400.0,DANGER).wrap()); }
-    if s.api_ui.busy() { editor = editor.child(sk::hint(s.t(tr::api_saving()))); }
+    if s.api_ui.busy() { editor = editor.child(sk::hint(s.t(if s.api_ui.checking.is_some() { tr::api_checking() } else { tr::api_saving() }))); }
     editor.child(col().key("api-editor-panel").w_full().grow(1.0).min_h(0.0).radius(12.0).clip_rounded(12.0).fill(c(SETTINGS_PANEL)).border(1.0,c(SETTINGS_BORDER)).padding(1.0).gap(0.0)
         .child(tabs(s)).child(col().key(if s.api_ui.generation { "api-generation-scroll" } else { "api-connection-scroll" }).w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default())
             .child(if s.api_ui.generation { generation(s,right_width,layer) } else { connection(s,layer) })))
 }
+fn probe_dialog(s: &State, layer: &mut Vec<El>) {
+    let Some(result) = &s.api_ui.probe_result else { return; };
+    let mut content = col().w_full().padding(16.0).gap(10.0);
+    let title = match result {
+        Err(error) => {
+            content = content.child(label(error,12.0,400.0,DANGER).wrap());
+            s.t(tr::api_check_failed())
+        }
+        Ok(models) => {
+            content = content.child(sk::ink(format!("{} — {}", s.t(tr::api_check_success()), models.len())));
+            let search = TextInput::new(&s.api_ui.model_search).label(s.t(tr::api_search())).placeholder(s.t(tr::api_search())).height(40.0).width(None)
+                .leading_icon(&rune_kit::glyphs::SEARCH).on_edit(|s: &mut State| &mut s.api_ui.model_search).build(&sk::form_kit()).key("api-models-search");
+            let mut controls = row().w_full().gap(12.0).items_center().child(col().grow(1.0).min_w(0.0).child(search));
+            if s.api_ui.mixed_pricing() {
+                controls = controls.child(row().gap(6.0).items_center().role("checkbox").checked(s.api_ui.include_paid).label(s.t(tr::api_include_paid())).focusable(true)
+                    .child(el().size(18.0,18.0).radius(4.0).border(1.0,c(SETTINGS_FIELD_BORDER)).fill(c(if s.api_ui.include_paid { ACCENT } else { SETTINGS_FIELD })).center().children(s.api_ui.include_paid.then(|| sk::glyph('\u{f00c}',11.0,TEXT))))
+                    .child(sk::ink(s.t(tr::api_include_paid()))).on_press(|s: &mut State| s.api_ui.include_paid = !s.api_ui.include_paid));
+            }
+            let has_context = models.iter().any(|m| m.context_length.is_some());
+            let mut rows = col().w_full().gap(0.0);
+            let mut count = 0;
+            let mut selected_visible = false;
+            for m in s.api_ui.visible_models() {
+                let selected = s.api_ui.model_selected.as_ref() == Some(&m.id);
+                selected_visible |= selected;
+                let id = m.id.clone();
+                let choose = id.clone();
+                let mut line = row().key(format!("api-model-option-{id}")).w_full().min_h(32.0).px(8.0).gap(8.0).items_center().role("button").label(&id).focusable(true)
+                    .fill(c(if selected { ACCENT_SOFT } else if count % 2 == 0 { SETTINGS_FIELD } else { SETTINGS_PANEL })).hover_fill(c(SETTINGS_BUTTON_HOVER))
+                    .child(label(id.clone(),12.0,400.0,TEXT).grow(1.0).min_w(0.0).truncate());
+                if has_context { line = line.child(label(m.context_length.map(|n| n.to_string()).unwrap_or_else(|| "—".into()),12.0,400.0,MUTED).w(116.0)); }
+                rows = rows.child(line.on_press(move |s: &mut State| s.api_ui.model_selected = Some(id.clone())).on_double_press(move |s: &mut State| { s.api_ui.model_selected = Some(choose.clone()); s.api_ui.choose_checked_model(); }));
+                count += 1;
+            }
+            content = content.child(controls).child(sk::hint(format!("{count} / {}", models.len())))
+                .child(row().w_full().px(8.0).h(28.0).items_center().child(sk::ink(s.t(tr::api_model())).grow(1.0)).children(has_context.then(|| sk::ink(s.t(tr::api_context_length())).w(116.0))))
+                .child(col().key("api-models-list").w_full().h(330.0).shrink().min_h(0.0).scroll(ScrollSpec::default()).child(rows))
+                .child(row().w_full().gap(8.0)
+                    .child(sk::button_enabled("api-models-use",s.t(tr::api_model_use()),None,true,selected_visible).on_press(|s: &mut State| s.api_ui.choose_checked_model()))
+                    .child(sk::button_enabled("api-models-copy",s.t(tr::api_models_copy()),None,false,count>0).on_press_tx(|s: &mut State, tx| tx.copy(s.api_ui.visible_models().map(|m| m.id.as_str()).collect::<Vec<_>>().join("\n"))))
+                    .child(spacer()).child(sk::button("api-models-close",s.t(tr::api_close()),None,false).on_press(|s: &mut State| s.api_ui.close_probe())));
+            s.t(tr::api_models_loaded())
+        }
+    };
+    if result.is_err() { content = content.child(sk::button("api-models-close",s.t(tr::api_close()),None,false).on_press(|s: &mut State| s.api_ui.close_probe())); }
+    rune_kit::Dialog::new("api-probe",title).width(if result.is_ok() { 1100.0 } else { 480.0 }).fit().open(true)
+        .close_label(s.t(tr::api_close())).on_close(|s: &mut State| s.api_ui.close_probe()).child(content).build(&sk::form_kit(),layer);
+}
 pub fn view(s: &State, layer: &mut Vec<El>) -> El {
+    probe_dialog(s,layer);
     let width = s.api_ui.workspace_width.max(1.0) - 9.0;
     let sidebar_width = (width * s.api_ui.sidebar_ratio).clamp(310.0, (width - 440.0).max(310.0));
     row().key("api-workspace").w_full().grow(1.0).min_h(0.0).min_w(0.0).gap(0.0)

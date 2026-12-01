@@ -2060,3 +2060,43 @@ pub fn api_credential_unavailable() -> LocalizedText {
 pub fn api_conflict() -> LocalizedText {
     i18n("rune.api.conflict", "Пресет изменился в Core. Отмените изменения, чтобы загрузить актуальную версию.")
 }
+
+pub fn api_check_cancel() -> LocalizedText {
+    i18n("rune.api.check-cancel", "Отменить проверку")
+}
+
+pub fn api_checking() -> LocalizedText {
+    i18n("rune.api.checking", "Проверка…")
+}
+
+pub fn api_check_failed() -> LocalizedText {
+    i18n("rune.api.check-failed", "Ошибка подключения")
+}
+
+pub fn api_check_success() -> LocalizedText {
+    i18n("rune.api.check-success", "Подключение успешно")
+}
+
+pub fn api_include_paid() -> LocalizedText {
+    i18n("rune.api.include-paid", "Включать платные")
+}
+
+pub fn api_context_length() -> LocalizedText {
+    i18n("rune.api.context-length", "Контекст")
+}
+
+pub fn api_model_use() -> LocalizedText {
+    i18n("rune.api.model-use", "Выбрать")
+}
+
+pub fn api_models_copy() -> LocalizedText {
+    i18n("rune.api.models-copy", "Копировать видимое")
+}
+
+pub fn api_close() -> LocalizedText {
+    i18n("rune.api.close", "Закрыть")
+}
+
+pub fn api_models_loaded() -> LocalizedText {
+    i18n("rune.api.models-loaded", "Загруженные модели")
+}

@@ -3151,5 +3151,15 @@
   "rune.api.reserve-note": {"source": "Используются при недоступности основного ключа", "translation": "Used when the primary key is unavailable"},
   "rune.api.reserve-provider-note": {"source": "Используются при недоступности основного провайдера", "translation": "Used when the primary provider is unavailable"},
   "rune.api.credential-unavailable": {"source": "Ключ недоступен. Ссылка сохранится, пока вы не введёте новый ключ.", "translation": "The key is unavailable. Its reference is retained until you enter a new key."},
-  "rune.api.conflict": {"source": "Пресет изменился в Core. Отмените изменения, чтобы загрузить актуальную версию.", "translation": "The preset changed in Core. Cancel edits to load the latest version."}
+  "rune.api.conflict": {"source": "Пресет изменился в Core. Отмените изменения, чтобы загрузить актуальную версию.", "translation": "The preset changed in Core. Cancel edits to load the latest version."},
+  "rune.api.check-cancel": {"source": "Отменить проверку", "translation": "Cancel check"},
+  "rune.api.checking": {"source": "Проверка…", "translation": "Checking…"},
+  "rune.api.check-failed": {"source": "Ошибка подключения", "translation": "Connection error"},
+  "rune.api.check-success": {"source": "Подключение успешно", "translation": "Connection successful"},
+  "rune.api.include-paid": {"source": "Включать платные", "translation": "Include paid"},
+  "rune.api.context-length": {"source": "Контекст", "translation": "Context"},
+  "rune.api.model-use": {"source": "Выбрать", "translation": "Use selected"},
+  "rune.api.models-copy": {"source": "Копировать видимое", "translation": "Copy visible"},
+  "rune.api.close": {"source": "Закрыть", "translation": "Close"},
+  "rune.api.models-loaded": {"source": "Загруженные модели", "translation": "Loaded models"}
 }

@@ -5,6 +5,7 @@ use neuromita::{
     generation::{CredentialReference, PresetAdvancedEdit, PresetConnectionEdit, PresetGenerationEdit, PresetId, SecretKey},
     presentation::{PresetView, PresetsPresenter, PresetsView, ProviderOption},
 };
+use neuromita::generation::preset_probe::{PresetProbe, ProbeModel, model_catalog_url};
 use rune::TextEdit;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -42,6 +43,11 @@ pub struct ApiUi {
     pub target: Option<Target>,
     pub error: Option<String>,
     ticket: u64,
+    pub checking: Option<u64>,
+    pub probe_result: Option<Result<Vec<ProbeModel>, String>>,
+    pub model_search: TextEdit,
+    pub model_selected: Option<String>,
+    pub include_paid: bool,
     pending: Option<(u64, PendingKind)>,
 }
 impl Default for ApiUi {
@@ -53,6 +59,7 @@ impl Default for ApiUi {
             baseline: None, revision: 0, template: String::new(), temperature: false, tokens: false, stream: false,
             revealed: false, generation: false, provider_open: false, workspace_width: 1120.0, sidebar_ratio: 1.0 / 3.0, menu: None, delete: None, target: None,
             error: None, ticket: 0, pending: None,
+            checking: None, probe_result: None, model_search: TextEdit::new(""), model_selected: None, include_paid: false,
         }
     }
 }
@@ -79,7 +86,62 @@ impl ApiUi {
     }
     pub fn provider(&self) -> Option<&ProviderOption> { self.catalog.as_ref()?.providers.iter().find(|p| p.id == self.template) }
     pub fn record(&self) -> Option<&PresetView> { self.baseline.as_ref() }
-    pub fn busy(&self) -> bool { self.pending.is_some() }
+    pub fn busy(&self) -> bool { self.pending.is_some() || self.checking.is_some() }
+    pub fn can_check(&self) -> bool {
+        !self.busy() && self.selected.is_some() && self.provider().is_some_and(|p| p.supported)
+            && self.endpoint().is_some_and(|endpoint| PresetsPresenter::template(&self.template).is_ok_and(|t| model_catalog_url(t.protocol, &endpoint).is_ok()))
+    }
+    fn probe(&self) -> Option<PresetProbe> {
+        if !self.can_check() { return None; }
+        let t = PresetsPresenter::template(&self.template).ok()?;
+        let key = if self.field_dirty(Field::Key) || self.baseline.as_ref().is_none_or(|r| r.template_id != self.template || !r.configured) {
+            Some(SecretKey::new(self.value(Field::Key)))
+        } else { None };
+        Some(PresetProbe { protocol: t.protocol, endpoint: self.endpoint()?, key })
+    }
+    pub fn close_probe(&mut self) {
+        self.probe_result = None;
+        self.model_selected = None;
+        self.model_search.replace_text("");
+    }
+    fn begin_check(&mut self) -> u64 {
+        self.close_popups();
+        self.close_probe();
+        self.ticket = self.ticket.wrapping_add(1);
+        self.checking = Some(self.ticket);
+        self.error = None;
+        self.ticket
+    }
+    pub fn finish_check(&mut self, ticket: u64, result: Result<Vec<ProbeModel>, String>) {
+        if self.checking != Some(ticket) { return; }
+        self.checking = None;
+        if let Some(c) = &self.catalog {
+            let current = c.records.iter().find(|r| Some(r.id) == self.selected);
+            if self.baseline.as_ref() == current { self.revision = c.revision; }
+            else if !self.dirty() {
+                self.load(current.cloned(), c.revision);
+                return;
+            }
+        }
+        self.include_paid = false;
+        self.probe_result = Some(result);
+    }
+    pub fn mixed_pricing(&self) -> bool {
+        self.probe_result.as_ref().and_then(|r| r.as_ref().ok()).is_some_and(|models|
+            models.iter().any(|m| m.free == Some(true)) && models.iter().any(|m| m.free == Some(false)))
+    }
+    pub fn visible_models(&self) -> impl Iterator<Item = &ProbeModel> {
+        let query = self.model_search.text.trim().to_lowercase();
+        let hide_paid = self.mixed_pricing() && !self.include_paid;
+        self.probe_result.as_ref().and_then(|r| r.as_ref().ok()).into_iter().flatten().filter(move |m|
+            (!hide_paid || m.free != Some(false)) && (m.id.to_lowercase().contains(&query) || m.name.to_lowercase().contains(&query)))
+    }
+    pub fn choose_checked_model(&mut self) {
+        if let Some(id) = self.model_selected.clone() && self.visible_models().any(|m| m.id == id) {
+            self.set(Field::Model, id);
+            self.close_probe();
+        }
+    }
     pub fn close_popups(&mut self) { self.provider_open = false; self.level_open = false; self.menu = None; self.revealed = false; }
     pub fn flag(&self, f: Flag) -> bool { match f { Flag::Temperature => self.temperature, Flag::Tokens => self.tokens, Flag::Stream => self.stream } }
     pub fn toggle(&mut self, f: Flag) { if !self.busy() { match f { Flag::Temperature => self.temperature = !self.temperature, Flag::Tokens => self.tokens = !self.tokens, Flag::Stream => self.stream = !self.stream } } }
@@ -157,6 +219,7 @@ impl ApiUi {
     }
     fn load(&mut self, record: Option<PresetView>, revision: u64) {
         self.close_popups();
+        self.close_probe();
         self.delete = None;
         self.selected = record.as_ref().map(|r| r.id);
         self.revision = revision;
@@ -241,7 +304,7 @@ impl ApiUi {
         }) })
     }
     fn begin(&mut self, kind: PendingKind) -> u64 { self.ticket = self.ticket.wrapping_add(1); self.pending = Some((self.ticket, kind)); self.error = None; self.close_popups(); self.ticket }
-    pub fn interrupted(&mut self) { self.pending = None; self.target = None; self.close_popups(); }
+    pub fn interrupted(&mut self) { self.pending = None; self.checking = None; self.target = None; self.close_popups(); self.close_probe(); }
     pub fn complete(&mut self, ticket: u64, result: Result<Box<PresetEditorOutcome>, String>) -> Option<Target> {
         let Some((expected, kind)) = self.pending else { return None; };
         if expected != ticket { return None; }
@@ -261,6 +324,16 @@ impl ApiUi {
     }
 }
 impl State {
+    pub fn api_check(&mut self) {
+        if self.preview || !matches!(self.connection, super::state::Connection::Connected(_)) { return; }
+        let (Some(id), Some(probe)) = (self.api_ui.selected, self.api_ui.probe()) else { return; };
+        let ticket = self.api_ui.begin_check();
+        if !self.dispatch(Command::CheckPreset(ticket, id, probe)) { self.api_ui.checking = None; }
+    }
+    pub fn api_cancel_check(&mut self) {
+        if self.api_ui.checking.take().is_some() { self.dispatch(Command::CancelPresetCheck); }
+        self.api_ui.close_probe();
+    }
     pub fn api_mutate(&mut self, action: Action) {
         if self.preview || self.api_ui.busy() { return; }
         let kind = match &action { Action::Save(..) => PendingKind::Save, Action::Create => PendingKind::Create, _ => PendingKind::Other };
@@ -277,6 +350,7 @@ impl State {
         if let Some(target) = target { self.api_request_target(target); }
     }
     pub fn api_save(&mut self) {
+        if self.preview || !matches!(self.connection, super::state::Connection::Connected(_)) { return; }
         if !self.api_ui.dirty() || self.api_ui.busy() || self.api_ui.conflict() { return; }
         if let Some(id) = self.api_ui.selected {
             match self.api_ui.edit() {

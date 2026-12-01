@@ -684,6 +684,14 @@ impl PresetsPresenter {
         Ok((id, record))
     }
 
+    pub async fn check_connection(&self, id: PresetId, mut probe: crate::generation::preset_probe::PresetProbe) -> Result<Vec<crate::generation::preset_probe::ProbeModel>, String> {
+        self.require(id).map_err(|e| e.to_string())?;
+        if probe.key.is_none() {
+            probe.key = self.catalog.editor_key(id).map_err(|e| e.to_string())?;
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(30), crate::generation::preset_probe::check(probe)).await.map_err(|_| "Connection check timed out".to_owned())?
+    }
+
     pub fn require_configured(&self, id: PresetId) -> Result<(), PresetCatalogError> {
         if self.catalog.configured(id)? {
             Ok(())
