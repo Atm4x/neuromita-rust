@@ -11,7 +11,7 @@ pub struct AdministrationSnapshot {
     pub prompt_sets: Vec<neuromita::prompts::PromptSetInfo>,
 }
 
-pub fn edit_preset(
+pub async fn edit_preset(
     api: &GuiPresenter,
     action: super::runtime::PresetEditorAction,
 ) -> Result<super::runtime::PresetEditorOutcome, String> {
@@ -24,7 +24,11 @@ pub fn edit_preset(
         }
         Action::Delete(id) => { execute(api, Command::DeletePreset(id))?; None }
         Action::Move(id, step) => { execute(api, Command::MovePreset(id, step))?; None }
-        Action::Activate(id) => { execute(api, Command::ActivePreset(id))?; None }
+        Action::Activate(id) => {
+            api.presets.require_configured(id).map_err(|e| e.to_string())?;
+            api.settings.presets.save_active(id).await.map_err(|e| e.to_string())?;
+            None
+        }
     };
     Ok(PresetEditorOutcome { selected, catalog: api.presets.snapshot() })
 }

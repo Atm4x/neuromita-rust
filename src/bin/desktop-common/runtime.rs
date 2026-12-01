@@ -944,7 +944,7 @@ async fn observe(
                     }
                 },
                 Some(Command::PresetEditor(ticket, action)) => {
-                    let result = super::administration::edit_preset(administration, action);
+                    let result = super::administration::edit_preset(administration, action).await;
                     publish(Update::PresetEditor(ticket, result.map(Box::new)));
                 },
                 Some(command @ Command::UpdatePreset(id, _)) => {

@@ -19,7 +19,7 @@ mod web_tools;
 pub use effects::ResponseEffect;
 pub use presets::{
     EnvironmentPresetCredentials, GeminiPresetDefinition, JsonPresetRepository, PresetCatalog,
-    PresetCatalogError, PresetCatalogSnapshot, PresetConnectionEdit, PresetCredentials,
+    PresetAdvancedEdit, PresetCatalogError, PresetCatalogSnapshot, PresetConnectionEdit, PresetCredentials,
     PresetDefinition, PresetGenerationEdit, PresetId, PresetProtocol, PresetRecord,
     PresetRepository, PresetTemplate,
 };

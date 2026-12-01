@@ -1,5 +1,5 @@
 use crate::localization::{LocalizedText, i18n};
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use tokio::sync::watch;
 
@@ -20,6 +20,7 @@ pub struct ProviderOption {
     pub pricing: &'static str,
     pub badge_kind: &'static str,
     pub supported: bool,
+    pub default_model: &'static str,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +31,7 @@ pub struct PresetParameterOption {
     pub description: LocalizedText,
     pub editable: bool,
     pub sent: bool,
+    pub default_value: &'static str,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -52,6 +54,7 @@ pub struct PresetView {
     pub timeout_ms: u64,
     pub stream: bool,
     pub max_retries: u8,
+    pub advanced_values: BTreeMap<&'static str, String>,
 }
 
 #[derive(Debug, Clone)]
@@ -132,12 +135,9 @@ impl PresetsPresenter {
                     ),
                     PresetDefinition::OpenAi(definition) => (
                         true,
-                        if definition.protocol
-                            == crate::generation::openai::OpenAiProtocol::OpenRouter
-                        {
-                            "openrouter"
-                        } else {
-                            "openai"
+                        match definition.protocol.template_id() {
+                            "compatible" => "openai",
+                            id => id,
                         },
                         definition.model.clone(),
                         definition.endpoint.clone(),
@@ -212,6 +212,7 @@ impl PresetsPresenter {
                     timeout_ms,
                     stream,
                     max_retries,
+                    advanced_values: Self::advanced_values(&record.definition),
                 }
             })
             .collect();
@@ -221,6 +222,67 @@ impl PresetsPresenter {
             providers: Self::providers(),
             parameters: Self::parameters(),
         }
+    }
+
+    fn advanced_values(definition: &PresetDefinition) -> BTreeMap<&'static str, String> {
+        use crate::generation::gemini::{GeminiThinking, ThinkingLevel};
+        let mut values = BTreeMap::new();
+        match definition {
+            PresetDefinition::OpenAi(config) => {
+                for (id, value) in [("top_p", config.options.top_p), ("presence_penalty", config.options.presence_penalty), ("frequency_penalty", config.options.frequency_penalty)] {
+                    if let Some(value) = value { values.insert(id, value.to_string()); }
+                }
+            }
+            PresetDefinition::Gemini(config) => {
+                if let Some(value) = config.options.top_p { values.insert("top_p", value.to_string()); }
+                if let Some(value) = config.options.top_k { values.insert("top_k", value.to_string()); }
+                let include = match &config.options.thinking {
+                    Some(GeminiThinking::Level { level, include_thoughts }) => {
+                        values.insert("thinking_level", match level { ThinkingLevel::Minimal => "minimal", ThinkingLevel::Low => "low", ThinkingLevel::Medium => "medium", ThinkingLevel::High => "high" }.into());
+                        *include_thoughts
+                    }
+                    Some(GeminiThinking::Budget { tokens, include_thoughts }) => {
+                        values.insert("thinking_budget", tokens.to_string());
+                        *include_thoughts
+                    }
+                    None => None,
+                };
+                if let Some(value) = include { values.insert("include_thoughts", value.to_string()); }
+            }
+            PresetDefinition::Unconfigured => {}
+        }
+        values
+    }
+
+    /// Python TemplateUrlEdit policy: only the local server address is editable;
+    /// the request path belongs to the provider's transport, not to the draft.
+    pub fn local_request_path(provider_id: &str) -> Option<&'static str> {
+        matches!(provider_id, "lmstudio" | "ollama").then_some("/v1/chat/completions")
+    }
+
+    pub fn endpoint_editable(provider_id: &str) -> bool {
+        matches!(provider_id, "" | "compatible" | "openai" | "lmstudio" | "ollama")
+    }
+
+    pub fn local_endpoint_parts(provider_id: &str, endpoint: &str) -> Option<(bool, String)> {
+        let path = Self::local_request_path(provider_id)?;
+        let url = reqwest::Url::parse(endpoint).ok()?;
+        if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() || !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() { return None; }
+        let address = endpoint.split_once("://")?.1.trim_end_matches('/');
+        Some((url.scheme() == "https", address.strip_suffix(path).unwrap_or(address).into()))
+    }
+
+    pub fn local_endpoint(provider_id: &str, secure: bool, address: &str) -> Option<String> {
+        let path = Self::local_request_path(provider_id)?;
+        let address = address.trim();
+        if address.is_empty() || address.contains("://") { return None; }
+        let input = format!("http{}://{}", if secure { "s" } else { "" }, address.trim_end_matches('/'));
+        let (_, address) = Self::local_endpoint_parts(provider_id, &input)?;
+        Some(format!("http{}://{address}{path}", if secure { "s" } else { "" }))
+    }
+
+    pub fn display_request_url(provider_id: &str, endpoint: &str, model: &str) -> Option<String> {
+        Self::request_url_template(provider_id, endpoint).map(|url| url.replace("{model}", model))
     }
 
     /// Returns the display-only request URL template for a provider.
@@ -325,7 +387,7 @@ impl PresetsPresenter {
                 "subscription",
             ),
         ];
-        CATALOG
+        let mut providers: Vec<_> = CATALOG
             .iter()
             .map(
                 |&(id, name, icon, documentation, pricing, badge_kind)| ProviderOption {
@@ -341,29 +403,109 @@ impl PresetsPresenter {
                     } else {
                         "Chat Completions"
                     },
-                    documentation,
-                    models_url: if id == "gemini" {
-                        "https://ai.google.dev/gemini-api/docs/models"
-                    } else {
-                        ""
+                    documentation: match id {
+                        "mistral" => "https://docs.mistral.ai/",
+                        "openrouter" => "https://openrouter.ai/docs/quickstart",
+                        "gemini" => "https://ai.google.dev/gemini-api/docs",
+                        "aiio" => "https://io.net/docs/guides/inception",
+                        "proxyapi" => "https://proxyapi.ru/docs/openai-compatible-api",
+                        "groq" => "https://console.groq.com/docs/openai",
+                        "together" => "https://docs.together.ai/docs/inference/openai-compatibility",
+                        "chutes" => "https://chutes.ai/docs/examples/llm-chat",
+                        "kodikrouter" => "https://kodikrouter.ru/docs/base",
+                        "lmstudio" => "https://lmstudio.ai/docs/app/api/endpoints/openai",
+                        "ollama" => "https://ollama.com/blog/openai-compatibility",
+                        "openai" => "https://developers.openai.com/api/docs/guides/migrate-to-responses",
+                        "codex" => "https://developers.openai.com/siwc/token-sharing-open-source",
+                        _ => documentation,
                     },
-                    credentials_url: if id == "gemini" {
-                        "https://aistudio.google.com/app/apikey"
-                    } else {
-                        ""
+                    models_url: match id {
+                        "mistral" => "https://docs.mistral.ai/getting-started/models/",
+                        "openrouter" => "https://openrouter.ai/models",
+                        "gemini" => "https://ai.google.dev/gemini-api/docs/models/gemini",
+                        "aiio" => "https://io.net/docs/guides/intelligence/exploring-ai-models",
+                        "proxyapi" => "https://proxyapi.ru/docs/openai-models",
+                        "groq" => "https://console.groq.com/docs/models",
+                        "together" => "https://docs.together.ai/docs/serverless-models",
+                        "chutes" => "https://chutes.ai/docs/examples/llm-chat",
+                        "kodikrouter" => "https://kodikrouter.ru/models",
+                        "lmstudio" => "https://lmstudio.ai/docs/app/api/endpoints/openai",
+                        "ollama" => "https://ollama.com/search",
+                        "openai" => "https://developers.openai.com/api/docs/models",
+                        "codex" => "https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference",
+                        _ => "",
+                    },
+                    credentials_url: match id {
+                        "mistral" => "https://console.mistral.ai/api-keys/",
+                        "openrouter" => "https://openrouter.ai/keys",
+                        "gemini" => "https://aistudio.google.com/apikey",
+                        "aiio" => "https://ai.io.net/ai/api-keys",
+                        "proxyapi" => "https://console.proxyapi.ru/",
+                        "groq" => "https://console.groq.com/keys",
+                        "together" => "https://api.together.ai/settings/api-keys",
+                        "chutes" => "https://chutes.ai/docs/getting-started/authentication",
+                        "kodikrouter" => "https://kodikrouter.ru/",
+                        "lmstudio" => "",
+                        "ollama" => "",
+                        "openai" => "https://platform.openai.com/api-keys",
+                        "codex" => "",
+                        _ => "",
+                    },
+                    default_model: match id {
+                        "mistral" => "mistral-large-2512",
+                        "openrouter" => "nvidia/nemotron-3-super-120b-a12b:free",
+                        "gemini" => "gemini-3.1-flash-lite",
+                        "aiio" => "deepseek-ai/DeepSeek-V3.2",
+                        "proxyapi" => "gemini/gemini-2.0-flash",
+                        "groq" => "llama-3.1-8b-instant",
+                        "together" => "openai/gpt-oss-20b",
+                        "chutes" => "deepseek-ai/DeepSeek-V3-0324",
+                        "kodikrouter" => "openai/gpt-4o",
+                        "lmstudio" => "",
+                        "ollama" => "llama3.1",
+                        "openai" => "gpt-4o",
+                        "codex" => "",
+                        _ => "",
                     },
                     pricing,
                     badge_kind,
                     supported: Self::template(id).is_ok(),
                 },
             )
-            .collect()
+            .collect();
+        const ORDER: &[&str] = &["compatible", "mistral", "openrouter", "gemini", "aiio", "proxyapi", "groq", "together", "chutes", "kodikrouter", "lmstudio", "ollama", "openai", "codex"];
+        providers.sort_by_key(|provider| ORDER.iter().position(|id| *id == provider.id).unwrap_or(ORDER.len()));
+        providers
+    }
+
+    pub fn advanced_parameter_supported(provider_id: &str, id: &str) -> bool {
+        use crate::generation::{PresetProtocol, openai::OpenAiProtocol};
+        match Self::template(provider_id).map(|template| template.protocol) {
+            Ok(PresetProtocol::Gemini) => matches!(id, "top_p" | "top_k" | "thinking_level" | "thinking_budget" | "include_thoughts"),
+            Ok(PresetProtocol::OpenAi(OpenAiProtocol::Responses)) => id == "top_p",
+            Ok(PresetProtocol::OpenAi(_)) => matches!(id, "top_p" | "presence_penalty" | "frequency_penalty"),
+            Err(_) => false,
+        }
+    }
+
+    pub fn parameter_visible(provider_id: &str, id: &str) -> bool {
+        match id {
+            "thinking_level" | "thinking_budget" | "include_thoughts" => provider_id == "gemini",
+            "top_k" => matches!(provider_id, "gemini" | "openrouter" | "together"),
+            "presence_penalty" | "frequency_penalty" => provider_id != "openai",
+            _ => true,
+        }
+    }
+
+    pub fn parameter_default(provider_id: &str, option: &PresetParameterOption) -> &'static str {
+        if option.id == "top_k" && matches!(provider_id, "openrouter" | "together") { "0" } else { option.default_value }
     }
 
     pub fn parameters() -> Vec<PresetParameterOption> {
         vec![
             PresetParameterOption {
                 id: "temperature",
+                default_value: "1.0",
                 wire_key: "temperature",
                 title: i18n("settings.parameter.temperature.title", "Температура"),
                 description: i18n(
@@ -375,6 +517,7 @@ impl PresetsPresenter {
             },
             PresetParameterOption {
                 id: "max_tokens",
+                default_value: "5000",
                 wire_key: "maxOutputTokens",
                 title: i18n("settings.parameter.max_tokens.title", "Макс. токенов"),
                 description: i18n(
@@ -386,6 +529,7 @@ impl PresetsPresenter {
             },
             PresetParameterOption {
                 id: "top_p",
+                default_value: "1.0",
                 wire_key: "topP",
                 title: i18n("settings.parameter.top_p.title", "Порог Top-P"),
                 description: i18n(
@@ -397,6 +541,7 @@ impl PresetsPresenter {
             },
             PresetParameterOption {
                 id: "presence_penalty",
+                default_value: "0.0",
                 wire_key: "presencePenalty",
                 title: i18n(
                     "settings.parameter.presence_penalty.title",
@@ -411,6 +556,7 @@ impl PresetsPresenter {
             },
             PresetParameterOption {
                 id: "frequency_penalty",
+                default_value: "0.0",
                 wire_key: "frequencyPenalty",
                 title: i18n(
                     "settings.parameter.frequency_penalty.title",
@@ -425,6 +571,7 @@ impl PresetsPresenter {
             },
             PresetParameterOption {
                 id: "top_k",
+                default_value: "40",
                 wire_key: "topK",
                 title: i18n("settings.parameter.top_k.title", "Лимит Top-K"),
                 description: i18n(
@@ -436,6 +583,7 @@ impl PresetsPresenter {
             },
             PresetParameterOption {
                 id: "thinking_level",
+                default_value: "low",
                 wire_key: "thinkingLevel",
                 title: i18n(
                     "settings.parameter.thinking_level.title",
@@ -450,6 +598,7 @@ impl PresetsPresenter {
             },
             PresetParameterOption {
                 id: "thinking_budget",
+                default_value: "-1",
                 wire_key: "thinkingBudget",
                 title: i18n(
                     "settings.parameter.thinking_budget.title",
@@ -464,6 +613,7 @@ impl PresetsPresenter {
             },
             PresetParameterOption {
                 id: "include_thoughts",
+                default_value: "true",
                 wire_key: "includeThoughts",
                 title: i18n(
                     "settings.parameter.include_thoughts.title",
@@ -478,6 +628,7 @@ impl PresetsPresenter {
             },
             PresetParameterOption {
                 id: "stream",
+                default_value: "false",
                 wire_key: "stream",
                 title: i18n("settings.parameter.stream.title", "Потоковая генерация"),
                 description: i18n(
@@ -489,6 +640,7 @@ impl PresetsPresenter {
             },
             PresetParameterOption {
                 id: "max_retries",
+                default_value: "2",
                 wire_key: "",
                 title: i18n("settings.parameter.max_retries.title", "Повторы запросов"),
                 description: i18n(
@@ -500,6 +652,7 @@ impl PresetsPresenter {
             },
             PresetParameterOption {
                 id: "timeout",
+                default_value: "60000",
                 wire_key: "",
                 title: i18n("settings.parameter.timeout.title", "Тайм-аут"),
                 description: i18n(
@@ -766,6 +919,30 @@ mod tests {
             PresetsPresenter::request_url_template("openrouter", "https://openrouter.ai/"),
             Some("https://openrouter.ai/".into())
         );
+    }
+
+    #[test]
+    fn endpoint_editor_keeps_model_and_local_address_separate() {
+        assert_eq!(PresetsPresenter::display_request_url("gemini", "https://example.com/v1beta/", "new-model").as_deref(), Some("https://example.com/v1beta/models/new-model:generateContent"));
+        for (provider, port) in [("ollama", 11434), ("lmstudio", 1234)] {
+            let endpoint = format!("https://localhost:{port}/proxy/v1/chat/completions");
+            let (secure, address) = PresetsPresenter::local_endpoint_parts(provider, &endpoint).unwrap();
+            assert!(secure);
+            assert_eq!(address, format!("localhost:{port}/proxy"));
+            assert_eq!(PresetsPresenter::local_endpoint(provider, secure, &address), Some(endpoint.clone()));
+            assert_eq!(PresetsPresenter::local_endpoint(provider, secure, &format!("{address}/v1/chat/completions")), Some(endpoint));
+            assert!(PresetsPresenter::local_endpoint(provider, false, "host?key=secret").is_none());
+        }
+    }
+
+    #[test]
+    fn provider_templates_keep_explicit_identity() {
+        for provider in ["proxyapi", "groq", "together", "chutes", "kodikrouter", "ollama"] {
+            let template = PresetsPresenter::template(provider).unwrap();
+            let crate::generation::PresetProtocol::OpenAi(protocol) = template.protocol else { panic!("expected OpenAI-compatible transport") };
+            assert_eq!(protocol.template_id(), provider);
+            assert_eq!(protocol.id(), "openai_compatible_default");
+        }
     }
 
     #[test]

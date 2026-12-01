@@ -18,6 +18,12 @@ use std::{
 #[serde(rename_all = "snake_case")]
 pub enum OpenAiProtocol {
     Compatible,
+    ProxyApi,
+    Groq,
+    Together,
+    Chutes,
+    KodikRouter,
+    Ollama,
     Mistral,
     OpenRouter,
     Aiio,
@@ -56,7 +62,7 @@ fn default_retries() -> u8 {
 impl OpenAiProtocol {
     pub fn id(self) -> &'static str {
         match self {
-            Self::Compatible => "openai_compatible_default",
+            Self::Compatible | Self::ProxyApi | Self::Groq | Self::Together | Self::Chutes | Self::KodikRouter | Self::Ollama => "openai_compatible_default",
             Self::Mistral => "mistral_default",
             Self::OpenRouter => "openrouter_default",
             Self::Aiio => "aiio_default",
@@ -67,6 +73,12 @@ impl OpenAiProtocol {
     pub fn template_id(self) -> &'static str {
         match self {
             Self::Compatible => "compatible",
+            Self::ProxyApi => "proxyapi",
+            Self::Groq => "groq",
+            Self::Together => "together",
+            Self::Chutes => "chutes",
+            Self::KodikRouter => "kodikrouter",
+            Self::Ollama => "ollama",
             Self::Mistral => "mistral",
             Self::OpenRouter => "openrouter",
             Self::Aiio => "aiio",

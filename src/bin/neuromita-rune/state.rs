@@ -294,7 +294,7 @@ impl State {
         if state.preview {
             state.hub = super::hub_fixture::fixture();
             state.settings = Some(super::settings_state::fixture());
-            state.api_ui.observe(super::api_state::fixture(), None);
+            state.api_ui.observe(super::api_state::fixture(), state.settings.as_ref().map(|settings| settings.values.presets.active));
             state
                 .asr_ui
                 .observe(&state.settings.as_ref().unwrap().values.speech.asr);

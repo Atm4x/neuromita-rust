@@ -107,3 +107,10 @@ pub const SETTINGS_VOICE_TAB_OUTLINE: &str = "#55506560";
 pub const SETTINGS_ASR_ROW: &str = "#141628EB";
 pub const SETTINGS_ASR_ROW_BORDER: &str = "#FFFFFF12";
 pub const SETTINGS_ASR_DANGER: &str = "#D64545";
+
+// ProviderDelegate badge palette, taken from the PyQt reference.
+pub const PROVIDER_FREE: &str = "#4CAF50";
+pub const PROVIDER_LOCAL: &str = "#4FC3F7";
+pub const PROVIDER_LOCAL_TEXT: &str = "#0B1220";
+pub const PROVIDER_RU: &str = "#2D66C3";
+pub const PROVIDER_PAID: &str = "#FFC107";

@@ -1320,6 +1320,7 @@ impl PresenterProbe {
                             _ => None,
                         });
                     Some(PresetGenerationEdit {
+                        advanced: None,
                         protocol: template.protocol,
                         send_temperature,
                         send_max_output_tokens,

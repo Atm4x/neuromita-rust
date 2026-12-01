@@ -129,6 +129,13 @@ pub struct PresetsSettingsPresenter {
     pub active: BoundProperty<PresetId>,
 }
 
+impl PresetsSettingsPresenter {
+    pub async fn save_active(&self, id: PresetId) -> Result<(), SettingsError> {
+        self.active.set(id)?;
+        self.active.owner.flush().await
+    }
+}
+
 pub struct ToolsSettingsPresenter {
     pub state: BoundProperty<ToolSettings>,
 }

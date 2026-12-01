@@ -106,27 +106,27 @@ impl PresetTemplate {
                 "AIIO_API_KEY",
             ),
             "proxyapi" => (
-                Compatible,
+                ProxyApi,
                 "https://openai.api.proxyapi.ru/v1/chat/completions",
                 "PROXYAPI_KEY",
             ),
             "groq" => (
-                Compatible,
+                Groq,
                 "https://api.groq.com/openai/v1/chat/completions",
                 "GROQ_API_KEY",
             ),
             "together" => (
-                Compatible,
+                Together,
                 "https://api.together.ai/v1/chat/completions",
                 "TOGETHER_API_KEY",
             ),
             "chutes" => (
-                Compatible,
+                Chutes,
                 "https://llm.chutes.ai/v1/chat/completions",
                 "CHUTES_API_KEY",
             ),
             "kodikrouter" => (
-                Compatible,
+                KodikRouter,
                 "https://api.kodikrouter.ru/v1/chat/completions",
                 "KODIKROUTER_API_KEY",
             ),
@@ -136,7 +136,7 @@ impl PresetTemplate {
                 "LMSTUDIO_API_KEY",
             ),
             "ollama" => (
-                Compatible,
+                Ollama,
                 "http://127.0.0.1:11434/v1/chat/completions",
                 "OLLAMA_API_KEY",
             ),
@@ -313,8 +313,18 @@ pub struct PresetRecord {
     pub definition: PresetDefinition,
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PresetAdvancedEdit {
+    pub top_p: Option<f32>,
+    pub top_k: Option<u32>,
+    pub presence_penalty: Option<f32>,
+    pub frequency_penalty: Option<f32>,
+    pub thinking: Option<super::gemini::GeminiThinking>,
+}
+
 /// Connection/settings fields editable independently of the provider pipeline.
 pub struct PresetGenerationEdit {
+    pub advanced: Option<PresetAdvancedEdit>,
     pub protocol: PresetProtocol,
     pub send_temperature: bool,
     pub send_max_output_tokens: bool,
@@ -890,6 +900,14 @@ impl PresetCatalog {
                     options.send_max_output_tokens = edit.send_max_output_tokens;
                     options.stream = edit.stream;
                     options.max_retries = edit.max_retries;
+                    if let Some(advanced) = edit.advanced {
+                        if advanced.top_k.is_some() || advanced.thinking.is_some() {
+                            return Err(PresetCatalogError::Invalid("Gemini sampling options on OpenAI transport".into()));
+                        }
+                        options.top_p = advanced.top_p;
+                        options.presence_penalty = advanced.presence_penalty;
+                        options.frequency_penalty = advanced.frequency_penalty;
+                    }
                     let definition =
                         PresetDefinition::OpenAi(super::openai::OpenAiPresetDefinition {
                             protocol,
@@ -926,6 +944,14 @@ impl PresetCatalog {
                 options.send_max_output_tokens = edit.send_max_output_tokens;
                 options.stream = edit.stream;
                 options.max_retries = edit.max_retries;
+                if let Some(advanced) = edit.advanced {
+                    if advanced.presence_penalty.is_some() || advanced.frequency_penalty.is_some() {
+                        return Err(PresetCatalogError::Invalid("OpenAI penalties on Gemini transport".into()));
+                    }
+                    options.top_p = advanced.top_p;
+                    options.top_k = advanced.top_k;
+                    options.thinking = advanced.thinking;
+                }
                 PresetDefinition::Gemini(GeminiPresetDefinition {
                     endpoint: edit.endpoint,
                     model: edit.model,
@@ -1034,6 +1060,7 @@ mod tests {
                     key: Some(super::super::SecretKey::new("replacement-fixture-key")),
                     name: "edited".into(),
                     connection: Some(PresetGenerationEdit {
+                        advanced: Some(PresetAdvancedEdit { top_p: Some(0.9), top_k: Some(40), thinking: Some(super::super::gemini::GeminiThinking::Budget { tokens: -1, include_thoughts: Some(true) }), ..Default::default() }),
                         protocol: PresetProtocol::Gemini,
                         send_temperature: true,
                         send_max_output_tokens: true,
@@ -1065,6 +1092,9 @@ mod tests {
         };
         assert!(saved.options.stream);
         assert_eq!(saved.options.max_retries, 4);
+        assert_eq!(saved.options.top_p, Some(0.9));
+        assert_eq!(saved.options.top_k, Some(40));
+        assert_eq!(saved.options.thinking, Some(super::super::gemini::GeminiThinking::Budget { tokens: -1, include_thoughts: Some(true) }));
         let json = std::fs::read_to_string(directory.join("presets.json")).unwrap();
         assert!(
             !json.contains("original-fixture-key") && !json.contains("replacement-fixture-key")
@@ -1093,6 +1123,7 @@ mod tests {
                     key: None,
                     name: "renamed".into(),
                     connection: Some(PresetGenerationEdit {
+                        advanced: None,
                         protocol: PresetProtocol::Gemini,
                         send_temperature: false,
                         send_max_output_tokens: true,
