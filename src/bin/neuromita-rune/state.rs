@@ -104,6 +104,7 @@ pub struct State {
     pub settings_ui: super::settings_state::SettingsUi,
     pub voice_ui: super::voice_state::VoiceUi,
     pub asr_ui: super::asr_state::AsrUi,
+    pub api_ui: super::api_state::ApiUi,
     pub inventory: Option<Box<IndexedCatalog>>,
     pub hub: super::hub_state::Hub,
     pub runtime_status: RuntimeSnapshot,
@@ -133,7 +134,8 @@ pub enum UiUpdate {
     Connected(String),
     Stopped,
     Failed(String),
-    Settings(Arc<SettingsSnapshot>),
+    Settings(Box<crate::desktop_common::administration::AdministrationSnapshot>),
+    PresetEditor(u64, Result<Box<crate::desktop_common::runtime::PresetEditorOutcome>, String>),
     Language(Language),
     Releases(Arc<ReleasesSnapshot>),
     Error(String),
@@ -170,7 +172,8 @@ impl UiUpdate {
             Update::Connected(addr) => Self::Connected(addr),
             Update::Stopped => Self::Stopped,
             Update::Error(error) => Self::Failed(error),
-            Update::Administration(v) => Self::Settings(v.settings),
+            Update::Administration(v) => Self::Settings(v),
+            Update::PresetEditor(ticket, result) => Self::PresetEditor(ticket, result),
             Update::InterfaceLanguage(v) => Self::Language(v),
             Update::InterfaceLanguageError(e) => Self::LanguageError(e),
             Update::Releases(v) => Self::Releases(v),
@@ -247,6 +250,7 @@ impl State {
             settings_ui: Default::default(),
             voice_ui: Default::default(),
             asr_ui: Default::default(),
+            api_ui: Default::default(),
             inventory: None,
             hub: super::hub_state::Hub::new(),
             runtime_status: RuntimeSnapshot::default(),
@@ -290,6 +294,7 @@ impl State {
         if state.preview {
             state.hub = super::hub_fixture::fixture();
             state.settings = Some(super::settings_state::fixture());
+            state.api_ui.observe(super::api_state::fixture(), None);
             state
                 .asr_ui
                 .observe(&state.settings.as_ref().unwrap().values.speech.asr);
@@ -384,6 +389,7 @@ impl State {
     }
     fn close_settings_popups(&mut self) {
         self.asr_ui.close_popups();
+        self.api_ui.close_popups();
         self.voice_ui.profile_combo.close();
         self.voice_ui.model_combo.close();
         self.voice_ui.character_hover = None;
@@ -521,11 +527,13 @@ impl State {
             UiUpdate::Connecting => self.connection = Connection::Connecting,
             UiUpdate::Connected(addr) => self.connection = Connection::Connected(addr),
             UiUpdate::Stopped => {
+                self.api_ui.interrupted();
                 if !matches!(self.connection, Connection::Failed(_)) {
                     self.connection = Connection::Stopped;
                 }
             }
             UiUpdate::Failed(e) => {
+                self.api_ui.interrupted();
                 self.settings_ui.failed();
                 self.connection = Connection::Failed(e);
             }
@@ -539,7 +547,13 @@ impl State {
                 self.explicit_language = false;
                 self.pending_language = None;
             }
-            UiUpdate::Settings(v) => {
+            UiUpdate::PresetEditor(ticket, result) => {
+                let next = self.api_ui.complete(ticket, result);
+                if let Some(target) = next { self.api_request_target(target); }
+            }
+            UiUpdate::Settings(update) => {
+                let crate::desktop_common::administration::AdministrationSnapshot { settings: v, presets, .. } = *update;
+                let preset_changed = self.api_ui.observe(presets, Some(v.values.presets.active));
                 if !self.explicit_language && self.pending_language.is_none() {
                     let locale = v.values.interface.language.locale();
                     if self.catalog.contains_locale(&locale) {
@@ -552,7 +566,7 @@ impl State {
                         && s.closed == v.closed
                         && s.persistence == v.persistence
                 }) {
-                    return false;
+                    return preset_changed;
                 }
                 let old_tab = self.settings_ui.tab;
                 self.settings_ui.observe(&v.values);

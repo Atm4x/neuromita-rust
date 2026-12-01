@@ -1855,3 +1855,208 @@ pub fn ref_asr_session_stopping() -> LocalizedText {
 pub fn ref_asr_session_failed() -> LocalizedText {
     i18n("rune.asr.session-failed", "Ошибка микрофона")
 }
+
+pub fn api_search() -> LocalizedText {
+    i18n("settings.presets.search", "Поиск пресетов...")
+}
+pub fn api_add() -> LocalizedText {
+    i18n("settings.preset.add", "+ Добавить пресет")
+}
+pub fn api_empty() -> LocalizedText {
+    i18n("settings.preset.empty", "Нет сохранённых пресетов")
+}
+pub fn api_empty_hint() -> LocalizedText {
+    i18n("settings.preset.empty-hint", "Создайте пресет для подключения модели")
+}
+pub fn api_active() -> LocalizedText {
+    i18n("settings.preset.active-short", "Активен")
+}
+pub fn api_provider_missing() -> LocalizedText {
+    i18n("settings.preset.provider-missing", "Провайдер не выбран")
+}
+pub fn api_check() -> LocalizedText {
+    i18n("settings.preset.check", "Проверить")
+}
+pub fn api_connection() -> LocalizedText {
+    i18n("settings.preset.connection", "Подключение")
+}
+pub fn api_generation() -> LocalizedText {
+    i18n("settings.preset.generation", "Параметры генерации")
+}
+pub fn api_name() -> LocalizedText {
+    i18n("settings.api-preset.name", "Название пресета")
+}
+pub fn api_template() -> LocalizedText {
+    i18n("settings.preset.template", "Шаблон / провайдер")
+}
+pub fn api_documentation() -> LocalizedText {
+    i18n("settings.preset.documentation", "Документация")
+}
+pub fn api_url() -> LocalizedText {
+    i18n("settings.preset.url", "Ссылка API")
+}
+pub fn api_model() -> LocalizedText {
+    i18n("settings.api-preset.model", "Модель")
+}
+pub fn api_key() -> LocalizedText {
+    i18n("settings.api-preset.key-label", "API ключ")
+}
+pub fn api_reserve_keys() -> LocalizedText {
+    i18n("settings.preset.reserve-keys", "Резервные ключи")
+}
+pub fn api_reserve_keys_disabled() -> LocalizedText {
+    i18n("settings.preset.reserve-keys-disabled", "Резервные ключи пока не поддерживаются текущим API-ядром.")
+}
+pub fn api_fallbacks() -> LocalizedText {
+    i18n("settings.preset.reserve-providers", "Резервные провайдеры")
+}
+pub fn api_fallbacks_disabled() -> LocalizedText {
+    i18n("settings.preset.reserve-providers-disabled", "Цепочки провайдеров пока не поддерживаются текущим API-ядром.")
+}
+pub fn api_delete_confirm() -> LocalizedText {
+    i18n("settings.preset.delete-confirm", "Удалить выбранный пресет? Это действие нельзя отменить.")
+}
+pub fn api_format() -> LocalizedText {
+    i18n("settings.preset.format", "Формат параметров: ")
+}
+pub fn api_import() -> LocalizedText {
+    i18n("settings.preset.import", "Импорт JSON")
+}
+pub fn api_export() -> LocalizedText {
+    i18n("settings.preset.export", "Экспорт JSON")
+}
+pub fn api_customize() -> LocalizedText {
+    i18n("settings.preset.customize", "Настроить параметры")
+}
+pub fn api_params_note() -> LocalizedText {
+    i18n("settings.preset.params-presenter", "Параметры принадлежат этому пресету. Поддерживаемые поля передаются ядром; остальные недоступны.")
+}
+pub fn api_choose() -> LocalizedText {
+    i18n("settings.preset.choose", "Выберите пресет слева")
+}
+pub fn api_choose_hint() -> LocalizedText {
+    i18n("settings.preset.choose-hint", "Или нажмите «Добавить пресет», чтобы создать новый")
+}
+pub fn api_url_placeholder() -> LocalizedText {
+    i18n("settings.preset.url-placeholder", "Адрес API")
+}
+pub fn api_model_placeholder() -> LocalizedText {
+    i18n("settings.preset.model-placeholder", "Название модели")
+}
+pub fn api_key_placeholder() -> LocalizedText {
+    i18n("settings.preset.key-placeholder", "Введите API ключ")
+}
+pub fn api_models_link() -> LocalizedText {
+    i18n("settings.preset.models-link", "Список моделей")
+}
+pub fn api_key_link() -> LocalizedText {
+    i18n("settings.preset.key-link", "Получить ключ")
+}
+pub fn api_not_configured() -> LocalizedText {
+    i18n("settings.preset.not-configured", "Не настроен")
+}
+pub fn api_unsaved() -> LocalizedText {
+    i18n("settings.preset.unsaved", "Есть несохранённые изменения. Сохранить перед переходом?")
+}
+pub fn api_save_switch() -> LocalizedText {
+    i18n("settings.preset.save-and-switch", "Сохранить и перейти")
+}
+pub fn api_discard_switch() -> LocalizedText {
+    i18n("settings.preset.discard-and-switch", "Не сохранять")
+}
+pub fn api_no_template() -> LocalizedText {
+    i18n("settings.preset.no-template", "Без шаблона")
+}
+pub fn api_toggle_key() -> LocalizedText {
+    i18n("settings.preset.toggle-key", "Показать/скрыть ключ")
+}
+pub fn api_use() -> LocalizedText {
+    i18n("settings.preset.use", "Сделать активным")
+}
+pub fn api_save() -> LocalizedText {
+    i18n("settings.save", "Сохранить")
+}
+pub fn api_delete() -> LocalizedText {
+    i18n("settings.delete", "Удалить")
+}
+pub fn api_cancel() -> LocalizedText {
+    i18n("sandbox.cancel", "Отменить")
+}
+pub fn api_new() -> LocalizedText {
+    i18n("settings.preset.new", "Создать пресет")
+}
+pub fn api_move_up() -> LocalizedText {
+    i18n("rune.api.move-up", "Переместить выше")
+}
+pub fn api_move_down() -> LocalizedText {
+    i18n("rune.api.move-down", "Переместить ниже")
+}
+pub fn api_actions() -> LocalizedText {
+    i18n("rune.api.actions", "Действия с пресетом")
+}
+pub fn api_invalid() -> LocalizedText {
+    i18n("rune.api.invalid", "Проверьте название, адрес API, модель и числовые параметры.")
+}
+pub fn api_check_unavailable() -> LocalizedText {
+    i18n("rune.api.check-unavailable", "Проверка подключения и получение моделей пока не подключены к Rust Core.")
+}
+pub fn api_advanced() -> LocalizedText {
+    i18n("rune.api.advanced", "Расширенные настройки подключения")
+}
+pub fn api_advanced_note() -> LocalizedText {
+    i18n("rune.api.advanced-note", "Формат API и обработка сообщений перед отправкой.")
+}
+pub fn api_pipeline_unavailable() -> LocalizedText {
+    i18n("rune.api.pipeline-unavailable", "Редактирование обработки сообщений пока недоступно. Текущий протокол и настройки Core сохраняются.")
+}
+pub fn api_request_format() -> LocalizedText {
+    i18n("rune.api.request-format", "Формат запроса")
+}
+pub fn api_pipeline() -> LocalizedText {
+    i18n("rune.api.pipeline", "Обработка сообщений")
+}
+pub fn api_unavailable() -> LocalizedText {
+    i18n("rune.api.unavailable", "Недоступно в текущем Core.")
+}
+pub fn api_routing() -> LocalizedText {
+    i18n("rune.api.routing", "Маршрутизация OpenRouter")
+}
+pub fn api_no_matches() -> LocalizedText {
+    i18n("rune.api.no-matches", "Нет подходящих пресетов")
+}
+pub fn api_send_parameter() -> LocalizedText {
+    i18n("rune.api.send-parameter", "Отправлять параметр")
+}
+pub fn api_saving() -> LocalizedText {
+    i18n("rune.api.saving", "Сохранение…")
+}
+pub fn api_cancel_edit() -> LocalizedText {
+    i18n("rune.api.cancel-edit", "Отменить")
+}
+pub fn api_request_url() -> LocalizedText {
+    i18n("rune.api.request-url", "Шаблон запроса")
+}
+pub fn api_subscription() -> LocalizedText {
+    i18n("rune.api.subscription", "Подписка")
+}
+pub fn api_unsupported() -> LocalizedText {
+    i18n("rune.api.unsupported", "Не поддерживается ядром")
+}
+pub fn api_test_url() -> LocalizedText {
+    i18n("rune.api.test-url", "URL проверки (необязательно)")
+}
+pub fn api_load_models() -> LocalizedText {
+    i18n("rune.api.load-models", "Получить модели")
+}
+pub fn api_reserve_note() -> LocalizedText {
+    i18n("rune.api.reserve-note", "Используются при недоступности основного ключа")
+}
+pub fn api_reserve_provider_note() -> LocalizedText {
+    i18n("rune.api.reserve-provider-note", "Используются при недоступности основного провайдера")
+}
+pub fn api_credential_unavailable() -> LocalizedText {
+    i18n("rune.api.credential-unavailable", "Ключ недоступен. Ссылка сохранится, пока вы не введёте новый ключ.")
+}
+pub fn api_conflict() -> LocalizedText {
+    i18n("rune.api.conflict", "Пресет изменился в Core. Отмените изменения, чтобы загрузить актуальную версию.")
+}

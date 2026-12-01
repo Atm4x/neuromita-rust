@@ -15,6 +15,18 @@ impl Assets {
         let background = cache.load(&include_bytes!("../../../assets/launcher_ui/bg.jpg")[..]);
         let logo = cache.load(&include_bytes!("../../../assets/launcher_ui/NM_Logo.png")[..]);
         let sources: &[(&str, &[u8])] = &[
+            ("provider-aiio", include_bytes!("../../../assets/providers/aiio.svg")),
+            ("provider-chutes", include_bytes!("../../../assets/providers/chutes.svg")),
+            ("provider-google", include_bytes!("../../../assets/providers/google.svg")),
+            ("provider-groq", include_bytes!("../../../assets/providers/groq.svg")),
+            ("provider-kodikrouter", include_bytes!("../../../assets/providers/kodikrouter.svg")),
+            ("provider-lmstudio", include_bytes!("../../../assets/providers/lmstudio.svg")),
+            ("provider-mistral-color", include_bytes!("../../../assets/providers/mistral-color.svg")),
+            ("provider-ollama", include_bytes!("../../../assets/providers/ollama.svg")),
+            ("provider-openai", include_bytes!("../../../assets/providers/openai.svg")),
+            ("provider-openrouter", include_bytes!("../../../assets/providers/openrouter.svg")),
+            ("provider-proxyapi", include_bytes!("../../../assets/providers/proxyapi.svg")),
+            ("provider-together-color", include_bytes!("../../../assets/providers/together-color.svg")),
             (
                 "home",
                 include_bytes!("../../../assets/icons/fontawesome/house.svg"),
@@ -175,6 +187,12 @@ impl Assets {
         el().size(size, size)
             .pixels_fit(self.icons[key].pixels(), SurfaceFit::Fit)
             .pixels_tint(c(color))
+    }
+    pub fn provider(&self, key: &str, size: f32) -> El {
+        let key = match key { "mistral" => "mistral-color", "together" => "together-color", other => other };
+        self.icons.get(format!("provider-{key}").as_str()).map(|image| {
+            el().size(size, size).pixels_fit(image.pixels(), SurfaceFit::Fit)
+        }).unwrap_or_else(|| el().size(size, size).center().child(super::settings_kit::glyph('\u{f1e6}', size * 0.65, super::theme::MUTED)))
     }
     pub fn portrait(&self, id: neuromita::character::CharacterId, size: f32) -> Option<El> {
         self.portraits.get(&id).map(|p| {

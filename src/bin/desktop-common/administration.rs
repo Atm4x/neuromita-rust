@@ -11,6 +11,24 @@ pub struct AdministrationSnapshot {
     pub prompt_sets: Vec<neuromita::prompts::PromptSetInfo>,
 }
 
+pub fn edit_preset(
+    api: &GuiPresenter,
+    action: super::runtime::PresetEditorAction,
+) -> Result<super::runtime::PresetEditorOutcome, String> {
+    use super::runtime::{PresetEditorAction as Action, PresetEditorOutcome};
+    let selected = match action {
+        Action::Create => Some(api.presets.create_unconfigured().map_err(|e| e.to_string())?.0),
+        Action::Save(id, revision, edit) => {
+            api.presets.update_connection_checked(id, revision, edit).map_err(|e| e.to_string())?;
+            Some(id)
+        }
+        Action::Delete(id) => { execute(api, Command::DeletePreset(id))?; None }
+        Action::Move(id, step) => { execute(api, Command::MovePreset(id, step))?; None }
+        Action::Activate(id) => { execute(api, Command::ActivePreset(id))?; None }
+    };
+    Ok(PresetEditorOutcome { selected, catalog: api.presets.snapshot() })
+}
+
 pub fn execute(api: &GuiPresenter, command: Command) -> Result<(), String> {
     match command {
         Command::SaveCharacterProfile(character, revision, edited) => {

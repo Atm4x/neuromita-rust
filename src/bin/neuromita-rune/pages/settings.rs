@@ -854,6 +854,7 @@ pub fn view(s: &State) -> El {
         (Tab::General, Some(v)) => general(s, v),
         (Tab::Section(SettingsArea::Voice), Some(v)) => voice(s, v, &mut layer),
         (Tab::Section(SettingsArea::Asr), Some(v)) => super::asr::view(s, v, &mut layer),
+        (Tab::Section(SettingsArea::Api), Some(_)) => super::api::view(s, &mut layer),
         _ => sk::card("settings-unmigrated", 16.0, 12.0)
             .child(sk::hint(s.t(tr::settings_not_migrated()))),
     };
@@ -930,7 +931,9 @@ pub fn view(s: &State) -> El {
     if s.settings_ui.pending.is_some() || s.pending_language.is_some() {
         workspace = workspace.child(sk::hint(s.t(tr::ref_settings_saving())));
     }
-    workspace = workspace.child(
+    workspace = if active == Tab::Section(SettingsArea::Api) {
+        workspace.child(content)
+    } else { workspace.child(
         col()
             .key(format!("settings-scroll-{}", active.key()))
             .grow(1.0)
@@ -945,7 +948,7 @@ pub fn view(s: &State) -> El {
                 }
             })
             .child(content),
-    );
+    ) };
     let page = col()
         .key("page-settings")
         .w_full()

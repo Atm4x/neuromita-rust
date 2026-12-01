@@ -50,7 +50,21 @@ pub struct ChatOrigin {
     pub selection_revision: u64,
 }
 
+pub enum PresetEditorAction {
+    Create,
+    Save(PresetId, u64, neuromita::generation::PresetConnectionEdit),
+    Delete(PresetId),
+    Move(PresetId, i32),
+    Activate(PresetId),
+}
+
+pub struct PresetEditorOutcome {
+    pub selected: Option<PresetId>,
+    pub catalog: neuromita::presentation::PresetsView,
+}
+
 pub enum Command {
+    PresetEditor(u64, PresetEditorAction),
     SaveMcp(neuromita::settings::McpSettings),
     SelectSpeechModel(
         neuromita::ai_runtime::AiService,
@@ -490,6 +504,7 @@ pub enum Update {
         status: String,
     },
     PresetSaved(PresetId),
+    PresetEditor(u64, Result<Box<PresetEditorOutcome>, String>),
     AdminError(String),
     CharacterProfileError(CharacterId, String),
     Stopped,
@@ -927,6 +942,10 @@ async fn observe(
                         Ok(()) => publish(Update::AdminSaved),
                         Err(error) => publish(Update::CharacterProfileError(character, error)),
                     }
+                },
+                Some(Command::PresetEditor(ticket, action)) => {
+                    let result = super::administration::edit_preset(administration, action);
+                    publish(Update::PresetEditor(ticket, result.map(Box::new)));
                 },
                 Some(command @ Command::UpdatePreset(id, _)) => {
                     match super::administration::execute(administration, command) {

@@ -3126,5 +3126,30 @@
   "rune.asr.session-failed": {
     "source": "Ошибка микрофона",
     "translation": "Microphone error"
-  }
+  },
+  "rune.api.move-up": {"source": "Переместить выше", "translation": "Move up"},
+  "rune.api.move-down": {"source": "Переместить ниже", "translation": "Move down"},
+  "rune.api.actions": {"source": "Действия с пресетом", "translation": "Preset actions"},
+  "rune.api.invalid": {"source": "Проверьте название, адрес API, модель и числовые параметры.", "translation": "Check the name, API URL, model, and numeric parameters."},
+  "rune.api.check-unavailable": {"source": "Проверка подключения и получение моделей пока не подключены к Rust Core.", "translation": "Connection checking and model loading are not yet connected to Rust Core."},
+  "rune.api.advanced": {"source": "Расширенные настройки подключения", "translation": "Advanced connection settings"},
+  "rune.api.advanced-note": {"source": "Формат API и обработка сообщений перед отправкой.", "translation": "API format and message processing before sending."},
+  "rune.api.pipeline-unavailable": {"source": "Редактирование обработки сообщений пока недоступно. Текущий протокол и настройки Core сохраняются.", "translation": "Editing message processing is not yet available. The current Core protocol and settings are preserved."},
+  "rune.api.request-format": {"source": "Формат запроса", "translation": "Request format"},
+  "rune.api.pipeline": {"source": "Обработка сообщений", "translation": "Message processing"},
+  "rune.api.unavailable": {"source": "Недоступно в текущем Core.", "translation": "Unavailable in the current Core."},
+  "rune.api.routing": {"source": "Маршрутизация OpenRouter", "translation": "OpenRouter routing"},
+  "rune.api.no-matches": {"source": "Нет подходящих пресетов", "translation": "No matching presets"},
+  "rune.api.send-parameter": {"source": "Отправлять параметр", "translation": "Send parameter"},
+  "rune.api.saving": {"source": "Сохранение…", "translation": "Saving…"},
+  "rune.api.cancel-edit": {"source": "Отменить", "translation": "Cancel"},
+  "rune.api.request-url": {"source": "Шаблон запроса", "translation": "Request URL template"},
+  "rune.api.subscription": {"source": "Подписка", "translation": "Subscription"},
+  "rune.api.unsupported": {"source": "Не поддерживается ядром", "translation": "Not supported by Core"},
+  "rune.api.test-url": {"source": "URL проверки (необязательно)", "translation": "Test URL (optional)"},
+  "rune.api.load-models": {"source": "Получить модели", "translation": "Load models"},
+  "rune.api.reserve-note": {"source": "Используются при недоступности основного ключа", "translation": "Used when the primary key is unavailable"},
+  "rune.api.reserve-provider-note": {"source": "Используются при недоступности основного провайдера", "translation": "Used when the primary provider is unavailable"},
+  "rune.api.credential-unavailable": {"source": "Ключ недоступен. Ссылка сохранится, пока вы не введёте новый ключ.", "translation": "The key is unavailable. Its reference is retained until you enter a new key."},
+  "rune.api.conflict": {"source": "Пресет изменился в Core. Отмените изменения, чтобы загрузить актуальную версию.", "translation": "The preset changed in Core. Cancel edits to load the latest version."}
 }

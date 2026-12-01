@@ -919,6 +919,7 @@ fn apply_with_catalog(
             }
         }
         Update::PresetSaved(id) => super::settings::saved(window, Some(id)),
+        Update::PresetEditor(..) => {},
         Update::Stopped => {
             if window.get_onboarding_guide_saving() {
                 window.set_onboarding_guide_saving(false);
