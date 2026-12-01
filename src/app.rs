@@ -1303,6 +1303,7 @@ impl ApplicationLifecycle {
             ));
         let speech_chat_presenter = crate::presentation::SpeechChatPresenter::new(
             chat.clone(),
+            conversation_presenter.clone(),
             Arc::clone(&selection_presenter),
             Arc::clone(&settings_presenter),
             speech_capture.transcripts(),

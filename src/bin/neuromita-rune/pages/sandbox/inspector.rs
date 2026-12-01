@@ -216,7 +216,13 @@ fn status(s: &State) -> El {
     let ready=s.sandbox_live() && !s.settings_locked();
     let voice_on=values.is_some_and(|v|v.voice.in_launcher);
     let mic_on=values.is_some_and(|v|v.speech.asr.enabled);
+    let game = match s.game_sessions {
+        None => local(s,"GameLink недоступен","GameLink unavailable"),
+        Some(0) => local(s,"Нет подключений","No connections"),
+        Some(n) => format!("{}: {n}",local(s,"Подключено","Connected")),
+    };
     let mut result=col().w_full().gap(8.0)
+        .child(status_row(s,"sandbox-status-game",local(s,"Связь с игрой","Game connection"),game,if s.game_sessions.is_some_and(|n|n>0){SUCCESS}else{SUBTLE},SettingsArea::Games,None))
         .child(status_row(s,"sandbox-status-voice",local(s,"Голос","Voice"),voice,if voice_active {SUCCESS}else{SUBTLE},SettingsArea::Voice,Some(sk::switch(s,"sandbox-voice-toggle",local(s,"Голос в лаунчере","Voice in launcher"),voice_on,Edit::VoiceInChat(!voice_on),ready))))
         .child(status_row(s,"sandbox-status-mic",local(s,"Микрофон","Microphone"),mic,if asr.phase==SpeechSessionPhase::Listening {SUCCESS}else if asr.phase==SpeechSessionPhase::Failed {DANGER}else{SUBTLE},SettingsArea::Asr,Some(sk::switch(s,"sandbox-mic-toggle",local(s,"Распознавание речи","Speech recognition"),mic_on,Edit::AsrEnabled(!mic_on),ready))));
     if let Some(v)=values.filter(|_|mic_on) {
@@ -226,7 +232,16 @@ fn status(s: &State) -> El {
             .child(sk::switch(s,"sandbox-mic-instant-toggle",local(s,"Отправлять сразу","Send instantly"),instant,Edit::InstantSend(!instant),ready))
             .child(el().w(28.0)));
     }
-    result.child(status_row(s,"sandbox-status-rag","RAG".into(),rag,SUBTLE,SettingsArea::Models,None))
+    let rag_on=values.is_some_and(|v|v.history_generation.mode!=HistoryGenerationMode::Off);
+    let rag_switch=values.map(|v| {
+        let mut next=v.history_generation;
+        let restore=s.standard_ui.last_history_mode.unwrap_or(HistoryGenerationMode::Keyword);
+        let available=ready && (rag_on || !matches!(restore,HistoryGenerationMode::Vector|HistoryGenerationMode::Fusion) || v.native_knowledge.0.is_some());
+        next.mode=if rag_on{HistoryGenerationMode::Off}else{restore};
+        let title=if rag_on {local(s,"Отключить поиск по истории","Disable history retrieval")}else{format!("{}: {restore:?}",local(s,"Включить поиск по истории","Enable history retrieval"))};
+        sk::switch_control("sandbox-rag-toggle",title,rag_on,available,move |s|s.save_standard(neuromita::presentation::StandardSettingsEdit::History(next)))
+    });
+    result.child(status_row(s,"sandbox-status-rag","RAG".into(),rag,if rag_on{SUCCESS}else{SUBTLE},SettingsArea::Models,rag_switch))
 }
 
 fn session(s: &State, _layer: &mut Vec<El>) -> El {
@@ -241,20 +256,20 @@ fn session(s: &State, _layer: &mut Vec<El>) -> El {
         .child(strip(local(s,"Статус","Status"),'\u{f83e}',"sandbox-session-status",status(s)))
         .child(divider())
         .child(strip(local(s,"Захват","Capture"),'\u{f030}',"sandbox-session-capture",col().w_full().gap(8.0)
-            .child(status_row(s,"sandbox-status-capture",local(s,"Захват экрана / камеры","Screen / camera"), if available {local(s,"Ручной захват доступен","Manual capture available")}else if capture.is_none(){local(s,"Ожидание службы захвата","Waiting for capture service")}else{local(s,"Источник недоступен","Source unavailable")},if available{SUCCESS}else{SUBTLE},SettingsArea::Images,Some(sk::switch_control("sandbox-session-media",local(s,"Панель ручного захвата","Manual capture panel"),s.sandbox_ui.capture_open,s.sandbox_live()&&!s.group_mode(),|s|{s.sandbox_ui.capture_open=!s.sandbox_ui.capture_open;close(s);}))))))
+            .child(status_row(s,"sandbox-status-capture",local(s,"Захват экрана / камеры","Screen / camera"), if available {local(s,"Ручной захват доступен","Manual capture available")}else if capture.is_none(){local(s,"Ожидание службы захвата","Waiting for capture service")}else{local(s,"Источник недоступен","Source unavailable")},if available{SUCCESS}else{SUBTLE},SettingsArea::Images,Some(sk::switch_control("sandbox-session-media",local(s,"Панель ручного захвата","Manual capture panel"),s.sandbox_ui.capture_open,s.sandbox_live()&&!s.group_busy(),|s|{s.sandbox_ui.capture_open=!s.sandbox_ui.capture_open;close(s);}))))))
 }
 
 fn actions(s: &State) -> El {
     let live=s.sandbox_live();
-    let can_change=live && !s.group_mode() && s.conversation.is_some() && s.sandbox_ui.media_idle() && s.sandbox_ui.file.is_none();
+    let can_change=live && !s.group_busy() && s.conversation.is_some() && s.sandbox_ui.media_idle() && s.sandbox_ui.file.is_none();
     col().w_full().gap(6.0)
         .child(action("sandbox-history",local(s,"История диалога","Conversation history"),Some('\u{f1c0}'),live && !s.group_mode(),|s|s.sandbox_open_character_settings(true)))
         .child(action("sandbox-refresh",local(s,"Обновить диалог","Refresh conversation"),Some('\u{f021}'),live,|s|{if s.dispatch(Command::Refresh){close(s);}}))
         .child(action("sandbox-last-request",local(s,"Последний запрос","Last request"),Some('\u{f188}'),live,State::sandbox_diagnostics))
         .child(action("sandbox-header-guide",s.t(super::super::super::strings::ref_sandbox_header_guide()),Some('\u{f05a}'),live && !s.guide_pending,|s|{close(s);s.guide_change(neuromita::onboarding::GuideChange::MarkIncomplete);}))
         .child(divider())
-        .child(action("sandbox-clear",local(s,"Очистить диалог Миты","Clear Mita’s dialogue"),Some('\u{f1f8}'),can_change,|s|s.sandbox_change(ChangeKind::Clear)))
-        .child(action("sandbox-reset-character",local(s,"Сбросить контекст","Reset context"),Some('\u{f0e2}'),can_change,|s|s.sandbox_change(ChangeKind::Reset)))
+        .child(action("sandbox-clear",if s.group_mode(){local(s,"Очистить общий диалог","Clear group dialogue")}else{local(s,"Очистить диалог Миты","Clear Mita’s dialogue")},Some('\u{f1f8}'),can_change,|s|s.sandbox_change(ChangeKind::Clear)))
+        .child(action("sandbox-reset-character",local(s,"Сбросить контекст","Reset context"),Some('\u{f0e2}'),can_change&&!s.group_mode(),|s|s.sandbox_change(ChangeKind::Reset)))
 }
 
 fn character_state(s: &State) -> El {

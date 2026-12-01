@@ -78,6 +78,10 @@ impl GameLinkHandle {
         self.address
     }
 
+    pub fn connected_sessions(&self) -> usize {
+        self.sessions.0.lock().expect("game sessions poisoned").values().filter(|session| session.connection.is_some()).count()
+    }
+
     /// Inspect request and playback state owned by the GameLink session.
     pub fn inspection(&self, session_id: Option<Uuid>, request_id: Option<Uuid>) -> Value {
         let sessions = self.sessions.0.lock().expect("game sessions poisoned");

@@ -238,6 +238,8 @@ pub enum Command {
     SelectRoster(ChatOrigin, neuromita::presentation::ChatRoster),
     #[cfg(feature = "rune-ui")]
     CancelGroup(ChatOrigin),
+    #[cfg(feature = "rune-ui")]
+    RetryGroup(ChatOrigin),
     Send(ChatOrigin, String),
     DraftChanged(ChatOrigin, String),
     #[cfg(feature = "rune-ui")]
@@ -549,6 +551,8 @@ pub enum Update {
     Selection(ChatSelection),
     ConversationError(ChatOrigin, String),
     Connections(std::sync::Arc<neuromita::server::ServerSnapshot>),
+    #[cfg(feature = "rune-ui")]
+    GameLinkSessions(Option<usize>),
     Administration(Box<super::administration::AdministrationSnapshot>),
     CharacterDebug {
         character: CharacterId,
@@ -945,6 +949,8 @@ async fn observe(
         if refresh_views {
             publish(Update::Releases(releases.borrow_and_update().clone()));
             publish(Update::Connections(connections.borrow_and_update().clone()));
+            #[cfg(feature = "rune-ui")]
+            publish(Update::GameLinkSessions(app.game_link().map(|link| link.connected_sessions())));
             requests.borrow_and_update();
             settings.borrow_and_update();
             presets.borrow_and_update();
@@ -1522,7 +1528,9 @@ async fn observe(
                     });
                 },
                 Some(Command::Preview(origin, operation)) => {
-                    if administration.selection.scope().roster.is_group(){publish(Update::Confirmation(origin,None));publish(Update::ConversationError(origin,"Group history mutation is not yet available".into()));continue;}
+                    if administration.speech_chat.group_snapshot().is_some_and(|turn| turn.scope==administration.selection.scope() && turn.busy()) {
+                        publish(Update::Confirmation(origin,None));publish(Update::ConversationError(origin,"Wait for the group turn to finish".into()));continue;
+                    }
                     if chat_fence::accepts(
                         origin.character.index() as i32,
                         origin.selection_revision,
@@ -1530,7 +1538,13 @@ async fn observe(
                         selection_revision,
                     ) {
                         pending = None;
-                        match presenter.preview_change(origin.character, operation).await {
+                        let result = if administration.selection.scope().roster.is_group() {
+                            match presenter.current_fence() {
+                                Ok(fence) => presenter.preview_scope_change(administration.selection.scope(), fence, operation).await,
+                                Err(_) => Err(neuromita::presentation::ConversationError::TimelineUnavailable),
+                            }
+                        } else { presenter.preview_change(origin.character, operation).await };
+                        match result {
                             Ok(preview) => {
                                 publish(Update::Confirmation(origin, Some((preview.operation(), preview.message_count()))));
                                 pending = Some((origin, preview));
@@ -1544,11 +1558,13 @@ async fn observe(
                 },
                 #[cfg(feature = "rune-ui")]
                 Some(Command::PreviewAt(origin, fence, operation)) => {
-                    if administration.selection.scope().roster.is_group(){publish(Update::Confirmation(origin,None));publish(Update::ConversationError(origin,"Group history mutation is not yet available".into()));continue;}
+                    if administration.speech_chat.group_snapshot().is_some_and(|turn| turn.scope==administration.selection.scope() && turn.busy()) {
+                        publish(Update::Confirmation(origin,None));publish(Update::ConversationError(origin,"Wait for the group turn to finish".into()));continue;
+                    }
                     let expected = ChatSelection { character: origin.character, revision: origin.selection_revision };
                     if administration.selection.snapshot() == expected {
                         pending = None;
-                        match presenter.preview_history_change(origin.character, fence, operation).await {
+                        match presenter.preview_scope_change(administration.selection.scope(), fence, operation).await {
                             Ok(preview) => {
                                 publish(Update::Confirmation(origin, Some((preview.operation(), preview.message_count()))));
                                 pending = Some((origin, preview));
@@ -1671,9 +1687,7 @@ async fn observe(
                         publish(Update::ChatError(origin, "Chat selection changed before send".into()));
                     } else {
                         let expected=ChatSelection{character:origin.character,revision:origin.selection_revision};
-                        let result=if administration.selection.scope().roster.is_group(){
-                            administration.speech_chat.send_group(expected,&administration.conversation,text.clone()).await.map(|_|())
-                        }else{administration.speech_chat.send(expected,text.clone()).await.map(|_|())};
+                        let result=administration.speech_chat.send(expected,text.clone()).await;
                         match result {
                             Ok(()) => publish(Update::Sent(origin, text)),
                             Err(error) => publish(Update::ChatError(origin, error)),
@@ -1692,7 +1706,6 @@ async fn observe(
                     }
                     let result = administration.speech_chat.attach_file(
                         ChatSelection { character: origin.character, revision: origin.selection_revision },
-                        &administration.conversation,
                         text.clone(),
                         std::path::Path::new(&source),
                     ).await.map(|_| ());
@@ -1743,6 +1756,11 @@ async fn observe(
                             publish(Update::ChatError(origin, "The result has already been accepted; cancellation is too late".into())),
                         Err(error) => publish(Update::ChatError(origin, error.to_string())),
                     }
+                },
+                #[cfg(feature = "rune-ui")]
+                Some(Command::RetryGroup(origin)) => {
+                    let expected=ChatSelection{character:origin.character,revision:origin.selection_revision};
+                    if let Err(error)=administration.speech_chat.retry_group(expected).await { publish(Update::ChatError(origin,error)); }
                 },
                 Some(Command::Retry(origin, id)) => {
                     if administration.selection.scope().roster.is_group(){publish(Update::ChatError(origin,"Group retry is not yet available; send a new turn".into()));continue;}

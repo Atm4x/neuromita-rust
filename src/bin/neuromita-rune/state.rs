@@ -111,6 +111,7 @@ pub struct State {
     pub inventory: Option<Box<IndexedCatalog>>,
     pub hub: super::hub_state::Hub,
     pub runtime_status: RuntimeSnapshot,
+    pub game_sessions: Option<usize>,
     pub selection: Option<ChatSelection>,
     pub conversation: Option<Box<ConversationSnapshot>>,
     pub draft: TextEdit,
@@ -169,6 +170,7 @@ pub enum UiUpdate {
     AdminSaved,
     AdminError(String),
     RuntimeStatus(RuntimeSnapshot),
+    GameLinkSessions(Option<usize>),
     Hardware(neuromita::presentation::hardware::HardwareView),
     RuntimeCleaned(Result<usize, String>),
     SpeechDevices(Vec<neuromita::audio::input_catalog::AudioInputDevice>),
@@ -233,6 +235,7 @@ impl UiUpdate {
             }
             Update::IndexedCatalog(v) => Self::Inventory(v),
             Update::RuntimeStatus(v) => Self::RuntimeStatus(v),
+            Update::GameLinkSessions(v) => Self::GameLinkSessions(v),
             Update::Hardware(v) => Self::Hardware(v),
             Update::NativeRuntimeCleaned(v) => Self::RuntimeCleaned(v),
             Update::SpeechDevices(v) => Self::SpeechDevices(v),
@@ -307,6 +310,7 @@ impl State {
             inventory: None,
             hub: super::hub_state::Hub::new(),
             runtime_status: RuntimeSnapshot::default(),
+            game_sessions: None,
             selection: None,
             conversation: None,
             draft: TextEdit::new(""),
@@ -633,7 +637,9 @@ impl State {
         match update {
             UiUpdate::Connecting => self.connection = Connection::Connecting,
             UiUpdate::Connected(addr) => self.connection = Connection::Connected(addr),
+            UiUpdate::GameLinkSessions(v) => { if self.game_sessions==v {return false;} self.game_sessions=v; },
             UiUpdate::Stopped => {
+                self.game_sessions=None;
                 let error = self.t(strings::core_stopped());
                 self.standard_ui.interrupted(&error);
                 self.settings_ui.failed();
@@ -646,6 +652,7 @@ impl State {
                 }
             }
             UiUpdate::Failed(e) => {
+                self.game_sessions=None;
                 self.standard_ui.interrupted(&e);
                 self.engine_ui.interrupted(&e);
                 self.api_ui.interrupted();
@@ -997,15 +1004,18 @@ mod api_acceptance {
     }
 
     #[test]
-    fn sandbox_live_streaming_uses_native_provider_and_timeline() { run_stream_scenario(false,false); }
+    fn sandbox_live_streaming_uses_native_provider_and_timeline() { run_stream_scenario(false,false,false); }
 
     #[test]
-    fn sandbox_failed_turn_is_superseded_and_cancelled_turn_can_retry() { run_stream_scenario(true,false); }
+    fn sandbox_failed_turn_is_superseded_and_cancelled_turn_can_retry() { run_stream_scenario(true,false,false); }
 
     #[test]
-    fn sandbox_group_dialogue_shares_one_input_and_preserves_launcher_history(){run_stream_scenario(false,true);}
+    fn sandbox_group_dialogue_shares_one_input_and_preserves_launcher_history(){run_stream_scenario(false,true,false);}
 
-    fn run_stream_scenario(fail_first: bool, group:bool) {
+    #[test]
+    fn sandbox_group_image_and_retry_deliver_one_asset_to_both_speakers(){run_stream_scenario(false,true,true);}
+
+    fn run_stream_scenario(fail_first: bool, group:bool, media_retry:bool) {
         let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
         use super::super::api_state::Field;
         use neuromita::{request::{ProcessingStage,RequestOutcome,RequestState},timeline::domain::MessageRole};
@@ -1017,7 +1027,7 @@ mod api_acceptance {
         listener.set_nonblocking(true).unwrap();
         let (advance,gate)=mpsc::channel::<()>();
         let server=std::thread::spawn(move||{
-            for step in 0..if fail_first {3}else if group{2}else{1} {
+            for step in 0..if fail_first || media_retry {3}else if group{2}else{1} {
             let deadline=Instant::now()+Duration::from_secs(180);
             let mut socket=loop {match listener.accept(){Ok((socket,_))=>break socket,Err(e) if e.kind()==std::io::ErrorKind::WouldBlock&&Instant::now()<deadline=>std::thread::sleep(Duration::from_millis(10)),Err(e)=>panic!("stream fixture accept: {e}")}};
             socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -1027,7 +1037,12 @@ mod api_acceptance {
                 let prompt=request.to_string();
                 assert!(!prompt.contains(if step==0{"Только для доброй Миты"}else{"Личный диалог"}),"another character's private message reached the prompt");
             }
-            if fail_first && step==0 {
+            if media_retry {
+                use base64::Engine;
+                let expected=format!("data:image/png;base64,{}",base64::engine::general_purpose::STANDARD.encode(include_bytes!("../../../assets/avatars/crazy.png")));
+                assert!(request["messages"].as_array().unwrap().iter().any(|m|m["content"].as_array().is_some_and(|parts|parts.iter().any(|p|p["image_url"]["url"].as_str()==Some(expected.as_str())))),"group provider did not receive the exact shared PNG");
+            }
+            if (fail_first && step==0) || (media_retry && step==1) {
                 gate.recv_timeout(Duration::from_secs(180)).unwrap();
                 socket.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
                 socket.flush().unwrap();continue;
@@ -1100,6 +1115,16 @@ mod api_acceptance {
         for _ in 0..10 {frame(&mut rt,&mut video);}
         let (x,y)=rt.find("chat-input").unwrap();rt.pointer_down(x,y);rt.pointer_up(x,y);
         rt.paste("Привет, Мита! Как ты сегодня?".to_owned());
+        if media_retry {
+            let path=profile.0.join("group-image.png");
+            std::fs::write(&path,include_bytes!("../../../assets/avatars/crazy.png")).unwrap();
+            let origin=rt.state.origin().unwrap();
+            rt.update_if(|s,_|{s.stage_file(origin,path);true});
+            rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+            assert!(rt.presented("sandbox-file-staged").is_some());
+            assert!(rt.state.sandbox_ui.file.is_some());
+            screenshots.capture(&mut rt,"sandbox-group-image-staged");
+        }
         for _ in 0..14 {frame(&mut rt,&mut video);}
         let (x,y)=rt.find("chat-send").unwrap();rt.pointer_down(x,y);rt.pointer_up(x,y);
         let pump=|rt:&mut Runtime<State>,video:&mut Option<Video>,ready:&dyn Fn(&State)->bool|{
@@ -1163,6 +1188,15 @@ mod api_acceptance {
         if group && round+1<rounds {
             pump(&mut rt,&mut video,&|s|latest(s).is_some_and(|r|r.metadata.id!=current&&matches!(r.state,RequestState::Processing(ProcessingStage::GeneratingText)))&&s.conversation.as_ref().and_then(|v|v.group.as_ref()).and_then(|g|g.turn.as_ref()).is_some_and(|t|t.request.is_some_and(|id|id!=current)));
             for _ in 0..18{frame(&mut rt,&mut video);}
+            if media_retry {
+                let failed_id=latest(&rt.state).unwrap().metadata.id;
+                advance.send(()).unwrap();
+                pump(&mut rt,&mut video,&|s|s.conversation.as_ref().and_then(|v|v.group.as_ref()).and_then(|g|g.turn.as_ref()).is_some_and(|t|t.retryable && !t.busy()));
+                assert!(rt.presented("chat-group-retry").is_some());
+                assert_eq!(rt.state.conversation.as_ref().unwrap().messages.iter().filter(|m|m.role==MessageRole::Assistant).count(),1);
+                tap(&mut rt,"chat-group-retry");
+                pump(&mut rt,&mut video,&|s|latest(s).is_some_and(|r|r.metadata.id!=failed_id&&matches!(r.state,RequestState::Processing(ProcessingStage::GeneratingText)))&&s.conversation.as_ref().and_then(|v|v.group.as_ref()).and_then(|g|g.turn.as_ref()).is_some_and(|t|t.request.is_some_and(|id|id!=failed_id)));
+            }
         }
         }
         pump(&mut rt,&mut video,&|s|latest(s).is_some_and(|r|matches!(r.state,RequestState::Finished(RequestOutcome::Success(_))))&&(!group||s.conversation.as_ref().and_then(|v|v.group.as_ref()).and_then(|g|g.turn.as_ref()).is_some_and(|t|matches!(t.phase,neuromita::presentation::GroupPhase::Completed))));
@@ -1177,6 +1211,11 @@ mod api_acceptance {
             assert!(messages.iter().skip(2).all(|m|roster.matches_message(m)));
             assert_eq!(messages.iter().filter_map(|m|m.speaker.as_deref().and_then(neuromita::character::CharacterId::parse)).collect::<std::collections::BTreeSet<_>>().len(),2);
             assert_eq!(messages[0].event_id,first);assert_eq!(messages[1].event_id,other);
+            if media_retry {
+                let shared=messages.iter().skip(2).find(|m|m.role==MessageRole::User).unwrap();
+                let parts=neuromita::timeline::domain::parse_message_content(&shared.fields["content"]).unwrap();
+                assert_eq!(parts.iter().filter(|p|p.asset().is_some()).count(),1);
+            }
             let ids=messages.iter().map(|m|m.event_id).collect::<Vec<_>>();
             assert!(rt.presented(&format!("sandbox-participants-{}",first.0)).is_some());
             assert!(rt.presented("sandbox-participants-current").is_some());

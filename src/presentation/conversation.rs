@@ -64,6 +64,7 @@ pub struct ConversationChangePreview {
     selection: TimelineSelection,
     operation: ConversationChange,
     targets: Vec<crate::identity::EventId>,
+    observers: super::ChatRoster,
 }
 
 impl ConversationChangePreview {
@@ -238,6 +239,7 @@ impl ConversationPresenter {
             selection,
             operation,
             targets,
+            observers: super::ChatRoster::single(character),
         })
     }
 
@@ -255,9 +257,9 @@ impl ConversationPresenter {
         let id = crate::identity::EventId(uuid::Uuid::new_v4());
         match preview.operation {
             ConversationChange::ClearMessages if !preview.targets.is_empty() => {
-                timeline.change_message(
+                timeline.change_message_for(
                     preview.selection,
-                    preview.character,
+                    preview.observers.members(),
                     id,
                     crate::timeline::message_actions::MessageAction::Hide {
                         targets: preview.targets,
@@ -266,9 +268,9 @@ impl ConversationPresenter {
             }
             ConversationChange::ClearMessages => {}
             ConversationChange::HideMessage(_) => {
-                timeline.change_message(
+                timeline.change_message_for(
                     preview.selection,
-                    preview.character,
+                    preview.observers.members(),
                     id,
                     crate::timeline::message_actions::MessageAction::Hide {
                         targets: preview.targets,
@@ -281,9 +283,9 @@ impl ConversationPresenter {
             ConversationChange::ReviseMessage(target, content) => {
                 let mut changes = serde_json::Map::new();
                 changes.insert("content".into(), serde_json::Value::String(content));
-                timeline.change_message(
+                timeline.change_message_for(
                     preview.selection,
-                    preview.character,
+                    preview.observers.members(),
                     id,
                     crate::timeline::message_actions::MessageAction::Revise { target, changes },
                 )?;
@@ -377,6 +379,13 @@ impl ConversationPresenter {
         preview: &CapturePreview,
         text: String,
     ) -> Result<crate::identity::EventId, String> {
+        self.commit_capture_for(super::ChatRoster::single(preview.character), preview, text).map(|(id, _)| id)
+    }
+
+    pub(crate) fn commit_capture_for(
+        &self, roster: super::ChatRoster, preview: &CapturePreview, text: String,
+    ) -> Result<(crate::identity::EventId, TimelineFence), String> {
+        if !roster.contains(preview.character) { return Err("Capture belongs to another audience".into()); }
         self.check_attachment_fence(preview.fence)?;
         if text.len() > 64 * 1024 {
             return Err("attachment text exceeds 64 KiB".into());
@@ -395,12 +404,13 @@ impl ConversationPresenter {
             })
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| error.to_string())?;
-        let message = crate::timeline::file_attachments::compose_attachment_message(
+        let mut message = crate::timeline::file_attachments::compose_attachment_message(
             preview.character,
             text,
             parts,
         )
         .map_err(|error| error.to_string())?;
+        message.audience = roster.audience(crate::timeline::conversation::ConversationSpeaker::Player);
         self.commit_attachment(message, preview.fence)
     }
 
@@ -432,6 +442,12 @@ impl ConversationPresenter {
         source: &std::path::Path,
         fence: TimelineFence,
     ) -> Result<crate::identity::EventId, String> {
+        self.attach_file_for(super::ChatRoster::single(character), text, source, fence).map(|(id, _)| id)
+    }
+
+    pub(crate) fn attach_file_for(
+        &self, roster: super::ChatRoster, text: String, source: &std::path::Path, fence: TimelineFence,
+    ) -> Result<(crate::identity::EventId, TimelineFence), String> {
         use crate::timeline::file_attachments::{compose_local_file_message, import_local_file};
         let assets = self
             .assets
@@ -442,8 +458,9 @@ impl ConversationPresenter {
         }
         self.check_attachment_fence(fence)?;
         let part = import_local_file(assets, source).map_err(|e| e.to_string())?;
-        let message =
-            compose_local_file_message(character, text, part).map_err(|e| e.to_string())?;
+        let mut message = compose_local_file_message(roster.members().next().expect("nonempty roster"), text, part)
+            .map_err(|e| e.to_string())?;
+        message.audience = roster.audience(crate::timeline::conversation::ConversationSpeaker::Player);
         self.commit_attachment(message, fence)
     }
 
@@ -451,7 +468,7 @@ impl ConversationPresenter {
         &self,
         message: crate::timeline::conversation::ConversationMessage,
         fence: TimelineFence,
-    ) -> Result<crate::identity::EventId, String> {
+    ) -> Result<(crate::identity::EventId, TimelineFence), String> {
         let assets = self
             .assets
             .as_ref()
@@ -476,7 +493,7 @@ impl ConversationPresenter {
         let fact = timeline
             .publish_conversation_message(fence.selection, message)
             .map_err(|e| e.to_string())?;
-        Ok(fact.draft.id)
+        Ok((fact.draft.id, TimelineFence { at: timeline.anchor(), selection: timeline.selection() }))
     }
 
     pub(crate) fn publish_group_input(&self, roster:super::ChatRoster,text:String)->Result<(crate::identity::EventId,TimelineFence),String> {
@@ -489,6 +506,26 @@ impl ConversationPresenter {
         let selection=timeline.selection();
         let fact=timeline.publish_conversation_message(selection,message).map_err(|e|e.to_string())?;
         Ok((fact.draft.id,TimelineFence{at:timeline.anchor(),selection}))
+    }
+
+    pub(crate) fn group_retry_plan(&self, turn: &super::GroupTurn) -> Result<(TimelineFence, Vec<CharacterId>), String> {
+        use crate::timeline::domain::{CausalRelation, EventKind};
+        let timeline = self.timeline.lock().map_err(|_| "Timeline mutex poisoned")?;
+        let fence = TimelineFence { at: timeline.anchor(), selection: timeline.selection() };
+        if fence.selection != turn.timeline { return Err("Timeline selection changed before group retry".into()); }
+        let facts = timeline.read_prefix(fence.at).map_err(|e|e.to_string())?;
+        let messages = crate::timeline::domain::launcher_messages(&facts);
+        if !messages.iter().rev().find(|m| m.role == MessageRole::User && m.speaker.as_deref() == Some("player"))
+            .is_some_and(|m| m.event_id == turn.input && turn.scope.roster.matches_message(m)) {
+            return Err("Group input is no longer the latest player message".into());
+        }
+        let answered: std::collections::BTreeSet<_> = facts.iter().filter(|fact| {
+            fact.draft.kind == EventKind::CharacterMessage && fact.draft.payload.get("request_id").is_some()
+                && fact.draft.links.iter().any(|link| link.relation == CausalRelation::ReplyTo && link.event_id == turn.input)
+        }).filter_map(|fact| fact.draft.actor.as_deref().and_then(CharacterId::parse)).collect();
+        let remaining: Vec<_> = turn.scope.roster.members().filter(|id| !answered.contains(id)).collect();
+        if remaining.is_empty() { return Err("All participants already answered".into()); }
+        Ok((fence, remaining))
     }
 
     fn launcher_history_at(&self, at: ContextAnchor) -> Result<Arc<LauncherHistory>, ConversationError> {
@@ -525,6 +562,7 @@ impl ConversationPresenter {
         snapshot.accepted_replies = history.accepted_replies.clone();
         snapshot.participants = history.participants.clone();
         if scope.roster.is_group() {
+            snapshot.actionable_messages = self.group_actionable(scope.roster, snapshot.at, &snapshot.messages).await?;
             snapshot.group=Some(GroupConversation{roster:scope.roster,turn:turn.filter(|turn|turn.scope==scope && turn.timeline==snapshot.selection && snapshot.messages.iter().rev().find(|m|m.role==MessageRole::User && scope.roster.matches_message(m)).is_some_and(|m|m.event_id==turn.input))});
         }
         Ok(snapshot)
@@ -702,6 +740,42 @@ impl ConversationPresenter {
             .lock()
             .map_err(|_| ConversationError::TimelineUnavailable)?
             .observe_selection())
+    }
+
+    async fn group_actionable(&self, roster: super::ChatRoster, at: ContextAnchor, messages: &[ProjectedMessage]) -> Result<std::collections::HashSet<crate::identity::EventId>, ConversationError> {
+        let mut eligible: std::collections::HashSet<_> = messages.iter()
+            .filter(|message| roster.matches_message(message)).map(|message| message.event_id).collect();
+        for member in roster.members() {
+            if eligible.is_empty() { break; }
+            let context = self.characters.context(member, at).await?;
+            let known: std::collections::HashSet<_> = context.view.messages().iter().map(|message| message.event_id).collect();
+            eligible.retain(|id| known.contains(id));
+        }
+        Ok(eligible)
+    }
+
+    /// Group mutations change the presentation for all current participants in one guarded fact.
+    /// A context reset is a personal memory operation, not a group message action.
+    pub async fn preview_scope_change(&self, scope: super::ChatScope, fence: TimelineFence, operation: ConversationChange) -> Result<ConversationChangePreview, ConversationError> {
+        if !scope.roster.is_group() {
+            return self.preview_history_change(scope.selection.character, fence, operation).await;
+        }
+        self.require_history_fence(fence)?;
+        let history = self.launcher_history_at(fence.at)?;
+        let eligible = self.group_actionable(scope.roster, fence.at, &history.messages).await?;
+        let targets = match &operation {
+            ConversationChange::HideMessage(id) if eligible.contains(id) => vec![*id],
+            ConversationChange::ReviseMessage(id, text) if eligible.contains(id) => {
+                let valid = history.messages.iter().any(|m| m.event_id == *id && m.role == MessageRole::User
+                    && m.speaker.as_deref() == Some("player") && m.fields.get("content").is_some_and(serde_json::Value::is_string));
+                if text.trim().is_empty() || !valid { return Err(ConversationError::InvalidMessageEdit); }
+                vec![*id]
+            }
+            ConversationChange::ClearMessages => history.messages.iter().filter(|m| eligible.contains(&m.event_id)).map(|m|m.event_id).collect(),
+            _ => return Err(ConversationError::MessageNotVisible),
+        };
+        self.require_history_fence(fence)?;
+        Ok(ConversationChangePreview { character: scope.selection.character, at: fence.at, selection: fence.selection, operation, targets, observers: scope.roster })
     }
 
     /// Settings mutations must be reviewed against the displayed page, not a newer head.

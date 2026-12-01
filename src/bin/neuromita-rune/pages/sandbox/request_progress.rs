@@ -65,11 +65,12 @@ pub(super) fn view(s: &State, snapshot: &ConversationSnapshot) -> Option<El> {
                 GroupPhase::Cancelled=>(local(s,"Диалог остановлен","Dialogue stopped"),None,false),
                 GroupPhase::Completed=>return None,
             };
+            let retry = turn.retryable && !busy;
             return Some(row().key("sandbox-group-progress").w_full().gap(9.0).items_start().py(5.0)
                 .child(character_avatar(s,turn.speaker,30.0))
                 .child(col().min_w(0.0).max_w(600.0).gap(5.0)
                     .child(label(s.t(character_definition(turn.speaker).name),12.0,700.0,"#FF8FC8"))
-                    .child(row().items_center().gap(7.0).child(label(status,12.0,550.0,if error.is_some(){DANGER}else{MUTED})).children(busy.then(dots)))
+                    .child(row().items_center().gap(7.0).child(label(status,12.0,550.0,if error.is_some(){DANGER}else{MUTED})).children(busy.then(dots)).children(retry.then(||group_retry_button(s))))
                     .children(error.map(|e|label(e,11.0,400.0,MUTED).wrap_anywhere())))
                 .child(spacer()));
         }
@@ -106,6 +107,7 @@ pub(super) fn view(s: &State, snapshot: &ConversationSnapshot) -> Option<El> {
             .children(error.as_ref().map(|_|sk::glyph('\u{f071}',12.0,DANGER)))
             .child(label(status,12.0,550.0,if error.is_some(){DANGER}else{MUTED}).wrap())
             .children(busy.then(dots))
+            .children(snapshot.group.as_ref().and_then(|g|g.turn.as_ref()).is_some_and(|t|t.retryable && !t.busy()).then(||group_retry_button(s)))
             .children(retry.then(|| icon_button("chat-retry",local(s,"Повторить ответ","Retry response"),'\u{f021}',28.0,s.sandbox_live(),false)
                 .on_press(move|s:&mut State|{if let Some(o)=s.origin().filter(|o|Some(*o)==origin){s.dispatch(Command::Retry(o,id));}}))));
     if let Some(tool)=r.tool_activity.as_ref().filter(|_|busy) {
@@ -126,13 +128,17 @@ pub(super) fn view(s: &State, snapshot: &ConversationSnapshot) -> Option<El> {
         .child(body).child(spacer()))
 }
 
-fn group_busy(s:&State)->bool{s.conversation.as_ref().and_then(|v|v.group.as_ref()).and_then(|g|g.turn.as_ref()).is_some_and(|t|t.busy())}
+fn group_retry_button(s: &State) -> El {
+    let origin = s.origin();
+    icon_button("chat-group-retry",local(s,"Продолжить ответы группы","Resume group replies"),'\u{f021}',28.0,s.sandbox_live(),false)
+        .on_press(move |s:&mut State| if let Some(origin)=s.origin().filter(|o|Some(*o)==origin) { s.dispatch(Command::RetryGroup(origin)); })
+}
 
 pub(super) fn send_button(s: &State) -> El {
-    if group_busy(s) {
+    if s.group_busy() {
         return icon_button("chat-send",s.t(strings::chat_cancel()),'\u{f04d}',36.0,s.sandbox_live(),false)
             .radius(9.0).fill(c(CONTROL)).hover_fill(c(ACCENT_SOFT))
-            .on_press(|s:&mut State|if let Some(origin)=s.origin().filter(|_|group_busy(s)){s.dispatch(Command::CancelGroup(origin));});
+            .on_press(|s:&mut State|if let Some(origin)=s.origin().filter(|_|s.group_busy()){s.dispatch(Command::CancelGroup(origin));});
     }
     if let Some(request)=active(s) {
         let origin=s.origin();
@@ -154,7 +160,7 @@ pub(super) fn send_button(s: &State) -> El {
 }
 
 pub(super) fn submit(s: &mut State) {
-    if group_busy(s) || active(s).is_some() { return; }
+    if s.group_busy() || active(s).is_some() { return; }
     if let Some(id)=s.sandbox_ui.capture.as_ref().and_then(|v|v.preview_id) { s.commit_capture(id); }
     else if s.sandbox_ui.file.is_some() { s.commit_file(); }
     else { s.send_draft(); }

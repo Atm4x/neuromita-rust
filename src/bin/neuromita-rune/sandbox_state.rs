@@ -274,6 +274,7 @@ impl State {
             && matches!(self.connection, Connection::Connected(_))
     }
 
+    pub fn group_busy(&self)->bool { self.conversation.as_ref().and_then(|v|v.group.as_ref()).and_then(|g|g.turn.as_ref()).is_some_and(|t|t.busy()) }
     pub fn group_mode(&self)->bool { self.conversation.as_ref().is_some_and(|snapshot|snapshot.group.is_some()) }
     pub fn chat_roster(&self)->Option<neuromita::presentation::ChatRoster> {
         self.conversation.as_ref().map(|snapshot|snapshot.group.as_ref().map_or_else(||neuromita::presentation::ChatRoster::single(snapshot.character),|group|group.roster))
@@ -294,12 +295,14 @@ impl State {
     }
 
     pub fn sandbox_change(&mut self, kind: ChangeKind) {
-        if self.group_mode() || !self.sandbox_live() || !self.sandbox_ui.media_idle() || self.sandbox_ui.file.is_some() || self.conversation.is_none() {
+        if (self.group_mode() && matches!(kind, ChangeKind::Reset)) || self.group_busy() || !self.sandbox_live() || !self.sandbox_ui.media_idle() || self.sandbox_ui.file.is_some() || self.conversation.is_none() {
             return;
         }
         let origin = self.origin().expect("live sandbox");
         let Some(operation) = kind.command() else { return; };
-        if self.dispatch(Command::Preview(origin, operation)) {
+        let snapshot = self.conversation.as_ref().expect("live conversation");
+        let fence = TimelineFence { at:snapshot.at, selection:snapshot.selection };
+        if self.dispatch(Command::PreviewAt(origin, fence, operation)) {
             self.sandbox_ui.inspector_open = false;
             self.sandbox_ui.change = Some(ChangeFlow { origin, kind, phase: ChangePhase::Preview });
         }
@@ -337,7 +340,7 @@ impl State {
     }
 
     pub fn sandbox_message_edit(&mut self, id: EventId) {
-        if self.group_mode() || !self.sandbox_live() || !self.sandbox_ui.media_idle() || self.sandbox_ui.file.is_some() { return; }
+        if self.group_busy() || !self.sandbox_live() || !self.sandbox_ui.media_idle() || self.sandbox_ui.file.is_some() { return; }
         let Some(snapshot) = &self.conversation else { return; };
         let Some(message) = snapshot.messages.iter().find(|message| snapshot.actionable_messages.contains(&id) && message.event_id == id && message.role == MessageRole::User && message.speaker.as_deref() == Some("player") && message.fields.get("content").is_some_and(serde_json::Value::is_string)) else { return; };
         self.sandbox_ui.messages.edit = Some(super::sandbox_messages::MessageEdit {
@@ -363,7 +366,7 @@ impl State {
     }
 
     fn sandbox_message_change(&mut self, kind: ChangeKind, fence: TimelineFence, operation: ConversationChange) -> bool {
-        if self.group_mode() || !self.sandbox_live() || !self.sandbox_ui.media_idle() || self.sandbox_ui.file.is_some() { return false; }
+        if self.group_busy() || !self.sandbox_live() || !self.sandbox_ui.media_idle() || self.sandbox_ui.file.is_some() { return false; }
         let Some(snapshot) = &self.conversation else { return false; };
         if snapshot.at != fence.at || snapshot.selection != fence.selection {
             self.error = Some("Conversation changed; review the message again".into());
@@ -411,6 +414,7 @@ impl State {
 
     pub fn can_send_draft(&self) -> bool {
         self.sandbox_live()
+            && !self.group_busy()
             && self.sandbox_ui.media_idle()
             && self.sandbox_ui.file.is_none()
             && !self.sandbox_ui.draft_sync.rejected()
@@ -429,7 +433,7 @@ impl State {
     }
 
     pub fn stage_file(&mut self, origin: ChatOrigin, path: PathBuf) {
-        if self.group_mode() || self.page != Page::Sandbox
+        if self.group_busy() || self.page != Page::Sandbox
             || self.origin() != Some(origin)
             || !self.sandbox_live()
             || !self.sandbox_ui.media_idle()
@@ -447,7 +451,7 @@ impl State {
     }
 
     pub fn commit_file(&mut self) {
-        if !self.sandbox_live() || !self.sandbox_ui.media_idle() || self.sandbox_ui.draft_sync.rejected() {
+        if self.group_busy() || !self.sandbox_live() || !self.sandbox_ui.media_idle() || self.sandbox_ui.draft_sync.rejected() {
             return;
         }
         let Some(path) = self.sandbox_ui.file.as_ref().map(|file|file.path.clone()) else {
@@ -461,7 +465,7 @@ impl State {
     }
 
     pub fn capture_action(&mut self, action: Action) {
-        if self.group_mode() || !self.sandbox_live() || self.sandbox_ui.message_pending() || self.sandbox_ui.change.is_some() {
+        if self.group_busy() || !self.sandbox_live() || self.sandbox_ui.message_pending() || self.sandbox_ui.change.is_some() {
             return;
         }
         let origin = self.origin().expect("live sandbox");
@@ -481,7 +485,7 @@ impl State {
     }
 
     pub fn commit_capture(&mut self, expected: Uuid) {
-        if !self.sandbox_live()
+        if self.group_busy() || !self.sandbox_live()
             || self.sandbox_ui.message_pending()
             || self.sandbox_ui.change.is_some()
             || self.sandbox_ui.capture_busy()

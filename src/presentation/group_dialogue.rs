@@ -2,7 +2,7 @@
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
-use crate::{character::CharacterId, identity::{EventId,RequestId}, request::{RequestHandle,RequestOutcome,RequestState}, timeline::selection::TimelineSelection};
+use crate::{character::CharacterId, identity::{EventId,RequestId}, request::{RequestHandle,RequestOutcome,RequestState,TimelineFence}, timeline::selection::TimelineSelection};
 use super::{ChatPresenter,ChatScope,ChatSelection,ChatSelectionPresenter,ConversationPresenter};
 
 #[derive(Debug,Clone,PartialEq,Eq)]
@@ -16,6 +16,7 @@ pub struct GroupTurn {
     pub speaker:CharacterId,
     pub request:Option<RequestId>,
     pub phase:GroupPhase,
+    pub retryable: bool,
 }
 
 impl GroupTurn {
@@ -38,25 +39,57 @@ impl GroupDialogue {
         active.as_ref().ok_or("Group turn is no longer active")?.cancel();
         Ok(())
     }
-    /// Called within the selection owner's mutation gate.
-    pub fn start(&self,scope:ChatScope,text:String,chat:ChatPresenter,conversation:ConversationPresenter,selection:Arc<ChatSelectionPresenter>,stop:CancellationToken,playback:tokio::sync::mpsc::Sender<(ChatSelection,RequestHandle)>)->Result<EventId,String> {
-        if !scope.roster.is_group(){return Err("Group dialogue requires multiple characters".into());}
-        let mut active=self.active.lock().expect("group turn mutex poisoned");
-        if active.is_some(){return Err("Previous group turn is still finishing".into());}
-        let (input,fence)=conversation.publish_group_input(scope.roster,text)?;
-        let cancel=stop.child_token();
-        *active=Some(cancel.clone());
-        let turn=GroupTurn{scope,timeline:fence.selection,input,speaker:scope.selection.character,request:None,phase:GroupPhase::Waiting};
-        self.updates.send_replace(Some(turn.clone()));
-        let owner=self.clone();
-        tokio::spawn(async move{owner.run(turn,chat,conversation,selection,cancel,playback).await;});
+    /// Called within the selection owner's mutation gate. Reserve the turn before
+    /// publishing input, so rejection cannot leave an accidental duplicate message.
+    pub fn start(&self, scope: ChatScope, chat: ChatPresenter, conversation: ConversationPresenter,
+        selection: Arc<ChatSelectionPresenter>, stop: CancellationToken,
+        playback: tokio::sync::mpsc::Sender<(ChatSelection, RequestHandle)>,
+        publish: impl FnOnce() -> Result<(EventId, TimelineFence), String>,
+    ) -> Result<EventId, String> {
+        if !scope.roster.is_group() { return Err("Group dialogue requires multiple characters".into()); }
+        let mut active = self.active.lock().expect("group turn mutex poisoned");
+        if active.is_some() { return Err("Previous group turn is still finishing".into()); }
+        let members: Vec<_> = scope.roster.members().collect();
+        let (input, fence) = publish()?;
+        self.launch(&mut active, scope, input, fence, members, chat, conversation, selection, stop, playback);
         Ok(input)
     }
-    async fn run(&self,mut turn:GroupTurn,chat:ChatPresenter,conversation:ConversationPresenter,selection:Arc<ChatSelectionPresenter>,cancel:CancellationToken,playback:tokio::sync::mpsc::Sender<(ChatSelection,RequestHandle)>) {
+
+    pub fn retry(&self, scope: ChatScope, chat: ChatPresenter, conversation: ConversationPresenter,
+        selection: Arc<ChatSelectionPresenter>, stop: CancellationToken,
+        playback: tokio::sync::mpsc::Sender<(ChatSelection, RequestHandle)>,
+    ) -> Result<(), String> {
+        let mut active = self.active.lock().expect("group turn mutex poisoned");
+        if active.is_some() { return Err("Previous group turn is still finishing".into()); }
+        let previous = self.snapshot().filter(|turn| turn.scope == scope && turn.retryable && !turn.busy())
+            .ok_or("No failed group turn to retry")?;
+        let (fence, members) = conversation.group_retry_plan(&previous)?;
+        self.launch(&mut active, scope, previous.input, fence, members, chat, conversation, selection, stop, playback);
+        Ok(())
+    }
+
+    fn launch(&self, active: &mut Option<CancellationToken>, scope: ChatScope, input: EventId,
+        fence: TimelineFence, members: Vec<CharacterId>, chat: ChatPresenter,
+        conversation: ConversationPresenter, selection: Arc<ChatSelectionPresenter>, stop: CancellationToken,
+        playback: tokio::sync::mpsc::Sender<(ChatSelection, RequestHandle)>,
+    ) {
+        let cancel = stop.child_token();
+        *active = Some(cancel.clone());
+        let turn = GroupTurn { scope, timeline: fence.selection, input, speaker: members[0],
+            request: None, phase: GroupPhase::Waiting, retryable: false };
+        self.updates.send_replace(Some(turn.clone()));
+        let owner = self.clone();
+        tokio::spawn(async move { owner.run(turn, members, chat, conversation, selection, cancel, playback).await; });
+    }
+
+    async fn run(&self, mut turn: GroupTurn, members: Vec<CharacterId>, chat: ChatPresenter,
+        conversation: ConversationPresenter, selection: Arc<ChatSelectionPresenter>, cancel: CancellationToken,
+        playback: tokio::sync::mpsc::Sender<(ChatSelection, RequestHandle)>,
+    ) {
         let mut selected=selection.observe();
         selected.borrow_and_update();
         let mut phase=GroupPhase::Completed;
-        for speaker in turn.scope.roster.members() {
+        for speaker in members {
             if cancel.is_cancelled() || selection.scope()!=turn.scope {phase=GroupPhase::Cancelled;break;}
             turn.speaker=speaker;turn.request=None;turn.phase=GroupPhase::Waiting;
             self.updates.send_replace(Some(turn.clone()));
@@ -90,6 +123,8 @@ impl GroupDialogue {
             }
         }
         let mut active=self.active.lock().expect("group turn mutex poisoned");
+        turn.retryable = matches!(phase, GroupPhase::Cancelled | GroupPhase::Failed(_))
+            && selection.scope() == turn.scope && conversation.group_retry_plan(&turn).is_ok();
         turn.phase=phase;self.updates.send_replace(Some(turn));*active=None;
     }
 }

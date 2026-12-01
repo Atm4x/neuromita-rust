@@ -136,7 +136,7 @@ fn bubble(s: &State, snapshot: &ConversationSnapshot, message: &ProjectedMessage
             s.sandbox_ui.messages.menu=None;
             if s.origin()==origin {tx.copy(copy_text.clone());}
         }));
-    if last && s.sandbox_live() && !s.group_mode() && s.sandbox_ui.media_idle() && s.sandbox_ui.file.is_none() && snapshot.actionable_messages.contains(&id) {
+    if last && s.sandbox_live() && !s.group_busy() && s.sandbox_ui.media_idle() && s.sandbox_ui.file.is_none() && snapshot.actionable_messages.contains(&id) {
         if role==MessageRole::User && message.speaker.as_deref()==Some("player") && message.fields.get("content").is_some_and(serde_json::Value::is_string) {
             menu=menu.item(MenuItem::new(local(s,"Редактировать","Edit")).key("sandbox-message-edit").on_select(move |s: &mut State| {
                 s.sandbox_ui.messages.menu=None;

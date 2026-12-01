@@ -52,6 +52,7 @@ impl Default for ChessUi {fn default()->Self{Self{character:None,pending:false,g
 #[derive(Default)]
 pub(super) struct StandardUi {
     pub numbers:BTreeMap<Number,TextEdit>, last:BTreeMap<Number,u32>,
+    pub last_history_mode: Option<HistoryGenerationMode>,
     pub mcp:McpDraft, pub mcp_status:Option<neuromita::mcp::McpStatus>,
     pub chess:ChessUi,
     pub checking_update:bool,pub downloading_update:bool,pub update:Option<Result<NativeUpdateResult,String>>,pub download:Option<Result<NativeDownloadResult,String>>,
@@ -61,9 +62,11 @@ impl StandardUi {
     pub fn observe(&mut self,v:&AppSettings){
         for f in Number::ALL {let value=f.value(v);if self.last.insert(f,value)!=Some(value){self.numbers.entry(f).or_insert_with(||TextEdit::new("")).replace_text(f.display(value));}}
         self.mcp.observe(&v.mcp);
+        if v.history_generation.mode!=HistoryGenerationMode::Off { self.last_history_mode=Some(v.history_generation.mode); }
     }
     pub fn reload_numbers(&mut self,v:&AppSettings){self.last.clear();self.observe(v);}
     pub fn interrupted(&mut self,error:&str){
+        self.last_history_mode=None;
         self.mcp_status=None;
         if self.chess.pending {self.chess.error=Some(error.into());} self.chess.pending=false;
         if self.checking_update {self.update=Some(Err(error.into()));}self.checking_update=false;

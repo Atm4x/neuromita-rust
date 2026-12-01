@@ -149,7 +149,6 @@ impl ChatSelectionPresenter {
         if self.snapshot() != expected {
             return Err("chat selection revision conflict".into());
         }
-        if self.scope().roster.is_group() { return Err("Voice input is not yet available in group dialogue".into()); }
         self.speech_capture
             .start(
                 expected.character,

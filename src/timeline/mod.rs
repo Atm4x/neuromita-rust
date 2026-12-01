@@ -2453,8 +2453,18 @@ impl SessionTimeline {
         operation: EventId,
         action: MessageAction,
     ) -> Result<domain::TimelineFact, domain::TimelineError> {
+        self.change_message_for(expected, [character], operation, action)
+    }
+
+    pub(crate) fn change_message_for(
+        &mut self, expected: TimelineSelection, observers: impl IntoIterator<Item=CharacterId>,
+        operation: EventId, action: MessageAction,
+    ) -> Result<domain::TimelineFact, domain::TimelineError> {
         self.assert_selection(expected)?;
-        let draft = action.into_draft(operation, character);
+        let observers: std::collections::BTreeSet<_> = observers.into_iter().collect();
+        let character = *observers.first().ok_or(domain::TimelineError::Invalid("message action requires observers"))?;
+        let mut draft = action.into_draft(operation, character);
+        draft.observers = observers;
         let facts = self.store.append_guarded(
             self.branch,
             self.anchor().through,

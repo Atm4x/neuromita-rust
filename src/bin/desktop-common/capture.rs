@@ -185,7 +185,6 @@ impl State {
         text: String,
         speech: &SpeechChatPresenter,
     ) -> Option<String> {
-        let presenter = &self.presenter;
         match commit_staged(&mut self.preview, origin, id, async |preview| {
             speech
                 .commit_capture(
@@ -193,7 +192,6 @@ impl State {
                         character: origin.character,
                         revision: origin.selection_revision,
                     },
-                    presenter,
                     preview,
                     text.clone(),
                 )
