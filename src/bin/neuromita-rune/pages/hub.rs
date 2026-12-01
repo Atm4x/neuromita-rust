@@ -14,7 +14,7 @@ use neuromita::{
         native_worker_runtime::{CudaRuntimePlan, TENSORRT_LICENSE_URL, TensorRtRuntimePlan},
     },
     character::CharacterId,
-    presentation::ai_hub_catalog::SpeechHubResourceState,
+    presentation::ai_hub_catalog::{SpeechHubResourceState, worker_label},
     settings::{InferenceParameter, SpeechModelReference, silero_speakers},
 };
 use rune::{
@@ -79,6 +79,7 @@ fn category_icon(key: &str) -> &'static str {
         "core" => "runtime",
         "rag" => "rag",
         "else" => "extension",
+        "voices" => "tts",
         _ => "hub",
     }
 }
@@ -114,18 +115,16 @@ fn category_bar(s: &State) -> El {
         .border(1.0, c(BORDER))
         .children(Category::ALL.into_iter().map(|category| {
             let selected = s.hub.category == category;
-            let count = s
-                .hub
-                .cards
-                .iter()
-                .filter(|c| category.accepts(&c.category))
-                .count();
+            let count = if category == Category::Voices {
+                s.inventory.as_ref().map_or(0, |c| c.voice_sets.len() + c.available_voice_sets.iter().filter(|v| !c.voice_sets.iter().any(|i| i.identity == v.identity)).count())
+            } else { s.hub.cards.iter().filter(|c| category.accepts(&c.category)).count() };
             let name = match category {
                 Category::Tts => "TTS",
                 Category::Asr => "ASR",
                 Category::Runtime => "Core",
                 Category::Rag => "RAG",
                 Category::Other => "Else",
+                Category::Voices => "VoiceSet",
             };
             let subtitle = s.t(category.title());
             action(&format!("hub-category-{}", category.key()), &subtitle)
@@ -291,7 +290,34 @@ fn card_view(s: &State, card: &Card) -> El {
             .child(controls),
     )
 }
+fn voice_set_catalog(s: &State) -> El {
+    let mut list = col().w_full().gap(10.0);
+    if let Some(inventory) = &s.inventory {
+        let installed = &inventory.voice_sets;
+        for set in installed.iter().chain(inventory.available_voice_sets.iter().filter(|v| !installed.iter().any(|i| i.identity == v.identity))) {
+            let ready = installed.iter().any(|i| i.identity == set.identity);
+            let identity = set.identity.clone();
+            list = list.child(panel().w_full().padding(14.0).child(row().items_center().gap(10.0)
+                .child(col().grow(1.0).gap(4.0).child(label(&set.name, 16.0, 650.0, TEXT)).child(body(format!("{} · {}", set.locale, set.version))))
+                .child(if ready { badge(s.t(tr::hub_installed()), SUCCESS) } else { primary_enabled(&format!("hub-voice-set-{}-{}", identity.id, identity.revision), s.t(tr::hub_install()), !s.hub.locked()).on_press(move |s: &mut State| s.hub_submit(Pending::VoiceSet, Command::PreviewVoiceSet(identity.clone()))) })));
+        }
+        if installed.is_empty() && inventory.available_voice_sets.is_empty() { list = list.child(body(s.t(tr::hub_empty_filter()))); }
+        for error in &inventory.voice_set_issues { list = list.child(label(error, 12.0, 500.0, MUTED).wrap()); }
+    }
+    col().grow(1.0).min_h(0.0).gap(12.0).child(category_bar(s))
+        .child(row().items_center().gap(9.0).child(heading(s.t(tr::hub_voice_sets())).grow(1.0))
+            .child(button("hub-voice-set-refresh", s.t(tr::refresh())).disabled(s.hub.locked()).on_press(|s: &mut State| s.hub_submit(Pending::VoiceSet, Command::RefreshVoiceSets)))
+            .child(button("hub-voice-set-import", s.t(tr::hub_voice_set_import())).disabled(s.hub.locked()).on_press_tx(|_: &mut State, tx| {
+                tx.open_file(FileDialogOptions { title: "VoiceSet (.tar)".into(), ..Default::default() }, |s: &mut State, result, _| match result {
+                    Ok(Some(path)) => s.hub_submit(Pending::VoiceSet, Command::ImportVoiceSet(path)),
+                    Ok(None) => {}, Err(error) => s.hub.error = Some(error.to_string()),
+                });
+            })))
+        .child(body(s.t(tr::hub_voice_set_whole())).wrap())
+        .child(col().grow(1.0).min_h(0.0).w_full().scroll(ScrollSpec::default()).child(list))
+}
 fn catalog(s: &State) -> El {
+    if s.hub.category == Category::Voices { return voice_set_catalog(s); }
     let mut list = col().key("hub-list").w_full().gap(10.0);
     for card in s.hub.cards.iter().filter(|card| s.hub.filter(card)) {
         list = list.child(card_view(s, card));
@@ -1033,77 +1059,64 @@ fn detail(s: &State, layer: &mut Vec<El>) -> El {
                 ),
         )
 }
-fn recipe_review(s: &State, layer: &mut Vec<El>) -> El {
-    let Some(selection) = &s.hub.recipe_selection else { return body(s.t(tr::hub_issue())); };
+fn recipe_progress(s: &State) -> El {
+    let mut result = col().w_full().gap(9.0).child(body(s.t(tr::hub_working())));
+    if let Some((summary, percent, true)) = &s.hub.download {
+        result = result.child(row().items_center().child(body(summary).grow(1.0).wrap()).child(label(format!("{percent}%"), 13.0, 650.0, TEXT)))
+            .child(el().w_full().h(5.0).radius(3.0).fill(c(CONTROL)).child(el().h(5.0).w_frac(*percent as f32 / 100.0).radius(3.0).fill(c(ACCENT))));
+    }
+    result
+}
+fn recipe_review(s: &State, _layer: &mut Vec<El>) -> El {
+    let Some(selection) = &s.hub.recipe_selection else {
+        return col().w_full().gap(10.0).child(label(s.t(tr::hub_recipe_preparing()), 17.0, 650.0, TEXT))
+            .child(if let Some(error) = &s.hub.error { label(error, 12.0, 500.0, DANGER).wrap() } else { recipe_progress(s) });
+    };
     let Some(package) = s.hub.packages.iter().find(|p| p.key.package_id == selection.package_id && p.key.archive_sha256 == selection.archive_sha256) else { return body(s.t(tr::hub_issue())); };
     let busy = s.hub.busy();
-    let mut models = vec![rune_kit::ComboboxOption::new("", s.t(tr::hub_recipe_package_only()))];
-    models.extend(package.models.iter().map(|model| {
-        let mut option = rune_kit::ComboboxOption::new(&model.id, &model.title);
-        option.disabled = model.artifacts.iter().any(|(_, required)| *required);
-        option
-    }));
-    let backends = package.backends.iter().map(|backend| {
-        let mut option = rune_kit::ComboboxOption::new(backend.id.as_str(), backend.title());
-        option.disabled = !backend.available;
-        option
-    }).collect::<Vec<_>>();
-    let kit = super::super::theme::kit();
-    let model = rune_kit::Combobox::new("hub-recipe-model", &s.hub.recipe_model_combo, &models, |s: &mut State| &mut s.hub.recipe_model_combo)
-        .label(s.t(tr::hub_model())).current(Some(selection.model_id.as_deref().unwrap_or(""))).disabled(busy).width(300.0)
-        .on_choose(|s: &mut State, id, _| {
-            if let Some(selection) = &mut s.hub.recipe_selection { selection.model_id = (!id.is_empty()).then(|| id.to_owned()); }
-            s.hub_review_recipe();
-        }).build(&kit, layer);
-    let backend = rune_kit::Combobox::new("hub-recipe-backend", &s.hub.recipe_backend_combo, &backends, |s: &mut State| &mut s.hub.recipe_backend_combo)
-        .label(s.t(tr::hub_backend())).current(Some(selection.backend.as_str())).disabled(busy).width(230.0)
-        .on_choose(|s: &mut State, id, _| {
-            if let Some(selection) = &mut s.hub.recipe_selection {
-                if let Some(backend) = [neuromita::ai_runtime::native_model::NativeBackend::Cpu, neuromita::ai_runtime::native_model::NativeBackend::Flex, neuromita::ai_runtime::native_model::NativeBackend::Cuda, neuromita::ai_runtime::native_model::NativeBackend::Wgpu, neuromita::ai_runtime::native_model::NativeBackend::Trt, neuromita::ai_runtime::native_model::NativeBackend::Onnx].into_iter().find(|backend| backend.as_str() == id) { selection.backend = backend; selection.gpu_luid = None; }
-            }
-            s.hub_review_recipe();
-        }).build(&kit, layer);
     let mut result = col().w_full().gap(10.0)
-        .child(label(&package.title, 19.0, 650.0, TEXT))
-        .child(row().w_full().gap(10.0)
-            .child(col().grow(1.0).min_w(0.0).gap(4.0).child(body(s.t(tr::hub_model()))).child(model))
-            .child(col().grow(1.0).min_w(0.0).gap(4.0).child(body(s.t(tr::hub_backend()))).child(backend)));
-    if let Some(backend) = package.backends.iter().find(|backend| backend.id == selection.backend && backend.gpu) {
-        let mut gpus = vec![rune_kit::ComboboxOption::new("", s.t(tr::hub_automatic()))];
-        gpus.extend(backend.adapters.iter().map(|(id, name)| rune_kit::ComboboxOption::new(id, name)));
-        result = result.child(body(s.t(tr::hub_gpu()))).child(rune_kit::Combobox::new("hub-recipe-gpu", &s.hub.recipe_gpu_combo, &gpus, |s: &mut State| &mut s.hub.recipe_gpu_combo)
-            .label(s.t(tr::hub_gpu())).current(Some(selection.gpu_luid.as_deref().unwrap_or(""))).disabled(busy).width(350.0)
-            .on_choose(|s: &mut State, id, _| {
-                if let Some(selection) = &mut s.hub.recipe_selection { selection.gpu_luid = (!id.is_empty()).then(|| id.to_owned()); }
+        .child(row().items_center().gap(9.0).child(label(&package.title, 19.0, 650.0, TEXT).grow(1.0)).child(badge(s.t(tr::hub_installed()), SUCCESS)))
+        .child(heading(s.t(tr::hub_models())));
+    for model in &package.models {
+        let id = model.id.clone();
+        let checked = selection.model_ids.contains(&id);
+        let enabled = !busy && selection.package_id != "rvc-v2" && model.artifacts.iter().all(|(_, required)| !required);
+        result = result.child(row().key(format!("hub-recipe-model-{id}")).role("checkbox").label(&model.title).checked(checked).focusable(enabled).disabled(!enabled).items_center().gap(10.0)
+            .child(el().size(20.0, 20.0).radius(5.0).center().border(1.0, c(ACCENT_BORDER)).fill(c(if checked { ACCENT } else { CONTROL })).children(checked.then(|| s.assets.icon("check", 12.0, TEXT))))
+            .child(body(&model.title).grow(1.0).wrap())
+            .on_press(move |s: &mut State| {
+                if let Some(selection) = &mut s.hub.recipe_selection {
+                    if selection.model_ids.contains(&id) { selection.model_ids.retain(|model| model != &id); } else { selection.model_ids.push(id.clone()); selection.model_ids.sort(); }
+                }
                 s.hub_review_recipe();
-            }).build(&kit, layer));
+            }));
     }
-    if selection.package_id == "silero-tts" {
+    if matches!(selection.package_id.as_str(), "silero-tts" | "f5-tts" | "fish-speech-1.5" | "omnivoice") {
         let title = s.t(tr::hub_recipe_rvc());
-        result = result.child(row().key("hub-recipe-rvc").role("checkbox").label(&title).checked(selection.include_rvc).focusable(!busy).disabled(busy).items_center().gap(10.0)
+        result = result.child(divider()).child(row().key("hub-recipe-rvc").role("checkbox").label(&title).checked(selection.include_rvc).focusable(!busy).disabled(busy).items_center().gap(10.0)
             .child(el().size(20.0, 20.0).radius(5.0).center().border(1.0, c(ACCENT_BORDER)).fill(c(if selection.include_rvc { ACCENT } else { CONTROL })).children(selection.include_rvc.then(|| s.assets.icon("check", 12.0, TEXT))))
             .child(body(title).wrap()).on_press(|s: &mut State| { if let Some(selection) = &mut s.hub.recipe_selection { selection.include_rvc = !selection.include_rvc; } s.hub_review_recipe(); }));
     }
     if let Some(plan) = &s.hub.recipe_plan {
-        let component = |title: String, bytes: u64, installed: bool, path: &std::path::Path| {
-            col().w_full().gap(3.0).padding(8.0).radius(7.0).fill(c(CONTROL))
-                .child(row().w_full().items_center().gap(8.0).child(label(title, 13.0, 600.0, TEXT).grow(1.0).wrap()).child(badge(if installed { s.t(tr::hub_installed()) } else { mb(bytes) }, if installed { SUCCESS } else { MUTED })))
-                .child(label(path.display().to_string(), 11.0, 400.0, MUTED).wrap())
+        let line = |title: String, size: String, installed: bool| {
+            row().w_full().items_center().gap(8.0).child(label(title, 13.0, 550.0, TEXT).grow(1.0).wrap())
+                .child(badge(if installed { s.t(tr::hub_installed()) } else { size }, if installed { SUCCESS } else { MUTED }))
         };
-        result = result.child(divider()).child(label(format!("{} · {}", s.t(tr::hub_weights_size()), mb(plan.download_bytes())), 14.0, 650.0, TEXT));
+        result = result.child(divider()).child(label(format!("{} · {}{}", s.t(tr::hub_weights_size()), mb(plan.download_bytes()), if plan.pending_rvc.is_some() { "+" } else { "" }), 14.0, 650.0, TEXT));
         for entry in &plan.entries {
-            let title = format!("{} {} · {} · {}", entry.package.package_id, entry.package.package_version, entry.execution.backend.as_str(), s.t(if entry.recommended { tr::hub_recipe_recommended() } else { tr::hub_recipe_required() }));
-            result = result.child(component(title, entry.package.archive.size_bytes, entry.installed, &entry.destination));
-            if let Some(model) = &entry.model { result = result.child(component(model.title.clone(), model.bytes, model.installed, &model.destination)); }
+            let title = format!("{} {}", worker_label(&entry.package.package_id).0, entry.package.package_version);
+            let mut branch = col().w_full().gap(5.0).padding(8.0).radius(7.0).fill(c(CONTROL)).child(line(title, if entry.archive_cached { s.t(tr::hub_recipe_cached()) } else { mb(entry.package.archive.size_bytes) }, entry.installed));
+            for model in &entry.models { branch = branch.child(row().px(14.0).child(line(format!("└ {}", model.title), mb(model.bytes), model.installed))); }
+            result = result.child(branch);
         }
-        for runtime in &plan.runtimes {
-            result = result.child(component(format!("{:?} {}", runtime.dependency, runtime.version), runtime.bytes, runtime.installed, &runtime.destination));
+        if let Some(package) = &plan.pending_rvc {
+            result = result.child(col().w_full().gap(5.0).padding(8.0).radius(7.0).fill(c(CONTROL))
+                .child(line("RVC v2".into(), mb(package.archive.size_bytes), false))
+                .child(body(s.t(tr::hub_recipe_discover_hint())).wrap()));
         }
-    } else if busy {
-        result = result.child(body(s.t(tr::hub_working())));
-    } else if let Some(error) = &s.hub.error {
-        result = result.child(label(error, 12.0, 500.0, DANGER).wrap());
-    }
+        for runtime in &plan.runtimes { result = result.child(line(format!("{:?} {}", runtime.dependency, runtime.version), mb(runtime.bytes), runtime.installed)); }
+    } else if busy { result = result.child(recipe_progress(s)); }
+    else if let Some(error) = &s.hub.error { result = result.child(label(error, 12.0, 500.0, DANGER).wrap()); }
     result
 }
 fn confirm(s: &State, confirm: &Confirm, layer: &mut Vec<El>) -> El {
@@ -1116,6 +1129,10 @@ fn confirm(s: &State, confirm: &Confirm, layer: &mut Vec<El>) -> El {
                 .find(|p| &p.key == key)
                 .map(|p| format!("{} · {}", p.title, mb(p.bytes)))
                 .unwrap_or_else(|| key.package_id.clone()),
+        ),
+        Confirm::VoiceSet(plan) => (
+            s.t(tr::hub_voice_sets()),
+            format!("{}\n{} · {}\n{}: {} / {}", s.t(tr::hub_voice_set_whole()), plan.identity.id, mb(plan.download_bytes), s.t(tr::hub_installed()), plan.installed_files.len(), plan.installed_files.len() + plan.missing_files.len()),
         ),
         Confirm::Runtime(dep) => (
             s.t(tr::hub_confirm_runtime()),
@@ -1137,7 +1154,7 @@ fn confirm(s: &State, confirm: &Confirm, layer: &mut Vec<El>) -> El {
     };
     let recipe = matches!(confirm, Confirm::Package(_));
     let trt = matches!(confirm, Confirm::Runtime(WorkerBackendDependency::TensorRtRtx)) || (recipe && s.hub.recipe_plan.as_ref().is_some_and(|plan| plan.requires_license()));
-    let can_confirm = !recipe || (!s.hub.busy() && s.hub.recipe_plan.is_some());
+    let can_confirm = !recipe || (!s.hub.busy() && s.hub.recipe_selection.is_some());
     let mut result = panel()
         .key("hub-confirmation")
         .w_full()
@@ -1166,7 +1183,11 @@ fn confirm(s: &State, confirm: &Confirm, layer: &mut Vec<El>) -> El {
             .child(
                 primary_enabled(
                     "hub-confirm-accept",
-                    s.t(if trt {
+                    s.t(if recipe && s.hub.recipe_plan.as_ref().is_some_and(|plan| plan.pending_rvc.is_some()) {
+                        tr::hub_recipe_discover()
+                    } else if recipe && s.hub.recipe_plan.is_none() {
+                        tr::hub_recipe_retry()
+                    } else if trt {
                         tr::hub_accept_install()
                     } else {
                         tr::hub_confirm()

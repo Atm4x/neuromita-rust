@@ -4,7 +4,6 @@ use std::path::PathBuf;
 use serde::Serialize;
 
 use super::{
-    native_model::NativeBackend,
     native_worker_package::{WorkerBackendDependency, WorkerPackage},
 };
 use crate::settings::WorkerExecutionPreference;
@@ -13,9 +12,7 @@ use crate::settings::WorkerExecutionPreference;
 pub struct WorkerRecipeSelection {
     pub package_id: String,
     pub archive_sha256: String,
-    pub model_id: Option<String>,
-    pub backend: NativeBackend,
-    pub gpu_luid: Option<String>,
+    pub model_ids: Vec<String>,
     pub include_rvc: bool,
 }
 
@@ -33,11 +30,11 @@ pub struct WorkerRecipeModel {
 pub struct WorkerRecipeEntry {
     pub package: WorkerPackage,
     pub execution: WorkerExecutionPreference,
-    pub gpu_luid: Option<String>,
     pub recommended: bool,
     pub installed: bool,
     pub destination: PathBuf,
-    pub model: Option<WorkerRecipeModel>,
+    pub models: Vec<WorkerRecipeModel>,
+    pub archive_cached: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -55,6 +52,7 @@ pub struct WorkerRecipePlan {
     pub selection: WorkerRecipeSelection,
     pub entries: Vec<WorkerRecipeEntry>,
     pub runtimes: Vec<WorkerRecipeRuntime>,
+    pub pending_rvc: Option<WorkerPackage>,
     pub settings_revision: Option<u64>,
     pub inventory_revision: u64,
 }
@@ -70,18 +68,19 @@ impl WorkerRecipePlan {
     }
 
     pub fn download_bytes(&self) -> u64 {
-        self.entries
+        self.pending_rvc.as_ref().map_or(0, |package| package.archive.size_bytes) + self.entries
             .iter()
             .map(|entry| {
-                (if entry.installed {
+                (if entry.installed || entry.archive_cached {
                     0
                 } else {
                     entry.package.archive.size_bytes
                 }) + entry
-                    .model
-                    .as_ref()
+                    .models
+                    .iter()
                     .filter(|model| !model.installed)
-                    .map_or(0, |model| model.bytes)
+                    .map(|model| model.bytes)
+                    .sum::<u64>()
             })
             .sum::<u64>()
             + self

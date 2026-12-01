@@ -44,6 +44,9 @@ pub struct LegacyModelsPlan {
     pub draft: VoiceSetDraft,
     pub files: BTreeMap<PathBuf, LegacyAsset>,
     pub missing_characters: Vec<CharacterId>,
+    pub short_reference_count: usize,
+    pub long_reference_count: usize,
+    pub rvc_voice_count: usize,
     pub diagnostics: Vec<String>,
     pub total_bytes: u64,
 }
@@ -269,8 +272,14 @@ impl LegacyModelsMigration {
         .validate()
         .map_err(invalid)?;
         let total_bytes = scanner.total_bytes;
+        let short_reference_count = draft.characters.iter().filter(|entry| entry.short_reference.is_some()).count();
+        let long_reference_count = draft.characters.iter().filter(|entry| entry.long_reference.is_some()).count();
+        let rvc_voice_count = draft.characters.iter().filter(|entry| entry.rvc_v2.is_some()).count();
         Ok(LegacyModelsPlan {
             draft,
+            short_reference_count,
+            long_reference_count,
+            rvc_voice_count,
             files: scanner.files,
             missing_characters,
             diagnostics: scanner.diagnostics,
@@ -306,6 +315,7 @@ mod tests {
         let plan = LegacyModelsMigration.migrate(request.clone()).unwrap();
         assert_eq!(plan.draft.characters.len(), 3);
         assert_eq!(plan.files.len(), 3);
+        assert_eq!((plan.short_reference_count, plan.long_reference_count, plan.rvc_voice_count), (1, 0, 2));
         assert_eq!(
             plan.total_bytes,
             plan.files.values().map(|file| file.size_bytes).sum::<u64>() + 7

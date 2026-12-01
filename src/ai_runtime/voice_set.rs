@@ -325,29 +325,7 @@ impl VoiceRequirements {
     }
 }
 
-impl CharacterVoiceResources {
-    pub(super) fn required_files(
-        &self,
-        requirements: VoiceRequirements,
-    ) -> Option<Vec<&NativeFileRef>> {
-        let mut files = Vec::new();
-        if let Some(kind) = requirements.reference {
-            let reference = match kind {
-                ReferenceKind::Short => self.short_reference.as_ref(),
-                ReferenceKind::Long => self.long_reference.as_ref(),
-            }?;
-            files.extend([&reference.audio, &reference.transcript]);
-        }
-        if requirements.rvc {
-            let voice = self.rvc_v2.as_ref()?;
-            files.push(&voice.checkpoint);
-            files.extend(voice.index.as_ref());
-        }
-        Some(files)
-    }
-}
-
-/// Reading metadata never downloads resources or starts a worker. A set may be partially installed.
+/// A published set contains every resource declared by its manifest.
 #[derive(Debug)]
 pub struct VoiceSet {
     directory: PathBuf,
@@ -421,6 +399,20 @@ pub fn installed_sets(root: &Path) -> (Vec<VoiceSetSummary>, Vec<String>) {
 
 impl VoiceSet {
     pub fn open(root: &Path, reference: &VoiceSetReference) -> Result<Self, VoiceSetError> {
+        let set = Self::open_manifest(root, reference)?;
+        let files = set.manifest.files();
+        if files.is_empty() { return Err(VoiceSetError::Invalid("empty VoiceSet revision")); }
+        for file in files.values() {
+            let path = set.directory.join(&file.path);
+            check_path(&path, false)?;
+            if std::fs::metadata(path)?.len() != file.size_bytes {
+                return Err(VoiceSetError::Invalid("incomplete VoiceSet revision"));
+            }
+        }
+        Ok(set)
+    }
+
+    pub(super) fn open_manifest(root: &Path, reference: &VoiceSetReference) -> Result<Self, VoiceSetError> {
         if !reference.valid() || !root.is_absolute() {
             return Err(VoiceSetError::Invalid("invalid set identity or root"));
         }
@@ -523,7 +515,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn partial_sets_are_revision_pinned_and_never_substitute_another_character() {
+    fn complete_sets_are_revision_pinned_and_never_substitute_another_character() {
         let root = std::env::temp_dir().join(format!("voiceset-{}", uuid::Uuid::new_v4()));
         let checkpoint = b"synthetic checkpoint fixture";
         let manifest = VoiceSetManifest {
@@ -556,6 +548,8 @@ mod tests {
         let dir = root.join(&selection.id).join(&selection.revision);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("manifest.json"), &bytes).unwrap();
+        assert!(VoiceSet::open(&root, &selection).is_err());
+        std::fs::write(dir.join("kind.pth"), checkpoint).unwrap();
         let set = VoiceSet::open(&root, &selection).unwrap();
         assert!(matches!(
             set.rvc_voice(CharacterId::Crazy),
@@ -566,8 +560,6 @@ mod tests {
             Err(VoiceSetError::Missing { .. })
         ));
         let voice = set.rvc_voice(CharacterId::Kind).unwrap();
-        assert!(voice.verify().is_err());
-        std::fs::write(dir.join("kind.pth"), checkpoint).unwrap();
         voice.verify().unwrap();
         std::fs::write(dir.join("kind.pth"), b"corrupted").unwrap();
         assert!(voice.verify().is_err());

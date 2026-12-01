@@ -275,6 +275,8 @@ pub enum WorkerBrowserCommand {
         digest: String,
         backend: Option<NativeBackend>,
     },
+    PrepareRecipe { id: String, digest: String },
+    DiscoverRecipeRvc { selection: neuromita::ai_runtime::native_worker_recipe::WorkerRecipeSelection, revision: String },
     PreviewRecipe(neuromita::ai_runtime::native_worker_recipe::WorkerRecipeSelection),
     ConfirmRecipe {
         selection: neuromita::ai_runtime::native_worker_recipe::WorkerRecipeSelection,
@@ -310,6 +312,11 @@ pub enum WorkerBrowserCommand {
 
 pub enum WorkerBrowserUpdate {
     Plan(Box<WorkerPackagePlan>),
+    RecipePrepared {
+        package: Box<WorkerPackagePlan>,
+        selection: neuromita::ai_runtime::native_worker_recipe::WorkerRecipeSelection,
+        review: Result<Box<neuromita::ai_runtime::native_worker_recipe::WorkerRecipePlan>, String>,
+    },
     RecipePlan(Box<neuromita::ai_runtime::native_worker_recipe::WorkerRecipePlan>),
     Installed {
         reused: bool,
@@ -362,6 +369,17 @@ impl WorkerBrowserSelection {
                 .install_worker_package(&id, &digest, backend)
                 .await
                 .map(|reused| WorkerBrowserUpdate::Installed { reused }),
+            WorkerBrowserCommand::PrepareRecipe { id, digest } => {
+                owner.install_worker_package(&id, &digest, None).await?;
+                let package = owner.worker_package_plan(&id, &digest).await?;
+                let selection = neuromita::ai_runtime::native_worker_recipe::WorkerRecipeSelection {
+                    model_ids: package.default_download_model().filter(|model| !package.uses_local_artifacts(model)).map(|model| vec![model.model_id.clone()]).unwrap_or_default(),
+                    include_rvc: id == "silero-tts", package_id: id, archive_sha256: digest,
+                };
+                let review = owner.preview_worker_recipe(selection.clone()).await.map(Box::new);
+                Ok(WorkerBrowserUpdate::RecipePrepared { package: Box::new(package), selection, review })
+            }
+            WorkerBrowserCommand::DiscoverRecipeRvc { selection, revision } => owner.discover_recipe_rvc(selection, &revision).await.map(|plan| WorkerBrowserUpdate::RecipePlan(Box::new(plan))),
             WorkerBrowserCommand::PreviewRecipe(selection) => owner.preview_worker_recipe(selection).await.map(|plan| WorkerBrowserUpdate::RecipePlan(Box::new(plan))),
             WorkerBrowserCommand::ConfirmRecipe { selection, revision, license_accepted } => owner.install_reviewed_worker_recipe(selection, &revision, license_accepted).await.map(|reused| WorkerBrowserUpdate::Installed { reused }),
             WorkerBrowserCommand::InstallRecipe { id, digest } => owner

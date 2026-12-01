@@ -164,6 +164,7 @@ pub enum UiUpdate {
     LanguageError(String),
     Inventory(Box<IndexedCatalog>),
     HubWorker(Result<crate::desktop_common::runtime::WorkerBrowserUpdate, String>),
+    VoiceSet(Result<crate::desktop_common::runtime::VoiceSetUpdate, String>),
     HubDownload(String, i32, bool),
     HubSpeech(
         crate::desktop_common::runtime::SpeechSelector,
@@ -229,6 +230,7 @@ impl UiUpdate {
             Update::AdminSaved => Self::AdminSaved,
             Update::AdminError(e) => Self::AdminError(e),
             Update::WorkerBrowser(v) => Self::HubWorker(v),
+            Update::VoiceSet(v) => Self::VoiceSet(v),
             Update::NativeDownloadStatus {
                 summary,
                 percent,
@@ -758,6 +760,7 @@ impl State {
                 self.inventory = Some(v);
             }
             UiUpdate::HubWorker(v) => self.hub.result(v),
+            UiUpdate::VoiceSet(v) => self.hub.voice_set_result(v),
             UiUpdate::HubDownload(summary, percent, active) => {
                 self.hub.download = Some((summary, percent, active))
             }

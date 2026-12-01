@@ -202,6 +202,19 @@ impl UnifiedHubCatalog {
             model_identity::{AiModelIdentity, WorkerImplementation},
             native_worker_package::WorkerPurpose,
         };
+        for package in &indexed.discovered {
+            let Some(category) = PendingWorkerPackage::category(&package.package_id) else { continue; };
+            let (title, description) = worker_label(&package.package_id);
+            self.entries.push(UnifiedHubEntry {
+                service: category.into(),
+                identity: AiModelIdentity { model_id: package.package_id.clone(), implementation: WorkerImplementation::Rust, revision: None },
+                title: title.into(),
+                description: description.into(),
+                state: SpeechHubResourceState::Discovered,
+                indexed_key: Some(PublishedWorkerPackageKey { package_id: package.package_id.clone(), archive_sha256: package.archive.sha256.clone() }),
+                selected: false, worker_ready: false, installations: Vec::new(), dependency: None,
+            });
+        }
         for plan in &indexed.packages {
             let Some(category) = PendingWorkerPackage::category(&plan.package.package_id) else {
                 continue;

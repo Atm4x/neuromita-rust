@@ -168,7 +168,7 @@ pub(super) fn import(
     let directory = manifest.directory(root);
     check_existing_ancestors(&directory)?;
     if directory.try_exists()? {
-        VoiceSet::open(root, expected)
+        VoiceSet::open_manifest(root, expected)
             .map_err(|_| NativeHttpsError::Invalid("installed manifest changed"))?;
     }
     let stage = DownloadStage::new(root, &expected.id)?;
@@ -177,7 +177,6 @@ pub(super) fn import(
         by_digest.entry(&file.sha256).or_default().push(file);
     }
     let mut seen = BTreeSet::new();
-    let mut missing = Vec::new();
     let mut transferred = 0;
     for entry in entries {
         ensure_not_cancelled(cancel)?;
@@ -216,9 +215,6 @@ pub(super) fn import(
             fs::hard_link(&payload, &target)?;
             verify_file(&stage.package, file)?;
             validate_resource(&target)?;
-            if !existing(&directory, file)? {
-                missing.push((*file).clone());
-            }
         }
         transferred += files[0].size_bytes;
         let _ = progress.send(NativeTransferProgress {
@@ -242,13 +238,16 @@ pub(super) fn import(
     if trailing.iter().any(|b| *b != 0) || seen.is_empty() {
         return Err(NativeHttpsError::Invalid("empty or trailing archive data"));
     }
+    if seen.len() != by_digest.len() {
+        return Err(NativeHttpsError::Invalid("incomplete VoiceSet archive"));
+    }
     ensure_not_cancelled(cancel)?;
     let _ = progress.send(NativeTransferProgress {
         phase: NativeTransferPhase::Publishing,
         transferred_bytes: transferred,
         planned_bytes: Some(transferred),
     });
-    publish_verified(root, expected, &manifest.bytes, &stage, &missing)
+    publish_verified(root, expected, &manifest.bytes, &stage)
 }
 
 fn append(
@@ -325,7 +324,10 @@ fn write_archive(
     let mut seen = BTreeSet::new();
     for file in manifest.files.values() {
         ensure_not_cancelled(cancel)?;
-        if existing(directory, file)? && seen.insert(&file.sha256) {
+        if !existing(directory, file)? {
+            return Err(NativeHttpsError::Invalid("incomplete VoiceSet cannot be exported"));
+        }
+        if seen.insert(&file.sha256) {
             let mut input = CheckedInput {
                 input: File::open(directory.join(&file.path))?,
                 left: file.size_bytes,
@@ -572,14 +574,8 @@ pub(super) fn publish_migration(
     let directory = manifest.directory(root);
     check_existing_ancestors(&directory)?;
     if directory.try_exists()? {
-        VoiceSet::open(root, &manifest.identity)
+        VoiceSet::open_manifest(root, &manifest.identity)
             .map_err(|_| NativeHttpsError::Invalid("installed manifest changed"))?;
-    }
-    let mut missing = Vec::new();
-    for file in manifest.files.values() {
-        if !existing(&directory, file)? {
-            missing.push(file.clone());
-        }
     }
     ensure_not_cancelled(stop)?;
     let _ = progress.send(NativeTransferProgress {
@@ -587,7 +583,7 @@ pub(super) fn publish_migration(
         transferred_bytes: plan.total_bytes,
         planned_bytes: Some(plan.total_bytes),
     });
-    publish_verified(root, &manifest.identity, &manifest.bytes, &stage, &missing)
+    publish_verified(root, &manifest.identity, &manifest.bytes, &stage)
 }
 
 #[cfg(test)]
@@ -677,7 +673,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_models_publish_independent_character_files_and_reuse_revision() {
+    fn legacy_models_publish_all_representations_and_reuse_revision() {
         use crate::migration::legacy_models::{LegacyModelsMigration, LegacyModelsRequest};
         let fixture = Fixture::new();
         let source = fixture.0.join("Models");
@@ -685,6 +681,14 @@ mod tests {
         fs::create_dir_all(&source).unwrap();
         fs::create_dir_all(&root).unwrap();
         fs::write(source.join("GhostMita.pth"), b"legacy checkpoint").unwrap();
+        let (_, wav) = fixture.manifest();
+        fs::create_dir(source.join("CrazyMita_Cuts")).unwrap();
+        for stem in ["CrazyMita", "CrazyMita_Cuts/CrazyMita_default"] {
+            fs::write(source.join(format!("{stem}.wav")), &wav).unwrap();
+            fs::write(source.join(format!("{stem}.txt")), "hello").unwrap();
+        }
+        fs::write(source.join("CrazyMita.pth"), b"crazy checkpoint").unwrap();
+        fs::write(source.join("CrazyMita.index"), b"crazy index").unwrap();
         let request = LegacyModelsRequest {
             source: source.clone(),
             id: "legacy-ru".into(),
@@ -696,6 +700,7 @@ mod tests {
         };
         let stop = CancellationToken::new();
         let plan = LegacyModelsMigration::scan(request, &stop).unwrap();
+        assert_eq!((plan.short_reference_count, plan.long_reference_count, plan.rvc_voice_count), (1, 1, 3));
         let (progress, _receiver) = mpsc::unbounded_channel();
         let result = publish_migration(&root, plan.clone(), &stop, &progress).unwrap();
         let revision: String = result
@@ -709,6 +714,7 @@ mod tests {
         let paths: Vec<_> = manifest
             .characters
             .iter()
+            .filter(|entry| matches!(entry.character, CharacterId::Ghost | CharacterId::Creepy))
             .map(|entry| &entry.rvc_v2.as_ref().unwrap().checkpoint.path)
             .collect();
         assert_eq!(paths.len(), 2);
@@ -719,6 +725,10 @@ mod tests {
                 b"legacy checkpoint"
             );
         }
+        let crazy = manifest.characters.iter().find(|entry| entry.character == CharacterId::Crazy).unwrap();
+        assert!(crazy.short_reference.is_some() && crazy.long_reference.is_some() && crazy.rvc_v2.as_ref().unwrap().index.is_some());
+        for resource in manifest.files().values() { verify_file(&directory, resource).unwrap(); }
+        assert!(source.join("CrazyMita.wav").is_file());
         assert!(
             publish_migration(&root, plan.clone(), &stop, &progress)
                 .unwrap()
@@ -805,52 +815,31 @@ mod tests {
     }
 
     #[test]
-    fn partial_roundtrip_and_incremental_install_preserve_exact_revision() {
+    fn partial_archive_is_rejected_and_complete_revision_roundtrips() {
         let fixture = Fixture::new();
-        let (manifest, wav) = fixture.manifest();
         let root = fixture.0.join("installed");
         let other = fixture.0.join("other");
-        fs::create_dir(&root).unwrap();
-        fs::create_dir(&other).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let (manifest, wav) = fixture.manifest();
+        let character = &manifest.characters[0];
+        let a = format!("assets/{}", character.short_reference.as_ref().unwrap().audio.sha256);
+        let t = format!("assets/{}", character.short_reference.as_ref().unwrap().transcript.sha256);
+        let r = format!("assets/{}", character.rvc_v2.as_ref().unwrap().checkpoint.sha256);
         let partial = fixture.0.join("partial.tar");
-        let a = format!("assets/{}", digest(&wav));
-        let t = format!("assets/{}", digest(b"hello"));
-        let r = format!("assets/{}", digest(b"fixture checkpoint"));
         let identity = archive(&partial, &manifest, &[(&a, &wav), (&t, b"hello")]);
-        assert_eq!(inspect(&partial).unwrap(), identity);
-        assert!(!load(&root, &partial, &identity).unwrap().reused_package);
-        assert!(load(&root, &partial, &identity).unwrap().reused_package);
-        let set = VoiceSet::open(&root, &identity).unwrap();
-        assert_eq!(
-            set.reference(CharacterId::Crazy, ReferenceKind::Short)
-                .unwrap()
-                .transcript,
-            "hello"
-        );
-        assert!(set.rvc_voice(CharacterId::Crazy).unwrap().verify().is_err());
+        assert!(load(&root, &partial, &identity).is_err());
+        assert!(!root.join(&identity.id).join(&identity.revision).exists());
+        let full = fixture.0.join("full.tar");
+        assert_eq!(archive(&full, &manifest, &[(&a, &wav), (&t, b"hello"), (&r, b"fixture checkpoint")]), identity);
+        assert!(!load(&root, &full, &identity).unwrap().reused_package);
+        assert!(load(&root, &full, &identity).unwrap().reused_package);
         let exported = fixture.0.join("export.tar");
         export(&root, &identity, &exported, &CancellationToken::new()).unwrap();
-        assert!(export(&root, &identity, &exported, &CancellationToken::new()).is_err());
-        assert_eq!(inspect(&exported).unwrap(), identity);
         load(&other, &exported, &identity).unwrap();
-        assert!(
-            VoiceSet::open(&other, &identity)
-                .unwrap()
-                .reference(CharacterId::Crazy, ReferenceKind::Short)
-                .is_ok()
-        );
-        let extra = fixture.0.join("extra.tar");
-        assert_eq!(
-            archive(&extra, &manifest, &[(&r, b"fixture checkpoint")]),
-            identity
-        );
-        load(&root, &extra, &identity).unwrap();
-        let set = VoiceSet::open(&root, &identity).unwrap();
+        let set = VoiceSet::open(&other, &identity).unwrap();
         set.rvc_voice(CharacterId::Crazy).unwrap().verify().unwrap();
-        assert!(
-            set.reference(CharacterId::Crazy, ReferenceKind::Short)
-                .is_ok()
-        );
+        assert_eq!(set.reference(CharacterId::Crazy, ReferenceKind::Short).unwrap().transcript, "hello");
     }
 
     #[test]

@@ -2588,3 +2588,23 @@ pub fn hub_recipe_recommended() -> LocalizedText {
 pub fn hub_recipe_required() -> LocalizedText {
     i18n("rune.hub.recipe-required", "Обязательно")
 }
+
+pub fn hub_recipe_preparing() -> LocalizedText {
+    i18n("rune.hub.recipe-preparing", "Загрузка пакета воркера")
+}
+pub fn hub_recipe_cached() -> LocalizedText {
+    i18n("rune.hub.recipe-cached", "Архив получен")
+}
+pub fn hub_recipe_discover() -> LocalizedText {
+    i18n("rune.hub.recipe-discover", "Получить план RVC")
+}
+pub fn hub_recipe_discover_hint() -> LocalizedText {
+    i18n("rune.hub.recipe-discover-hint", "Зависимости станут известны после получения архива RVC. Веса пока не скачиваются.")
+}
+pub fn hub_recipe_retry() -> LocalizedText {
+    i18n("rune.hub.recipe-retry", "Пересчитать план")
+}
+
+pub fn hub_voice_sets() -> LocalizedText { i18n("rune.hub.voice-sets", "Наборы голосов") }
+pub fn hub_voice_set_import() -> LocalizedText { i18n("rune.hub.voice-set-import", "Импорт TAR") }
+pub fn hub_voice_set_whole() -> LocalizedText { i18n("rune.hub.voice-set-whole", "Набор устанавливается целиком, независимо от TTS и RVC.") }

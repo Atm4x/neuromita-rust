@@ -1,4 +1,4 @@
-//! Signed VoiceSet catalog and independently downloadable data assets.
+//! Signed VoiceSet catalog and whole-revision installation.
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -21,7 +21,7 @@ use super::{
     native_package_install::{ManagedLock, NativePackageInstallResult, sync_dir},
     native_registry::{NativeFileRef, check_path, parse_sha256, verify_file},
     voice_set::{
-        VoiceRequirements, VoiceSet, VoiceSetManifest, VoiceSetReference, VoiceSetSummary, digest,
+        VoiceSet, VoiceSetManifest, VoiceSetReference, VoiceSetSummary, digest,
     },
 };
 use crate::character::CharacterId;
@@ -90,6 +90,7 @@ impl Catalog {
             let manifest: VoiceSetManifest =
                 serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
             manifest.validate().map_err(|e| e.to_string())?;
+            if manifest.files().is_empty() { return Err("Empty VoiceSet revision".into()); }
             if !identities.insert((manifest.id.clone(), manifest.version.clone())) {
                 return Err("Invalid or duplicate VoiceSet version".into());
             }
@@ -258,10 +259,9 @@ pub(super) fn check_existing_ancestors(path: &Path) -> Result<(), NativeHttpsErr
     Ok(())
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct VoiceSetInstallPlan {
     pub identity: VoiceSetReference,
-    pub requirements: VoiceRequirements,
     pub missing_characters: Vec<CharacterId>,
     pub installed_files: Vec<NativeFileRef>,
     pub missing_files: Vec<NativeFileRef>,
@@ -292,31 +292,16 @@ impl Release {
     pub(super) fn plan(
         &self,
         root: &Path,
-        requirements: VoiceRequirements,
     ) -> Result<VoiceSetInstallPlan, String> {
         let directory = self.directory(root);
         check_existing_ancestors(&directory).map_err(|e| e.to_string())?;
         if directory.try_exists().map_err(|e| e.to_string())? {
-            VoiceSet::open(root, &self.identity).map_err(|e| e.to_string())?;
+            VoiceSet::open_manifest(root, &self.identity).map_err(|e| e.to_string())?;
         }
-        let mut missing_characters = Vec::new();
-        let mut files = BTreeMap::new();
-        for character in CharacterId::ALL {
-            match self
-                .manifest
-                .characters
-                .iter()
-                .find(|r| r.character == character)
-                .and_then(|r| r.required_files(requirements))
-            {
-                Some(required) => {
-                    for file in required {
-                        files.insert(file.path.clone(), file.clone());
-                    }
-                }
-                None => missing_characters.push(character),
-            }
-        }
+        let missing_characters = CharacterId::ALL.into_iter()
+            .filter(|character| !self.manifest.characters.iter().any(|entry| entry.character == *character))
+            .collect();
+        let files = self.manifest.files();
         let mut installed_files = Vec::new();
         let mut missing_files = Vec::new();
         let mut sizes = BTreeMap::new();
@@ -358,7 +343,6 @@ impl Release {
         let download_bytes = sizes.values().sum();
         Ok(VoiceSetInstallPlan {
             identity: self.identity.clone(),
-            requirements,
             missing_characters,
             installed_files,
             missing_files,
@@ -376,11 +360,10 @@ impl Release {
     ) -> Result<NativePackageInstallResult, NativeHttpsError> {
         let _lock = ManagedLock::acquire(&root)
             .map_err(|_| NativeHttpsError::Invalid("VoiceSet storage is busy or invalid"))?;
-        let requirements = plan.requirements;
         let (release, checked) = tokio::task::spawn_blocking({
             let root = root.clone();
             move || {
-                let checked = self.plan(&root, requirements);
+                let checked = self.plan(&root);
                 (self, checked)
             }
         })
@@ -389,10 +372,10 @@ impl Release {
         let checked = checked
             .map_err(|_| NativeHttpsError::Invalid("VoiceSet installation state changed"))?;
         if checked.confirmation() != plan.confirmation()
-            || plan.missing_characters.len() == CharacterId::ALL.len()
+
         {
             return Err(NativeHttpsError::Invalid(
-                "VoiceSet plan changed or contains no compatible voices",
+                "VoiceSet plan changed",
             ));
         }
         let stage = DownloadStage::new(&root, &release.identity.id)?;
@@ -411,6 +394,11 @@ impl Release {
                 )
             })
             .collect();
+        for file in &plan.installed_files {
+            let target = stage.package.join(&file.path);
+            fs::create_dir_all(target.parent().expect("resource parent"))?;
+            fs::hard_link(release.directory(&root).join(&file.path), target)?;
+        }
         for file in &plan.missing_files {
             let target = stage.package.join(&file.path);
             fs::create_dir_all(target.parent().expect("resource parent"))?;
@@ -456,14 +444,13 @@ impl Release {
         &self,
         root: &Path,
         stage: &DownloadStage,
-        plan: &VoiceSetInstallPlan,
+        _plan: &VoiceSetInstallPlan,
     ) -> Result<NativePackageInstallResult, NativeHttpsError> {
         publish_verified(
             root,
             &self.identity,
             &self.bytes,
             stage,
-            &plan.missing_files,
         )
     }
 }
@@ -473,53 +460,57 @@ pub(super) fn publish_verified(
     identity: &VoiceSetReference,
     bytes: &[u8],
     stage: &DownloadStage,
-    files: &[NativeFileRef],
-) -> Result<NativePackageInstallResult, NativeHttpsError> {
-    for file in files {
+ ) -> Result<NativePackageInstallResult, NativeHttpsError> {
+    let manifest: VoiceSetManifest = serde_json::from_slice(bytes)?;
+    manifest.validate().map_err(|_| NativeHttpsError::Invalid("invalid VoiceSet manifest"))?;
+    if manifest.id != identity.id || digest(bytes) != identity.revision {
+        return Err(NativeHttpsError::Integrity);
+    }
+    let files = manifest.files();
+    if files.is_empty() {
+        return Err(NativeHttpsError::Invalid("empty VoiceSet"));
+    }
+    for file in files.values() {
         verify_file(&stage.package, file)?;
         validate_resource(&stage.package.join(&file.path))?;
     }
-    let manifest_path = stage.package.join("manifest.json");
-    let mut manifest = fs::File::create(manifest_path)?;
-    manifest.write_all(bytes)?;
-    manifest.sync_all()?;
-    drop(manifest);
     let directory = root.join(&identity.id).join(&identity.revision);
-    let reused = directory.try_exists()?;
-    if reused {
-        // Each published file is complete and verified; readiness requires every declared resource.
-        for file in files {
-            let target = directory.join(&file.path);
-            check_existing_ancestors(target.parent().expect("resource parent"))?;
-            fs::create_dir_all(target.parent().expect("resource parent"))?;
-            check_path(target.parent().expect("resource parent"), true)?;
-            fs::hard_link(stage.package.join(&file.path), &target)?;
-            sync_dir(target.parent().expect("resource parent"))?;
-        }
-    } else {
+    let reused = directory.try_exists()? && VoiceSet::open(root, identity).is_ok()
+        && files.values().all(|file| verify_file(&directory, file).is_ok());
+    if !reused {
+        let manifest_path = stage.package.join("manifest.json");
+        let mut output = fs::File::create(manifest_path)?;
+        output.write_all(bytes)?;
+        output.sync_all()?;
+        drop(output);
         let parent = directory.parent().expect("set parent");
         check_existing_ancestors(parent)?;
         fs::create_dir_all(parent)?;
         check_path(parent, true)?;
-        for file in files {
-            for ancestor in stage
-                .package
-                .join(&file.path)
-                .ancestors()
-                .skip(1)
-                .take_while(|dir| dir.starts_with(&stage.package))
-            {
+        for file in files.values() {
+            for ancestor in stage.package.join(&file.path).ancestors().skip(1)
+                .take_while(|dir| dir.starts_with(&stage.package)) {
                 sync_dir(ancestor)?;
             }
         }
         sync_dir(&stage.package)?;
-        fs::rename(&stage.package, &directory)?;
+        let previous = stage.runtime.join("previous-voice-set");
+        let replacing = directory.try_exists()?;
+        if replacing {
+            VoiceSet::open_manifest(root, identity)
+                .map_err(|_| NativeHttpsError::Invalid("installed manifest changed"))?;
+            fs::rename(&directory, &previous)?;
+        }
+        if let Err(error) = fs::rename(&stage.package, &directory) {
+            if replacing { fs::rename(&previous, &directory)?; }
+            return Err(error.into());
+        }
         sync_dir(parent)?;
     }
     Ok(NativePackageInstallResult {
         model_id: identity.id.clone(),
         manifest_sha256: parse_sha256(&identity.revision)?,
-        reused_package: reused && files.is_empty(),
+        reused_package: reused,
         new_runtime_files: 0,
     })
 }
@@ -719,91 +710,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn partial_publication_reuses_resources_and_rejects_stale_confirmation() {
+    async fn whole_revision_is_atomic_and_stale_confirmation_is_rejected() {
         let f = Fixture::new();
         let release = f.release();
-        let short = VoiceRequirements::for_package("f5-tts", false).unwrap();
-        assert_eq!(short.reference, Some(ReferenceKind::Short));
-        let plan = release.plan(&f.root, short).unwrap();
-        assert_eq!(plan.missing_files.len(), 4);
+        let plan = release.plan(&f.root).unwrap();
+        assert_eq!(plan.missing_files.len(), 6);
         assert_eq!(plan.missing_characters.len(), 7);
-        assert_eq!(plan.download_bytes, (WAV.len() + TEXT.len()) as u64);
+        assert_eq!(plan.download_bytes, (WAV.len() + TEXT.len() + WEIGHTS.len()) as u64);
         let stage = DownloadStage::new(&f.root, "fixture").unwrap();
         for item in &plan.missing_files {
             let path = stage.package.join(&item.path);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(
-                path,
-                if item.path.ends_with(".wav") {
-                    WAV
-                } else {
-                    TEXT
-                },
-            )
-            .unwrap();
+            fs::write(path, if item.path.ends_with(".wav") { WAV } else if item.path.ends_with(".txt") { TEXT } else { WEIGHTS }).unwrap();
         }
-        fs::write(stage.package.join("Crazy/ref.wav"), b"corrupted").unwrap();
+        fs::remove_file(stage.package.join("Crazy/voice.pth")).unwrap();
         assert!(release.publish(&f.root, &stage, &plan).is_err());
         assert!(!release.directory(&f.root).exists());
-        fs::write(stage.package.join("Crazy/ref.wav"), WAV).unwrap();
+        fs::write(stage.package.join("Crazy/voice.pth"), WEIGHTS).unwrap();
         release.publish(&f.root, &stage, &plan).unwrap();
         let set = VoiceSet::open(&f.root, &release.identity).unwrap();
-        assert_eq!(
-            set.reference(CharacterId::Crazy, ReferenceKind::Short)
-                .unwrap()
-                .wav,
-            WAV
-        );
-        let standalone = VoiceRequirements::for_package("silero-tts", false).unwrap();
-        assert!(!standalone.rvc && standalone.reference.is_none());
-        let rvc = VoiceRequirements::for_package("silero-tts", true).unwrap();
-        let next = release.plan(&f.root, rvc).unwrap();
-        assert_eq!(next.download_bytes, WEIGHTS.len() as u64);
-        for family in ["fish-speech-1.5", "f5-tts", "omnivoice"] {
-            let combined = release
-                .plan(
-                    &f.root,
-                    VoiceRequirements::for_package(family, true).unwrap(),
-                )
-                .unwrap();
-            assert_eq!(combined.missing_files, next.missing_files);
-            assert_eq!(combined.download_bytes, next.download_bytes);
-        }
-        let stage = DownloadStage::new(&f.root, "fixture").unwrap();
-        for item in &next.missing_files {
-            let path = stage.package.join(&item.path);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, WEIGHTS).unwrap();
-        }
-        release.publish(&f.root, &stage, &next).unwrap();
-        let combined = release
-            .plan(
-                &f.root,
-                VoiceRequirements::for_package("fish-speech-1.5", true).unwrap(),
-            )
-            .unwrap();
-        assert!(combined.missing_files.is_empty());
-        assert_eq!(combined.download_bytes, 0);
-        let identity = release.identity.clone();
-        let (progress, _) = mpsc::unbounded_channel();
-        let result = release
-            .install(
-                f.root.clone(),
-                NativeHttpsOrigin::parse("https://example.invalid/").unwrap(),
-                next,
-                CancellationToken::new(),
-                progress,
-            )
-            .await;
-        assert!(
-            result.is_err(),
-            "stale confirmation must fail before network work"
-        );
-        let set = VoiceSet::open(&f.root, &identity).unwrap();
         assert!(set.rvc_voice(CharacterId::Crazy).unwrap().verify().is_ok());
+        assert_eq!(set.reference(CharacterId::Crazy, ReferenceKind::Short).unwrap().wav, WAV);
+        let next = release.plan(&f.root).unwrap();
+        assert!(next.missing_files.is_empty());
+        assert_eq!(next.download_bytes, 0);
+        let (progress, _) = mpsc::unbounded_channel();
+        assert!(release.install(f.root.clone(), NativeHttpsOrigin::parse("https://example.invalid/").unwrap(), plan, CancellationToken::new(), progress).await.is_err());
     }
     #[tokio::test]
-    async fn verified_local_aliases_do_not_download_again() {
+    async fn incomplete_old_revision_is_not_visible_and_verified_assets_are_reused() {
         let f = Fixture::new();
         let release = f.release();
         let directory = release.directory(&f.root);
@@ -811,9 +746,10 @@ mod tests {
         fs::write(directory.join("manifest.json"), &release.bytes).unwrap();
         fs::write(directory.join("Crazy/ref.wav"), WAV).unwrap();
         fs::write(directory.join("Crazy/ref.txt"), TEXT).unwrap();
-        let requirements = VoiceRequirements::for_package("f5-tts", false).unwrap();
-        let plan = release.plan(&f.root, requirements).unwrap();
-        assert_eq!(plan.missing_files.len(), 2);
+        fs::write(directory.join("Crazy/voice.pth"), WEIGHTS).unwrap();
+        assert!(VoiceSet::open(&f.root, &release.identity).is_err());
+        let plan = release.plan(&f.root).unwrap();
+        assert_eq!(plan.missing_files.len(), 3);
         assert_eq!(plan.download_bytes, 0);
         let (progress, _) = mpsc::unbounded_channel();
         let identity = release.identity.clone();

@@ -18,7 +18,7 @@ use crate::settings::{WorkerExecutionPreference, WorkerGpuIdentity};
 use super::{
     native_https::{
         DownloadSize, DownloadStage, NativeHttpsError, NativeHttpsPackageTransfer,
-        ensure_not_cancelled,
+        NativeTransferProgress, NativeTransferPhase, ensure_not_cancelled,
     },
     native_model::{
         NativeBackend, NativeModelLaunch, NativeModelProcess, NativeModelSnapshot,
@@ -42,6 +42,7 @@ const MAX_METADATA_BYTES: u64 = 512 * 1024;
 const INSTALLED_ARCHIVE: &str = "worker-package.zip";
 const BUNDLED_INDEX: &[u8] =
     include_bytes!("../../resources/native-workers/staged-release-index.json");
+#[cfg(test)]
 include!(concat!(env!("OUT_DIR"), "/bundled-worker-metadata.rs"));
 
 pub(super) fn bundled_index() -> Result<Vec<WorkerPackage>, NativeHttpsError> {
@@ -333,6 +334,7 @@ impl WorkerPurpose {
 #[serde(rename_all = "snake_case")]
 pub enum WorkerMetadataOrigin {
     VerifiedArchive,
+    #[cfg(test)]
     SuppliedManifest,
 }
 
@@ -391,12 +393,11 @@ async fn read_catalog_metadata(
             .map_err(|_| NativeHttpsError::InstallerTask)??;
         return read_archive_metadata(&archive, package, stop).await;
     }
-    read_bundled_metadata(package)?.ok_or(NativeHttpsError::Invalid(
-        "model metadata is available after installing this package revision",
-    ))
+    Err(NativeHttpsError::Invalid("Install the worker package before discovering its models"))
 }
 
-fn read_bundled_metadata(
+#[cfg(test)]
+pub(super) fn read_bundled_metadata(
     package: &WorkerPackage,
 ) -> Result<Option<PackageMetadata>, NativeHttpsError> {
     let directory = Path::new(&package.package_id).join(&package.archive.sha256);
@@ -443,6 +444,7 @@ pub struct IndexedCatalog {
     pub available_voice_sets: Vec<super::voice_set::VoiceSetSummary>,
     pub voice_set_issues: Vec<String>,
     pub packages: Vec<WorkerPackagePlan>,
+    pub discovered: Vec<WorkerPackage>,
     pub issues: Vec<CatalogIssue>,
     pub cuda_ready: bool,
     pub tensorrt_ready: bool,
@@ -542,6 +544,15 @@ impl WorkerPackagePlan {
             hardware_ready && dependencies_ready
         })
         .or_else(|| self.backends.first().map(|backend| backend.backend))
+    }
+
+    pub fn installation_backend(&self) -> Option<NativeBackend> {
+        let candidates: &[NativeBackend] = match self.package.package_id.as_str() {
+            "silero-tts" => &[NativeBackend::Flex, NativeBackend::Cpu],
+            "f5-tts" | "fish-speech-1.5" | "omnivoice" => &[NativeBackend::Cuda, NativeBackend::Wgpu, NativeBackend::Trt],
+            _ => &[NativeBackend::Cuda, NativeBackend::Wgpu, NativeBackend::Trt, NativeBackend::Cpu, NativeBackend::Flex, NativeBackend::Onnx],
+        };
+        candidates.iter().copied().find(|backend| self.execution_preference(*backend, None).is_ok())
     }
 
     pub(crate) fn suggested_speech_execution(
@@ -850,6 +861,10 @@ impl WorkerPackage {
 
     pub(super) fn installed_dir(&self, root: &Path) -> PathBuf {
         root.join(&self.package_id).join(&self.archive.sha256)
+    }
+
+    pub(super) fn discovery_archive(&self, root: &Path) -> PathBuf {
+        root.join(".discovery").join(&self.package_id).join(format!("{}.zip", self.archive.sha256))
     }
 
     pub(super) fn has_retained_archive(&self, root: &Path) -> bool {
@@ -1704,6 +1719,7 @@ async fn prepare(
     root: &Path,
     package: &WorkerPackage,
     stop: &CancellationToken,
+    progress: &tokio::sync::mpsc::UnboundedSender<NativeTransferProgress>,
 ) -> Result<PreparedPackage, NativeHttpsError> {
     let stage = DownloadStage::new(root, &package.package_id)?;
     let target = package.installed_dir(root);
@@ -1717,6 +1733,14 @@ async fn prepare(
             .await
             .map_err(|_| NativeHttpsError::InstallerTask)??;
         installed_archive
+    } else if package.discovery_archive(root).try_exists()? {
+        let cached = package.discovery_archive(root);
+        let expected = NativeFileRef { path: cached.file_name().unwrap().to_string_lossy().into_owned(), ..package.archive.clone() };
+        let parent = cached.parent().unwrap().to_owned();
+        tokio::task::spawn_blocking(move || verify_file(&parent, &expected)).await.map_err(|_| NativeHttpsError::InstallerTask)??;
+        let archive = stage.root.join("package.zip");
+        tokio::fs::hard_link(cached, &archive).await?;
+        archive
     } else {
         let archive = stage.root.join("package.zip");
         let url = Url::parse(&asset_url(TAG, &package.archive.path))
@@ -1732,7 +1756,7 @@ async fn prepare(
                 &parse_sha256(&package.archive.sha256)?,
                 DownloadSize::exact(package.archive.size_bytes),
                 stop,
-                None,
+                Some((progress, 0, package.archive.size_bytes)),
             )
             .await?;
         archive
@@ -1746,6 +1770,34 @@ async fn prepare(
         manifest: metadata.manifest,
         model_plan: metadata.model_plan,
     })
+}
+
+pub(super) async fn cache_archive(
+    root: &Path, package: &WorkerPackage, stop: &CancellationToken,
+    progress: &tokio::sync::mpsc::UnboundedSender<NativeTransferProgress>,
+) -> Result<bool, NativeHttpsError> {
+    if package.has_retained_archive(root) { return Ok(true); }
+    let cached = package.discovery_archive(root);
+    let staged = prepare(root, package, stop, progress).await?;
+    if cached.try_exists()? { return Ok(true); }
+    ensure_not_cancelled(stop)?;
+    let parent = cached.parent().unwrap();
+    std::fs::create_dir_all(parent)?;
+    check_path(parent, true)?;
+    std::fs::rename(&staged.archive, cached)?;
+    Ok(false)
+}
+
+pub(super) async fn cached_recipe_plan(
+    root: &Path, package: WorkerPackage, hardware: &SystemHardware, stop: &CancellationToken,
+) -> Result<(WorkerPackagePlan, PackageMetadata), NativeHttpsError> {
+    let archive = package.discovery_archive(root);
+    let parent = archive.parent().unwrap().to_owned();
+    let expected = NativeFileRef { path: archive.file_name().unwrap().to_string_lossy().into_owned(), ..package.archive.clone() };
+    tokio::task::spawn_blocking(move || verify_file(&parent, &expected)).await.map_err(|_| NativeHttpsError::InstallerTask)??;
+    let metadata = read_archive_metadata(&archive, &package, stop).await?;
+    let plan = project_plan(package, &metadata.manifest, metadata.model_plan.as_deref(), metadata.origin, hardware)?;
+    Ok((plan, metadata))
 }
 
 pub(super) async fn catalog_plan(
@@ -1875,14 +1927,10 @@ pub(super) async fn install(
     package: &WorkerPackage,
     backend: Option<NativeBackend>,
     stop: &CancellationToken,
+    progress: &tokio::sync::mpsc::UnboundedSender<NativeTransferProgress>,
 ) -> Result<bool, NativeHttpsError> {
-    let staged = prepare(root, package, stop).await?;
-    if let Some(supplied) = read_bundled_metadata(package)?
-        && (supplied.manifest_bytes != staged.manifest_bytes
-            || supplied.model_plan != staged.model_plan)
-    {
-        return Err(NativeHttpsError::Integrity);
-    }
+    let staged = prepare(root, package, stop, progress).await?;
+    let _ = progress.send(NativeTransferProgress { phase: NativeTransferPhase::Publishing, transferred_bytes: package.archive.size_bytes, planned_bytes: Some(package.archive.size_bytes) });
     let backends = package_backends(&staged.manifest)?;
     if backend.is_some_and(|backend| !backends.contains(&backend)) {
         return Err(NativeHttpsError::Invalid(
@@ -1935,6 +1983,7 @@ pub(super) async fn install(
         staged.stage.package.join(INSTALLED_ARCHIVE),
     )?;
     std::fs::rename(&staged.stage.package, target)?;
+    let _ = std::fs::remove_file(package.discovery_archive(root));
     Ok(false)
 }
 

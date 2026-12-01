@@ -271,6 +271,10 @@ impl NativeHubApi {
         self.owner.preview_worker_recipe(selection).await
     }
 
+    pub async fn discover_recipe_rvc(&self, selection: crate::ai_runtime::native_worker_recipe::WorkerRecipeSelection, revision: &str) -> Result<crate::ai_runtime::native_worker_recipe::WorkerRecipePlan, String> {
+        self.owner.discover_recipe_rvc(selection, revision).await
+    }
+
     pub async fn install_reviewed_worker_recipe(&self, selection: crate::ai_runtime::native_worker_recipe::WorkerRecipeSelection, revision: &str, license_accepted: bool) -> Result<bool, String> {
         self.owner.install_reviewed_worker_recipe(selection, revision, license_accepted).await
     }
@@ -312,15 +316,7 @@ impl NativeHubApi {
         archive_sha256: &str,
         backend: Option<NativeBackend>,
     ) -> Result<bool, String> {
-        if matches!(package_id, "silero-tts" | "rvc-v2") {
-            self.owner
-                .install_worker_recipe(package_id, archive_sha256, backend)
-                .await
-        } else {
-            self.owner
-                .install_worker_package(package_id, archive_sha256, backend)
-                .await
-        }
+        self.owner.install_worker_package(package_id, archive_sha256, backend).await
     }
 
     pub fn new(

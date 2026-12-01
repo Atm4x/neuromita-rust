@@ -351,7 +351,7 @@ impl ServerHandler for NeuroMita {
                 "Publish a confirmed legacy Models migration into VoiceSets. Requires --allow-content and --allow-write; poll presenter_worker_install_status.",
                 &["request","confirmation"], json!({"request":legacy_models_request_schema(),"confirmation":{"type":"string","pattern":"^[0-9a-f]{64}$"}})),
             inspection_tool("presenter_voice_set_plan",
-                "Preview the missing data assets for the exact VoiceSet and selected native TTS. Confirm using presenter_speech_settings install_voice_set.",
+                "Preview every missing asset for the complete VoiceSet revision, independent of TTS. Confirm using presenter_speech_settings install_voice_set.",
                 &["id","revision"],json!({"id":{"type":"string"},"revision":{"type":"string","pattern":"^[0-9a-f]{64}$"}})),
             inspection_tool("presenter_worker_packages",
                 "List indexed Vendor-for-burn worker ZIP revisions and local package presence.",

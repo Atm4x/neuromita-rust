@@ -35,9 +35,10 @@ pub enum Category {
     Runtime,
     Rag,
     Other,
+    Voices,
 }
 impl Category {
-    pub const ALL: [Self; 5] = [Self::Tts, Self::Asr, Self::Runtime, Self::Rag, Self::Other];
+    pub const ALL: [Self; 6] = [Self::Tts, Self::Asr, Self::Runtime, Self::Rag, Self::Voices, Self::Other];
     pub fn key(self) -> &'static str {
         match self {
             Self::Tts => "tts",
@@ -45,6 +46,7 @@ impl Category {
             Self::Runtime => "core",
             Self::Rag => "rag",
             Self::Other => "else",
+            Self::Voices => "voices",
         }
     }
     pub fn title(self) -> neuromita::localization::LocalizedText {
@@ -54,6 +56,7 @@ impl Category {
             Self::Runtime => strings::hub_runtime(),
             Self::Rag => strings::hub_rag(),
             Self::Other => strings::hub_other(),
+            Self::Voices => strings::hub_voice_sets(),
         }
     }
     pub fn accepts(self, category: &str) -> bool {
@@ -236,7 +239,11 @@ impl Package {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Pending {
     Inspect,
+    RecipePrepare,
     RecipeReview,
+    RecipeDiscover,
+    RecipeInstall,
+    VoiceSet,
     Install,
     Review,
     Weights,
@@ -253,6 +260,7 @@ pub enum Pending {
 #[derive(Clone)]
 pub enum Confirm {
     Package(Key),
+    VoiceSet(neuromita::ai_runtime::voice_set_distribution::VoiceSetInstallPlan),
     Runtime(WorkerBackendDependency),
     Execution,
     Discard,
@@ -274,9 +282,6 @@ pub struct Hub {
     pub confirmation: Option<Confirm>,
     pub recipe_selection: Option<WorkerRecipeSelection>,
     pub recipe_plan: Option<Box<WorkerRecipePlan>>,
-    pub recipe_model_combo: rune_kit::ComboboxState,
-    pub recipe_backend_combo: rune_kit::ComboboxState,
-    pub recipe_gpu_combo: rune_kit::ComboboxState,
     pub error: Option<String>,
     pub notice: Option<neuromita::localization::LocalizedText>,
     pub show_files: bool,
@@ -309,9 +314,6 @@ impl Hub {
             confirmation: None,
             recipe_selection: None,
             recipe_plan: None,
-            recipe_model_combo: Default::default(),
-            recipe_backend_combo: Default::default(),
-            recipe_gpu_combo: Default::default(),
             error: None,
             notice: None,
             show_files: false,
@@ -595,6 +597,16 @@ impl Hub {
             self.select_package(key);
         }
     }
+    pub fn voice_set_result(&mut self, result: Result<crate::desktop_common::runtime::VoiceSetUpdate, String>) {
+        use crate::desktop_common::runtime::VoiceSetUpdate;
+        if self.pending == Some(Pending::VoiceSet) { self.pending = None; }
+        match result {
+            Ok(VoiceSetUpdate::Plan(plan)) => self.confirmation = Some(Confirm::VoiceSet(plan)),
+            Ok(VoiceSetUpdate::Requested) => self.notice = Some(strings::hub_install_started()),
+            Ok(VoiceSetUpdate::Refreshed | VoiceSetUpdate::Exported) => self.notice = None,
+            Err(error) => self.error = Some(error),
+        }
+    }
     pub fn result(&mut self, result: Result<WorkerBrowserUpdate, String>) {
         let pending = self.pending.take();
         match result {
@@ -616,6 +628,17 @@ impl Hub {
                         } else {
                             None
                         }
+                    }
+                    WorkerBrowserUpdate::RecipePrepared { package, selection, review } => {
+                        self.replace_plan(&package);
+                        if matches!(&self.confirmation, Some(Confirm::Package(key)) if key.package_id == selection.package_id && key.archive_sha256 == selection.archive_sha256) {
+                            self.recipe_selection = Some(selection);
+                            match review {
+                                Ok(plan) => self.recipe_plan = Some(plan),
+                                Err(error) => self.error = Some(error),
+                            }
+                        }
+                        None
                     }
                     WorkerBrowserUpdate::RecipePlan(plan) => {
                         if matches!(self.confirmation, Some(Confirm::Package(_))) && self.recipe_selection.as_ref() == Some(&plan.selection) {
@@ -646,6 +669,7 @@ impl Hub {
                     WorkerBrowserUpdate::Installed { .. }
                     | WorkerBrowserUpdate::RuntimeInstalled(..) => {
                         self.review = None;
+                        if pending == Some(Pending::RecipeInstall) { self.confirmation = None; self.recipe_selection = None; self.recipe_plan = None; }
                         Some(strings::hub_install_complete())
                     }
                     WorkerBrowserUpdate::WeightsRequested => Some(strings::hub_install_started()),
@@ -699,7 +723,7 @@ impl State {
             return;
         }
         self.hub.select_package(key.clone());
-        if !self.preview {
+        if !self.preview && self.hub.package().is_some() {
             self.hub_browse(
                 Pending::Inspect,
                 WorkerBrowserCommand::Plan {
@@ -717,27 +741,19 @@ impl State {
     }
     pub fn hub_open_recipe(&mut self, key: Key) {
         if self.hub.locked() { return; }
-        let Some(package) = self.hub.packages.iter().find(|p| p.key == key) else {
-            self.hub.error = Some("Package metadata unavailable; refresh AI Hub".into());
-            return;
-        };
-        let Some(backend) = package.preferred_backend.filter(|id| package.backends.iter().any(|b| b.id == *id && b.available)).or_else(|| package.backends.iter().find(|b| b.available).map(|b| b.id)) else {
-            self.hub.error = Some("No compatible backend for this package".into());
-            return;
-        };
-        let model_id = if self.hub.selected.as_ref() == Some(&key) { self.hub.model.clone() } else { package.preferred_model.clone() };
-        let model_id = model_id.filter(|id| package.models.iter().any(|m| &m.id == id && m.artifacts.iter().all(|(_, required)| !required)));
-        self.hub.recipe_selection = Some(WorkerRecipeSelection { package_id: key.package_id.clone(), archive_sha256: key.archive_sha256.clone(), model_id, backend, gpu_luid: None, include_rvc: key.package_id == "silero-tts" });
-        self.hub.confirmation = Some(Confirm::Package(key));
-        self.hub_review_recipe();
+        self.hub.recipe_selection = None;
+        self.hub.recipe_plan = None;
+        self.hub.confirmation = Some(Confirm::Package(key.clone()));
+        self.hub_browse(Pending::RecipePrepare, WorkerBrowserCommand::PrepareRecipe { id: key.package_id, digest: key.archive_sha256 });
     }
     pub fn hub_cancel_confirmation(&mut self) {
+        if matches!(self.hub.pending, Some(Pending::RecipePrepare | Pending::RecipeDiscover | Pending::RecipeInstall)) {
+            if self.hub.download.as_ref().is_some_and(|download| download.2) { self.dispatch(Command::CancelNativePackageInstall); }
+            return;
+        }
         self.hub.confirmation = None;
         self.hub.recipe_selection = None;
         self.hub.recipe_plan = None;
-        self.hub.recipe_model_combo.close();
-        self.hub.recipe_backend_combo.close();
-        self.hub.recipe_gpu_combo.close();
     }
     pub fn hub_confirm(&mut self) {
         let Some(confirm) = self.hub.confirmation.take() else {
@@ -745,22 +761,25 @@ impl State {
         };
         match confirm {
             Confirm::Package(key) => {
-                let Some(plan) = self.hub.recipe_plan.take() else {
-                    self.hub.confirmation = Some(Confirm::Package(key));
-                    return;
-                };
-                if self.hub.recipe_selection.as_ref() != Some(&plan.selection) || self.hub.busy() {
-                    self.hub.confirmation = Some(Confirm::Package(key));
-                    return;
-                }
+                self.hub.confirmation = Some(Confirm::Package(key));
+                if self.hub.busy() { return; }
+                let Some(plan) = self.hub.recipe_plan.take() else { self.hub_review_recipe(); return; };
+                if self.hub.recipe_selection.as_ref() != Some(&plan.selection) { self.hub_review_recipe(); return; }
                 match plan.revision() {
                     Ok(revision) => {
-                        let license_accepted = plan.requires_license();
-                        self.hub_cancel_confirmation();
-                        self.hub_browse(Pending::Install, WorkerBrowserCommand::ConfirmRecipe { selection: plan.selection, revision, license_accepted });
+                        if plan.pending_rvc.is_some() {
+                            self.hub_browse(Pending::RecipeDiscover, WorkerBrowserCommand::DiscoverRecipeRvc { selection: plan.selection, revision });
+                        } else {
+                            let license_accepted = plan.requires_license();
+                            self.hub_browse(Pending::RecipeInstall, WorkerBrowserCommand::ConfirmRecipe { selection: plan.selection, revision, license_accepted });
+                        }
                     }
                     Err(error) => self.hub.error = Some(error),
                 }
+            }
+            Confirm::VoiceSet(plan) => {
+                let confirmation = plan.confirmation();
+                self.hub_submit(Pending::VoiceSet, Command::InstallVoiceSet(plan.identity, confirmation));
             }
             Confirm::Runtime(dep) => {
                 self.hub_browse(Pending::Runtime, WorkerBrowserCommand::InstallRuntime(dep))
