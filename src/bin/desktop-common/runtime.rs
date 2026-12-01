@@ -275,6 +275,12 @@ pub enum WorkerBrowserCommand {
         digest: String,
         backend: Option<NativeBackend>,
     },
+    PreviewRecipe(neuromita::ai_runtime::native_worker_recipe::WorkerRecipeSelection),
+    ConfirmRecipe {
+        selection: neuromita::ai_runtime::native_worker_recipe::WorkerRecipeSelection,
+        revision: String,
+        license_accepted: bool,
+    },
     InstallRecipe {
         id: String,
         digest: String,
@@ -304,6 +310,7 @@ pub enum WorkerBrowserCommand {
 
 pub enum WorkerBrowserUpdate {
     Plan(Box<WorkerPackagePlan>),
+    RecipePlan(Box<neuromita::ai_runtime::native_worker_recipe::WorkerRecipePlan>),
     Installed {
         reused: bool,
     },
@@ -355,6 +362,8 @@ impl WorkerBrowserSelection {
                 .install_worker_package(&id, &digest, backend)
                 .await
                 .map(|reused| WorkerBrowserUpdate::Installed { reused }),
+            WorkerBrowserCommand::PreviewRecipe(selection) => owner.preview_worker_recipe(selection).await.map(|plan| WorkerBrowserUpdate::RecipePlan(Box::new(plan))),
+            WorkerBrowserCommand::ConfirmRecipe { selection, revision, license_accepted } => owner.install_reviewed_worker_recipe(selection, &revision, license_accepted).await.map(|reused| WorkerBrowserUpdate::Installed { reused }),
             WorkerBrowserCommand::InstallRecipe { id, digest } => owner
                 .install_worker_recipe(&id, &digest)
                 .await
@@ -1899,7 +1908,7 @@ async fn observe(
                     Ok(WorkerBrowserUpdate::WeightsPlan(_, request)) => worker_selection.reviewed = Some(request.clone()),
                     _ => {}
                 }
-                let changed = !matches!(&result, Ok(WorkerBrowserUpdate::Plan(_) | WorkerBrowserUpdate::WeightsPlan(..)));
+                let changed = !matches!(&result, Ok(WorkerBrowserUpdate::Plan(_) | WorkerBrowserUpdate::RecipePlan(_) | WorkerBrowserUpdate::WeightsPlan(..)));
                 if changed { publish_indexed_catalog(native_owner, publish).await; }
                 publish(Update::WorkerBrowser(result));
                 refresh_views = false;

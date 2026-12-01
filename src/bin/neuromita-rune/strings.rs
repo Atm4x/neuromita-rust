@@ -540,7 +540,7 @@ pub fn hub_confirm() -> LocalizedText {
 pub fn hub_confirm_install() -> LocalizedText {
     i18n(
         "rune.hub.confirm-install",
-        "Установить пакет и его дефолтные зависимости по проверенному плану?",
+        "План установки",
     )
 }
 
@@ -573,12 +573,12 @@ pub fn hub_rvc_required() -> LocalizedText {
 pub fn hub_rvc_missing() -> LocalizedText {
     i18n(
         "rune.hub.rvc-missing",
-        "Для голоса персонажа установите Silero вместе с RVC v2.",
+        "RVC нужен только для преобразования голоса персонажа. Silero работает самостоятельно.",
     )
 }
 
 pub fn hub_rvc_repair() -> LocalizedText {
-    i18n("rune.hub.rvc-repair", "Установить Silero + RVC")
+    i18n("rune.hub.rvc-repair", "Добавить RVC")
 }
 
 pub fn hub_rvc_conversion() -> LocalizedText {
@@ -2572,3 +2572,19 @@ pub fn engine_stale() -> LocalizedText {
 
 pub fn standard_updates_desc() -> LocalizedText { i18n("rune.settings.updates-desc", "Проверка нативных релизов и скачивание обновлений.") }
 pub fn standard_data_desc() -> LocalizedText { i18n("rune.settings.data-desc", "Сбор данных для дообучения и локальный MCP-сервер.") }
+
+pub fn hub_recipe_package_only() -> LocalizedText {
+    i18n("rune.hub.recipe-package-only", "Только пакет")
+}
+
+pub fn hub_recipe_rvc() -> LocalizedText {
+    i18n("rune.hub.recipe-rvc", "Добавить RVC v2 (рекомендуется)")
+}
+
+pub fn hub_recipe_recommended() -> LocalizedText {
+    i18n("rune.hub.recipe-recommended", "Рекомендуется")
+}
+
+pub fn hub_recipe_required() -> LocalizedText {
+    i18n("rune.hub.recipe-required", "Обязательно")
+}

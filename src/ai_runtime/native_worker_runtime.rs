@@ -372,7 +372,7 @@ struct RuntimeArchive {
 
 #[derive(Serialize)]
 pub struct CudaRuntimePlan {
-    version: &'static str,
+    pub version: &'static str,
     pub revision: &'static str,
     supported: bool,
     published: bool,

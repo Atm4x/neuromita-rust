@@ -3,7 +3,7 @@ use super::{
     state::{Connection, Page, State},
     theme::*,
 };
-use rune::{Current, El, ScrollSpec, Spring, col, el, row};
+use rune::{Align, Current, El, ScrollSpec, Spring, col, el, row};
 
 pub fn action(key: &str, caption: &str) -> El {
     row()
@@ -24,7 +24,7 @@ pub fn action(key: &str, caption: &str) -> El {
         .motion(Spring::new(0.24, 0.1))
 }
 pub fn button(key: &str, caption: String) -> El {
-    action(key, &caption).child(label(caption, 14.0, 600.0, TEXT))
+    action(key, &caption).child(label(caption, 14.0, 600.0, TEXT).align(Align::Center).align_y(Align::Center))
 }
 pub fn primary(key: &str, caption: String) -> El {
     button(key, caption)

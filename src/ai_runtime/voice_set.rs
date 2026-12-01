@@ -310,7 +310,7 @@ impl VoiceRequirements {
         Some(match package {
             "silero-tts" => Self {
                 reference: None,
-                rvc: true,
+                rvc: conversion,
             },
             "fish-speech-1.5" => Self {
                 reference: Some(ReferenceKind::Long),

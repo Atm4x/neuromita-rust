@@ -50,6 +50,7 @@ use super::{
         WorkerPackage, WorkerPackagePlan, WorkerPurpose,
     },
     native_worker_runtime::{self, CudaRuntimePlan, TensorRtRuntime},
+    native_worker_recipe::{WorkerRecipeSelection, WorkerRecipePlan, WorkerRecipeEntry, WorkerRecipeModel, WorkerRecipeRuntime},
     native_worker_semantic::{
         IndexedEmbeddingProvider, IndexedRerankProvider, IndexedSemanticWorker,
     },
@@ -1047,6 +1048,14 @@ impl AiHubNativeService {
         package: WorkerPackage,
         observed: &CatalogObservation,
     ) -> Result<WorkerPackagePlan, String> {
+        self.observed_package(package, observed).await.map(|(plan, _)| plan)
+    }
+
+    async fn observed_package(
+        &self,
+        package: WorkerPackage,
+        observed: &CatalogObservation,
+    ) -> Result<(WorkerPackagePlan, PackageMetadata), String> {
         let root = self.worker_package_root();
         let (mut plan, metadata) =
             native_worker_package::catalog_plan(&root, package, &observed.hardware, &self.stop)
@@ -1110,7 +1119,7 @@ impl AiHubNativeService {
                 .collect();
         }
         plan.service_installations = receipts;
-        Ok(plan)
+        Ok((plan, metadata))
     }
 
     async fn verify_receipt_model(
@@ -1159,36 +1168,8 @@ impl AiHubNativeService {
         if !plan.models.iter().any(|model| model.model_id == model_id) {
             return Err("Worker model is not listed in the approved package".into());
         }
-        let backend_plan = plan
-            .backends
-            .iter()
-            .find(|item| item.backend == backend)
-            .ok_or("Worker backend is not listed in the approved package")?;
-        if !backend_plan.uses_gpu() && gpu_luid.is_some() {
-            return Err("CPU execution does not accept a GPU selection".into());
-        }
-        let gpu = gpu_luid
-            .map(|luid| {
-                let mut matches = backend_plan
-                    .adapters
-                    .iter()
-                    .filter(|adapter| adapter.luid == luid);
-                let adapter = matches
-                    .next()
-                    .ok_or("Selected GPU is unavailable for this backend")?;
-                if matches.next().is_some() || adapter.device_argument.is_none() {
-                    return Err("Worker cannot select this physical GPU on the chosen backend");
-                }
-                adapter
-                    .identity
-                    .ok_or("Selected GPU has no persistent physical identifier")
-            })
-            .transpose()?;
-        let choice = WorkerExecutionPreference { backend, gpu };
+        let choice = plan.execution_preference(backend, gpu_luid)?;
         let resolved = plan.resolve_execution(choice);
-        if !resolved.available {
-            return Err("Worker execution is unavailable on this host".into());
-        }
         settings
             .edit::<NativeWorkerSettings>(|settings| {
                 settings.set(package_id.into(), model_id.into(), choice);
@@ -1230,33 +1211,292 @@ impl AiHubNativeService {
             .await
     }
 
-    async fn install_default_weights(
-        self: &Arc<Self>,
-        plan: &WorkerPackagePlan,
-    ) -> Result<(), String> {
-        let Some(model) = plan.default_download_model() else {
-            return Ok(());
-        };
-        if plan.uses_local_artifacts(model) || plan.readiness(model).weights_ready {
-            return Ok(());
+    fn settings_revision(&self) -> Result<Option<u64>, String> {
+        self.settings
+            .as_ref()
+            .map(|owner| owner.snapshot_all().map(|snapshot| snapshot.revision))
+            .transpose()
+            .map_err(|error| error.to_string())
+    }
+
+    pub async fn preview_worker_recipe(
+        &self,
+        selection: WorkerRecipeSelection,
+    ) -> Result<WorkerRecipePlan, String> {
+        let settings_revision = self.settings_revision()?;
+        let inventory_revision = *self.observe_inventory().borrow();
+        let observed = self.observe_catalog().await?;
+        if selection.include_rvc && selection.package_id != "silero-tts" {
+            return Err("RVC recommendation is only available for Silero".into());
         }
-        let request = WorkerModelRequest {
-            package_id: plan.package.package_id.clone(),
-            archive_sha256: plan.package.archive.sha256.clone(),
-            model_id: model.model_id.clone(),
-            local_artifacts: Default::default(),
-            tensorrt: None,
-        };
-        let mut updates = self.observe_download();
-        let id = self.start_worker_weights(&request).await?;
+        let package = self
+            .resolve_worker_package(&selection.package_id, &selection.archive_sha256)
+            .await?;
+        let (plan, metadata) = self.observed_package(package, &observed).await?;
+        let mut runtimes = Vec::new();
+        let mut entries = vec![self.recipe_entry(
+            &plan,
+            &metadata,
+            selection.model_id.as_deref(),
+            selection.backend,
+            selection.gpu_luid.as_deref(),
+            false,
+            &mut runtimes,
+        )?];
+        if selection.include_rvc {
+            let package = self
+                .known_worker_packages()?
+                .into_iter()
+                .find(|p| p.package_id == "rvc-v2")
+                .ok_or("RVC v2 is absent from the official worker index")?;
+            let (plan, metadata) = self.observed_package(package, &observed).await?;
+            let backend = plan
+                .preferred_backend()
+                .filter(|backend| plan.execution_preference(*backend, None).is_ok())
+                .or_else(|| {
+                    plan.backends
+                        .iter()
+                        .find(|backend| plan.execution_preference(backend.backend, None).is_ok())
+                        .map(|backend| backend.backend)
+                })
+                .ok_or(
+                    "No compatible RVC backend; disable the recommendation to install Silero alone",
+                )?;
+            let model = plan
+                .default_download_model()
+                .ok_or("RVC engine model is absent")?;
+            entries.push(self.recipe_entry(
+                &plan,
+                &metadata,
+                Some(&model.model_id),
+                backend,
+                None,
+                true,
+                &mut runtimes,
+            )?);
+        }
+        if self.settings_revision()? != settings_revision
+            || *self.observe_inventory().borrow() != inventory_revision
+        {
+            return Err("Settings changed during installation review; refresh the plan".into());
+        }
+        Ok(WorkerRecipePlan {
+            selection,
+            entries,
+            runtimes,
+            settings_revision,
+            inventory_revision,
+        })
+    }
+
+    fn recipe_entry(
+        &self,
+        plan: &WorkerPackagePlan,
+        metadata: &PackageMetadata,
+        model_id: Option<&str>,
+        backend: NativeBackend,
+        gpu_luid: Option<&str>,
+        recommended: bool,
+        runtimes: &mut Vec<WorkerRecipeRuntime>,
+    ) -> Result<WorkerRecipeEntry, String> {
+        use super::native_worker_package::WorkerBackendDependency;
+        let execution = plan.execution_preference(backend, gpu_luid)?;
+        let backend_plan = plan
+            .backends
+            .iter()
+            .find(|item| item.backend == backend)
+            .ok_or("Backend absent from package")?;
+        for (dependency, installed) in plan.backend_dependencies(backend_plan) {
+            if let Some(runtime) = runtimes
+                .iter_mut()
+                .find(|runtime| runtime.dependency == dependency)
+            {
+                runtime.installed &= installed;
+                continue;
+            }
+            let (revision, version, bytes) = match dependency {
+                WorkerBackendDependency::CudaRuntime => {
+                    let runtime = self.cuda_runtime_plan();
+                    (
+                        runtime.revision,
+                        runtime.version,
+                        CudaRuntimePlan::download_size_bytes(),
+                    )
+                }
+                WorkerBackendDependency::TensorRtRtx => {
+                    let runtime = self.tensorrt_runtime_plan();
+                    if !installed && !runtime.vc_runtime_installed {
+                        return Err(
+                            "Microsoft Visual C++ Redistributable x64 is required for TensorRT-RTX"
+                                .into(),
+                        );
+                    }
+                    (runtime.revision, runtime.version, runtime.size_bytes)
+                }
+            };
+            runtimes.push(WorkerRecipeRuntime {
+                dependency,
+                revision,
+                version,
+                bytes,
+                installed,
+                destination: self.root.join("AIData/WorkerRuntimes"),
+            });
+        }
+        let model = model_id
+            .map(|id| {
+                let declared = plan
+                    .models
+                    .iter()
+                    .find(|model| model.model_id == id)
+                    .ok_or("Model absent from package")?;
+                if plan.uses_local_artifacts(declared) {
+                    return Err(
+                        "This model needs local artifacts; install the worker package first"
+                            .to_owned(),
+                    );
+                }
+                let request = WorkerModelRequest {
+                    package_id: plan.package.package_id.clone(),
+                    archive_sha256: plan.package.archive.sha256.clone(),
+                    model_id: id.into(),
+                    local_artifacts: Default::default(),
+                    tensorrt: None,
+                };
+                let model = metadata
+                    .preview_model(&self.worker_package_root(), &plan.package, &request)
+                    .map_err(|error| error.to_string())?;
+                let revision = model.weights.digest().map_err(|error| error.to_string())?;
+                let destination = model
+                    .weights
+                    .directory(&self.root.join("AIData/WorkerModels"))
+                    .map_err(|error| error.to_string())?;
+                let record = WorkerInstallation::new(
+                    plan.package.clone(),
+                    request,
+                    model.service.as_deref(),
+                );
+                let receipt = record.identity().map_err(|error| error.to_string())?;
+                let installed = plan
+                    .service_installations
+                    .iter()
+                    .any(|item| item.revision == receipt && item.weights_ready);
+                Ok(WorkerRecipeModel {
+                    id: id.into(),
+                    title: declared.catalog_title(),
+                    bytes: model.weights.size_bytes(),
+                    installed,
+                    destination,
+                    revision,
+                })
+            })
+            .transpose()?;
+        Ok(WorkerRecipeEntry {
+            package: plan.package.clone(),
+            execution,
+            gpu_luid: gpu_luid.map(str::to_owned),
+            recommended,
+            installed: plan.package_verified,
+            destination: plan.package.installed_dir(&self.worker_package_root()),
+            model,
+        })
+    }
+
+    pub async fn install_reviewed_worker_recipe(
+        self: &Arc<Self>,
+        selection: WorkerRecipeSelection,
+        revision: &str,
+        license_accepted: bool,
+    ) -> Result<bool, String> {
+        use super::native_worker_package::WorkerBackendDependency;
+        let plan = self.preview_worker_recipe(selection).await?;
+        if plan.revision()? != revision {
+            return Err("Installation plan changed; review it again".into());
+        }
+        if plan.requires_license() && !license_accepted {
+            return Err("Confirm the NVIDIA license before installing TensorRT-RTX".into());
+        }
+        let mut reused = true;
+        for runtime in &plan.runtimes {
+            if runtime.installed {
+                continue;
+            }
+            let updates = self.observe_download();
+            let id = match runtime.dependency {
+                WorkerBackendDependency::CudaRuntime => {
+                    self.start_cuda_runtime_install(runtime.revision).await?
+                }
+                WorkerBackendDependency::TensorRtRtx => {
+                    self.start_tensorrt_runtime_install(runtime.revision, license_accepted)
+                        .await?
+                }
+            };
+            self.wait_recipe_download(id, updates).await?;
+            reused = false;
+        }
+        for entry in &plan.entries {
+            let package = &entry.package;
+            reused &= self
+                .install_worker_package(
+                    &package.package_id,
+                    &package.archive.sha256,
+                    Some(entry.execution.backend),
+                )
+                .await?;
+            if let Some(model) = &entry.model {
+                let request = WorkerModelRequest {
+                    package_id: package.package_id.clone(),
+                    archive_sha256: package.archive.sha256.clone(),
+                    model_id: model.id.clone(),
+                    local_artifacts: Default::default(),
+                    tensorrt: None,
+                };
+                let actual = self.worker_weights_plan(&request).await?;
+                if actual.digest().map_err(|error| error.to_string())? != model.revision {
+                    return Err("Verified archive model plan changed; review it again".into());
+                }
+                if !model.installed {
+                    let updates = self.observe_download();
+                    let id = self.start_worker_weights(&request).await?;
+                    self.wait_recipe_download(id, updates).await?;
+                    reused = false;
+                }
+            }
+        }
+        if let Some(settings) = &self.settings {
+            let expected = plan
+                .settings_revision
+                .ok_or("Profile changed during installation")?;
+            settings
+                .edit_at_revision::<NativeWorkerSettings>(expected, |settings| {
+                    for entry in &plan.entries {
+                        if let Some(model) = &entry.model {
+                            settings.set(
+                                entry.package.package_id.clone(),
+                                model.id.clone(),
+                                entry.execution,
+                            );
+                        }
+                    }
+                })
+                .map_err(|error| error.to_string())?;
+            settings.flush().await.map_err(|error| error.to_string())?;
+        }
+        Ok(reused)
+    }
+
+    async fn wait_recipe_download(
+        &self,
+        id: Uuid,
+        mut updates: watch::Receiver<NativeDownloadStatus>,
+    ) -> Result<(), String> {
         loop {
             if let Some(status) = self.download_operation(id).await {
                 match status.succeeded {
                     Some(true) => return Ok(()),
                     Some(false) => {
                         return Err(format!(
-                            "{} weights installation failed: {}",
-                            request.model_id,
+                            "Installation failed: {}",
                             status.failure_code.unwrap_or("install_failed")
                         ));
                     }
@@ -1276,42 +1516,27 @@ impl AiHubNativeService {
         archive_sha256: &str,
         backend: Option<NativeBackend>,
     ) -> Result<bool, String> {
-        let rvc_package = if package_id == "silero-tts" {
-            Some(
-                self.known_worker_packages()?
-                    .into_iter()
-                    .find(|package| package.package_id == "rvc-v2")
-                    .ok_or("RVC v2 is absent from the official worker index")?,
-            )
-        } else {
-            None
-        };
-        if let Some(package) = &rvc_package {
-            self.install_worker_package("rvc-v2", &package.archive.sha256, None)
-                .await?;
-        }
-        let reused = self
-            .install_worker_package(package_id, archive_sha256, backend)
+        let package = self.worker_package_plan(package_id, archive_sha256).await?;
+        let backend = backend
+            .or_else(|| package.preferred_backend())
+            .ok_or("No worker backend")?;
+        let model_id = package
+            .default_download_model()
+            .filter(|model| !package.uses_local_artifacts(model))
+            .map(|model| model.model_id.clone());
+        let plan = self
+            .preview_worker_recipe(WorkerRecipeSelection {
+                package_id: package_id.into(),
+                archive_sha256: archive_sha256.into(),
+                model_id,
+                backend,
+                gpu_luid: None,
+                include_rvc: package_id == "silero-tts",
+            })
             .await?;
-        if let Some(package) = &rvc_package {
-            let plan = self
-                .worker_package_plan("rvc-v2", &package.archive.sha256)
-                .await?;
-            if plan.default_download_model().is_none() {
-                return Err("RVC v2 has no default engine install plan".into());
-            }
-            self.install_default_weights(&plan).await?;
-        }
-        let plan = self.worker_package_plan(package_id, archive_sha256).await?;
-        if matches!(package_id, "silero-tts" | "rvc-v2") && plan.default_download_model().is_none()
-        {
-            return Err(format!("{package_id} has no default model install plan"));
-        }
-        self.install_default_weights(&plan).await?;
-        if matches!(package_id, "silero-tts" | "rvc-v2") {
-            self.ensure_rvc_selection(None).await?;
-        }
-        Ok(reused)
+        let revision = plan.revision()?;
+        self.install_reviewed_worker_recipe(plan.selection, &revision, false)
+            .await
     }
 
     /// Installs the reusable worker binary and bundled libraries for the explicitly
@@ -1837,11 +2062,7 @@ impl AiHubNativeService {
         model: &crate::settings::SpeechModelReference,
         enabled: bool,
     ) -> Result<(), String> {
-        let requirements = self.voice_requirements_of(model, enabled)?;
-        if !enabled && requirements.rvc {
-            return Err("Silero requires RVC for character speech".into());
-        }
-        Ok(())
+        self.voice_requirements_of(model, enabled).map(|_| ())
     }
 
     pub(crate) async fn prepare_tts_conversion(
@@ -2672,9 +2893,6 @@ impl AiHubNativeService {
                 RvcTtsExtension, TtsExtensionContext, Wav2WavTtsExtension,
             };
             use super::voice_set::VoiceSet;
-            let character = request
-                .character
-                .ok_or("Local TTS requires a character ID")?;
             let options = self
                 .settings
                 .as_ref()
@@ -2683,6 +2901,14 @@ impl AiHubNativeService {
                 .map_err(|error| error.to_string())?
                 .map(|snapshot| snapshot.value.options(indexed.family(), request.model_id))
                 .unwrap_or_default();
+            let kind = indexed.reference_kind();
+            let conversion = indexed.requires_conversion(request.voice_conversion);
+            if kind.is_none() && !conversion {
+                return indexed.synthesize(request, None, &options).await;
+            }
+            let character = request
+                .character
+                .ok_or("VoiceSet synthesis requires a character ID")?;
             let selection = request
                 .voice_set
                 .ok_or("Select a VoiceSet for local speech")?
@@ -2698,8 +2924,6 @@ impl AiHubNativeService {
                     .map_err(|error| error.to_string())?,
             )?;
             let root = self.root.join("AIData/VoiceSets");
-            let kind = indexed.reference_kind();
-            let conversion = indexed.requires_conversion(request.voice_conversion);
             let (reference, voice) = tokio::task::spawn_blocking(move || {
                 let set = VoiceSet::open(&root, &selection).map_err(|error| error.to_string())?;
                 let reference = kind
@@ -3167,6 +3391,35 @@ mod rvc_tests;
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn recipe_review_pins_silero_model_and_optional_rvc() {
+        use super::*;
+        let root = std::env::temp_dir().join(format!("recipe-review-{}", Uuid::new_v4()));
+        let owner = AiHubNativeService::new(root.clone());
+        let hardware = super::super::system_hardware::SystemHardware { adapters: vec![], errors: vec![] };
+        let packages = native_worker_package::bundled_index().unwrap();
+        let mut entries = Vec::new();
+        let mut runtimes = Vec::new();
+        for (family, id, recommended) in [("silero-tts", "v3_en", false), ("rvc-v2", "rvc_v2", true)] {
+            let package = packages.iter().find(|p| p.package_id == family).unwrap().clone();
+            let (mut plan, metadata) = native_worker_package::catalog_plan(&root, package, &hardware, &owner.stop).await.unwrap();
+            plan.host_supported = true;
+            let backend = plan.backends.iter().find(|b| !b.uses_gpu() && b.hardware_available()).unwrap().backend;
+            entries.push(owner.recipe_entry(&plan, &metadata, Some(id), backend, None, recommended, &mut runtimes).unwrap());
+        }
+        let selection = WorkerRecipeSelection { package_id: entries[0].package.package_id.clone(), archive_sha256: entries[0].package.archive.sha256.clone(), model_id: Some("v3_en".into()), backend: entries[0].execution.backend, gpu_luid: None, include_rvc: true };
+        let mut plan = WorkerRecipePlan { selection, entries, runtimes, settings_revision: None, inventory_revision: 0 };
+        let default_size = plan.download_bytes();
+        let default_revision = plan.revision().unwrap();
+        assert_eq!(plan.entries[0].model.as_ref().unwrap().id, "v3_en");
+        assert!(plan.entries[1].recommended);
+        plan.entries.pop();
+        plan.selection.include_rvc = false;
+        assert!(plan.download_bytes() < default_size);
+        assert_ne!(plan.revision().unwrap(), default_revision);
+        assert!(!root.exists(), "review must not create installation directories");
+    }
+
     use super::*;
 
     #[tokio::test]

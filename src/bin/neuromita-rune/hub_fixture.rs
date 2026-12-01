@@ -150,8 +150,8 @@ pub fn fixture() -> Hub {
                             selected: id == "f5-tts",
                             ready: id == "f5-tts",
                             rvc_available: category == "tts",
-                            rvc_required: id == "silero-tts",
-                            rvc_enabled: id == "silero-tts",
+                            rvc_required: false,
+                            rvc_enabled: false,
                         }]
                     } else {
                         vec![]

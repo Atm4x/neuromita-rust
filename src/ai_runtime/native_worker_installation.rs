@@ -81,6 +81,11 @@ pub(super) struct WorkerInstallation {
 }
 
 impl WorkerInstallation {
+    pub(super) fn identity(&self) -> Result<String, NativeHttpsError> {
+        let bytes = serde_json::to_vec(self).map_err(|_| NativeHttpsError::Invalid("invalid worker receipt"))?;
+        Ok(revision(&bytes))
+    }
+
     pub fn speech_kind(&self) -> Option<NativeSpeechKind> {
         match self.service {
             Some(AiService::Tts) => Some(NativeSpeechKind::Tts),

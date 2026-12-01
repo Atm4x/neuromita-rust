@@ -19,6 +19,7 @@ pub mod native_trust;
 mod native_vendor_release;
 mod native_worker_installation;
 pub mod native_worker_package;
+pub mod native_worker_recipe;
 pub mod native_worker_runtime;
 mod native_worker_rvc;
 mod native_worker_semantic;

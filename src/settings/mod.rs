@@ -182,6 +182,19 @@ impl SettingsOwner {
             value: T::read(&snapshot.values),
         })
     }
+    pub(crate) fn edit_at_revision<T: SettingsSection>(
+        &self,
+        expected: u64,
+        edit: impl FnOnce(&mut T),
+    ) -> Result<(), SettingsError> {
+        self.change(Some(expected), move |settings| {
+            let mut value = T::read(settings);
+            edit(&mut value);
+            value.replace(settings);
+        })?;
+        Ok(())
+    }
+
     pub(crate) fn edit_checked<T: SettingsSection>(
         &self,
         edit: impl FnOnce(&mut T) -> Result<(), SettingsError>,

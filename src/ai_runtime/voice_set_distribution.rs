@@ -754,7 +754,9 @@ mod tests {
                 .wav,
             WAV
         );
-        let rvc = VoiceRequirements::for_package("silero-tts", false).unwrap();
+        let standalone = VoiceRequirements::for_package("silero-tts", false).unwrap();
+        assert!(!standalone.rvc && standalone.reference.is_none());
+        let rvc = VoiceRequirements::for_package("silero-tts", true).unwrap();
         let next = release.plan(&f.root, rvc).unwrap();
         assert_eq!(next.download_bytes, WEIGHTS.len() as u64);
         for family in ["fish-speech-1.5", "f5-tts", "omnivoice"] {

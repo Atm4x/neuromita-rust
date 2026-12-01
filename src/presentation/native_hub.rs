@@ -267,6 +267,14 @@ impl NativeHubApi {
             .await
     }
 
+    pub async fn preview_worker_recipe(&self, selection: crate::ai_runtime::native_worker_recipe::WorkerRecipeSelection) -> Result<crate::ai_runtime::native_worker_recipe::WorkerRecipePlan, String> {
+        self.owner.preview_worker_recipe(selection).await
+    }
+
+    pub async fn install_reviewed_worker_recipe(&self, selection: crate::ai_runtime::native_worker_recipe::WorkerRecipeSelection, revision: &str, license_accepted: bool) -> Result<bool, String> {
+        self.owner.install_reviewed_worker_recipe(selection, revision, license_accepted).await
+    }
+
     pub async fn install_worker_recipe(
         &self,
         package_id: &str,

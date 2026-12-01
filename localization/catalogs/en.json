@@ -1,4 +1,8 @@
 {
+  "rune.hub.recipe-package-only": {"source":"Только пакет","translation":"Package only"},
+  "rune.hub.recipe-rvc": {"source":"Добавить RVC v2 (рекомендуется)","translation":"Include RVC v2 (recommended)"},
+  "rune.hub.recipe-recommended": {"source":"Рекомендуется","translation":"Recommended"},
+  "rune.hub.recipe-required": {"source":"Обязательно","translation":"Required"},
   "rune.settings.updates-desc": {"source":"Проверка нативных релизов и скачивание обновлений.","translation":"Check native releases and download updates."},
   "rune.settings.data-desc": {"source":"Сбор данных для дообучения и локальный MCP-сервер.","translation":"Fine-tuning data collection and local MCP server."},
   "settings.game.launch-chess": {"source":"Запустить шахматы","translation":"Launch chess"},
@@ -2621,8 +2625,8 @@
     "translation": "Confirm"
   },
   "rune.hub.confirm-install": {
-    "source": "Установить пакет и его дефолтные зависимости по проверенному плану?",
-    "translation": "Install the package and its default dependencies using the verified plan?"
+    "source": "План установки",
+    "translation": "Installation plan"
   },
   "rune.hub.confirm-runtime": {
     "source": "Установить системную зависимость?",
@@ -2645,12 +2649,12 @@
     "translation": "RVC is required for this model."
   },
   "rune.hub.rvc-missing": {
-    "source": "Для голоса персонажа установите Silero вместе с RVC v2.",
-    "translation": "Install Silero with RVC v2 for character voices."
+    "source": "RVC нужен только для преобразования голоса персонажа. Silero работает самостоятельно.",
+    "translation": "RVC is only needed for character voice conversion. Silero works standalone."
   },
   "rune.hub.rvc-repair": {
-    "source": "Установить Silero + RVC",
-    "translation": "Install Silero + RVC"
+    "source": "Добавить RVC",
+    "translation": "Add RVC"
   },
   "rune.hub.rvc-conversion": {
     "source": "Преобразование голоса RVC",

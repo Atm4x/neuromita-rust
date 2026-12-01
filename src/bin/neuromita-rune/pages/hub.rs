@@ -29,7 +29,7 @@ fn badge(title: impl Into<String>, color: &str) -> El {
         .radius(7.0)
         .fill(c(CONTROL))
         .border(1.0, c(BORDER))
-        .child(label(title, 11.0, 650.0, color))
+        .child(label(title, 11.0, 650.0, color).align(Align::Center).align_y(Align::Center))
 }
 fn choice(key: &str, title: String, selected: bool, enabled: bool) -> El {
     action(key, &title)
@@ -37,7 +37,7 @@ fn choice(key: &str, title: String, selected: bool, enabled: bool) -> El {
         .disabled(!enabled)
         .fill(c(if selected { ACCENT_SOFT } else { CONTROL }))
         .border(1.0, c(if selected { ACCENT_BORDER } else { BORDER }))
-        .child(label(title, 12.0, 600.0, if enabled { TEXT } else { SUBTLE }).truncate())
+        .child(label(title, 12.0, 600.0, if enabled { TEXT } else { SUBTLE }).align(Align::Center).align_y(Align::Center).truncate())
 }
 fn primary_enabled(key: &str, title: String, enabled: bool) -> El {
     if enabled {
@@ -237,7 +237,7 @@ fn card_view(s: &State, card: &Card) -> El {
                     .disabled(s.hub.locked())
                     .on_press(move |s: &mut State| {
                         if !s.hub.locked() {
-                            s.hub.confirmation = Some(Confirm::Package(k.clone()));
+                            s.hub_open_recipe(k.clone());
                         }
                     }),
             );
@@ -444,7 +444,7 @@ fn receipt(s: &State, r: &Receipt) -> El {
             )
             .wrap(),
         );
-    } else if r.rvc_available {
+    } else if r.rvc_available || r.rvc_enabled {
         let reference = SpeechModelReference::rust(&r.reference.model_id, &r.reference.revision);
         let enabled = r.rvc_enabled;
         content = content.child(
@@ -535,7 +535,7 @@ fn model_section(s: &State, p: &Package, m: &Model, layer: &mut Vec<El>) -> El {
                     .disabled(s.hub.locked())
                     .on_press(move |s: &mut State| {
                         if !s.hub.locked() {
-                            s.hub.confirmation = Some(Confirm::Package(key.clone()));
+                            s.hub_open_recipe(key.clone());
                         }
                     }),
             );
@@ -553,7 +553,7 @@ fn weights(s: &State, p: &Package, m: &Model) -> El {
                     .disabled(s.hub.locked() || !p.supported)
                     .on_press(move |s: &mut State| {
                         if !s.hub.locked() {
-                            s.hub.confirmation = Some(Confirm::Package(key.clone()));
+                            s.hub_open_recipe(key.clone());
                         }
                     }),
             );
@@ -968,7 +968,7 @@ fn detail(s: &State, layer: &mut Vec<El>) -> El {
                         .disabled(s.hub.locked())
                         .on_press(move |s: &mut State| {
                             if !s.hub.locked() {
-                                s.hub.confirmation = Some(Confirm::Package(key.clone()));
+                                s.hub_open_recipe(key.clone());
                             }
                         }),
                 ),
@@ -1033,7 +1033,80 @@ fn detail(s: &State, layer: &mut Vec<El>) -> El {
                 ),
         )
 }
-fn confirm(s: &State, confirm: &Confirm) -> El {
+fn recipe_review(s: &State, layer: &mut Vec<El>) -> El {
+    let Some(selection) = &s.hub.recipe_selection else { return body(s.t(tr::hub_issue())); };
+    let Some(package) = s.hub.packages.iter().find(|p| p.key.package_id == selection.package_id && p.key.archive_sha256 == selection.archive_sha256) else { return body(s.t(tr::hub_issue())); };
+    let busy = s.hub.busy();
+    let mut models = vec![rune_kit::ComboboxOption::new("", s.t(tr::hub_recipe_package_only()))];
+    models.extend(package.models.iter().map(|model| {
+        let mut option = rune_kit::ComboboxOption::new(&model.id, &model.title);
+        option.disabled = model.artifacts.iter().any(|(_, required)| *required);
+        option
+    }));
+    let backends = package.backends.iter().map(|backend| {
+        let mut option = rune_kit::ComboboxOption::new(backend.id.as_str(), backend.title());
+        option.disabled = !backend.available;
+        option
+    }).collect::<Vec<_>>();
+    let kit = super::super::theme::kit();
+    let model = rune_kit::Combobox::new("hub-recipe-model", &s.hub.recipe_model_combo, &models, |s: &mut State| &mut s.hub.recipe_model_combo)
+        .label(s.t(tr::hub_model())).current(Some(selection.model_id.as_deref().unwrap_or(""))).disabled(busy).width(300.0)
+        .on_choose(|s: &mut State, id, _| {
+            if let Some(selection) = &mut s.hub.recipe_selection { selection.model_id = (!id.is_empty()).then(|| id.to_owned()); }
+            s.hub_review_recipe();
+        }).build(&kit, layer);
+    let backend = rune_kit::Combobox::new("hub-recipe-backend", &s.hub.recipe_backend_combo, &backends, |s: &mut State| &mut s.hub.recipe_backend_combo)
+        .label(s.t(tr::hub_backend())).current(Some(selection.backend.as_str())).disabled(busy).width(230.0)
+        .on_choose(|s: &mut State, id, _| {
+            if let Some(selection) = &mut s.hub.recipe_selection {
+                if let Some(backend) = [neuromita::ai_runtime::native_model::NativeBackend::Cpu, neuromita::ai_runtime::native_model::NativeBackend::Flex, neuromita::ai_runtime::native_model::NativeBackend::Cuda, neuromita::ai_runtime::native_model::NativeBackend::Wgpu, neuromita::ai_runtime::native_model::NativeBackend::Trt, neuromita::ai_runtime::native_model::NativeBackend::Onnx].into_iter().find(|backend| backend.as_str() == id) { selection.backend = backend; selection.gpu_luid = None; }
+            }
+            s.hub_review_recipe();
+        }).build(&kit, layer);
+    let mut result = col().w_full().gap(10.0)
+        .child(label(&package.title, 19.0, 650.0, TEXT))
+        .child(row().w_full().gap(10.0)
+            .child(col().grow(1.0).min_w(0.0).gap(4.0).child(body(s.t(tr::hub_model()))).child(model))
+            .child(col().grow(1.0).min_w(0.0).gap(4.0).child(body(s.t(tr::hub_backend()))).child(backend)));
+    if let Some(backend) = package.backends.iter().find(|backend| backend.id == selection.backend && backend.gpu) {
+        let mut gpus = vec![rune_kit::ComboboxOption::new("", s.t(tr::hub_automatic()))];
+        gpus.extend(backend.adapters.iter().map(|(id, name)| rune_kit::ComboboxOption::new(id, name)));
+        result = result.child(body(s.t(tr::hub_gpu()))).child(rune_kit::Combobox::new("hub-recipe-gpu", &s.hub.recipe_gpu_combo, &gpus, |s: &mut State| &mut s.hub.recipe_gpu_combo)
+            .label(s.t(tr::hub_gpu())).current(Some(selection.gpu_luid.as_deref().unwrap_or(""))).disabled(busy).width(350.0)
+            .on_choose(|s: &mut State, id, _| {
+                if let Some(selection) = &mut s.hub.recipe_selection { selection.gpu_luid = (!id.is_empty()).then(|| id.to_owned()); }
+                s.hub_review_recipe();
+            }).build(&kit, layer));
+    }
+    if selection.package_id == "silero-tts" {
+        let title = s.t(tr::hub_recipe_rvc());
+        result = result.child(row().key("hub-recipe-rvc").role("checkbox").label(&title).checked(selection.include_rvc).focusable(!busy).disabled(busy).items_center().gap(10.0)
+            .child(el().size(20.0, 20.0).radius(5.0).center().border(1.0, c(ACCENT_BORDER)).fill(c(if selection.include_rvc { ACCENT } else { CONTROL })).children(selection.include_rvc.then(|| s.assets.icon("check", 12.0, TEXT))))
+            .child(body(title).wrap()).on_press(|s: &mut State| { if let Some(selection) = &mut s.hub.recipe_selection { selection.include_rvc = !selection.include_rvc; } s.hub_review_recipe(); }));
+    }
+    if let Some(plan) = &s.hub.recipe_plan {
+        let component = |title: String, bytes: u64, installed: bool, path: &std::path::Path| {
+            col().w_full().gap(3.0).padding(8.0).radius(7.0).fill(c(CONTROL))
+                .child(row().w_full().items_center().gap(8.0).child(label(title, 13.0, 600.0, TEXT).grow(1.0).wrap()).child(badge(if installed { s.t(tr::hub_installed()) } else { mb(bytes) }, if installed { SUCCESS } else { MUTED })))
+                .child(label(path.display().to_string(), 11.0, 400.0, MUTED).wrap())
+        };
+        result = result.child(divider()).child(label(format!("{} · {}", s.t(tr::hub_weights_size()), mb(plan.download_bytes())), 14.0, 650.0, TEXT));
+        for entry in &plan.entries {
+            let title = format!("{} {} · {} · {}", entry.package.package_id, entry.package.package_version, entry.execution.backend.as_str(), s.t(if entry.recommended { tr::hub_recipe_recommended() } else { tr::hub_recipe_required() }));
+            result = result.child(component(title, entry.package.archive.size_bytes, entry.installed, &entry.destination));
+            if let Some(model) = &entry.model { result = result.child(component(model.title.clone(), model.bytes, model.installed, &model.destination)); }
+        }
+        for runtime in &plan.runtimes {
+            result = result.child(component(format!("{:?} {}", runtime.dependency, runtime.version), runtime.bytes, runtime.installed, &runtime.destination));
+        }
+    } else if busy {
+        result = result.child(body(s.t(tr::hub_working())));
+    } else if let Some(error) = &s.hub.error {
+        result = result.child(label(error, 12.0, 500.0, DANGER).wrap());
+    }
+    result
+}
+fn confirm(s: &State, confirm: &Confirm, layer: &mut Vec<El>) -> El {
     let (title, details) = match confirm {
         Confirm::Package(key) => (
             s.t(tr::hub_confirm_install()),
@@ -1062,10 +1135,9 @@ fn confirm(s: &State, confirm: &Confirm) -> El {
         Confirm::Model(id) => (s.t(tr::hub_unsaved()), id.clone()),
         Confirm::Character(id) => (s.t(tr::hub_unsaved()), id.to_string()),
     };
-    let trt = matches!(
-        confirm,
-        Confirm::Runtime(WorkerBackendDependency::TensorRtRtx)
-    );
+    let recipe = matches!(confirm, Confirm::Package(_));
+    let trt = matches!(confirm, Confirm::Runtime(WorkerBackendDependency::TensorRtRtx)) || (recipe && s.hub.recipe_plan.as_ref().is_some_and(|plan| plan.requires_license()));
+    let can_confirm = !recipe || (!s.hub.busy() && s.hub.recipe_plan.is_some());
     let mut result = panel()
         .key("hub-confirmation")
         .w_full()
@@ -1073,7 +1145,7 @@ fn confirm(s: &State, confirm: &Confirm) -> El {
         .gap(9.0)
         .border(1.0, c(ACCENT_BORDER))
         .child(label(title, 14.0, 650.0, TEXT).wrap())
-        .child(body(details).wrap());
+        .child(if recipe { col().w_full().shrink().min_h(0.0).scroll(ScrollSpec::default()).child(recipe_review(s, layer)) } else { body(details).wrap() });
     if trt {
         result = result.child(
             button("hub-runtime-license", s.t(tr::hub_license())).on_press_tx(
@@ -1089,16 +1161,17 @@ fn confirm(s: &State, confirm: &Confirm) -> El {
             .gap(9.0)
             .child(
                 button("hub-confirm-cancel", s.t(tr::hub_cancel()))
-                    .on_press(|s: &mut State| s.hub.confirmation = None),
+                    .on_press(|s: &mut State| s.hub_cancel_confirmation()),
             )
             .child(
-                primary(
+                primary_enabled(
                     "hub-confirm-accept",
                     s.t(if trt {
                         tr::hub_accept_install()
                     } else {
                         tr::hub_confirm()
                     }),
+                    can_confirm,
                 )
                 .on_press(|s: &mut State| s.hub_confirm()),
             ),
@@ -1185,14 +1258,18 @@ pub fn view(s: &State) -> El {
                 ),
         );
     }
-    if let Some(c) = &s.hub.confirmation {
-        page = page.child(confirm(s, c));
-    }
     let mut layer = Vec::new();
     let content = page.child(if s.hub.selected.is_some() {
         detail(s, &mut layer)
     } else {
         catalog(s)
     });
+    if let Some(confirmation) = &s.hub.confirmation {
+        let mut popups = Vec::new();
+        let panel = confirm(s, confirmation, &mut popups).role("dialog").label(s.t(tr::hub_confirm_install())).max_w(720.0).min_h(0.0).shrink().modal(false, |s: &mut State| s.hub_cancel_confirmation());
+        layer.push(el().key("hub-confirm-scrim").absolute(0.0, 0.0).w_full().h_full().fill(super::super::settings_kit::form_kit().c.scrim).a11y_hidden());
+        layer.push(col().key("hub-confirm-layer").absolute(0.0, 0.0).w_full().h_full().padding(16.0).center().child(panel));
+        layer.extend(popups);
+    }
     rune_kit::root(content, layer)
 }

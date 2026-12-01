@@ -11,6 +11,7 @@ use neuromita::{
             IndexedCatalog, IndexedModelReadiness, WorkerBackendDependency, WorkerPackagePlan,
         },
         native_worker_weights::WorkerModelRequest,
+        native_worker_recipe::{WorkerRecipePlan, WorkerRecipeSelection},
         voice_set::VoiceRequirements,
     },
     character::CharacterId,
@@ -155,8 +156,8 @@ impl Package {
                             ready: ready.worker_ready,
                             rvc_available,
                             rvc_required: r.service == AiService::Tts && required,
-                            rvc_enabled: rvc_available
-                                && (required || plan.tts_rvc_revisions.contains(&r.revision)),
+                            rvc_enabled: r.service == AiService::Tts
+                                && plan.tts_rvc_revisions.contains(&r.revision),
                         }
                     })
                     .collect();
@@ -235,6 +236,7 @@ impl Package {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Pending {
     Inspect,
+    RecipeReview,
     Install,
     Review,
     Weights,
@@ -270,6 +272,11 @@ pub struct Hub {
     pub gpu: Option<String>,
     pub pending: Option<Pending>,
     pub confirmation: Option<Confirm>,
+    pub recipe_selection: Option<WorkerRecipeSelection>,
+    pub recipe_plan: Option<Box<WorkerRecipePlan>>,
+    pub recipe_model_combo: rune_kit::ComboboxState,
+    pub recipe_backend_combo: rune_kit::ComboboxState,
+    pub recipe_gpu_combo: rune_kit::ComboboxState,
     pub error: Option<String>,
     pub notice: Option<neuromita::localization::LocalizedText>,
     pub show_files: bool,
@@ -300,6 +307,11 @@ impl Hub {
             gpu: None,
             pending: None,
             confirmation: None,
+            recipe_selection: None,
+            recipe_plan: None,
+            recipe_model_combo: Default::default(),
+            recipe_backend_combo: Default::default(),
+            recipe_gpu_combo: Default::default(),
             error: None,
             notice: None,
             show_files: false,
@@ -605,6 +617,12 @@ impl Hub {
                             None
                         }
                     }
+                    WorkerBrowserUpdate::RecipePlan(plan) => {
+                        if matches!(self.confirmation, Some(Confirm::Package(_))) && self.recipe_selection.as_ref() == Some(&plan.selection) {
+                            self.recipe_plan = Some(plan);
+                        }
+                        None
+                    }
                     WorkerBrowserUpdate::WeightsPlan(plan, request) => {
                         self.review = Some((*request, plan.size_bytes()));
                         None
@@ -691,18 +709,59 @@ impl State {
             );
         }
     }
+    pub fn hub_review_recipe(&mut self) {
+        self.hub.recipe_plan = None;
+        if let Some(selection) = self.hub.recipe_selection.clone() {
+            self.hub_browse(Pending::RecipeReview, WorkerBrowserCommand::PreviewRecipe(selection));
+        }
+    }
+    pub fn hub_open_recipe(&mut self, key: Key) {
+        if self.hub.locked() { return; }
+        let Some(package) = self.hub.packages.iter().find(|p| p.key == key) else {
+            self.hub.error = Some("Package metadata unavailable; refresh AI Hub".into());
+            return;
+        };
+        let Some(backend) = package.preferred_backend.filter(|id| package.backends.iter().any(|b| b.id == *id && b.available)).or_else(|| package.backends.iter().find(|b| b.available).map(|b| b.id)) else {
+            self.hub.error = Some("No compatible backend for this package".into());
+            return;
+        };
+        let model_id = if self.hub.selected.as_ref() == Some(&key) { self.hub.model.clone() } else { package.preferred_model.clone() };
+        let model_id = model_id.filter(|id| package.models.iter().any(|m| &m.id == id && m.artifacts.iter().all(|(_, required)| !required)));
+        self.hub.recipe_selection = Some(WorkerRecipeSelection { package_id: key.package_id.clone(), archive_sha256: key.archive_sha256.clone(), model_id, backend, gpu_luid: None, include_rvc: key.package_id == "silero-tts" });
+        self.hub.confirmation = Some(Confirm::Package(key));
+        self.hub_review_recipe();
+    }
+    pub fn hub_cancel_confirmation(&mut self) {
+        self.hub.confirmation = None;
+        self.hub.recipe_selection = None;
+        self.hub.recipe_plan = None;
+        self.hub.recipe_model_combo.close();
+        self.hub.recipe_backend_combo.close();
+        self.hub.recipe_gpu_combo.close();
+    }
     pub fn hub_confirm(&mut self) {
         let Some(confirm) = self.hub.confirmation.take() else {
             return;
         };
         match confirm {
-            Confirm::Package(key) => self.hub_browse(
-                Pending::Install,
-                WorkerBrowserCommand::InstallRecipe {
-                    id: key.package_id,
-                    digest: key.archive_sha256,
-                },
-            ),
+            Confirm::Package(key) => {
+                let Some(plan) = self.hub.recipe_plan.take() else {
+                    self.hub.confirmation = Some(Confirm::Package(key));
+                    return;
+                };
+                if self.hub.recipe_selection.as_ref() != Some(&plan.selection) || self.hub.busy() {
+                    self.hub.confirmation = Some(Confirm::Package(key));
+                    return;
+                }
+                match plan.revision() {
+                    Ok(revision) => {
+                        let license_accepted = plan.requires_license();
+                        self.hub_cancel_confirmation();
+                        self.hub_browse(Pending::Install, WorkerBrowserCommand::ConfirmRecipe { selection: plan.selection, revision, license_accepted });
+                    }
+                    Err(error) => self.hub.error = Some(error),
+                }
+            }
             Confirm::Runtime(dep) => {
                 self.hub_browse(Pending::Runtime, WorkerBrowserCommand::InstallRuntime(dep))
             }
@@ -883,7 +942,7 @@ mod tests {
         assert_eq!(hub.model.as_deref(), Some("v5_ru"));
         assert!(!hub.backend().unwrap().gpu);
         assert!(hub.gpu.is_none());
-        assert!(hub.model().unwrap().receipts[0].rvc_required);
+        assert!(!hub.model().unwrap().receipts[0].rvc_required);
     }
     #[test]
     fn backend_switch_clears_gpu_and_preserves_dirty_model_selection() {

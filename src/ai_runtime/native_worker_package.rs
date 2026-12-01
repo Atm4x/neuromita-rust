@@ -474,7 +474,7 @@ pub struct WorkerPackagePlan {
     pub tensorrt: Option<super::native_worker_runtime::TensorRtRuntime>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum WorkerBackendDependency {
     CudaRuntime,
     TensorRtRtx,
@@ -567,16 +567,28 @@ impl WorkerPackagePlan {
         &self,
         backend: &WorkerBackend,
     ) -> Option<WorkerBackendDependency> {
-        if backend.backend == NativeBackend::Trt && self.tensorrt.is_none() {
-            return Some(WorkerBackendDependency::TensorRtRtx);
+        self.backend_dependencies(backend)
+            .into_iter()
+            .find_map(|(dependency, ready)| (!ready).then_some(dependency))
+    }
+
+    pub fn backend_dependencies(
+        &self,
+        backend: &WorkerBackend,
+    ) -> Vec<(WorkerBackendDependency, bool)> {
+        let mut dependencies = Vec::new();
+        if backend.backend == NativeBackend::Trt {
+            dependencies.push((WorkerBackendDependency::TensorRtRtx, self.tensorrt.is_some()));
         }
-        let cuda_available = if backend.backend == NativeBackend::Cuda {
-            self.cuda_ready
-        } else {
-            self.nvrtc_ready
-        };
-        (backend.needs_cuda_runtime && !cuda_available)
-            .then_some(WorkerBackendDependency::CudaRuntime)
+        if backend.needs_cuda_runtime {
+            let ready = if backend.backend == NativeBackend::Cuda {
+                self.cuda_ready
+            } else {
+                self.nvrtc_ready
+            };
+            dependencies.push((WorkerBackendDependency::CudaRuntime, ready));
+        }
+        dependencies
     }
 
     pub(super) fn execution_facts(&self, choice: Option<&SavedWorkerExecution>) -> (bool, bool) {
@@ -639,11 +651,7 @@ impl WorkerPackagePlan {
         .flatten();
         let (execution_configured, saved_dependencies_ready) = self.execution_facts(configured);
         let execution_suggested = suggested.is_some();
-        let rvc_required = service == Some(super::AiService::Tts)
-            && super::voice_set::VoiceRequirements::for_package(&self.package.package_id, false)
-                .is_some_and(|requirements| requirements.rvc);
-        let dependencies_ready = (saved_dependencies_ready || execution_suggested)
-            && (!rvc_required || self.rvc_available);
+        let dependencies_ready = saved_dependencies_ready || execution_suggested;
         let available = purpose.is_some();
         let package_installed = self.package_verified;
         let supported = Self::supports_selection(service);
@@ -670,9 +678,6 @@ impl WorkerPackagePlan {
         }
         if !saved_dependencies_ready && !execution_suggested {
             diagnostics.push("Selected backend dependencies are unavailable".into());
-        }
-        if rvc_required && !self.rvc_available {
-            diagnostics.push("Install the RVC v2 engine and its shared weights".into());
         }
         if !supported {
             diagnostics.push("No selectable production service adapter".into());
@@ -703,6 +708,31 @@ impl WorkerPackagePlan {
             worker_ready,
             diagnostics,
         }
+    }
+
+    pub(super) fn execution_preference(
+        &self,
+        backend: NativeBackend,
+        gpu_luid: Option<&str>,
+    ) -> Result<WorkerExecutionPreference, String> {
+        let backend_plan = self.backends.iter().find(|item| item.backend == backend)
+            .ok_or("Worker backend is not listed in the approved package")?;
+        if !backend_plan.uses_gpu() && gpu_luid.is_some() {
+            return Err("CPU execution does not accept a GPU selection".into());
+        }
+        let gpu = gpu_luid.map(|luid| {
+            let mut matches = backend_plan.adapters.iter().filter(|adapter| adapter.luid == luid);
+            let adapter = matches.next().ok_or("Selected GPU is unavailable for this backend")?;
+            if matches.next().is_some() || !adapter.selectable() {
+                return Err("Worker cannot select this physical GPU on the chosen backend");
+            }
+            adapter.identity.ok_or("Selected GPU has no persistent physical identifier")
+        }).transpose()?;
+        let preference = WorkerExecutionPreference { backend, gpu };
+        if !self.host_supported || !self.resolve_execution(preference).available {
+            return Err("Worker execution is unavailable on this host".into());
+        }
+        Ok(preference)
     }
 
     pub(super) fn resolve_execution(
@@ -818,7 +848,7 @@ impl WorkerPackage {
         Ok(())
     }
 
-    fn installed_dir(&self, root: &Path) -> PathBuf {
+    pub(super) fn installed_dir(&self, root: &Path) -> PathBuf {
         root.join(&self.package_id).join(&self.archive.sha256)
     }
 
@@ -1464,6 +1494,15 @@ impl PackageMetadata {
         if self.origin != WorkerMetadataOrigin::VerifiedArchive {
             return Err(NativeHttpsError::Invalid("worker archive not verified"));
         }
+        self.preview_model(root, package, request)
+    }
+
+    pub(super) fn preview_model(
+        &self,
+        root: &Path,
+        package: &WorkerPackage,
+        request: &WorkerModelRequest,
+    ) -> Result<IndexedWorkerModel, NativeHttpsError> {
         project_model(
             root,
             package,
@@ -1982,7 +2021,7 @@ mod tests {
     }
 
     #[test]
-    fn silero_defaults_to_russian_and_requires_installed_rvc() {
+    fn silero_defaults_to_russian_and_is_selectable_without_rvc() {
         use crate::ai_runtime::AiService;
         let mut plan = synthetic_plan("silero-tts", "v5_ru", NativeBackend::Flex, "tts");
         let mut english = plan.models[0].clone();
@@ -1991,7 +2030,7 @@ mod tests {
         assert_eq!(plan.default_download_model().unwrap().model_id, "v5_ru");
         plan.service_installations
             .push(receipt("v5_ru", &"a".repeat(64), AiService::Tts, true));
-        assert!(!plan.readiness(&plan.models[1]).selectable);
+        assert!(plan.readiness(&plan.models[1]).selectable);
         plan.rvc_available = true;
         assert!(plan.readiness(&plan.models[1]).selectable);
         assert!(!plan.backends[0].uses_gpu());

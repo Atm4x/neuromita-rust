@@ -242,10 +242,7 @@ async fn all_four_tts_route_through_one_rvc_session_and_release_on_disable() {
         let revision = receipt(&receipts, family, "fixture", "tts").await;
         let model = SpeechModelReference::rust("fixture", &revision);
         assert!(native.validate_tts_conversion(&model, true).is_ok());
-        assert_eq!(
-            native.validate_tts_conversion(&model, false).is_ok(),
-            family != "silero-tts"
-        );
+        assert!(native.validate_tts_conversion(&model, false).is_ok());
         owner
             .edit_checked::<SpeechSettings>(|speech| {
                 speech.select_model(AiService::Tts, Some(model.clone()))?;
@@ -283,19 +280,26 @@ async fn all_four_tts_route_through_one_rvc_session_and_release_on_disable() {
             i16::from_le_bytes(converted.bytes[44..46].try_into().unwrap()),
             111
         );
-        if family != "silero-tts" {
-            owner
-                .edit_checked::<SpeechSettings>(|speech| speech.set_rvc_enabled(&model, false))
-                .unwrap();
-            let direct = speak(CharacterId::Crazy).await.unwrap();
-            assert_eq!(
-                u32::from_le_bytes(direct.bytes[24..28].try_into().unwrap()),
-                source_rate
-            );
-            owner
-                .edit_checked::<SpeechSettings>(|speech| speech.set_rvc_enabled(&model, true))
-                .unwrap();
-        }
+        let selected_set = owner.snapshot_all().unwrap().values.speech.voice_set.clone();
+        owner
+            .edit_checked::<SpeechSettings>(|speech| {
+                if family == "silero-tts" {
+                    speech.voice_set = None;
+                }
+                speech.set_rvc_enabled(&model, false)
+            })
+            .unwrap();
+        let direct = speak(CharacterId::Crazy).await.unwrap();
+        assert_eq!(
+            u32::from_le_bytes(direct.bytes[24..28].try_into().unwrap()),
+            source_rate
+        );
+        owner
+            .edit_checked::<SpeechSettings>(|speech| {
+                speech.voice_set = selected_set;
+                speech.set_rvc_enabled(&model, true)
+            })
+            .unwrap();
         if family != "omnivoice" {
             native
                 .state
