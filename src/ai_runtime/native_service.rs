@@ -938,7 +938,9 @@ impl AiHubNativeService {
         &self,
     ) -> Result<super::native_worker_package::IndexedCatalog, String> {
         let observed = self.observe_catalog().await?;
+        let published = self.worker_index.read().map_err(|_| "Worker index lock poisoned")?.clone()?;
         let mut catalog = super::native_worker_package::IndexedCatalog {
+            published,
             cuda_ready: observed.cuda_ready,
             tensorrt_ready: observed.tensorrt.is_some(),
             ..Default::default()
@@ -1380,18 +1382,23 @@ impl AiHubNativeService {
         selection: WorkerRecipeSelection,
         revision: &str,
         license_accepted: bool,
+        cancel: &CancellationToken,
     ) -> Result<bool, String> {
         use super::native_worker_package::WorkerBackendDependency;
+        Self::check_recipe_cancel(cancel)?;
         let plan = self.preview_worker_recipe(selection).await?;
+        Self::check_recipe_cancel(cancel)?;
         if plan.revision()? != revision {
             return Err("Installation plan changed; review it again".into());
         }
+        if plan.selection.model_ids.is_empty() { return Err("Select at least one model; the verified worker package can be retained without installing resources".into()); }
         if plan.pending_rvc.is_some() { return Err("Discover RVC dependencies and confirm the complete plan first".into()); }
         if plan.requires_license() && !license_accepted {
             return Err("Confirm the NVIDIA license before installing TensorRT-RTX".into());
         }
         let mut reused = true;
         for runtime in &plan.runtimes {
+            Self::check_recipe_cancel(cancel)?;
             if runtime.installed {
                 continue;
             }
@@ -1405,15 +1412,17 @@ impl AiHubNativeService {
                         .await?
                 }
             };
-            self.wait_recipe_download(id, updates).await?;
+            self.wait_recipe_download(id, updates, cancel).await?;
             reused = false;
         }
         for entry in &plan.entries {
+            Self::check_recipe_cancel(cancel)?;
             let package = &entry.package;
             if !entry.installed {
-                reused &= self.install_worker_package(&package.package_id, &package.archive.sha256, Some(entry.execution.backend)).await?;
+                reused &= self.install_worker_package_cancellable(&package.package_id, &package.archive.sha256, Some(entry.execution.backend), cancel).await?;
             }
             for model in &entry.models {
+                Self::check_recipe_cancel(cancel)?;
                 let request = WorkerModelRequest {
                     package_id: package.package_id.clone(),
                     archive_sha256: package.archive.sha256.clone(),
@@ -1425,14 +1434,16 @@ impl AiHubNativeService {
                 if actual.digest().map_err(|error| error.to_string())? != model.revision {
                     return Err("Verified archive model plan changed; review it again".into());
                 }
+                Self::check_recipe_cancel(cancel)?;
                 if !model.installed {
                     let updates = self.observe_download();
                     let id = self.start_worker_weights(&request).await?;
-                    self.wait_recipe_download(id, updates).await?;
+                    self.wait_recipe_download(id, updates, cancel).await?;
                     reused = false;
                 }
             }
         }
+        Self::check_recipe_cancel(cancel)?;
         if let Some(settings) = &self.settings {
             let expected = plan
                 .settings_revision
@@ -1455,15 +1466,25 @@ impl AiHubNativeService {
         Ok(reused)
     }
 
+    fn check_recipe_cancel(cancel: &CancellationToken) -> Result<(), String> {
+        if cancel.is_cancelled() { Err("Installation cancelled".into()) } else { Ok(()) }
+    }
+
     async fn wait_recipe_download(
         &self,
         id: Uuid,
         mut updates: watch::Receiver<NativeDownloadStatus>,
+        cancel: &CancellationToken,
     ) -> Result<(), String> {
+        let mut cancellation_sent = false;
         loop {
+            if cancel.is_cancelled() && !cancellation_sent {
+                self.cancel_download_if(Some(id)).await;
+                cancellation_sent = true;
+            }
             if let Some(status) = self.download_operation(id).await {
                 match status.succeeded {
-                    Some(true) => return Ok(()),
+                    Some(true) => return Self::check_recipe_cancel(cancel),
                     Some(false) => {
                         return Err(format!(
                             "Installation failed: {}",
@@ -1474,6 +1495,7 @@ impl AiHubNativeService {
                 }
             }
             tokio::select! {
+                _ = cancel.cancelled(), if !cancellation_sent => {},
                 _ = self.stop.cancelled() => return Err("Application is shutting down".into()),
                 changed = updates.changed() => changed.map_err(|error| error.to_string())?,
             }
@@ -1481,12 +1503,14 @@ impl AiHubNativeService {
     }
 
     pub async fn discover_recipe_rvc(
-        self: &Arc<Self>, selection: WorkerRecipeSelection, revision: &str,
+        self: &Arc<Self>, selection: WorkerRecipeSelection, revision: &str, cancel: &CancellationToken,
     ) -> Result<WorkerRecipePlan, String> {
+        Self::check_recipe_cancel(cancel)?;
         let plan = self.preview_worker_recipe(selection).await?;
+        Self::check_recipe_cancel(cancel)?;
         if plan.revision()? != revision { return Err("Installation plan changed; review it again".into()); }
         let package = plan.pending_rvc.ok_or("RVC discovery is not required")?;
-        self.run_worker_package_transfer(package, None, true).await?;
+        self.run_worker_package_transfer(package, None, true, cancel).await?;
         self.preview_worker_recipe(plan.selection).await
     }
 
@@ -1499,18 +1523,27 @@ impl AiHubNativeService {
     pub async fn install_worker_package(
         self: &Arc<Self>, package_id: &str, archive_sha256: &str, backend: Option<NativeBackend>,
     ) -> Result<bool, String> {
+        self.install_worker_package_cancellable(package_id, archive_sha256, backend, &CancellationToken::new()).await
+    }
+
+    pub async fn install_worker_package_cancellable(
+        self: &Arc<Self>, package_id: &str, archive_sha256: &str, backend: Option<NativeBackend>, cancel: &CancellationToken,
+    ) -> Result<bool, String> {
+        Self::check_recipe_cancel(cancel)?;
         let package = self.resolve_worker_package(package_id, archive_sha256).await?;
-        self.run_worker_package_transfer(package, backend, false).await
+        self.run_worker_package_transfer(package, backend, false, cancel).await
     }
 
     async fn run_worker_package_transfer(
-        self: &Arc<Self>, package: WorkerPackage, backend: Option<NativeBackend>, discovery: bool,
+        self: &Arc<Self>, package: WorkerPackage, backend: Option<NativeBackend>, discovery: bool, cancel: &CancellationToken,
     ) -> Result<bool, String> {
+        Self::check_recipe_cancel(cancel)?;
         let root = self.worker_package_root();
         ensure_storage(&root)?;
         let updates = self.observe_download();
         let id = {
             let mut state = self.state.lock().await;
+            Self::check_recipe_cancel(cancel)?;
             if self.stop.is_cancelled() || state.download.is_some() {
                 return Err("Native download is busy or the application is shutting down".into());
             }
@@ -1534,7 +1567,7 @@ impl AiHubNativeService {
             });
             self.track_download(&mut state, permit, operation, receiver)
         };
-        self.wait_recipe_download(id, updates).await?;
+        self.wait_recipe_download(id, updates, cancel).await?;
         Ok(self.download_operation(id).await.and_then(|status| status.reused).unwrap_or(false))
     }
 
@@ -3234,8 +3267,12 @@ impl AiHubNativeService {
     }
 
     pub async fn cancel_download(&self) -> bool {
+        self.cancel_download_if(None).await
+    }
+
+    async fn cancel_download_if(&self, id: Option<Uuid>) -> bool {
         let state = self.state.lock().await;
-        if let Some(operation) = state.download.as_ref() {
+        if let Some(operation) = state.download.as_ref().filter(|operation| id.is_none_or(|id| operation.id() == id)) {
             if let Some(permit) = state.installation.as_ref() {
                 self.installation.cancel(permit.operation());
             }
@@ -3354,6 +3391,21 @@ mod rvc_tests;
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn cancelled_recipe_cannot_create_storage_or_start_another_component() {
+        use super::*;
+        let root = std::env::temp_dir().join(format!("cancelled-recipe-{}", Uuid::new_v4()));
+        let owner = AiHubNativeService::new(root.clone());
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let selection = WorkerRecipeSelection { package_id: "silero-tts".into(), archive_sha256: "a".repeat(64), model_ids: vec!["v5_ru".into()], include_rvc: true };
+        assert_eq!(owner.install_worker_package_cancellable(&selection.package_id, &selection.archive_sha256, None, &cancel).await.unwrap_err(), "Installation cancelled");
+        assert_eq!(owner.discover_recipe_rvc(selection.clone(), "stale", &cancel).await.unwrap_err(), "Installation cancelled");
+        assert_eq!(owner.install_reviewed_worker_recipe(selection, "stale", false, &cancel).await.unwrap_err(), "Installation cancelled");
+        assert!(!root.exists());
+        assert!(owner.download_snapshot().operation_id.is_none());
+    }
+
     #[tokio::test]
     async fn recipe_review_requires_installed_archive_and_catalog_is_worker_only() {
         use super::*;

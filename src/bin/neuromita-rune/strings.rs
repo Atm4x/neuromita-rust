@@ -2608,3 +2608,45 @@ pub fn hub_recipe_retry() -> LocalizedText {
 pub fn hub_voice_sets() -> LocalizedText { i18n("rune.hub.voice-sets", "Наборы голосов") }
 pub fn hub_voice_set_import() -> LocalizedText { i18n("rune.hub.voice-set-import", "Импорт TAR") }
 pub fn hub_voice_set_whole() -> LocalizedText { i18n("rune.hub.voice-set-whole", "Набор устанавливается целиком, независимо от TTS и RVC.") }
+
+pub fn hub_recipe_info() -> LocalizedText { i18n("rune.hub.recipe-info", "Информация") }
+
+pub fn hub_recipe_preparing_short() -> LocalizedText { i18n("rune.hub.recipe-preparing-short", "Подготовка") }
+
+pub fn hub_recipe_resources() -> LocalizedText { i18n("rune.hub.recipe-resources", "Доустановка ресурсов") }
+
+pub fn hub_recipe_discover_short() -> LocalizedText { i18n("rune.hub.recipe-discover-short", "Подготовка RVC") }
+
+pub fn hub_recipe_installing() -> LocalizedText { i18n("rune.hub.recipe-installing", "Установка") }
+
+pub fn hub_recipe_cancelling() -> LocalizedText { i18n("rune.hub.recipe-cancelling", "Отмена…") }
+
+pub fn hub_recipe_failed() -> LocalizedText { i18n("rune.hub.recipe-failed", "Ошибка установки") }
+
+pub fn hub_recipe_cancelled() -> LocalizedText { i18n("rune.hub.recipe-cancelled", "Отменено") }
+
+pub fn hub_recipe_selected() -> LocalizedText { i18n("rune.hub.recipe-selected", "Выбрано") }
+
+pub fn hub_recipe_add() -> LocalizedText { i18n("rune.hub.recipe-add", "Добавить") }
+
+pub fn hub_recipe_model_select_hint() -> LocalizedText { i18n("rune.hub.recipe-model-select-hint", "Выберите модели из списка. Повторный выбор снимает отметку.") }
+
+pub fn hub_recipe_info_hint() -> LocalizedText { i18n("rune.hub.recipe-info-hint", "Сначала загружается воркер. Доступные модели и точный план установки будут определены после проверки пакета.") }
+
+pub fn hub_recipe_resume_hint() -> LocalizedText { i18n("rune.hub.recipe-resume-hint", "Проверенные файлы сохраняются и могут быть использованы повторно.") }
+
+pub fn hub_recipe_background_hint() -> LocalizedText { i18n("rune.hub.recipe-background-hint", "Можно закрыть окно. Установка продолжится в фоне; отмена доступна на карточке.") }
+
+pub fn hub_recipe_close() -> LocalizedText { i18n("rune.hub.recipe-close", "Закрыть") }
+
+pub fn hub_recipe_later() -> LocalizedText { i18n("rune.hub.recipe-later", "Позже") }
+
+pub fn hub_recipe_install_selected() -> LocalizedText { i18n("rune.hub.recipe-install-selected", "Установить выбранное") }
+
+pub fn hub_recipe_new_release() -> LocalizedText { i18n("rune.hub.recipe-new-release", "Новый релиз") }
+
+pub fn hub_recipe_update() -> LocalizedText { i18n("rune.hub.recipe-update", "Обновить") }
+
+pub fn hub_recipe_rvc_optional() -> LocalizedText { i18n("rune.hub.recipe-rvc-optional", "Добавить RVC v2") }
+
+pub fn hub_recipe_manual() -> LocalizedText { i18n("rune.hub.recipe-manual", "Локальные файлы") }

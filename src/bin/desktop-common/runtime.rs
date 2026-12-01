@@ -216,6 +216,7 @@ pub enum Command {
         backend: String,
     },
     CancelNativePackageInstall,
+    CancelWorkerRecipe,
     RefreshHardware,
     SectionVisibility(neuromita::settings::SettingsArea, bool),
     HidePrivate(bool),
@@ -355,6 +356,7 @@ impl WorkerBrowserSelection {
         self,
         owner: NativeHubApi,
         action: WorkerBrowserCommand,
+        cancel: CancellationToken,
     ) -> Result<WorkerBrowserUpdate, String> {
         match action {
             WorkerBrowserCommand::Plan { id, digest } => owner
@@ -370,7 +372,8 @@ impl WorkerBrowserSelection {
                 .await
                 .map(|reused| WorkerBrowserUpdate::Installed { reused }),
             WorkerBrowserCommand::PrepareRecipe { id, digest } => {
-                owner.install_worker_package(&id, &digest, None).await?;
+                owner.prepare_worker_package(&id, &digest, &cancel).await?;
+                if cancel.is_cancelled() { return Err("Installation cancelled".into()); }
                 let package = owner.worker_package_plan(&id, &digest).await?;
                 let selection = neuromita::ai_runtime::native_worker_recipe::WorkerRecipeSelection {
                     model_ids: package.default_download_model().filter(|model| !package.uses_local_artifacts(model)).map(|model| vec![model.model_id.clone()]).unwrap_or_default(),
@@ -379,9 +382,9 @@ impl WorkerBrowserSelection {
                 let review = owner.preview_worker_recipe(selection.clone()).await.map(Box::new);
                 Ok(WorkerBrowserUpdate::RecipePrepared { package: Box::new(package), selection, review })
             }
-            WorkerBrowserCommand::DiscoverRecipeRvc { selection, revision } => owner.discover_recipe_rvc(selection, &revision).await.map(|plan| WorkerBrowserUpdate::RecipePlan(Box::new(plan))),
+            WorkerBrowserCommand::DiscoverRecipeRvc { selection, revision } => owner.discover_recipe_rvc(selection, &revision, &cancel).await.map(|plan| WorkerBrowserUpdate::RecipePlan(Box::new(plan))),
             WorkerBrowserCommand::PreviewRecipe(selection) => owner.preview_worker_recipe(selection).await.map(|plan| WorkerBrowserUpdate::RecipePlan(Box::new(plan))),
-            WorkerBrowserCommand::ConfirmRecipe { selection, revision, license_accepted } => owner.install_reviewed_worker_recipe(selection, &revision, license_accepted).await.map(|reused| WorkerBrowserUpdate::Installed { reused }),
+            WorkerBrowserCommand::ConfirmRecipe { selection, revision, license_accepted } => owner.install_reviewed_worker_recipe(selection, &revision, license_accepted, &cancel).await.map(|reused| WorkerBrowserUpdate::Installed { reused }),
             WorkerBrowserCommand::InstallRecipe { id, digest } => owner
                 .install_worker_recipe(&id, &digest)
                 .await
@@ -659,6 +662,12 @@ pub struct DesktopRuntime {
 }
 
 impl DesktopRuntime {
+    #[cfg(test)]
+    pub(crate) fn test_channel() -> (Self, mpsc::Receiver<Command>) {
+        let (commands, receive) = mpsc::channel(32);
+        (Self { commands, stop: CancellationToken::new(), thread: None }, receive)
+    }
+
     pub fn spawn(
         directory: PathBuf,
         model: Option<String>,
@@ -973,6 +982,7 @@ async fn observe(
     publish_native(native_owner, publish).await;
     publish_indexed_catalog(native_owner, publish).await;
     let mut worker_browser = tokio::task::JoinSet::new();
+    let mut worker_recipe_cancel: Option<CancellationToken> = None;
     let mut voice_set_tasks = tokio::task::JoinSet::new();
     let mut worker_selection = WorkerBrowserSelection::default();
     let mut refresh_views = true;
@@ -1447,7 +1457,9 @@ async fn observe(
                 },
                 Some(Command::BrowseWorkers(action)) => {
                     if worker_browser.is_empty() {
-                        worker_browser.spawn(worker_selection.clone().run(native_owner.clone(), action));
+                        let cancel = CancellationToken::new();
+                        worker_recipe_cancel = matches!(&action, WorkerBrowserCommand::PrepareRecipe { .. } | WorkerBrowserCommand::DiscoverRecipeRvc { .. } | WorkerBrowserCommand::ConfirmRecipe { .. }).then(|| cancel.clone());
+                        worker_browser.spawn(worker_selection.clone().run(native_owner.clone(), action, cancel));
                     } else {
                         publish(Update::WorkerBrowser(Err("Another AI Hub operation is already running".into())));
                     }
@@ -1516,6 +1528,10 @@ async fn observe(
                         None => Err("Неизвестный native backend".into()),
                     };
                     publish(Update::NativeInstallPlan(plan));
+                    refresh_views = false;
+                },
+                Some(Command::CancelWorkerRecipe) => {
+                    if let Some(cancel) = &worker_recipe_cancel { cancel.cancel(); }
                     refresh_views = false;
                 },
                 Some(Command::CancelNativePackageInstall) => {
@@ -1921,6 +1937,7 @@ async fn observe(
                 refresh_views = false;
             },
             Some(result) = worker_browser.join_next(), if !worker_browser.is_empty() => {
+                worker_recipe_cancel = None;
                 let result = result.map_err(|error| error.to_string()).and_then(|result| result);
                 match &result {
                     Ok(WorkerBrowserUpdate::WeightsPlan(_, request)) => worker_selection.reviewed = Some(request.clone()),

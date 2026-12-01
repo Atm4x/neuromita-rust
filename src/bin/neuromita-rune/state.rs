@@ -2131,6 +2131,110 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
     }
 
     #[test]
+    fn hub_installation_popup_projects_background_recipe_and_requires_review() {
+        use super::super::hub_state::{Confirm, Pending, RecipeStage};
+        use crate::desktop_common::runtime::{Command, WorkerBrowserCommand, WorkerBrowserUpdate};
+        use neuromita::ai_runtime::{native_model::NativeBackend, native_worker_package::WorkerPackage,
+            native_worker_recipe::{WorkerRecipeSelection, WorkerRecipePlan, WorkerRecipeEntry, WorkerRecipeModel}};
+        use neuromita::presentation::ai_hub_catalog::SpeechHubResourceState;
+        use neuromita::settings::WorkerExecutionPreference;
+        let mut state = State::fixture();
+        state.hub = super::super::hub_fixture::fixture();
+        state.preview = false;
+        let (owner, mut commands) = DesktopRuntime::test_channel();
+        state.runtime = Some(owner);
+        state.navigate(Page::AiHub);
+        let pos = state.hub.packages.iter().position(|p| p.key.package_id == "silero-tts").unwrap();
+        let mut package = state.hub.packages.remove(pos);
+        package.verified = false;
+        let key = package.key.clone();
+        let card = state.hub.cards.iter_mut().find(|c| c.key.as_ref() == Some(&key)).unwrap();
+        card.status = SpeechHubResourceState::Discovered;
+        let index: serde_json::Value = serde_json::from_slice(include_bytes!("../../../resources/native-workers/staged-release-index.json")).unwrap();
+        let packages: Vec<WorkerPackage> = serde_json::from_value(index["packages"].clone()).unwrap();
+        let mut descriptor = packages.iter().find(|p| p.package_id == "silero-tts").unwrap().clone();
+        descriptor.archive.sha256 = key.archive_sha256.clone();
+        package.version = descriptor.package_version.clone();
+        card.version = Some(descriptor.package_version.clone());
+        card.bytes = Some(descriptor.archive.size_bytes);
+        let selection = WorkerRecipeSelection { package_id: key.package_id.clone(), archive_sha256: key.archive_sha256.clone(), model_ids: vec!["v5_ru".into()], include_rvc: true };
+        let review = |selection: WorkerRecipeSelection| {
+            let models = selection.model_ids.iter().map(|id| WorkerRecipeModel { id: id.clone(), title: if id == "v5_ru" { "Silero v5 Russian".into() } else { "Silero v3 English".into() }, bytes: if id == "v5_ru" { 145_380_000 } else { 57_194_546 }, installed: false, destination: "fixture/weights".into(), revision: [0;32] }).collect();
+            Box::new(WorkerRecipePlan { entries: vec![WorkerRecipeEntry { package: descriptor.clone(), execution: WorkerExecutionPreference { backend: NativeBackend::Flex, gpu: None }, recommended: false, installed: true, destination: "fixture/worker".into(), models, archive_cached: false }], pending_rvc: selection.include_rvc.then(|| packages.iter().find(|p| p.package_id == "rvc-v2").unwrap().clone()), selection, runtimes: vec![], settings_revision: None, inventory_revision: 0 })
+        };
+        let mut rt = Runtime::new(state, super::super::view, (1440.0,900.0), Env::new(true,1.0));
+        rt.add_font(include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
+        rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+        let mut screenshots = Screenshots::new();
+        tap(&mut rt, "hub-open-silero-tts");
+        assert!(matches!(rt.state.hub.confirmation, Some(Confirm::Package(_))));
+        assert!(rt.state.hub.recipe.is_none());
+        assert!(commands.try_recv().is_err(), "information must not download anything");
+        screenshots.capture(&mut rt,"install-info");
+        tap(&mut rt, "hub-confirm-cancel");
+        tap(&mut rt, "hub-install-silero-tts");
+        assert!(rt.state.hub.confirmation.is_none(), "direct install stays in card");
+        assert!(matches!(commands.try_recv().unwrap(), Command::BrowseWorkers(WorkerBrowserCommand::PrepareRecipe {..})));
+        rt.update_if(|s,_| { s.hub.download = Some(("Получено 16 / 24 МиБ".into(),67,true)); true });
+        screenshots.capture(&mut rt,"install-card-preparing");
+        tap(&mut rt, "hub-install-silero-tts");
+        screenshots.capture(&mut rt,"install-preparing");
+        tap(&mut rt, "hub-confirm-cancel");
+        assert_eq!(rt.state.hub.recipe.as_ref().unwrap().stage, RecipeStage::Preparing);
+        assert!(commands.try_recv().is_err(), "closing the popup must not cancel the transfer");
+        // Explicit cancellation is separate, and leaves the worker in its verified inventory state.
+        tap(&mut rt, "hub-cancel-silero-tts");
+        assert!(matches!(commands.try_recv().unwrap(),Command::CancelWorkerRecipe));
+        assert_eq!(rt.state.hub.recipe.as_ref().unwrap().stage,RecipeStage::Cancelling);
+        rt.update_if(|s,_| { s.hub.download = None; s.hub.result(Err("fixture cancellation".into())); true });
+        assert_eq!(rt.state.hub.recipe.as_ref().unwrap().stage,RecipeStage::Cancelled);
+        assert_eq!(rt.state.hub.recipe.as_ref().unwrap().step,2);
+        tap(&mut rt,"hub-install-silero-tts");
+        screenshots.capture(&mut rt,"install-cancelled");
+        tap(&mut rt,"hub-confirm-accept");
+        assert!(matches!(commands.try_recv().unwrap(), Command::BrowseWorkers(WorkerBrowserCommand::PrepareRecipe {..})));
+        tap(&mut rt,"hub-confirm-cancel");
+        // Project a verified archive result while the modal is closed.
+        package.verified = true;
+        rt.update_if(|s,_| { s.hub.packages.push(package); s.hub.cards.iter_mut().find(|c|c.key.as_ref()==Some(&key)).unwrap().status=SpeechHubResourceState::PackageOnly; s.hub.pending=None; s.hub.download=None; s.hub.recipe.as_mut().unwrap().prepared(selection.clone(),Ok(review(selection.clone()))); true });
+        assert!(rt.state.hub.confirmation.is_none());
+        assert_eq!(rt.state.hub.recipe.as_ref().unwrap().stage, RecipeStage::Review);
+        assert!(commands.try_recv().is_err(), "model weights require confirmation");
+        screenshots.capture(&mut rt,"install-card-review");
+        tap(&mut rt,"hub-install-silero-tts");
+        screenshots.capture(&mut rt,"install-review");
+        tap(&mut rt,"hub-recipe-model-trigger");
+        screenshots.capture(&mut rt,"install-model-selector");
+        tap(&mut rt,"hub-recipe-models-option-v3_en");
+        let selected = match commands.try_recv().unwrap() { Command::BrowseWorkers(WorkerBrowserCommand::PreviewRecipe(selection)) => selection, _ => panic!("expected review") };
+        assert_eq!(selected.model_ids,vec!["v3_en","v5_ru"]);
+        rt.update_if(|s,_| { s.hub.result(Ok(WorkerBrowserUpdate::RecipePlan(review(selected.clone())))); true });
+        // RVC archive discovery is its own consent boundary, never installs weights implicitly.
+        tap(&mut rt,"hub-confirm-accept");
+        assert!(matches!(commands.try_recv().unwrap(),Command::BrowseWorkers(WorkerBrowserCommand::DiscoverRecipeRvc {..})));
+        tap(&mut rt,"hub-confirm-cancel");
+        rt.update_if(|s,_| { let mut plan=review(selected.clone()); plan.pending_rvc=None; s.hub.result(Ok(WorkerBrowserUpdate::RecipePlan(plan))); true });
+        assert_eq!(rt.state.hub.recipe.as_ref().unwrap().stage,RecipeStage::Review);
+        assert!(commands.try_recv().is_err());
+        tap(&mut rt,"hub-install-silero-tts");
+        tap(&mut rt,"hub-confirm-accept");
+        assert!(matches!(commands.try_recv().unwrap(),Command::BrowseWorkers(WorkerBrowserCommand::ConfirmRecipe {..})));
+        rt.update_if(|s,_| { s.hub.download=Some(("Загрузка весов Silero v5 Russian".into(),42,true)); true });
+        screenshots.capture(&mut rt,"install-resources");
+        tap(&mut rt,"hub-confirm-cancel");
+        screenshots.capture(&mut rt,"install-card-resources");
+        assert_eq!(rt.state.hub.pending,Some(Pending::RecipeInstall));
+        assert!(commands.try_recv().is_err());
+        // Completion is independent of modal visibility, and readiness comes from inventory.
+        rt.update_if(|s,_| { s.hub.download=None; s.hub.result(Ok(WorkerBrowserUpdate::Installed {reused:false})); s.hub.cards.iter_mut().find(|c|c.key.as_ref()==Some(&key)).unwrap().status=SpeechHubResourceState::PackageAndAssets; s.hub_show_recipe(key.clone()); true });
+        assert_eq!(rt.state.hub.recipe.as_ref().unwrap().stage,RecipeStage::Complete);
+        screenshots.capture(&mut rt,"install-complete");
+        tap(&mut rt,"hub-confirm-cancel");
+        screenshots.capture(&mut rt,"install-card-complete");
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
     fn asr_toolbar_uses_space_for_model_and_centers_icon_buttons() {
         let mut state = State::fixture();
         state.hub = super::super::hub_fixture::fixture();

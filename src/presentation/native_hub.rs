@@ -271,12 +271,12 @@ impl NativeHubApi {
         self.owner.preview_worker_recipe(selection).await
     }
 
-    pub async fn discover_recipe_rvc(&self, selection: crate::ai_runtime::native_worker_recipe::WorkerRecipeSelection, revision: &str) -> Result<crate::ai_runtime::native_worker_recipe::WorkerRecipePlan, String> {
-        self.owner.discover_recipe_rvc(selection, revision).await
+    pub async fn discover_recipe_rvc(&self, selection: crate::ai_runtime::native_worker_recipe::WorkerRecipeSelection, revision: &str, cancel: &tokio_util::sync::CancellationToken) -> Result<crate::ai_runtime::native_worker_recipe::WorkerRecipePlan, String> {
+        self.owner.discover_recipe_rvc(selection, revision, cancel).await
     }
 
-    pub async fn install_reviewed_worker_recipe(&self, selection: crate::ai_runtime::native_worker_recipe::WorkerRecipeSelection, revision: &str, license_accepted: bool) -> Result<bool, String> {
-        self.owner.install_reviewed_worker_recipe(selection, revision, license_accepted).await
+    pub async fn install_reviewed_worker_recipe(&self, selection: crate::ai_runtime::native_worker_recipe::WorkerRecipeSelection, revision: &str, license_accepted: bool, cancel: &tokio_util::sync::CancellationToken) -> Result<bool, String> {
+        self.owner.install_reviewed_worker_recipe(selection, revision, license_accepted, cancel).await
     }
 
     pub async fn install_worker_recipe(
@@ -308,6 +308,10 @@ impl NativeHubApi {
         self.owner
             .save_worker_execution(package_id, archive_sha256, model_id, backend, gpu_luid)
             .await
+    }
+
+    pub async fn prepare_worker_package(&self, package_id: &str, archive_sha256: &str, cancel: &tokio_util::sync::CancellationToken) -> Result<bool, String> {
+        self.owner.install_worker_package_cancellable(package_id, archive_sha256, None, cancel).await
     }
 
     pub async fn install_worker_package(
