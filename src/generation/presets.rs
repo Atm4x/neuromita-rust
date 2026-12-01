@@ -93,6 +93,24 @@ impl PresetTemplate {
         if id == "gemini" {
             return Ok(Self::for_provider(super::ProviderKind::Gemini));
         }
+        let opencode = match id {
+            "opencode_zen" => Some(OpenCodeZen),
+            "opencode_go" => Some(OpenCodeGo),
+            _ => None,
+        };
+        if let Some(protocol) = opencode {
+            let base = protocol.opencode_base().expect("OpenCode template");
+            return Ok(Self {
+                protocol: PresetProtocol::OpenAi(protocol),
+                endpoint: format!("{base}/openai/v1/chat/completions"),
+                credential: "OPENCODE_API_KEY".into(),
+                temperature: 0.7,
+                max_output_tokens: 3000,
+                timeout_ms: 60_000,
+                send_temperature: true,
+                send_max_output_tokens: true,
+            });
+        }
         let (protocol, endpoint, credential) = match id {
             "compatible" => (
                 Compatible,

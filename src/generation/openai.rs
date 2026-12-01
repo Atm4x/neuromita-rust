@@ -26,6 +26,8 @@ pub enum OpenAiProtocol {
     Ollama,
     Mistral,
     OpenRouter,
+    OpenCodeZen,
+    OpenCodeGo,
     Aiio,
     LmStudio,
     Responses,
@@ -69,6 +71,8 @@ impl OpenAiProtocol {
             Self::Compatible | Self::ProxyApi | Self::Groq | Self::Together | Self::Chutes | Self::KodikRouter | Self::Ollama => "openai_compatible_default",
             Self::Mistral => "mistral_default",
             Self::OpenRouter => "openrouter_default",
+            Self::OpenCodeZen => "opencode_zen_chat",
+            Self::OpenCodeGo => "opencode_go_chat",
             Self::Aiio => "aiio_default",
             Self::LmStudio => "lmstudio_default",
             Self::Responses => "openai_responses_default",
@@ -85,6 +89,8 @@ impl OpenAiProtocol {
             Self::Ollama => "ollama",
             Self::Mistral => "mistral",
             Self::OpenRouter => "openrouter",
+            Self::OpenCodeZen => "opencode_zen",
+            Self::OpenCodeGo => "opencode_go",
             Self::Aiio => "aiio",
             Self::LmStudio => "lmstudio",
             Self::Responses => "openai",
@@ -98,6 +104,18 @@ impl OpenAiProtocol {
         }
     }
 
+    pub(crate) fn opencode_base(self) -> Option<&'static str> {
+        match self {
+            Self::OpenCodeZen => Some("https://opencode.ai/inference"),
+            Self::OpenCodeGo => Some("https://opencode.ai/inference/go"),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn opencode_free_model(model: &str) -> bool {
+        model == "big-pickle" || model.ends_with("-free")
+    }
+
     pub fn options(self) -> OpenAiOptions {
         OpenAiOptions {
             parameters: None,
@@ -108,7 +126,7 @@ impl OpenAiProtocol {
             frequency_penalty: None,
             output: match self {
                 Self::Aiio => JsonOutput::Prompt,
-                Self::OpenRouter => JsonOutput::Object,
+                Self::OpenRouter | Self::OpenCodeZen | Self::OpenCodeGo => JsonOutput::Object,
                 _ => JsonOutput::Schema,
             },
             reasoning_enabled: None,
@@ -193,6 +211,19 @@ impl OpenAiTemplate {
                 .any(|c| c.is_whitespace() || c.is_control())
         {
             return Err(invalid("invalid model identifier"));
+        }
+        if let Some(base) = definition.protocol.opencode_base() {
+            if endpoint.as_str() != format!("{base}/openai/v1/chat/completions") {
+                return Err(invalid("OpenCode requires its official Chat Completions endpoint"));
+            }
+            if key.is_none() {
+                return Err(invalid("OpenCode requires a Console API key"));
+            }
+            if definition.protocol == OpenAiProtocol::OpenCodeZen
+                && OpenAiProtocol::opencode_free_model(&definition.model)
+            {
+                return Err(invalid("OpenCode free-tier chat is restricted to the OpenCode client"));
+            }
         }
         if definition.credential.is_some() != key.is_some()
             || key.is_some_and(|k| {
@@ -374,6 +405,12 @@ impl OpenAiProvider {
         if let Some(key) = &template.key {
             request = request.bearer_auth(key.as_ref());
         }
+        if config.protocol.opencode_base().is_some() {
+            request = request.header(reqwest::header::USER_AGENT, "NeuroMita/1.0");
+        }
+        if config.protocol == OpenAiProtocol::OpenCodeGo {
+            request = request.header("x-opencode-session", opencode_session(input.context.character_id));
+        }
         if config.protocol == OpenAiProtocol::OpenRouter {
             request = request
                 .header("HTTP-Referer", "https://github.com/Atm4x/NeuroMita")
@@ -466,6 +503,14 @@ impl GenerationProvider for OpenAiProvider {
 }
 struct NoopObserver;
 impl GenerationObserver for NoopObserver {}
+
+fn opencode_session(character: crate::identity::CharacterId) -> &'static str {
+    use crate::identity::CharacterId;
+    static SESSIONS: std::sync::OnceLock<[String; CharacterId::ALL.len()]> =
+        std::sync::OnceLock::new();
+    &SESSIONS.get_or_init(|| CharacterId::ALL.map(|_| format!("ses_{}", uuid::Uuid::new_v4())))
+        [character.index()]
+}
 
 fn role(role: PromptRole) -> &'static str {
     match role {
@@ -961,6 +1006,15 @@ fn decode(bytes: &[u8], protocol: OpenAiProtocol) -> Result<StructuredResponse, 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn opencode_go_sessions_are_stable_and_character_scoped() {
+        use crate::identity::CharacterId;
+        let crazy = super::opencode_session(CharacterId::Crazy);
+        assert!(crazy.starts_with("ses_"));
+        assert_eq!(crazy, super::opencode_session(CharacterId::Crazy));
+        assert_ne!(crazy, super::opencode_session(CharacterId::Kind));
+    }
+
     use super::*;
 
     #[test]

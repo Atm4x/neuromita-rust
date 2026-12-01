@@ -1,5 +1,5 @@
 //! Explicit, read-only provider catalog check. Does not generate a completion or persist a draft.
-use super::{PresetCatalogError, PresetProtocol, SecretKey};
+use super::{PresetCatalogError, PresetProtocol, SecretKey, openai::OpenAiProtocol};
 use reqwest::Url;
 use serde_json::Value;
 use std::{collections::BTreeMap, time::Duration};
@@ -40,6 +40,15 @@ pub fn model_catalog_url(protocol: PresetProtocol, endpoint: &str) -> Result<Url
         || url.query().is_some() || url.fragment().is_some() {
         return Err(invalid("endpoint requires HTTPS or loopback HTTP, without credentials/query/fragment"));
     }
+    if let PresetProtocol::OpenAi(provider) = protocol
+        && let Some(base) = provider.opencode_base()
+    {
+        if url.as_str() != format!("{base}/openai/v1/chat/completions") {
+            return Err(invalid("OpenCode requires its official Chat Completions endpoint"));
+        }
+        return Url::parse(&format!("{base}/v1/models"))
+            .map_err(|_| invalid("invalid OpenCode catalog URL"));
+    }
     let path = url.path().trim_end_matches('/');
     let path = match protocol {
         PresetProtocol::Gemini => format!("{path}/models"),
@@ -55,7 +64,8 @@ pub fn model_catalog_url(protocol: PresetProtocol, endpoint: &str) -> Result<Url
 
 async fn read_page(client: &reqwest::Client, url: Url, protocol: PresetProtocol, key: Option<&SecretKey>) -> Result<Value, String> {
     let mut request = client.get(url);
-    if let Some(key) = key.filter(|key| !key.expose().is_empty()) {
+    let public = matches!(protocol, PresetProtocol::OpenAi(p) if p.opencode_base().is_some());
+    if let Some(key) = key.filter(|key| !public && !key.expose().is_empty()) {
         if key.expose().chars().any(|c| c.is_control() || c.is_whitespace()) { return Err("Invalid API key".into()); }
         request = match protocol {
             PresetProtocol::Gemini => request.header("x-goog-api-key", key.expose()),
@@ -105,10 +115,17 @@ fn model_info(protocol: PresetProtocol, value: &Value, host: &str) -> Option<Pro
     let id = value.as_str().or_else(|| value.get(if gemini { "name" } else { "id" }).and_then(Value::as_str)).or_else(||value["name"].as_str())?.trim();
     let id = if gemini { id.strip_prefix("models/").unwrap_or(id) } else { id };
     if id.is_empty() || id.len() > 256 || id.chars().any(|c| c.is_whitespace() || c.is_control()) { return None; }
+    let opencode = matches!(protocol, PresetProtocol::OpenAi(p) if p.opencode_base().is_some());
+    if opencode && (value["type"].as_str().is_some_and(|kind| kind != "chat")
+        || matches!(protocol, PresetProtocol::OpenAi(OpenAiProtocol::OpenCodeZen))
+            && OpenAiProtocol::opencode_free_model(id))
+    {
+        return None;
+    }
     let top = &value["top_provider"];
     let name = short_text(&value[if gemini { "displayName" } else { "name" }]).unwrap_or_else(||id.to_owned());
-    let context_length = alias(value,top,&["inputTokenLimit","context_length","context_window","top_provider_context_length"]).and_then(integer);
-    let max_completion_tokens = alias(value,top,&["outputTokenLimit","max_completion_tokens","max_tokens"]).and_then(integer);
+    let context_length = alias(value,top,&["inputTokenLimit","context_length","context_window","top_provider_context_length"]).and_then(integer).or_else(|| opencode.then(|| integer(&value["limit"]["context"])).flatten());
+    let max_completion_tokens = alias(value,top,&["outputTokenLimit","max_completion_tokens","max_tokens"]).and_then(integer).or_else(|| opencode.then(|| integer(&value["limit"]["output"])).flatten());
     let prices = normalized_metrics(value,top,&["pricing"],&[
         ("prompt", &["prompt","input","input_price","input_cost","prompt_price","prompt_cost","input_token_price"]),
         ("completion", &["completion","output","output_price","output_cost","completion_price","completion_cost","output_token_price"]),
@@ -119,11 +136,27 @@ fn model_info(protocol: PresetProtocol, value: &Value, host: &str) -> Option<Pro
     ]);
     let host_is = |suffix: &str| host == suffix || host.strip_suffix(suffix).is_some_and(|prefix|prefix.ends_with('.'));
     let unit = if host_is("chutes.ai") { 1_000_000.0 } else { 1.0 };
-    let pricing: BTreeMap<_,_> = prices.iter().filter_map(|(k,v)|number(v).map(|n|n/unit).filter(|n|(*n*1_000_000.0).is_finite()).map(|n|(k.clone(),n))).collect();
+    let mut pricing: BTreeMap<_,_> = prices.iter().filter_map(|(k,v)|number(v).map(|n|n/unit).filter(|n|(*n*1_000_000.0).is_finite()).map(|n|(k.clone(),n))).collect();
+    if opencode {
+        for (metric, price) in [
+            ("prompt", &value["cost"]["text"]["input"]["price"]),
+            ("completion", &value["cost"]["text"]["output"]["price"]),
+            ("input_cache_read", &value["cost"]["text"]["input"]["cache"]["read"]),
+            ("input_cache_write", &value["cost"]["text"]["input"]["cache"]["write"]),
+        ] {
+            if let Some(price) = number(price) {
+                pricing.entry(metric.into()).or_insert(price / 1_000_000.0);
+            }
+        }
+    }
     let currency = alias(value,top,&["currency"]).and_then(short_text).map(|s|s.to_uppercase())
-        .or_else(|| (host_is("proxyapi.ru") || host_is("kodikrouter.ru")).then(||"RUB".into()));
+        .or_else(|| {
+            if opencode { Some("USD".into()) }
+            else { (host_is("proxyapi.ru") || host_is("kodikrouter.ru")).then(|| "RUB".into()) }
+        });
     let free = value["is_free"].as_bool().or_else(|| {
-        if matches!(protocol,PresetProtocol::OpenAi(super::openai::OpenAiProtocol::OpenRouter)) && id.ends_with(":free") { Some(true) }
+        if opencode && OpenAiProtocol::opencode_free_model(id) { Some(true) }
+        else if matches!(protocol,PresetProtocol::OpenAi(OpenAiProtocol::OpenRouter)) && id.ends_with(":free") { Some(true) }
         else if pricing.values().any(|v| *v > 0.0) { Some(false) }
         else if pricing.get("prompt") == Some(&0.0) && pricing.get("completion") == Some(&0.0) { Some(true) }
         else { None }
@@ -225,6 +258,41 @@ mod tests {
         let m=model_info(PresetProtocol::Gemini,&json!({"name":"models/gemini-2.5-pro","inputTokenLimit":8192,"outputTokenLimit":2048,"supportedGenerationMethods":["generateContent"]}),"example.invalid").unwrap();
         assert_eq!(m.id,"gemini-2.5-pro");assert_eq!(m.context_length,Some(8192));assert_eq!(m.max_completion_tokens,Some(2048));
         assert!(model_info(PresetProtocol::Gemini,&json!({"name":"models/embed","supportedGenerationMethods":["embedContent"]}),"example.invalid").is_none());
+    }
+
+    #[test]
+    fn opencode_catalog_is_public_and_filters_models_by_plan() {
+        let zen = PresetProtocol::OpenAi(OpenAiProtocol::OpenCodeZen);
+        let go = PresetProtocol::OpenAi(OpenAiProtocol::OpenCodeGo);
+        let root = "https://opencode.ai/inference";
+        let url = |protocol, path| model_catalog_url(protocol, &format!("{root}{path}"));
+        assert_eq!(
+            url(zen, "/openai/v1/chat/completions").unwrap().as_str(),
+            format!("{root}/v1/models")
+        );
+        assert_eq!(
+            url(go, "/go/openai/v1/chat/completions").unwrap().as_str(),
+            format!("{root}/go/v1/models")
+        );
+        assert!(url(go, "/openai/v1/chat/completions").is_err());
+
+        let page = serde_json::json!({"data":[
+            {"id":"text","type":"chat","limit":{"context":4096,"output":512},
+             "cost":{"text":{"input":{"price":2.5,"cache":{"read":0.1}},"output":{"price":4}}}},
+            {"id":"text-free","type":"chat"},
+            {"id":"decision","type":"decision"},
+            {"id":"embedding","type":"embedding"}
+        ]});
+        let mut models = BTreeMap::new();
+        parse_models(zen, &page, "opencode.ai", &mut models).unwrap();
+        assert_eq!(models.len(), 1);
+        let model = &models["text"];
+        assert_eq!(model.context_length, Some(4096));
+        assert_eq!(model.max_completion_tokens, Some(512));
+        assert_eq!(model.pricing["prompt"], 2.5 / 1_000_000.0);
+        assert_eq!(model.currency.as_deref(), Some("USD"));
+        parse_models(go, &page, "opencode.ai", &mut models).unwrap();
+        assert_eq!(models["text-free"].free, Some(true));
     }
 
     #[tokio::test]

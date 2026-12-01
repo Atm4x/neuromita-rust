@@ -361,6 +361,8 @@ impl PresetsPresenter {
                 "mixed",
                 "",
             ),
+            ("opencode_zen", "OpenCode Zen", "", "https://opencode.ai/docs/console/api/inference/", "paid", ""),
+            ("opencode_go", "OpenCode Go", "", "https://opencode.ai/docs/console/go/", "paid", "subscription"),
             ("aiio", "Ai.iO", "aiio", "", "paid", ""),
             ("proxyapi", "ProxyAPI", "proxyapi", "", "paid", "ru"),
             (
@@ -456,6 +458,8 @@ impl PresetsPresenter {
                     models_url: match id {
                         "mistral" => "https://docs.mistral.ai/getting-started/models/",
                         "openrouter" => "https://openrouter.ai/models",
+                        "opencode_zen" => "https://opencode.ai/docs/console/models/",
+                        "opencode_go" => "https://opencode.ai/docs/console/go/",
                         "gemini" => "https://ai.google.dev/gemini-api/docs/models/gemini",
                         "aiio" => "https://io.net/docs/guides/intelligence/exploring-ai-models",
                         "proxyapi" => "https://proxyapi.ru/docs/openai-models",
@@ -472,6 +476,7 @@ impl PresetsPresenter {
                     credentials_url: match id {
                         "mistral" => "https://console.mistral.ai/api-keys/",
                         "openrouter" => "https://openrouter.ai/keys",
+                        "opencode_zen" | "opencode_go" => "https://opencode.ai/console",
                         "gemini" => "https://aistudio.google.com/apikey",
                         "aiio" => "https://ai.io.net/ai/api-keys",
                         "proxyapi" => "https://console.proxyapi.ru/",
@@ -488,6 +493,7 @@ impl PresetsPresenter {
                     default_model: match id {
                         "mistral" => "mistral-large-2512",
                         "openrouter" => "nvidia/nemotron-3-super-120b-a12b:free",
+                        "opencode_zen" | "opencode_go" => "glm-5.3-flash",
                         "gemini" => "gemini-3.1-flash-lite",
                         "aiio" => "deepseek-ai/DeepSeek-V3.2",
                         "proxyapi" => "gemini/gemini-2.0-flash",
@@ -507,7 +513,7 @@ impl PresetsPresenter {
                 },
             )
             .collect();
-        const ORDER: &[&str] = &["compatible", "mistral", "openrouter", "gemini", "aiio", "proxyapi", "groq", "together", "chutes", "kodikrouter", "lmstudio", "ollama", "openai", "codex"];
+        const ORDER: &[&str] = &["compatible", "mistral", "openrouter", "gemini", "aiio", "proxyapi", "groq", "together", "chutes", "kodikrouter", "lmstudio", "ollama", "opencode_zen", "opencode_go", "openai", "codex"];
         providers.sort_by_key(|provider| ORDER.iter().position(|id| *id == provider.id).unwrap_or(ORDER.len()));
         providers
     }
@@ -720,7 +726,8 @@ impl PresetsPresenter {
 
     pub async fn check_connection(&self, id: PresetId, mut probe: crate::generation::preset_probe::PresetProbe) -> Result<Vec<crate::generation::preset_probe::ProbeModel>, String> {
         self.require(id).map_err(|e| e.to_string())?;
-        if probe.key.is_none() {
+        let public = matches!(probe.protocol, crate::generation::PresetProtocol::OpenAi(p) if p.opencode_base().is_some());
+        if !public && probe.key.is_none() {
             probe.key = self.catalog.editor_key(id).map_err(|e| e.to_string())?;
         }
         tokio::time::timeout(std::time::Duration::from_secs(30), crate::generation::preset_probe::check(probe)).await.map_err(|_| "Connection check timed out".to_owned())?
@@ -1002,6 +1009,8 @@ mod tests {
             ("lmstudio", "free", "local"),
             ("ollama", "free", "local"),
             ("kodikrouter", "paid", "ru"),
+            ("opencode_zen", "paid", ""),
+            ("opencode_go", "paid", "subscription"),
             ("openai", "paid", ""),
             ("codex", "paid", "subscription"),
         ] {
