@@ -16,6 +16,7 @@ mod options;
 mod pages;
 mod settings_kit;
 mod settings_state;
+mod sandbox_state;
 mod standard_state;
 mod state;
 mod strings;

@@ -114,6 +114,7 @@ pub struct State {
     pub selection: Option<ChatSelection>,
     pub conversation: Option<Box<ConversationSnapshot>>,
     pub draft: TextEdit,
+    pub(super) sandbox_ui: super::sandbox_state::SandboxUi,
     pub notice: Option<LocalizedText>,
     pub error: Option<String>,
     pub onboarding: StartupState,
@@ -149,7 +150,6 @@ pub enum UiUpdate {
     CharacterHistory(u64, neuromita::character::CharacterId, Result<Box<neuromita::presentation::ConversationHistoryPage>,String>),
     Mcp(neuromita::mcp::McpStatus),
     Chess(Result<Option<Box<neuromita::games::chess::ChessProjection>>,String>),
-    Capture(crate::desktop_common::capture::View),
     NativeUpdateChecked(Result<neuromita::updater::check::NativeUpdateResult,String>),
     NativeUpdateDownloaded(Result<neuromita::updater::check::NativeDownloadResult,String>),
     Dataset(Result<Option<Box<crate::desktop_common::runtime::DatasetView>>,String>),
@@ -181,6 +181,9 @@ pub enum UiUpdate {
     Conversation(ChatOrigin, Box<ConversationSnapshot>),
     Draft(SpeechDraftSnapshot),
     Sent(ChatOrigin, String),
+    FileAttached(ChatOrigin, String, String),
+    ConversationError(ChatOrigin, String),
+    Capture(crate::desktop_common::capture::View),
     ChatError(ChatOrigin, String),
     GuideSaved(u64, GuideChange),
     GuideError(u64, String),
@@ -190,7 +193,6 @@ impl UiUpdate {
         Some(match update {
             Update::Mcp(v) => Self::Mcp(v),
             Update::Chess(v) => Self::Chess(v),
-            Update::VideoCapture(v) => Self::Capture(v),
             Update::NativeUpdateChecked(v) => Self::NativeUpdateChecked(v),
             Update::NativeUpdateDownloaded(v) => Self::NativeUpdateDownloaded(v),
             Update::Dataset(v) => Self::Dataset(v),
@@ -239,7 +241,10 @@ impl UiUpdate {
             Update::Snapshot(o, v) => Self::Conversation(o, v),
             Update::SpeechDraft(v) => Self::Draft(v),
             Update::Sent(o, v) => Self::Sent(o, v),
-            Update::ChatError(o, e) | Update::ConversationError(o, e) => Self::ChatError(o, e),
+            Update::FileAttached(o, text, path) => Self::FileAttached(o, text, path),
+            Update::VideoCapture(v) => Self::Capture(v),
+            Update::ChatError(o, e) => Self::ChatError(o, e),
+            Update::ConversationError(o, e) => Self::ConversationError(o, e),
             Update::GuidePersisted { request_id, change } => Self::GuideSaved(request_id, change),
             Update::GuideFailed { request_id, error }
             | Update::GuideRejected { request_id, error } => Self::GuideError(request_id, error),
@@ -297,6 +302,7 @@ impl State {
             selection: None,
             conversation: None,
             draft: TextEdit::new(""),
+            sandbox_ui: Default::default(),
             notice: None,
             error: None,
             onboarding,
@@ -330,6 +336,7 @@ impl State {
                 model: options.model,
             });
         }
+        state.sandbox_ui.install_waker(handle.clone());
         state.handle = Some(handle);
         if state.preview {
             state.hub = super::hub_fixture::fixture();
@@ -566,12 +573,7 @@ impl State {
         self.origin() == Some(o)
     }
     pub fn send_draft(&mut self) {
-        if let Some(o) = self.origin() {
-            let text = self.draft.text.clone();
-            if !text.trim().is_empty() {
-                self.dispatch(Command::Send(o, text));
-            }
-        }
+        self.submit_message();
     }
     pub fn draft_changed(&mut self) {
         if let Some(o) = self.origin() {
@@ -589,6 +591,7 @@ impl State {
                 self.engine_ui.interrupted(&error);
                 self.api_ui.interrupted();
                 self.characters_ui.interrupted();
+                self.sandbox_ui.interrupted();
                 if !matches!(self.connection, Connection::Failed(_)) {
                     self.connection = Connection::Stopped;
                 }
@@ -598,6 +601,7 @@ impl State {
                 self.engine_ui.interrupted(&e);
                 self.api_ui.interrupted();
                 self.characters_ui.interrupted();
+                self.sandbox_ui.interrupted();
                 self.settings_ui.failed();
                 self.connection = Connection::Failed(e);
             }
@@ -654,7 +658,6 @@ impl State {
             }
             UiUpdate::Mcp(v)=>self.standard_ui.mcp_status=Some(v),
             UiUpdate::Chess(v)=>{let ui=&mut self.standard_ui.chess;ui.pending=false;ui.selected=None;match v{Ok(game)=>{ui.game=game;ui.error=None;},Err(e)=>ui.error=Some(e)}},
-            UiUpdate::Capture(v)=>self.standard_ui.capture=Some(v),
             UiUpdate::NativeUpdateChecked(v)=>{self.standard_ui.checking_update=false;self.standard_ui.update=Some(v);},
             UiUpdate::NativeUpdateDownloaded(v)=>{self.standard_ui.downloading_update=false;self.standard_ui.download=Some(v);},
             UiUpdate::Dataset(v)=>{self.standard_ui.dataset_busy=false;self.standard_ui.dataset=Some(v);},
@@ -745,6 +748,7 @@ impl State {
                 if self.selection == Some(v) {
                     return false;
                 }
+                self.sandbox_ui.selection_changed();
                 self.selection = Some(v);
                 self.conversation = None;
                 self.draft.replace_text("");
@@ -762,15 +766,28 @@ impl State {
                 self.draft.replace_text(v.draft);
             }
             UiUpdate::Sent(o, v) => {
-                if !self.accepts(o) || self.draft.text != v {
+                if !self.accepts(o) || !self.sandbox_ui.ack_sent(o, &v) {
                     return false;
                 }
-                self.draft.replace_text("");
+                if self.draft.text == v { self.draft.replace_text(""); }
+            }
+            UiUpdate::FileAttached(o, text, path) => {
+                if !self.accepts(o) || !self.sandbox_ui.ack_file(o, &text, &path) {
+                    return false;
+                }
+                if self.draft.text == text { self.draft.replace_text(""); }
+            }
+            UiUpdate::Capture(v) => {
+                let origin = self.origin();
+                self.sandbox_ui.observe_capture(v, origin);
             }
             UiUpdate::ChatError(o, e) => {
-                if !self.accepts(o) {
-                    return false;
-                }
+                if !self.accepts(o) { return false; }
+                self.sandbox_ui.message_failed(o);
+                self.error = Some(e);
+            }
+            UiUpdate::ConversationError(o, e) => {
+                if !self.accepts(o) { return false; }
                 self.error = Some(e);
             }
             UiUpdate::GuideSaved(id, change) => {

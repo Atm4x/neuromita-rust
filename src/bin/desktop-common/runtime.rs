@@ -1597,14 +1597,12 @@ async fn observe(
                         publish(Update::ChatError(origin, "Chat selection changed before attachment".into()));
                         continue;
                     }
-                    let result = administration.conversation.current_fence().and_then(|fence| {
-                        administration.conversation.attach_file(
-                            origin.character,
-                            text.clone(),
-                            std::path::Path::new(&source),
-                            fence,
-                        )
-                    }).map(|_| ());
+                    let result = administration.speech_chat.attach_file(
+                        ChatSelection { character: origin.character, revision: origin.selection_revision },
+                        &administration.conversation,
+                        text.clone(),
+                        std::path::Path::new(&source),
+                    ).await.map(|_| ());
                     match result {
                         Ok(()) => publish(Update::FileAttached(origin, text, source)),
                         Err(error) => publish(Update::ChatError(origin, error)),
@@ -1617,7 +1615,13 @@ async fn observe(
                         character.index() as i32,
                         selection_revision,
                     ) {
-                        if let Some(text) = media.action(origin, action) {
+                        if administration.selection.snapshot() != (ChatSelection { character: origin.character, revision: origin.selection_revision }) {
+                            publish(Update::ChatError(origin, "Chat selection changed before capture".into()));
+                            media.clear();
+                            publish(Update::VideoCapture(media.view()));
+                            continue;
+                        }
+                        if let Some(text) = media.action(origin, action, &administration.speech_chat).await {
                             publish(Update::Sent(origin, text));
                         } else {
                             refresh_views = false;

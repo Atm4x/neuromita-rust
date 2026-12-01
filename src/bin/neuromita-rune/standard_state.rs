@@ -1,6 +1,6 @@
 //! Drafts and operation states for the smaller native settings pages.
 use super::{settings_state::Edit, state::{Connection,State}};
-use crate::desktop_common::{capture, runtime::{Command,DatasetView}};
+use crate::desktop_common::runtime::{Command,DatasetView};
 use neuromita::{character::CharacterId, games::chess::{ChessDifficulty,ChessProjection,ChessResult}, presentation::{ChessAction,StandardSettingsEdit as Section}, settings::{AppSettings,HistoryGenerationMode,McpSettings}, updater::check::{NativeUpdateResult,NativeDownloadResult}};
 use rune::TextEdit;
 use std::collections::BTreeMap;
@@ -53,7 +53,7 @@ impl Default for ChessUi {fn default()->Self{Self{character:None,pending:false,g
 pub(super) struct StandardUi {
     pub numbers:BTreeMap<Number,TextEdit>, last:BTreeMap<Number,u32>,
     pub mcp:McpDraft, pub mcp_status:Option<neuromita::mcp::McpStatus>,
-    pub chess:ChessUi, pub capture:Option<capture::View>,
+    pub chess:ChessUi,
     pub checking_update:bool,pub downloading_update:bool,pub update:Option<Result<NativeUpdateResult,String>>,pub download:Option<Result<NativeDownloadResult,String>>,
     pub dataset_busy:bool,pub dataset:Option<Result<Option<Box<DatasetView>>,String>>,pub dataset_export:Option<Result<neuromita::finetune::ExportReport,String>>,
 }
@@ -64,7 +64,7 @@ impl StandardUi {
     }
     pub fn reload_numbers(&mut self,v:&AppSettings){self.last.clear();self.observe(v);}
     pub fn interrupted(&mut self,error:&str){
-        self.mcp_status=None;self.capture=None;
+        self.mcp_status=None;
         if self.chess.pending {self.chess.error=Some(error.into());} self.chess.pending=false;
         if self.checking_update {self.update=Some(Err(error.into()));}self.checking_update=false;
         if self.downloading_update {self.download=Some(Err(error.into()));}self.downloading_update=false;
@@ -97,7 +97,6 @@ impl State {
         if let Some(from)=ui.selected.clone(){let prefix=format!("{from}{square}");let promotion=ui.promotion.clone();if game.view.legal_uci.iter().any(|uci|uci==&prefix||uci==&format!("{prefix}{promotion}")){self.chess_action(ChessAction::Move{from,to:square,promotion});return;}}
         if game.view.legal_uci.iter().any(|uci|uci.starts_with(&square)){ui.selected=Some(square);}
     }
-    pub fn capture_action(&mut self,action:capture::Action){if !self.engine_live(){return;}if let Some(origin)=self.origin(){self.dispatch(Command::Capture(origin,action));}}
     pub fn refresh_dataset(&mut self){if self.engine_live()&&!self.standard_ui.dataset_busy&&self.dispatch(Command::RefreshDataset){self.standard_ui.dataset_busy=true;}}
     pub fn export_dataset(&mut self,format:neuromita::finetune::ExportFormat,path:std::path::PathBuf){if self.engine_live()&&!self.standard_ui.dataset_busy&&matches!(self.standard_ui.dataset,Some(Ok(Some(_))))&&self.dispatch(Command::ExportDataset(format,path)){self.standard_ui.dataset_busy=true;self.standard_ui.dataset_export=None;}}
     pub fn check_update(&mut self){if self.engine_live()&&!self.standard_ui.checking_update&&!self.standard_ui.downloading_update&&self.dispatch(Command::CheckNativeUpdate){self.standard_ui.checking_update=true;self.standard_ui.download=None;}}

@@ -179,6 +179,57 @@ impl SpeechChatPresenter {
             .await
     }
 
+    pub async fn attach_file(
+        &self,
+        expected: ChatSelection,
+        conversation: &super::ConversationPresenter,
+        text: String,
+        source: &std::path::Path,
+    ) -> Result<crate::identity::EventId, String> {
+        self.commit_attachment(expected, &text, || {
+            let fence = conversation.current_fence()?;
+            conversation.attach_file(expected.character, text.clone(), source, fence)
+        })
+        .await
+    }
+
+    pub async fn commit_capture(
+        &self,
+        expected: ChatSelection,
+        conversation: &super::ConversationPresenter,
+        preview: &super::CapturePreview,
+        text: String,
+    ) -> Result<crate::identity::EventId, String> {
+        self.commit_attachment(expected, &text, || {
+            conversation.commit_capture(preview, text.clone())
+        })
+        .await
+    }
+
+    async fn commit_attachment(
+        &self,
+        expected: ChatSelection,
+        text: &str,
+        commit: impl FnOnce() -> Result<crate::identity::EventId, String>,
+    ) -> Result<crate::identity::EventId, String> {
+        self.selection
+            .run_fenced(expected, || {
+                let event = commit()?;
+                let mut state = self.state.lock().expect("speech draft mutex poisoned");
+                if state
+                    .per_character
+                    .get(&expected.character)
+                    .is_some_and(|draft| draft == text)
+                {
+                    state.per_character.remove(&expected.character);
+                    state.revision = state.revision.saturating_add(1);
+                    self.publish_locked(&state, expected);
+                }
+                Ok(event)
+            })
+            .await
+    }
+
     /// Only locally submitted chat requests own a desktop playback job.
     /// A snapshot refresh, game reply or direct microphone session never enqueues one.
     pub fn play_admitted_reply(&self, expected: ChatSelection, handle: &RequestHandle) {
@@ -296,7 +347,9 @@ async fn run_chat_playback(
             _ = stop.cancelled() => return,
             job = jobs.recv() => job,
         };
-        let Some((expected, handle)) = job else { return };
+        let Some((expected, handle)) = job else {
+            return;
+        };
         let id = handle.id();
         let completed = while_selected(&mut selected, expected, &stop, async {
             match handle.wait().await {
@@ -310,7 +363,9 @@ async fn run_chat_playback(
                     )
                     .await;
                 }
-                Err(error) => tracing::warn!(request_id = %id, %error, "chat reply observation failed"),
+                Err(error) => {
+                    tracing::warn!(request_id = %id, %error, "chat reply observation failed")
+                }
             }
         })
         .await;
@@ -456,18 +511,27 @@ mod tests {
         let action = while_selected(&mut selected, initial, &stop, std::future::pending());
         let change = async {
             tokio::task::yield_now().await;
-            send.send_replace(ChatSelection { revision: 1, ..initial });
+            send.send_replace(ChatSelection {
+                revision: 1,
+                ..initial
+            });
         };
         let (completed, ()) = tokio::join!(action, change);
         assert!(!completed);
-        assert!(!while_selected(&mut selected, initial, &stop, async {
-            panic!("stale playback must not start");
-        }).await);
+        assert!(
+            !while_selected(&mut selected, initial, &stop, async {
+                panic!("stale playback must not start");
+            })
+            .await
+        );
         stop.cancel();
         let current = *selected.borrow();
-        assert!(!while_selected(&mut selected, current, &stop, async {
-            panic!("shutdown playback must not start");
-        }).await);
+        assert!(
+            !while_selected(&mut selected, current, &stop, async {
+                panic!("shutdown playback must not start");
+            })
+            .await
+        );
     }
 
     #[test]
