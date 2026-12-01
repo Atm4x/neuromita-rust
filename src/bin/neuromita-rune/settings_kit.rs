@@ -99,7 +99,9 @@ pub fn button_enabled(
     if title.is_empty() { b } else { b.child(label(title, 12.0, 650.0, ink).truncate()) }
 }
 pub fn switch(s: &State, key: &str, title: String, on: bool, edit: Edit, enabled: bool) -> El {
-    let enabled = enabled && !s.settings_locked();
+    switch_control(key,title,on,enabled && !s.settings_locked(),move |s: &mut State| s.edit_settings(edit.clone()))
+}
+pub fn switch_control(key: &str,title: String,on: bool,enabled: bool,action: impl Fn(&mut State)+'static) -> El {
     el().key(key)
         .role("switch")
         .label(title)
@@ -135,7 +137,7 @@ pub fn switch(s: &State, key: &str, title: String, on: bool, edit: Edit, enabled
                 .border(1.0, c(SETTINGS_SWITCH_KNOB_BORDER))
                 .motion(rune::Spring::new(0.14, 0.0)),
         )
-        .on_press(move |s: &mut State| s.edit_settings(edit.clone()))
+        .on_press(move |s: &mut State| if enabled { action(s) })
 }
 pub fn toggle_row(
     s: &State,

@@ -11,6 +11,7 @@ pub mod onboarding;
 pub mod releases;
 pub mod sandbox;
 pub mod settings;
+mod standard;
 use super::{
     state::{Page, State},
     theme::*,

@@ -351,6 +351,27 @@ impl InterfaceSettingsPresenter {
     }
 }
 
+/// Revision-checked edits of the native settings sections exposed by desktop forms.
+#[derive(Debug, Clone)]
+pub enum StandardSettingsEdit {
+    Capture(crate::settings::CaptureSettings),
+    History(crate::settings::HistoryGenerationSettings),
+    Tools(ToolSettings),
+    Memory(MemorySettings),
+    Mcp(crate::settings::McpSettings),
+}
+impl StandardSettingsEdit {
+    pub fn project(&self, values: &mut AppSettings) {
+        match self {
+            Self::Capture(v) => values.capture = v.clone(),
+            Self::History(v) => values.history_generation = *v,
+            Self::Tools(v) => values.tools = v.clone(),
+            Self::Memory(v) => values.memory = *v,
+            Self::Mcp(v) => values.mcp = v.clone(),
+        }
+    }
+}
+
 pub struct SettingsPresenter {
     owner: Arc<SettingsOwner>,
     knowledge_runtime: Option<Arc<crate::knowledge::runtime::KnowledgeRuntime>>,
@@ -558,6 +579,17 @@ impl SettingsPresenter {
     ) -> Self {
         self.knowledge_runtime = Some(runtime);
         self
+    }
+
+    pub async fn save_standard(&self, revision: u64, edit: StandardSettingsEdit) -> Result<(), SettingsError> {
+        match edit {
+            StandardSettingsEdit::Capture(v) => { self.owner.replace(revision, v)?; }
+            StandardSettingsEdit::History(v) => { self.owner.replace(revision, v)?; }
+            StandardSettingsEdit::Tools(v) => { self.owner.replace(revision, v)?; }
+            StandardSettingsEdit::Memory(v) => { self.owner.replace(revision, v)?; }
+            StandardSettingsEdit::Mcp(v) => { self.owner.replace(revision, v)?; }
+        }
+        self.owner.flush().await
     }
 
     pub fn set_mcp(&self, value: crate::settings::McpSettings) -> Result<(), SettingsError> {

@@ -63,7 +63,7 @@ pub use runtime::RuntimeStatePresenter;
 pub use settings::{
     AsrSettingsPresenter, BoundProperty, CharacterSettingsPresenter, CharactersSettingsPresenter,
     InterfaceSettingsPresenter, OnboardingSettingsPresenter, PresetSlot, PresetsSettingsPresenter,
-    PropertyObserver, SettingsPresenter, TtsSettingsPresenter, VoiceSettingsPresenter,
+    PropertyObserver, SettingsPresenter, StandardSettingsEdit, TtsSettingsPresenter, VoiceSettingsPresenter,
 };
 pub use speech::SpeechSessionPresenter;
 

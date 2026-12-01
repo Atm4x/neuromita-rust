@@ -109,6 +109,11 @@ pub enum Command {
     CheckPreset(u64, PresetId, neuromita::generation::preset_probe::PresetProbe),
     CancelPresetCheck,
     SaveMcp(neuromita::settings::McpSettings),
+    SaveStandard(u64, neuromita::presentation::StandardSettingsEdit),
+    CheckNativeUpdate,
+    DownloadNativeUpdate,
+    RefreshDataset,
+    ExportDataset(neuromita::finetune::ExportFormat, PathBuf),
     SelectSpeechModel(
         neuromita::ai_runtime::AiService,
         neuromita::settings::SpeechModelReference,
@@ -479,7 +484,18 @@ pub enum VoiceSetUpdate {
     Requested,
 }
 
+pub struct DatasetView {
+    pub enabled: bool,
+    pub directory: PathBuf,
+    pub stats: neuromita::finetune::Stats,
+    pub delivery: neuromita::finetune::DeliveryStatus,
+}
+
 pub enum Update {
+    NativeUpdateChecked(Result<neuromita::updater::check::NativeUpdateResult, String>),
+    NativeUpdateDownloaded(Result<neuromita::updater::check::NativeDownloadResult, String>),
+    Dataset(Result<Option<Box<DatasetView>>, String>),
+    DatasetExported(Result<neuromita::finetune::ExportReport, String>),
     Mcp(neuromita::mcp::McpStatus),
     McpConfiguration(neuromita::settings::McpSettings),
     RuntimeStatus(RuntimeSnapshot),
@@ -690,7 +706,7 @@ async fn run(
     publish(Update::CharacterCatalog(
         app.presenter().characters.catalog(),
     ));
-    if let Err(error) = observe(&app, &mut receive, &stop, &publish).await {
+    if let Err(error) = observe(&app, &directory, &mut receive, &stop, &publish).await {
         publish(Update::Error(error));
     }
     if let Err(error) = app.shutdown().await {
@@ -792,6 +808,7 @@ fn remote_message(phase: &str) -> &'static str {
 
 async fn observe(
     app: &ApplicationLifecycle,
+    directory: &std::path::Path,
     receive: &mut mpsc::Receiver<Command>,
     stop: &CancellationToken,
     publish: &impl Fn(Update),
@@ -815,6 +832,8 @@ async fn observe(
     let presenter = &administration.conversation;
     let mut media = super::capture::State::new(presenter.clone());
     let mut preset_checks = tokio::task::JoinSet::new();
+    let mut update_tasks = tokio::task::JoinSet::<Update>::new();
+    let mut dataset_tasks = tokio::task::JoinSet::<Update>::new();
     publish(Update::VideoCapture(media.view()));
     let mut connections = administration.connections.observe();
     let mut memories = MemoryWatch::start(administration, CharacterId::Crazy)?;
@@ -988,7 +1007,70 @@ async fn observe(
                 if let Some(Ok((ticket, result))) = checked { publish(Update::PresetChecked(ticket, result)); }
                 refresh_views = false;
             }
+            result = update_tasks.join_next(), if !update_tasks.is_empty() => {
+                if let Some(Ok(update)) = result { publish(update); }
+                refresh_views = false;
+            }
+            result = dataset_tasks.join_next(), if !dataset_tasks.is_empty() => {
+                if let Some(Ok(update)) = result { publish(update); }
+                refresh_views = false;
+            }
             command = receive.recv() => match command {
+                Some(Command::SaveStandard(revision, edit)) => {
+                    match administration.settings.save_standard(revision, edit).await {
+                        Ok(()) => publish(Update::AdminSaved),
+                        Err(error) => publish(Update::AdminError(error.to_string())),
+                    }
+                },
+                Some(Command::CheckNativeUpdate) => {
+                    if update_tasks.is_empty() {
+                        update_tasks.spawn(async {
+                            let result = tokio::time::timeout(Duration::from_secs(18), neuromita::updater::check::check_native_update()).await
+                                .map_err(|e|e.to_string()).and_then(|r|r.map_err(|e|e.to_string()));
+                            Update::NativeUpdateChecked(result)
+                        });
+                    }
+                    refresh_views = false;
+                },
+                Some(Command::DownloadNativeUpdate) => {
+                    if update_tasks.is_empty() {
+                        let directory = directory.to_owned();
+                        let cancel = stop.child_token();
+                        update_tasks.spawn(async move {
+                            let result = match neuromita::portable::PortableDataRoot::resolve(Some(&directory)) {
+                                Ok(root) => tokio::time::timeout(Duration::from_secs(180),neuromita::updater::check::download_native_update(&root,&cancel)).await.map_err(|e|e.to_string()).and_then(|r|r.map_err(|e|e.to_string())),
+                                Err(e) => Err(e.to_string()),
+                            };
+                            Update::NativeUpdateDownloaded(result)
+                        });
+                    }
+                    refresh_views = false;
+                },
+                Some(Command::RefreshDataset) => {
+                    if dataset_tasks.is_empty() {
+                        let owner = app.finetune().cloned();
+                        dataset_tasks.spawn(async move {
+                            let result = tokio::task::spawn_blocking(move || {
+                                owner.map(|o| o.store().stats().map(|stats| Box::new(DatasetView {enabled:o.enabled(),directory:o.data_dir().to_owned(),stats,delivery:o.delivery_status()}))).transpose().map_err(|e|e.to_string())
+                            }).await.map_err(|e|e.to_string()).and_then(|r|r);
+                            Update::Dataset(result)
+                        });
+                    }
+                    refresh_views = false;
+                },
+                Some(Command::ExportDataset(format,path)) => {
+                    if dataset_tasks.is_empty() {
+                        let owner = app.finetune().cloned();
+                        dataset_tasks.spawn(async move {
+                            let result = tokio::task::spawn_blocking(move || {
+                                let owner = owner.ok_or("Dataset collector is not configured")?;
+                                owner.store().export(&Default::default(),format,&path).map_err(|e|e.to_string())
+                            }).await.map_err(|e|e.to_string()).and_then(|r|r);
+                            Update::DatasetExported(result)
+                        });
+                    }
+                    refresh_views = false;
+                },
                 Some(Command::CheckPreset(ticket, id, probe)) => {
                     preset_checks.abort_all();
                     let owner = administration.presets.clone();

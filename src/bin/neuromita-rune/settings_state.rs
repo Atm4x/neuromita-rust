@@ -110,11 +110,13 @@ pub enum Edit {
     AsrBackend(String),
     AsrLanguage(String),
     AsrNumbers(Vec<(super::asr_state::Number, u32)>),
+    Standard(neuromita::presentation::StandardSettingsEdit),
 }
 impl Edit {
     fn candidate(&self, before: &AppSettings) -> Result<AppSettings, String> {
         let mut v = before.clone();
         match self {
+            Self::Standard(edit) => edit.project(&mut v),
             Self::Visibility(area, on) => v.interface.visibility.set_visible(*area, *on),
             Self::HidePrivate(on) => v.interface.hide_private = *on,
             Self::Structured(mode) => v.interface.structured_display = *mode,
@@ -167,11 +169,12 @@ impl Edit {
                 }
             }
         }
-        v.speech.validate().map_err(|e| e.to_string())?;
+        v.validate().map_err(|e| e.to_string())?;
         Ok(v)
     }
-    fn command(&self, candidate: AppSettings) -> Command {
+    fn command(&self, candidate: AppSettings, revision: u64) -> Command {
         match self {
+            Self::Standard(edit) => Command::SaveStandard(revision,edit.clone()),
             Self::Visibility(area, on) => Command::SectionVisibility(*area, *on),
             Self::HidePrivate(on) => Command::HidePrivate(*on),
             Self::Structured(mode) => Command::StructuredDisplay(*mode),
@@ -230,8 +233,8 @@ impl SettingsUi {
         self.language_combo.close();
         self.volume_draft = None;
     }
-    pub fn observe(&mut self, values: &AppSettings) {
-        if self.pending.as_ref().is_some_and(|e| e.observed(values)) {
+    pub fn observe(&mut self, values: &AppSettings, durable: bool) {
+        if self.pending.as_ref().is_some_and(|e| e.observed(values) && (durable || !matches!(e, Edit::Standard(_)))) {
             self.pending = None;
             self.volume_draft = None;
         }
@@ -252,6 +255,7 @@ impl State {
             || self.hub.busy()
     }
     pub fn edit_settings(&mut self, edit: Edit) {
+        if matches!(edit,Edit::Standard(_))&&!self.standard_editable(){return;}
         if self.settings_ui.pending.is_some() || self.pending_language.is_some() || self.hub.busy()
         {
             return;
@@ -273,7 +277,8 @@ impl State {
         };
         if self.preview {
             let revision = snapshot.revision + 1;
-            self.settings_ui.observe(&values);
+            self.settings_ui.observe(&values,true);
+            self.standard_ui.observe(&values);
             self.voice_ui.observe(&values.speech.tts);
             self.asr_ui.observe(&values.speech.asr);
             self.settings_ui.volume_draft = None;
@@ -286,7 +291,7 @@ impl State {
             }));
             return;
         }
-        if self.dispatch(edit.command(values)) {
+        if self.dispatch(edit.command(values, snapshot.revision)) {
             self.settings_ui.pending = Some(edit);
         } else {
             self.settings_ui.failed();
@@ -346,9 +351,9 @@ mod tests {
             pending: Some(edit),
             ..Default::default()
         };
-        ui.observe(&initial.values);
+        ui.observe(&initial.values,true);
         assert!(ui.pending.is_some());
-        ui.observe(&next);
+        ui.observe(&next,true);
         assert!(ui.pending.is_none());
     }
     #[test]
@@ -360,7 +365,7 @@ mod tests {
         let next = Edit::Visibility(SettingsArea::Voice, false)
             .candidate(&fixture().values)
             .unwrap();
-        ui.observe(&next);
+        ui.observe(&next,true);
         assert_eq!(ui.tab, Tab::General);
     }
     #[test]

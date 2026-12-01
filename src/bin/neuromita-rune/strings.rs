@@ -2569,3 +2569,6 @@ pub fn engine_cleanup_blocked() -> LocalizedText {
 pub fn engine_stale() -> LocalizedText {
     i18n("rune.engine.stale", "Последние полученные данные (Core отключён).")
 }
+
+pub fn standard_updates_desc() -> LocalizedText { i18n("rune.settings.updates-desc", "Проверка нативных релизов и скачивание обновлений.") }
+pub fn standard_data_desc() -> LocalizedText { i18n("rune.settings.data-desc", "Сбор данных для дообучения и локальный MCP-сервер.") }

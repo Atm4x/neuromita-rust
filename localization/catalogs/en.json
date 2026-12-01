@@ -1,4 +1,7 @@
 {
+  "rune.settings.updates-desc": {"source":"Проверка нативных релизов и скачивание обновлений.","translation":"Check native releases and download updates."},
+  "rune.settings.data-desc": {"source":"Сбор данных для дообучения и локальный MCP-сервер.","translation":"Fine-tuning data collection and local MCP server."},
+  "settings.game.launch-chess": {"source":"Запустить шахматы","translation":"Launch chess"},
   "settings.mcp.enable": {"source":"Включить MCP","translation":"Enable MCP"},
   "settings.mcp.write": {"source":"Разрешить изменение данных","translation":"Allow data changes"},
   "settings.mcp.content": {"source":"Разрешить чтение содержимого","translation":"Allow reading content"},

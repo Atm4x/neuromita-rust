@@ -102,6 +102,7 @@ pub struct State {
     pub releases: Arc<ReleasesSnapshot>,
     pub settings: Option<Arc<SettingsSnapshot>>,
     pub settings_ui: super::settings_state::SettingsUi,
+    pub(super) standard_ui: super::standard_state::StandardUi,
     pub voice_ui: super::voice_state::VoiceUi,
     pub asr_ui: super::asr_state::AsrUi,
     pub api_ui: super::api_state::ApiUi,
@@ -146,6 +147,13 @@ pub enum UiUpdate {
     GraphCapability(bool),
     CharacterHistoryAction(u64, neuromita::character::CharacterId, Result<crate::desktop_common::runtime::CharacterHistoryOutcome,String>),
     CharacterHistory(u64, neuromita::character::CharacterId, Result<Box<neuromita::presentation::ConversationHistoryPage>,String>),
+    Mcp(neuromita::mcp::McpStatus),
+    Chess(Result<Option<Box<neuromita::games::chess::ChessProjection>>,String>),
+    Capture(crate::desktop_common::capture::View),
+    NativeUpdateChecked(Result<neuromita::updater::check::NativeUpdateResult,String>),
+    NativeUpdateDownloaded(Result<neuromita::updater::check::NativeDownloadResult,String>),
+    Dataset(Result<Option<Box<crate::desktop_common::runtime::DatasetView>>,String>),
+    DatasetExported(Result<neuromita::finetune::ExportReport,String>),
     Language(Language),
     Releases(Arc<ReleasesSnapshot>),
     Error(String),
@@ -180,6 +188,13 @@ pub enum UiUpdate {
 impl UiUpdate {
     fn project(update: Update) -> Option<Self> {
         Some(match update {
+            Update::Mcp(v) => Self::Mcp(v),
+            Update::Chess(v) => Self::Chess(v),
+            Update::VideoCapture(v) => Self::Capture(v),
+            Update::NativeUpdateChecked(v) => Self::NativeUpdateChecked(v),
+            Update::NativeUpdateDownloaded(v) => Self::NativeUpdateDownloaded(v),
+            Update::Dataset(v) => Self::Dataset(v),
+            Update::DatasetExported(v) => Self::DatasetExported(v),
             Update::Connecting => Self::Connecting,
             Update::Connected(addr) => Self::Connected(addr),
             Update::Stopped => Self::Stopped,
@@ -270,6 +285,7 @@ impl State {
             releases: Arc::default(),
             settings: None,
             settings_ui: Default::default(),
+            standard_ui: Default::default(),
             voice_ui: Default::default(),
             asr_ui: Default::default(),
             api_ui: Default::default(),
@@ -320,6 +336,7 @@ impl State {
             state.engine_ui.observe_hardware(super::engine_state::preview_hardware());
             state.engine_ui.runtime_observed = true;
             state.settings = Some(super::settings_state::fixture());
+            state.standard_ui.observe(&state.settings.as_ref().unwrap().values);
             let catalog=neuromita::prompts::PromptCatalog::new(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Prompts"));
             let sets=neuromita::character::CharacterId::ALL.into_iter().flat_map(|id|catalog.list(id).unwrap_or_default()).collect();
             state.characters_ui.observe(state.settings.as_ref().unwrap(),sets);
@@ -430,6 +447,7 @@ impl State {
         self.close_settings_popups();
         self.settings_ui.navigate(tab);
         if tab==super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Characters) {self.characters_enter();}
+        if tab==super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Datasets) {self.refresh_dataset();}
     }
     pub fn navigate(&mut self, page: Page) {
         if self.page == Page::Settings && page != Page::Settings {
@@ -566,6 +584,8 @@ impl State {
             UiUpdate::Connected(addr) => self.connection = Connection::Connected(addr),
             UiUpdate::Stopped => {
                 let error = self.t(strings::core_stopped());
+                self.standard_ui.interrupted(&error);
+                self.settings_ui.failed();
                 self.engine_ui.interrupted(&error);
                 self.api_ui.interrupted();
                 self.characters_ui.interrupted();
@@ -574,6 +594,7 @@ impl State {
                 }
             }
             UiUpdate::Failed(e) => {
+                self.standard_ui.interrupted(&e);
                 self.engine_ui.interrupted(&e);
                 self.api_ui.interrupted();
                 self.characters_ui.interrupted();
@@ -621,7 +642,9 @@ impl State {
                     return preset_changed || characters_changed;
                 }
                 let old_tab = self.settings_ui.tab;
-                self.settings_ui.observe(&v.values);
+                let durable = v.persisted_revision.is_some_and(|r|r>=v.revision);
+                self.settings_ui.observe(&v.values,durable);
+                self.standard_ui.observe(&v.values);
                 if old_tab != self.settings_ui.tab {
                     self.close_settings_popups();
                 }
@@ -629,6 +652,13 @@ impl State {
                 self.asr_ui.observe(&v.values.speech.asr);
                 self.settings = Some(v);
             }
+            UiUpdate::Mcp(v)=>self.standard_ui.mcp_status=Some(v),
+            UiUpdate::Chess(v)=>{let ui=&mut self.standard_ui.chess;ui.pending=false;ui.selected=None;match v{Ok(game)=>{ui.game=game;ui.error=None;},Err(e)=>ui.error=Some(e)}},
+            UiUpdate::Capture(v)=>self.standard_ui.capture=Some(v),
+            UiUpdate::NativeUpdateChecked(v)=>{self.standard_ui.checking_update=false;self.standard_ui.update=Some(v);},
+            UiUpdate::NativeUpdateDownloaded(v)=>{self.standard_ui.downloading_update=false;self.standard_ui.download=Some(v);},
+            UiUpdate::Dataset(v)=>{self.standard_ui.dataset_busy=false;self.standard_ui.dataset=Some(v);},
+            UiUpdate::DatasetExported(v)=>{self.standard_ui.dataset_busy=false;self.standard_ui.dataset_export=Some(v);},
             UiUpdate::Releases(v) => {
                 if Arc::ptr_eq(&self.releases, &v) {
                     return false;
@@ -664,6 +694,7 @@ impl State {
             }
             UiUpdate::AdminError(e) => {
                 self.settings_ui.failed();
+                if let Some(v)=&self.settings {self.standard_ui.reload_numbers(&v.values);}
                 if self.hub.pending == Some(super::hub_state::Pending::RvcSelection) {
                     self.hub.pending = None;
                     self.hub.error = Some(e.clone());

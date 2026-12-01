@@ -834,7 +834,8 @@ fn section_header(s: &State, active: Tab) -> El {
                 tr::ref_settings_images_title(),
                 tr::ref_settings_images_subtitle(),
             ),
-            _ => (active.title(), tr::ref_settings_section_unavailable()),
+            SettingsArea::Updates => (active.title(), tr::standard_updates_desc()),
+            SettingsArea::Datasets => (active.title(), tr::standard_data_desc()),
         },
     };
     sk::heading(s.t(title), s.t(description), tab_icon(active), true)
@@ -857,8 +858,11 @@ pub fn view(s: &State) -> El {
         (Tab::Section(SettingsArea::Asr), Some(v)) => super::asr::view(s, v, &mut layer),
         (Tab::Section(SettingsArea::Api), Some(_)) => super::api::view(s, &mut layer),
         (Tab::Section(SettingsArea::Characters), Some(_)) => super::characters::view(s, &mut layer),
-        _ => sk::card("settings-unmigrated", 16.0, 12.0)
-            .child(sk::hint(s.t(tr::settings_not_migrated()))),
+        (Tab::Section(SettingsArea::Games), Some(v)) => super::standard::game(s,v),
+        (Tab::Section(SettingsArea::Models), Some(v)) => super::standard::models(s,v),
+        (Tab::Section(SettingsArea::Images), Some(_)) => super::standard::images(s),
+        (Tab::Section(SettingsArea::Updates), Some(_)) => super::standard::updates(s),
+        (Tab::Section(SettingsArea::Datasets), Some(_)) => super::standard::data(s),
     };
     let header = col()
         .grow(1.0)
