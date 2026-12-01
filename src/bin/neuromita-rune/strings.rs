@@ -2424,3 +2424,51 @@ pub fn history_clear() -> LocalizedText {
 pub fn history_exported() -> LocalizedText {
     i18n("rune.characters.history-exported", "Текстовая проекция истории сохранена. Это не архив для восстановления Timeline.")
 }
+
+pub fn memory_maintenance_note() -> LocalizedText {
+    i18n("memory.maintenance.note", "Действия применяются только к выбранному персонажу. Изменения требуют предварительного просмотра.")
+}
+
+pub fn memory_maintenance_open() -> LocalizedText {
+    i18n("memory.maintenance.open", "Обслуживание памяти и графа")
+}
+
+pub fn memory_capacity_target() -> LocalizedText {
+    i18n("memory.capacity.target", "Цель активных фактов (1–256)")
+}
+
+pub fn memory_capacity_note() -> LocalizedText {
+    i18n("memory.capacity.note", "Разовое сокращение: сначала забываются менее приоритетные факты. Защищённые и критические факты сохраняются.")
+}
+
+pub fn memory_maintenance_preview() -> LocalizedText {
+    i18n("memory.maintenance.preview", "Предпросмотр")
+}
+
+pub fn memory_graph_note() -> LocalizedText {
+    i18n("memory.graph.note", "Граф: выберите активную запись памяти. Очистка удаляет только извлечённые связи, не текст памяти.")
+}
+
+pub fn memory_graph_clear() -> LocalizedText {
+    i18n("memory.graph.clear", "Очистить связи")
+}
+
+pub fn memory_graph_reindex() -> LocalizedText {
+    i18n("memory.graph.reindex", "Перестроить связи")
+}
+
+pub fn memory_graph_unavailable() -> LocalizedText {
+    i18n("memory.graph.unavailable", "Перестроение недоступно: не подключён GraphExtractor.")
+}
+
+pub fn memory_capacity_active() -> LocalizedText {
+    i18n("memory.capacity.active", "Активные факты")
+}
+
+pub fn memory_capacity_forget() -> LocalizedText {
+    i18n("memory.capacity.forget", "Будут забыты")
+}
+
+pub fn memory_graph_empty() -> LocalizedText {
+    i18n("memory.graph.empty", "Нет извлечённых связей")
+}

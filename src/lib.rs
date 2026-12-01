@@ -6,6 +6,7 @@ pub mod app;
 pub mod audio;
 pub mod character;
 pub mod diagnostics;
+pub mod export_publication;
 pub mod document_revision;
 pub mod finetune;
 pub mod game_context;

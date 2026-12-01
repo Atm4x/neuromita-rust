@@ -2,10 +2,11 @@
 use super::{settings_kit as sk, state::State, theme::*};
 use crate::desktop_common::runtime::{
     CharacterMemoryAction as Action, CharacterMemoryOutcome as Outcome, Command,
+    MemoryMaintenancePlan as Plan, MemoryMaintenanceRequest as Maintenance,
 };
 use neuromita::{
     character::{CharacterId, character_definition},
-    knowledge::memory_transfer::MemoryImportPreview,
+    knowledge::{maintenance::GraphMaintenanceMode, memory_transfer::MemoryImportPreview},
     localization::i18n,
     memory::{MemoryCommand, MemoryId, MemoryKind, MemoryPriority, MemoryRecord, MemoryState},
     presentation::{MemoryListPage, MemoryListQuery},
@@ -57,6 +58,9 @@ pub(super) struct MemoryDialog {
     query: String,
     draft: Option<Draft>,
     import: Option<Box<MemoryImportPreview>>,
+    maintenance: Option<Box<Plan>>,
+    maintenance_open: bool,
+    capacity: TextEdit,
 }
 impl MemoryDialog {
     fn new(character: CharacterId) -> Self {
@@ -72,16 +76,23 @@ impl MemoryDialog {
             query: String::new(),
             draft: None,
             import: None,
+            maintenance: None,
+            maintenance_open: false,
+            capacity: TextEdit::new(neuromita::memory::MAX_ACTIVE_FACTS.to_string()),
         }
     }
     fn dirty(&self) -> bool {
         self.draft.as_ref().is_some_and(Draft::dirty)
     }
     fn idle(&self) -> bool {
-        self.pending.is_none() && self.import.is_none()
+        self.pending.is_none() && self.import.is_none() && self.maintenance.is_none()
     }
     fn browse(&self) -> bool {
         self.idle() && !self.dirty()
+    }
+    #[cfg(test)]
+    pub(super) fn recall_result(&self) -> Option<&Result<Option<String>, String>> {
+        self.draft.as_ref()?.recall_result.as_ref()
     }
     fn record(&self) -> Option<&MemoryRecord> {
         let id = self.draft.as_ref()?.id?;
@@ -147,6 +158,7 @@ impl MemoryDialog {
         self.search.replace_text("");
         self.draft = None;
         self.import = None;
+        self.maintenance = None;
     }
     fn request_delete(&mut self) {
         if self.browse()
@@ -250,6 +262,74 @@ impl State {
         d.error = if sent { None } else { self.error.clone() };
         d.exported = false;
     }
+    fn memory_maintenance_preview(&mut self, request: Maintenance) {
+        let Some(d) = self.characters_ui.memory.as_ref().filter(|d| d.browse()) else {
+            return;
+        };
+        let Some(page) = &d.page else {
+            return;
+        };
+        self.memory_request(Action::PreviewMaintenance(
+            Box::new(page.snapshot().clone()),
+            request,
+        ));
+    }
+    fn memory_capacity_preview(&mut self) {
+        let Some(d) = self.characters_ui.memory.as_ref() else {
+            return;
+        };
+        let Some(limit) = d
+            .capacity
+            .text
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (1..=neuromita::memory::MAX_ACTIVE_FACTS).contains(n))
+        else {
+            return;
+        };
+        self.memory_maintenance_preview(Maintenance::Capacity(limit));
+    }
+    fn memory_graph_preview(&mut self, mode: GraphMaintenanceMode) {
+        if mode == GraphMaintenanceMode::Reindex && !self.characters_ui.graph_reindex {
+            return;
+        }
+        let Some(id) = self
+            .characters_ui
+            .memory
+            .as_ref()
+            .and_then(MemoryDialog::record)
+            .filter(|r| {
+                matches!(r.kind, MemoryKind::Fact | MemoryKind::RagOnly)
+                    && r.state == MemoryState::Active
+            })
+            .map(|r| r.id)
+        else {
+            return;
+        };
+        self.memory_maintenance_preview(Maintenance::Graph(id, mode));
+    }
+    fn memory_maintenance_apply(&mut self) {
+        if !self.characters_live() {
+            return;
+        }
+        let Some(d) = self
+            .characters_ui
+            .memory
+            .as_mut()
+            .filter(|d| d.pending.is_none() && !d.dirty())
+        else {
+            return;
+        };
+        if matches!(d.maintenance.as_deref(), Some(Plan::Graph(p)) if p.mode()==GraphMaintenanceMode::Reindex)
+            && !self.characters_ui.graph_reindex
+        {
+            return;
+        }
+        if let Some(plan) = d.maintenance.take() {
+            self.memory_request(Action::ApplyMaintenance(plan));
+        }
+    }
     fn memory_apply(&mut self, op: Operation) {
         let Some(d) = self.characters_ui.memory.as_ref() else {
             return;
@@ -284,7 +364,20 @@ impl State {
             Ok(Outcome::ImportPreview(plan)) if plan.target_character() == character => {
                 d.import = Some(plan)
             }
-            Ok(Outcome::Exported) => d.exported = true,
+            Ok(Outcome::MaintenancePreview(plan))
+                if match plan.as_ref() {
+                    Plan::Capacity(p) => p.snapshot().character() == character,
+                    Plan::Graph(p) => p.character() == character,
+                } =>
+            {
+                d.maintenance = Some(plan)
+            }
+            Ok(Outcome::Exported(publication)) => {
+                d.exported = true;
+                if let neuromita::export_publication::ExportPublication::PublishedDurabilityUnconfirmed(warning) = publication {
+                    d.error = Some(format!("Export published; durability unconfirmed: {warning}"));
+                }
+            }
             Ok(_) => d.error = Some("Memory result identity mismatch".into()),
             Err(e) => d.error = Some(e),
         }
@@ -395,6 +488,28 @@ impl State {
             self.memory_request(Action::ApplyImport(plan));
         }
     }
+}
+
+pub(super) fn maintenance_entry(s: &State) -> El {
+    col()
+        .w_full()
+        .gap(8.0)
+        .child(sk::hint(s.t(super::strings::memory_maintenance_note())))
+        .child(
+            sk::button_enabled(
+                "characters-maintenance-open",
+                s.t(super::strings::memory_maintenance_open()),
+                Some('\u{f013}'),
+                false,
+                s.characters_live(),
+            )
+            .on_press(|s: &mut State| {
+                s.memory_open();
+                if let Some(d) = &mut s.characters_ui.memory {
+                    d.maintenance_open = true;
+                }
+            }),
+        )
 }
 
 pub(super) fn entry(s: &State) -> El {
@@ -525,7 +640,10 @@ fn editor(s: &State, d: &MemoryDialog) -> El {
                 )
                 .on_press(|s: &mut State| {
                     let d = s.characters_ui.memory.as_mut().unwrap();
-                    if d.idle() { d.draft = None; d.error = None; }
+                    if d.idle() {
+                        d.draft = None;
+                        d.error = None;
+                    }
                 }),
             ),
     );
@@ -661,6 +779,186 @@ fn editor(s: &State, d: &MemoryDialog) -> El {
                 });
             }
         }
+    }
+    body
+}
+
+fn maintenance_view(s: &State, d: &MemoryDialog) -> El {
+    let browse = d.browse() && s.characters_live();
+    let title = s.t(super::strings::memory_maintenance_open());
+    let mut body = col().w_full().gap(8.0).child(
+        sk::button_enabled(
+            "memory-maintenance-toggle",
+            title,
+            Some('\u{f013}'),
+            false,
+            browse && d.page.is_some(),
+        )
+        .on_press(|s: &mut State| {
+            if let Some(d) = &mut s.characters_ui.memory {
+                if d.browse() {
+                    d.maintenance_open = !d.maintenance_open;
+                }
+            }
+        }),
+    );
+    if !d.maintenance_open {
+        return body;
+    }
+    let limit = d
+        .capacity
+        .text
+        .trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|n| (1..=neuromita::memory::MAX_ACTIVE_FACTS).contains(n));
+    let caption = s.t(super::strings::memory_capacity_target());
+    let source = d.record().filter(|r| {
+        matches!(r.kind, MemoryKind::Fact | MemoryKind::RagOnly) && r.state == MemoryState::Active
+    });
+    body = body
+        .child(sk::hint(s.t(super::strings::memory_capacity_note())))
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(sk::ink(caption.clone()).grow(1.0).wrap())
+                .child(col().w(92.0).child(sk::line_edit(
+                    &d.capacity,
+                    "memory-capacity-limit",
+                    &caption,
+                    String::new(),
+                    browse,
+                    false,
+                    false,
+                    |s: &mut State| &mut s.characters_ui.memory.as_mut().unwrap().capacity,
+                )))
+                .child(
+                    sk::button_enabled(
+                        "memory-capacity-preview",
+                        s.t(super::strings::memory_maintenance_preview()),
+                        None,
+                        false,
+                        browse && limit.is_some(),
+                    )
+                    .on_press(|s: &mut State| s.memory_capacity_preview()),
+                ),
+        )
+        .child(sk::hint(s.t(super::strings::memory_graph_note())))
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(
+                    sk::button_enabled(
+                        "memory-graph-clear",
+                        s.t(super::strings::memory_graph_clear()),
+                        None,
+                        false,
+                        browse && source.is_some(),
+                    )
+                    .on_press(|s: &mut State| s.memory_graph_preview(GraphMaintenanceMode::Clear)),
+                )
+                .child(
+                    sk::button_enabled(
+                        "memory-graph-reindex",
+                        s.t(super::strings::memory_graph_reindex()),
+                        None,
+                        false,
+                        browse && source.is_some() && s.characters_ui.graph_reindex,
+                    )
+                    .on_press(|s: &mut State| {
+                        s.memory_graph_preview(GraphMaintenanceMode::Reindex)
+                    }),
+                ),
+        );
+    if !s.characters_ui.graph_reindex {
+        body = body.child(sk::hint(s.t(super::strings::memory_graph_unavailable())));
+    }
+    if let Some(plan) = &d.maintenance {
+        let mut review = col()
+            .w_full()
+            .gap(8.0)
+            .padding(10.0)
+            .radius(8.0)
+            .border(1.0, c(ACCENT));
+        let can_apply = match plan.as_ref() {
+            Plan::Capacity(p) => {
+                let plan = p.plan();
+                review = review.child(sk::ink(format!(
+                    "{}: {} → {} · {}: {}",
+                    s.t(super::strings::memory_capacity_active()),
+                    plan.active_facts(),
+                    plan.active_facts() - plan.victims().len(),
+                    s.t(super::strings::memory_capacity_forget()),
+                    plan.victims().len()
+                )));
+                for id in plan.victims() {
+                    if let Some(r) = p.snapshot().records().iter().find(|r| r.id == *id) {
+                        review = review.child(sk::hint(format!(
+                            "{} · {}",
+                            priority_title(s, r.priority),
+                            r.content
+                        )));
+                    }
+                }
+                true
+            }
+            Plan::Graph(p) => {
+                let title = if p.mode() == GraphMaintenanceMode::Clear {
+                    s.t(super::strings::memory_graph_clear())
+                } else {
+                    s.t(super::strings::memory_graph_reindex())
+                };
+                review = review.child(sk::ink(title));
+                for entry in p.entries() {
+                    review = review.child(sk::hint(entry.source.record.content.clone()));
+                    for relation in &entry.existing_relations {
+                        review = review.child(sk::hint(format!(
+                            "{} → {} → {}",
+                            relation.subject, relation.predicate, relation.object
+                        )));
+                    }
+                    if entry.existing_relations.is_empty() {
+                        review = review.child(sk::hint(s.t(super::strings::memory_graph_empty())));
+                    }
+                }
+                p.mode() == GraphMaintenanceMode::Clear || s.characters_ui.graph_reindex
+            }
+        };
+        body = body.child(
+            review.child(
+                row()
+                    .gap(8.0)
+                    .child(
+                        sk::button_enabled(
+                            "memory-maintenance-confirm",
+                            tr(s, "conversation.confirm", "Подтвердить"),
+                            None,
+                            true,
+                            d.pending.is_none() && can_apply,
+                        )
+                        .on_press(|s: &mut State| s.memory_maintenance_apply()),
+                    )
+                    .child(
+                        sk::button_enabled(
+                            "memory-maintenance-cancel",
+                            tr(s, "rune.api.pipeline-cancel", "Отмена"),
+                            None,
+                            false,
+                            d.pending.is_none(),
+                        )
+                        .on_press(|s: &mut State| {
+                            if let Some(d) = &mut s.characters_ui.memory {
+                                if d.pending.is_none() {
+                                    d.maintenance = None;
+                                }
+                            }
+                        }),
+                    ),
+            ),
+        );
     }
     body
 }
@@ -827,6 +1125,9 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>) {
                 .child(editor(s, d)),
         );
     }
+    if d.page.is_some() {
+        content = content.child(maintenance_view(s, d));
+    }
     if let Some(plan) = &d.import {
         let source = s.t(character_definition(plan.source_character()).name);
         let target = s.t(character_definition(plan.target_character()).name);
@@ -873,53 +1174,68 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>) {
                 ),
         );
     }
-    content = content.child(
-        row()
-            .w_full()
-            .gap(8.0)
-            .items_center()
-            .child(
-                sk::button_enabled(
-                    "memory-refresh",
-                    s.t(super::strings::memory_refresh()),
-                    Some('\u{f021}'),
-                    false,
-                    browse,
-                )
-                .on_press(|s: &mut State| s.memory_request(Action::Read)),
+    let footer = row()
+        .w_full()
+        .padding(16.0)
+        .gap(8.0)
+        .items_center()
+        .child(
+            sk::button_enabled(
+                "memory-refresh",
+                s.t(super::strings::memory_refresh()),
+                Some('\u{f021}'),
+                false,
+                browse,
             )
-            .child(
-                sk::button_enabled(
-                    "memory-import",
-                    s.t(super::strings::memory_import()),
-                    None,
-                    false,
-                    browse && d.page.is_some(),
-                )
-                .on_press_tx(|s: &mut State, tx| s.memory_file(tx, false)),
+            .on_press(|s: &mut State| {
+                if s.characters_ui
+                    .memory
+                    .as_ref()
+                    .is_some_and(MemoryDialog::browse)
+                {
+                    s.memory_request(Action::Read)
+                }
+            }),
+        )
+        .child(
+            sk::button_enabled(
+                "memory-import",
+                s.t(super::strings::memory_import()),
+                None,
+                false,
+                browse && d.page.is_some(),
             )
-            .child(
-                sk::button_enabled(
-                    "memory-export",
-                    s.t(super::strings::memory_export()),
-                    None,
-                    false,
-                    browse && d.page.is_some(),
-                )
-                .on_press_tx(|s: &mut State, tx| s.memory_file(tx, true)),
+            .on_press_tx(|s: &mut State, tx| s.memory_file(tx, false)),
+        )
+        .child(
+            sk::button_enabled(
+                "memory-export",
+                s.t(super::strings::memory_export()),
+                None,
+                false,
+                browse && d.page.is_some(),
             )
-            .child(spacer())
-            .child(
-                sk::button_enabled(
-                    "memory-close",
-                    tr(s, "rune.api.close", "Закрыть"),
-                    None,
-                    false,
-                    d.pending.is_none() && !d.dirty(),
-                )
-                .on_press(|s: &mut State| if s.characters_ui.memory.as_ref().is_some_and(|d|d.pending.is_none()&&!d.dirty()){s.characters_ui.memory=None;}),
-            ),
-    );
+            .on_press_tx(|s: &mut State, tx| s.memory_file(tx, true)),
+        )
+        .child(spacer())
+        .child(
+            sk::button_enabled(
+                "memory-close",
+                tr(s, "rune.api.close", "Закрыть"),
+                None,
+                false,
+                d.pending.is_none() && !d.dirty(),
+            )
+            .on_press(|s: &mut State| {
+                if s.characters_ui
+                    .memory
+                    .as_ref()
+                    .is_some_and(|d| d.pending.is_none() && !d.dirty())
+                {
+                    s.characters_ui.memory = None;
+                }
+            }),
+        );
     Dialog::new(
         "characters-memory-dialog",
         format!(
@@ -950,5 +1266,6 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>) {
             .scroll(ScrollSpec::default())
             .child(content),
     )
+    .child(footer)
     .build(&sk::form_kit(), layer);
 }

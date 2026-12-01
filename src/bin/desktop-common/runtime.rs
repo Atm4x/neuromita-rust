@@ -71,8 +71,18 @@ pub enum CharacterHistoryAction {
 
 pub enum CharacterHistoryOutcome {
     Preview(Box<ConversationChangePreview>),
-    Applied(Box<neuromita::presentation::ConversationHistoryPage>),
-    Exported,
+    Applied(Result<Box<neuromita::presentation::ConversationHistoryPage>, String>),
+    Exported(neuromita::export_publication::ExportPublication),
+}
+
+pub enum MemoryMaintenanceRequest {
+    Capacity(usize),
+    Graph(neuromita::memory::MemoryId, neuromita::knowledge::maintenance::GraphMaintenanceMode),
+}
+
+pub enum MemoryMaintenancePlan {
+    Capacity(neuromita::presentation::MemoryCapacityPreview),
+    Graph(neuromita::knowledge::maintenance::GraphMaintenancePreview),
 }
 
 pub enum CharacterMemoryAction {
@@ -80,13 +90,16 @@ pub enum CharacterMemoryAction {
     Edit(Box<neuromita::character::CharacterMemorySnapshot>, neuromita::memory::MemoryCommand),
     PreviewImport(PathBuf),
     ApplyImport(Box<neuromita::knowledge::memory_transfer::MemoryImportPreview>),
+    PreviewMaintenance(Box<neuromita::character::CharacterMemorySnapshot>, MemoryMaintenanceRequest),
+    ApplyMaintenance(Box<MemoryMaintenancePlan>),
     Export(PathBuf),
 }
 
 pub enum CharacterMemoryOutcome {
     Page(Box<neuromita::presentation::MemoryListPage>),
     ImportPreview(Box<neuromita::knowledge::memory_transfer::MemoryImportPreview>),
-    Exported,
+    MaintenancePreview(Box<MemoryMaintenancePlan>),
+    Exported(neuromita::export_publication::ExportPublication),
 }
 
 pub enum Command {

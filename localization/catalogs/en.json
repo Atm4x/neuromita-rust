@@ -3266,5 +3266,17 @@
   "rune.characters.history-hide-note": {"source": "Сообщение будет скрыто только для выбранного персонажа.", "translation": "The message will be hidden only for the selected character."},
   "rune.characters.history-revise-note": {"source": "Изменение применяется только к представлению выбранного персонажа. Исходное событие сохранится.", "translation": "The change applies only to the selected character’s view. The original event is retained."},
   "rune.characters.history-clear": {"source": "Очистить историю", "translation": "Clear history"},
-  "rune.characters.history-exported": {"source": "Текстовая проекция истории сохранена. Это не архив для восстановления Timeline.", "translation": "Visible history text saved. This is not a restorable Timeline archive."}
+  "rune.characters.history-exported": {"source": "Текстовая проекция истории сохранена. Это не архив для восстановления Timeline.", "translation": "Visible history text saved. This is not a restorable Timeline archive."},
+  "memory.maintenance.note": {"source": "Действия применяются только к выбранному персонажу. Изменения требуют предварительного просмотра.", "translation": "Actions apply only to the selected character. Changes require a preview."},
+  "memory.maintenance.open": {"source": "Обслуживание памяти и графа", "translation": "Memory and graph maintenance"},
+  "memory.capacity.target": {"source": "Цель активных фактов (1–256)", "translation": "Active fact target (1–256)"},
+  "memory.capacity.note": {"source": "Разовое сокращение: сначала забываются менее приоритетные факты. Защищённые и критические факты сохраняются.", "translation": "One-time reduction: lower-priority facts are forgotten first. Protected and critical facts are retained."},
+  "memory.maintenance.preview": {"source": "Предпросмотр", "translation": "Preview"},
+  "memory.graph.note": {"source": "Граф: выберите активную запись памяти. Очистка удаляет только извлечённые связи, не текст памяти.", "translation": "Graph: select an active memory record. Clearing removes extracted relations only, not the memory text."},
+  "memory.graph.clear": {"source": "Очистить связи", "translation": "Clear relations"},
+  "memory.graph.reindex": {"source": "Перестроить связи", "translation": "Rebuild relations"},
+  "memory.graph.unavailable": {"source": "Перестроение недоступно: не подключён GraphExtractor.", "translation": "Rebuild unavailable: no GraphExtractor is configured."},
+  "memory.capacity.active": {"source": "Активные факты", "translation": "Active facts"},
+  "memory.capacity.forget": {"source": "Будут забыты", "translation": "Will be forgotten"},
+  "memory.graph.empty": {"source": "Нет извлечённых связей", "translation": "No extracted relations"}
 }

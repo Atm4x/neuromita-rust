@@ -44,12 +44,11 @@ pub async fn character_history_action(
         Action::Apply(plan) => {
             if plan.character()!=character {return Err("History preview belongs to another character".into());}
             presenter.apply_change(*plan).map_err(|e|e.to_string())?;
-            presenter.character_history_page(character,None,0).await.map(|p|Outcome::Applied(Box::new(p))).map_err(|e|format!("History change committed; refresh failed: {e}"))
+            Ok(Outcome::Applied(presenter.character_history_page(character,None,0).await.map(Box::new).map_err(|e|e.to_string())))
         }
         Action::Export(fence,path) => {
             let bytes=presenter.export_visible_history(character,fence).await.map_err(|e|e.to_string())?;
-            tokio::fs::write(path,bytes).await.map_err(|e|e.to_string())?;
-            Ok(Outcome::Exported)
+            publish_export(path, bytes, 8 * 1024 * 1024).await.map(Outcome::Exported)
         }
     }
 }
@@ -60,7 +59,7 @@ pub async fn character_memory(
     action: super::runtime::CharacterMemoryAction,
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<super::runtime::CharacterMemoryOutcome, String> {
-    use super::runtime::{CharacterMemoryAction as Action, CharacterMemoryOutcome as Outcome};
+    use super::runtime::{CharacterMemoryAction as Action, CharacterMemoryOutcome as Outcome, MemoryMaintenancePlan as Plan, MemoryMaintenanceRequest as Request};
     use neuromita::{api::MemoryTransferApi, presentation::MemoryListPage};
     let snapshot = match action {
         Action::Read => api.characters.memories(character).await.map_err(|e| e.to_string())?,
@@ -75,11 +74,34 @@ pub async fn character_memory(
         Action::ApplyImport(plan) => MemoryTransferApi::apply_confirmed(character, *plan, true, stop).await.map_err(|e|e.to_string())?.snapshot,
         Action::Export(path) => {
             let bytes = MemoryTransferApi::export(character).await.map_err(|e|e.to_string())?;
-            tokio::fs::write(path, bytes).await.map_err(|e|e.to_string())?;
-            return Ok(Outcome::Exported);
+            return publish_export(path, bytes, neuromita::knowledge::memory_transfer::MAX_ARCHIVE_BYTES).await.map(Outcome::Exported);
         }
+        Action::PreviewMaintenance(expected, request) => {
+            use neuromita::knowledge::maintenance::{GraphMaintenanceMode, preview_graph_maintenance};
+            if expected.character() != character { return Err("Memory preview belongs to another character".into()); }
+            let plan = match request {
+                Request::Capacity(limit) => Plan::Capacity(neuromita::presentation::MemoryCapacityPreview::from_snapshot(*expected, limit).map_err(|e|e.to_string())?),
+                Request::Graph(id, mode) => {
+                    if mode == GraphMaintenanceMode::Reindex && !api.graph.reindex_available()? { return Err("Graph Reindex backend is unavailable".into()); }
+                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis().try_into().unwrap_or(u64::MAX);
+                    Plan::Graph(preview_graph_maintenance(*expected, &[id], now, mode).map_err(|e|e.to_string())?)
+                }
+            };
+            return Ok(Outcome::MaintenancePreview(Box::new(plan)));
+        }
+        Action::ApplyMaintenance(plan) => match *plan {
+            Plan::Capacity(plan) => {
+                let expected = plan.snapshot().clone();
+                api.characters.apply_memory_capacity(character, plan).await.map_err(|e|e.to_string())?.map_or(expected, |r|r.snapshot)
+            }
+            Plan::Graph(plan) => neuromita::api::GraphMaintenanceApi::apply_confirmed(character, plan, true, stop).await.map_err(|e|e.to_string())?.snapshot,
+        },
     };
     MemoryListPage::from_snapshot(snapshot, Default::default()).map(|page| Outcome::Page(Box::new(page))).map_err(|e| e.to_string())
+}
+
+async fn publish_export(path: std::path::PathBuf, bytes: Vec<u8>, limit: usize) -> Result<neuromita::export_publication::ExportPublication, String> {
+    tokio::task::spawn_blocking(move || neuromita::export_publication::publish(&path, &bytes, limit)).await.map_err(|e|e.to_string())?.map_err(|e|e.to_string())
 }
 
 pub fn execute(api: &GuiPresenter, command: Command) -> Result<(), String> {

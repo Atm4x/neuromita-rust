@@ -222,11 +222,21 @@ impl State {
             {
                 h.actions.preview = Some(p)
             }
-            Ok(Outcome::Applied(p)) if p.character == character => {
-                h.page = Some(p);
+            Ok(Outcome::Applied(refresh)) => {
                 h.actions.reset();
+                h.page = None;
+                match refresh {
+                    Ok(p) if p.character == character => h.page = Some(p),
+                    Ok(_) => h.error = Some("History change committed; refresh identity mismatch".into()),
+                    Err(e) => h.error = Some(format!("History change committed; refresh failed: {e}")),
+                }
             }
-            Ok(Outcome::Exported) => h.actions.exported = true,
+            Ok(Outcome::Exported(publication)) => {
+                h.actions.exported = true;
+                if let neuromita::export_publication::ExportPublication::PublishedDurabilityUnconfirmed(warning) = publication {
+                    h.error = Some(format!("Export published; durability unconfirmed: {warning}"));
+                }
+            }
             Ok(_) => h.error = Some("History result identity mismatch".into()),
             Err(e) => h.error = Some(e),
         }

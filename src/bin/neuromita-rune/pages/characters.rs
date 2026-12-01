@@ -650,8 +650,7 @@ fn history_dialog(s: &State, layer: &mut Vec<El>) {
         );
         content=content.child(super::super::character_history_actions::view(s));
     }
-    content = content.child(
-        row()
+    let footer = row().w_full().padding(16.0)
             .gap(8.0)
             .child(
                 sk::button_enabled(
@@ -673,8 +672,7 @@ fn history_dialog(s: &State, layer: &mut Vec<El>) {
                     browse,
                 )
                 .on_press(|s: &mut State| if s.characters_ui.history.as_ref().is_some_and(|h|h.pending.is_none()&&h.actions.browse()){s.characters_ui.history=None;}),
-            ),
-    );
+            );
     Dialog::new(
         "characters-history-dialog",
         format!(
@@ -690,6 +688,7 @@ fn history_dialog(s: &State, layer: &mut Vec<El>) {
     .close_disabled(!browse)
     .on_close(|s: &mut State| s.characters_ui.history = None)
     .child(col().w_full().shrink().min_h(0.0).scroll(ScrollSpec::default()).child(content))
+    .child(footer)
     .build(&sk::form_kit(), layer);
 }
 fn editor(s: &State, layer: &mut Vec<El>) -> El {
@@ -800,11 +799,7 @@ fn editor(s: &State, layer: &mut Vec<El>) -> El {
             None,
             '\u{f013}',
             false,
-            sk::hint(tr(
-                s,
-                "settings.characters.maintenance-note",
-                "Операции обслуживания пока недоступны.",
-            )),
+            super::super::character_memory::maintenance_entry(s),
         ))
         .child(sk::collapsible(
             s,

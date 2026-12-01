@@ -46,6 +46,7 @@ pub struct CharactersUi {
     pub debug: Option<(CharacterId, Vec<CharacterDebugField>, Option<String>)>,
     pub history: Option<HistoryDraft>,
     pub memory: Option<super::character_memory::MemoryDialog>,
+    pub graph_reindex: bool,
     pub(super) history_ticket: u64,
 }
 impl Default for CharactersUi {
@@ -69,6 +70,7 @@ impl Default for CharactersUi {
             debug: None,
             history: None,
             memory: None,
+            graph_reindex: false,
             history_ticket: 0,
         }
     }
@@ -214,6 +216,7 @@ impl CharactersUi {
         self.memory = None;
     }
     pub fn interrupted(&mut self) {
+        self.graph_reindex = false;
         self.pending = None;
         self.retry = false;
         self.close_popups();

@@ -142,6 +142,7 @@ pub enum UiUpdate {
     CharacterDebug(neuromita::character::CharacterId, Vec<neuromita::presentation::CharacterDebugField>, Option<String>),
     CharacterMemory(uuid::Uuid, neuromita::character::CharacterId, Result<crate::desktop_common::runtime::CharacterMemoryOutcome,String>),
     MemoryRecall(uuid::Uuid, Result<Option<String>,String>),
+    GraphCapability(bool),
     CharacterHistoryAction(u64, neuromita::character::CharacterId, Result<crate::desktop_common::runtime::CharacterHistoryOutcome,String>),
     CharacterHistory(u64, neuromita::character::CharacterId, Result<Box<neuromita::presentation::ConversationHistoryPage>,String>),
     Language(Language),
@@ -187,6 +188,7 @@ impl UiUpdate {
             Update::CharacterDebug { character,fields,error } => Self::CharacterDebug(character,fields,error),
             Update::CharacterMemory(ticket,character,result) => Self::CharacterMemory(ticket,character,result),
             Update::MemoryRecallResult(ticket,result) => Self::MemoryRecall(ticket,result),
+            Update::GraphCapability(available) => Self::GraphCapability(available),
             Update::CharacterHistoryAction(ticket,character,result) => Self::CharacterHistoryAction(ticket,character,result),
             Update::CharacterHistory(ticket,character,result) => Self::CharacterHistory(ticket,character,result),
             Update::InterfaceLanguage(v) => Self::Language(v),
@@ -581,6 +583,7 @@ impl State {
             UiUpdate::CharacterDebug(character,fields,error)=>return self.characters_ui.debug_result(character,fields,error),
             UiUpdate::CharacterMemory(ticket,character,result)=>return self.character_memory_result(ticket,character,result),
             UiUpdate::MemoryRecall(ticket,result)=>return self.character_memory_recall_result(ticket,result),
+            UiUpdate::GraphCapability(available)=>self.characters_ui.graph_reindex=available,
             UiUpdate::CharacterHistoryAction(ticket,character,result)=>return self.character_history_action_result(ticket,character,result),
             UiUpdate::CharacterHistory(ticket,character,result)=>return self.characters_ui.history_result(ticket,character,result),
             UiUpdate::PresetEditor(ticket, result) => {
@@ -804,11 +807,18 @@ mod api_acceptance {
     }
 
     fn capture_character_dialog(rt:&mut Runtime<State>,name:&str) {
+        capture_character_dialog_at(rt,name,None);
+    }
+    fn capture_character_dialog_at(rt:&mut Runtime<State>,name:&str,focus:Option<&str>) {
         let Some(dir)=std::env::var_os("NEUROMITA_TEST_CAPTURE_DIR") else{return;};
         use rune::render::{Gpu,Renderer,Offscreen,OFFSCREEN_FORMAT,write_png};
         let gpu=Gpu::headless();let mut renderer=Renderer::new(&gpu.device,OFFSCREEN_FORMAT);
         for (w,h) in [(1440,900),(1120,680)] {
             rt.set_viewport((w as f32,h as f32),1.0);rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+            if let Some(key)=focus { let key=key.to_owned(); rt.update_if(move|_,tx|{tx.scroll_into_view(&key);true});rt.frame(0.016);rt.settle_all();rt.frame(0.016); }
+            for key in ["memory-close","characters-history-close"] {
+                if let Some((r,_))=rt.presented(key) { assert!(r[1]>=0.0 && r[1]+r[3]<=h as f32, "footer {key} clipped: {r:?}"); }
+            }
             let target=Offscreen::new(&gpu.device,w,h);
             renderer.render_runtime_to_offscreen(&gpu.device,&gpu.queue,&target,rt);
             write_png(&std::path::PathBuf::from(&dir).join(format!("rune-{name}-{w}x{h}.png")),w,h,&target.read(&gpu.device)).unwrap();
@@ -917,6 +927,9 @@ mod api_acceptance {
         rt.resolve_file_dialog(Some(archive.clone())).unwrap();rt.frame(0.016);rt.settle_all();rt.frame(0.016);ready(&mut rt,&rx);
         assert!(!rt.state.characters_ui.memory.as_ref().unwrap().page.as_ref().unwrap().snapshot().records().iter().any(|r|r.id==id));
         capture_character_dialog(&mut rt,"character-memory-import");
+        tap(&mut rt,"memory-import-cancel");assert!(rt.find("memory-import-confirm").is_none());
+        assert!(!rt.state.characters_ui.memory.as_ref().unwrap().page.as_ref().unwrap().snapshot().records().iter().any(|r|r.id==id));
+        tap(&mut rt,"memory-import");rt.resolve_file_dialog(Some(archive.clone())).unwrap();rt.frame(0.016);rt.settle_all();rt.frame(0.016);ready(&mut rt,&rx);
         tap(&mut rt,"memory-import-confirm");ready(&mut rt,&rx);assert_eq!(current(&rt.state).content,"fixture memory B");assert_eq!(current(&rt.state).state,MemoryState::Active);assert_eq!(rt.state.selection,Some(active));
         drop(rt);drop(rx);
         let (mut rt,rx)=open(&profile);wait_for(&mut rt,&rx,|s|s.selection.is_some()&&s.characters_ui.ready());
@@ -949,7 +962,84 @@ mod api_acceptance {
         scroll(&mut rt,"history-export");tap(&mut rt,"history-export");let file=profile.0.join("history-text.json");rt.resolve_file_dialog(Some(file.clone())).unwrap();rt.frame(0.016);rt.settle_all();rt.frame(0.016);ready(&mut rt,&rx);
         let json:serde_json::Value=serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();assert_eq!(json["messages"].as_array().unwrap().len(),1);assert_eq!(json["messages"][0]["content"],"history-revised");
         scroll(&mut rt,"history-hide");tap(&mut rt,"history-hide");ready(&mut rt,&rx);scroll(&mut rt,"history-confirm");tap(&mut rt,"history-confirm");ready(&mut rt,&rx);assert!(page(&rt.state).is_empty());
+        ChatApi::publish_message(CharacterId::Kind,UserInput::new("clear first".into()).unwrap()).unwrap();
+        ChatApi::publish_message(CharacterId::Kind,UserInput::new("clear second".into()).unwrap()).unwrap();
+        tap(&mut rt,"characters-history-refresh");ready(&mut rt,&rx);assert_eq!(page(&rt.state),["clear first","clear second"]);
+        scroll(&mut rt,"history-clear");tap(&mut rt,"history-clear");ready(&mut rt,&rx);assert_eq!(page(&rt.state).len(),2);
+        scroll(&mut rt,"history-confirm");tap(&mut rt,"history-confirm");ready(&mut rt,&rx);assert!(page(&rt.state).is_empty());
+        // A committed response with a failed follow-up read must invalidate the old prefix.
+        rt.state.characters_ui.history.as_mut().unwrap().pending=Some(u64::MAX);
+        assert!(rt.state.character_history_action_result(u64::MAX,CharacterId::Kind,Ok(crate::desktop_common::runtime::CharacterHistoryOutcome::Applied(Err("fixture refresh failure".into())))));
+        assert!(rt.state.characters_ui.history.as_ref().unwrap().page.is_none());
+        assert!(rt.state.characters_ui.history.as_ref().unwrap().actions.browse());
+        rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        tap(&mut rt,"characters-history-refresh");ready(&mut rt,&rx);assert!(page(&rt.state).is_empty());
         assert_eq!(rt.state.selection,Some(active));scroll(&mut rt,"characters-history-close");tap(&mut rt,"characters-history-close");tap(&mut rt,"characters-select-Crazy");scroll(&mut rt,"characters-history-open");tap(&mut rt,"characters-history-open");ready(&mut rt,&rx);assert_eq!(page(&rt.state),["history-private"]);
+    }
+
+    #[test]
+    fn character_maintenance_reviews_capacity_graph_and_rejects_stale_plans() {
+        let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
+        use neuromita::{character::CharacterMemorySnapshot,memory::{MemoryCommand,MemoryId,MemoryKind,MemoryPriority,MemoryRecord,MemoryRelation,MemoryState}};
+        let profile=Profile(std::env::temp_dir().join(format!("rune-maintenance-{}",uuid::Uuid::new_v4())));
+        std::fs::create_dir(&profile.0).unwrap();
+        let (mut rt,rx)=open(&profile);wait_for(&mut rt,&rx,|s|s.selection.is_some()&&s.characters_ui.ready());
+        let active=rt.state.selection.unwrap();
+        tap(&mut rt,"settings-tab-characters");tap(&mut rt,"characters-select-Kind");
+        fn scroll(rt:&mut Runtime<State>,key:&str){let key=key.to_owned();rt.update_if(move|_,tx|{tx.scroll_into_view(&key);true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);}
+        fn click(rt:&mut Runtime<State>,key:&str){scroll(rt,key);tap(rt,key);}
+        fn settled(rt:&mut Runtime<State>,rx:&mpsc::Receiver<Update>){wait_for(rt,rx,|s|s.characters_ui.memory.as_ref().is_some_and(|d|d.pending.is_none()));}
+        fn ready(rt:&mut Runtime<State>,rx:&mpsc::Receiver<Update>){settled(rt,rx);assert!(rt.state.characters_ui.memory.as_ref().unwrap().error.is_none(),"{:?}",rt.state.characters_ui.memory.as_ref().unwrap().error);}
+        fn snapshot(rt:&Runtime<State>)->CharacterMemorySnapshot{rt.state.characters_ui.memory.as_ref().unwrap().page.as_ref().unwrap().snapshot().clone()}
+        fn owner_edit(rt:&mut Runtime<State>,rx:&mpsc::Receiver<Update>,commands:Vec<MemoryCommand>){
+            let ticket=uuid::Uuid::new_v4();let expected=snapshot(rt);assert!(rt.state.dispatch(Command::MemoryEdit(ticket,expected,commands)));
+            let deadline=Instant::now()+Duration::from_secs(30);
+            loop {let update=rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap();match update{
+                Update::MemorySaved(id) if id==ticket=>break,
+                Update::MemoryEditError(id,e) if id==ticket=>panic!("fixture owner edit failed: {e}"),
+                other=>if let Some(update)=UiUpdate::project(other){rt.update_if(|s,_|s.apply(update));}
+            }}
+        }
+        click(&mut rt,"settings-section-characters-maintenance");click(&mut rt,"characters-maintenance-open");ready(&mut rt,&rx);
+        let ids=[MemoryId(uuid::Uuid::new_v4()),MemoryId(uuid::Uuid::new_v4()),MemoryId(uuid::Uuid::new_v4()),MemoryId(uuid::Uuid::new_v4())];
+        let mut protected=MemoryRecord::fact(ids[0],MemoryPriority::Low,"fixture protected");protected.protected=true;
+        owner_edit(&mut rt,&rx,vec![MemoryCommand::ImportRecord{record:protected},MemoryCommand::ImportRecord{record:MemoryRecord::fact(ids[1],MemoryPriority::Critical,"fixture critical")},MemoryCommand::ImportRecord{record:MemoryRecord::fact(ids[2],MemoryPriority::Normal,"fixture graph source")}]);
+        click(&mut rt,"memory-refresh");ready(&mut rt,&rx);
+        let explicit=MemoryRelation{subject:"fixture".into(),predicate:"keeps".into(),object:"canonical".into()};
+        let extracted=MemoryRelation{subject:"fixture".into(),predicate:"has".into(),object:"derived".into()};
+        let revision=snapshot(&rt).source_revision(ids[2]).unwrap();
+        owner_edit(&mut rt,&rx,vec![MemoryCommand::LinkEntities(explicit.clone()),MemoryCommand::ReplaceExtractedRelations{source:ids[2],expected_revision:revision,relations:vec![extracted.clone()]}]);
+        click(&mut rt,"memory-refresh");ready(&mut rt,&rx);assert_eq!(snapshot(&rt).extracted_relations().len(),1);
+        click(&mut rt,&format!("memory-record-{}",ids[2].0));
+        assert!(!rt.state.characters_ui.graph_reindex);click(&mut rt,"memory-graph-reindex");assert!(rt.state.characters_ui.memory.as_ref().unwrap().pending.is_none());
+        click(&mut rt,"memory-graph-clear");ready(&mut rt,&rx);assert_eq!(snapshot(&rt).extracted_relations().len(),1);
+        capture_character_dialog_at(&mut rt,"character-graph-review",Some("memory-maintenance-confirm"));
+        click(&mut rt,"memory-maintenance-confirm");ready(&mut rt,&rx);assert!(snapshot(&rt).extracted_relations().is_empty());assert!(snapshot(&rt).relations().contains(&explicit));
+        click(&mut rt,"memory-capacity-limit/value/input");rt.key(rune::KeyEvent{key:rune::Key::Command('a'),mods:rune::Mods{cmd:true,..Default::default()}});rt.paste("2".to_owned());rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        click(&mut rt,"memory-capacity-preview");ready(&mut rt,&rx);assert_eq!(snapshot(&rt).records().iter().filter(|r|r.kind==MemoryKind::Fact&&r.state==MemoryState::Active).count(),3);
+        click(&mut rt,"memory-maintenance-cancel");assert!(rt.find("memory-maintenance-confirm").is_none());
+        click(&mut rt,"memory-capacity-preview");ready(&mut rt,&rx);
+        owner_edit(&mut rt,&rx,vec![MemoryCommand::ImportRecord{record:MemoryRecord::fact(ids[3],MemoryPriority::Low,"fixture late fact")}]);
+        click(&mut rt,"memory-maintenance-confirm");settled(&mut rt,&rx);assert!(rt.state.characters_ui.memory.as_ref().unwrap().error.is_some());
+        click(&mut rt,"memory-refresh");ready(&mut rt,&rx);assert_eq!(snapshot(&rt).records().iter().filter(|r|r.kind==MemoryKind::Fact&&r.state==MemoryState::Active).count(),4);
+        click(&mut rt,"memory-capacity-preview");ready(&mut rt,&rx);capture_character_dialog_at(&mut rt,"character-capacity-review",Some("memory-maintenance-confirm"));
+        click(&mut rt,"memory-maintenance-confirm");ready(&mut rt,&rx);
+        let after=snapshot(&rt);for (id,state) in ids.into_iter().zip([MemoryState::Active,MemoryState::Active,MemoryState::Forgotten,MemoryState::Forgotten]) {assert_eq!(after.records().iter().find(|r|r.id==id).unwrap().state,state);}
+        assert_eq!(rt.state.selection,Some(active));
+        click(&mut rt,&format!("memory-record-{}",ids[2].0));
+        click(&mut rt,"memory-recall-query/value/input");rt.paste("fixture graph source".to_owned());rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        click(&mut rt,"memory-recall");wait_for(&mut rt,&rx,|s|s.characters_ui.memory.as_ref().is_some_and(|d|d.recall_result().is_some()));
+        let result=rt.state.characters_ui.memory.as_ref().unwrap().recall_result().unwrap();
+        assert!(matches!(result,Ok(Some(text)) if text.contains("fixture graph source")),"{result:?}");
+        click(&mut rt,"memory-refresh");ready(&mut rt,&rx);assert_eq!(snapshot(&rt).records().iter().find(|r|r.id==ids[2]).unwrap().state,MemoryState::Forgotten);
+        click(&mut rt,&format!("memory-record-{}",ids[2].0));click(&mut rt,"memory-restore");ready(&mut rt,&rx);
+        click(&mut rt,&format!("memory-record-{}",ids[2].0));click(&mut rt,"memory-content");rt.key(rune::KeyEvent{key:rune::Key::Command('a'),mods:rune::Mods{cmd:true,..Default::default()}});rt.paste("stale local edit".to_owned());rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        owner_edit(&mut rt,&rx,vec![MemoryCommand::Update{id:ids[2],priority:None,content:"external edit".into()}]);
+        click(&mut rt,"memory-save");settled(&mut rt,&rx);assert!(rt.state.characters_ui.memory.as_ref().unwrap().error.is_some());
+        click(&mut rt,"memory-discard");click(&mut rt,"memory-refresh");ready(&mut rt,&rx);assert_eq!(snapshot(&rt).records().iter().find(|r|r.id==ids[2]).unwrap().content,"external edit");
+        click(&mut rt,"memory-export");let file=profile.0.join("no-clobber.json");std::fs::write(&file,b"original").unwrap();rt.resolve_file_dialog(Some(file.clone())).unwrap();rt.frame(0.016);rt.settle_all();rt.frame(0.016);settled(&mut rt,&rx);
+        assert!(rt.state.characters_ui.memory.as_ref().unwrap().error.is_some());assert_eq!(std::fs::read(&file).unwrap(),b"original");
+        assert!(!std::fs::read_dir(&profile.0).unwrap().any(|e|e.unwrap().file_name().to_string_lossy().ends_with(".pending")));
     }
 
     #[test]
