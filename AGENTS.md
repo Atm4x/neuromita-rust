@@ -21,3 +21,7 @@ The Telegram, Local TTS and API Voice settings tabs are Slint *views*. They must
 ## ASR GUI parity
 
 ASR settings must follow the Python microphone_settings layout using nested responsive Slint layouts. Never use absolute coordinates for the ASR page or hardcode actual recognition models, devices, audio backends, microphone readings or persisted settings in GUI components. Runtime data must originate from a typed presenter read model; until the ASR runtime adapter exists, backend commands must remain disabled. The explicit `--asr-preview` mode in `src/bin/neuromita-gui/asr.rs` supplies non-persistent demonstration values only.
+
+## Active Rune cutover continuity
+
+On the Rune cutover branch, read [RUNE_CUTOVER_HANDOFF.md](RUNE_CUTOVER_HANDOFF.md) before work. Update and publish that same combined report and NEXT_AGENT at the end of every iteration, and return a copy to the user. The actual current branch and latest user decisions supersede historical handoff instructions.
