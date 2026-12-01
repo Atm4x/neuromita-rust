@@ -424,6 +424,10 @@ impl CharacterMemories {
             .collect()
     }
 
+    pub(crate) fn explicit_relations(&self) -> impl Iterator<Item = &MemoryRelation> {
+        self.relations.iter()
+    }
+
     pub fn relations_at(&self, as_of_unix_ms: u64) -> Vec<MemoryRelation> {
         let mut relations = self.relations.clone();
         relations.extend(

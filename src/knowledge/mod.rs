@@ -545,6 +545,7 @@ mod tests {
             anchor,
             records: book.all(),
             relations: Vec::new(),
+            explicit_relations: Vec::new(),
             extracted_relations: Vec::new(),
             memory_revision: None,
             context_epoch: 0,

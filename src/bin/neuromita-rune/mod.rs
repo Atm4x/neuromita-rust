@@ -8,6 +8,7 @@ mod assets;
 mod components;
 mod characters_state;
 mod character_memory;
+mod character_memory_graph;
 mod character_history_actions;
 mod engine_state;
 mod hub_fixture;

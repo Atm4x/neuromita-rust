@@ -19,6 +19,7 @@ pub struct CharacterMemorySnapshot {
     pub(crate) anchor: ContextAnchor,
     pub(crate) records: Vec<MemoryRecord>,
     pub(crate) relations: Vec<MemoryRelation>,
+    pub(crate) explicit_relations: Vec<MemoryRelation>,
     pub(crate) extracted_relations: Vec<ProvenancedRelation>,
     pub(crate) memory_revision: Option<EventId>,
     pub(crate) context_epoch: u64,
@@ -43,6 +44,10 @@ impl CharacterMemorySnapshot {
         &self.relations
     }
 
+    pub fn explicit_relations(&self) -> &[MemoryRelation] {
+        &self.explicit_relations
+    }
+
     pub fn source_revision(&self, source: crate::memory::MemoryId) -> Option<u64> {
         self.source_revisions.get(&source).copied()
     }
@@ -59,6 +64,7 @@ impl CharacterMemorySnapshot {
             && self.anchor.branch_id == other.anchor.branch_id
             && self.records == other.records
             && self.relations == other.relations
+            && self.explicit_relations == other.explicit_relations
             && self.extracted_relations == other.extracted_relations
             && self.memory_revision == other.memory_revision
             && self.context_epoch == other.context_epoch
@@ -82,6 +88,7 @@ pub(crate) fn read_memory_snapshot(
     let projection = super::projection::character_memories_at(&world, character)?;
     let records = projection.all();
     let relations = projection.relations();
+    let explicit_relations = projection.explicit_relations().cloned().collect();
     let extracted_relations = projection.extracted_relations_at(0);
     let memory_revision = super::projection::character_memory_revision_at(&world, character);
     let context_epoch = timeline.admission(character, selection)?.context_epoch;
@@ -91,6 +98,7 @@ pub(crate) fn read_memory_snapshot(
         anchor,
         records,
         relations,
+        explicit_relations,
         extracted_relations,
         memory_revision,
         context_epoch,
@@ -131,6 +139,7 @@ pub(crate) fn edit_memory_snapshot(
     let memories = super::projection::character_memories_at(&world, character)?;
     if memories.all() != expected.records
         || memories.relations() != expected.relations
+        || memories.explicit_relations().ne(expected.explicit_relations.iter())
         || memories.extracted_relations_at(0) != expected.extracted_relations
         || super::projection::character_memory_revision_at(&world, character)
             != expected.memory_revision

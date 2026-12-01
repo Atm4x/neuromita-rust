@@ -2137,6 +2137,22 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         let revision=snapshot(&rt).source_revision(ids[2]).unwrap();
         owner_edit(&mut rt,&rx,vec![MemoryCommand::LinkEntities(explicit.clone()),MemoryCommand::ReplaceExtractedRelations{source:ids[2],expected_revision:revision,relations:vec![extracted.clone()]}]);
         click(&mut rt,"memory-refresh");ready(&mut rt,&rx);assert_eq!(snapshot(&rt).extracted_relations().len(),1);
+        click(&mut rt,"memory-graph-open");
+        assert_eq!(rt.state.characters_ui.memory.as_ref().unwrap().graph.as_ref().unwrap().page().total_edges,2);
+        assert!(rt.find("memory-graph-canvas").is_some());assert!(rt.find("memory-graph-clear").is_none());
+        screenshots.capture_at(&mut rt,"character-graph",Some("memory-graph-canvas"));
+        click(&mut rt,"memory-graph-edge-0");assert!(rt.find("memory-graph-edge-back").is_some());
+        screenshots.capture_at(&mut rt,"character-graph-source",Some("memory-graph-details"));
+        click(&mut rt,"memory-graph-edge-back");click(&mut rt,"memory-graph-node-2");click(&mut rt,"memory-graph-focus");
+        assert_eq!(rt.state.characters_ui.memory.as_ref().unwrap().graph.as_ref().unwrap().page().matching_edges,2);
+        click(&mut rt,"memory-graph-zoom-in");click(&mut rt,"memory-graph-zoom-reset");click(&mut rt,"memory-graph-all");
+        click(&mut rt,"memory-graph-search");rt.paste("DERIVED".to_owned());rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        click(&mut rt,"memory-graph-submit");
+        assert_eq!(rt.state.characters_ui.memory.as_ref().unwrap().graph.as_ref().unwrap().page().matching_edges,1);
+        click(&mut rt,"memory-refresh");ready(&mut rt,&rx);
+        assert_eq!(rt.state.characters_ui.memory.as_ref().unwrap().graph.as_ref().unwrap().page().matching_edges,1);
+        assert_eq!(snapshot(&rt).relations().len(),2);assert_eq!(rt.state.selection,Some(active));
+        click(&mut rt,"memory-graph-back");assert!(rt.state.characters_ui.memory.as_ref().unwrap().graph.is_none());
         click(&mut rt,&format!("memory-record-{}",ids[2].0));
         assert!(!rt.state.characters_ui.graph_reindex);click(&mut rt,"memory-graph-reindex");assert!(rt.state.characters_ui.memory.as_ref().unwrap().pending.is_none());
         click(&mut rt,"memory-graph-clear");ready(&mut rt,&rx);assert_eq!(snapshot(&rt).extracted_relations().len(),1);
@@ -2527,6 +2543,41 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
                 video.capture(&mut rt,"install-complete-kept-open");
             }
         }
+    }
+
+    #[test]
+    fn gallery_preview_uses_native_zoom_metadata_and_resets_on_navigation() {
+        use super::super::resource_state::Photo;
+        let profile=Profile(std::env::temp_dir().join(format!("rune-gallery-{}",uuid::Uuid::new_v4())));
+        std::fs::create_dir(&profile.0).unwrap();
+        let mut state=State::fixture();state.navigate(Page::Gallery);
+        let mut photos=Vec::new();
+        for (i,(w,h)) in [(960u32,540u32),(320,240)].into_iter().enumerate(){
+            let path=profile.0.join(format!("photo-{i}.png"));
+            let pixels=(0..h).flat_map(|y|(0..w).flat_map(move|x|[(x%256) as u8,(y%256) as u8,150,255])).collect::<Vec<_>>();
+            rune::render::write_png(&path,w,h,&pixels).unwrap();let m=std::fs::metadata(&path).unwrap();
+            photos.push(Photo{path,modified:m.modified().unwrap(),bytes:m.len()});
+        }
+        state.resources.gallery=Ok(photos);state.resources.page_to(0);
+        for (_,image) in &state.resources.thumbs{image.wait().unwrap();}
+        let first=state.resources.thumbs[0].1.id();
+        let mut rt=Runtime::new(state,super::super::view,(1440.0,900.0),Env::new(true,1.0));
+        rt.add_font(include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
+        rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        tap(&mut rt,"gallery-photo-0");
+        let image=&rt.state.resources.selected.as_ref().unwrap().1;
+        assert_eq!(image.id(),first);assert_eq!(image.size(),Some([960,540]));
+        assert!(rt.find("gallery-metadata").is_some());assert!(rt.find("gallery-stage").is_some());
+        assert!(rt.state.resources.gallery_stage_size[0]>500.0);
+        let (x,y)=rt.find("gallery-stage").unwrap();
+        rt.wheel_event(rune::WheelEvent::new(0.0,160.0).at(x,y).mods(rune::Mods{ctrl:true,..Default::default()}));
+        rt.frame(0.016);rt.settle_all();rt.frame(0.016);assert!(rt.state.resources.gallery_zoom.zoomed());
+        let mut screenshots=Screenshots::new();screenshots.capture(&mut rt,"gallery-zoom");
+        tap(&mut rt,"gallery-next");assert!(!rt.state.resources.gallery_zoom.zoomed());
+        assert_eq!(rt.state.resources.selected.as_ref().unwrap().1.size(),Some([320,240]));
+        screenshots.capture(&mut rt,"gallery-fit");
+        tap(&mut rt,"gallery-prev");assert!(!rt.state.resources.gallery_zoom.zoomed());
+        tap(&mut rt,"gallery-back");assert!(rt.state.resources.selected.is_none());assert!(rt.find("gallery-photo-0").is_some());
     }
 
     #[test]

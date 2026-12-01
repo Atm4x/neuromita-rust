@@ -36,11 +36,12 @@ pub(super) struct Resources {
     pub gallery_loading:bool,pub logs_loading:bool,
     pub gallery:Result<Vec<Photo>,String>,pub logs:Result<String,String>,
     pub page:usize,pub newest_first:bool,pub thumbs:Vec<(usize,Image)>,pub selected:Option<(usize,Image)>,
+    pub gallery_zoom:rune_kit::StageZoom, pub gallery_stage_size:[f32;2],
     pub release_expanded:Option<String>,
     cache:ImageCache, gallery_ticket:u64,log_ticket:u64, log_deadline:Option<f64>,
 }
 impl Default for Resources {
-    fn default()->Self {Self{gallery_dir:None,log_file:None,gallery_loading:false,logs_loading:false,gallery:Ok(Vec::new()),logs:Ok(String::new()),page:0,newest_first:true,thumbs:Vec::new(),selected:None,release_expanded:None,cache:ImageCache::new(Arc::new(||{})),gallery_ticket:0,log_ticket:0,log_deadline:None}}
+    fn default()->Self {Self{gallery_dir:None,log_file:None,gallery_loading:false,logs_loading:false,gallery:Ok(Vec::new()),logs:Ok(String::new()),page:0,newest_first:true,thumbs:Vec::new(),selected:None,gallery_zoom:Default::default(),gallery_stage_size:[1.0,1.0],release_expanded:None,cache:ImageCache::new(Arc::new(||{})),gallery_ticket:0,log_ticket:0,log_deadline:None}}
 }
 impl Resources {
     pub fn bind(&mut self, gallery:PathBuf, log:PathBuf, handle:AppHandle<State>){
@@ -58,12 +59,16 @@ impl Resources {
     pub fn pages(&self)->usize {self.count().div_ceil(PAGE_SIZE).max(1)}
     pub fn photo(&self,index:usize)->Option<&Photo>{self.gallery.as_ref().ok()?.get(index)}
     pub fn page_to(&mut self,page:usize){
-        self.page=page.min(self.pages()-1);self.selected=None;self.thumbs.clear();
+        self.page=page.min(self.pages()-1);self.close_photo();self.thumbs.clear();
         let start=self.page*PAGE_SIZE;let end=(start+PAGE_SIZE).min(self.count());
         for position in start..end {let index=if self.newest_first{position}else{self.count()-1-position};
             if let Some(photo)=self.photo(index){self.thumbs.push((index,self.cache.file(&photo.path,240.0,1.0)));}}
     }
-    pub fn show(&mut self,index:usize){if let Some(photo)=self.photo(index){self.selected=Some((index,self.cache.file(&photo.path,1000.0,1.0)));}}
+    pub fn close_photo(&mut self){self.selected=None;self.gallery_zoom=Default::default();}
+    pub fn show(&mut self,index:usize){if let Some(photo)=self.photo(index){
+        let image=self.cache.file(&photo.path,240.0,1.0);
+        self.gallery_zoom=Default::default();self.selected=Some((index,image));
+    }}
     pub fn step(&mut self,step:i32){if let Some((index,_))=&self.selected{let delta=if self.newest_first{step}else{-step};if let Some(next)=index.checked_add_signed(delta as isize).filter(|i|*i<self.count()){self.show(next);}}}
     fn replace_gallery(&mut self,result:Result<Vec<Photo>,String>){self.selected=None;self.thumbs.clear();self.gallery=result;self.page_to(self.page);}
 }

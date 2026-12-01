@@ -6,6 +6,24 @@ fn picture(s:&State,image:&rune::Image)->El{
     if image.error().is_some(){p.center().child(body(local(s,"Не удалось прочитать изображение","Image could not be decoded")))}
     else if !image.is_ready(){p.center().child(body(local(s,"Загрузка…","Loading…")))}else{p.pixels_fit(image.pixels(),SurfaceFit::Fit)}
 }
+fn metadata(s:&State,photo:&super::super::resource_state::Photo,image:&rune::Image)->String{
+    let dimensions=image.size().map(|[w,h]|format!("{w} × {h} px")).unwrap_or_else(||local(s,"Размер неизвестен","Dimensions unavailable"));
+    let date=if photo.modified==std::time::SystemTime::UNIX_EPOCH{"—".into()}else{chrono::DateTime::<chrono::Utc>::from(photo.modified).format("%d.%m.%Y %H:%M UTC").to_string()};
+    format!("{dimensions} · {:.1} KiB · {}: {date}",photo.bytes as f64/1024.0,local(s,"Изменён","Modified"))
+}
+fn preview(s:&State,index:usize,image:&rune::Image)->El{
+    let u=&s.resources;
+    let surface=if let Some(size)=image.size(){
+        rune_kit::Stage::new(|s:&mut State|&mut s.resources.gallery_zoom,size.map(|v|v as f32),el().key("gallery-stage-image").pixels(image.pixels()))
+            .grows(true).labels(local(s,"Увеличить","Zoom in"),local(s,"Уменьшить","Zoom out"),local(s,"Вписать","Fit"),local(s,"Масштаб","Zoom controls"))
+            .build(&u.gallery_zoom,&super::super::settings_kit::form_kit(),u.gallery_stage_size).key("gallery-stage")
+    }else{picture(s,image).grow(1.0).min_h(0.0)};
+    col().key("gallery-stage-viewport").w_full().grow(1.0).min_h(0.0).clip_rounded(8.0)
+        .on_layout_tx(move|s:&mut State,r,tx|{
+            let size=[r[2].max(1.0),r[3].max(1.0)];
+            if s.page==Page::Gallery&&s.resources.selected.as_ref().is_some_and(|(i,_)|*i==index)&&size.iter().zip(s.resources.gallery_stage_size).any(|(a,b)|(*a-b).abs()>0.5){s.resources.gallery_stage_size=size;}else{tx.live_only();}
+        }).child(surface)
+}
 pub fn view(s:&State)->El{
     let u=&s.resources;
     let folder=u.gallery_dir.clone();let count=u.count();
@@ -17,8 +35,9 @@ pub fn view(s:&State)->El{
     if let Some((index,image))=&u.selected{
         let index=*index;
         let path=u.photo(index).map(|p|p.path.clone());let filename=path.as_ref().and_then(|p|p.file_name()).map(|p|p.to_string_lossy().into_owned()).unwrap_or_default();
-        return content.child(row().gap(8.0).items_center().child(button("gallery-back",local(s,"Назад","Back")).on_press(|s:&mut State|s.resources.selected=None)).child(heading(filename).grow(1.0).truncate()).child(button("gallery-prev","‹".into()).disabled(if u.newest_first{index==0}else{index+1==count}).on_press(|s:&mut State|s.resources.step(-1))).child(button("gallery-next","›".into()).disabled(if u.newest_first{index+1==count}else{index==0}).on_press(|s:&mut State|s.resources.step(1))).child(button("gallery-open-file",local(s,"Открыть файл","Open file")).on_press_tx(move|s:&mut State,tx|if let Some(path)=&path{if let Err(e)=tx.open_path(path){s.error=Some(e.to_string());}})))
-            .child(picture(s,image).grow(1.0).min_h(0.0));
+        return content.child(row().gap(8.0).items_center().child(button("gallery-back",local(s,"Назад","Back")).on_press(|s:&mut State|s.resources.close_photo())).child(heading(filename).grow(1.0).truncate()).child(button("gallery-prev","‹".into()).disabled(if u.newest_first{index==0}else{index+1==count}).on_press(|s:&mut State|s.resources.step(-1))).child(button("gallery-next","›".into()).disabled(if u.newest_first{index+1==count}else{index==0}).on_press(|s:&mut State|s.resources.step(1))).child(button("gallery-open-file",local(s,"Открыть файл","Open file")).on_press_tx(move|s:&mut State,tx|if let Some(path)=&path{if let Err(e)=tx.open_path(path){s.error=Some(e.to_string());}})))
+            .children(u.photo(index).map(|p|label(metadata(s,p,image),12.0,400.0,MUTED).key("gallery-metadata").wrap()))
+            .child(preview(s,index,image));
     }
     content=content.child(row().w_full().gap(8.0).items_center().child(label(format!("{}: {count}",local(s,"Снимки","Photos")),13.0,600.0,MUTED).grow(1.0)).child(button("gallery-order",if u.newest_first{local(s,"Сначала новые","Newest first")}else{local(s,"Сначала старые","Oldest first")}).on_press(|s:&mut State|{s.resources.newest_first=!s.resources.newest_first;s.resources.page_to(0);})));
     let mut grid=row().w_full().gap(12.0).flex_wrap();

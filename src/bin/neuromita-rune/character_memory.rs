@@ -50,6 +50,7 @@ pub(super) struct MemoryDialog {
     session: Uuid,
     character: CharacterId,
     pub page: Option<Box<MemoryListPage>>,
+    pub(super) graph: Option<super::character_memory_graph::GraphBrowser>,
     pub pending: Option<Uuid>,
     pub error: Option<String>,
     exported: bool,
@@ -68,6 +69,7 @@ impl MemoryDialog {
             session: Uuid::new_v4(),
             character,
             page: None,
+            graph: None,
             pending: None,
             error: None,
             exported: false,
@@ -87,7 +89,7 @@ impl MemoryDialog {
     fn idle(&self) -> bool {
         self.pending.is_none() && self.import.is_none() && self.maintenance.is_none()
     }
-    fn browse(&self) -> bool {
+    pub(super) fn browse(&self) -> bool {
         self.idle() && !self.dirty()
     }
     #[cfg(test)]
@@ -152,6 +154,7 @@ impl MemoryDialog {
         }
     }
     fn accept_page(&mut self, page: Box<MemoryListPage>) {
+        if let Some(graph) = &mut self.graph { graph.refresh(page.snapshot()); }
         self.page = Some(page);
         self.offset = 0;
         self.query.clear();
@@ -978,7 +981,14 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>) {
     if d.exported {
         content = content.child(sk::hint(s.t(super::strings::memory_exported())));
     }
-    if let Some(page) = &d.page {
+    if let (Some(page), Some(graph)) = (&d.page, &d.graph) {
+        content = content.child(super::character_memory_graph::view(s, graph, page.snapshot(), browse));
+    } else if let Some(page) = &d.page {
+        content = content.child(sk::button_enabled("memory-graph-open", if s.locale.as_str()=="ru" {"Граф связей".into()} else {"Relation graph".into()}, None, false, browse).on_press(|s:&mut State| {
+            if let Some(d) = s.characters_ui.memory.as_mut().filter(|d| d.browse()) {
+                if let Some(page) = &d.page { d.graph = Some(super::character_memory_graph::GraphBrowser::new(page.snapshot())); }
+            }
+        }));
         let summary = page.summary();
         content = content.child(sk::hint(format!(
             "{}: {} / {} / {}",
@@ -1125,7 +1135,7 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>) {
                 .child(editor(s, d)),
         );
     }
-    if d.page.is_some() {
+    if d.page.is_some() && d.graph.is_none() {
         content = content.child(maintenance_view(s, d));
     }
     if let Some(plan) = &d.import {
@@ -1203,7 +1213,7 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>) {
                 s.t(super::strings::memory_import()),
                 None,
                 false,
-                browse && d.page.is_some(),
+                browse && d.page.is_some() && d.graph.is_none(),
             )
             .on_press_tx(|s: &mut State, tx| s.memory_file(tx, false)),
         )
@@ -1213,7 +1223,7 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>) {
                 s.t(super::strings::memory_export()),
                 None,
                 false,
-                browse && d.page.is_some(),
+                browse && d.page.is_some() && d.graph.is_none(),
             )
             .on_press_tx(|s: &mut State, tx| s.memory_file(tx, true)),
         )

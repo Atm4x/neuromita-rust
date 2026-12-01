@@ -10,6 +10,7 @@ pub use ai_install_operation::AiInstallOperationPresenter;
 mod audio_input;
 pub mod character_debug;
 mod characters;
+pub mod memory_graph;
 mod chess;
 pub use audio_input::AudioInputPresenter;
 pub use character_debug::project_character_debug;
