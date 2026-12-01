@@ -198,6 +198,7 @@ pub(crate) struct GeneratedReply {
 
 pub(crate) struct TimelineContextSnapshot {
     pub(crate) read_version: ContextReadVersion,
+    pub(crate) accepted_state_changes: std::sync::Arc<crate::character::projection::AcceptedStateChanges>,
     pub(crate) state: crate::character::CharacterState,
     pub(crate) variables: std::collections::BTreeMap<String, serde_json::Value>,
     pub(crate) working_state: CharacterWorkingState,
@@ -2004,6 +2005,7 @@ impl SessionTimeline {
         let view = MitaView::from_known(branch, at.through, character, &known);
         let ContextSummary {
             state,
+            accepted_state_changes,
             working_state,
             variables,
             memories,
@@ -2012,6 +2014,7 @@ impl SessionTimeline {
         } = summary;
         Ok(TimelineContextSnapshot {
             read_version,
+            accepted_state_changes,
             variables,
             game,
             game_token,

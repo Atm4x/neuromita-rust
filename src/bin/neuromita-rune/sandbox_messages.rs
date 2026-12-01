@@ -9,6 +9,8 @@ use std::collections::HashSet;
 #[derive(Default)]
 pub(super) struct MessageUi {
     expanded: HashSet<EventId>,
+    collapsed_series: HashSet<EventId>,
+    pub thumbnails: super::sandbox_thumbnails::Thumbnails,
     pub menu: Option<(EventId, usize, PointerPress)>,
     pub edit: Option<MessageEdit>,
     pub image: Option<MessageImage>,
@@ -43,11 +45,22 @@ impl MessageUi {
         if !self.expanded.remove(&id) { self.expanded.insert(id); }
     }
 
+    pub fn series_expanded(&self, id: EventId) -> bool { !self.collapsed_series.contains(&id) }
+
+    pub fn toggle_series(&mut self, id: EventId) {
+        if !self.collapsed_series.remove(&id) {
+            self.collapsed_series.insert(id);
+            self.thumbnails.hide_series(id);
+        }
+    }
+
     pub fn observe(&mut self, messages: &[ProjectedMessage], reset: bool) {
         if reset { *self = Self::default(); return; }
-        if !self.expanded.is_empty() || self.menu.is_some() || self.edit.is_some() {
+        self.thumbnails.observe(messages);
+        if !self.expanded.is_empty() || !self.collapsed_series.is_empty() || self.menu.is_some() || self.edit.is_some() {
             let visible = messages.iter().map(|message| message.event_id).collect::<HashSet<_>>();
             self.expanded.retain(|id| visible.contains(id));
+            self.collapsed_series.retain(|id| visible.contains(id));
             if self.menu.is_some_and(|(id, ..)| !visible.contains(&id)) { self.menu = None; }
             if self.edit.as_ref().is_some_and(|edit| !visible.contains(&edit.event)) { self.edit = None; }
         }

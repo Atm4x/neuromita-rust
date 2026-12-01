@@ -1,11 +1,11 @@
 use crate::{
     character::{
         CharacterState,
-        state::{CharacterBehavior, CharacterWorkingState},
+        state::{CharacterBehavior, CharacterStateDelta, CharacterWorkingState},
     },
-    identity::CharacterId,
+    identity::{CharacterId, EventId},
     memory::{CharacterMemories, MemoryChange},
-    timeline::domain::{self, EventKind, TimelineError, TimelineFact},
+    timeline::domain::{self, CausalRelation, EventKind, TimelineError, TimelineFact},
 };
 
 pub(crate) fn character_state(
@@ -21,19 +21,50 @@ pub(crate) fn character_state_with_reply_count(
     character: CharacterId,
     count: u64,
 ) -> Result<CharacterState, TimelineError> {
-    let behavior = character_behavior_at(facts, character)?;
-    Ok(CharacterState {
+    Ok(state_from_behavior(character_behavior_at(facts, character)?, count))
+}
+
+fn state_from_behavior(behavior: CharacterBehavior, count: u64) -> CharacterState {
+    CharacterState {
         accepted_replies: count,
         revision: count,
         attitude: behavior.attitude,
         boredom: behavior.boredom,
         stress: behavior.stress,
-    })
+    }
 }
 
 pub(crate) fn character_behavior_at(
     facts: &[TimelineFact],
     character: CharacterId,
+) -> Result<CharacterBehavior, TimelineError> {
+    fold_character_behavior(facts,character,|_,_,_| {})
+}
+
+pub(crate) type AcceptedStateChanges = std::collections::BTreeMap<EventId,CharacterStateDelta>;
+
+pub(crate) fn character_state_projection(
+    facts: &[TimelineFact],
+    character: CharacterId,
+    count: u64,
+) -> Result<(CharacterState, AcceptedStateChanges), TimelineError> {
+    let mut changes = AcceptedStateChanges::new();
+    let behavior = fold_character_behavior(facts,character,|fact,before,after| {
+        let mut causes = fact.draft.links.iter().filter(|link| link.relation == CausalRelation::CausedBy);
+        if let Some(link) = causes.next().filter(|_|causes.next().is_none()) {
+            let delta = changes.entry(link.event_id).or_default();
+            delta.attitude += after.attitude - before.attitude;
+            delta.boredom += after.boredom - before.boredom;
+            delta.stress += after.stress - before.stress;
+        }
+    })?;
+    Ok((state_from_behavior(behavior,count),changes))
+}
+
+fn fold_character_behavior(
+    facts: &[TimelineFact],
+    character: CharacterId,
+    mut observe: impl FnMut(&TimelineFact, CharacterBehavior, CharacterBehavior),
 ) -> Result<CharacterBehavior, TimelineError> {
     let mut current = CharacterBehavior::default();
     for fact in facts.iter() {
@@ -47,7 +78,7 @@ pub(crate) fn character_behavior_at(
         {
             continue;
         }
-        current = serde_json::from_value(
+        let next: CharacterBehavior = serde_json::from_value(
             fact.draft
                 .payload
                 .get("state")
@@ -55,9 +86,11 @@ pub(crate) fn character_behavior_at(
                 .ok_or(TimelineError::Invalid("state change has no state"))?,
         )
         .map_err(|_| TimelineError::Invalid("invalid state change"))?;
-        if !current.is_valid() {
+        if !next.is_valid() {
             return Err(TimelineError::Invalid("invalid accepted character state"));
         }
+        observe(fact,current,next);
+        current = next;
     }
     Ok(current)
 }
@@ -193,4 +226,34 @@ pub(crate) fn character_variables_at(
         values.extend(changed);
     }
     Ok(values)
+}
+
+#[cfg(test)]
+mod accepted_state_projection_tests {
+    use super::*;
+    use crate::timeline::domain::{BranchId, CausalLink, EventDraft, SessionId};
+
+    #[test]
+    fn accepted_changes_are_relative_to_previous_absolute_state_and_causal_reply() {
+        let session=SessionId::new();let branch=BranchId::new();
+        let first=EventId::new();let second=EventId::new();let other=EventId::new();
+        let change=|sequence,who:CharacterId,attitude,boredom,stress,cause:Option<EventId>| {
+            let mut draft=EventDraft::new(EventKind::CharacterStateChanged);
+            draft.actor=Some(who.to_string());
+            if let Some(event_id)=cause {draft.links.push(CausalLink{relation:CausalRelation::CausedBy,event_id});}
+            draft.payload.insert("state".into(),serde_json::to_value(CharacterBehavior{attitude,boredom,stress}).unwrap());
+            TimelineFact{session_id:session,branch_id:branch,sequence,draft}
+        };
+        let facts=vec![change(1,CharacterId::Crazy,66.0,4.0,5.0,Some(first)),
+            change(2,CharacterId::Kind,0.0,0.0,0.0,Some(other)),
+            change(3,CharacterId::Crazy,90.0,2.0,3.0,None),
+            change(4,CharacterId::Crazy,96.0,0.0,4.0,Some(second)),
+            change(5,CharacterId::Crazy,100.0,0.0,4.0,Some(second))];
+        let (state,deltas)=character_state_projection(&facts,CharacterId::Crazy,2).unwrap();
+        assert_eq!(state,character_state_with_reply_count(&facts,CharacterId::Crazy,2).unwrap());
+        assert_eq!(deltas.len(),2);
+        assert_eq!(deltas[&first],CharacterStateDelta{attitude:6.0,boredom:-6.0,stress:0.0});
+        assert_eq!(deltas[&second],CharacterStateDelta{attitude:10.0,boredom:-2.0,stress:1.0});
+        assert!(!deltas.contains_key(&other));
+    }
 }

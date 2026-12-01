@@ -12,6 +12,7 @@ use neuromita::{
 use rune::{El, FileDialogOptions, ScrollSpec, SurfaceFit, TextStyle, col, el, row, text_input};
 mod inspector;
 mod messages;
+mod message_media;
 
 use super::super::{sandbox_state::{ChangeKind, ChangePhase}, settings_kit as sk};
 use neuromita::audio::controller::SpeechSessionPhase;
@@ -108,13 +109,13 @@ fn confirmation(s: &State) -> Option<El> {
     let detail=match flow.phase {
         ChangePhase::Preview=>local(s,"Подготовка операции…","Preparing operation…"),
         ChangePhase::Confirm(count)=>format!("{}: {count}",local(s,"Сообщений в предварительном просмотре","Messages in preview")),
-        ChangePhase::Finishing=>local(s,"Ожидание результата Core…","Waiting for Core…"),
+        ChangePhase::Finishing{..}=>local(s,"Ожидание результата Core…","Waiting for Core…"),
     };
     Some(panel().key("sandbox-confirmation").w_full().padding(10.0).gap(6.0).border(1.0,c(DANGER))
         .child(label(title,13.0,700.0,TEXT)).child(sk::hint(detail))
         .children(matches!(flow.kind,ChangeKind::Hide(_)).then(||sk::hint(local(s,"Сообщение скрывается только для выбранного персонажа. Исходное событие сохраняется.","The message is hidden only for the selected character. The original event is retained."))))
         .child(row().gap(8.0).child(spacer())
-            .child(sk::button_enabled("sandbox-change-abort",local(s,"Отмена","Cancel"),None,false,flow.phase!=ChangePhase::Finishing).h(32.0).on_press(|s: &mut State|s.sandbox_decide_change(false)))
+            .child(sk::button_enabled("sandbox-change-abort",local(s,"Отмена","Cancel"),None,false,!matches!(flow.phase,ChangePhase::Finishing{..})).h(32.0).on_press(|s: &mut State|s.sandbox_decide_change(false)))
             .child(sk::button_enabled("sandbox-change-confirm",local(s,"Подтвердить","Confirm"),None,true,matches!(flow.phase,ChangePhase::Confirm(_))).h(32.0).on_press(|s: &mut State|s.sandbox_decide_change(true)))))
 }
 

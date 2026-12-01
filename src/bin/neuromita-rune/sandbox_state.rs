@@ -62,7 +62,7 @@ impl ChangeKind {
 pub(super) enum ChangePhase {
     Preview,
     Confirm(usize),
-    Finishing,
+    Finishing { confirm: bool, failed: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -192,13 +192,23 @@ impl SandboxUi {
     pub fn observe_confirmation(&mut self, origin: ChatOrigin, value: Option<(ConversationChange, usize)>) {
         let Some(flow) = self.change.as_mut().filter(|flow| flow.origin == origin) else { return; };
         match value {
-            None => self.change = None,
+            None => {
+                if matches!(flow.phase,ChangePhase::Finishing{confirm:true,failed:false}) && matches!(flow.kind,ChangeKind::Revise(_)) {
+                    self.messages.edit=None;
+                }
+                self.change = None;
+            }
             Some((operation, count)) if flow.phase == ChangePhase::Preview => {
                 if flow.kind.matches(&operation) { flow.phase = ChangePhase::Confirm(count); }
             }
             _ => {}
         }
     }
+    pub fn observe_change_error(&mut self, origin: ChatOrigin) {
+        if let Some(flow)=self.change.as_mut().filter(|flow|flow.origin==origin)
+            && let ChangePhase::Finishing{failed,..}=&mut flow.phase { *failed=true; }
+    }
+
     pub fn decoded(&self) -> bool {
         !self.images.is_empty()
             && self
@@ -266,10 +276,22 @@ impl State {
     }
 
     pub fn sandbox_image_result(&mut self, ticket: Uuid, result: Result<Vec<u8>, String>) -> bool {
+        let fence = self.conversation.as_ref().map(|s| TimelineFence { at:s.at, selection:s.selection });
         let ui = &mut self.sandbox_ui;
-        let Some(image) = ui.messages.image.as_mut().filter(|image|image.ticket==ticket) else { return false; };
-        image.result = Some(result.map(|bytes|ui.cache.load_scaled_with_limits(bytes,1280.0,1.0,rune::ImageLimits::new().with_max_pixels(16*1024*1024).with_max_alloc(64*1024*1024))));
-        true
+        let limits = rune::ImageLimits::new().with_max_pixels(16*1024*1024).with_max_alloc(64*1024*1024);
+        if let Some(image) = ui.messages.image.as_mut().filter(|image|image.ticket==ticket) {
+            image.result = Some(result.map(|bytes|ui.cache.load_scaled_with_limits(bytes,1280.0,1.0,limits)));
+            return true;
+        }
+        ui.messages.thumbnails.receive(ticket,fence,||result.map(|bytes|ui.cache.load_scaled_with_limits(bytes,400.0,1.0,limits)))
+    }
+
+    pub fn sandbox_thumbnail_visibility(&mut self, origin: Option<ChatOrigin>, selection: neuromita::timeline::selection::TimelineSelection, key: super::sandbox_thumbnails::ThumbnailKey, visible: bool) {
+        if self.page != Page::Sandbox || !self.sandbox_live() || self.origin() != origin { return; }
+        let Some(snapshot) = &self.conversation else { return; };
+        if snapshot.selection != selection || (visible && !key.matches(&snapshot.messages)) { return; }
+        self.sandbox_ui.messages.thumbnails.visibility(key,visible);
+        self.queue_thumbnail();
     }
 
     pub fn sandbox_message_edit(&mut self, id: EventId) {
@@ -287,7 +309,10 @@ impl State {
     pub fn sandbox_save_message_edit(&mut self) {
         let Some(edit) = self.sandbox_ui.messages.edit.as_ref() else { return; };
         if edit.text.text.trim().is_empty() || edit.text.text == edit.original { return; }
-        let (id, fence, text) = (edit.event, edit.fence, edit.text.text.clone());
+        let Some(snapshot)=&self.conversation else { return; };
+        let same_original=snapshot.selection==edit.fence.selection && snapshot.messages.iter().any(|m|m.event_id==edit.event && m.content==edit.original && m.fields.get("content").is_some_and(serde_json::Value::is_string));
+        if !same_original { self.error=Some("Original message changed; cancel and reopen the editor".into()); return; }
+        let (id, fence, text) = (edit.event, TimelineFence{at:snapshot.at,selection:snapshot.selection}, edit.text.text.clone());
         self.sandbox_message_change(ChangeKind::Revise(id), fence, ConversationChange::ReviseMessage(id, text));
     }
 
@@ -311,12 +336,11 @@ impl State {
 
     pub fn sandbox_decide_change(&mut self, confirm: bool) {
         let Some(flow) = self.sandbox_ui.change else { return; };
-        if self.origin() != Some(flow.origin) || flow.phase == ChangePhase::Finishing ||
+        if self.origin() != Some(flow.origin) || matches!(flow.phase,ChangePhase::Finishing{..}) ||
             (confirm && !matches!(flow.phase, ChangePhase::Confirm(_))) { return; }
         let cmd = if confirm { Command::Confirm(flow.origin) } else { Command::Abort(flow.origin) };
         if self.dispatch(cmd) {
-            if confirm && matches!(flow.kind, ChangeKind::Revise(_)) { self.sandbox_ui.messages.edit = None; }
-            self.sandbox_ui.change = Some(ChangeFlow { phase: ChangePhase::Finishing, ..flow });
+            self.sandbox_ui.change = Some(ChangeFlow { phase: ChangePhase::Finishing{confirm,failed:false}, ..flow });
         }
     }
 

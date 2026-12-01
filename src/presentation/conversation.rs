@@ -140,6 +140,8 @@ pub struct ConversationSnapshot {
     pub selection: TimelineSelection,
     pub state: CharacterState,
     pub messages: Vec<ProjectedMessage>,
+    /// Actual accepted state changes, restricted to this character’s visible replies.
+    pub accepted_state_changes: std::collections::BTreeMap<crate::identity::EventId,crate::character::state::CharacterStateDelta>,
     pub requests: Arc<ChatModel>,
     pub settings: Arc<SettingsSnapshot>,
     pub preset: PresetId,
@@ -784,12 +786,17 @@ impl ConversationPresenter {
             .entries
             .get(&preset)
             .map(|record| record.name.clone());
+        let messages = view.view.messages();
+        let accepted_state_changes = messages.iter().filter(|m| m.role == MessageRole::Assistant)
+            .filter_map(|m| view.accepted_state_changes.get(&m.event_id).copied().map(|delta|(m.event_id,delta)))
+            .collect();
         Ok(ConversationSnapshot {
             character,
             at,
             selection,
             state: view.state,
-            messages: view.view.messages(),
+            messages,
+            accepted_state_changes,
             requests,
             settings,
             preset,

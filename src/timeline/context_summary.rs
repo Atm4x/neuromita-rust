@@ -47,6 +47,7 @@ impl ContextReadVersion {
 #[derive(Clone)]
 pub(super) struct ContextSummary {
     pub state: CharacterState,
+    pub accepted_state_changes: std::sync::Arc<crate::character::projection::AcceptedStateChanges>,
     pub working_state: CharacterWorkingState,
     pub variables: std::collections::BTreeMap<String, serde_json::Value>,
     pub memories: CharacterMemories,
@@ -73,8 +74,10 @@ impl ContextSummary {
         use crate::character::projection;
         let (game, game_token) = SessionTimeline::game_from_facts(character, at, facts)
             .map_err(TimelineError::Storage)?;
+        let (state, accepted_state_changes) = projection::character_state_projection(facts, character, replies)?;
         Ok(Self {
-            state: projection::character_state_with_reply_count(facts, character, replies)?,
+            state,
+            accepted_state_changes: std::sync::Arc::new(accepted_state_changes),
             working_state: projection::character_working_state_at(facts, character)?,
             variables: projection::character_variables_at(facts, character)?,
             memories: projection::character_memories_at(facts, character)?,

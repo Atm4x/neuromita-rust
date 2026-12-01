@@ -1,7 +1,7 @@
 //! PyQt MessageWidget, BubbleFrame and StructuredOutputPanel presentation.
-use super::local;
+use super::{local, message_media};
 use crate::desktop::{sandbox_messages::{segments, speech_groups}, settings_kit as sk, state::State, strings, theme::*};
-use neuromita::{character::{CharacterId, character_definition}, presentation::ConversationSnapshot, request::TimelineFence, settings::StructuredDisplayMode, timeline::domain::{MessageRole, ProjectedMessage, TimelineMessagePart, parse_message_content}, turn::ResponseSegment};
+use neuromita::{character::{CharacterId, character_definition, state::CharacterStateDelta}, presentation::ConversationSnapshot, request::TimelineFence, settings::StructuredDisplayMode, timeline::domain::{MessageRole, ProjectedMessage, TimelineMessagePart, parse_message_content}, turn::ResponseSegment};
 use rune::{El, LineCap, Path, Shape, ScrollSpec, SurfaceFit, TextStyle, col, el, row, text_input};
 use rune_kit::{Dialog, MenuItem, context_menu};
 
@@ -87,24 +87,18 @@ fn attachments(s: &State, message: &ProjectedMessage) -> Vec<El> {
     let Some(parts) = message.fields.get("content").and_then(|v| parse_message_content(v).ok()) else { return Vec::new(); };
     parts.into_iter().enumerate().filter_map(|(i, part)| {
         let (icon, kind, asset) = match part {
-            TimelineMessagePart::Image { asset } => ('\u{f03e}', local(s,"Изображение","Image"), asset),
+            TimelineMessagePart::Image { .. } => return None,
             TimelineMessagePart::Audio { asset } => ('\u{f001}', local(s,"Аудио","Audio"), asset),
             TimelineMessagePart::File { asset } => ('\u{f15b}', local(s,"Файл","File"), asset),
             TimelineMessagePart::Text { .. } => return None,
         };
         let bytes = asset.size;
         let size = if bytes < 1024 { format!("{bytes} B") } else if bytes < 1024*1024 { format!("{:.1} KiB",bytes as f64/1024.0) } else { format!("{:.1} MiB",bytes as f64/(1024.0*1024.0)) };
-        let image=asset.media_type.starts_with("image/");
         let chip=row().key(format!("sandbox-attachment-{}-{i}",message.event_id.0))
             .w_fit().min_w(0.0).min_h(28.0).px(8.0).py(4.0).gap(6.0).items_center().radius(7.0)
             .fill(c("#00000026")).border(1.0,c("#FFFFFF30"))
             .child(sk::glyph(icon,12.0,palette(message.role).text)).child(label(format!("{kind} · {size}"),11.0,550.0,palette(message.role).text).wrap());
-        if image && s.sandbox_live() {
-            let id=message.event_id;
-            let origin=s.origin();
-            Some(chip.role("button").focusable(true).help(local(s,"Открыть изображение","Open image")).hover_fill(c(SETTINGS_BUTTON_HOVER))
-                .on_press(move |s:&mut State|if s.origin()==origin {s.sandbox_open_image(id,i)}))
-        } else {Some(chip)}
+        Some(chip)
     }).collect()
 }
 
@@ -114,14 +108,22 @@ fn bubble(s: &State, snapshot: &ConversationSnapshot, message: &ProjectedMessage
     let id = message.event_id;
     let role = message.role;
     let key = id.0;
-    let mut card = col().key(format!("sandbox-bubble-{key}-{index}")).w_fit().max_w(MAX_BUBBLE).shrink().min_w(0.0).min_h(AVATAR)
+    let images=if last {message_media::images(message)} else {Vec::new()};
+    let extras=if last {attachments(s,message)} else {Vec::new()};
+    let series_only=text.is_empty() && images.len()>1 && extras.is_empty();
+    let mut card = if series_only {
+        message_media::series_card(s,snapshot,message,images.clone()).key(format!("sandbox-bubble-{key}-{index}"))
+    } else {
+        col().key(format!("sandbox-bubble-{key}-{index}")).w_fit().max_w(MAX_BUBBLE).shrink().min_w(0.0).min_h(AVATAR)
         .pl(12.0 + if role == MessageRole::Assistant {TAIL} else {0.0})
         .pr(12.0 + if role == MessageRole::User {TAIL} else {0.0}).py(8.0).gap(2.0)
         .shape_with(move |size,_|bubble_shape(size,role,last))
         .child(label(&name,(size-2.0).max(8.0),700.0,colors.name).wrap())
-        .children((!text.is_empty()).then(||label(&text,size,400.0,colors.text).wrap().selectable(true)));
+        .children((!text.is_empty()).then(||label(&text,size,400.0,colors.text).wrap().selectable(true)))
+    };
     if last {
-        card = card.children(attachments(s,message)).children(timestamp(message).map(|time|
+        if images.len()==1 { card=card.child(message_media::tile(s,snapshot,images.into_iter().next().unwrap(),false)); }
+        card = card.children(extras).children(timestamp(message).map(|time|
             row().w_full().justify_end().child(label(time,(size-3.0).max(7.0),400.0,colors.time).help("UTC"))));
     }
     let origin = s.origin();
@@ -173,9 +175,14 @@ pub(super) fn view(s: &State, snapshot: &ConversationSnapshot, message: &Project
     } else {
         root=root.child(bubble(s,snapshot,message,0,true,name,message.content.clone(),layer));
     }
+    let images=message_media::images(message);
+    if images.len()>1 && (groups.len()>1 || !message.content.is_empty() || !attachments(s,message).is_empty()) {
+        root=root.child(message_media::series(s,snapshot,message,images));
+    }
     let mode=s.settings.as_ref().map_or(StructuredDisplayMode::Off,|v|v.values.interface.structured_display);
-    if let Some(data)=data.filter(|_|mode!=StructuredDisplayMode::Off) {
-        root=root.child(structured(s,message,&data,mode));
+    let delta=snapshot.accepted_state_changes.get(&message.event_id).copied();
+    if mode!=StructuredDisplayMode::Off && (data.is_some() || delta.is_some()) {
+        root=root.child(structured(s,message,data.as_deref().unwrap_or_default(),delta,mode));
     }
     root
 }
@@ -196,7 +203,15 @@ fn segment_card(index: usize, segment: &ResponseSegment, size: f32) -> El {
     card
 }
 
-fn structured(s: &State, message: &ProjectedMessage, segments: &[ResponseSegment], mode: StructuredDisplayMode) -> El {
+fn state_badge(name:&str,value:f64,name_color:&str,size:f32) -> El {
+    let value=(value*100.0).round()/100.0;
+    let text=if value==0.0 {"±0".into()} else {format!("{value:+.2}").trim_end_matches('0').trim_end_matches('.').to_owned()};
+    row().w_fit().min_w(0.0).items_center().gap(4.0).px(8.0).py(2.0).radius(6.0)
+        .fill(c("#FFFFFF0D")).border(1.0,c("#FFFFFF1A"))
+        .child(label(name,size,700.0,name_color)).child(label(text,size,700.0,if value>0.0{"#34D399"}else if value<0.0{"#F87171"}else{"#9CA3AF"}))
+}
+
+fn structured(s: &State, message: &ProjectedMessage, segments: &[ResponseSegment], delta: Option<CharacterStateDelta>, mode: StructuredDisplayMode) -> El {
     let id=message.event_id;
     let key=id.0;
     let expanded=s.sandbox_ui.messages.expanded(id);
@@ -206,7 +221,10 @@ fn structured(s: &State, message: &ProjectedMessage, segments: &[ResponseSegment
     let header=row().key(format!("sandbox-structured-{key}")).w_full().min_h(26.0).gap(6.0).items_center().focusable(true).role("button").label(&title).expanded(expanded)
         .focus_ring(2.0,1.0,c(ACCENT)).hover_fill(c(SETTINGS_HEADER_HOVER)).radius(6.0)
         .child(sk::glyph(if expanded {'\u{f0d7}'}else{'\u{f0da}'},11.0,"#9CA3AF"))
-        .child(label(title,size,650.0,"#9CA3AF").wrap())
+        .children(match delta {
+            Some(delta)=>vec![state_badge("Attitude",delta.attitude,"#F472B6",(size-1.0).max(7.0)),state_badge("Boredom",delta.boredom,"#A78BFA",(size-1.0).max(7.0)),state_badge("Stress",delta.stress,"#FBBF24",(size-1.0).max(7.0))],
+            None=>vec![label(title,size,650.0,"#9CA3AF").wrap()],
+        })
         .on_press_tx(move |s: &mut State,tx| {
             if s.origin()==origin && s.conversation.as_ref().is_some_and(|v|v.messages.iter().any(|message|message.event_id==id)) {
                 tx.keep_on_screen(&format!("sandbox-structured-{key}"));
@@ -217,8 +235,10 @@ fn structured(s: &State, message: &ProjectedMessage, segments: &[ResponseSegment
     if expanded {
         let mut detail=col().key(format!("sandbox-structured-body-{key}")).w_full().min_w(0.0).gap(4.0);
         if mode==StructuredDisplayMode::Json {
-            let value=message.fields.get("content").expect("decoded segments have content");
-            detail=detail.child(label(serde_json::to_string_pretty(value).unwrap_or_default(),size,400.0,"#9CA3AF").wrap_anywhere().selectable(true).padding(8.0).radius(8.0).fill(c("#00000033")).border(1.0,c("#FFFFFF1A")));
+            let mut value=serde_json::Map::new();
+            if !segments.is_empty() { value.insert("segments".into(),serde_json::to_value(segments).expect("accepted segments serialize")); }
+            if let Some(delta)=delta { value.insert("accepted_state_change".into(),serde_json::to_value(delta).expect("accepted state delta serializes")); }
+            detail=detail.child(label(serde_json::to_string_pretty(&value).unwrap_or_default(),size,400.0,"#9CA3AF").wrap_anywhere().selectable(true).padding(8.0).radius(8.0).fill(c("#00000033")).border(1.0,c("#FFFFFF1A")));
         } else {
             detail=detail.children(segments.iter().enumerate().map(|(i,seg)|segment_card(i,seg,size)));
         }
