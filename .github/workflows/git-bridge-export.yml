@@ -36,3 +36,5 @@ jobs:
           compression-level: 0
 
 # Re-export merged user changes (1cebf90).
+
+# Export current standard-settings tree for Sandbox integration (2026-12-01).
