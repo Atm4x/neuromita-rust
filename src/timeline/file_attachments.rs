@@ -24,7 +24,7 @@ pub enum LocalAttachmentError {
     TextTooLarge,
 }
 
-fn file_media_type(path: &Path) -> &'static str {
+pub fn file_media_type(path: &Path) -> &'static str {
     match path
         .extension()
         .and_then(|extension| extension.to_str())

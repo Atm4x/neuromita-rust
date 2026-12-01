@@ -73,6 +73,11 @@ pub(super) struct ChangeFlow {
     pub phase: ChangePhase,
 }
 
+pub(super) struct StagedFile {
+    pub path: String,
+    pub preview: Option<Image>,
+}
+
 pub(super) struct SandboxUi {
     pub inspector: InspectorTab,
     pub inspector_open: bool,
@@ -86,9 +91,10 @@ pub(super) struct SandboxUi {
     pub diagnostics_pending: bool,
     pub capture: Option<View>,
     pub capture_open: bool,
+    pub capture_preview_open: bool,
     pub count: u8,
     pub images: Vec<Image>,
-    pub file: Option<String>,
+    pub file: Option<StagedFile>,
     cache: ImageCache,
     decoded_id: Option<Uuid>,
     capture_pending: bool,
@@ -111,6 +117,7 @@ impl Default for SandboxUi {
             diagnostics_pending: false,
             capture: None,
             capture_open: false,
+            capture_preview_open: false,
             count: 1,
             images: Vec::new(),
             file: None,
@@ -133,6 +140,7 @@ impl SandboxUi {
             return;
         }
         if self.decoded_id != view.preview_id {
+            self.capture_preview_open = false;
             self.images = view
                 .frames
                 .iter()
@@ -163,6 +171,7 @@ impl SandboxUi {
         self.file = None;
         self.capture_pending = false;
         self.decoded_id = None;
+        self.capture_preview_open = false;
         self.images.clear();
         if self
             .capture
@@ -236,7 +245,7 @@ impl SandboxUi {
             return false;
         }
         self.pending = None;
-        if self.file.as_deref() == Some(path) {
+        if self.file.as_ref().is_some_and(|file|file.path==path) {
             self.file = None;
         }
         true
@@ -399,7 +408,11 @@ impl State {
             return;
         }
         match path.into_os_string().into_string() {
-            Ok(path) => self.sandbox_ui.file = Some(path),
+            Ok(path) => {
+                let preview=neuromita::timeline::file_attachments::file_media_type(std::path::Path::new(&path)).starts_with("image/")
+                    .then(||self.sandbox_ui.cache.file(&path,64.0,1.0));
+                self.sandbox_ui.file=Some(StagedFile{path,preview});
+            },
             Err(_) => self.error = Some("File path is not valid Unicode".into()),
         }
     }
@@ -408,7 +421,7 @@ impl State {
         if !self.sandbox_live() || !self.sandbox_ui.media_idle() || self.sandbox_ui.draft_sync.rejected() {
             return;
         }
-        let Some(path) = self.sandbox_ui.file.clone() else {
+        let Some(path) = self.sandbox_ui.file.as_ref().map(|file|file.path.clone()) else {
             return;
         };
         let origin = self.origin().expect("live sandbox");
@@ -482,7 +495,7 @@ mod tests {
     #[test]
     fn attachment_ack_is_bound_to_origin_text_and_path_and_failure_preserves_file() {
         let mut ui = SandboxUi::default();
-        ui.file = Some("one.jpg".into());
+        ui.file = Some(StagedFile{path:"one.jpg".into(),preview:None});
         ui.pending = Some(Pending::File(origin(7), "draft".into(), "one.jpg".into()));
         assert!(!ui.ack_file(origin(9), "draft", "one.jpg"));
         assert!(!ui.ack_file(origin(7), "draft", "two.jpg"));
@@ -490,7 +503,7 @@ mod tests {
         ui.message_failed(origin(9));
         assert!(ui.message_pending());
         ui.message_failed(origin(7));
-        assert_eq!(ui.file.as_deref(), Some("one.jpg"));
+        assert_eq!(ui.file.as_ref().map(|f|f.path.as_str()), Some("one.jpg"));
         assert!(!ui.message_pending());
         ui.pending = Some(Pending::File(origin(7), "draft".into(), "one.jpg".into()));
         assert!(ui.ack_file(origin(7), "draft", "one.jpg"));
@@ -501,7 +514,7 @@ mod tests {
     fn selection_change_invalidates_pending_attachments() {
         let mut ui = SandboxUi::default();
         ui.pending = Some(Pending::Capture(origin(1), "same".into(), Uuid::new_v4()));
-        ui.file = Some("file.jpg".into());
+        ui.file = Some(StagedFile{path:"file.jpg".into(),preview:None});
         ui.selection_changed();
         assert!(!ui.ack_sent(origin(1), "same"));
         assert!(ui.file.is_none());

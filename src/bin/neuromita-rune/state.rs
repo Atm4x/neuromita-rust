@@ -426,7 +426,7 @@ impl State {
         let h = handle.clone();
         match DesktopRuntime::spawn(config.data.clone(), config.model.clone(), move |event| {
             if let Some(event) = UiUpdate::project(event) {
-                h.update_if(move |s, _| s.apply(event));
+                h.update_if(move |s, tx| s.apply_rendered(event,tx));
             }
         }) {
             Ok(owner) => self.runtime = Some(owner),
@@ -614,6 +614,19 @@ impl State {
             }
         }
     }
+    fn apply_rendered(&mut self, event: UiUpdate, tx: &mut rune::Tx) -> bool {
+        let animate=match &event {
+            UiUpdate::Conversation(o,next) if self.page==Page::Sandbox && self.accepts(*o) => self.conversation.as_ref().is_some_and(|old| {
+                old.selection==next.selection && (old.messages.last().map(|m|m.event_id)!=next.messages.last().map(|m|m.event_id) ||
+                    old.requests.requests.iter().rev().find(|r|r.metadata.character_id==old.character).map(|r|(r.metadata.id,r.snapshot.is_resolved()))!=next.requests.requests.iter().rev().find(|r|r.metadata.character_id==next.character).map(|r|(r.metadata.id,r.snapshot.is_resolved())))
+            }),
+            _=>false,
+        };
+        let changed=self.apply(event);
+        if changed&&animate {tx.animated();}
+        changed
+    }
+
     fn apply(&mut self, update: UiUpdate) -> bool {
         match update {
             UiUpdate::Connecting => self.connection = Connection::Connecting,
@@ -915,7 +928,7 @@ mod api_acceptance {
         while !ready(&rt.state) {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let update = rx.recv_timeout(remaining).unwrap_or_else(|e| panic!("desktop acceptance: {e}; state error {:?}", rt.state.error));
-            if let Some(update) = UiUpdate::project(update) { rt.update_if(|s, _| s.apply(update)); }
+            if let Some(update) = UiUpdate::project(update) { rt.update_if(|s, tx| s.apply_rendered(update,tx)); }
             if let Connection::Failed(e) = &rt.state.connection { panic!("desktop startup failed: {e}"); }
         }
         rt.frame(0.016);
@@ -978,6 +991,88 @@ mod api_acceptance {
             }
             rt.set_viewport((1440.0,900.0),1.0);rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         }
+    }
+
+    #[test]
+    fn sandbox_live_streaming_uses_native_provider_and_timeline() {
+        let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
+        use super::super::api_state::Field;
+        use neuromita::{request::{ProcessingStage,RequestOutcome,RequestState},timeline::domain::MessageRole};
+        use std::{io::{BufRead,BufReader,BufWriter},sync::Arc};
+        let profile=Profile(std::env::temp_dir().join(format!("rune-stream-{}",uuid::Uuid::new_v4())));
+        std::fs::create_dir(&profile.0).unwrap();
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let address=listener.local_addr().unwrap().to_string();
+        listener.set_nonblocking(true).unwrap();
+        let (advance,gate)=mpsc::channel::<()>();
+        let server=std::thread::spawn(move||{
+            let deadline=Instant::now()+Duration::from_secs(60);
+            let mut socket=loop {match listener.accept(){Ok((socket,_))=>break socket,Err(e) if e.kind()==std::io::ErrorKind::WouldBlock&&Instant::now()<deadline=>std::thread::sleep(Duration::from_millis(10)),Err(e)=>panic!("stream fixture accept: {e}")}};
+            socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let request={let mut reader=BufReader::new(&mut socket);let mut len=0;loop{let mut line=String::new();assert!(reader.read_line(&mut line).unwrap()>0);if line=="\r\n"{break;}if let Some(value)=line.to_ascii_lowercase().strip_prefix("content-length:"){len=value.trim().parse::<usize>().unwrap();}}let mut bytes=vec![0;len];reader.read_exact(&mut bytes).unwrap();serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()};
+            assert_eq!(request["model"],"stream-fixture");assert_eq!(request["stream"],true);
+            let chunks=[r#"{"segments":[{"text":"Привет!"#, " Я рада тебя видеть.", r#" Расскажи, как прошёл твой день?"}]}"#];
+            let frames:Vec<_>=chunks.into_iter().map(|text|format!("data: {}\r\n\r\n",serde_json::json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":null}]}))).chain(std::iter::once(format!("data: {}\r\n\r\ndata: [DONE]\r\n\r\n",serde_json::json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})))).collect();
+            let len:usize=frames.iter().map(String::len).sum();
+            write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n").unwrap();socket.flush().unwrap();
+            for frame in frames{gate.recv_timeout(Duration::from_secs(180)).unwrap();socket.write_all(frame.as_bytes()).unwrap();socket.flush().unwrap();}
+        });
+        let (mut rt,rx)=open(&profile);
+        wait_for(&mut rt,&rx,|s|s.selection.is_some()&&s.conversation.is_some());
+        tap(&mut rt,"api-add");wait_for(&mut rt,&rx,|s|s.api_ui.selected.is_some()&&!s.api_ui.busy());
+        let preset=rt.state.api_ui.selected.unwrap();let who=rt.state.selection.unwrap().character;
+        rt.update_if(|s,_|{s.api_ui.choose_template("ollama");s.api_ui.field_mut(Field::Endpoint).replace_text(&address);s.api_ui.field_mut(Field::Model).replace_text("stream-fixture");s.api_ui.model_changed();s.api_ui.field_mut(Field::Timeout).replace_text("240000");s.api_ui.field_mut(Field::Retries).replace_text("0");s.api_ui.stream=true;s.api_save();true});
+        wait_for(&mut rt,&rx,|s|!s.api_ui.busy());assert!(rt.state.api_ui.record().is_some_and(|r|r.configured&&r.stream),"{:?}",rt.state.api_ui.error);
+        rt.update_if(|s,_|{s.dispatch(Command::ActivePreset(preset));s.dispatch(Command::AssignAllPresets(who,neuromita::settings::PresetSelection::Specific(preset)));s.dispatch(Command::VoiceInLauncher(false));true});
+        wait_for(&mut rt,&rx,|s|s.conversation.as_ref().is_some_and(|v|v.model.as_ref().is_ok_and(|m|m=="stream-fixture"))&&s.settings.as_ref().is_some_and(|v|!v.values.voice.in_launcher));
+        rt.update_if(|s,_|{s.navigate(Page::Sandbox);true});rt.set_viewport((1120.0,680.0),1.0);rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        let mut video=std::env::var_os("NEUROMITA_TEST_STREAM_RGBA").map(|path|{
+            use rune::render::{Gpu,Renderer,Offscreen,OFFSCREEN_FORMAT};
+            let gpu=Gpu::headless();let renderer=Renderer::new(&gpu.device,OFFSCREEN_FORMAT);let target=Offscreen::new(&gpu.device,1120,680);
+            (gpu,renderer,target,BufWriter::new(std::fs::File::create(path).unwrap()))
+        });
+        type Video = (rune::render::Gpu,rune::render::Renderer,rune::render::Offscreen,BufWriter<std::fs::File>);
+        let frame=|rt:&mut Runtime<State>,video:&mut Option<Video>|{
+            rt.frame(1.0/20.0);
+            if let Some((gpu,renderer,target,out))=video {renderer.render_runtime_to_offscreen(&gpu.device,&gpu.queue,target,rt);out.write_all(&target.read(&gpu.device)).unwrap();}
+        };
+        // Use the ordinary text input and send button; request updates come from the loopback SSE provider.
+        for _ in 0..10 {frame(&mut rt,&mut video);}
+        let (x,y)=rt.find("chat-input").unwrap();rt.pointer_down(x,y);rt.pointer_up(x,y);
+        rt.paste("Привет, Мита! Как ты сегодня?".to_owned());
+        for _ in 0..14 {frame(&mut rt,&mut video);}
+        let (x,y)=rt.find("chat-send").unwrap();rt.pointer_down(x,y);rt.pointer_up(x,y);
+        let pump=|rt:&mut Runtime<State>,video:&mut Option<Video>,ready:&dyn Fn(&State)->bool|{
+            let deadline=Instant::now()+Duration::from_secs(90);
+            while !ready(&rt.state){
+                assert!(Instant::now()<deadline,"stream fixture timed out: {:?}; {:?}",rt.state.error,rt.state.conversation.as_ref().map(|v|&v.requests));
+                if let Ok(update)=rx.recv_timeout(Duration::from_millis(15)) {
+                    for update in std::iter::once(update).chain(rx.try_iter().take(512)) {
+                        if let Some(event)=UiUpdate::project(update){rt.update_if(|s,tx|s.apply_rendered(event,tx));}
+                    }
+                }
+                frame(rt,video);
+            }
+        };
+        let latest=|s:&State|->Option<Arc<neuromita::request::RequestSnapshot>>{s.conversation.as_ref()?.requests.requests.last().map(|r|r.snapshot.clone())};
+        pump(&mut rt,&mut video,&|s|latest(s).is_some_and(|r|matches!(r.state,RequestState::Processing(ProcessingStage::GeneratingText))));
+        assert!(rt.presented("chat-progress").is_some());assert!(rt.presented("sandbox-streamed-text").is_none());
+        for _ in 0..24 {frame(&mut rt,&mut video);}
+        for text in ["Привет!","рада тебя видеть","прошёл твой день"] {
+            advance.send(()).unwrap();pump(&mut rt,&mut video,&|s|latest(s).is_some_and(|r|r.streamed_text.as_deref().is_some_and(|v|v.contains(text))));
+            assert!(rt.presented("sandbox-streamed-text").is_some());
+            for _ in 0..12{frame(&mut rt,&mut video);}
+        }
+        advance.send(()).unwrap();
+        pump(&mut rt,&mut video,&|s|latest(s).is_some_and(|r|matches!(r.state,RequestState::Finished(RequestOutcome::Success(_))))&&s.conversation.as_ref().is_some_and(|v|v.messages.iter().any(|m|m.role==MessageRole::Assistant&&m.content.contains("прошёл твой день"))));
+        for _ in 0..30 {frame(&mut rt,&mut video);}
+        assert!(rt.presented("chat-progress").is_none());
+        assert!(rt.presented("sandbox-streamed-text").is_none());
+        let messages=&rt.state.conversation.as_ref().unwrap().messages;
+        assert_eq!(messages.iter().filter(|m|m.role==MessageRole::Assistant).count(),1);
+        assert!(rt.state.draft.text.is_empty());
+        if let Some((_,_,_,out))=&mut video{out.flush().unwrap();}
+        server.join().unwrap();
     }
 
     #[test]
@@ -1101,7 +1196,11 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         wait_for(&mut rt,&rx,|s|s.sandbox_ui.has_preview() && s.sandbox_ui.decoded());
         assert_eq!(rt.state.sandbox_ui.images.len(),3);
         assert_eq!(rt.state.conversation.as_ref().unwrap().messages.len(),count);
-        screenshots.capture_at(&mut rt,"sandbox-native-capture-preview",Some("sandbox-capture-commit"));
+        assert!(rt.presented("sandbox-capture-preview-0").is_none());
+        screenshots.capture(&mut rt,"sandbox-native-capture-collapsed");
+        tap(&mut rt,"sandbox-capture-preview-toggle");assert!(rt.presented("sandbox-capture-preview-0").is_some());
+        screenshots.capture(&mut rt,"sandbox-native-capture-preview");
+        tap(&mut rt,"sandbox-capture-preview-toggle");assert!(rt.presented("sandbox-capture-preview-0").is_none());
         tap(&mut rt,"sandbox-capture-discard");
         wait_for(&mut rt,&rx,|s|!s.sandbox_ui.has_preview() && !s.sandbox_ui.capture_busy());
         assert_eq!(rt.state.conversation.as_ref().unwrap().messages.len(),count);
@@ -1111,7 +1210,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         let other=ChatApi::publish_message(origin.character,UserInput::new("Concurrent fixture".into()).unwrap()).unwrap();
         rt.update_if(|s,_|{s.dispatch(Command::Refresh);s.draft.replace_text("Не терять черновик");s.draft_changed();true});
         wait_for(&mut rt,&rx,|s|s.conversation.as_ref().is_some_and(|v|v.messages.iter().any(|m|m.event_id==other)));
-        tap(&mut rt,"sandbox-capture-commit");
+        tap(&mut rt,"chat-send");
         wait_for(&mut rt,&rx,|s|s.sandbox_ui.capture.as_ref().is_some_and(|v|!v.status.is_empty()) && !s.sandbox_ui.message_pending());
         assert_eq!(rt.state.sandbox_ui.capture.as_ref().unwrap().preview_id,Some(stale));
         assert_eq!(rt.state.draft.text,"Не терять черновик");
@@ -1127,7 +1226,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         tap(&mut rt,"sandbox-capture-count-3");tap(&mut rt,"sandbox-screen-grab");
         wait_for(&mut rt,&rx,|s|s.sandbox_ui.has_preview() && s.sandbox_ui.decoded());
         rt.update_if(|s,_|{s.draft.replace_text("Кадры для проверки");s.draft_changed();true});
-        tap(&mut rt,"sandbox-capture-commit");
+        tap(&mut rt,"chat-send");
         wait_for(&mut rt,&rx,|s|!s.sandbox_ui.has_preview() && !s.sandbox_ui.message_pending() && s.conversation.as_ref().is_some_and(|v|v.messages.len()==count+2));
         let message=rt.state.conversation.as_ref().unwrap().messages.last().unwrap();
         let id=message.event_id;
@@ -1180,6 +1279,10 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         let strip=format!("sandbox-image-series-strip-{}",event.0);
         let tile=|i|format!("sandbox-attachment-{}-{i}",event.0);
         let first_key=ThumbnailKey{event,part:0,asset:assets[0].clone()};
+        assert!(!rt.state.sandbox_ui.messages.series_expanded(event));
+        assert!(rt.presented(&strip).is_none());
+        screenshots.capture_at(&mut rt,"sandbox-image-series-collapsed",Some(&toggle));
+        tap(&mut rt,&toggle);
         for part in 0..4 {
             wait_thumbnail(&mut rt,&rx,&ThumbnailKey{event,part,asset:assets[part%3].clone()});
         }
@@ -1240,6 +1343,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
             assert!(rt.presented("sandbox-inspector").is_none());
             assert!(rt.presented("sandbox-empty-state").is_some());
             let composer=rt.presented("chat-composer").unwrap().0;
+            assert!(composer[2] <= 780.1,"composer width: {composer:?}");
             assert!(composer[1]+composer[3] < h-60.0,"empty composer should sit near the greeting: {composer:?}");
             tap(&mut rt,"sandbox-inspector-toggle");
             let inspector=rt.presented("sandbox-inspector").unwrap().0;
@@ -1294,7 +1398,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         assert!(rt.state.error.is_some());
         screenshots.capture(&mut rt,"sandbox-staged");
         rt.set_viewport((1120.0,680.0),1.0);rt.frame(0.016);rt.settle_all();rt.frame(0.016);
-        for key in ["chat-input","sandbox-file-commit","sandbox-file-discard","chat-scroll"] {
+        for key in ["chat-input","chat-send","sandbox-file-discard","chat-scroll"] {
             let (r,_)=rt.presented(key).unwrap_or_else(||panic!("missing {key}"));
             assert!(r[2]>0.0 && r[3]>0.0 && r[1]>=0.0 && r[1]+r[3]<=681.0,"{key} clipped with staged media: {r:?}");
         }

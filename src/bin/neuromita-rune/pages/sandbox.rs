@@ -1,19 +1,17 @@
 use super::super::strings;
 use super::super::{
-    components::{button, error_panel, primary},
+    components::{button, error_panel},
     state::{Page, State},
     theme::*,
 };
 use crate::desktop_common::{capture::Action, runtime::Command};
-use neuromita::{
-    character::character_definition,
-    request::{RequestOutcome, RequestState},
-};
+use neuromita::character::character_definition;
 use rune::{El, FileDialogOptions, ScrollFade, ScrollSpec, SurfaceFit, TextStyle, col, el, row, text_input};
 mod inspector;
 mod messages;
 mod message_media;
 mod structured_effects;
+mod request_progress;
 
 use super::super::{sandbox_state::{ChangeKind, ChangePhase}, settings_kit as sk};
 use neuromita::audio::controller::SpeechSessionPhase;
@@ -28,8 +26,9 @@ pub(super) fn icon_button(key: &str, title: String, icon: char, size: f32, enabl
 fn header_bar(s: &State, layer: &mut Vec<El>) -> El {
     let model = inspector::model_name(s);
     row().key("sandbox-header").w_full().h(42.0).gap(12.0).items_center()
-        .child(row().grow(1.0).min_w(0.0).items_center()
-            .child(label("Sandbox",22.0,750.0,TEXT)))
+        .child(row().grow(1.0).min_w(0.0).items_center().gap(8.0)
+            .child(sk::glyph('\u{f0c3}',19.0,SETTINGS_HERO_ICON))
+            .child(label(s.t(strings::nav_sandbox()),22.0,750.0,TEXT).truncate()))
         .child(inspector::character_choice(s,layer).w(176.0))
         .child(row().grow(1.0).min_w(0.0).gap(12.0).items_center().justify_end()
             .child(col().key("sandbox-active-model").grow(1.0).min_w(0.0).gap(2.0).items_end()
@@ -63,7 +62,7 @@ fn composer(s: &State) -> El {
         .disabled(!live || s.sandbox_ui.message_pending()).on_edit(|s: &mut State|&mut s.draft).on_input_change(|s: &mut State,_|s.draft_changed())
         .on_key(|s: &mut State, ev,_| {
             if ev.key==rune::Key::Enter && !ev.mods.shift && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt {
-                s.send_draft();true
+                request_progress::submit(s);true
             }else{false}
         });
     let controls = row().w_full().min_h(36.0).items_center().gap(4.0)
@@ -82,13 +81,18 @@ fn composer(s: &State) -> El {
             .on_press(|s: &mut State|s.draft_changed())))
         .child(spacer())
         .child(label("Shift + Enter",10.0,450.0,SUBTLE).truncate())
-        .child(icon_button("chat-send",s.t(strings::chat_send()),'\u{f1d8}',36.0,s.can_send_draft(),false)
-            .radius(9.0).fill(c(if s.can_send_draft(){ACCENT}else{CONTROL})).hover_fill(c(ACCENT_HOVER))
-            .on_press(|s: &mut State|s.send_draft()));
-    col().key("chat-composer").w_full().gap(3.0).padding(8.0).radius(11.0)
+        .child(request_progress::send_button(s));
+    let input_box=col().key("chat-composer").w_full().gap(3.0).padding(8.0).radius(11.0)
         .fill(c(PANEL)).border(1.0,c(if mic_active{ACCENT_BORDER}else{BORDER}))
         .child(rune::auto_grow(input,1,4).max_h(80.0).min_h(36.0))
-        .child(controls)
+        .child(controls);
+    let media=media_controls(s);
+    let has_media=media.is_some();
+    col().key("sandbox-composer-stack").w_full().max_w(780.0).min_w(0.0).gap(0.0).radius(12.0)
+        .fill(c(if has_media{SIDEBAR}else{TRANSPARENT}))
+        .border(1.0,c(if has_media{BORDER}else{TRANSPARENT}))
+        .children(media.map(|v|col().w_full().px(9.0).pt(7.0).pb(4.0).child(v)))
+        .child(input_box)
 }
 
 fn confirmation(s: &State) -> Option<El> {
@@ -112,11 +116,10 @@ pub fn view(s: &State) -> El {
     let empty = is_empty_conversation(s);
     let centered = empty && s.sandbox_ui.media_idle() && !s.sandbox_ui.capture_open && s.sandbox_ui.file.is_none() && s.error.is_none();
     let header=header_bar(s,&mut layer);
-    let chat=col().key("sandbox-chat-host").w_full().max_w(980.0).grow(1.0).min_w(0.0).min_h(0.0).gap(10.0)
+    let chat=col().key("sandbox-chat-host").w_full().max_w(980.0).grow(1.0).min_w(0.0).min_h(0.0).gap(10.0).items_center()
         .child(chat_history(s,&mut layer,empty,centered))
         .children(confirmation(s))
         .children(error_panel(s))
-        .children(media_controls(s))
         .child(composer(s))
         .children(centered.then(||el().key("sandbox-empty-bottom-space").grow(1.0).min_h(0.0)));
     inspector::overlay(s,&mut layer);
@@ -144,14 +147,7 @@ fn empty_conversation(s: &State, centered: bool) -> El {
 }
 
 fn is_empty_conversation(s: &State) -> bool {
-    s.conversation.as_ref().is_some_and(|snapshot| {
-        snapshot.messages.is_empty() && snapshot.requests.requests.iter().rev()
-            .find(|r| r.metadata.character_id == snapshot.character)
-            .is_none_or(|r| !matches!(r.snapshot.state,
-                RequestState::Pending | RequestState::Processing(_) |
-                RequestState::Finished(RequestOutcome::VoiceGenerationFailed { .. } |
-                    RequestOutcome::TextGenerationFailed(_) | RequestOutcome::InternalError(_))))
-    })
+    s.conversation.as_ref().is_some_and(|snapshot| snapshot.messages.is_empty() && request_progress::visible(snapshot).is_none())
 }
 
 fn chat_history(s: &State, layer: &mut Vec<El>, empty: bool, centered: bool) -> El {
@@ -193,58 +189,7 @@ fn messages(s: &State, layer: &mut Vec<El>) -> El {
         for message in &snapshot.messages[start..] {
             list = list.child(messages::view(s,snapshot,message,layer));
         }
-        if let Some(request) = snapshot
-            .requests
-            .requests
-            .iter()
-            .rev()
-            .find(|r| r.metadata.character_id == snapshot.character)
-        {
-            let request_id = request.metadata.id;
-            match &request.snapshot.state {
-                RequestState::Pending | RequestState::Processing(_) => {
-                    list = list.child(
-                        panel()
-                            .key("chat-progress")
-                            .padding(14.0)
-                            .gap(9.0)
-                            .child(
-                                row()
-                                    .items_center()
-                                    .child(body(s.t(strings::chat_generating())))
-                                    .child(spacer())
-                                    .child(
-                                        button("chat-cancel", s.t(strings::chat_cancel()))
-                                            .on_press(move |s: &mut State| {
-                                                if let Some(o) = s.origin() {
-                                                    s.dispatch(Command::Cancel(o, request_id));
-                                                }
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                label(
-                                    request.snapshot.streamed_text.as_deref().unwrap_or(""),
-                                    14.0,
-                                    450.0,
-                                    TEXT,
-                                )
-                                .wrap(),
-                            ),
-                    );
-                }
-                RequestState::Finished(RequestOutcome::VoiceGenerationFailed { error, .. }) => {
-                    list = list.child(label(error.to_string(), 12.0, 500.0, DANGER).wrap());
-                }
-                RequestState::Finished(RequestOutcome::TextGenerationFailed(error)) => {
-                    list = list.child(label(error.to_string(), 12.0, 500.0, DANGER).wrap());
-                }
-                RequestState::Finished(RequestOutcome::InternalError(error)) => {
-                    list = list.child(label(error.to_string(), 12.0, 500.0, DANGER).wrap());
-                }
-                _ => {}
-            }
-        }
+        list = list.children(request_progress::view(s,snapshot));
     } else {
         list = list.child(body(s.t(strings::chat_wait())));
     }
@@ -263,43 +208,33 @@ fn local(s: &State, ru: &str, en: &str) -> String {
 fn media_controls(s: &State) -> Option<El> {
     let ui=&s.sandbox_ui;
     if ui.file.is_none() && !ui.capture_open && !ui.capture_busy() && !ui.has_preview() { return None; }
-    let live=s.sandbox_live();
     let idle=ui.media_idle();
     let mut group=col().key("sandbox-media").w_full().gap(6.0);
-    if let Some(path) = &ui.file {
-        let name = std::path::Path::new(path)
-            .file_name()
-            .and_then(|v| v.to_str())
-            .unwrap_or(path);
+    if let Some(file) = &ui.file {
+        let name = std::path::Path::new(&file.path).file_name().and_then(|v|v.to_str()).unwrap_or(&file.path);
+        let mut icon=el().size(34.0,28.0).radius(5.0).clip_rounded(5.0).fill(c(CONTROL)).center();
+        if let Some(image)=file.preview.as_ref().filter(|v|v.is_ready()&&v.error().is_none()) {
+            icon=icon.pixels_fit(image.pixels(),SurfaceFit::Fit);
+        } else {icon=icon.child(sk::glyph('\u{f15b}',13.0,ICON));}
         group = group.child(
             row()
                 .key("sandbox-file-staged")
                 .items_center()
                 .gap(8.0)
+                .child(icon)
                 .child(
-                    label(name, 13.0, 500.0, TEXT)
+                    label(name, 12.0, 500.0, TEXT)
                         .grow(1.0)
                         .min_w(0.0)
                         .truncate(),
                 )
                 .child(
-                    button("sandbox-file-discard", local(s, "Убрать", "Remove"))
-                        .h(32.0)
-                        .disabled(!idle)
+                    icon_button("sandbox-file-discard",local(s,"Убрать файл","Remove file"),'\u{f00d}',28.0,idle,false)
                         .on_press(|s: &mut State| {
                             if s.sandbox_ui.media_idle() {
                                 s.sandbox_ui.file = None;
                             }
                         }),
-                )
-                .child(
-                    primary(
-                        "sandbox-file-commit",
-                        local(s, "Добавить в диалог", "Add to conversation"),
-                    )
-                    .h(32.0)
-                    .disabled(!live || !idle || ui.draft_sync.rejected())
-                    .on_press(|s: &mut State| s.commit_file()),
                 ),
         );
     }
@@ -312,11 +247,7 @@ fn media_controls(s: &State) -> Option<El> {
 
 fn capture_panel(s: &State) -> El {
     let ui = &s.sandbox_ui;
-    let mut panel = panel()
-        .key("sandbox-capture")
-        .w_full()
-        .padding(8.0)
-        .gap(6.0);
+    let mut panel = col().key("sandbox-capture").w_full().gap(6.0);
     let Some(view) = &ui.capture else {
         return panel.child(body(local(
             s,
@@ -382,8 +313,8 @@ fn capture_panel(s: &State) -> El {
             .disabled(!ready)
             .on_press(|s: &mut State| s.capture_action(Action::ListCameras)),
         );
-    panel = panel.child(row().w_full().scroll_x().child(sources));
-    if !view.cameras.is_empty() {
+    if view.preview_id.is_none() { panel = panel.child(row().w_full().scroll_x().child(sources)); }
+    if view.preview_id.is_none() && !view.cameras.is_empty() {
         let inventory = view.camera_inventory;
         let cameras =
             row()
@@ -418,54 +349,25 @@ fn capture_panel(s: &State) -> El {
         );
     }
     if let Some(id) = view.preview_id {
-        let thumbnails = row()
-            .gap(6.0)
-            .children(ui.images.iter().enumerate().map(|(i, image)| {
-                let item = el()
-                    .key(format!("sandbox-capture-preview-{i}"))
-                    .size(120.0, 78.0)
-                    .radius(6.0)
-                    .fill(c(CONTROL))
-                    .clip_rounded(6.0);
-                if image.error().is_some() {
-                    item.center().child(label(
-                        local(s, "Ошибка JPEG", "JPEG error"),
-                        11.0,
-                        500.0,
-                        DANGER,
-                    ))
-                } else {
-                    item.pixels_fit(image.pixels(), SurfaceFit::Fit)
-                }
+        let open=ui.capture_preview_open;
+        let title=format!("{} · {}",local(s,"Снимки","Images"),ui.images.len());
+        let trigger=row().key("sandbox-capture-preview-toggle").grow(1.0).min_w(0.0).h(32.0).gap(8.0).items_center().px(5.0).radius(7.0)
+            .role("button").focusable(true).expanded(open).label(&title).hover_fill(c(CONTROL))
+            .child(message_media::album_icon(ui.images.len(),Some(&ui.images)))
+            .child(label(title,12.0,550.0,TEXT).grow(1.0).truncate())
+            .child(sk::glyph(if open{'\u{f077}'}else{'\u{f078}'},10.0,MUTED))
+            .on_press(move|s:&mut State|{if s.sandbox_ui.capture.as_ref().and_then(|v|v.preview_id)==Some(id){s.sandbox_ui.capture_preview_open=!s.sandbox_ui.capture_preview_open;}});
+        panel=panel.child(row().w_full().gap(4.0).items_center().child(trigger)
+            .child(icon_button("sandbox-capture-discard",local(s,"Удалить кадры","Discard frames"),'\u{f00d}',28.0,live&&!ui.message_pending(),false)
+                .on_press(|s:&mut State|s.capture_action(Action::Discard))));
+        if open {
+            let thumbnails=row().gap(6.0).children(ui.images.iter().enumerate().map(|(i,image)|{
+                let item=el().key(format!("sandbox-capture-preview-{i}")).size(120.0,78.0).radius(6.0).fill(c(CONTROL)).clip_rounded(6.0);
+                if image.error().is_some(){item.center().child(label(local(s,"Ошибка JPEG","JPEG error"),11.0,500.0,DANGER))}
+                else{item.pixels_fit(image.pixels(),SurfaceFit::Fit)}
             }));
-        panel = panel
-            .child(row().w_full().scroll_x().child(thumbnails))
-            .child(
-                row()
-                    .items_center()
-                    .gap(8.0)
-                    .child(spacer())
-                    .child(
-                        button(
-                            "sandbox-capture-discard",
-                            local(s, "Удалить кадры", "Discard frames"),
-                        )
-                        .h(32.0)
-                        .disabled(!live || ui.message_pending())
-                        .on_press(|s: &mut State| s.capture_action(Action::Discard)),
-                    )
-                    .child(
-                        primary(
-                            "sandbox-capture-commit",
-                            local(s, "Добавить кадры", "Attach frames"),
-                        )
-                        .h(32.0)
-                        .disabled(
-                            !live || ui.message_pending() || ui.capture_busy() || !ui.decoded() || ui.draft_sync.rejected(),
-                        )
-                        .on_press(move |s: &mut State| s.commit_capture(id)),
-                    ),
-            );
+            panel=panel.child(row().w_full().scroll_x().child(thumbnails));
+        }
     }
     if !view.status.is_empty() {
         panel = panel.child(label(&view.status, 12.0, 500.0, DANGER).wrap());

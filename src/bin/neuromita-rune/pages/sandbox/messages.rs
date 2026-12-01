@@ -165,7 +165,8 @@ pub(super) fn view(s: &State, snapshot: &ConversationSnapshot, message: &Project
     let name=sender(s,snapshot,message);
     let data=segments(message);
     let groups=data.as_deref().map(speech_groups).unwrap_or_default();
-    let mut root=col().key(message.event_id.0.to_string()).w_full().gap(0.0).min_w(0.0);
+    let mut root=col().key(message.event_id.0.to_string()).w_full().gap(0.0).min_w(0.0)
+        .transition(rune::Transition::offset(0.0,6.0).combined(rune::Transition::opacity()));
     if groups.len()>1 {
         for (i,group) in groups.iter().enumerate() {
             let speaker = if group.target.eq_ignore_ascii_case("player") || message.speaker.as_deref().is_some_and(|id|id.eq_ignore_ascii_case(&group.target)) { name.clone() } else { format!("{name} → {}",character_name(s,&group.target)) };

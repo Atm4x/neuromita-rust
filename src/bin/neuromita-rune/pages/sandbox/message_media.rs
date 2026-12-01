@@ -4,6 +4,21 @@ use crate::desktop::{sandbox_thumbnails::ThumbnailKey, settings_kit as sk, state
 use neuromita::{presentation::ConversationSnapshot, timeline::domain::{MessageRole, ProjectedMessage, TimelineMessagePart, parse_message_content}};
 use rune::{El, SurfaceFit, col, el, row};
 
+pub(super) fn album_icon(count:usize, images: Option<&[rune::Image]>) -> El {
+    let count=count.clamp(1,3);
+    let mut icon=el().size(24.0+(count-1) as f32*7.0,26.0);
+    for i in (0..count).rev() {
+        let mut frame=el().size(22.0,22.0).pin(Some(i as f32*7.0),Some(i as f32),None,None)
+            .radius(5.0).clip_rounded(5.0).fill(c(CONTROL)).border(1.0,c(ACCENT_BORDER))
+            .opacity(1.0-i as f32*0.23);
+        if let Some(image)=images.and_then(|v|v.get(i)).filter(|img|img.is_ready()&&img.error().is_none()) {
+            frame=frame.pixels_fit(image.pixels(),SurfaceFit::Fit);
+        } else { frame=frame.center().child(sk::glyph('\u{f03e}',11.0,MUTED)); }
+        icon=icon.child(frame);
+    }
+    icon
+}
+
 pub(super) fn images(message: &ProjectedMessage) -> Vec<ThumbnailKey> {
     message.fields.get("content").and_then(|v| parse_message_content(v).ok()).unwrap_or_default()
         .into_iter().enumerate().filter_map(|(part,value)| match value {
@@ -15,35 +30,36 @@ pub(super) fn images(message: &ProjectedMessage) -> Vec<ThumbnailKey> {
 pub(super) fn tile(s:&State,snapshot:&ConversationSnapshot,key:ThumbnailKey,series:bool) -> El {
     let cached=s.sandbox_ui.messages.thumbnails.get(&key);
     let image=cached.and_then(|v|v.as_ref().ok());
-    let dimensions=if series { [128.0,80.0] } else if let Some([w,h])=image.and_then(|img|img.intrinsic_size()) {
-        let scale=(360.0/w).min(400.0/h).min(1.0);
-        [(w*scale).max(1.0),(h*scale).max(1.0)]
-    } else {[240.0,140.0]};
+    let dimensions=if series { [128.0,80.0] } else { [44.0,36.0] };
     let id=key.event;let part=key.part;let origin=s.origin();let selection=snapshot.selection;
     let failed=cached.is_some_and(|v|v.is_err()) || image.is_some_and(|img|img.error().is_some());
-    let mut tile=el().key(format!("sandbox-attachment-{}-{part}",id.0)).size(dimensions[0],dimensions[1])
-        .min_w(0.0).shrink().radius(6.0).clip_rounded(6.0).fill(c("#00000026")).center()
-        .role("button").focusable(s.sandbox_live()).help(local(s,"Открыть изображение","Open image"))
-        .on_visible(move |s:&mut State,visible,_|s.sandbox_thumbnail_visibility(origin,selection,key.clone(),visible))
-        .on_press(move |s:&mut State|if s.origin()==origin && s.conversation.as_ref().is_some_and(|v|v.selection==selection) {s.sandbox_open_image(id,part)});
+    let mut tile=el().size(dimensions[0],dimensions[1]).min_w(0.0).shrink().radius(6.0).clip_rounded(6.0).fill(c("#00000026")).center();
     if let Some(image)=image.filter(|img|img.is_ready()&&img.error().is_none()) {
         tile=tile.pixels_fit(image.pixels(),SurfaceFit::Fit);
     } else {
-        tile=tile.child(col().gap(4.0).items_center().padding(4.0)
-            .child(sk::glyph(if failed {'\u{f071}'}else{'\u{f03e}'},18.0,if failed{DANGER}else{MUTED}))
-            .child(label(if failed{local(s,"Ошибка загрузки","Load error")}else{local(s,"Загрузка…","Loading…")},11.0,550.0,if failed{DANGER}else{MUTED}).wrap()));
+        tile=tile.child(sk::glyph(if failed {'\u{f071}'}else{'\u{f03e}'},16.0,if failed{DANGER}else{MUTED}));
     }
-    tile
+    let control=if series { tile } else {
+        row().w_fit().min_w(0.0).gap(7.0).items_center().radius(7.0).px(3.0).py(3.0)
+            .fill(c("#00000026")).hover_fill(c(CONTROL)).child(tile)
+            .child(label(local(s,"Изображение","Image"),12.0,500.0,TEXT))
+            .child(sk::glyph('\u{f08e}',10.0,MUTED))
+    };
+    control.key(format!("sandbox-attachment-{}-{part}",id.0)).role("button").focusable(s.sandbox_live())
+        .help(if failed{local(s,"Ошибка загрузки; открыть изображение","Load failed; open image")}else{local(s,"Открыть изображение","Open image")})
+        .on_visible(move |s:&mut State,visible,_|s.sandbox_thumbnail_visibility(origin,selection,key.clone(),visible))
+        .on_press(move |s:&mut State|if s.origin()==origin && s.conversation.as_ref().is_some_and(|v|v.selection==selection) {s.sandbox_open_image(id,part)})
 }
 
 pub(super) fn series_card(s:&State,snapshot:&ConversationSnapshot,message:&ProjectedMessage,keys:Vec<ThumbnailKey>) -> El {
     let id=message.event_id;let origin=s.origin();let selection=snapshot.selection;
     let expanded=s.sandbox_ui.messages.series_expanded(id);
     let title=format!("{} · {} {}",local(s,"Серия изображений","Image sequence"),keys.len(),local(s,"кадров","frames"));
-    let header=row().key(format!("sandbox-image-series-toggle-{}",id.0)).w_full().min_h(24.0).gap(6.0).items_center()
-        .role("button").focusable(true).expanded(expanded).label(&title)
-        .child(sk::glyph(if expanded{'\u{f0d7}'}else{'\u{f0da}'},11.0,"#e0cbe9"))
-        .child(label(title,12.0,700.0,"#e0cbe9").wrap())
+    let header=row().key(format!("sandbox-image-series-toggle-{}",id.0)).w_full().min_h(34.0).gap(8.0).items_center().radius(7.0).px(5.0)
+        .role("button").focusable(true).expanded(expanded).label(&title).hover_fill(c(CONTROL))
+        .child(album_icon(keys.len(),None))
+        .child(label(title,12.0,550.0,TEXT).grow(1.0).min_w(0.0).wrap())
+        .child(sk::glyph(if expanded{'\u{f077}'}else{'\u{f078}'},10.0,MUTED))
         .on_press_tx(move|s:&mut State,tx|{
             if s.origin()==origin && s.conversation.as_ref().is_some_and(|v|v.selection==selection&&v.messages.iter().any(|m|m.event_id==id)) {
                 tx.keep_on_screen(&format!("sandbox-image-series-toggle-{}",id.0));
@@ -51,8 +67,8 @@ pub(super) fn series_card(s:&State,snapshot:&ConversationSnapshot,message:&Proje
                 s.queue_thumbnail();
             }
         });
-    let mut card=col().key(format!("sandbox-image-series-{}",id.0)).w_full().max_w(600.0).min_w(0.0).shrink()
-        .padding(10.0).gap(6.0).radius(10.0).fill(c("#292431")).border(1.0,c("#665878")).child(header);
+    let mut card=col().key(format!("sandbox-image-series-{}",id.0)).w_full().max_w(if expanded{600.0}else{250.0}).min_w(0.0).shrink()
+        .padding(5.0).gap(5.0).radius(9.0).fill(c(PANEL)).border(1.0,c(BORDER)).child(header);
     if expanded {
         let frames=row().gap(8.0).children(keys.into_iter().enumerate().map(|(i,key)|{
             col().w(128.0).gap(4.0).items_center().child(tile(s,snapshot,key,true))
