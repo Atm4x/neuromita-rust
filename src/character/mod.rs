@@ -1,3 +1,4 @@
+mod accepted_reply;
 mod handler;
 mod lexical_dedup;
 pub mod memory;
@@ -8,6 +9,7 @@ pub(crate) mod projection;
 pub mod state;
 mod variables_access;
 
+pub use accepted_reply::{AcceptedReplyDetails, AcceptedReplyEffect};
 pub use crate::identity::CharacterId;
 pub(crate) use handler::AcceptanceContext;
 pub(crate) use handler::CharacterRegistry;

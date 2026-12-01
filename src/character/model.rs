@@ -173,7 +173,7 @@ pub struct CharacterContext {
 #[derive(Debug, Clone)]
 pub struct CharacterView {
     pub read_version: ContextReadVersion,
-    pub(crate) accepted_state_changes: Arc<crate::character::projection::AcceptedStateChanges>,
+    pub(crate) accepted_replies: super::accepted_reply::AcceptedReplies,
     pub game: Option<GameProjection>,
     pub character_id: CharacterId,
     pub description: Arc<str>,

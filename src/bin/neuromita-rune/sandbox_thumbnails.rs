@@ -26,6 +26,7 @@ pub(super) struct Thumbnails {
     visible: Vec<ThumbnailKey>,
     cached: VecDeque<(ThumbnailKey, Result<Image, String>)>,
     pending: Option<(Uuid, TimelineFence, ThumbnailKey)>,
+    fence: Option<TimelineFence>,
 }
 
 impl Thumbnails {
@@ -48,11 +49,20 @@ impl Thumbnails {
 
     pub fn hide_series(&mut self, event: EventId) {
         self.visible.retain(|k| k.event != event);
+        self.cached.retain(|(key,result)| key.event != event || result.is_ok());
     }
 
-    pub fn observe(&mut self, messages: &[ProjectedMessage]) {
+    pub fn observe(&mut self, messages: &[ProjectedMessage], fence: TimelineFence) {
+        self.advance_fence(fence);
         self.visible.retain(|k| k.matches(messages));
         self.cached.retain(|(k,_)| k.matches(messages));
+    }
+
+    fn advance_fence(&mut self, fence: TimelineFence) {
+        if self.fence != Some(fence) {
+            self.cached.retain(|(_,result)| result.is_ok());
+            self.fence = Some(fence);
+        }
     }
 
     pub fn next(&mut self) -> Option<ThumbnailKey> {
@@ -107,6 +117,21 @@ mod tests {
         assert!(ui.get(&key).is_none());
     }
     #[test]
+    fn failed_read_retries_on_new_anchor_without_spinning_on_same_anchor() {
+        let mut ui=Thumbnails::default();let key=key();let ticket=Uuid::new_v4();
+        ui.advance_fence(fence(1));
+        ui.visibility(key.clone(),true);ui.begin(ticket,fence(1),key.clone());
+        assert!(ui.receive(ticket,Some(fence(1)),||Err("stale read".into())));
+        assert!(ui.get(&key).is_some());assert_eq!(ui.next(),None);
+        ui.advance_fence(fence(1));assert_eq!(ui.next(),None);
+        ui.advance_fence(fence(2));assert_eq!(ui.next(),Some(key.clone()));
+        let ticket=Uuid::new_v4();ui.begin(ticket,fence(2),key.clone());
+        ui.receive(ticket,Some(fence(2)),||Err("unavailable".into()));
+        ui.hide_series(key.event);ui.visibility(key.clone(),true);
+        assert_eq!(ui.next(),Some(key));
+    }
+
+    #[test]
     fn bounded_cache_evicts_only_offscreen_entries_and_clears_hidden_assets() {
         let mut ui=Thumbnails::default();let mut keys=Vec::new();
         for _ in 0..MAX_CACHED {
@@ -117,6 +142,6 @@ mod tests {
         let extra=key();ui.visibility(extra.clone(),true);assert_eq!(ui.next(),None);
         // A failed tile can be retried after leaving and returning to the viewport.
         ui.visibility(keys[0].clone(),false);assert_eq!(ui.next(),Some(extra));
-        ui.observe(&[]);assert!(ui.cached.is_empty()&&ui.visible.is_empty());
+        ui.observe(&[],fence(1));assert!(ui.cached.is_empty()&&ui.visible.is_empty());
     }
 }

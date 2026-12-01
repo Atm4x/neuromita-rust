@@ -31,6 +31,17 @@ pub(super) struct MessageImage {
     pub result: Option<Result<Image, String>>,
 }
 
+/// Keep canonical timestamps in UTC; only the UI projection applies host time zone rules.
+pub(super) fn format_timestamp(unix_ms: u64, zone: Option<chrono_tz::Tz>) -> Option<(String, String)> {
+    let time = chrono::DateTime::from_timestamp_millis(i64::try_from(unix_ms).ok()?)?;
+    if let Some(zone) = zone {
+        let local = time.with_timezone(&zone);
+        Some((local.format("%H:%M").to_string(),format!("{} · {zone}",local.format("%Y-%m-%d %H:%M:%S %:z"))))
+    } else {
+        Some((time.format("%H:%M").to_string(),format!("{} UTC",time.format("%Y-%m-%d %H:%M:%S"))))
+    }
+}
+
 pub(super) fn image_reference(message: &ProjectedMessage, part: usize) -> Option<TimelineAssetRef> {
     match parse_message_content(message.fields.get("content")?).ok()?.into_iter().nth(part)? {
         TimelineMessagePart::Image { asset } => Some(asset),
@@ -54,9 +65,9 @@ impl MessageUi {
         }
     }
 
-    pub fn observe(&mut self, messages: &[ProjectedMessage], reset: bool) {
-        if reset { *self = Self::default(); return; }
-        self.thumbnails.observe(messages);
+    pub fn observe(&mut self, messages: &[ProjectedMessage], reset: bool, fence: neuromita::request::TimelineFence) {
+        if reset { *self = Self::default(); }
+        self.thumbnails.observe(messages,fence);
         if !self.expanded.is_empty() || !self.collapsed_series.is_empty() || self.menu.is_some() || self.edit.is_some() {
             let visible = messages.iter().map(|message| message.event_id).collect::<HashSet<_>>();
             self.expanded.retain(|id| visible.contains(id));
@@ -101,6 +112,18 @@ pub(super) fn speech_groups(segments: &[ResponseSegment]) -> Vec<SpeechGroup> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timestamps_use_historical_offsets_and_explicit_utc_fallback() {
+        let winter=chrono::DateTime::parse_from_rfc3339("2026-01-01T10:00:00Z").unwrap().timestamp_millis() as u64;
+        let summer=chrono::DateTime::parse_from_rfc3339("2026-07-01T10:00:00Z").unwrap().timestamp_millis() as u64;
+        let zone=Some(chrono_tz::Europe::Amsterdam);
+        assert_eq!(format_timestamp(winter,zone).unwrap().0,"11:00");
+        assert_eq!(format_timestamp(summer,zone).unwrap().0,"12:00");
+        assert!(format_timestamp(summer,zone).unwrap().1.contains("+02:00"));
+        assert!(format_timestamp(summer,None).unwrap().1.ends_with("UTC"));
+        assert!(format_timestamp(u64::MAX,None).is_none());
+    }
 
     #[test]
     fn grouping_preserves_consecutive_recipients_and_ignores_empty_segments() {

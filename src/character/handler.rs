@@ -1265,7 +1265,9 @@ impl CharacterHandler {
             .map_err(CharacterError::Internal)?;
         Ok(CharacterView {
             read_version: captured.read_version,
-            accepted_state_changes: captured.accepted_state_changes,
+            accepted_replies: super::accepted_reply::project_accepted_replies(
+                self.character.id, &captured.known, &captured.view.messages(), &captured.accepted_state_changes,
+            ).map_err(|error| CharacterError::Internal(error.to_string()))?,
             character_id: self.character.id,
             description: Arc::clone(&self.character.description),
             prompt: Arc::clone(&self.character.prompt),

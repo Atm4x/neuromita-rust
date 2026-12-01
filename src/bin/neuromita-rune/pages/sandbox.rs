@@ -13,6 +13,7 @@ use rune::{El, FileDialogOptions, ScrollSpec, SurfaceFit, TextStyle, col, el, ro
 mod inspector;
 mod messages;
 mod message_media;
+mod structured_effects;
 
 use super::super::{sandbox_state::{ChangeKind, ChangePhase}, settings_kit as sk};
 use neuromita::audio::controller::SpeechSessionPhase;

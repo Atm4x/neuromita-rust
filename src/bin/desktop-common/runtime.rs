@@ -617,6 +617,16 @@ impl DesktopRuntime {
         model: Option<String>,
         publish: impl Fn(Update) + Send + Sync + 'static,
     ) -> std::io::Result<Self> {
+        let capture = neuromita::video_capture::VideoCapture::for_desktop(&directory);
+        Self::spawn_with_capture(directory, model, capture, publish)
+    }
+
+    pub(crate) fn spawn_with_capture(
+        directory: PathBuf,
+        model: Option<String>,
+        capture: Option<neuromita::video_capture::VideoCapture>,
+        publish: impl Fn(Update) + Send + Sync + 'static,
+    ) -> std::io::Result<Self> {
         let (commands, receive) = mpsc::channel(32);
         let stop = CancellationToken::new();
         let stopped = stop.clone();
@@ -628,7 +638,7 @@ impl DesktopRuntime {
                     .build()
                 {
                     Ok(runtime) => {
-                        runtime.block_on(run(directory, model, receive, stopped, publish))
+                        runtime.block_on(run(directory, model, capture, receive, stopped, publish))
                     }
                     Err(error) => publish(Update::Error(error.to_string())),
                 }
@@ -670,6 +680,7 @@ async fn enable_speech_session(
 async fn run(
     directory: PathBuf,
     initial_model: Option<String>,
+    capture: Option<neuromita::video_capture::VideoCapture>,
     mut receive: mpsc::Receiver<Command>,
     stop: CancellationToken,
     publish: impl Fn(Update) + Send + Sync,
@@ -686,6 +697,7 @@ async fn run(
         initial_model.as_deref(),
         telegram_voice.clone(),
         telegram_admin.clone(),
+        capture,
     )
     .await
     {

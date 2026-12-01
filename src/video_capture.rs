@@ -82,7 +82,12 @@ impl VideoCapture {
         let binary = candidates
             .chain(on_path)
             .find(|path| path.is_absolute() && path.is_file())?;
-        Some(Self { binary })
+        Self::from_binary(binary)
+    }
+
+    /// Explicit FFmpeg dependency for callers that supply a trusted local executable.
+    pub fn from_binary(binary: PathBuf) -> Option<Self> {
+        (binary.is_absolute() && binary.is_file()).then_some(Self { binary })
     }
 
     pub async fn cameras(

@@ -41,6 +41,7 @@ pub(crate) fn character_behavior_at(
     fold_character_behavior(facts,character,|_,_,_| {})
 }
 
+/// Historical deltas keyed by effect identity, before observer visibility is applied.
 pub(crate) type AcceptedStateChanges = std::collections::BTreeMap<EventId,CharacterStateDelta>;
 
 pub(crate) fn character_state_projection(
@@ -51,11 +52,12 @@ pub(crate) fn character_state_projection(
     let mut changes = AcceptedStateChanges::new();
     let behavior = fold_character_behavior(facts,character,|fact,before,after| {
         let mut causes = fact.draft.links.iter().filter(|link| link.relation == CausalRelation::CausedBy);
-        if let Some(link) = causes.next().filter(|_|causes.next().is_none()) {
-            let delta = changes.entry(link.event_id).or_default();
-            delta.attitude += after.attitude - before.attitude;
-            delta.boredom += after.boredom - before.boredom;
-            delta.stress += after.stress - before.stress;
+        if causes.next().is_some() && causes.next().is_none() {
+            changes.insert(fact.draft.id, CharacterStateDelta {
+                attitude: after.attitude - before.attitude,
+                boredom: after.boredom - before.boredom,
+                stress: after.stress - before.stress,
+            });
         }
     })?;
     Ok((state_from_behavior(behavior,count),changes))
@@ -251,9 +253,11 @@ mod accepted_state_projection_tests {
             change(5,CharacterId::Crazy,100.0,0.0,4.0,Some(second))];
         let (state,deltas)=character_state_projection(&facts,CharacterId::Crazy,2).unwrap();
         assert_eq!(state,character_state_with_reply_count(&facts,CharacterId::Crazy,2).unwrap());
-        assert_eq!(deltas.len(),2);
-        assert_eq!(deltas[&first],CharacterStateDelta{attitude:6.0,boredom:-6.0,stress:0.0});
-        assert_eq!(deltas[&second],CharacterStateDelta{attitude:10.0,boredom:-2.0,stress:1.0});
-        assert!(!deltas.contains_key(&other));
+        assert_eq!(deltas.len(),3);
+        assert_eq!(deltas[&facts[0].draft.id],CharacterStateDelta{attitude:6.0,boredom:-6.0,stress:0.0});
+        assert_eq!(deltas[&facts[3].draft.id],CharacterStateDelta{attitude:6.0,boredom:-2.0,stress:1.0});
+        assert_eq!(deltas[&facts[4].draft.id],CharacterStateDelta{attitude:4.0,boredom:0.0,stress:0.0});
+        assert!(!deltas.contains_key(&facts[1].draft.id));
+        assert!(!deltas.contains_key(&facts[2].draft.id));
     }
 }

@@ -162,6 +162,7 @@ async fn run_headless(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         None,
         voice,
         telegram,
+        neuromita::video_capture::VideoCapture::for_desktop(root.path()),
     ))
     .await
     .map_err(std::io::Error::other)?;

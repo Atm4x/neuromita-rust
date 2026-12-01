@@ -14,6 +14,7 @@ pub async fn start(
     model: Option<&str>,
     telegram_voice: Arc<DynamicTelegramVoice>,
     telegram_admin: Arc<TelegramAdmin>,
+    video_capture: Option<crate::video_capture::VideoCapture>,
 ) -> Result<ApplicationLifecycle, String> {
     tracing::debug!(directory = %directory.display(), "desktop application initialization started");
     let provider: Arc<dyn GenerationProvider> =
@@ -61,7 +62,7 @@ pub async fn start(
         )
     })?;
     let mut config = config.with_prompt_catalog(prompts);
-    config.video_capture = crate::video_capture::VideoCapture::for_desktop(directory);
+    config.video_capture = video_capture;
     config.game_link = Some(crate::game_link::GameLinkConfig::new(
         "127.0.0.1:12345"
             .parse()
