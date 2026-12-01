@@ -310,13 +310,18 @@ pub fn form_kit() -> rune_kit::Kit {
 
 /// QLineEdit geometry used in editor forms. Keep the actual input on the centered text line.
 pub fn line_edit<S: 'static>(edit: &rune::TextEdit, key: &str, title: &str, placeholder: String, enabled: bool, secure: bool, revealed: bool, access: impl for<'a> Fn(&'a mut S) -> &'a mut rune::TextEdit + 'static) -> El {
+    line_edit_changed(edit,key,title,placeholder,enabled,secure,revealed,access,None)
+}
+pub fn line_edit_changed<S: 'static>(edit: &rune::TextEdit, key: &str, title: &str, placeholder: String, enabled: bool, secure: bool, revealed: bool, access: impl for<'a> Fn(&'a mut S) -> &'a mut rune::TextEdit + 'static, change: Option<fn(&mut S,&mut rune::Tx)>) -> El {
     let mut kit = form_kit();
     kit.metrics.field = Some(rune_kit::FieldMetrics { padding_x: 12.0, radius: 7.0, ..rune_kit::FieldMetrics::kit(&kit) });
     let mut field = rune_kit::TextInput::new(edit).label(title).placeholder(placeholder).width(None).height(40.0)
         .text_style(TextStyle::new(12.0,400.0).lh(18.0)).disabled(!enabled).on_edit(access);
     if secure { field = field.secure().revealed(revealed); }
+    if let Some(change)=change {field=field.on_change(change);}
     field.build(&kit).key(key)
 }
+
 pub fn read_only_field(key: &str, title: &str, value: String, arrow: bool) -> El {
     row().key(key).role(if arrow { "combobox" } else { "textbox" }).label(title).disabled(true).w_full().min_w(0.0).h(40.0).px(12.0).gap(8.0).items_center()
         .radius(7.0).fill(c(SETTINGS_FIELD)).border(1.0,c(SETTINGS_BORDER))

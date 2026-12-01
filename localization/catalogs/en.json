@@ -3221,5 +3221,18 @@
   "rune.api.routing-deny": {"source": "Запретить", "translation": "Deny"},
   "rune.api.routing-fallbacks": {"source": "Разрешить fallback", "translation": "Allow fallbacks"},
   "rune.api.routing-require-parameters": {"source": "Требовать параметры", "translation": "Require parameters"},
-  "rune.api.routing-zdr": {"source": "Только ZDR", "translation": "ZDR only"}
+  "rune.api.routing-zdr": {"source": "Только ZDR", "translation": "ZDR only"},
+  "rune.api.models-id": {"source": "Model", "translation": "Model"},
+  "rune.api.models-type": {"source": "Тип", "translation": "Type"},
+  "rune.api.models-input": {"source": "Input", "translation": "Input"},
+  "rune.api.models-output": {"source": "Output", "translation": "Output"},
+  "rune.api.models-cache-read": {"source": "Cache read", "translation": "Cache read"},
+  "rune.api.models-cache-write": {"source": "Cache write", "translation": "Cache write"},
+  "rune.api.models-latency": {"source": "Latency", "translation": "Latency"},
+  "rune.api.models-speed": {"source": "Tok/s", "translation": "Tok/s"},
+  "rune.api.models-free": {"source": "Free", "translation": "Free"},
+  "rune.api.models-paid": {"source": "Paid", "translation": "Paid"},
+  "rune.api.models-showing": {"source": "Показано {shown} из {total}", "translation": "Showing {shown} of {total}"},
+  "rune.api.models-preview": {"source": "Предпросмотр: демонстрационные данные", "translation": "Preview: sample data"},
+  "rune.api.models-search": {"source": "Поиск...", "translation": "Search..."}
 }

@@ -2256,3 +2256,43 @@ pub fn routing_require_parameters() -> LocalizedText {
 pub fn routing_zdr() -> LocalizedText {
     i18n("rune.api.routing-zdr", "Только ZDR")
 }
+
+pub fn models_id() -> LocalizedText {
+    i18n("rune.api.models-id", "Model")
+}
+pub fn models_type() -> LocalizedText {
+    i18n("rune.api.models-type", "Тип")
+}
+pub fn models_input() -> LocalizedText {
+    i18n("rune.api.models-input", "Input")
+}
+pub fn models_output() -> LocalizedText {
+    i18n("rune.api.models-output", "Output")
+}
+pub fn models_cache_read() -> LocalizedText {
+    i18n("rune.api.models-cache-read", "Cache read")
+}
+pub fn models_cache_write() -> LocalizedText {
+    i18n("rune.api.models-cache-write", "Cache write")
+}
+pub fn models_latency() -> LocalizedText {
+    i18n("rune.api.models-latency", "Latency")
+}
+pub fn models_speed() -> LocalizedText {
+    i18n("rune.api.models-speed", "Tok/s")
+}
+pub fn models_free() -> LocalizedText {
+    i18n("rune.api.models-free", "Free")
+}
+pub fn models_paid() -> LocalizedText {
+    i18n("rune.api.models-paid", "Paid")
+}
+pub fn models_showing() -> LocalizedText {
+    i18n("rune.api.models-showing", "Показано {shown} из {total}")
+}
+pub fn models_preview() -> LocalizedText {
+    i18n("rune.api.models-preview", "Предпросмотр: демонстрационные данные")
+}
+pub fn models_search() -> LocalizedText {
+    i18n("rune.api.models-search", "Поиск...")
+}

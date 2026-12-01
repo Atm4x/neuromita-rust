@@ -10,8 +10,8 @@ use rune_kit::{Menu, MenuItem, TextInput};
 fn editable(s: &State) -> bool { !s.api_ui.busy() && s.api_ui.selected.is_some() }
 fn live(s: &State) -> bool { !s.preview && !s.api_ui.busy() && matches!(s.connection, super::super::state::Connection::Connected(_)) }
 fn input(s: &State, f: Field, key: &str, title: &str, hint: String, enabled: bool) -> El {
-    let edit = sk::line_edit(s.api_ui.field(f), key, title, hint, enabled, f == Field::Key, s.api_ui.revealed,
-        move |s: &mut State| s.api_ui.field_mut(f));
+    let edit = sk::line_edit_changed(s.api_ui.field(f), key, title, hint, enabled, f == Field::Key, s.api_ui.revealed,
+        move |s: &mut State| s.api_ui.field_mut(f), if f==Field::Model {Some(|s:&mut State,_|s.api_ui.model_changed())}else{None});
     if f != Field::Key { return edit; }
     row().w_full().items_center().gap(6.0)
         .child(col().grow(1.0).min_w(0.0).child(edit))
@@ -145,7 +145,7 @@ fn sidebar(s: &State, width: f32, layer: &mut Vec<El>) -> El {
             .child(sk::button_enabled("api-add", s.t(tr::api_add()), None, true, live(s)).h(40.0).on_press(|s: &mut State| s.api_request_target(Target::Create))))
         .child(col().key("api-list-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(cards))
 }
-fn header(s: &State) -> El {
+fn header(s: &State, right_width:f32) -> El {
     let provider = s.api_ui.provider();
     let active = s.api_ui.selected.is_some_and(|id| s.settings.as_ref().is_some_and(|settings| settings.values.presets.active == id));
     let dirty = s.api_ui.dirty();
@@ -153,17 +153,18 @@ fn header(s: &State) -> El {
     let mut name = row().w_full().min_w(0.0).gap(6.0).items_center()
         .child(label(if title.is_empty() { s.t(tr::api_new()) } else { title.clone() }, 18.0, 700.0, TEXT).truncate().shrink().min_w(0.0));
     if active { name = name.child(el().key("api-active-tag").radius(9.0).h(24.0).px(9.0).center().fill(c(SETTINGS_BUTTON)).border(1.0,c(SETTINGS_BORDER)).child(label(s.t(tr::api_active()),11.0,600.0,SUCCESS))); }
-    let mut h = row().key("api-editor-header").w_full().h(69.0).radius(10.0).fill(c(SETTINGS_FIELD)).border(1.0,c(SETTINGS_BORDER)).px(18.0).gap(12.0).items_center()
-        .child(s.assets.provider(provider.map(|p| p.icon).unwrap_or(""), 38.0))
+    let identity=row().grow(1.0).min_w(0.0).gap(12.0).items_center()
+        .child(s.assets.provider(provider.map(|p| p.icon).unwrap_or(""),38.0))
         .child(col().grow(1.0).min_w(0.0).gap(2.0).child(name)
-            .child(label(provider.map(|p| p.name.to_owned()).unwrap_or_else(|| s.t(tr::api_provider_missing())),12.0,400.0,MUTED).truncate()))
-        .child(if s.api_ui.checking.is_some() {
-            sk::button("api-check-cancel", s.t(tr::api_check_cancel()), None, false).h(40.0).on_press(|s: &mut State| s.api_cancel_check())
-        } else {
-            sk::button_enabled("api-check", s.t(tr::api_check()), Some('\u{f0c1}'), false, live(s) && s.api_ui.can_check()).h(40.0).on_press(|s: &mut State| s.api_check())
-        });
-    if dirty { h = h.child(sk::button_enabled("api-cancel", s.t(tr::api_cancel_edit()), Some('\u{f2ea}'), false, editable(s)).h(40.0).on_press(|s: &mut State| s.api_ui.discard())); }
-    h.child(sk::button_enabled("api-save", s.t(tr::api_save()), Some('\u{f0c7}'), dirty, live(s) && dirty && !s.api_ui.conflict() && s.api_ui.edit().is_ok()).h(40.0).on_press(|s: &mut State| s.api_save()))
+            .child(label(provider.map(|p| p.name.to_owned()).unwrap_or_else(||s.t(tr::api_provider_missing())),12.0,400.0,MUTED).truncate()));
+    let mut actions=row().gap(12.0).items_center()
+        .child(if s.api_ui.checking.is_some(){sk::button("api-check-cancel",s.t(tr::api_check_cancel()),None,false).h(40.0).on_press(|s:&mut State|s.api_cancel_check())}else{
+            sk::button_enabled("api-check",s.t(tr::api_check()),Some('\u{f0c1}'),false,live(s)&&s.api_ui.can_check()).h(40.0).on_press(|s:&mut State|s.api_check())});
+    if dirty {actions=actions.child(sk::button_enabled("api-cancel",s.t(tr::api_cancel_edit()),Some('\u{f2ea}'),false,editable(s)).h(40.0).on_press(|s:&mut State|s.api_ui.discard()));}
+    actions=actions.child(sk::button_enabled("api-save",s.t(tr::api_save()),Some('\u{f0c7}'),dirty,live(s)&&dirty&&!s.api_ui.conflict()&&s.api_ui.edit().is_ok()).h(40.0).on_press(|s:&mut State|s.api_save()));
+    let compact=right_width<570.0 || (dirty && right_width<720.0);
+    let h=if compact {col().gap(8.0).py(10.0).child(identity.w_full()).child(row().w_full().justify_end().child(actions))}else{row().h(69.0).gap(12.0).items_center().child(identity).child(actions)};
+    h.key("api-editor-header").w_full().radius(10.0).fill(c(SETTINGS_FIELD)).border(1.0,c(SETTINGS_BORDER)).px(18.0)
 }
 fn tabs(s: &State) -> El {
     row().key("api-editor-tabs").h(46.0).w_full().corners([11.0,11.0,0.0,0.0]).clip_corners([11.0,11.0,0.0,0.0]).fill(c(SETTINGS_FIELD)).items_center().children([
@@ -324,7 +325,7 @@ fn editor(s: &State, right_width: f32, layer: &mut Vec<El>) -> El {
         return editor.child(sk::card("api-empty-editor",16.0,12.0).grow(1.0).min_h(0.0).center()
             .child(sk::glyph('\u{f1e6}',28.0,MUTED)).child(label(s.t(tr::api_choose()),14.0,400.0,MUTED)).child(sk::hint(s.t(tr::api_choose_hint()))));
     }
-    editor = editor.child(header(s)).children(confirmation(s));
+    editor = editor.child(header(s,right_width)).children(confirmation(s));
     if s.api_ui.conflict() { editor = editor.child(sk::hint(s.t(tr::api_conflict()))); }
     if let Some(error) = &s.api_ui.error { editor = editor.child(label(error,12.0,400.0,DANGER).wrap()); }
     if s.api_ui.busy() { editor = editor.child(sk::hint(s.t(if s.api_ui.checking.is_some() { tr::api_checking() } else { tr::api_saving() }))); }
@@ -332,56 +333,8 @@ fn editor(s: &State, right_width: f32, layer: &mut Vec<El>) -> El {
         .child(tabs(s)).child(col().key(if s.api_ui.generation { "api-generation-scroll" } else { "api-connection-scroll" }).w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default())
             .child(if s.api_ui.generation { generation(s,right_width,layer) } else { connection(s,layer) })))
 }
-fn probe_dialog(s: &State, layer: &mut Vec<El>) {
-    let Some(result) = &s.api_ui.probe_result else { return; };
-    let mut content = col().w_full().padding(16.0).gap(10.0);
-    let title = match result {
-        Err(error) => {
-            content = content.child(label(error,12.0,400.0,DANGER).wrap());
-            s.t(tr::api_check_failed())
-        }
-        Ok(models) => {
-            content = content.child(sk::ink(format!("{} — {}", s.t(tr::api_check_success()), models.len())));
-            let search = TextInput::new(&s.api_ui.model_search).label(s.t(tr::api_search())).placeholder(s.t(tr::api_search())).height(40.0).width(None)
-                .leading_icon(&rune_kit::glyphs::SEARCH).on_edit(|s: &mut State| &mut s.api_ui.model_search).build(&sk::form_kit()).key("api-models-search");
-            let mut controls = row().w_full().gap(12.0).items_center().child(col().grow(1.0).min_w(0.0).child(search));
-            if s.api_ui.mixed_pricing() {
-                controls = controls.child(row().gap(6.0).items_center().role("checkbox").checked(s.api_ui.include_paid).label(s.t(tr::api_include_paid())).focusable(true)
-                    .child(el().size(18.0,18.0).radius(4.0).border(1.0,c(SETTINGS_FIELD_BORDER)).fill(c(if s.api_ui.include_paid { ACCENT } else { SETTINGS_FIELD })).center().children(s.api_ui.include_paid.then(|| sk::glyph('\u{f00c}',11.0,TEXT))))
-                    .child(sk::ink(s.t(tr::api_include_paid()))).on_press(|s: &mut State| s.api_ui.include_paid = !s.api_ui.include_paid));
-            }
-            let has_context = models.iter().any(|m| m.context_length.is_some());
-            let mut rows = col().w_full().gap(0.0);
-            let mut count = 0;
-            let mut selected_visible = false;
-            for m in s.api_ui.visible_models() {
-                let selected = s.api_ui.model_selected.as_ref() == Some(&m.id);
-                selected_visible |= selected;
-                let id = m.id.clone();
-                let choose = id.clone();
-                let mut line = row().key(format!("api-model-option-{id}")).w_full().min_h(32.0).px(8.0).gap(8.0).items_center().role("button").label(&id).focusable(true)
-                    .fill(c(if selected { ACCENT_SOFT } else if count % 2 == 0 { SETTINGS_FIELD } else { SETTINGS_PANEL })).hover_fill(c(SETTINGS_BUTTON_HOVER))
-                    .child(label(id.clone(),12.0,400.0,TEXT).grow(1.0).min_w(0.0).truncate());
-                if has_context { line = line.child(label(m.context_length.map(|n| n.to_string()).unwrap_or_else(|| "—".into()),12.0,400.0,MUTED).w(116.0)); }
-                rows = rows.child(line.on_press(move |s: &mut State| s.api_ui.model_selected = Some(id.clone())).on_double_press(move |s: &mut State| { s.api_ui.model_selected = Some(choose.clone()); s.api_ui.choose_checked_model(); }));
-                count += 1;
-            }
-            content = content.child(controls).child(sk::hint(format!("{count} / {}", models.len())))
-                .child(row().w_full().px(8.0).h(28.0).items_center().child(sk::ink(s.t(tr::api_model())).grow(1.0)).children(has_context.then(|| sk::ink(s.t(tr::api_context_length())).w(116.0))))
-                .child(col().key("api-models-list").w_full().h(330.0).shrink().min_h(0.0).scroll(ScrollSpec::default()).child(rows))
-                .child(row().w_full().gap(8.0)
-                    .child(sk::button_enabled("api-models-use",s.t(tr::api_model_use()),None,true,selected_visible).on_press(|s: &mut State| s.api_ui.choose_checked_model()))
-                    .child(sk::button_enabled("api-models-copy",s.t(tr::api_models_copy()),None,false,count>0).on_press_tx(|s: &mut State, tx| tx.copy(s.api_ui.visible_models().map(|m| m.id.as_str()).collect::<Vec<_>>().join("\n"))))
-                    .child(spacer()).child(sk::button("api-models-close",s.t(tr::api_close()),None,false).on_press(|s: &mut State| s.api_ui.close_probe())));
-            s.t(tr::api_models_loaded())
-        }
-    };
-    if result.is_err() { content = content.child(sk::button("api-models-close",s.t(tr::api_close()),None,false).on_press(|s: &mut State| s.api_ui.close_probe())); }
-    rune_kit::Dialog::new("api-probe",title).width(if result.is_ok() { 1100.0 } else { 480.0 }).fit().open(true)
-        .close_label(s.t(tr::api_close())).on_close(|s: &mut State| s.api_ui.close_probe()).child(content).build(&sk::form_kit(),layer);
-}
 pub fn view(s: &State, layer: &mut Vec<El>) -> El {
-    probe_dialog(s,layer);
+    super::super::api_models::view(s,layer);
     super::super::api_parameters::dialog(s,layer);
     super::api_pipeline::view(s,layer);
     let width = s.api_ui.workspace_width.max(1.0) - 9.0;

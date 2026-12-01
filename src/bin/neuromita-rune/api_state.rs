@@ -100,9 +100,7 @@ pub struct ApiUi {
     ticket: u64,
     pub checking: Option<u64>,
     pub probe_result: Option<Result<Vec<ProbeModel>, String>>,
-    pub model_search: TextEdit,
-    pub model_selected: Option<String>,
-    pub include_paid: bool,
+    pub models_ui: super::api_models::ModelsUi,
     pending: Option<(u64, PendingKind)>,
 }
 impl Default for ApiUi {
@@ -115,7 +113,7 @@ impl Default for ApiUi {
             baseline: None, revision: 0, template: String::new(), stream: false,
             revealed: false, generation: false, provider_open: false, workspace_width: 1120.0, sidebar_ratio: 1.0 / 3.0, menu: None, delete: None, target: None,
             error: None, ticket: 0, pending: None,
-            checking: None, probe_result: None, model_search: TextEdit::new(""), model_selected: None, include_paid: false,
+            checking: None, probe_result: None, models_ui: Default::default(),
         }
     }
 }
@@ -157,8 +155,7 @@ impl ApiUi {
     }
     pub fn close_probe(&mut self) {
         self.probe_result = None;
-        self.model_selected = None;
-        self.model_search.replace_text("");
+        self.models_ui = Default::default();
     }
     fn begin_check(&mut self) -> u64 {
         self.close_popups();
@@ -179,22 +176,17 @@ impl ApiUi {
                 return;
             }
         }
-        self.include_paid = false;
+        self.models_ui = Default::default();
         self.probe_result = Some(result);
+        self.refresh_model_table();
     }
-    pub fn mixed_pricing(&self) -> bool {
-        self.probe_result.as_ref().and_then(|r| r.as_ref().ok()).is_some_and(|models|
-            models.iter().any(|m| m.free == Some(true)) && models.iter().any(|m| m.free == Some(false)))
-    }
-    pub fn visible_models(&self) -> impl Iterator<Item = &ProbeModel> {
-        let query = self.model_search.text.trim().to_lowercase();
-        let hide_paid = self.mixed_pricing() && !self.include_paid;
-        self.probe_result.as_ref().and_then(|r| r.as_ref().ok()).into_iter().flatten().filter(move |m|
-            (!hide_paid || m.free != Some(false)) && (m.id.to_lowercase().contains(&query) || m.name.to_lowercase().contains(&query)))
+    pub fn refresh_model_table(&mut self) {
+        if let Some(Ok(models)) = &self.probe_result { self.models_ui.rebuild(models); }
     }
     pub fn choose_checked_model(&mut self) {
-        if let Some(id) = self.model_selected.clone() && self.visible_models().any(|m| m.id == id) {
+        if let Some(id) = self.probe_result.as_ref().and_then(|r|r.as_ref().ok()).and_then(|models|self.models_ui.selected(models)).map(str::to_owned) {
             self.set(Field::Model, id);
+            self.model_changed();
             self.close_probe();
         }
     }
@@ -278,6 +270,10 @@ impl ApiUi {
         self.catalog = Some(catalog);
         true
     }
+    pub fn model_changed(&mut self) {
+        let model=self.value(Field::Model).to_owned();
+        self.parameters.model_changed(&self.template,&model);
+    }
     pub fn choose_template(&mut self, id: &str) {
         if self.busy() || id == self.template { return; }
         if id.is_empty() {
@@ -308,7 +304,8 @@ impl ApiUi {
         self.template = id.to_owned();
         self.routing.load(None);
         self.transforms = t.protocol.base_transforms();
-        self.parameters.load(neuromita::generation::parameter_schema::for_provider(id));
+        let model=self.value(Field::Model).to_owned();
+        self.parameters.load_defaults(id,&model);
     }
     pub fn edit(&self) -> Result<PresetConnectionEdit, &'static str> {
         let name = self.value(Field::Name).trim();
@@ -531,6 +528,14 @@ mod tests {
         assert_eq!(ui.edit().unwrap().connection.unwrap().endpoint, "https://localhost:9000/proxy/v1/chat/completions");
     }
 
+    #[test]
+    fn new_gemini_model_selects_profile_but_explicit_schema_is_not_replaced() {
+        let mut ui=editor();ui.select(PresetId(4));ui.set(Field::Model,"gemini-2.5-pro");ui.choose_template("gemini");
+        assert_eq!(ui.parameters.edit().unwrap().schema.id,"google-budget-pro");
+        ui.set(Field::Model,"gemini-2.5-flash-lite");ui.model_changed();assert_eq!(ui.parameters.edit().unwrap().schema.id,"google-budget-lite");
+        let mut schema=ui.parameters.edit().unwrap().schema;schema.revision+=1;ui.parameters.replace(schema.clone()).unwrap();
+        ui.set(Field::Model,"gemini-3.1-flash-lite");ui.model_changed();assert_eq!(ui.parameters.edit().unwrap().schema,schema);
+    }
     #[test]
     fn schema_draft_loads_without_marking_preset_dirty() {
         let ui = editor();

@@ -3,7 +3,7 @@ use super::{settings_kit as sk, state::State, strings as tr, theme::*};
 use neuromita::{generation::parameter_schema::{self as ps, Document, Schema, Kind, Dialect, Localized, MAX_SCHEMA_BYTES}, presentation::PresetView};
 use rune::{El, TextEdit, TextStyle, ScrollSpec, FileDialogOptions, col, row, el, text_input};
 use rune_kit::{Menu, MenuItem};
-use serde_json::{Value,json};
+use serde_json::json;
 use std::{collections::BTreeMap, io::Read};
 
 fn text(s: &State, ru: &str, en: &str) -> String { if s.locale.as_str()=="ru" { ru.into() } else { en.into() } }
@@ -12,6 +12,7 @@ fn localized(s: &State, l: &Localized, fallback: &str) -> String { let v=l.text(
 #[derive(Default)]
 pub(super) struct ParametersDraft {
     base: Option<Document>,
+    automatic_model: Option<String>,
     fields: BTreeMap<String,TextEdit>,
     pub open: Option<String>,
     pub dialog: Option<SchemaDialog>,
@@ -19,7 +20,12 @@ pub(super) struct ParametersDraft {
 impl ParametersDraft {
     pub fn from_record(record: &PresetView) -> Option<Document> {
         if let Some(d)=&record.parameters { return Some(d.clone()); }
-        let mut d=ps::for_provider(record.template_id)?;
+        let mut d=ps::for_model(record.template_id,&record.model)?;
+        if record.template_id=="gemini" && record.advanced_values.contains_key("thinking_level") && !d.values.contains_key("thinking_level") {
+            d=ps::for_provider(record.template_id)?;
+        }
+        // Existing native options were already explicit; the recommendation must not silently change transport capabilities.
+        d.schema.supports=ps::Supports::default();
         d.enabled.clear();
         for (id,value,on) in [("temperature",serde_json::from_str(&record.temperature.to_string()).unwrap_or(json!(1.0)),record.send_temperature),("max_tokens",json!(record.max_output_tokens),record.send_max_output_tokens)] {
             if d.values.contains_key(id) { d.values.insert(id.into(),value); if on { d.enabled.insert(id.into()); } }
@@ -27,7 +33,7 @@ impl ParametersDraft {
         for (id,value) in &record.advanced_values {
             if let Some(f)=d.schema.fields.iter_mut().find(|f| f.id==*id) {
                 let value=f.parse_text(value);
-                if *id=="thinking_level" && value==json!("minimal") && let Some(choices)=&mut f.choices && !choices.contains(&value) { choices.insert(0,value.clone()); }
+                if *id=="thinking_level" && let Some(choices)=&mut f.choices && !choices.contains(&value) { choices.insert(0,value.clone()); }
                 d.values.insert((*id).into(),value); d.enabled.insert((*id).into());
             }
         }
@@ -35,7 +41,17 @@ impl ParametersDraft {
     }
     pub fn load(&mut self, document: Option<Document>) {
         self.fields=document.as_ref().map(|d| d.schema.fields.iter().map(|f|(f.id.clone(),TextEdit::new(f.display(d.value(f))))).collect()).unwrap_or_default();
-        self.base=document; self.close_popups();
+        self.base=document; self.automatic_model=None; self.close_popups();
+    }
+    pub fn load_defaults(&mut self, provider:&str, model:&str) {
+        self.load(ps::for_model(provider,model));
+        if provider=="gemini" {self.automatic_model=Some(model.trim().into());}
+    }
+    pub fn model_changed(&mut self, provider:&str, model:&str) {
+        let Some(old)=self.automatic_model.as_ref() else{return;};
+        if old==model.trim(){return;}
+        if self.document()==ps::for_model(provider,old) {self.load_defaults(provider,model);}
+        else{self.automatic_model=None;}
     }
     pub fn close_popups(&mut self) { self.open=None; self.dialog=None; }
     pub fn document(&self) -> Option<Document> {

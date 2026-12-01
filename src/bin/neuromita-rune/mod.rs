@@ -1,3 +1,4 @@
+mod api_models;
 mod api_parameters;
 mod api_state;
 mod api_resilience;
@@ -91,6 +92,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             ("home", |s| s.navigate(Page::Home)),
             ("about", |s| s.navigate(Page::About)),
             ("settings", |s| s.navigate(Page::Settings)),
+            ("api-models", |s| {
+                s.navigate(Page::Settings);
+                s.select_settings_tab(settings_state::Tab::Section(neuromita::settings::SettingsArea::Api));
+                s.api_ui.probe_result=Some(Ok(api_models::preview_models()));
+                s.api_ui.refresh_model_table();
+            }),
             ("english", |s| s.change_language(LocaleId::english())),
             ("sandbox", |s| s.navigate(Page::Sandbox)),
             ("hub", |s| s.navigate(Page::AiHub)),

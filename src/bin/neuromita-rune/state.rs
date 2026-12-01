@@ -931,7 +931,7 @@ mod api_acceptance {
             let mut req=Vec::new();
             while !req.ends_with(b"\r\n\r\n") { let mut byte=[0]; socket.read_exact(&mut byte).unwrap(); req.push(byte[0]); }
             assert!(String::from_utf8_lossy(&req).starts_with("GET /v1/models HTTP/1.1"));
-            let body=r#"{"data":[{"id":"fixture-model","context_length":4096}]}"#;
+            let body=r#"{"data":[{"id":"fixture-model","name":"Fixture Free","canonical_slug":"free-canonical","is_free":true,"context_length":4096,"currency":"USD","pricing":{"prompt":"0","completion":"0"},"rpm":100},{"id":"fixture-paid","name":"Fixture Paid","canonical_slug":"paid-canonical","is_free":false,"context_length":131072,"currency":"USD","pricing":{"prompt":"0.000002","completion":"0.000005"},"rpm":9},{"id":"fixture-unknown"}]}"#;
             write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
         });
         let (mut rt, rx) = open(&profile);
@@ -960,6 +960,25 @@ mod api_acceptance {
         wait_for(&mut rt,&rx,|s| s.api_ui.probe_result.is_some());
         assert!(rt.state.api_ui.probe_result.as_ref().unwrap().is_ok(), "{:?}",rt.state.api_ui.probe_result);
         server.join().unwrap();
+        let clipboard=rune::clipboard::memory();
+        rt.use_clipboard(&clipboard);
+        assert!(rt.find("api-model-option-fixture-model").is_some());
+        assert!(rt.find("api-model-option-fixture-paid").is_none());
+        tap(&mut rt,"api-models-copy");
+        let copied=clipboard.text().expect("model table copied");
+        assert!(copied.contains("Input $/1M")&&copied.contains("fixture-model")&&!copied.contains("fixture-paid"),"{copied:?}");
+        tap(&mut rt,"api-models-paid");
+        assert!(rt.find("api-model-option-fixture-paid").is_some());
+        tap(&mut rt,"api-models-list/viewport/content/header/context");
+        tap(&mut rt,"api-models-list/viewport/content/header/context");
+        tap(&mut rt,"api-models-copy");
+        let copied=clipboard.text().expect("sorted table copied");
+        assert!(copied.contains("Requests PER Minute"),"{copied:?}");
+        assert!(copied.find("fixture-paid").unwrap()<copied.find("fixture-model").unwrap(),"{copied:?}");
+        tap(&mut rt,"api-models-search/value/input");
+        rt.paste("free-canonical".to_owned());rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        assert!(rt.find("api-model-option-fixture-paid").is_none());
+        assert_eq!(rt.state.api_ui.models_ui.selected(rt.state.api_ui.probe_result.as_ref().unwrap().as_ref().unwrap()),Some("fixture-model"));
         tap(&mut rt,"api-model-option-fixture-model");
         tap(&mut rt,"api-models-use");
         assert_eq!(rt.state.api_ui.field(Field::Model).text,"fixture-model");

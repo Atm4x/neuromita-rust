@@ -200,9 +200,53 @@ pub fn for_provider(provider: &str) -> Option<Document> {
     builtin(id).map(Document::new)
 }
 
+/// Select defaults using the exact Gemini model profiles in the original Python templates.
+/// Stored/imported parameter documents are authoritative and do not call this resolver again.
+pub fn for_model(provider: &str, model: &str) -> Option<Document> {
+    if provider != "gemini" { return for_provider(provider); }
+    let model=model.trim();
+    let id=match model { "gemini-2.5-pro"=>"google-budget-pro", "gemini-2.5-flash-lite"=>"google-budget-lite", "gemini-2.5-flash"=>"google-budget", _=>"google-level" };
+    let mut schema=builtin(id)?;
+    let (levels,default)=match model {
+        "gemini-3.1-flash-lite"|"gemini-3.5-flash-lite"=>(Some(&["minimal","low","medium","high"][..]),"minimal"),
+        "gemini-3.5-flash"|"gemini-3.6-flash"=>(Some(&["minimal","low","medium","high"][..]),"medium"),
+        "gemini-3.7-flash"=>(Some(&["low","medium","high"][..]),"medium"),
+        _=>(None,"low"),
+    };
+    let budget=id!="google-level";
+    if let Some(levels)=levels && let Some(f)=schema.fields.iter_mut().find(|f| f.id=="thinking_level") {
+        f.choices=Some(levels.iter().map(|level|json!(level)).collect()); f.default=json!(default);
+    }
+    let alias=model=="gemini-flash-latest";
+    let safe=!budget && levels.is_none() && !alias;
+    if alias || safe {
+        schema.supports.structured_output=Some(false);
+        if safe {schema.supports.tools_native=Some(false);schema.supports.streaming=Some(false);}
+        for f in &mut schema.fields { f.enabled_by_default=alias && f.id=="max_tokens"; }
+    }
+    Some(Document::new(schema))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gemini_profiles_select_budget_bounds_levels_and_safe_defaults() {
+        for (model,id,min,max,zero) in [("gemini-2.5-pro","google-budget-pro",128.0,32768.0,false),("gemini-2.5-flash","google-budget",0.0,24576.0,true),("gemini-2.5-flash-lite","google-budget-lite",512.0,24576.0,true)] {
+            let mut d=for_model("gemini",model).unwrap();assert_eq!(d.schema.id,id);
+            let f=d.schema.fields.iter().find(|f|f.id=="thinking_budget").unwrap();assert_eq!(f.minimum,Some(min));assert_eq!(f.maximum,Some(max));
+            d.enabled.insert("thinking_budget".into());d.values.insert("thinking_budget".into(),json!(0));assert_eq!(d.compile(Dialect::GeminiGenerateContent).is_ok(),zero);
+        }
+        for (model,level) in [("gemini-3.1-flash-lite","minimal"),("gemini-3.5-flash","medium"),("gemini-3.7-flash","medium")] {let d=for_model("gemini",model).unwrap();assert_eq!(d.values["thinking_level"],level);assert!(d.compile(Dialect::GeminiGenerateContent).is_ok());}
+        let alias=for_model("gemini","gemini-flash-latest").unwrap();assert_eq!(alias.enabled,BTreeSet::from(["max_tokens".into()]));assert!(!alias.structured());
+        let unknown=for_model("gemini","future-model").unwrap();assert!(unknown.enabled.is_empty());assert!(!unknown.structured()&&!unknown.native_tools()&&!unknown.streaming());
+    }
+    #[test]
+    fn same_id_retains_value_when_schema_title_and_path_change() {
+        let mut d=for_provider("ollama").unwrap();d.values.insert("temperature".into(),json!(0.7));d.enabled.insert("temperature".into());
+        let mut schema=d.schema.clone();let field=schema.fields.iter_mut().find(|f|f.id=="temperature").unwrap();field.title=Localized::Plain("Renamed".into());field.path=vec!["sampling".into(),"temperature".into()];
+        d.change_schema(schema);let p=d.compile(Dialect::OpenaiChatCompletions).unwrap();assert_eq!(p["sampling"]["temperature"],json!(0.7));assert!(p.get("temperature").is_none());
+    }
     #[test]
     fn bundled_and_custom_compile_with_disabled_value_retention() {
         let mut d=for_provider("openai").unwrap();
