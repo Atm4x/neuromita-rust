@@ -2671,3 +2671,6 @@ pub fn hub_diagnostic_review_hint() -> LocalizedText { i18n("rune.hub.diagnostic
 pub fn hub_apply() -> LocalizedText { i18n("rune.hub.apply", "Применить") }
 pub fn hub_not_installed() -> LocalizedText { i18n("rune.hub.not-installed", "Не установлен") }
 pub fn hub_gpu_unselectable() -> LocalizedText { i18n("rune.hub.gpu-unselectable", "Воркер не поддерживает выбор устройства") }
+
+pub fn hub_install_more() -> LocalizedText { i18n("rune.hub.install-more", "Установить ещё") }
+pub fn hub_gpu_unavailable() -> LocalizedText { i18n("rune.hub.gpu-unavailable", "Нет доступного устройства") }

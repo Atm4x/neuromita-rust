@@ -294,8 +294,9 @@ impl NativeHubApi {
         request: &crate::ai_runtime::native_worker_weights::WorkerModelRequest,
         execution: Option<(NativeBackend, Option<String>)>,
         edits: Vec<crate::settings::WorkerInferenceEdit>,
+        conversions: Vec<crate::settings::WorkerVoiceConversionEdit>,
     ) -> Result<crate::ai_runtime::native_worker_package::WorkerPackagePlan, String> {
-        self.owner.save_worker_configuration(request, execution, edits).await
+        self.owner.save_worker_configuration(request, execution, edits, conversions).await
     }
 
     pub async fn save_worker_inference(

@@ -19,7 +19,7 @@ use crate::{
     },
     settings::{
         AppSettings, InstalledWorkerReference, NativeKnowledgeSelection, NativeKnowledgeSettings,
-        NativeWorkerSettings, SettingsOwner, WorkerExecutionPreference,
+        NativeWorkerSettings, SettingsOwner, WorkerConversionCommit, WorkerExecutionPreference, WorkerVoiceConversionEdit,
     },
 };
 
@@ -1176,6 +1176,7 @@ impl AiHubNativeService {
         request: &WorkerModelRequest,
         execution: Option<(NativeBackend, Option<String>)>,
         edits: Vec<crate::settings::WorkerInferenceEdit>,
+        conversions: Vec<WorkerVoiceConversionEdit>,
     ) -> Result<WorkerPackagePlan, String> {
         let settings = self.settings.as_ref().ok_or("Worker configuration requires a profile")?;
         let revision = settings.snapshot_all().map_err(|error| error.to_string())?.revision;
@@ -1190,7 +1191,27 @@ impl AiHubNativeService {
             }
             Ok::<_, String>(choice)
         }).transpose()?;
-        settings.commit_worker_configuration(revision, &request.package_id, &request.model_id, choice, edits)
+        let mut conversion_revisions = std::collections::BTreeSet::new();
+        for edit in &conversions {
+            let receipt = edit.model.revision.as_deref().ok_or("Exact TTS receipt required")?;
+            if edit.model.model_id != request.model_id || !conversion_revisions.insert(receipt)
+                || !plan.service_installations.iter().any(|r| r.service == AiService::Tts && r.model_id == request.model_id && r.revision == receipt)
+            {
+                return Err("Voice conversion does not belong to this verified model".into());
+            }
+            self.validate_tts_conversion(&edit.model, edit.enabled)?;
+            if super::voice_set::VoiceRequirements::for_package(&request.package_id, false).is_some_and(|r| r.rvc) {
+                return Err("This model requires voice conversion".into());
+            }
+        }
+        let rvc_selection = if conversions.iter().any(|edit| edit.enabled) {
+            let observed = self.observe_catalog().await?;
+            Some(self.rvc_selection_candidate(&observed, None).await?)
+        } else {
+            None
+        };
+        settings.commit_worker_configuration(revision, &request.package_id, &request.model_id, choice, edits,
+            WorkerConversionCommit { edits: conversions, rvc_selection })
             .map_err(|error| error.to_string())?;
         settings.flush().await.map_err(|error| error.to_string())?;
         self.worker_package_plan(&request.package_id, &request.archive_sha256).await
@@ -2217,8 +2238,24 @@ impl AiHubNativeService {
             .settings
             .as_ref()
             .and_then(|values| values.speech.rvc_model.clone());
+        let (reference, suggestion) = self.rvc_selection_candidate(&observed, requested).await?;
+        if previous.as_ref() != Some(&reference) || suggestion.is_some() {
+            settings
+                .commit_rvc_selection(previous, reference.clone(), suggestion)
+                .map_err(|error| error.to_string())?;
+        }
+        settings.flush().await.map_err(|error| error.to_string())?;
+        Ok(reference)
+    }
+
+    async fn rvc_selection_candidate(
+        &self,
+        observed: &CatalogObservation,
+        requested: Option<&InstalledWorkerReference>,
+    ) -> Result<(InstalledWorkerReference, Option<WorkerExecutionPreference>), String> {
+        let previous = observed.settings.as_ref().and_then(|values| values.speech.rvc_model.as_ref());
         let mut candidates = Vec::new();
-        for plan in self.rvc_plans(&observed).await? {
+        for plan in self.rvc_plans(observed).await? {
             for receipt in &plan.service_installations {
                 if receipt.service != AiService::VoiceConversion {
                     continue;
@@ -2250,21 +2287,14 @@ impl AiHubNativeService {
         }
         candidates.sort_by_key(|(reference, _)| {
             (
-                previous.as_ref() != Some(reference),
+                previous != Some(reference),
                 reference.model_id.clone(),
                 reference.revision.clone(),
             )
         });
-        let (reference, suggestion) = candidates.into_iter().next().ok_or(
-            "Install RVC v2 with HuBERT and RMVPE in AI Hub and configure an available backend",
-        )?;
-        if previous.as_ref() != Some(&reference) || suggestion.is_some() {
-            settings
-                .commit_rvc_selection(previous, reference.clone(), suggestion)
-                .map_err(|error| error.to_string())?;
-        }
-        settings.flush().await.map_err(|error| error.to_string())?;
-        Ok(reference)
+        candidates.into_iter().next().ok_or_else(||
+            "Install RVC v2 with HuBERT and RMVPE in AI Hub and configure an available backend".into()
+        )
     }
 
     pub(crate) async fn prepare_tts_dependencies(

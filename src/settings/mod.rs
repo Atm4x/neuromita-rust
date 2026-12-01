@@ -13,7 +13,7 @@ mod worker_inference;
 mod workers;
 pub use worker_inference::{
     InferenceParameter, SileroVoice, WorkerInferenceEdit, WorkerInferenceOptions,
-    WorkerInferenceSettings, silero_speakers,
+    WorkerInferenceSettings, WorkerVoiceConversionEdit, silero_speakers,
 };
 
 pub use crate::generation::PresetId;
@@ -50,6 +50,12 @@ use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::lifecycle::Lifecycle;
+
+#[derive(Default)]
+pub(crate) struct WorkerConversionCommit {
+    pub edits: Vec<WorkerVoiceConversionEdit>,
+    pub rvc_selection: Option<(InstalledWorkerReference, Option<WorkerExecutionPreference>)>,
+}
 
 /// Static settings entry point; its runtime-bound methods are implemented in `crate::api`.
 pub struct SettingsApi;
@@ -272,6 +278,7 @@ impl SettingsOwner {
         model: &str,
         execution: Option<WorkerExecutionPreference>,
         edits: Vec<WorkerInferenceEdit>,
+        conversion: WorkerConversionCommit,
     ) -> Result<(), SettingsError> {
         self.try_change(Some(expected), |values| {
             for edit in edits {
@@ -279,6 +286,18 @@ impl SettingsOwner {
             }
             if let Some(choice) = execution {
                 values.native_workers.set(package.into(), model.into(), choice);
+            }
+            for edit in conversion.edits {
+                if edit.model.model_id != model {
+                    return Err(SettingsError::Validation("Voice conversion belongs to another model".into()));
+                }
+                values.speech.set_rvc_enabled(&edit.model, edit.enabled)?;
+            }
+            if let Some((reference, suggestion)) = conversion.rvc_selection {
+                if let Some(preference) = suggestion {
+                    values.native_workers.set("rvc-v2".into(), reference.model_id.clone(), preference);
+                }
+                values.speech.rvc_model = Some(reference);
             }
             Ok(())
         })?;
@@ -552,19 +571,33 @@ mod tests {
         let revision = owner.snapshot_all().unwrap().revision;
         let preference = WorkerExecutionPreference { backend: crate::ai_runtime::native_model::NativeBackend::Wgpu, gpu: None };
         let edits = vec![WorkerInferenceEdit::Parameter(InferenceParameter::Steps, 20), WorkerInferenceEdit::Parameter(InferenceParameter::Seed, 123)];
-        owner.commit_worker_configuration(revision,"f5-tts","f5_tts_ru",Some(preference),edits).unwrap();
+        let tts = SpeechModelReference::rust("f5_tts_ru", "a".repeat(64));
+        let rvc = InstalledWorkerReference { model_id: "rvc_v2".into(), revision: "b".repeat(64) };
+        let conversion = WorkerConversionCommit {
+            edits: vec![WorkerVoiceConversionEdit { model: tts.clone(), enabled: true }],
+            rvc_selection: Some((rvc.clone(), Some(preference))),
+        };
+        owner.commit_worker_configuration(revision,"f5-tts","f5_tts_ru",Some(preference),edits,conversion).unwrap();
         let saved = owner.snapshot_all().unwrap();
         assert_eq!(saved.revision,revision+1);
         let options = saved.values.worker_inference.options("f5-tts","f5_tts_ru");
         assert_eq!(options.value(InferenceParameter::Steps),20);
         assert_eq!(options.value(InferenceParameter::Seed),123);
         assert_eq!(saved.values.native_workers.for_package("f5-tts").unwrap().get("f5_tts_ru"),Some(&preference));
-        assert!(owner.commit_worker_configuration(revision,"f5-tts","f5_tts_ru",None,vec![]).is_err());
-        assert!(owner.commit_worker_configuration(saved.revision,"f5-tts","f5_tts_ru",None,vec![WorkerInferenceEdit::Parameter(InferenceParameter::Steps,25),WorkerInferenceEdit::Parameter(InferenceParameter::Seed,-1)]).is_err());
+        assert!(saved.values.speech.rvc_enabled_for(&tts));
+        assert_eq!(saved.values.speech.rvc_model, Some(rvc.clone()));
+        assert_eq!(saved.values.native_workers.for_package("rvc-v2").unwrap().get("rvc_v2"), Some(&preference));
+        assert!(owner.commit_worker_configuration(revision,"f5-tts","f5_tts_ru",None,vec![],WorkerConversionCommit::default()).is_err());
+        assert!(owner.commit_worker_configuration(saved.revision,"f5-tts","f5_tts_ru",None,vec![WorkerInferenceEdit::Parameter(InferenceParameter::Steps,25),WorkerInferenceEdit::Parameter(InferenceParameter::Seed,-1)],WorkerConversionCommit::default()).is_err());
+        let foreign = WorkerConversionCommit { edits: vec![WorkerVoiceConversionEdit { model: SpeechModelReference::rust("other", "c".repeat(64)), enabled: true }], rvc_selection: None };
+        assert!(owner.commit_worker_configuration(saved.revision,"f5-tts","f5_tts_ru",None,vec![WorkerInferenceEdit::Parameter(InferenceParameter::Steps,25)],foreign).is_err());
         assert_eq!(owner.snapshot_all().unwrap().revision,saved.revision);
         assert_eq!(owner.snapshot_all().unwrap().values.worker_inference.options("f5-tts","f5_tts_ru"),options);
         lifecycle.persist().await.unwrap();
-        assert_eq!(repository.load().unwrap().settings.worker_inference.options("f5-tts","f5_tts_ru"),options);
+        let persisted = repository.load().unwrap().settings;
+        assert_eq!(persisted.worker_inference.options("f5-tts","f5_tts_ru"),options);
+        assert!(persisted.speech.rvc_enabled_for(&tts));
+        assert_eq!(persisted.speech.rvc_model, Some(rvc));
     }
 
     #[tokio::test]

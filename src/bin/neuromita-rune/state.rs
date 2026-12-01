@@ -2225,13 +2225,18 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         assert!(matches!(rt.state.hub.confirmation,Some(Confirm::Model(_))));
         tap(&mut rt,"hub-confirm-cancel");
         assert_eq!(rt.state.hub.model.as_deref(),Some("f5_tts_ru"));
+        tap(&mut rt,&format!("hub-rvc-toggle-{}", "b".repeat(64)));
+        assert!(commands.try_recv().is_err());
+        assert!(rt.state.hub.voice_conversion_enabled(&rt.state.hub.model().unwrap().receipts[0]));
+        assert!(!rt.state.hub.model().unwrap().receipts[0].rvc_enabled);
         rt.update_if(|s,_|{s.hub.parameters.get_mut(&InferenceParameter::Steps).unwrap().replace_text("24");s.hub.parameters.get_mut(&InferenceParameter::Seed).unwrap().replace_text("123");true});
         rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         tap(&mut rt,"hub-save-execution");assert!(matches!(rt.state.hub.confirmation,Some(Confirm::Execution)));
         tap(&mut rt,"hub-confirm-accept");
         match commands.try_recv().unwrap() {
-            Command::BrowseWorkers(WorkerBrowserCommand::SaveConfiguration{execution:Some((NativeBackend::Wgpu,Some(gpu))),edits,..}) => {
+            Command::BrowseWorkers(WorkerBrowserCommand::SaveConfiguration{execution:Some((NativeBackend::Wgpu,Some(gpu))),edits,conversions,..}) => {
                 assert_eq!(gpu,"fixture-gpu");
+                assert_eq!(conversions, vec![neuromita::settings::WorkerVoiceConversionEdit { model: neuromita::settings::SpeechModelReference::rust("f5_tts_ru", "b".repeat(64)), enabled: true }]);
                 assert_eq!(edits,vec![neuromita::settings::WorkerInferenceEdit::Parameter(InferenceParameter::Steps,24),neuromita::settings::WorkerInferenceEdit::Parameter(InferenceParameter::Seed,123)]);
             }, _ => panic!("expected one atomic configuration command")
         }

@@ -1,4 +1,6 @@
 {
+  "rune.hub.install-more": {"source":"Установить ещё","translation":"Install more"},
+  "rune.hub.gpu-unavailable": {"source":"Нет доступного устройства","translation":"No compatible device available"},
   "rune.hub.apply": {"source":"Применить","translation":"Apply"},
   "rune.hub.not-installed": {"source":"Не установлен","translation":"Not installed"},
   "rune.hub.gpu-unselectable": {"source":"Воркер не поддерживает выбор устройства","translation":"Worker does not expose device selection"},

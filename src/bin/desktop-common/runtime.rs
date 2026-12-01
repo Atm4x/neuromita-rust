@@ -292,6 +292,7 @@ pub enum WorkerBrowserCommand {
         request: WorkerModelRequest,
         execution: Option<(NativeBackend, Option<String>)>,
         edits: Vec<neuromita::settings::WorkerInferenceEdit>,
+        conversions: Vec<neuromita::settings::WorkerVoiceConversionEdit>,
     },
     SaveInference {
         request: WorkerModelRequest,
@@ -398,8 +399,8 @@ impl WorkerBrowserSelection {
                 .install_worker_recipe(&id, &digest)
                 .await
                 .map(|reused| WorkerBrowserUpdate::Installed { reused }),
-            WorkerBrowserCommand::SaveConfiguration { request, execution, edits } => owner
-                .save_worker_configuration(&request, execution, edits).await
+            WorkerBrowserCommand::SaveConfiguration { request, execution, edits, conversions } => owner
+                .save_worker_configuration(&request, execution, edits, conversions).await
                 .map(|plan| WorkerBrowserUpdate::Plan(Box::new(plan))),
             WorkerBrowserCommand::SaveInference { request, edit } => owner
                 .save_worker_inference(&request, edit)

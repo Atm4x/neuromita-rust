@@ -9,11 +9,11 @@ use crate::desktop::{
     hub_state::{Confirm, DetailMenu, DetailTab, Model, Package, Pending, Receipt},
     settings_kit as sk,
 };
-use crate::desktop_common::runtime::{Command, WorkerBrowserCommand};
+use crate::desktop_common::runtime::WorkerBrowserCommand;
 use neuromita::{
     ai_runtime::AiService,
     character::{CharacterId, character_definition},
-    settings::{InferenceParameter, SpeechModelReference, silero_speakers},
+    settings::{InferenceParameter, silero_speakers},
 };
 
 struct OptionRow {
@@ -256,7 +256,7 @@ fn model_selector(s: &State, p: &Package, m: &Model, layer: &mut Vec<El>) -> El 
         .child(select)
         .children(install_target.map(|target| {
             let key = p.key.clone(); let model = target.id.clone();
-            primary_enabled("hub-model-install", s.t(tr::hub_install()), !s.hub.locked() && p.supported)
+            primary_enabled("hub-model-install", s.t(if m.readiness.weights_ready { tr::hub_install_more() } else { tr::hub_install() }), !s.hub.locked() && p.supported)
                 .h(34.0).on_press(move |s: &mut State| s.hub_install_selected_model(key.clone(), model.clone()))
         }))
 
@@ -309,24 +309,19 @@ fn receipt(s: &State, r: &Receipt) -> El {
             )
             .wrap(),
         );
-    } else if r.rvc_available || r.rvc_enabled {
-        let reference = SpeechModelReference::rust(&r.reference.model_id, &r.reference.revision);
-        let enabled = r.rvc_enabled;
+    } else if r.rvc_available || r.rvc_enabled || s.hub.voice_conversion_enabled(r) {
+        let revision = r.reference.revision.clone();
+        let enabled = s.hub.voice_conversion_enabled(r);
         let title = s.t(tr::hub_rvc_conversion());
         result = result.child(line(
             title.clone(),
             None,
             sk::switch_control(
-                "hub-rvc-toggle",
+                &format!("hub-rvc-toggle-{revision}"),
                 title,
                 enabled,
                 !s.hub.locked(),
-                move |s| {
-                    s.hub_submit(
-                        Pending::VoiceConversion,
-                        Command::SetVoiceConversion(reference.clone(), !enabled),
-                    )
-                },
+                move |s| s.hub.toggle_voice_conversion(&revision),
             ),
         ));
     }
@@ -354,7 +349,9 @@ fn execution(s: &State, p: &Package, layer: &mut Vec<El>) -> El {
     let mut result = group("hub-execution", s.t(tr::hub_execution())).child(line(s.t(tr::hub_backend()), None, select));
     if let Some(b) = s.hub.backend() {
         if b.gpu {
-            let gpu = if b.adapters.is_empty() {
+            let gpu = if !b.available {
+                label(s.t(tr::hub_gpu_unavailable()), 12.0, 450.0, DANGER).wrap().key("hub-gpu-unavailable")
+            } else if b.adapters.is_empty() {
                 label(s.t(tr::hub_gpu_unselectable()), 12.0, 450.0, MUTED).wrap()
             } else if b.adapters.len() == 1 {
                 label(&b.adapters[0].1, 13.0, 550.0, TEXT).wrap().key("hub-gpu-fixed")
@@ -377,6 +374,7 @@ fn apply_settings(s: &State) -> El {
     let enabled = s.hub.can_save() && !s.hub.locked();
     row().key("hub-apply-row").w_full().items_center().justify_end().gap(10.0)
         .children((s.hub.inference_edits().is_err()).then(|| label(s.t(tr::hub_invalid_number()), 12.0, 400.0, DANGER).grow(1.0)))
+        .children((s.hub.inference_edits().is_ok() && s.hub.conversion_edits().is_err()).then(|| label(s.t(tr::hub_not_ready()), 12.0, 400.0, DANGER).grow(1.0)))
         .child(primary_enabled("hub-save-execution", s.t(tr::hub_apply()), enabled).h(34.0)
             .on_press(|s: &mut State| { if s.hub.can_save() { s.hub.confirmation = Some(Confirm::Execution); } }))
 }

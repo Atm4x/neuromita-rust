@@ -126,6 +126,12 @@ pub enum WorkerInferenceEdit {
     SileroVoice(CharacterId, SileroVoice),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkerVoiceConversionEdit {
+    pub model: super::SpeechModelReference,
+    pub enabled: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct WorkerInferenceSettings(BTreeMap<String, BTreeMap<String, WorkerInferenceOptions>>);

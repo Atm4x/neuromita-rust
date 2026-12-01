@@ -20,7 +20,7 @@ use neuromita::{
     },
     settings::{
         InferenceParameter, InstalledWorkerReference, SileroVoice, SpeechModelReference,
-        WorkerInferenceEdit, WorkerInferenceOptions, silero_speakers,
+        WorkerInferenceEdit, WorkerInferenceOptions, WorkerVoiceConversionEdit, silero_speakers,
     },
 };
 use rune::TextEdit;
@@ -254,7 +254,6 @@ pub enum Pending {
     Execution,
     Inference,
     Selection,
-    VoiceConversion,
     Runtime,
     Start,
     Stop,
@@ -360,6 +359,7 @@ pub struct Hub {
     pub review: Option<(WorkerModelRequest, u64)>,
     pub paths: BTreeMap<String, PathBuf>,
     pub parameters: BTreeMap<InferenceParameter, TextEdit>,
+    conversion_draft: BTreeMap<String, bool>,
     pub voice_character: CharacterId,
     pub voice_speaker: Option<String>,
     pub voice_pitch: TextEdit,
@@ -391,6 +391,7 @@ impl Hub {
             review: None,
             paths: BTreeMap::new(),
             parameters: BTreeMap::new(),
+            conversion_draft: BTreeMap::new(),
             voice_character: CharacterId::Crazy,
             voice_speaker: None,
             voice_pitch: TextEdit::new("0"),
@@ -462,10 +463,31 @@ impl Hub {
         }
         Ok(edits)
     }
+    pub fn voice_conversion_enabled(&self, receipt: &Receipt) -> bool {
+        self.conversion_draft.get(&receipt.reference.revision).copied().unwrap_or(receipt.rvc_enabled)
+    }
+    pub fn toggle_voice_conversion(&mut self, revision: &str) {
+        if self.locked() { return; }
+        let Some(receipt) = self.model().and_then(|m| m.receipts.iter().find(|r| r.service == AiService::Tts && r.reference.revision == revision && !r.rvc_required)) else { return; };
+        let enabled = !self.voice_conversion_enabled(receipt);
+        if enabled && !receipt.rvc_available { return; }
+        if enabled == receipt.rvc_enabled { self.conversion_draft.remove(revision); }
+        else { self.conversion_draft.insert(revision.into(), enabled); }
+    }
+    pub fn conversion_edits(&self) -> Result<Vec<WorkerVoiceConversionEdit>, ()> {
+        let model = self.model().ok_or(())?;
+        self.conversion_draft.iter().filter_map(|(revision, &enabled)| {
+            let Some(receipt) = model.receipts.iter().find(|r| r.service == AiService::Tts && r.reference.revision == *revision && !r.rvc_required) else { return Some(Err(())); };
+            if enabled && !receipt.rvc_available { return Some(Err(())); }
+            (enabled != receipt.rvc_enabled).then(|| Ok(WorkerVoiceConversionEdit {
+                model: SpeechModelReference::rust(&receipt.reference.model_id, revision), enabled,
+            }))
+        }).collect()
+    }
     pub fn can_save(&self) -> bool {
         !self.busy()
             && self.package().is_some_and(|p| p.verified)
-            && self.inference_edits().is_ok_and(|edits| self.dirty_execution() || !edits.is_empty())
+            && self.inference_edits().is_ok_and(|edits| self.conversion_edits().is_ok_and(|conversions| self.dirty_execution() || !edits.is_empty() || !conversions.is_empty()))
             && (!self.dirty_execution() || self.backend().is_some_and(|b| {
                 b.available && b.missing.is_none()
                     && (!b.gpu || b.adapters.is_empty() || self.gpu.as_ref().is_some_and(|id| b.adapters.iter().any(|(a, _)| a == id)))
@@ -502,6 +524,7 @@ impl Hub {
         self.show_files = false;
         self.paths.clear();
         self.parameters.clear();
+        self.conversion_draft.clear();
         let Some(p) = self.package() else {
             self.backend = None;
             self.gpu = None;
@@ -549,6 +572,7 @@ impl Hub {
         self.backend != expected_backend
             || self.gpu != expected_gpu
             || !self.paths.is_empty()
+            || !self.conversion_draft.is_empty()
             || self
                 .parameters
                 .iter()
@@ -749,6 +773,7 @@ impl Hub {
                             self.reset_draft(model);
                         }
                         if pending == Some(Pending::Inference) {
+                            self.conversion_draft.clear();
                             Some(strings::hub_saved())
                         } else {
                             None
@@ -1014,8 +1039,9 @@ impl State {
         if !self.hub.can_save() { return; }
         let Some(request) = self.hub.request() else { return; };
         let Ok(edits) = self.hub.inference_edits() else { return; };
+        let Ok(conversions) = self.hub.conversion_edits() else { return; };
         let execution = self.hub.dirty_execution().then(|| self.hub.backend.map(|b| (b, self.hub.gpu.clone()))).flatten();
-        self.hub_browse(Pending::Inference, WorkerBrowserCommand::SaveConfiguration { request, execution, edits });
+        self.hub_browse(Pending::Inference, WorkerBrowserCommand::SaveConfiguration { request, execution, edits, conversions });
     }
     pub fn hub_close(&mut self) {
         if self.hub.locked() {
