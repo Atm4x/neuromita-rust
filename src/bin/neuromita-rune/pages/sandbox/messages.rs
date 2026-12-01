@@ -1,0 +1,258 @@
+//! PyQt MessageWidget, BubbleFrame and StructuredOutputPanel presentation.
+use super::local;
+use crate::desktop::{sandbox_messages::{segments, speech_groups}, settings_kit as sk, state::State, strings, theme::*};
+use neuromita::{character::{CharacterId, character_definition}, presentation::ConversationSnapshot, request::TimelineFence, settings::StructuredDisplayMode, timeline::domain::{MessageRole, ProjectedMessage, TimelineMessagePart, parse_message_content}, turn::ResponseSegment};
+use rune::{El, LineCap, Path, Shape, ScrollSpec, SurfaceFit, TextStyle, col, el, row, text_input};
+use rune_kit::{Dialog, MenuItem, context_menu};
+
+const AVATAR: f32 = 36.0;
+const TAIL: f32 = 8.0;
+const MAX_BUBBLE: f32 = 600.0;
+
+#[derive(Clone, Copy)]
+struct Palette {
+    background: &'static str,
+    border: &'static str,
+    text: &'static str,
+    name: &'static str,
+    time: &'static str,
+    avatar: &'static str,
+}
+
+fn palette(role: MessageRole) -> Palette {
+    match role {
+        MessageRole::User => Palette { background:"#AB2C66F2",border:"#FF85BCA5",text:"#FFF6FB",name:"#FFD7EA",time:"#FFFFFF8C",avatar:"#FF7AB8" },
+        MessageRole::Assistant => Palette { background:"#2E1834F4",border:"#FF84BF46",text:"#F3EAF3",name:"#FF8FC8",time:"#FFFFFF6B",avatar:"#FF9CD2" },
+        MessageRole::System => Palette { background:"#FFFFFF0D",border:"#FFFFFF1E",text:"#C7CCDC",name:"#9AA1B8",time:"#FFFFFF6B",avatar:"#9AA1B8" },
+    }
+}
+
+fn bubble_shape([w,h]: [f32;2], role: MessageRole, last: bool) -> Shape {
+    let left = role == MessageRole::Assistant;
+    let right = role == MessageRole::User;
+    let x = if left { TAIL } else { 0.0 } + 0.5;
+    let end = w - if right { TAIL } else { 0.0 } - 0.5;
+    let y = 0.5;
+    let bottom = h - 0.5;
+    let r = 12.0f32.min(((end-x)/2.0).max(0.0)).min(((bottom-y)/2.0).max(0.0));
+    if end <= x || bottom <= y { return Shape::new(); }
+    let mut path = Path::new().move_to([x+r,y]).line_to([end-r,y]).quad_to([end,y],[end,y+r]);
+    if right && last {
+        path = path.line_to([end,bottom-12.0]).line_to([w-0.5,bottom]).line_to([end,bottom]);
+    } else {
+        path = path.line_to([end,bottom-r]).quad_to([end,bottom],[end-r,bottom]);
+    }
+    if left && last {
+        path = path.line_to([x,bottom]).line_to([0.5,bottom]).line_to([x,bottom-12.0]);
+    } else {
+        path = path.line_to([x+r,bottom]).quad_to([x,bottom],[x,bottom-r]);
+    }
+    let path = path.line_to([x,y+r]).quad_to([x,y],[x+r,y]).close();
+    let colors = palette(role);
+    Shape::new().fill_path(&path,c(colors.background)).stroke_path(&path,1.0,LineCap::Butt,c(colors.border))
+}
+
+fn font(s: &State) -> f32 { s.settings.as_ref().map_or(14.0, |v| v.values.interface.font_size as f32) }
+
+fn character_name(s: &State, id: &str) -> String {
+    CharacterId::parse(id).map(|id| s.t(character_definition(id).name)).unwrap_or_else(||id.to_owned())
+}
+
+fn sender(s: &State, snapshot: &ConversationSnapshot, message: &ProjectedMessage) -> String {
+    if message.role == MessageRole::System { return local(s,"ⓘ Система","ⓘ System"); }
+    match message.speaker.as_deref() {
+        Some("player") => s.t(strings::chat_you()),
+        Some(name) => character_name(s,name),
+        None if message.role == MessageRole::Assistant => s.t(character_definition(snapshot.character).name),
+        None => s.t(strings::chat_you()),
+    }
+}
+
+fn avatar(s: &State, snapshot: &ConversationSnapshot, message: &ProjectedMessage, name: &str, visible: bool) -> El {
+    if !visible { return el().size(AVATAR,AVATAR); }
+    let id = message.speaker.as_deref().and_then(CharacterId::parse).or_else(|| (message.role == MessageRole::Assistant && message.speaker.is_none()).then_some(snapshot.character));
+    if let Some(avatar) = id.and_then(|id| s.assets.portrait(id,AVATAR)) { return avatar; }
+    let initials = name.split_whitespace().take(2).filter_map(|word|word.chars().next()).flat_map(char::to_uppercase).collect::<String>();
+    el().size(AVATAR,AVATAR).radius(AVATAR/2.0).fill(c(palette(message.role).avatar)).center()
+        .child(label(if initials.is_empty() {"?".into()} else {initials},12.0,700.0,"#1E1E1E"))
+}
+
+fn timestamp(message: &ProjectedMessage) -> Option<String> {
+    if message.role == MessageRole::System || message.occurred_at_unix_ms == 0 { return None; }
+    let time = chrono::DateTime::from_timestamp_millis(i64::try_from(message.occurred_at_unix_ms).ok()?)?;
+    Some(time.format("%H:%M").to_string())
+}
+
+fn attachments(s: &State, message: &ProjectedMessage) -> Vec<El> {
+    let Some(parts) = message.fields.get("content").and_then(|v| parse_message_content(v).ok()) else { return Vec::new(); };
+    parts.into_iter().enumerate().filter_map(|(i, part)| {
+        let (icon, kind, asset) = match part {
+            TimelineMessagePart::Image { asset } => ('\u{f03e}', local(s,"Изображение","Image"), asset),
+            TimelineMessagePart::Audio { asset } => ('\u{f001}', local(s,"Аудио","Audio"), asset),
+            TimelineMessagePart::File { asset } => ('\u{f15b}', local(s,"Файл","File"), asset),
+            TimelineMessagePart::Text { .. } => return None,
+        };
+        let bytes = asset.size;
+        let size = if bytes < 1024 { format!("{bytes} B") } else if bytes < 1024*1024 { format!("{:.1} KiB",bytes as f64/1024.0) } else { format!("{:.1} MiB",bytes as f64/(1024.0*1024.0)) };
+        let image=asset.media_type.starts_with("image/");
+        let chip=row().key(format!("sandbox-attachment-{}-{i}",message.event_id.0))
+            .w_fit().min_w(0.0).min_h(28.0).px(8.0).py(4.0).gap(6.0).items_center().radius(7.0)
+            .fill(c("#00000026")).border(1.0,c("#FFFFFF30"))
+            .child(sk::glyph(icon,12.0,palette(message.role).text)).child(label(format!("{kind} · {size}"),11.0,550.0,palette(message.role).text).wrap());
+        if image && s.sandbox_live() {
+            let id=message.event_id;
+            let origin=s.origin();
+            Some(chip.role("button").focusable(true).help(local(s,"Открыть изображение","Open image")).hover_fill(c(SETTINGS_BUTTON_HOVER))
+                .on_press(move |s:&mut State|if s.origin()==origin {s.sandbox_open_image(id,i)}))
+        } else {Some(chip)}
+    }).collect()
+}
+
+fn bubble(s: &State, snapshot: &ConversationSnapshot, message: &ProjectedMessage, index: usize, last: bool, name: String, text: String, layer: &mut Vec<El>) -> El {
+    let colors = palette(message.role);
+    let size = font(s);
+    let id = message.event_id;
+    let role = message.role;
+    let key = id.0;
+    let mut card = col().key(format!("sandbox-bubble-{key}-{index}")).w_fit().max_w(MAX_BUBBLE).shrink().min_w(0.0).min_h(AVATAR)
+        .pl(12.0 + if role == MessageRole::Assistant {TAIL} else {0.0})
+        .pr(12.0 + if role == MessageRole::User {TAIL} else {0.0}).py(8.0).gap(2.0)
+        .shape_with(move |size,_|bubble_shape(size,role,last))
+        .child(label(&name,(size-2.0).max(8.0),700.0,colors.name).wrap())
+        .children((!text.is_empty()).then(||label(&text,size,400.0,colors.text).wrap().selectable(true)));
+    if last {
+        card = card.children(attachments(s,message)).children(timestamp(message).map(|time|
+            row().w_full().justify_end().child(label(time,(size-3.0).max(7.0),400.0,colors.time).help("UTC"))));
+    }
+    let origin = s.origin();
+    let menu_key = format!("sandbox-message-menu-{key}-{index}");
+    let point = s.sandbox_ui.messages.menu.filter(|(event,group,_)| *event==id && *group==index).map(|(_,_,point)|point);
+    card = card.focusable(true).on_secondary_press(move |s: &mut State,point,_| {
+        if s.origin()==origin { s.sandbox_ui.messages.menu = Some((id,index,point)); }
+    });
+    let copy_text = text.clone();
+    let mut menu = context_menu(menu_key,card,point).min_width(190.0)
+        .on_close(|s: &mut State|s.sandbox_ui.messages.menu=None)
+        .item(MenuItem::new(local(s,"Копировать всё","Copy all")).key("sandbox-message-copy").on_select_tx(move |s: &mut State,tx| {
+            s.sandbox_ui.messages.menu=None;
+            if s.origin()==origin {tx.copy(copy_text.clone());}
+        }));
+    if last && s.sandbox_live() && s.sandbox_ui.media_idle() && s.sandbox_ui.file.is_none() {
+        if role==MessageRole::User && message.speaker.as_deref()==Some("player") && message.fields.get("content").is_some_and(serde_json::Value::is_string) {
+            menu=menu.item(MenuItem::new(local(s,"Редактировать","Edit")).key("sandbox-message-edit").on_select(move |s: &mut State| {
+                s.sandbox_ui.messages.menu=None;
+                if s.origin()==origin {s.sandbox_message_edit(id);}
+            }));
+        }
+        let fence = TimelineFence{at:snapshot.at,selection:snapshot.selection};
+        menu=menu.item(MenuItem::new(local(s,"Удалить","Delete")).key("sandbox-message-delete").on_select(move |s: &mut State| {
+            s.sandbox_ui.messages.menu=None;
+            if s.origin()==origin {s.sandbox_hide_message(id,fence);}
+        }));
+    }
+    let card=menu.build(&sk::form_kit(),layer).shrink().min_w(0.0).max_w(MAX_BUBBLE);
+    let mut line=row().w_full().gap(8.0).items_end().py(4.0);
+    match role {
+        MessageRole::Assistant => {line=line.child(avatar(s,snapshot,message,&name,last)).child(card).child(spacer());}
+        MessageRole::User => {line=line.child(spacer()).child(card).child(avatar(s,snapshot,message,&name,last));}
+        MessageRole::System => {line=line.child(spacer()).child(card).child(spacer());}
+    }
+    line
+}
+
+pub(super) fn view(s: &State, snapshot: &ConversationSnapshot, message: &ProjectedMessage, layer: &mut Vec<El>) -> El {
+    let name=sender(s,snapshot,message);
+    let data=segments(message);
+    let groups=data.as_deref().map(speech_groups).unwrap_or_default();
+    let mut root=col().key(message.event_id.0.to_string()).w_full().gap(0.0).min_w(0.0);
+    if groups.len()>1 {
+        for (i,group) in groups.iter().enumerate() {
+            let speaker = if group.target.eq_ignore_ascii_case("player") || message.speaker.as_deref().is_some_and(|id|id.eq_ignore_ascii_case(&group.target)) { name.clone() } else { format!("{name} → {}",character_name(s,&group.target)) };
+            root=root.child(bubble(s,snapshot,message,i,i+1==groups.len(),speaker,group.text.clone(),layer));
+        }
+    } else {
+        root=root.child(bubble(s,snapshot,message,0,true,name,message.content.clone(),layer));
+    }
+    let mode=s.settings.as_ref().map_or(StructuredDisplayMode::Off,|v|v.values.interface.structured_display);
+    if let Some(data)=data.filter(|_|mode!=StructuredDisplayMode::Off) {
+        root=root.child(structured(s,message,&data,mode));
+    }
+    root
+}
+
+fn segment_card(index: usize, segment: &ResponseSegment, size: f32) -> El {
+    let mut card=col().w_full().min_w(0.0).padding(10.0).gap(2.0).radius(8.0).fill(c("#60A5FA0D")).border(1.0,c("#60A5FA33"))
+        .child(label(format!("seg {}",index+1),size,700.0,"#60A5FA"));
+    let excerpt=segment.text.trim().chars().take(120).collect::<String>();
+    if !excerpt.is_empty() { card=card.child(label(format!("\"{excerpt}{}\"",if segment.text.trim().chars().count()>120 {"…"} else {""}),size,400.0,"#D1D5DB").wrap().selectable(true)); }
+    for (name,values) in [("emotions",&segment.emotions),("anim",&segment.animations),("idle",&segment.idle_animations),("cmd",&segment.commands),("move",&segment.movement_modes),("fx",&segment.visual_effects),("clothes",&segment.clothes),("music",&segment.music),("interact",&segment.interactions),("face",&segment.face_params)] {
+        if !values.is_empty() {card=card.child(label(format!("{name}: {}",values.join(", ")),size,400.0,"#9CA3AF").wrap().selectable(true));}
+    }
+    for intent in &segment.intents {card=card.child(label(format!("intent: {} {}",intent.kind,serde_json::to_string(&intent.payload).unwrap_or_default()),size,400.0,"#9CA3AF").wrap().selectable(true));}
+    for (name,value) in [("start_game",&segment.start_game),("end_game",&segment.end_game),("target",&segment.target),("hint",&segment.hint)] {
+        if let Some(value)=value {card=card.child(label(format!("{name}: {value}"),size,400.0,"#9CA3AF").wrap().selectable(true));}
+    }
+    if let Some(sleep)=segment.allow_sleep {card=card.child(label(format!("sleep: {sleep}"),size,400.0,"#9CA3AF"));}
+    card
+}
+
+fn structured(s: &State, message: &ProjectedMessage, segments: &[ResponseSegment], mode: StructuredDisplayMode) -> El {
+    let id=message.event_id;
+    let key=id.0;
+    let expanded=s.sandbox_ui.messages.expanded(id);
+    let origin=s.origin();
+    let title=format!("{} · {}",local(s,"Сегменты ответа","Response segments"),segments.len());
+    let size=(font(s)-2.0).max(8.0);
+    let header=row().key(format!("sandbox-structured-{key}")).w_full().min_h(26.0).gap(6.0).items_center().focusable(true).role("button").label(&title).expanded(expanded)
+        .focus_ring(2.0,1.0,c(ACCENT)).hover_fill(c(SETTINGS_HEADER_HOVER)).radius(6.0)
+        .child(sk::glyph(if expanded {'\u{f0d7}'}else{'\u{f0da}'},11.0,"#9CA3AF"))
+        .child(label(title,size,650.0,"#9CA3AF").wrap())
+        .on_press_tx(move |s: &mut State,tx| {
+            if s.origin()==origin && s.conversation.as_ref().is_some_and(|v|v.messages.iter().any(|message|message.event_id==id)) {
+                tx.keep_on_screen(&format!("sandbox-structured-{key}"));
+                s.sandbox_ui.messages.toggle(id);
+            }
+        });
+    let mut content=col().w_full().max_w(MAX_BUBBLE-TAIL).min_w(0.0).shrink().gap(4.0).child(header);
+    if expanded {
+        let mut detail=col().key(format!("sandbox-structured-body-{key}")).w_full().min_w(0.0).gap(4.0);
+        if mode==StructuredDisplayMode::Json {
+            let value=message.fields.get("content").expect("decoded segments have content");
+            detail=detail.child(label(serde_json::to_string_pretty(value).unwrap_or_default(),size,400.0,"#9CA3AF").wrap_anywhere().selectable(true).padding(8.0).radius(8.0).fill(c("#00000033")).border(1.0,c("#FFFFFF1A")));
+        } else {
+            detail=detail.children(segments.iter().enumerate().map(|(i,seg)|segment_card(i,seg,size)));
+        }
+        content=content.child(detail);
+    }
+    row().w_full().pl(AVATAR+16.0).pt(2.0).pb(4.0).child(content).child(spacer())
+}
+
+pub(super) fn edit_dialog(s: &State, layer: &mut Vec<El>) {
+    if s.sandbox_ui.change.is_some() { return; }
+    let Some(edit)=&s.sandbox_ui.messages.edit else { return; };
+    let can_save=!edit.text.text.trim().is_empty() && edit.original!=edit.text.text;
+    Dialog::new("sandbox-edit-message",local(s,"Редактировать сообщение","Edit message")).open(true).fit().width(560.0)
+        .on_close(|s: &mut State|s.sandbox_ui.messages.edit=None)
+        .child(col().w_full().padding(12.0).gap(10.0)
+            .child(col().w_full().max_h(220.0).min_h(64.0).padding(8.0).radius(8.0).fill(c(SETTINGS_FIELD)).border(1.0,c(SETTINGS_BORDER)).scroll(ScrollSpec::default())
+                .child(text_input(&edit.text,TextStyle::new(font(s),400.0)).key("sandbox-message-edit-input").label(local(s,"Текст сообщения","Message text")).w_full().wrap_anywhere().color(c(TEXT)).on_edit(|s:&mut State|&mut s.sandbox_ui.messages.edit.as_mut().expect("open edit dialog").text)))
+            .child(row().gap(8.0).child(spacer())
+                .child(sk::button("sandbox-message-edit-cancel",local(s,"Отмена","Cancel"),None,false).on_press(|s:&mut State|s.sandbox_ui.messages.edit=None))
+                .child(sk::button_enabled("sandbox-message-edit-save",local(s,"Сохранить","Save"),None,true,can_save).on_press(|s:&mut State|s.sandbox_save_message_edit()))))
+        .build(&sk::form_kit(),layer);
+}
+
+
+pub(super) fn image_dialog(s:&State,layer:&mut Vec<El>) {
+    let Some(preview)=&s.sandbox_ui.messages.image else{return;};
+    let body=match &preview.result {
+        Some(Ok(image)) if image.is_ready() && image.error().is_none() => el().key("sandbox-image-pixels").w_full().h(450.0).pixels_fit(image.pixels(),SurfaceFit::Fit).on_press(|s:&mut State|s.sandbox_ui.messages.image=None),
+        Some(Ok(image)) if image.error().is_some() => label(image.error().unwrap().to_string(),13.0,500.0,DANGER).wrap(),
+        Some(Err(error)) => label(error,13.0,500.0,DANGER).wrap(),
+        _=>label(local(s,"Загрузка изображения…","Loading image…"),13.0,500.0,MUTED).wrap(),
+    };
+    Dialog::new("sandbox-image",local(s,"Изображение","Image")).open(true).fit().width(900.0)
+        .on_close(|s:&mut State|s.sandbox_ui.messages.image=None)
+        .child(col().w_full().padding(8.0).shrink().min_h(0.0).scroll(ScrollSpec::default()).child(body))
+        .build(&sk::form_kit(),layer);
+}

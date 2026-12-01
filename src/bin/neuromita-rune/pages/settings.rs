@@ -92,6 +92,17 @@ fn tabs(s: &State, active: Tab, values: Option<&AppSettings>) -> El {
         )
         .child(el().w_full().h(1.0).fill(c(SETTINGS_BUTTON_BORDER)))
 }
+fn structured_display(s: &State, v: &AppSettings) -> El {
+    use neuromita::settings::StructuredDisplayMode as Mode;
+    let enabled=!s.settings_locked();
+    let ru=s.locale.as_str()=="ru";
+    col().w_full().gap(6.0)
+        .child(sk::ink(if ru {"Структурированный вывод"} else {"Structured output"}))
+        .child(row().w_full().gap(6.0).children([(Mode::Off,"off","Выключен","Off"),(Mode::Brief,"brief","Кратко","Brief"),(Mode::Json,"json","JSON","JSON")].into_iter().map(|(mode,key,rus,eng)|
+            sk::button_enabled(&format!("settings-structured-{key}"),if ru {rus.into()}else{eng.into()},None,v.interface.structured_display==mode,enabled)
+                .grow(1.0).min_w(0.0).on_press(move |s:&mut State|s.edit_settings(Edit::Structured(mode))))))
+}
+
 fn general(s: &State, v: &AppSettings) -> El {
     let mut visibility = col().w_full().gap(6.0);
     for tab in Tab::all() {
@@ -190,7 +201,8 @@ fn general(s: &State, v: &AppSettings) -> El {
                     v.voice.in_game,
                     Edit::VoiceInGame(!v.voice.in_game),
                     true,
-                )),
+                ))
+                .child(structured_display(s,v)),
         ))
         .child(sk::collapsible(
             s,

@@ -187,6 +187,7 @@ pub enum UiUpdate {
     ConversationConfirmation(ChatOrigin, Option<(neuromita::presentation::ConversationChange, usize)>),
     ConversationDiagnostics(ChatOrigin, String),
     Capture(crate::desktop_common::capture::View),
+    MessageImage(ChatOrigin, uuid::Uuid, Result<Vec<u8>, String>),
     ChatError(ChatOrigin, String),
     GuideSaved(u64, GuideChange),
     GuideError(u64, String),
@@ -247,6 +248,7 @@ impl UiUpdate {
             Update::Sent(o, v) => Self::Sent(o, v),
             Update::FileAttached(o, text, path) => Self::FileAttached(o, text, path),
             Update::VideoCapture(v) => Self::Capture(v),
+            Update::MessageImage(o,ticket,result) => Self::MessageImage(o,ticket,result),
             Update::ChatError(o, e) => Self::ChatError(o, e),
             Update::ConversationError(o, e) => Self::ConversationError(o, e),
             Update::Confirmation(o, value) => Self::ConversationConfirmation(o, value),
@@ -465,6 +467,9 @@ impl State {
     pub fn navigate(&mut self, page: Page) {
         if self.page == Page::Sandbox && page != Page::Sandbox {
             self.sandbox_ui.character_menu = false;
+            self.sandbox_ui.messages.menu = None;
+            self.sandbox_ui.messages.edit = None;
+            self.sandbox_ui.messages.image = None;
             self.sandbox_decide_change(false);
             self.sandbox_ui.diagnostics = None;
         }
@@ -772,7 +777,9 @@ impl State {
                     return false;
                 }
                 let ui = &mut self.sandbox_ui;
-                if ui.history.observe(v.selection,v.messages.len(),ui.chat_at_bottom) { ui.chat_at_bottom = true; }
+                let reset = ui.history.observe(v.selection,v.messages.len(),ui.chat_at_bottom);
+                if reset { ui.chat_at_bottom = true; }
+                ui.messages.observe(&v.messages, reset);
                 self.conversation = Some(v);
             }
             UiUpdate::Draft(v) => {
@@ -810,6 +817,9 @@ impl State {
                     return false;
                 }
                 if self.draft.text == text { self.draft.replace_text(""); }
+            }
+            UiUpdate::MessageImage(o,ticket,result) => {
+                if !self.accepts(o) || !self.sandbox_image_result(ticket,result) { return false; }
             }
             UiUpdate::Capture(v) => {
                 let origin = self.origin();
@@ -947,6 +957,59 @@ mod api_acceptance {
             }
             rt.set_viewport((1440.0,900.0),1.0);rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         }
+    }
+
+    #[test]
+    fn sandbox_message_design_and_native_mutations() {
+        let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
+        use neuromita::{api::ChatApi, request::UserInput, character::CharacterId, settings::StructuredDisplayMode, timeline::domain::MessageRole, turn::ResponseSegment};
+        use super::super::{sandbox_state::ChangePhase,settings_state::Edit};
+        let profile=Profile(std::env::temp_dir().join(format!("rune-message-{}",uuid::Uuid::new_v4())));
+        std::fs::create_dir(&profile.0).unwrap();
+        let (mut rt,rx)=open(&profile);
+        let mut screenshots=Screenshots::new();
+        wait_for(&mut rt,&rx,|s|s.selection.is_some()&&s.conversation.is_some()&&s.settings.is_some());
+        rt.update_if(|s,_|{s.edit_settings(Edit::Structured(StructuredDisplayMode::Brief));true});
+        wait_for(&mut rt,&rx,|s|s.settings.as_ref().is_some_and(|v|v.values.interface.structured_display==StructuredDisplayMode::Brief)&&!s.settings_locked());
+        let who=rt.state.selection.unwrap().character;
+        let event=ChatApi::publish_message(who,UserInput::new("Проверка оформления сообщения".into()).unwrap()).unwrap();
+        rt.update_if(|s,_|{s.navigate(Page::Sandbox);s.dispatch(Command::Refresh);true});
+        wait_for(&mut rt,&rx,|s|s.conversation.as_ref().is_some_and(|v|v.messages.iter().any(|m|m.event_id==event)));
+        let key=format!("sandbox-bubble-{}-0",event.0);
+        assert!(rt.presented(&key).unwrap().0[2]<=600.1);
+        let (x,y)=rt.find(&key).unwrap();rt.secondary_down(x,y);rt.secondary_up(x,y);rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        assert!(rt.find("sandbox-message-copy").is_some());
+        tap(&mut rt,"sandbox-message-edit");
+        rt.update_if(|s,_|{s.sandbox_ui.messages.edit.as_mut().unwrap().text.replace_text("Исправленное сообщение");true});
+        tap(&mut rt,"sandbox-message-edit-save");
+        wait_for(&mut rt,&rx,|s|s.sandbox_ui.change.is_some_and(|c|matches!(c.phase,ChangePhase::Confirm(_))));
+        tap(&mut rt,"sandbox-change-abort");wait_for(&mut rt,&rx,|s|s.sandbox_ui.change.is_none());
+        assert_eq!(rt.state.sandbox_ui.messages.edit.as_ref().unwrap().text.text,"Исправленное сообщение");
+        tap(&mut rt,"sandbox-message-edit-save");wait_for(&mut rt,&rx,|s|s.sandbox_ui.change.is_some_and(|c|matches!(c.phase,ChangePhase::Confirm(_))));
+        tap(&mut rt,"sandbox-change-confirm");wait_for(&mut rt,&rx,|s|s.sandbox_ui.change.is_none()&&s.conversation.as_ref().is_some_and(|v|v.messages.iter().any(|m|m.content=="Исправленное сообщение")));
+        let path=profile.0.join("fixture.png");std::fs::write(&path,include_bytes!("../../../assets/avatars/crazy.png")).unwrap();
+        let origin=rt.state.origin().unwrap();
+        rt.update_if(|s,_|{s.stage_file(origin,path.clone());s.commit_file();true});
+        wait_for(&mut rt,&rx,|s|s.sandbox_ui.file.is_none()&&s.conversation.as_ref().is_some_and(|v|v.messages.iter().any(|m|super::super::sandbox_messages::image_reference(m,0).is_some())));
+        let img=rt.state.conversation.as_ref().unwrap().messages.iter().find(|m|super::super::sandbox_messages::image_reference(m,0).is_some()).unwrap().event_id;
+        rt.update_if(|s,_|{s.sandbox_open_image(img,0);true});
+        wait_for(&mut rt,&rx,|s|s.sandbox_ui.messages.image.as_ref().is_some_and(|v|v.result.is_some()));
+        let image=rt.state.sandbox_ui.messages.image.as_ref().unwrap().result.as_ref().unwrap().as_ref().unwrap().clone();
+        let deadline=Instant::now()+Duration::from_secs(5);while !image.is_ready()&&Instant::now()<deadline {std::thread::sleep(Duration::from_millis(20));}
+        assert!(image.is_ready()&&image.error().is_none());rt.update_if(|_,_|true);screenshots.capture(&mut rt,"sandbox-image-viewer");
+        rt.update_if(|s,_|{s.sandbox_ui.messages.image=None;true});
+        let saved=rt.state.conversation.as_ref().unwrap().messages.clone();
+        let mut reply=saved[0].clone();reply.event_id=neuromita::timeline::EventId(uuid::Uuid::new_v4());reply.role=MessageRole::Assistant;reply.speaker=Some(CharacterId::Crazy.as_str().into());
+        let segments=vec![ResponseSegment{text:"Привет! Как твои дела?".into(),emotions:vec!["joy".into()],..Default::default()},ResponseSegment{text:"И тебе привет, Мила!".into(),target:Some("Mila".into()),..Default::default()}];
+        reply.content=segments.iter().map(|s|s.text.as_str()).collect::<Vec<_>>().join(" ");reply.fields.insert("content".into(),serde_json::to_value(segments).unwrap());let reply_id=reply.event_id;
+        rt.update_if(move|s,tx|{s.conversation.as_mut().unwrap().messages.push(reply);tx.scroll_to_bottom_instant("chat-scroll");true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        let disclosure=format!("sandbox-structured-{}",reply_id.0);let body=format!("sandbox-structured-body-{}",reply_id.0);
+        assert!(rt.presented(&format!("sandbox-bubble-{}-1",reply_id.0)).is_some());assert!(rt.presented(&body).is_none());
+        tap(&mut rt,&disclosure);assert!(rt.state.sandbox_ui.messages.expanded(reply_id));assert!(rt.presented(&body).is_some());
+        screenshots.capture_at(&mut rt,"sandbox-messages-brief",Some(&disclosure));
+        rt.update_if(|s,_|{std::sync::Arc::make_mut(s.settings.as_mut().unwrap()).values.interface.structured_display=StructuredDisplayMode::Json;true});
+        screenshots.capture_at(&mut rt,"sandbox-messages-json",Some(&disclosure));
+        rt.update_if(move|s,_|{s.conversation.as_mut().unwrap().messages=saved;true});
     }
 
     #[test]

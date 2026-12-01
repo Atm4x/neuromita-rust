@@ -641,6 +641,27 @@ impl ConversationPresenter {
         Ok(preview)
     }
 
+    /// Read one explicitly selected raster attachment from the displayed Timeline prefix.
+    /// A caller cannot provide an asset path or use this API to probe arbitrary digests.
+    pub async fn read_message_image(&self, character: CharacterId, fence: TimelineFence, event: crate::identity::EventId, part: usize) -> Result<Vec<u8>, String> {
+        use crate::timeline::domain::{TimelineMessagePart, parse_message_content};
+        self.require_history_fence(fence).map_err(|e|e.to_string())?;
+        let captured = self.characters.context(character, fence.at).await.map_err(|e|e.to_string())?;
+        let reference = captured.view.messages().into_iter().find(|message| message.event_id == event)
+            .and_then(|message| message.fields.get("content").and_then(|content|parse_message_content(content).ok()))
+            .and_then(|parts|parts.into_iter().nth(part))
+            .and_then(|part|match part { TimelineMessagePart::Image { asset } => Some(asset), _ => None })
+            .ok_or("Image is not visible in the selected message")?;
+        if reference.size > 16 * 1024 * 1024 || !matches!(reference.media_type.as_str(), "image/jpeg" | "image/png" | "image/webp" | "image/gif") {
+            return Err("Unsupported image preview type or image exceeds 16 MiB".into());
+        }
+        let assets = self.assets.clone().ok_or("Timeline asset owner is unavailable")?;
+        let bytes = tokio::task::spawn_blocking(move || assets.read_visible(&captured.view,event,&reference))
+            .await.map_err(|e|e.to_string())?.map_err(|e|e.to_string())?;
+        self.require_history_fence(fence).map_err(|e|e.to_string())?;
+        Ok(bytes)
+    }
+
     fn require_history_fence(&self, fence: TimelineFence) -> Result<(), ConversationError> {
         let timeline = self.timeline.lock().map_err(|_| ConversationError::TimelineUnavailable)?;
         if timeline.anchor() != fence.at || timeline.selection() != fence.selection { return Err(ConversationError::StalePreview); }

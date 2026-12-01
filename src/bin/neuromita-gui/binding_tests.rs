@@ -1911,6 +1911,7 @@ fn chat_real_history_pages_are_ticket_fenced_and_preserve_live_rows() {
             external_message_id: None,
             sequence: i as u64,
             learned_at: i as u64,
+            occurred_at_unix_ms: 0,
             role: MessageRole::User,
             speaker: Some("player".into()),
             content: format!("history-{i}"),

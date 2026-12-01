@@ -6,12 +6,12 @@ use super::super::{
 };
 use crate::desktop_common::{capture::Action, runtime::Command};
 use neuromita::{
-    character::{CharacterId, character_definition},
+    character::character_definition,
     request::{RequestOutcome, RequestState},
-    timeline::domain::{MessageRole, ProjectedMessage, TimelineMessagePart, parse_message_content},
 };
 use rune::{El, FileDialogOptions, ScrollSpec, SurfaceFit, TextStyle, col, el, row, text_input};
 mod inspector;
+mod messages;
 
 use super::super::{sandbox_state::{ChangeKind, ChangePhase}, settings_kit as sk};
 use neuromita::audio::controller::SpeechSessionPhase;
@@ -104,7 +104,7 @@ fn composer(s: &State) -> El {
 
 fn confirmation(s: &State) -> Option<El> {
     let flow=s.sandbox_ui.change?;
-    let title=match flow.kind {ChangeKind::Clear=>local(s,"Очистить чат?","Clear chat?"),ChangeKind::Reset=>local(s,"Сбросить контекст персонажа?","Reset character context?")};
+    let title=match flow.kind {ChangeKind::Clear=>local(s,"Очистить чат?","Clear chat?"),ChangeKind::Reset=>local(s,"Сбросить контекст персонажа?","Reset character context?"),ChangeKind::Hide(_)=>local(s,"Удалить сообщение?","Delete message?"),ChangeKind::Revise(_)=>local(s,"Сохранить изменения сообщения?","Save message changes?")};
     let detail=match flow.phase {
         ChangePhase::Preview=>local(s,"Подготовка операции…","Preparing operation…"),
         ChangePhase::Confirm(count)=>format!("{}: {count}",local(s,"Сообщений в предварительном просмотре","Messages in preview")),
@@ -112,6 +112,7 @@ fn confirmation(s: &State) -> Option<El> {
     };
     Some(panel().key("sandbox-confirmation").w_full().padding(10.0).gap(6.0).border(1.0,c(DANGER))
         .child(label(title,13.0,700.0,TEXT)).child(sk::hint(detail))
+        .children(matches!(flow.kind,ChangeKind::Hide(_)).then(||sk::hint(local(s,"Сообщение скрывается только для выбранного персонажа. Исходное событие сохраняется.","The message is hidden only for the selected character. The original event is retained."))))
         .child(row().gap(8.0).child(spacer())
             .child(sk::button_enabled("sandbox-change-abort",local(s,"Отмена","Cancel"),None,false,flow.phase!=ChangePhase::Finishing).h(32.0).on_press(|s: &mut State|s.sandbox_decide_change(false)))
             .child(sk::button_enabled("sandbox-change-confirm",local(s,"Подтвердить","Confirm"),None,true,matches!(flow.phase,ChangePhase::Confirm(_))).h(32.0).on_press(|s: &mut State|s.sandbox_decide_change(true)))))
@@ -121,18 +122,20 @@ pub fn view(s: &State) -> El {
     let mut layer=Vec::new();
     let chat=panel().key("sandbox-chat-host").grow(1.0).min_w(0.0).h_full().min_h(0.0).fill(c(SETTINGS_PANEL)).radius(20.0).padding(14.0).gap(12.0)
         .child(conversation_strip(s))
-        .child(chat_history(s))
+        .child(chat_history(s,&mut layer))
         .children(confirmation(s))
         .children(error_panel(s))
         .child(composer(s))
         .children(media_controls(s));
     let inspector=inspector::view(s,&mut layer);
+    messages::edit_dialog(s,&mut layer);
+    messages::image_dialog(s,&mut layer);
     rune_kit::root(col().key("page-sandbox").w_full().h_full().px(28.0).py(24.0).gap(12.0).fill(c(BACKGROUND))
         .child(header_bar(s))
         .child(row().key("sandbox-workspace").w_full().grow(1.0).min_h(0.0).gap(12.0).child(chat).child(inspector)),layer)
 }
 
-fn chat_history(s: &State) -> El {
+fn chat_history(s: &State, layer: &mut Vec<El>) -> El {
     let mut host = col().key(format!("sandbox-history-{}-{}", s.selection.map_or(0, |v| v.revision), s.conversation.as_ref().map_or(0, |v| v.selection.generation)))
         .w_full().grow(1.0).min_h(0.0).radius(12.0).clip_rounded(12.0)
         .fill(c("#080812F5")).border(1.0,c(SETTINGS_BORDER))
@@ -143,7 +146,7 @@ fn chat_history(s: &State) -> El {
                 s.sandbox_ui.chat_at_bottom = at;
                 changed
             })
-            .child(messages(s)));
+            .child(messages(s,layer)));
     if !s.sandbox_ui.chat_at_bottom {
         host = host.child(icon_button("sandbox-jump-latest", local(s,"К последнему сообщению","Jump to latest"), '\u{f107}', 36.0, true, false)
             .pin(None,None,Some(12.0),Some(12.0)).fill(c(CONTROL)).border(1.0,c(BORDER))
@@ -152,29 +155,7 @@ fn chat_history(s: &State) -> El {
     host
 }
 
-fn attachment_chips(s: &State, message: &ProjectedMessage) -> Vec<El> {
-    let Some(parts) = message.fields.get("content").and_then(|v| parse_message_content(v).ok()) else { return Vec::new(); };
-    parts.into_iter().enumerate().filter_map(|(i, part)| {
-        let (icon, kind, asset) = match part {
-            TimelineMessagePart::Image { asset } => ('\u{f03e}', local(s,"Изображение","Image"), asset),
-            TimelineMessagePart::Audio { asset } => ('\u{f001}', local(s,"Аудио","Audio"), asset),
-            TimelineMessagePart::File { asset } => ('\u{f15b}', local(s,"Файл","File"), asset),
-            TimelineMessagePart::Text { .. } => return None,
-        };
-        let bytes = asset.size;
-        let size = if bytes < 1024 { format!("{bytes} B") }
-            else if bytes < 1024 * 1024 { format!("{:.1} KiB", bytes as f64 / 1024.0) }
-            else { format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0)) };
-        let title = format!("{kind} · {size}");
-        Some(row().key(format!("sandbox-attachment-{}-{i}", message.event_id.0))
-            .w_fit().min_w(0.0).min_h(28.0).px(8.0).py(4.0).gap(6.0).items_center()
-            .radius(7.0).fill(c("#00000026")).border(1.0,c("#FFFFFF30"))
-            .child(sk::glyph(icon,12.0,TEXT))
-            .child(label(title,11.0,550.0,TEXT).wrap()))
-    }).collect()
-}
-
-fn messages(s: &State) -> El {
+fn messages(s: &State, layer: &mut Vec<El>) -> El {
     let mut list = col().key("chat-messages").gap(8.0).w_full().padding(10.0);
     if let Some(snapshot) = &s.conversation {
         if snapshot.messages.is_empty() {
@@ -190,40 +171,7 @@ fn messages(s: &State) -> El {
                 }));
         }
         for message in &snapshot.messages[start..] {
-            let user = message.role == MessageRole::User;
-            let sender = if user {
-                s.t(strings::chat_you())
-            } else if message.role == MessageRole::System {
-                local(s, "Система", "System")
-            } else {
-                message
-                    .speaker
-                    .clone()
-                    .unwrap_or_else(|| s.t(character_definition(snapshot.character).name))
-            };
-            let message_row = row().key(message.event_id.0.to_string()).w_full().gap(8.0).items_start();
-            let message_row = if user {
-                message_row.justify_end()
-            } else if message.role == MessageRole::Assistant {
-                let speaker = message.speaker.as_deref().and_then(CharacterId::parse);
-                let avatar = speaker.or_else(|| message.speaker.is_none().then_some(snapshot.character));
-                message_row.justify_start().children(avatar.and_then(|id| s.assets.portrait(id,36.0)))
-            } else { message_row.justify_start() };
-            list = list.child(
-                message_row.child(
-                    col()
-                        .max_w(640.0).w_fit()
-                        .min_w(0.0)
-                        .gap(5.0)
-                        .padding(10.0)
-                        .radius(12.0)
-                        .fill(c(if user { "#AB2C66F2" } else if message.role == MessageRole::System { "#FFFFFF0D" } else { "#2E1834F4" }))
-                        .border(1.0, c(if user { "#FF85BCA5" } else if message.role == MessageRole::System { SETTINGS_BORDER } else { "#FF84BF46" }))
-                        .child(label(sender, 12.0, 650.0, if user { "#FFD7EA" } else if message.role == MessageRole::System { MUTED } else { "#FF8FC8" }))
-                        .children((!message.content.is_empty()).then(|| label(&message.content, 14.0, 450.0, TEXT).wrap()))
-                        .children(attachment_chips(s,message)),
-                ),
-            );
+            list = list.child(messages::view(s,snapshot,message,layer));
         }
         if let Some(request) = snapshot
             .requests

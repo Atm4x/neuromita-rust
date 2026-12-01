@@ -3,7 +3,7 @@ use crate::desktop_common::{
     capture::{Action, View},
     runtime::{ChatOrigin, Command},
 };
-use neuromita::presentation::ConversationChange;
+use neuromita::{presentation::ConversationChange, request::TimelineFence, timeline::{EventId, domain::MessageRole}};
 use rune::{AppHandle, Image, ImageCache};
 use std::{path::PathBuf, sync::Arc};
 use uuid::Uuid;
@@ -35,13 +35,25 @@ pub(super) enum InspectorTab {
 pub(super) enum ChangeKind {
     Clear,
     Reset,
+    Hide(EventId),
+    Revise(EventId),
 }
 
 impl ChangeKind {
-    fn command(self) -> ConversationChange {
+    fn command(self) -> Option<ConversationChange> {
         match self {
-            Self::Clear => ConversationChange::ClearMessages,
-            Self::Reset => ConversationChange::ResetContext,
+            Self::Clear => Some(ConversationChange::ClearMessages),
+            Self::Reset => Some(ConversationChange::ResetContext),
+            _ => None,
+        }
+    }
+
+    fn matches(self, operation: &ConversationChange) -> bool {
+        match (self, operation) {
+            (Self::Clear, ConversationChange::ClearMessages) | (Self::Reset, ConversationChange::ResetContext) => true,
+            (Self::Hide(id), ConversationChange::HideMessage(other)) |
+            (Self::Revise(id), ConversationChange::ReviseMessage(other, _)) => id == *other,
+            _ => false,
         }
     }
 }
@@ -65,6 +77,7 @@ pub(super) struct SandboxUi {
     pub inspector_collapsed: bool,
     pub chat_at_bottom: bool,
     pub history: HistoryWindow,
+    pub messages: super::sandbox_messages::MessageUi,
     pub character_menu: bool,
     pub change: Option<ChangeFlow>,
     pub diagnostics: Option<String>,
@@ -88,6 +101,7 @@ impl Default for SandboxUi {
             inspector_collapsed: false,
             chat_at_bottom: true,
             history: HistoryWindow::default(),
+            messages: Default::default(),
             character_menu: false,
             change: None,
             diagnostics: None,
@@ -136,6 +150,7 @@ impl SandboxUi {
         self.character_menu = false;
         self.chat_at_bottom = true;
         self.history = HistoryWindow::default();
+        self.messages = Default::default();
         self.change = None;
         self.diagnostics = None;
         self.diagnostics_pending = false;
@@ -179,10 +194,7 @@ impl SandboxUi {
         match value {
             None => self.change = None,
             Some((operation, count)) if flow.phase == ChangePhase::Preview => {
-                let same = matches!((flow.kind, operation),
-                    (ChangeKind::Clear, ConversationChange::ClearMessages) |
-                    (ChangeKind::Reset, ConversationChange::ResetContext));
-                if same { flow.phase = ChangePhase::Confirm(count); }
+                if flow.kind.matches(&operation) { flow.phase = ChangePhase::Confirm(count); }
             }
             _ => {}
         }
@@ -235,9 +247,66 @@ impl State {
             return;
         }
         let origin = self.origin().expect("live sandbox");
-        if self.dispatch(Command::Preview(origin, kind.command())) {
+        let Some(operation) = kind.command() else { return; };
+        if self.dispatch(Command::Preview(origin, operation)) {
             self.sandbox_ui.change = Some(ChangeFlow { origin, kind, phase: ChangePhase::Preview });
         }
+    }
+
+    pub fn sandbox_open_image(&mut self, id: EventId, part: usize) {
+        if !self.sandbox_live() || self.page != Page::Sandbox { return; }
+        let Some(snapshot) = &self.conversation else { return; };
+        let Some(asset) = snapshot.messages.iter().find(|message|message.event_id==id).and_then(|message|super::sandbox_messages::image_reference(message,part)) else { return; };
+        let fence = TimelineFence { at:snapshot.at, selection:snapshot.selection };
+        let origin = self.origin().expect("live sandbox");
+        let ticket = Uuid::new_v4();
+        if self.dispatch(Command::ReadMessageImage(origin,fence,id,part,ticket)) {
+            self.sandbox_ui.messages.image = Some(super::sandbox_messages::MessageImage { event:id, part, asset, ticket, result:None });
+        }
+    }
+
+    pub fn sandbox_image_result(&mut self, ticket: Uuid, result: Result<Vec<u8>, String>) -> bool {
+        let ui = &mut self.sandbox_ui;
+        let Some(image) = ui.messages.image.as_mut().filter(|image|image.ticket==ticket) else { return false; };
+        image.result = Some(result.map(|bytes|ui.cache.load_scaled_with_limits(bytes,1280.0,1.0,rune::ImageLimits::new().with_max_pixels(16*1024*1024).with_max_alloc(64*1024*1024))));
+        true
+    }
+
+    pub fn sandbox_message_edit(&mut self, id: EventId) {
+        if !self.sandbox_live() || !self.sandbox_ui.media_idle() || self.sandbox_ui.file.is_some() { return; }
+        let Some(snapshot) = &self.conversation else { return; };
+        let Some(message) = snapshot.messages.iter().find(|message| message.event_id == id && message.role == MessageRole::User && message.speaker.as_deref() == Some("player") && message.fields.get("content").is_some_and(serde_json::Value::is_string)) else { return; };
+        self.sandbox_ui.messages.edit = Some(super::sandbox_messages::MessageEdit {
+            event: id,
+            fence: TimelineFence { at: snapshot.at, selection: snapshot.selection },
+            original: message.content.clone(),
+            text: rune::TextEdit::new(&message.content),
+        });
+    }
+
+    pub fn sandbox_save_message_edit(&mut self) {
+        let Some(edit) = self.sandbox_ui.messages.edit.as_ref() else { return; };
+        if edit.text.text.trim().is_empty() || edit.text.text == edit.original { return; }
+        let (id, fence, text) = (edit.event, edit.fence, edit.text.text.clone());
+        self.sandbox_message_change(ChangeKind::Revise(id), fence, ConversationChange::ReviseMessage(id, text));
+    }
+
+    pub fn sandbox_hide_message(&mut self, id: EventId, fence: TimelineFence) {
+        self.sandbox_message_change(ChangeKind::Hide(id), fence, ConversationChange::HideMessage(id));
+    }
+
+    fn sandbox_message_change(&mut self, kind: ChangeKind, fence: TimelineFence, operation: ConversationChange) -> bool {
+        if !self.sandbox_live() || !self.sandbox_ui.media_idle() || self.sandbox_ui.file.is_some() { return false; }
+        let Some(snapshot) = &self.conversation else { return false; };
+        if snapshot.at != fence.at || snapshot.selection != fence.selection {
+            self.error = Some("Conversation changed; review the message again".into());
+            return false;
+        }
+        let origin = self.origin().expect("live sandbox");
+        if self.dispatch(Command::PreviewAt(origin, fence, operation)) {
+            self.sandbox_ui.change = Some(ChangeFlow { origin, kind, phase: ChangePhase::Preview });
+            true
+        } else { false }
     }
 
     pub fn sandbox_decide_change(&mut self, confirm: bool) {
@@ -246,6 +315,7 @@ impl State {
             (confirm && !matches!(flow.phase, ChangePhase::Confirm(_))) { return; }
         let cmd = if confirm { Command::Confirm(flow.origin) } else { Command::Abort(flow.origin) };
         if self.dispatch(cmd) {
+            if confirm && matches!(flow.kind, ChangeKind::Revise(_)) { self.sandbox_ui.messages.edit = None; }
             self.sandbox_ui.change = Some(ChangeFlow { phase: ChangePhase::Finishing, ..flow });
         }
     }

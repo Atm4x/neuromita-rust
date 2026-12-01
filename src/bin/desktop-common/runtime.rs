@@ -147,6 +147,10 @@ pub enum Command {
     GraphApply(uuid::Uuid, CharacterId),
     GraphAbort(uuid::Uuid),
     Preview(ChatOrigin, ConversationChange),
+    #[cfg(feature = "rune-ui")]
+    PreviewAt(ChatOrigin, neuromita::request::TimelineFence, ConversationChange),
+    #[cfg(feature = "rune-ui")]
+    ReadMessageImage(ChatOrigin, neuromita::request::TimelineFence, neuromita::timeline::EventId, usize, uuid::Uuid),
     Confirm(ChatOrigin),
     Abort(ChatOrigin),
     Diagnostics(ChatOrigin),
@@ -587,6 +591,8 @@ pub enum Update {
     Sent(ChatOrigin, String),
     FileAttached(ChatOrigin, String, String),
     VideoCapture(super::capture::View),
+    #[cfg(feature = "rune-ui")]
+    MessageImage(ChatOrigin, uuid::Uuid, Result<Vec<u8>, String>),
     Error(String),
     ChatError(ChatOrigin, String),
 }
@@ -1507,13 +1513,44 @@ async fn observe(
                         }
                     }
                 },
+                #[cfg(feature = "rune-ui")]
+                Some(Command::PreviewAt(origin, fence, operation)) => {
+                    let expected = ChatSelection { character: origin.character, revision: origin.selection_revision };
+                    if administration.selection.snapshot() == expected {
+                        pending = None;
+                        match presenter.preview_history_change(origin.character, fence, operation).await {
+                            Ok(preview) => {
+                                publish(Update::Confirmation(origin, Some((preview.operation(), preview.message_count()))));
+                                pending = Some((origin, preview));
+                            }
+                            Err(error) => {
+                                publish(Update::Confirmation(origin, None));
+                                publish(Update::ConversationError(origin, error.to_string()));
+                            }
+                        }
+                    } else {
+                        publish(Update::Confirmation(origin, None));
+                        publish(Update::ConversationError(origin, "Chat selection changed before message action".into()));
+                    }
+                },
+                #[cfg(feature = "rune-ui")]
+                Some(Command::ReadMessageImage(origin, fence, event, part, ticket)) => {
+                    let expected = ChatSelection { character: origin.character, revision: origin.selection_revision };
+                    let result = if administration.selection.snapshot() == expected {
+                        presenter.read_message_image(origin.character, fence, event, part).await
+                    } else { Err("Chat selection changed before image preview".into()) };
+                    let result = if administration.selection.snapshot() == expected { result } else { Err("Chat selection changed during image preview".into()) };
+                    publish(Update::MessageImage(origin, ticket, result));
+                    refresh_views = false;
+                },
                 Some(Command::Confirm(origin)) => {
                     if chat_fence::accepts(
                         origin.character.index() as i32,
                         origin.selection_revision,
                         character.index() as i32,
                         selection_revision,
-                    ) && pending.as_ref().is_some_and(|(owner, _)| *owner == origin) {
+                    ) && administration.selection.snapshot() == (ChatSelection { character: origin.character, revision: origin.selection_revision })
+                        && pending.as_ref().is_some_and(|(owner, _)| *owner == origin) {
                         if let Some((_, preview)) = pending.take()
                             && let Err(error) = presenter.apply_change(preview)
                         {
