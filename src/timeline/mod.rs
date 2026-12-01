@@ -2100,7 +2100,7 @@ impl SessionTimeline {
         crate::character::projection::character_state(&self.read_prefix(at)?, character)
     }
 
-    fn read_prefix(
+    pub(crate) fn read_prefix(
         &self,
         at: ContextAnchor,
     ) -> Result<Vec<domain::TimelineFact>, domain::TimelineError> {

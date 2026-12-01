@@ -56,17 +56,12 @@ fn projected_text(content: &Value) -> String {
         .unwrap_or_default()
 }
 
-fn record(known: &KnownEvent, character: CharacterId) -> Option<ProjectedMessage> {
-    let fact = &known.fact;
+fn record(fact: &TimelineFact, learned_at: u64, observer: Option<CharacterId>) -> Option<ProjectedMessage> {
     let draft = &fact.draft;
     let role = match draft.kind {
         EventKind::PlayerMessage | EventKind::CharacterObservation => MessageRole::User,
         EventKind::CharacterMessage => {
-            if draft
-                .actor
-                .as_deref()
-                .and_then(crate::identity::CharacterId::parse)
-                == Some(character)
+            if observer.is_none() || draft.actor.as_deref().and_then(CharacterId::parse) == observer
             {
                 MessageRole::Assistant
             } else {
@@ -117,7 +112,7 @@ fn record(known: &KnownEvent, character: CharacterId) -> Option<ProjectedMessage
         message_id,
         external_message_id: draft.external_message_id.clone(),
         sequence: fact.sequence,
-        learned_at: known.learned_at,
+        learned_at,
         occurred_at_unix_ms: draft.occurred_at_unix_ms,
         role,
         speaker,
@@ -131,6 +126,11 @@ fn record(known: &KnownEvent, character: CharacterId) -> Option<ProjectedMessage
 #[derive(Debug, Clone)]
 pub struct CharacterMessageProjection {
     character: CharacterId,
+    fold: MessageFold,
+}
+
+#[derive(Debug, Clone, Default)]
+struct MessageFold {
     seen: HashSet<EventId>,
     known: HashMap<EventId, ProjectedMessage>,
     visible: HashMap<EventId, ProjectedMessage>,
@@ -138,23 +138,11 @@ pub struct CharacterMessageProjection {
     revisions: HashMap<EventId, Map<String, Value>>,
 }
 
-impl CharacterMessageProjection {
-    pub fn new(character: CharacterId) -> Self {
-        Self {
-            character,
-            seen: HashSet::new(),
-            known: HashMap::new(),
-            visible: HashMap::new(),
-            hidden: HashSet::new(),
-            revisions: HashMap::new(),
-        }
-    }
-
-    pub fn observe(&mut self, item: &KnownEvent) {
-        let draft = &item.fact.draft;
-        let direct =
-            draft.observers.contains(&self.character) && item.learned_at == item.fact.sequence;
-        if direct && draft.kind == EventKind::CharacterContextReset {
+impl MessageFold {
+    fn observe(&mut self, fact: &TimelineFact, learned_at: u64, observer: Option<CharacterId>) {
+        let draft = &fact.draft;
+        let direct = observer.is_none_or(|character| draft.observers.contains(&character) && learned_at == fact.sequence);
+        if observer.is_some() && direct && draft.kind == EventKind::CharacterContextReset {
             self.seen.clear();
             self.known.clear();
             self.visible.clear();
@@ -164,7 +152,7 @@ impl CharacterMessageProjection {
         if !self.seen.insert(draft.id) {
             return;
         }
-        if let Some(mut entry) = record(item, self.character) {
+        if let Some(mut entry) = record(fact, learned_at, observer) {
             if let Some(changes) = self.revisions.get(&draft.id) {
                 for (field, value) in changes {
                     entry.fields.insert(field.clone(), value.clone());
@@ -231,36 +219,45 @@ impl CharacterMessageProjection {
         messages
     }
 
-    pub fn observer(&self) -> CharacterId {
-        self.character
-    }
-
-    pub fn count(&self) -> usize {
-        self.visible.len()
-    }
-
-    pub fn contains(&self, message_id: &str) -> bool {
-        self.visible
-            .values()
-            .any(|message| message.message_id == message_id)
-    }
-
-    pub fn messages(&self) -> Vec<ProjectedMessage> {
+    fn messages(&self) -> Vec<ProjectedMessage> {
         self.ordered().into_iter().cloned().collect()
     }
+}
+
+impl CharacterMessageProjection {
+    pub fn new(character: CharacterId) -> Self {
+        Self { character, fold: MessageFold::default() }
+    }
+
+    pub fn observe(&mut self, item: &KnownEvent) {
+        self.fold.observe(&item.fact, item.learned_at, Some(self.character));
+    }
+
+    pub fn observer(&self) -> CharacterId { self.character }
+
+    pub fn count(&self) -> usize { self.fold.visible.len() }
+
+    pub fn contains(&self, message_id: &str) -> bool {
+        self.fold.visible.values().any(|message| message.message_id == message_id)
+    }
+
+    pub fn messages(&self) -> Vec<ProjectedMessage> { self.fold.messages() }
 
     pub fn page(&self, limit: usize, offset: usize) -> Vec<ProjectedMessage> {
-        if limit == 0 {
-            return Vec::new();
-        }
-        let entries = self.ordered();
+        let entries = self.fold.ordered();
         let end = entries.len().saturating_sub(offset);
         let start = end.saturating_sub(limit);
-        entries[start..end]
-            .iter()
-            .map(|item| (*item).clone())
-            .collect()
+        entries[start..end].iter().map(|item| (*item).clone()).collect()
     }
+}
+
+/// Privileged chronological read model for the launcher, never for model prompts.
+/// Explicit message revisions/hides are reflected; resets and knowledge changes
+/// affect character context only, not the user's record of the conversation.
+pub(crate) fn launcher_messages(facts: &[TimelineFact]) -> Vec<ProjectedMessage> {
+    let mut fold = MessageFold::default();
+    for fact in facts { fold.observe(fact, fact.sequence, None); }
+    fold.messages()
 }
 
 pub fn character_messages(facts: &[TimelineFact], character: CharacterId) -> Vec<ProjectedMessage> {
@@ -269,4 +266,34 @@ pub fn character_messages(facts: &[TimelineFact], character: CharacterId) -> Vec
         projection.observe(&item);
     }
     projection.messages()
+}
+
+#[cfg(test)]
+mod launcher_tests {
+    use super::*;
+    use crate::timeline::{conversation::{ConversationAudience, ConversationMessage, ConversationSpeaker}, domain::{BranchId, SessionId, EventDraft}, message_actions::MessageAction};
+
+    #[test]
+    fn launcher_chronology_does_not_change_character_knowledge() {
+        let a=CharacterId::Crazy;let b=CharacterId::Kind;
+        let branch=BranchId::new();let session=SessionId::new();
+        let mut facts=Vec::new();
+        let mut push=|draft:EventDraft| {let id=draft.id;facts.push(TimelineFact{session_id:session,branch_id:branch,sequence:facts.len() as u64+1,draft});id};
+        let mut first=ConversationMessage::new("private-a",ConversationSpeaker::Player,serde_json::json!("First"),[a]);first.audience=ConversationAudience::player_to(a);
+        let first=push(first.into_draft().unwrap());
+        let mut second=ConversationMessage::new("private-b",ConversationSpeaker::Player,serde_json::json!("Second"),[b]);second.audience=ConversationAudience::player_to(b);
+        let second=push(second.into_draft().unwrap());
+        let mut reply=ConversationMessage::new("reply-b",ConversationSpeaker::Character(b),serde_json::json!("Response"),[b]);reply.reply_to=Some(second);
+        let reply=push(reply.into_draft().unwrap());
+        let mut reset=EventDraft::new(EventKind::CharacterContextReset);reset.observers.insert(a);push(reset);
+        let hide=MessageAction::Hide{targets:vec![second]}.into_draft(EventId::new(),b);push(hide);
+        assert!(character_messages(&facts,a).is_empty());
+        assert!(character_messages(&facts,b).iter().all(|m|m.event_id!=first&&m.event_id!=second));
+        let messages=launcher_messages(&facts);
+        assert_eq!(messages.iter().map(|m|m.event_id).collect::<Vec<_>>(),vec![first,reply]);
+        assert_eq!(messages[1].role,MessageRole::Assistant);
+        let last=MessageAction::Restore{target:second}.into_draft(EventId::new(),b);
+        facts.push(TimelineFact{session_id:session,branch_id:branch,sequence:facts.len() as u64+1,draft:last});
+        assert_eq!(launcher_messages(&facts).iter().map(|m|m.event_id).collect::<Vec<_>>(),vec![first,second,reply]);
+    }
 }

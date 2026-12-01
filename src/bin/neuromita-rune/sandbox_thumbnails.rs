@@ -30,6 +30,8 @@ pub(super) struct Thumbnails {
 }
 
 impl Thumbnails {
+    pub fn selection_changed(&mut self) { self.pending=None; }
+
     pub fn get(&self, key: &ThumbnailKey) -> Option<&Result<Image,String>> {
         self.cached.iter().find(|(k,_)| k == key).map(|(_,image)| image)
     }

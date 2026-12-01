@@ -28,6 +28,8 @@ pub use knowledge_admin::{GraphMaintenancePresenter, GraphReview};
 pub use prompt_folder::{PromptFolderPresenter, PromptInventory};
 pub use selection::{ChatRoster, ChatScope, ChatSelection, ChatSelectionPresenter};
 mod group_dialogue;
+mod launcher_history;
+pub use launcher_history::ParticipantHistory;
 pub use group_dialogue::{GroupTurn, GroupPhase};
 mod presets;
 mod remote_voice;

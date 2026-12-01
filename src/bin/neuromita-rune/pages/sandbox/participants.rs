@@ -1,0 +1,52 @@
+//! Chronological conversation boundaries, independent of the selected model context.
+use std::collections::BTreeSet;
+use crate::desktop::{state::State, settings_kit as sk, strings, theme::*};
+use neuromita::{character::character_definition, presentation::ConversationSnapshot, timeline::conversation::ConversationSpeaker};
+use rune::{El, el, row};
+use super::{local, messages};
+
+type Participants = BTreeSet<ConversationSpeaker>;
+
+fn marker(s:&State, key:String, participants:&Participants, active:bool) -> El {
+    let names = participants.iter().map(|id| match id {
+        ConversationSpeaker::Player => s.t(strings::chat_you()),
+        ConversationSpeaker::Character(id) => s.t(character_definition(*id).name),
+    }).collect::<Vec<_>>().join(" · ");
+    let title = format!("{}: {names}",local(s,"Участники","Participants"));
+    let line = if active {"#CE60918C"}else{"#9D9BAB40"};
+    let ink = if active {"#F7A4CF"}else{"#A6A5B5"};
+    row().key(key).w_full().min_h(32.0).gap(9.0).items_center().py(4.0).no_scroll_anchor()
+        .child(el().grow(1.0).min_w(0.0).h(1.0).fill(c(line)))
+        .child(row().w_fit().max_w(480.0).shrink().min_w(0.0).min_h(24.0).px(9.0).py(4.0).radius(12.0).gap(6.0).items_center()
+            .fill(c(if active{"#392137"}else{"#171825"}))
+            .child(sk::glyph('\u{f0c0}',11.0,ink)).child(label(title,11.0,600.0,ink).wrap()))
+        .child(el().grow(1.0).min_w(0.0).h(1.0).fill(c(line)))
+}
+
+pub(super) fn append(s:&State,snapshot:&ConversationSnapshot,start:usize,mut list:El,layer:&mut Vec<El>)->El {
+    let current=s.chat_roster().map(|roster|roster.audience(ConversationSpeaker::Player).participants);
+    let mut previous:Option<&Participants>=None;
+    let mut boundaries=Vec::new();
+    for (index,message) in snapshot.messages.iter().enumerate() {
+        if let Some(next)=snapshot.participants.get(&message.event_id) && previous!=Some(next) {
+            boundaries.push((index,next));
+            previous=Some(next);
+        }
+    }
+    let last=boundaries.last().map(|(index,participants)|(*index,*participants));
+    let current_is_historical=last.is_some_and(|(_,set)|Some(set)==current.as_ref());
+    let mut boundaries=boundaries.into_iter().peekable();
+    for (index,message) in snapshot.messages.iter().enumerate().skip(start) {
+        while boundaries.peek().is_some_and(|(i,_)|*i<index) {boundaries.next();}
+        if let Some((i,set))=boundaries.peek().copied() && i==index {
+            let active=current_is_historical && last.is_some_and(|(last_index,_)|last_index==i);
+            list=list.child(marker(s,if active{"sandbox-participants-current".into()}else{format!("sandbox-participants-{}",message.event_id.0)},set,active));
+            boundaries.next();
+        }
+        list=list.child(messages::view(s,snapshot,message,layer));
+    }
+    if !snapshot.messages.is_empty() && (!current_is_historical || last.is_some_and(|(i,_)|i<start)) && let Some(set)=current.as_ref() {
+        list=list.child(marker(s,"sandbox-participants-current".into(),set,true));
+    }
+    list
+}

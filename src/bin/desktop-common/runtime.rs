@@ -972,7 +972,12 @@ async fn observe(
                 Err(error) => publish(Update::AdminError(error.to_string())),
             }
             publish(character_debug_snapshot(administration, debug_character).await);
-            match presenter.snapshot_scope(scope,administration.speech_chat.group_snapshot()).await {
+            match {
+                #[cfg(feature = "rune-ui")]
+                { presenter.snapshot_scope(scope,administration.speech_chat.group_snapshot()).await }
+                #[cfg(not(feature = "rune-ui"))]
+                { presenter.snapshot(character).await }
+            } {
                 Ok(snapshot) => publish(Update::Snapshot(
                     ChatOrigin {
                         character,
@@ -1562,7 +1567,7 @@ async fn observe(
                 Some(Command::ReadMessageImage(origin, fence, event, part, ticket)) => {
                     let expected = ChatSelection { character: origin.character, revision: origin.selection_revision };
                     let result = if administration.selection.snapshot() == expected {
-                        presenter.read_message_image(origin.character, fence, event, part).await
+                        presenter.read_launcher_message_image(fence, event, part).await
                     } else { Err("Chat selection changed before image preview".into()) };
                     let result = if administration.selection.snapshot() == expected { result } else { Err("Chat selection changed during image preview".into()) };
                     publish(Update::MessageImage(origin, ticket, result));
@@ -1796,7 +1801,12 @@ async fn observe(
             result = requests.changed() => {
                 result.map_err(|_| "Request observation closed")?;
                 let origin = ChatOrigin { character, selection_revision };
-                match presenter.snapshot_scope(scope,administration.speech_chat.group_snapshot()).await {
+                match {
+                #[cfg(feature = "rune-ui")]
+                { presenter.snapshot_scope(scope,administration.speech_chat.group_snapshot()).await }
+                #[cfg(not(feature = "rune-ui"))]
+                { presenter.snapshot(character).await }
+            } {
                     Ok(snapshot) => publish(Update::Snapshot(origin, Box::new(snapshot))),
                     Err(error) => publish(Update::ChatError(origin, error.to_string())),
                 }

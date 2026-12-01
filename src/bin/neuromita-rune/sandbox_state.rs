@@ -87,6 +87,8 @@ pub(super) struct SandboxUi {
     pub message_timezone: Option<chrono_tz::Tz>,
     pub character_menu: bool,
     pub roster_edit: Option<Vec<neuromita::character::CharacterId>>,
+    pub roster_pending: Option<neuromita::presentation::ChatRoster>,
+    pub scope_pending: bool,
     pub change: Option<ChangeFlow>,
     pub diagnostics: Option<String>,
     pub diagnostics_pending: bool,
@@ -114,6 +116,8 @@ impl Default for SandboxUi {
             message_timezone: iana_time_zone::get_timezone().ok().and_then(|zone|zone.parse().ok()),
             character_menu: false,
             roster_edit:None,
+            roster_pending:None,
+            scope_pending:false,
             change: None,
             diagnostics: None,
             diagnostics_pending: false,
@@ -163,9 +167,9 @@ impl SandboxUi {
         self.inspector_open = false;
         self.character_menu = false;
         self.roster_edit=None;
-        self.chat_at_bottom = true;
-        self.history = HistoryWindow::default();
-        self.messages = Default::default();
+        self.roster_pending=None;
+        self.scope_pending=true;
+        self.messages.selection_changed();
         self.change = None;
         self.diagnostics = None;
         self.diagnostics_pending = false;
@@ -265,6 +269,8 @@ impl State {
     pub fn sandbox_live(&self) -> bool {
         !self.preview
             && self.origin().is_some()
+            && !self.sandbox_ui.scope_pending
+            && self.sandbox_ui.roster_pending.is_none()
             && matches!(self.connection, Connection::Connected(_))
     }
 
@@ -272,6 +278,21 @@ impl State {
     pub fn chat_roster(&self)->Option<neuromita::presentation::ChatRoster> {
         self.conversation.as_ref().map(|snapshot|snapshot.group.as_ref().map_or_else(||neuromita::presentation::ChatRoster::single(snapshot.character),|group|group.roster))
     }
+    pub fn sandbox_select_roster(&mut self, roster:neuromita::presentation::ChatRoster) {
+        if !self.sandbox_live() || !self.sandbox_ui.media_idle() || self.sandbox_ui.file.is_some() || self.chat_roster()==Some(roster) {return;}
+        if let Some(origin)=self.origin() && self.dispatch(Command::SelectRoster(origin,roster)) {
+            self.sandbox_ui.roster_pending=Some(roster);
+        }
+    }
+
+    pub fn sandbox_finish_roster(&mut self) {
+        if !self.sandbox_ui.character_menu {return;}
+        self.sandbox_ui.character_menu=false;
+        let roster=self.sandbox_ui.roster_edit.take().and_then(|members|neuromita::presentation::ChatRoster::new(members).ok())
+            .or_else(||self.selection.map(|v|neuromita::presentation::ChatRoster::single(v.character)));
+        if let Some(roster)=roster {self.sandbox_select_roster(roster);}
+    }
+
     pub fn sandbox_change(&mut self, kind: ChangeKind) {
         if self.group_mode() || !self.sandbox_live() || !self.sandbox_ui.media_idle() || self.sandbox_ui.file.is_some() || self.conversation.is_none() {
             return;
@@ -318,7 +339,7 @@ impl State {
     pub fn sandbox_message_edit(&mut self, id: EventId) {
         if self.group_mode() || !self.sandbox_live() || !self.sandbox_ui.media_idle() || self.sandbox_ui.file.is_some() { return; }
         let Some(snapshot) = &self.conversation else { return; };
-        let Some(message) = snapshot.messages.iter().find(|message| message.event_id == id && message.role == MessageRole::User && message.speaker.as_deref() == Some("player") && message.fields.get("content").is_some_and(serde_json::Value::is_string)) else { return; };
+        let Some(message) = snapshot.messages.iter().find(|message| snapshot.actionable_messages.contains(&id) && message.event_id == id && message.role == MessageRole::User && message.speaker.as_deref() == Some("player") && message.fields.get("content").is_some_and(serde_json::Value::is_string)) else { return; };
         self.sandbox_ui.messages.edit = Some(super::sandbox_messages::MessageEdit {
             event: id,
             fence: TimelineFence { at: snapshot.at, selection: snapshot.selection },
@@ -331,7 +352,7 @@ impl State {
         let Some(edit) = self.sandbox_ui.messages.edit.as_ref() else { return; };
         if edit.text.text.trim().is_empty() || edit.text.text == edit.original { return; }
         let Some(snapshot)=&self.conversation else { return; };
-        let same_original=snapshot.selection==edit.fence.selection && snapshot.messages.iter().any(|m|m.event_id==edit.event && m.content==edit.original && m.fields.get("content").is_some_and(serde_json::Value::is_string));
+        let same_original=snapshot.selection==edit.fence.selection && snapshot.actionable_messages.contains(&edit.event) && snapshot.messages.iter().any(|m|m.event_id==edit.event && m.content==edit.original && m.fields.get("content").is_some_and(serde_json::Value::is_string));
         if !same_original { self.error=Some("Original message changed; cancel and reopen the editor".into()); return; }
         let (id, fence, text) = (edit.event, TimelineFence{at:snapshot.at,selection:snapshot.selection}, edit.text.text.clone());
         self.sandbox_message_change(ChangeKind::Revise(id), fence, ConversationChange::ReviseMessage(id, text));
@@ -348,6 +369,7 @@ impl State {
             self.error = Some("Conversation changed; review the message again".into());
             return false;
         }
+        if matches!(kind, ChangeKind::Hide(id) | ChangeKind::Revise(id) if !snapshot.actionable_messages.contains(&id)) { return false; }
         let origin = self.origin().expect("live sandbox");
         if self.dispatch(Command::PreviewAt(origin, fence, operation)) {
             self.sandbox_ui.inspector_open = false;

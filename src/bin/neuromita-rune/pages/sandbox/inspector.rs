@@ -1,9 +1,8 @@
-use super::{local, icon_button};
+use super::{local, icon_button, character_avatar};
 use crate::desktop::{sandbox_state::{ChangeKind, InspectorTab}, settings_kit as sk, settings_state::{Edit, Tab}, state::{Page, State}, theme::*};
 use crate::desktop_common::runtime::Command;
 use neuromita::{character::{CharacterId, character_definition}, audio::controller::SpeechSessionPhase, ai_runtime::{AiService, runtime_status::RuntimePhase}, settings::{SettingsArea, TtsBackend, HistoryGenerationMode}};
 use rune::{Align, El, ScrollSpec, Side, col, el, row};
-use rune_kit::{Menu, MenuItem};
 
 const TABS: [(InspectorTab, &str, char, &str, &str); 4] = [
     (InspectorTab::Session, "session", '\u{f2c2}', "Сессия", "Session"),
@@ -91,57 +90,76 @@ pub(super) fn roster_avatars(s:&State,size:f32)->El {
     let shift=size*0.62;
     let mut group=el().size(if shown==0{size}else{size+shift*(shown-1) as f32},size);
     for (i,id) in members.into_iter().take(shown).enumerate().rev(){
-        group=group.child(el().size(size,size).pin(Some(i as f32*shift),Some(0.0),None,None).radius(size/2.0).fill(c(PANEL)).border(1.0,c(BORDER)).center().children(s.assets.portrait(id,size-2.0)));
+        group=group.child(el().size(size,size).pin(Some(i as f32*shift),Some(0.0),None,None).radius(size/2.0).fill(c(PANEL)).border(1.0,c(BORDER)).center().child(character_avatar(s,id,size-2.0)));
     }
     group
+}
+
+fn square_check(checked: bool) -> El {
+    el().size(17.0,17.0).radius(4.0).center()
+        .fill(c(if checked {ACCENT}else{SETTINGS_FIELD}))
+        .border(1.0,c(if checked{ACCENT_HOVER}else{MUTED}))
+        .children(checked.then(||sk::glyph('\u{f00c}',10.0,TEXT)))
 }
 
 pub(super) fn character_choice(s: &State, layer: &mut Vec<El>) -> El {
     let selected=s.selection.map(|v|v.character);
     let enabled=s.sandbox_live() && s.conversation.is_some() && s.sandbox_ui.media_idle() && s.sandbox_ui.file.is_none();
     let caption=roster_name(s);
-    let trigger=row().key("sandbox-character-trigger").role("button").label(&caption).focusable(enabled).disabled(!enabled)
+    let trigger=row().key("sandbox-character-trigger").role("button").label(&caption).expanded(s.sandbox_ui.character_menu).focusable(enabled).disabled(!enabled)
         .w_full().min_w(0.0).h(32.0).radius(8.0).px(8.0).gap(6.0).items_center()
         .fill(c(SETTINGS_FIELD)).border(1.0,c(SETTINGS_FIELD_BORDER)).hover_fill(c(SETTINGS_BUTTON_HOVER))
         .child(roster_avatars(s,22.0))
         .child(label(caption,12.0,550.0,TEXT).grow(1.0).min_w(0.0).truncate())
         .child(sk::glyph('\u{f078}',10.0,MUTED))
         .on_press(|s:&mut State|if s.sandbox_live()&&s.sandbox_ui.media_idle()&&s.conversation.is_some(){
-            s.sandbox_ui.character_menu=!s.sandbox_ui.character_menu;
-            s.sandbox_ui.roster_edit=s.chat_roster().filter(|r|r.is_group()).map(|r|r.members().collect());
+            if s.sandbox_ui.character_menu { s.sandbox_finish_roster(); }
+            else {
+                s.sandbox_ui.inspector_open=false;
+                s.sandbox_ui.character_menu=true;
+                s.sandbox_ui.roster_edit=s.chat_roster().filter(|r|r.is_group()).map(|r|r.members().collect());
+            }
         });
+    if !s.sandbox_ui.character_menu { return trigger; }
     let editing=s.sandbox_ui.roster_edit.as_ref();
-    let mut menu=Menu::new("sandbox-character-menu").trigger(trigger).min_width(230.0).open(s.sandbox_ui.character_menu)
-        .on_close(|s:&mut State|{s.sandbox_ui.character_menu=false;s.sandbox_ui.roster_edit=None;});
+    let group=editing.is_some();
+    let mut list=col().w_full().gap(2.0);
     for id in CharacterId::ALL {
         let checked=editing.map_or(selected==Some(id),|members|members.contains(&id));
-        let mut item=MenuItem::new(s.t(character_definition(id).name)).key(format!("sandbox-character-{}",id.as_str())).checked(checked);
-        if let Some(portrait)=s.assets.portrait(id,26.0){item=item.lead(portrait);}
-        menu=menu.item(item.on_select(move|s:&mut State|{
-            if !s.sandbox_live()||!s.sandbox_ui.media_idle()||s.sandbox_ui.file.is_some(){return;}
-            if let Some(members)=s.sandbox_ui.roster_edit.as_mut(){
-                if members.contains(&id){members.retain(|member|*member!=id);}else{members.push(id);}
-            }else{
-                s.sandbox_ui.character_menu=false;
-                if let Some(origin)=s.origin(){s.dispatch(Command::Select(origin,id));}
-            }
-        }));
+        let title=s.t(character_definition(id).name);
+        list=list.child(row().key(format!("sandbox-character-{}",id.as_str())).role(if group{"checkbox"}else{"option"})
+            .label(&title).checked(checked).focusable(true).w_full().h(34.0).gap(8.0).items_center().pr(8.0).radius(6.0)
+            .fill(c(if checked{ACCENT_SOFT}else{TRANSPARENT})).hover_fill(c(SETTINGS_BUTTON_HOVER))
+            .child(el().key(format!("sandbox-character-accent-{}",id.as_str())).size(3.0,22.0).radius(1.5).fill(c(if !group&&checked{ACCENT_HOVER}else{TRANSPARENT})))
+            .child(character_avatar(s,id,26.0))
+            .child(label(title,12.0,if checked{650.0}else{500.0},if checked{TEXT}else{MUTED}).grow(1.0).min_w(0.0).truncate())
+            .children(group.then(||square_check(checked).key(format!("sandbox-character-check-{}",id.as_str()))))
+            .on_press(move|s:&mut State|{
+                if !s.sandbox_live()||!s.sandbox_ui.media_idle()||s.sandbox_ui.file.is_some(){return;}
+                if let Some(members)=s.sandbox_ui.roster_edit.as_mut(){
+                    if members.contains(&id){if members.len()>1{members.retain(|member|*member!=id);}}
+                    else{members.push(id);}
+                }else{
+                    s.sandbox_ui.character_menu=false;
+                    s.sandbox_select_roster(neuromita::presentation::ChatRoster::single(id));
+                }
+            }));
     }
-    menu=menu.separator().item(MenuItem::new(local(s,"Групповой диалог","Group dialogue")).key("sandbox-group-toggle").checked(editing.is_some()).on_select(|s:&mut State|{
-        if s.sandbox_ui.roster_edit.is_some(){s.sandbox_ui.roster_edit=None;}
-        else{s.sandbox_ui.roster_edit=Some(s.chat_roster().map(|r|r.members().collect()).unwrap_or_default());}
-    }));
-    if let Some(members)=editing {
-        let roster=neuromita::presentation::ChatRoster::new(members.iter().copied()).ok().filter(|r|r.is_group());
-        let count=members.len();
-        let title=if count>=2{format!("{} ({count})",local(s,"Применить","Apply"))}else{local(s,"Выберите минимум двух","Select at least two")};
-        menu=menu.item(MenuItem::new(title).key("sandbox-group-apply").disabled(roster.is_none()).on_select(move|s:&mut State|{
-            if let (Some(roster),Some(origin))=(roster,s.origin()){
-                if s.dispatch(Command::SelectRoster(origin,roster)){s.sandbox_ui.character_menu=false;s.sandbox_ui.roster_edit=None;}
-            }
-        }));
-    }
-    menu.build(&sk::form_kit(),layer)
+    let group_title=local(s,"Групповой диалог","Group dialogue");
+    let toggle=row().key("sandbox-group-toggle").role("checkbox").label(&group_title).checked(group).focusable(true)
+        .w_full().h(36.0).gap(8.0).px(8.0).items_center().radius(7.0).hover_fill(c(SETTINGS_BUTTON_HOVER))
+        .child(square_check(group)).child(label(group_title,12.0,600.0,TEXT).grow(1.0).truncate())
+        .on_press(|s:&mut State|{
+            if s.sandbox_ui.roster_edit.is_some(){s.sandbox_ui.roster_edit=None;}
+            else{s.sandbox_ui.roster_edit=Some(s.chat_roster().map(|r|r.members().collect()).unwrap_or_default());}
+        });
+    layer.push(col().key("sandbox-character-menu").role("dialog").label(local(s,"Участники диалога","Dialogue participants"))
+        .w(240.0).max_h(400.0).padding(5.0).gap(4.0).radius(10.0).fill(c(PANEL)).border(1.0,c(BORDER)).shadow(5.0,20.0,c("#00000066"))
+        .child(col().w_full().shrink().min_h(0.0).scroll(ScrollSpec::default()).child(list))
+        .child(divider()).child(toggle)
+        .focus_return("sandbox-character-trigger").modal(true,State::sandbox_finish_roster)
+        .anchored_fit("sandbox-character-trigger",Side::Bottom,Align::Center,5.0));
+    trigger
 }
 
 fn prompt_name(s: &State) -> String {
@@ -235,7 +253,7 @@ fn actions(s: &State) -> El {
         .child(action("sandbox-last-request",local(s,"Последний запрос","Last request"),Some('\u{f188}'),live,State::sandbox_diagnostics))
         .child(action("sandbox-header-guide",s.t(super::super::super::strings::ref_sandbox_header_guide()),Some('\u{f05a}'),live && !s.guide_pending,|s|{close(s);s.guide_change(neuromita::onboarding::GuideChange::MarkIncomplete);}))
         .child(divider())
-        .child(action("sandbox-clear",local(s,"Очистить чат","Clear chat"),Some('\u{f1f8}'),can_change,|s|s.sandbox_change(ChangeKind::Clear)))
+        .child(action("sandbox-clear",local(s,"Очистить диалог Миты","Clear Mita’s dialogue"),Some('\u{f1f8}'),can_change,|s|s.sandbox_change(ChangeKind::Clear)))
         .child(action("sandbox-reset-character",local(s,"Сбросить контекст","Reset context"),Some('\u{f0e2}'),can_change,|s|s.sandbox_change(ChangeKind::Reset)))
 }
 

@@ -5,13 +5,14 @@ use super::super::{
     theme::*,
 };
 use crate::desktop_common::{capture::Action, runtime::Command};
-use neuromita::character::character_definition;
+use neuromita::character::{CharacterId, character_definition};
 use rune::{El, FileDialogOptions, ScrollFade, ScrollSpec, SurfaceFit, TextStyle, col, el, row, text_input};
 mod inspector;
 mod messages;
 mod message_media;
 mod structured_effects;
 mod request_progress;
+mod participants;
 
 use super::super::{sandbox_state::{ChangeKind, ChangePhase}, settings_kit as sk};
 use neuromita::audio::controller::SpeechSessionPhase;
@@ -21,6 +22,16 @@ pub(super) fn icon_button(key: &str, title: String, icon: char, size: f32, enabl
         .size(size,size).center().radius(10.0).fill(c(if selected {ACCENT_SOFT}else{TRANSPARENT}))
         .hover_fill(c(SETTINGS_BUTTON_HOVER)).focus_ring(2.0,1.0,c(ACCENT))
         .child(sk::glyph(icon, if size >= 40.0 {18.0}else{14.0}, if enabled {ICON}else{SUBTLE}))
+}
+
+pub(super) fn letter_avatar(name: &str, size: f32, background: &str, ink: &str) -> El {
+    let letter = name.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().collect::<String>()).unwrap_or_else(|| "?".into());
+    el().size(size,size).radius(size/2.0).fill(c(background)).center()
+        .child(label(letter,(size*0.42).max(10.0),700.0,ink))
+}
+
+pub(super) fn character_avatar(s:&State, id:CharacterId, size:f32)->El {
+    s.assets.portrait(id,size).unwrap_or_else(||letter_avatar(&s.t(character_definition(id).name),size,"#63364F","#FFE0F1"))
 }
 
 fn header_bar(s: &State, layer: &mut Vec<El>) -> El {
@@ -134,7 +145,7 @@ pub fn view(s: &State) -> El {
 fn empty_conversation(s: &State, centered: bool) -> El {
     let selected = s.selection.map(|selection| selection.character);
     let name = inspector::roster_name(s);
-    let portrait = if s.group_mode(){inspector::roster_avatars(s,68.0)}else{el().size(82.0,82.0).radius(41.0).fill(c(ACCENT_SOFT)).border(1.0,c(ACCENT_BORDER)).center().children(selected.and_then(|id|s.assets.portrait(id,72.0)))};
+    let portrait = if s.group_mode(){inspector::roster_avatars(s,68.0)}else{el().size(82.0,82.0).radius(41.0).fill(c(ACCENT_SOFT)).border(1.0,c(ACCENT_BORDER)).center().children(selected.map(|id|character_avatar(s,id,72.0)))};
     let voice_enabled = !s.group_mode() && s.settings.as_ref().is_some_and(|v|v.values.speech.asr.enabled);
     let layout = col().key("sandbox-empty-state").w_full().grow(1.0).min_h(0.0).items_center().gap(9.0).padding(8.0);
     let layout = if centered { layout.justify_end().pb(14.0) } else { layout.justify_center() };
@@ -153,7 +164,7 @@ fn chat_history(s: &State, layer: &mut Vec<El>, empty: bool, centered: bool) -> 
     if empty {
         return col().key("chat-scroll").w_full().grow(1.0).min_h(0.0).child(empty_conversation(s,centered));
     }
-    let mut host = col().key(format!("sandbox-history-{}-{}", s.selection.map_or(0, |v| v.revision), s.conversation.as_ref().map_or(0, |v| v.selection.generation)))
+    let mut host = col().key(format!("sandbox-history-{}-{}", s.conversation.as_ref().map_or(uuid::Uuid::nil(),|v|v.selection.branch_id.0), s.conversation.as_ref().map_or(0, |v| v.selection.generation)))
         .w_full().grow(1.0).min_h(0.0).clip_rounded(0.0)
         .child(col().key("chat-scroll").w_full().grow(1.0).min_h(0.0)
             .scroll(ScrollSpec { stick_bottom: true }).scroll_anchor()
@@ -185,10 +196,8 @@ fn messages(s: &State, layer: &mut Vec<El>) -> El {
                     s.sandbox_ui.history.reveal_older();
                 }));
         }
-        for message in &snapshot.messages[start..] {
-            list = list.child(messages::view(s,snapshot,message,layer));
-        }
-        list = list.children(request_progress::view(s,snapshot));
+        list = participants::append(s,snapshot,start,list,layer);
+        if s.sandbox_live() { list = list.children(request_progress::view(s,snapshot)); }
     } else {
         list = list.child(body(s.t(strings::chat_wait())));
     }

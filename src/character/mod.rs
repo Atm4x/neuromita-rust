@@ -10,6 +10,7 @@ pub mod state;
 mod variables_access;
 
 pub use accepted_reply::{AcceptedReplyDetails, AcceptedReplyEffect};
+pub(crate) use accepted_reply::project_accepted_replies;
 pub use crate::identity::CharacterId;
 pub(crate) use handler::AcceptanceContext;
 pub(crate) use handler::CharacterRegistry;

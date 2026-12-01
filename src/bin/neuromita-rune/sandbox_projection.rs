@@ -1,7 +1,7 @@
 //! Selection-scoped UI projections. Timeline and speech draft contents remain owned by Core.
 use neuromita::{presentation::SpeechDraftSnapshot, timeline::selection::TimelineSelection};
 
-pub(super) const HISTORY_BATCH: usize = 100;
+pub(super) const HISTORY_BATCH: usize = 50;
 
 pub(super) struct HistoryWindow {
     timeline: Option<TimelineSelection>,
@@ -146,18 +146,18 @@ mod tests {
         let mut history = HistoryWindow::default();
         let timeline = TimelineSelection { branch_id: BranchId(uuid::Uuid::new_v4()), generation: 1 };
         history.observe(timeline,350,true);
-        assert_eq!(history.start(350),250);
+        assert_eq!(history.start(350),300);
         history.reveal_older();
-        assert_eq!(history.start(350),150);
+        assert_eq!(history.start(350),250);
         history.observe(timeline,355,false);
-        assert_eq!(history.start(355),150);
+        assert_eq!(history.start(355),250);
         history.observe(timeline,356,true);
-        assert_eq!(history.start(356),151);
+        assert_eq!(history.start(356),251);
         history.observe(TimelineSelection{generation:2,..timeline},356,false);
-        assert_eq!(history.start(356),256);
+        assert_eq!(history.start(356),306);
         history.reveal_older();
         history.observe(TimelineSelection{generation:2,..timeline},0,false);
         history.observe(TimelineSelection{generation:2,..timeline},180,true);
-        assert_eq!(history.start(180),80);
+        assert_eq!(history.start(180),130);
     }
 }

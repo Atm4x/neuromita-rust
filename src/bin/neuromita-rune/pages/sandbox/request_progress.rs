@@ -1,5 +1,5 @@
 //! Request-local presentation; accepted messages still come exclusively from Timeline.
-use super::{icon_button, local};
+use super::{icon_button, local, character_avatar};
 use crate::desktop::{settings_kit as sk, state::State, strings, theme::*};
 use crate::desktop_common::runtime::Command;
 use neuromita::{character::character_definition, presentation::{ConversationSnapshot, GroupPhase, RequestView}, request::{ProcessingStage, RequestOutcome, RequestSource, RequestState, TurnIntent}};
@@ -52,7 +52,7 @@ pub(super) fn view(s: &State, snapshot: &ConversationSnapshot) -> Option<El> {
                 GroupPhase::Completed=>return None,
             };
             return Some(row().key("sandbox-group-progress").w_full().gap(9.0).items_start().py(5.0)
-                .children(s.assets.portrait(turn.speaker,30.0))
+                .child(character_avatar(s,turn.speaker,30.0))
                 .child(col().min_w(0.0).max_w(600.0).gap(5.0)
                     .child(label(s.t(character_definition(turn.speaker).name),12.0,700.0,"#FF8FC8"))
                     .child(row().items_center().gap(7.0).child(label(status,12.0,550.0,if error.is_some(){DANGER}else{MUTED})).children(busy.then(dots)))
@@ -108,7 +108,7 @@ pub(super) fn view(s: &State, snapshot: &ConversationSnapshot) -> Option<El> {
     }
     Some(row().key(format!("chat-progress-{}",id.0)).w_full().gap(9.0).items_start().py(5.0)
         .transition(Transition::offset(0.0,5.0).combined(Transition::opacity()))
-        .child(el().key("chat-progress").size(30.0,30.0).children(s.assets.portrait(request.metadata.character_id,30.0)))
+        .child(el().key("chat-progress").size(30.0,30.0).child(character_avatar(s,request.metadata.character_id,30.0)))
         .child(body).child(spacer()))
 }
 

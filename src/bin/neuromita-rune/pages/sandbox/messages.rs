@@ -1,5 +1,5 @@
 //! PyQt MessageWidget, BubbleFrame and StructuredOutputPanel presentation.
-use super::{local, message_media, structured_effects};
+use super::{local, message_media, structured_effects, character_avatar, letter_avatar};
 use crate::desktop::{sandbox_messages::{segments, speech_groups}, settings_kit as sk, state::State, strings, theme::*};
 use neuromita::{character::{AcceptedReplyDetails, CharacterId, character_definition}, presentation::ConversationSnapshot, request::TimelineFence, settings::StructuredDisplayMode, timeline::domain::{MessageRole, ProjectedMessage, TimelineMessagePart, parse_message_content}, turn::ResponseSegment};
 use rune::{El, LineCap, Path, Shape, ScrollSpec, SurfaceFit, TextStyle, col, el, row, text_input};
@@ -21,7 +21,7 @@ struct Palette {
 
 fn palette(role: MessageRole) -> Palette {
     match role {
-        MessageRole::User => Palette { background:"#AB2C66F2",border:"#FF85BCA5",text:"#FFF6FB",name:"#FFD7EA",time:"#FFFFFF8C",avatar:"#FF7AB8" },
+        MessageRole::User => Palette { background:"#27364BEF",border:"#7C9CC361",text:"#F1F5FC",name:"#C7DBF8",time:"#B9C9E0A0",avatar:"#485D7A" },
         MessageRole::Assistant => Palette { background:"#2E1834F4",border:"#FF84BF46",text:"#F3EAF3",name:"#FF8FC8",time:"#FFFFFF6B",avatar:"#FF9CD2" },
         MessageRole::System => Palette { background:"#FFFFFF0D",border:"#FFFFFF1E",text:"#C7CCDC",name:"#9AA1B8",time:"#FFFFFF6B",avatar:"#9AA1B8" },
     }
@@ -71,10 +71,8 @@ fn sender(s: &State, snapshot: &ConversationSnapshot, message: &ProjectedMessage
 fn avatar(s: &State, snapshot: &ConversationSnapshot, message: &ProjectedMessage, name: &str, visible: bool) -> El {
     if !visible { return el().size(AVATAR,AVATAR); }
     let id = message.speaker.as_deref().and_then(CharacterId::parse).or_else(|| (message.role == MessageRole::Assistant && message.speaker.is_none()).then_some(snapshot.character));
-    if let Some(avatar) = id.and_then(|id| s.assets.portrait(id,AVATAR)) { return avatar; }
-    let initials = name.split_whitespace().take(2).filter_map(|word|word.chars().next()).flat_map(char::to_uppercase).collect::<String>();
-    el().size(AVATAR,AVATAR).radius(AVATAR/2.0).fill(c(palette(message.role).avatar)).center()
-        .child(label(if initials.is_empty() {"?".into()} else {initials},12.0,700.0,"#1E1E1E"))
+    if let Some(id) = id { return character_avatar(s,id,AVATAR); }
+    letter_avatar(name,AVATAR,palette(message.role).avatar,"#F1F5FC")
 }
 
 fn timestamp(s: &State, message: &ProjectedMessage) -> Option<(String, String)> {
@@ -138,7 +136,7 @@ fn bubble(s: &State, snapshot: &ConversationSnapshot, message: &ProjectedMessage
             s.sandbox_ui.messages.menu=None;
             if s.origin()==origin {tx.copy(copy_text.clone());}
         }));
-    if last && s.sandbox_live() && !s.group_mode() && s.sandbox_ui.media_idle() && s.sandbox_ui.file.is_none() {
+    if last && s.sandbox_live() && !s.group_mode() && s.sandbox_ui.media_idle() && s.sandbox_ui.file.is_none() && snapshot.actionable_messages.contains(&id) {
         if role==MessageRole::User && message.speaker.as_deref()==Some("player") && message.fields.get("content").is_some_and(serde_json::Value::is_string) {
             menu=menu.item(MenuItem::new(local(s,"Редактировать","Edit")).key("sandbox-message-edit").on_select(move |s: &mut State| {
                 s.sandbox_ui.messages.menu=None;

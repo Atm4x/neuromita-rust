@@ -146,6 +146,9 @@ pub struct ConversationSnapshot {
     pub selection: TimelineSelection,
     pub state: CharacterState,
     pub messages: Vec<ProjectedMessage>,
+    /// Message actions remain scoped to the selected character even in the launcher view.
+    pub actionable_messages: std::collections::HashSet<crate::identity::EventId>,
+    pub participants: super::ParticipantHistory,
     /// Committed effects of visible accepted replies, not the raw model output.
     pub accepted_replies: std::collections::BTreeMap<crate::identity::EventId, crate::character::AcceptedReplyDetails>,
     pub requests: Arc<ChatModel>,
@@ -153,6 +156,13 @@ pub struct ConversationSnapshot {
     pub preset: PresetId,
     pub preset_name: Option<String>,
     pub model: Result<String, PresetCatalogError>,
+}
+
+#[derive(Clone)]
+struct LauncherHistory {
+    messages: Vec<ProjectedMessage>,
+    accepted_replies: std::collections::BTreeMap<crate::identity::EventId, crate::character::AcceptedReplyDetails>,
+    participants: super::ParticipantHistory,
 }
 
 pub struct CapturePreview {
@@ -177,6 +187,7 @@ pub struct ConversationPresenter {
     volume: BoundProperty<Volume>,
     assets: Option<Arc<crate::timeline::storage::assets::TimelineAssetStore>>,
     video_capture: Option<VideoCapture>,
+    launcher_history: Arc<Mutex<Option<(ContextAnchor, Arc<LauncherHistory>)>>>,
 }
 
 impl ConversationPresenter {
@@ -300,6 +311,7 @@ impl ConversationPresenter {
             volume,
             assets: None,
             video_capture: None,
+            launcher_history: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -479,15 +491,41 @@ impl ConversationPresenter {
         Ok((fact.draft.id,TimelineFence{at:timeline.anchor(),selection}))
     }
 
+    fn launcher_history_at(&self, at: ContextAnchor) -> Result<Arc<LauncherHistory>, ConversationError> {
+        let mut cache = self.launcher_history.lock().map_err(|_| ConversationError::TimelineUnavailable)?;
+        if let Some((cached_at, history)) = cache.as_ref().filter(|(cached_at, _)| *cached_at == at) {
+            debug_assert_eq!(*cached_at, at);
+            return Ok(history.clone());
+        }
+        use crate::timeline::domain::{self, KnownEvent};
+        let facts = self.timeline.lock().map_err(|_| ConversationError::TimelineUnavailable)?.read_prefix(at)?;
+        let messages = domain::launcher_messages(&facts);
+        let speakers: std::collections::BTreeSet<_> = messages.iter()
+            .filter(|m| m.role == MessageRole::Assistant && m.request_id.is_some())
+            .filter_map(|m| m.speaker.as_deref().and_then(CharacterId::parse)).collect();
+        let mut accepted_replies = std::collections::BTreeMap::new();
+        if !speakers.is_empty() {
+            let known: Vec<_> = facts.iter().map(|fact| KnownEvent { fact: fact.clone(), learned_at: fact.sequence }).collect();
+            for speaker in speakers {
+                let (_, deltas) = crate::character::projection::character_state_projection(&facts, speaker, 0)?;
+                accepted_replies.extend(crate::character::project_accepted_replies(speaker, &known, &messages, &deltas)?);
+            }
+        }
+        let participants = super::launcher_history::participant_history(&facts);
+        let history = Arc::new(LauncherHistory { messages, accepted_replies, participants });
+        *cache = Some((at, history.clone()));
+        Ok(history)
+    }
+
+    /// Launcher chronology is independent of the selected model's subjective context.
     pub async fn snapshot_scope(&self,scope:super::ChatScope,turn:Option<super::GroupTurn>)->Result<ConversationSnapshot,ConversationError> {
         let mut snapshot=self.snapshot(scope.selection.character).await?;
+        let history = self.launcher_history_at(snapshot.at)?;
+        snapshot.messages = history.messages.clone();
+        snapshot.accepted_replies = history.accepted_replies.clone();
+        snapshot.participants = history.participants.clone();
         if scope.roster.is_group() {
-            snapshot.messages.retain(|message|scope.roster.matches_message(message));
-            for message in &mut snapshot.messages {
-                if message.kind==crate::timeline::domain::EventKind::CharacterMessage {message.role=MessageRole::Assistant;}
-            }
-            snapshot.accepted_replies.retain(|id,_|snapshot.messages.iter().any(|message|message.event_id==*id));
-            snapshot.group=Some(GroupConversation{roster:scope.roster,turn:turn.filter(|turn|turn.scope==scope && turn.timeline==snapshot.selection && snapshot.messages.iter().rev().find(|m|m.role==MessageRole::User).is_some_and(|m|m.event_id==turn.input))});
+            snapshot.group=Some(GroupConversation{roster:scope.roster,turn:turn.filter(|turn|turn.scope==scope && turn.timeline==snapshot.selection && snapshot.messages.iter().rev().find(|m|m.role==MessageRole::User && scope.roster.matches_message(m)).is_some_and(|m|m.event_id==turn.input))});
         }
         Ok(snapshot)
     }
@@ -674,22 +712,22 @@ impl ConversationPresenter {
         Ok(preview)
     }
 
-    /// Read one explicitly selected raster attachment from the displayed Timeline prefix.
-    /// A caller cannot provide an asset path or use this API to probe arbitrary digests.
-    pub async fn read_message_image(&self, character: CharacterId, fence: TimelineFence, event: crate::identity::EventId, part: usize) -> Result<Vec<u8>, String> {
+    /// Read a specific attachment in the launcher projection, at the exact displayed prefix.
+    /// This privileged presenter API is not the character-visible asset read used by generation.
+    pub async fn read_launcher_message_image(&self, fence: TimelineFence, event: crate::identity::EventId, part: usize) -> Result<Vec<u8>, String> {
         use crate::timeline::domain::{TimelineMessagePart, parse_message_content};
         self.require_history_fence(fence).map_err(|e|e.to_string())?;
-        let captured = self.characters.context(character, fence.at).await.map_err(|e|e.to_string())?;
-        let reference = captured.view.messages().into_iter().find(|message| message.event_id == event)
+        let history = self.launcher_history_at(fence.at).map_err(|e|e.to_string())?;
+        let reference = history.messages.iter().find(|message| message.event_id == event)
             .and_then(|message| message.fields.get("content").and_then(|content|parse_message_content(content).ok()))
             .and_then(|parts|parts.into_iter().nth(part))
             .and_then(|part|match part { TimelineMessagePart::Image { asset } => Some(asset), _ => None })
-            .ok_or("Image is not visible in the selected message")?;
+            .ok_or("Image is not visible in the launcher history")?;
         if reference.size > 16 * 1024 * 1024 || !matches!(reference.media_type.as_str(), "image/jpeg" | "image/png" | "image/webp" | "image/gif") {
             return Err("Unsupported image preview type or image exceeds 16 MiB".into());
         }
         let assets = self.assets.clone().ok_or("Timeline asset owner is unavailable")?;
-        let bytes = tokio::task::spawn_blocking(move || assets.read_visible(&captured.view,event,&reference))
+        let bytes = tokio::task::spawn_blocking(move || assets.read_projected(&history.messages,event,&reference))
             .await.map_err(|e|e.to_string())?.map_err(|e|e.to_string())?;
         self.require_history_fence(fence).map_err(|e|e.to_string())?;
         Ok(bytes)
@@ -818,6 +856,7 @@ impl ConversationPresenter {
             .get(&preset)
             .map(|record| record.name.clone());
         let messages = view.view.messages();
+        let actionable_messages = messages.iter().map(|m| m.event_id).collect();
         Ok(ConversationSnapshot {
             group:None,
             character,
@@ -825,6 +864,8 @@ impl ConversationPresenter {
             selection,
             state: view.state,
             messages,
+            actionable_messages,
+            participants: Default::default(),
             accepted_replies: view.accepted_replies,
             requests,
             settings,

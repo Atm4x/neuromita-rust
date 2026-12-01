@@ -50,6 +50,11 @@ pub(super) fn image_reference(message: &ProjectedMessage, part: usize) -> Option
 }
 
 impl MessageUi {
+    pub fn selection_changed(&mut self) {
+        self.menu=None; self.edit=None; self.image=None;
+        self.thumbnails.selection_changed();
+    }
+
     pub fn expanded(&self, id: EventId) -> bool { self.expanded.contains(&id) }
 
     pub fn toggle(&mut self, id: EventId) {

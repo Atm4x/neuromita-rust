@@ -382,7 +382,16 @@ impl TimelineAssetStore {
         event: EventId,
         reference: &TimelineAssetRef,
     ) -> Result<Vec<u8>, TimelineAssetError> {
-        let visible = view.messages().into_iter().any(|message| {
+        self.read_projected(&view.messages(), event, reference)
+    }
+
+    pub(crate) fn read_projected(
+        &self,
+        messages: &[crate::timeline::domain::ProjectedMessage],
+        event: EventId,
+        reference: &TimelineAssetRef,
+    ) -> Result<Vec<u8>, TimelineAssetError> {
+        let visible = messages.iter().any(|message| {
             message.event_id == event
                 && message
                     .fields

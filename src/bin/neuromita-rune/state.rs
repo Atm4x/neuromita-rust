@@ -797,7 +797,6 @@ impl State {
                 }
                 self.sandbox_ui.selection_changed();
                 self.selection = Some(v);
-                self.conversation = None;
                 self.draft.replace_text("");
             }
             UiUpdate::Conversation(o, v) => {
@@ -805,6 +804,7 @@ impl State {
                     return false;
                 }
                 let ui = &mut self.sandbox_ui;
+                ui.scope_pending=false;
                 let reset = ui.history.observe(v.selection,v.messages.len(),ui.chat_at_bottom);
                 if reset { ui.chat_at_bottom = true; }
                 ui.messages.observe(&v.messages, reset, neuromita::request::TimelineFence{at:v.at,selection:v.selection});
@@ -855,6 +855,7 @@ impl State {
             }
             UiUpdate::ChatError(o, e) => {
                 if !self.accepts(o) { return false; }
+                self.sandbox_ui.roster_pending=None;
                 self.sandbox_ui.message_failed(o);
                 self.error = Some(e);
             }
@@ -1000,7 +1001,7 @@ mod api_acceptance {
     fn sandbox_failed_turn_is_superseded_and_cancelled_turn_can_retry() { run_stream_scenario(true,false); }
 
     #[test]
-    fn sandbox_group_dialogue_shares_one_input_and_preserves_private_history(){run_stream_scenario(false,true);}
+    fn sandbox_group_dialogue_shares_one_input_and_preserves_launcher_history(){run_stream_scenario(false,true);}
 
     fn run_stream_scenario(fail_first: bool, group:bool) {
         let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
@@ -1020,6 +1021,10 @@ mod api_acceptance {
             socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
             let request={let mut reader=BufReader::new(&mut socket);let mut len=0;loop{let mut line=String::new();assert!(reader.read_line(&mut line).unwrap()>0);if line=="\r\n"{break;}if let Some(value)=line.to_ascii_lowercase().strip_prefix("content-length:"){len=value.trim().parse::<usize>().unwrap();}}let mut bytes=vec![0;len];reader.read_exact(&mut bytes).unwrap();serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()};
             assert_eq!(request["model"],"stream-fixture");assert_eq!(request["stream"],true);
+            if group {
+                let prompt=request.to_string();
+                assert!(!prompt.contains(if step==0{"Только для доброй Миты"}else{"Личный диалог"}),"another character's private message reached the prompt");
+            }
             if fail_first && step==0 {
                 gate.recv_timeout(Duration::from_secs(180)).unwrap();
                 socket.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
@@ -1061,21 +1066,33 @@ mod api_acceptance {
             if group && index%4!=0 {return;}
             if let Some((gpu,renderer,target,out))=video {renderer.render_runtime_to_offscreen(&gpu.device,&gpu.queue,target,rt);out.write_all(&target.read(&gpu.device)).unwrap();}
         };
+        let mut screenshots=Screenshots::new();
         let private=if group {
             let event=neuromita::api::ChatApi::publish_message(who,neuromita::request::UserInput::new("Личный диалог".into()).unwrap()).unwrap();
+            let other=neuromita::api::ChatApi::publish_message(neuromita::character::CharacterId::Kind,neuromita::request::UserInput::new("Только для доброй Миты".into()).unwrap()).unwrap();
             rt.update_if(|s,_|{s.dispatch(Command::Refresh);true});
-            wait_for(&mut rt,&rx,|s|s.conversation.as_ref().is_some_and(|v|v.messages.iter().any(|m|m.event_id==event)));
+            wait_for(&mut rt,&rx,|s|s.conversation.as_ref().is_some_and(|v|v.messages.iter().any(|m|m.event_id==event)&&v.messages.iter().any(|m|m.event_id==other)));
+            assert!(rt.state.conversation.as_ref().unwrap().actionable_messages.contains(&event));
+            assert!(!rt.state.conversation.as_ref().unwrap().actionable_messages.contains(&other));
             for _ in 0..8{frame(&mut rt,&mut video);}
             tap(&mut rt,"sandbox-character-trigger");for _ in 0..12{frame(&mut rt,&mut video);}
+            assert!(rt.presented("sandbox-character-check-Kind").is_none());
+            screenshots.capture(&mut rt,"sandbox-single-selector");
             tap(&mut rt,"sandbox-group-toggle");for _ in 0..8{frame(&mut rt,&mut video);}
+            assert!(rt.presented("sandbox-character-check-Kind").is_some());
             tap(&mut rt,"sandbox-character-Kind");for _ in 0..8{frame(&mut rt,&mut video);}
             assert_eq!(rt.state.sandbox_ui.roster_edit.as_ref().unwrap().len(),2);
             tap(&mut rt,"sandbox-character-Cappie");for _ in 0..8{frame(&mut rt,&mut video);}
             assert_eq!(rt.state.sandbox_ui.roster_edit.as_ref().unwrap().len(),3);
-            tap(&mut rt,"sandbox-character-Cappie");tap(&mut rt,"sandbox-group-apply");
+            tap(&mut rt,"sandbox-character-Cappie");
+            assert!(rt.presented("sandbox-group-apply").is_none());
+            screenshots.capture(&mut rt,"sandbox-group-selector");
+            rt.pointer_down(1000.0,590.0);rt.pointer_up(1000.0,590.0);rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+            assert!(!rt.state.sandbox_ui.character_menu);
             wait_for(&mut rt,&rx,|s|s.conversation.as_ref().and_then(|v|v.group.as_ref()).is_some_and(|g|g.roster.len()==2));
-            assert!(rt.state.conversation.as_ref().unwrap().messages.is_empty());
-            Some(event)
+            assert_eq!(rt.state.conversation.as_ref().unwrap().messages.iter().map(|m|m.event_id).collect::<Vec<_>>(),vec![event,other]);
+            assert!(rt.presented("sandbox-participants-current").is_some());
+            Some((event,other))
         }else{None};
         // Use the ordinary text input and send button; request updates come from the loopback SSE provider.
         for _ in 0..10 {frame(&mut rt,&mut video);}
@@ -1149,12 +1166,22 @@ mod api_acceptance {
         assert!(rt.presented("sandbox-streamed-text").is_none());
         let messages=&rt.state.conversation.as_ref().unwrap().messages;
         assert_eq!(messages.iter().filter(|m|m.role==MessageRole::Assistant).count(),if group{2}else{1});
-        assert_eq!(messages.iter().filter(|m|m.role==MessageRole::User).count(),if fail_first{2}else{1});
-        if group {
+        assert_eq!(messages.iter().filter(|m|m.role==MessageRole::User).count(),if group{3}else if fail_first{2}else{1});
+        if let Some((first,other))=private {
             let roster=rt.state.chat_roster().unwrap();
-            assert!(messages.iter().all(|m|roster.matches_message(m)));
+            assert!(messages.iter().skip(2).all(|m|roster.matches_message(m)));
             assert_eq!(messages.iter().filter_map(|m|m.speaker.as_deref().and_then(neuromita::character::CharacterId::parse)).collect::<std::collections::BTreeSet<_>>().len(),2);
-            assert!(messages.iter().all(|m|Some(m.event_id)!=private));
+            assert_eq!(messages[0].event_id,first);assert_eq!(messages[1].event_id,other);
+            let ids=messages.iter().map(|m|m.event_id).collect::<Vec<_>>();
+            assert!(rt.presented(&format!("sandbox-participants-{}",first.0)).is_some());
+            assert!(rt.presented("sandbox-participants-current").is_some());
+            screenshots.capture(&mut rt,"sandbox-unified-history");
+            tap(&mut rt,"sandbox-character-trigger");tap(&mut rt,"sandbox-group-toggle");tap(&mut rt,"sandbox-character-Kind");
+            wait_for(&mut rt,&rx,|s|s.conversation.as_ref().is_some_and(|v|v.group.is_none()&&v.character==neuromita::character::CharacterId::Kind));
+            assert_eq!(rt.state.conversation.as_ref().unwrap().messages.iter().map(|m|m.event_id).collect::<Vec<_>>(),ids);
+            assert!(!rt.state.conversation.as_ref().unwrap().actionable_messages.contains(&first));
+            assert!(rt.state.conversation.as_ref().unwrap().actionable_messages.contains(&other));
+            screenshots.capture(&mut rt,"sandbox-switched-history");
         }
         assert!(rt.state.draft.text.is_empty());
         if let Some((_,_,_,out))=&mut video{out.flush().unwrap();}
@@ -1386,8 +1413,12 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         let ticket=rt.state.sandbox_ui.messages.image.as_ref().unwrap().ticket;
         rt.update_if(|s,_|{s.dispatch(Command::Select(origin,CharacterId::Kind));true});
         wait_for(&mut rt,&rx,|s|s.selection.is_some_and(|v|v.character==CharacterId::Kind)&&s.conversation.as_ref().is_some_and(|v|v.character==CharacterId::Kind));
-        assert!(rt.state.sandbox_ui.messages.image.is_none());assert!(rt.state.sandbox_ui.messages.thumbnails.get(&last_key).is_none());
+        assert!(rt.state.sandbox_ui.messages.image.is_none());assert!(rt.state.sandbox_ui.messages.thumbnails.get(&last_key).is_some());
+        assert!(rt.state.conversation.as_ref().unwrap().messages.iter().any(|m|m.event_id==event));
         assert!(!rt.state.apply(UiUpdate::MessageImage(origin,ticket,Ok(source[2].to_vec()))));
+        rt.update_if(|s,_|{s.sandbox_open_image(event,5);true});
+        wait_for(&mut rt,&rx,|s|s.sandbox_ui.messages.image.as_ref().is_some_and(|v|v.result.as_ref().is_some_and(Result::is_ok)));
+        rt.update_if(|s,_|{s.sandbox_ui.messages.image=None;true});
         let kind_origin=rt.state.origin().unwrap();rt.update_if(|s,_|{s.dispatch(Command::Select(kind_origin,who));true});
         wait_for(&mut rt,&rx,|s|s.selection.is_some_and(|v|v.character==who)&&s.conversation.as_ref().is_some_and(|v|v.character==who));
         let bubble=format!("sandbox-bubble-{}-0",event.0);
@@ -1533,8 +1564,8 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
             row.content = format!("UI history fixture {i}");
             row
         }).collect();
-        let hidden = rows[50].event_id.0.to_string();
-        let first = rows[150].event_id.0.to_string();
+        let hidden = rows[100].event_id.0.to_string();
+        let first = rows[200].event_id.0.to_string();
         let newest = rows[249].event_id.0.to_string();
         rt.update_if(move |s,tx| {
             let snapshot = s.conversation.as_mut().unwrap();
@@ -1544,7 +1575,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
             true
         });
         rt.frame(0.016);rt.settle_all();rt.frame(0.016);
-        assert_eq!(rt.state.sandbox_ui.history.start(250),150);
+        assert_eq!(rt.state.sandbox_ui.history.start(250),200);
         assert!(rt.presented(&newest).is_some());
         assert!(rt.presented(&hidden).is_none());
         rt.update_if(|_,tx| {tx.scroll_to_y("chat-scroll",0.0);true});
@@ -1554,7 +1585,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         let (x,y) = rt.find("sandbox-older").unwrap();
         rt.pointer_down(x,y);rt.pointer_up(x,y);
         rt.frame(0.016);rt.frame(0.016);
-        assert_eq!(rt.state.sandbox_ui.history.start(250),50);
+        assert_eq!(rt.state.sandbox_ui.history.start(250),150);
         assert!((rt.presented(&first).unwrap().0[1]-before).abs()<2.0,"prepend moved the reader anchor");
         assert!(rt.find("sandbox-jump-latest").is_some());
         tap(rt,"sandbox-jump-latest");
