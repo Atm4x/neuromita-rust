@@ -953,10 +953,10 @@ mod tests {
             model: "test".into(), credential: Some(credential.clone()), temperature: 0.7,
             max_output_tokens: 3000, timeout_ms: 1000, options: OpenAiProtocol::Ollama.options(), transforms: Vec::new(),
         };
-        let id = catalog.create(PresetRecord { name: "local".into(), definition: PresetDefinition::OpenAi(def.clone()) }).unwrap();
+        let id = catalog.create(PresetRecord { resilience: Default::default(), name: "local".into(), definition: PresetDefinition::OpenAi(def.clone()) }).unwrap();
         let revision = catalog.observe().borrow().revision;
         let pipeline = vec![MessageTransform::SystemToUserPrefix { tag: "CUSTOM".into() }, MessageTransformKind::EnsureAlternatingRoles.instantiate()];
-        let edit = || PresetConnectionEdit { key: None, name: "local".into(), connection: Some(PresetGenerationEdit {
+        let edit = || PresetConnectionEdit { resilience: None, key: None, name: "local".into(), connection: Some(PresetGenerationEdit {
             protocol: PresetProtocol::OpenAi(def.protocol), transforms: Some(pipeline.clone()), advanced: None,
             send_temperature: def.options.send_temperature, send_max_output_tokens: def.options.send_max_output_tokens,
             stream: def.options.stream, max_retries: def.options.max_retries, endpoint: def.endpoint.clone(), model: def.model.clone(),

@@ -258,7 +258,7 @@ pub fn bind(window: &AppWindow, dispatch: Rc<dyn Fn(Command)>) {
                 return Err("Preset name is required".into());
             }
             if window.get_preset_template_id().is_empty() {
-                return Ok(PresetConnectionEdit {
+                return Ok(PresetConnectionEdit { resilience: None,
                     key: None,
                     name: window.get_preset_name().into(),
                     connection: None,
@@ -266,7 +266,7 @@ pub fn bind(window: &AppWindow, dispatch: Rc<dyn Fn(Command)>) {
             }
             let template = PresetsPresenter::template(window.get_preset_template_id().as_str())
                 .map_err(|e| e.to_string())?;
-            Ok(PresetConnectionEdit {
+            Ok(PresetConnectionEdit { resilience: None,
                 key: Some(neuromita::generation::SecretKey::new(
                     window.get_preset_key_env().to_string(),
                 )),

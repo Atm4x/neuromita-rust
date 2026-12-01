@@ -2167,3 +2167,40 @@ pub fn transform_help(kind: neuromita::generation::MessageTransformKind) -> Loca
         TrailingSystemToUserPrefix => i18n("rune.api.transform.trailing-system-to-user-prefix.help", "trailing_system_to_user_prefix"),
     }
 }
+
+pub fn api_reserve_hint() -> LocalizedText {
+    i18n("rune.api.reserve-hint", "Используются по очереди, если основной ключ упёрся в лимит или ошибку. По одному ключу в строке.")
+}
+pub fn api_distribute() -> LocalizedText {
+    i18n("rune.api.distribute", "Всегда распределять")
+}
+pub fn api_reserve_add() -> LocalizedText {
+    i18n("rune.api.reserve-add", "Добавить ключ")
+}
+pub fn api_reserve_remove() -> LocalizedText {
+    i18n("rune.api.reserve-remove", "Удалить ключ")
+}
+pub fn api_reserve_show_all() -> LocalizedText {
+    i18n("rune.api.reserve-show-all", "Показать/скрыть все ключи")
+}
+pub fn api_reserve_missing() -> LocalizedText {
+    i18n("rune.api.reserve-missing", "Ключ недоступен")
+}
+pub fn api_reserve_count() -> LocalizedText {
+    i18n("rune.api.reserve-count", "ключей")
+}
+pub fn api_fallback_hint() -> LocalizedText {
+    i18n("rune.api.fallback-hint", "Если основной провайдер недоступен, запросы пойдут по этой цепочке сверху вниз. Поле model опционально — если пусто, используется модель пресета.")
+}
+pub fn api_fallback_preset() -> LocalizedText {
+    i18n("rune.api.fallback-preset", "Пресет")
+}
+pub fn api_fallback_model() -> LocalizedText {
+    i18n("rune.api.fallback-model", "модель (необязательно)")
+}
+pub fn api_fallback_remove() -> LocalizedText {
+    i18n("rune.api.fallback-remove", "Удалить резерв")
+}
+pub fn api_fallback_add() -> LocalizedText {
+    i18n("rune.api.fallback-add", "Добавить резерв")
+}

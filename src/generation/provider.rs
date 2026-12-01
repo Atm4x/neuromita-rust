@@ -218,6 +218,7 @@ pub struct ProviderReply {
 pub trait GenerationObserver: Send {
     fn request_prepared(&mut self, _request: PreparedRequest) {}
     fn response_received(&mut self, _response: ProviderReply) {}
+    fn stream_body_started(&mut self) {}
     fn stream_delta(&mut self, _delta: &str) {}
     fn stream_reset(&mut self) {}
     fn tool_started(
@@ -337,21 +338,12 @@ impl ResponseGenerator {
                     .into(),
             ));
         }
-        let template = request.preset.template().clone();
-        let deadline = tokio::time::Instant::now()
-            .checked_add(template.timeout())
-            .ok_or_else(|| {
-                GenerationError::Response("provider timeout exceeds clock range".into())
-            })?;
+        let mut attempts = request.preset.attempts();
+        let mut deadline = attempt_deadline(attempts.template())?;
         let post_dsl = request.post_dsl;
         let model_memory_policy = request.model_memory_policy;
         let prompt_variables = request.prompt_variables;
         let context_variables = request.context.variables.clone();
-        let kind = template.kind();
-        let provider = self
-            .providers
-            .get(&kind)
-            .ok_or(GenerationError::Unavailable(kind))?;
         request.tools.validate()?;
         let tools = request.tools;
         let mut input = GenerationInput {
@@ -367,14 +359,17 @@ impl ResponseGenerator {
         let mut depth = 0;
         let mut empty_spoken_repair_attempted = false;
         let structured = loop {
-            let mut output = match tokio::time::timeout_at(
-                deadline,
-                provider.generate_observed(input.clone(), template.clone(), observer),
-            )
-            .await
-            {
-                Ok(Ok(output)) => output,
-                Ok(Err(GenerationError::EmptySpoken)) if !empty_spoken_repair_attempted => {
+            let template = attempts.template().clone();
+            let kind = template.kind();
+            let mut attempt = AttemptObserver { inner: observer, body_started: false };
+            let result = if let Some(provider) = self.providers.get(&kind) {
+                tokio::time::timeout_at(deadline, provider.generate_observed(input.clone(), template, &mut attempt))
+                    .await.unwrap_or(Err(GenerationError::DeadlineExceeded))
+            } else { Err(GenerationError::Unavailable(kind)) };
+            let mut output = match result {
+                Ok(output) => { attempts.lock(); output }
+                Err(GenerationError::EmptySpoken) if !empty_spoken_repair_attempted => {
+                    attempts.lock();
                     empty_spoken_repair_attempted = true;
                     input.tool_history.push(PromptMessage {
                         role: PromptRole::User,
@@ -384,14 +379,13 @@ impl ResponseGenerator {
                     tokio::task::yield_now().await;
                     continue;
                 }
-                Ok(Err(error)) => {
-                    if matches!(error, GenerationError::EmptySpoken) {
-                        observer.failed(&error);
+                Err(error) => {
+                    if !attempt.body_started && let Some(delay) = attempts.advance(&error) {
+                        observer.stream_reset();
+                        if !delay.is_zero() { tokio::time::sleep(delay).await; } else { tokio::task::yield_now().await; }
+                        deadline = attempt_deadline(attempts.template())?;
+                        continue;
                     }
-                    return Err(error);
-                }
-                Err(_) => {
-                    let error = GenerationError::DeadlineExceeded;
                     observer.failed(&error);
                     return Err(error);
                 }
@@ -515,6 +509,23 @@ impl ResponseGenerator {
             }
         }
     }
+}
+
+fn attempt_deadline(template: &ProviderTemplate) -> Result<tokio::time::Instant, GenerationError> {
+    tokio::time::Instant::now().checked_add(template.timeout())
+        .ok_or_else(|| GenerationError::Response("provider timeout exceeds clock range".into()))
+}
+
+struct AttemptObserver<'a> {
+    inner: &'a mut dyn GenerationObserver,
+    body_started: bool,
+}
+impl GenerationObserver for AttemptObserver<'_> {
+    fn request_prepared(&mut self, request: PreparedRequest) { self.inner.request_prepared(request); }
+    fn response_received(&mut self, response: ProviderReply) { self.inner.response_received(response); }
+    fn stream_body_started(&mut self) { self.body_started = true; self.inner.stream_body_started(); }
+    fn stream_delta(&mut self, delta: &str) { self.body_started = true; self.inner.stream_delta(delta); }
+    fn stream_reset(&mut self) { self.inner.stream_reset(); }
 }
 
 struct NoopObserver;

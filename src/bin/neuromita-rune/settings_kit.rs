@@ -209,6 +209,9 @@ pub fn collapsible(
     default_open: bool,
     content: El,
 ) -> El {
+    collapsible_trailing(s,key,title,subtitle,icon,default_open,None,content)
+}
+pub fn collapsible_trailing(s: &State, key: &'static str, title: String, subtitle: Option<String>, icon: char, default_open: bool, trailing: Option<El>, content: El) -> El {
     let open = s
         .settings_ui
         .expanded
@@ -246,6 +249,7 @@ pub fn collapsible(
                 .child(glyph(icon, 14.0, ICON)),
         )
         .child(copy)
+        .children(trailing)
         .child(glyph(
             if open { '\u{f078}' } else { '\u{f054}' },
             13.0,

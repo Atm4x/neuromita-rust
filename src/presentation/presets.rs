@@ -34,9 +34,18 @@ pub struct PresetParameterOption {
     pub default_value: &'static str,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReserveKeyView {
+    pub reference: crate::generation::CredentialReference,
+    pub key: Option<crate::generation::SecretKey>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PresetView {
     pub api_key: Option<crate::generation::SecretKey>,
+    pub reserve_keys: Vec<ReserveKeyView>,
+    pub distribute_keys: bool,
+    pub fallbacks: Vec<crate::generation::FallbackPreset>,
     pub credential_error: Option<String>,
     pub output_token_wire_key: &'static str,
     pub template_id: &'static str,
@@ -174,6 +183,9 @@ impl PresetsPresenter {
                 let key = self.catalog.editor_key(id);
                 PresetView {
                     api_key: key.as_ref().ok().cloned().flatten(),
+                    reserve_keys: record.resilience.reserve_keys.iter().map(|reference| ReserveKeyView { reference: reference.clone(), key: self.catalog.resolve_editor_key(reference) }).collect(),
+                    distribute_keys: record.resilience.distribute,
+                    fallbacks: record.resilience.fallbacks.clone(),
                     credential_error: key.err().map(|error| error.to_string()),
                     output_token_wire_key: match &record.definition {
                         PresetDefinition::Gemini(_) => "maxOutputTokens",
@@ -686,7 +698,7 @@ impl PresetsPresenter {
             .map(|number| format!("Пользовательский API {number}"))
             .find(|name| !names.contains(name))
             .ok_or(PresetCatalogError::IdExhausted)?;
-        let record = PresetRecord {
+        let record = PresetRecord { resilience: Default::default(),
             name,
             definition: PresetDefinition::Unconfigured,
         };
@@ -788,7 +800,7 @@ mod tests {
             .update_connection_checked(
                 id,
                 revision,
-                crate::generation::PresetConnectionEdit {
+                crate::generation::PresetConnectionEdit { resilience: None,
                     key: None,
                     name: "First".into(),
                     connection: None,
@@ -804,7 +816,7 @@ mod tests {
         let rejected = presenter.update_connection_checked(
             id,
             revision,
-            crate::generation::PresetConnectionEdit {
+            crate::generation::PresetConnectionEdit { resilience: None,
                 key: None,
                 name: "Stale".into(),
                 connection: None,
@@ -827,7 +839,7 @@ mod tests {
     #[test]
     fn presenter_snapshot_preserves_catalog_values() {
         let presenter = PresetsPresenter::new(Arc::new(PresetCatalog::new(Default::default())));
-        let mut draft = PresetRecord {
+        let mut draft = PresetRecord { resilience: Default::default(),
             name: "test-preset".into(),
             definition: PresetDefinition::Gemini(crate::generation::GeminiPresetDefinition {
                 options: Default::default(),

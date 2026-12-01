@@ -54,7 +54,7 @@ pub use conversation::{
 pub(crate) use ipc::{PresenterAction, PresenterActionResult, PresenterProbe, PresenterSurface};
 pub(crate) use ipc_admin::{PresenterRead, PresenterWrite};
 pub use presets::{
-    PresetParameterOption, PresetView, PresetsApi, PresetsPresenter, PresetsView, ProviderOption,
+    PresetParameterOption, PresetView, ReserveKeyView, PresetsApi, PresetsPresenter, PresetsView, ProviderOption,
 };
 pub use releases::{
     ReleaseCommandError, ReleaseLoadState, ReleasesLifecycle, ReleasesPresenter, ReleasesSnapshot,

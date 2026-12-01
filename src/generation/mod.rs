@@ -12,6 +12,8 @@ pub mod preset_probe;
 pub use credentials::{ApplicationPresetCredentials, CredentialReference, SecretKey};
 pub(crate) use presets::StoredPresets;
 mod provider;
+mod resilience;
+pub use resilience::{FallbackPreset, PresetResilience, PresetResilienceEdit, ReserveKeyEdit, MAX_RESERVE_KEYS, MAX_FALLBACKS};
 pub mod python_import;
 mod structured;
 mod tools;
@@ -51,6 +53,9 @@ pub enum ProviderTemplate {
 }
 
 impl ProviderTemplate {
+    pub(crate) fn diagnostic_redaction_values(&self) -> Vec<String> {
+        match self { Self::Gemini(t) => t.diagnostic_redaction_values(), Self::OpenAi(t) => t.diagnostic_redaction_values() }
+    }
     pub fn model(&self) -> &str {
         match self {
             Self::Gemini(t) => t.model(),
@@ -73,20 +78,23 @@ impl ProviderTemplate {
 
 #[derive(Debug, Clone)]
 pub struct GenerationPreset {
-    template: ProviderTemplate,
+    groups: Vec<resilience::AttemptGroup>,
 }
 
 impl GenerationPreset {
     pub fn new(template: ProviderTemplate) -> Self {
-        Self { template }
+        Self { groups: vec![resilience::AttemptGroup::single(template)] }
+    }
+    fn with_groups(groups: Vec<resilience::AttemptGroup>) -> Self {
+        Self { groups }
+    }
+    fn attempts(&self) -> resilience::AttemptCursor {
+        resilience::AttemptCursor::new(self.groups.clone())
     }
     pub fn template(&self) -> &ProviderTemplate {
-        &self.template
+        self.groups[0].primary()
     }
     pub(crate) fn diagnostic_redaction_values(&self) -> Vec<String> {
-        match &self.template {
-            ProviderTemplate::Gemini(template) => template.diagnostic_redaction_values(),
-            ProviderTemplate::OpenAi(template) => template.diagnostic_redaction_values(),
-        }
+        self.groups.iter().flat_map(|g| g.redaction_values()).collect()
     }
 }

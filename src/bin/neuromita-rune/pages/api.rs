@@ -261,14 +261,14 @@ fn connection(s: &State, layer: &mut Vec<El>) -> El {
         .child(field(s,Field::Model,"api-model",s.t(tr::api_model()),s.t(tr::api_model_placeholder()),provider.filter(|p| !p.models_url.is_empty()).map(|p| link(s,s.t(tr::api_models_link()),p.models_url)),enabled && configured))
         .child(field(s,Field::Key,"api-key",s.t(tr::api_key()),s.t(tr::api_key_placeholder()),provider.filter(|p| !p.credentials_url.is_empty()).map(|p| link(s,s.t(tr::api_key_link()),p.credentials_url)),enabled && configured)));
     if s.api_ui.record().is_some_and(|p| p.credential_error.is_some()) && !s.api_ui.field_dirty(Field::Key) { body = body.child(sk::hint(s.t(tr::api_credential_unavailable()))); }
-    body = body.child(sk::collapsible(s,"api-reserve-keys",s.t(tr::api_reserve_keys()),Some(s.t(tr::api_reserve_note())),'\u{f084}',false,sk::hint(s.t(tr::api_reserve_keys_disabled()))))
+    body = body.child(super::super::api_resilience::reserve_section(s,enabled && configured))
         .child(sk::collapsible(s,"api-advanced",s.t(tr::api_advanced()),Some(s.t(tr::api_advanced_note())),'\u{f1de}',false,
             col().w_full().gap(10.0).child(sk::value_row(s.t(tr::api_request_format()),provider.map(|p| p.schema_label).unwrap_or("—").into()))
                 .child(row().w_full().gap(8.0).items_center()
                     .child(sk::hint(format!("{}: {}",s.t(tr::pipeline_summary()),s.api_ui.transforms.len())).grow(1.0))
                     .children(PresetsPresenter::pipeline_editable(&s.api_ui.template).then(|| sk::button_enabled("api-pipeline",s.t(tr::api_pipeline()),Some('\u{f1de}'),false,enabled).on_press(|s: &mut State| s.api_ui.open_pipeline()))))))
         .children((s.api_ui.template == "openrouter").then(|| sk::collapsible(s,"api-routing",s.t(tr::api_routing()),None,'\u{f074}',false,sk::hint(s.t(tr::api_unavailable())))))
-        .child(sk::collapsible(s,"api-fallbacks",s.t(tr::api_fallbacks()),Some(s.t(tr::api_reserve_provider_note())),'\u{f074}',false,sk::hint(s.t(tr::api_fallbacks_disabled()))));
+        .child(super::super::api_resilience::fallback_section(s,enabled && configured,layer));
     body
 }
 fn checkbox(s: &State, key: String, flag: Flag, enabled: bool) -> El {

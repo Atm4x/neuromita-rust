@@ -322,7 +322,7 @@ impl PythonPresetImport {
             stream: false,
             max_retries: 2,
         };
-        let record = PresetRecord {
+        let record = PresetRecord { resilience: Default::default(),
             name: text(preset, "name")?.into(),
             definition: PresetDefinition::Gemini(GeminiPresetDefinition {
                 endpoint: endpoint.into(),
@@ -472,7 +472,7 @@ impl PythonPresetImport {
             transforms,
         };
         super::openai::OpenAiTemplate::new(config.clone(), (!key.is_empty()).then_some(key))?;
-        let record = PresetRecord {
+        let record = PresetRecord { resilience: Default::default(),
             name: text(preset, "name")?.into(),
             definition: PresetDefinition::OpenAi(config),
         };

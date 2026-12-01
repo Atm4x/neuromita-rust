@@ -197,7 +197,7 @@ impl PresetTemplate {
         credential: super::CredentialReference,
     ) -> Result<PresetRecord, PresetCatalogError> {
         if let PresetProtocol::OpenAi(protocol) = self.protocol {
-            let record = PresetRecord {
+            let record = PresetRecord { resilience: Default::default(),
                 name,
                 definition: PresetDefinition::OpenAi(super::openai::OpenAiPresetDefinition {
                     protocol,
@@ -219,7 +219,7 @@ impl PresetTemplate {
             record.validate()?;
             return Ok(record);
         }
-        let record = PresetRecord {
+        let record = PresetRecord { resilience: Default::default(),
             name,
             definition: PresetDefinition::Gemini(GeminiPresetDefinition {
                 options: super::gemini::GeminiRequestOptions {
@@ -285,39 +285,32 @@ impl PresetDefinition {
         }
     }
 
-    fn materialize(
+    pub(super) fn materialize(
         &self,
         credentials: &dyn PresetCredentials,
-    ) -> Result<GenerationPreset, PresetCatalogError> {
-        let template = match self {
-            Self::Unconfigured => {
-                return Err(PresetCatalogError::Invalid(
-                    "preset is not configured".into(),
-                ));
-            }
-            Self::OpenAi(config) => {
-                let credential = config
-                    .credential
-                    .as_ref()
-                    .map(|reference| credentials.resolve(reference))
-                    .transpose()?;
-                ProviderTemplate::OpenAi(super::openai::OpenAiTemplate::new(
-                    config.clone(),
-                    credential.as_deref(),
-                )?)
-            }
-            Self::Gemini(config) => {
-                let credential = credentials.resolve(&config.credential)?;
-                ProviderTemplate::Gemini(config.template(&credential)?)
-            }
-        };
-        Ok(GenerationPreset::new(template))
+    ) -> Result<ProviderTemplate, PresetCatalogError> {
+        let credential = match self {
+            Self::Unconfigured => None,
+            Self::OpenAi(config) => config.credential.as_ref(),
+            Self::Gemini(config) => Some(&config.credential),
+        }.map(|reference| credentials.resolve(reference)).transpose()?;
+        self.materialize_key(credential.as_deref())
+    }
+
+    pub(super) fn materialize_key(&self, key: Option<&str>) -> Result<ProviderTemplate, PresetCatalogError> {
+        match self {
+            Self::Unconfigured => Err(PresetCatalogError::Invalid("preset is not configured".into())),
+            Self::OpenAi(config) => Ok(ProviderTemplate::OpenAi(super::openai::OpenAiTemplate::new(config.clone(), key)?)),
+            Self::Gemini(config) => Ok(ProviderTemplate::Gemini(config.template(key.ok_or_else(|| PresetCatalogError::Invalid("Gemini requires a credential".into()))?)?)),
+        }
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PresetRecord {
+    #[serde(default, skip_serializing_if = "super::PresetResilience::is_empty")]
+    pub resilience: super::PresetResilience,
     pub name: String,
     pub definition: PresetDefinition,
 }
@@ -349,6 +342,7 @@ pub struct PresetGenerationEdit {
 }
 
 pub struct PresetConnectionEdit {
+    pub resilience: Option<super::PresetResilienceEdit>,
     pub key: Option<super::SecretKey>,
     pub name: String,
     pub connection: Option<PresetGenerationEdit>,
@@ -361,6 +355,10 @@ impl PresetRecord {
                 "preset name must not be empty".into(),
             ));
         }
+        if matches!(self.definition, PresetDefinition::Unconfigured) && !self.resilience.is_empty() {
+            return Err(PresetCatalogError::Invalid("unconfigured preset cannot own failover policy".into()));
+        }
+        self.resilience.validate()?;
         self.definition.validate()
     }
 }
@@ -499,10 +497,13 @@ impl StoredPresets {
     pub(crate) fn local_credentials(&self) -> BTreeSet<&str> {
         self.entries
             .values()
-            .filter_map(|record| match &record.definition {
-                PresetDefinition::Unconfigured => None,
-                PresetDefinition::Gemini(config) => Some(&config.credential),
-                PresetDefinition::OpenAi(config) => config.credential.as_ref(),
+            .flat_map(|record| {
+                let primary = match &record.definition {
+                    PresetDefinition::Unconfigured => None,
+                    PresetDefinition::Gemini(config) => Some(&config.credential),
+                    PresetDefinition::OpenAi(config) => config.credential.as_ref(),
+                };
+                primary.into_iter().chain(&record.resilience.reserve_keys)
             })
             .filter_map(|reference| match reference {
                 super::CredentialReference::Local(name) => Some(name.as_str()),
@@ -538,6 +539,19 @@ impl StoredPresets {
         self.validate_order(false)?;
         for value in self.entries.values() {
             value.validate()?;
+        }
+        for record in self.entries.values() {
+            for fallback in &record.resilience.fallbacks {
+                let mut target = self.entries.get(&fallback.preset_id).ok_or(PresetCatalogError::NotFound(fallback.preset_id))?.definition.clone();
+                if !fallback.model.is_empty() {
+                    match &mut target {
+                        PresetDefinition::OpenAi(config) => config.model = fallback.model.clone(),
+                        PresetDefinition::Gemini(config) => config.model = fallback.model.clone(),
+                        PresetDefinition::Unconfigured => {},
+                    }
+                }
+                target.validate()?;
+            }
         }
         Ok(())
     }
@@ -611,6 +625,7 @@ pub struct PresetCatalog {
     repository: Option<Arc<dyn PresetRepository>>,
     credentials: Arc<dyn PresetCredentials>,
     changes: watch::Sender<Arc<PresetCatalogSnapshot>>,
+    rotations: std::sync::Mutex<BTreeMap<PresetId, Arc<std::sync::atomic::AtomicUsize>>>,
 }
 
 impl fmt::Debug for PresetCatalog {
@@ -641,6 +656,7 @@ impl PresetCatalog {
             repository: None,
             credentials: Arc::new(EnvironmentPresetCredentials),
             changes,
+            rotations: Default::default(),
         }
     }
 
@@ -685,6 +701,7 @@ impl PresetCatalog {
             repository: Some(repository),
             credentials,
             changes,
+            rotations: Default::default(),
         })
     }
 
@@ -699,11 +716,39 @@ impl PresetCatalog {
         if let Some(preset) = state.runtime.get(&id) {
             return Ok(Some(preset.clone()));
         }
-        let record = state.stored.entries.get(&id).cloned();
+        let Some(record) = state.stored.entries.get(&id) else { return Ok(None); };
+        let mut definitions = vec![(id, record.clone(), String::new())];
+        for fallback in &record.resilience.fallbacks {
+            if let Some(target) = state.stored.entries.get(&fallback.preset_id) {
+                definitions.push((fallback.preset_id, target.clone(), fallback.model.clone()));
+            }
+        }
+        let definitions: Vec<_> = {
+            let mut rotations = self.rotations.lock().expect("preset rotations poisoned");
+            definitions.into_iter().map(|(id, record, model)| {
+                let counter = if record.resilience.distribute { rotations.entry(id).or_default().clone() } else { Default::default() };
+                (id, record, model, counter)
+            }).collect()
+        };
         drop(state);
-        record
-            .map(|entry| entry.definition.materialize(self.credentials.as_ref()))
-            .transpose()
+        let mut seen = BTreeSet::new();
+        let mut groups = Vec::new();
+        let mut last_error = None;
+        for (id, mut record, model_override, rotation) in definitions {
+            let model = match &mut record.definition {
+                PresetDefinition::OpenAi(config) => &mut config.model,
+                PresetDefinition::Gemini(config) => &mut config.model,
+                PresetDefinition::Unconfigured => { last_error = Some(PresetCatalogError::Invalid("preset is not configured".into())); continue; }
+            };
+            if !model_override.is_empty() { *model = model_override; }
+            if !seen.insert((id, model.clone())) { continue; }
+            match super::resilience::AttemptGroup::resolve(&record.definition, &record.resilience, self.credentials.as_ref(), rotation) {
+                Ok(group) => groups.push(group),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        if groups.is_empty() { return Err(last_error.unwrap_or_else(|| PresetCatalogError::Invalid("no usable preset".into()))); }
+        Ok(Some(GenerationPreset::with_groups(groups)))
     }
 
     pub fn observe(&self) -> watch::Receiver<Arc<PresetCatalogSnapshot>> {
@@ -772,6 +817,10 @@ impl PresetCatalog {
         }
     }
 
+    pub fn resolve_editor_key(&self, reference: &super::CredentialReference) -> Option<super::SecretKey> {
+        self.credentials.resolve(reference).ok().map(super::SecretKey::new)
+    }
+
     pub fn editor_key(&self, id: PresetId) -> Result<Option<super::SecretKey>, PresetCatalogError> {
         let state = self.state.read().expect("preset catalog poisoned");
         let record = state
@@ -838,8 +887,10 @@ impl PresetCatalog {
             return Err(PresetCatalogError::NotFound(id));
         }
         next.order.retain(|item| *item != id);
+        for record in next.entries.values_mut() { record.resilience.fallbacks.retain(|fallback| fallback.preset_id != id); }
         self.persist(&next)?;
         self.publish(&mut state, next);
+        self.rotations.lock().expect("preset rotations poisoned").remove(&id);
         Ok(())
     }
 
@@ -874,6 +925,10 @@ impl PresetCatalog {
             .entries
             .get(&id)
             .ok_or(PresetCatalogError::NotFound(id))?;
+        let resilience = if edit.connection.is_none() { Default::default() } else { match edit.resilience {
+            Some(policy) => current.resilience.apply(policy, self.credentials.as_ref())?,
+            None => current.resilience.clone(),
+        } };
         let edit_name = edit.name;
         let definition = match edit.connection {
             None => PresetDefinition::Unconfigured,
@@ -930,7 +985,7 @@ impl PresetCatalog {
                             options,
                             transforms: edit.transforms.unwrap_or(transforms),
                         });
-                    let record = PresetRecord {
+                    let record = PresetRecord { resilience,
                         name: edit_name,
                         definition,
                     };
@@ -976,7 +1031,7 @@ impl PresetCatalog {
                 })
             }
         };
-        let record = PresetRecord {
+        let record = PresetRecord { resilience,
             name: edit_name,
             definition,
         };
@@ -999,6 +1054,7 @@ impl PresetCatalog {
     }
 
     fn persist(&self, value: &StoredPresets) -> Result<(), PresetCatalogError> {
+        value.validate()?;
         if let Some(repo) = &self.repository {
             repo.save(value)?;
         }
@@ -1024,7 +1080,7 @@ mod tests {
     }
 
     fn example(model: &str) -> PresetRecord {
-        PresetRecord {
+        PresetRecord { resilience: Default::default(),
             name: model.into(),
             definition: PresetDefinition::Gemini(GeminiPresetDefinition {
                 options: Default::default(),
@@ -1066,7 +1122,7 @@ mod tests {
         catalog
             .update_connection(
                 id,
-                PresetConnectionEdit {
+                PresetConnectionEdit { resilience: None,
                     key: Some(super::super::SecretKey::new("replacement-fixture-key")),
                     name: "edited".into(),
                     connection: Some(PresetGenerationEdit {
@@ -1130,7 +1186,7 @@ mod tests {
         catalog
             .update_connection(
                 id,
-                PresetConnectionEdit {
+                PresetConnectionEdit { resilience: None,
                     key: None,
                     name: "renamed".into(),
                     connection: Some(PresetGenerationEdit {

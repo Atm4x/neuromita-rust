@@ -1339,7 +1339,7 @@ impl PresenterProbe {
                     .update_connection_checked(
                         PresetId(preset_id),
                         expected_revision,
-                        PresetConnectionEdit {
+                        PresetConnectionEdit { resilience: None,
                             name,
                             connection,
                             key: api_key.map(SecretKey::new),

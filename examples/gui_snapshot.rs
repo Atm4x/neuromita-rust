@@ -126,7 +126,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         } else {
             "QA preset"
         };
-        let record = neuromita::generation::PresetRecord {
+        let record = neuromita::generation::PresetRecord { resilience: Default::default(),
             name: name.into(),
             definition: if unconfigured {
                 neuromita::generation::PresetDefinition::Unconfigured

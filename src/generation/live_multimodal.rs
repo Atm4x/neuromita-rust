@@ -1143,6 +1143,134 @@ mod live_http_tests {
         }
     }
 
+    fn failover_context() -> CharacterContext {
+        let mut store = TimelineStore::new();
+        let branch = BranchId::new();
+        store.create_session(SessionId::new(),branch).unwrap();
+        let mut draft = EventDraft::new(EventKind::PlayerMessage);
+        draft.actor = Some("player".into());
+        draft.observers.insert(CharacterId::Crazy);
+        draft.payload.insert("content".into(),json!([{"type":"text","text":"hello"}]));
+        let target = draft.id;
+        store.append(branch,0,"failover-fixture",json!({}),vec![draft]).unwrap();
+        let view = TimelineMessageQueries::capture(&store,branch,CharacterId::Crazy,None).unwrap();
+        let mut context = context(view,branch,target);
+        context.current_input = "hello".into();
+        context
+    }
+
+    async fn read_failover_request(listener: &TcpListener) -> (BufReader<tokio::net::TcpStream>, String, Value) {
+        let (stream,_) = tokio::time::timeout(Duration::from_secs(8),listener.accept()).await.unwrap().unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut headers = String::new();
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).await.unwrap(),0);
+            if line == "\r\n" { break; }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") { length=value.trim().parse::<usize>().unwrap(); }
+            headers.push_str(&line);
+        }
+        let mut data = vec![0;length];
+        reader.read_exact(&mut data).await.unwrap();
+        (reader,headers,serde_json::from_slice(&data).unwrap())
+    }
+
+    async fn failover_reply(reader: &mut BufReader<tokio::net::TcpStream>, status: &str, content_type: &str, body: &str) {
+        reader.get_mut().write_all(format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+    }
+
+    fn failover_record(endpoint: &str, model: &str, key: crate::generation::CredentialReference, stream: bool, retries: u8) -> crate::generation::PresetRecord {
+        use crate::generation::{PresetRecord, PresetDefinition};
+        let protocol = OpenAiProtocol::Compatible;
+        let mut options = protocol.options(); options.stream = stream; options.max_retries = retries;
+        PresetRecord { resilience: Default::default(), name: model.into(), definition: PresetDefinition::OpenAi(OpenAiPresetDefinition { protocol, endpoint: endpoint.into(), model: model.into(), credential: Some(key), temperature: 0.5, max_output_tokens: 128, timeout_ms: 3000, options, transforms: Vec::new() }) }
+    }
+
+    #[tokio::test]
+    async fn reserve_key_rotation_and_fallback_are_admitted_from_durable_catalog() {
+        use crate::generation::{ApplicationPresetCredentials, JsonPresetRepository, PresetCatalog, PresetCredentials, SecretKey, PresetDefinition, PresetConnectionEdit, PresetGenerationEdit, PresetProtocol, PresetResilienceEdit, ReserveKeyEdit, FallbackPreset};
+        let root = std::env::temp_dir().join(format!("resilience-{}",Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1/chat/completions",listener.local_addr().unwrap());
+        let repo = Arc::new(JsonPresetRepository::new(root.join("presets.json")));
+        let credentials = Arc::new(ApplicationPresetCredentials::new(root.join("keys.json")));
+        let main_key = credentials.store(&SecretKey::new("fixture-main-key")).unwrap();
+        let backup_key = credentials.store(&SecretKey::new("fixture-backup-key")).unwrap();
+        let catalog = PresetCatalog::open(Default::default(),repo.clone(),credentials.clone()).unwrap();
+        let main = catalog.create(failover_record(&endpoint,"primary-model",main_key.clone(),false,1)).unwrap();
+        let fallback = catalog.create(failover_record(&endpoint,"backup-model",backup_key,false,0)).unwrap();
+        let mut backup = catalog.list().into_iter().find(|(id,_)| *id==fallback).unwrap().1;
+        backup.resilience.fallbacks = vec![FallbackPreset { preset_id: main, model: String::new() }];
+        catalog.update(fallback,backup).unwrap();
+        let revision = catalog.observe().borrow().revision;
+        let edit = || PresetConnectionEdit { key: None, name: "primary".into(), resilience: Some(PresetResilienceEdit { reserve_keys: vec![ReserveKeyEdit::Replace(SecretKey::new("fixture-reserve-key"))], distribute: true, fallbacks: vec![FallbackPreset { preset_id: fallback, model: "alternate-model".into() }] }), connection: Some(PresetGenerationEdit { transforms: None, advanced: None, protocol: PresetProtocol::OpenAi(OpenAiProtocol::Compatible), send_temperature: true, send_max_output_tokens: true, stream: false, max_retries: 1, endpoint: endpoint.clone(), model: "primary-model".into(), credential: Some(main_key.clone()), temperature: 0.5, max_output_tokens: 128, timeout_ms: 3000 }) };
+        assert!(catalog.update_connection_checked(main,Some(revision+1),edit()).is_err());
+        catalog.update_connection_checked(main,Some(revision),edit()).unwrap();
+        let disk = std::fs::read_to_string(root.join("presets.json")).unwrap();
+        assert!(!disk.contains("fixture-main-key") && !disk.contains("fixture-reserve-key") && !disk.contains("fixture-backup-key"));
+        drop(catalog);
+        let catalog = PresetCatalog::open(Default::default(),repo,credentials).unwrap();
+        let admitted = catalog.get(main).unwrap().unwrap();
+        assert_eq!(admitted.diagnostic_redaction_values(),vec!["fixture-main-key","fixture-reserve-key","fixture-backup-key"]);
+        assert!(!format!("{admitted:?}").contains("fixture-reserve-key"));
+        let server = tokio::spawn(async move {
+            let expected = [("fixture-main-key","primary-model","429 Too Many Requests"),("fixture-reserve-key","primary-model","503 Service Unavailable"),("fixture-backup-key","alternate-model","200 OK"),("fixture-reserve-key","primary-model","200 OK")];
+            for (key,model,status) in expected {
+                let (mut stream,headers,payload) = read_failover_request(&listener).await;
+                assert!(headers.to_ascii_lowercase().contains(&format!("authorization: bearer {key}")));
+                assert_eq!(payload["model"],model);
+                let answer = json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{\"segments\":[{\"text\":\"ack\"}]}"}}]}).to_string();
+                failover_reply(&mut stream,status,"application/json",if status=="200 OK" { &answer } else { "{}" }).await;
+            }
+        });
+        let generator = ResponseGenerator::new([Arc::new(OpenAiProvider::new().unwrap()) as Arc<dyn crate::generation::GenerationProvider>]).unwrap();
+        let mut observation = Observe::default();
+        let response = generator.generate_observed(GenerationRequest::new(failover_context(),admitted,None),&mut observation).await.unwrap();
+        assert_eq!(response.text().as_ref(),"ack");
+        assert_eq!(observation.0.iter().map(|r| r.model.as_ref()).collect::<Vec<_>>(),["primary-model","primary-model","alternate-model"]);
+        let response = generator.generate(GenerationRequest::new(failover_context(),catalog.get(main).unwrap().unwrap(),None)).await.unwrap();
+        assert_eq!(response.text().as_ref(),"ack");
+        server.await.unwrap();
+        let main_record = catalog.list().into_iter().find(|(id,_)|*id==main).unwrap().1;
+        assert!(matches!(main_record.definition,PresetDefinition::OpenAi(_)));
+        catalog.delete(fallback).unwrap();
+        assert!(catalog.list().iter().find(|(id,_)|*id==main).unwrap().1.resilience.fallbacks.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn reserve_failover_never_replays_started_stream_even_before_text() {
+        use crate::generation::{ApplicationPresetCredentials, JsonPresetRepository, PresetCatalog, PresetCredentials, SecretKey, FallbackPreset};
+        let root = std::env::temp_dir().join(format!("resilience-stream-{}",Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1/chat/completions",listener.local_addr().unwrap());
+        let repo = Arc::new(JsonPresetRepository::new(root.join("presets.json")));
+        let credentials = Arc::new(ApplicationPresetCredentials::new(root.join("keys.json")));
+        let key = credentials.store(&SecretKey::new("fixture-stream-key")).unwrap();
+        let catalog = PresetCatalog::open(Default::default(),repo,credentials.clone()).unwrap();
+        let fallback = catalog.create(failover_record(&endpoint,"backup-model",key.clone(),false,0)).unwrap();
+        let mut record = failover_record(&endpoint,"stream-model",key,true,1);
+        record.resilience.reserve_keys.push(credentials.store(&SecretKey::new("fixture-reserve-key")).unwrap());
+        record.resilience.fallbacks.push(FallbackPreset { preset_id: fallback, model: String::new() });
+        let id = catalog.create(record).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream,_,_) = read_failover_request(&listener).await;
+            failover_reply(&mut stream,"200 OK","text/event-stream",": keepalive\n\n").await;
+            drop(stream);
+            assert!(tokio::time::timeout(Duration::from_millis(450),listener.accept()).await.is_err(),"started stream was replayed");
+        });
+        let generator = ResponseGenerator::new([Arc::new(OpenAiProvider::new().unwrap()) as Arc<dyn crate::generation::GenerationProvider>]).unwrap();
+        let mut observation = Observe::default();
+        let result = generator.generate_observed(GenerationRequest::new(failover_context(),catalog.get(id).unwrap().unwrap(),None),&mut observation).await;
+        assert!(result.is_err());
+        assert_eq!(observation.0.len(),1);
+        server.await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test]
     async fn live_provider_payloads_contain_image_once_and_observer_never_sees_binary() {
         for provider_name in ["gemini", "chat", "responses"] {

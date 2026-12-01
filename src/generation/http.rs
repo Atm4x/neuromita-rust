@@ -270,6 +270,7 @@ pub(crate) async fn send_sse(
             ));
             break;
         }
+        if status.is_success() && raw.is_empty() && !chunk.is_empty() { observer.stream_body_started(); }
         raw.extend_from_slice(&chunk);
         if !status.is_success() {
             continue;
