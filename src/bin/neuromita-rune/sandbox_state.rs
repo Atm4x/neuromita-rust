@@ -86,6 +86,7 @@ pub(super) struct SandboxUi {
     pub messages: super::sandbox_messages::MessageUi,
     pub message_timezone: Option<chrono_tz::Tz>,
     pub character_menu: bool,
+    pub roster_edit: Option<Vec<neuromita::character::CharacterId>>,
     pub change: Option<ChangeFlow>,
     pub diagnostics: Option<String>,
     pub diagnostics_pending: bool,
@@ -112,6 +113,7 @@ impl Default for SandboxUi {
             messages: Default::default(),
             message_timezone: iana_time_zone::get_timezone().ok().and_then(|zone|zone.parse().ok()),
             character_menu: false,
+            roster_edit:None,
             change: None,
             diagnostics: None,
             diagnostics_pending: false,
@@ -160,6 +162,7 @@ impl SandboxUi {
     pub fn selection_changed(&mut self) {
         self.inspector_open = false;
         self.character_menu = false;
+        self.roster_edit=None;
         self.chat_at_bottom = true;
         self.history = HistoryWindow::default();
         self.messages = Default::default();
@@ -265,8 +268,12 @@ impl State {
             && matches!(self.connection, Connection::Connected(_))
     }
 
+    pub fn group_mode(&self)->bool { self.conversation.as_ref().is_some_and(|snapshot|snapshot.group.is_some()) }
+    pub fn chat_roster(&self)->Option<neuromita::presentation::ChatRoster> {
+        self.conversation.as_ref().map(|snapshot|snapshot.group.as_ref().map_or_else(||neuromita::presentation::ChatRoster::single(snapshot.character),|group|group.roster))
+    }
     pub fn sandbox_change(&mut self, kind: ChangeKind) {
-        if !self.sandbox_live() || !self.sandbox_ui.media_idle() || self.sandbox_ui.file.is_some() || self.conversation.is_none() {
+        if self.group_mode() || !self.sandbox_live() || !self.sandbox_ui.media_idle() || self.sandbox_ui.file.is_some() || self.conversation.is_none() {
             return;
         }
         let origin = self.origin().expect("live sandbox");
@@ -309,7 +316,7 @@ impl State {
     }
 
     pub fn sandbox_message_edit(&mut self, id: EventId) {
-        if !self.sandbox_live() || !self.sandbox_ui.media_idle() || self.sandbox_ui.file.is_some() { return; }
+        if self.group_mode() || !self.sandbox_live() || !self.sandbox_ui.media_idle() || self.sandbox_ui.file.is_some() { return; }
         let Some(snapshot) = &self.conversation else { return; };
         let Some(message) = snapshot.messages.iter().find(|message| message.event_id == id && message.role == MessageRole::User && message.speaker.as_deref() == Some("player") && message.fields.get("content").is_some_and(serde_json::Value::is_string)) else { return; };
         self.sandbox_ui.messages.edit = Some(super::sandbox_messages::MessageEdit {
@@ -335,7 +342,7 @@ impl State {
     }
 
     fn sandbox_message_change(&mut self, kind: ChangeKind, fence: TimelineFence, operation: ConversationChange) -> bool {
-        if !self.sandbox_live() || !self.sandbox_ui.media_idle() || self.sandbox_ui.file.is_some() { return false; }
+        if self.group_mode() || !self.sandbox_live() || !self.sandbox_ui.media_idle() || self.sandbox_ui.file.is_some() { return false; }
         let Some(snapshot) = &self.conversation else { return false; };
         if snapshot.at != fence.at || snapshot.selection != fence.selection {
             self.error = Some("Conversation changed; review the message again".into());
@@ -400,7 +407,7 @@ impl State {
     }
 
     pub fn stage_file(&mut self, origin: ChatOrigin, path: PathBuf) {
-        if self.page != Page::Sandbox
+        if self.group_mode() || self.page != Page::Sandbox
             || self.origin() != Some(origin)
             || !self.sandbox_live()
             || !self.sandbox_ui.media_idle()
@@ -432,7 +439,7 @@ impl State {
     }
 
     pub fn capture_action(&mut self, action: Action) {
-        if !self.sandbox_live() || self.sandbox_ui.message_pending() || self.sandbox_ui.change.is_some() {
+        if self.group_mode() || !self.sandbox_live() || self.sandbox_ui.message_pending() || self.sandbox_ui.change.is_some() {
             return;
         }
         let origin = self.origin().expect("live sandbox");

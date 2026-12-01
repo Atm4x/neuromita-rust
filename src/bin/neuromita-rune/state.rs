@@ -994,7 +994,15 @@ mod api_acceptance {
     }
 
     #[test]
-    fn sandbox_live_streaming_uses_native_provider_and_timeline() {
+    fn sandbox_live_streaming_uses_native_provider_and_timeline() { run_stream_scenario(false,false); }
+
+    #[test]
+    fn sandbox_failed_turn_is_superseded_and_cancelled_turn_can_retry() { run_stream_scenario(true,false); }
+
+    #[test]
+    fn sandbox_group_dialogue_shares_one_input_and_preserves_private_history(){run_stream_scenario(false,true);}
+
+    fn run_stream_scenario(fail_first: bool, group:bool) {
         let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
         use super::super::api_state::Field;
         use neuromita::{request::{ProcessingStage,RequestOutcome,RequestState},timeline::domain::MessageRole};
@@ -1006,16 +1014,27 @@ mod api_acceptance {
         listener.set_nonblocking(true).unwrap();
         let (advance,gate)=mpsc::channel::<()>();
         let server=std::thread::spawn(move||{
-            let deadline=Instant::now()+Duration::from_secs(60);
+            for step in 0..if fail_first {3}else if group{2}else{1} {
+            let deadline=Instant::now()+Duration::from_secs(180);
             let mut socket=loop {match listener.accept(){Ok((socket,_))=>break socket,Err(e) if e.kind()==std::io::ErrorKind::WouldBlock&&Instant::now()<deadline=>std::thread::sleep(Duration::from_millis(10)),Err(e)=>panic!("stream fixture accept: {e}")}};
             socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
             let request={let mut reader=BufReader::new(&mut socket);let mut len=0;loop{let mut line=String::new();assert!(reader.read_line(&mut line).unwrap()>0);if line=="\r\n"{break;}if let Some(value)=line.to_ascii_lowercase().strip_prefix("content-length:"){len=value.trim().parse::<usize>().unwrap();}}let mut bytes=vec![0;len];reader.read_exact(&mut bytes).unwrap();serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()};
             assert_eq!(request["model"],"stream-fixture");assert_eq!(request["stream"],true);
+            if fail_first && step==0 {
+                gate.recv_timeout(Duration::from_secs(180)).unwrap();
+                socket.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                socket.flush().unwrap();continue;
+            }
+            if fail_first && step==1 {
+                socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").unwrap();socket.flush().unwrap();
+                gate.recv_timeout(Duration::from_secs(180)).unwrap();continue;
+            }
             let chunks=[r#"{"segments":[{"text":"Привет!"#, " Я рада тебя видеть.", r#" Расскажи, как прошёл твой день?"}]}"#];
             let frames:Vec<_>=chunks.into_iter().map(|text|format!("data: {}\r\n\r\n",serde_json::json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":null}]}))).chain(std::iter::once(format!("data: {}\r\n\r\ndata: [DONE]\r\n\r\n",serde_json::json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})))).collect();
             let len:usize=frames.iter().map(String::len).sum();
             write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n").unwrap();socket.flush().unwrap();
             for frame in frames{gate.recv_timeout(Duration::from_secs(180)).unwrap();socket.write_all(frame.as_bytes()).unwrap();socket.flush().unwrap();}
+            }
         });
         let (mut rt,rx)=open(&profile);
         wait_for(&mut rt,&rx,|s|s.selection.is_some()&&s.conversation.is_some());
@@ -1023,19 +1042,41 @@ mod api_acceptance {
         let preset=rt.state.api_ui.selected.unwrap();let who=rt.state.selection.unwrap().character;
         rt.update_if(|s,_|{s.api_ui.choose_template("ollama");s.api_ui.field_mut(Field::Endpoint).replace_text(&address);s.api_ui.field_mut(Field::Model).replace_text("stream-fixture");s.api_ui.model_changed();s.api_ui.field_mut(Field::Timeout).replace_text("240000");s.api_ui.field_mut(Field::Retries).replace_text("0");s.api_ui.stream=true;s.api_save();true});
         wait_for(&mut rt,&rx,|s|!s.api_ui.busy());assert!(rt.state.api_ui.record().is_some_and(|r|r.configured&&r.stream),"{:?}",rt.state.api_ui.error);
-        rt.update_if(|s,_|{s.dispatch(Command::ActivePreset(preset));s.dispatch(Command::AssignAllPresets(who,neuromita::settings::PresetSelection::Specific(preset)));s.dispatch(Command::VoiceInLauncher(false));true});
+        rt.update_if(|s,_|{s.dispatch(Command::ActivePreset(preset));s.dispatch(Command::AssignAllPresets(who,neuromita::settings::PresetSelection::Specific(preset)));if group{s.dispatch(Command::AssignAllPresets(neuromita::character::CharacterId::Kind,neuromita::settings::PresetSelection::Specific(preset)));}s.dispatch(Command::VoiceInLauncher(false));true});
         wait_for(&mut rt,&rx,|s|s.conversation.as_ref().is_some_and(|v|v.model.as_ref().is_ok_and(|m|m=="stream-fixture"))&&s.settings.as_ref().is_some_and(|v|!v.values.voice.in_launcher));
         rt.update_if(|s,_|{s.navigate(Page::Sandbox);true});rt.set_viewport((1120.0,680.0),1.0);rt.frame(0.016);rt.settle_all();rt.frame(0.016);
-        let mut video=std::env::var_os("NEUROMITA_TEST_STREAM_RGBA").map(|path|{
+        let mut video=std::env::var_os(if group{"NEUROMITA_TEST_GROUP_RGBA"}else if fail_first {"NEUROMITA_TEST_ERROR_RGBA"} else {"NEUROMITA_TEST_STREAM_RGBA"}).map(|path|{
             use rune::render::{Gpu,Renderer,Offscreen,OFFSCREEN_FORMAT};
             let gpu=Gpu::headless();let renderer=Renderer::new(&gpu.device,OFFSCREEN_FORMAT);let target=Offscreen::new(&gpu.device,1120,680);
             (gpu,renderer,target,BufWriter::new(std::fs::File::create(path).unwrap()))
         });
         type Video = (rune::render::Gpu,rune::render::Renderer,rune::render::Offscreen,BufWriter<std::fs::File>);
+        let frame_index=std::cell::Cell::new(0usize);
         let frame=|rt:&mut Runtime<State>,video:&mut Option<Video>|{
             rt.frame(1.0/20.0);
+            if let (Some((outer,_)),Some((inner,_)))=(rt.presented("sandbox-streamed-text"),rt.presented("sandbox-streamed-label")) {
+                assert!(inner[0]>=outer[0]-1.0 && inner[1]>=outer[1]-1.0 && inner[0]+inner[2]<=outer[0]+outer[2]+1.0 && inner[1]+inner[3]<=outer[1]+outer[3]+1.0,"stream text escaped its bubble: {inner:?}, {outer:?}");
+            }
+            let index=frame_index.get();frame_index.set(index+1);
+            if group && index%4!=0 {return;}
             if let Some((gpu,renderer,target,out))=video {renderer.render_runtime_to_offscreen(&gpu.device,&gpu.queue,target,rt);out.write_all(&target.read(&gpu.device)).unwrap();}
         };
+        let private=if group {
+            let event=neuromita::api::ChatApi::publish_message(who,neuromita::request::UserInput::new("Личный диалог".into()).unwrap()).unwrap();
+            rt.update_if(|s,_|{s.dispatch(Command::Refresh);true});
+            wait_for(&mut rt,&rx,|s|s.conversation.as_ref().is_some_and(|v|v.messages.iter().any(|m|m.event_id==event)));
+            for _ in 0..8{frame(&mut rt,&mut video);}
+            tap(&mut rt,"sandbox-character-trigger");for _ in 0..12{frame(&mut rt,&mut video);}
+            tap(&mut rt,"sandbox-group-toggle");for _ in 0..8{frame(&mut rt,&mut video);}
+            tap(&mut rt,"sandbox-character-Kind");for _ in 0..8{frame(&mut rt,&mut video);}
+            assert_eq!(rt.state.sandbox_ui.roster_edit.as_ref().unwrap().len(),2);
+            tap(&mut rt,"sandbox-character-Cappie");for _ in 0..8{frame(&mut rt,&mut video);}
+            assert_eq!(rt.state.sandbox_ui.roster_edit.as_ref().unwrap().len(),3);
+            tap(&mut rt,"sandbox-character-Cappie");tap(&mut rt,"sandbox-group-apply");
+            wait_for(&mut rt,&rx,|s|s.conversation.as_ref().and_then(|v|v.group.as_ref()).is_some_and(|g|g.roster.len()==2));
+            assert!(rt.state.conversation.as_ref().unwrap().messages.is_empty());
+            Some(event)
+        }else{None};
         // Use the ordinary text input and send button; request updates come from the loopback SSE provider.
         for _ in 0..10 {frame(&mut rt,&mut video);}
         let (x,y)=rt.find("chat-input").unwrap();rt.pointer_down(x,y);rt.pointer_up(x,y);
@@ -1055,21 +1096,66 @@ mod api_acceptance {
             }
         };
         let latest=|s:&State|->Option<Arc<neuromita::request::RequestSnapshot>>{s.conversation.as_ref()?.requests.requests.last().map(|r|r.snapshot.clone())};
-        pump(&mut rt,&mut video,&|s|latest(s).is_some_and(|r|matches!(r.state,RequestState::Processing(ProcessingStage::GeneratingText))));
+        pump(&mut rt,&mut video,&|s|latest(s).is_some_and(|r|matches!(r.state,RequestState::Processing(ProcessingStage::GeneratingText))&&(!group||s.conversation.as_ref().and_then(|v|v.group.as_ref()).and_then(|g|g.turn.as_ref()).is_some_and(|t|t.request==Some(r.metadata.id)))));
         assert!(rt.presented("chat-progress").is_some());assert!(rt.presented("sandbox-streamed-text").is_none());
         for _ in 0..24 {frame(&mut rt,&mut video);}
+        if fail_first {
+            let first=latest(&rt.state).unwrap().metadata.id;
+            advance.send(()).unwrap();
+            pump(&mut rt,&mut video,&|s|latest(s).is_some_and(|r|matches!(r.state,RequestState::Finished(RequestOutcome::TextGenerationFailed(_)))));
+            assert!(rt.presented("sandbox-request-error").is_some());
+            assert!(rt.presented("sandbox-streamed-text").is_none());
+            assert_eq!(rt.state.conversation.as_ref().unwrap().messages.len(),1);
+            for _ in 0..28 {frame(&mut rt,&mut video);}
+            let (x,y)=rt.find("chat-input").unwrap();rt.pointer_down(x,y);rt.pointer_up(x,y);
+            rt.paste("Ничего страшного, попробуем ещё раз.".to_owned());
+            for _ in 0..12 {frame(&mut rt,&mut video);}
+            let (x,y)=rt.find("chat-send").unwrap();rt.pointer_down(x,y);rt.pointer_up(x,y);
+            pump(&mut rt,&mut video,&|s|latest(s).is_some_and(|r|r.metadata.id!=first&&matches!(r.state,RequestState::Processing(ProcessingStage::GeneratingText))));
+            let second=latest(&rt.state).unwrap().metadata.id;
+            for _ in 0..20 {frame(&mut rt,&mut video);}
+            assert!(rt.presented("sandbox-request-error").is_none());
+            assert_eq!(rt.state.conversation.as_ref().unwrap().messages.len(),2);
+            let (x,y)=rt.find("chat-send").unwrap();rt.pointer_down(x,y);rt.pointer_up(x,y);
+            pump(&mut rt,&mut video,&|s|latest(s).is_some_and(|r|matches!(r.state,RequestState::Cancelled)));
+            advance.send(()).unwrap();
+            assert!(rt.presented("sandbox-request-stopped").is_some());
+            assert!(rt.presented("chat-retry").is_some());
+            for _ in 0..24 {frame(&mut rt,&mut video);}
+            let (x,y)=rt.find("chat-retry").unwrap();rt.pointer_down(x,y);rt.pointer_up(x,y);
+            pump(&mut rt,&mut video,&|s|latest(s).is_some_and(|r|r.metadata.id!=second&&matches!(r.state,RequestState::Processing(ProcessingStage::GeneratingText))));
+            for _ in 0..20 {frame(&mut rt,&mut video);}
+            assert!(rt.presented("sandbox-request-stopped").is_none());
+            assert_eq!(rt.state.conversation.as_ref().unwrap().messages.len(),2);
+        }
+        let rounds=if group{2}else{1};
+        for round in 0..rounds {
+        let current=latest(&rt.state).unwrap().metadata.id;
         for text in ["Привет!","рада тебя видеть","прошёл твой день"] {
             advance.send(()).unwrap();pump(&mut rt,&mut video,&|s|latest(s).is_some_and(|r|r.streamed_text.as_deref().is_some_and(|v|v.contains(text))));
             assert!(rt.presented("sandbox-streamed-text").is_some());
             for _ in 0..12{frame(&mut rt,&mut video);}
         }
         advance.send(()).unwrap();
-        pump(&mut rt,&mut video,&|s|latest(s).is_some_and(|r|matches!(r.state,RequestState::Finished(RequestOutcome::Success(_))))&&s.conversation.as_ref().is_some_and(|v|v.messages.iter().any(|m|m.role==MessageRole::Assistant&&m.content.contains("прошёл твой день"))));
+        pump(&mut rt,&mut video,&|s|s.conversation.as_ref().is_some_and(|v|v.messages.iter().any(|m|m.role==MessageRole::Assistant&&m.request_id==Some(current)&&m.content.contains("прошёл твой день"))));
+        if group && round+1<rounds {
+            pump(&mut rt,&mut video,&|s|latest(s).is_some_and(|r|r.metadata.id!=current&&matches!(r.state,RequestState::Processing(ProcessingStage::GeneratingText)))&&s.conversation.as_ref().and_then(|v|v.group.as_ref()).and_then(|g|g.turn.as_ref()).is_some_and(|t|t.request.is_some_and(|id|id!=current)));
+            for _ in 0..18{frame(&mut rt,&mut video);}
+        }
+        }
+        pump(&mut rt,&mut video,&|s|latest(s).is_some_and(|r|matches!(r.state,RequestState::Finished(RequestOutcome::Success(_))))&&(!group||s.conversation.as_ref().and_then(|v|v.group.as_ref()).and_then(|g|g.turn.as_ref()).is_some_and(|t|matches!(t.phase,neuromita::presentation::GroupPhase::Completed))));
         for _ in 0..30 {frame(&mut rt,&mut video);}
         assert!(rt.presented("chat-progress").is_none());
         assert!(rt.presented("sandbox-streamed-text").is_none());
         let messages=&rt.state.conversation.as_ref().unwrap().messages;
-        assert_eq!(messages.iter().filter(|m|m.role==MessageRole::Assistant).count(),1);
+        assert_eq!(messages.iter().filter(|m|m.role==MessageRole::Assistant).count(),if group{2}else{1});
+        assert_eq!(messages.iter().filter(|m|m.role==MessageRole::User).count(),if fail_first{2}else{1});
+        if group {
+            let roster=rt.state.chat_roster().unwrap();
+            assert!(messages.iter().all(|m|roster.matches_message(m)));
+            assert_eq!(messages.iter().filter_map(|m|m.speaker.as_deref().and_then(neuromita::character::CharacterId::parse)).collect::<std::collections::BTreeSet<_>>().len(),2);
+            assert!(messages.iter().all(|m|Some(m.event_id)!=private));
+        }
         assert!(rt.state.draft.text.is_empty());
         if let Some((_,_,_,out))=&mut video{out.flush().unwrap();}
         server.join().unwrap();

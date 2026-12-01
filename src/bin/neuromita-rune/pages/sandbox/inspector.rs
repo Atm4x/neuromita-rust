@@ -78,24 +78,66 @@ fn action(key: &str, title: String, icon: Option<char>, enabled: bool, callback:
     sk::button_enabled(key,title,icon,false,enabled).w_full().h(30.0).justify_start().fill(c(TRANSPARENT)).border(1.0,c(TRANSPARENT)).on_press(move |s: &mut State| if enabled { callback(s) })
 }
 
+pub(super) fn roster_name(s:&State)->String {
+    if let Some(roster)=s.chat_roster().filter(|r|r.is_group()) {
+        let count=roster.len();
+        if s.locale.as_str()=="ru" {format!("{count} {}",if count<=4{"Миты"}else{"Мит"})} else {format!("{count} Mitas")}
+    } else {s.selection.map(|v|s.t(character_definition(v.character).name)).unwrap_or_else(||"—".into())}
+}
+
+pub(super) fn roster_avatars(s:&State,size:f32)->El {
+    let members:Vec<_>=s.chat_roster().map(|r|r.members().collect()).unwrap_or_else(||s.selection.map(|v|v.character).into_iter().collect());
+    let shown=members.len().min(3);
+    let shift=size*0.62;
+    let mut group=el().size(if shown==0{size}else{size+shift*(shown-1) as f32},size);
+    for (i,id) in members.into_iter().take(shown).enumerate().rev(){
+        group=group.child(el().size(size,size).pin(Some(i as f32*shift),Some(0.0),None,None).radius(size/2.0).fill(c(PANEL)).border(1.0,c(BORDER)).center().children(s.assets.portrait(id,size-2.0)));
+    }
+    group
+}
+
 pub(super) fn character_choice(s: &State, layer: &mut Vec<El>) -> El {
-    let selected = s.selection.map(|v| v.character);
-    let enabled = s.sandbox_live() && s.sandbox_ui.media_idle() && s.sandbox_ui.file.is_none();
-    let caption = selected.map(|id| s.t(character_definition(id).name)).unwrap_or_else(|| "—".into());
-    let trigger = row().key("sandbox-character-trigger").role("button").label(&caption).focusable(enabled).disabled(!enabled)
+    let selected=s.selection.map(|v|v.character);
+    let enabled=s.sandbox_live() && s.conversation.is_some() && s.sandbox_ui.media_idle() && s.sandbox_ui.file.is_none();
+    let caption=roster_name(s);
+    let trigger=row().key("sandbox-character-trigger").role("button").label(&caption).focusable(enabled).disabled(!enabled)
         .w_full().min_w(0.0).h(32.0).radius(8.0).px(8.0).gap(6.0).items_center()
         .fill(c(SETTINGS_FIELD)).border(1.0,c(SETTINGS_FIELD_BORDER)).hover_fill(c(SETTINGS_BUTTON_HOVER))
-        .children(selected.and_then(|id| s.assets.portrait(id,22.0)))
+        .child(roster_avatars(s,22.0))
         .child(label(caption,12.0,550.0,TEXT).grow(1.0).min_w(0.0).truncate())
         .child(sk::glyph('\u{f078}',10.0,MUTED))
-        .on_press(|s: &mut State| if s.sandbox_live() && s.sandbox_ui.media_idle() {s.sandbox_ui.character_menu = !s.sandbox_ui.character_menu;});
-    let mut menu = Menu::new("sandbox-character-menu").trigger(trigger).min_width(210.0).open(s.sandbox_ui.character_menu)
-        .on_close(|s: &mut State| s.sandbox_ui.character_menu = false);
+        .on_press(|s:&mut State|if s.sandbox_live()&&s.sandbox_ui.media_idle()&&s.conversation.is_some(){
+            s.sandbox_ui.character_menu=!s.sandbox_ui.character_menu;
+            s.sandbox_ui.roster_edit=s.chat_roster().filter(|r|r.is_group()).map(|r|r.members().collect());
+        });
+    let editing=s.sandbox_ui.roster_edit.as_ref();
+    let mut menu=Menu::new("sandbox-character-menu").trigger(trigger).min_width(230.0).open(s.sandbox_ui.character_menu)
+        .on_close(|s:&mut State|{s.sandbox_ui.character_menu=false;s.sandbox_ui.roster_edit=None;});
     for id in CharacterId::ALL {
-        menu = menu.item(MenuItem::new(s.t(character_definition(id).name)).key(format!("sandbox-character-{}", id.as_str())).checked(selected == Some(id)).on_select(move |s: &mut State| {
-            s.sandbox_ui.character_menu = false;
-            if s.sandbox_live() && s.sandbox_ui.media_idle() && s.sandbox_ui.file.is_none() {
-                if let Some(origin) = s.origin().filter(|o| o.character != id) { s.dispatch(Command::Select(origin,id)); }
+        let checked=editing.map_or(selected==Some(id),|members|members.contains(&id));
+        let mut item=MenuItem::new(s.t(character_definition(id).name)).key(format!("sandbox-character-{}",id.as_str())).checked(checked);
+        if let Some(portrait)=s.assets.portrait(id,26.0){item=item.lead(portrait);}
+        menu=menu.item(item.on_select(move|s:&mut State|{
+            if !s.sandbox_live()||!s.sandbox_ui.media_idle()||s.sandbox_ui.file.is_some(){return;}
+            if let Some(members)=s.sandbox_ui.roster_edit.as_mut(){
+                if members.contains(&id){members.retain(|member|*member!=id);}else{members.push(id);}
+            }else{
+                s.sandbox_ui.character_menu=false;
+                if let Some(origin)=s.origin(){s.dispatch(Command::Select(origin,id));}
+            }
+        }));
+    }
+    menu=menu.separator().item(MenuItem::new(local(s,"Групповой диалог","Group dialogue")).key("sandbox-group-toggle").checked(editing.is_some()).on_select(|s:&mut State|{
+        if s.sandbox_ui.roster_edit.is_some(){s.sandbox_ui.roster_edit=None;}
+        else{s.sandbox_ui.roster_edit=Some(s.chat_roster().map(|r|r.members().collect()).unwrap_or_default());}
+    }));
+    if let Some(members)=editing {
+        let roster=neuromita::presentation::ChatRoster::new(members.iter().copied()).ok().filter(|r|r.is_group());
+        let count=members.len();
+        let title=if count>=2{format!("{} ({count})",local(s,"Применить","Apply"))}else{local(s,"Выберите минимум двух","Select at least two")};
+        menu=menu.item(MenuItem::new(title).key("sandbox-group-apply").disabled(roster.is_none()).on_select(move|s:&mut State|{
+            if let (Some(roster),Some(origin))=(roster,s.origin()){
+                if s.dispatch(Command::SelectRoster(origin,roster)){s.sandbox_ui.character_menu=false;s.sandbox_ui.roster_edit=None;}
             }
         }));
     }
@@ -108,6 +150,7 @@ fn prompt_name(s: &State) -> String {
 }
 
 pub(super) fn model_name(s: &State) -> String {
+    if s.group_mode(){return local(s,"По настройкам персонажей","Per-character settings");}
     s.conversation.as_ref().map(|snapshot| match &snapshot.model {
         Ok(model) => match &snapshot.preset_name {Some(name) => format!("{name} · {model}"), None => model.clone()},
         Err(_) => local(s,"Не настроена","Not configured"),
@@ -180,14 +223,14 @@ fn session(s: &State, _layer: &mut Vec<El>) -> El {
         .child(strip(local(s,"Статус","Status"),'\u{f83e}',"sandbox-session-status",status(s)))
         .child(divider())
         .child(strip(local(s,"Захват","Capture"),'\u{f030}',"sandbox-session-capture",col().w_full().gap(8.0)
-            .child(status_row(s,"sandbox-status-capture",local(s,"Захват экрана / камеры","Screen / camera"), if available {local(s,"Ручной захват доступен","Manual capture available")}else if capture.is_none(){local(s,"Ожидание службы захвата","Waiting for capture service")}else{local(s,"Источник недоступен","Source unavailable")},if available{SUCCESS}else{SUBTLE},SettingsArea::Images,Some(sk::switch_control("sandbox-session-media",local(s,"Панель ручного захвата","Manual capture panel"),s.sandbox_ui.capture_open,s.sandbox_live(),|s|{s.sandbox_ui.capture_open=!s.sandbox_ui.capture_open;close(s);}))))))
+            .child(status_row(s,"sandbox-status-capture",local(s,"Захват экрана / камеры","Screen / camera"), if available {local(s,"Ручной захват доступен","Manual capture available")}else if capture.is_none(){local(s,"Ожидание службы захвата","Waiting for capture service")}else{local(s,"Источник недоступен","Source unavailable")},if available{SUCCESS}else{SUBTLE},SettingsArea::Images,Some(sk::switch_control("sandbox-session-media",local(s,"Панель ручного захвата","Manual capture panel"),s.sandbox_ui.capture_open,s.sandbox_live()&&!s.group_mode(),|s|{s.sandbox_ui.capture_open=!s.sandbox_ui.capture_open;close(s);}))))))
 }
 
 fn actions(s: &State) -> El {
     let live=s.sandbox_live();
-    let can_change=live && s.conversation.is_some() && s.sandbox_ui.media_idle() && s.sandbox_ui.file.is_none();
+    let can_change=live && !s.group_mode() && s.conversation.is_some() && s.sandbox_ui.media_idle() && s.sandbox_ui.file.is_none();
     col().w_full().gap(6.0)
-        .child(action("sandbox-history",local(s,"История диалога","Conversation history"),Some('\u{f1c0}'),live,|s|s.sandbox_open_character_settings(true)))
+        .child(action("sandbox-history",local(s,"История диалога","Conversation history"),Some('\u{f1c0}'),live && !s.group_mode(),|s|s.sandbox_open_character_settings(true)))
         .child(action("sandbox-refresh",local(s,"Обновить диалог","Refresh conversation"),Some('\u{f021}'),live,|s|{if s.dispatch(Command::Refresh){close(s);}}))
         .child(action("sandbox-last-request",local(s,"Последний запрос","Last request"),Some('\u{f188}'),live,State::sandbox_diagnostics))
         .child(action("sandbox-header-guide",s.t(super::super::super::strings::ref_sandbox_header_guide()),Some('\u{f05a}'),live && !s.guide_pending,|s|{close(s);s.guide_change(neuromita::onboarding::GuideChange::MarkIncomplete);}))

@@ -20,7 +20,7 @@ use crate::{
     request::{RequestHandle, RequestId, RequestOutcome, RequestSource, RequestState},
 };
 
-use super::{ChatPresenter, ChatSelection, ChatSelectionPresenter, SettingsPresenter};
+use super::{ChatPresenter, ChatRoster, ChatScope, ChatSelection, ChatSelectionPresenter, SettingsPresenter, group_dialogue::GroupDialogue};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpeechDraftSnapshot {
@@ -31,7 +31,7 @@ pub struct SpeechDraftSnapshot {
 
 #[derive(Default)]
 struct DraftState {
-    per_character: HashMap<CharacterId, String>,
+    per_roster: HashMap<ChatRoster, String>,
     revision: u64,
 }
 
@@ -44,6 +44,7 @@ pub struct SpeechChatPresenter {
     settings: Arc<SettingsPresenter>,
     stop: CancellationToken,
     playback: mpsc::Sender<(ChatSelection, RequestHandle)>,
+    group: GroupDialogue,
 }
 
 impl SpeechChatPresenter {
@@ -75,6 +76,7 @@ impl SpeechChatPresenter {
             settings,
             stop: stop.clone(),
             playback,
+            group:GroupDialogue::new(),
         };
         let mut incoming = transcripts.subscribe();
         let mut selected = selection.observe();
@@ -110,11 +112,13 @@ impl SpeechChatPresenter {
     }
 
     fn publish_locked(&self, state: &DraftState, selection: ChatSelection) {
+        let scope=self.selection.scope();
+        if scope.selection!=selection {return;}
         self.updates.send_replace(SpeechDraftSnapshot {
             selection,
             draft: state
-                .per_character
-                .get(&selection.character)
+                .per_roster
+                .get(&scope.roster)
                 .cloned()
                 .unwrap_or_default(),
             revision: state.revision,
@@ -134,10 +138,10 @@ impl SpeechChatPresenter {
             .run_fenced(expected, || {
                 let mut state = self.state.lock().expect("speech draft mutex poisoned");
                 if state
-                    .per_character
-                    .get(&expected.character)
+                    .per_roster
+                    .get(&self.selection.scope().roster)
                     .is_some_and(|old| old == &draft)
-                    || (draft.is_empty() && !state.per_character.contains_key(&expected.character))
+                    || (draft.is_empty() && !state.per_roster.contains_key(&self.selection.scope().roster))
                 {
                     self.publish_locked(&state, expected);
                     return Ok(self.snapshot());
@@ -147,9 +151,9 @@ impl SpeechChatPresenter {
                     .checked_add(1)
                     .ok_or("speech draft revision exhausted")?;
                 if draft.is_empty() {
-                    state.per_character.remove(&expected.character);
+                    state.per_roster.remove(&self.selection.scope().roster);
                 } else {
-                    state.per_character.insert(expected.character, draft);
+                    state.per_roster.insert(self.selection.scope().roster, draft);
                 }
                 self.publish_locked(&state, expected);
                 Ok(self.snapshot())
@@ -164,13 +168,14 @@ impl SpeechChatPresenter {
     ) -> Result<RequestHandle, String> {
         self.selection
             .run_fenced(expected, || {
+                if self.selection.scope().roster.is_group(){return Err("Use the group dialogue submission contract".into());}
                 let handle = self
                     .chat
                     .reply(expected.character, text.clone())
                     .map_err(|error| error.to_string())?;
                 let mut state = self.state.lock().expect("speech draft mutex poisoned");
-                if state.per_character.get(&expected.character) == Some(&text) {
-                    state.per_character.remove(&expected.character);
+                if state.per_roster.get(&self.selection.scope().roster) == Some(&text) {
+                    state.per_roster.remove(&self.selection.scope().roster);
                     state.revision = state.revision.saturating_add(1);
                     self.publish_locked(&state, expected);
                 }
@@ -179,6 +184,19 @@ impl SpeechChatPresenter {
             })
             .await
     }
+
+    pub fn group_snapshot(&self)->Option<super::GroupTurn>{self.group.snapshot()}
+    pub fn observe_group(&self)->watch::Receiver<Option<super::GroupTurn>>{self.group.observe()}
+    pub async fn send_group(&self,expected:ChatSelection,conversation:&super::ConversationPresenter,text:String)->Result<crate::identity::EventId,String>{
+        self.selection.run_fenced(expected,||{
+            let event=self.group.start(self.selection.scope(),text.clone(),self.chat.clone(),conversation.clone(),self.selection.clone(),self.stop.clone(),self.playback.clone())?;
+            let mut state=self.state.lock().expect("speech draft mutex poisoned");
+            let roster=self.selection.scope().roster;
+            if state.per_roster.get(&roster)==Some(&text){state.per_roster.remove(&roster);state.revision=state.revision.saturating_add(1);self.publish_locked(&state,expected);}
+            Ok(event)
+        }).await
+    }
+    pub async fn cancel_group(&self,expected:ChatSelection)->Result<(),String>{self.selection.run_fenced(expected,||self.group.cancel(expected)).await}
 
     pub async fn attach_file(
         &self,
@@ -215,14 +233,15 @@ impl SpeechChatPresenter {
     ) -> Result<crate::identity::EventId, String> {
         self.selection
             .run_fenced(expected, || {
+                if self.selection.scope().roster.is_group(){return Err("Attachments are not yet available in group dialogue".into());}
                 let event = commit()?;
                 let mut state = self.state.lock().expect("speech draft mutex poisoned");
                 if state
-                    .per_character
-                    .get(&expected.character)
+                    .per_roster
+                    .get(&self.selection.scope().roster)
                     .is_some_and(|draft| draft == text)
                 {
-                    state.per_character.remove(&expected.character);
+                    state.per_roster.remove(&self.selection.scope().roster);
                     state.revision = state.revision.saturating_add(1);
                     self.publish_locked(&state, expected);
                 }
@@ -263,10 +282,11 @@ impl SpeechChatPresenter {
         let outcome = self
             .selection
             .run_fenced(expected, || {
+                if self.selection.scope().roster.is_group(){return Err("Speech input is not yet available in group dialogue".into());}
                 let mut state = self.state.lock().expect("speech draft mutex poisoned");
                 let previous = state
-                    .per_character
-                    .get(&expected.character)
+                    .per_roster
+                    .get(&self.selection.scope().roster)
                     .map(String::as_str)
                     .unwrap_or("");
                 let combined = compose(previous, text, preferences.merge_chat);
@@ -278,8 +298,8 @@ impl SpeechChatPresenter {
                     .checked_add(1)
                     .ok_or("speech draft revision exhausted")?;
                 state
-                    .per_character
-                    .insert(expected.character, combined.clone());
+                    .per_roster
+                    .insert(self.selection.scope().roster, combined.clone());
                 self.publish_locked(&state, expected);
                 Ok((combined, state.revision))
             })
@@ -308,8 +328,8 @@ impl SpeechChatPresenter {
             .selection
             .run_fenced(expected, || {
                 let mut state = self.state.lock().expect("speech draft mutex poisoned");
-                if state.revision != revision
-                    || state.per_character.get(&expected.character) != Some(&text)
+                if self.selection.scope().roster.is_group() || state.revision != revision
+                    || state.per_roster.get(&self.selection.scope().roster) != Some(&text)
                     || self.chat.snapshot().requests.iter().rev().any(|row| {
                         row.metadata.character_id == expected.character
                             && !row.snapshot.state.is_terminal()
@@ -320,7 +340,7 @@ impl SpeechChatPresenter {
                 match self.chat.reply(expected.character, text) {
                     Ok(handle) => {
                         self.play_admitted_reply(expected, &handle);
-                        state.per_character.remove(&expected.character);
+                        state.per_roster.remove(&self.selection.scope().roster);
                         state.revision = state.revision.saturating_add(1);
                         self.publish_locked(&state, expected);
                     }
@@ -337,7 +357,7 @@ impl SpeechChatPresenter {
 
 async fn run_chat_playback(
     mut jobs: mpsc::Receiver<(ChatSelection, RequestHandle)>,
-    mut selected: watch::Receiver<ChatSelection>,
+    mut selected: watch::Receiver<ChatScope>,
     settings: Arc<SettingsPresenter>,
     stop: CancellationToken,
     playback: impl AudioPlayback,
@@ -377,12 +397,12 @@ async fn run_chat_playback(
 }
 
 async fn while_selected(
-    selected: &mut watch::Receiver<ChatSelection>,
+    selected: &mut watch::Receiver<ChatScope>,
     expected: ChatSelection,
     stop: &CancellationToken,
     action: impl std::future::Future<Output = ()>,
 ) -> bool {
-    if *selected.borrow_and_update() != expected || stop.is_cancelled() {
+    if selected.borrow_and_update().selection != expected || stop.is_cancelled() {
         return false;
     }
     tokio::select! {
@@ -507,15 +527,12 @@ mod tests {
             character: CharacterId::Crazy,
             revision: 0,
         };
-        let (send, mut selected) = watch::channel(initial);
+        let (send, mut selected) = watch::channel(ChatScope{selection:initial,roster:ChatRoster::single(initial.character)});
         let stop = CancellationToken::new();
         let action = while_selected(&mut selected, initial, &stop, std::future::pending());
         let change = async {
             tokio::task::yield_now().await;
-            send.send_replace(ChatSelection {
-                revision: 1,
-                ..initial
-            });
+            send.send_replace(ChatScope{selection:ChatSelection {revision:1,..initial},roster:ChatRoster::single(initial.character)});
         };
         let (completed, ()) = tokio::join!(action, change);
         assert!(!completed);
@@ -526,7 +543,7 @@ mod tests {
             .await
         );
         stop.cancel();
-        let current = *selected.borrow();
+        let current = selected.borrow().selection;
         assert!(
             !while_selected(&mut selected, current, &stop, async {
                 panic!("shutdown playback must not start");

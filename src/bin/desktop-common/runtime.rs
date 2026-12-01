@@ -234,6 +234,10 @@ pub enum Command {
     SetMemoryDedupEnabled(bool),
     SetMemoryDedupThreshold(u16),
     Select(ChatOrigin, CharacterId),
+    #[cfg(feature = "rune-ui")]
+    SelectRoster(ChatOrigin, neuromita::presentation::ChatRoster),
+    #[cfg(feature = "rune-ui")]
+    CancelGroup(ChatOrigin),
     Send(ChatOrigin, String),
     DraftChanged(ChatOrigin, String),
     #[cfg(feature = "rune-ui")]
@@ -866,11 +870,13 @@ async fn observe(
         phase: i32::from(telegram_status.phase),
         status: format!("Telegram: {}", telegram_status.status),
     });
-    let current = administration.selection.snapshot();
+    let mut scope = administration.selection.scope();
+    let current = scope.selection;
     let mut character = current.character;
     let mut chess_character = character;
     let mut selection_revision = current.revision;
     let mut selected = administration.selection.observe();
+    let mut group_turns = administration.speech_chat.observe_group();
     publish(Update::Selection(current));
     let mut debug_character = CharacterId::Crazy;
     let mut requests = presenter.observe_requests();
@@ -966,7 +972,7 @@ async fn observe(
                 Err(error) => publish(Update::AdminError(error.to_string())),
             }
             publish(character_debug_snapshot(administration, debug_character).await);
-            match presenter.snapshot(character).await {
+            match presenter.snapshot_scope(scope,administration.speech_chat.group_snapshot()).await {
                 Ok(snapshot) => publish(Update::Snapshot(
                     ChatOrigin {
                         character,
@@ -1009,7 +1015,8 @@ async fn observe(
             },
             changed = selected.changed() => {
                 changed.map_err(|_| "Chat selection observer closed")?;
-                let value = *selected.borrow_and_update();
+                scope = *selected.borrow_and_update();
+                let value = scope.selection;
                 character = value.character;
                 selection_revision = value.revision;
                 pending = None;
@@ -1021,6 +1028,10 @@ async fn observe(
                 publish(Update::Confirmation(ChatOrigin {
                     character, selection_revision,
                 }, None));
+            },
+            changed = group_turns.changed() => {
+                changed.map_err(|_| "Group dialogue observation closed")?;
+                group_turns.borrow_and_update();
             },
             completed = media.next() => {
                 media.complete(completed);
@@ -1506,6 +1517,7 @@ async fn observe(
                     });
                 },
                 Some(Command::Preview(origin, operation)) => {
+                    if administration.selection.scope().roster.is_group(){publish(Update::Confirmation(origin,None));publish(Update::ConversationError(origin,"Group history mutation is not yet available".into()));continue;}
                     if chat_fence::accepts(
                         origin.character.index() as i32,
                         origin.selection_revision,
@@ -1527,6 +1539,7 @@ async fn observe(
                 },
                 #[cfg(feature = "rune-ui")]
                 Some(Command::PreviewAt(origin, fence, operation)) => {
+                    if administration.selection.scope().roster.is_group(){publish(Update::Confirmation(origin,None));publish(Update::ConversationError(origin,"Group history mutation is not yet available".into()));continue;}
                     let expected = ChatSelection { character: origin.character, revision: origin.selection_revision };
                     if administration.selection.snapshot() == expected {
                         pending = None;
@@ -1601,6 +1614,16 @@ async fn observe(
                         publish(Update::AdminError(error));
                     }
                 },
+                #[cfg(feature = "rune-ui")]
+                Some(Command::SelectRoster(origin, roster)) => {
+                    let expected=ChatSelection{character:origin.character,revision:origin.selection_revision};
+                    if let Err(error)=administration.selection.select_roster(expected,roster).await{publish(Update::ChatError(origin,error));}
+                },
+                #[cfg(feature = "rune-ui")]
+                Some(Command::CancelGroup(origin)) => {
+                    let expected=ChatSelection{character:origin.character,revision:origin.selection_revision};
+                    if let Err(error)=administration.speech_chat.cancel_group(expected).await{publish(Update::ChatError(origin,error));}
+                },
                 Some(Command::Refresh) => {},
                 Some(Command::LoadOlder(origin, ticket, at, expected, offset)) => {
                     if !chat_fence::accepts(
@@ -1642,11 +1665,12 @@ async fn observe(
                     ) {
                         publish(Update::ChatError(origin, "Chat selection changed before send".into()));
                     } else {
-                        match administration.speech_chat.send(ChatSelection {
-                            character: origin.character,
-                            revision: origin.selection_revision,
-                        }, text.clone()).await {
-                            Ok(_) => publish(Update::Sent(origin, text)),
+                        let expected=ChatSelection{character:origin.character,revision:origin.selection_revision};
+                        let result=if administration.selection.scope().roster.is_group(){
+                            administration.speech_chat.send_group(expected,&administration.conversation,text.clone()).await.map(|_|())
+                        }else{administration.speech_chat.send(expected,text.clone()).await.map(|_|())};
+                        match result {
+                            Ok(()) => publish(Update::Sent(origin, text)),
                             Err(error) => publish(Update::ChatError(origin, error)),
                         }
                     }
@@ -1716,6 +1740,7 @@ async fn observe(
                     }
                 },
                 Some(Command::Retry(origin, id)) => {
+                    if administration.selection.scope().roster.is_group(){publish(Update::ChatError(origin,"Group retry is not yet available; send a new turn".into()));continue;}
                     if !chat_fence::accepts(
                         origin.character.index() as i32,
                         origin.selection_revision,
@@ -1771,7 +1796,7 @@ async fn observe(
             result = requests.changed() => {
                 result.map_err(|_| "Request observation closed")?;
                 let origin = ChatOrigin { character, selection_revision };
-                match presenter.snapshot(character).await {
+                match presenter.snapshot_scope(scope,administration.speech_chat.group_snapshot()).await {
                     Ok(snapshot) => publish(Update::Snapshot(origin, Box::new(snapshot))),
                     Err(error) => publish(Update::ChatError(origin, error.to_string())),
                 }

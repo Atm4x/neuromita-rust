@@ -134,7 +134,13 @@ pub struct ConversationHistoryPage {
     pub messages: Vec<ProjectedMessage>,
 }
 
+pub struct GroupConversation {
+    pub roster: super::ChatRoster,
+    pub turn: Option<super::GroupTurn>,
+}
+
 pub struct ConversationSnapshot {
+    pub group: Option<GroupConversation>,
     pub character: CharacterId,
     pub at: ContextAnchor,
     pub selection: TimelineSelection,
@@ -459,6 +465,31 @@ impl ConversationPresenter {
             .publish_conversation_message(fence.selection, message)
             .map_err(|e| e.to_string())?;
         Ok(fact.draft.id)
+    }
+
+    pub(crate) fn publish_group_input(&self, roster:super::ChatRoster,text:String)->Result<(crate::identity::EventId,TimelineFence),String> {
+        use crate::{request::UserInput,timeline::conversation::{ConversationMessage,ConversationSpeaker}};
+        let input=UserInput::new(text).map_err(|e|e.to_string())?;
+        let mut message=ConversationMessage::new(input.event_id().0.to_string(),ConversationSpeaker::Player,serde_json::json!(input.text().as_ref()),roster.members());
+        message.id=input.event_id();
+        message.audience=roster.audience(ConversationSpeaker::Player);
+        let mut timeline=self.timeline.lock().map_err(|_|"Timeline mutex poisoned")?;
+        let selection=timeline.selection();
+        let fact=timeline.publish_conversation_message(selection,message).map_err(|e|e.to_string())?;
+        Ok((fact.draft.id,TimelineFence{at:timeline.anchor(),selection}))
+    }
+
+    pub async fn snapshot_scope(&self,scope:super::ChatScope,turn:Option<super::GroupTurn>)->Result<ConversationSnapshot,ConversationError> {
+        let mut snapshot=self.snapshot(scope.selection.character).await?;
+        if scope.roster.is_group() {
+            snapshot.messages.retain(|message|scope.roster.matches_message(message));
+            for message in &mut snapshot.messages {
+                if message.kind==crate::timeline::domain::EventKind::CharacterMessage {message.role=MessageRole::Assistant;}
+            }
+            snapshot.accepted_replies.retain(|id,_|snapshot.messages.iter().any(|message|message.event_id==*id));
+            snapshot.group=Some(GroupConversation{roster:scope.roster,turn:turn.filter(|turn|turn.scope==scope && turn.timeline==snapshot.selection && snapshot.messages.iter().rev().find(|m|m.role==MessageRole::User).is_some_and(|m|m.event_id==turn.input))});
+        }
+        Ok(snapshot)
     }
 
     pub fn characters(&self) -> &'static [CharacterId] {
@@ -788,6 +819,7 @@ impl ConversationPresenter {
             .map(|record| record.name.clone());
         let messages = view.view.messages();
         Ok(ConversationSnapshot {
+            group:None,
             character,
             at,
             selection,

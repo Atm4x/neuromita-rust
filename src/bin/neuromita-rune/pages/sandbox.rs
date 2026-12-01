@@ -39,9 +39,9 @@ fn header_bar(s: &State, layer: &mut Vec<El>) -> El {
 
 fn file_button(s: &State) -> El {
     let title=local(s,"Выберите файл","Choose file");
-    icon_button("sandbox-file-picker",local(s,"Прикрепить файл","Attach file"),'\u{f0c6}',32.0,s.sandbox_live() && s.sandbox_ui.media_idle(),s.sandbox_ui.file.is_some())
+    icon_button("sandbox-file-picker",local(s,"Прикрепить файл","Attach file"),'\u{f0c6}',32.0,s.sandbox_live() && !s.group_mode() && s.sandbox_ui.media_idle(),s.sandbox_ui.file.is_some())
         .on_press_tx(move |s: &mut State, tx| {
-            if !s.sandbox_live() || !s.sandbox_ui.media_idle() {return;}
+            if !s.sandbox_live() || s.group_mode() || !s.sandbox_ui.media_idle() {return;}
             let Some(origin)=s.origin() else{return;};
             tx.open_file(FileDialogOptions{title:title.clone(),..Default::default()}, move |s: &mut State,result,_| {
                 if s.origin()!=Some(origin) || s.page!=Page::Sandbox{return;}
@@ -54,7 +54,7 @@ fn composer(s: &State) -> El {
     let live=s.sandbox_live();
     let mic=&s.asr_ui.session.phase;
     let mic_active=*mic==SpeechSessionPhase::Listening;
-    let mic_enabled=live && !matches!(mic,SpeechSessionPhase::Starting|SpeechSessionPhase::Stopping)
+    let mic_enabled=live && !s.group_mode() && !matches!(mic,SpeechSessionPhase::Starting|SpeechSessionPhase::Stopping)
         && (mic_active || s.settings.as_ref().is_some_and(|v|v.values.speech.asr.enabled));
     let input=text_input(&s.draft,TextStyle::new(14.0,450.0))
         .key("chat-input").label(local(s,"Сообщение","Message")).w_full().min_w(0.0).min_h(36.0).padding(5.0).color(c(TEXT))
@@ -67,7 +67,7 @@ fn composer(s: &State) -> El {
         });
     let controls = row().w_full().min_h(36.0).items_center().gap(4.0)
         .child(file_button(s))
-        .child(icon_button("sandbox-toggle-capture",local(s,"Экран / камера","Screen / camera"),'\u{f030}',32.0,live,s.sandbox_ui.capture_open)
+        .child(icon_button("sandbox-toggle-capture",local(s,"Экран / камера","Screen / camera"),'\u{f030}',32.0,live && !s.group_mode(),s.sandbox_ui.capture_open)
             .on_press(|s: &mut State|s.sandbox_ui.capture_open=!s.sandbox_ui.capture_open))
         .child(icon_button("sandbox-microphone",local(s,if mic_active{"Остановить голосовой ввод"}else{"Начать голосовой ввод"},if mic_active{"Stop voice input"}else{"Start voice input"}),'\u{f130}',32.0,mic_enabled,mic_active)
             .on_press(|s: &mut State| {
@@ -133,10 +133,9 @@ pub fn view(s: &State) -> El {
 
 fn empty_conversation(s: &State, centered: bool) -> El {
     let selected = s.selection.map(|selection| selection.character);
-    let name = selected.map(|id| s.t(character_definition(id).name)).unwrap_or_else(||local(s,"Мита","Mita"));
-    let portrait = el().size(82.0,82.0).radius(41.0).fill(c(ACCENT_SOFT)).border(1.0,c(ACCENT_BORDER)).center()
-        .children(selected.and_then(|id|s.assets.portrait(id,72.0)));
-    let voice_enabled = s.settings.as_ref().is_some_and(|v|v.values.speech.asr.enabled);
+    let name = inspector::roster_name(s);
+    let portrait = if s.group_mode(){inspector::roster_avatars(s,68.0)}else{el().size(82.0,82.0).radius(41.0).fill(c(ACCENT_SOFT)).border(1.0,c(ACCENT_BORDER)).center().children(selected.and_then(|id|s.assets.portrait(id,72.0)))};
+    let voice_enabled = !s.group_mode() && s.settings.as_ref().is_some_and(|v|v.values.speech.asr.enabled);
     let layout = col().key("sandbox-empty-state").w_full().grow(1.0).min_h(0.0).items_center().gap(9.0).padding(8.0);
     let layout = if centered { layout.justify_end().pb(14.0) } else { layout.justify_center() };
     layout
@@ -147,7 +146,7 @@ fn empty_conversation(s: &State, centered: bool) -> El {
 }
 
 fn is_empty_conversation(s: &State) -> bool {
-    s.conversation.as_ref().is_some_and(|snapshot| snapshot.messages.is_empty() && request_progress::visible(snapshot).is_none())
+    s.conversation.as_ref().is_some_and(|snapshot| snapshot.messages.is_empty() && request_progress::visible(snapshot).is_none() && snapshot.group.as_ref().and_then(|g|g.turn.as_ref()).is_none_or(|t|!t.busy()))
 }
 
 fn chat_history(s: &State, layer: &mut Vec<El>, empty: bool, centered: bool) -> El {
@@ -206,6 +205,7 @@ fn local(s: &State, ru: &str, en: &str) -> String {
 }
 
 fn media_controls(s: &State) -> Option<El> {
+    if s.group_mode(){return None;}
     let ui=&s.sandbox_ui;
     if ui.file.is_none() && !ui.capture_open && !ui.capture_busy() && !ui.has_preview() { return None; }
     let idle=ui.media_idle();

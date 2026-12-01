@@ -100,6 +100,11 @@ impl ChatPresenter {
         let request = ReplyRequest::new(character, event, RequestSource::Presenter);
         Ok(self.api.send(request)?)
     }
+    pub(crate) fn reply_in_group(&self, character:CharacterId, event:EventId, roster:super::ChatRoster, fence:TimelineFence)->Result<RequestHandle,PresenterError> {
+        Ok(self.api.send(ReplyRequest::new(character,event,RequestSource::Presenter)
+            .with_audience(roster.audience(crate::timeline::conversation::ConversationSpeaker::Character(character)))
+            .with_admission_fence(fence))?)
+    }
     pub fn react(
         &self,
         character: CharacterId,
