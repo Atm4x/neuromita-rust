@@ -467,6 +467,7 @@ impl State {
     pub fn navigate(&mut self, page: Page) {
         if self.page == Page::Sandbox && page != Page::Sandbox {
             self.sandbox_ui.character_menu = false;
+            self.sandbox_ui.inspector_open = false;
             self.sandbox_ui.messages.menu = None;
             self.sandbox_ui.messages.edit = None;
             self.sandbox_ui.messages.image = None;
@@ -1229,20 +1230,36 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         for (w,h) in [(1440.0,900.0),(1120.0,680.0)] {
             rt.set_viewport((w,h),1.0);rt.frame(0.016);rt.settle_all();rt.frame(0.016);
             let chat=rt.presented("sandbox-chat-host").unwrap().0;
+            assert!(rt.presented("sandbox-inspector").is_none());
+            assert!(rt.presented("sandbox-empty-state").is_some());
+            let composer=rt.presented("chat-composer").unwrap().0;
+            assert!(composer[1]+composer[3] < h-60.0,"empty composer should sit near the greeting: {composer:?}");
+            tap(&mut rt,"sandbox-inspector-toggle");
             let inspector=rt.presented("sandbox-inspector").unwrap().0;
-            assert!((inspector[2]-420.0).abs()<1.0,"inspector width: {inspector:?}");
-            assert!(chat[0]+chat[2]<=inspector[0]+1.0,"workspace overlap: {chat:?}, {inspector:?}");
-            for key in ["sandbox-header-home","chat-input","sandbox-file-picker","sandbox-toggle-capture","sandbox-microphone","chat-send","sandbox-character-trigger"] {
+            let trigger=rt.presented("sandbox-inspector-toggle").unwrap().0;
+            assert!((inspector[2]-320.0).abs()<1.0,"inspector width: {inspector:?}");
+            assert!(inspector[0]>=0.0 && inspector[1]>=0.0 && inspector[0]+inspector[2]<=trigger[0]+1.0 && inspector[1]+inspector[3]<=h+1.0,"popup placement: {inspector:?}, {trigger:?}");
+            assert_eq!(rt.presented("sandbox-chat-host").unwrap().0,chat,"popup resized conversation");
+            tap(&mut rt,"sandbox-inspector-close");
+            assert!(!rt.state.sandbox_ui.inspector_open);
+            tap(&mut rt,"sandbox-inspector-toggle");
+            rt.key(rune::KeyEvent { key:rune::Key::Escape, mods:Default::default() });
+            rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+            assert!(!rt.state.sandbox_ui.inspector_open,"Escape must dismiss context popup");
+            tap(&mut rt,"sandbox-inspector-toggle");
+            rt.pointer_down(chat[0]+4.0,chat[1]+4.0);rt.pointer_up(chat[0]+4.0,chat[1]+4.0);
+            rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+            assert!(!rt.state.sandbox_ui.inspector_open,"outside click must dismiss context popup");
+            for key in ["nav-home","chat-input","sandbox-file-picker","sandbox-toggle-capture","sandbox-microphone","chat-send","sandbox-character-trigger"] {
                 let (r,_)=rt.presented(key).unwrap_or_else(||panic!("missing {key}"));
                 assert!(r[2]>0.0 && r[3]>0.0 && r[0]>=0.0 && r[1]>=0.0 && r[0]+r[2]<=w+1.0 && r[1]+r[3]<=h+1.0,"{key} clipped: {r:?}");
             }
         }
-        tap(&mut rt,"sandbox-inspector-collapse");
-        assert!((rt.presented("sandbox-inspector-rail").unwrap().0[2]-60.0).abs()<1.0);
-        screenshots.capture(&mut rt,"sandbox-collapsed");
-        tap(&mut rt,"sandbox-rail-state");
+        tap(&mut rt,"sandbox-inspector-toggle");
+        screenshots.capture(&mut rt,"sandbox-context-session");
+        tap(&mut rt,"sandbox-inspector-state");
         assert_eq!(rt.state.sandbox_ui.inspector,InspectorTab::State);
-        assert!(!rt.state.sandbox_ui.inspector_collapsed);
+        assert!(rt.state.sandbox_ui.inspector_open);
         assert!(rt.find("sandbox-character-state").is_some());
         screenshots.capture(&mut rt,"sandbox-state");
         tap(&mut rt,"sandbox-inspector-debug");
@@ -1251,6 +1268,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         wait_for(&mut rt,&rx,|s|s.sandbox_ui.diagnostics.is_some());
         screenshots.capture(&mut rt,"sandbox-debug");
         tap(&mut rt,"sandbox-inspector-session");
+        tap(&mut rt,"sandbox-inspector-close");
         tap(&mut rt,"sandbox-character-trigger");
         tap(&mut rt,"sandbox-character-Kind");
         wait_for(&mut rt,&rx,|s|s.selection.is_some_and(|v|v.character==CharacterId::Kind) && s.conversation.as_ref().is_some_and(|v|v.character==CharacterId::Kind));
@@ -1283,6 +1301,9 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         assert!(rt.state.draft.text.is_empty());
         let asset_key = format!("sandbox-attachment-{}-1",message.event_id.0);
         assert!(rt.find(&asset_key).is_some(), "committed attachment missing from history");
+        assert!(rt.presented("sandbox-empty-state").is_none());
+        let composer=rt.presented("chat-composer").unwrap().0;
+        assert!(composer[1]+composer[3] > 860.0,"nonempty composer should be near the bottom: {composer:?}");
         screenshots.capture(&mut rt,"sandbox-session");
         check_history_navigation(&mut rt);
         tap(&mut rt,"sandbox-clear");
@@ -1294,7 +1315,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         wait_for(&mut rt,&rx,|s|s.sandbox_ui.change.is_some_and(|v|matches!(v.phase,ChangePhase::Confirm(_))));
         tap(&mut rt,"sandbox-change-confirm");
         wait_for(&mut rt,&rx,|s|s.sandbox_ui.change.is_none() && s.conversation.as_ref().is_some_and(|v|v.messages.is_empty()));
-        tap(&mut rt,"sandbox-header-home");
+        tap(&mut rt,"nav-home");
         assert_eq!(rt.state.page,Page::Home);
     }
 

@@ -74,7 +74,7 @@ pub(super) struct ChangeFlow {
 
 pub(super) struct SandboxUi {
     pub inspector: InspectorTab,
-    pub inspector_collapsed: bool,
+    pub inspector_open: bool,
     pub chat_at_bottom: bool,
     pub history: HistoryWindow,
     pub messages: super::sandbox_messages::MessageUi,
@@ -99,7 +99,7 @@ impl Default for SandboxUi {
     fn default() -> Self {
         Self {
             inspector: InspectorTab::Session,
-            inspector_collapsed: false,
+            inspector_open: false,
             chat_at_bottom: true,
             history: HistoryWindow::default(),
             messages: Default::default(),
@@ -149,6 +149,7 @@ impl SandboxUi {
     }
 
     pub fn selection_changed(&mut self) {
+        self.inspector_open = false;
         self.character_menu = false;
         self.chat_at_bottom = true;
         self.history = HistoryWindow::default();
@@ -261,6 +262,7 @@ impl State {
         let origin = self.origin().expect("live sandbox");
         let Some(operation) = kind.command() else { return; };
         if self.dispatch(Command::Preview(origin, operation)) {
+            self.sandbox_ui.inspector_open = false;
             self.sandbox_ui.change = Some(ChangeFlow { origin, kind, phase: ChangePhase::Preview });
         }
     }
@@ -331,6 +333,7 @@ impl State {
         }
         let origin = self.origin().expect("live sandbox");
         if self.dispatch(Command::PreviewAt(origin, fence, operation)) {
+            self.sandbox_ui.inspector_open = false;
             self.sandbox_ui.change = Some(ChangeFlow { origin, kind, phase: ChangePhase::Preview });
             true
         } else { false }
@@ -351,7 +354,7 @@ impl State {
         let origin = self.origin().expect("live sandbox");
         if self.dispatch(Command::Diagnostics(origin)) {
             self.sandbox_ui.inspector = InspectorTab::Debug;
-            self.sandbox_ui.inspector_collapsed = false;
+            self.sandbox_ui.inspector_open = true;
             self.sandbox_ui.diagnostics = None;
             self.sandbox_ui.diagnostics_pending = true;
         }

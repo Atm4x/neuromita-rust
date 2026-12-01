@@ -1,8 +1,8 @@
 use super::{local, icon_button};
-use crate::desktop::{sandbox_state::{ChangeKind, InspectorTab}, settings_kit as sk, settings_state::Tab, state::{Page, State}, theme::*};
+use crate::desktop::{sandbox_state::{ChangeKind, InspectorTab}, settings_kit as sk, settings_state::{Edit, Tab}, state::{Page, State}, theme::*};
 use crate::desktop_common::runtime::Command;
 use neuromita::{character::{CharacterId, character_definition}, audio::controller::SpeechSessionPhase, ai_runtime::{AiService, runtime_status::RuntimePhase}, settings::{SettingsArea, TtsBackend, HistoryGenerationMode}};
-use rune::{El, ScrollSpec, col, el, row};
+use rune::{Align, El, ScrollSpec, Side, col, el, row};
 use rune_kit::{Menu, MenuItem};
 
 const TABS: [(InspectorTab, &str, char, &str, &str); 3] = [
@@ -11,50 +11,59 @@ const TABS: [(InspectorTab, &str, char, &str, &str); 3] = [
     (InspectorTab::Debug, "debug", '\u{f188}', "Отладка", "Debug"),
 ];
 
-pub(super) fn view(s: &State, layer: &mut Vec<El>) -> El {
-    let ui = &s.sandbox_ui;
-    if ui.inspector_collapsed {
-        return panel().key("sandbox-inspector-rail").w(60.0).h_full().min_h(0.0).fill(c(SETTINGS_PANEL)).radius(20.0).padding(8.0).pt(14.0).gap(10.0).items_center()
-            .child(icon_button("sandbox-inspector-expand", local(s,"Развернуть панель", "Expand panel"), '\u{f100}', 34.0, true, false)
-                .on_press(|s: &mut State| s.sandbox_ui.inspector_collapsed = false))
-            .child(divider().w(24.0))
-            .children(TABS.into_iter().map(|(tab,key,icon,ru,en)| {
-                icon_button(&format!("sandbox-rail-{key}"), local(s,ru,en), icon, 38.0, true, ui.inspector == tab)
-                    .on_press(move |s: &mut State| { s.sandbox_ui.inspector = tab; s.sandbox_ui.inspector_collapsed = false; })
-            }));
-    }
-    let tabs = row().key("sandbox-inspector-tabs").w_full().h(36.0).gap(6.0).items_center()
+pub(super) fn trigger(s: &State) -> El {
+    icon_button("sandbox-inspector-toggle", local(s,"Контекст сессии", "Session context"), '\u{f1de}', 36.0, true, s.sandbox_ui.inspector_open)
+        .expanded(s.sandbox_ui.inspector_open)
+        .on_press(|s: &mut State| {
+            s.sandbox_ui.character_menu = false;
+            s.sandbox_ui.inspector_open = !s.sandbox_ui.inspector_open;
+        })
+}
+
+fn close(s: &mut State) {
+    s.sandbox_ui.inspector_open = false;
+}
+
+pub(super) fn overlay(s: &State, layer: &mut Vec<El>) {
+    if !s.sandbox_ui.inspector_open { return; }
+    let tabs = row().key("sandbox-inspector-tabs").w_full().h(32.0).gap(3.0).items_center()
         .children(TABS.into_iter().map(|(tab,key,_,ru,en)| {
-            let active = ui.inspector == tab;
+            let active = s.sandbox_ui.inspector == tab;
             let title = local(s,ru,en);
             row().key(format!("sandbox-inspector-{key}")).role("tab").label(&title).checked(active).focusable(true)
-                .grow(1.0).min_w(0.0).h(34.0).radius(8.0).center()
+                .grow(1.0).min_w(0.0).h(30.0).radius(7.0).center()
                 .fill(c(if active {ACCENT_SOFT} else {TRANSPARENT})).hover_fill(c(SETTINGS_BUTTON_HOVER))
-                .border(1.0,c(if active {ACCENT_BORDER} else {TRANSPARENT}))
-                .child(label(title, 12.0, 650.0, if active {TEXT} else {MUTED}).truncate())
-                .on_press(move |s: &mut State| {s.sandbox_ui.character_menu = false; s.sandbox_ui.inspector = tab;})
-        }))
-        .child(icon_button("sandbox-inspector-collapse", local(s,"Свернуть панель","Collapse panel"), '\u{f101}', 34.0, true,false)
-            .on_press(|s: &mut State| {s.sandbox_ui.character_menu = false; s.sandbox_ui.inspector_collapsed = true;}));
-    let content = match ui.inspector {
+                .child(label(title, 12.0, 600.0, if active {TEXT} else {MUTED}).truncate())
+                .on_press(move |s: &mut State| s.sandbox_ui.inspector = tab)
+        }));
+    let content = match s.sandbox_ui.inspector {
         InspectorTab::Session => session(s,layer),
         InspectorTab::State => character_state(s),
         InspectorTab::Debug => debug(s),
     };
-    panel().key("sandbox-inspector").w(420.0).h_full().min_h(0.0).fill(c(SETTINGS_PANEL)).radius(20.0).padding(14.0).gap(10.0)
+    layer.push(col().key("sandbox-inspector").role("dialog").label(local(s,"Контекст сессии","Session context"))
+        .w(320.0).max_h(530.0).min_h(0.0).padding(12.0).gap(9.0)
+        .radius(14.0).fill(c(PANEL)).border(1.0,c(BORDER)).shadow(6.0,24.0,c("#00000066"))
+        .child(row().w_full().items_center().gap(6.0)
+            .child(label(local(s,"Контекст сессии","Session context"),14.0,700.0,TEXT))
+            .child(spacer())
+            .child(icon_button("sandbox-inspector-close",local(s,"Закрыть","Close"),'\u{f00d}',28.0,true,false).on_press(close)))
         .child(tabs)
-        .child(col().key(format!("sandbox-inspector-scroll-{:?}", ui.inspector)).w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(content))
+        .child(divider())
+        .child(col().key(format!("sandbox-inspector-scroll-{:?}", s.sandbox_ui.inspector)).w_full().max_h(430.0).shrink().min_h(0.0).scroll(ScrollSpec::default()).child(content))
+        .focus_return("sandbox-inspector-toggle").modal(true,close).modal_wheel_outside(true)
+        .anchored_fit("sandbox-inspector-toggle",Side::Left,Align::Start,8.0));
 }
 
 fn strip(title: String, icon: char, key: &str, content: El) -> El {
-    col().key(key).w_full().gap(9.0)
-        .child(row().items_center().gap(8.0).child(sk::glyph(icon,14.0,SETTINGS_HERO_ICON)).child(label(title,13.0,750.0,TEXT)))
-        .child(divider()).child(content)
+    col().key(key).w_full().gap(7.0)
+        .child(row().items_center().gap(6.0).child(sk::glyph(icon,12.0,SUBTLE)).child(label(title,12.0,700.0,MUTED)))
+        .child(content)
 }
 
 fn field(s: &State, ru: &str, en: &str, value: String) -> El {
-    row().w_full().min_h(30.0).gap(10.0).items_center()
-        .child(label(local(s,ru,en),12.0,500.0,MUTED).w(104.0).wrap())
+    row().w_full().min_h(25.0).gap(8.0).items_center()
+        .child(label(local(s,ru,en),12.0,500.0,MUTED).w(98.0).wrap())
         .child(label(value,12.0,550.0,TEXT).grow(1.0).min_w(0.0).wrap())
 }
 
@@ -64,16 +73,17 @@ fn settings(s: &mut State, area: SettingsArea) {
 }
 
 fn action(key: &str, title: String, icon: Option<char>, enabled: bool, callback: impl Fn(&mut State) + 'static) -> El {
-    sk::button_enabled(key,title,icon,false,enabled).w_full().h(34.0).on_press(move |s: &mut State| if enabled { callback(s) })
+    sk::button_enabled(key,title,icon,false,enabled).w_full().h(30.0).fill(c(TRANSPARENT)).border(1.0,c(TRANSPARENT)).on_press(move |s: &mut State| if enabled { callback(s) })
 }
 
-fn character_choice(s: &State, layer: &mut Vec<El>) -> El {
+pub(super) fn character_choice(s: &State, layer: &mut Vec<El>) -> El {
     let selected = s.selection.map(|v| v.character);
     let enabled = s.sandbox_live() && s.sandbox_ui.media_idle() && s.sandbox_ui.file.is_none();
     let caption = selected.map(|id| s.t(character_definition(id).name)).unwrap_or_else(|| "—".into());
     let trigger = row().key("sandbox-character-trigger").role("button").label(&caption).focusable(enabled).disabled(!enabled)
         .w_full().min_w(0.0).h(32.0).radius(8.0).px(8.0).gap(6.0).items_center()
         .fill(c(SETTINGS_FIELD)).border(1.0,c(SETTINGS_FIELD_BORDER)).hover_fill(c(SETTINGS_BUTTON_HOVER))
+        .children(selected.and_then(|id| s.assets.portrait(id,22.0)))
         .child(label(caption,12.0,550.0,TEXT).grow(1.0).min_w(0.0).truncate())
         .child(sk::glyph('\u{f078}',10.0,MUTED))
         .on_press(|s: &mut State| if s.sandbox_live() && s.sandbox_ui.media_idle() {s.sandbox_ui.character_menu = !s.sandbox_ui.character_menu;});
@@ -87,12 +97,7 @@ fn character_choice(s: &State, layer: &mut Vec<El>) -> El {
             }
         }));
     }
-    row().w_full().min_h(32.0).gap(8.0).items_center()
-        .child(label(local(s,"Персонаж","Character"),12.0,500.0,MUTED).w(104.0))
-        .children(selected.and_then(|id| s.assets.portrait(id,22.0)))
-        .child(col().grow(1.0).min_w(0.0).child(menu.build(&sk::form_kit(),layer)))
-        .child(icon_button("sandbox-character-settings",local(s,"Настройки персонажа","Character settings"),'\u{f013}',28.0,selected.is_some(),false)
-            .on_press(|s: &mut State| s.sandbox_open_character_settings(false)))
+    menu.build(&sk::form_kit(),layer)
 }
 
 fn prompt_name(s: &State) -> String {
@@ -100,17 +105,18 @@ fn prompt_name(s: &State) -> String {
         .unwrap_or_else(|| if s.selection.is_some() && s.settings.is_some() { local(s,"По умолчанию","Default selection") } else {"—".into()})
 }
 
-fn model_name(s: &State) -> String {
+pub(super) fn model_name(s: &State) -> String {
     s.conversation.as_ref().map(|snapshot| match &snapshot.model {
         Ok(model) => match &snapshot.preset_name {Some(name) => format!("{name} · {model}"), None => model.clone()},
         Err(_) => local(s,"Не настроена","Not configured"),
     }).unwrap_or_else(|| "—".into())
 }
 
-fn status_row(s: &State, key: &str, title: String, detail: String, color: &str, area: SettingsArea) -> El {
+fn status_row(s: &State, key: &str, title: String, detail: String, color: &str, area: SettingsArea, control: Option<El>) -> El {
     row().key(key).w_full().min_h(34.0).gap(8.0).items_center()
         .child(el().size(9.0,9.0).radius(4.5).fill(c(color)))
-        .child(col().grow(1.0).min_w(0.0).gap(2.0).child(label(title,12.0,650.0,TEXT)).child(label(detail,11.0,400.0,MUTED).wrap()))
+        .child(col().grow(1.0).min_w(0.0).gap(2.0).child(label(title,12.0,650.0,TEXT)).child(label(&detail,11.0,400.0,MUTED).truncate().help(detail)))
+        .children(control)
         .child(icon_button(&format!("{key}-settings"),local(s,"Открыть настройки","Open settings"),'\u{f013}',28.0,true,false)
             .on_press(move |s: &mut State| settings(s,area)))
 }
@@ -144,29 +150,38 @@ fn status(s: &State) -> El {
         HistoryGenerationMode::Vector => local(s,"Векторный","Vector"),
         HistoryGenerationMode::Fusion => local(s,"Гибридный","Fusion"),
     }).unwrap_or_else(|| "—".into());
-    col().w_full().gap(7.0)
-        .child(status_row(s,"sandbox-status-voice",local(s,"Голос","Voice"),voice,if voice_active {SUCCESS}else{SUBTLE},SettingsArea::Voice))
-        .child(status_row(s,"sandbox-status-mic",local(s,"Микрофон","Microphone"),mic,if asr.phase==SpeechSessionPhase::Listening {SUCCESS}else if asr.phase==SpeechSessionPhase::Failed {DANGER}else{SUBTLE},SettingsArea::Asr))
-        .child(status_row(s,"sandbox-status-rag",local(s,"RAG / память","RAG / memory"),rag,SUBTLE,SettingsArea::Models))
+    let ready=s.sandbox_live() && !s.settings_locked();
+    let voice_on=values.is_some_and(|v|v.voice.in_launcher);
+    let mic_on=values.is_some_and(|v|v.speech.asr.enabled);
+    let mut result=col().w_full().gap(8.0)
+        .child(status_row(s,"sandbox-status-voice",local(s,"Голос","Voice"),voice,if voice_active {SUCCESS}else{SUBTLE},SettingsArea::Voice,Some(sk::switch(s,"sandbox-voice-toggle",local(s,"Голос в лаунчере","Voice in launcher"),voice_on,Edit::VoiceInChat(!voice_on),ready))))
+        .child(status_row(s,"sandbox-status-mic",local(s,"Микрофон","Microphone"),mic,if asr.phase==SpeechSessionPhase::Listening {SUCCESS}else if asr.phase==SpeechSessionPhase::Failed {DANGER}else{SUBTLE},SettingsArea::Asr,Some(sk::switch(s,"sandbox-mic-toggle",local(s,"Распознавание речи","Speech recognition"),mic_on,Edit::AsrEnabled(!mic_on),ready))));
+    if let Some(v)=values.filter(|_|mic_on) {
+        let instant=v.speech.asr.instant_send;
+        result=result.child(row().key("sandbox-mic-instant-row").w_full().min_h(24.0).pl(10.0).gap(6.0).items_center()
+            .child(label(local(s,"Отправлять сразу","Send instantly"),11.0,500.0,MUTED).grow(1.0).min_w(0.0).wrap())
+            .child(sk::switch(s,"sandbox-mic-instant-toggle",local(s,"Отправлять сразу","Send instantly"),instant,Edit::InstantSend(!instant),ready))
+            .child(el().w(28.0)));
+    }
+    result.child(status_row(s,"sandbox-status-rag","RAG".into(),rag,SUBTLE,SettingsArea::Models,None))
 }
 
-fn session(s: &State, layer: &mut Vec<El>) -> El {
+fn session(s: &State, _layer: &mut Vec<El>) -> El {
     let capture = &s.sandbox_ui.capture;
     let available = capture.as_ref().is_some_and(|v| v.available);
     let idle = s.sandbox_live() && s.sandbox_ui.media_idle() && s.sandbox_ui.file.is_none();
-    col().w_full().gap(18.0)
-        .child(strip(local(s,"Активная сессия","Active session"),'\u{f2c2}',"sandbox-session-active", col().w_full().gap(6.0)
-            .child(character_choice(s,layer)).child(field(s,"Набор промптов","Prompt set",prompt_name(s)))
-            .child(field(s,"Модель","Model",model_name(s)))))
+    col().w_full().gap(12.0)
+        .child(strip(local(s,"Сессия","Session"),'\u{f2c2}',"sandbox-session-active", col().w_full().gap(6.0)
+            .child(field(s,"Промпт","Prompt",prompt_name(s)))
+            .child(action("sandbox-open-character-settings",local(s,"Настройки персонажа","Character settings"),None,s.selection.is_some(),|s|s.sandbox_open_character_settings(false)))))
+        .child(divider())
         .child(strip(local(s,"Статус","Status"),'\u{f83e}',"sandbox-session-status",status(s)))
+        .child(divider())
         .child(strip(local(s,"Захват","Capture"),'\u{f030}',"sandbox-session-capture",col().w_full().gap(8.0)
-            .child(status_row(s,"sandbox-status-capture",local(s,"Захват экрана / камеры","Screen / camera"), if available {local(s,"Ручной захват доступен","Manual capture available")}else if capture.is_none(){local(s,"Ожидание службы захвата","Waiting for capture service")}else{local(s,"Источник недоступен","Source unavailable")},if available{SUCCESS}else{SUBTLE},SettingsArea::Images))
-            .child(action("sandbox-session-media",local(s,"Открыть панель захвата","Open capture panel"),Some('\u{f030}'),s.sandbox_live(),|s| s.sandbox_ui.capture_open = !s.sandbox_ui.capture_open))))
-        .child(strip(local(s,"Быстрые действия","Quick actions"),'\u{f0e7}',"sandbox-session-actions",col().w_full().gap(6.0)
-            .child(action("sandbox-last-request",local(s,"Посмотреть последний запрос","View last request"),None,s.sandbox_live(),State::sandbox_diagnostics))
-            .child(action("sandbox-open-character-settings",local(s,"Настройки персонажа","Character settings"),None,s.selection.is_some(),|s|s.sandbox_open_character_settings(false)))
-            .child(action("sandbox-full-settings",local(s,"Полные настройки","Full settings"),None,true,|s|s.navigate(Page::Settings)))
-            .child(action("sandbox-reset-character",local(s,"Сбросить персонажа","Reset character"),None,idle && s.conversation.is_some(),|s|s.sandbox_change(ChangeKind::Reset)).border(1.0,c(DANGER)))))
+            .child(status_row(s,"sandbox-status-capture",local(s,"Захват экрана / камеры","Screen / camera"), if available {local(s,"Ручной захват доступен","Manual capture available")}else if capture.is_none(){local(s,"Ожидание службы захвата","Waiting for capture service")}else{local(s,"Источник недоступен","Source unavailable")},if available{SUCCESS}else{SUBTLE},SettingsArea::Images,Some(sk::switch_control("sandbox-session-media",local(s,"Панель ручного захвата","Manual capture panel"),s.sandbox_ui.capture_open,s.sandbox_live(),|s|{s.sandbox_ui.capture_open=!s.sandbox_ui.capture_open;close(s);}))))))
+        .child(divider())
+        .child(action("sandbox-last-request",local(s,"Последний запрос","Last request"),None,s.sandbox_live(),State::sandbox_diagnostics))
+        .child(action("sandbox-reset-character",local(s,"Сбросить контекст","Reset context"),None,idle && s.conversation.is_some(),|s|s.sandbox_change(ChangeKind::Reset)))
 }
 
 fn character_state(s: &State) -> El {

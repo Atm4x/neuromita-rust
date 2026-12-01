@@ -53,6 +53,10 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         Page::AiHub => pages::hub::view(s),
         other => pages::placeholder(s, other),
     };
+    shell(s, page)
+}
+
+fn shell(s: &State, page: El) -> El {
     row()
         .key("app-shell")
         .w_full()
