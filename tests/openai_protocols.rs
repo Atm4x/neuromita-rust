@@ -77,6 +77,19 @@ async fn all_http_profiles_execute_through_the_presenter_with_their_own_wire_for
                 allow_fallbacks: true, require_parameters: true, zdr: true, max_price: MaxPrice { prompt: Some(0.05), completion: Some(0.0), ..Default::default() }, ..Default::default()
             });
         }
+        let mut parameters = neuromita::generation::parameter_schema::for_provider(protocol.template_id()).unwrap();
+        parameters.values.insert("max_tokens".into(),json!(128));
+        parameters.enabled.insert("max_tokens".into());
+        parameters.values.insert("temperature".into(),json!(0.7));
+        parameters.enabled.remove("temperature");
+        if protocol == OpenAiProtocol::Responses {
+            parameters.enabled.insert("verbosity".into());
+            parameters.values.insert("verbosity".into(),json!("low"));
+        }
+        parameters.schema.fields.push(serde_json::from_value(json!({"id":"custom","path":["sampling","count"],"type":"integer","default":3})).unwrap());
+        parameters.values.insert("custom".into(),json!(3));
+        parameters.enabled.insert("custom".into());
+        config.options.parameters=Some(parameters);
         let template = OpenAiTemplate::new(config, (!no_auth).then_some("fixture-secret")).unwrap();
         assert!(!format!("{template:?}").contains("fixture-secret"));
         let limits = RuntimeLimits {
@@ -114,6 +127,8 @@ async fn all_http_profiles_execute_through_the_presenter_with_their_own_wire_for
             matches!(snapshot.state, RequestState::Finished(RequestOutcome::Success(ref response)) if response.text.as_ref() == "fixture answer")
         );
         assert_eq!(body["model"], "vendor/model:free");
+        assert!(body.get("temperature").is_none());
+        assert_eq!(body["sampling"]["count"],3);
         assert_eq!(
             headers
                 .to_ascii_lowercase()
@@ -124,6 +139,7 @@ async fn all_http_profiles_execute_through_the_presenter_with_their_own_wire_for
             assert!(body.get("messages").is_none());
             assert_eq!(body["input"][0]["content"][0]["type"], "input_text");
             assert_eq!(body["text"]["format"]["type"], "json_schema");
+            assert_eq!(body["text"]["verbosity"],"low");
             assert_eq!(body["max_output_tokens"], 128);
         } else {
             assert!(body.get("input").is_none());

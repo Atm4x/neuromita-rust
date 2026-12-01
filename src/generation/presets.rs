@@ -326,6 +326,7 @@ pub struct PresetAdvancedEdit {
 
 /// Connection/settings fields editable independently of the provider pipeline.
 pub struct PresetGenerationEdit {
+    pub parameters: Option<super::parameter_schema::Document>,
     pub routing: Option<super::openrouter_routing::OpenRouterRouting>,
     pub transforms: Option<Vec<super::MessageTransform>>,
     pub advanced: Option<PresetAdvancedEdit>,
@@ -967,6 +968,7 @@ impl PresetCatalog {
                     options.send_max_output_tokens = edit.send_max_output_tokens;
                     options.stream = edit.stream;
                     options.max_retries = edit.max_retries;
+                    if let Some(parameters) = edit.parameters { options.parameters = Some(parameters); options.top_p = None; options.presence_penalty = None; options.frequency_penalty = None; options.reasoning_enabled = None; }
                     if let Some(routing) = edit.routing {
                         if protocol != super::openai::OpenAiProtocol::OpenRouter {
                             return Err(PresetCatalogError::Invalid("routing belongs to OpenRouter".into()));
@@ -1020,6 +1022,7 @@ impl PresetCatalog {
                 options.send_max_output_tokens = edit.send_max_output_tokens;
                 options.stream = edit.stream;
                 options.max_retries = edit.max_retries;
+                if let Some(parameters) = edit.parameters { options.parameters = Some(parameters); options.top_p = None; options.top_k = None; options.thinking = None; }
                 if let Some(advanced) = edit.advanced {
                     if advanced.presence_penalty.is_some() || advanced.frequency_penalty.is_some() {
                         return Err(PresetCatalogError::Invalid("OpenAI penalties on Gemini transport".into()));
@@ -1166,7 +1169,7 @@ mod tests {
                 PresetConnectionEdit { resilience: None,
                     key: Some(super::super::SecretKey::new("replacement-fixture-key")),
                     name: "edited".into(),
-                    connection: Some(PresetGenerationEdit { routing: None,
+                    connection: Some(PresetGenerationEdit { parameters: None, routing: None,
                         transforms: None,
                         advanced: Some(PresetAdvancedEdit { top_p: Some(0.9), top_k: Some(40), thinking: Some(super::super::gemini::GeminiThinking::Budget { tokens: -1, include_thoughts: Some(true) }), ..Default::default() }),
                         protocol: PresetProtocol::Gemini,
@@ -1230,7 +1233,7 @@ mod tests {
                 PresetConnectionEdit { resilience: None,
                     key: None,
                     name: "renamed".into(),
-                    connection: Some(PresetGenerationEdit { routing: None,
+                    connection: Some(PresetGenerationEdit { parameters: None, routing: None,
                         transforms: None,
                         advanced: None,
                         protocol: PresetProtocol::Gemini,

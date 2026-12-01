@@ -8,6 +8,7 @@ mod live_multimodal;
 pub mod multimodal;
 pub mod openai;
 pub mod openrouter_routing;
+pub mod parameter_schema;
 mod presets;
 pub mod preset_probe;
 pub use credentials::{ApplicationPresetCredentials, CredentialReference, SecretKey};

@@ -42,6 +42,8 @@ pub enum JsonOutput {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OpenAiOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parameters: Option<super::parameter_schema::Document>,
     pub send_temperature: bool,
     pub send_max_output_tokens: bool,
     pub top_p: Option<f32>,
@@ -98,6 +100,7 @@ impl OpenAiProtocol {
 
     pub fn options(self) -> OpenAiOptions {
         OpenAiOptions {
+            parameters: None,
             send_temperature: true,
             send_max_output_tokens: true,
             top_p: None,
@@ -210,6 +213,7 @@ impl OpenAiTemplate {
         )
         .map_err(|error| invalid(&error.to_string()))?;
         let options = &definition.options;
+        if let Some(parameters) = &options.parameters { parameters.compile(super::parameter_schema::Dialect::from_protocol(super::PresetProtocol::OpenAi(definition.protocol)))?; }
         if options
             .top_p
             .is_some_and(|v| !v.is_finite() || !(0.0..=1.0).contains(&v))
@@ -346,14 +350,8 @@ impl OpenAiProvider {
             dialect: config.protocol.dialect().into(),
             model: config.model.as_str().into(),
             endpoint: template.endpoint.as_str().into(),
-            temperature: config
-                .options
-                .send_temperature
-                .then_some(config.temperature),
-            max_output_tokens: config
-                .options
-                .send_max_output_tokens
-                .then_some(config.max_output_tokens),
+            temperature: body["temperature"].as_f64().map(|v|v as f32),
+            max_output_tokens: ["max_tokens","max_output_tokens","max_completion_tokens"].into_iter().find_map(|k|body[k].as_u64().and_then(|v|u32::try_from(v).ok())),
             prompt: prompt
                 .iter()
                 .map(TrackedPrompt::message)
@@ -381,7 +379,7 @@ impl OpenAiProvider {
                 .header("X-Title", "NeuroMita");
         }
         match tokio::time::timeout(Duration::from_millis(config.timeout_ms), async {
-            let result = if config.options.stream {
+            let result = if config.options.stream && config.options.parameters.as_ref().is_none_or(|p|p.streaming()) {
                 let result = send_sse(
                     request,
                     config.options.max_retries,
@@ -483,7 +481,9 @@ fn encode(
     tools: &super::ToolSettings,
     native_history: &[super::provider::NativeToolExchange],
 ) -> (Vec<TrackedPrompt>, Value) {
-    if config.options.output != JsonOutput::Schema {
+    let parameters = config.options.parameters.as_ref();
+    let output = if parameters.is_some_and(|p| !p.structured()) { JsonOutput::Prompt } else { config.options.output };
+    if output != JsonOutput::Schema {
         let index = prompt
             .iter()
             .take_while(|m| m.role == PromptRole::System)
@@ -523,7 +523,7 @@ fn encode(
     }
     let responses = config.protocol == OpenAiProtocol::Responses;
     let messages = prompt.iter().map(|m| if responses { json!({"role":role(m.role),"content":[{"type": if m.role == PromptRole::Assistant {"output_text"} else {"input_text"},"text":m.text()}]}) } else { json!({"role":role(m.role),"content":m.text()}) }).collect::<Vec<_>>();
-    let mut body = json!({"model":config.model,"stream":config.options.stream});
+    let mut body = json!({"model":config.model,"stream":config.options.stream && parameters.is_none_or(|p|p.streaming())});
     let mut messages = messages;
     for exchange in native_history {
         let super::structured::NativeToolOrigin::OpenAi { id: call_id } = &exchange.origin else {
@@ -541,7 +541,7 @@ fn encode(
         }
     }
     body[if responses { "input" } else { "messages" }] = messages.into();
-    let definitions = super::tools::native_definitions(tools);
+    let definitions = if parameters.is_none_or(|p|p.native_tools()) { super::tools::native_definitions(tools) } else { Vec::new() };
     if !definitions.is_empty() {
         body["tools"] = Value::Array(
             definitions
@@ -568,6 +568,7 @@ fn encode(
         && let Some(provider) = options.routing.as_ref().and_then(|r| r.provider_object()) {
         body["provider"] = provider;
     }
+    if parameters.is_none() {
     if options.send_temperature {
         body["temperature"] = config.temperature.into();
     }
@@ -590,7 +591,8 @@ fn encode(
     if let Some(value) = options.reasoning_enabled {
         body["reasoning"] = json!({"enabled":value});
     }
-    let format = match options.output {
+    }
+    let format = match output {
         JsonOutput::Schema => Some(if responses {
             json!({"type":"json_schema","name":"neuromita_response","schema":super::tools::response_schema(tools),"strict":false})
         } else {
@@ -605,6 +607,9 @@ fn encode(
         } else {
             body["response_format"] = format;
         }
+    }
+    if let Some(parameters) = parameters {
+        super::parameter_schema::merge(&mut body, parameters.compile(super::parameter_schema::Dialect::from_protocol(super::PresetProtocol::OpenAi(config.protocol))).expect("validated parameter document"));
     }
     (prompt, body)
 }
@@ -996,7 +1001,7 @@ mod tests {
         let id = catalog.create(PresetRecord { resilience: Default::default(), name: "local".into(), definition: PresetDefinition::OpenAi(def.clone()) }).unwrap();
         let revision = catalog.observe().borrow().revision;
         let pipeline = vec![MessageTransform::SystemToUserPrefix { tag: "CUSTOM".into() }, MessageTransformKind::EnsureAlternatingRoles.instantiate()];
-        let edit = || PresetConnectionEdit { resilience: None, key: None, name: "local".into(), connection: Some(PresetGenerationEdit { routing: None,
+        let edit = || PresetConnectionEdit { resilience: None, key: None, name: "local".into(), connection: Some(PresetGenerationEdit { parameters: None, routing: None,
             protocol: PresetProtocol::OpenAi(def.protocol), transforms: Some(pipeline.clone()), advanced: None,
             send_temperature: def.options.send_temperature, send_max_output_tokens: def.options.send_max_output_tokens,
             stream: def.options.stream, max_retries: def.options.max_retries, endpoint: def.endpoint.clone(), model: def.model.clone(),

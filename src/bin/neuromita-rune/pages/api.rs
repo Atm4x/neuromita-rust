@@ -278,57 +278,27 @@ fn checkbox(s: &State, key: String, flag: Flag, enabled: bool) -> El {
         .focusable(enabled).disabled(!enabled).opacity(if enabled { 1.0 } else { 0.55 }).children(on.then(|| sk::glyph('\u{f00c}',11.0,TEXT)))
         .on_press(move |s: &mut State| s.api_ui.toggle(flag))
 }
-fn advanced_control(s: &State, id: &'static str, title: &str, enabled: bool, layer: &mut Vec<El>) -> El {
-    let key = format!("api-param-{id}");
-    let edit = s.api_ui.advanced_field(id);
-    if id == "thinking_level" {
-        let trigger = row().key(key).role("combobox").label(title).h(40.0).w_full().radius(7.0).border(1.0,c(SETTINGS_BORDER)).fill(c(SETTINGS_FIELD)).px(12.0).items_center().focusable(enabled).disabled(!enabled)
-            .child(label(edit.text.clone(),12.0,400.0,if enabled { TEXT } else { MUTED }).grow(1.0)).child(sk::glyph('\u{f078}',12.0,MUTED))
-            .on_press(|s: &mut State| s.api_ui.level_open = !s.api_ui.level_open);
-        let mut menu = Menu::new("api-level").trigger(trigger).open(s.api_ui.level_open).min_width(180.0).on_close(|s: &mut State| s.api_ui.level_open = false);
-        for level in ["minimal","low","medium","high"] { menu = menu.item(MenuItem::new(level).checked(edit.text == level).on_select(move |s: &mut State| { s.api_ui.advanced_field_mut("thinking_level").replace_text(level); s.api_ui.level_open = false; })); }
-        menu.build(&sk::form_kit(),layer)
-    } else if id == "include_thoughts" {
-        let on = edit.text == "true";
-        row().key(key).role("checkbox").label(title).checked(on).w_full().h(40.0).items_center().gap(8.0).focusable(enabled).disabled(!enabled)
-            .child(el().size(18.0,18.0).radius(4.0).center().fill(c(if on && enabled { ACCENT } else { SETTINGS_FIELD })).border(1.0,c(SETTINGS_FIELD_BORDER)).children(on.then(|| sk::glyph('\u{f00c}',11.0,if enabled { TEXT } else { MUTED }))))
-            .child(label(s.t(tr::settings_on()),12.0,400.0,if enabled { TEXT } else { MUTED }))
-            .on_press(|s: &mut State| { let e = s.api_ui.advanced_field_mut("include_thoughts"); let value = if e.text == "true" { "false" } else { "true" }; e.replace_text(value); })
-    } else {
-        sk::line_edit(edit,&key,title,String::new(),enabled,false,false,move |s: &mut State| s.api_ui.advanced_field_mut(id))
-    }
-}
 fn generation(s: &State, right_width: f32, layer: &mut Vec<El>) -> El {
     let provider = s.api_ui.provider();
     let schema = provider.map(|p| p.schema_label).unwrap_or("—");
-    let mut toolbar = row().gap(10.0).items_center().children([
-        ("api-import",s.t(tr::api_import())),("api-export",s.t(tr::api_export())),("api-customize",s.t(tr::api_customize()))
-    ].into_iter().map(|(key,title)| sk::button_enabled(key,title,None,false,false).h(40.0)));
+    let enabled = editable(s) && provider.is_some();
+    let mut toolbar = super::super::api_parameters::toolbar(s,enabled);
     let format = sk::hint(format!("{}{schema}",s.t(tr::api_format())));
     if right_width >= 720.0 { toolbar = row().gap(10.0).items_center().child(col().grow(1.0).min_w(0.0).child(format)).child(toolbar); }
     else { toolbar = col().w_full().gap(8.0).child(format).child(toolbar); }
     let mut content = col().key("api-generation-content").w_full().padding(16.0).gap(14.0).child(toolbar).child(sk::hint(s.t(tr::api_params_note())));
-    let enabled = editable(s) && provider.is_some();
     let Some(catalog) = &s.api_ui.catalog else { return content; };
-    let mut rows = col().w_full().gap(0.0);
-    for p in &catalog.parameters {
-        if !PresetsPresenter::parameter_visible(&s.api_ui.template,p.id) { continue; }
-        let (field, flag) = match p.id { "temperature" => (Some(Field::Temperature),Some(Flag::Temperature)), "max_tokens" => (Some(Field::Tokens),Some(Flag::Tokens)), "stream" => (None,Some(Flag::Stream)), "timeout" => (Some(Field::Timeout),None), "max_retries" => (Some(Field::Retries),None), _ => (None,None) };
-        let wire = if p.id == "max_tokens" { PresetsPresenter::template(&s.api_ui.template).ok().map(|t| t.output_token_wire_key()).unwrap_or(p.wire_key) } else if s.api_ui.template != "gemini" && !p.wire_key.is_empty() { p.id } else { p.wire_key };
+    let mut rows = super::super::api_parameters::form(s,enabled,layer);
+    for p in catalog.parameters.iter().filter(|p| matches!(p.id,"stream"|"timeout"|"max_retries")) {
         let title = s.t(p.title.clone());
-        let advanced_on = !p.editable && s.api_ui.advanced_on(p.id);
-        let advanced_available = !p.editable && enabled && s.api_ui.advanced_available(p.id);
-        let id = p.id;
-        let control = if let Some(f) = flag.filter(|f| *f != Flag::Stream) { checkbox(s,format!("api-send-{}",p.id),f,enabled && p.editable) }
-            else if p.editable { el().size(18.0,18.0) }
-            else { el().key(format!("api-send-{}",p.id)).role("checkbox").label(s.t(tr::api_send_parameter())).checked(advanced_on).focusable(advanced_available).disabled(!advanced_available).size(18.0,18.0).radius(4.0).center().fill(c(if advanced_on { ACCENT } else { SETTINGS_FIELD })).border(1.0,c(SETTINGS_FIELD_BORDER)).opacity(if advanced_available {1.0} else {0.55}).children(advanced_on.then(|| sk::glyph('\u{f00c}',11.0,TEXT))).on_press(move |s: &mut State| s.api_ui.toggle_advanced(id)) };
         let key = format!("api-param-{}",p.id);
-        let field_control = if let Some(f) = field { input(s,f,&key,&title,p.default_value.into(),enabled && p.editable && flag.is_none_or(|f| s.api_ui.flag(f))) }
-            else if p.id == "stream" { row().key(key).w_full().h(40.0).items_center().gap(8.0).child(checkbox(s,"api-stream-value".into(),Flag::Stream,enabled)).child(label(s.t(tr::settings_on()),12.0,400.0,TEXT)) }
-            else { advanced_control(s,p.id,&title,advanced_available && advanced_on,layer) };
+        let field_control = match p.id {
+            "stream" => row().key(key).w_full().h(40.0).items_center().gap(8.0).child(checkbox(s,"api-stream-value".into(),Flag::Stream,enabled)).child(label(s.t(tr::settings_on()),12.0,400.0,TEXT)),
+            _ => input(s,if p.id=="timeout" {Field::Timeout}else{Field::Retries},&key,&title,p.default_value.into(),enabled),
+        };
         rows = rows.child(row().key(format!("api-parameter-{}",p.id)).w_full().min_h(60.0).py(10.0).gap(16.0).items_center()
-            .child(col().grow(1.0).min_w(0.0).gap(4.0).child(row().gap(8.0).items_center().child(sk::ink(title).wrap()).child(label(wire,11.0,400.0,MUTED).wrap())).child(sk::hint(s.t(p.description.clone()))))
-            .child(control).child(col().w(180.0).child(field_control)));
+            .child(col().grow(1.0).min_w(0.0).gap(4.0).child(sk::ink(title).wrap()).child(sk::hint(s.t(p.description.clone()))))
+            .child(col().w(180.0).child(field_control)));
     }
     content = content.child(rows);
     content
@@ -412,6 +382,7 @@ fn probe_dialog(s: &State, layer: &mut Vec<El>) {
 }
 pub fn view(s: &State, layer: &mut Vec<El>) -> El {
     probe_dialog(s,layer);
+    super::super::api_parameters::dialog(s,layer);
     super::api_pipeline::view(s,layer);
     let width = s.api_ui.workspace_width.max(1.0) - 9.0;
     let sidebar_width = (width * s.api_ui.sidebar_ratio).clamp(310.0, (width - 440.0).max(310.0));

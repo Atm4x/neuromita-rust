@@ -289,6 +289,7 @@ impl PythonPresetImport {
         let credential_name = format!("python_preset_{id}");
         let lower_model = model.to_ascii_lowercase();
         let options = GeminiRequestOptions {
+            parameters: None,
             system_instruction: if lower_model.contains("gemma") && !lower_model.contains("gemini")
             {
                 SystemInstructionMode::UserPrefix {

@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GeminiRequestOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parameters: Option<super::super::parameter_schema::Document>,
     pub system_instruction: SystemInstructionMode,
     pub send_temperature: bool,
     pub send_max_output_tokens: bool,
@@ -23,6 +25,7 @@ fn default_retries() -> u8 {
 impl Default for GeminiRequestOptions {
     fn default() -> Self {
         Self {
+            parameters: None,
             system_instruction: SystemInstructionMode::Native,
             send_temperature: true,
             send_max_output_tokens: true,
@@ -67,6 +70,7 @@ pub enum ThinkingLevel {
 
 impl GeminiRequestOptions {
     pub(crate) fn validate(&self) -> Result<(), super::PresetError> {
+        if let Some(p) = &self.parameters { p.compile(super::super::parameter_schema::Dialect::GeminiGenerateContent).map_err(|_|super::PresetError::Options)?; }
         if self.max_retries > 4 {
             return Err(super::PresetError::Options);
         }

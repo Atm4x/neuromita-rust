@@ -271,7 +271,7 @@ pub fn bind(window: &AppWindow, dispatch: Rc<dyn Fn(Command)>) {
                     window.get_preset_key_env().to_string(),
                 )),
                 name: window.get_preset_name().into(),
-                connection: Some(PresetGenerationEdit { routing: None,
+                connection: Some(PresetGenerationEdit { parameters: None, routing: None,
                     transforms: None,
                     advanced: None,
                     protocol: template.protocol,

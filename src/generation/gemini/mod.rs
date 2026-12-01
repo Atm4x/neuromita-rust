@@ -57,14 +57,8 @@ impl GeminiProvider {
             provider: ProviderKind::Gemini,
             model: template.model().into(),
             endpoint: endpoint.as_str().into(),
-            temperature: template
-                .options()
-                .send_temperature
-                .then(|| template.settings().temperature()),
-            max_output_tokens: template
-                .options()
-                .send_max_output_tokens
-                .then(|| template.settings().max_output_tokens()),
+            temperature: encoded.body.generation_config["temperature"].as_f64().map(|v|v as f32),
+            max_output_tokens: encoded.body.generation_config["maxOutputTokens"].as_u64().and_then(|v|u32::try_from(v).ok()),
             prompt: encoded.prompt.into(),
             payload_json: if encoded.media_present {
                 "[REDACTED MULTIMODAL ATTACHMENTS]".into()
@@ -74,7 +68,7 @@ impl GeminiProvider {
             captured_at: SystemTime::now(),
         });
         match tokio::time::timeout(template.settings().timeout(), async {
-            let result = if template.options().stream {
+            let result = if template.options().stream && template.options().parameters.as_ref().is_none_or(|p|p.streaming()) {
                 let mut parser = wire::StreamParser::default();
                 let streamed = super::http::send_sse(
                     self.client

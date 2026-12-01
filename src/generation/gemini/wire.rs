@@ -26,7 +26,7 @@ pub(super) struct GenerateContent {
     #[serde(skip_serializing_if = "Option::is_none")]
     system_instruction: Option<Content>,
     contents: Vec<Value>,
-    generation_config: Config,
+    pub(super) generation_config: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     tools: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -217,9 +217,11 @@ fn encode_prompt_with_media(
     tools: &super::super::ToolSettings,
     media: Option<&super::super::live_multimodal::LiveMedia>,
 ) -> Result<EncodedRequest, GenerationError> {
-    let declarations = super::super::tools::native_definitions(tools);
+    let parameters = template.options().parameters.as_ref();
+    let structured = template.options().structured_output && parameters.is_none_or(|p|p.structured());
+    let declarations = if parameters.is_none_or(|p|p.native_tools()) { super::super::tools::native_definitions(tools) } else { Vec::new() };
     let native_tools = !declarations.is_empty();
-    if !template.options().structured_output || native_tools {
+    if !structured || native_tools {
         let index = prompt
             .iter()
             .take_while(|m| m.role == PromptRole::System)
@@ -345,7 +347,7 @@ fn encode_prompt_with_media(
             }
             messages
         },
-        generation_config: Config {
+        generation_config: serde_json::to_value(Config {
             temperature: template
                 .options()
                 .send_temperature
@@ -358,11 +360,11 @@ fn encode_prompt_with_media(
             top_k: template.options().top_k,
             thinking_config: template.options().thinking_json(),
             candidate_count: 1,
-            response_mime_type: (template.options().structured_output && !native_tools)
+            response_mime_type: (structured && !native_tools)
                 .then(|| "application/json".into()),
-            response_schema: (template.options().structured_output && !native_tools)
+            response_schema: (structured && !native_tools)
                 .then(|| super::super::tools::response_schema(tools)),
-        },
+        }).expect("validated Gemini configuration"),
         tools: native_tools.then(|| {
             json!([{"functionDeclarations": declarations.into_iter().map(|def| {
                 json!({"name":def["name"],"description":def["description"],"parametersJsonSchema":def["parameters"]})
@@ -370,6 +372,12 @@ fn encode_prompt_with_media(
         }),
         tool_config: native_tools.then(|| json!({"functionCallingConfig":{"mode":"AUTO"}})),
     };
+    if let Some(parameters) = parameters {
+        let object = body.generation_config.as_object_mut().expect("Gemini generation object");
+        for key in ["temperature","maxOutputTokens","topP","topK","thinkingConfig"] { object.remove(key); }
+        let mut compiled = parameters.compile(super::super::parameter_schema::Dialect::GeminiGenerateContent).expect("validated parameter document");
+        if let Some(config) = compiled.get_mut("generationConfig") { super::super::parameter_schema::merge(&mut body.generation_config, config.take()); }
+    }
     if let Some(media) = media {
         media.attach_tracked(
             &tracked,
@@ -1312,6 +1320,28 @@ mod tests {
     }
 
     #[test]
+    fn custom_parameter_schema_replaces_sampling_but_preserves_gemini_transport() {
+        use crate::generation::parameter_schema as ps;
+        let mut parameters=ps::for_provider("gemini").unwrap();
+        parameters.values.insert("presence_penalty".into(),json!(0.25));
+        parameters.enabled.insert("presence_penalty".into());
+        parameters.enabled.remove("temperature");
+        parameters.schema.fields.push(serde_json::from_value(json!({"id":"custom","path":["generationConfig","extra","items"],"type":"array","default":[1,2]})).unwrap());
+        parameters.values.insert("custom".into(),json!([1,2]));parameters.enabled.insert("custom".into());
+        let settings=super::super::GenerationSettings::new(0.7,3000,std::time::Duration::from_secs(2)).unwrap();
+        let template=GeminiTemplate::google("fixture-model","fixture-key",settings).unwrap().with_options(super::super::GeminiRequestOptions {parameters:Some(parameters),..Default::default()}).unwrap();
+        let body=serde_json::to_value(encode_prompt(vec![PromptMessage {role:PromptRole::User,text:"hello".into()}],&template,&[],&crate::generation::ToolSettings::default()).body).unwrap();
+        let config=&body["generationConfig"];
+        assert!(config.get("temperature").is_none());
+        assert_eq!(config["presencePenalty"],0.25);
+        assert_eq!(config["extra"]["items"],json!([1,2]));
+        assert_eq!(config["candidateCount"],1);
+        assert_eq!(config["responseMimeType"],"application/json");
+        assert!(config["responseSchema"].is_object());
+        assert_eq!(body["contents"][0]["parts"][0]["text"],"hello");
+    }
+
+    #[test]
     fn wire_and_diagnostic_prompt_use_the_same_transformed_messages_and_enabled_options() {
         use crate::generation::{
             MessageTransform,
@@ -1329,6 +1359,7 @@ mod tests {
                 MessageTransform::EnsureAlternatingRoles,
             ])
             .with_options(GeminiRequestOptions {
+                parameters: None,
                 system_instruction: super::super::SystemInstructionMode::Native,
                 send_temperature: false,
                 send_max_output_tokens: true,

@@ -795,6 +795,70 @@ mod api_acceptance {
     }
 
     #[test]
+    fn schema_files_editor_and_disabled_values_survive_real_core() {
+        let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
+        use neuromita::generation::parameter_schema::{Schema,Dialect};
+        use serde_json::json;
+        let profile=Profile(std::env::temp_dir().join(format!("rune-schema-acceptance-{}",uuid::Uuid::new_v4())));
+        std::fs::create_dir(&profile.0).unwrap();
+        let (mut rt,rx)=open(&profile);
+        tap(&mut rt,"api-add");
+        wait_for(&mut rt,&rx,|s|s.api_ui.selected.is_some()&&!s.api_ui.busy());
+        let id=rt.state.api_ui.selected.unwrap();
+        tap(&mut rt,"api-provider-value");
+        tap(&mut rt,"api-provider-ollama");
+        tap(&mut rt,"api-tab-generation");
+        tap(&mut rt,"api-export");
+        assert_eq!(rt.file_dialog().unwrap().0,rune::FileDialogKind::Save);
+        let exported=profile.0.join("exported.json");
+        rt.resolve_file_dialog(Some(exported.clone())).unwrap();
+        rt.frame(0.016); rt.settle_all();rt.frame(0.016);
+        let mut schema=Schema::read(&std::fs::read(&exported).unwrap(),Dialect::OpenaiChatCompletions).unwrap();
+        assert_eq!(schema.id,"local-openai");
+        assert!(!std::fs::read_to_string(&exported).unwrap().contains("credential"));
+        schema.fields.push(serde_json::from_value(json!({"id":"custom","path":["sampling","custom"],"type":"integer","default":7,"minimum":0,"maximum":20})).unwrap());
+        let import=profile.0.join("import.json");
+        std::fs::write(&import,serde_json::to_vec(&schema).unwrap()).unwrap();
+        tap(&mut rt,"api-import");
+        assert_eq!(rt.file_dialog().unwrap().0,rune::FileDialogKind::Open);
+        rt.resolve_file_dialog(Some(import.clone())).unwrap();
+        rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        assert_eq!(rt.state.api_ui.parameters.document().unwrap().schema,schema);
+        let mut bad=schema.clone();bad.fields.last_mut().unwrap().path=vec!["messages".into()];
+        std::fs::write(&import,serde_json::to_vec(&bad).unwrap()).unwrap();
+        tap(&mut rt,"api-import");rt.resolve_file_dialog(Some(import)).unwrap();rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        assert!(rt.state.api_ui.error.is_some());
+        assert_eq!(rt.state.api_ui.parameters.document().unwrap().schema,schema);
+        tap(&mut rt,"api-customize");
+        assert!(rt.state.api_ui.parameters.dialog.is_some());
+        tap(&mut rt,"api-schema-tab-json");
+        tap(&mut rt,"api-schema-tab-fields");
+        tap(&mut rt,"api-schema-add");
+        tap(&mut rt,"api-schema-save");
+        assert!(rt.state.api_ui.parameters.dialog.is_none());
+        assert!(rt.state.api_ui.parameters.document().unwrap().schema.fields.iter().any(|f|f.id=="parameter_1"));
+        fn scroll(rt:&mut Runtime<State>,key:&'static str){rt.update_if(|_,tx|{tx.scroll_into_view(key);true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);}
+        scroll(&mut rt,"api-send-custom");tap(&mut rt,"api-send-custom");
+        scroll(&mut rt,"api-param-custom");tap(&mut rt,"api-param-custom/value/input");
+        rt.update_if(|_,tx|{tx.focus("api-param-custom/value/input",true);true});rt.frame(0.016);
+        // Replace the selected default using the text input's ordinary selection action.
+        rt.key(rune::KeyEvent { key:rune::Key::Command('a'), mods:rune::Mods { cmd:true,..Default::default() } });
+        rt.paste("9".to_owned());rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        assert_eq!(rt.state.api_ui.parameters.document().unwrap().values["custom"],json!(9));
+        tap(&mut rt,"api-send-custom");
+        let expected=rt.state.api_ui.parameters.edit().unwrap();
+        assert!(!expected.enabled.contains("custom"));
+        tap(&mut rt,"api-save");assert!(rt.state.api_ui.busy());
+        wait_for(&mut rt,&rx,|s|!s.api_ui.busy());
+        assert!(!rt.state.api_ui.dirty(),"{:?}",rt.state.api_ui.error);
+        drop(rt);drop(rx);
+        let (rt,_rx)=open(&profile);
+        let record=rt.state.api_ui.catalog.as_ref().unwrap().records.iter().find(|r|r.id==id).unwrap();
+        assert_eq!(record.parameters.as_ref(),Some(&expected));
+        assert!(expected.compile(Dialect::OpenaiChatCompletions).unwrap().get("sampling").is_none());
+    }
+
+    #[test]
     fn routing_controls_save_and_reopen_through_real_core() {
         let _exclusive = DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e| e.into_inner());
         use neuromita::generation::openrouter_routing::{ProviderSort, DataCollection};

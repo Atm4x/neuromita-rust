@@ -2,18 +2,19 @@
 use super::{state::State, strings as tr};
 use crate::desktop_common::runtime::{Command, PresetEditorAction as Action, PresetEditorOutcome};
 use neuromita::{
-    generation::{CredentialReference, MessageTransform, MessageTransformKind, PresetAdvancedEdit, PresetConnectionEdit, PresetGenerationEdit, PresetId, SecretKey},
+    generation::{CredentialReference, MessageTransform, MessageTransformKind, PresetConnectionEdit, PresetGenerationEdit, PresetId, SecretKey},
     presentation::{PresetView, PresetsPresenter, PresetsView, ProviderOption},
 };
 use neuromita::generation::preset_probe::{PresetProbe, ProbeModel, model_catalog_url};
 use rune::TextEdit;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use super::api_parameters::ParametersDraft;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Field { Name, Endpoint, Scheme, Model, Key, Temperature, Tokens, Timeout, Retries }
-const FIELDS: [Field; 9] = [Field::Name, Field::Endpoint, Field::Scheme, Field::Model, Field::Key, Field::Temperature, Field::Tokens, Field::Timeout, Field::Retries];
+pub enum Field { Name, Endpoint, Scheme, Model, Key, Timeout, Retries }
+const FIELDS: [Field; 7] = [Field::Name, Field::Endpoint, Field::Scheme, Field::Model, Field::Key, Field::Timeout, Field::Retries];
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Flag { Temperature, Tokens, Stream }
+pub enum Flag { Stream }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Target { Create, Select(PresetId) }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -79,17 +80,13 @@ pub struct ApiUi {
     pub search: TextEdit,
     fields: BTreeMap<Field, TextEdit>,
     baseline: Option<PresetView>,
-    advanced: BTreeMap<&'static str, TextEdit>,
-    advanced_enabled: BTreeSet<&'static str>,
-    pub level_open: bool,
+    pub parameters: ParametersDraft,
     pub transforms: Vec<MessageTransform>,
     pub resilience: super::api_resilience::ResilienceDraft,
     pub routing: super::api_routing::RoutingDraft,
     pub pipeline_dialog: Option<PipelineDialog>,
     revision: u64,
     pub template: String,
-    pub temperature: bool,
-    pub tokens: bool,
     pub stream: bool,
     pub revealed: bool,
     pub generation: bool,
@@ -113,9 +110,9 @@ impl Default for ApiUi {
         Self {
             catalog: None, selected: None, search: TextEdit::new(""),
             fields: FIELDS.into_iter().map(|f| (f, if f == Field::Key { TextEdit::new("").secure() } else { TextEdit::new("") })).collect(),
-            advanced: BTreeMap::new(), advanced_enabled: BTreeSet::new(), level_open: false,
+            parameters: Default::default(),
             transforms: Vec::new(), pipeline_dialog: None, resilience: Default::default(), routing: Default::default(),
-            baseline: None, revision: 0, template: String::new(), temperature: false, tokens: false, stream: false,
+            baseline: None, revision: 0, template: String::new(), stream: false,
             revealed: false, generation: false, provider_open: false, workspace_width: 1120.0, sidebar_ratio: 1.0 / 3.0, menu: None, delete: None, target: None,
             error: None, ticket: 0, pending: None,
             checking: None, probe_result: None, model_search: TextEdit::new(""), model_selected: None, include_paid: false,
@@ -201,7 +198,7 @@ impl ApiUi {
             self.close_probe();
         }
     }
-    pub fn close_popups(&mut self) { self.resilience.close_popups(); self.routing.close_popups(); self.pipeline_dialog = None; self.provider_open = false; self.level_open = false; self.menu = None; self.revealed = false; }
+    pub fn close_popups(&mut self) { self.resilience.close_popups(); self.routing.close_popups(); self.pipeline_dialog = None; self.provider_open = false; self.parameters.close_popups(); self.menu = None; self.revealed = false; }
     pub fn open_pipeline(&mut self) {
         if !self.busy() && self.selected.is_some() && PresetsPresenter::pipeline_editable(&self.template) {
             self.close_popups();
@@ -219,56 +216,8 @@ impl ApiUi {
     pub fn accept_pipeline(&mut self) {
         if let Some(dialog) = self.pipeline_dialog.take() { self.transforms = dialog.items; }
     }
-    pub fn flag(&self, f: Flag) -> bool { match f { Flag::Temperature => self.temperature, Flag::Tokens => self.tokens, Flag::Stream => self.stream } }
-    pub fn toggle(&mut self, f: Flag) { if !self.busy() { match f { Flag::Temperature => self.temperature = !self.temperature, Flag::Tokens => self.tokens = !self.tokens, Flag::Stream => self.stream = !self.stream } } }
-    fn load_advanced(&mut self, provider: &str, record: Option<&PresetView>) {
-        self.advanced.clear();
-        self.advanced_enabled.clear();
-        for p in PresetsPresenter::parameters().into_iter().filter(|p| !p.editable) {
-            let saved = record.and_then(|r| r.advanced_values.get(p.id));
-            if saved.is_some() { self.advanced_enabled.insert(p.id); }
-            self.advanced.insert(p.id, TextEdit::new(saved.map(String::as_str).unwrap_or_else(|| PresetsPresenter::parameter_default(provider, &p))));
-        }
-    }
-    pub fn advanced_field(&self, id: &str) -> &TextEdit { &self.advanced[id] }
-    pub fn advanced_field_mut(&mut self, id: &str) -> &mut TextEdit { self.advanced.get_mut(id).expect("fixed parameter fields") }
-    pub fn advanced_on(&self, id: &str) -> bool { self.advanced_enabled.contains(id) }
-    pub fn advanced_available(&self, id: &str) -> bool {
-        PresetsPresenter::advanced_parameter_supported(&self.template, id) && (id != "include_thoughts" || self.advanced_on("thinking_level") || self.advanced_on("thinking_budget"))
-    }
-    pub fn toggle_advanced(&mut self, id: &'static str) {
-        if self.busy() || !self.advanced_available(id) { return; }
-        if !self.advanced_enabled.remove(id) {
-            self.advanced_enabled.insert(id);
-            match id { "thinking_level" => { self.advanced_enabled.remove("thinking_budget"); }, "thinking_budget" => { self.advanced_enabled.remove("thinking_level"); }, _ => {} }
-        }
-        if !self.advanced_on("thinking_level") && !self.advanced_on("thinking_budget") { self.advanced_enabled.remove("include_thoughts"); }
-    }
-    fn advanced_dirty(&self, record: &PresetView) -> bool {
-        record.advanced_values.len() != self.advanced_enabled.len() || self.advanced_enabled.iter().any(|id| record.advanced_values.get(id).is_none_or(|value| value != &self.advanced_field(id).text))
-    }
-    fn advanced_edit(&self) -> Result<PresetAdvancedEdit, &'static str> {
-        use neuromita::generation::gemini::{GeminiThinking, ThinkingLevel};
-        let number = |id, min, max| -> Result<Option<f32>, &'static str> {
-            if !self.advanced_on(id) { return Ok(None); }
-            self.advanced_field(id).text.parse::<f32>().ok().filter(|v| v.is_finite() && *v >= min && *v <= max).map(Some).ok_or("sampling")
-        };
-        let include_thoughts = self.advanced_on("include_thoughts").then(|| self.advanced_field("include_thoughts").text == "true");
-        let thinking = if self.advanced_on("thinking_level") {
-            let level = match self.advanced_field("thinking_level").text.as_str() { "minimal" => ThinkingLevel::Minimal, "low" => ThinkingLevel::Low, "medium" => ThinkingLevel::Medium, "high" => ThinkingLevel::High, _ => return Err("thinking") };
-            Some(GeminiThinking::Level { level, include_thoughts })
-        } else if self.advanced_on("thinking_budget") {
-            let tokens = self.advanced_field("thinking_budget").text.parse::<i32>().ok().filter(|v| *v >= -1).ok_or("thinking")?;
-            Some(GeminiThinking::Budget { tokens, include_thoughts })
-        } else { None };
-        Ok(PresetAdvancedEdit {
-            top_p: number("top_p",0.0,1.0)?,
-            top_k: if self.advanced_on("top_k") { Some(self.advanced_field("top_k").text.parse::<u32>().map_err(|_| "top_k")?) } else { None },
-            presence_penalty: number("presence_penalty",-2.0,2.0)?,
-            frequency_penalty: number("frequency_penalty",-2.0,2.0)?,
-            thinking,
-        })
-    }
+    pub fn flag(&self, _: Flag) -> bool { self.stream }
+    pub fn toggle(&mut self, _: Flag) { if !self.busy() { self.stream = !self.stream; } }
     fn baseline_value(record: &PresetView, f: Field) -> String {
         match f {
             Field::Name => record.name.clone(),
@@ -276,8 +225,6 @@ impl ApiUi {
             Field::Scheme => PresetsPresenter::local_endpoint_parts(record.template_id, &record.endpoint).filter(|(secure, _)| *secure).map(|_| "s".into()).unwrap_or_default(),
             Field::Model => record.model.clone(),
             Field::Key => record.api_key.as_ref().map(|k| k.expose().to_owned()).unwrap_or_default(),
-            Field::Temperature if record.configured => record.temperature.to_string(),
-            Field::Tokens if record.configured => record.max_output_tokens.to_string(),
             Field::Timeout if record.configured => record.timeout_ms.to_string(),
             Field::Retries => record.max_retries.to_string(), _ => String::new(),
         }
@@ -291,7 +238,7 @@ impl ApiUi {
         self.dirty() && self.catalog.as_ref().is_some_and(|c| c.revision != self.revision)
     }
     pub fn dirty(&self) -> bool {
-        self.baseline.as_ref().is_some_and(|r| self.template != r.template_id || self.temperature != r.send_temperature || self.tokens != r.send_max_output_tokens || self.stream != r.stream || self.advanced_dirty(r) || self.transforms != r.transforms || self.resilience.dirty(r) || (self.template == "openrouter" && self.routing.dirty(r.routing.as_ref())) || FIELDS.into_iter().any(|f| self.field_dirty(f)))
+        self.baseline.as_ref().is_some_and(|r| self.template != r.template_id || self.stream != r.stream || self.parameters.dirty(r) || self.transforms != r.transforms || self.resilience.dirty(r) || (self.template == "openrouter" && self.routing.dirty(r.routing.as_ref())) || FIELDS.into_iter().any(|f| self.field_dirty(f)))
     }
     fn load(&mut self, record: Option<PresetView>, revision: u64) {
         self.close_popups();
@@ -301,11 +248,9 @@ impl ApiUi {
         self.revision = revision;
         for f in FIELDS { self.set(f, record.as_ref().map(|r| Self::baseline_value(r, f)).unwrap_or_default()); }
         self.template = record.as_ref().map(|r| r.template_id.to_string()).unwrap_or_default();
-        self.temperature = record.as_ref().is_some_and(|r| r.send_temperature);
-        self.tokens = record.as_ref().is_some_and(|r| r.send_max_output_tokens);
         self.stream = record.as_ref().is_some_and(|r| r.stream);
         self.transforms = record.as_ref().map(|r| r.transforms.clone()).unwrap_or_default();
-        self.load_advanced(&self.template.clone(), record.as_ref());
+        self.parameters.load(record.as_ref().and_then(ParametersDraft::from_record));
         self.resilience.load(record.as_ref());
         self.routing.load(record.as_ref().and_then(|r| r.routing.as_ref()));
         self.baseline = record;
@@ -325,7 +270,7 @@ impl ApiUi {
         if self.catalog.as_ref().is_some_and(|c| c.revision >= catalog.revision) { return false; }
         let current = self.selected.and_then(|id| catalog.records.iter().find(|r| r.id == id));
         if !self.busy() {
-            if !self.dirty() && self.pipeline_dialog.is_none() {
+            if !self.dirty() && self.pipeline_dialog.is_none() && self.parameters.dialog.is_none() {
                 let next = current.or_else(|| catalog.records.iter().find(|r| Some(r.id) == active)).or_else(|| catalog.records.first());
                 if self.baseline.as_ref() != next { self.load(next.cloned(), catalog.revision); } else { self.revision = catalog.revision; }
             } else if current == self.baseline.as_ref() { self.revision = catalog.revision; }
@@ -340,9 +285,9 @@ impl ApiUi {
             self.transforms.clear();
             self.resilience.load(None);
             self.routing.load(None);
-            self.load_advanced("", None);
+            self.parameters.load(None);
             for f in FIELDS.into_iter().filter(|f| *f != Field::Name) { self.set(f, ""); }
-            self.set(Field::Retries, "2"); self.temperature = false; self.tokens = false; self.stream = false;
+            self.set(Field::Retries, "2"); self.stream = false;
             self.revealed = false;
             return;
         }
@@ -357,22 +302,24 @@ impl ApiUi {
         if self.value(Field::Model).is_empty() && let Some(model) = self.catalog.as_ref().and_then(|c| c.providers.iter().find(|p| p.id == id)).map(|p| p.default_model) {
             self.set(Field::Model, model);
         }
-        for (f, v) in [(Field::Temperature, t.temperature.to_string()), (Field::Tokens, t.max_output_tokens.to_string()), (Field::Timeout, t.timeout_ms.to_string()), (Field::Retries, "2".into())] {
+        for (f, v) in [(Field::Timeout, t.timeout_ms.to_string()), (Field::Retries, "2".into())] {
             if self.value(f).is_empty() { self.set(f, v); }
         }
         self.template = id.to_owned();
         self.routing.load(None);
         self.transforms = t.protocol.base_transforms();
-        self.load_advanced(id, None);
-        self.temperature = t.send_temperature; self.tokens = t.send_max_output_tokens;
+        self.parameters.load(neuromita::generation::parameter_schema::for_provider(id));
     }
     pub fn edit(&self) -> Result<PresetConnectionEdit, &'static str> {
         let name = self.value(Field::Name).trim();
         if name.is_empty() { return Err("name"); }
         if self.template.is_empty() { return Ok(PresetConnectionEdit { resilience: None, name: name.into(), key: None, connection: None }); }
         let t = PresetsPresenter::template(&self.template).map_err(|_| "provider")?;
-        let temperature = self.value(Field::Temperature).parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0 && *v <= 2.0).ok_or("temperature")?;
-        let max_output_tokens = self.value(Field::Tokens).parse::<u32>().ok().filter(|v| *v > 0).ok_or("tokens")?;
+        let parameters = self.parameters.edit()?;
+        let temperature = parameters.values.get("temperature").and_then(|v|v.as_f64()).filter(|v|(0.0..=2.0).contains(v)).unwrap_or(t.temperature as f64) as f32;
+        let max_output_tokens = parameters.values.get("max_tokens").and_then(|v|v.as_u64()).and_then(|v|u32::try_from(v).ok()).filter(|v|*v>0).unwrap_or(t.max_output_tokens);
+        let send_temperature=parameters.enabled.contains("temperature");
+        let send_max_output_tokens=parameters.enabled.contains("max_tokens");
         let timeout_ms = self.value(Field::Timeout).parse::<u64>().ok().filter(|v| *v > 0).ok_or("timeout")?;
         let max_retries = self.value(Field::Retries).parse::<u8>().ok().filter(|v| *v <= 4).ok_or("retries")?;
         let endpoint = self.endpoint().ok_or("connection")?;
@@ -384,8 +331,8 @@ impl ApiUi {
         Ok(PresetConnectionEdit { resilience: Some(self.resilience.edit(self.selected, self.catalog.as_ref().map(|c| c.records.as_slice()))?), name: name.into(), key, connection: Some(PresetGenerationEdit {
             routing: if self.template == "openrouter" { Some(self.routing.edit()?) } else { None },
             transforms: Some(self.transforms.clone()),
-            advanced: Some(self.advanced_edit()?),
-            protocol: t.protocol, send_temperature: self.temperature, send_max_output_tokens: self.tokens, stream: self.stream,
+            advanced: None, parameters: Some(parameters),
+            protocol: t.protocol, send_temperature, send_max_output_tokens, stream: self.stream,
             max_retries, endpoint, model: model.into(), credential, temperature, max_output_tokens, timeout_ms,
         }) })
     }
@@ -450,7 +397,7 @@ impl State {
 pub fn fixture() -> PresetsView {
     let records = [(1, "Google AI Studio", "gemini", "google", "gemini-2.5-flash"), (2, "OpenRouter", "openrouter", "openrouter", "openai/gpt-4o-mini"), (3, "Пользовательский API", "compatible", "openai", "local-model"), (4, "Ollama", "ollama", "ollama", "llama3.1"), (5, "LM Studio", "lmstudio", "lmstudio", "local-model")].into_iter().map(|(id, name, template_id, provider, model)| {
         let t = PresetsPresenter::template(template_id).expect("preview provider");
-        PresetView { id: PresetId(id), configured: true, name: name.into(), model: model.into(), provider, endpoint: t.endpoint, credential: "none".into(), api_key: None, reserve_keys: Vec::new(), distribute_keys: false, fallbacks: Vec::new(), routing: (template_id == "openrouter").then(Default::default), credential_error: None, output_token_wire_key: match template_id { "gemini" => "maxOutputTokens", _ => "max_tokens" }, template_id, send_temperature: t.send_temperature, send_max_output_tokens: t.send_max_output_tokens, temperature: t.temperature, max_output_tokens: t.max_output_tokens, timeout_ms: t.timeout_ms, stream: false, max_retries: 2, transforms: t.protocol.base_transforms(), advanced_values: Default::default() }
+        PresetView { parameters: None, id: PresetId(id), configured: true, name: name.into(), model: model.into(), provider, endpoint: t.endpoint, credential: "none".into(), api_key: None, reserve_keys: Vec::new(), distribute_keys: false, fallbacks: Vec::new(), routing: (template_id == "openrouter").then(Default::default), credential_error: None, output_token_wire_key: match template_id { "gemini" => "maxOutputTokens", _ => "max_tokens" }, template_id, send_temperature: t.send_temperature, send_max_output_tokens: t.send_max_output_tokens, temperature: t.temperature, max_output_tokens: t.max_output_tokens, timeout_ms: t.timeout_ms, stream: false, max_retries: 2, transforms: t.protocol.base_transforms(), advanced_values: Default::default() }
     }).collect();
     PresetsView { revision: 1, records, providers: PresetsPresenter::providers(), parameters: PresetsPresenter::parameters() }
 }
@@ -585,31 +532,11 @@ mod tests {
     }
 
     #[test]
-    fn advanced_draft_retains_defaults_and_omits_disabled_options() {
-        let mut ui = editor();
-        assert_eq!(ui.advanced_field("top_p").text, "1.0");
-        assert!(!ui.advanced_on("top_p"));
-        ui.toggle_advanced("top_p");
-        ui.advanced_field_mut("top_p").replace_text("0.8");
-        assert_eq!(ui.advanced_edit().unwrap().top_p, Some(0.8));
-        ui.toggle_advanced("top_p");
-        assert_eq!(ui.advanced_edit().unwrap().top_p, None);
-        assert_eq!(ui.advanced_field("top_p").text, "0.8");
-        ui.toggle_advanced("thinking_level");
-        ui.toggle_advanced("include_thoughts");
-        ui.toggle_advanced("thinking_budget");
-        assert!(!ui.advanced_on("thinking_level"));
-        assert!(ui.advanced_on("include_thoughts"));
-        ui.toggle_advanced("thinking_budget");
-        assert!(!ui.advanced_on("include_thoughts"));
-    }
-
-    #[test]
-    fn invalid_numeric_draft_is_not_submitted() {
-        let mut ui = editor();
-        ui.set(Field::Temperature, "NaN");
-        assert!(ui.edit().is_err());
-        ui.set(Field::Temperature, "0.7");
-        assert!(ui.edit().is_ok());
+    fn schema_draft_loads_without_marking_preset_dirty() {
+        let ui = editor();
+        let document = ui.parameters.edit().unwrap();
+        assert_eq!(document.values["top_p"], serde_json::json!(1.0));
+        assert!(!document.enabled.contains("top_p"));
+        assert!(!ui.dirty());
     }
 }

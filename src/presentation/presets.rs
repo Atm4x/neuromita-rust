@@ -42,6 +42,7 @@ pub struct ReserveKeyView {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PresetView {
+    pub parameters: Option<crate::generation::parameter_schema::Document>,
     pub api_key: Option<crate::generation::SecretKey>,
     pub reserve_keys: Vec<ReserveKeyView>,
     pub distribute_keys: bool,
@@ -183,6 +184,11 @@ impl PresetsPresenter {
                 };
                 let key = self.catalog.editor_key(id);
                 PresetView {
+                    parameters: match &record.definition {
+                        PresetDefinition::OpenAi(c) => c.options.parameters.clone(),
+                        PresetDefinition::Gemini(c) => c.options.parameters.clone(),
+                        PresetDefinition::Unconfigured => None,
+                    },
                     api_key: key.as_ref().ok().cloned().flatten(),
                     reserve_keys: record.resilience.reserve_keys.iter().map(|reference| ReserveKeyView { reference: reference.clone(), key: self.catalog.resolve_editor_key(reference) }).collect(),
                     distribute_keys: record.resilience.distribute,
@@ -252,6 +258,7 @@ impl PresetsPresenter {
         let mut values = BTreeMap::new();
         match definition {
             PresetDefinition::OpenAi(config) => {
+                if let Some(value) = config.options.reasoning_enabled { values.insert("reasoning_enabled", value.to_string()); }
                 for (id, value) in [("top_p", config.options.top_p), ("presence_penalty", config.options.presence_penalty), ("frequency_penalty", config.options.frequency_penalty)] {
                     if let Some(value) = value { values.insert(id, value.to_string()); }
                 }
