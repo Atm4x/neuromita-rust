@@ -617,7 +617,9 @@ impl State {
     fn apply_rendered(&mut self, event: UiUpdate, tx: &mut rune::Tx) -> bool {
         let animate=match &event {
             UiUpdate::Conversation(o,next) if self.page==Page::Sandbox && self.accepts(*o) => self.conversation.as_ref().is_some_and(|old| {
-                old.selection==next.selection && (old.messages.last().map(|m|m.event_id)!=next.messages.last().map(|m|m.event_id) ||
+                let before = super::pages::sandbox::streaming_content(old);
+                let after = super::pages::sandbox::streaming_content(next);
+                old.selection==next.selection && ((after.is_some() && before != after) || old.messages.last().map(|m|m.event_id)!=next.messages.last().map(|m|m.event_id) ||
                     old.requests.requests.iter().rev().find(|r|r.metadata.character_id==old.character).map(|r|(r.metadata.id,r.snapshot.is_resolved()))!=next.requests.requests.iter().rev().find(|r|r.metadata.character_id==next.character).map(|r|(r.metadata.id,r.snapshot.is_resolved())))
             }),
             _=>false,
@@ -1151,7 +1153,10 @@ mod api_acceptance {
         for text in ["Привет!","рада тебя видеть","прошёл твой день"] {
             advance.send(()).unwrap();pump(&mut rt,&mut video,&|s|latest(s).is_some_and(|r|r.streamed_text.as_deref().is_some_and(|v|v.contains(text))));
             assert!(rt.presented("sandbox-streamed-text").is_some());
+            let revealing = |rt: &Runtime<State>| rt.elements().iter().any(|e| e.key.as_deref()==Some("sandbox-streamed-label") && e.revealing);
+            assert!(revealing(&rt), "new provider chunk should have a live word fade");
             for _ in 0..12{frame(&mut rt,&mut video);}
+            assert!(!revealing(&rt), "word fade should settle between provider chunks");
         }
         advance.send(()).unwrap();
         pump(&mut rt,&mut video,&|s|s.conversation.as_ref().is_some_and(|v|v.messages.iter().any(|m|m.role==MessageRole::Assistant&&m.request_id==Some(current)&&m.content.contains("прошёл твой день"))));

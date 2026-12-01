@@ -12,6 +12,7 @@ mod messages;
 mod message_media;
 mod structured_effects;
 mod request_progress;
+pub(in crate::desktop) use request_progress::streaming_content;
 mod participants;
 
 use super::super::{sandbox_state::{ChangeKind, ChangePhase}, settings_kit as sk};

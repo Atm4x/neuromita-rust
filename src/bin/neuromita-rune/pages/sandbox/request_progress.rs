@@ -29,6 +29,20 @@ pub(super) fn visible(snapshot:&ConversationSnapshot) -> Option<&RequestView> {
     })
 }
 
+fn partial_text<'a>(snapshot: &ConversationSnapshot, request: &'a RequestView) -> Option<&'a str> {
+    let r = &request.snapshot;
+    if !matches!(r.state, RequestState::Processing(_))
+        || snapshot.messages.iter().any(|m| m.role == neuromita::timeline::domain::MessageRole::Assistant && m.request_id == Some(request.metadata.id)) {
+        return None;
+    }
+    r.provisional_text().or(r.streamed_text.as_deref()).filter(|text| !text.is_empty())
+}
+
+pub(in crate::desktop) fn streaming_content(snapshot: &ConversationSnapshot) -> Option<(neuromita::request::RequestId, &str)> {
+    let request = visible(snapshot)?;
+    Some((request.metadata.id, partial_text(snapshot, request)?))
+}
+
 pub(super) fn active(s: &State) -> Option<&RequestView> {
     latest(s.conversation.as_ref()?).filter(|r| !r.snapshot.is_resolved())
 }
@@ -66,7 +80,7 @@ pub(super) fn view(s: &State, snapshot: &ConversationSnapshot) -> Option<El> {
     let (status, error, partial) = match &r.state {
         RequestState::Pending => (local(s,"Ожидает…","Waiting…"),None,None),
         RequestState::Processing(stage) => {
-            let text = if accepted { None } else { r.provisional_text().or(r.streamed_text.as_deref()).filter(|v| !v.is_empty()) };
+            let text = partial_text(snapshot, request);
             let status = match stage {
                 ProcessingStage::GeneratingText if text.is_some() => local(s,"Печатает…","Typing…"),
                 ProcessingStage::GeneratingText => local(s,"Думает…","Thinking…"),
@@ -101,7 +115,7 @@ pub(super) fn view(s: &State, snapshot: &ConversationSnapshot) -> Option<El> {
     if let Some(text)=partial {
         body=body.child(col().key("sandbox-streamed-text").w_fit().max_w(600.0).min_w(0.0).padding(10.0).radius(12.0).fill(c("#2E1834F4"))
             .border(1.0,c("#FF84BF46")).clip_rounded(12.0).instant_changes()
-            .child(label(text,14.0,400.0,TEXT).key("sandbox-streamed-label").wrap_anywhere().selectable(true)));
+            .child(label(text,14.0,400.0,TEXT).key("sandbox-streamed-label").wrap_anywhere().reveal(0.20).selectable(true)));
     }
     if let Some(error)=error {
         body=body.child(label(error,11.0,400.0,MUTED).key("sandbox-request-error-detail").wrap_anywhere().selectable(true));
