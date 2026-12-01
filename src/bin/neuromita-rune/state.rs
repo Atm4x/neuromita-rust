@@ -588,10 +588,9 @@ impl State {
     }
     pub fn draft_changed(&mut self) {
         if let Some(o) = self.origin() {
-            let ticket = self.sandbox_ui.draft_ticket.checked_add(1).expect("draft ticket exhausted");
-            self.sandbox_ui.draft_ticket = ticket;
-            if self.dispatch(Command::EditDraft(o, ticket, self.draft.text.clone())) {
-                self.sandbox_ui.draft_pending = Some(ticket);
+            let ticket = self.sandbox_ui.draft_sync.begin();
+            if !self.dispatch(Command::EditDraft(o, ticket, self.draft.text.clone())) {
+                self.sandbox_ui.draft_sync.reject(ticket);
             }
         }
     }
@@ -772,26 +771,32 @@ impl State {
                 if !self.accepts(o) {
                     return false;
                 }
+                let ui = &mut self.sandbox_ui;
+                if ui.history.observe(v.selection,v.messages.len(),ui.chat_at_bottom) { ui.chat_at_bottom = true; }
                 self.conversation = Some(v);
             }
             UiUpdate::Draft(v) => {
-                if Some(v.selection) != self.selection || self.sandbox_ui.draft_pending.is_some() || self.sandbox_ui.draft_revision.is_some_and(|r| v.revision <= r) {
-                    return false;
-                }
-                self.sandbox_ui.draft_revision = Some(v.revision);
-                if v.draft == self.draft.text { return false; }
-                self.draft.replace_text(v.draft);
+                if Some(v.selection) != self.selection { return false; }
+                let Some(text) = self.sandbox_ui.draft_sync.observe(v) else { return false; };
+                if self.draft.text == text { return false; }
+                self.draft.replace_text(text);
             }
             UiUpdate::DraftEdited(o, ticket, result) => {
-                if !self.accepts(o) || self.sandbox_ui.draft_pending != Some(ticket) { return false; }
-                self.sandbox_ui.draft_pending = None;
+                if !self.accepts(o) || !self.sandbox_ui.draft_sync.awaiting(ticket) { return false; }
                 match result {
                     Ok(v) if Some(v.selection) == self.selection => {
-                        self.sandbox_ui.draft_revision = Some(v.revision);
-                        if self.draft.text != v.draft { self.draft.replace_text(v.draft); }
+                        if let Some(text) = self.sandbox_ui.draft_sync.acknowledge(ticket,v) {
+                            if self.draft.text != text { self.draft.replace_text(text); }
+                        }
                     }
-                    Ok(_) => {},
-                    Err(error) => self.error = Some(error),
+                    Ok(_) => {
+                        self.sandbox_ui.draft_sync.reject(ticket);
+                        self.error = Some("Draft acknowledgement belongs to another selection".into());
+                    }
+                    Err(error) => {
+                        self.sandbox_ui.draft_sync.reject(ticket);
+                        self.error = Some(error);
+                    }
                 }
             }
             UiUpdate::Sent(o, v) => {
@@ -910,24 +915,38 @@ mod api_acceptance {
         (rt,rx)
     }
 
-    fn capture_character_dialog(rt:&mut Runtime<State>,name:&str) {
-        capture_character_dialog_at(rt,name,None);
+    struct Screenshots {
+        target: Option<(std::path::PathBuf, rune::render::Gpu, rune::render::Renderer)>,
     }
-    fn capture_character_dialog_at(rt:&mut Runtime<State>,name:&str,focus:Option<&str>) {
-        let Some(dir)=std::env::var_os("NEUROMITA_TEST_CAPTURE_DIR") else{return;};
-        use rune::render::{Gpu,Renderer,Offscreen,OFFSCREEN_FORMAT,write_png};
-        let gpu=Gpu::headless();let mut renderer=Renderer::new(&gpu.device,OFFSCREEN_FORMAT);
-        for (w,h) in [(1440,900),(1120,680)] {
-            rt.set_viewport((w as f32,h as f32),1.0);rt.frame(0.016);rt.settle_all();rt.frame(0.016);
-            if let Some(key)=focus { let key=key.to_owned(); rt.update_if(move|_,tx|{tx.scroll_into_view(&key);true});rt.frame(0.016);rt.settle_all();rt.frame(0.016); }
-            for key in ["memory-close","characters-history-close"] {
-                if let Some((r,_))=rt.presented(key) { assert!(r[1]>=0.0 && r[1]+r[3]<=h as f32, "footer {key} clipped: {r:?}"); }
-            }
-            let target=Offscreen::new(&gpu.device,w,h);
-            renderer.render_runtime_to_offscreen(&gpu.device,&gpu.queue,&target,rt);
-            write_png(&std::path::PathBuf::from(&dir).join(format!("rune-{name}-{w}x{h}.png")),w,h,&target.read(&gpu.device)).unwrap();
+
+    impl Screenshots {
+        fn new() -> Self {
+            Self { target: std::env::var_os("NEUROMITA_TEST_CAPTURE_DIR").map(|dir| {
+                use rune::render::{Gpu, Renderer, OFFSCREEN_FORMAT};
+                let gpu = Gpu::headless();
+                let renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+                (std::path::PathBuf::from(dir), gpu, renderer)
+            }) }
         }
-        rt.set_viewport((1440.0,900.0),1.0);rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        fn capture(&mut self, rt: &mut Runtime<State>, name: &str) {
+            self.capture_at(rt,name,None);
+        }
+        fn capture_at(&mut self, rt: &mut Runtime<State>, name: &str, focus: Option<&str>) {
+            let Some((dir,gpu,renderer)) = &mut self.target else { return; };
+            use rune::render::{Offscreen,write_png};
+            for (w,h) in [(1440,900),(1120,680)] {
+                rt.set_viewport((w as f32,h as f32),1.0);rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+                if let Some(key)=focus { let key=key.to_owned(); rt.update_if(move|_,tx|{tx.scroll_into_view(&key);true});rt.frame(0.016);rt.settle_all();rt.frame(0.016); }
+                for _ in 0..24 { rt.frame(0.05); }
+                for key in ["memory-close","characters-history-close"] {
+                    if let Some((r,_))=rt.presented(key) { assert!(r[1]>=0.0 && r[1]+r[3]<=h as f32, "footer {key} clipped: {r:?}"); }
+                }
+                let target=Offscreen::new(&gpu.device,w,h);
+                renderer.render_runtime_to_offscreen(&gpu.device,&gpu.queue,&target,rt);
+                write_png(&dir.join(format!("rune-{name}-{w}x{h}.png")),w,h,&target.read(&gpu.device)).unwrap();
+            }
+            rt.set_viewport((1440.0,900.0),1.0);rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        }
     }
 
     #[test]
@@ -938,11 +957,13 @@ mod api_acceptance {
         let profile=Profile(std::env::temp_dir().join(format!("rune-sandbox-acceptance-{}",uuid::Uuid::new_v4())));
         std::fs::create_dir(&profile.0).unwrap();
         let (mut rt,rx)=open(&profile);
+        let mut screenshots = Screenshots::new();
         wait_for(&mut rt,&rx,|s|s.selection.is_some() && s.conversation.is_some());
         rt.update_if(|s,_|{s.navigate(Page::Sandbox);true});
         rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         assert_eq!(rt.state.sandbox_ui.inspector,InspectorTab::Session);
         let first=rt.state.origin().unwrap();
+        screenshots.capture(&mut rt,"sandbox-empty");
         for (w,h) in [(1440.0,900.0),(1120.0,680.0)] {
             rt.set_viewport((w,h),1.0);rt.frame(0.016);rt.settle_all();rt.frame(0.016);
             let chat=rt.presented("sandbox-chat-host").unwrap().0;
@@ -956,16 +977,17 @@ mod api_acceptance {
         }
         tap(&mut rt,"sandbox-inspector-collapse");
         assert!((rt.presented("sandbox-inspector-rail").unwrap().0[2]-60.0).abs()<1.0);
+        screenshots.capture(&mut rt,"sandbox-collapsed");
         tap(&mut rt,"sandbox-rail-state");
         assert_eq!(rt.state.sandbox_ui.inspector,InspectorTab::State);
         assert!(!rt.state.sandbox_ui.inspector_collapsed);
         assert!(rt.find("sandbox-character-state").is_some());
-        capture_character_dialog(&mut rt,"sandbox-state");
+        screenshots.capture(&mut rt,"sandbox-state");
         tap(&mut rt,"sandbox-inspector-debug");
         assert!(rt.find("sandbox-debug-session").is_some());
         tap(&mut rt,"sandbox-debug-request");
         wait_for(&mut rt,&rx,|s|s.sandbox_ui.diagnostics.is_some());
-        capture_character_dialog(&mut rt,"sandbox-debug");
+        screenshots.capture(&mut rt,"sandbox-debug");
         tap(&mut rt,"sandbox-inspector-session");
         tap(&mut rt,"sandbox-character-trigger");
         tap(&mut rt,"sandbox-character-Kind");
@@ -983,6 +1005,13 @@ mod api_acceptance {
         assert!(rt.state.sandbox_ui.file.is_some());
         assert_eq!(rt.state.draft.text,"Проверка вложения");
         assert!(rt.state.error.is_some());
+        screenshots.capture(&mut rt,"sandbox-staged");
+        rt.set_viewport((1120.0,680.0),1.0);rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        for key in ["chat-input","sandbox-file-commit","sandbox-file-discard","chat-scroll"] {
+            let (r,_)=rt.presented(key).unwrap_or_else(||panic!("missing {key}"));
+            assert!(r[2]>0.0 && r[3]>0.0 && r[1]>=0.0 && r[1]+r[3]<=681.0,"{key} clipped with staged media: {r:?}");
+        }
+        rt.set_viewport((1440.0,900.0),1.0);rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         std::fs::write(&path,b"sandbox fixture").unwrap();
         rt.update_if(|s,_|{s.commit_file();true});
         wait_for(&mut rt,&rx,|s|s.sandbox_ui.file.is_none() && s.conversation.as_ref().is_some_and(|v|v.messages.len()==count+1));
@@ -990,7 +1019,10 @@ mod api_acceptance {
         assert_eq!(message.content,"Проверка вложения");
         assert_eq!(parse_message_content(&message.fields["content"]).unwrap().iter().filter(|part|part.asset().is_some()).count(),1);
         assert!(rt.state.draft.text.is_empty());
-        capture_character_dialog(&mut rt,"sandbox-session");
+        let asset_key = format!("sandbox-attachment-{}-1",message.event_id.0);
+        assert!(rt.find(&asset_key).is_some(), "committed attachment missing from history");
+        screenshots.capture(&mut rt,"sandbox-session");
+        check_history_navigation(&mut rt);
         tap(&mut rt,"sandbox-clear");
         wait_for(&mut rt,&rx,|s|s.sandbox_ui.change.is_some_and(|v|v.kind==ChangeKind::Clear && matches!(v.phase,ChangePhase::Confirm(_))));
         tap(&mut rt,"sandbox-change-abort");
@@ -1004,6 +1036,58 @@ mod api_acceptance {
         assert_eq!(rt.state.page,Page::Home);
     }
 
+    fn check_history_navigation(rt: &mut Runtime<State>) {
+        let snapshot = rt.state.conversation.as_ref().unwrap();
+        let saved = snapshot.messages.clone();
+        let sample = saved.last().unwrap().clone();
+        let rows: Vec<_> = (0..250).map(|i| {
+            let mut row = sample.clone();
+            row.event_id = neuromita::timeline::EventId(uuid::Uuid::new_v4());
+            row.sequence = i;
+            row.content = format!("UI history fixture {i}");
+            row
+        }).collect();
+        let hidden = rows[50].event_id.0.to_string();
+        let first = rows[150].event_id.0.to_string();
+        let newest = rows[249].event_id.0.to_string();
+        rt.update_if(move |s,tx| {
+            let snapshot = s.conversation.as_mut().unwrap();
+            snapshot.messages = rows;
+            s.sandbox_ui.history.observe(snapshot.selection,snapshot.messages.len(),true);
+            tx.scroll_to_bottom_instant("chat-scroll");
+            true
+        });
+        rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        assert_eq!(rt.state.sandbox_ui.history.start(250),150);
+        assert!(rt.presented(&newest).is_some());
+        assert!(rt.presented(&hidden).is_none());
+        rt.update_if(|_,tx| {tx.scroll_to_y("chat-scroll",0.0);true});
+        rt.frame(0.016);rt.frame(0.016);
+        assert!(!rt.state.sandbox_ui.chat_at_bottom);
+        let before = rt.presented(&first).unwrap().0[1];
+        let (x,y) = rt.find("sandbox-older").unwrap();
+        rt.pointer_down(x,y);rt.pointer_up(x,y);
+        rt.frame(0.016);rt.frame(0.016);
+        assert_eq!(rt.state.sandbox_ui.history.start(250),50);
+        assert!((rt.presented(&first).unwrap().0[1]-before).abs()<2.0,"prepend moved the reader anchor");
+        assert!(rt.find("sandbox-jump-latest").is_some());
+        tap(rt,"sandbox-jump-latest");
+        for _ in 0..120 {
+            if rt.state.sandbox_ui.chat_at_bottom { break; }
+            rt.frame(0.016);
+        }
+        assert!(rt.state.sandbox_ui.chat_at_bottom);
+        rt.update_if(move |s,tx| {
+            let snapshot = s.conversation.as_mut().unwrap();
+            snapshot.messages = saved;
+            s.sandbox_ui.history = Default::default();
+            s.sandbox_ui.history.observe(snapshot.selection,snapshot.messages.len(),true);
+            tx.scroll_to_bottom_instant("chat-scroll");
+            true
+        });
+        rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+    }
+
     #[test]
     fn engine_hardware_refresh_and_managed_cleanup_use_real_desktop_owner() {
         let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
@@ -1011,6 +1095,7 @@ mod api_acceptance {
         let profile=Profile(std::env::temp_dir().join(format!("rune-engine-acceptance-{}",uuid::Uuid::new_v4())));
         std::fs::create_dir_all(&profile.0).unwrap();
         let (mut rt,rx)=open(&profile);
+        let mut screenshots = Screenshots::new();
         wait_for(&mut rt,&rx,|s|s.engine_ui.hardware.is_some() && s.engine_ui.runtime_observed);
         tap(&mut rt,"settings-tab-engine");
         assert!(rt.find("engine-workspace").is_some());
@@ -1058,7 +1143,7 @@ mod api_acceptance {
         scroll(&mut rt,"engine-clean-confirm");tap(&mut rt,"engine-clean-confirm");
         wait_for(&mut rt,&rx,|s|matches!(s.engine_ui.maintenance,Maintenance::Finished(_)));
         assert!(matches!(rt.state.engine_ui.maintenance,Maintenance::Finished(Ok(0))));
-        capture_character_dialog_at(&mut rt,"engine-maintenance",Some("engine-clean"));
+        screenshots.capture_at(&mut rt,"engine-maintenance",Some("engine-clean"));
     }
 
     #[test]
@@ -1152,6 +1237,7 @@ mod api_acceptance {
         let profile=Profile(std::env::temp_dir().join(format!("rune-memory-acceptance-{}",uuid::Uuid::new_v4())));
         std::fs::create_dir(&profile.0).unwrap();
         let (mut rt,rx)=open(&profile);
+        let mut screenshots = Screenshots::new();
         wait_for(&mut rt,&rx,|s|s.selection.is_some() && s.characters_ui.ready());
         let active=rt.state.selection.unwrap();
         tap(&mut rt,"settings-tab-characters");tap(&mut rt,"characters-select-Kind");
@@ -1170,7 +1256,7 @@ mod api_acceptance {
         let current=|s:&State|s.characters_ui.memory.as_ref().unwrap().page.as_ref().unwrap().snapshot().records().iter().find(|r|r.id==id).unwrap().clone();
         tap(&mut rt,&key);tap(&mut rt,"memory-content");rt.key(rune::KeyEvent {key:rune::Key::Command('a'),mods:rune::Mods{cmd:true,..Default::default()}});rt.paste("fixture memory B".to_owned());rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         tap(&mut rt,"memory-save");ready(&mut rt,&rx);assert_eq!(current(&rt.state).content,"fixture memory B");
-        tap(&mut rt,&key);capture_character_dialog(&mut rt,"character-memory");tap(&mut rt,"memory-protect");ready(&mut rt,&rx);assert!(current(&rt.state).protected);
+        tap(&mut rt,&key);screenshots.capture(&mut rt,"character-memory");tap(&mut rt,"memory-protect");ready(&mut rt,&rx);assert!(current(&rt.state).protected);
         tap(&mut rt,&key);tap(&mut rt,"memory-delete");assert!(rt.state.characters_ui.memory.as_ref().unwrap().pending.is_none());assert!(rt.find("memory-delete-confirm").is_none());
         tap(&mut rt,"memory-protect");ready(&mut rt,&rx);assert!(!current(&rt.state).protected);
         tap(&mut rt,&key);tap(&mut rt,"memory-forget");ready(&mut rt,&rx);assert_eq!(current(&rt.state).state,MemoryState::Forgotten);
@@ -1185,7 +1271,7 @@ mod api_acceptance {
         tap(&mut rt,"memory-import");assert_eq!(rt.file_dialog().unwrap().0,rune::FileDialogKind::Open);
         rt.resolve_file_dialog(Some(archive.clone())).unwrap();rt.frame(0.016);rt.settle_all();rt.frame(0.016);ready(&mut rt,&rx);
         assert!(!rt.state.characters_ui.memory.as_ref().unwrap().page.as_ref().unwrap().snapshot().records().iter().any(|r|r.id==id));
-        capture_character_dialog(&mut rt,"character-memory-import");
+        screenshots.capture(&mut rt,"character-memory-import");
         tap(&mut rt,"memory-import-cancel");assert!(rt.find("memory-import-confirm").is_none());
         assert!(!rt.state.characters_ui.memory.as_ref().unwrap().page.as_ref().unwrap().snapshot().records().iter().any(|r|r.id==id));
         tap(&mut rt,"memory-import");rt.resolve_file_dialog(Some(archive.clone())).unwrap();rt.frame(0.016);rt.settle_all();rt.frame(0.016);ready(&mut rt,&rx);
@@ -1202,7 +1288,8 @@ mod api_acceptance {
         use neuromita::{character::CharacterId,api::ChatApi,request::UserInput};
         let profile=Profile(std::env::temp_dir().join(format!("rune-history-acceptance-{}",uuid::Uuid::new_v4())));
         std::fs::create_dir(&profile.0).unwrap();
-        let (mut rt,rx)=open(&profile);wait_for(&mut rt,&rx,|s|s.selection.is_some()&&s.characters_ui.ready());
+        let (mut rt,rx)=open(&profile);
+        let mut screenshots = Screenshots::new();wait_for(&mut rt,&rx,|s|s.selection.is_some()&&s.characters_ui.ready());
         let active=rt.state.selection.unwrap();
         let target=ChatApi::publish_message(CharacterId::Kind,UserInput::new("history-original".into()).unwrap()).unwrap();
         ChatApi::publish_message(CharacterId::Crazy,UserInput::new("history-private".into()).unwrap()).unwrap();
@@ -1217,7 +1304,7 @@ mod api_acceptance {
         scroll(&mut rt,"history-edit-save");tap(&mut rt,"history-edit-save");ready(&mut rt,&rx);assert_eq!(page(&rt.state),["history-original"]);
         scroll(&mut rt,"history-cancel");tap(&mut rt,"history-cancel");assert_eq!(page(&rt.state),["history-original"]);
         scroll(&mut rt,"history-edit-save");tap(&mut rt,"history-edit-save");ready(&mut rt,&rx);scroll(&mut rt,"history-confirm");tap(&mut rt,"history-confirm");ready(&mut rt,&rx);assert_eq!(page(&rt.state),["history-revised"]);
-        tap(&mut rt,&key);capture_character_dialog(&mut rt,"character-history");
+        tap(&mut rt,&key);screenshots.capture(&mut rt,"character-history");
         scroll(&mut rt,"history-export");tap(&mut rt,"history-export");let file=profile.0.join("history-text.json");rt.resolve_file_dialog(Some(file.clone())).unwrap();rt.frame(0.016);rt.settle_all();rt.frame(0.016);ready(&mut rt,&rx);
         let json:serde_json::Value=serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();assert_eq!(json["messages"].as_array().unwrap().len(),1);assert_eq!(json["messages"][0]["content"],"history-revised");
         scroll(&mut rt,"history-hide");tap(&mut rt,"history-hide");ready(&mut rt,&rx);scroll(&mut rt,"history-confirm");tap(&mut rt,"history-confirm");ready(&mut rt,&rx);assert!(page(&rt.state).is_empty());
@@ -1242,7 +1329,8 @@ mod api_acceptance {
         use neuromita::{character::CharacterMemorySnapshot,memory::{MemoryCommand,MemoryId,MemoryKind,MemoryPriority,MemoryRecord,MemoryRelation,MemoryState}};
         let profile=Profile(std::env::temp_dir().join(format!("rune-maintenance-{}",uuid::Uuid::new_v4())));
         std::fs::create_dir(&profile.0).unwrap();
-        let (mut rt,rx)=open(&profile);wait_for(&mut rt,&rx,|s|s.selection.is_some()&&s.characters_ui.ready());
+        let (mut rt,rx)=open(&profile);
+        let mut screenshots = Screenshots::new();wait_for(&mut rt,&rx,|s|s.selection.is_some()&&s.characters_ui.ready());
         let active=rt.state.selection.unwrap();
         tap(&mut rt,"settings-tab-characters");tap(&mut rt,"characters-select-Kind");
         fn scroll(rt:&mut Runtime<State>,key:&str){let key=key.to_owned();rt.update_if(move|_,tx|{tx.scroll_into_view(&key);true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);}
@@ -1272,7 +1360,7 @@ mod api_acceptance {
         click(&mut rt,&format!("memory-record-{}",ids[2].0));
         assert!(!rt.state.characters_ui.graph_reindex);click(&mut rt,"memory-graph-reindex");assert!(rt.state.characters_ui.memory.as_ref().unwrap().pending.is_none());
         click(&mut rt,"memory-graph-clear");ready(&mut rt,&rx);assert_eq!(snapshot(&rt).extracted_relations().len(),1);
-        capture_character_dialog_at(&mut rt,"character-graph-review",Some("memory-maintenance-confirm"));
+        screenshots.capture_at(&mut rt,"character-graph-review",Some("memory-maintenance-confirm"));
         click(&mut rt,"memory-maintenance-confirm");ready(&mut rt,&rx);assert!(snapshot(&rt).extracted_relations().is_empty());assert!(snapshot(&rt).relations().contains(&explicit));
         click(&mut rt,"memory-capacity-limit/value/input");rt.key(rune::KeyEvent{key:rune::Key::Command('a'),mods:rune::Mods{cmd:true,..Default::default()}});rt.paste("2".to_owned());rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         click(&mut rt,"memory-capacity-preview");ready(&mut rt,&rx);assert_eq!(snapshot(&rt).records().iter().filter(|r|r.kind==MemoryKind::Fact&&r.state==MemoryState::Active).count(),3);
@@ -1281,7 +1369,7 @@ mod api_acceptance {
         owner_edit(&mut rt,&rx,vec![MemoryCommand::ImportRecord{record:MemoryRecord::fact(ids[3],MemoryPriority::Low,"fixture late fact")}]);
         click(&mut rt,"memory-maintenance-confirm");settled(&mut rt,&rx);assert!(rt.state.characters_ui.memory.as_ref().unwrap().error.is_some());
         click(&mut rt,"memory-refresh");ready(&mut rt,&rx);assert_eq!(snapshot(&rt).records().iter().filter(|r|r.kind==MemoryKind::Fact&&r.state==MemoryState::Active).count(),4);
-        click(&mut rt,"memory-capacity-preview");ready(&mut rt,&rx);capture_character_dialog_at(&mut rt,"character-capacity-review",Some("memory-maintenance-confirm"));
+        click(&mut rt,"memory-capacity-preview");ready(&mut rt,&rx);screenshots.capture_at(&mut rt,"character-capacity-review",Some("memory-maintenance-confirm"));
         click(&mut rt,"memory-maintenance-confirm");ready(&mut rt,&rx);
         let after=snapshot(&rt);for (id,state) in ids.into_iter().zip([MemoryState::Active,MemoryState::Active,MemoryState::Forgotten,MemoryState::Forgotten]) {assert_eq!(after.records().iter().find(|r|r.id==id).unwrap().state,state);}
         assert_eq!(rt.state.selection,Some(active));

@@ -8,7 +8,7 @@ use crate::desktop_common::{capture::Action, runtime::Command};
 use neuromita::{
     character::{CharacterId, character_definition},
     request::{RequestOutcome, RequestState},
-    timeline::domain::MessageRole,
+    timeline::domain::{MessageRole, ProjectedMessage, TimelineMessagePart, parse_message_content},
 };
 use rune::{El, FileDialogOptions, ScrollSpec, SurfaceFit, TextStyle, col, el, row, text_input};
 mod inspector;
@@ -95,6 +95,8 @@ fn composer(s: &State) -> El {
                     else if matches!(phase,SpeechSessionPhase::Stopped|SpeechSessionPhase::Failed) && s.settings.as_ref().is_some_and(|v|v.values.speech.asr.enabled) {s.dispatch(Command::ChatSpeechToggle(origin,true));}
                 }
             }))
+        .children(s.sandbox_ui.draft_sync.rejected().then(|| icon_button("sandbox-draft-retry",local(s,"Повторить синхронизацию черновика","Retry draft sync"),'\u{f021}',32.0,live,false)
+            .on_press(|s: &mut State|s.draft_changed())))
         .child(icon_button("chat-send",s.t(strings::chat_send()),'\u{f1d8}',42.0,s.can_send_draft(),false)
             .radius(14.0).fill(c(if s.can_send_draft(){ACCENT}else{CONTROL})).hover_fill(c(ACCENT_HOVER))
             .on_press(|s: &mut State|s.send_draft()))
@@ -119,8 +121,7 @@ pub fn view(s: &State) -> El {
     let mut layer=Vec::new();
     let chat=panel().key("sandbox-chat-host").grow(1.0).min_w(0.0).h_full().min_h(0.0).fill(c(SETTINGS_PANEL)).radius(20.0).padding(14.0).gap(12.0)
         .child(conversation_strip(s))
-        .child(col().key("chat-scroll").w_full().grow(1.0).min_h(0.0).radius(12.0).clip_rounded(12.0).fill(c("#080812F5")).border(1.0,c(SETTINGS_BORDER))
-            .scroll(ScrollSpec{stick_bottom:true}).child(messages(s)))
+        .child(chat_history(s))
         .children(confirmation(s))
         .children(error_panel(s))
         .child(composer(s))
@@ -131,13 +132,64 @@ pub fn view(s: &State) -> El {
         .child(row().key("sandbox-workspace").w_full().grow(1.0).min_h(0.0).gap(12.0).child(chat).child(inspector)),layer)
 }
 
+fn chat_history(s: &State) -> El {
+    let mut host = col().key(format!("sandbox-history-{}-{}", s.selection.map_or(0, |v| v.revision), s.conversation.as_ref().map_or(0, |v| v.selection.generation)))
+        .w_full().grow(1.0).min_h(0.0).radius(12.0).clip_rounded(12.0)
+        .fill(c("#080812F5")).border(1.0,c(SETTINGS_BORDER))
+        .child(col().key("chat-scroll").w_full().grow(1.0).min_h(0.0)
+            .scroll(ScrollSpec { stick_bottom: true }).scroll_anchor()
+            .on_at_bottom_if(|s: &mut State, at| {
+                let changed = s.sandbox_ui.chat_at_bottom != at;
+                s.sandbox_ui.chat_at_bottom = at;
+                changed
+            })
+            .child(messages(s)));
+    if !s.sandbox_ui.chat_at_bottom {
+        host = host.child(icon_button("sandbox-jump-latest", local(s,"К последнему сообщению","Jump to latest"), '\u{f107}', 36.0, true, false)
+            .pin(None,None,Some(12.0),Some(12.0)).fill(c(CONTROL)).border(1.0,c(BORDER))
+            .on_press_tx(|_: &mut State, tx| tx.scroll_to_bottom("chat-scroll")));
+    }
+    host
+}
+
+fn attachment_chips(s: &State, message: &ProjectedMessage) -> Vec<El> {
+    let Some(parts) = message.fields.get("content").and_then(|v| parse_message_content(v).ok()) else { return Vec::new(); };
+    parts.into_iter().enumerate().filter_map(|(i, part)| {
+        let (icon, kind, asset) = match part {
+            TimelineMessagePart::Image { asset } => ('\u{f03e}', local(s,"Изображение","Image"), asset),
+            TimelineMessagePart::Audio { asset } => ('\u{f001}', local(s,"Аудио","Audio"), asset),
+            TimelineMessagePart::File { asset } => ('\u{f15b}', local(s,"Файл","File"), asset),
+            TimelineMessagePart::Text { .. } => return None,
+        };
+        let bytes = asset.size;
+        let size = if bytes < 1024 { format!("{bytes} B") }
+            else if bytes < 1024 * 1024 { format!("{:.1} KiB", bytes as f64 / 1024.0) }
+            else { format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0)) };
+        let title = format!("{kind} · {size}");
+        Some(row().key(format!("sandbox-attachment-{}-{i}", message.event_id.0))
+            .w_fit().min_w(0.0).min_h(28.0).px(8.0).py(4.0).gap(6.0).items_center()
+            .radius(7.0).fill(c("#00000026")).border(1.0,c("#FFFFFF30"))
+            .child(sk::glyph(icon,12.0,TEXT))
+            .child(label(title,11.0,550.0,TEXT).wrap()))
+    }).collect()
+}
+
 fn messages(s: &State) -> El {
     let mut list = col().key("chat-messages").gap(8.0).w_full().padding(10.0);
     if let Some(snapshot) = &s.conversation {
         if snapshot.messages.is_empty() {
             list = list.child(body(s.t(strings::chat_empty())));
         }
-        for message in &snapshot.messages {
+        let start = s.sandbox_ui.history.start(snapshot.messages.len());
+        if start > 0 {
+            let anchor = snapshot.messages[start].event_id.0.to_string();
+            list = list.child(sk::button("sandbox-older",local(s,"Показать предыдущие сообщения","Show earlier messages"),Some('\u{f106}'),false)
+                .w_full().h(32.0).no_scroll_anchor().on_press_tx(move |s: &mut State,tx| {
+                    tx.keep_on_screen(&anchor);
+                    s.sandbox_ui.history.reveal_older();
+                }));
+        }
+        for message in &snapshot.messages[start..] {
             let user = message.role == MessageRole::User;
             let sender = if user {
                 s.t(strings::chat_you())
@@ -168,7 +220,8 @@ fn messages(s: &State) -> El {
                         .fill(c(if user { "#AB2C66F2" } else if message.role == MessageRole::System { "#FFFFFF0D" } else { "#2E1834F4" }))
                         .border(1.0, c(if user { "#FF85BCA5" } else if message.role == MessageRole::System { SETTINGS_BORDER } else { "#FF84BF46" }))
                         .child(label(sender, 12.0, 650.0, if user { "#FFD7EA" } else if message.role == MessageRole::System { MUTED } else { "#FF8FC8" }))
-                        .child(label(&message.content, 14.0, 450.0, TEXT).wrap()),
+                        .children((!message.content.is_empty()).then(|| label(&message.content, 14.0, 450.0, TEXT).wrap()))
+                        .children(attachment_chips(s,message)),
                 ),
             );
         }
@@ -277,7 +330,7 @@ fn media_controls(s: &State) -> Option<El> {
                         local(s, "Добавить в диалог", "Add to conversation"),
                     )
                     .h(32.0)
-                    .disabled(!live || !idle)
+                    .disabled(!live || !idle || ui.draft_sync.rejected())
                     .on_press(|s: &mut State| s.commit_file()),
                 ),
         );
@@ -285,7 +338,8 @@ fn media_controls(s: &State) -> Option<El> {
     if ui.capture_open || ui.capture_busy() || ui.has_preview() {
         group = group.child(capture_panel(s));
     }
-    Some(group)
+    Some(col().key("sandbox-media-scroll").w_full().max_h(180.0).min_h(0.0)
+        .scroll(ScrollSpec::default()).child(group))
 }
 
 fn capture_panel(s: &State) -> El {
@@ -439,7 +493,7 @@ fn capture_panel(s: &State) -> El {
                         )
                         .h(32.0)
                         .disabled(
-                            !live || ui.message_pending() || ui.capture_busy() || !ui.decoded(),
+                            !live || ui.message_pending() || ui.capture_busy() || !ui.decoded() || ui.draft_sync.rejected(),
                         )
                         .on_press(move |s: &mut State| s.commit_capture(id)),
                     ),

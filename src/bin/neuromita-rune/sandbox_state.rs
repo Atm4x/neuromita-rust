@@ -1,4 +1,4 @@
-use super::state::{Connection, Page, State};
+use super::{sandbox_projection::{DraftSync, HistoryWindow}, state::{Connection, Page, State}};
 use crate::desktop_common::{
     capture::{Action, View},
     runtime::{ChatOrigin, Command},
@@ -63,6 +63,8 @@ pub(super) struct ChangeFlow {
 pub(super) struct SandboxUi {
     pub inspector: InspectorTab,
     pub inspector_collapsed: bool,
+    pub chat_at_bottom: bool,
+    pub history: HistoryWindow,
     pub character_menu: bool,
     pub change: Option<ChangeFlow>,
     pub diagnostics: Option<String>,
@@ -76,9 +78,7 @@ pub(super) struct SandboxUi {
     decoded_id: Option<Uuid>,
     capture_pending: bool,
     pending: Option<Pending>,
-    pub draft_ticket: u64,
-    pub draft_pending: Option<u64>,
-    pub draft_revision: Option<u64>,
+    pub draft_sync: DraftSync,
 }
 
 impl Default for SandboxUi {
@@ -86,6 +86,8 @@ impl Default for SandboxUi {
         Self {
             inspector: InspectorTab::Session,
             inspector_collapsed: false,
+            chat_at_bottom: true,
+            history: HistoryWindow::default(),
             character_menu: false,
             change: None,
             diagnostics: None,
@@ -99,9 +101,7 @@ impl Default for SandboxUi {
             decoded_id: None,
             capture_pending: false,
             pending: None,
-            draft_ticket: 0,
-            draft_pending: None,
-            draft_revision: None,
+            draft_sync: DraftSync::default(),
         }
     }
 }
@@ -134,12 +134,13 @@ impl SandboxUi {
 
     pub fn selection_changed(&mut self) {
         self.character_menu = false;
+        self.chat_at_bottom = true;
+        self.history = HistoryWindow::default();
         self.change = None;
         self.diagnostics = None;
         self.diagnostics_pending = false;
         self.pending = None;
-        self.draft_pending = None;
-        self.draft_revision = None;
+        self.draft_sync.reset_selection();
         self.file = None;
         self.capture_pending = false;
         self.decoded_id = None;
@@ -274,6 +275,7 @@ impl State {
         self.sandbox_live()
             && self.sandbox_ui.media_idle()
             && self.sandbox_ui.file.is_none()
+            && !self.sandbox_ui.draft_sync.rejected()
             && !self.draft.text.trim().is_empty()
     }
 
@@ -303,7 +305,7 @@ impl State {
     }
 
     pub fn commit_file(&mut self) {
-        if !self.sandbox_live() || !self.sandbox_ui.media_idle() {
+        if !self.sandbox_live() || !self.sandbox_ui.media_idle() || self.sandbox_ui.draft_sync.rejected() {
             return;
         }
         let Some(path) = self.sandbox_ui.file.clone() else {
@@ -342,6 +344,7 @@ impl State {
             || self.sandbox_ui.change.is_some()
             || self.sandbox_ui.capture_busy()
             || !self.sandbox_ui.decoded()
+            || self.sandbox_ui.draft_sync.rejected()
         {
             return;
         }
