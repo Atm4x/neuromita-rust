@@ -151,6 +151,7 @@ pub enum UiUpdate {
     CharacterHistory(u64, neuromita::character::CharacterId, Result<Box<neuromita::presentation::ConversationHistoryPage>,String>),
     Mcp(neuromita::mcp::McpStatus),
     Chess(Result<Option<Box<neuromita::games::chess::ChessProjection>>,String>),
+    SeaBattle(neuromita::character::CharacterId, bool, Result<(crate::desktop_common::runtime::SeaBattleView, Option<String>),String>),
     NativeUpdateChecked(Result<neuromita::updater::check::NativeUpdateResult,String>),
     NativeUpdateDownloaded(Result<neuromita::updater::check::NativeDownloadResult,String>),
     Dataset(Result<Option<Box<crate::desktop_common::runtime::DatasetView>>,String>),
@@ -199,6 +200,7 @@ impl UiUpdate {
         Some(match update {
             Update::Mcp(v) => Self::Mcp(v),
             Update::Chess(v) => Self::Chess(v),
+            Update::SeaBattle(id, explicit, result) => Self::SeaBattle(id, explicit, result),
             Update::NativeUpdateChecked(v) => Self::NativeUpdateChecked(v),
             Update::NativeUpdateDownloaded(v) => Self::NativeUpdateDownloaded(v),
             Update::Dataset(v) => Self::Dataset(v),
@@ -713,6 +715,19 @@ impl State {
                 self.settings = Some(v);
             }
             UiUpdate::Mcp(v)=>self.standard_ui.mcp_status=Some(v),
+            UiUpdate::SeaBattle(id, explicit, result) => {
+                let ui = &mut self.standard_ui.sea_battle;
+                if ui.character != Some(id) { return false; }
+                if explicit { ui.pending = false; }
+                match result {
+                    Ok((view, warning)) => {
+                        if !explicit && ui.view.as_ref() == Some(&view) { return false; }
+                        ui.view = Some(view);
+                        if explicit { ui.error = warning; }
+                    }
+                    Err(error) => { if explicit { ui.error = Some(error); } else { return false; } }
+                }
+            },
             UiUpdate::Chess(v)=>{let ui=&mut self.standard_ui.chess;ui.pending=false;ui.selected=None;match v{Ok(game)=>{ui.game=game;ui.error=None;},Err(e)=>ui.error=Some(e)}},
             UiUpdate::NativeUpdateChecked(v)=>{self.standard_ui.checking_update=false;self.standard_ui.update=Some(v);},
             UiUpdate::NativeUpdateDownloaded(v)=>{self.standard_ui.downloading_update=false;self.standard_ui.download=Some(v);},
@@ -1648,6 +1663,73 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
             true
         });
         rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+    }
+
+    #[test]
+    fn standard_games_and_reminders_use_durable_core_owners() {
+        let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
+        use neuromita::{games::{UserGameCommand,seabattle::Phase}, reminders::{AmbiguousPolicy,NonexistentPolicy}};
+        let profile=Profile(std::env::temp_dir().join(format!("rune-standard-{}",uuid::Uuid::new_v4())));
+        std::fs::create_dir_all(&profile.0).unwrap();
+        let (mut rt,rx)=open(&profile);
+        wait_for(&mut rt,&rx,|s|s.selection.is_some() && s.standard_editable());
+        let mut screenshots=Screenshots::new();
+        fn click(rt:&mut Runtime<State>,key:&str){
+            let target=key.to_owned();rt.update_if(move|_,tx|{tx.scroll_into_view(&target);true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);tap(rt,key);
+        }
+        fn settled(rt:&mut Runtime<State>,rx:&mpsc::Receiver<Update>){wait_for(rt,rx,|s|!s.standard_ui.sea_battle.pending);}
+        fn board(rt:&Runtime<State>)->&neuromita::games::GameProjection{rt.state.standard_ui.sea_battle.view.as_ref().unwrap().board.as_ref().unwrap()}
+        tap(&mut rt,"settings-tab-home");click(&mut rt,"sea-open");settled(&mut rt,&rx);
+        assert!(rt.state.standard_ui.sea_battle.view.as_ref().unwrap().key.is_none());
+        click(&mut rt,"sea-auto");assert!(!rt.state.standard_ui.sea_battle.auto_reactions);
+        click(&mut rt,"sea-start");settled(&mut rt,&rx);assert_eq!(board(&rt).phase,Phase::Placement);
+        assert!(board(&rt).opponent_board.iter().all(|r|r==".........."));
+        let initial=rt.state.standard_ui.sea_battle.view.as_ref().unwrap().key;
+        click(&mut rt,"sea-own-A1");settled(&mut rt,&rx);
+        assert!(board(&rt).own_board[0].starts_with("SSSS"));
+        let current=rt.state.standard_ui.sea_battle.view.as_ref().unwrap().clone();
+        assert_ne!(current.key,initial);
+        let character=rt.state.standard_ui.sea_battle.character.unwrap();
+        rt.update_if(|s,_|s.dispatch(Command::SeaBattle(character,Some((initial,UserGameCommand::Close)))));
+        wait_for(&mut rt,&rx,|s|s.standard_ui.sea_battle.error.is_some());
+        assert_eq!(rt.state.standard_ui.sea_battle.view.as_ref(),Some(&current));
+        click(&mut rt,"sea-length-3");click(&mut rt,"sea-own-J10");settled(&mut rt,&rx);
+        assert!(rt.state.standard_ui.sea_battle.error.is_some());
+        assert_eq!(rt.state.standard_ui.sea_battle.view.as_ref(),Some(&current));
+        click(&mut rt,"sea-random");settled(&mut rt,&rx);
+        assert!(board(&rt).remaining.is_empty(),"{:?}",rt.state.standard_ui.sea_battle.error);
+        assert_eq!(board(&rt).own_board.iter().map(|r|r.bytes().filter(|b|*b==b'S').count()).sum::<usize>(),20);
+        let saved=rt.state.standard_ui.sea_battle.view.as_ref().unwrap().clone();
+        screenshots.capture_at(&mut rt,"standard-sea-battle",Some("sea-board-own"));
+        tap(&mut rt,"settings-tab-models");click(&mut rt,"settings-section-models-reminders");
+        rt.update_if(|s,_|{s.standard_ui.reminder_zone.replace_text("Europe/Berlin");true});rt.frame(0.016);rt.settle_all();
+        click(&mut rt,"reminders-zone-save");wait_for(&mut rt,&rx,|s|s.standard_editable()&&s.settings.as_ref().unwrap().values.reminders.timezone.as_str()=="Europe/Berlin");
+        click(&mut rt,"reminders-ambiguous-late");wait_for(&mut rt,&rx,|s|s.standard_editable()&&s.settings.as_ref().unwrap().values.reminders.policy.ambiguous==AmbiguousPolicy::Latest);
+        click(&mut rt,"reminders-nonexistent-reject");wait_for(&mut rt,&rx,|s|s.standard_editable()&&s.settings.as_ref().unwrap().values.reminders.policy.nonexistent==NonexistentPolicy::Reject);
+        let expected=rt.state.settings.as_ref().unwrap().values.reminders.clone();
+        screenshots.capture_at(&mut rt,"standard-reminders",Some("reminders-zone"));
+        click(&mut rt,"settings-section-models-web");
+        rt.update_if(|s,_|{s.standard_ui.web.endpoint.replace_text("https://search.example.org/search");s.standard_ui.web.hosts.replace_text("docs.example.org");true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        click(&mut rt,"web-config-save");wait_for(&mut rt,&rx,|s|s.standard_editable()&&s.settings.as_ref().unwrap().values.tools.web.search_endpoint.is_some());
+        let web=rt.state.settings.as_ref().unwrap().values.tools.web.clone();
+        screenshots.capture_at(&mut rt,"standard-web-tools",Some("web-search-endpoint"));
+        drop(rt);drop(rx);
+        let (mut rt,rx)=open(&profile);
+        wait_for(&mut rt,&rx,|s|s.selection.is_some()&&s.standard_editable());
+        assert_eq!(rt.state.settings.as_ref().unwrap().values.reminders,expected);
+        assert_eq!(rt.state.settings.as_ref().unwrap().values.tools.web,web);
+        tap(&mut rt,"settings-tab-home");click(&mut rt,"sea-open");settled(&mut rt,&rx);
+        assert_eq!(rt.state.standard_ui.sea_battle.view.as_ref(),Some(&saved));
+        click(&mut rt,"sea-close");settled(&mut rt,&rx);
+        assert!(rt.state.standard_ui.sea_battle.view.as_ref().unwrap().board.is_none());
+        click(&mut rt,"game-chess-open");wait_for(&mut rt,&rx,|s|!s.standard_ui.chess.pending);
+        click(&mut rt,"game-chess-new");wait_for(&mut rt,&rx,|s|!s.standard_ui.chess.pending);
+        assert!(rt.state.standard_ui.chess.game.as_ref().is_some_and(|g|g.player_turn()));
+        click(&mut rt,"game-square-e2");click(&mut rt,"game-square-e4");wait_for(&mut rt,&rx,|s|!s.standard_ui.chess.pending);
+        assert!(rt.state.standard_ui.chess.game.as_ref().is_some_and(|g|g.moves.first().is_some_and(|m|m=="e2e4")&&g.moves.len()==2));
+        screenshots.capture_at(&mut rt,"standard-chess",Some("game-square-a8"));
+        click(&mut rt,"game-chess-close");wait_for(&mut rt,&rx,|s|!s.standard_ui.chess.pending);
+        assert!(rt.state.standard_ui.chess.game.is_none());
     }
 
     #[test]

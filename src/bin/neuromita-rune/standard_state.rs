@@ -3,6 +3,8 @@ use super::{settings_state::Edit, state::{Connection,State}};
 use crate::desktop_common::runtime::{Command,DatasetView};
 use neuromita::{character::CharacterId, games::chess::{ChessDifficulty,ChessProjection,ChessResult}, presentation::{ChessAction,StandardSettingsEdit as Section}, settings::{AppSettings,HistoryGenerationMode,McpSettings}, updater::check::{NativeUpdateResult,NativeDownloadResult}};
 use rune::TextEdit;
+use neuromita::{games::{UserGameCommand, seabattle::Orientation}, reminders::{TimeZoneId}};
+use crate::desktop_common::runtime::SeaBattleView;
 use std::collections::BTreeMap;
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq,Ord,PartialOrd)]
@@ -50,11 +52,67 @@ pub(super) struct ChessUi {
 }
 impl Default for ChessUi {fn default()->Self{Self{character:None,pending:false,game:None,error:None,white:true,difficulty:ChessDifficulty::Medium,selected:None,promotion:"q".into()}}}
 #[derive(Default)]
+pub(super) struct WebDraft {
+    base: Option<(Option<String>,Vec<String>)>,
+    pub endpoint: TextEdit,
+    pub hosts: TextEdit,
+    pub conflict: bool,
+}
+impl WebDraft {
+    fn configuration(v:&neuromita::generation::WebToolSettings)->(Option<String>,Vec<String>){
+        (v.search_endpoint.clone(),v.reader_allowed_hosts.clone())
+    }
+    fn candidate(&self)->(Option<String>,Vec<String>){
+        let endpoint=self.endpoint.text.trim();
+        let hosts=self.hosts.text.split(',').map(str::trim).filter(|s|!s.is_empty()).map(str::to_ascii_lowercase).collect();
+        ((!endpoint.is_empty()).then(||endpoint.to_owned()),hosts)
+    }
+    pub fn dirty(&self)->bool{self.base.as_ref().is_some_and(|base|base!=&self.candidate())}
+    pub fn load(&mut self,v:&neuromita::generation::WebToolSettings){
+        self.base=Some(Self::configuration(v));self.endpoint.replace_text(v.search_endpoint.as_deref().unwrap_or(""));self.hosts.replace_text(v.reader_allowed_hosts.join(", "));self.conflict=false;
+    }
+    fn observe(&mut self,v:&neuromita::generation::WebToolSettings){
+        let config=Self::configuration(v);
+        if self.base.as_ref()==Some(&config){return;}
+        if !self.dirty()||self.candidate()==config{self.load(v)}else{self.conflict=true;}
+    }
+    pub fn value(&self, current:&neuromita::generation::ToolSettings)->Result<neuromita::generation::ToolSettings,String>{
+        let (endpoint,hosts)=self.candidate();
+        let mut next=current.clone();next.web.search_endpoint=endpoint;next.web.reader_allowed_hosts=hosts;
+        let mut check=next.web.clone();check.enabled=true;check.search_enabled=check.search_endpoint.is_some();check.reader_enabled=!check.reader_allowed_hosts.is_empty();
+        check.validate().map_err(|e|e.to_string())?;
+        if next.web.search_endpoint.is_none(){next.web.search_enabled=false;}
+        if next.web.reader_allowed_hosts.is_empty(){next.web.reader_enabled=false;}
+        next.web.enabled=next.web.search_enabled||next.web.reader_enabled;
+        next.validate().map_err(|e|e.to_string())?;Ok(next)
+    }
+}
+
+pub(super) struct SeaBattleUi {
+    pub character: Option<CharacterId>,
+    pub view: Option<SeaBattleView>,
+    pub pending: bool,
+    pub error: Option<String>,
+    pub length: u8,
+    pub orientation: Orientation,
+    pub auto_reactions: bool,
+}
+impl Default for SeaBattleUi {
+    fn default() -> Self {
+        Self { character: None, view: None, pending: false, error: None, length: 4, orientation: Orientation::Horizontal, auto_reactions: true }
+    }
+}
+
+#[derive(Default)]
 pub(super) struct StandardUi {
     pub numbers:BTreeMap<Number,TextEdit>, last:BTreeMap<Number,u32>,
     pub last_history_mode: Option<HistoryGenerationMode>,
+    pub web:WebDraft,
     pub mcp:McpDraft, pub mcp_status:Option<neuromita::mcp::McpStatus>,
     pub chess:ChessUi,
+    pub sea_battle: SeaBattleUi,
+    pub reminder_zone: TextEdit,
+    last_reminder_zone: Option<TimeZoneId>,
     pub checking_update:bool,pub downloading_update:bool,pub update:Option<Result<NativeUpdateResult,String>>,pub download:Option<Result<NativeDownloadResult,String>>,
     pub dataset_busy:bool,pub dataset:Option<Result<Option<Box<DatasetView>>,String>>,pub dataset_export:Option<Result<neuromita::finetune::ExportReport,String>>,
 }
@@ -62,13 +120,19 @@ impl StandardUi {
     pub fn observe(&mut self,v:&AppSettings){
         for f in Number::ALL {let value=f.value(v);if self.last.insert(f,value)!=Some(value){self.numbers.entry(f).or_insert_with(||TextEdit::new("")).replace_text(f.display(value));}}
         self.mcp.observe(&v.mcp);
+        self.web.observe(&v.tools.web);
+        if self.last_reminder_zone.as_ref() != Some(&v.reminders.timezone) {
+            self.reminder_zone.replace_text(v.reminders.timezone.as_str());
+            self.last_reminder_zone = Some(v.reminders.timezone.clone());
+        }
         if v.history_generation.mode!=HistoryGenerationMode::Off { self.last_history_mode=Some(v.history_generation.mode); }
     }
-    pub fn reload_numbers(&mut self,v:&AppSettings){self.last.clear();self.observe(v);}
+    pub fn reload_numbers(&mut self,v:&AppSettings){self.last.clear();self.last_reminder_zone=None;self.observe(v);}
     pub fn interrupted(&mut self,error:&str){
         self.last_history_mode=None;
         self.mcp_status=None;
         if self.chess.pending {self.chess.error=Some(error.into());} self.chess.pending=false;
+        self.sea_battle = SeaBattleUi::default();
         if self.checking_update {self.update=Some(Err(error.into()));}self.checking_update=false;
         if self.downloading_update {self.download=Some(Err(error.into()));}self.downloading_update=false;
         if self.dataset_busy {self.dataset=Some(Err(error.into()));}self.dataset_busy=false;
@@ -87,6 +151,41 @@ impl State {
         edit.replace_text(f.display(n));let action=f.edit(v,n);self.save_standard(action);
     }
     pub fn save_mcp_draft(&mut self){if !self.standard_editable()||self.standard_ui.mcp.conflict||!self.standard_ui.mcp.dirty(){return;}self.save_standard(Section::Mcp(self.standard_ui.mcp.value()));}
+    pub fn save_web_draft(&mut self){
+        if !self.standard_editable()||self.standard_ui.web.conflict||!self.standard_ui.web.dirty(){return;}
+        let Some(v)=self.settings.as_ref()else{return;};
+        match self.standard_ui.web.value(&v.values.tools){Ok(next)=>self.save_standard(Section::Tools(next)),Err(e)=>self.error=Some(e)}
+    }
+    pub fn save_reminder_zone(&mut self) {
+        if !self.standard_editable() { return; }
+        let Some(v) = self.settings.as_ref() else { return; };
+        let mut next = v.values.reminders.clone();
+        match TimeZoneId::parse(&self.standard_ui.reminder_zone.text) {
+            Ok(zone) => { next.timezone = zone; self.save_standard(Section::Reminders(next)); }
+            Err(error) => self.error = Some(error.to_string()),
+        }
+    }
+    pub fn sea_battle_action(&mut self, command: Option<UserGameCommand>) {
+        if !self.engine_live() || self.standard_ui.sea_battle.pending { return; }
+        let id = if command.is_none() {
+            let Some(selection) = self.selection else { return; };
+            selection.character
+        } else {
+            let Some(id) = self.standard_ui.sea_battle.character else { return; };
+            id
+        };
+        let action = if let Some(command) = command {
+            let Some(view) = &self.standard_ui.sea_battle.view else { return; };
+            Some((view.key, command))
+        } else { None };
+        if self.dispatch(Command::SeaBattle(id, action)) {
+            let ui = &mut self.standard_ui.sea_battle;
+            if ui.character != Some(id) { ui.view = None; }
+            ui.character = Some(id);
+            ui.pending = true;
+            ui.error = None;
+        }
+    }
     pub fn chess_action(&mut self,action:ChessAction){
         if !self.engine_live()||self.standard_ui.chess.pending{return;}
         if matches!(action,ChessAction::Inspect){let Some(selection)=self.selection else{return;};self.standard_ui.chess.character=Some(selection.character);self.standard_ui.chess.game=None;}
@@ -119,5 +218,12 @@ mod tests {
         ui.mcp.enabled=!ui.mcp.enabled;
         let mut next=v.clone();next.mcp.allow_content=!next.mcp.allow_content;ui.observe(&next);
         assert!(ui.mcp.conflict);ui.mcp.load(&next.mcp);assert!(!ui.mcp.dirty()&&!ui.mcp.conflict);
+        ui.web.endpoint.replace_text("https://search.example.org/search");
+        ui.web.hosts.replace_text("Docs.Example.org");
+        let draft=ui.web.value(&v.tools).unwrap();assert_eq!(draft.web.reader_allowed_hosts,["docs.example.org"]);assert!(!draft.web.enabled);
+        ui.web.endpoint.replace_text("http://search.example.org/search");assert!(ui.web.value(&v.tools).is_err());
+        next.tools.web.search_endpoint=Some("https://other.example.org/search".into());ui.observe(&next);assert!(ui.web.conflict);
+        ui.web.load(&next.tools.web);assert!(!ui.web.dirty()&&!ui.web.conflict);
+
     }
 }

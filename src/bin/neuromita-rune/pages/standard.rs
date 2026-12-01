@@ -3,6 +3,9 @@ use super::super::{settings_kit as sk, standard_state::Number, settings_state::E
 use crate::desktop_common::{capture,runtime::Command};
 use neuromita::{character::character_definition, games::chess::{ChessDifficulty,ChessResult,ChessSide}, localization::i18n, presentation::{ChessAction,StandardSettingsEdit as Section,ReleaseLoadState}, settings::{AppSettings,HistoryGenerationMode}, updater::check::{NativeUpdateResult as U,NativeDownloadResult as D}};
 use rune::{El,FileDialogOptions,col,el,row};
+mod sea_battle;
+mod reminders;
+mod web_tools;
 
 fn t(s:&State,id:&str,ru:&str)->String{s.t(i18n(id,ru))}
 fn local(s:&State,ru:&str,en:&str)->String{if s.locale.as_str()=="ru"{ru.into()}else{en.into()}}
@@ -42,7 +45,7 @@ pub fn game(s:&State,v:&AppSettings)->El{
     col().w_full().gap(12.0)
         .child(section(s,"game-mod",local(s,"Настройки мода","Mod settings"),local(s,"Внутриигровые меню мода и обработка запросов из игры.","In-game menus and game request handling."),'\u{f0b0}',true,col().gap(8.0).child(sk::toggle_row(s,"game-voice",s.t(strings::settings_game_voice()),None,v.voice.in_game,Edit::VoiceInGame(!v.voice.in_game),s.standard_editable())).child(note(s,"Дерево мира и блокировка запросов не имеют подключённой настройки в нативном Core.","World tree and request blocking have no connected native Core setting."))))
         .child(section(s,"game-dialogues",local(s,"Диалоги","Dialogues"),local(s,"Автоматические разговоры персонажей и продолжения.","Automatic character dialogue and continuations."),'\u{f086}',false,note(s,"Ограничения цепочек из Python ещё не перенесены в нативную политику диалогов.","Python chain limits are not yet native dialogue policy settings.")))
-        .child(section(s,"game-minigames",local(s,"Игры","Games"),local(s,"Ручной запуск мини-игр с Митой.","Launch minigames with Mita."),'\u{f11b}',true,col().gap(10.0).child(chess(s)).child(note(s,"Морской бой: Core реализован, отдельная доска Rune пока не подключена.","Sea Battle: Core exists; a Rune board is not connected yet."))))
+        .child(section(s,"game-minigames",local(s,"Игры","Games"),local(s,"Ручной запуск мини-игр с Митой.","Launch minigames with Mita."),'\u{f11b}',true,col().gap(10.0).child(chess(s)).child(divider()).child(sea_battle::view(s))))
         .child(section(s,"game-beat",local(s,"Бит-синхронизация (Beat This)","Beat synchronization (Beat This)"),local(s,"Синхронизация покачивания головы Миты с битами музыки.","Synchronize Mita's head movement with music beats."),'\u{f001}',false,col().gap(8.0).child(note(s,"Модели и зависимости управляются через AI Hub. Настройки кеша и FrameRecorder не подключены.","Models and dependencies are managed through AI Hub. Cache and FrameRecorder settings are not connected.")).child(button(s,"game-open-hub","AI Hub".into(),true,|s|s.navigate(Page::AiHub)))))
 }
 fn tools(s:&State,v:&AppSettings)->El{
@@ -64,6 +67,8 @@ pub fn models(s:&State,v:&AppSettings)->El{
         .child(section(s,"models-request",local(s,"Поведение запросов","Request behavior"),local(s,"Поведение запросов и работа инструментов. Параметры генерации — в API-пресете.","Request behavior and tools. Generation parameters belong to API presets."),'\u{f085}',true,tools(s,v)))
         .child(section(s,"models-reactions",local(s,"Настройки реакций","Reaction settings"),local(s,"Провайдеры Reply, React и Initiate назначаются персонажу.","Reply, React and Initiate providers are assigned per character."),'\u{f0e7}',false,button(s,"models-open-characters",local(s,"Настроить персонажей","Configure characters"),true,|s|s.select_settings_tab(super::super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Characters)))))
         .child(section(s,"models-memory",local(s,"Память","Memory"),local(s,"Гигиена памяти и нативные параметры добавления воспоминаний.","Memory hygiene and native memory admission settings."),'\u{f004}',true,col().gap(8.0).child(toggle(s,"models-dedup",local(s,"Дедуп при добавлении","Deduplicate on add"),v.memory.model_add_dedup_enabled,true,Section::Memory(dedup))).child(note(s,"Только воспоминания, предложенные моделью; ручной редактор не затрагивается.","Only model-proposed memories are affected; manual edits are unchanged.")).child(number(s,Number::Dedup,local(s,"Порог дедупа (0.5–1.0)","Dedup threshold (0.5–1.0)"),v.memory.model_add_dedup_enabled)).child(note(s,"TTL, фоновая ревизия и постоянная квота ещё не подключены к нативной политике.","TTL, background maintenance and persistent quotas are not yet connected to native policy."))))
+        .child(section(s,"models-web",local(s,"Веб-инструменты","Web tools"),local(s,"Адрес поиска и разрешённые домены чтения.","Search endpoint and allowed reader domains."),'\u{f0ac}',false,web_tools::view(s,&v.tools)))
+        .child(section(s,"models-reminders",local(s,"Напоминания","Reminders"),local(s,"Планирование и локальное время.","Scheduling and local time."),'\u{f0f3}',false,reminders::view(s,&v.reminders)))
         .child(section(s,"models-rag",local(s,"RAG и эмбеддинги","RAG and embeddings"),local(s,"Поиск по истории и подключённые семантические модели.","History retrieval and configured semantic models."),'\u{f1c0}',true,rag))
 }
 pub fn images(s:&State)->El{

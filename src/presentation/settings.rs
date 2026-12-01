@@ -359,6 +359,7 @@ pub enum StandardSettingsEdit {
     Tools(ToolSettings),
     Memory(MemorySettings),
     Mcp(crate::settings::McpSettings),
+    Reminders(crate::settings::RemindersSettings),
 }
 impl StandardSettingsEdit {
     pub fn project(&self, values: &mut AppSettings) {
@@ -368,6 +369,7 @@ impl StandardSettingsEdit {
             Self::Tools(v) => values.tools = v.clone(),
             Self::Memory(v) => values.memory = *v,
             Self::Mcp(v) => values.mcp = v.clone(),
+            Self::Reminders(v) => values.reminders = v.clone(),
         }
     }
 }
@@ -588,6 +590,7 @@ impl SettingsPresenter {
             StandardSettingsEdit::Tools(v) => { self.owner.replace(revision, v)?; }
             StandardSettingsEdit::Memory(v) => { self.owner.replace(revision, v)?; }
             StandardSettingsEdit::Mcp(v) => { self.owner.replace(revision, v)?; }
+            StandardSettingsEdit::Reminders(v) => { self.owner.replace(revision, v)?; }
         }
         self.owner.flush().await
     }

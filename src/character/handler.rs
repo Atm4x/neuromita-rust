@@ -27,7 +27,7 @@ use crate::{
         CharacterVariablesSnapshot, edit_variables_snapshot, read_variables_snapshot,
     },
     games::{
-        GameError, GamePolicy, GameReceipt, GameReply, GameSlot, InviteCause, PendingInvite,
+        GameError, GameExpectation, GamePolicy, GameReceipt, GameReply, GameSlot, InviteCause, PendingInvite,
         ReactionInvite, UserGameCommand, seabattle::Side as GameSide,
     },
     identity::RequestId,
@@ -158,6 +158,7 @@ enum Command {
     },
     Game {
         command: UserGameCommand,
+        expected: GameExpectation,
         reply: oneshot::Sender<Result<GameReply, CharacterError>>,
     },
     GameView {
@@ -324,9 +325,15 @@ impl CharacterHandle {
 
     /// Typed owner command for the character's own mini-game.
     pub async fn game(&self, command: UserGameCommand) -> Result<GameReply, CharacterError> {
+        self.game_with_expectation(command, GameExpectation::Any).await
+    }
+
+    pub(crate) async fn game_with_expectation(
+        &self, command: UserGameCommand, expected: GameExpectation,
+    ) -> Result<GameReply, CharacterError> {
         let (reply, receive) = oneshot::channel();
         self.commands
-            .send(Command::Game { command, reply })
+            .send(Command::Game { command, expected, reply })
             .await
             .map_err(|_| CharacterError::Unavailable)?;
         receive.await.map_err(|_| CharacterError::Unavailable)?
@@ -747,8 +754,8 @@ impl CharacterHandler {
                         });
                     let _ = reply.send(result);
                 }
-                Command::Game { command, reply } => {
-                    let _ = reply.send(self.game_command(command));
+                Command::Game { command, expected, reply } => {
+                    let _ = reply.send(self.game_command_at(command, expected));
                 }
                 Command::GameView { reply } => {
                     let _ = reply.send(self.game_view());
@@ -1189,7 +1196,12 @@ impl CharacterHandler {
         })
     }
 
+    #[cfg(test)]
     fn game_command(&mut self, command: UserGameCommand) -> Result<GameReply, CharacterError> {
+        self.game_command_at(command, GameExpectation::Any)
+    }
+
+    fn game_command_at(&mut self, command: UserGameCommand, expected: GameExpectation) -> Result<GameReply, CharacterError> {
         let mut timeline = self
             .timeline
             .lock()
@@ -1208,6 +1220,11 @@ impl CharacterHandler {
         let (mut next, _) = timeline
             .game_at(self.character.id, at)
             .map_err(CharacterError::Internal)?;
+        if let GameExpectation::Exact(key) = expected
+            && next.key() != key
+        {
+            return Err(CharacterError::InvalidGame(GameError::StaleState));
+        }
         let applied = next
             .apply_user(branch, command)
             .map_err(CharacterError::InvalidGame)?;

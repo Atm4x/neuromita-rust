@@ -1,7 +1,7 @@
 use crate::{
     character::{CharacterError, CharacterId},
     games::{
-        GameError, GamePolicy, GameReceipt, ReactionInvite, UserGameCommand,
+        GameError, GameExpectation, GameKey, GamePolicy, GameReceipt, ReactionInvite, UserGameCommand,
         seabattle::{Coordinate, Orientation},
     },
     request::{ReactRequest, RequestHandle, RequestSource, SubmitError},
@@ -34,6 +34,18 @@ impl GameApi {
         character: CharacterId,
         command: UserGameCommand,
     ) -> Result<GameOutcome, GameError> {
+        Self::command_with_expectation(character, command, GameExpectation::Any).await
+    }
+
+    pub async fn command_at(
+        character: CharacterId, expected: Option<GameKey>, command: UserGameCommand,
+    ) -> Result<GameOutcome, GameError> {
+        Self::command_with_expectation(character, command, GameExpectation::Exact(expected)).await
+    }
+
+    async fn command_with_expectation(
+        character: CharacterId, command: UserGameCommand, expected: GameExpectation,
+    ) -> Result<GameOutcome, GameError> {
         let bindings = crate::runtime::current().map_err(|_| GameError::Unavailable)?;
         let policy = &bindings.games;
         if !policy.enabled && matches!(command, UserGameCommand::Start { .. }) {
@@ -43,7 +55,7 @@ impl GameApi {
             .characters
             .get(character)
             .ok_or(GameError::Unavailable)?;
-        let reply = handle.game(command).await.map_err(map_character)?;
+        let reply = handle.game_with_expectation(command, expected).await.map_err(map_character)?;
         let reaction = Self::submit(&bindings.chat, policy, character, reply.invite);
         Ok(GameOutcome {
             receipt: reply.receipt,

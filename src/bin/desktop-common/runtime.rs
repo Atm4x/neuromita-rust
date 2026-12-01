@@ -222,6 +222,8 @@ pub enum Command {
     StructuredDisplay(neuromita::settings::StructuredDisplayMode),
     SetInterfaceLanguage(neuromita::settings::Language),
     Chess(neuromita::presentation::ChessAction),
+    #[cfg(feature = "rune-ui")]
+    SeaBattle(CharacterId, Option<(Option<neuromita::games::GameKey>, neuromita::games::UserGameCommand)>),
     ChangeGuide {
         request_id: u64,
         change: GuideChange,
@@ -503,6 +505,20 @@ pub struct DatasetView {
     pub delivery: neuromita::finetune::DeliveryStatus,
 }
 
+#[cfg(feature = "rune-ui")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeaBattleView {
+    pub key: Option<neuromita::games::GameKey>,
+    pub board: Option<neuromita::games::GameProjection>,
+}
+
+#[cfg(feature = "rune-ui")]
+impl From<neuromita::games::GameReceipt> for SeaBattleView {
+    fn from(receipt: neuromita::games::GameReceipt) -> Self {
+        Self { key: receipt.key, board: receipt.view }
+    }
+}
+
 pub enum Update {
     NativeUpdateChecked(Result<neuromita::updater::check::NativeUpdateResult, String>),
     NativeUpdateDownloaded(Result<neuromita::updater::check::NativeDownloadResult, String>),
@@ -564,6 +580,8 @@ pub enum Update {
     InterfaceLanguage(neuromita::settings::Language),
     InterfaceLanguageError(String),
     Chess(Result<Option<Box<neuromita::games::chess::ChessProjection>>, String>),
+    #[cfg(feature = "rune-ui")]
+    SeaBattle(CharacterId, bool, Result<(SeaBattleView, Option<String>), String>),
     GuidePersisted {
         request_id: u64,
         change: GuideChange,
@@ -878,6 +896,8 @@ async fn observe(
     let current = scope.selection;
     let mut character = current.character;
     let mut chess_character = character;
+    #[cfg(feature = "rune-ui")]
+    let mut sea_battle: Option<(CharacterId, Option<SeaBattleView>)> = None;
     let mut selection_revision = current.revision;
     let mut selected = administration.selection.observe();
     let mut group_turns = administration.speech_chat.observe_group();
@@ -978,6 +998,16 @@ async fn observe(
                 Err(error) => publish(Update::AdminError(error.to_string())),
             }
             publish(character_debug_snapshot(administration, debug_character).await);
+            #[cfg(feature = "rune-ui")]
+            if let Some((id, previous)) = sea_battle.as_mut() {
+                if let Ok(receipt) = neuromita::games::GameApi::view(*id).await {
+                    let view = SeaBattleView::from(receipt);
+                    if previous.as_ref() != Some(&view) {
+                        *previous = Some(view.clone());
+                        publish(Update::SeaBattle(*id, false, Ok((view, None))));
+                    }
+                }
+            }
             match {
                 #[cfg(feature = "rune-ui")]
                 { presenter.snapshot_scope(scope,administration.speech_chat.group_snapshot()).await }
@@ -1160,6 +1190,25 @@ async fn observe(
                         Ok(()) => publish(Update::InterfaceLanguage(language)),
                         Err(error) => publish(Update::InterfaceLanguageError(error.to_string())),
                     }
+                },
+                #[cfg(feature = "rune-ui")]
+                Some(Command::SeaBattle(id, action)) => {
+                    use neuromita::games::GameApi;
+                    if sea_battle.as_ref().is_none_or(|(current, _)| *current != id) && action.is_some() {
+                        publish(Update::SeaBattle(id, true, Err("Sea Battle selection changed".into())));
+                        continue;
+                    }
+                    let result = match action {
+                        None => GameApi::view(id).await.map(|receipt| (SeaBattleView::from(receipt), None)),
+                        Some((key, command)) => GameApi::command_at(id, key, command).await.map(|outcome| {
+                            let error = outcome.reaction.and_then(Result::err).map(|error| error.to_string());
+                            (SeaBattleView::from(outcome.receipt), error)
+                        }),
+                    }.map_err(|error| error.to_string());
+                    if let Ok((view, _)) = &result {
+                        sea_battle = Some((id, Some(view.clone())));
+                    }
+                    publish(Update::SeaBattle(id, true, result));
                 },
                 Some(Command::Chess(action)) => {
                     if matches!(action, neuromita::presentation::ChessAction::Inspect) {

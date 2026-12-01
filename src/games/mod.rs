@@ -63,6 +63,13 @@ pub struct GameKey {
     pub revision: u64,
 }
 
+/// Admission against the same owner snapshot the caller inspected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GameExpectation {
+    Any,
+    Exact(Option<GameKey>),
+}
+
 /// Explicit application gates. `enabled` forbids new matches; the per-match
 /// flag is separate and only the owner may change it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
