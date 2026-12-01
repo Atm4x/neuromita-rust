@@ -2190,17 +2190,69 @@ pub fn api_reserve_count() -> LocalizedText {
     i18n("rune.api.reserve-count", "ключей")
 }
 pub fn api_fallback_hint() -> LocalizedText {
-    i18n("rune.api.fallback-hint", "Если основной провайдер недоступен, запросы пойдут по этой цепочке сверху вниз. Поле model опционально — если пусто, используется модель пресета.")
+    i18n("rune.api.fallback-hint", "Если основной провайдер недоступен, запросы пойдут по этой цепочке сверху вниз. Каждый резерв использует настройки своего пресета.")
 }
 pub fn api_fallback_preset() -> LocalizedText {
     i18n("rune.api.fallback-preset", "Пресет")
-}
-pub fn api_fallback_model() -> LocalizedText {
-    i18n("rune.api.fallback-model", "модель (необязательно)")
 }
 pub fn api_fallback_remove() -> LocalizedText {
     i18n("rune.api.fallback-remove", "Удалить резерв")
 }
 pub fn api_fallback_add() -> LocalizedText {
     i18n("rune.api.fallback-add", "Добавить резерв")
+}
+
+pub fn routing_note() -> LocalizedText {
+    i18n("rune.api.routing-note", "Управляет выбором upstream-провайдеров только для OpenRouter.")
+}
+pub fn routing_enabled() -> LocalizedText {
+    i18n("rune.api.routing-enabled", "Включить provider routing")
+}
+pub fn routing_tail_system() -> LocalizedText {
+    i18n("rune.api.routing-tail-system", "Хвостовой system → user")
+}
+pub fn routing_order() -> LocalizedText {
+    i18n("rune.api.routing-order", "Приоритет провайдеров")
+}
+pub fn routing_only() -> LocalizedText {
+    i18n("rune.api.routing-only", "Только эти провайдеры")
+}
+pub fn routing_ignore() -> LocalizedText {
+    i18n("rune.api.routing-ignore", "Игнорировать провайдеров")
+}
+pub fn routing_quantizations() -> LocalizedText {
+    i18n("rune.api.routing-quantizations", "Квантизации")
+}
+pub fn routing_sort() -> LocalizedText {
+    i18n("rune.api.routing-sort", "Сортировка")
+}
+pub fn routing_default() -> LocalizedText {
+    i18n("rune.api.routing-default", "По умолчанию")
+}
+pub fn routing_price() -> LocalizedText {
+    i18n("rune.api.routing-price", "Цена")
+}
+pub fn routing_latency() -> LocalizedText {
+    i18n("rune.api.routing-latency", "Латентность")
+}
+pub fn routing_throughput() -> LocalizedText {
+    i18n("rune.api.routing-throughput", "Пропускная способность")
+}
+pub fn routing_data_collection() -> LocalizedText {
+    i18n("rune.api.routing-data-collection", "Сбор данных")
+}
+pub fn routing_allow() -> LocalizedText {
+    i18n("rune.api.routing-allow", "Разрешить")
+}
+pub fn routing_deny() -> LocalizedText {
+    i18n("rune.api.routing-deny", "Запретить")
+}
+pub fn routing_fallbacks() -> LocalizedText {
+    i18n("rune.api.routing-fallbacks", "Разрешить fallback")
+}
+pub fn routing_require_parameters() -> LocalizedText {
+    i18n("rune.api.routing-require-parameters", "Требовать параметры")
+}
+pub fn routing_zdr() -> LocalizedText {
+    i18n("rune.api.routing-zdr", "Только ZDR")
 }

@@ -22,10 +22,9 @@ impl KeyRow {
 struct FallbackRow {
     id: u64,
     preset: PresetId,
-    model: TextEdit,
 }
 impl FallbackRow {
-    fn value(&self) -> FallbackPreset { FallbackPreset { preset_id: self.preset, model: self.model.text.trim().into() } }
+    fn value(&self) -> FallbackPreset { FallbackPreset { preset_id: self.preset } }
 }
 
 #[derive(Default)]
@@ -47,7 +46,7 @@ impl ResilienceDraft {
     fn push_fallback(&mut self, value: FallbackPreset) {
         if self.fallbacks.len() >= MAX_FALLBACKS { return; }
         let id = self.next_id();
-        self.fallbacks.push(FallbackRow { id, preset: value.preset_id, model: TextEdit::new(value.model) });
+        self.fallbacks.push(FallbackRow { id, preset: value.preset_id });
     }
     pub fn load(&mut self, record: Option<&PresetView>) {
         self.keys.clear(); self.fallbacks.clear(); self.close_popups();
@@ -69,14 +68,14 @@ impl ResilienceDraft {
         keys.len() != record.reserve_keys.len() || keys.iter().zip(&record.reserve_keys).any(|(edit,old)| !matches!(edit, ReserveKeyEdit::Keep(reference) if *reference == old.reference)) || self.distribute != record.distribute_keys
     }
     pub fn dirty(&self, record: &PresetView) -> bool { self.keys_dirty(record) || self.values() != record.fallbacks }
-    pub fn edit(&self, catalog: Option<&[PresetView]>) -> Result<PresetResilienceEdit, &'static str> {
+    pub fn edit(&self, selected: Option<PresetId>, catalog: Option<&[PresetView]>) -> Result<PresetResilienceEdit, &'static str> {
         let reserve_keys: Vec<_> = self.keys.iter().filter_map(KeyRow::edit).collect();
         for edit in &reserve_keys {
             if let ReserveKeyEdit::Replace(key) = edit && (key.expose().len() > 16384 || key.expose().chars().any(|c| c.is_whitespace() || c.is_control())) { return Err("reserve key"); }
         }
         let fallbacks = self.values();
         for (i,f) in fallbacks.iter().enumerate() {
-            if f.model.len() > 256 || f.model.chars().any(|c| c.is_control() || c.is_whitespace()) || fallbacks[..i].contains(f) || !catalog.is_some_and(|items| items.iter().any(|r| r.id == f.preset_id)) { return Err("fallback"); }
+            if Some(f.preset_id) == selected || fallbacks[..i].contains(f) || !catalog.is_some_and(|items| items.iter().any(|r| r.id == f.preset_id)) { return Err("fallback"); }
         }
         Ok(PresetResilienceEdit { reserve_keys, distribute: self.distribute, fallbacks })
     }
@@ -114,7 +113,7 @@ pub(super) fn reserve_section(s: &State, enabled: bool) -> El {
 pub(super) fn fallback_section(s: &State, enabled: bool, layer: &mut Vec<El>) -> El {
     let draft = &s.api_ui.resilience;
     let records = s.api_ui.catalog.as_ref().map(|c| c.records.as_slice()).unwrap_or_default();
-    let candidates: Vec<_> = records.iter().filter(|r| r.configured || Some(r.id) == s.api_ui.selected).collect();
+    let candidates: Vec<_> = records.iter().filter(|r| r.configured && Some(r.id) != s.api_ui.selected).collect();
     let mut body = col().w_full().gap(4.0).child(sk::hint(s.t(tr::api_fallback_hint())));
     for (i,f) in draft.fallbacks.iter().enumerate() {
         let id = f.id;
@@ -125,17 +124,16 @@ pub(super) fn fallback_section(s: &State, enabled: bool, layer: &mut Vec<El>) ->
         let mut menu = Menu::new(format!("api-fallback-menu-{id}")).trigger(trigger).min_width(220.0).open(draft.open == Some(id)).on_close(|s: &mut State| s.api_ui.resilience.open = None);
         for p in &candidates {
             let pid = p.id;
+            if draft.fallbacks.iter().any(|other| other.id != id && other.preset == pid) { continue; }
             menu = menu.item(MenuItem::new(p.name.clone()).key(format!("api-fallback-option-{id}-{}",pid.0)).checked(f.preset==pid).on_select(move |s: &mut State| { s.api_ui.resilience.fallback_mut(id).preset = pid; s.api_ui.resilience.open = None; }));
         }
-        let model = sk::line_edit(&f.model,&format!("api-fallback-model-{id}"),&s.t(tr::api_fallback_model()),s.t(tr::api_fallback_model()),enabled,false,false,move |s: &mut State| &mut s.api_ui.resilience.fallback_mut(id).model);
         body = body.child(row().key(format!("api-fallback-row-{id}")).w_full().items_center().gap(6.0)
             .child(col().grow(1.0).min_w(0.0).child(menu.build(&sk::form_kit(),layer)))
-            .child(col().grow(1.0).min_w(0.0).child(model))
             .child(tool_button(&format!("api-fallback-up-{id}"),s.t(tr::api_move_up()),'\u{f062}',TEXT,22.0,enabled&&i>0).on_press(move |s: &mut State| s.api_ui.resilience.move_fallback(id,-1)))
             .child(tool_button(&format!("api-fallback-down-{id}"),s.t(tr::api_move_down()),'\u{f063}',TEXT,22.0,enabled&&i+1<draft.fallbacks.len()).on_press(move |s: &mut State| s.api_ui.resilience.move_fallback(id,1)))
             .child(tool_button(&format!("api-fallback-remove-{id}"),s.t(tr::api_fallback_remove()),'\u{f00d}',ACCENT,22.0,enabled).on_press(move |s: &mut State| { s.api_ui.resilience.open = None; s.api_ui.resilience.fallbacks.retain(|f| f.id!=id); })));
     }
-    let available = candidates.iter().find(|r| Some(r.id)!=s.api_ui.selected).or_else(|| candidates.first()).map(|r| r.id);
-    body = body.child(row().w_full().child(sk::button_enabled("api-fallback-add",s.t(tr::api_fallback_add()),Some('\u{f067}'),false,enabled && available.is_some() && draft.fallbacks.len()<MAX_FALLBACKS).on_press(move |s: &mut State| { if let Some(preset_id)=available { s.api_ui.resilience.push_fallback(FallbackPreset { preset_id, model: String::new() }); } })));
+    let available = candidates.iter().find(|r| !draft.fallbacks.iter().any(|f| f.preset == r.id)).map(|r| r.id);
+    body = body.child(row().w_full().child(sk::button_enabled("api-fallback-add",s.t(tr::api_fallback_add()),Some('\u{f067}'),false,enabled && available.is_some() && draft.fallbacks.len()<MAX_FALLBACKS).on_press(move |s: &mut State| { if let Some(preset_id)=available { s.api_ui.resilience.push_fallback(FallbackPreset { preset_id }); } })));
     sk::collapsible(s,"api-fallbacks",s.t(tr::api_fallbacks()),Some(s.t(tr::api_reserve_provider_note())),'\u{f074}',false,body)
 }

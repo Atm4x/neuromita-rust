@@ -49,6 +49,8 @@ pub struct OpenAiOptions {
     pub frequency_penalty: Option<f32>,
     pub output: JsonOutput,
     pub reasoning_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing: Option<super::openrouter_routing::OpenRouterRouting>,
     #[serde(default)]
     pub stream: bool,
     #[serde(default = "default_retries")]
@@ -107,6 +109,7 @@ impl OpenAiProtocol {
                 _ => JsonOutput::Schema,
             },
             reasoning_enabled: None,
+            routing: (self == Self::OpenRouter).then(super::openrouter_routing::OpenRouterRouting::default),
             stream: false,
             max_retries: default_retries(),
         }
@@ -223,6 +226,12 @@ impl OpenAiTemplate {
         if options.reasoning_enabled.is_some() && definition.protocol != OpenAiProtocol::OpenRouter
         {
             return Err(invalid("reasoning_enabled belongs to OpenRouter"));
+        }
+        if let Some(routing) = &options.routing {
+            if definition.protocol != OpenAiProtocol::OpenRouter {
+                return Err(invalid("routing belongs to OpenRouter"));
+            }
+            routing.validate()?;
         }
         if definition.protocol == OpenAiProtocol::Responses
             && (options.presence_penalty.is_some() || options.frequency_penalty.is_some())
@@ -497,7 +506,7 @@ fn encode(
         origins.len(),
         "prompt lineage must cover every input"
     );
-    let prompt = apply_tracked_transforms(
+    let mut prompt = apply_tracked_transforms(
         prompt
             .into_iter()
             .zip(origins)
@@ -505,6 +514,13 @@ fn encode(
             .collect(),
         &config.transforms,
     );
+    // OpenRouter's trailing-system rule is independent of the routing toggle.
+    // Do not transform the base prompt as if it were the final wire message
+    // when an already completed native tool exchange will be appended.
+    if config.protocol == OpenAiProtocol::OpenRouter && native_history.is_empty()
+        && config.options.routing.as_ref().is_none_or(|r| r.tail_system_to_user) {
+        prompt = apply_tracked_transforms(prompt, &[MessageTransform::TrailingSystemToUserPrefix { tag: "[SYSTEM INFO]".into() }]);
+    }
     let responses = config.protocol == OpenAiProtocol::Responses;
     let messages = prompt.iter().map(|m| if responses { json!({"role":role(m.role),"content":[{"type": if m.role == PromptRole::Assistant {"output_text"} else {"input_text"},"text":m.text()}]}) } else { json!({"role":role(m.role),"content":m.text()}) }).collect::<Vec<_>>();
     let mut body = json!({"model":config.model,"stream":config.options.stream});
@@ -548,6 +564,10 @@ fn encode(
         body["parallel_tool_calls"] = json!(false);
     }
     let options = &config.options;
+    if config.protocol == OpenAiProtocol::OpenRouter
+        && let Some(provider) = options.routing.as_ref().and_then(|r| r.provider_object()) {
+        body["provider"] = provider;
+    }
     if options.send_temperature {
         body["temperature"] = config.temperature.into();
     }
@@ -938,6 +958,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn openrouter_routing_is_protocol_owned_and_tail_rule_is_independent() {
+        use super::super::openrouter_routing::{OpenRouterRouting, ProviderSort};
+        let protocol = OpenAiProtocol::OpenRouter;
+        let mut config = OpenAiPresetDefinition { protocol, endpoint: "https://example.invalid/v1/chat/completions".into(), model: "test".into(), credential: None, temperature: 0.7, max_output_tokens: 300, timeout_ms: 1000, options: protocol.options(), transforms: Vec::new() };
+        let prompt = || [(PromptRole::System,"instruction"),(PromptRole::User,"hello"),(PromptRole::System,"current context")].into_iter().map(|(role,text)| PromptMessage { role,text:text.into() }).collect();
+        let tools = super::super::ToolSettings::default();
+        let (_,body) = encode(prompt(),vec![None;3],&config,&tools,&[]);
+        assert!(body.get("provider").is_none());
+        assert_eq!(body["messages"].as_array().unwrap().last().unwrap(), &json!({"role":"user","content":"[SYSTEM INFO] current context"}));
+        config.options.routing = Some(OpenRouterRouting { enabled: true, tail_system_to_user: false, order: vec!["together".into()], sort: Some(ProviderSort::Throughput), ..Default::default() });
+        let (_,body) = encode(prompt(),vec![None;3],&config,&tools,&[]);
+        assert_eq!(body["provider"],json!({"allow_fallbacks":false,"require_parameters":false,"zdr":false,"order":["together"],"sort":"throughput"}));
+        assert_eq!(body["messages"].as_array().unwrap().last().unwrap()["role"],"system");
+        config.protocol = OpenAiProtocol::Compatible;
+        assert!(OpenAiTemplate::new(config.clone(),None).is_err());
+        let (_,body) = encode(prompt(),vec![None;3],&config,&tools,&[]);
+        assert!(body.get("provider").is_none());
+    }
+
+    #[test]
     fn edited_pipeline_reopens_and_changes_encoded_messages() {
         use crate::generation::{JsonPresetRepository, ApplicationPresetCredentials, PresetCatalog, PresetCredentials, PresetConnectionEdit, PresetGenerationEdit, PresetProtocol, PresetDefinition, PresetRecord, SecretKey, MessageTransformKind};
         use std::{collections::BTreeMap, sync::Arc};
@@ -956,7 +996,7 @@ mod tests {
         let id = catalog.create(PresetRecord { resilience: Default::default(), name: "local".into(), definition: PresetDefinition::OpenAi(def.clone()) }).unwrap();
         let revision = catalog.observe().borrow().revision;
         let pipeline = vec![MessageTransform::SystemToUserPrefix { tag: "CUSTOM".into() }, MessageTransformKind::EnsureAlternatingRoles.instantiate()];
-        let edit = || PresetConnectionEdit { resilience: None, key: None, name: "local".into(), connection: Some(PresetGenerationEdit {
+        let edit = || PresetConnectionEdit { resilience: None, key: None, name: "local".into(), connection: Some(PresetGenerationEdit { routing: None,
             protocol: PresetProtocol::OpenAi(def.protocol), transforms: Some(pipeline.clone()), advanced: None,
             send_temperature: def.options.send_temperature, send_max_output_tokens: def.options.send_max_output_tokens,
             stream: def.options.stream, max_retries: def.options.max_retries, endpoint: def.endpoint.clone(), model: def.model.clone(),

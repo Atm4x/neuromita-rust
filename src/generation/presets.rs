@@ -326,6 +326,7 @@ pub struct PresetAdvancedEdit {
 
 /// Connection/settings fields editable independently of the provider pipeline.
 pub struct PresetGenerationEdit {
+    pub routing: Option<super::openrouter_routing::OpenRouterRouting>,
     pub transforms: Option<Vec<super::MessageTransform>>,
     pub advanced: Option<PresetAdvancedEdit>,
     pub protocol: PresetProtocol,
@@ -540,17 +541,14 @@ impl StoredPresets {
         for value in self.entries.values() {
             value.validate()?;
         }
-        for record in self.entries.values() {
+        for (id, record) in &self.entries {
             for fallback in &record.resilience.fallbacks {
-                let mut target = self.entries.get(&fallback.preset_id).ok_or(PresetCatalogError::NotFound(fallback.preset_id))?.definition.clone();
-                if !fallback.model.is_empty() {
-                    match &mut target {
-                        PresetDefinition::OpenAi(config) => config.model = fallback.model.clone(),
-                        PresetDefinition::Gemini(config) => config.model = fallback.model.clone(),
-                        PresetDefinition::Unconfigured => {},
-                    }
+                if fallback.preset_id == *id {
+                    return Err(PresetCatalogError::Invalid("a preset cannot be its own fallback".into()));
                 }
-                target.validate()?;
+                if !self.entries.contains_key(&fallback.preset_id) {
+                    return Err(PresetCatalogError::NotFound(fallback.preset_id));
+                }
             }
         }
         Ok(())
@@ -579,8 +577,14 @@ impl PresetRepository for JsonPresetRepository {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(PresetCatalogError::Storage(error.to_string())),
         };
-        let stored: StoredPresets = serde_json::from_slice(&bytes)
+        let mut stored: StoredPresets = serde_json::from_slice(&bytes)
             .map_err(|error| PresetCatalogError::Storage(error.to_string()))?;
+        // Former overrides could select the main preset or repeat one preset
+        // with different models. Neither has a meaning in the new contract.
+        for (id, record) in &mut stored.entries {
+            let mut seen = BTreeSet::from([*id]);
+            record.resilience.fallbacks.retain(|fallback| seen.insert(fallback.preset_id));
+        }
         stored.validate()?;
         Ok(Some(stored))
     }
@@ -717,31 +721,29 @@ impl PresetCatalog {
             return Ok(Some(preset.clone()));
         }
         let Some(record) = state.stored.entries.get(&id) else { return Ok(None); };
-        let mut definitions = vec![(id, record.clone(), String::new())];
+        let mut definitions = vec![(id, record.clone())];
         for fallback in &record.resilience.fallbacks {
             if let Some(target) = state.stored.entries.get(&fallback.preset_id) {
-                definitions.push((fallback.preset_id, target.clone(), fallback.model.clone()));
+                definitions.push((fallback.preset_id, target.clone()));
             }
         }
         let definitions: Vec<_> = {
             let mut rotations = self.rotations.lock().expect("preset rotations poisoned");
-            definitions.into_iter().map(|(id, record, model)| {
+            definitions.into_iter().map(|(id, record)| {
                 let counter = if record.resilience.distribute { rotations.entry(id).or_default().clone() } else { Default::default() };
-                (id, record, model, counter)
+                (id, record, counter)
             }).collect()
         };
         drop(state);
         let mut seen = BTreeSet::new();
         let mut groups = Vec::new();
         let mut last_error = None;
-        for (id, mut record, model_override, rotation) in definitions {
-            let model = match &mut record.definition {
-                PresetDefinition::OpenAi(config) => &mut config.model,
-                PresetDefinition::Gemini(config) => &mut config.model,
-                PresetDefinition::Unconfigured => { last_error = Some(PresetCatalogError::Invalid("preset is not configured".into())); continue; }
-            };
-            if !model_override.is_empty() { *model = model_override; }
-            if !seen.insert((id, model.clone())) { continue; }
+        for (id, record, rotation) in definitions {
+            if !seen.insert(id) { continue; }
+            if matches!(record.definition, PresetDefinition::Unconfigured) {
+                last_error = Some(PresetCatalogError::Invalid("preset is not configured".into()));
+                continue;
+            }
             match super::resilience::AttemptGroup::resolve(&record.definition, &record.resilience, self.credentials.as_ref(), rotation) {
                 Ok(group) => groups.push(group),
                 Err(error) => last_error = Some(error),
@@ -965,6 +967,12 @@ impl PresetCatalog {
                     options.send_max_output_tokens = edit.send_max_output_tokens;
                     options.stream = edit.stream;
                     options.max_retries = edit.max_retries;
+                    if let Some(routing) = edit.routing {
+                        if protocol != super::openai::OpenAiProtocol::OpenRouter {
+                            return Err(PresetCatalogError::Invalid("routing belongs to OpenRouter".into()));
+                        }
+                        options.routing = Some(routing);
+                    }
                     if let Some(advanced) = edit.advanced {
                         if advanced.top_k.is_some() || advanced.thinking.is_some() {
                             return Err(PresetCatalogError::Invalid("Gemini sampling options on OpenAI transport".into()));
@@ -997,6 +1005,9 @@ impl PresetCatalog {
                     return Ok(());
                 }
 
+                if edit.routing.is_some() {
+                    return Err(PresetCatalogError::Invalid("routing belongs to OpenRouter".into()));
+                }
                 let (transforms, mut options) = match &current.definition {
                     PresetDefinition::Gemini(config) => {
                         (config.transforms.clone(), config.options.clone())
@@ -1096,6 +1107,36 @@ mod tests {
     }
 
     #[test]
+    fn fallback_is_a_unique_preset_reference_and_old_overrides_are_discarded() {
+        let root = std::env::temp_dir().join(format!("fallback-schema-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("presets.json");
+        let repo = Arc::new(JsonPresetRepository::new(path.clone()));
+        let credentials = Arc::new(EnvironmentPresetCredentials);
+        let catalog = PresetCatalog::open(Default::default(), repo.clone(), credentials.clone()).unwrap();
+        let main = catalog.create(example("main")).unwrap();
+        let backup = catalog.create(example("backup")).unwrap();
+        let mut record = example("main");
+        record.resilience.fallbacks = vec![super::super::FallbackPreset { preset_id: main }];
+        assert!(catalog.update(main, record.clone()).is_err());
+        record.resilience.fallbacks = vec![super::super::FallbackPreset { preset_id: backup }; 2];
+        assert!(catalog.update(main, record.clone()).is_err());
+        drop(catalog);
+        let mut disk: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        disk["entries"][main.0.to_string()]["resilience"] = serde_json::json!({"reserve_keys":[],"distribute":false,"fallbacks":[
+            {"preset_id":main,"model":"obsolete-self"}, {"preset_id":backup,"model":"obsolete-a"}, {"preset_id":backup,"model":"obsolete-b"}
+        ]});
+        std::fs::write(&path, serde_json::to_vec(&disk).unwrap()).unwrap();
+        let catalog = PresetCatalog::open(Default::default(), repo, credentials).unwrap();
+        let record = catalog.list().into_iter().find(|(id,_)| *id == main).unwrap().1;
+        assert_eq!(record.resilience.fallbacks, vec![super::super::FallbackPreset { preset_id: backup }]);
+        catalog.update(main, record).unwrap();
+        let disk: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(disk["entries"][main.0.to_string()]["resilience"]["fallbacks"], serde_json::json!([{"preset_id":backup}]));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn editor_reads_and_replaces_real_key_without_persisting_it_in_the_catalog() {
         let directory = std::env::temp_dir().join(format!("key-editor-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&directory).unwrap();
@@ -1125,7 +1166,7 @@ mod tests {
                 PresetConnectionEdit { resilience: None,
                     key: Some(super::super::SecretKey::new("replacement-fixture-key")),
                     name: "edited".into(),
-                    connection: Some(PresetGenerationEdit {
+                    connection: Some(PresetGenerationEdit { routing: None,
                         transforms: None,
                         advanced: Some(PresetAdvancedEdit { top_p: Some(0.9), top_k: Some(40), thinking: Some(super::super::gemini::GeminiThinking::Budget { tokens: -1, include_thoughts: Some(true) }), ..Default::default() }),
                         protocol: PresetProtocol::Gemini,
@@ -1189,7 +1230,7 @@ mod tests {
                 PresetConnectionEdit { resilience: None,
                     key: None,
                     name: "renamed".into(),
-                    connection: Some(PresetGenerationEdit {
+                    connection: Some(PresetGenerationEdit { routing: None,
                         transforms: None,
                         advanced: None,
                         protocol: PresetProtocol::Gemini,

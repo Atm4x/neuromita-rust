@@ -6,11 +6,23 @@ use super::{CredentialReference, SecretKey, PresetId, PresetCatalogError, Preset
 pub const MAX_RESERVE_KEYS: usize = 16;
 pub const MAX_FALLBACKS: usize = 5;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "StoredFallbackPreset")]
 pub struct FallbackPreset {
     pub preset_id: PresetId,
-    pub model: String,
+}
+
+/// The development schema used to allow a model override. Read it once as
+/// discarded data; the current format writes only the selected preset ID.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredFallbackPreset {
+    preset_id: PresetId,
+    #[serde(default, rename = "model")]
+    _obsolete_model: Option<String>,
+}
+impl From<StoredFallbackPreset> for FallbackPreset {
+    fn from(value: StoredFallbackPreset) -> Self { Self { preset_id: value.preset_id } }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,8 +57,8 @@ impl PresetResilience {
             if self.reserve_keys[..i].contains(key) { return Err(invalid("duplicate reserve credential")); }
         }
         for (i,fallback) in self.fallbacks.iter().enumerate() {
-            if fallback.model.len() > 256 || fallback.model.chars().any(|c| c.is_whitespace() || c.is_control()) || self.fallbacks[..i].contains(fallback) {
-                return Err(invalid("invalid or duplicate fallback preset"));
+            if self.fallbacks[..i].contains(fallback) {
+                return Err(invalid("duplicate fallback preset"));
             }
         }
         Ok(())

@@ -1319,7 +1319,7 @@ impl PresenterProbe {
                             }
                             _ => None,
                         });
-                    Some(PresetGenerationEdit {
+                    Some(PresetGenerationEdit { routing: None,
                         transforms: None,
                         advanced: None,
                         protocol: template.protocol,

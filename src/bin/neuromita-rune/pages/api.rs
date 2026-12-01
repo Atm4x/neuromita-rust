@@ -267,7 +267,7 @@ fn connection(s: &State, layer: &mut Vec<El>) -> El {
                 .child(row().w_full().gap(8.0).items_center()
                     .child(sk::hint(format!("{}: {}",s.t(tr::pipeline_summary()),s.api_ui.transforms.len())).grow(1.0))
                     .children(PresetsPresenter::pipeline_editable(&s.api_ui.template).then(|| sk::button_enabled("api-pipeline",s.t(tr::api_pipeline()),Some('\u{f1de}'),false,enabled).on_press(|s: &mut State| s.api_ui.open_pipeline()))))))
-        .children((s.api_ui.template == "openrouter").then(|| sk::collapsible(s,"api-routing",s.t(tr::api_routing()),None,'\u{f074}',false,sk::hint(s.t(tr::api_unavailable())))))
+        .children((s.api_ui.template == "openrouter").then(|| super::super::api_routing::view(s,enabled,layer)))
         .child(super::super::api_resilience::fallback_section(s,enabled && configured,layer));
     body
 }

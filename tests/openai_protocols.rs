@@ -58,7 +58,7 @@ async fn all_http_profiles_execute_through_the_presenter_with_their_own_wire_for
             reader.get_mut().write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
         });
         let no_auth = protocol == OpenAiProtocol::LmStudio;
-        let config = OpenAiPresetDefinition {
+        let mut config = OpenAiPresetDefinition {
             protocol,
             endpoint,
             model: "vendor/model:free".into(),
@@ -69,6 +69,14 @@ async fn all_http_profiles_execute_through_the_presenter_with_their_own_wire_for
             options: protocol.options(),
             transforms: protocol.transforms(),
         };
+        if protocol == OpenAiProtocol::OpenRouter {
+            use neuromita::generation::openrouter_routing::{OpenRouterRouting, MaxPrice, ProviderSort, DataCollection};
+            config.options.routing = Some(OpenRouterRouting {
+                enabled: true, order: vec!["together".into(),"groq".into()], only: vec!["groq".into()], ignore: vec!["azure".into()],
+                quantizations: vec!["fp8".into()], sort: Some(ProviderSort::Latency), data_collection: Some(DataCollection::Deny),
+                allow_fallbacks: true, require_parameters: true, zdr: true, max_price: MaxPrice { prompt: Some(0.05), completion: Some(0.0), ..Default::default() }, ..Default::default()
+            });
+        }
         let template = OpenAiTemplate::new(config, (!no_auth).then_some("fixture-secret")).unwrap();
         assert!(!format!("{template:?}").contains("fixture-secret"));
         let limits = RuntimeLimits {
@@ -124,6 +132,9 @@ async fn all_http_profiles_execute_through_the_presenter_with_their_own_wire_for
         if protocol == OpenAiProtocol::OpenRouter {
             assert!(headers.contains("NeuroMita"));
             assert_eq!(body["response_format"]["type"], "json_object");
+            assert_eq!(body["provider"],json!({"order":["together","groq"],"only":["groq"],"ignore":["azure"],"quantizations":["fp8"],"sort":"latency","data_collection":"deny","allow_fallbacks":true,"require_parameters":true,"zdr":true,"max_price":{"prompt":0.05,"completion":0.0}}));
+        } else {
+            assert!(body.get("provider").is_none());
         }
         if protocol == OpenAiProtocol::Aiio {
             assert!(body.get("response_format").is_none());

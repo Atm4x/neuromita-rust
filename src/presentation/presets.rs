@@ -46,6 +46,7 @@ pub struct PresetView {
     pub reserve_keys: Vec<ReserveKeyView>,
     pub distribute_keys: bool,
     pub fallbacks: Vec<crate::generation::FallbackPreset>,
+    pub routing: Option<crate::generation::openrouter_routing::OpenRouterRouting>,
     pub credential_error: Option<String>,
     pub output_token_wire_key: &'static str,
     pub template_id: &'static str,
@@ -186,6 +187,10 @@ impl PresetsPresenter {
                     reserve_keys: record.resilience.reserve_keys.iter().map(|reference| ReserveKeyView { reference: reference.clone(), key: self.catalog.resolve_editor_key(reference) }).collect(),
                     distribute_keys: record.resilience.distribute,
                     fallbacks: record.resilience.fallbacks.clone(),
+                    routing: match &record.definition {
+                        PresetDefinition::OpenAi(config) if config.protocol == crate::generation::openai::OpenAiProtocol::OpenRouter => Some(config.options.routing.clone().unwrap_or_default()),
+                        _ => None,
+                    },
                     credential_error: key.err().map(|error| error.to_string()),
                     output_token_wire_key: match &record.definition {
                         PresetDefinition::Gemini(_) => "maxOutputTokens",

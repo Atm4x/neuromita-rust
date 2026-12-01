@@ -1202,10 +1202,10 @@ mod live_http_tests {
         let main = catalog.create(failover_record(&endpoint,"primary-model",main_key.clone(),false,1)).unwrap();
         let fallback = catalog.create(failover_record(&endpoint,"backup-model",backup_key,false,0)).unwrap();
         let mut backup = catalog.list().into_iter().find(|(id,_)| *id==fallback).unwrap().1;
-        backup.resilience.fallbacks = vec![FallbackPreset { preset_id: main, model: String::new() }];
+        backup.resilience.fallbacks = vec![FallbackPreset { preset_id: main }];
         catalog.update(fallback,backup).unwrap();
         let revision = catalog.observe().borrow().revision;
-        let edit = || PresetConnectionEdit { key: None, name: "primary".into(), resilience: Some(PresetResilienceEdit { reserve_keys: vec![ReserveKeyEdit::Replace(SecretKey::new("fixture-reserve-key"))], distribute: true, fallbacks: vec![FallbackPreset { preset_id: fallback, model: "alternate-model".into() }] }), connection: Some(PresetGenerationEdit { transforms: None, advanced: None, protocol: PresetProtocol::OpenAi(OpenAiProtocol::Compatible), send_temperature: true, send_max_output_tokens: true, stream: false, max_retries: 1, endpoint: endpoint.clone(), model: "primary-model".into(), credential: Some(main_key.clone()), temperature: 0.5, max_output_tokens: 128, timeout_ms: 3000 }) };
+        let edit = || PresetConnectionEdit { key: None, name: "primary".into(), resilience: Some(PresetResilienceEdit { reserve_keys: vec![ReserveKeyEdit::Replace(SecretKey::new("fixture-reserve-key"))], distribute: true, fallbacks: vec![FallbackPreset { preset_id: fallback }] }), connection: Some(PresetGenerationEdit { routing: None, transforms: None, advanced: None, protocol: PresetProtocol::OpenAi(OpenAiProtocol::Compatible), send_temperature: true, send_max_output_tokens: true, stream: false, max_retries: 1, endpoint: endpoint.clone(), model: "primary-model".into(), credential: Some(main_key.clone()), temperature: 0.5, max_output_tokens: 128, timeout_ms: 3000 }) };
         assert!(catalog.update_connection_checked(main,Some(revision+1),edit()).is_err());
         catalog.update_connection_checked(main,Some(revision),edit()).unwrap();
         let disk = std::fs::read_to_string(root.join("presets.json")).unwrap();
@@ -1216,7 +1216,7 @@ mod live_http_tests {
         assert_eq!(admitted.diagnostic_redaction_values(),vec!["fixture-main-key","fixture-reserve-key","fixture-backup-key"]);
         assert!(!format!("{admitted:?}").contains("fixture-reserve-key"));
         let server = tokio::spawn(async move {
-            let expected = [("fixture-main-key","primary-model","429 Too Many Requests"),("fixture-reserve-key","primary-model","503 Service Unavailable"),("fixture-backup-key","alternate-model","200 OK"),("fixture-reserve-key","primary-model","200 OK")];
+            let expected = [("fixture-main-key","primary-model","429 Too Many Requests"),("fixture-reserve-key","primary-model","503 Service Unavailable"),("fixture-backup-key","backup-model","200 OK"),("fixture-reserve-key","primary-model","200 OK")];
             for (key,model,status) in expected {
                 let (mut stream,headers,payload) = read_failover_request(&listener).await;
                 assert!(headers.to_ascii_lowercase().contains(&format!("authorization: bearer {key}")));
@@ -1229,7 +1229,7 @@ mod live_http_tests {
         let mut observation = Observe::default();
         let response = generator.generate_observed(GenerationRequest::new(failover_context(),admitted,None),&mut observation).await.unwrap();
         assert_eq!(response.text().as_ref(),"ack");
-        assert_eq!(observation.0.iter().map(|r| r.model.as_ref()).collect::<Vec<_>>(),["primary-model","primary-model","alternate-model"]);
+        assert_eq!(observation.0.iter().map(|r| r.model.as_ref()).collect::<Vec<_>>(),["primary-model","primary-model","backup-model"]);
         let response = generator.generate(GenerationRequest::new(failover_context(),catalog.get(main).unwrap().unwrap(),None)).await.unwrap();
         assert_eq!(response.text().as_ref(),"ack");
         server.await.unwrap();
@@ -1254,7 +1254,7 @@ mod live_http_tests {
         let fallback = catalog.create(failover_record(&endpoint,"backup-model",key.clone(),false,0)).unwrap();
         let mut record = failover_record(&endpoint,"stream-model",key,true,1);
         record.resilience.reserve_keys.push(credentials.store(&SecretKey::new("fixture-reserve-key")).unwrap());
-        record.resilience.fallbacks.push(FallbackPreset { preset_id: fallback, model: String::new() });
+        record.resilience.fallbacks.push(FallbackPreset { preset_id: fallback });
         let id = catalog.create(record).unwrap();
         let server = tokio::spawn(async move {
             let (mut stream,_,_) = read_failover_request(&listener).await;

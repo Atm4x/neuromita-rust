@@ -84,6 +84,7 @@ pub struct ApiUi {
     pub level_open: bool,
     pub transforms: Vec<MessageTransform>,
     pub resilience: super::api_resilience::ResilienceDraft,
+    pub routing: super::api_routing::RoutingDraft,
     pub pipeline_dialog: Option<PipelineDialog>,
     revision: u64,
     pub template: String,
@@ -113,7 +114,7 @@ impl Default for ApiUi {
             catalog: None, selected: None, search: TextEdit::new(""),
             fields: FIELDS.into_iter().map(|f| (f, if f == Field::Key { TextEdit::new("").secure() } else { TextEdit::new("") })).collect(),
             advanced: BTreeMap::new(), advanced_enabled: BTreeSet::new(), level_open: false,
-            transforms: Vec::new(), pipeline_dialog: None, resilience: Default::default(),
+            transforms: Vec::new(), pipeline_dialog: None, resilience: Default::default(), routing: Default::default(),
             baseline: None, revision: 0, template: String::new(), temperature: false, tokens: false, stream: false,
             revealed: false, generation: false, provider_open: false, workspace_width: 1120.0, sidebar_ratio: 1.0 / 3.0, menu: None, delete: None, target: None,
             error: None, ticket: 0, pending: None,
@@ -200,7 +201,7 @@ impl ApiUi {
             self.close_probe();
         }
     }
-    pub fn close_popups(&mut self) { self.resilience.close_popups(); self.pipeline_dialog = None; self.provider_open = false; self.level_open = false; self.menu = None; self.revealed = false; }
+    pub fn close_popups(&mut self) { self.resilience.close_popups(); self.routing.close_popups(); self.pipeline_dialog = None; self.provider_open = false; self.level_open = false; self.menu = None; self.revealed = false; }
     pub fn open_pipeline(&mut self) {
         if !self.busy() && self.selected.is_some() && PresetsPresenter::pipeline_editable(&self.template) {
             self.close_popups();
@@ -290,7 +291,7 @@ impl ApiUi {
         self.dirty() && self.catalog.as_ref().is_some_and(|c| c.revision != self.revision)
     }
     pub fn dirty(&self) -> bool {
-        self.baseline.as_ref().is_some_and(|r| self.template != r.template_id || self.temperature != r.send_temperature || self.tokens != r.send_max_output_tokens || self.stream != r.stream || self.advanced_dirty(r) || self.transforms != r.transforms || self.resilience.dirty(r) || FIELDS.into_iter().any(|f| self.field_dirty(f)))
+        self.baseline.as_ref().is_some_and(|r| self.template != r.template_id || self.temperature != r.send_temperature || self.tokens != r.send_max_output_tokens || self.stream != r.stream || self.advanced_dirty(r) || self.transforms != r.transforms || self.resilience.dirty(r) || (self.template == "openrouter" && self.routing.dirty(r.routing.as_ref())) || FIELDS.into_iter().any(|f| self.field_dirty(f)))
     }
     fn load(&mut self, record: Option<PresetView>, revision: u64) {
         self.close_popups();
@@ -306,6 +307,7 @@ impl ApiUi {
         self.transforms = record.as_ref().map(|r| r.transforms.clone()).unwrap_or_default();
         self.load_advanced(&self.template.clone(), record.as_ref());
         self.resilience.load(record.as_ref());
+        self.routing.load(record.as_ref().and_then(|r| r.routing.as_ref()));
         self.baseline = record;
     }
     pub fn select(&mut self, id: PresetId) {
@@ -337,6 +339,7 @@ impl ApiUi {
             self.template.clear();
             self.transforms.clear();
             self.resilience.load(None);
+            self.routing.load(None);
             self.load_advanced("", None);
             for f in FIELDS.into_iter().filter(|f| *f != Field::Name) { self.set(f, ""); }
             self.set(Field::Retries, "2"); self.temperature = false; self.tokens = false; self.stream = false;
@@ -358,6 +361,7 @@ impl ApiUi {
             if self.value(f).is_empty() { self.set(f, v); }
         }
         self.template = id.to_owned();
+        self.routing.load(None);
         self.transforms = t.protocol.base_transforms();
         self.load_advanced(id, None);
         self.temperature = t.send_temperature; self.tokens = t.send_max_output_tokens;
@@ -377,7 +381,8 @@ impl ApiUi {
         let original = self.baseline.as_ref();
         let key = if self.field_dirty(Field::Key) || original.is_none_or(|r| !r.configured) { Some(SecretKey::new(self.value(Field::Key))) } else { None };
         let credential = if key.is_none() { original.and_then(|r| CredentialReference::parse(&r.credential).ok()) } else { None };
-        Ok(PresetConnectionEdit { resilience: Some(self.resilience.edit(self.catalog.as_ref().map(|c| c.records.as_slice()))?), name: name.into(), key, connection: Some(PresetGenerationEdit {
+        Ok(PresetConnectionEdit { resilience: Some(self.resilience.edit(self.selected, self.catalog.as_ref().map(|c| c.records.as_slice()))?), name: name.into(), key, connection: Some(PresetGenerationEdit {
+            routing: if self.template == "openrouter" { Some(self.routing.edit()?) } else { None },
             transforms: Some(self.transforms.clone()),
             advanced: Some(self.advanced_edit()?),
             protocol: t.protocol, send_temperature: self.temperature, send_max_output_tokens: self.tokens, stream: self.stream,
@@ -445,7 +450,7 @@ impl State {
 pub fn fixture() -> PresetsView {
     let records = [(1, "Google AI Studio", "gemini", "google", "gemini-2.5-flash"), (2, "OpenRouter", "openrouter", "openrouter", "openai/gpt-4o-mini"), (3, "Пользовательский API", "compatible", "openai", "local-model"), (4, "Ollama", "ollama", "ollama", "llama3.1"), (5, "LM Studio", "lmstudio", "lmstudio", "local-model")].into_iter().map(|(id, name, template_id, provider, model)| {
         let t = PresetsPresenter::template(template_id).expect("preview provider");
-        PresetView { id: PresetId(id), configured: true, name: name.into(), model: model.into(), provider, endpoint: t.endpoint, credential: "none".into(), api_key: None, reserve_keys: Vec::new(), distribute_keys: false, fallbacks: Vec::new(), credential_error: None, output_token_wire_key: match template_id { "gemini" => "maxOutputTokens", _ => "max_tokens" }, template_id, send_temperature: t.send_temperature, send_max_output_tokens: t.send_max_output_tokens, temperature: t.temperature, max_output_tokens: t.max_output_tokens, timeout_ms: t.timeout_ms, stream: false, max_retries: 2, transforms: t.protocol.base_transforms(), advanced_values: Default::default() }
+        PresetView { id: PresetId(id), configured: true, name: name.into(), model: model.into(), provider, endpoint: t.endpoint, credential: "none".into(), api_key: None, reserve_keys: Vec::new(), distribute_keys: false, fallbacks: Vec::new(), routing: (template_id == "openrouter").then(Default::default), credential_error: None, output_token_wire_key: match template_id { "gemini" => "maxOutputTokens", _ => "max_tokens" }, template_id, send_temperature: t.send_temperature, send_max_output_tokens: t.send_max_output_tokens, temperature: t.temperature, max_output_tokens: t.max_output_tokens, timeout_ms: t.timeout_ms, stream: false, max_retries: 2, transforms: t.protocol.base_transforms(), advanced_values: Default::default() }
     }).collect();
     PresetsView { revision: 1, records, providers: PresetsPresenter::providers(), parameters: PresetsPresenter::parameters() }
 }

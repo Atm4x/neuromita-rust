@@ -1,5 +1,6 @@
 mod api_state;
 mod api_resilience;
+mod api_routing;
 mod asr_state;
 mod assets;
 mod components;

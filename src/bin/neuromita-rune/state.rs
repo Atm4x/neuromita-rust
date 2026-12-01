@@ -733,6 +733,8 @@ mod api_acceptance {
     use std::{io::{Read, Write}, net::TcpListener, sync::mpsc, time::{Duration, Instant}};
     use rune::{Env, Runtime};
 
+    static DESKTOP_ACCEPTANCE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     struct Profile(std::path::PathBuf);
     impl Drop for Profile { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
 
@@ -793,7 +795,63 @@ mod api_acceptance {
     }
 
     #[test]
+    fn routing_controls_save_and_reopen_through_real_core() {
+        let _exclusive = DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e| e.into_inner());
+        use neuromita::generation::openrouter_routing::{ProviderSort, DataCollection};
+        let profile = Profile(std::env::temp_dir().join(format!("rune-routing-acceptance-{}",uuid::Uuid::new_v4())));
+        std::fs::create_dir(&profile.0).unwrap();
+        let (mut rt, rx) = open(&profile);
+        tap(&mut rt,"api-add");
+        wait_for(&mut rt,&rx,|s| s.api_ui.selected.is_some() && !s.api_ui.busy());
+        let id = rt.state.api_ui.selected.unwrap();
+        tap(&mut rt,"api-provider-value");
+        tap(&mut rt,"api-provider-openrouter");
+        assert_eq!(rt.state.api_ui.template,"openrouter");
+        fn scroll(rt: &mut Runtime<State>, key: &'static str) {
+            rt.update_if(|_,tx| { tx.scroll_into_view(key); true });
+            rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+        }
+        scroll(&mut rt,"settings-section-api-routing");
+        tap(&mut rt,"settings-section-api-routing");
+        scroll(&mut rt,"api-routing-enabled");
+        tap(&mut rt,"api-routing-enabled");
+        scroll(&mut rt,"api-routing-tail-system");
+        tap(&mut rt,"api-routing-tail-system");
+        scroll(&mut rt,"api-routing-order");
+        tap(&mut rt,"api-routing-order/value/input");
+        rt.paste("groq, together, groq".to_owned());
+        rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+        scroll(&mut rt,"api-routing-sort-value");
+        tap(&mut rt,"api-routing-sort-value");
+        tap(&mut rt,"api-routing-sort-2");
+        scroll(&mut rt,"api-routing-data-value");
+        tap(&mut rt,"api-routing-data-value");
+        tap(&mut rt,"api-routing-data-2");
+        scroll(&mut rt,"api-routing-zdr");
+        tap(&mut rt,"api-routing-zdr");
+        scroll(&mut rt,"api-routing-prompt");
+        tap(&mut rt,"api-routing-prompt/value/input");
+        rt.paste("0,05".to_owned());
+        rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+        let expected = rt.state.api_ui.edit().unwrap().connection.unwrap().routing.unwrap();
+        assert!(expected.enabled && expected.zdr && !expected.tail_system_to_user);
+        assert_eq!(expected.order,["groq","together"]);
+        assert_eq!(expected.sort,Some(ProviderSort::Latency));
+        assert_eq!(expected.data_collection,Some(DataCollection::Deny));
+        assert_eq!(expected.max_price.prompt,Some(0.05));
+        tap(&mut rt,"api-save");
+        assert!(rt.state.api_ui.busy());
+        wait_for(&mut rt,&rx,|s| !s.api_ui.busy());
+        assert!(!rt.state.api_ui.dirty(), "{:?}",rt.state.api_ui.error);
+        drop(rt); drop(rx);
+        let (rt,_rx)=open(&profile);
+        let record=rt.state.api_ui.catalog.as_ref().unwrap().records.iter().find(|r| r.id==id).unwrap();
+        assert_eq!(record.routing.as_ref(),Some(&expected));
+    }
+
+    #[test]
     fn click_check_and_save_reopens_persisted_draft() {
+        let _exclusive = DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e| e.into_inner());
         use super::super::api_state::Field;
         let profile = Profile(std::env::temp_dir().join(format!("rune-api-acceptance-{}",uuid::Uuid::new_v4())));
         std::fs::create_dir(&profile.0).unwrap();
@@ -815,6 +873,13 @@ mod api_acceptance {
         let (mut rt, rx) = open(&profile);
         tap(&mut rt,"api-add");
         wait_for(&mut rt,&rx,|s| s.api_ui.selected.is_some() && !s.api_ui.busy());
+        let backup=rt.state.api_ui.selected.unwrap();
+        tap(&mut rt,"api-provider-value");
+        tap(&mut rt,"api-provider-ollama");
+        tap(&mut rt,"api-save");
+        wait_for(&mut rt,&rx,|s| !s.api_ui.busy() && s.api_ui.record().is_some_and(|r| r.configured));
+        tap(&mut rt,"api-add");
+        wait_for(&mut rt,&rx,|s| s.api_ui.selected.is_some_and(|id| id != backup) && !s.api_ui.busy());
         let id=rt.state.api_ui.selected.unwrap();
         tap(&mut rt,"api-provider-value");
         tap(&mut rt,"api-provider-ollama");
@@ -872,15 +937,11 @@ mod api_acceptance {
         rt.update_if(|_,tx| { tx.scroll_into_view("api-fallback-add"); true });
         rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
         tap(&mut rt,"api-fallback-add");
-        rt.update_if(|_,tx| { tx.scroll_into_view("api-fallback-model-2"); true });
-        rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
-        tap(&mut rt,"api-fallback-model-2/value/input");
-        rt.paste("fixture-fallback-model".to_owned());
-        rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+        assert!(rt.find("api-fallback-model-2/value/input").is_none());
         let resilience = rt.state.api_ui.edit().unwrap().resilience.unwrap();
         assert_eq!(resilience.reserve_keys.len(),1);
         assert!(resilience.distribute);
-        assert_eq!(resilience.fallbacks[0].model,"fixture-fallback-model");
+        assert_eq!(resilience.fallbacks[0].preset_id,backup);
         tap(&mut rt,"api-save");
         assert!(rt.state.api_ui.busy(), "save click did not dispatch");
         wait_for(&mut rt,&rx,|s| !s.api_ui.busy());
@@ -896,7 +957,7 @@ mod api_acceptance {
         assert!(record.distribute_keys);
         assert_eq!(record.reserve_keys.len(),1);
         assert_eq!(record.reserve_keys[0].key.as_ref().unwrap().expose(),"fixture-reserve-gui-key");
-        assert_eq!(record.fallbacks[0].model,"fixture-fallback-model");
+        assert_eq!(record.fallbacks[0].preset_id,backup);
         assert_eq!(record.template_id,"ollama");
         assert_eq!(record.endpoint,format!("http://{address}/v1/chat/completions"));
         assert_eq!(record.transforms.iter().map(|t|t.kind()).collect::<Vec<_>>(),[MessageTransformKind::EnsureAlternatingRoles,MessageTransformKind::NormalizeSystemMessages]);
