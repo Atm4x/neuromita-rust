@@ -32,3 +32,19 @@ Scan the selected legacy Models directory using the established character-name m
 Desired physical layout uses readable package/model/set identities and immutable version directories with hashes in receipts/manifests, rather than digest directory names. The current native registry still uses digest directories for exact identity. Do not silently relocate existing installations without an explicit receipt/path migration and recovery tests. The GUI must not expose digest paths as normal installation information.
 
 The existing Vendor-for-burn RVC archive lacks a complete engine-weight install plan. The currently shipped RVC adapter in Core still supplies HuBERT/RMVPE metadata. Target contract is to move this into the published RVC archive and remove the adapter after validating the new release. No claim is made that the external vendor release has changed. Similarly the official VoiceSet catalog/assets need configured publisher credentials and deployment. Windows execution and actual large downloads require separate production acceptance.
+
+## Rune: installed model parameters
+
+The installed package detail page is a single compact workspace with two tabs:
+Parameters and Resources. The package header and selected model identity are shared.
+The Parameters tab displays only applicable execution, activation, conversion and
+inference controls. Backend, physical GPU, model, character and speaker selectors
+use bounded anchored menus with a selected-item check and no search field. CPU
+execution hides GPU selection. Re-selecting the same backend preserves the GPU;
+a different backend clears it. Model and character switches retain the existing
+unsaved-draft confirmation. Saving execution and individual inference edits uses
+existing Core commands, with controls local to their scope rather than a misleading
+page-wide Save button. The Resources tab owns local artifact selection, weights
+review and download, and the isolated diagnostic worker start/stop actions. Tab
+changes do not reset drafts or bypass validation. No installation-session or
+VoiceSet ownership changes are introduced by this layout.

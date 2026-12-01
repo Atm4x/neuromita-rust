@@ -322,6 +322,21 @@ impl RecipeSession {
         match review { Ok(plan) => { self.plan = Some(plan); self.error = None; }, Err(error) => { self.plan = None; self.error = Some(error); } }
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum DetailTab {
+    #[default]
+    Parameters,
+    Resources,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DetailMenu {
+    Model,
+    Backend,
+    Gpu,
+    Character,
+    Speaker,
+}
+
 pub struct Hub {
     pub cards: Vec<Card>,
     pub packages: Vec<Package>,
@@ -339,8 +354,8 @@ pub struct Hub {
     pub error: Option<String>,
     pub notice: Option<neuromita::localization::LocalizedText>,
     pub show_files: bool,
-    pub model_combo: rune_kit::ComboboxState,
-    pub speaker_combo: rune_kit::ComboboxState,
+    pub detail_tab: DetailTab,
+    pub detail_menu: Option<DetailMenu>,
     pub review: Option<(WorkerModelRequest, u64)>,
     pub paths: BTreeMap<String, PathBuf>,
     pub parameters: BTreeMap<InferenceParameter, TextEdit>,
@@ -370,8 +385,8 @@ impl Hub {
             error: None,
             notice: None,
             show_files: false,
-            model_combo: Default::default(),
-            speaker_combo: Default::default(),
+            detail_tab: DetailTab::Parameters,
+            detail_menu: None,
             review: None,
             paths: BTreeMap::new(),
             parameters: BTreeMap::new(),
@@ -460,10 +475,9 @@ impl Hub {
     }
     fn reset_draft(&mut self, model: Option<String>) {
         self.model = model;
-        self.model_combo.close();
+        self.detail_menu = None;
         self.review = None;
         self.show_files = false;
-        self.speaker_combo.close();
         self.paths.clear();
         self.parameters.clear();
         let Some(p) = self.package() else {
@@ -521,12 +535,14 @@ impl Hub {
     }
     pub fn clear_selection(&mut self) {
         self.selected = None;
+        self.detail_tab = DetailTab::Parameters;
         self.reset_draft(None);
         self.error = None;
         self.notice = None;
     }
     pub fn select_package(&mut self, key: Key) {
         self.selected = Some(key);
+        self.detail_tab = DetailTab::Parameters;
         let model = self.package().and_then(|p| p.preferred_model.clone());
         self.reset_draft(model);
         self.error = None;
@@ -548,7 +564,8 @@ impl Hub {
         }
     }
     pub fn choose_backend(&mut self, id: NativeBackend) {
-        if !self.busy()
+        if !self.locked()
+            && self.backend != Some(id)
             && self
                 .package()
                 .is_some_and(|p| p.backends.iter().any(|b| b.id == id && b.available))
@@ -586,7 +603,7 @@ impl Hub {
     }
     fn reset_voice_character(&mut self, character: CharacterId) {
         self.voice_character = character;
-        self.speaker_combo.close();
+        self.detail_menu = None;
         if let Some(m) = self.model() {
             let v = m.inference.voice(&m.id, character);
             self.voice_speaker = Some(v.speaker);

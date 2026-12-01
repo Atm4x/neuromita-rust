@@ -485,6 +485,9 @@ impl State {
         if tab==super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Datasets) {self.refresh_dataset();}
     }
     pub fn navigate(&mut self, page: Page) {
+        if self.page == Page::AiHub && page != Page::AiHub {
+            self.hub.detail_menu = None;
+        }
         if self.page == Page::Sandbox && page != Page::Sandbox {
             self.sandbox_ui.character_menu = false;
             self.sandbox_ui.inspector_open = false;
@@ -2178,6 +2181,91 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
             rt.pointer_up(x,y); self.frames(rt,5);
             rt.settle_all(); rt.frame(0.016);
         }
+    }
+
+    #[test]
+    fn hub_model_parameters_preserve_core_commands_and_compact_choices() {
+        use super::super::hub_state::{Confirm, DetailTab};
+        use crate::desktop_common::runtime::{Command, WorkerBrowserCommand, WorkerBrowserUpdate};
+        use neuromita::ai_runtime::{native_model::NativeBackend,native_worker_package::SavedWorkerExecution};
+        use neuromita::settings::InferenceParameter;
+        let mut state = State::fixture();
+        state.hub = super::super::hub_fixture::fixture();
+        state.page = Page::AiHub;
+        state.preview = false;
+        let (owner, mut commands) = DesktopRuntime::test_channel();
+        state.runtime = Some(owner);
+        let key = |hub: &super::super::hub_state::Hub, id: &str| hub.packages.iter().find(|p| p.key.package_id == id).unwrap().key.clone();
+        state.hub.select_package(key(&state.hub,"f5-tts"));
+        let mut rt=Runtime::new(state,super::super::view,(1440.0,900.0),Env::new(true,1.0));
+        rt.add_font(include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
+        rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+        let mut shots=Screenshots::new();
+        shots.capture(&mut rt,"hub-parameters-f5");
+        assert!(rt.find("hub-weights-section").is_none());
+        tap(&mut rt,"hub-gpu");
+        shots.capture(&mut rt,"hub-parameters-gpu-choice");
+        tap(&mut rt,"hub-gpu-option-fixture-gpu");
+        assert_eq!(rt.state.hub.gpu.as_deref(),Some("fixture-gpu"));
+        tap(&mut rt,"hub-backend");
+        shots.capture(&mut rt,"hub-parameters-backend-choice");
+        tap(&mut rt,"hub-backend-option-cuda");
+        assert_eq!(rt.state.hub.gpu.as_deref(),Some("fixture-gpu"),"selecting current backend cannot reset GPU");
+        tap(&mut rt,"hub-backend");tap(&mut rt,"hub-backend-option-cpu");
+        assert_eq!(rt.state.hub.backend,Some(NativeBackend::Cpu));
+        assert!(rt.state.hub.gpu.is_none());
+        assert!(rt.find("hub-gpu").is_none());
+        tap(&mut rt,"hub-model");tap(&mut rt,"hub-model-option-f5_tts_cross_lingual");
+        assert!(matches!(rt.state.hub.confirmation,Some(Confirm::Model(_))));
+        tap(&mut rt,"hub-confirm-cancel");
+        assert_eq!(rt.state.hub.model.as_deref(),Some("f5_tts_ru"));
+        tap(&mut rt,"hub-save-execution");assert!(matches!(rt.state.hub.confirmation,Some(Confirm::Execution)));
+        tap(&mut rt,"hub-confirm-accept");
+        assert!(matches!(commands.try_recv().unwrap(),Command::BrowseWorkers(WorkerBrowserCommand::SaveExecution{backend:NativeBackend::Cpu,gpu_luid:None,..})));
+        rt.update_if(|s,_|{s.hub.result(Ok(WorkerBrowserUpdate::ExecutionSaved("f5_tts_ru".into(),SavedWorkerExecution{backend:NativeBackend::Cpu,gpu_luid:None,available:true})));true});
+        rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        assert!(!rt.state.hub.dirty_execution());
+        // Synthesis parameters keep their independent validated Core command.
+        rt.update_if(|s,_|{s.hub.parameters.get_mut(&InferenceParameter::Steps).unwrap().replace_text("24");true});
+        rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        tap(&mut rt,"hub-save-steps");
+        assert!(matches!(commands.try_recv().unwrap(),Command::BrowseWorkers(WorkerBrowserCommand::SaveInference{edit:neuromita::settings::WorkerInferenceEdit::Parameter(InferenceParameter::Steps,24),..})));
+        rt.update_if(|s,_|{s.hub.pending=None;let key=s.hub.selected.clone().unwrap();s.hub.select_package(key);true});
+        rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        tap(&mut rt,"hub-detail-resources");
+        assert_eq!(rt.state.hub.detail_tab,DetailTab::Resources);
+        assert!(rt.find("hub-inference").is_none());
+        shots.capture(&mut rt,"hub-parameters-resources");
+        tap(&mut rt,"hub-review-weights");
+        assert!(matches!(commands.try_recv().unwrap(),Command::BrowseWorkers(WorkerBrowserCommand::PreviewWeights{..})));
+        rt.update_if(|s,_|{s.hub.pending=None;s.hub.select_package(key(&s.hub,"silero-tts"));true});
+        rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        assert_eq!(rt.state.hub.detail_tab,DetailTab::Parameters);
+        assert!(rt.find("hub-gpu").is_none());
+        shots.capture(&mut rt,"hub-parameters-silero");
+        rt.set_viewport((1120.0,680.0),1.0);rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        let save = rt.presented("hub-save-voice").unwrap().0;
+        assert!(save[1]+save[3] <= 656.0,"voice save must fit compact viewport: {save:?}");
+        rt.set_viewport((1440.0,900.0),1.0);rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        tap(&mut rt,"hub-character");
+        shots.capture(&mut rt,"hub-parameters-character-choice");
+        tap(&mut rt,"hub-character-option-Kind");
+        assert_eq!(rt.state.hub.voice_character,neuromita::character::CharacterId::Kind);
+        tap(&mut rt,"hub-speaker");tap(&mut rt,"hub-speaker-option-xenia");
+        assert_eq!(rt.state.hub.voice_speaker.as_deref(),Some("xenia"));
+        assert!(rt.state.hub.has_draft_changes());
+        tap(&mut rt,"hub-model");tap(&mut rt,"hub-model-option-v3_en");
+        assert!(matches!(rt.state.hub.confirmation,Some(Confirm::Model(_))));
+        tap(&mut rt,"hub-confirm-accept");
+        assert_eq!(rt.state.hub.model.as_deref(),Some("v3_en"));
+        assert_eq!(rt.state.hub.detail_menu,None);
+        tap(&mut rt,"hub-speaker");
+        assert!(rt.find("hub-speaker-option-en_0").is_some());
+        shots.capture(&mut rt,"hub-parameters-speaker-choice");
+        rt.key(rune::KeyEvent {key:rune::Key::Escape,mods:Default::default()});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        assert!(rt.state.hub.detail_menu.is_none());
+        // The large catalog remains inside a bounded popup, without extending the page.
+        assert!(commands.try_recv().is_err());
     }
 
     #[test]

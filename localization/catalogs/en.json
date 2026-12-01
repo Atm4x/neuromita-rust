@@ -1,4 +1,10 @@
 {
+  "rune.hub.weights-missing": {"source":"Веса не установлены","translation":"Weights not installed"},
+  "rune.hub.diagnostic-review-hint": {"source":"Перед проверочным запуском проверьте план весов.","translation":"Review the weights plan before a diagnostic run."},
+  "rune.hub.resources-tab": {"source":"Ресурсы","translation":"Resources"},
+  "rune.hub.model-resources": {"source":"Веса модели","translation":"Model weights"},
+  "rune.hub.service-selection": {"source":"Использование модели","translation":"Model usage"},
+  "rune.hub.diagnostic-worker": {"source":"Проверочный запуск","translation":"Diagnostic run"},
   "rune.hub.recipe-no-models": {"source":"Выбрать модели","translation":"Select models"},
   "rune.hub.recipe-cancel-question": {"source":"Отменить установку?","translation":"Cancel installation?"},
   "rune.hub.recipe-cancel-warning": {"source":"Текущая загрузка остановится. Проверенные файлы сохранятся, установку можно будет продолжить позже.","translation":"The current download will stop. Verified files are retained so installation can be resumed later."},

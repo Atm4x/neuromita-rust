@@ -2660,3 +2660,10 @@ pub fn hub_recipe_cancel_warning() -> LocalizedText { i18n("rune.hub.recipe-canc
 pub fn hub_recipe_keep() -> LocalizedText { i18n("rune.hub.recipe-keep", "Продолжить") }
 
 pub fn hub_recipe_cancel_action() -> LocalizedText { i18n("rune.hub.recipe-cancel-action", "Отменить установку") }
+
+pub fn hub_resources_tab() -> LocalizedText { i18n("rune.hub.resources-tab", "Ресурсы") }
+pub fn hub_model_resources() -> LocalizedText { i18n("rune.hub.model-resources", "Веса модели") }
+pub fn hub_service_selection() -> LocalizedText { i18n("rune.hub.service-selection", "Использование модели") }
+pub fn hub_diagnostic_worker() -> LocalizedText { i18n("rune.hub.diagnostic-worker", "Проверочный запуск") }
+pub fn hub_weights_missing() -> LocalizedText { i18n("rune.hub.weights-missing", "Веса не установлены") }
+pub fn hub_diagnostic_review_hint() -> LocalizedText { i18n("rune.hub.diagnostic-review-hint", "Перед проверочным запуском проверьте план весов.") }
