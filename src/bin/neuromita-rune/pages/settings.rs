@@ -855,6 +855,7 @@ pub fn view(s: &State) -> El {
         (Tab::Section(SettingsArea::Voice), Some(v)) => voice(s, v, &mut layer),
         (Tab::Section(SettingsArea::Asr), Some(v)) => super::asr::view(s, v, &mut layer),
         (Tab::Section(SettingsArea::Api), Some(_)) => super::api::view(s, &mut layer),
+        (Tab::Section(SettingsArea::Characters), Some(_)) => super::characters::view(s, &mut layer),
         _ => sk::card("settings-unmigrated", 16.0, 12.0)
             .child(sk::hint(s.t(tr::settings_not_migrated()))),
     };
@@ -931,7 +932,7 @@ pub fn view(s: &State) -> El {
     if s.settings_ui.pending.is_some() || s.pending_language.is_some() {
         workspace = workspace.child(sk::hint(s.t(tr::ref_settings_saving())));
     }
-    workspace = if active == Tab::Section(SettingsArea::Api) {
+    workspace = if matches!(active, Tab::Section(SettingsArea::Api | SettingsArea::Characters)) {
         workspace.child(content)
     } else { workspace.child(
         col()

@@ -6,6 +6,7 @@ mod api_routing;
 mod asr_state;
 mod assets;
 mod components;
+mod characters_state;
 mod hub_fixture;
 mod hub_state;
 mod options;

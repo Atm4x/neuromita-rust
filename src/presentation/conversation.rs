@@ -627,6 +627,24 @@ impl ConversationPresenter {
             .observe_selection())
     }
 
+    /// Settings history is independent of the selected chat character. A first
+    /// page captures the current Timeline fence; subsequent pages retain it.
+    pub async fn character_history_page(
+        &self,
+        character: CharacterId,
+        fence: Option<(ContextAnchor, TimelineSelection)>,
+        offset: usize,
+    ) -> Result<ConversationHistoryPage, ConversationError> {
+        let (at, selection) = match fence {
+            Some(fence) => fence,
+            None => {
+                let timeline = self.timeline.lock().map_err(|_| ConversationError::TimelineUnavailable)?;
+                (timeline.anchor(), timeline.selection())
+            }
+        };
+        self.history_page(character, at, selection, offset).await
+    }
+
     /// Reads at most 200 older visible messages from one immutable Timeline prefix.
     /// Both the branch head and its selection generation must match at both ends
     /// of the asynchronous capture; a stale page is never silently rebased.

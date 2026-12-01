@@ -2296,3 +2296,55 @@ pub fn models_preview() -> LocalizedText {
 pub fn models_search() -> LocalizedText {
     i18n("rune.api.models-search", "Поиск...")
 }
+
+pub fn characters_prompt_missing() -> LocalizedText {
+    i18n("rune.characters.prompt-missing", "Сохранённый набор отсутствует в каталоге.")
+}
+
+pub fn characters_history_open() -> LocalizedText {
+    i18n("rune.characters.history-open", "Открыть историю")
+}
+
+pub fn characters_history_note() -> LocalizedText {
+    i18n("rune.characters.history-note", "Просмотр истории выбранного персонажа")
+}
+
+pub fn characters_history_pending() -> LocalizedText {
+    i18n("rune.characters.history-pending", "Импорт, экспорт и операции изменения истории пока не перенесены.")
+}
+
+pub fn characters_history_loading() -> LocalizedText {
+    i18n("rune.characters.history-loading", "Загрузка истории…")
+}
+
+pub fn characters_history_empty() -> LocalizedText {
+    i18n("rune.characters.history-empty", "История пока пуста.")
+}
+
+pub fn characters_history_user() -> LocalizedText {
+    i18n("rune.characters.history-user", "Пользователь")
+}
+
+pub fn characters_history_assistant() -> LocalizedText {
+    i18n("rune.characters.history-assistant", "Персонаж")
+}
+
+pub fn characters_history_system() -> LocalizedText {
+    i18n("rune.characters.history-system", "Система")
+}
+
+pub fn characters_history_older() -> LocalizedText {
+    i18n("rune.characters.history-older", "Раньше")
+}
+
+pub fn characters_history_newer() -> LocalizedText {
+    i18n("rune.characters.history-newer", "Позже")
+}
+
+pub fn characters_conflict() -> LocalizedText {
+    i18n("rune.characters.conflict", "Профиль изменён в Core. Отмените изменения, чтобы обновить его.")
+}
+
+pub fn characters_unsaved() -> LocalizedText {
+    i18n("rune.characters.unsaved", "Есть несохранённые изменения")
+}

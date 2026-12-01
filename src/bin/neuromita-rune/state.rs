@@ -105,6 +105,7 @@ pub struct State {
     pub voice_ui: super::voice_state::VoiceUi,
     pub asr_ui: super::asr_state::AsrUi,
     pub api_ui: super::api_state::ApiUi,
+    pub characters_ui: super::characters_state::CharactersUi,
     pub inventory: Option<Box<IndexedCatalog>>,
     pub hub: super::hub_state::Hub,
     pub runtime_status: RuntimeSnapshot,
@@ -137,6 +138,9 @@ pub enum UiUpdate {
     Settings(Box<crate::desktop_common::administration::AdministrationSnapshot>),
     PresetEditor(u64, Result<Box<crate::desktop_common::runtime::PresetEditorOutcome>, String>),
     PresetChecked(u64, Result<Vec<neuromita::generation::preset_probe::ProbeModel>, String>),
+    CharacterProfileError(neuromita::character::CharacterId, String),
+    CharacterDebug(neuromita::character::CharacterId, Vec<neuromita::presentation::CharacterDebugField>, Option<String>),
+    CharacterHistory(u64, neuromita::character::CharacterId, Result<Box<neuromita::presentation::ConversationHistoryPage>,String>),
     Language(Language),
     Releases(Arc<ReleasesSnapshot>),
     Error(String),
@@ -176,6 +180,9 @@ impl UiUpdate {
             Update::Administration(v) => Self::Settings(v),
             Update::PresetEditor(ticket, result) => Self::PresetEditor(ticket, result),
             Update::PresetChecked(ticket, result) => Self::PresetChecked(ticket, result),
+            Update::CharacterProfileError(character,error) => Self::CharacterProfileError(character,error),
+            Update::CharacterDebug { character,fields,error } => Self::CharacterDebug(character,fields,error),
+            Update::CharacterHistory(ticket,character,result) => Self::CharacterHistory(ticket,character,result),
             Update::InterfaceLanguage(v) => Self::Language(v),
             Update::InterfaceLanguageError(e) => Self::LanguageError(e),
             Update::Releases(v) => Self::Releases(v),
@@ -253,6 +260,7 @@ impl State {
             voice_ui: Default::default(),
             asr_ui: Default::default(),
             api_ui: Default::default(),
+            characters_ui: Default::default(),
             inventory: None,
             hub: super::hub_state::Hub::new(),
             runtime_status: RuntimeSnapshot::default(),
@@ -296,6 +304,9 @@ impl State {
         if state.preview {
             state.hub = super::hub_fixture::fixture();
             state.settings = Some(super::settings_state::fixture());
+            let catalog=neuromita::prompts::PromptCatalog::new(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Prompts"));
+            let sets=neuromita::character::CharacterId::ALL.into_iter().flat_map(|id|catalog.list(id).unwrap_or_default()).collect();
+            state.characters_ui.observe(state.settings.as_ref().unwrap(),sets);
             state.api_ui.observe(super::api_state::fixture(), state.settings.as_ref().map(|settings| settings.values.presets.active));
             state
                 .asr_ui
@@ -393,6 +404,7 @@ impl State {
         self.api_cancel_check();
         self.asr_ui.close_popups();
         self.api_ui.close_popups();
+        self.characters_ui.close_popups();
         self.voice_ui.profile_combo.close();
         self.voice_ui.model_combo.close();
         self.voice_ui.character_hover = None;
@@ -400,13 +412,19 @@ impl State {
     pub fn select_settings_tab(&mut self, tab: super::settings_state::Tab) {
         self.close_settings_popups();
         self.settings_ui.navigate(tab);
+        if tab==super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Characters) {self.characters_enter();}
     }
     pub fn navigate(&mut self, page: Page) {
         if self.page == Page::Settings && page != Page::Settings {
-            self.select_settings_tab(self.settings_ui.tab);
+            self.close_settings_popups();
+            self.settings_ui.navigate(self.settings_ui.tab);
         }
+        let enter = self.page != Page::Settings && page == Page::Settings;
         self.page = page;
         self.menu = false;
+        if enter && self.settings_ui.tab == super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Characters) {
+            self.characters_enter();
+        }
     }
     pub fn dispatch(&mut self, command: Command) -> bool {
         self.error = None;
@@ -531,12 +549,14 @@ impl State {
             UiUpdate::Connected(addr) => self.connection = Connection::Connected(addr),
             UiUpdate::Stopped => {
                 self.api_ui.interrupted();
+                self.characters_ui.interrupted();
                 if !matches!(self.connection, Connection::Failed(_)) {
                     self.connection = Connection::Stopped;
                 }
             }
             UiUpdate::Failed(e) => {
                 self.api_ui.interrupted();
+                self.characters_ui.interrupted();
                 self.settings_ui.failed();
                 self.connection = Connection::Failed(e);
             }
@@ -551,12 +571,16 @@ impl State {
                 self.pending_language = None;
             }
             UiUpdate::PresetChecked(ticket, result) => self.api_ui.finish_check(ticket, result),
+            UiUpdate::CharacterProfileError(character,error)=>self.characters_ui.failed(character,error),
+            UiUpdate::CharacterDebug(character,fields,error)=>return self.characters_ui.debug_result(character,fields,error),
+            UiUpdate::CharacterHistory(ticket,character,result)=>return self.characters_ui.history_result(ticket,character,result),
             UiUpdate::PresetEditor(ticket, result) => {
                 let next = self.api_ui.complete(ticket, result);
                 if let Some(target) = next { self.api_request_target(target); }
             }
             UiUpdate::Settings(update) => {
-                let crate::desktop_common::administration::AdministrationSnapshot { settings: v, presets, .. } = *update;
+                let crate::desktop_common::administration::AdministrationSnapshot { settings: v, presets, prompt_sets } = *update;
+                let characters_changed = self.characters_ui.observe(&v,prompt_sets);
                 let preset_changed = self.api_ui.observe(presets, Some(v.values.presets.active));
                 if !self.explicit_language && self.pending_language.is_none() {
                     let locale = v.values.interface.language.locale();
@@ -570,7 +594,7 @@ impl State {
                         && s.closed == v.closed
                         && s.persistence == v.persistence
                 }) {
-                    return preset_changed;
+                    return preset_changed || characters_changed;
                 }
                 let old_tab = self.settings_ui.tab;
                 self.settings_ui.observe(&v.values);
@@ -768,6 +792,66 @@ mod api_acceptance {
         rt.add_font(include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
         wait_for(&mut rt,&rx,|s| matches!(s.connection,Connection::Connected(_)) && s.api_ui.catalog.is_some());
         (rt,rx)
+    }
+
+    #[test]
+    fn character_workspace_saves_independent_profile_and_refreshes_prompt_inventory() {
+        let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
+        use neuromita::{character::CharacterId,settings::PresetSelection};
+        let profile=Profile(std::env::temp_dir().join(format!("rune-character-acceptance-{}",uuid::Uuid::new_v4())));
+        std::fs::create_dir(&profile.0).unwrap();
+        let (mut rt,rx)=open(&profile);
+        wait_for(&mut rt,&rx,|s|s.selection.is_some() && s.characters_ui.ready());
+        let active=rt.state.selection.unwrap();
+        assert_eq!(active.character,CharacterId::Crazy);
+        tap(&mut rt,"api-add");
+        wait_for(&mut rt,&rx,|s|s.api_ui.selected.is_some()&&!s.api_ui.busy());
+        let preset=rt.state.api_ui.selected.unwrap();
+        tap(&mut rt,"api-provider-value");tap(&mut rt,"api-provider-ollama");tap(&mut rt,"api-save");
+        wait_for(&mut rt,&rx,|s|!s.api_ui.busy()&&s.api_ui.record().is_some_and(|r|r.configured));
+        tap(&mut rt,"settings-tab-characters");
+        tap(&mut rt,"characters-select-Kind");
+        assert_eq!(rt.state.characters_ui.selected,CharacterId::Kind);
+        assert_eq!(rt.state.selection,Some(active));
+        wait_for(&mut rt,&rx,|s|s.characters_ui.debug.as_ref().is_some_and(|(id,_,_)|*id==CharacterId::Kind));
+        let fixture_set=profile.0.join("Prompts/Kind/FixturePack");
+        std::fs::create_dir_all(&fixture_set).unwrap();
+        std::fs::write(fixture_set.join("main_template.txt"),"fixture prompt").unwrap();
+        std::fs::write(fixture_set.join("info.json"),r#"{"author":"Fixture Author","version":"7","description":"Fixture description"}"#).unwrap();
+        tap(&mut rt,"characters-reload");
+        wait_for(&mut rt,&rx,|s|s.characters_ui.available_sets().any(|set|set.name=="FixturePack"));
+        let index=rt.state.characters_ui.available_sets().position(|set|set.name=="FixturePack").unwrap();
+        tap(&mut rt,"characters-prompt-value");tap(&mut rt,&format!("characters-prompt-option-{index}"));
+        assert_eq!(rt.state.characters_ui.effective_prompt().unwrap().author,"Fixture Author");
+        assert!(rt.state.characters_ui.dirty());
+        tap(&mut rt,"characters-select-Crazy");assert_eq!(rt.state.characters_ui.selected,CharacterId::Kind);
+        assert_eq!(rt.state.settings.as_ref().unwrap().values.characters.kind.prompt_set,None);
+        fn scroll(rt:&mut Runtime<State>,key:&'static str){rt.update_if(|_,tx|{tx.scroll_into_view(key);true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);}
+        scroll(&mut rt,"settings-section-characters-provider");tap(&mut rt,"settings-section-characters-provider");
+        scroll(&mut rt,"characters-common-value");tap(&mut rt,"characters-common-value");tap(&mut rt,&format!("characters-common-{}",preset.0));
+        assert_eq!(rt.state.characters_ui.draft.presets.reply,PresetSelection::Specific(preset));
+        assert_eq!(rt.state.characters_ui.draft.presets.initiate,PresetSelection::Specific(preset));
+        scroll(&mut rt,"characters-split");tap(&mut rt,"characters-split");
+        scroll(&mut rt,"characters-react-value");tap(&mut rt,"characters-react-value");tap(&mut rt,"characters-react-active");
+        let expected=rt.state.characters_ui.draft.clone();
+        assert_eq!(expected.presets.react,PresetSelection::Active);
+        tap(&mut rt,"characters-save");assert!(rt.state.characters_ui.pending());
+        wait_for(&mut rt,&rx,|s|!s.characters_ui.pending());
+        assert!(!rt.state.characters_ui.dirty(),"{:?}",rt.state.characters_ui.error);
+        assert_eq!(rt.state.settings.as_ref().unwrap().values.characters.kind,expected);
+        assert_eq!(rt.state.selection,Some(active));
+        scroll(&mut rt,"settings-section-characters-history");tap(&mut rt,"settings-section-characters-history");
+        scroll(&mut rt,"characters-history-open");tap(&mut rt,"characters-history-open");
+        wait_for(&mut rt,&rx,|s|s.characters_ui.history.as_ref().is_some_and(|h|h.pending.is_none()));
+        let history=rt.state.characters_ui.history.as_ref().unwrap();
+        assert!(history.error.is_none(),"{:?}",history.error);
+        assert_eq!(history.page.as_ref().unwrap().character,CharacterId::Kind);
+        assert_eq!(rt.state.selection,Some(active));
+        tap(&mut rt,"characters-history-close");assert!(rt.state.characters_ui.history.is_none());
+        drop(rt);drop(rx);
+        let (rt,_rx)=open(&profile);
+        let settings=&rt.state.settings.as_ref().unwrap().values;
+        assert_eq!(settings.characters.kind,expected);assert_eq!(settings.characters.crazy,Default::default());
     }
 
     #[test]

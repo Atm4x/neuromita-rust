@@ -3,6 +3,7 @@ pub mod about;
 mod api;
 mod api_pipeline;
 mod asr;
+mod characters;
 pub mod home;
 pub mod hub;
 pub mod onboarding;

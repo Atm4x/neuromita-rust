@@ -3234,5 +3234,18 @@
   "rune.api.models-paid": {"source": "Paid", "translation": "Paid"},
   "rune.api.models-showing": {"source": "Показано {shown} из {total}", "translation": "Showing {shown} of {total}"},
   "rune.api.models-preview": {"source": "Предпросмотр: демонстрационные данные", "translation": "Preview: sample data"},
-  "rune.api.models-search": {"source": "Поиск...", "translation": "Search..."}
+  "rune.api.models-search": {"source": "Поиск...", "translation": "Search..."},
+  "rune.characters.prompt-missing": {"source": "Сохранённый набор отсутствует в каталоге.", "translation": "The saved prompt set is missing from the catalog."},
+  "rune.characters.history-open": {"source": "Открыть историю", "translation": "Open history"},
+  "rune.characters.history-note": {"source": "Просмотр истории выбранного персонажа", "translation": "View the history of the selected character"},
+  "rune.characters.history-pending": {"source": "Импорт, экспорт и операции изменения истории пока не перенесены.", "translation": "History import, export and mutation operations have not been migrated yet."},
+  "rune.characters.history-loading": {"source": "Загрузка истории…", "translation": "Loading history…"},
+  "rune.characters.history-empty": {"source": "История пока пуста.", "translation": "History is empty."},
+  "rune.characters.history-user": {"source": "Пользователь", "translation": "User"},
+  "rune.characters.history-assistant": {"source": "Персонаж", "translation": "Character"},
+  "rune.characters.history-system": {"source": "Система", "translation": "System"},
+  "rune.characters.history-older": {"source": "Раньше", "translation": "Older"},
+  "rune.characters.history-newer": {"source": "Позже", "translation": "Newer"},
+  "rune.characters.conflict": {"source": "Профиль изменён в Core. Отмените изменения, чтобы обновить его.", "translation": "The profile changed in Core. Discard edits to load the latest version."},
+  "rune.characters.unsaved": {"source": "Есть несохранённые изменения", "translation": "Unsaved changes"}
 }

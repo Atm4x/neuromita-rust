@@ -4168,6 +4168,12 @@ async fn conversation_history_page_is_bounded_observer_scoped_and_rejects_stale_
         )
         .await
         .unwrap();
+    let active = api.selection.snapshot();
+    let settings_history = api.conversation.character_history_page(CharacterId::Kind, None, 0).await.unwrap();
+    assert_eq!(settings_history.character, CharacterId::Kind);
+    assert_eq!(settings_history.total, 1);
+    assert_eq!(settings_history.messages[0].content, "private-not-for-crazy");
+    assert_eq!(api.selection.snapshot(), active);
     let snapshot = api.conversation.snapshot(CharacterId::Crazy).await.unwrap();
     assert_eq!(snapshot.messages.len(), 205);
     let older = api
@@ -4210,7 +4216,7 @@ async fn conversation_history_page_is_bounded_observer_scoped_and_rejects_stale_
     api.conversation.apply_change(preview).unwrap();
     assert!(matches!(
         api.conversation
-            .history_page(CharacterId::Crazy, snapshot.at, snapshot.selection, 200)
+            .character_history_page(CharacterId::Crazy, Some((snapshot.at, snapshot.selection)), 200)
             .await,
         Err(ConversationError::StalePreview)
     ));

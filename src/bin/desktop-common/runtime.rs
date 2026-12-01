@@ -116,6 +116,7 @@ pub enum Command {
     SaveCharacterProfile(CharacterId, u64, neuromita::settings::CharacterSettings),
     RetryCharacterProfileSave(CharacterId),
     RefreshPromptCatalog,
+    ReadCharacterHistory(u64, CharacterId, Option<(neuromita::timeline::ContextAnchor, neuromita::timeline::selection::TimelineSelection)>, usize),
     OpenPromptFolder(CharacterId),
     VoiceInLauncher(bool),
     VoiceInGame(bool),
@@ -510,6 +511,7 @@ pub enum Update {
     PresetChecked(u64, Result<Vec<neuromita::generation::preset_probe::ProbeModel>, String>),
     AdminError(String),
     CharacterProfileError(CharacterId, String),
+    CharacterHistory(u64, CharacterId, Result<Box<neuromita::presentation::ConversationHistoryPage>, String>),
     Stopped,
     Connecting,
     Connected(String),
@@ -1283,6 +1285,11 @@ async fn observe(
                     refresh_views = false;
                 },
                 Some(Command::RefreshPromptCatalog) => {},
+                Some(Command::ReadCharacterHistory(ticket, character, fence, offset)) => {
+                    let page = presenter.character_history_page(character, fence, offset).await.map(Box::new).map_err(|error| error.to_string());
+                    publish(Update::CharacterHistory(ticket, character, page));
+                    refresh_views = false;
+                },
                 Some(Command::DebugSelect(id)) => { debug_character = id; },
                 Some(Command::OpenPromptFolder(character)) => {
                     if let Err(error) = administration.prompt_folder.open(character) {
