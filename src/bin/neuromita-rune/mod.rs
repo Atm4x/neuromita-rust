@@ -10,6 +10,7 @@ mod characters_state;
 mod character_memory;
 mod character_memory_graph;
 mod character_history_actions;
+mod character_inspector;
 mod engine_state;
 mod hub_fixture;
 mod game_windows;

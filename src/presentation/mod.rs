@@ -9,6 +9,7 @@ pub mod native_revisions;
 pub use ai_install_operation::AiInstallOperationPresenter;
 mod audio_input;
 pub mod character_debug;
+pub mod character_inspector;
 mod characters;
 pub mod memory_graph;
 mod chess;

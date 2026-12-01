@@ -166,6 +166,16 @@ struct LauncherHistory {
     participants: super::ParticipantHistory,
 }
 
+enum ImageProjection {
+    Launcher(Arc<LauncherHistory>),
+    Character(Vec<ProjectedMessage>),
+}
+impl AsRef<[ProjectedMessage]> for ImageProjection {
+    fn as_ref(&self) -> &[ProjectedMessage] {
+        match self { Self::Launcher(history) => &history.messages, Self::Character(messages) => messages }
+    }
+}
+
 pub struct CapturePreview {
     character: CharacterId,
     fence: TimelineFence,
@@ -786,22 +796,50 @@ impl ConversationPresenter {
         Ok(preview)
     }
 
+    /// One character-scoped inspection snapshot, independent of the selected chat.
+    pub async fn inspect_character_data(&self, character: CharacterId) -> Result<super::character_inspector::InspectorSnapshot, ConversationError> {
+        let fence = {
+            let timeline = self.timeline.lock().map_err(|_| ConversationError::TimelineUnavailable)?;
+            TimelineFence { at: timeline.anchor(), selection: timeline.selection() }
+        };
+        let variables = self.characters.get(character)?.user_variables().await?;
+        if variables.anchor() != fence.at { return Err(ConversationError::StalePreview); }
+        let captured = self.characters.context(character, fence.at).await?;
+        let messages = captured.view.messages();
+        let cache = crate::api::KnowledgeCacheApi::preview().map_err(|e| e.to_string());
+        let result = super::character_inspector::InspectorSnapshot::new(variables, fence, &messages, cache);
+        self.require_history_fence(fence)?;
+        Ok(result)
+    }
+
+    /// Only read an image visible to the inspected character at the displayed prefix.
+    pub async fn read_character_image(&self, character: CharacterId, fence: TimelineFence, image: super::character_inspector::ImageId) -> Result<Vec<u8>, String> {
+        self.require_history_fence(fence).map_err(|e|e.to_string())?;
+        let captured = self.characters.context(character, fence.at).await.map_err(|e|e.to_string())?;
+        self.read_inspected_image(fence, ImageProjection::Character(captured.view.messages()), image.event, image.part).await
+    }
+
     /// Read a specific attachment in the launcher projection, at the exact displayed prefix.
     /// This privileged presenter API is not the character-visible asset read used by generation.
     pub async fn read_launcher_message_image(&self, fence: TimelineFence, event: crate::identity::EventId, part: usize) -> Result<Vec<u8>, String> {
-        use crate::timeline::domain::{TimelineMessagePart, parse_message_content};
         self.require_history_fence(fence).map_err(|e|e.to_string())?;
         let history = self.launcher_history_at(fence.at).map_err(|e|e.to_string())?;
-        let reference = history.messages.iter().find(|message| message.event_id == event)
+        self.read_inspected_image(fence, ImageProjection::Launcher(history), event, part).await
+    }
+
+
+    async fn read_inspected_image(&self, fence: TimelineFence, messages: ImageProjection, event: crate::identity::EventId, part: usize) -> Result<Vec<u8>, String> {
+        use crate::timeline::domain::{TimelineMessagePart, parse_message_content};
+        let reference = messages.as_ref().iter().find(|message| message.event_id == event)
             .and_then(|message| message.fields.get("content").and_then(|content|parse_message_content(content).ok()))
             .and_then(|parts|parts.into_iter().nth(part))
             .and_then(|part|match part { TimelineMessagePart::Image { asset } => Some(asset), _ => None })
-            .ok_or("Image is not visible in the launcher history")?;
+            .ok_or("Image is not visible in the selected history")?;
         if reference.size > 16 * 1024 * 1024 || !matches!(reference.media_type.as_str(), "image/jpeg" | "image/png" | "image/webp" | "image/gif") {
             return Err("Unsupported image preview type or image exceeds 16 MiB".into());
         }
         let assets = self.assets.clone().ok_or("Timeline asset owner is unavailable")?;
-        let bytes = tokio::task::spawn_blocking(move || assets.read_projected(&history.messages,event,&reference))
+        let bytes = tokio::task::spawn_blocking(move || assets.read_projected(messages.as_ref(),event,&reference))
             .await.map_err(|e|e.to_string())?.map_err(|e|e.to_string())?;
         self.require_history_fence(fence).map_err(|e|e.to_string())?;
         Ok(bytes)

@@ -543,6 +543,7 @@ fn history(s: &State) -> El {
                     ),
             )
             .child(super::super::character_memory::entry(s))
+            .child(super::super::character_inspector::entry(s))
             .child(sk::hint(s.t(strings::characters_history_pending()))),
     )
 }
@@ -552,7 +553,7 @@ fn history_dialog(s: &State, layer: &mut Vec<El>) {
     };
     let busy = history.pending.is_some();
     let browse = !busy && history.actions.browse();
-    let mut content = col().w_full().gap(10.0).padding(16.0);
+    let mut content = col().w_full().gap(10.0).padding(16.0).child(super::super::character_inspector::tabs(s, super::super::character_inspector::Tab::History, browse));
     if let Some(error) = &history.error {
         content = content.child(label(error, 12.0, 400.0, DANGER).wrap());
     }
@@ -893,5 +894,6 @@ pub fn view(s: &State, layer: &mut Vec<El>) -> El {
         .child(editor(s, layer));
     history_dialog(s, layer);
     super::super::character_memory::view(s, layer);
+    super::super::character_inspector::view(s, layer);
     page
 }

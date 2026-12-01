@@ -135,6 +135,9 @@ impl Default for SandboxUi {
 }
 
 impl SandboxUi {
+    pub(super) fn decode_inspection_image(&self, bytes: Vec<u8>) -> Image {
+        self.cache.load_scaled_with_limits(bytes, 400.0, 1.0, rune::ImageLimits::new().with_max_pixels(16*1024*1024).with_max_alloc(64*1024*1024))
+    }
     pub fn install_waker(&mut self, handle: AppHandle<State>) {
         self.cache = ImageCache::new(Arc::new(move || handle.update(|_, _| {})));
     }

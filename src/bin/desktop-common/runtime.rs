@@ -102,7 +102,21 @@ pub enum CharacterMemoryOutcome {
     Exported(neuromita::export_publication::ExportPublication),
 }
 
+#[cfg(feature = "rune-ui")]
+pub enum InspectorAction {
+    Read,
+    Image(neuromita::request::TimelineFence, neuromita::presentation::character_inspector::ImageId),
+    Export(PathBuf, Vec<u8>),
+}
+#[cfg(feature = "rune-ui")]
+pub enum InspectorOutcome {
+    Snapshot(Box<neuromita::presentation::character_inspector::InspectorSnapshot>),
+    Image(Vec<u8>),
+    Exported(neuromita::export_publication::ExportPublication),
+}
 pub enum Command {
+    #[cfg(feature = "rune-ui")]
+    CharacterInspector(uuid::Uuid, CharacterId, InspectorAction),
     CharacterMemory(uuid::Uuid, CharacterId, CharacterMemoryAction),
     CharacterHistoryAction(u64, CharacterId, CharacterHistoryAction),
     PresetEditor(u64, PresetEditorAction),
@@ -558,6 +572,8 @@ impl From<neuromita::games::GameReceipt> for SeaBattleView {
 }
 
 pub enum Update {
+    #[cfg(feature = "rune-ui")]
+    CharacterInspector(uuid::Uuid, CharacterId, Result<InspectorOutcome, String>),
     NativeUpdateChecked(Result<neuromita::updater::check::NativeUpdateResult, String>),
     NativeUpdateDownloaded(Result<neuromita::updater::check::NativeDownloadResult, String>),
     Dataset(Result<Box<super::dataset::DatasetView>, String>),
@@ -1558,6 +1574,16 @@ async fn observe(
                 Some(Command::CharacterHistoryAction(ticket, character, action)) => {
                     let result = super::administration::character_history_action(presenter, character, action).await;
                     publish(Update::CharacterHistoryAction(ticket, character, result));
+                },
+                #[cfg(feature = "rune-ui")]
+                Some(Command::CharacterInspector(ticket, character, action)) => {
+                    let result = match action {
+                        InspectorAction::Read => presenter.inspect_character_data(character).await.map(|s| InspectorOutcome::Snapshot(Box::new(s))).map_err(|e|e.to_string()),
+                        InspectorAction::Image(fence, image) => presenter.read_character_image(character, fence, image).await.map(InspectorOutcome::Image),
+                        InspectorAction::Export(path, bytes) => super::administration::publish_export(path, bytes, neuromita::presentation::character_inspector::EXPORT_LIMIT).await.map(InspectorOutcome::Exported),
+                    };
+                    publish(Update::CharacterInspector(ticket, character, result));
+                    refresh_views = false;
                 },
                 Some(Command::ReadCharacterHistory(ticket, character, fence, offset)) => {
                     let page = presenter.character_history_page(character, fence, offset).await.map(Box::new).map_err(|error| error.to_string());

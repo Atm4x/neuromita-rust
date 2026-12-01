@@ -100,7 +100,7 @@ pub async fn character_memory(
     MemoryListPage::from_snapshot(snapshot, Default::default()).map(|page| Outcome::Page(Box::new(page))).map_err(|e| e.to_string())
 }
 
-async fn publish_export(path: std::path::PathBuf, bytes: Vec<u8>, limit: usize) -> Result<neuromita::export_publication::ExportPublication, String> {
+pub(super) async fn publish_export(path: std::path::PathBuf, bytes: Vec<u8>, limit: usize) -> Result<neuromita::export_publication::ExportPublication, String> {
     tokio::task::spawn_blocking(move || neuromita::export_publication::publish(&path, &bytes, limit)).await.map_err(|e|e.to_string())?.map_err(|e|e.to_string())
 }
 

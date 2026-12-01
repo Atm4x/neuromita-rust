@@ -237,11 +237,12 @@ enum Operation {
 }
 
 impl State {
-    fn memory_open(&mut self) {
+    pub(super) fn memory_open(&mut self) {
         if !self.characters_live() {
             return;
         }
         self.characters_ui.history = None;
+        self.characters_ui.inspector = None;
         self.characters_ui.memory = Some(MemoryDialog::new(self.characters_ui.selected));
         self.memory_request(Action::Read);
     }
@@ -971,7 +972,7 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>) {
         return;
     };
     let browse = d.browse() && s.characters_live();
-    let mut content = col().w_full().padding(16.0).gap(10.0);
+    let mut content = col().w_full().padding(16.0).gap(10.0).child(super::character_inspector::tabs(s, super::character_inspector::Tab::Memory, browse));
     if let Some(error) = &d.error {
         content = content.child(label(error.clone(), 12.0, 400.0, DANGER).wrap());
     }

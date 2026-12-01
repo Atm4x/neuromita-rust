@@ -147,6 +147,7 @@ pub enum UiUpdate {
     CharacterProfileError(neuromita::character::CharacterId, String),
     CharacterDebug(neuromita::character::CharacterId, Vec<neuromita::presentation::CharacterDebugField>, Option<String>),
     CharacterMemory(uuid::Uuid, neuromita::character::CharacterId, Result<crate::desktop_common::runtime::CharacterMemoryOutcome,String>),
+    CharacterInspector(uuid::Uuid, neuromita::character::CharacterId, Result<crate::desktop_common::runtime::InspectorOutcome,String>),
     MemoryRecall(uuid::Uuid, Result<Option<String>,String>),
     GraphCapability(bool),
     CharacterHistoryAction(u64, neuromita::character::CharacterId, Result<crate::desktop_common::runtime::CharacterHistoryOutcome,String>),
@@ -218,6 +219,7 @@ impl UiUpdate {
             Update::CharacterProfileError(character,error) => Self::CharacterProfileError(character,error),
             Update::CharacterDebug { character,fields,error } => Self::CharacterDebug(character,fields,error),
             Update::CharacterMemory(ticket,character,result) => Self::CharacterMemory(ticket,character,result),
+            Update::CharacterInspector(ticket,character,result) => Self::CharacterInspector(ticket,character,result),
             Update::MemoryRecallResult(ticket,result) => Self::MemoryRecall(ticket,result),
             Update::GraphCapability(available) => Self::GraphCapability(available),
             Update::CharacterHistoryAction(ticket,character,result) => Self::CharacterHistoryAction(ticket,character,result),
@@ -698,6 +700,7 @@ impl State {
             UiUpdate::CharacterProfileError(character,error)=>self.characters_ui.failed(character,error),
             UiUpdate::CharacterDebug(character,fields,error)=>return self.characters_ui.debug_result(character,fields,error),
             UiUpdate::CharacterMemory(ticket,character,result)=>return self.character_memory_result(ticket,character,result),
+            UiUpdate::CharacterInspector(ticket,character,result)=>return self.inspector_result(ticket,character,result),
             UiUpdate::MemoryRecall(ticket,result)=>return self.character_memory_recall_result(ticket,result),
             UiUpdate::GraphCapability(available)=>self.characters_ui.graph_reindex=available,
             UiUpdate::CharacterHistoryAction(ticket,character,result)=>return self.character_history_action_result(ticket,character,result),
@@ -1028,7 +1031,7 @@ mod api_acceptance {
                 rt.set_viewport((w as f32,h as f32),1.0);rt.frame(0.016);rt.settle_all();rt.frame(0.016);
                 if let Some(key)=focus { let key=key.to_owned(); rt.update_if(move|_,tx|{tx.scroll_into_view(&key);true});rt.frame(0.016);rt.settle_all();rt.frame(0.016); }
                 for _ in 0..24 { rt.frame(0.05); }
-                for key in ["memory-close","characters-history-close"] {
+                for key in ["memory-close","characters-history-close","inspector-close"] {
                     if let Some((r,_))=rt.presented(key) { assert!(r[1]>=0.0 && r[1]+r[3]<=h as f32, "footer {key} clipped: {r:?}"); }
                 }
                 let target=Offscreen::new(&gpu.device,w,h);
@@ -2060,6 +2063,52 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         let (mut rt,rx)=open(&profile);wait_for(&mut rt,&rx,|s|s.selection.is_some()&&s.characters_ui.ready());
         tap(&mut rt,"settings-tab-characters");tap(&mut rt,"characters-select-Kind");scroll(&mut rt,"settings-section-characters-history");tap(&mut rt,"settings-section-characters-history");scroll(&mut rt,"characters-memory-open");tap(&mut rt,"characters-memory-open");ready(&mut rt,&rx);assert_eq!(current(&rt.state).state,MemoryState::Deleted);
         tap(&mut rt,"memory-close");tap(&mut rt,"characters-select-Cappie");scroll(&mut rt,"characters-memory-open");tap(&mut rt,"characters-memory-open");ready(&mut rt,&rx);assert_eq!(current(&rt.state).state,MemoryState::Active);
+    }
+
+    #[test]
+    fn character_inspector_reads_filters_exports_and_previews_scoped_data() {
+        let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
+        use neuromita::{character::CharacterId,api::{ChatApi,VariableTransferApi},timeline::domain::TimelineMessagePart,presentation::character_inspector::InspectorKind};
+        use neuromita::timeline::storage::assets::TimelineAssetStore;
+        let profile=Profile(std::env::temp_dir().join(format!("rune-inspector-{}",uuid::Uuid::new_v4())));
+        std::fs::create_dir(&profile.0).unwrap();
+        let (mut rt,rx)=open(&profile);let mut screenshots=Screenshots::new();
+        wait_for(&mut rt,&rx,|s|s.selection.is_some()&&s.characters_ui.ready());
+        let active=rt.state.selection.unwrap();
+        let vars=std::collections::BTreeMap::from([("alpha",serde_json::json!("fixture text")),("beta",serde_json::json!(7)),("gamma",serde_json::json!("another text"))]);
+        let format="neuromita-user-character-variables";let scope="user_variables_only";
+        let bytes=serde_json::to_vec(&(format,1u32,scope,CharacterId::Kind,&vars)).unwrap();
+        let checksum=ring::digest::digest(&ring::digest::SHA256,&bytes).as_ref().iter().map(|b|format!("{b:02x}")).collect::<String>();
+        let archive=serde_json::to_vec(&serde_json::json!({"format":format,"version":1,"scope":scope,"source_character":CharacterId::Kind,"variables":vars,"checksum_sha256":checksum})).unwrap();
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let preview=VariableTransferApi::preview_import(CharacterId::Kind,&archive).await.unwrap();
+            VariableTransferApi::apply_confirmed(CharacterId::Kind,preview,true,&tokio_util::sync::CancellationToken::new()).await.unwrap();
+        });
+        let store=TimelineAssetStore::new(profile.0.join("TimelineAssets"),8*1024*1024).unwrap();
+        let bytes=include_bytes!("../../../assets/avatars/kind.png");let asset=store.import("image/png",bytes.as_slice()).unwrap();
+        let message=neuromita::timeline::file_attachments::compose_local_file_message(CharacterId::Kind,String::new(),TimelineMessagePart::Image{asset:asset.clone()}).unwrap();
+        let event=ChatApi::publish_conversation_message(message).unwrap();
+        let other=neuromita::timeline::file_attachments::compose_local_file_message(CharacterId::Crazy,String::new(),TimelineMessagePart::Image{asset}).unwrap();
+        ChatApi::publish_conversation_message(other).unwrap();
+        fn scroll(rt:&mut Runtime<State>,key:&str){let key=key.to_owned();rt.update_if(move|_,tx|{tx.scroll_into_view(&key);true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);}
+        fn click(rt:&mut Runtime<State>,key:&str){scroll(rt,key);tap(rt,key);}
+        fn ready(rt:&mut Runtime<State>,rx:&mpsc::Receiver<Update>){wait_for(rt,rx,|s|s.characters_ui.inspector.as_ref().is_some_and(|i|i.ready()));assert!(rt.state.characters_ui.inspector.as_ref().unwrap().error.is_none(),"{:?}",rt.state.characters_ui.inspector.as_ref().unwrap().error);}
+        tap(&mut rt,"settings-tab-characters");tap(&mut rt,"characters-select-Kind");click(&mut rt,"settings-section-characters-history");click(&mut rt,"characters-data-open");ready(&mut rt,&rx);
+        let snapshot=rt.state.characters_ui.inspector.as_ref().unwrap().snapshot.as_ref().unwrap();
+        assert_eq!(snapshot.rows(InspectorKind::Variables).len(),3);
+        assert_eq!(snapshot.rows(InspectorKind::Images).len(),1);assert_eq!(snapshot.rows(InspectorKind::Images)[0].image.unwrap().event,event);
+        click(&mut rt,"inspector-extended");click(&mut rt,"inspector-row-0");screenshots.capture(&mut rt,"character-inspector-variables");
+        click(&mut rt,"inspector-search");rt.paste("fixture".to_owned());rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        assert_eq!(rt.state.characters_ui.inspector.as_ref().unwrap().match_count(),1);
+        click(&mut rt,"inspector-export");let file=profile.0.join("filtered.json");rt.resolve_file_dialog(Some(file.clone())).unwrap();rt.frame(0.016);rt.settle_all();rt.frame(0.016);ready(&mut rt,&rx);
+        let report:serde_json::Value=serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();assert_eq!(report["rows"].as_array().unwrap().len(),1);assert_eq!(report["rows"][0]["name"],"alpha");
+        click(&mut rt,"inspector-tab-images");click(&mut rt,"inspector-row-0");ready(&mut rt,&rx);
+        for _ in 0..100 {if rt.state.characters_ui.inspector.as_ref().unwrap().preview_ready(){break;}std::thread::sleep(Duration::from_millis(10));rt.frame(0.016);}
+        assert!(rt.state.characters_ui.inspector.as_ref().unwrap().preview_ready());screenshots.capture(&mut rt,"character-inspector-images");
+        click(&mut rt,"inspector-tab-embeddings");screenshots.capture(&mut rt,"character-inspector-embeddings");
+        click(&mut rt,"inspector-tab-history");wait_for(&mut rt,&rx,|s|s.characters_ui.history.as_ref().is_some_and(|h|h.pending.is_none()));assert!(rt.state.characters_ui.inspector.is_none());
+        click(&mut rt,"inspector-tab-variables");ready(&mut rt,&rx);assert_eq!(rt.state.selection,Some(active));
+        click(&mut rt,"inspector-close");assert!(rt.state.characters_ui.inspector.is_none());assert!(!rt.state.inspector_result(uuid::Uuid::new_v4(),CharacterId::Kind,Err("stale".into())));
     }
 
     #[test]
