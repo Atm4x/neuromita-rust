@@ -9,7 +9,7 @@ use neuromita::{
     character::character_definition,
     request::{RequestOutcome, RequestState},
 };
-use rune::{El, FileDialogOptions, ScrollSpec, SurfaceFit, TextStyle, col, el, row, text_input};
+use rune::{El, FileDialogOptions, ScrollFade, ScrollSpec, SurfaceFit, TextStyle, col, el, row, text_input};
 mod inspector;
 mod messages;
 mod message_media;
@@ -25,34 +25,17 @@ pub(super) fn icon_button(key: &str, title: String, icon: char, size: f32, enabl
         .child(sk::glyph(icon, if size >= 40.0 {18.0}else{14.0}, if enabled {ICON}else{SUBTLE}))
 }
 
-fn header_bar(s: &State) -> El {
-    row().key("sandbox-header").w_full().min_h(32.0).gap(8.0).items_center()
-        .child(sk::glyph('\u{f0c3}',19.0,SETTINGS_HERO_ICON))
-        .child(label("Sandbox",22.0,750.0,TEXT))
-        .child(spacer())
-        .child(icon_button("sandbox-header-guide",s.t(strings::ref_sandbox_header_guide()),'\u{f05a}',28.0,s.sandbox_live() && !s.guide_pending,false)
-            .on_press(|s: &mut State| s.guide_change(neuromita::onboarding::GuideChange::MarkIncomplete)))
-        .child(inspector::trigger(s))
-}
-
-fn conversation_strip(s: &State, layer: &mut Vec<El>) -> El {
-    let live = s.sandbox_live();
-    let can_clear = live && s.conversation.is_some() && s.sandbox_ui.media_idle() && s.sandbox_ui.file.is_none();
-    row().key("sandbox-conversation-strip").w_full().min_h(36.0).gap(8.0).items_center()
+fn header_bar(s: &State, layer: &mut Vec<El>) -> El {
+    let model = inspector::model_name(s);
+    row().key("sandbox-header").w_full().h(42.0).gap(12.0).items_center()
+        .child(row().grow(1.0).min_w(0.0).items_center()
+            .child(label("Sandbox",22.0,750.0,TEXT)))
         .child(inspector::character_choice(s,layer).w(176.0))
-        .child(row().key("sandbox-active-model").grow(1.0).max_w(420.0).min_w(0.0).h(32.0).gap(6.0).items_center().px(9.0)
-            .radius(8.0).fill(c(SETTINGS_FIELD)).border(1.0,c(SETTINGS_FIELD_BORDER)).hover_fill(c(SETTINGS_BUTTON_HOVER))
-            .role("button").focusable(s.selection.is_some()).help(local(s,"Настройки пресета персонажа","Character preset settings"))
-            .child(sk::glyph('\u{f1b3}',12.0,MUTED))
-            .child(label(inspector::model_name(s),12.0,550.0,TEXT).grow(1.0).min_w(0.0).truncate())
-            .on_press(|s: &mut State|s.sandbox_open_character_settings(false)))
-        .child(spacer())
-        .child(icon_button("sandbox-history",local(s,"История","History"),'\u{f1c0}',30.0,live,false)
-            .on_press(|s: &mut State|s.sandbox_open_character_settings(true)))
-        .child(icon_button("sandbox-refresh",local(s,"Обновить","Refresh"),'\u{f021}',30.0,live,false)
-            .on_press(|s: &mut State| { if s.sandbox_live() {s.dispatch(Command::Refresh);} }))
-        .child(icon_button("sandbox-clear",local(s,"Очистить чат","Clear chat"),'\u{f1f8}',30.0,can_clear,false)
-            .on_press(|s: &mut State|s.sandbox_change(ChangeKind::Clear)))
+        .child(row().grow(1.0).min_w(0.0).gap(12.0).items_center().justify_end()
+            .child(col().key("sandbox-active-model").grow(1.0).min_w(0.0).gap(2.0).items_end()
+                .child(label(local(s,"Модель","Model"),10.0,450.0,SUBTLE))
+                .child(label(&model,12.0,550.0,MUTED).max_w(320.0).w_full().truncate().help(model).align(rune::Align::End)))
+            .child(inspector::trigger(s)))
 }
 
 fn file_button(s: &State) -> El {
@@ -128,8 +111,8 @@ pub fn view(s: &State) -> El {
     let mut layer=Vec::new();
     let empty = is_empty_conversation(s);
     let centered = empty && s.sandbox_ui.media_idle() && !s.sandbox_ui.capture_open && s.sandbox_ui.file.is_none() && s.error.is_none();
+    let header=header_bar(s,&mut layer);
     let chat=col().key("sandbox-chat-host").w_full().max_w(980.0).grow(1.0).min_w(0.0).min_h(0.0).gap(10.0)
-        .child(conversation_strip(s,&mut layer))
         .child(chat_history(s,&mut layer,empty,centered))
         .children(confirmation(s))
         .children(error_panel(s))
@@ -140,7 +123,7 @@ pub fn view(s: &State) -> El {
     messages::edit_dialog(s,&mut layer);
     messages::image_dialog(s,&mut layer);
     let page=col().key("page-sandbox").w_full().h_full().fill(c(BACKGROUND)).px(24.0).py(16.0).gap(12.0).items_center()
-        .child(header_bar(s))
+        .child(header)
         .child(chat);
     rune_kit::root(super::super::shell(s,page),layer)
 }
@@ -179,6 +162,8 @@ fn chat_history(s: &State, layer: &mut Vec<El>, empty: bool, centered: bool) -> 
         .w_full().grow(1.0).min_h(0.0).clip_rounded(0.0)
         .child(col().key("chat-scroll").w_full().grow(1.0).min_h(0.0)
             .scroll(ScrollSpec { stick_bottom: true }).scroll_anchor()
+            .scroll_fade(ScrollFade::strength(28.0).with_end(ScrollFade::strength(12.0)))
+            .scroll_margin(28.0)
             .on_at_bottom_if(|s: &mut State, at| {
                 let changed = s.sandbox_ui.chat_at_bottom != at;
                 s.sandbox_ui.chat_at_bottom = at;

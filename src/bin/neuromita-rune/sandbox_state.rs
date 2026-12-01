@@ -29,6 +29,7 @@ pub(super) enum InspectorTab {
     Session,
     State,
     Debug,
+    Actions,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

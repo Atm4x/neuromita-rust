@@ -1230,6 +1230,13 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         for (w,h) in [(1440.0,900.0),(1120.0,680.0)] {
             rt.set_viewport((w,h),1.0);rt.frame(0.016);rt.settle_all();rt.frame(0.016);
             let chat=rt.presented("sandbox-chat-host").unwrap().0;
+            let header=rt.presented("sandbox-header").unwrap().0;
+            let character=rt.presented("sandbox-character-trigger").unwrap().0;
+            let model=rt.presented("sandbox-active-model").unwrap().0;
+            let settings=rt.presented("sandbox-inspector-toggle").unwrap().0;
+            assert!((header[0]+header[2]/2.0-character[0]-character[2]/2.0).abs()<1.0,"character not centered: {header:?}, {character:?}");
+            assert!(character[0]+character[2]<=model[0] && model[0]+model[2]<=settings[0],"header overlaps: {character:?}, {model:?}, {settings:?}");
+            assert!(rt.presented("sandbox-clear").is_none() && rt.presented("sandbox-history").is_none() && rt.presented("sandbox-refresh").is_none());
             assert!(rt.presented("sandbox-inspector").is_none());
             assert!(rt.presented("sandbox-empty-state").is_some());
             let composer=rt.presented("chat-composer").unwrap().0;
@@ -1305,12 +1312,18 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         let composer=rt.presented("chat-composer").unwrap().0;
         assert!(composer[1]+composer[3] > 860.0,"nonempty composer should be near the bottom: {composer:?}");
         screenshots.capture(&mut rt,"sandbox-session");
-        check_history_navigation(&mut rt);
+        check_history_navigation(&mut rt,&mut screenshots);
+        tap(&mut rt,"sandbox-inspector-toggle");
+        tap(&mut rt,"sandbox-inspector-actions");
+        assert_eq!(rt.state.sandbox_ui.inspector,InspectorTab::Actions);
+        for key in ["sandbox-history","sandbox-refresh","sandbox-clear","sandbox-reset-character","sandbox-header-guide"] { assert!(rt.find(key).is_some(),"missing {key}"); }
+        screenshots.capture(&mut rt,"sandbox-actions");
         tap(&mut rt,"sandbox-clear");
         wait_for(&mut rt,&rx,|s|s.sandbox_ui.change.is_some_and(|v|v.kind==ChangeKind::Clear && matches!(v.phase,ChangePhase::Confirm(_))));
         tap(&mut rt,"sandbox-change-abort");
         wait_for(&mut rt,&rx,|s|s.sandbox_ui.change.is_none());
         assert_eq!(rt.state.conversation.as_ref().unwrap().messages.len(),count+1);
+        tap(&mut rt,"sandbox-inspector-toggle");
         tap(&mut rt,"sandbox-clear");
         wait_for(&mut rt,&rx,|s|s.sandbox_ui.change.is_some_and(|v|matches!(v.phase,ChangePhase::Confirm(_))));
         tap(&mut rt,"sandbox-change-confirm");
@@ -1319,7 +1332,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         assert_eq!(rt.state.page,Page::Home);
     }
 
-    fn check_history_navigation(rt: &mut Runtime<State>) {
+    fn check_history_navigation(rt: &mut Runtime<State>, screenshots: &mut Screenshots) {
         let snapshot = rt.state.conversation.as_ref().unwrap();
         let saved = snapshot.messages.clone();
         let sample = saved.last().unwrap().clone();
@@ -1360,6 +1373,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
             rt.frame(0.016);
         }
         assert!(rt.state.sandbox_ui.chat_at_bottom);
+        screenshots.capture(rt,"sandbox-scroll-fade");
         rt.update_if(move |s,tx| {
             let snapshot = s.conversation.as_mut().unwrap();
             snapshot.messages = saved;

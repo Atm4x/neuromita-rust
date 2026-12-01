@@ -5,14 +5,15 @@ use neuromita::{character::{CharacterId, character_definition}, audio::controlle
 use rune::{Align, El, ScrollSpec, Side, col, el, row};
 use rune_kit::{Menu, MenuItem};
 
-const TABS: [(InspectorTab, &str, char, &str, &str); 3] = [
+const TABS: [(InspectorTab, &str, char, &str, &str); 4] = [
     (InspectorTab::Session, "session", '\u{f2c2}', "Сессия", "Session"),
     (InspectorTab::State, "state", '\u{f21e}', "Состояние", "State"),
     (InspectorTab::Debug, "debug", '\u{f188}', "Отладка", "Debug"),
+    (InspectorTab::Actions, "actions", '\u{f141}', "Ещё", "More"),
 ];
 
 pub(super) fn trigger(s: &State) -> El {
-    icon_button("sandbox-inspector-toggle", local(s,"Контекст сессии", "Session context"), '\u{f1de}', 36.0, true, s.sandbox_ui.inspector_open)
+    icon_button("sandbox-inspector-toggle", local(s,"Контекст и действия", "Context and actions"), '\u{f013}', 36.0, true, s.sandbox_ui.inspector_open)
         .expanded(s.sandbox_ui.inspector_open)
         .on_press(|s: &mut State| {
             s.sandbox_ui.character_menu = false;
@@ -40,6 +41,7 @@ pub(super) fn overlay(s: &State, layer: &mut Vec<El>) {
         InspectorTab::Session => session(s,layer),
         InspectorTab::State => character_state(s),
         InspectorTab::Debug => debug(s),
+        InspectorTab::Actions => actions(s),
     };
     layer.push(col().key("sandbox-inspector").role("dialog").label(local(s,"Контекст сессии","Session context"))
         .w(320.0).max_h(530.0).min_h(0.0).padding(12.0).gap(9.0)
@@ -73,7 +75,7 @@ fn settings(s: &mut State, area: SettingsArea) {
 }
 
 fn action(key: &str, title: String, icon: Option<char>, enabled: bool, callback: impl Fn(&mut State) + 'static) -> El {
-    sk::button_enabled(key,title,icon,false,enabled).w_full().h(30.0).fill(c(TRANSPARENT)).border(1.0,c(TRANSPARENT)).on_press(move |s: &mut State| if enabled { callback(s) })
+    sk::button_enabled(key,title,icon,false,enabled).w_full().h(30.0).justify_start().fill(c(TRANSPARENT)).border(1.0,c(TRANSPARENT)).on_press(move |s: &mut State| if enabled { callback(s) })
 }
 
 pub(super) fn character_choice(s: &State, layer: &mut Vec<El>) -> El {
@@ -169,9 +171,9 @@ fn status(s: &State) -> El {
 fn session(s: &State, _layer: &mut Vec<El>) -> El {
     let capture = &s.sandbox_ui.capture;
     let available = capture.as_ref().is_some_and(|v| v.available);
-    let idle = s.sandbox_live() && s.sandbox_ui.media_idle() && s.sandbox_ui.file.is_none();
     col().w_full().gap(12.0)
         .child(strip(local(s,"Сессия","Session"),'\u{f2c2}',"sandbox-session-active", col().w_full().gap(6.0)
+            .child(field(s,"Модель","Model",model_name(s)))
             .child(field(s,"Промпт","Prompt",prompt_name(s)))
             .child(action("sandbox-open-character-settings",local(s,"Настройки персонажа","Character settings"),None,s.selection.is_some(),|s|s.sandbox_open_character_settings(false)))))
         .child(divider())
@@ -179,9 +181,19 @@ fn session(s: &State, _layer: &mut Vec<El>) -> El {
         .child(divider())
         .child(strip(local(s,"Захват","Capture"),'\u{f030}',"sandbox-session-capture",col().w_full().gap(8.0)
             .child(status_row(s,"sandbox-status-capture",local(s,"Захват экрана / камеры","Screen / camera"), if available {local(s,"Ручной захват доступен","Manual capture available")}else if capture.is_none(){local(s,"Ожидание службы захвата","Waiting for capture service")}else{local(s,"Источник недоступен","Source unavailable")},if available{SUCCESS}else{SUBTLE},SettingsArea::Images,Some(sk::switch_control("sandbox-session-media",local(s,"Панель ручного захвата","Manual capture panel"),s.sandbox_ui.capture_open,s.sandbox_live(),|s|{s.sandbox_ui.capture_open=!s.sandbox_ui.capture_open;close(s);}))))))
+}
+
+fn actions(s: &State) -> El {
+    let live=s.sandbox_live();
+    let can_change=live && s.conversation.is_some() && s.sandbox_ui.media_idle() && s.sandbox_ui.file.is_none();
+    col().w_full().gap(6.0)
+        .child(action("sandbox-history",local(s,"История диалога","Conversation history"),Some('\u{f1c0}'),live,|s|s.sandbox_open_character_settings(true)))
+        .child(action("sandbox-refresh",local(s,"Обновить диалог","Refresh conversation"),Some('\u{f021}'),live,|s|{if s.dispatch(Command::Refresh){close(s);}}))
+        .child(action("sandbox-last-request",local(s,"Последний запрос","Last request"),Some('\u{f188}'),live,State::sandbox_diagnostics))
+        .child(action("sandbox-header-guide",s.t(super::super::super::strings::ref_sandbox_header_guide()),Some('\u{f05a}'),live && !s.guide_pending,|s|{close(s);s.guide_change(neuromita::onboarding::GuideChange::MarkIncomplete);}))
         .child(divider())
-        .child(action("sandbox-last-request",local(s,"Последний запрос","Last request"),None,s.sandbox_live(),State::sandbox_diagnostics))
-        .child(action("sandbox-reset-character",local(s,"Сбросить контекст","Reset context"),None,idle && s.conversation.is_some(),|s|s.sandbox_change(ChangeKind::Reset)))
+        .child(action("sandbox-clear",local(s,"Очистить чат","Clear chat"),Some('\u{f1f8}'),can_change,|s|s.sandbox_change(ChangeKind::Clear)))
+        .child(action("sandbox-reset-character",local(s,"Сбросить контекст","Reset context"),Some('\u{f0e2}'),can_change,|s|s.sandbox_change(ChangeKind::Reset)))
 }
 
 fn character_state(s: &State) -> El {
