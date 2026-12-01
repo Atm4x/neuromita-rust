@@ -54,6 +54,7 @@ pub struct PresetView {
     pub timeout_ms: u64,
     pub stream: bool,
     pub max_retries: u8,
+    pub transforms: Vec<crate::generation::MessageTransform>,
     pub advanced_values: BTreeMap<&'static str, String>,
 }
 
@@ -212,6 +213,11 @@ impl PresetsPresenter {
                     timeout_ms,
                     stream,
                     max_retries,
+                    transforms: match &record.definition {
+                        PresetDefinition::OpenAi(config) => config.transforms.clone(),
+                        PresetDefinition::Gemini(config) => config.transforms.clone(),
+                        PresetDefinition::Unconfigured => Vec::new(),
+                    },
                     advanced_values: Self::advanced_values(&record.definition),
                 }
             })
@@ -258,6 +264,10 @@ impl PresetsPresenter {
     /// the request path belongs to the provider's transport, not to the draft.
     pub fn local_request_path(provider_id: &str) -> Option<&'static str> {
         matches!(provider_id, "lmstudio" | "ollama").then_some("/v1/chat/completions")
+    }
+
+    pub fn pipeline_editable(provider_id: &str) -> bool {
+        matches!(provider_id, "compatible" | "lmstudio" | "ollama")
     }
 
     pub fn endpoint_editable(provider_id: &str) -> bool {

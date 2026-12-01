@@ -75,8 +75,8 @@ pub fn button_enabled(
         .disabled(!enabled)
         .focus_ring(2.0, 1.0, c(ACCENT))
         .h(38.0)
-        .px(12.0)
-        .gap(7.0)
+        .px(if title.is_empty() { 0.0 } else { 12.0 })
+        .gap(if title.is_empty() { 0.0 } else { 7.0 })
         .center()
         .radius(9.0)
         .fill(c(if accent { ACCENT } else { SETTINGS_BUTTON }))
@@ -94,9 +94,9 @@ pub fn button_enabled(
             SETTINGS_BUTTON_HOVER
         }));
     if let Some(icon) = icon {
-        b = b.child(glyph(icon, 13.0, ink));
+        b = b.child(glyph(icon, 13.0, ink).key(format!("{key}-glyph")));
     }
-    b.child(label(title, 12.0, 650.0, ink).truncate())
+    if title.is_empty() { b } else { b.child(label(title, 12.0, 650.0, ink).truncate()) }
 }
 pub fn switch(s: &State, key: &str, title: String, on: bool, edit: Edit, enabled: bool) -> El {
     let enabled = enabled && !s.settings_locked();
@@ -338,9 +338,9 @@ pub fn spinbox<S: 'static>(edit: &rune::TextEdit, key: &str, title: &str, enable
             rune::Key::Down if enabled => { key_commit(s,-1); true }
             _ => false,
         }).build(&kit).key(format!("{key}-value"));
-    row().w(110.0).h(36.0).radius(8.0).fill(c(SETTINGS_FIELD)).border(1.0,c(SETTINGS_BORDER)).items_center()
-        .child(col().grow(1.0).min_w(0.0).child(input))
-        .child(col().w(18.0).gap(0.0).children([(1,"up",'\u{f077}'),(-1,"down",'\u{f078}')].into_iter().map(|(step,dir,icon)| {
+    row().w(110.0).h(36.0).radius(8.0).clip_rounded(8.0).fill(c(SETTINGS_FIELD)).border(1.0,c(SETTINGS_BORDER)).items_center()
+        .child(col().grow(1.0).min_w(0.0).h(34.0).fill(c(SETTINGS_SPIN_VALUE)).child(input))
+        .child(col().w(18.0).gap(0.0).fill(c(SETTINGS_SPIN_ARROWS)).children([(1,"up",'\u{f077}'),(-1,"down",'\u{f078}')].into_iter().map(|(step,dir,icon)| {
             let commit = commit.clone();
             el().key(format!("{key}-{dir}")).role("button").label(if step > 0 { "+" } else { "−" }).focusable(enabled).disabled(!enabled)
                 .size(18.0,17.0).center().hover_fill(c(SETTINGS_BUTTON_HOVER)).child(glyph(icon,8.0,MUTED))

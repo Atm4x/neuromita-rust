@@ -29,7 +29,7 @@ pub use structured::{
     StructuredResponse, ToolCall, WorkingState,
 };
 pub use tools::ToolSettings;
-pub use transforms::{MessageTransform, apply_message_transforms};
+pub use transforms::{MessageTransform, MessageTransformKind, apply_message_transforms};
 pub use web_tools::WebToolSettings;
 
 pub use provider::{

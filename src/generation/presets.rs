@@ -60,6 +60,15 @@ pub enum PresetProtocol {
     OpenAi(super::openai::OpenAiProtocol),
 }
 
+impl PresetProtocol {
+    pub fn base_transforms(self) -> Vec<super::MessageTransform> {
+        match self {
+            Self::Gemini => Vec::new(),
+            Self::OpenAi(protocol) => protocol.transforms(),
+        }
+    }
+}
+
 pub struct PresetTemplate {
     pub protocol: PresetProtocol,
     pub send_temperature: bool,
@@ -324,6 +333,7 @@ pub struct PresetAdvancedEdit {
 
 /// Connection/settings fields editable independently of the provider pipeline.
 pub struct PresetGenerationEdit {
+    pub transforms: Option<Vec<super::MessageTransform>>,
     pub advanced: Option<PresetAdvancedEdit>,
     pub protocol: PresetProtocol,
     pub send_temperature: bool,
@@ -918,7 +928,7 @@ impl PresetCatalog {
                             max_output_tokens: edit.max_output_tokens,
                             timeout_ms: edit.timeout_ms,
                             options,
-                            transforms,
+                            transforms: edit.transforms.unwrap_or(transforms),
                         });
                     let record = PresetRecord {
                         name: edit_name,
@@ -961,7 +971,7 @@ impl PresetCatalog {
                     temperature: edit.temperature,
                     max_output_tokens: edit.max_output_tokens,
                     timeout_ms: edit.timeout_ms,
-                    transforms,
+                    transforms: edit.transforms.unwrap_or(transforms),
                     options,
                 })
             }
@@ -1060,6 +1070,7 @@ mod tests {
                     key: Some(super::super::SecretKey::new("replacement-fixture-key")),
                     name: "edited".into(),
                     connection: Some(PresetGenerationEdit {
+                        transforms: None,
                         advanced: Some(PresetAdvancedEdit { top_p: Some(0.9), top_k: Some(40), thinking: Some(super::super::gemini::GeminiThinking::Budget { tokens: -1, include_thoughts: Some(true) }), ..Default::default() }),
                         protocol: PresetProtocol::Gemini,
                         send_temperature: true,
@@ -1123,6 +1134,7 @@ mod tests {
                     key: None,
                     name: "renamed".into(),
                     connection: Some(PresetGenerationEdit {
+                        transforms: None,
                         advanced: None,
                         protocol: PresetProtocol::Gemini,
                         send_temperature: false,

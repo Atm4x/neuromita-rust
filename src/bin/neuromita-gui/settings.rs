@@ -272,6 +272,7 @@ pub fn bind(window: &AppWindow, dispatch: Rc<dyn Fn(Command)>) {
                 )),
                 name: window.get_preset_name().into(),
                 connection: Some(PresetGenerationEdit {
+                    transforms: None,
                     advanced: None,
                     protocol: template.protocol,
                     send_temperature: window.get_preset_temperature_enabled(),

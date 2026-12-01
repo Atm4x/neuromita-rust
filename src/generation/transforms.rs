@@ -22,6 +22,63 @@ pub enum MessageTransform {
     TrailingSystemToUserPrefix { tag: String },
 }
 
+/// The editor catalog is also the source of the Python-compatible defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageTransformKind {
+    NormalizeSystemMessages,
+    MergeSystemMessages,
+    EnsureAlternatingRoles,
+    EnsureLastMessageUser,
+    SystemToUserPrefix,
+    SystemMessagesToUser,
+    TrailingSystemToUserPrefix,
+}
+
+impl MessageTransformKind {
+    pub const EDITOR: [Self; 5] = [
+        Self::NormalizeSystemMessages, Self::MergeSystemMessages, Self::EnsureLastMessageUser,
+        Self::SystemToUserPrefix, Self::EnsureAlternatingRoles,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::NormalizeSystemMessages => "normalize_system_messages",
+            Self::MergeSystemMessages => "merge_system_messages",
+            Self::EnsureAlternatingRoles => "ensure_alternating_roles",
+            Self::EnsureLastMessageUser => "ensure_last_message_user",
+            Self::SystemToUserPrefix => "system_to_user_prefix",
+            Self::SystemMessagesToUser => "system_messages_to_user",
+            Self::TrailingSystemToUserPrefix => "trailing_system_to_user_prefix",
+        }
+    }
+
+    pub fn instantiate(self) -> MessageTransform {
+        match self {
+            Self::NormalizeSystemMessages => MessageTransform::NormalizeSystemMessages { tag: "[SYSTEM INFO]".into() },
+            Self::MergeSystemMessages => MessageTransform::MergeSystemMessages,
+            Self::EnsureAlternatingRoles => MessageTransform::EnsureAlternatingRoles,
+            Self::EnsureLastMessageUser => MessageTransform::EnsureLastMessageUser { fallback_user_text: ".".into() },
+            Self::SystemToUserPrefix => MessageTransform::SystemToUserPrefix { tag: "[SYSTEM CONTEXT]".into() },
+            Self::SystemMessagesToUser => MessageTransform::SystemMessagesToUser { tag: "[SYSTEM INFO]".into() },
+            Self::TrailingSystemToUserPrefix => MessageTransform::TrailingSystemToUserPrefix { tag: "[SYSTEM INFO]".into() },
+        }
+    }
+}
+
+impl MessageTransform {
+    pub fn kind(&self) -> MessageTransformKind {
+        match self {
+            Self::NormalizeSystemMessages { .. } => MessageTransformKind::NormalizeSystemMessages,
+            Self::MergeSystemMessages => MessageTransformKind::MergeSystemMessages,
+            Self::EnsureAlternatingRoles => MessageTransformKind::EnsureAlternatingRoles,
+            Self::EnsureLastMessageUser { .. } => MessageTransformKind::EnsureLastMessageUser,
+            Self::SystemToUserPrefix { .. } => MessageTransformKind::SystemToUserPrefix,
+            Self::SystemMessagesToUser { .. } => MessageTransformKind::SystemMessagesToUser,
+            Self::TrailingSystemToUserPrefix { .. } => MessageTransformKind::TrailingSystemToUserPrefix,
+        }
+    }
+}
+
 /// The lineage of every text fragment survives message joins and role conversions.
 /// A fragment with a source is a complete projected Timeline message, not an
 /// arbitrary text span guessed after a provider transform.

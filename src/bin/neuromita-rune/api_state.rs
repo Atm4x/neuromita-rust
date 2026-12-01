@@ -2,7 +2,7 @@
 use super::{state::State, strings as tr};
 use crate::desktop_common::runtime::{Command, PresetEditorAction as Action, PresetEditorOutcome};
 use neuromita::{
-    generation::{CredentialReference, PresetAdvancedEdit, PresetConnectionEdit, PresetGenerationEdit, PresetId, SecretKey},
+    generation::{CredentialReference, MessageTransform, MessageTransformKind, PresetAdvancedEdit, PresetConnectionEdit, PresetGenerationEdit, PresetId, SecretKey},
     presentation::{PresetView, PresetsPresenter, PresetsView, ProviderOption},
 };
 use neuromita::generation::preset_probe::{PresetProbe, ProbeModel, model_catalog_url};
@@ -19,6 +19,60 @@ pub enum Target { Create, Select(PresetId) }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PendingKind { Save, Create, Other }
 
+pub struct PipelineDialog {
+    pub items: Vec<MessageTransform>,
+    pub selected: Option<usize>,
+    pub choice: Option<MessageTransformKind>,
+    pub help: Option<MessageTransformKind>,
+    pub choice_open: bool,
+}
+impl PipelineDialog {
+    pub fn available(&self) -> impl Iterator<Item = MessageTransformKind> + '_ {
+        MessageTransformKind::EDITOR.into_iter().filter(|kind| !self.items.iter().any(|item| item.kind() == *kind))
+    }
+    fn reload(&mut self, index: usize) {
+        self.selected = (!self.items.is_empty()).then(|| index.min(self.items.len() - 1));
+        if self.choice.is_none_or(|choice| !self.available().any(|kind| kind == choice)) {
+            let next = self.available().next();
+            self.choice = next;
+        }
+        self.help = self.selected.map(|i| self.items[i].kind()).or(self.choice);
+        self.choice_open = false;
+    }
+    pub fn select(&mut self, index: usize) {
+        if let Some(item) = self.items.get(index) {
+            self.selected = Some(index);
+            self.help = Some(item.kind());
+        }
+    }
+    pub fn choose(&mut self, kind: MessageTransformKind) {
+        if self.available().any(|candidate| candidate == kind) {
+            self.choice = Some(kind);
+            self.help = Some(kind);
+            self.choice_open = false;
+        }
+    }
+    pub fn add(&mut self) {
+        if let Some(kind) = self.choice && self.available().any(|candidate| candidate == kind) {
+            self.items.push(kind.instantiate());
+            self.reload(self.items.len() - 1);
+        }
+    }
+    pub fn remove(&mut self) {
+        if let Some(i) = self.selected.take().filter(|&i| i < self.items.len()) {
+            self.items.remove(i);
+            self.reload(i);
+        }
+    }
+    pub fn move_selected(&mut self, step: isize) {
+        if let Some(i) = self.selected && i < self.items.len()
+            && let Some(next) = i.checked_add_signed(step).filter(|&n| n < self.items.len()) {
+            self.items.swap(i, next);
+            self.reload(next);
+        }
+    }
+}
+
 pub struct ApiUi {
     pub catalog: Option<PresetsView>,
     pub selected: Option<PresetId>,
@@ -28,6 +82,8 @@ pub struct ApiUi {
     advanced: BTreeMap<&'static str, TextEdit>,
     advanced_enabled: BTreeSet<&'static str>,
     pub level_open: bool,
+    pub transforms: Vec<MessageTransform>,
+    pub pipeline_dialog: Option<PipelineDialog>,
     revision: u64,
     pub template: String,
     pub temperature: bool,
@@ -56,6 +112,7 @@ impl Default for ApiUi {
             catalog: None, selected: None, search: TextEdit::new(""),
             fields: FIELDS.into_iter().map(|f| (f, if f == Field::Key { TextEdit::new("").secure() } else { TextEdit::new("") })).collect(),
             advanced: BTreeMap::new(), advanced_enabled: BTreeSet::new(), level_open: false,
+            transforms: Vec::new(), pipeline_dialog: None,
             baseline: None, revision: 0, template: String::new(), temperature: false, tokens: false, stream: false,
             revealed: false, generation: false, provider_open: false, workspace_width: 1120.0, sidebar_ratio: 1.0 / 3.0, menu: None, delete: None, target: None,
             error: None, ticket: 0, pending: None,
@@ -142,7 +199,24 @@ impl ApiUi {
             self.close_probe();
         }
     }
-    pub fn close_popups(&mut self) { self.provider_open = false; self.level_open = false; self.menu = None; self.revealed = false; }
+    pub fn close_popups(&mut self) { self.pipeline_dialog = None; self.provider_open = false; self.level_open = false; self.menu = None; self.revealed = false; }
+    pub fn open_pipeline(&mut self) {
+        if !self.busy() && self.selected.is_some() && PresetsPresenter::pipeline_editable(&self.template) {
+            self.close_popups();
+            let mut dialog = PipelineDialog { items: self.transforms.clone(), selected: None, choice: None, help: None, choice_open: false };
+            dialog.reload(0);
+            self.pipeline_dialog = Some(dialog);
+        }
+    }
+    pub fn reset_pipeline(&mut self) {
+        if let Some(dialog) = &mut self.pipeline_dialog && let Ok(template) = PresetsPresenter::template(&self.template) {
+            dialog.items = template.protocol.base_transforms();
+            dialog.reload(0);
+        }
+    }
+    pub fn accept_pipeline(&mut self) {
+        if let Some(dialog) = self.pipeline_dialog.take() { self.transforms = dialog.items; }
+    }
     pub fn flag(&self, f: Flag) -> bool { match f { Flag::Temperature => self.temperature, Flag::Tokens => self.tokens, Flag::Stream => self.stream } }
     pub fn toggle(&mut self, f: Flag) { if !self.busy() { match f { Flag::Temperature => self.temperature = !self.temperature, Flag::Tokens => self.tokens = !self.tokens, Flag::Stream => self.stream = !self.stream } } }
     fn load_advanced(&mut self, provider: &str, record: Option<&PresetView>) {
@@ -215,7 +289,7 @@ impl ApiUi {
         self.dirty() && self.catalog.as_ref().is_some_and(|c| c.revision != self.revision)
     }
     pub fn dirty(&self) -> bool {
-        self.baseline.as_ref().is_some_and(|r| self.template != r.template_id || self.temperature != r.send_temperature || self.tokens != r.send_max_output_tokens || self.stream != r.stream || self.advanced_dirty(r) || FIELDS.into_iter().any(|f| self.field_dirty(f)))
+        self.baseline.as_ref().is_some_and(|r| self.template != r.template_id || self.temperature != r.send_temperature || self.tokens != r.send_max_output_tokens || self.stream != r.stream || self.advanced_dirty(r) || self.transforms != r.transforms || FIELDS.into_iter().any(|f| self.field_dirty(f)))
     }
     fn load(&mut self, record: Option<PresetView>, revision: u64) {
         self.close_popups();
@@ -228,6 +302,7 @@ impl ApiUi {
         self.temperature = record.as_ref().is_some_and(|r| r.send_temperature);
         self.tokens = record.as_ref().is_some_and(|r| r.send_max_output_tokens);
         self.stream = record.as_ref().is_some_and(|r| r.stream);
+        self.transforms = record.as_ref().map(|r| r.transforms.clone()).unwrap_or_default();
         self.load_advanced(&self.template.clone(), record.as_ref());
         self.baseline = record;
     }
@@ -246,7 +321,7 @@ impl ApiUi {
         if self.catalog.as_ref().is_some_and(|c| c.revision >= catalog.revision) { return false; }
         let current = self.selected.and_then(|id| catalog.records.iter().find(|r| r.id == id));
         if !self.busy() {
-            if !self.dirty() {
+            if !self.dirty() && self.pipeline_dialog.is_none() {
                 let next = current.or_else(|| catalog.records.iter().find(|r| Some(r.id) == active)).or_else(|| catalog.records.first());
                 if self.baseline.as_ref() != next { self.load(next.cloned(), catalog.revision); } else { self.revision = catalog.revision; }
             } else if current == self.baseline.as_ref() { self.revision = catalog.revision; }
@@ -258,6 +333,7 @@ impl ApiUi {
         if self.busy() || id == self.template { return; }
         if id.is_empty() {
             self.template.clear();
+            self.transforms.clear();
             self.load_advanced("", None);
             for f in FIELDS.into_iter().filter(|f| *f != Field::Name) { self.set(f, ""); }
             self.set(Field::Retries, "2"); self.temperature = false; self.tokens = false; self.stream = false;
@@ -279,6 +355,7 @@ impl ApiUi {
             if self.value(f).is_empty() { self.set(f, v); }
         }
         self.template = id.to_owned();
+        self.transforms = t.protocol.base_transforms();
         self.load_advanced(id, None);
         self.temperature = t.send_temperature; self.tokens = t.send_max_output_tokens;
     }
@@ -298,6 +375,7 @@ impl ApiUi {
         let key = if self.field_dirty(Field::Key) || original.is_none_or(|r| !r.configured) { Some(SecretKey::new(self.value(Field::Key))) } else { None };
         let credential = if key.is_none() { original.and_then(|r| CredentialReference::parse(&r.credential).ok()) } else { None };
         Ok(PresetConnectionEdit { name: name.into(), key, connection: Some(PresetGenerationEdit {
+            transforms: Some(self.transforms.clone()),
             advanced: Some(self.advanced_edit()?),
             protocol: t.protocol, send_temperature: self.temperature, send_max_output_tokens: self.tokens, stream: self.stream,
             max_retries, endpoint, model: model.into(), credential, temperature, max_output_tokens, timeout_ms,
@@ -364,7 +442,7 @@ impl State {
 pub fn fixture() -> PresetsView {
     let records = [(1, "Google AI Studio", "gemini", "google", "gemini-2.5-flash"), (2, "OpenRouter", "openrouter", "openrouter", "openai/gpt-4o-mini"), (3, "Пользовательский API", "compatible", "openai", "local-model"), (4, "Ollama", "ollama", "ollama", "llama3.1"), (5, "LM Studio", "lmstudio", "lmstudio", "local-model")].into_iter().map(|(id, name, template_id, provider, model)| {
         let t = PresetsPresenter::template(template_id).expect("preview provider");
-        PresetView { id: PresetId(id), configured: true, name: name.into(), model: model.into(), provider, endpoint: t.endpoint, credential: "none".into(), api_key: None, credential_error: None, output_token_wire_key: match template_id { "gemini" => "maxOutputTokens", _ => "max_tokens" }, template_id, send_temperature: t.send_temperature, send_max_output_tokens: t.send_max_output_tokens, temperature: t.temperature, max_output_tokens: t.max_output_tokens, timeout_ms: t.timeout_ms, stream: false, max_retries: 2, advanced_values: Default::default() }
+        PresetView { id: PresetId(id), configured: true, name: name.into(), model: model.into(), provider, endpoint: t.endpoint, credential: "none".into(), api_key: None, credential_error: None, output_token_wire_key: match template_id { "gemini" => "maxOutputTokens", _ => "max_tokens" }, template_id, send_temperature: t.send_temperature, send_max_output_tokens: t.send_max_output_tokens, temperature: t.temperature, max_output_tokens: t.max_output_tokens, timeout_ms: t.timeout_ms, stream: false, max_retries: 2, transforms: t.protocol.base_transforms(), advanced_values: Default::default() }
     }).collect();
     PresetsView { revision: 1, records, providers: PresetsPresenter::providers(), parameters: PresetsPresenter::parameters() }
 }
@@ -377,6 +455,52 @@ mod tests {
         let mut ui = ApiUi::default();
         ui.observe(fixture(), None);
         ui
+    }
+
+    #[test]
+    fn pipeline_edits_are_transactional_and_keep_imported_parameters() {
+        let mut ui = editor();
+        ui.select(PresetId(4));
+        ui.transforms = vec![MessageTransform::EnsureLastMessageUser { fallback_user_text: "custom".into() }];
+        ui.open_pipeline();
+        let dialog = ui.pipeline_dialog.as_mut().unwrap();
+        assert!(!dialog.available().any(|k| k == MessageTransformKind::EnsureLastMessageUser));
+        dialog.choose(MessageTransformKind::EnsureAlternatingRoles);
+        dialog.add();
+        dialog.move_selected(-1);
+        assert_eq!(dialog.items[0].kind(), MessageTransformKind::EnsureAlternatingRoles);
+        ui.close_popups();
+        assert_eq!(ui.transforms.len(), 1);
+        ui.open_pipeline();
+        let dialog = ui.pipeline_dialog.as_mut().unwrap();
+        dialog.choose(MessageTransformKind::EnsureAlternatingRoles);
+        dialog.add();
+        dialog.move_selected(-1);
+        ui.accept_pipeline();
+        assert_eq!(ui.transforms[1], MessageTransform::EnsureLastMessageUser { fallback_user_text: "custom".into() });
+        assert!(ui.dirty());
+        assert_eq!(ui.edit().unwrap().connection.unwrap().transforms, Some(ui.transforms.clone()));
+        ui.open_pipeline();
+        ui.reset_pipeline();
+        ui.accept_pipeline();
+        assert!(ui.transforms.is_empty());
+        assert!(!ui.dirty());
+    }
+
+    #[test]
+    fn pipeline_draft_detects_conflicting_catalog_update() {
+        let mut ui = editor();
+        ui.select(PresetId(4));
+        ui.open_pipeline();
+        ui.pipeline_dialog.as_mut().unwrap().add();
+        let mut changed = fixture();
+        changed.revision = 2;
+        changed.records[3].transforms = vec![MessageTransform::EnsureAlternatingRoles];
+        ui.observe(changed,None);
+        assert!(ui.pipeline_dialog.is_some());
+        ui.accept_pipeline();
+        assert!(ui.conflict());
+        assert_eq!(ui.transforms[0].kind(),MessageTransformKind::NormalizeSystemMessages);
     }
 
     #[test]

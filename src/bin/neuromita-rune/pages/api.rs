@@ -264,7 +264,9 @@ fn connection(s: &State, layer: &mut Vec<El>) -> El {
     body = body.child(sk::collapsible(s,"api-reserve-keys",s.t(tr::api_reserve_keys()),Some(s.t(tr::api_reserve_note())),'\u{f084}',false,sk::hint(s.t(tr::api_reserve_keys_disabled()))))
         .child(sk::collapsible(s,"api-advanced",s.t(tr::api_advanced()),Some(s.t(tr::api_advanced_note())),'\u{f1de}',false,
             col().w_full().gap(10.0).child(sk::value_row(s.t(tr::api_request_format()),provider.map(|p| p.schema_label).unwrap_or("—").into()))
-                .child(sk::hint(s.t(tr::api_pipeline_unavailable()))).child(sk::button_enabled("api-pipeline",s.t(tr::api_pipeline()),Some('\u{f1de}'),false,false))))
+                .child(row().w_full().gap(8.0).items_center()
+                    .child(sk::hint(format!("{}: {}",s.t(tr::pipeline_summary()),s.api_ui.transforms.len())).grow(1.0))
+                    .children(PresetsPresenter::pipeline_editable(&s.api_ui.template).then(|| sk::button_enabled("api-pipeline",s.t(tr::api_pipeline()),Some('\u{f1de}'),false,enabled).on_press(|s: &mut State| s.api_ui.open_pipeline()))))))
         .children((s.api_ui.template == "openrouter").then(|| sk::collapsible(s,"api-routing",s.t(tr::api_routing()),None,'\u{f074}',false,sk::hint(s.t(tr::api_unavailable())))))
         .child(sk::collapsible(s,"api-fallbacks",s.t(tr::api_fallbacks()),Some(s.t(tr::api_reserve_provider_note())),'\u{f074}',false,sk::hint(s.t(tr::api_fallbacks_disabled()))));
     body
@@ -410,6 +412,7 @@ fn probe_dialog(s: &State, layer: &mut Vec<El>) {
 }
 pub fn view(s: &State, layer: &mut Vec<El>) -> El {
     probe_dialog(s,layer);
+    super::api_pipeline::view(s,layer);
     let width = s.api_ui.workspace_width.max(1.0) - 9.0;
     let sidebar_width = (width * s.api_ui.sidebar_ratio).clamp(310.0, (width - 440.0).max(310.0));
     row().key("api-workspace").w_full().grow(1.0).min_h(0.0).min_w(0.0).gap(0.0)

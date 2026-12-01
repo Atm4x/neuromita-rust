@@ -104,6 +104,8 @@ pub const SETTINGS_HERO_ICON: &str = "#FF6DB7";
 
 pub const SETTINGS_VOICE_TAB_SURFACE: &str = "#171827";
 pub const SETTINGS_VOICE_TAB_OUTLINE: &str = "#55506560";
+pub const SETTINGS_SPIN_VALUE: &str = "#0E101F";
+pub const SETTINGS_SPIN_ARROWS: &str = "#090A16";
 pub const SETTINGS_ASR_ROW: &str = "#141628EB";
 pub const SETTINGS_ASR_ROW_BORDER: &str = "#FFFFFF12";
 pub const SETTINGS_ASR_DANGER: &str = "#D64545";

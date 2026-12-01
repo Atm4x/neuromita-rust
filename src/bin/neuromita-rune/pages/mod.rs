@@ -1,6 +1,7 @@
 use super::strings;
 pub mod about;
 mod api;
+mod api_pipeline;
 mod asr;
 pub mod home;
 pub mod hub;

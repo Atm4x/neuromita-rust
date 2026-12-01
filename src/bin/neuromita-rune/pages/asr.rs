@@ -298,7 +298,7 @@ fn toolbar(s: &State, v: &AppSettings, available: bool, wide: bool, layer: &mut 
         );
     }
     let model = row()
-        .grow(3.0)
+        .grow(6.7)
         .min_w(0.0)
         .items_end()
         .gap(7.0)
@@ -349,7 +349,7 @@ fn toolbar(s: &State, v: &AppSettings, available: bool, wide: bool, layer: &mut 
     }
     let device_title = s.t(tr::ref_asr_input_device());
     let device = row()
-        .grow(4.0)
+        .grow(3.3)
         .min_w(0.0)
         .items_end()
         .gap(7.0)
@@ -409,7 +409,8 @@ fn toolbar(s: &State, v: &AppSettings, available: bool, wide: bool, layer: &mut 
             layer,
         ),
     )
-    .grow(2.0);
+    ;
+    let backend = if wide { backend.w(78.0).shrink() } else { backend.w_full() };
     card.child(divider()).child(if wide {
         row()
             .gap(14.0)

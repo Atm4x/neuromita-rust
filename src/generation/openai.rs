@@ -938,6 +938,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn edited_pipeline_reopens_and_changes_encoded_messages() {
+        use crate::generation::{JsonPresetRepository, ApplicationPresetCredentials, PresetCatalog, PresetCredentials, PresetConnectionEdit, PresetGenerationEdit, PresetProtocol, PresetDefinition, PresetRecord, SecretKey, MessageTransformKind};
+        use std::{collections::BTreeMap, sync::Arc};
+        let root = std::env::temp_dir().join(format!("preset-pipeline-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let repository = Arc::new(JsonPresetRepository::new(root.join("presets.json")));
+        let credentials = Arc::new(ApplicationPresetCredentials::new(root.join("keys.json")));
+        let credential = credentials.store(&SecretKey::new("fixture-secret")).unwrap();
+        let catalog = PresetCatalog::open(BTreeMap::new(), repository.clone(), credentials.clone()).unwrap();
+        let def = OpenAiPresetDefinition {
+            protocol: OpenAiProtocol::Ollama,
+            endpoint: "http://127.0.0.1:11434/v1/chat/completions".into(),
+            model: "test".into(), credential: Some(credential.clone()), temperature: 0.7,
+            max_output_tokens: 3000, timeout_ms: 1000, options: OpenAiProtocol::Ollama.options(), transforms: Vec::new(),
+        };
+        let id = catalog.create(PresetRecord { name: "local".into(), definition: PresetDefinition::OpenAi(def.clone()) }).unwrap();
+        let revision = catalog.observe().borrow().revision;
+        let pipeline = vec![MessageTransform::SystemToUserPrefix { tag: "CUSTOM".into() }, MessageTransformKind::EnsureAlternatingRoles.instantiate()];
+        let edit = || PresetConnectionEdit { key: None, name: "local".into(), connection: Some(PresetGenerationEdit {
+            protocol: PresetProtocol::OpenAi(def.protocol), transforms: Some(pipeline.clone()), advanced: None,
+            send_temperature: def.options.send_temperature, send_max_output_tokens: def.options.send_max_output_tokens,
+            stream: def.options.stream, max_retries: def.options.max_retries, endpoint: def.endpoint.clone(), model: def.model.clone(),
+            credential: def.credential.clone(), temperature: def.temperature, max_output_tokens: def.max_output_tokens, timeout_ms: def.timeout_ms,
+        }) };
+        assert!(catalog.update_connection_checked(id, Some(revision+1), edit()).is_err());
+        catalog.update_connection_checked(id, Some(revision), edit()).unwrap();
+        drop(catalog);
+        let reopened = PresetCatalog::open(BTreeMap::new(), repository, credentials).unwrap();
+        let preset = reopened.get(id).unwrap().unwrap();
+        let ProviderTemplate::OpenAi(template) = preset.template() else { panic!("wrong transport") };
+        assert_eq!(template.definition.transforms, pipeline);
+        assert_eq!(template.definition.credential.as_ref(), Some(&credential));
+        assert_eq!(template.key.as_deref(), Some("fixture-secret"));
+        assert!(!std::fs::read_to_string(root.join("presets.json")).unwrap().contains("fixture-secret"));
+        let prompt = [(PromptRole::System,"instruction"),(PromptRole::User,"hello"),(PromptRole::User,"world")].into_iter().map(|(role,text)| PromptMessage { role,text:text.into() }).collect();
+        let (_,body) = encode(prompt,vec![None;3],&template.definition,&super::super::ToolSettings::default(),&[]);
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(),1);
+        assert_eq!(messages[0]["role"],"user");
+        assert_eq!(messages[0]["content"],"CUSTOM instruction\n\nhello\n\nworld");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn openai_preserves_system_segment_order_before_user_messages() {
         let def = OpenAiPresetDefinition {
             protocol: OpenAiProtocol::Compatible,

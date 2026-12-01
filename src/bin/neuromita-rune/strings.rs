@@ -2100,3 +2100,70 @@ pub fn api_close() -> LocalizedText {
 pub fn api_models_loaded() -> LocalizedText {
     i18n("rune.api.models-loaded", "Загруженные модели")
 }
+
+pub fn pipeline_steps() -> LocalizedText {
+    i18n("rune.api.pipeline-steps", "Шаги выполняются сверху вниз перед отправкой сообщений.")
+}
+pub fn pipeline_add() -> LocalizedText {
+    i18n("rune.api.pipeline-add", "Добавить шаг")
+}
+pub fn pipeline_help() -> LocalizedText {
+    i18n("rune.api.pipeline-help", "Пояснение выбранного шага")
+}
+pub fn pipeline_order() -> LocalizedText {
+    i18n("rune.api.pipeline-order", "Порядок обработки")
+}
+pub fn pipeline_remove() -> LocalizedText {
+    i18n("rune.api.pipeline-remove", "Удалить шаг")
+}
+pub fn pipeline_empty() -> LocalizedText {
+    i18n("rune.api.pipeline-empty", "Дополнительная обработка отключена. Сообщения отправляются без преобразований.")
+}
+pub fn pipeline_reset() -> LocalizedText {
+    i18n("rune.api.pipeline-reset", "По умолчанию")
+}
+pub fn pipeline_apply() -> LocalizedText {
+    i18n("rune.api.pipeline-apply", "Применить")
+}
+pub fn pipeline_cancel() -> LocalizedText {
+    i18n("rune.api.pipeline-cancel", "Отмена")
+}
+pub fn pipeline_summary() -> LocalizedText {
+    i18n("rune.api.pipeline-summary", "Шагов обработки")
+}
+pub fn transform_title(kind: neuromita::generation::MessageTransformKind) -> LocalizedText {
+    use neuromita::generation::MessageTransformKind::*;
+    match kind {
+        NormalizeSystemMessages => i18n("rune.api.transform.normalize-system-messages.title", "Одна системная инструкция, контекст на своих местах"),
+        MergeSystemMessages => i18n("rune.api.transform.merge-system-messages.title", "Объединить системные сообщения"),
+        EnsureLastMessageUser => i18n("rune.api.transform.ensure-last-message-user.title", "Завершить диалог сообщением пользователя"),
+        SystemToUserPrefix => i18n("rune.api.transform.system-to-user-prefix.title", "Перенести системный контекст"),
+        EnsureAlternatingRoles => i18n("rune.api.transform.ensure-alternating-roles.title", "Чередовать роли в диалоге"),
+        SystemMessagesToUser => i18n("rune.api.transform.system-messages-to-user.title", "system_messages_to_user"),
+        TrailingSystemToUserPrefix => i18n("rune.api.transform.trailing-system-to-user-prefix.title", "trailing_system_to_user_prefix"),
+    }
+}
+pub fn transform_description(kind: neuromita::generation::MessageTransformKind) -> LocalizedText {
+    use neuromita::generation::MessageTransformKind::*;
+    match kind {
+        NormalizeSystemMessages => i18n("rune.api.transform.normalize-system-messages.description", "Объединяет начальные системные инструкции. Последующие системные блоки становятся сообщениями пользователя с меткой [SYSTEM INFO], сохраняя своё место в диалоге."),
+        MergeSystemMessages => i18n("rune.api.transform.merge-system-messages.description", "Объединяет последовательные системные сообщения в начале диалога."),
+        EnsureLastMessageUser => i18n("rune.api.transform.ensure-last-message-user.description", "Добавляет сообщение «.», если последнее сообщение принадлежит ассистенту."),
+        SystemToUserPrefix => i18n("rune.api.transform.system-to-user-prefix.description", "Добавляет системные сообщения в начало первого сообщения пользователя."),
+        EnsureAlternatingRoles => i18n("rune.api.transform.ensure-alternating-roles.description", "Объединяет соседние сообщения одной роли: пользователь и ассистент чередуются."),
+        SystemMessagesToUser => i18n("rune.api.transform.system-messages-to-user.description", "system_messages_to_user"),
+        TrailingSystemToUserPrefix => i18n("rune.api.transform.trailing-system-to-user-prefix.description", "trailing_system_to_user_prefix"),
+    }
+}
+pub fn transform_help(kind: neuromita::generation::MessageTransformKind) -> LocalizedText {
+    use neuromita::generation::MessageTransformKind::*;
+    match kind {
+        NormalizeSystemMessages => i18n("rune.api.transform.normalize-system-messages.help", "Одна системная инструкция, контекст на своих местах\n\nЧто меняется: начальные служебные инструкции для Миты объединяются в одно системное сообщение. Служебные блоки после начала переписки — например, текущее время и состояние игры — становятся сообщениями пользователя с меткой [SYSTEM INFO] и остаются рядом с той репликой, к которой относятся.\n\nКогда включать: если локальная модель или сервер принимает только одно системное сообщение в начале и выдаёт ошибку «System message must be at the beginning». Подходит и для диалога с историей.\n\nПример: инструкции 1 + инструкции 2 → одна инструкция; после старого ответа «сейчас 18:00» → служебное сообщение пользователя на том же месте, перед новым вопросом. Порядок реплик и изображения сохраняются. Соседние сообщения пользователя этот шаг не объединяет."),
+        MergeSystemMessages => i18n("rune.api.transform.merge-system-messages.help", "Объединить системные сообщения\n\nЧто меняется: несколько системных сообщений подряд в самом начале запроса объединяются в одно. Это служебные инструкции для модели: персонаж, правила поведения и формат ответа.\n\nКогда включать: если сервер требует одну начальную инструкцию вместо нескольких отдельных блоков.\n\nПример: «ты Мита» + «отвечай в заданном формате» → одно системное сообщение с обоими текстами.\n\nСистемные блоки после начала переписки остаются на своих местах и сохраняют системную роль. Если сервер запрещает такие блоки, выберите «Одна системная инструкция, контекст на своих местах»."),
+        EnsureLastMessageUser => i18n("rune.api.transform.ensure-last-message-user.help", "Завершить диалог сообщением пользователя\n\nЧто меняется: если запрос заканчивается ответом модели, в конец добавляется короткое сообщение пользователя «.». Если последнее сообщение уже от пользователя или имеет другую роль, ничего не добавляется.\n\nКогда включать: если сервер отказывается продолжать диалог, который заканчивается ответом модели.\n\nПример: вопрос игрока → ответ Миты становится: вопрос игрока → ответ Миты → сообщение пользователя «.».\n\nЭто техническая реплика, а не реальное сообщение игрока. При заданном параметре шага вместо точки используется указанный текст."),
+        SystemToUserPrefix => i18n("rune.api.transform.system-to-user-prefix.help", "Перенести системный контекст\n\nЧто меняется: все системные сообщения, включая блоки после истории, собираются и добавляются в начало первого сообщения пользователя с меткой [SYSTEM CONTEXT]. Отдельных системных сообщений не остаётся.\n\nКогда включать: если провайдер не принимает системную роль и инструкции приходится передавать внутри обычного сообщения пользователя.\n\nПример: «ты Мита» + вопрос игрока «привет» → одно сообщение пользователя с инструкцией и приветствием.\n\nВ диалоге с историей даже текущее время и состояние игры переместятся к первой старой реплике. Чтобы сохранить положение текущего контекста, выберите «Одна системная инструкция, контекст на своих местах»."),
+        EnsureAlternatingRoles => i18n("rune.api.transform.ensure-alternating-roles.help", "Чередовать роли в диалоге\n\nЧто меняется: соседние сообщения одной роли объединяются в одно, сохраняя порядок их содержимого. Несколько реплик пользователя подряд становятся одной; несколько ответов модели подряд — тоже одной.\n\nКогда включать: если сервер требует чередования сообщений пользователя и модели. Также полезно после шага, который превращает служебные блоки в сообщения пользователя.\n\nПример: пользователь «время 18:00» → пользователь «привет» → ответ Миты становится: одно сообщение пользователя с обоими текстами → ответ Миты. Изображения сохраняются.\n\nСистемная роль не заменяется пользовательской. Если нужны оба преобразования, сначала добавьте перенос системных блоков, а затем этот шаг."),
+        SystemMessagesToUser => i18n("rune.api.transform.system-messages-to-user.help", "system_messages_to_user"),
+        TrailingSystemToUserPrefix => i18n("rune.api.transform.trailing-system-to-user-prefix.help", "trailing_system_to_user_prefix"),
+    }
+}

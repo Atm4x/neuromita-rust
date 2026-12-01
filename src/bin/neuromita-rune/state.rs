@@ -769,6 +769,30 @@ mod api_acceptance {
     }
 
     #[test]
+    fn asr_toolbar_uses_space_for_model_and_centers_icon_buttons() {
+        let mut state = State::fixture();
+        state.hub = super::super::hub_fixture::fixture();
+        state.settings = Some(super::super::settings_state::fixture());
+        state.asr_ui.observe(&state.settings.as_ref().unwrap().values.speech.asr);
+        state.navigate(Page::Settings);
+        state.select_settings_tab(super::super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Asr));
+        let mut rt = Runtime::new(state, super::super::view, (1440.0,900.0), Env::new(true,1.0));
+        rt.add_font(include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
+        rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+        let rect = |key| rt.presented(key).unwrap_or_else(|| panic!("missing {key}")).0;
+        let model = rect("settings-asr-model-value-trigger");
+        let device = rect("settings-asr-device-value");
+        let backend = rect("settings-asr-backend-value");
+        assert!(model[2] >= 220.0, "{model:?}");
+        assert!(device[2] < 360.0 && device[2] > 200.0, "{device:?}");
+        assert!(backend[2] >= 68.0 && backend[2] <= 85.0, "{backend:?}");
+        let button = rect("settings-asr-refresh-models");
+        let glyph = rect("settings-asr-refresh-models-glyph");
+        assert!(((button[0]+button[2]/2.0)-(glyph[0]+glyph[2]/2.0)).abs() <= 1.0, "{button:?} vs {glyph:?}");
+        assert!(((button[1]+button[3]/2.0)-(glyph[1]+glyph[3]/2.0)).abs() <= 1.0, "{button:?} vs {glyph:?}");
+    }
+
+    #[test]
     fn click_check_and_save_reopens_persisted_draft() {
         use super::super::api_state::Field;
         let profile = Profile(std::env::temp_dir().join(format!("rune-api-acceptance-{}",uuid::Uuid::new_v4())));
@@ -811,6 +835,25 @@ mod api_acceptance {
         tap(&mut rt,"api-models-use");
         assert_eq!(rt.state.api_ui.field(Field::Model).text,"fixture-model");
         assert!(rt.state.api_ui.dirty());
+        tap(&mut rt,"settings-section-api-advanced");
+        rt.update_if(|_,tx| { tx.scroll_into_view("api-pipeline"); true });
+        rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+        tap(&mut rt,"api-pipeline");
+        assert!(rt.state.api_ui.pipeline_dialog.is_some());
+        tap(&mut rt,"api-transform-add");
+        tap(&mut rt,"api-transform-add");
+        tap(&mut rt,"api-transform-up");
+        tap(&mut rt,"api-transform-cancel");
+        assert!(rt.state.api_ui.transforms.is_empty());
+        tap(&mut rt,"api-pipeline");
+        tap(&mut rt,"api-transform-add");
+        tap(&mut rt,"api-transform-choice-value");
+        tap(&mut rt,"api-transform-choice-ensure_alternating_roles");
+        tap(&mut rt,"api-transform-add");
+        tap(&mut rt,"api-transform-up");
+        tap(&mut rt,"api-transform-apply");
+        use neuromita::generation::MessageTransformKind;
+        assert_eq!(rt.state.api_ui.transforms.iter().map(|t|t.kind()).collect::<Vec<_>>(),[MessageTransformKind::EnsureAlternatingRoles,MessageTransformKind::NormalizeSystemMessages]);
         tap(&mut rt,"api-save");
         assert!(rt.state.api_ui.busy(), "save click did not dispatch");
         wait_for(&mut rt,&rx,|s| !s.api_ui.busy());
@@ -823,5 +866,6 @@ mod api_acceptance {
         assert_eq!(record.model,"fixture-model");
         assert_eq!(record.template_id,"ollama");
         assert_eq!(record.endpoint,format!("http://{address}/v1/chat/completions"));
+        assert_eq!(record.transforms.iter().map(|t|t.kind()).collect::<Vec<_>>(),[MessageTransformKind::EnsureAlternatingRoles,MessageTransformKind::NormalizeSystemMessages]);
     }
 }
