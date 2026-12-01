@@ -610,7 +610,10 @@ async fn local_skills_are_loaded_from_the_admitted_prompt_set_only() {
         RequestState::Finished(RequestOutcome::Success(_))
     ));
 
-    SettingsApi::edit::<ToolSettings>(|settings| settings.enabled = true).unwrap();
+    SettingsApi::edit::<ToolSettings>(|settings| {
+        settings.enabled = true;
+        settings.skills_enabled = true;
+    }).unwrap();
     let request = conversation
         .reply(CharacterId::Crazy, "Help with music and clothes".into())
         .unwrap();
@@ -711,7 +714,7 @@ async fn local_skills_are_loaded_from_the_admitted_prompt_set_only() {
 async fn game_snapshot_skills_follow_the_versioned_scene_contract() {
     use neuromita::{
         game_context::GameRuntimeContext,
-        generation::ToolSettings,
+        generation::{SkillLoadingMode, ToolSettings},
         settings::SettingsApi,
     };
 
@@ -771,7 +774,10 @@ async fn game_snapshot_skills_follow_the_versioned_scene_contract() {
     wire.respond.send(Reply::Text("I can play music.")).unwrap();
     assert!(matches!(finished(&fallback).await.state, RequestState::Finished(RequestOutcome::Success(_))));
 
-    SettingsApi::edit::<ToolSettings>(|settings| settings.enabled = true).unwrap();
+    SettingsApi::edit::<ToolSettings>(|settings| {
+        settings.enabled = true;
+        settings.skills_enabled = true;
+    }).unwrap();
     let on_demand = request(Arc::clone(&runtime));
     let wire = server.next().await;
     let body = wire.body.to_string();
@@ -785,6 +791,16 @@ async fn game_snapshot_skills_follow_the_versioned_scene_contract() {
     assert!(followup.body.to_string().contains("Real music payload"));
     followup.respond.send(Reply::Text("I can play music.")).unwrap();
     assert!(matches!(finished(&on_demand).await.state, RequestState::Finished(RequestOutcome::Success(_))));
+
+    SettingsApi::edit::<ToolSettings>(|settings| settings.skill_loading = SkillLoadingMode::Eager).unwrap();
+    let eager = request(Arc::clone(&runtime));
+    let wire = server.next().await;
+    let body = wire.body.to_string();
+    assert_eq!(body.matches("Real music payload").count(), 1);
+    assert!(!body.contains("Restricted television payload"));
+    assert!(!body.contains("load_skill"));
+    wire.respond.send(Reply::Text("I can play music.")).unwrap();
+    assert!(matches!(finished(&eager).await.state, RequestState::Finished(RequestOutcome::Success(_))));
 
     let mut legacy = runtime.as_ref().clone();
     legacy.prompt_contract_version = None;

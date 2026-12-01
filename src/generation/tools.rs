@@ -11,12 +11,22 @@ use crate::{
 
 use super::GenerationError;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillLoadingMode {
+    #[default]
+    OnDemand,
+    Eager,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ToolSettings {
     pub enabled: bool,
     pub calculator: bool,
     pub memory_search: bool,
+    pub skill_loading: SkillLoadingMode,
+    pub skills_enabled: bool,
     pub max_depth: u8,
     pub web: super::web_tools::WebToolSettings,
 }
@@ -27,6 +37,8 @@ impl Default for ToolSettings {
             enabled: false,
             calculator: false,
             memory_search: true,
+            skill_loading: SkillLoadingMode::OnDemand,
+            skills_enabled: false,
             max_depth: 2,
             web: super::web_tools::WebToolSettings::default(),
         }
@@ -103,8 +115,12 @@ impl<'a> RequestTools<'a> {
     }
 
     fn skills(self) -> Option<&'a SkillCatalog> {
-        self.catalog
-            .filter(|_| self.settings.enabled && self.settings.max_depth > 0)
+        self.catalog.filter(|_| {
+            self.settings.enabled
+                && self.settings.skills_enabled
+                && self.settings.max_depth > 0
+                && self.settings.skill_loading == SkillLoadingMode::OnDemand
+        })
     }
 
     pub(crate) fn supports(self, name: &str) -> bool {
@@ -185,7 +201,44 @@ pub(crate) fn native_definitions(tools: RequestTools<'_>) -> Vec<Value> {
     }).collect()
 }
 
-fn scene_mechanics(tools: RequestTools<'_>) -> Option<String> {
+fn eager_skills(tools: RequestTools<'_>) -> BTreeSet<&str> {
+    let Some(catalog) = tools.catalog.filter(|_| {
+        tools.settings.enabled
+            && tools.settings.skills_enabled
+            && tools.settings.skill_loading == SkillLoadingMode::Eager
+    }) else {
+        return BTreeSet::new();
+    };
+    let mut budget = 12000;
+    let mut included = BTreeSet::new();
+    for id in catalog.ids() {
+        if let Some(runtime) = tools
+            .runtime
+            .filter(|r| r.prompt_contract_version.unwrap_or(0) >= 2)
+        {
+            let mut matching = runtime
+                .scene_mechanics
+                .iter()
+                .filter(|entry| entry.skill == id)
+                .peekable();
+            if matching.peek().is_some()
+                && !matching
+                    .any(|entry| entry.state == crate::game_context::SceneMechanicState::Available)
+            {
+                continue;
+            }
+        }
+        let body = catalog.body(id).expect("catalog id");
+        let length = body.len() + id.len() + 16;
+        if length <= budget {
+            budget -= length;
+            included.insert(id);
+        }
+    }
+    included
+}
+
+fn scene_mechanics(tools: RequestTools<'_>, eager: &BTreeSet<&str>) -> Option<String> {
     use crate::game_context::SceneMechanicState;
     use std::{collections::BTreeSet, fmt::Write};
 
@@ -208,7 +261,11 @@ fn scene_mechanics(tools: RequestTools<'_>) -> Option<String> {
                 "load the matching skill before emitting an intent"
             }
             (SceneMechanicState::Available, Some(body)) => {
-                if inlined.contains(entry.skill.as_str()) {
+                if eager.contains(entry.skill.as_str()) {
+                    "use the instructions already supplied in the prompt"
+                } else if !eager.is_empty() {
+                    "instructions unavailable within the prompt budget"
+                } else if inlined.contains(entry.skill.as_str()) {
                     "use the matching instructions below"
                 } else if body.len() <= budget {
                     budget -= body.len();
@@ -231,14 +288,18 @@ fn scene_mechanics(tools: RequestTools<'_>) -> Option<String> {
 }
 
 pub(crate) fn advertisement(tools: RequestTools<'_>) -> Option<String> {
+    use std::fmt::Write;
+
     let available = tools.available_names();
-    let scene = scene_mechanics(tools);
-    if available.is_empty() {
-        return scene;
-    }
-    let mut instructions = String::from(
-        "Optional read-only tools. Call one at a time using top-level tool_call and a nonempty segments array; do not include memory/state/reminder/game effects in an intermediate tool response. Tool output will be supplied in the next turn. Available: ",
-    );
+    let eager = eager_skills(tools);
+    let scene = scene_mechanics(tools, &eager);
+    let mut instructions = if available.is_empty() {
+        String::new()
+    } else {
+        String::from(
+            "Optional read-only tools. Call one at a time using top-level tool_call and a nonempty segments array; do not include memory/state/reminder/game effects in an intermediate tool response. Tool output will be supplied in the next turn. Available: ",
+        )
+    };
     for name in available {
         match name {
             "calculator" => {
@@ -261,11 +322,23 @@ pub(crate) fn advertisement(tools: RequestTools<'_>) -> Option<String> {
         instructions.push_str("\n\n");
         instructions.push_str(skills.summary());
     }
+    if !eager.is_empty() {
+        instructions.push_str("\n\n[LOADED SKILLS]\n");
+        let catalog = tools.catalog.expect("eager catalog");
+        for id in eager {
+            let _ = writeln!(
+                instructions,
+                "[skill: {id}]\n{}",
+                catalog.body(id).expect("catalog id")
+            );
+        }
+        instructions.push_str("[/LOADED SKILLS]");
+    }
     if let Some(scene) = scene {
         instructions.push_str("\n\n");
         instructions.push_str(&scene);
     }
-    Some(instructions)
+    (!instructions.is_empty()).then_some(instructions)
 }
 
 pub(crate) async fn execute(

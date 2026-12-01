@@ -29,6 +29,34 @@ pub fn game(s:&State,v:&AppSettings)->El{
 fn tools(s:&State,v:&AppSettings)->El{
     let p=&v.tools;let mut body=col().gap(8.0);
     for (i,key,ru,en,on,available) in [(0,"models-tools-enable","Вызов инструментов","Tool calls",p.enabled,true),(1,"models-calculator","Калькулятор","Calculator",p.calculator,p.enabled),(2,"models-memory-search","Поиск воспоминаний","Memory search",p.memory_search,p.enabled),(3,"models-web-search","Поиск в интернете","Web search",p.web.search_enabled,p.enabled&&p.web.search_endpoint.is_some()),(4,"models-web-reader","Чтение страниц","Web reader",p.web.reader_enabled,p.enabled&&!p.web.reader_allowed_hosts.is_empty())]{let mut next=p.clone();match i{0=>next.enabled=!on,1=>next.calculator=!on,2=>next.memory_search=!on,3=>next.web.search_enabled=!on,_=>next.web.reader_enabled=!on};next.web.enabled=next.web.search_enabled||next.web.reader_enabled;body=body.child(toggle(s,key,local(s,ru,en),on,available,Section::Tools(next)));}
+    let mut skills = p.clone();
+    skills.skills_enabled = !p.skills_enabled;
+    body = body.child(toggle(
+        s,
+        "models-skills-enabled",
+        local(s, "Навыки", "Skills"),
+        p.skills_enabled,
+        p.enabled,
+        Section::Tools(skills),
+    ));
+    if p.skills_enabled {
+        use neuromita::generation::SkillLoadingMode::{Eager, OnDemand};
+        body = body.child(row().gap(6.0).children(
+            [(OnDemand, "По требованию", "On demand"), (Eager, "Сразу в контексте", "Eager")]
+                .into_iter()
+                .map(|(mode, ru, en)| {
+                    let mut next = p.clone();
+                    next.skill_loading = mode;
+                    sk::button_enabled(
+                        &format!("models-skill-mode-{en}"),
+                        local(s, ru, en),
+                        None,
+                        mode == p.skill_loading,
+                        p.enabled && s.standard_editable(),
+                    ).on_press(move |s: &mut State| s.save_standard(Section::Tools(next.clone())))
+                }),
+        ));
+    }
     body.child(number(s,Number::ToolDepth,local(s,"Макс. глубина цепочки тулов","Maximum tool chain depth"),p.enabled)).child(sk::value_row(local(s,"Напоминания","Reminders"),local(s,if v.reminders.enabled{"Включено"}else{"Выключено"},if v.reminders.enabled{"Enabled"}else{"Disabled"}))).child(note(s,"Поиск и чтение требуют настроенного HTTPS endpoint и списка разрешённых хостов.","Search and reading require a configured HTTPS endpoint and explicit host allowlist."))
 }
 fn roleplay(s: &State, selected: neuromita::settings::RoleplayMode) -> El {
