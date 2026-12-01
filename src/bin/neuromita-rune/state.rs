@@ -140,6 +140,9 @@ pub enum UiUpdate {
     PresetChecked(u64, Result<Vec<neuromita::generation::preset_probe::ProbeModel>, String>),
     CharacterProfileError(neuromita::character::CharacterId, String),
     CharacterDebug(neuromita::character::CharacterId, Vec<neuromita::presentation::CharacterDebugField>, Option<String>),
+    CharacterMemory(uuid::Uuid, neuromita::character::CharacterId, Result<crate::desktop_common::runtime::CharacterMemoryOutcome,String>),
+    MemoryRecall(uuid::Uuid, Result<Option<String>,String>),
+    CharacterHistoryAction(u64, neuromita::character::CharacterId, Result<crate::desktop_common::runtime::CharacterHistoryOutcome,String>),
     CharacterHistory(u64, neuromita::character::CharacterId, Result<Box<neuromita::presentation::ConversationHistoryPage>,String>),
     Language(Language),
     Releases(Arc<ReleasesSnapshot>),
@@ -182,6 +185,9 @@ impl UiUpdate {
             Update::PresetChecked(ticket, result) => Self::PresetChecked(ticket, result),
             Update::CharacterProfileError(character,error) => Self::CharacterProfileError(character,error),
             Update::CharacterDebug { character,fields,error } => Self::CharacterDebug(character,fields,error),
+            Update::CharacterMemory(ticket,character,result) => Self::CharacterMemory(ticket,character,result),
+            Update::MemoryRecallResult(ticket,result) => Self::MemoryRecall(ticket,result),
+            Update::CharacterHistoryAction(ticket,character,result) => Self::CharacterHistoryAction(ticket,character,result),
             Update::CharacterHistory(ticket,character,result) => Self::CharacterHistory(ticket,character,result),
             Update::InterfaceLanguage(v) => Self::Language(v),
             Update::InterfaceLanguageError(e) => Self::LanguageError(e),
@@ -573,6 +579,9 @@ impl State {
             UiUpdate::PresetChecked(ticket, result) => self.api_ui.finish_check(ticket, result),
             UiUpdate::CharacterProfileError(character,error)=>self.characters_ui.failed(character,error),
             UiUpdate::CharacterDebug(character,fields,error)=>return self.characters_ui.debug_result(character,fields,error),
+            UiUpdate::CharacterMemory(ticket,character,result)=>return self.character_memory_result(ticket,character,result),
+            UiUpdate::MemoryRecall(ticket,result)=>return self.character_memory_recall_result(ticket,result),
+            UiUpdate::CharacterHistoryAction(ticket,character,result)=>return self.character_history_action_result(ticket,character,result),
             UiUpdate::CharacterHistory(ticket,character,result)=>return self.characters_ui.history_result(ticket,character,result),
             UiUpdate::PresetEditor(ticket, result) => {
                 let next = self.api_ui.complete(ticket, result);
@@ -794,6 +803,19 @@ mod api_acceptance {
         (rt,rx)
     }
 
+    fn capture_character_dialog(rt:&mut Runtime<State>,name:&str) {
+        let Some(dir)=std::env::var_os("NEUROMITA_TEST_CAPTURE_DIR") else{return;};
+        use rune::render::{Gpu,Renderer,Offscreen,OFFSCREEN_FORMAT,write_png};
+        let gpu=Gpu::headless();let mut renderer=Renderer::new(&gpu.device,OFFSCREEN_FORMAT);
+        for (w,h) in [(1440,900),(1120,680)] {
+            rt.set_viewport((w as f32,h as f32),1.0);rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+            let target=Offscreen::new(&gpu.device,w,h);
+            renderer.render_runtime_to_offscreen(&gpu.device,&gpu.queue,&target,rt);
+            write_png(&std::path::PathBuf::from(&dir).join(format!("rune-{name}-{w}x{h}.png")),w,h,&target.read(&gpu.device)).unwrap();
+        }
+        rt.set_viewport((1440.0,900.0),1.0);rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+    }
+
     #[test]
     fn character_workspace_saves_independent_profile_and_refreshes_prompt_inventory() {
         let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
@@ -852,6 +874,82 @@ mod api_acceptance {
         let (rt,_rx)=open(&profile);
         let settings=&rt.state.settings.as_ref().unwrap().values;
         assert_eq!(settings.characters.kind,expected);assert_eq!(settings.characters.crazy,Default::default());
+    }
+
+    #[test]
+    fn character_memory_editor_commits_and_transfers_without_switching_chat() {
+        let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
+        use neuromita::{character::CharacterId,memory::MemoryState};
+        let profile=Profile(std::env::temp_dir().join(format!("rune-memory-acceptance-{}",uuid::Uuid::new_v4())));
+        std::fs::create_dir(&profile.0).unwrap();
+        let (mut rt,rx)=open(&profile);
+        wait_for(&mut rt,&rx,|s|s.selection.is_some() && s.characters_ui.ready());
+        let active=rt.state.selection.unwrap();
+        tap(&mut rt,"settings-tab-characters");tap(&mut rt,"characters-select-Kind");
+        fn scroll(rt:&mut Runtime<State>,key:&'static str){rt.update_if(|_,tx|{tx.scroll_into_view(key);true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);}
+        fn ready(rt:&mut Runtime<State>,rx:&mpsc::Receiver<Update>){
+            wait_for(rt,rx,|s|s.characters_ui.memory.as_ref().is_some_and(|d|d.pending.is_none()));
+            let d=rt.state.characters_ui.memory.as_ref().unwrap();assert!(d.error.is_none(),"{:?}",d.error);assert!(d.page.is_some());
+        }
+        scroll(&mut rt,"settings-section-characters-history");tap(&mut rt,"settings-section-characters-history");
+        scroll(&mut rt,"characters-memory-open");tap(&mut rt,"characters-memory-open");ready(&mut rt,&rx);
+        assert_eq!(rt.state.characters_ui.memory.as_ref().unwrap().page.as_ref().unwrap().snapshot().character(),CharacterId::Kind);
+        tap(&mut rt,"memory-add");tap(&mut rt,"memory-content");rt.paste("fixture memory A".to_owned());rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        tap(&mut rt,"memory-save");assert!(rt.state.characters_ui.memory.as_ref().unwrap().pending.is_some());ready(&mut rt,&rx);
+        let id=rt.state.characters_ui.memory.as_ref().unwrap().page.as_ref().unwrap().snapshot().records().iter().find(|r|r.content=="fixture memory A").unwrap().id;
+        let key=format!("memory-record-{}",id.0);
+        let current=|s:&State|s.characters_ui.memory.as_ref().unwrap().page.as_ref().unwrap().snapshot().records().iter().find(|r|r.id==id).unwrap().clone();
+        tap(&mut rt,&key);tap(&mut rt,"memory-content");rt.key(rune::KeyEvent {key:rune::Key::Command('a'),mods:rune::Mods{cmd:true,..Default::default()}});rt.paste("fixture memory B".to_owned());rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        tap(&mut rt,"memory-save");ready(&mut rt,&rx);assert_eq!(current(&rt.state).content,"fixture memory B");
+        tap(&mut rt,&key);capture_character_dialog(&mut rt,"character-memory");tap(&mut rt,"memory-protect");ready(&mut rt,&rx);assert!(current(&rt.state).protected);
+        tap(&mut rt,&key);tap(&mut rt,"memory-delete");assert!(rt.state.characters_ui.memory.as_ref().unwrap().pending.is_none());assert!(rt.find("memory-delete-confirm").is_none());
+        tap(&mut rt,"memory-protect");ready(&mut rt,&rx);assert!(!current(&rt.state).protected);
+        tap(&mut rt,&key);tap(&mut rt,"memory-forget");ready(&mut rt,&rx);assert_eq!(current(&rt.state).state,MemoryState::Forgotten);
+        tap(&mut rt,&key);tap(&mut rt,"memory-restore");ready(&mut rt,&rx);assert_eq!(current(&rt.state).state,MemoryState::Active);
+        tap(&mut rt,"memory-export");assert_eq!(rt.file_dialog().unwrap().0,rune::FileDialogKind::Save);
+        let archive=profile.0.join("memory-export.json");rt.resolve_file_dialog(Some(archive.clone())).unwrap();rt.frame(0.016);rt.settle_all();rt.frame(0.016);ready(&mut rt,&rx);
+        let json:serde_json::Value=serde_json::from_slice(&std::fs::read(&archive).unwrap()).unwrap();assert_eq!(json["source_character"],"Kind");assert_eq!(json["scope"],"retained_memory_records");
+        tap(&mut rt,&key);tap(&mut rt,"memory-delete");assert_eq!(current(&rt.state).state,MemoryState::Active);
+        tap(&mut rt,"memory-delete-confirm");ready(&mut rt,&rx);assert_eq!(current(&rt.state).state,MemoryState::Deleted);
+        tap(&mut rt,"memory-close");tap(&mut rt,"characters-select-Cappie");scroll(&mut rt,"characters-memory-open");tap(&mut rt,"characters-memory-open");ready(&mut rt,&rx);
+        assert!(!rt.state.characters_ui.memory.as_ref().unwrap().page.as_ref().unwrap().snapshot().records().iter().any(|r|r.id==id));
+        tap(&mut rt,"memory-import");assert_eq!(rt.file_dialog().unwrap().0,rune::FileDialogKind::Open);
+        rt.resolve_file_dialog(Some(archive.clone())).unwrap();rt.frame(0.016);rt.settle_all();rt.frame(0.016);ready(&mut rt,&rx);
+        assert!(!rt.state.characters_ui.memory.as_ref().unwrap().page.as_ref().unwrap().snapshot().records().iter().any(|r|r.id==id));
+        capture_character_dialog(&mut rt,"character-memory-import");
+        tap(&mut rt,"memory-import-confirm");ready(&mut rt,&rx);assert_eq!(current(&rt.state).content,"fixture memory B");assert_eq!(current(&rt.state).state,MemoryState::Active);assert_eq!(rt.state.selection,Some(active));
+        drop(rt);drop(rx);
+        let (mut rt,rx)=open(&profile);wait_for(&mut rt,&rx,|s|s.selection.is_some()&&s.characters_ui.ready());
+        tap(&mut rt,"settings-tab-characters");tap(&mut rt,"characters-select-Kind");scroll(&mut rt,"settings-section-characters-history");tap(&mut rt,"settings-section-characters-history");scroll(&mut rt,"characters-memory-open");tap(&mut rt,"characters-memory-open");ready(&mut rt,&rx);assert_eq!(current(&rt.state).state,MemoryState::Deleted);
+        tap(&mut rt,"memory-close");tap(&mut rt,"characters-select-Cappie");scroll(&mut rt,"characters-memory-open");tap(&mut rt,"characters-memory-open");ready(&mut rt,&rx);assert_eq!(current(&rt.state).state,MemoryState::Active);
+    }
+
+    #[test]
+    fn character_history_editor_exports_and_commits_scoped_changes() {
+        let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
+        use neuromita::{character::CharacterId,api::ChatApi,request::UserInput};
+        let profile=Profile(std::env::temp_dir().join(format!("rune-history-acceptance-{}",uuid::Uuid::new_v4())));
+        std::fs::create_dir(&profile.0).unwrap();
+        let (mut rt,rx)=open(&profile);wait_for(&mut rt,&rx,|s|s.selection.is_some()&&s.characters_ui.ready());
+        let active=rt.state.selection.unwrap();
+        let target=ChatApi::publish_message(CharacterId::Kind,UserInput::new("history-original".into()).unwrap()).unwrap();
+        ChatApi::publish_message(CharacterId::Crazy,UserInput::new("history-private".into()).unwrap()).unwrap();
+        tap(&mut rt,"settings-tab-characters");tap(&mut rt,"characters-select-Kind");
+        fn scroll(rt:&mut Runtime<State>,key:&str){let key=key.to_owned();rt.update_if(move|_,tx|{tx.scroll_into_view(&key);true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);}
+        fn ready(rt:&mut Runtime<State>,rx:&mpsc::Receiver<Update>){wait_for(rt,rx,|s|s.characters_ui.history.as_ref().is_some_and(|h|h.pending.is_none()));let h=rt.state.characters_ui.history.as_ref().unwrap();assert!(h.error.is_none(),"{:?}",h.error);}
+        scroll(&mut rt,"settings-section-characters-history");tap(&mut rt,"settings-section-characters-history");scroll(&mut rt,"characters-history-open");tap(&mut rt,"characters-history-open");ready(&mut rt,&rx);
+        let key=format!("characters-history-message-{}",target.0);
+        let page=|s:&State|s.characters_ui.history.as_ref().unwrap().page.as_ref().unwrap().messages.iter().map(|m|m.content.clone()).collect::<Vec<_>>();
+        assert_eq!(page(&rt.state),["history-original"]);
+        tap(&mut rt,&key);scroll(&mut rt,"history-edit-content");tap(&mut rt,"history-edit-content");rt.key(rune::KeyEvent{key:rune::Key::Command('a'),mods:rune::Mods{cmd:true,..Default::default()}});rt.paste("history-revised".to_owned());rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        scroll(&mut rt,"history-edit-save");tap(&mut rt,"history-edit-save");ready(&mut rt,&rx);assert_eq!(page(&rt.state),["history-original"]);
+        scroll(&mut rt,"history-cancel");tap(&mut rt,"history-cancel");assert_eq!(page(&rt.state),["history-original"]);
+        scroll(&mut rt,"history-edit-save");tap(&mut rt,"history-edit-save");ready(&mut rt,&rx);scroll(&mut rt,"history-confirm");tap(&mut rt,"history-confirm");ready(&mut rt,&rx);assert_eq!(page(&rt.state),["history-revised"]);
+        tap(&mut rt,&key);capture_character_dialog(&mut rt,"character-history");
+        scroll(&mut rt,"history-export");tap(&mut rt,"history-export");let file=profile.0.join("history-text.json");rt.resolve_file_dialog(Some(file.clone())).unwrap();rt.frame(0.016);rt.settle_all();rt.frame(0.016);ready(&mut rt,&rx);
+        let json:serde_json::Value=serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();assert_eq!(json["messages"].as_array().unwrap().len(),1);assert_eq!(json["messages"][0]["content"],"history-revised");
+        scroll(&mut rt,"history-hide");tap(&mut rt,"history-hide");ready(&mut rt,&rx);scroll(&mut rt,"history-confirm");tap(&mut rt,"history-confirm");ready(&mut rt,&rx);assert!(page(&rt.state).is_empty());
+        assert_eq!(rt.state.selection,Some(active));scroll(&mut rt,"characters-history-close");tap(&mut rt,"characters-history-close");tap(&mut rt,"characters-select-Crazy");scroll(&mut rt,"characters-history-open");tap(&mut rt,"characters-history-open");ready(&mut rt,&rx);assert_eq!(page(&rt.state),["history-private"]);
     }
 
     #[test]

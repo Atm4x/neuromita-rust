@@ -7,6 +7,8 @@ mod asr_state;
 mod assets;
 mod components;
 mod characters_state;
+mod character_memory;
+mod character_history_actions;
 mod hub_fixture;
 mod hub_state;
 mod options;

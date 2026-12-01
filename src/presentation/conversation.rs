@@ -32,6 +32,10 @@ pub enum ConversationError {
     Timeline(#[from] crate::timeline::domain::TimelineError),
     #[error("conversation changed after confirmation was prepared; review the action again")]
     StalePreview,
+    #[error("visible history export exceeds its 10000 message or 8 MiB limit")]
+    HistoryExportLimit,
+    #[error("unable to serialize visible history: {0}")]
+    HistoryExportSerialization(#[from] serde_json::Error),
     #[error("message is not visible to the selected character at this timeline position")]
     MessageNotVisible,
     #[error("only non-empty text-only visible messages can be revised")]
@@ -63,6 +67,8 @@ pub struct ConversationChangePreview {
 }
 
 impl ConversationChangePreview {
+    pub fn character(&self) -> CharacterId { self.character }
+
     pub fn timeline_fence(&self) -> TimelineFence {
         TimelineFence {
             at: self.at,
@@ -625,6 +631,42 @@ impl ConversationPresenter {
             .lock()
             .map_err(|_| ConversationError::TimelineUnavailable)?
             .observe_selection())
+    }
+
+    /// Settings mutations must be reviewed against the displayed page, not a newer head.
+    pub async fn preview_history_change(&self, character: CharacterId, fence: TimelineFence, operation: ConversationChange) -> Result<ConversationChangePreview, ConversationError> {
+        let preview = self.preview_change(character, operation).await?;
+        if preview.timeline_fence() != fence { return Err(ConversationError::StalePreview); }
+        self.require_history_fence(fence)?;
+        Ok(preview)
+    }
+
+    fn require_history_fence(&self, fence: TimelineFence) -> Result<(), ConversationError> {
+        let timeline = self.timeline.lock().map_err(|_| ConversationError::TimelineUnavailable)?;
+        if timeline.anchor() != fence.at || timeline.selection() != fence.selection { return Err(ConversationError::StalePreview); }
+        Ok(())
+    }
+
+    /// A bounded, read-only text projection, deliberately not a restorable SessionArchive.
+    pub async fn export_visible_history(&self, character: CharacterId, fence: TimelineFence) -> Result<Vec<u8>, ConversationError> {
+        self.require_history_fence(fence)?;
+        let captured = self.characters.context(character, fence.at).await?;
+        if captured.view.count() > 10_000 { return Err(ConversationError::HistoryExportLimit); }
+        let mut bytes = serde_json::to_vec(&serde_json::json!({
+            "format":"neuromita-visible-history-text", "version":1, "character":character,
+            "anchor":fence.at, "selection_generation":fence.selection.generation,
+        }))?;
+        bytes.pop(); bytes.extend_from_slice(b",\"messages\":[");
+        for (index, m) in captured.view.messages().iter().enumerate() {
+            let role = match m.role { MessageRole::User=>"user", MessageRole::Assistant=>"assistant", MessageRole::System=>"system" };
+            if m.content.len() > 8 * 1024 * 1024 { return Err(ConversationError::HistoryExportLimit); }
+            let record = serde_json::to_vec(&serde_json::json!({"event_id":m.event_id,"sequence":m.sequence,"learned_at":m.learned_at,"role":role,"speaker":m.speaker,"content":m.content}))?;
+            if bytes.len().saturating_add(record.len()).saturating_add(5)>8*1024*1024 { return Err(ConversationError::HistoryExportLimit); }
+            if index>0 {bytes.push(b',');} bytes.extend(record);
+        }
+        bytes.extend_from_slice(b"]}\n");
+        self.require_history_fence(fence)?;
+        Ok(bytes)
     }
 
     /// Settings history is independent of the selected chat character. A first

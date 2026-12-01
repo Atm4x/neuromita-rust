@@ -33,6 +33,55 @@ pub async fn edit_preset(
     Ok(PresetEditorOutcome { selected, catalog: api.presets.snapshot() })
 }
 
+pub async fn character_history_action(
+    presenter: &neuromita::presentation::ConversationPresenter,
+    character: neuromita::character::CharacterId,
+    action: super::runtime::CharacterHistoryAction,
+) -> Result<super::runtime::CharacterHistoryOutcome, String> {
+    use super::runtime::{CharacterHistoryAction as Action, CharacterHistoryOutcome as Outcome};
+    match action {
+        Action::Preview(fence, operation) => presenter.preview_history_change(character, fence, operation).await.map(|p| Outcome::Preview(Box::new(p))).map_err(|e|e.to_string()),
+        Action::Apply(plan) => {
+            if plan.character()!=character {return Err("History preview belongs to another character".into());}
+            presenter.apply_change(*plan).map_err(|e|e.to_string())?;
+            presenter.character_history_page(character,None,0).await.map(|p|Outcome::Applied(Box::new(p))).map_err(|e|format!("History change committed; refresh failed: {e}"))
+        }
+        Action::Export(fence,path) => {
+            let bytes=presenter.export_visible_history(character,fence).await.map_err(|e|e.to_string())?;
+            tokio::fs::write(path,bytes).await.map_err(|e|e.to_string())?;
+            Ok(Outcome::Exported)
+        }
+    }
+}
+
+pub async fn character_memory(
+    api: &GuiPresenter,
+    character: neuromita::character::CharacterId,
+    action: super::runtime::CharacterMemoryAction,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<super::runtime::CharacterMemoryOutcome, String> {
+    use super::runtime::{CharacterMemoryAction as Action, CharacterMemoryOutcome as Outcome};
+    use neuromita::{api::MemoryTransferApi, presentation::MemoryListPage};
+    let snapshot = match action {
+        Action::Read => api.characters.memories(character).await.map_err(|e| e.to_string())?,
+        Action::Edit(expected, command) => api.characters.edit_memories(character, *expected, vec![command]).await.map_err(|e|e.to_string())?.snapshot,
+        Action::PreviewImport(path) => {
+            use tokio::io::AsyncReadExt;
+            use neuromita::knowledge::memory_transfer::MAX_ARCHIVE_BYTES;
+            let mut bytes = Vec::new();
+            tokio::fs::File::open(path).await.map_err(|e|e.to_string())?.take((MAX_ARCHIVE_BYTES + 1) as u64).read_to_end(&mut bytes).await.map_err(|e|e.to_string())?;
+            return MemoryTransferApi::preview_import(character, &bytes).await.map(|p| Outcome::ImportPreview(Box::new(p))).map_err(|e|e.to_string());
+        }
+        Action::ApplyImport(plan) => MemoryTransferApi::apply_confirmed(character, *plan, true, stop).await.map_err(|e|e.to_string())?.snapshot,
+        Action::Export(path) => {
+            let bytes = MemoryTransferApi::export(character).await.map_err(|e|e.to_string())?;
+            tokio::fs::write(path, bytes).await.map_err(|e|e.to_string())?;
+            return Ok(Outcome::Exported);
+        }
+    };
+    MemoryListPage::from_snapshot(snapshot, Default::default()).map(|page| Outcome::Page(Box::new(page))).map_err(|e| e.to_string())
+}
+
 pub fn execute(api: &GuiPresenter, command: Command) -> Result<(), String> {
     match command {
         Command::SaveCharacterProfile(character, revision, edited) => {

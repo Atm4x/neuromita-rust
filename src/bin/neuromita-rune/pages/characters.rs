@@ -542,6 +542,7 @@ fn history(s: &State) -> El {
                         .on_press(|s: &mut State| s.character_history(0, true)),
                     ),
             )
+            .child(super::super::character_memory::entry(s))
             .child(sk::hint(s.t(strings::characters_history_pending()))),
     )
 }
@@ -550,6 +551,7 @@ fn history_dialog(s: &State, layer: &mut Vec<El>) {
         return;
     };
     let busy = history.pending.is_some();
+    let browse = !busy && history.actions.browse();
     let mut content = col().w_full().gap(10.0).padding(16.0);
     if let Some(error) = &history.error {
         content = content.child(label(error, 12.0, 400.0, DANGER).wrap());
@@ -577,6 +579,7 @@ fn history_dialog(s: &State, layer: &mut Vec<El>) {
                 MessageRole::Assistant => s.t(strings::characters_history_assistant()),
                 MessageRole::System => s.t(strings::characters_history_system()),
             };
+            let id=m.event_id;
             rows = rows.child(
                 row()
                     .key(format!("characters-history-message-{}", m.event_id.0))
@@ -586,7 +589,8 @@ fn history_dialog(s: &State, layer: &mut Vec<El>) {
                     .py(7.0)
                     .gap(10.0)
                     .items_start()
-                    .fill(c(if i % 2 == 0 {
+                    .role("button").label(&m.content).focusable(browse).disabled(!browse)
+                    .fill(c(if history.actions.selected(id) { ACCENT_SOFT } else if i % 2 == 0 {
                         SETTINGS_FIELD
                     } else {
                         SETTINGS_PANEL
@@ -601,7 +605,8 @@ fn history_dialog(s: &State, layer: &mut Vec<El>) {
                             .w(112.0)
                             .wrap(),
                     )
-                    .child(sk::ink(&m.content).grow(1.0).min_w(0.0).wrap()),
+                    .child(sk::ink(&m.content).grow(1.0).min_w(0.0).wrap())
+                    .on_press(move|s:&mut State|s.character_history_select(id)),
             );
         }
         content = content.child(
@@ -627,7 +632,7 @@ fn history_dialog(s: &State, layer: &mut Vec<El>) {
                         s.t(strings::characters_history_older()),
                         Some('\u{f053}'),
                         false,
-                        !busy && older < page.total,
+                        browse && older < page.total,
                     )
                     .on_press(move |s: &mut State| s.character_history(older, false)),
                 )
@@ -637,12 +642,13 @@ fn history_dialog(s: &State, layer: &mut Vec<El>) {
                         s.t(strings::characters_history_newer()),
                         Some('\u{f054}'),
                         false,
-                        !busy && page.offset > 0,
+                        browse && page.offset > 0,
                     )
                     .on_press(move |s: &mut State| s.character_history(newer, false)),
                 )
                 .child(spacer()),
         );
+        content=content.child(super::super::character_history_actions::view(s));
     }
     content = content.child(
         row()
@@ -653,19 +659,20 @@ fn history_dialog(s: &State, layer: &mut Vec<El>) {
                     tr(s, "settings.characters.reload", "Перезагрузить"),
                     Some('\u{f021}'),
                     false,
-                    !busy,
+                    browse,
                 )
                 .on_press(|s: &mut State| s.character_history(0, true)),
             )
             .child(spacer())
             .child(
-                sk::button(
+                sk::button_enabled(
                     "characters-history-close",
                     tr(s, "rune.api.close", "Закрыть"),
                     None,
                     false,
+                    browse,
                 )
-                .on_press(|s: &mut State| s.characters_ui.history = None),
+                .on_press(|s: &mut State| if s.characters_ui.history.as_ref().is_some_and(|h|h.pending.is_none()&&h.actions.browse()){s.characters_ui.history=None;}),
             ),
     );
     Dialog::new(
@@ -680,8 +687,9 @@ fn history_dialog(s: &State, layer: &mut Vec<El>) {
     .fit()
     .open(true)
     .close_label(tr(s, "rune.api.close", "Закрыть"))
+    .close_disabled(!browse)
     .on_close(|s: &mut State| s.characters_ui.history = None)
-    .child(content)
+    .child(col().w_full().shrink().min_h(0.0).scroll(ScrollSpec::default()).child(content))
     .build(&sk::form_kit(), layer);
 }
 fn editor(s: &State, layer: &mut Vec<El>) -> El {
@@ -889,5 +897,6 @@ pub fn view(s: &State, layer: &mut Vec<El>) -> El {
         )
         .child(editor(s, layer));
     history_dialog(s, layer);
+    super::super::character_memory::view(s, layer);
     page
 }

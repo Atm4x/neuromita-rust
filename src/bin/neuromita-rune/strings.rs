@@ -2310,7 +2310,7 @@ pub fn characters_history_note() -> LocalizedText {
 }
 
 pub fn characters_history_pending() -> LocalizedText {
-    i18n("rune.characters.history-pending", "Импорт, экспорт и операции изменения истории пока не перенесены.")
+    i18n("rune.characters.history-pending", "Импорт истории Timeline пока недоступен. Экспорт текста не является архивом для восстановления.")
 }
 
 pub fn characters_history_loading() -> LocalizedText {
@@ -2347,4 +2347,80 @@ pub fn characters_conflict() -> LocalizedText {
 
 pub fn characters_unsaved() -> LocalizedText {
     i18n("rune.characters.unsaved", "Есть несохранённые изменения")
+}
+
+pub fn memory_export() -> LocalizedText {
+    i18n("rune.memory.export", "Выгрузить память")
+}
+
+pub fn memory_import() -> LocalizedText {
+    i18n("rune.memory.import", "Загрузить память")
+}
+
+pub fn memory_note() -> LocalizedText {
+    i18n("rune.memory.note", "Просмотр и редактирование сохранённых воспоминаний персонажа.")
+}
+
+pub fn memory_select() -> LocalizedText {
+    i18n("rune.memory.select", "Выберите воспоминание или добавьте новое.")
+}
+
+pub fn memory_no_recall() -> LocalizedText {
+    i18n("rune.memory.no-recall", "Воспоминание не найдено.")
+}
+
+pub fn memory_pending() -> LocalizedText {
+    i18n("rune.memory.pending", "Выполняется операция…")
+}
+
+pub fn memory_exported() -> LocalizedText {
+    i18n("rune.memory.exported", "Архив памяти сохранён.")
+}
+
+pub fn memory_import_preview() -> LocalizedText {
+    i18n("rune.memory.import-preview", "Предварительный просмотр импорта")
+}
+
+pub fn memory_new_records() -> LocalizedText {
+    i18n("rune.memory.new-records", "Новые")
+}
+
+pub fn memory_identical_records() -> LocalizedText {
+    i18n("rune.memory.identical-records", "Совпадающие")
+}
+
+pub fn memory_import_scope() -> LocalizedText {
+    i18n("rune.memory.import-scope", "Импортируются только воспоминания. История и связи графа не переносятся.")
+}
+
+pub fn memory_refresh() -> LocalizedText {
+    i18n("rune.memory.refresh", "Обновить")
+}
+
+pub fn history_export() -> LocalizedText {
+    i18n("rune.characters.history-export", "Экспорт текста")
+}
+
+pub fn history_edit() -> LocalizedText {
+    i18n("rune.characters.history-edit", "Редактирование сообщения")
+}
+
+pub fn history_hide() -> LocalizedText {
+    i18n("rune.characters.history-hide", "Скрыть сообщение")
+}
+
+pub fn history_hide_note() -> LocalizedText {
+    i18n("rune.characters.history-hide-note", "Сообщение будет скрыто только для выбранного персонажа.")
+}
+
+pub fn history_revise_note() -> LocalizedText {
+    i18n("rune.characters.history-revise-note", "Изменение применяется только к представлению выбранного персонажа. Исходное событие сохранится.")
+}
+
+pub fn history_clear() -> LocalizedText {
+    i18n("rune.characters.history-clear", "Очистить историю")
+}
+
+pub fn history_exported() -> LocalizedText {
+    i18n("rune.characters.history-exported", "Текстовая проекция истории сохранена. Это не архив для восстановления Timeline.")
 }

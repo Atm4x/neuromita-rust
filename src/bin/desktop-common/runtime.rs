@@ -63,7 +63,35 @@ pub struct PresetEditorOutcome {
     pub catalog: neuromita::presentation::PresetsView,
 }
 
+pub enum CharacterHistoryAction {
+    Preview(neuromita::request::TimelineFence, ConversationChange),
+    Apply(Box<ConversationChangePreview>),
+    Export(neuromita::request::TimelineFence, PathBuf),
+}
+
+pub enum CharacterHistoryOutcome {
+    Preview(Box<ConversationChangePreview>),
+    Applied(Box<neuromita::presentation::ConversationHistoryPage>),
+    Exported,
+}
+
+pub enum CharacterMemoryAction {
+    Read,
+    Edit(Box<neuromita::character::CharacterMemorySnapshot>, neuromita::memory::MemoryCommand),
+    PreviewImport(PathBuf),
+    ApplyImport(Box<neuromita::knowledge::memory_transfer::MemoryImportPreview>),
+    Export(PathBuf),
+}
+
+pub enum CharacterMemoryOutcome {
+    Page(Box<neuromita::presentation::MemoryListPage>),
+    ImportPreview(Box<neuromita::knowledge::memory_transfer::MemoryImportPreview>),
+    Exported,
+}
+
 pub enum Command {
+    CharacterMemory(uuid::Uuid, CharacterId, CharacterMemoryAction),
+    CharacterHistoryAction(u64, CharacterId, CharacterHistoryAction),
     PresetEditor(u64, PresetEditorAction),
     CheckPreset(u64, PresetId, neuromita::generation::preset_probe::PresetProbe),
     CancelPresetCheck,
@@ -466,6 +494,7 @@ pub enum Update {
     },
     Releases(Arc<neuromita::presentation::ReleasesSnapshot>),
     ReleaseError(String),
+    CharacterMemory(uuid::Uuid, CharacterId, Result<CharacterMemoryOutcome, String>),
     Memory(Box<neuromita::presentation::MemoryListPage>),
     MemoryError(String),
     MemorySaved(uuid::Uuid),
@@ -512,6 +541,7 @@ pub enum Update {
     AdminError(String),
     CharacterProfileError(CharacterId, String),
     CharacterHistory(u64, CharacterId, Result<Box<neuromita::presentation::ConversationHistoryPage>, String>),
+    CharacterHistoryAction(u64, CharacterId, Result<CharacterHistoryOutcome, String>),
     Stopped,
     Connecting,
     Connected(String),
@@ -1285,6 +1315,10 @@ async fn observe(
                     refresh_views = false;
                 },
                 Some(Command::RefreshPromptCatalog) => {},
+                Some(Command::CharacterHistoryAction(ticket, character, action)) => {
+                    let result = super::administration::character_history_action(presenter, character, action).await;
+                    publish(Update::CharacterHistoryAction(ticket, character, result));
+                },
                 Some(Command::ReadCharacterHistory(ticket, character, fence, offset)) => {
                     let page = presenter.character_history_page(character, fence, offset).await.map(Box::new).map_err(|error| error.to_string());
                     publish(Update::CharacterHistory(ticket, character, page));
@@ -1310,6 +1344,10 @@ async fn observe(
                 },
                 Some(Command::RefreshReleases) => { if let Err(error) = administration.releases.refresh() { publish(Update::ReleaseError(error.to_string())); } },
                 None => return Ok(()),
+                Some(Command::CharacterMemory(ticket, character, action)) => {
+                    let result = super::administration::character_memory(administration, character, action, &stop).await;
+                    publish(Update::CharacterMemory(ticket, character, result));
+                },
                 Some(Command::MemorySelect(id)) => {
                     administration.graph.reset().await;
                     memories = MemoryWatch::start(administration, id)?;

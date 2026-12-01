@@ -4204,11 +4204,18 @@ async fn conversation_history_page_is_bounded_observer_scoped_and_rejects_stale_
         .unwrap();
     assert_eq!(tail.messages.len(), 200);
     assert_eq!(tail.messages[0].content, "history-5");
+    let fence=neuromita::request::TimelineFence {at:snapshot.at,selection:snapshot.selection};
+    let export=api.conversation.export_visible_history(CharacterId::Crazy,fence).await.unwrap();
+    let json:serde_json::Value=serde_json::from_slice(&export).unwrap();
+    assert_eq!(json["format"],"neuromita-visible-history-text");
+    assert_eq!(json["messages"].as_array().unwrap().len(),205);
+    assert!(!String::from_utf8_lossy(&export).contains("private-not-for-crazy"));
     let target = older.messages[0].event_id;
     let preview = api
         .conversation
-        .preview_change(
+        .preview_history_change(
             CharacterId::Crazy,
+            fence,
             neuromita::presentation::ConversationChange::HideMessage(target),
         )
         .await
@@ -4220,6 +4227,9 @@ async fn conversation_history_page_is_bounded_observer_scoped_and_rejects_stale_
             .await,
         Err(ConversationError::StalePreview)
     ));
+    assert!(matches!(api.conversation.export_visible_history(CharacterId::Crazy,fence).await,Err(ConversationError::StalePreview)));
+    assert!(matches!(api.conversation.preview_history_change(CharacterId::Crazy,fence,neuromita::presentation::ConversationChange::ClearMessages).await,Err(ConversationError::StalePreview)));
+    assert_eq!(api.selection.snapshot(),active);
     let current = api.conversation.snapshot(CharacterId::Crazy).await.unwrap();
     let after_hide = api
         .conversation

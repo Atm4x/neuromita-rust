@@ -22,6 +22,7 @@ pub enum Choice {
 
 pub struct HistoryDraft {
     pub page: Option<Box<ConversationHistoryPage>>,
+    pub actions: super::character_history_actions::HistoryActions,
     pub pending: Option<u64>,
     pub error: Option<String>,
 }
@@ -44,7 +45,8 @@ pub struct CharactersUi {
     pub visited: bool,
     pub debug: Option<(CharacterId, Vec<CharacterDebugField>, Option<String>)>,
     pub history: Option<HistoryDraft>,
-    history_ticket: u64,
+    pub memory: Option<super::character_memory::MemoryDialog>,
+    pub(super) history_ticket: u64,
 }
 impl Default for CharactersUi {
     fn default() -> Self {
@@ -66,6 +68,7 @@ impl Default for CharactersUi {
             visited: false,
             debug: None,
             history: None,
+            memory: None,
             history_ticket: 0,
         }
     }
@@ -208,6 +211,7 @@ impl CharactersUi {
     pub fn close_popups(&mut self) {
         self.menu = None;
         self.history = None;
+        self.memory = None;
     }
     pub fn interrupted(&mut self) {
         self.pending = None;
@@ -253,6 +257,7 @@ impl CharactersUi {
         match result {
             Ok(page) if page.character == character => {
                 history.page = Some(page);
+                history.actions.reset();
                 history.error = None;
             }
             Ok(_) => history.error = Some("History identity mismatch".into()),
@@ -345,7 +350,7 @@ impl State {
             .characters_ui
             .history
             .as_ref()
-            .is_some_and(|h| h.pending.is_some())
+            .is_some_and(|h| h.pending.is_some() || !h.actions.browse())
         {
             return;
         }
@@ -363,6 +368,7 @@ impl State {
         let character = ui.selected;
         let history = ui.history.get_or_insert(HistoryDraft {
             page: None,
+            actions: Default::default(),
             pending: None,
             error: None,
         });
