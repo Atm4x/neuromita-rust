@@ -191,7 +191,7 @@ pub enum UiUpdate {
     FileAttached(ChatOrigin, String, String),
     ConversationError(ChatOrigin, String),
     ConversationConfirmation(ChatOrigin, Option<(neuromita::presentation::ConversationChange, usize)>),
-    ConversationDiagnostics(ChatOrigin, String),
+    ConversationDiagnostics(ChatOrigin, uuid::Uuid, Option<Arc<neuromita::request::DiagnosticView>>),
     Capture(crate::desktop_common::capture::View),
     MessageImage(ChatOrigin, uuid::Uuid, Result<Vec<u8>, String>),
     ChatError(ChatOrigin, String),
@@ -261,7 +261,7 @@ impl UiUpdate {
             Update::ChatError(o, e) => Self::ChatError(o, e),
             Update::ConversationError(o, e) => Self::ConversationError(o, e),
             Update::Confirmation(o, value) => Self::ConversationConfirmation(o, value),
-            Update::Diagnostics(o, text) => Self::ConversationDiagnostics(o, text),
+            Update::DiagnosticView(o, ticket, view) => Self::ConversationDiagnostics(o, ticket, view),
             Update::GuidePersisted { request_id, change } => Self::GuideSaved(request_id, change),
             Update::GuideFailed { request_id, error }
             | Update::GuideRejected { request_id, error } => Self::GuideError(request_id, error),
@@ -498,7 +498,7 @@ impl State {
             self.sandbox_ui.messages.image = None;
             self.sandbox_ui.messages.thumbnails = Default::default();
             self.sandbox_decide_change(false);
-            self.sandbox_ui.diagnostics = None;
+            self.sandbox_ui.diagnostics = Default::default();
         }
         if self.page == Page::Settings && page != Page::Settings {
             self.close_settings_popups();
@@ -909,10 +909,9 @@ impl State {
                 if !self.accepts(o) { return false; }
                 self.sandbox_ui.observe_confirmation(o, value);
             }
-            UiUpdate::ConversationDiagnostics(o, text) => {
-                if !self.accepts(o) || !self.sandbox_ui.diagnostics_pending { return false; }
-                self.sandbox_ui.diagnostics_pending = false;
-                if self.page == Page::Sandbox { self.sandbox_ui.diagnostics = Some(text); }
+            UiUpdate::ConversationDiagnostics(o, ticket, view) => {
+                if !self.accepts(o) || self.page != Page::Sandbox { return false; }
+                return self.sandbox_ui.diagnostics.observe(ticket, view);
             }
             UiUpdate::ConversationError(o, e) => {
                 if !self.accepts(o) { return false; }
@@ -1265,6 +1264,29 @@ mod api_acceptance {
             screenshots.capture(&mut rt,"sandbox-switched-history");
         }
         assert!(rt.state.draft.text.is_empty());
+        if !group && !fail_first {
+            tap(&mut rt,"sandbox-inspector-toggle");tap(&mut rt,"sandbox-inspector-debug");tap(&mut rt,"sandbox-debug-request");
+            wait_for(&mut rt,&rx,|s|s.sandbox_ui.diagnostics.ready());
+            let trace=rt.state.sandbox_ui.diagnostics.view().expect("actual native request trace");
+            assert!(trace.complete && trace.prompt.is_some());
+            assert_eq!(trace.provider_request.as_ref().unwrap().model.text,"stream-fixture");
+            assert!(trace.provider_response.as_ref().unwrap().complete);
+            assert!(rt.find("sandbox-diagnostics-dialog").is_some());
+            screenshots.capture(&mut rt,"diagnostic-context");
+            tap(&mut rt,"diagnostic-tab-request");tap(&mut rt,"diagnostic-block-1");
+            let clipboard=rune::clipboard::memory();rt.use_clipboard(&clipboard);
+            tap(&mut rt,"diagnostic-copy-block");
+            assert!(clipboard.text().unwrap().contains("stream-fixture"));
+            screenshots.capture(&mut rt,"diagnostic-request");
+            tap(&mut rt,"diagnostic-tab-response");tap(&mut rt,"diagnostic-block-1");
+            screenshots.capture(&mut rt,"diagnostic-response");
+            tap(&mut rt,"diagnostic-tab-usage");screenshots.capture(&mut rt,"diagnostic-usage");
+            tap(&mut rt,"diagnostic-copy-all");
+            let full:serde_json::Value=serde_json::from_str(&clipboard.text().unwrap()).unwrap();
+            assert_eq!(full["provider_request"]["model"]["text"],"stream-fixture");
+            rt.key(rune::KeyEvent {key:rune::Key::Escape,mods:Default::default()});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+            assert!(!rt.state.sandbox_ui.diagnostics.open);
+        }
         if let Some((_,_,_,out))=&mut video{out.flush().unwrap();}
         server.join().unwrap();
     }
@@ -1279,6 +1301,13 @@ mod api_acceptance {
         let (mut rt,rx)=open(&profile);
         let mut screenshots=Screenshots::new();
         wait_for(&mut rt,&rx,|s|s.selection.is_some()&&s.conversation.is_some()&&s.settings.is_some());
+        rt.update_if(|s,_|{s.select_settings_tab(super::super::settings_state::Tab::General);s.settings_ui.expanded.insert("chat",true);true});
+        rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        rt.update_if(|_,tx|{tx.scroll_into_view("chat-font-up");true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        let old_font=rt.state.settings.as_ref().unwrap().values.interface.font_size;
+        tap(&mut rt,"chat-font-up");
+        wait_for(&mut rt,&rx,|s|s.settings.as_ref().is_some_and(|v|v.values.interface.font_size==old_font+1&&v.persisted_revision==Some(v.revision))&&!s.settings_locked());
+        screenshots.capture_at(&mut rt,"chat-font-settings",Some("chat-font-up"));
         rt.update_if(|s,_|{s.edit_settings(Edit::Structured(StructuredDisplayMode::Brief));true});
         wait_for(&mut rt,&rx,|s|s.settings.as_ref().is_some_and(|v|v.values.interface.structured_display==StructuredDisplayMode::Brief)&&!s.settings_locked());
         let who=rt.state.selection.unwrap().character;
@@ -1574,14 +1603,19 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         tap(&mut rt,"sandbox-inspector-debug");
         assert!(rt.find("sandbox-debug-session").is_some());
         tap(&mut rt,"sandbox-debug-request");
-        wait_for(&mut rt,&rx,|s|s.sandbox_ui.diagnostics.is_some());
+        wait_for(&mut rt,&rx,|s|s.sandbox_ui.diagnostics.ready());
+        assert!(rt.find("sandbox-diagnostics-dialog").is_some());
         screenshots.capture(&mut rt,"sandbox-debug");
+        rt.key(rune::KeyEvent { key:rune::Key::Escape, mods:Default::default() });
+        rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        assert!(!rt.state.sandbox_ui.diagnostics.open);
+        tap(&mut rt,"sandbox-inspector-toggle");
         tap(&mut rt,"sandbox-inspector-session");
         tap(&mut rt,"sandbox-inspector-close");
         tap(&mut rt,"sandbox-character-trigger");
         tap(&mut rt,"sandbox-character-Kind");
         wait_for(&mut rt,&rx,|s|s.selection.is_some_and(|v|v.character==CharacterId::Kind) && s.conversation.as_ref().is_some_and(|v|v.character==CharacterId::Kind));
-        assert!(rt.state.sandbox_ui.diagnostics.is_none());
+        assert!(!rt.state.sandbox_ui.diagnostics.open);
         tap(&mut rt,"sandbox-character-trigger");tap(&mut rt,"sandbox-character-Crazy");
         wait_for(&mut rt,&rx,|s|s.origin().is_some_and(|o|o.character==CharacterId::Crazy && o.selection_revision!=first.selection_revision) && s.conversation.as_ref().is_some_and(|v|v.character==CharacterId::Crazy));
         let origin=rt.state.origin().unwrap();

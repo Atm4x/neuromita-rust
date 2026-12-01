@@ -296,11 +296,9 @@ fn debug(s: &State) -> El {
     let selection = s.selection.map(|v|v.revision.to_string()).unwrap_or_else(||"—".into());
     let anchor = s.conversation.as_ref().map(|v|v.at.through.to_string()).unwrap_or_else(||"—".into());
     let revision = s.settings.as_ref().map(|v|v.revision.to_string()).unwrap_or_else(||"—".into());
-    let mut diagnostics = col().w_full().gap(8.0)
-        .child(action("sandbox-debug-request",local(s,"Посмотреть последний запрос","View last request"),Some('\u{f188}'),s.sandbox_live() && !s.sandbox_ui.diagnostics_pending,State::sandbox_diagnostics))
+    let diagnostics = col().w_full().gap(8.0)
+        .child(action("sandbox-debug-request",local(s,"Посмотреть последний запрос","View last request"),Some('\u{f188}'),s.sandbox_live(),State::sandbox_diagnostics))
         .child(action("sandbox-debug-api",local(s,"Открыть API-настройки","Open API settings"),None,true,|s|settings(s,SettingsArea::Api)));
-    if s.sandbox_ui.diagnostics_pending { diagnostics=diagnostics.child(sk::hint(local(s,"Чтение диагностики…","Reading diagnostics…"))); }
-    if let Some(text) = &s.sandbox_ui.diagnostics { diagnostics=diagnostics.child(label(text,11.0,400.0,TEXT).wrap()); }
     col().w_full().gap(16.0)
         .child(strip(local(s,"Контекст сессии","Session context"),'\u{f0ae}',"sandbox-debug-session",col().w_full().gap(6.0)
             .child(field(s,"Персонаж","Character",character)).child(field(s,"Промпты","Prompts",prompt_name(s))).child(field(s,"Модель","Model",model_name(s)))

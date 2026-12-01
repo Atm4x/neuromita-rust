@@ -202,6 +202,7 @@ fn general(s: &State, v: &AppSettings) -> El {
                     Edit::VoiceInGame(!v.voice.in_game),
                     true,
                 ))
+                .child(super::standard::number(s,super::super::standard_state::Number::ChatFont,if s.locale.as_str()=="ru" {"Размер шрифта чата".into()} else {"Chat font size".into()},true))
                 .child(structured_display(s,v)),
         ))
         .child(sk::collapsible(

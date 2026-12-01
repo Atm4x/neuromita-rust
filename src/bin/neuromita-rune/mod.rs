@@ -22,6 +22,7 @@ mod sandbox_messages;
 mod sandbox_thumbnails;
 mod sandbox_projection;
 mod sandbox_state;
+mod sandbox_diagnostics;
 mod standard_state;
 mod state;
 mod strings;

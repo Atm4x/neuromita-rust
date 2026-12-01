@@ -154,6 +154,7 @@ pub enum Command {
     Confirm(ChatOrigin),
     Abort(ChatOrigin),
     Diagnostics(ChatOrigin),
+    DiagnosticView(ChatOrigin, uuid::Uuid),
     NewPreset,
     UpdatePreset(PresetId, neuromita::generation::PresetConnectionEdit),
     DeletePreset(PresetId),
@@ -601,6 +602,7 @@ pub enum Update {
     GraphApplyResult(uuid::Uuid, Result<(), String>),
     Confirmation(ChatOrigin, Option<(ConversationChange, usize)>),
     Diagnostics(ChatOrigin, String),
+    DiagnosticView(ChatOrigin, uuid::Uuid, Option<Arc<neuromita::request::DiagnosticView>>),
     Selection(ChatSelection),
     ConversationError(ChatOrigin, String),
     Connections(std::sync::Arc<neuromita::server::ServerSnapshot>),
@@ -1706,6 +1708,12 @@ async fn observe(
                     if pending.as_ref().is_some_and(|(owner, _)| *owner == origin) {
                         pending = None;
                         publish(Update::Confirmation(origin, None));
+                    }
+                },
+                Some(Command::DiagnosticView(origin, ticket)) => {
+                    if chat_fence::accepts(origin.character.index() as i32, origin.selection_revision,
+                        character.index() as i32, selection_revision) {
+                        publish(Update::DiagnosticView(origin, ticket, administration.chat.latest_diagnostic_view(origin.character).map(Arc::new)));
                     }
                 },
                 Some(Command::Diagnostics(origin)) => {

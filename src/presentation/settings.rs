@@ -354,6 +354,7 @@ impl InterfaceSettingsPresenter {
 /// Revision-checked edits of the native settings sections exposed by desktop forms.
 #[derive(Debug, Clone)]
 pub enum StandardSettingsEdit {
+    InterfaceFontSize(u16),
     Capture(crate::settings::CaptureSettings),
     History(crate::settings::HistoryGenerationSettings),
     Tools(ToolSettings),
@@ -364,6 +365,7 @@ pub enum StandardSettingsEdit {
 impl StandardSettingsEdit {
     pub fn project(&self, values: &mut AppSettings) {
         match self {
+            Self::InterfaceFontSize(v) => values.interface.font_size = *v,
             Self::Capture(v) => values.capture = v.clone(),
             Self::History(v) => values.history_generation = *v,
             Self::Tools(v) => values.tools = v.clone(),
@@ -585,6 +587,11 @@ impl SettingsPresenter {
 
     pub async fn save_standard(&self, revision: u64, edit: StandardSettingsEdit) -> Result<(), SettingsError> {
         match edit {
+            StandardSettingsEdit::InterfaceFontSize(v) => {
+                let mut interface = self.snapshot()?.values.interface.clone();
+                interface.font_size = v;
+                self.owner.replace(revision, interface)?;
+            }
             StandardSettingsEdit::Capture(v) => { self.owner.replace(revision, v)?; }
             StandardSettingsEdit::History(v) => { self.owner.replace(revision, v)?; }
             StandardSettingsEdit::Tools(v) => { self.owner.replace(revision, v)?; }

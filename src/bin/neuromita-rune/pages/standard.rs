@@ -13,7 +13,7 @@ fn section(s:&State,key:&'static str,title:String,description:String,icon:char,o
 fn note(s:&State,ru:&str,en:&str)->El{sk::hint(local(s,ru,en))}
 fn button(s:&State,key:&str,title:String,enabled:bool,action:impl Fn(&mut State)+'static)->El{sk::button_enabled(key,title,None,false,enabled&&(s.preview||s.engine_live())).on_press(move|s:&mut State|if enabled&&(s.preview||s.engine_live()){action(s)})}
 fn toggle(s:&State,key:&str,title:String,on:bool,enabled:bool,edit:Section)->El{sk::toggle_row(s,key,title,None,on,Edit::Standard(edit),enabled&&s.standard_editable())}
-fn number(s:&State,f:Number,title:String,enabled:bool)->El{
+pub(super) fn number(s:&State,f:Number,title:String,enabled:bool)->El{
     let enabled=enabled&&s.standard_editable();
     let Some(edit)=s.standard_ui.numbers.get(&f)else{return sk::hint(s.t(strings::settings_waiting()));};
     row().w_full().min_h(40.0).gap(10.0).items_center().child(sk::ink(title.clone()).grow(1.0).wrap())

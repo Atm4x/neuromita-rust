@@ -71,23 +71,16 @@ impl ChatPresenter {
         &self,
         character: CharacterId,
     ) -> Result<Option<(RequestId, String)>, serde_json::Error> {
-        let model = self.snapshot();
-        let trace = model
-            .requests
-            .iter()
-            .rev()
-            .find(|row| row.metadata.character_id == character)
-            .and_then(|row| {
-                self.trace(row.metadata.id)
-                    .map(|trace| (row.metadata.id, trace))
-            });
-        trace
-            .map(|(id, trace)| {
-                trace
-                    .section_json(crate::request::DiagnosticSection::All)
-                    .map(|text| (id, text))
-            })
+        self.latest_diagnostic_view(character)
+            .map(|view| serde_json::to_value(&view).and_then(|value|serde_json::to_string_pretty(&value)).map(|text| (RequestId(view.request.id), text)))
             .transpose()
+    }
+
+    pub fn latest_diagnostic_view(&self, character: CharacterId) -> Option<crate::request::DiagnosticView> {
+        self.snapshot().requests.iter().rev()
+            .find(|row| row.metadata.character_id == character)
+            .and_then(|row| self.trace(row.metadata.id))
+            .map(|trace| trace.view())
     }
 
     pub fn reply(

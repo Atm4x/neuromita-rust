@@ -90,8 +90,7 @@ pub(super) struct SandboxUi {
     pub roster_pending: Option<neuromita::presentation::ChatRoster>,
     pub scope_pending: bool,
     pub change: Option<ChangeFlow>,
-    pub diagnostics: Option<String>,
-    pub diagnostics_pending: bool,
+    pub diagnostics: super::sandbox_diagnostics::DiagnosticsUi,
     pub capture: Option<View>,
     pub capture_open: bool,
     pub capture_preview_open: bool,
@@ -119,8 +118,7 @@ impl Default for SandboxUi {
             roster_pending:None,
             scope_pending:false,
             change: None,
-            diagnostics: None,
-            diagnostics_pending: false,
+            diagnostics: Default::default(),
             capture: None,
             capture_open: false,
             capture_preview_open: false,
@@ -171,8 +169,7 @@ impl SandboxUi {
         self.scope_pending=true;
         self.messages.selection_changed();
         self.change = None;
-        self.diagnostics = None;
-        self.diagnostics_pending = false;
+        self.diagnostics = Default::default();
         self.pending = None;
         self.draft_sync.reset_selection();
         self.file = None;
@@ -392,13 +389,13 @@ impl State {
     }
 
     pub fn sandbox_diagnostics(&mut self) {
-        if !self.sandbox_live() || self.sandbox_ui.diagnostics_pending { return; }
+        if !self.sandbox_live() { return; }
         let origin = self.origin().expect("live sandbox");
-        if self.dispatch(Command::Diagnostics(origin)) {
+        let ticket = Uuid::new_v4();
+        if self.dispatch(Command::DiagnosticView(origin, ticket)) {
             self.sandbox_ui.inspector = InspectorTab::Debug;
-            self.sandbox_ui.inspector_open = true;
-            self.sandbox_ui.diagnostics = None;
-            self.sandbox_ui.diagnostics_pending = true;
+            self.sandbox_ui.inspector_open = false;
+            self.sandbox_ui.diagnostics.begin(ticket);
         }
     }
 

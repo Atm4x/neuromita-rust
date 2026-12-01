@@ -8,12 +8,12 @@ use crate::desktop_common::runtime::SeaBattleView;
 use std::collections::BTreeMap;
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq,Ord,PartialOrd)]
-pub(super) enum Number { Interval, Quality, ToolDepth, Dedup, Results, Content, Window }
+pub(super) enum Number { ChatFont, Interval, Quality, ToolDepth, Dedup, Results, Content, Window }
 impl Number {
-    const ALL:[Self;7]=[Self::Interval,Self::Quality,Self::ToolDepth,Self::Dedup,Self::Results,Self::Content,Self::Window];
-    pub fn key(self)->&'static str { match self {Self::Interval=>"capture-interval",Self::Quality=>"capture-quality",Self::ToolDepth=>"tool-depth",Self::Dedup=>"dedup-threshold",Self::Results=>"rag-results",Self::Content=>"rag-chars",Self::Window=>"rag-window"} }
-    fn bounds(self)->(u32,u32,u32) {match self {Self::Interval=>(100,5000,100),Self::Quality=>(1,100,1),Self::ToolDepth=>(1,5,1),Self::Dedup=>(500,1000,10),Self::Results=>(1,8,1),Self::Content=>(64,1200,16),Self::Window=>(1,64,1)}}
-    fn value(self,v:&AppSettings)->u32 {match self {Self::Interval=>v.capture.interval_ms,Self::Quality=>v.capture.jpeg_quality.into(),Self::ToolDepth=>v.tools.max_depth.into(),Self::Dedup=>v.memory.threshold_per_mille.into(),Self::Results=>v.history_generation.max_results.into(),Self::Content=>v.history_generation.max_content_chars.into(),Self::Window=>v.history_generation.active_messages.into()}}
+    const ALL:[Self;8]=[Self::ChatFont,Self::Interval,Self::Quality,Self::ToolDepth,Self::Dedup,Self::Results,Self::Content,Self::Window];
+    pub fn key(self)->&'static str { match self {Self::ChatFont=>"chat-font",Self::Interval=>"capture-interval",Self::Quality=>"capture-quality",Self::ToolDepth=>"tool-depth",Self::Dedup=>"dedup-threshold",Self::Results=>"rag-results",Self::Content=>"rag-chars",Self::Window=>"rag-window"} }
+    fn bounds(self)->(u32,u32,u32) {match self {Self::ChatFont=>(6,96,1),Self::Interval=>(100,5000,100),Self::Quality=>(1,100,1),Self::ToolDepth=>(1,5,1),Self::Dedup=>(500,1000,10),Self::Results=>(1,8,1),Self::Content=>(64,1200,16),Self::Window=>(1,64,1)}}
+    fn value(self,v:&AppSettings)->u32 {match self {Self::ChatFont=>v.interface.font_size.into(),Self::Interval=>v.capture.interval_ms,Self::Quality=>v.capture.jpeg_quality.into(),Self::ToolDepth=>v.tools.max_depth.into(),Self::Dedup=>v.memory.threshold_per_mille.into(),Self::Results=>v.history_generation.max_results.into(),Self::Content=>v.history_generation.max_content_chars.into(),Self::Window=>v.history_generation.active_messages.into()}}
     fn display(self,n:u32)->String {if self==Self::Dedup {format!("{}.{:03}",n/1000,n%1000)}else{n.to_string()}}
     fn parse(self,text:&str)->Option<u32> {
         let t=text.trim();
@@ -23,6 +23,7 @@ impl Number {
         Some(whole.parse::<u32>().ok()?*1000+if frac.is_empty(){0}else{frac.parse::<u32>().ok()?*10u32.pow(3-frac.len() as u32)})
     }
     fn edit(self,v:&AppSettings,n:u32)->Section {match self {
+        Self::ChatFont=>Section::InterfaceFontSize(n as u16),
         Self::Interval|Self::Quality=>{let mut p=v.capture.clone();if self==Self::Interval{p.interval_ms=n;}else{p.jpeg_quality=n as u8;}Section::Capture(p)},
         Self::ToolDepth=>{let mut p=v.tools.clone();p.max_depth=n as u8;Section::Tools(p)},
         Self::Dedup=>{let mut p=v.memory;p.threshold_per_mille=n as u16;Section::Memory(p)},

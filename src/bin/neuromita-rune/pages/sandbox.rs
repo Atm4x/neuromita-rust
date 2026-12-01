@@ -135,6 +135,7 @@ pub fn view(s: &State) -> El {
         .child(composer(s))
         .children(centered.then(||el().key("sandbox-empty-bottom-space").grow(1.0).min_h(0.0)));
     inspector::overlay(s,&mut layer);
+    super::super::sandbox_diagnostics::overlay(s,&mut layer);
     messages::edit_dialog(s,&mut layer);
     messages::image_dialog(s,&mut layer);
     let page=col().key("page-sandbox").w_full().h_full().fill(c(BACKGROUND)).px(24.0).py(16.0).gap(12.0).items_center()
