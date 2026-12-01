@@ -496,6 +496,8 @@ pub struct AppSettings {
     pub document_generation: DocumentGenerationSettings,
     #[serde(default)]
     pub tools: ToolSettings,
+    #[serde(default)]
+    pub roleplay: super::RoleplayMode,
 }
 
 impl AppSettings {
@@ -533,6 +535,7 @@ impl AppSettings {
             history_generation: HistoryGenerationSettings::default(),
             document_generation: DocumentGenerationSettings::default(),
             tools: ToolSettings::default(),
+            roleplay: super::RoleplayMode::Off,
         }
     }
     pub fn selected_preset(
@@ -627,6 +630,7 @@ section!(CaptureSettings, capture);
 section!(InterfaceSettings, interface);
 section!(RemindersSettings, reminders);
 section!(ToolSettings, tools);
+section!(super::RoleplayMode, roleplay);
 section!(super::McpSettings, mcp);
 
 #[derive(Debug, Clone)]

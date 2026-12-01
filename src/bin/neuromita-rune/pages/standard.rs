@@ -31,6 +31,28 @@ fn tools(s:&State,v:&AppSettings)->El{
     for (i,key,ru,en,on,available) in [(0,"models-tools-enable","Вызов инструментов","Tool calls",p.enabled,true),(1,"models-calculator","Калькулятор","Calculator",p.calculator,p.enabled),(2,"models-memory-search","Поиск воспоминаний","Memory search",p.memory_search,p.enabled),(3,"models-web-search","Поиск в интернете","Web search",p.web.search_enabled,p.enabled&&p.web.search_endpoint.is_some()),(4,"models-web-reader","Чтение страниц","Web reader",p.web.reader_enabled,p.enabled&&!p.web.reader_allowed_hosts.is_empty())]{let mut next=p.clone();match i{0=>next.enabled=!on,1=>next.calculator=!on,2=>next.memory_search=!on,3=>next.web.search_enabled=!on,_=>next.web.reader_enabled=!on};next.web.enabled=next.web.search_enabled||next.web.reader_enabled;body=body.child(toggle(s,key,local(s,ru,en),on,available,Section::Tools(next)));}
     body.child(number(s,Number::ToolDepth,local(s,"Макс. глубина цепочки тулов","Maximum tool chain depth"),p.enabled)).child(sk::value_row(local(s,"Напоминания","Reminders"),local(s,if v.reminders.enabled{"Включено"}else{"Выключено"},if v.reminders.enabled{"Enabled"}else{"Disabled"}))).child(note(s,"Поиск и чтение требуют настроенного HTTPS endpoint и списка разрешённых хостов.","Search and reading require a configured HTTPS endpoint and explicit host allowlist."))
 }
+fn roleplay(s: &State, selected: neuromita::settings::RoleplayMode) -> El {
+    use neuromita::settings::RoleplayMode::*;
+    let choices = [
+        (Off, "Выкл.", "Off"),
+        (Subtle, "Лёгкий", "Subtle"),
+        (Expressive, "Выразительный", "Expressive"),
+        (Full, "Полный", "Full"),
+    ];
+    let editable = s.standard_editable();
+    col().gap(6.0)
+        .child(sk::ink(local(s, "Ролевой режим", "Roleplay mode")))
+        .child(row().gap(6.0).children(choices.into_iter().map(|(mode, ru, en)| {
+            sk::button_enabled(
+                &format!("models-roleplay-{en}"),
+                local(s, ru, en),
+                None,
+                mode == selected,
+                editable,
+            ).on_press(move |s: &mut State| s.save_standard(Section::Roleplay(mode)))
+        })))
+}
+
 pub fn models(s:&State,v:&AppSettings)->El{
     let mut dedup=v.memory;dedup.model_add_dedup_enabled=!dedup.model_add_dedup_enabled;
     let history=v.history_generation;let modes=[(HistoryGenerationMode::Off,"Off"),(HistoryGenerationMode::Keyword,"Keyword"),(HistoryGenerationMode::Fts,"FTS"),(HistoryGenerationMode::Vector,"Vector"),(HistoryGenerationMode::Fusion,"Fusion")];
@@ -42,7 +64,7 @@ pub fn models(s:&State,v:&AppSettings)->El{
         .child(sk::value_row("Reranker".into(),v.native_knowledge.0.as_ref().and_then(|n|n.reranker.as_ref()).map(|n|n.model.model_id.clone()).unwrap_or_else(||"—".into())))
         .child(button(s,"models-open-hub","AI Hub".into(),true,|s|s.navigate(Page::AiHub)));
     col().w_full().gap(12.0)
-        .child(section(s,"models-request",local(s,"Поведение запросов","Request behavior"),local(s,"Поведение запросов и работа инструментов. Параметры генерации — в API-пресете.","Request behavior and tools. Generation parameters belong to API presets."),'\u{f085}',true,tools(s,v)))
+        .child(section(s,"models-request",local(s,"Поведение запросов","Request behavior"),local(s,"Поведение запросов и работа инструментов. Параметры генерации — в API-пресете.","Request behavior and tools. Generation parameters belong to API presets."),'\u{f085}',true,col().gap(8.0).child(tools(s,v)).child(roleplay(s,v.roleplay))))
         .child(section(s,"models-reactions",local(s,"Настройки реакций","Reaction settings"),local(s,"Провайдеры Reply, React и Initiate назначаются персонажу.","Reply, React and Initiate providers are assigned per character."),'\u{f0e7}',false,button(s,"models-open-characters",local(s,"Настроить персонажей","Configure characters"),true,|s|s.select_settings_tab(super::super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Characters)))))
         .child(section(s,"models-memory",local(s,"Память","Memory"),local(s,"Гигиена памяти и нативные параметры добавления воспоминаний.","Memory hygiene and native memory admission settings."),'\u{f004}',true,col().gap(8.0).child(toggle(s,"models-dedup",local(s,"Дедуп при добавлении","Deduplicate on add"),v.memory.model_add_dedup_enabled,true,Section::Memory(dedup))).child(note(s,"Только воспоминания, предложенные моделью; ручной редактор не затрагивается.","Only model-proposed memories are affected; manual edits are unchanged.")).child(number(s,Number::Dedup,local(s,"Порог дедупа (0.5–1.0)","Dedup threshold (0.5–1.0)"),v.memory.model_add_dedup_enabled)).child(note(s,"TTL, фоновая ревизия и постоянная квота ещё не подключены к нативной политике.","TTL, background maintenance and persistent quotas are not yet connected to native policy."))))
         .child(section(s,"models-web",local(s,"Веб-инструменты","Web tools"),local(s,"Адрес поиска и разрешённые домены чтения.","Search endpoint and allowed reader domains."),'\u{f0ac}',false,web_tools::view(s,&v.tools)))

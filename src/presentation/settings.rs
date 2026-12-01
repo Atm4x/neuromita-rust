@@ -357,6 +357,7 @@ pub enum StandardSettingsEdit {
     Capture(crate::settings::CaptureSettings),
     History(crate::settings::HistoryGenerationSettings),
     Tools(ToolSettings),
+    Roleplay(crate::settings::RoleplayMode),
     Memory(MemorySettings),
     Mcp(crate::settings::McpSettings),
     Reminders(crate::settings::RemindersSettings),
@@ -367,6 +368,7 @@ impl StandardSettingsEdit {
             Self::Capture(v) => values.capture = v.clone(),
             Self::History(v) => values.history_generation = *v,
             Self::Tools(v) => values.tools = v.clone(),
+            Self::Roleplay(v) => values.roleplay = *v,
             Self::Memory(v) => values.memory = *v,
             Self::Mcp(v) => values.mcp = v.clone(),
             Self::Reminders(v) => values.reminders = v.clone(),
@@ -588,6 +590,7 @@ impl SettingsPresenter {
             StandardSettingsEdit::Capture(v) => { self.owner.replace(revision, v)?; }
             StandardSettingsEdit::History(v) => { self.owner.replace(revision, v)?; }
             StandardSettingsEdit::Tools(v) => { self.owner.replace(revision, v)?; }
+            StandardSettingsEdit::Roleplay(v) => { self.owner.replace(revision, v)?; }
             StandardSettingsEdit::Memory(v) => { self.owner.replace(revision, v)?; }
             StandardSettingsEdit::Mcp(v) => { self.owner.replace(revision, v)?; }
             StandardSettingsEdit::Reminders(v) => { self.owner.replace(revision, v)?; }

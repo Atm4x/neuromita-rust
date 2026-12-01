@@ -1034,6 +1034,7 @@ mod live_http_tests {
             description: Arc::from("Mita"),
             prompt: Arc::from("Return structured JSON"),
             runtime_context: None,
+            roleplay: crate::settings::RoleplayMode::Off,
             state: CharacterState {
                 accepted_replies: 0,
                 revision: 0,

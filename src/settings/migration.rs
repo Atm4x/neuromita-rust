@@ -88,6 +88,15 @@ impl PythonSettingsMigration {
                 "REMINDERS_ENABLED" => {
                     proposed.settings.reminders.enabled = python_bool(key, value)?;
                 }
+                "ROLEPLAY_MODE" => {
+                    let mode = value
+                        .as_str()
+                        .ok_or_else(|| invalid_python(key, "expected a roleplay mode"))?
+                        .trim()
+                        .to_ascii_lowercase();
+                    proposed.settings.roleplay =
+                        serde_json::from_value(serde_json::Value::String(mode)).unwrap_or_default();
+                }
                 "VOICE_LANGUAGE" => {
                     let language = value
                         .as_str()

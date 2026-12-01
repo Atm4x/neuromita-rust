@@ -2560,6 +2560,67 @@ async fn stale_reset_is_rejected_without_cancelling_current_request() {
     server.shutdown().await;
 }
 
+#[tokio::test]
+async fn roleplay_keeps_actions_in_chat_and_sends_only_speech_to_voice() {
+    use neuromita::{
+        settings::{RoleplayMode, SettingsApi},
+        voice::{AudioArtifact, AudioFormat, VoiceFuture, VoiceOptions, VoiceProvider},
+    };
+
+    struct VoiceCapture(mpsc::UnboundedSender<Arc<str>>);
+    impl VoiceProvider for VoiceCapture {
+        fn synthesize(&self, text: Arc<str>, _: VoiceOptions) -> VoiceFuture<'_> {
+            Box::pin(async move {
+                self.0.send(text).unwrap();
+                Ok(AudioArtifact {
+                    format: AudioFormat::Wave,
+                    bytes: Arc::from([0u8; 4]),
+                })
+            })
+        }
+    }
+
+    let _serial = CORE_TEST_MUTEX.lock().await;
+    let mut server = GeminiServer::start().await;
+    let (voice, mut voiced) = mpsc::unbounded_channel();
+    let mut config = ApplicationConfig::minimal(
+        preset(&server.endpoint),
+        ResponseGenerator::new([
+            Arc::new(GeminiProvider::new().unwrap()) as Arc<dyn GenerationProvider>
+        ])
+        .unwrap(),
+        limits(),
+        "127.0.0.1:0".parse().unwrap(),
+    );
+    config.voice = Arc::new(VoiceCapture(voice));
+    let app = ApplicationLifecycle::start(config).await.unwrap();
+    app.presenter().settings.voice.in_launcher.set(true).unwrap();
+    SettingsApi::edit::<RoleplayMode>(|mode| *mode = RoleplayMode::Full).unwrap();
+
+    for (reply, expected_voice) in [
+        ("Hi. *She waves.*", Some("Hi.")),
+        ("*She nods.*", None),
+    ] {
+        let request = app.presenter().conversation.reply(CharacterId::Crazy, "Hello".into()).unwrap();
+        let wire = server.next().await;
+        assert!(wire.body.to_string().contains("[Roleplay Actions]"));
+        wire.respond.send(Reply::Text(reply)).unwrap();
+        let snapshot = finished(&request).await;
+        let RequestState::Finished(RequestOutcome::Success(response)) = &snapshot.state else {
+            panic!("unexpected roleplay response: {:?}", snapshot.state);
+        };
+        assert_eq!(response.text.as_ref(), reply);
+        if let Some(expected) = expected_voice {
+            assert_eq!(voiced.try_recv().unwrap().as_ref(), expected);
+        } else {
+            assert!(voiced.try_recv().is_err());
+        }
+    }
+
+    app.shutdown().await.unwrap();
+    server.shutdown().await;
+}
+
 struct PausedVoice(mpsc::UnboundedSender<oneshot::Sender<()>>);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

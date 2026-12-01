@@ -151,6 +151,7 @@ pub struct CharacterContext {
     pub description: Arc<str>,
     pub prompt: Arc<str>,
     pub runtime_context: Option<Arc<crate::game_context::GameRuntimeContext>>,
+    pub(crate) roleplay: crate::settings::RoleplayMode,
     pub state: CharacterState,
     pub working_state: CharacterWorkingState,
     pub memories: Vec<MemoryRecord>,

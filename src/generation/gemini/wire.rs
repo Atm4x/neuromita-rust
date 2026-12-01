@@ -920,6 +920,7 @@ mod tests {
             description: Arc::from("Mita"),
             prompt: Arc::from("Speak naturally"),
             runtime_context: None,
+            roleplay: crate::settings::RoleplayMode::Off,
             state: CharacterState {
                 accepted_replies: 0,
                 revision: 0,
@@ -1101,6 +1102,7 @@ mod tests {
             description: Arc::from("Mita"),
             prompt: Arc::from("Speak naturally"),
             runtime_context: None,
+            roleplay: crate::settings::RoleplayMode::Off,
             state: CharacterState {
                 accepted_replies: 0,
                 revision: 0,

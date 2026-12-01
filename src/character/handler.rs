@@ -933,6 +933,7 @@ impl CharacterHandler {
             description: Arc::clone(&self.character.description),
             prompt: Arc::clone(&self.character.prompt),
             runtime_context: None,
+            roleplay: crate::settings::RoleplayMode::Off,
             state,
             working_state,
             memories,

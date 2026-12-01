@@ -6,6 +6,8 @@ pub use mcp::McpSettings;
 mod preset_activation;
 mod python_presets;
 mod python_schemas;
+mod roleplay;
+pub use roleplay::RoleplayMode;
 mod speech;
 mod storage;
 mod transfer;
