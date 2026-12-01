@@ -1,11 +1,11 @@
 //! Standard settings pages; all writable controls address the existing Core owners.
 use super::super::{settings_kit as sk, standard_state::Number, settings_state::Edit, state::{Page,State}, strings, theme::*};
 use crate::desktop_common::{capture,runtime::Command};
-use neuromita::{character::character_definition, games::chess::{ChessDifficulty,ChessResult,ChessSide}, localization::i18n, presentation::{ChessAction,StandardSettingsEdit as Section,ReleaseLoadState}, settings::{AppSettings,HistoryGenerationMode}, updater::check::{NativeUpdateResult as U,NativeDownloadResult as D}};
-use rune::{El,FileDialogOptions,col,el,row};
-mod sea_battle;
+use neuromita::{localization::i18n, presentation::{StandardSettingsEdit as Section,ReleaseLoadState}, settings::{AppSettings,HistoryGenerationMode}, updater::check::{NativeUpdateResult as U,NativeDownloadResult as D}};
+use rune::{El,col,row};
 mod reminders;
 mod web_tools;
+mod dataset;
 
 fn t(s:&State,id:&str,ru:&str)->String{s.t(i18n(id,ru))}
 fn local(s:&State,ru:&str,en:&str)->String{if s.locale.as_str()=="ru"{ru.into()}else{en.into()}}
@@ -19,33 +19,11 @@ fn number(s:&State,f:Number,title:String,enabled:bool)->El{
     row().w_full().min_h(40.0).gap(10.0).items_center().child(sk::ink(title.clone()).grow(1.0).wrap())
         .child(sk::spinbox(edit,f.key(),&title,enabled,move|s:&mut State|s.standard_ui.numbers.get_mut(&f).expect("fixed numeric field"),move|s:&mut State,step|s.standard_number(f,step)))
 }
-fn chess(s:&State)->El{
-    let u=&s.standard_ui.chess;let ready=s.engine_live()&&!u.pending;
-    let mut body=col().w_full().gap(8.0).child(button(s,"game-chess-open",t(s,"settings.game.launch-chess","Запустить шахматы"),ready&&s.selection.is_some(),|s|s.chess_action(ChessAction::Inspect)));
-    if let Some(id)=u.character{
-        body=body.child(sk::value_row(local(s,"Персонаж","Character"),s.t(character_definition(id).name)))
-        .child(row().gap(8.0).children([(true,"chess.white","Белые"),(false,"chess.black","Чёрные")].into_iter().map(|(white,id,ru)|sk::button_enabled(&format!("game-chess-{white}"),t(s,id,ru),None,u.white==white,ready).on_press(move|s:&mut State|if !s.standard_ui.chess.pending{s.standard_ui.chess.white=white;}))))
-        .child(row().gap(8.0).children([(ChessDifficulty::Easy,"chess.easy","Легко"),(ChessDifficulty::Medium,"chess.medium","Средне"),(ChessDifficulty::Hard,"chess.hard","Сложно")].into_iter().enumerate().map(|(i,(difficulty,id,ru))|sk::button_enabled(&format!("game-chess-difficulty-{i}"),t(s,id,ru),None,u.difficulty==difficulty,ready).on_press(move|s:&mut State|if !s.standard_ui.chess.pending{s.standard_ui.chess.difficulty=difficulty;}))))
-        .child(row().gap(8.0).child(button(s,"game-chess-new",t(s,"chess.new","Новая партия"),ready,|s|{let u=&s.standard_ui.chess;s.chess_action(ChessAction::Start{player_white:u.white,difficulty:u.difficulty});})).children(u.game.is_some().then(||button(s,"game-chess-close",t(s,"chess.close","Завершить"),ready,|s|s.chess_action(ChessAction::Close)))));
-    }
-    if u.pending{body=body.child(note(s,"Ожидание владельца игры…","Waiting for game owner…"));}
-    if let Some(e)=&u.error{body=body.child(label(e,12.0,400.0,DANGER).wrap());}
-    if let Some(g)=&u.game{
-        let status=match g.view.result{ChessResult::Ongoing if g.player_turn()=>t(s,"chess.player-turn","Ваш ход"),ChessResult::Ongoing=>t(s,"chess.engine-turn","Ход Миты"),ChessResult::Checkmate{winner} if (winner==ChessSide::White)==g.player_white=>t(s,"chess.win","Мат. Вы выиграли."),ChessResult::Checkmate{..}=>t(s,"chess.loss","Мат. Мита выиграла."),ChessResult::Draw(_)=>t(s,"chess.draw","Ничья")};
-        body=body.child(sk::ink(status));
-        let mut cells=col().gap(0.0);
-        for y in 0..8{let mut line=row().gap(0.0);for x in 0..8{let (file,rank)=if g.player_white{(x,y)}else{(7-x,7-y)};let square=format!("{}{}",char::from(b'a'+file as u8),8-rank);let p=g.view.board[rank].as_bytes()[file] as char;let piece=match p{'K'=>"♔",'Q'=>"♕",'R'=>"♖",'B'=>"♗",'N'=>"♘",'P'=>"♙",'k'=>"♚",'q'=>"♛",'r'=>"♜",'b'=>"♝",'n'=>"♞",'p'=>"♟",_=>""};let selected=u.selected.as_ref()==Some(&square);let legal=u.selected.as_ref().is_some_and(|from|g.view.legal_uci.iter().any(|m|m.starts_with(&format!("{from}{square}"))));let active=ready&&g.player_turn()&&g.view.result==ChessResult::Ongoing;
-            line=line.child(el().key(format!("game-square-{square}")).role("button").label(format!("{square} {piece}")).size(44.0,44.0).center().fill(c(if selected{ACCENT}else if legal{"#8E657B"}else if (file+rank)%2==1{"#49415E"}else{"#D0B9CB"})).focusable(active).disabled(!active).child(label(piece,28.0,400.0,if selected||(file+rank)%2==1{"#FFFFFF"}else{"#171320"})).on_press(move|s:&mut State|s.chess_square(square.clone())));
-        }cells=cells.child(line);}
-        body=body.child(cells).child(row().gap(8.0).items_center().child(sk::ink(t(s,"chess.promotion","Превращение пешки"))).children(["q","r","b","n"].into_iter().map(|p|sk::button_enabled(&format!("game-promotion-{p}"),p.to_uppercase(),None,u.promotion==p,ready).on_press(move|s:&mut State|s.standard_ui.chess.promotion=p.into())))).child(sk::hint(g.view.history.iter().rev().take(16).rev().map(|m|m.san.as_str()).collect::<Vec<_>>().join("  ")));
-    }
-    body
-}
 pub fn game(s:&State,v:&AppSettings)->El{
     col().w_full().gap(12.0)
         .child(section(s,"game-mod",local(s,"Настройки мода","Mod settings"),local(s,"Внутриигровые меню мода и обработка запросов из игры.","In-game menus and game request handling."),'\u{f0b0}',true,col().gap(8.0).child(sk::toggle_row(s,"game-voice",s.t(strings::settings_game_voice()),None,v.voice.in_game,Edit::VoiceInGame(!v.voice.in_game),s.standard_editable())).child(note(s,"Дерево мира и блокировка запросов не имеют подключённой настройки в нативном Core.","World tree and request blocking have no connected native Core setting."))))
         .child(section(s,"game-dialogues",local(s,"Диалоги","Dialogues"),local(s,"Автоматические разговоры персонажей и продолжения.","Automatic character dialogue and continuations."),'\u{f086}',false,note(s,"Ограничения цепочек из Python ещё не перенесены в нативную политику диалогов.","Python chain limits are not yet native dialogue policy settings.")))
-        .child(section(s,"game-minigames",local(s,"Игры","Games"),local(s,"Ручной запуск мини-игр с Митой.","Launch minigames with Mita."),'\u{f11b}',true,col().gap(10.0).child(chess(s)).child(divider()).child(sea_battle::view(s))))
+        .child(section(s,"game-minigames",local(s,"Игры","Games"),local(s,"Ручной запуск мини-игр с Митой.","Launch minigames with Mita."),'\u{f11b}',true,row().w_full().gap(10.0).child(button(s,"game-chess-open",local(s,"Шахматы","Chess"),s.engine_live()&&s.selection.is_some(),|s|s.open_game(super::super::game_windows::Kind::Chess))).child(button(s,"sea-open",local(s,"Морской бой","Sea Battle"),s.engine_live()&&s.selection.is_some(),|s|s.open_game(super::super::game_windows::Kind::SeaBattle)))))
         .child(section(s,"game-beat",local(s,"Бит-синхронизация (Beat This)","Beat synchronization (Beat This)"),local(s,"Синхронизация покачивания головы Миты с битами музыки.","Synchronize Mita's head movement with music beats."),'\u{f001}',false,col().gap(8.0).child(note(s,"Модели и зависимости управляются через AI Hub. Настройки кеша и FrameRecorder не подключены.","Models and dependencies are managed through AI Hub. Cache and FrameRecorder settings are not connected.")).child(button(s,"game-open-hub","AI Hub".into(),true,|s|s.navigate(Page::AiHub)))))
 }
 fn tools(s:&State,v:&AppSettings)->El{
@@ -99,17 +77,9 @@ fn mcp(s:&State)->El{
         body=body.child(row().w_full().min_h(30.0).items_center().child(sk::ink(name.clone()).grow(1.0).wrap()).child(sk::switch_control(key,name,on,enabled,move|s|{let u=&mut s.standard_ui.mcp;match i{0=>u.enabled=!u.enabled,1=>u.write=!u.write,_=>u.content=!u.content}})));
         if i==0{body=body.child(sk::field_row("HTTP URL".into(),sk::line_edit(&u.endpoint,"mcp-endpoint","HTTP URL","http://127.0.0.1:8766/mcp".into(),enabled,false,false,|s:&mut State|&mut s.standard_ui.mcp.endpoint)));}
     }
-    if let Some(v)=&s.standard_ui.mcp_status{body=body.child(sk::status_pill("mcp-status",format!("{} {}",if v.active{title("settings.mcp.active","Активен")}else{title("settings.mcp.inactive","Неактивен")},v.endpoint),if v.active{SUCCESS}else{MUTED})).children(v.error.as_ref().map(|e|label(e,12.0,400.0,DANGER).wrap()));}
+    if let Some(v)=&s.standard_ui.mcp_status{let endpoint=v.endpoint.clone();body=body.child(row().w_full().items_center().gap(8.0).child(sk::status_pill("mcp-status",format!("{} {}",if v.active{title("settings.mcp.active","Активен")}else{title("settings.mcp.inactive","Неактивен")},v.endpoint),if v.active{SUCCESS}else{MUTED}).grow(1.0).min_w(0.0)).child(sk::button_enabled("mcp-copy",local(s,"Копировать URL","Copy URL"),None,false,!v.endpoint.is_empty()).on_press_tx(move|_:&mut State,tx|tx.copy(endpoint.clone())))).children(v.error.as_ref().map(|e|label(e,12.0,400.0,DANGER).wrap()));}
     if u.conflict{body=body.child(note(s,"Настройки MCP изменены извне. Обновите черновик.","MCP settings changed externally. Reload the draft."));}
     let valid=u.value().validate().is_ok();if !valid{body=body.child(note(s,"Допустим HTTP loopback IP с явным портом и путём.","Use an HTTP loopback IP with an explicit port and path."));}
     body.child(row().gap(8.0).child(button(s,"mcp-reset",local(s,"Сбросить","Reset"),s.standard_editable()&&(u.dirty()||u.conflict),|s|if let Some(v)=&s.settings{s.standard_ui.mcp.load(&v.values.mcp)})).child(sk::button_enabled("mcp-apply",title("settings.mcp.apply","Применить"),None,true,enabled&&valid&&u.dirty()).on_press(|s:&mut State|s.save_mcp_draft())))
 }
-fn dataset(s:&State)->El{
-    let u=&s.standard_ui;let mut body=col().gap(8.0).child(note(s,"Сборщик хранит запросы и ответы локально. Его конфигурация загружается при запуске Core.","The collector stores requests and responses locally. Its configuration is loaded at Core startup.")).child(button(s,"dataset-refresh",local(s,"Обновить статистику","Refresh statistics"),s.engine_live()&&!u.dataset_busy,|s|s.refresh_dataset()));
-    match &u.dataset{Some(Ok(Some(v)))=>{body=body.child(sk::value_row(local(s,"Сбор данных","Data collection"),local(s,if v.enabled{"Включён"}else{"Выключен"},if v.enabled{"Enabled"}else{"Disabled"}))).child(sk::value_row(local(s,"Папка","Folder"),v.directory.display().to_string())).child(sk::value_row(local(s,"Всего записей","Total records"),v.stats.total.to_string())).child(sk::value_row(local(s,"Оценено","Rated"),v.stats.rated.to_string())).child(sk::value_row(local(s,"В очереди","Queued"),v.delivery.pending.to_string()));
-        for (i,(format,name)) in [(neuromita::finetune::ExportFormat::RawJsonl,"JSONL"),(neuromita::finetune::ExportFormat::ShareGpt,"ShareGPT"),(neuromita::finetune::ExportFormat::ChatMl,"ChatML")].into_iter().enumerate(){let enabled=s.engine_live()&&!u.dataset_busy;body=body.child(sk::button_enabled(&format!("dataset-export-{i}"),format!("{} {name}",local(s,"Экспорт","Export")),None,false,enabled).on_press_tx(move|s:&mut State,tx|if enabled&&!s.standard_ui.dataset_busy{tx.save_file(FileDialogOptions{title:local(s,"Экспорт набора данных","Export dataset"),file_name:Some(format!("dataset-{name}.jsonl")),..Default::default()},move|s:&mut State,result,_|match result{Ok(Some(path))=>s.export_dataset(format,path),Ok(None)=>{},Err(e)=>s.standard_ui.dataset_export=Some(Err(e.to_string()))});}));}
-    },Some(Ok(None))=>body=body.child(note(s,"Сборщик не настроен. Создание конфигурации и изменение лимитов требуют отдельного подключения.","Collector is not configured. Configuration creation and retention changes need a separate connection.")),Some(Err(e))=>body=body.child(label(e,12.0,400.0,DANGER).wrap()),None=>{}}
-    if u.dataset_busy{body=body.child(note(s,"Выполняется операция…","Operation in progress…"));}
-    if let Some(r)=&u.dataset_export{body=body.child(sk::hint(match r{Ok(r)=>format!("{}: {} · {}",local(s,"Экспортировано","Exported"),r.written,r.output.display()),Err(e)=>e.clone()}));}body
-}
-pub fn data(s:&State)->El{col().w_full().gap(12.0).child(section(s,"dataset",local(s,"Сбор данных","Data collection"),local(s,"Наборы данных для дообучения.","Datasets for fine-tuning."),'\u{f1c0}',true,dataset(s))).child(section(s,"mcp","MCP".into(),local(s,"Локальный сервер Model Context Protocol.","Local Model Context Protocol server."),'\u{e55d}',true,mcp(s)))}
+pub fn data(s:&State)->El{col().w_full().gap(12.0).child(section(s,"dataset",local(s,"Сбор данных","Data collection"),local(s,"Наборы данных для дообучения.","Datasets for fine-tuning."),'\u{f1c0}',true,dataset::view(s))).child(section(s,"mcp","MCP".into(),local(s,"Локальный сервер Model Context Protocol.","Local Model Context Protocol server."),'\u{e55d}',true,mcp(s)))}

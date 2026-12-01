@@ -11,8 +11,10 @@ mod character_memory;
 mod character_history_actions;
 mod engine_state;
 mod hub_fixture;
+mod game_windows;
 mod hub_state;
 mod options;
+mod resource_state;
 mod pages;
 mod settings_kit;
 mod settings_state;
@@ -50,6 +52,8 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         Page::About => pages::about::view(s),
         Page::Settings => pages::settings::view(s),
         Page::Releases => pages::releases::view(s),
+        Page::Gallery => pages::gallery::view(s),
+        Page::Logs => pages::logs::view(s),
         Page::AiHub => pages::hub::view(s),
         other => pages::placeholder(s, other),
     };
@@ -76,9 +80,7 @@ fn shell(s: &State, page: El) -> El {
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let options = options::Options::parse(std::env::args().skip(1).collect())?;
     let logging = neuromita::diagnostics::init().map_err(std::io::Error::other)?;
-    if let Some(root) = &options.data {
-        logging.attach(root)?;
-    }
+    let log_file=options.data.as_ref().map(|root|logging.attach(root)).transpose()?;
     neuromita::diagnostics::boundary(Boundary::GuiStart, Outcome::Started);
     let onboarding = match &options.data {
         Some(root) => onboarding::startup_state(root.path())?,
@@ -120,12 +122,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             ("guide", |s| s.onboarding.requires_guide = true),
         ];
     }
-    let app = App::new(spec);
+    let fonts=spec.fonts;
+    let mut app = App::new(spec);
     let handle = app.handle();
+    let windows=game_windows::Windows::register(&mut app,handle.clone(),fonts);
     let args = options.rune_args.clone();
     let result = app
         .args(args)
-        .init(move || State::from_options(options, onboarding, handle))
+        .init(move || { let mut s=State::from_options(options, onboarding, handle);s.game_windows=Some(windows);s.sync_game_windows();if let Some(log)=log_file{s.bind_resources(log);}s })
         .try_run();
     neuromita::diagnostics::boundary(
         Boundary::GuiFinish,

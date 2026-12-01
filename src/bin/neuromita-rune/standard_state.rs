@@ -1,6 +1,6 @@
 //! Drafts and operation states for the smaller native settings pages.
 use super::{settings_state::Edit, state::{Connection,State}};
-use crate::desktop_common::runtime::{Command,DatasetView};
+use crate::desktop_common::{runtime::Command,dataset::{Action as DatasetAction,DatasetView}};
 use neuromita::{character::CharacterId, games::chess::{ChessDifficulty,ChessProjection,ChessResult}, presentation::{ChessAction,StandardSettingsEdit as Section}, settings::{AppSettings,HistoryGenerationMode,McpSettings}, updater::check::{NativeUpdateResult,NativeDownloadResult}};
 use rune::TextEdit;
 use neuromita::{games::{UserGameCommand, seabattle::Orientation}, reminders::{TimeZoneId}};
@@ -46,6 +46,7 @@ impl McpDraft {
     fn observe(&mut self,v:&McpSettings){if self.base.as_ref()==Some(v){return;}if !self.dirty()||self.value()==*v{self.load(v)}else{self.conflict=true;}}
 }
 
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct ChessUi {
     pub character:Option<CharacterId>, pub pending:bool, pub game:Option<Box<ChessProjection>>, pub error:Option<String>,
     pub white:bool,pub difficulty:ChessDifficulty,pub selected:Option<String>,pub promotion:String,
@@ -88,6 +89,7 @@ impl WebDraft {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct SeaBattleUi {
     pub character: Option<CharacterId>,
     pub view: Option<SeaBattleView>,
@@ -103,6 +105,22 @@ impl Default for SeaBattleUi {
     }
 }
 
+pub(super) struct DatasetDraft {
+    pub base:Option<Option<neuromita::finetune::FineTuneSettings>>,
+    pub directory:TextEdit,pub max_records:TextEdit,pub enabled:bool,pub limited:bool,pub conflict:bool,
+}
+impl Default for DatasetDraft {fn default()->Self{Self{base:None,directory:TextEdit::new(""),max_records:TextEdit::new("10000"),enabled:false,limited:false,conflict:false}}}
+impl DatasetDraft {
+    pub fn value(&self)->Result<neuromita::finetune::FineTuneSettings,String>{
+        use neuromita::finetune::{FineTuneSettings,Retention};
+        let retention=if self.limited{Retention::limited(self.max_records.text.trim().parse().map_err(|_|"Invalid retention limit")?).map_err(|e|e.to_string())?}else{Retention::Unlimited};
+        FineTuneSettings::new(self.directory.text.trim().into(),self.enabled,retention).map_err(|e|e.to_string())
+    }
+    pub fn dirty(&self)->bool{self.base.as_ref().is_some_and(|base|self.value().ok().as_ref()!=base.as_ref())}
+    pub fn load(&mut self,view:&DatasetView){self.base=Some(view.config.clone());let config=view.config.as_ref();self.enabled=config.is_some_and(|v|v.enabled);self.directory.replace_text(config.map_or(&view.default_directory,|v|&v.data_dir).to_string_lossy());let limit=config.and_then(|v|v.retention.max_records());self.limited=limit.is_some();self.max_records.replace_text(limit.unwrap_or(10000).to_string());self.conflict=false;}
+    pub fn observe(&mut self,view:&DatasetView){if self.base.as_ref()==Some(&view.config){return;}if self.base.is_none()||!self.dirty()||self.value().ok()==view.config{self.load(view)}else{self.conflict=true;}}
+}
+
 #[derive(Default)]
 pub(super) struct StandardUi {
     pub numbers:BTreeMap<Number,TextEdit>, last:BTreeMap<Number,u32>,
@@ -114,7 +132,7 @@ pub(super) struct StandardUi {
     pub reminder_zone: TextEdit,
     last_reminder_zone: Option<TimeZoneId>,
     pub checking_update:bool,pub downloading_update:bool,pub update:Option<Result<NativeUpdateResult,String>>,pub download:Option<Result<NativeDownloadResult,String>>,
-    pub dataset_busy:bool,pub dataset:Option<Result<Option<Box<DatasetView>>,String>>,pub dataset_export:Option<Result<neuromita::finetune::ExportReport,String>>,
+    pub dataset_busy:bool,pub dataset:Option<Result<Box<DatasetView>,String>>,pub dataset_draft:DatasetDraft,pub dataset_clear:bool,pub dataset_export:Option<Result<neuromita::finetune::ExportReport,String>>,
 }
 impl StandardUi {
     pub fn observe(&mut self,v:&AppSettings){
@@ -135,7 +153,7 @@ impl StandardUi {
         self.sea_battle = SeaBattleUi::default();
         if self.checking_update {self.update=Some(Err(error.into()));}self.checking_update=false;
         if self.downloading_update {self.download=Some(Err(error.into()));}self.downloading_update=false;
-        if self.dataset_busy {self.dataset=Some(Err(error.into()));}self.dataset_busy=false;
+        if self.dataset_busy {self.dataset=Some(Err(error.into()));}self.dataset_busy=false;self.dataset_clear=false;
     }
 }
 impl State {
@@ -199,8 +217,10 @@ impl State {
         if let Some(from)=ui.selected.clone(){let prefix=format!("{from}{square}");let promotion=ui.promotion.clone();if game.view.legal_uci.iter().any(|uci|uci==&prefix||uci==&format!("{prefix}{promotion}")){self.chess_action(ChessAction::Move{from,to:square,promotion});return;}}
         if game.view.legal_uci.iter().any(|uci|uci.starts_with(&square)){ui.selected=Some(square);}
     }
-    pub fn refresh_dataset(&mut self){if self.engine_live()&&!self.standard_ui.dataset_busy&&self.dispatch(Command::RefreshDataset){self.standard_ui.dataset_busy=true;}}
-    pub fn export_dataset(&mut self,format:neuromita::finetune::ExportFormat,path:std::path::PathBuf){if self.engine_live()&&!self.standard_ui.dataset_busy&&matches!(self.standard_ui.dataset,Some(Ok(Some(_))))&&self.dispatch(Command::ExportDataset(format,path)){self.standard_ui.dataset_busy=true;self.standard_ui.dataset_export=None;}}
+    pub fn dataset_action(&mut self,action:DatasetAction){if self.engine_live()&&!self.standard_ui.dataset_busy&&self.dispatch(Command::Dataset(action)){self.standard_ui.dataset_busy=true;self.standard_ui.dataset_clear=false;}}
+    pub fn refresh_dataset(&mut self){self.dataset_action(DatasetAction::Refresh);}
+    pub fn save_dataset(&mut self){let draft=&self.standard_ui.dataset_draft;if draft.conflict{return;}if let (Some(expected),Ok(next))=(draft.base.clone(),draft.value()){self.dataset_action(DatasetAction::Save{expected,next});}}
+    pub fn export_dataset(&mut self,format:neuromita::finetune::ExportFormat,path:std::path::PathBuf){if self.engine_live()&&!self.standard_ui.dataset_busy&&self.standard_ui.dataset.as_ref().is_some_and(|r|r.as_ref().is_ok_and(|v|v.active.is_some()))&&self.dispatch(Command::ExportDataset(format,path)){self.standard_ui.dataset_busy=true;self.standard_ui.dataset_export=None;}}
     pub fn check_update(&mut self){if self.engine_live()&&!self.standard_ui.checking_update&&!self.standard_ui.downloading_update&&self.dispatch(Command::CheckNativeUpdate){self.standard_ui.checking_update=true;self.standard_ui.download=None;}}
     pub fn download_update(&mut self){if self.engine_live()&&!self.standard_ui.checking_update&&!self.standard_ui.downloading_update&&matches!(self.standard_ui.update,Some(Ok(NativeUpdateResult::Available{..})))&&self.dispatch(Command::DownloadNativeUpdate){self.standard_ui.downloading_update=true;self.standard_ui.download=None;}}
 }

@@ -112,7 +112,7 @@ pub enum Command {
     SaveStandard(u64, neuromita::presentation::StandardSettingsEdit),
     CheckNativeUpdate,
     DownloadNativeUpdate,
-    RefreshDataset,
+    Dataset(super::dataset::Action),
     ExportDataset(neuromita::finetune::ExportFormat, PathBuf),
     SelectSpeechModel(
         neuromita::ai_runtime::AiService,
@@ -498,12 +498,6 @@ pub enum VoiceSetUpdate {
     Requested,
 }
 
-pub struct DatasetView {
-    pub enabled: bool,
-    pub directory: PathBuf,
-    pub stats: neuromita::finetune::Stats,
-    pub delivery: neuromita::finetune::DeliveryStatus,
-}
 
 #[cfg(feature = "rune-ui")]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -522,7 +516,7 @@ impl From<neuromita::games::GameReceipt> for SeaBattleView {
 pub enum Update {
     NativeUpdateChecked(Result<neuromita::updater::check::NativeUpdateResult, String>),
     NativeUpdateDownloaded(Result<neuromita::updater::check::NativeDownloadResult, String>),
-    Dataset(Result<Option<Box<DatasetView>>, String>),
+    Dataset(Result<Box<super::dataset::DatasetView>, String>),
     DatasetExported(Result<neuromita::finetune::ExportReport, String>),
     Mcp(neuromita::mcp::McpStatus),
     McpConfiguration(neuromita::settings::McpSettings),
@@ -1122,13 +1116,11 @@ async fn observe(
                     }
                     refresh_views = false;
                 },
-                Some(Command::RefreshDataset) => {
+                Some(Command::Dataset(action)) => {
                     if dataset_tasks.is_empty() {
-                        let owner = app.finetune().cloned();
+                        let owner = app.finetune().cloned();let profile=directory.to_owned();
                         dataset_tasks.spawn(async move {
-                            let result = tokio::task::spawn_blocking(move || {
-                                owner.map(|o| o.store().stats().map(|stats| Box::new(DatasetView {enabled:o.enabled(),directory:o.data_dir().to_owned(),stats,delivery:o.delivery_status()}))).transpose().map_err(|e|e.to_string())
-                            }).await.map_err(|e|e.to_string()).and_then(|r|r);
+                            let result = tokio::task::spawn_blocking(move || super::dataset::execute(&profile,owner.as_ref(),action)).await.map_err(|e|e.to_string()).and_then(|r|r);
                             Update::Dataset(result)
                         });
                     }

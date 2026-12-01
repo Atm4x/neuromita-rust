@@ -6,6 +6,8 @@ mod asr;
 mod characters;
 mod engine;
 pub mod home;
+pub mod gallery;
+pub mod logs;
 pub mod hub;
 pub mod onboarding;
 pub mod releases;

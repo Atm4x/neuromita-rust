@@ -101,7 +101,8 @@ pub fn button_enabled(
 pub fn switch(s: &State, key: &str, title: String, on: bool, edit: Edit, enabled: bool) -> El {
     switch_control(key,title,on,enabled && !s.settings_locked(),move |s: &mut State| s.edit_settings(edit.clone()))
 }
-pub fn switch_control(key: &str,title: String,on: bool,enabled: bool,action: impl Fn(&mut State)+'static) -> El {
+pub fn switch_control(key: &str,title: String,on: bool,enabled: bool,action: impl Fn(&mut State)+'static) -> El { switch_for(key,title,on,enabled,action) }
+pub fn switch_for<S: 'static>(key: &str,title: String,on: bool,enabled: bool,action: impl Fn(&mut S)+'static) -> El {
     el().key(key)
         .role("switch")
         .label(title)
@@ -137,7 +138,7 @@ pub fn switch_control(key: &str,title: String,on: bool,enabled: bool,action: imp
                 .border(1.0, c(SETTINGS_SWITCH_KNOB_BORDER))
                 .motion(rune::Spring::new(0.14, 0.0)),
         )
-        .on_press(move |s: &mut State| if enabled { action(s) })
+        .on_press(move |s: &mut S| if enabled { action(s) })
 }
 pub fn toggle_row(
     s: &State,

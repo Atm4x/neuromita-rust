@@ -100,9 +100,11 @@ pub struct State {
     pub launcher: Option<LauncherUpdate>,
     pub connection: Connection,
     pub releases: Arc<ReleasesSnapshot>,
+    pub(super) resources: super::resource_state::Resources,
     pub settings: Option<Arc<SettingsSnapshot>>,
     pub settings_ui: super::settings_state::SettingsUi,
     pub(super) standard_ui: super::standard_state::StandardUi,
+    pub(super) game_windows: Option<super::game_windows::Windows>,
     pub voice_ui: super::voice_state::VoiceUi,
     pub asr_ui: super::asr_state::AsrUi,
     pub api_ui: super::api_state::ApiUi,
@@ -154,7 +156,7 @@ pub enum UiUpdate {
     SeaBattle(neuromita::character::CharacterId, bool, Result<(crate::desktop_common::runtime::SeaBattleView, Option<String>),String>),
     NativeUpdateChecked(Result<neuromita::updater::check::NativeUpdateResult,String>),
     NativeUpdateDownloaded(Result<neuromita::updater::check::NativeDownloadResult,String>),
-    Dataset(Result<Option<Box<crate::desktop_common::runtime::DatasetView>>,String>),
+    Dataset(Result<Box<crate::desktop_common::dataset::DatasetView>,String>),
     DatasetExported(Result<neuromita::finetune::ExportReport,String>),
     Language(Language),
     Releases(Arc<ReleasesSnapshot>),
@@ -301,9 +303,11 @@ impl State {
             launcher: None,
             connection: Connection::Connecting,
             releases: Arc::default(),
+            resources: Default::default(),
             settings: None,
             settings_ui: Default::default(),
             standard_ui: Default::default(),
+            game_windows: None,
             voice_ui: Default::default(),
             asr_ui: Default::default(),
             api_ui: Default::default(),
@@ -446,6 +450,13 @@ impl State {
             Err(e) => self.error = Some(e.to_string()),
         }
     }
+    pub(super) fn resource_handle(&self)->Option<AppHandle<State>>{self.handle.clone()}
+    pub(super) fn bind_resources(&mut self,log:std::path::PathBuf){
+        if let (Some(config),Some(handle))=(&self.config,self.handle.clone()){
+            self.resources.bind(config.launcher.install_root.join("Gallery"),log,handle);
+            self.refresh_resource(self.page);
+        }
+    }
     pub fn t(&self, text: LocalizedText) -> String {
         self.catalog
             .resolve(&self.locale, &text)
@@ -455,6 +466,7 @@ impl State {
             })
     }
     fn close_settings_popups(&mut self) {
+        self.standard_ui.dataset_clear=false;
         self.engine_ui.close_confirmation();
         self.api_cancel_check();
         self.asr_ui.close_popups();
@@ -488,6 +500,7 @@ impl State {
         let enter = self.page != Page::Settings && page == Page::Settings;
         self.page = page;
         self.menu = false;
+        self.refresh_resource(page);
         if enter && self.settings_ui.tab == super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Characters) {
             self.characters_enter();
         }
@@ -631,6 +644,7 @@ impl State {
             _=>false,
         };
         let changed=self.apply(event);
+        if changed { self.sync_game_windows(); }
         if changed&&animate {tx.animated();}
         changed
     }
@@ -731,7 +745,7 @@ impl State {
             UiUpdate::Chess(v)=>{let ui=&mut self.standard_ui.chess;ui.pending=false;ui.selected=None;match v{Ok(game)=>{ui.game=game;ui.error=None;},Err(e)=>ui.error=Some(e)}},
             UiUpdate::NativeUpdateChecked(v)=>{self.standard_ui.checking_update=false;self.standard_ui.update=Some(v);},
             UiUpdate::NativeUpdateDownloaded(v)=>{self.standard_ui.downloading_update=false;self.standard_ui.download=Some(v);},
-            UiUpdate::Dataset(v)=>{self.standard_ui.dataset_busy=false;self.standard_ui.dataset=Some(v);},
+            UiUpdate::Dataset(v)=>{self.standard_ui.dataset_busy=false;self.standard_ui.dataset_clear=false;if let Ok(view)=&v{self.standard_ui.dataset_draft.observe(view);}self.standard_ui.dataset=Some(v);},
             UiUpdate::DatasetExported(v)=>{self.standard_ui.dataset_busy=false;self.standard_ui.dataset_export=Some(v);},
             UiUpdate::Releases(v) => {
                 if Arc::ptr_eq(&self.releases, &v) {
@@ -1677,15 +1691,42 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         fn click(rt:&mut Runtime<State>,key:&str){
             let target=key.to_owned();rt.update_if(move|_,tx|{tx.scroll_into_view(&target);true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);tap(rt,key);
         }
+        use super::super::game_windows::{self, GameWindow, Kind, Intent, Snapshot};
+        fn game_runtime(s:&State,kind:Kind)->(Runtime<GameWindow>,mpsc::Receiver<(Kind,Intent)>) {
+            let (send,recv)=mpsc::channel();
+            let mut game=Runtime::new(GameWindow::test(kind,s,move|kind,_,intent|{let _=send.send((kind,intent));}),game_windows::view,(800.0,730.0),Env::new(true,1.0));
+            game.add_font(include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
+            game.frame(0.016);game.settle_all();game.frame(0.016);
+            (game,recv)
+        }
+        fn game_click(rt:&mut Runtime<State>,game:&mut Runtime<GameWindow>,recv:&mpsc::Receiver<(Kind,Intent)>,key:&str){
+            let snapshot=Snapshot::from_state(&rt.state);
+            game.update_if(move|s,tx|{s.observe(snapshot);tx.scroll_into_view(key);true});game.frame(0.016);game.settle_all();game.frame(0.016);
+            let (x,y)=game.find(key).unwrap_or_else(||panic!("missing game window control {key}"));
+            game.pointer_down(x,y);game.pointer_up(x,y);game.frame(0.016);game.settle_all();game.frame(0.016);
+            let (kind,intent)=recv.try_recv().unwrap_or_else(|e|panic!("game window control {key} must submit intent: {e}"));
+            rt.update_if(move|s,_|{s.game_intent(kind,intent);true});
+        }
+        fn game_capture(rt:&Runtime<State>,game:&mut Runtime<GameWindow>,screenshots:&mut Screenshots,name:&str,size:(u32,u32)) {
+            let snapshot=Snapshot::from_state(&rt.state);
+            game.update_if(move|s,_|{s.observe(snapshot);true});game.set_viewport((size.0 as f32,size.1 as f32),1.0);game.frame(0.016);game.settle_all();game.frame(0.016);
+            if let Some((dir,gpu,renderer))=&mut screenshots.target {
+                let target=rune::render::Offscreen::new(&gpu.device,size.0,size.1);
+                renderer.render_runtime_to_offscreen(&gpu.device,&gpu.queue,&target,game);
+                rune::render::write_png(&dir.join(format!("rune-{name}.png")),size.0,size.1,&target.read(&gpu.device)).unwrap();
+            }
+        }
         fn settled(rt:&mut Runtime<State>,rx:&mpsc::Receiver<Update>){wait_for(rt,rx,|s|!s.standard_ui.sea_battle.pending);}
         fn board(rt:&Runtime<State>)->&neuromita::games::GameProjection{rt.state.standard_ui.sea_battle.view.as_ref().unwrap().board.as_ref().unwrap()}
         tap(&mut rt,"settings-tab-home");click(&mut rt,"sea-open");settled(&mut rt,&rx);
         assert!(rt.state.standard_ui.sea_battle.view.as_ref().unwrap().key.is_none());
-        click(&mut rt,"sea-auto");assert!(!rt.state.standard_ui.sea_battle.auto_reactions);
-        click(&mut rt,"sea-start");settled(&mut rt,&rx);assert_eq!(board(&rt).phase,Phase::Placement);
+        assert!(rt.find("sea-start").is_none());
+        let (mut game,game_rx)=game_runtime(&rt.state,Kind::SeaBattle);
+        game_click(&mut rt,&mut game,&game_rx,"sea-auto");assert!(!rt.state.standard_ui.sea_battle.auto_reactions);
+        game_click(&mut rt,&mut game,&game_rx,"sea-start");settled(&mut rt,&rx);assert_eq!(board(&rt).phase,Phase::Placement);
         assert!(board(&rt).opponent_board.iter().all(|r|r==".........."));
         let initial=rt.state.standard_ui.sea_battle.view.as_ref().unwrap().key;
-        click(&mut rt,"sea-own-A1");settled(&mut rt,&rx);
+        game_click(&mut rt,&mut game,&game_rx,"sea-own-A1");settled(&mut rt,&rx);
         assert!(board(&rt).own_board[0].starts_with("SSSS"));
         let current=rt.state.standard_ui.sea_battle.view.as_ref().unwrap().clone();
         assert_ne!(current.key,initial);
@@ -1693,14 +1734,16 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         rt.update_if(|s,_|s.dispatch(Command::SeaBattle(character,Some((initial,UserGameCommand::Close)))));
         wait_for(&mut rt,&rx,|s|s.standard_ui.sea_battle.error.is_some());
         assert_eq!(rt.state.standard_ui.sea_battle.view.as_ref(),Some(&current));
-        click(&mut rt,"sea-length-3");click(&mut rt,"sea-own-J10");settled(&mut rt,&rx);
+        game_click(&mut rt,&mut game,&game_rx,"sea-length-3");game_click(&mut rt,&mut game,&game_rx,"sea-own-J10");settled(&mut rt,&rx);
         assert!(rt.state.standard_ui.sea_battle.error.is_some());
         assert_eq!(rt.state.standard_ui.sea_battle.view.as_ref(),Some(&current));
-        click(&mut rt,"sea-random");settled(&mut rt,&rx);
+        game_click(&mut rt,&mut game,&game_rx,"sea-random");settled(&mut rt,&rx);
         assert!(board(&rt).remaining.is_empty(),"{:?}",rt.state.standard_ui.sea_battle.error);
         assert_eq!(board(&rt).own_board.iter().map(|r|r.bytes().filter(|b|*b==b'S').count()).sum::<usize>(),20);
         let saved=rt.state.standard_ui.sea_battle.view.as_ref().unwrap().clone();
-        screenshots.capture_at(&mut rt,"standard-sea-battle",Some("sea-board-own"));
+        game_capture(&rt,&mut game,&mut screenshots,"sea-battle-window",(800,650));
+        assert!(rt.find("sea-board-own").is_none());
+        drop(game);drop(game_rx);
         tap(&mut rt,"settings-tab-models");click(&mut rt,"settings-section-models-reminders");
         rt.update_if(|s,_|{s.standard_ui.reminder_zone.replace_text("Europe/Berlin");true});rt.frame(0.016);rt.settle_all();
         click(&mut rt,"reminders-zone-save");wait_for(&mut rt,&rx,|s|s.standard_editable()&&s.settings.as_ref().unwrap().values.reminders.timezone.as_str()=="Europe/Berlin");
@@ -1720,16 +1763,67 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         assert_eq!(rt.state.settings.as_ref().unwrap().values.tools.web,web);
         tap(&mut rt,"settings-tab-home");click(&mut rt,"sea-open");settled(&mut rt,&rx);
         assert_eq!(rt.state.standard_ui.sea_battle.view.as_ref(),Some(&saved));
-        click(&mut rt,"sea-close");settled(&mut rt,&rx);
+        let (mut game,game_rx)=game_runtime(&rt.state,Kind::SeaBattle);
+        game_click(&mut rt,&mut game,&game_rx,"sea-close");settled(&mut rt,&rx);
         assert!(rt.state.standard_ui.sea_battle.view.as_ref().unwrap().board.is_none());
         click(&mut rt,"game-chess-open");wait_for(&mut rt,&rx,|s|!s.standard_ui.chess.pending);
-        click(&mut rt,"game-chess-new");wait_for(&mut rt,&rx,|s|!s.standard_ui.chess.pending);
+        let (mut game,game_rx)=game_runtime(&rt.state,Kind::Chess);
+        game_click(&mut rt,&mut game,&game_rx,"game-chess-new");wait_for(&mut rt,&rx,|s|!s.standard_ui.chess.pending);
         assert!(rt.state.standard_ui.chess.game.as_ref().is_some_and(|g|g.player_turn()));
-        click(&mut rt,"game-square-e2");click(&mut rt,"game-square-e4");wait_for(&mut rt,&rx,|s|!s.standard_ui.chess.pending);
+        game_click(&mut rt,&mut game,&game_rx,"game-square-e2");game_click(&mut rt,&mut game,&game_rx,"game-square-e4");wait_for(&mut rt,&rx,|s|!s.standard_ui.chess.pending);
         assert!(rt.state.standard_ui.chess.game.as_ref().is_some_and(|g|g.moves.first().is_some_and(|m|m=="e2e4")&&g.moves.len()==2));
-        screenshots.capture_at(&mut rt,"standard-chess",Some("game-square-a8"));
-        click(&mut rt,"game-chess-close");wait_for(&mut rt,&rx,|s|!s.standard_ui.chess.pending);
+        game_capture(&rt,&mut game,&mut screenshots,"chess-window",(620,730));
+        assert!(rt.find("game-square-a8").is_none());
+        game_click(&mut rt,&mut game,&game_rx,"game-chess-close");wait_for(&mut rt,&rx,|s|!s.standard_ui.chess.pending);
         assert!(rt.state.standard_ui.chess.game.is_none());
+    }
+
+    #[test]
+    fn data_and_mcp_settings_use_native_owners() {
+        let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
+        let profile=Profile(std::env::temp_dir().join(format!("rune-data-{}",uuid::Uuid::new_v4())));
+        std::fs::create_dir_all(&profile.0).unwrap();
+        let (mut rt,rx)=open(&profile);
+        wait_for(&mut rt,&rx,|s|s.standard_editable());
+        let mut screenshots=Screenshots::new();
+        fn click(rt:&mut Runtime<State>,key:&str){let target=key.to_owned();rt.update_if(move|_,tx|{tx.scroll_into_view(&target);true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);tap(rt,key);}
+        rt.update_if(|s,_|{s.select_settings_tab(super::super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Datasets));true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        wait_for(&mut rt,&rx,|s|!s.standard_ui.dataset_busy);
+        assert!(rt.state.standard_ui.dataset.as_ref().is_some_and(|v|v.is_ok()),"dataset refresh: {:?}",rt.state.standard_ui.dataset.as_ref().and_then(|v|v.as_ref().err()));
+        click(&mut rt,"dataset-config-save");
+        assert!(rt.state.standard_ui.dataset_busy,"dataset save not dispatched: dirty={}, valid={:?}, conflict={}, error={:?}",rt.state.standard_ui.dataset_draft.dirty(),rt.state.standard_ui.dataset_draft.value(),rt.state.standard_ui.dataset_draft.conflict,rt.state.error);
+        wait_for(&mut rt,&rx,|s|!s.standard_ui.dataset_busy);
+        assert!(rt.state.standard_ui.dataset.as_ref().is_some_and(|v|v.as_ref().is_ok_and(|d|d.config.is_some())),"dataset save: {:?}",rt.state.standard_ui.dataset.as_ref().and_then(|v|v.as_ref().err()));
+        assert!(!neuromita::finetune::FineTuneSettings::load(&profile.0.join("finetune.json")).unwrap().enabled);
+        screenshots.capture_at(&mut rt,"data-config",Some("dataset-config-save"));
+        let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();let address=listener.local_addr().unwrap();drop(listener);
+        rt.update_if(|s,_|{s.standard_ui.mcp.endpoint.replace_text(format!("http://{address}/mcp"));s.standard_ui.mcp.enabled=true;s.standard_ui.mcp.write=false;s.standard_ui.mcp.content=false;true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        click(&mut rt,"mcp-apply");
+        wait_for(&mut rt,&rx,|s|s.standard_ui.mcp_status.as_ref().is_some_and(|v|v.endpoint==format!("http://{address}/mcp")));
+        assert!(rt.state.standard_ui.mcp_status.as_ref().unwrap().active,"MCP: {:?}",rt.state.standard_ui.mcp_status);
+        let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            use serde_json::{json,Value};
+            async fn decode(response:reqwest::Response)->Value{let body=response.text().await.unwrap();let data=body.lines().filter_map(|line|line.strip_prefix("data:").map(str::trim)).find(|v|!v.is_empty()).unwrap_or(&body);serde_json::from_str(data).unwrap_or_else(|e|panic!("{e}: {body}"))}
+            let request=reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(8)).build().unwrap().post(format!("http://{address}/mcp")).header("Accept","application/json, text/event-stream");
+            let initial=request.try_clone().unwrap().json(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"rune-test","version":"1"}}})).send().await.unwrap().error_for_status().unwrap();
+            let session=initial.headers().get("mcp-session-id").unwrap().clone();let body=decode(initial).await;let protocol=body["result"]["protocolVersion"].as_str().unwrap();
+            let request=request.header("mcp-session-id",session).header("mcp-protocol-version",protocol);
+            request.try_clone().unwrap().json(&json!({"jsonrpc":"2.0","method":"notifications/initialized"})).send().await.unwrap().error_for_status().unwrap();
+            for (id,name,args,expected) in [(2,"presenter_memory_recall",json!({}),"--allow-content"),(3,"presenter_graph",json!({"action":"apply"}),"--allow-write")] {
+                let result=decode(request.try_clone().unwrap().json(&json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}})).send().await.unwrap().error_for_status().unwrap()).await;
+                assert!(result["error"].to_string().contains(expected),"{result}");
+            }
+        });
+        wait_for(&mut rt,&rx,|s|s.standard_editable()&&s.settings.as_ref().is_some_and(|v|v.values.mcp.enabled));
+        screenshots.capture_at(&mut rt,"mcp-active",Some("mcp-apply"));
+        click(&mut rt,"mcp-enable");click(&mut rt,"mcp-apply");
+        wait_for(&mut rt,&rx,|s|s.standard_ui.mcp_status.as_ref().is_some_and(|v|!v.active));
+        assert!(std::net::TcpStream::connect_timeout(&address,Duration::from_secs(1)).is_err());
+        drop(rt);drop(rx);
+        let (mut rt,rx)=open(&profile);rt.update_if(|s,_|{s.select_settings_tab(super::super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Datasets));true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        wait_for(&mut rt,&rx,|s|s.standard_ui.dataset.as_ref().is_some_and(|v|v.as_ref().is_ok_and(|d|d.active.is_some())));
+        screenshots.capture_at(&mut rt,"data-active",Some("dataset-clear"));
     }
 
     #[test]
