@@ -17,9 +17,9 @@ fn board(s: &GameWindow, game: &GameProjection, own: bool, ready: bool) -> El {
             let (fill, mark) = match cell { 'S' => ("#586683", ""), 'H' => ("#974B6C", "×"), 'X' => ("#703347", "×"), 'M' => (CONTROL,"·"), _ => ("#242B42", "") };
             let active = ready && cell == '.' && if own { game.phase == Phase::Placement && game.remaining.contains(&ui.length) } else { game.phase == Phase::Battle && game.your_turn };
             let command = if own { UserGameCommand::PlaceShip { coord, length: ui.length, orientation: ui.orientation } } else { UserGameCommand::Fire { coord } };
-            r = r.child(el().key(format!("sea-{key}-{coord}")).size(28.0,28.0).radius(3.0).fill(c(fill)).border(1.0,c(BORDER)).center()
-                .role("button").label(format!("{title} {coord} {cell}")).focusable(active).disabled(!active).hover_fill(c(if active {ACCENT_SOFT} else {fill}))
-                .child(label(mark,15.0,700.0,TEXT)).on_press(move |s:&mut GameWindow| if active {s.send(Intent::Sea(command.clone()));}));
+            let tile = el().key(format!("sea-{key}-{coord}")).size(28.0,28.0).radius(3.0).fill(c(fill)).border(1.0,c(BORDER)).center()
+                .label(format!("{title} {coord} {cell}")).child(label(mark,15.0,700.0,TEXT));
+            r = r.child(if active {tile.role("button").focusable(true).hover_fill(c(ACCENT_SOFT)).on_press(move |s:&mut GameWindow|s.send(Intent::Sea(command.clone())))}else{tile});
         }
         grid = grid.child(r);
     }
