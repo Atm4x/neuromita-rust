@@ -430,7 +430,7 @@ impl ResponseGenerator {
                     "intermediate tool response must not include segment actions".into(),
                 ));
             }
-            let request_tools = super::tools::RequestTools::new(&tools, input.prompt.as_ref());
+            let request_tools = super::tools::RequestTools::new(&tools, input.prompt.as_ref()).with_runtime(&input.context);
             if !request_tools.supports(&tool_call.name) {
                 return Err(GenerationError::Response(format!(
                     "tool {}: disabled or unknown tool",

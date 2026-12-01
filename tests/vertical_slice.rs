@@ -708,6 +708,99 @@ async fn local_skills_are_loaded_from_the_admitted_prompt_set_only() {
 }
 
 #[tokio::test]
+async fn game_snapshot_skills_follow_the_versioned_scene_contract() {
+    use neuromita::{
+        game_context::GameRuntimeContext,
+        generation::ToolSettings,
+        settings::SettingsApi,
+    };
+
+    let _serial = CORE_TEST_MUTEX.lock().await;
+    let mut server = GeminiServer::start().await;
+    let app = ApplicationLifecycle::start(ApplicationConfig::minimal(
+        preset(&server.endpoint),
+        ResponseGenerator::new([
+            Arc::new(GeminiProvider::new().unwrap()) as Arc<dyn GenerationProvider>
+        ])
+        .unwrap(),
+        limits(),
+        "127.0.0.1:0".parse().unwrap(),
+    ))
+    .await
+    .unwrap();
+
+    let runtime: Arc<GameRuntimeContext> = Arc::new(serde_json::from_value(json!({
+        "revision": 1,
+        "scene": "Room",
+        "world": {},
+        "capabilities": [],
+        "skills_scope": "world|Room|rev1",
+        "skills_catalog_revision": "rev1",
+        "skills_catalog": {"version":1,"skills":[
+            {"id":"music","body":"Real music payload"},
+            {"id":"tv","body":"Restricted television payload"}
+        ]},
+        "prompt_contract_version": 2,
+        "scene_mechanics": [
+            {"mechanic":"Music","skill":"music","state":"available"},
+            {"mechanic":"TV","skill":"tv","state":"unavailable"},
+            {"mechanic":"Wardrobe","skill":"clothes","state":"available"}
+        ]
+    })).unwrap());
+    let request = |context| {
+        let target = ChatApi::publish_message(
+            CharacterId::Crazy,
+            UserInput::new("Play music".into()).unwrap(),
+        ).unwrap();
+        ChatApi::reply(
+            ReplyRequest::new(CharacterId::Crazy, target, RequestSource::Game(Uuid::nil()))
+                .with_game_context(context),
+        ).unwrap()
+    };
+
+    let fallback = request(Arc::clone(&runtime));
+    let wire = server.next().await;
+    let body = wire.body.to_string();
+    assert!(body.contains("[Unity Scene Mechanics]"));
+    assert!(body.contains("Music (music): use the matching instructions below"));
+    assert!(body.contains("TV (tv): unavailable"));
+    assert!(body.contains("Wardrobe (clothes): instructions unavailable"));
+    assert!(body.contains("Real music payload"));
+    assert!(!body.contains("Restricted television payload"));
+    assert!(!body.contains("load_skill"));
+    wire.respond.send(Reply::Text("I can play music.")).unwrap();
+    assert!(matches!(finished(&fallback).await.state, RequestState::Finished(RequestOutcome::Success(_))));
+
+    SettingsApi::edit::<ToolSettings>(|settings| settings.enabled = true).unwrap();
+    let on_demand = request(Arc::clone(&runtime));
+    let wire = server.next().await;
+    let body = wire.body.to_string();
+    assert!(body.contains("Music (music): load the matching skill"));
+    assert!(!body.contains("Real music payload"));
+    assert!(!body.contains("Restricted television payload"));
+    wire.respond.send(Reply::Native(json!({
+        "name":"load_skill","id":"music-call","args":{"ids":["music"]}
+    }))).unwrap();
+    let followup = server.next().await;
+    assert!(followup.body.to_string().contains("Real music payload"));
+    followup.respond.send(Reply::Text("I can play music.")).unwrap();
+    assert!(matches!(finished(&on_demand).await.state, RequestState::Finished(RequestOutcome::Success(_))));
+
+    let mut legacy = runtime.as_ref().clone();
+    legacy.prompt_contract_version = None;
+    legacy.skills_catalog = None;
+    let legacy = request(Arc::new(legacy));
+    let wire = server.next().await;
+    assert!(!wire.body.to_string().contains("[Unity Scene Mechanics]"));
+    assert!(!wire.body.to_string().contains("Real music payload"));
+    wire.respond.send(Reply::Text("Hello.")).unwrap();
+    assert!(matches!(finished(&legacy).await.state, RequestState::Finished(RequestOutcome::Success(_))));
+
+    app.shutdown().await.unwrap();
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn conversation_retry_reuses_input_event_and_rejects_duplicate_or_stale_attempts() {
     use neuromita::{
         presentation::{ConversationError, PresenterError},

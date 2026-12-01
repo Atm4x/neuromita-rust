@@ -1035,6 +1035,7 @@ mod live_http_tests {
             prompt: Arc::from("Return structured JSON"),
             runtime_context: None,
             roleplay: crate::settings::RoleplayMode::Off,
+            runtime_skills: None,
             state: CharacterState {
                 accepted_replies: 0,
                 revision: 0,

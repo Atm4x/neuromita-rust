@@ -34,29 +34,44 @@ impl SkillCatalog {
             tracing::warn!("invalid Skills/catalog.json");
             return None;
         };
-        let Some(items) = payload.get("skills").and_then(Value::as_array) else {
-            tracing::warn!("missing skills list in Skills/catalog.json");
-            return None;
-        };
+        let items = Self::runtime_entries(&payload)?;
+        Self::from_entries(items, |item| Skill::from_snapshot(item, directory, files))
+    }
+
+    pub(crate) fn runtime_entries(payload: &Value) -> Option<&[Value]> {
         if payload
             .get("version")
             .is_some_and(|version| version.as_u64() != Some(1))
         {
-            tracing::warn!("unsupported Skills/catalog.json version");
             return None;
         }
+        payload
+            .as_array()
+            .or_else(|| payload.get("skills")?.as_array())
+            .map(Vec::as_slice)
+    }
 
+    pub(crate) fn from_runtime(payload: &Value) -> Option<Self> {
+        Self::from_entries(Self::runtime_entries(payload)?, |item| {
+            Skill::from_body(item, item.get("body")?.as_str()?)
+        })
+    }
+
+    fn from_entries<'a>(
+        items: &'a [Value],
+        skill_from: impl Fn(&'a Value) -> Option<(&'a str, Skill)>,
+    ) -> Option<Self> {
         let mut entries = BTreeMap::new();
         let mut summary = String::from("[SKILLS]\n");
         let footer = "[/SKILLS]";
         let mut remaining = MAX_CATALOG_CHARS - summary.len() - footer.len();
         for (index, item) in items.iter().enumerate() {
-            let Some((id, skill)) = Skill::from_snapshot(item, directory, files) else {
-                tracing::warn!(index, "invalid skill entry in Skills/catalog.json");
+            let Some((id, skill)) = skill_from(item) else {
+                tracing::warn!(index, "invalid skill catalog entry");
                 continue;
             };
             if entries.contains_key(id) {
-                tracing::warn!(index, "duplicate skill id in Skills/catalog.json");
+                tracing::warn!(index, "duplicate skill catalog entry");
                 continue;
             }
             let row = if skill.description.is_empty() {
@@ -74,6 +89,10 @@ impl SkillCatalog {
         }
         summary.push_str(footer);
         (!entries.is_empty()).then_some(Self { summary, entries })
+    }
+
+    pub(crate) fn body(&self, id: &str) -> Option<&str> {
+        self.entries.get(id).map(|entry| entry.body.as_str())
     }
 
     pub(crate) fn summary(&self) -> &str {
@@ -120,10 +139,6 @@ impl Skill {
         directory: &Path,
         files: &BTreeMap<PathBuf, Arc<str>>,
     ) -> Option<(&'a str, Self)> {
-        let id = item.get("id")?.as_str()?.trim();
-        if !valid_id(id) {
-            return None;
-        }
         let relative = item.get("file")?.as_str()?.trim();
         // Treat manifest paths consistently on Windows and Unix.
         let path = Path::new(relative);
@@ -138,8 +153,13 @@ impl Skill {
         {
             return None;
         }
-        let body = files.get(&directory.join(path))?.trim();
-        if body.is_empty() {
+        Self::from_body(item, files.get(&directory.join(path))?)
+    }
+
+    fn from_body<'a>(item: &'a Value, body: &str) -> Option<(&'a str, Self)> {
+        let id = item.get("id")?.as_str()?.trim();
+        let body = body.trim();
+        if !valid_id(id) || body.is_empty() {
             return None;
         }
         let display = |key| {

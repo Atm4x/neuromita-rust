@@ -171,7 +171,7 @@ pub(super) fn encode_observed(
     }));
     prompt.extend_from_slice(tools.history);
     origins.extend(std::iter::repeat_n(None, tools.history.len()));
-    let request_tools = super::super::tools::RequestTools::new(tools.settings, prepared);
+    let request_tools = super::super::tools::RequestTools::new(tools.settings, prepared).with_runtime(&context);
     if let Some(instructions) = super::super::tools::advertisement(request_tools) {
         origins.insert(0, None);
         prompt.insert(
@@ -921,6 +921,7 @@ mod tests {
             prompt: Arc::from("Speak naturally"),
             runtime_context: None,
             roleplay: crate::settings::RoleplayMode::Off,
+            runtime_skills: None,
             state: CharacterState {
                 accepted_replies: 0,
                 revision: 0,
@@ -1103,6 +1104,7 @@ mod tests {
             prompt: Arc::from("Speak naturally"),
             runtime_context: None,
             roleplay: crate::settings::RoleplayMode::Off,
+            runtime_skills: None,
             state: CharacterState {
                 accepted_replies: 0,
                 revision: 0,

@@ -147,6 +147,14 @@ impl MessageHandler {
                 return;
             }
         };
+        if let Some(runtime) = message.game_context()
+            && let Err(error) = runtime.validate()
+        {
+            record.finish(RequestOutcome::InternalError(
+                record.failure(error.to_owned()),
+            ));
+            return;
+        }
         let voice_settings = settings.values.voice.clone();
         let roleplay = settings.values.roleplay;
         let voice_enabled = match message.source() {
@@ -195,6 +203,10 @@ impl MessageHandler {
         };
         context.runtime_context = message.game_context().cloned().map(Arc::new);
         context.roleplay = roleplay;
+        context.runtime_skills = context.runtime_context.as_ref()
+            .and_then(|runtime| runtime.skills_catalog.as_ref())
+            .and_then(crate::prompts::skills::SkillCatalog::from_runtime)
+            .map(Arc::new);
         let voice_options = voice_enabled.then_some(VoiceOptions {
             voice: voice_settings.voice,
             character: Some(record.snapshot().metadata.character_id),

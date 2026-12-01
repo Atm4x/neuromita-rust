@@ -344,7 +344,7 @@ impl OpenAiProvider {
         }));
         prompt.extend(input.tool_history.iter().cloned());
         origins.extend(std::iter::repeat_n(None, input.tool_history.len()));
-        let tools = super::tools::RequestTools::new(&input.tool_settings, input.prompt.as_ref());
+        let tools = super::tools::RequestTools::new(&input.tool_settings, input.prompt.as_ref()).with_runtime(&input.context);
         if let Some(instructions) = super::tools::advertisement(tools) {
             origins.insert(0, None);
             prompt.insert(
