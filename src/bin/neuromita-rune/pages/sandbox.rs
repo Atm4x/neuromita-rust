@@ -1,6 +1,6 @@
 use super::super::strings;
 use super::super::{
-    components::{button, error_panel, header, primary},
+    components::{button, error_panel, primary},
     state::{Page, State},
     theme::*,
 };
@@ -11,8 +11,128 @@ use neuromita::{
     timeline::domain::MessageRole,
 };
 use rune::{El, FileDialogOptions, ScrollSpec, SurfaceFit, TextStyle, col, el, row, text_input};
+mod inspector;
+
+use super::super::{sandbox_state::{ChangeKind, ChangePhase}, settings_kit as sk};
+use neuromita::audio::controller::SpeechSessionPhase;
+
+pub(super) fn icon_button(key: &str, title: String, icon: char, size: f32, enabled: bool, selected: bool) -> El {
+    el().key(key).role("button").label(&title).help(title).focusable(enabled).disabled(!enabled)
+        .size(size,size).center().radius(10.0).fill(c(if selected {ACCENT_SOFT}else{TRANSPARENT}))
+        .hover_fill(c(SETTINGS_BUTTON_HOVER)).focus_ring(2.0,1.0,c(ACCENT))
+        .child(sk::glyph(icon, if size >= 40.0 {18.0}else{14.0}, if enabled {ICON}else{SUBTLE}))
+}
+
+fn header_bar(s: &State) -> El {
+    let mut bar = row().key("sandbox-header").w_full().min_h(44.0).px(4.0).items_center().gap(10.0)
+        .child(sk::glyph('\u{f0c3}',22.0,SETTINGS_HERO_ICON))
+        .child(label(local(s,"Песочница / Sandbox","Sandbox"),24.0,800.0,TEXT).min_w(0.0).truncate())
+        .child(el().radius(10.0).border(1.0,c(ACCENT_BORDER)).fill(c(SETTINGS_HEADING_BG)).px(9.0).py(4.0).child(eyebrow("BETA")));
+    bar = bar.child(spacer())
+        .child(sk::button_enabled("sandbox-header-guide",s.t(strings::ref_sandbox_header_guide()),None,false,s.sandbox_live() && !s.guide_pending).h(38.0)
+            .on_press(|s: &mut State| s.guide_change(neuromita::onboarding::GuideChange::MarkIncomplete)))
+        .child(sk::button("sandbox-header-wiki",s.t(strings::ref_sandbox_header_wiki()),None,false).h(38.0).on_press(|s: &mut State|s.navigate(Page::Wiki)))
+        .child(sk::button("sandbox-header-settings",local(s,"Настройки","Settings"),None,false).h(38.0).on_press(|s: &mut State|s.navigate(Page::Settings)))
+        .child(sk::button("sandbox-header-home",s.t(strings::ref_sandbox_header_home()),None,true).h(38.0).on_press(|s: &mut State|s.navigate(Page::Home)));
+    bar
+}
+
+fn conversation_strip(s: &State) -> El {
+    let title = s.selection.map(|selection| s.t(character_definition(selection.character).name)).map(|name| format!("{} {name}",local(s,"Диалог с","Dialogue with"))).unwrap_or_else(||local(s,"Диалог","Dialogue"));
+    let live = s.sandbox_live();
+    let can_clear = live && s.conversation.is_some() && s.sandbox_ui.media_idle() && s.sandbox_ui.file.is_none();
+    row().key("sandbox-conversation-strip").w_full().min_h(48.0).px(12.0).py(6.0).gap(8.0).items_center()
+        .radius(14.0).fill(c(SETTINGS_PANEL)).border(1.0,c(SETTINGS_BORDER))
+        .child(sk::glyph('\u{f004}',14.0,SETTINGS_HERO_ICON))
+        .child(label(title,13.0,700.0,TEXT).grow(1.0).min_w(0.0).truncate())
+        .child(sk::button_enabled("sandbox-history",local(s,"История","History"),Some('\u{f1c0}'),false,live).h(32.0).px(8.0)
+            .on_press(|s: &mut State|s.sandbox_open_character_settings(true)))
+        .child(sk::button_enabled("sandbox-refresh",local(s,"Обновить","Refresh"),Some('\u{f021}'),false,live).h(32.0).px(8.0)
+            .on_press(|s: &mut State| { if s.sandbox_live() {s.dispatch(Command::Refresh);} }))
+        .child(sk::button_enabled("sandbox-clear",local(s,"Очистить чат","Clear chat"),Some('\u{f1f8}'),false,can_clear).h(32.0).px(8.0)
+            .on_press(|s: &mut State|s.sandbox_change(ChangeKind::Clear)))
+}
+
+fn file_button(s: &State) -> El {
+    let title=local(s,"Выберите файл","Choose file");
+    icon_button("sandbox-file-picker",local(s,"Прикрепить файл","Attach file"),'\u{f0c6}',32.0,s.sandbox_live() && s.sandbox_ui.media_idle(),s.sandbox_ui.file.is_some())
+        .on_press_tx(move |s: &mut State, tx| {
+            if !s.sandbox_live() || !s.sandbox_ui.media_idle() {return;}
+            let Some(origin)=s.origin() else{return;};
+            tx.open_file(FileDialogOptions{title:title.clone(),..Default::default()}, move |s: &mut State,result,_| {
+                if s.origin()!=Some(origin) || s.page!=Page::Sandbox{return;}
+                match result {Ok(Some(path))=>s.stage_file(origin,path),Ok(None)=>{},Err(e)=>s.error=Some(e.to_string())}
+            });
+        })
+}
+
+fn composer(s: &State) -> El {
+    let live=s.sandbox_live();
+    let mic=&s.asr_ui.session.phase;
+    let mic_active=*mic==SpeechSessionPhase::Listening;
+    let mic_enabled=live && !matches!(mic,SpeechSessionPhase::Starting|SpeechSessionPhase::Stopping)
+        && (mic_active || s.settings.as_ref().is_some_and(|v|v.values.speech.asr.enabled));
+    let input=text_input(&s.draft,TextStyle::new(14.0,450.0))
+        .key("chat-input").label(local(s,"Сообщение","Message")).w_full().min_w(0.0).min_h(36.0).padding(5.0).color(c(TEXT))
+        .placeholder(local(s,"Напиши что-нибудь Мите…","Write something to Mita…"),c(MUTED))
+        .disabled(!live || s.sandbox_ui.message_pending()).on_edit(|s: &mut State|&mut s.draft).on_input_change(|s: &mut State,_|s.draft_changed())
+        .on_key(|s: &mut State, ev,_| {
+            if ev.key==rune::Key::Enter && !ev.mods.shift && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt {
+                s.send_draft();true
+            }else{false}
+        });
+    row().key("chat-composer").w_full().min_h(56.0).gap(4.0).items_center().pl(12.0).pr(6.0).py(6.0)
+        .radius(20.0).fill(c("#070710EB")).border(1.0,c(if mic_active{ACCENT_BORDER}else{BORDER}))
+        .child(file_button(s))
+        .child(col().grow(1.0).min_w(0.0).child(rune::auto_grow(input,1,4).max_h(80.0).min_h(36.0)))
+        .child(icon_button("sandbox-toggle-capture",local(s,"Экран / камера","Screen / camera"),'\u{f030}',32.0,live,s.sandbox_ui.capture_open)
+            .on_press(|s: &mut State|s.sandbox_ui.capture_open=!s.sandbox_ui.capture_open))
+        .child(icon_button("sandbox-microphone",local(s,if mic_active{"Остановить голосовой ввод"}else{"Начать голосовой ввод"},if mic_active{"Stop voice input"}else{"Start voice input"}),'\u{f130}',32.0,mic_enabled,mic_active)
+            .on_press(|s: &mut State| {
+                if s.sandbox_live() && let Some(origin)=s.origin() {
+                    let phase=&s.asr_ui.session.phase;
+                    if *phase==SpeechSessionPhase::Listening {s.dispatch(Command::ChatSpeechToggle(origin,false));}
+                    else if matches!(phase,SpeechSessionPhase::Stopped|SpeechSessionPhase::Failed) && s.settings.as_ref().is_some_and(|v|v.values.speech.asr.enabled) {s.dispatch(Command::ChatSpeechToggle(origin,true));}
+                }
+            }))
+        .child(icon_button("chat-send",s.t(strings::chat_send()),'\u{f1d8}',42.0,s.can_send_draft(),false)
+            .radius(14.0).fill(c(if s.can_send_draft(){ACCENT}else{CONTROL})).hover_fill(c(ACCENT_HOVER))
+            .on_press(|s: &mut State|s.send_draft()))
+}
+
+fn confirmation(s: &State) -> Option<El> {
+    let flow=s.sandbox_ui.change?;
+    let title=match flow.kind {ChangeKind::Clear=>local(s,"Очистить чат?","Clear chat?"),ChangeKind::Reset=>local(s,"Сбросить контекст персонажа?","Reset character context?")};
+    let detail=match flow.phase {
+        ChangePhase::Preview=>local(s,"Подготовка операции…","Preparing operation…"),
+        ChangePhase::Confirm(count)=>format!("{}: {count}",local(s,"Сообщений в предварительном просмотре","Messages in preview")),
+        ChangePhase::Finishing=>local(s,"Ожидание результата Core…","Waiting for Core…"),
+    };
+    Some(panel().key("sandbox-confirmation").w_full().padding(10.0).gap(6.0).border(1.0,c(DANGER))
+        .child(label(title,13.0,700.0,TEXT)).child(sk::hint(detail))
+        .child(row().gap(8.0).child(spacer())
+            .child(sk::button_enabled("sandbox-change-abort",local(s,"Отмена","Cancel"),None,false,flow.phase!=ChangePhase::Finishing).h(32.0).on_press(|s: &mut State|s.sandbox_decide_change(false)))
+            .child(sk::button_enabled("sandbox-change-confirm",local(s,"Подтвердить","Confirm"),None,true,matches!(flow.phase,ChangePhase::Confirm(_))).h(32.0).on_press(|s: &mut State|s.sandbox_decide_change(true)))))
+}
+
 pub fn view(s: &State) -> El {
-    let mut list = col().key("chat-messages").gap(10.0).w_full().padding(12.0);
+    let mut layer=Vec::new();
+    let chat=panel().key("sandbox-chat-host").grow(1.0).min_w(0.0).h_full().min_h(0.0).fill(c(SETTINGS_PANEL)).radius(20.0).padding(14.0).gap(12.0)
+        .child(conversation_strip(s))
+        .child(col().key("chat-scroll").w_full().grow(1.0).min_h(0.0).radius(12.0).clip_rounded(12.0).fill(c("#080812F5")).border(1.0,c(SETTINGS_BORDER))
+            .scroll(ScrollSpec{stick_bottom:true}).child(messages(s)))
+        .children(confirmation(s))
+        .children(error_panel(s))
+        .child(composer(s))
+        .children(media_controls(s));
+    let inspector=inspector::view(s,&mut layer);
+    rune_kit::root(col().key("page-sandbox").w_full().h_full().px(28.0).py(24.0).gap(12.0).fill(c(BACKGROUND))
+        .child(header_bar(s))
+        .child(row().key("sandbox-workspace").w_full().grow(1.0).min_h(0.0).gap(12.0).child(chat).child(inspector)),layer)
+}
+
+fn messages(s: &State) -> El {
+    let mut list = col().key("chat-messages").gap(8.0).w_full().padding(10.0);
     if let Some(snapshot) = &s.conversation {
         if snapshot.messages.is_empty() {
             list = list.child(body(s.t(strings::chat_empty())));
@@ -21,29 +141,33 @@ pub fn view(s: &State) -> El {
             let user = message.role == MessageRole::User;
             let sender = if user {
                 s.t(strings::chat_you())
+            } else if message.role == MessageRole::System {
+                local(s, "Система", "System")
             } else {
                 message
                     .speaker
                     .clone()
                     .unwrap_or_else(|| s.t(character_definition(snapshot.character).name))
             };
-            let message_row = row().key(message.event_id.0.to_string()).w_full();
+            let message_row = row().key(message.event_id.0.to_string()).w_full().gap(8.0).items_start();
             let message_row = if user {
                 message_row.justify_end()
-            } else {
-                message_row.justify_start()
-            };
+            } else if message.role == MessageRole::Assistant {
+                let speaker = message.speaker.as_deref().and_then(CharacterId::parse);
+                let avatar = speaker.or_else(|| message.speaker.is_none().then_some(snapshot.character));
+                message_row.justify_start().children(avatar.and_then(|id| s.assets.portrait(id,36.0)))
+            } else { message_row.justify_start() };
             list = list.child(
                 message_row.child(
                     col()
-                        .max_w(640.0)
+                        .max_w(640.0).w_fit()
                         .min_w(0.0)
                         .gap(5.0)
-                        .padding(14.0)
+                        .padding(10.0)
                         .radius(12.0)
-                        .fill(c(if user { ACCENT_SOFT } else { CONTROL }))
-                        .border(1.0, c(BORDER))
-                        .child(label(sender, 12.0, 650.0, ACCENT_HOVER))
+                        .fill(c(if user { "#AB2C66F2" } else if message.role == MessageRole::System { "#FFFFFF0D" } else { "#2E1834F4" }))
+                        .border(1.0, c(if user { "#FF85BCA5" } else if message.role == MessageRole::System { SETTINGS_BORDER } else { "#FF84BF46" }))
+                        .child(label(sender, 12.0, 650.0, if user { "#FFD7EA" } else if message.role == MessageRole::System { MUTED } else { "#FF8FC8" }))
                         .child(label(&message.content, 14.0, 450.0, TEXT).wrap()),
                 ),
             );
@@ -103,87 +227,9 @@ pub fn view(s: &State) -> El {
     } else {
         list = list.child(body(s.t(strings::chat_wait())));
     }
-    let can_send = s.can_send_draft();
-    let mut column =
-        col()
-            .key("page-sandbox")
-            .w_full()
-            .h_full()
-            .padding(PAGE_PAD)
-            .gap(14.0)
-            .fill(c(BACKGROUND))
-            .child(header(s, Page::Sandbox, s.t(strings::chat_subtitle())))
-            .child(
-                row()
-                    .key("characters")
-                    .gap(6.0)
-                    .scroll_x()
-                    .child(row().gap(6.0).children(CharacterId::ALL.into_iter().map(
-                        |character| {
-                            let selected = s.selection.is_some_and(|v| v.character == character);
-                            button(
-                                &format!("character-{}", character.as_str()),
-                                s.t(character_definition(character).name),
-                            )
-                            .h(34.0)
-                            .px(9.0)
-                            .fill(c(if selected { ACCENT_SOFT } else { CONTROL }))
-                            .disabled(s.selection.is_none())
-                            .on_press(move |s: &mut State| {
-                                if let Some(o) = s.origin() {
-                                    s.dispatch(Command::Select(o, character));
-                                }
-                            })
-                        },
-                    ))),
-            )
-            .child(
-                panel().key("chat-panel").grow(1.0).min_h(0.0).child(
-                    col()
-                        .key("chat-scroll")
-                        .grow(1.0)
-                        .min_h(0.0)
-                        .scroll(ScrollSpec::default())
-                        .child(list),
-                ),
-            )
-            .child(media_controls(s))
-            .child(
-                row()
-                    .key("chat-composer")
-                    .h(58.0)
-                    .gap(10.0)
-                    .items_center()
-                    .child(
-                        text_input(&s.draft, TextStyle::new(15.0, 450.0))
-                            .key("chat-input")
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .h(54.0)
-                            .padding(12.0)
-                            .radius(10.0)
-                            .fill(c(CONTROL))
-                            .border(1.0, c(BORDER))
-                            .color(c(TEXT))
-                            .placeholder(s.t(strings::chat_placeholder()), c(MUTED))
-                            .single_line()
-                            .disabled(!s.sandbox_live())
-                            .on_edit(|s: &mut State| &mut s.draft)
-                            .on_input_change(|s: &mut State, _| s.draft_changed())
-                            .on_submit(|s: &mut State, _| s.send_draft()),
-                    )
-                    .child(
-                        primary("chat-send", s.t(strings::chat_send()))
-                            .h(54.0)
-                            .disabled(!can_send)
-                            .on_press(|s: &mut State| s.send_draft()),
-                    ),
-            );
-    if let Some(e) = error_panel(s) {
-        column = column.child(e);
-    }
-    column
+    list
 }
+
 
 fn local(s: &State, ru: &str, en: &str) -> String {
     if s.locale.as_str() == "ru" {
@@ -193,62 +239,12 @@ fn local(s: &State, ru: &str, en: &str) -> String {
     }
 }
 
-fn media_controls(s: &State) -> El {
-    let ui = &s.sandbox_ui;
-    let live = s.sandbox_live();
-    let idle = ui.media_idle();
-    let title = local(s, "Выберите файл", "Choose file");
-    let mut group = col().key("sandbox-media").w_full().gap(6.0).child(
-        row()
-            .gap(8.0)
-            .items_center()
-            .child(
-                button(
-                    "sandbox-file-picker",
-                    local(s, "Прикрепить файл", "Attach file"),
-                )
-                .h(32.0)
-                .disabled(!live || !idle)
-                .on_press_tx(move |s: &mut State, tx| {
-                    if !s.sandbox_live() || !s.sandbox_ui.media_idle() {
-                        return;
-                    }
-                    let Some(origin) = s.origin() else {
-                        return;
-                    };
-                    tx.open_file(
-                        FileDialogOptions {
-                            title: title.clone(),
-                            ..Default::default()
-                        },
-                        move |s: &mut State, result, _| {
-                            if s.origin() != Some(origin) || s.page != Page::Sandbox {
-                                return;
-                            }
-                            match result {
-                                Ok(Some(path)) => s.stage_file(origin, path),
-                                Ok(None) => {}
-                                Err(e) => s.error = Some(e.to_string()),
-                            }
-                        },
-                    );
-                }),
-            )
-            .child(
-                button(
-                    "sandbox-toggle-capture",
-                    local(s, "Экран / камера", "Screen / camera"),
-                )
-                .h(32.0)
-                .fill(c(if ui.capture_open {
-                    ACCENT_SOFT
-                } else {
-                    CONTROL
-                }))
-                .on_press(|s: &mut State| s.sandbox_ui.capture_open = !s.sandbox_ui.capture_open),
-            )
-            .child(spacer()),
-    );
+fn media_controls(s: &State) -> Option<El> {
+    let ui=&s.sandbox_ui;
+    if ui.file.is_none() && !ui.capture_open && !ui.capture_busy() && !ui.has_preview() { return None; }
+    let live=s.sandbox_live();
+    let idle=ui.media_idle();
+    let mut group=col().key("sandbox-media").w_full().gap(6.0);
     if let Some(path) = &ui.file {
         let name = std::path::Path::new(path)
             .file_name()
@@ -289,7 +285,7 @@ fn media_controls(s: &State) -> El {
     if ui.capture_open || ui.capture_busy() || ui.has_preview() {
         group = group.child(capture_panel(s));
     }
-    group
+    Some(group)
 }
 
 fn capture_panel(s: &State) -> El {

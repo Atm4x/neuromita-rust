@@ -39,12 +39,14 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     if s.onboarding.requires_guide {
         return pages::onboarding::guide(s);
     }
+    if s.page == Page::Sandbox {
+        return pages::sandbox::view(s);
+    }
     let page = match s.page {
         Page::Home => pages::home::view(s),
         Page::About => pages::about::view(s),
         Page::Settings => pages::settings::view(s),
         Page::Releases => pages::releases::view(s),
-        Page::Sandbox => pages::sandbox::view(s),
         Page::AiHub => pages::hub::view(s),
         other => pages::placeholder(s, other),
     };

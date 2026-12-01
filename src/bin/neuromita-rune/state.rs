@@ -180,9 +180,12 @@ pub enum UiUpdate {
     Selection(ChatSelection),
     Conversation(ChatOrigin, Box<ConversationSnapshot>),
     Draft(SpeechDraftSnapshot),
+    DraftEdited(ChatOrigin, u64, Result<SpeechDraftSnapshot, String>),
     Sent(ChatOrigin, String),
     FileAttached(ChatOrigin, String, String),
     ConversationError(ChatOrigin, String),
+    ConversationConfirmation(ChatOrigin, Option<(neuromita::presentation::ConversationChange, usize)>),
+    ConversationDiagnostics(ChatOrigin, String),
     Capture(crate::desktop_common::capture::View),
     ChatError(ChatOrigin, String),
     GuideSaved(u64, GuideChange),
@@ -240,11 +243,14 @@ impl UiUpdate {
             Update::Selection(v) => Self::Selection(v),
             Update::Snapshot(o, v) => Self::Conversation(o, v),
             Update::SpeechDraft(v) => Self::Draft(v),
+            Update::DraftEdited(o, ticket, v) => Self::DraftEdited(o, ticket, v),
             Update::Sent(o, v) => Self::Sent(o, v),
             Update::FileAttached(o, text, path) => Self::FileAttached(o, text, path),
             Update::VideoCapture(v) => Self::Capture(v),
             Update::ChatError(o, e) => Self::ChatError(o, e),
             Update::ConversationError(o, e) => Self::ConversationError(o, e),
+            Update::Confirmation(o, value) => Self::ConversationConfirmation(o, value),
+            Update::Diagnostics(o, text) => Self::ConversationDiagnostics(o, text),
             Update::GuidePersisted { request_id, change } => Self::GuideSaved(request_id, change),
             Update::GuideFailed { request_id, error }
             | Update::GuideRejected { request_id, error } => Self::GuideError(request_id, error),
@@ -457,6 +463,11 @@ impl State {
         if tab==super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Datasets) {self.refresh_dataset();}
     }
     pub fn navigate(&mut self, page: Page) {
+        if self.page == Page::Sandbox && page != Page::Sandbox {
+            self.sandbox_ui.character_menu = false;
+            self.sandbox_decide_change(false);
+            self.sandbox_ui.diagnostics = None;
+        }
         if self.page == Page::Settings && page != Page::Settings {
             self.close_settings_popups();
             self.settings_ui.navigate(self.settings_ui.tab);
@@ -577,7 +588,11 @@ impl State {
     }
     pub fn draft_changed(&mut self) {
         if let Some(o) = self.origin() {
-            self.dispatch(Command::DraftChanged(o, self.draft.text.clone()));
+            let ticket = self.sandbox_ui.draft_ticket.checked_add(1).expect("draft ticket exhausted");
+            self.sandbox_ui.draft_ticket = ticket;
+            if self.dispatch(Command::EditDraft(o, ticket, self.draft.text.clone())) {
+                self.sandbox_ui.draft_pending = Some(ticket);
+            }
         }
     }
     fn apply(&mut self, update: UiUpdate) -> bool {
@@ -760,10 +775,24 @@ impl State {
                 self.conversation = Some(v);
             }
             UiUpdate::Draft(v) => {
-                if Some(v.selection) != self.selection || v.draft == self.draft.text {
+                if Some(v.selection) != self.selection || self.sandbox_ui.draft_pending.is_some() || self.sandbox_ui.draft_revision.is_some_and(|r| v.revision <= r) {
                     return false;
                 }
+                self.sandbox_ui.draft_revision = Some(v.revision);
+                if v.draft == self.draft.text { return false; }
                 self.draft.replace_text(v.draft);
+            }
+            UiUpdate::DraftEdited(o, ticket, result) => {
+                if !self.accepts(o) || self.sandbox_ui.draft_pending != Some(ticket) { return false; }
+                self.sandbox_ui.draft_pending = None;
+                match result {
+                    Ok(v) if Some(v.selection) == self.selection => {
+                        self.sandbox_ui.draft_revision = Some(v.revision);
+                        if self.draft.text != v.draft { self.draft.replace_text(v.draft); }
+                    }
+                    Ok(_) => {},
+                    Err(error) => self.error = Some(error),
+                }
             }
             UiUpdate::Sent(o, v) => {
                 if !self.accepts(o) || !self.sandbox_ui.ack_sent(o, &v) {
@@ -785,6 +814,15 @@ impl State {
                 if !self.accepts(o) { return false; }
                 self.sandbox_ui.message_failed(o);
                 self.error = Some(e);
+            }
+            UiUpdate::ConversationConfirmation(o, value) => {
+                if !self.accepts(o) { return false; }
+                self.sandbox_ui.observe_confirmation(o, value);
+            }
+            UiUpdate::ConversationDiagnostics(o, text) => {
+                if !self.accepts(o) || !self.sandbox_ui.diagnostics_pending { return false; }
+                self.sandbox_ui.diagnostics_pending = false;
+                if self.page == Page::Sandbox { self.sandbox_ui.diagnostics = Some(text); }
             }
             UiUpdate::ConversationError(o, e) => {
                 if !self.accepts(o) { return false; }
@@ -890,6 +928,80 @@ mod api_acceptance {
             write_png(&std::path::PathBuf::from(&dir).join(format!("rune-{name}-{w}x{h}.png")),w,h,&target.read(&gpu.device)).unwrap();
         }
         rt.set_viewport((1440.0,900.0),1.0);rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+    }
+
+    #[test]
+    fn sandbox_workspace_layout_selection_attachment_and_confirmation_use_native_owner() {
+        let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
+        use super::super::sandbox_state::{InspectorTab, ChangeKind, ChangePhase};
+        use neuromita::{character::CharacterId, timeline::domain::parse_message_content};
+        let profile=Profile(std::env::temp_dir().join(format!("rune-sandbox-acceptance-{}",uuid::Uuid::new_v4())));
+        std::fs::create_dir(&profile.0).unwrap();
+        let (mut rt,rx)=open(&profile);
+        wait_for(&mut rt,&rx,|s|s.selection.is_some() && s.conversation.is_some());
+        rt.update_if(|s,_|{s.navigate(Page::Sandbox);true});
+        rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        assert_eq!(rt.state.sandbox_ui.inspector,InspectorTab::Session);
+        let first=rt.state.origin().unwrap();
+        for (w,h) in [(1440.0,900.0),(1120.0,680.0)] {
+            rt.set_viewport((w,h),1.0);rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+            let chat=rt.presented("sandbox-chat-host").unwrap().0;
+            let inspector=rt.presented("sandbox-inspector").unwrap().0;
+            assert!((inspector[2]-420.0).abs()<1.0,"inspector width: {inspector:?}");
+            assert!(chat[0]+chat[2]<=inspector[0]+1.0,"workspace overlap: {chat:?}, {inspector:?}");
+            for key in ["sandbox-header-home","chat-input","sandbox-file-picker","sandbox-toggle-capture","sandbox-microphone","chat-send","sandbox-character-trigger"] {
+                let (r,_)=rt.presented(key).unwrap_or_else(||panic!("missing {key}"));
+                assert!(r[2]>0.0 && r[3]>0.0 && r[0]>=0.0 && r[1]>=0.0 && r[0]+r[2]<=w+1.0 && r[1]+r[3]<=h+1.0,"{key} clipped: {r:?}");
+            }
+        }
+        tap(&mut rt,"sandbox-inspector-collapse");
+        assert!((rt.presented("sandbox-inspector-rail").unwrap().0[2]-60.0).abs()<1.0);
+        tap(&mut rt,"sandbox-rail-state");
+        assert_eq!(rt.state.sandbox_ui.inspector,InspectorTab::State);
+        assert!(!rt.state.sandbox_ui.inspector_collapsed);
+        assert!(rt.find("sandbox-character-state").is_some());
+        capture_character_dialog(&mut rt,"sandbox-state");
+        tap(&mut rt,"sandbox-inspector-debug");
+        assert!(rt.find("sandbox-debug-session").is_some());
+        tap(&mut rt,"sandbox-debug-request");
+        wait_for(&mut rt,&rx,|s|s.sandbox_ui.diagnostics.is_some());
+        capture_character_dialog(&mut rt,"sandbox-debug");
+        tap(&mut rt,"sandbox-inspector-session");
+        tap(&mut rt,"sandbox-character-trigger");
+        tap(&mut rt,"sandbox-character-Kind");
+        wait_for(&mut rt,&rx,|s|s.selection.is_some_and(|v|v.character==CharacterId::Kind) && s.conversation.as_ref().is_some_and(|v|v.character==CharacterId::Kind));
+        assert!(rt.state.sandbox_ui.diagnostics.is_none());
+        tap(&mut rt,"sandbox-character-trigger");tap(&mut rt,"sandbox-character-Crazy");
+        wait_for(&mut rt,&rx,|s|s.origin().is_some_and(|o|o.character==CharacterId::Crazy && o.selection_revision!=first.selection_revision) && s.conversation.as_ref().is_some_and(|v|v.character==CharacterId::Crazy));
+        let origin=rt.state.origin().unwrap();
+        let path=profile.0.join("sandbox-attachment.txt");
+        let count=rt.state.conversation.as_ref().unwrap().messages.len();
+        rt.update_if(|s,_|{s.stage_file(first,path.clone());true});
+        assert!(rt.state.sandbox_ui.file.is_none());
+        rt.update_if(|s,_|{s.draft.replace_text("Проверка вложения");s.draft_changed();s.stage_file(origin,path.clone());s.commit_file();true});
+        wait_for(&mut rt,&rx,|s|!s.sandbox_ui.message_pending());
+        assert!(rt.state.sandbox_ui.file.is_some());
+        assert_eq!(rt.state.draft.text,"Проверка вложения");
+        assert!(rt.state.error.is_some());
+        std::fs::write(&path,b"sandbox fixture").unwrap();
+        rt.update_if(|s,_|{s.commit_file();true});
+        wait_for(&mut rt,&rx,|s|s.sandbox_ui.file.is_none() && s.conversation.as_ref().is_some_and(|v|v.messages.len()==count+1));
+        let message=rt.state.conversation.as_ref().unwrap().messages.last().unwrap();
+        assert_eq!(message.content,"Проверка вложения");
+        assert_eq!(parse_message_content(&message.fields["content"]).unwrap().iter().filter(|part|part.asset().is_some()).count(),1);
+        assert!(rt.state.draft.text.is_empty());
+        capture_character_dialog(&mut rt,"sandbox-session");
+        tap(&mut rt,"sandbox-clear");
+        wait_for(&mut rt,&rx,|s|s.sandbox_ui.change.is_some_and(|v|v.kind==ChangeKind::Clear && matches!(v.phase,ChangePhase::Confirm(_))));
+        tap(&mut rt,"sandbox-change-abort");
+        wait_for(&mut rt,&rx,|s|s.sandbox_ui.change.is_none());
+        assert_eq!(rt.state.conversation.as_ref().unwrap().messages.len(),count+1);
+        tap(&mut rt,"sandbox-clear");
+        wait_for(&mut rt,&rx,|s|s.sandbox_ui.change.is_some_and(|v|matches!(v.phase,ChangePhase::Confirm(_))));
+        tap(&mut rt,"sandbox-change-confirm");
+        wait_for(&mut rt,&rx,|s|s.sandbox_ui.change.is_none() && s.conversation.as_ref().is_some_and(|v|v.messages.is_empty()));
+        tap(&mut rt,"sandbox-header-home");
+        assert_eq!(rt.state.page,Page::Home);
     }
 
     #[test]

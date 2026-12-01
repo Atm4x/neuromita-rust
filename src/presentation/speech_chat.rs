@@ -126,7 +126,7 @@ impl SpeechChatPresenter {
         self.publish_locked(&state, self.selection.snapshot());
     }
 
-    pub async fn set_draft(&self, expected: ChatSelection, draft: String) -> Result<(), String> {
+    pub async fn set_draft(&self, expected: ChatSelection, draft: String) -> Result<SpeechDraftSnapshot, String> {
         if draft.len() > 65_536 {
             return Err("chat draft is too long".into());
         }
@@ -139,7 +139,8 @@ impl SpeechChatPresenter {
                     .is_some_and(|old| old == &draft)
                     || (draft.is_empty() && !state.per_character.contains_key(&expected.character))
                 {
-                    return Ok(());
+                    self.publish_locked(&state, expected);
+                    return Ok(self.snapshot());
                 }
                 state.revision = state
                     .revision
@@ -151,7 +152,7 @@ impl SpeechChatPresenter {
                     state.per_character.insert(expected.character, draft);
                 }
                 self.publish_locked(&state, expected);
-                Ok(())
+                Ok(self.snapshot())
             })
             .await
     }

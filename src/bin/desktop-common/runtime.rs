@@ -232,6 +232,8 @@ pub enum Command {
     Select(ChatOrigin, CharacterId),
     Send(ChatOrigin, String),
     DraftChanged(ChatOrigin, String),
+    #[cfg(feature = "rune-ui")]
+    EditDraft(ChatOrigin, u64, String),
     AttachFile(ChatOrigin, String, String),
     Capture(ChatOrigin, super::capture::Action),
     Cancel(ChatOrigin, RequestId),
@@ -504,6 +506,8 @@ pub enum Update {
     SpeechSessionStatus(SpeechSessionSnapshot),
     MicrophoneTestStatus(MonitorSnapshot),
     SpeechDraft(neuromita::presentation::SpeechDraftSnapshot),
+    #[cfg(feature = "rune-ui")]
+    DraftEdited(ChatOrigin, u64, Result<neuromita::presentation::SpeechDraftSnapshot, String>),
     SpeechSelection(SpeechSelector, Result<Box<SpeechSettings>, String>),
     Hardware(neuromita::presentation::hardware::HardwareView),
     CharacterCatalog(Vec<neuromita::character::CharacterDefinition>),
@@ -994,6 +998,8 @@ async fn observe(
                 media.clear();
                 publish(Update::VideoCapture(media.view()));
                 publish(Update::Selection(value));
+                let draft = administration.speech_chat.snapshot();
+                if draft.selection == value { publish(Update::SpeechDraft(draft)); }
                 publish(Update::Confirmation(ChatOrigin {
                     character, selection_revision,
                 }, None));
@@ -1567,6 +1573,15 @@ async fn observe(
                     }, text).await {
                         publish(Update::ChatError(origin, error));
                     }
+                    refresh_views = false;
+                },
+                #[cfg(feature = "rune-ui")]
+                Some(Command::EditDraft(origin, ticket, text)) => {
+                    let result = administration.speech_chat.set_draft(ChatSelection {
+                        character: origin.character,
+                        revision: origin.selection_revision,
+                    }, text).await;
+                    publish(Update::DraftEdited(origin, ticket, result));
                     refresh_views = false;
                 },
                 Some(Command::Send(origin, text)) => {

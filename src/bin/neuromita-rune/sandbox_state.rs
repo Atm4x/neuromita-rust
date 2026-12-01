@@ -3,6 +3,7 @@ use crate::desktop_common::{
     capture::{Action, View},
     runtime::{ChatOrigin, Command},
 };
+use neuromita::presentation::ConversationChange;
 use rune::{AppHandle, Image, ImageCache};
 use std::{path::PathBuf, sync::Arc};
 use uuid::Uuid;
@@ -22,7 +23,50 @@ impl Pending {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum InspectorTab {
+    #[default]
+    Session,
+    State,
+    Debug,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ChangeKind {
+    Clear,
+    Reset,
+}
+
+impl ChangeKind {
+    fn command(self) -> ConversationChange {
+        match self {
+            Self::Clear => ConversationChange::ClearMessages,
+            Self::Reset => ConversationChange::ResetContext,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ChangePhase {
+    Preview,
+    Confirm(usize),
+    Finishing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ChangeFlow {
+    pub origin: ChatOrigin,
+    pub kind: ChangeKind,
+    pub phase: ChangePhase,
+}
+
 pub(super) struct SandboxUi {
+    pub inspector: InspectorTab,
+    pub inspector_collapsed: bool,
+    pub character_menu: bool,
+    pub change: Option<ChangeFlow>,
+    pub diagnostics: Option<String>,
+    pub diagnostics_pending: bool,
     pub capture: Option<View>,
     pub capture_open: bool,
     pub count: u8,
@@ -32,11 +76,20 @@ pub(super) struct SandboxUi {
     decoded_id: Option<Uuid>,
     capture_pending: bool,
     pending: Option<Pending>,
+    pub draft_ticket: u64,
+    pub draft_pending: Option<u64>,
+    pub draft_revision: Option<u64>,
 }
 
 impl Default for SandboxUi {
     fn default() -> Self {
         Self {
+            inspector: InspectorTab::Session,
+            inspector_collapsed: false,
+            character_menu: false,
+            change: None,
+            diagnostics: None,
+            diagnostics_pending: false,
             capture: None,
             capture_open: false,
             count: 1,
@@ -46,6 +99,9 @@ impl Default for SandboxUi {
             decoded_id: None,
             capture_pending: false,
             pending: None,
+            draft_ticket: 0,
+            draft_pending: None,
+            draft_revision: None,
         }
     }
 }
@@ -77,7 +133,13 @@ impl SandboxUi {
     }
 
     pub fn selection_changed(&mut self) {
+        self.character_menu = false;
+        self.change = None;
+        self.diagnostics = None;
+        self.diagnostics_pending = false;
         self.pending = None;
+        self.draft_pending = None;
+        self.draft_revision = None;
         self.file = None;
         self.capture_pending = false;
         self.decoded_id = None;
@@ -108,7 +170,21 @@ impl SandboxUi {
             .is_some_and(|v| v.preview_id.is_some())
     }
     pub fn media_idle(&self) -> bool {
-        !self.message_pending() && !self.capture_busy() && !self.has_preview()
+        self.change.is_none() && !self.message_pending() && !self.capture_busy() && !self.has_preview()
+    }
+
+    pub fn observe_confirmation(&mut self, origin: ChatOrigin, value: Option<(ConversationChange, usize)>) {
+        let Some(flow) = self.change.as_mut().filter(|flow| flow.origin == origin) else { return; };
+        match value {
+            None => self.change = None,
+            Some((operation, count)) if flow.phase == ChangePhase::Preview => {
+                let same = matches!((flow.kind, operation),
+                    (ChangeKind::Clear, ConversationChange::ClearMessages) |
+                    (ChangeKind::Reset, ConversationChange::ResetContext));
+                if same { flow.phase = ChangePhase::Confirm(count); }
+            }
+            _ => {}
+        }
     }
     pub fn decoded(&self) -> bool {
         !self.images.is_empty()
@@ -151,6 +227,47 @@ impl State {
         !self.preview
             && self.origin().is_some()
             && matches!(self.connection, Connection::Connected(_))
+    }
+
+    pub fn sandbox_change(&mut self, kind: ChangeKind) {
+        if !self.sandbox_live() || !self.sandbox_ui.media_idle() || self.sandbox_ui.file.is_some() || self.conversation.is_none() {
+            return;
+        }
+        let origin = self.origin().expect("live sandbox");
+        if self.dispatch(Command::Preview(origin, kind.command())) {
+            self.sandbox_ui.change = Some(ChangeFlow { origin, kind, phase: ChangePhase::Preview });
+        }
+    }
+
+    pub fn sandbox_decide_change(&mut self, confirm: bool) {
+        let Some(flow) = self.sandbox_ui.change else { return; };
+        if self.origin() != Some(flow.origin) || flow.phase == ChangePhase::Finishing ||
+            (confirm && !matches!(flow.phase, ChangePhase::Confirm(_))) { return; }
+        let cmd = if confirm { Command::Confirm(flow.origin) } else { Command::Abort(flow.origin) };
+        if self.dispatch(cmd) {
+            self.sandbox_ui.change = Some(ChangeFlow { phase: ChangePhase::Finishing, ..flow });
+        }
+    }
+
+    pub fn sandbox_diagnostics(&mut self) {
+        if !self.sandbox_live() || self.sandbox_ui.diagnostics_pending { return; }
+        let origin = self.origin().expect("live sandbox");
+        if self.dispatch(Command::Diagnostics(origin)) {
+            self.sandbox_ui.inspector = InspectorTab::Debug;
+            self.sandbox_ui.inspector_collapsed = false;
+            self.sandbox_ui.diagnostics = None;
+            self.sandbox_ui.diagnostics_pending = true;
+        }
+    }
+
+    pub fn sandbox_open_character_settings(&mut self, history: bool) {
+        let Some(selection) = self.selection else { return; };
+        self.navigate(Page::Settings);
+        self.select_settings_tab(super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Characters));
+        self.character_select(selection.character);
+        if history && self.characters_ui.selected == selection.character {
+            self.character_history(0, true);
+        }
     }
 
     pub fn can_send_draft(&self) -> bool {
@@ -200,7 +317,7 @@ impl State {
     }
 
     pub fn capture_action(&mut self, action: Action) {
-        if !self.sandbox_live() || self.sandbox_ui.message_pending() {
+        if !self.sandbox_live() || self.sandbox_ui.message_pending() || self.sandbox_ui.change.is_some() {
             return;
         }
         let origin = self.origin().expect("live sandbox");
@@ -222,6 +339,7 @@ impl State {
     pub fn commit_capture(&mut self, expected: Uuid) {
         if !self.sandbox_live()
             || self.sandbox_ui.message_pending()
+            || self.sandbox_ui.change.is_some()
             || self.sandbox_ui.capture_busy()
             || !self.sandbox_ui.decoded()
         {
