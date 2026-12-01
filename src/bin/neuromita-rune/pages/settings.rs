@@ -850,6 +850,7 @@ pub fn view(s: &State) -> El {
     let mut layer = Vec::new();
     let content = match (active, values) {
         (Tab::Section(SettingsArea::Language), _) => language(s, &mut layer),
+        (Tab::Section(SettingsArea::AiEngine), _) => super::engine::view(s),
         (_, None) => sk::hint(s.t(tr::settings_waiting())),
         (Tab::General, Some(v)) => general(s, v),
         (Tab::Section(SettingsArea::Voice), Some(v)) => voice(s, v, &mut layer),

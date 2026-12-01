@@ -74,6 +74,11 @@ impl KnowledgeRuntime {
         .ok()
     }
 
+    pub(crate) fn native_failure(&self) -> Option<(NativeKnowledgeSelection, String)> {
+        let state = self.state.try_read().ok()?;
+        Some((state.selection.clone()?, state.failure.clone()?))
+    }
+
     pub(crate) async fn transition(&self) -> RwLockWriteGuard<'_, KnowledgeRuntimeState> {
         self.state.write().await
     }

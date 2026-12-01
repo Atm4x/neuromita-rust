@@ -106,6 +106,7 @@ pub struct State {
     pub asr_ui: super::asr_state::AsrUi,
     pub api_ui: super::api_state::ApiUi,
     pub characters_ui: super::characters_state::CharactersUi,
+    pub engine_ui: super::engine_state::EngineUi,
     pub inventory: Option<Box<IndexedCatalog>>,
     pub hub: super::hub_state::Hub,
     pub runtime_status: RuntimeSnapshot,
@@ -160,6 +161,8 @@ pub enum UiUpdate {
     AdminSaved,
     AdminError(String),
     RuntimeStatus(RuntimeSnapshot),
+    Hardware(neuromita::presentation::hardware::HardwareView),
+    RuntimeCleaned(Result<usize, String>),
     SpeechDevices(Vec<neuromita::audio::input_catalog::AudioInputDevice>),
     SpeechSession(neuromita::audio::controller::SpeechSessionSnapshot),
     Microphone(neuromita::audio::monitor::MonitorSnapshot),
@@ -209,6 +212,8 @@ impl UiUpdate {
             }
             Update::IndexedCatalog(v) => Self::Inventory(v),
             Update::RuntimeStatus(v) => Self::RuntimeStatus(v),
+            Update::Hardware(v) => Self::Hardware(v),
+            Update::NativeRuntimeCleaned(v) => Self::RuntimeCleaned(v),
             Update::SpeechDevices(v) => Self::SpeechDevices(v),
             Update::SpeechSessionStatus(v) => Self::SpeechSession(v),
             Update::MicrophoneTestStatus(v) => Self::Microphone(v),
@@ -269,6 +274,7 @@ impl State {
             asr_ui: Default::default(),
             api_ui: Default::default(),
             characters_ui: Default::default(),
+            engine_ui: Default::default(),
             inventory: None,
             hub: super::hub_state::Hub::new(),
             runtime_status: RuntimeSnapshot::default(),
@@ -311,6 +317,8 @@ impl State {
         state.handle = Some(handle);
         if state.preview {
             state.hub = super::hub_fixture::fixture();
+            state.engine_ui.observe_hardware(super::engine_state::preview_hardware());
+            state.engine_ui.runtime_observed = true;
             state.settings = Some(super::settings_state::fixture());
             let catalog=neuromita::prompts::PromptCatalog::new(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Prompts"));
             let sets=neuromita::character::CharacterId::ALL.into_iter().flat_map(|id|catalog.list(id).unwrap_or_default()).collect();
@@ -409,6 +417,7 @@ impl State {
             })
     }
     fn close_settings_popups(&mut self) {
+        self.engine_ui.close_confirmation();
         self.api_cancel_check();
         self.asr_ui.close_popups();
         self.api_ui.close_popups();
@@ -556,6 +565,8 @@ impl State {
             UiUpdate::Connecting => self.connection = Connection::Connecting,
             UiUpdate::Connected(addr) => self.connection = Connection::Connected(addr),
             UiUpdate::Stopped => {
+                let error = self.t(strings::core_stopped());
+                self.engine_ui.interrupted(&error);
                 self.api_ui.interrupted();
                 self.characters_ui.interrupted();
                 if !matches!(self.connection, Connection::Failed(_)) {
@@ -563,6 +574,7 @@ impl State {
                 }
             }
             UiUpdate::Failed(e) => {
+                self.engine_ui.interrupted(&e);
                 self.api_ui.interrupted();
                 self.characters_ui.interrupted();
                 self.settings_ui.failed();
@@ -687,10 +699,16 @@ impl State {
                 self.asr_ui.monitor = v;
             }
             UiUpdate::RuntimeStatus(v) => {
-                if v == self.runtime_status {
+                if v == self.runtime_status && self.engine_ui.runtime_observed {
                     return false;
                 }
+                self.engine_ui.runtime_observed = true;
                 self.runtime_status = v;
+            }
+            UiUpdate::Hardware(v) => self.engine_ui.observe_hardware(v),
+            UiUpdate::RuntimeCleaned(v) => {
+                if !matches!(self.engine_ui.maintenance, super::engine_state::Maintenance::Running) { return false; }
+                self.engine_ui.maintenance = super::engine_state::Maintenance::Finished(v);
             }
             UiUpdate::Selection(v) => {
                 if self.selection == Some(v) {
@@ -824,6 +842,87 @@ mod api_acceptance {
             write_png(&std::path::PathBuf::from(&dir).join(format!("rune-{name}-{w}x{h}.png")),w,h,&target.read(&gpu.device)).unwrap();
         }
         rt.set_viewport((1440.0,900.0),1.0);rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+    }
+
+    #[test]
+    fn engine_hardware_refresh_and_managed_cleanup_use_real_desktop_owner() {
+        let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
+        use super::super::engine_state::Maintenance;
+        let profile=Profile(std::env::temp_dir().join(format!("rune-engine-acceptance-{}",uuid::Uuid::new_v4())));
+        std::fs::create_dir_all(&profile.0).unwrap();
+        let (mut rt,rx)=open(&profile);
+        wait_for(&mut rt,&rx,|s|s.engine_ui.hardware.is_some() && s.engine_ui.runtime_observed);
+        tap(&mut rt,"settings-tab-engine");
+        assert!(rt.find("engine-workspace").is_some());
+        #[cfg(not(windows))]
+        {
+            let inventory=rt.state.engine_ui.hardware.as_ref().unwrap();
+            assert!(inventory.devices.is_empty());
+            assert!(inventory.errors.iter().any(|e|e.contains("not implemented")));
+        }
+        tap(&mut rt,"engine-refresh");
+        assert!(rt.state.engine_ui.refreshing);
+        rt.update_if(|s,_|{s.engine_refresh();true});
+        wait_for(&mut rt,&rx,|s|!s.engine_ui.refreshing);
+        assert!(rt.state.engine_ui.hardware_error.is_none());
+        assert!(rt.state.engine_ui.hardware.is_some());
+        tap(&mut rt,"engine-open-hub");
+        assert_eq!(rt.state.page,Page::AiHub);
+        rt.update_if(|s,_|{s.navigate(Page::Settings);true});
+        rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        let runtime=profile.0.join("AIData/NativeRuntime");
+        std::fs::create_dir_all(&runtime).unwrap();
+        std::fs::create_dir_all(profile.0.join("AIData/NativeModels/revisions")).unwrap();
+        let user_file=runtime.join("user-file.txt");
+        std::fs::write(&user_file,b"not owned by native installer").unwrap();
+        let orphan=profile.0.join("AIData/.NativeRuntime.native-staging").join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&orphan).unwrap();
+        std::fs::write(orphan.join("interrupted.tmp"),b"fixture interrupted install").unwrap();
+        fn scroll(rt:&mut Runtime<State>,key:&'static str) {
+            rt.update_if(|_,tx|{tx.scroll_into_view(key);true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        }
+        scroll(&mut rt,"engine-clean");tap(&mut rt,"engine-clean");
+        assert!(matches!(rt.state.engine_ui.maintenance,Maintenance::Confirm));
+        assert!(orphan.exists());
+        scroll(&mut rt,"engine-clean-cancel");tap(&mut rt,"engine-clean-cancel");
+        assert!(matches!(rt.state.engine_ui.maintenance,Maintenance::Idle));
+        assert!(orphan.exists());
+        scroll(&mut rt,"engine-clean");tap(&mut rt,"engine-clean");
+        scroll(&mut rt,"engine-clean-confirm");tap(&mut rt,"engine-clean-confirm");
+        assert!(matches!(rt.state.engine_ui.maintenance,Maintenance::Running));
+        wait_for(&mut rt,&rx,|s|matches!(s.engine_ui.maintenance,Maintenance::Finished(_)));
+        assert!(matches!(rt.state.engine_ui.maintenance,Maintenance::Finished(Ok(1))));
+        assert!(!orphan.exists());
+        assert_eq!(std::fs::read(&user_file).unwrap(),b"not owned by native installer");
+        scroll(&mut rt,"engine-clean");tap(&mut rt,"engine-clean");
+        scroll(&mut rt,"engine-clean-confirm");tap(&mut rt,"engine-clean-confirm");
+        wait_for(&mut rt,&rx,|s|matches!(s.engine_ui.maintenance,Maintenance::Finished(_)));
+        assert!(matches!(rt.state.engine_ui.maintenance,Maintenance::Finished(Ok(0))));
+        capture_character_dialog_at(&mut rt,"engine-maintenance",Some("engine-clean"));
+    }
+
+    #[test]
+    fn engine_status_distinguishes_unobserved_failure_and_disconnection() {
+        use super::super::engine_state::Maintenance;
+        use neuromita::ai_runtime::{AiService,runtime_status::{RuntimePhase, ServiceRuntimeStatus}};
+        let mut s=State::fixture();
+        assert!(!s.engine_ui.runtime_observed);
+        assert!(s.apply(UiUpdate::RuntimeStatus(RuntimeSnapshot::default())));
+        assert!(s.engine_ui.runtime_observed);
+        assert!(!s.apply(UiUpdate::RuntimeStatus(RuntimeSnapshot::default())));
+        let mut snapshot=RuntimeSnapshot::default();
+        snapshot.services.insert(AiService::Embedding,ServiceRuntimeStatus{phase:RuntimePhase::Failed,last_error:Some("fixture worker failure".into()),..Default::default()});
+        assert!(s.apply(UiUpdate::RuntimeStatus(snapshot)));
+        assert_eq!(s.runtime_status.service(AiService::Embedding).phase,RuntimePhase::Failed);
+        s.engine_ui.refreshing=true;
+        s.engine_ui.maintenance=Maintenance::Running;
+        s.apply(UiUpdate::Failed("fixture disconnect".into()));
+        assert!(!s.engine_ui.runtime_observed && !s.engine_ui.refreshing);
+        assert_eq!(s.engine_ui.hardware_error.as_deref(),Some("fixture disconnect"));
+        assert!(matches!(s.engine_ui.maintenance,Maintenance::Finished(Err(ref e)) if e=="fixture disconnect"));
+        assert!(!s.apply(UiUpdate::RuntimeCleaned(Ok(1))));
+        s.engine_review_cleanup();
+        assert!(!s.engine_can_clean());
     }
 
     #[test]

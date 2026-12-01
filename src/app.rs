@@ -1215,6 +1215,10 @@ impl ApplicationLifecycle {
         } else {
             crate::presentation::RuntimeStatePresenter::new(None)
         };
+        let ai_runtime_status = ai_runtime_status.with_native_owner(
+            ai_hub_native.as_ref().map(Arc::downgrade).unwrap_or_default(),
+            Arc::downgrade(&knowledge),
+        );
         let speech_controller = Arc::new(tokio::sync::Mutex::new(
             crate::audio::controller::SpeechSessionController::default(),
         ));

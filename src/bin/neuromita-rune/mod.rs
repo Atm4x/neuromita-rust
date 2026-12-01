@@ -9,6 +9,7 @@ mod components;
 mod characters_state;
 mod character_memory;
 mod character_history_actions;
+mod engine_state;
 mod hub_fixture;
 mod hub_state;
 mod options;

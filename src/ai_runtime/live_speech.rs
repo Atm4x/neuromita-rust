@@ -10,7 +10,7 @@ use super::{
     native_model::{NativeModelSnapshot, NativePhase},
     native_service::AiHubNativeService,
     native_speech::NativeSpeechKind,
-    runtime_status::{LoadedModel, RuntimePhase, RuntimeSnapshot, ServiceRuntimeStatus},
+    runtime_status::{RuntimePhase, RuntimeSnapshot, ServiceRuntimeStatus},
     service_workers::{ServiceModel, ServiceWorkerRegistry},
 };
 use crate::{
@@ -144,27 +144,7 @@ impl LiveSpeechRuntime {
     }
 
     fn publish_worker(&self, service: AiService, worker: &NativeModelSnapshot, revision: String) {
-        self.set_status(
-            service,
-            ServiceRuntimeStatus {
-                phase: match worker.phase {
-                    NativePhase::Ready => RuntimePhase::ModelReady,
-                    NativePhase::Failed => RuntimePhase::Failed,
-                    NativePhase::Stopped => RuntimePhase::Stopped,
-                    _ => RuntimePhase::WorkerRunning,
-                },
-                generation: Some(worker.session_id),
-                active_model: (worker.phase == NativePhase::Ready).then(|| LoadedModel {
-                    plugin_id: worker.model_id.clone(),
-                    asset_revision: Some(revision),
-                }),
-                last_error: worker
-                    .last_failure
-                    .as_ref()
-                    .map(|failure| format!("native worker: {failure:?}")),
-                ..Default::default()
-            },
-        );
+        self.set_status(service, ServiceRuntimeStatus::from_native(worker, Some(revision)));
     }
 
     async fn retire(&self, service: AiService) -> Result<(), String> {

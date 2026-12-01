@@ -4,6 +4,7 @@ mod api;
 mod api_pipeline;
 mod asr;
 mod characters;
+mod engine;
 pub mod home;
 pub mod hub;
 pub mod onboarding;

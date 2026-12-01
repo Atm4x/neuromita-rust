@@ -2472,3 +2472,100 @@ pub fn memory_capacity_forget() -> LocalizedText {
 pub fn memory_graph_empty() -> LocalizedText {
     i18n("memory.graph.empty", "Нет извлечённых связей")
 }
+
+pub fn engine_hardware() -> LocalizedText {
+    i18n("rune.engine.hardware", "Устройство и ускорение")
+}
+pub fn engine_hardware_detail() -> LocalizedText {
+    i18n("rune.engine.hardware-detail", "Видеокарта и backend, доступные установленным AI-моделям.")
+}
+pub fn engine_detecting() -> LocalizedText {
+    i18n("rune.engine.detecting", "Определяем видеокарту и доступное ускорение…")
+}
+pub fn engine_no_gpu() -> LocalizedText {
+    i18n("rune.engine.no-gpu", "Видеокарта не обнаружена")
+}
+pub fn engine_hardware_unavailable() -> LocalizedText {
+    i18n("rune.engine.hardware-unavailable", "Аппаратный профиль недоступен")
+}
+pub fn engine_refresh() -> LocalizedText {
+    i18n("rune.engine.refresh", "Обновить аппаратный профиль")
+}
+pub fn engine_components() -> LocalizedText {
+    i18n("rune.engine.components", "Модели и компоненты")
+}
+pub fn engine_components_detail() -> LocalizedText {
+    i18n("rune.engine.components-detail", "Установка и удаление моделей TTS, ASR, RAG и их зависимостей.")
+}
+pub fn engine_open_hub() -> LocalizedText {
+    i18n("rune.engine.open-hub", "Открыть AI Hub")
+}
+pub fn engine_catalog_wait() -> LocalizedText {
+    i18n("rune.engine.catalog-wait", "Ожидаем каталог AI Hub…")
+}
+pub fn engine_backends() -> LocalizedText {
+    i18n("rune.engine.backends", "Совместимые backend по последнему каталогу")
+}
+pub fn engine_backend_none() -> LocalizedText {
+    i18n("rune.engine.backend-none", "Нет подтверждённых совместимых backend")
+}
+pub fn engine_dependency_missing() -> LocalizedText {
+    i18n("rune.engine.dependency-missing", "Требуются зависимости")
+}
+pub fn engine_process_mode() -> LocalizedText {
+    i18n("rune.engine.process-mode", "Режим процессов")
+}
+pub fn engine_process_detail() -> LocalizedText {
+    i18n("rune.engine.process-detail", "Как AI-контуры распределяются между процессами приложения.")
+}
+pub fn engine_native_mode() -> LocalizedText {
+    i18n("rune.engine.native-mode", "Изолированные нативные воркеры")
+}
+pub fn engine_native_detail() -> LocalizedText {
+    i18n("rune.engine.native-detail", "Модели запускаются отдельными нативными воркерами. Общий Python-процесс больше не используется; режим не настраивается.")
+}
+pub fn engine_unavailable() -> LocalizedText {
+    i18n("rune.engine.unavailable", "Недоступно")
+}
+pub fn engine_runtime_wait() -> LocalizedText {
+    i18n("rune.engine.runtime-wait", "Ожидаем состояние воркеров…")
+}
+pub fn engine_ready_count() -> LocalizedText {
+    i18n("rune.engine.ready-count", "Готовых сервисов: {count}")
+}
+pub fn engine_not_observed() -> LocalizedText {
+    i18n("rune.engine.not-observed", "Нет сведений")
+}
+pub fn engine_worker_failed() -> LocalizedText {
+    i18n("rune.engine.worker-failed", "Ошибка")
+}
+pub fn engine_knowledge_workers() -> LocalizedText {
+    i18n("rune.engine.knowledge-workers", "Поиск памяти и RAG")
+}
+pub fn engine_knowledge_detail() -> LocalizedText {
+    i18n("rune.engine.knowledge-detail", "Состояние нативных воркеров Embedding и Reranker.")
+}
+pub fn engine_maintenance() -> LocalizedText {
+    i18n("rune.engine.maintenance", "Обслуживание AI-пакетов")
+}
+pub fn engine_cleanup_scope() -> LocalizedText {
+    i18n("rune.engine.cleanup-scope", "Очистка относится к управляемому каталогу AIData/NativeRuntime; установленные модели и их используемые зависимости сохраняются.")
+}
+pub fn engine_cleanup_review() -> LocalizedText {
+    i18n("rune.engine.cleanup-review", "Очистить неиспользуемые нативные зависимости и временные файлы?")
+}
+pub fn engine_cleanup_running() -> LocalizedText {
+    i18n("rune.engine.cleanup-running", "Выполняется очистка…")
+}
+pub fn engine_cleanup_empty() -> LocalizedText {
+    i18n("rune.engine.cleanup-empty", "Неиспользуемые зависимости и временные каталоги не найдены.")
+}
+pub fn engine_cleanup_done() -> LocalizedText {
+    i18n("rune.engine.cleanup-done", "Удалено файлов и временных каталогов: {count}")
+}
+pub fn engine_cleanup_blocked() -> LocalizedText {
+    i18n("rune.engine.cleanup-blocked", "Очистка недоступна во время операций AI Hub.")
+}
+pub fn engine_stale() -> LocalizedText {
+    i18n("rune.engine.stale", "Последние полученные данные (Core отключён).")
+}

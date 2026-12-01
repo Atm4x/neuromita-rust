@@ -4,11 +4,9 @@ use std::sync::Weak;
 
 use tokio::sync::watch;
 
-use crate::ai_runtime::runtime_status::RuntimeSnapshot;
-#[cfg(test)]
-use crate::ai_runtime::{
-    AiService,
-    runtime_status::{RuntimePhase, ServiceRuntimeStatus},
+use crate::{
+    ai_runtime::{AiService, runtime_status::{RuntimePhase, RuntimeSnapshot, ServiceRuntimeStatus}},
+    knowledge::runtime::KnowledgeRuntime,
 };
 
 /// Presenter-facing view of the native speech owner’s latest state.
@@ -18,6 +16,8 @@ pub struct RuntimeStatePresenter {
     updates: Option<watch::Receiver<RuntimeSnapshot>>,
     live_speech: Weak<crate::ai_runtime::live_speech::LiveSpeechRuntime>,
     startup_failure: Option<RuntimeSnapshot>,
+    native: Weak<crate::ai_runtime::native_service::AiHubNativeService>,
+    knowledge: Weak<KnowledgeRuntime>,
 }
 
 impl RuntimeStatePresenter {
@@ -26,6 +26,8 @@ impl RuntimeStatePresenter {
             updates,
             live_speech: Weak::new(),
             startup_failure: None,
+            native: Weak::new(),
+            knowledge: Weak::new(),
         }
     }
 
@@ -55,6 +57,12 @@ impl RuntimeStatePresenter {
         self
     }
 
+    pub(crate) fn with_native_owner(mut self, native: Weak<crate::ai_runtime::native_service::AiHubNativeService>, knowledge: Weak<KnowledgeRuntime>) -> Self {
+        self.native = native;
+        self.knowledge = knowledge;
+        self
+    }
+
     /// Reconcile a worker that exited outside any IPC operation.
     /// No new process or model is created by this call.
     pub async fn refresh_status(&self) -> RuntimeSnapshot {
@@ -71,6 +79,15 @@ impl RuntimeStatePresenter {
         );
         if let Some(live) = self.live_speech.upgrade() {
             snapshot.services.extend(live.snapshot().services);
+        }
+        if let Some(native) = self.native.upgrade() {
+            snapshot.services.extend(native.auxiliary_runtime_snapshot().services);
+        }
+        if let Some((selection, failure)) = self.knowledge.upgrade().and_then(|runtime| runtime.native_failure()) {
+            for service in [AiService::Embedding, AiService::Reranker] {
+                if service == AiService::Reranker && selection.reranker.is_none() { continue; }
+                snapshot.services.insert(service, ServiceRuntimeStatus { phase: RuntimePhase::Failed, last_error: Some(failure.clone()), ..Default::default() });
+            }
         }
         snapshot
     }
@@ -106,6 +123,27 @@ mod tests {
         AiService,
         runtime_status::{RuntimePhase, ServiceRuntimeStatus},
     };
+
+    #[tokio::test]
+    async fn configured_knowledge_failure_is_not_an_active_worker() {
+        use crate::{knowledge::{embedding::EmbeddingError, retrieval_fusion::FusionMode}, settings::{InstalledWorkerReference, NativeKnowledgeSelection}};
+        let root = std::env::temp_dir().join(format!("native-presenter-{}", uuid::Uuid::new_v4()));
+        let native = crate::ai_runtime::native_service::AiHubNativeService::new(root.clone());
+        let knowledge = std::sync::Arc::new(KnowledgeRuntime::new(
+            Err(EmbeddingError::Configuration("missing selected embedding".into())),
+            Some(NativeKnowledgeSelection { embedding: InstalledWorkerReference { model_id: "missing".into(), revision: "a".repeat(64) }, cache_entries: 128, fusion: FusionMode::VectorOnly, reranker: None }),
+            std::sync::Arc::new(|_,_| Box::pin(async { Err(EmbeddingError::StaleKnowledge) })),
+        ).unwrap());
+        let presenter = RuntimeStatePresenter::new(None).with_native_owner(std::sync::Arc::downgrade(&native),std::sync::Arc::downgrade(&knowledge));
+        let snapshot = presenter.refresh_status().await;
+        assert_eq!(snapshot.service(AiService::Embedding).phase, RuntimePhase::Failed);
+        assert!(snapshot.service(AiService::Embedding).last_error.unwrap().contains("missing selected embedding"));
+        assert!(snapshot.service(AiService::Embedding).active_model.is_none());
+        assert_eq!(snapshot.services[&AiService::Reranker].phase, RuntimePhase::Stopped);
+        assert!(!snapshot.services.contains_key(&AiService::Beats));
+        native.shutdown().await;
+        assert!(!root.exists());
+    }
 
     #[test]
     fn detached_presenter_never_reports_an_active_model() {

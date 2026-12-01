@@ -854,6 +854,29 @@ impl AiHubNativeService {
         self.root.join("AIData/WorkerPackages")
     }
 
+    /// Observe only auxiliary services owned by this runtime. A busy owner is
+    /// unobserved, not stopped; reading never starts or replaces a process.
+    pub(crate) fn auxiliary_runtime_snapshot(&self) -> super::runtime_status::RuntimeSnapshot {
+        use super::runtime_status::{RuntimeSnapshot, ServiceRuntimeStatus};
+        let mut result = RuntimeSnapshot::default();
+        if self.stop.is_cancelled() { return result; }
+        if let Ok(_transition) = self.knowledge_transition.try_lock()
+            && let Ok(state) = self.state.try_lock()
+        {
+            for service in [AiService::Embedding, AiService::Reranker] {
+                let status = state.indexed_semantic.get(&service).and_then(|worker| {
+                    let (identity, observed) = worker.observed();
+                    observed.map(|worker| ServiceRuntimeStatus::from_native(&worker, identity.model.revision.clone()))
+                }).unwrap_or_default();
+                result.services.insert(service, status);
+            }
+        }
+        if let Ok(mut session) = self.rvc.try_lock() {
+            result.services.insert(AiService::VoiceConversion, session.as_mut().map(|session| session.runtime_status()).unwrap_or_default());
+        }
+        result
+    }
+
     async fn observe_catalog(&self) -> Result<CatalogObservation, String> {
         let settings = self
             .settings
@@ -3192,6 +3215,25 @@ mod tests {
         );
         assert_eq!(settings.snapshot_all().unwrap().revision, before.revision);
         owner.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn auxiliary_snapshot_observes_idle_owners_but_never_invents_busy_states() {
+        use super::super::runtime_status::RuntimePhase;
+        let root = std::env::temp_dir().join(format!("native-observe-{}", Uuid::new_v4()));
+        let owner = AiHubNativeService::new(root.clone());
+        let snapshot = owner.auxiliary_runtime_snapshot();
+        for service in [AiService::Embedding, AiService::Reranker, AiService::VoiceConversion] {
+            assert_eq!(snapshot.services[&service].phase, RuntimePhase::Stopped);
+        }
+        assert!(!snapshot.services.contains_key(&AiService::Beats));
+        let transition = owner.knowledge_transition.lock().await;
+        let rvc = owner.rvc.lock().await;
+        assert!(owner.auxiliary_runtime_snapshot().services.is_empty());
+        drop(rvc); drop(transition);
+        owner.shutdown().await;
+        assert!(owner.auxiliary_runtime_snapshot().services.is_empty());
+        assert!(!root.exists());
     }
 
     #[tokio::test]

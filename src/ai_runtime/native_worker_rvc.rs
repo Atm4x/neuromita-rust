@@ -98,6 +98,10 @@ impl RvcSession {
         }
     }
 
+    pub(super) fn runtime_status(&mut self) -> super::runtime_status::ServiceRuntimeStatus {
+        super::runtime_status::ServiceRuntimeStatus::from_native(&self.worker.poll_liveness(), Some(self.model.revision.clone()))
+    }
+
     pub fn poll_ready(&mut self) -> bool {
         self.worker.poll_liveness().phase == NativePhase::Ready
     }
