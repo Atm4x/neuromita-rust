@@ -2667,3 +2667,7 @@ pub fn hub_service_selection() -> LocalizedText { i18n("rune.hub.service-selecti
 pub fn hub_diagnostic_worker() -> LocalizedText { i18n("rune.hub.diagnostic-worker", "Проверочный запуск") }
 pub fn hub_weights_missing() -> LocalizedText { i18n("rune.hub.weights-missing", "Веса не установлены") }
 pub fn hub_diagnostic_review_hint() -> LocalizedText { i18n("rune.hub.diagnostic-review-hint", "Перед проверочным запуском проверьте план весов.") }
+
+pub fn hub_apply() -> LocalizedText { i18n("rune.hub.apply", "Применить") }
+pub fn hub_not_installed() -> LocalizedText { i18n("rune.hub.not-installed", "Не установлен") }
+pub fn hub_gpu_unselectable() -> LocalizedText { i18n("rune.hub.gpu-unselectable", "Воркер не поддерживает выбор устройства") }

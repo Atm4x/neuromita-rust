@@ -21,6 +21,8 @@ struct OptionRow {
     title: String,
     detail: String,
     enabled: bool,
+    backend: Option<neuromita::ai_runtime::native_model::NativeBackend>,
+    install: Option<neuromita::ai_runtime::native_worker_package::WorkerBackendDependency>,
 }
 impl OptionRow {
     fn new(id: impl Into<String>, title: impl Into<String>) -> Self {
@@ -29,8 +31,18 @@ impl OptionRow {
             title: title.into(),
             detail: String::new(),
             enabled: true,
+            backend: None,
+            install: None,
         }
     }
+}
+fn backend_icon(s: &State, backend: neuromita::ai_runtime::native_model::NativeBackend) -> El {
+    use neuromita::ai_runtime::native_model::NativeBackend::*;
+    if matches!(backend, Cuda | Trt) {
+        return s.assets.icon("backend-nvidia", 17.0, "#76B900");
+    }
+    let glyph = match backend { Wgpu => '\u{f1b3}', Onnx => '\u{f542}', _ => '\u{f2db}' };
+    el().size(17.0,17.0).center().child(sk::glyph(glyph, 13.0, MUTED))
 }
 fn selector(
     s: &State,
@@ -43,13 +55,10 @@ fn selector(
     layer: &mut Vec<El>,
     choose: impl Fn(&mut State, &str) + Clone + 'static,
 ) -> El {
-    let enabled = !s.hub.locked() && options.iter().any(|o| o.enabled);
+    let enabled = !s.hub.locked() && options.iter().any(|o| o.enabled || o.install.is_some());
     let open = s.hub.detail_menu == Some(menu) && enabled;
-    let value = options
-        .iter()
-        .find(|o| Some(o.id.as_str()) == current)
-        .map(|o| o.title.as_str())
-        .unwrap_or("—");
+    let chosen = options.iter().find(|o| Some(o.id.as_str()) == current);
+    let value = chosen.map(|o| o.title.as_str()).unwrap_or("—");
     let trigger = row()
         .key(key)
         .role("button")
@@ -67,6 +76,7 @@ fn selector(
         .fill(c(SETTINGS_FIELD))
         .border(1.0, c(SETTINGS_FIELD_BORDER))
         .hover_fill(c(SETTINGS_BUTTON_HOVER))
+        .children(chosen.and_then(|o| o.backend).map(|b| backend_icon(s, b)))
         .child(
             label(value, 13.0, 550.0, TEXT)
                 .grow(1.0)
@@ -91,14 +101,16 @@ fn selector(
                 let checked = current == Some(o.id.as_str());
                 let choose = choose.clone();
                 let id = o.id.clone();
-                row()
+                let install = o.install;
+                let backend = o.backend;
+                let option = row()
                     .key(format!("{key}-option-{id}"))
                     .role("option")
                     .label(&o.title)
                     .checked(checked)
                     .focusable(o.enabled)
                     .disabled(!o.enabled)
-                    .w_full()
+                    .grow(1.0).min_w(0.0)
                     .min_h(34.0)
                     .px(8.0)
                     .gap(8.0)
@@ -106,6 +118,7 @@ fn selector(
                     .radius(6.0)
                     .fill(c(if checked { ACCENT_SOFT } else { TRANSPARENT }))
                     .hover_fill(c(SETTINGS_BUTTON_HOVER))
+                    .children(backend.map(|b| backend_icon(s, b)))
                     .child(
                         label(
                             o.title,
@@ -131,14 +144,23 @@ fn selector(
                             s.hub.detail_menu = None;
                             choose(s, &id);
                         }
-                    })
+                    });
+                row().w_full().items_center().gap(4.0).child(option).children(install.map(|dep| {
+                    sk::button_enabled(&format!("{key}-install-{}", backend.unwrap().as_str()), s.t(tr::hub_install()), None, false, !s.hub.locked())
+                        .h(30.0).on_press(move |s: &mut State| {
+                            if !s.hub.locked() {
+                                s.hub.detail_menu = None;
+                                s.hub.confirmation = Some(Confirm::Runtime(dep));
+                            }
+                        })
+                }))
             }));
         layer.push(
             col()
                 .key(format!("{key}-menu"))
                 .role("listbox")
                 .label(&title)
-                .w(width.max(220.0))
+                .w(if menu == DetailMenu::Backend { 420.0 } else { width.max(220.0) })
                 .max_h(280.0)
                 .padding(5.0)
                 .radius(10.0)
@@ -208,11 +230,12 @@ fn model_selector(s: &State, p: &Package, m: &Model, layer: &mut Vec<El>) -> El 
             option.detail = s.t(if model.readiness.weights_ready {
                 tr::hub_installed()
             } else {
-                tr::hub_weights_missing()
+                tr::hub_not_installed()
             });
             option
         })
         .collect();
+    let install_target = if !m.readiness.weights_ready { Some(m) } else { p.models.iter().find(|other| !other.readiness.weights_ready && other.artifacts.iter().all(|(_, required)| !required)) };
     let select = selector(
         s,
         DetailMenu::Model,
@@ -226,32 +249,17 @@ fn model_selector(s: &State, p: &Package, m: &Model, layer: &mut Vec<El>) -> El 
     );
     row()
         .key("hub-model-section")
-        .w_full()
-        .items_center()
-        .gap(12.0)
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(4.0)
-                .child(label(s.t(tr::hub_model()), 13.0, 600.0, TEXT))
-                .child(
-                    row()
-                        .items_center()
-                        .gap(10.0)
-                        .child(status(
-                            s,
-                            m.readiness.weights_ready,
-                            tr::hub_weights(),
-                            tr::hub_weights_missing(),
-                        ))
-                        .children(
-                            (!m.language.is_empty())
-                                .then(|| label(language_name(&m.language), 11.0, 500.0, MUTED)),
-                        ),
-                ),
-        )
+        .w_full().items_center().gap(10.0)
+        .child(col().grow(1.0).min_w(0.0).gap(3.0)
+            .child(label(s.t(tr::hub_model()), 13.0, 600.0, TEXT))
+            .children((!m.language.is_empty()).then(|| label(language_name(&m.language), 11.0, 500.0, MUTED))))
         .child(select)
+        .children(install_target.map(|target| {
+            let key = p.key.clone(); let model = target.id.clone();
+            primary_enabled("hub-model-install", s.t(tr::hub_install()), !s.hub.locked() && p.supported)
+                .h(34.0).on_press(move |s: &mut State| s.hub_install_selected_model(key.clone(), model.clone()))
+        }))
+
 }
 fn receipt(s: &State, r: &Receipt) -> El {
     let name = match r.service {
@@ -283,17 +291,10 @@ fn receipt(s: &State, r: &Receipt) -> El {
         .h(34.0)
         .on_press(move |s: &mut State| s.hub_select(current.clone()))
     };
-    let mut result = col().w_full().gap(8.0).child(line(
-        name.into(),
-        Some(s.t(if r.ready {
-            tr::hub_ready()
-        } else if r.selected {
-            tr::hub_selected()
-        } else {
-            tr::hub_weights()
-        })),
-        action,
-    ));
+    let mut result = col().w_full().gap(8.0);
+    if !matches!(r.service, AiService::Tts | AiService::Asr) {
+        result = result.child(line(name.into(), None, action));
+    }
     if r.rvc_required {
         result = result.child(
             label(
@@ -332,118 +333,52 @@ fn receipt(s: &State, r: &Receipt) -> El {
     result
 }
 fn execution(s: &State, p: &Package, layer: &mut Vec<El>) -> El {
-    let options = p
-        .backends
-        .iter()
-        .map(|b| {
-            let mut o = OptionRow::new(b.id.as_str(), b.title());
-            o.enabled = b.available;
-            if !b.available {
-                o.detail = s.t(tr::hub_not_ready());
-            }
-            o
+    let options = p.backends.iter().map(|b| {
+        let mut o = OptionRow::new(b.id.as_str(), b.title());
+        o.backend = Some(b.id);
+        o.enabled = b.available && b.missing.is_none();
+        o.install = b.available.then_some(b.missing).flatten();
+        if b.missing.is_some() { o.detail = s.t(tr::hub_not_installed()); }
+        else if !b.available { o.detail = s.t(tr::hub_not_ready()); }
+        o
+    }).collect();
+    let select = if p.backends.len() == 1 {
+        let b = &p.backends[0];
+        row().items_center().gap(8.0).h(34.0).child(backend_icon(s, b.id)).child(label(b.title(), 13.0, 550.0, TEXT))
+    } else {
+        selector(s, DetailMenu::Backend, "hub-backend", s.t(tr::hub_backend()), s.hub.backend.map(|b| b.as_str()), options, 290.0, layer, |s, id| {
+            let backend = s.hub.package().and_then(|p| p.backends.iter().find(|b| b.id.as_str() == id)).map(|b| b.id);
+            if let Some(backend) = backend { s.hub.choose_backend(backend); }
         })
-        .collect();
-    let select = selector(
-        s,
-        DetailMenu::Backend,
-        "hub-backend",
-        s.t(tr::hub_backend()),
-        s.hub.backend.map(|b| b.as_str()),
-        options,
-        220.0,
-        layer,
-        |s, id| {
-            let backend = s
-                .hub
-                .package()
-                .and_then(|p| p.backends.iter().find(|b| b.id.as_str() == id))
-                .map(|b| b.id);
-            if let Some(backend) = backend {
-                s.hub.choose_backend(backend);
-            }
-        },
-    );
-    let mut result = group("hub-execution", s.t(tr::hub_execution())).child(line(
-        s.t(tr::hub_backend()),
-        None,
-        select,
-    ));
+    };
+    let mut result = group("hub-execution", s.t(tr::hub_execution())).child(line(s.t(tr::hub_backend()), None, select));
     if let Some(b) = s.hub.backend() {
         if b.gpu {
-            let mut options = vec![OptionRow::new("", s.t(tr::hub_automatic()))];
-            options.extend(b.adapters.iter().map(|(id, name)| OptionRow::new(id, name)));
-            let gpu = selector(
-                s,
-                DetailMenu::Gpu,
-                "hub-gpu",
-                s.t(tr::hub_gpu()),
-                Some(s.hub.gpu.as_deref().unwrap_or("")),
-                options,
-                320.0,
-                layer,
-                |s, id| {
-                    s.hub.gpu = (!id.is_empty()).then(|| id.to_owned());
-                },
-            );
+            let gpu = if b.adapters.is_empty() {
+                label(s.t(tr::hub_gpu_unselectable()), 12.0, 450.0, MUTED).wrap()
+            } else if b.adapters.len() == 1 {
+                label(&b.adapters[0].1, 13.0, 550.0, TEXT).wrap().key("hub-gpu-fixed")
+            } else {
+                selector(s, DetailMenu::Gpu, "hub-gpu", s.t(tr::hub_gpu()), s.hub.gpu.as_deref(), b.adapters.iter().map(|(id, name)| OptionRow::new(id, name)).collect(), 290.0, layer, |s, id| s.hub.gpu = Some(id.to_owned()))
+            };
             result = result.child(line(s.t(tr::hub_gpu()), None, gpu).key("hub-gpu-section"));
         }
         if let Some(dep) = b.missing {
-            result = result.child(line(
-                s.t(tr::hub_runtime_missing()),
-                None,
-                primary("hub-runtime-install", s.t(tr::hub_install()))
-                    .h(34.0)
-                    .disabled(s.hub.locked())
-                    .on_press(move |s: &mut State| {
-                        if !s.hub.locked() {
-                            s.hub.confirmation = Some(Confirm::Runtime(dep));
-                        }
-                    }),
-            ));
+            result = result.child(line(s.t(tr::hub_runtime_missing()), None,
+                primary_enabled("hub-runtime-install", s.t(tr::hub_install()), !s.hub.locked() && b.available).h(34.0)
+                    .on_press(move |s: &mut State| { if !s.hub.locked() { s.hub.confirmation = Some(Confirm::Runtime(dep)); } })));
+        } else if !b.available {
+            result = result.child(body(s.t(tr::hub_not_ready())).wrap());
         }
-        for error in &b.errors {
-            result = result.child(label(error, 12.0, 400.0, DANGER).wrap());
-        }
-    } else {
-        result = result.child(body(s.t(tr::hub_no_backend())));
-    }
-    result.child(
-        row()
-            .w_full()
-            .items_center()
-            .gap(10.0)
-            .child(
-                label(
-                    s.t(if s.hub.dirty_execution() {
-                        tr::hub_unsaved()
-                    } else {
-                        tr::hub_no_changes()
-                    }),
-                    11.0,
-                    400.0,
-                    MUTED,
-                )
-                .grow(1.0)
-                .wrap(),
-            )
-            .child(
-                sk::button_enabled(
-                    "hub-save-execution",
-                    s.t(tr::hub_save()),
-                    None,
-                    s.hub.can_save() && !s.hub.locked(),
-                    s.hub.can_save() && !s.hub.locked(),
-                )
-                .w(96.0)
-                .h(34.0)
-                .on_press(|s: &mut State| {
-                    if s.hub.can_save() {
-                        s.hub.confirmation = Some(Confirm::Execution);
-                    }
-                }),
-            ),
-    )
+    } else { result = result.child(body(s.t(tr::hub_no_backend()))); }
+    result
+}
+fn apply_settings(s: &State) -> El {
+    let enabled = s.hub.can_save() && !s.hub.locked();
+    row().key("hub-apply-row").w_full().items_center().justify_end().gap(10.0)
+        .children((s.hub.inference_edits().is_err()).then(|| label(s.t(tr::hub_invalid_number()), 12.0, 400.0, DANGER).grow(1.0)))
+        .child(primary_enabled("hub-save-execution", s.t(tr::hub_apply()), enabled).h(34.0)
+            .on_press(|s: &mut State| { if s.hub.can_save() { s.hub.confirmation = Some(Confirm::Execution); } }))
 }
 fn inference(s: &State, p: &Package, m: &Model, layer: &mut Vec<El>) -> Option<El> {
     if s.hub.parameters.is_empty() && p.key.package_id != "silero-tts" {
@@ -458,34 +393,9 @@ fn inference(s: &State, p: &Package, m: &Model, layer: &mut Vec<El>) -> Option<E
         });
         let key = k.key();
         let (min, max, _) = k.range();
-        let dirty = edit.text != m.inference.value(k).to_string();
-        result = result.child(line(
-            title.clone(),
-            Some(format!("{min} – {max}")),
-            row()
-                .items_center()
-                .gap(8.0)
-                .child(
-                    field(edit, title)
-                        .key(format!("hub-param-{key}"))
-                        .h(34.0)
-                        .w(116.0)
-                        .disabled(s.hub.locked())
-                        .on_edit(move |s: &mut State| s.hub.parameters.entry(k).or_default()),
-                )
-                .child(
-                    sk::button_enabled(
-                        &format!("hub-save-{key}"),
-                        s.t(tr::hub_save()),
-                        None,
-                        false,
-                        dirty && !s.hub.locked(),
-                    )
-                    .w(96.0)
-                    .h(34.0)
-                    .on_press(move |s: &mut State| s.hub_parameter(k)),
-                ),
-        ));
+        result = result.child(line(title.clone(), Some(format!("{min} – {max}")),
+            field(edit, title).key(format!("hub-param-{key}")).h(34.0).w(116.0).disabled(s.hub.locked())
+                .on_edit(move |s: &mut State| s.hub.parameters.entry(k).or_default())));
     }
     if p.key.package_id == "silero-tts" {
         let character = selector(
@@ -520,39 +430,11 @@ fn inference(s: &State, p: &Package, m: &Model, layer: &mut Vec<El>) -> Option<E
             layer,
             |s, id| s.hub.voice_speaker = Some(id.into()),
         );
-        let v = m.inference.voice(&m.id, s.hub.voice_character);
-        let dirty = s.hub.voice_speaker.as_ref() != Some(&v.speaker)
-            || s.hub.voice_pitch.text != v.pitch.to_string();
         result = result
             .child(line(s.t(tr::hub_character()), None, character))
             .child(line(s.t(tr::hub_speaker()), None, speaker))
-            .child(line(
-                s.t(tr::hub_pitch()),
-                None,
-                row()
-                    .items_center()
-                    .gap(8.0)
-                    .child(
-                        field(&s.hub.voice_pitch, "0".into())
-                            .key("hub-pitch")
-                            .h(34.0)
-                            .w(116.0)
-                            .disabled(s.hub.locked())
-                            .on_edit(|s: &mut State| &mut s.hub.voice_pitch),
-                    )
-                    .child(
-                        sk::button_enabled(
-                            "hub-save-voice",
-                            s.t(tr::hub_save()),
-                            None,
-                            false,
-                            dirty && !s.hub.locked(),
-                        )
-                        .w(96.0)
-                        .h(34.0)
-                        .on_press(|s: &mut State| s.hub_voice()),
-                    ),
-            ));
+            .child(line(s.t(tr::hub_pitch()), None, field(&s.hub.voice_pitch, "0".into()).key("hub-pitch").h(34.0).w(116.0).disabled(s.hub.locked()).on_edit(|s: &mut State| &mut s.hub.voice_pitch)));
+
     }
     Some(result)
 }
@@ -678,7 +560,7 @@ fn weights(s: &State, p: &Package, m: &Model) -> El {
             .child(
                 label(
                     s.t(if m.readiness.weights_ready {
-                        tr::hub_weights()
+                        tr::hub_installed()
                     } else {
                         tr::hub_weights_missing()
                     }),
@@ -809,12 +691,11 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>) -> El {
                 .child(model_selector(s, p, m, layer))
                 .child(divider());
             if s.hub.detail_tab == DetailTab::Parameters {
-                if !m.receipts.is_empty() {
-                    let mut group = group("hub-active-model", s.t(tr::hub_service_selection()));
-                    for r in &m.receipts {
-                        group = group.child(receipt(s, r));
-                    }
-                    content = content.child(group).child(divider());
+                let controls = m.receipts.iter().filter(|r| !matches!(r.service, AiService::Tts | AiService::Asr) || r.rvc_required || r.rvc_available || r.rvc_enabled).collect::<Vec<_>>();
+                if !controls.is_empty() {
+                    let mut section = group("hub-active-model", s.t(tr::hub_service_selection()));
+                    for r in controls { section = section.child(receipt(s, r)); }
+                    content = content.child(section).child(divider());
                 }
                 if p.key.package_id == "silero-tts" && !p.rvc_available {
                     let key = p.key.clone();
@@ -837,14 +718,16 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>) -> El {
                 if let Some(v) = inference(s, p, m, layer) {
                     content = content.child(divider()).child(v);
                 }
+                content = content.child(divider()).child(apply_settings(s));
             } else {
                 content = content.child(weights(s, p, m));
                 if let Some(v) = session(s, p, m) {
                     content = content.child(divider()).child(v);
                 }
-            }
-            for message in &m.readiness.diagnostics {
-                content = content.child(label(message, 12.0, 450.0, MUTED).wrap());
+                for message in &m.readiness.diagnostics {
+                    content = content.child(label(message, 12.0, 450.0, MUTED).wrap());
+                }
+                if let Some(b) = s.hub.backend() { for error in &b.errors { content = content.child(label(error, 12.0, 400.0, DANGER).wrap()); } }
             }
         } else {
             content = content.child(body(s.t(tr::hub_no_models())));
@@ -939,8 +822,8 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>) -> El {
                         .min_w(0.0)
                         .padding(18.0)
                         .radius(12.0)
-                        .fill(c(PANEL))
-                        .border(1.0, c(BORDER))
+                        .fill(c(super::super::super::theme::SETTINGS_PANEL))
+                        .border(1.0, c(super::super::super::theme::SETTINGS_BORDER))
                         .child(content),
                 ),
         )

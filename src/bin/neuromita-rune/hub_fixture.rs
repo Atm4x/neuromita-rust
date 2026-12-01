@@ -156,7 +156,7 @@ pub fn fixture() -> Hub {
                     } else {
                         vec![]
                     },
-                    execution: ready.then_some((backend, None, true)),
+                    execution: ready.then_some((backend, matches!(backend, NativeBackend::Cuda | NativeBackend::Wgpu).then(|| "fixture-gpu".into()), true)),
                     inference: WorkerInferenceOptions::default(),
                     artifacts: vec![],
                 }
@@ -164,24 +164,12 @@ pub fn fixture() -> Hub {
             .collect();
         let gpu = matches!(backend, NativeBackend::Cuda | NativeBackend::Wgpu);
         let backends = if gpu {
-            vec![
-                Backend {
-                    id: backend,
-                    gpu: true,
-                    available: true,
-                    adapters: vec![("fixture-gpu".into(), "NVIDIA GeForce RTX 4060".into())],
-                    missing: None,
-                    errors: vec![],
-                },
-                Backend {
-                    id: NativeBackend::Cpu,
-                    gpu: false,
-                    available: true,
-                    adapters: vec![],
-                    missing: None,
-                    errors: vec![],
-                },
-            ]
+            let adapters = vec![("fixture-gpu".into(), "NVIDIA GeForce RTX 4060".into()), ("fixture-gpu2".into(), "NVIDIA GeForce RTX 3060".into())];
+            [NativeBackend::Cuda, NativeBackend::Wgpu, NativeBackend::Trt].into_iter().map(|id| Backend {
+                id, gpu: true, available: true, adapters: adapters.clone(),
+                missing: (id == NativeBackend::Trt).then_some(neuromita::ai_runtime::native_worker_package::WorkerBackendDependency::TensorRtRtx),
+                errors: vec![],
+            }).collect()
         } else {
             vec![Backend {
                 id: backend,

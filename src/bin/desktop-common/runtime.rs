@@ -276,7 +276,7 @@ pub enum WorkerBrowserCommand {
         digest: String,
         backend: Option<NativeBackend>,
     },
-    PrepareRecipe { id: String, digest: String },
+    PrepareRecipe { id: String, digest: String, model: Option<String> },
     DiscoverRecipeRvc { selection: neuromita::ai_runtime::native_worker_recipe::WorkerRecipeSelection, revision: String },
     PreviewRecipe(neuromita::ai_runtime::native_worker_recipe::WorkerRecipeSelection),
     ConfirmRecipe {
@@ -287,6 +287,11 @@ pub enum WorkerBrowserCommand {
     InstallRecipe {
         id: String,
         digest: String,
+    },
+    SaveConfiguration {
+        request: WorkerModelRequest,
+        execution: Option<(NativeBackend, Option<String>)>,
+        edits: Vec<neuromita::settings::WorkerInferenceEdit>,
     },
     SaveInference {
         request: WorkerModelRequest,
@@ -371,12 +376,16 @@ impl WorkerBrowserSelection {
                 .install_worker_package(&id, &digest, backend)
                 .await
                 .map(|reused| WorkerBrowserUpdate::Installed { reused }),
-            WorkerBrowserCommand::PrepareRecipe { id, digest } => {
+            WorkerBrowserCommand::PrepareRecipe { id, digest, model } => {
                 owner.prepare_worker_package(&id, &digest, &cancel).await?;
                 if cancel.is_cancelled() { return Err("Installation cancelled".into()); }
                 let package = owner.worker_package_plan(&id, &digest).await?;
+                let initial = match model {
+                    Some(id) => Some(package.models.iter().find(|m| m.model_id == id).ok_or("Selected model is not declared by this worker")?),
+                    None => package.default_download_model(),
+                };
                 let selection = neuromita::ai_runtime::native_worker_recipe::WorkerRecipeSelection {
-                    model_ids: package.default_download_model().filter(|model| !package.uses_local_artifacts(model)).map(|model| vec![model.model_id.clone()]).unwrap_or_default(),
+                    model_ids: initial.filter(|model| !package.uses_local_artifacts(model)).map(|model| vec![model.model_id.clone()]).unwrap_or_default(),
                     include_rvc: id == "silero-tts", package_id: id, archive_sha256: digest,
                 };
                 let review = owner.preview_worker_recipe(selection.clone()).await.map(Box::new);
@@ -389,6 +398,9 @@ impl WorkerBrowserSelection {
                 .install_worker_recipe(&id, &digest)
                 .await
                 .map(|reused| WorkerBrowserUpdate::Installed { reused }),
+            WorkerBrowserCommand::SaveConfiguration { request, execution, edits } => owner
+                .save_worker_configuration(&request, execution, edits).await
+                .map(|plan| WorkerBrowserUpdate::Plan(Box::new(plan))),
             WorkerBrowserCommand::SaveInference { request, edit } => owner
                 .save_worker_inference(&request, edit)
                 .await

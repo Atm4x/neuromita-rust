@@ -88,6 +88,7 @@ pub struct WorkerAdapter {
     pub vendor_id: u32,
     pub dedicated_memory_bytes: u64,
     pub cuda_ordinal: Option<i32>,
+    pub cuda_compute_capability: Option<(i32, i32)>,
     pub pci_address: Option<String>,
     pub device_argument: Option<[String; 2]>,
     #[serde(skip)]
@@ -528,32 +529,23 @@ impl WorkerPackagePlan {
         }
     }
 
-    pub fn preferred_backend(&self) -> Option<NativeBackend> {
-        [
-            NativeBackend::Cuda,
-            NativeBackend::Wgpu,
-            NativeBackend::Cpu,
-            NativeBackend::Flex,
-            NativeBackend::Trt,
-            NativeBackend::Onnx,
-        ]
-        .into_iter()
-        .find(|&backend| {
-            let execution =
-                self.resolve_execution(WorkerExecutionPreference { backend, gpu: None });
-            let (hardware_ready, dependencies_ready) = self.execution_facts(Some(&execution));
-            hardware_ready && dependencies_ready
-        })
-        .or_else(|| self.backends.first().map(|backend| backend.backend))
-    }
-
-    pub fn installation_backend(&self) -> Option<NativeBackend> {
-        let candidates: &[NativeBackend] = match self.package.package_id.as_str() {
+    fn backend_candidates(&self) -> &'static [NativeBackend] {
+        match self.package.package_id.as_str() {
             "silero-tts" => &[NativeBackend::Flex, NativeBackend::Cpu],
             "f5-tts" | "fish-speech-1.5" | "omnivoice" => &[NativeBackend::Cuda, NativeBackend::Wgpu, NativeBackend::Trt],
             _ => &[NativeBackend::Cuda, NativeBackend::Wgpu, NativeBackend::Trt, NativeBackend::Cpu, NativeBackend::Flex, NativeBackend::Onnx],
-        };
-        candidates.iter().copied().find(|backend| self.execution_preference(*backend, None).is_ok())
+        }
+    }
+
+    pub fn preferred_backend(&self) -> Option<NativeBackend> {
+        self.installation_backend().or_else(|| self.backends.first().map(|backend| backend.backend))
+    }
+
+    pub fn installation_backend(&self) -> Option<NativeBackend> {
+        let candidates = self.backend_candidates();
+        candidates.iter().copied().find(|backend| {
+            self.execution_preference(*backend, None).is_ok_and(|choice| self.execution_facts(Some(&self.resolve_execution(choice))) == (true, true))
+        }).or_else(|| candidates.iter().copied().find(|backend| self.execution_preference(*backend, None).is_ok()))
     }
 
     pub(crate) fn suggested_speech_execution(
@@ -740,6 +732,7 @@ impl WorkerPackagePlan {
             }
             adapter.identity.ok_or("Selected GPU has no persistent physical identifier")
         }).transpose()?;
+        let gpu = gpu.or_else(|| backend_plan.adapters.iter().find(|adapter| adapter.selectable()).and_then(|adapter| adapter.identity));
         let preference = WorkerExecutionPreference { backend, gpu };
         if !self.host_supported || !self.resolve_execution(preference).available {
             return Err("Worker execution is unavailable on this host".into());
@@ -995,7 +988,7 @@ fn backend_view(
             _ => None,
         }
     };
-    let adapters = hardware
+    let mut adapters: Vec<WorkerAdapter> = hardware
         .adapters
         .iter()
         .filter(|adapter| match backend {
@@ -1033,6 +1026,7 @@ fn backend_view(
                 vendor_id: adapter.vendor_id,
                 dedicated_memory_bytes: adapter.dedicated_memory_bytes,
                 cuda_ordinal,
+                cuda_compute_capability: adapter.cuda.as_ref().map(|cuda| (cuda.major, cuda.minor)),
                 pci_address: adapter.pci_address.map(|address| address.to_string()),
                 device_argument,
                 identity: pci.map(|pci_address| WorkerGpuIdentity {
@@ -1043,6 +1037,12 @@ fn backend_view(
             }
         })
         .collect();
+    adapters.sort_by_key(|adapter| {
+        let sm = if matches!(backend, NativeBackend::Cuda | NativeBackend::Trt) {
+            adapter.cuda_compute_capability.unwrap_or_default()
+        } else { (0, 0) };
+        std::cmp::Reverse((adapter.selectable(), sm, adapter.dedicated_memory_bytes))
+    });
     WorkerBackend {
         needs_cuda_runtime: needs_cuda_runtime(package, backend),
         backend,
@@ -2274,6 +2274,24 @@ mod tests {
     }
 
     #[test]
+    fn default_gpu_picks_physical_device_by_sm_then_memory() {
+        fn adapter(ordinal: i32, sm: (i32,i32), memory: u64) -> SystemAdapter {
+            SystemAdapter { name: format!("GPU {ordinal}"), vendor_id: 0x10de, device_id: ordinal as u32,
+                dedicated_memory_bytes: memory, luid: [ordinal as u8;8], pci_address: Some(PciAddress {domain:0,bus:ordinal as u8+1,device:0,function:0}),
+                cuda:Some(CudaDevice {ordinal,major:sm.0,minor:sm.1}) }
+        }
+        let hardware = SystemHardware { adapters:vec![adapter(0,(8,6),24),adapter(1,(8,9),8),adapter(2,(8,9),16)],errors:vec![] };
+        let mut plan = synthetic_plan("f5-tts","f5_tts_ru",NativeBackend::Cuda,"tts");
+        plan.backends = vec![backend_view("f5-tts",NativeBackend::Cuda,&BTreeMap::new(),&hardware),backend_view("f5-tts",NativeBackend::Wgpu,&BTreeMap::new(),&hardware)];
+        assert_eq!(plan.backends[0].adapters[0].cuda_ordinal,Some(2));
+        assert_eq!(plan.backends[1].adapters[0].cuda_ordinal,Some(0));
+        let choice=plan.execution_preference(NativeBackend::Cuda,None).unwrap();
+        assert_eq!(plan.resolve_execution(choice).gpu_luid.as_deref(),Some("0202020202020202"));
+        let explicit=plan.execution_preference(NativeBackend::Cuda,Some("0101010101010101")).unwrap();
+        assert_eq!(plan.resolve_execution(explicit).gpu_luid.as_deref(),Some("0101010101010101"));
+    }
+
+    #[test]
     fn default_execution_prefers_installed_cuda_then_usable_wgpu() {
         let mut plan = synthetic_plan(
             "fish-speech-1.5",
@@ -2295,8 +2313,10 @@ mod tests {
         wgpu.gpu_default_supported = false;
         plan.backends.push(wgpu);
         assert_eq!(plan.preferred_backend(), Some(NativeBackend::Wgpu));
+        assert_eq!(plan.installation_backend(), Some(NativeBackend::Wgpu));
         plan.cuda_ready = true;
         assert_eq!(plan.preferred_backend(), Some(NativeBackend::Cuda));
+        assert_eq!(plan.installation_backend(), Some(NativeBackend::Cuda));
     }
 
     #[test]

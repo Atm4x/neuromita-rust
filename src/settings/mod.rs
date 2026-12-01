@@ -265,6 +265,26 @@ impl SettingsOwner {
             Ok(())
         })
     }
+    pub(crate) fn commit_worker_configuration(
+        &self,
+        expected: u64,
+        package: &str,
+        model: &str,
+        execution: Option<WorkerExecutionPreference>,
+        edits: Vec<WorkerInferenceEdit>,
+    ) -> Result<(), SettingsError> {
+        self.try_change(Some(expected), |values| {
+            for edit in edits {
+                values.worker_inference.edit(package, model, edit).map_err(SettingsError::Validation)?;
+            }
+            if let Some(choice) = execution {
+                values.native_workers.set(package.into(), model.into(), choice);
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     pub(crate) fn commit_speech_selection(
         &self,
         service: crate::ai_runtime::AiService,
@@ -521,6 +541,31 @@ mod tests {
     use super::*;
     use std::sync::Barrier;
     use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn worker_configuration_commits_all_fields_once_or_none() {
+        let repository = Arc::new(MemorySettingsRepository::new());
+        let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
+            source: SettingsSource::initial(AppSettings::initial_profile()), repository: repository.clone(),
+        }).await.unwrap();
+        let owner = lifecycle.owner();
+        let revision = owner.snapshot_all().unwrap().revision;
+        let preference = WorkerExecutionPreference { backend: crate::ai_runtime::native_model::NativeBackend::Wgpu, gpu: None };
+        let edits = vec![WorkerInferenceEdit::Parameter(InferenceParameter::Steps, 20), WorkerInferenceEdit::Parameter(InferenceParameter::Seed, 123)];
+        owner.commit_worker_configuration(revision,"f5-tts","f5_tts_ru",Some(preference),edits).unwrap();
+        let saved = owner.snapshot_all().unwrap();
+        assert_eq!(saved.revision,revision+1);
+        let options = saved.values.worker_inference.options("f5-tts","f5_tts_ru");
+        assert_eq!(options.value(InferenceParameter::Steps),20);
+        assert_eq!(options.value(InferenceParameter::Seed),123);
+        assert_eq!(saved.values.native_workers.for_package("f5-tts").unwrap().get("f5_tts_ru"),Some(&preference));
+        assert!(owner.commit_worker_configuration(revision,"f5-tts","f5_tts_ru",None,vec![]).is_err());
+        assert!(owner.commit_worker_configuration(saved.revision,"f5-tts","f5_tts_ru",None,vec![WorkerInferenceEdit::Parameter(InferenceParameter::Steps,25),WorkerInferenceEdit::Parameter(InferenceParameter::Seed,-1)]).is_err());
+        assert_eq!(owner.snapshot_all().unwrap().revision,saved.revision);
+        assert_eq!(owner.snapshot_all().unwrap().values.worker_inference.options("f5-tts","f5_tts_ru"),options);
+        lifecycle.persist().await.unwrap();
+        assert_eq!(repository.load().unwrap().settings.worker_inference.options("f5-tts","f5_tts_ru"),options);
+    }
 
     #[tokio::test]
     async fn rvc_selection_persists_receipt_and_execution_together() {

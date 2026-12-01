@@ -90,7 +90,8 @@ pub struct Backend {
 impl Backend {
     pub fn title(&self) -> &'static str {
         match self.id {
-            NativeBackend::Cpu | NativeBackend::Flex => "CPU",
+            NativeBackend::Cpu => "CPU",
+            NativeBackend::Flex => "Flex",
             NativeBackend::Cuda => "CUDA",
             NativeBackend::Wgpu => "WGPU",
             NativeBackend::Trt => "TensorRT-RTX",
@@ -440,19 +441,40 @@ impl Hub {
                     .is_none_or(|(b, g, ok)| Some(*b) != self.backend || g != &self.gpu || !ok)
         })
     }
+    pub fn inference_edits(&self) -> Result<Vec<WorkerInferenceEdit>, ()> {
+        let m = self.model().ok_or(())?;
+        let p = self.package().ok_or(())?;
+        let mut edits = Vec::new();
+        for (&k, text) in &self.parameters {
+            let (min, max, _) = k.range();
+            let value = text.text.parse::<i32>().ok().filter(|v| (min..=max).contains(v)).ok_or(())?;
+            if value != m.inference.value(k) {
+                edits.push(WorkerInferenceEdit::Parameter(k, value));
+            }
+        }
+        if p.key.package_id == "silero-tts" {
+            let speaker = self.voice_speaker.clone().filter(|v| silero_speakers(&m.id).contains(v)).ok_or(())?;
+            let pitch = self.voice_pitch.text.parse::<i32>().ok().filter(|v| (-24..=24).contains(v)).ok_or(())?;
+            let voice = SileroVoice { speaker, pitch };
+            if voice != m.inference.voice(&m.id, self.voice_character) {
+                edits.push(WorkerInferenceEdit::SileroVoice(self.voice_character, voice));
+            }
+        }
+        Ok(edits)
+    }
     pub fn can_save(&self) -> bool {
         !self.busy()
             && self.package().is_some_and(|p| p.verified)
-            && self.dirty_execution()
-            && self.backend().is_some_and(|b| {
-                b.available
-                    && b.missing.is_none()
-                    && (!b.gpu
-                        || self
-                            .gpu
-                            .as_ref()
-                            .is_none_or(|id| b.adapters.iter().any(|(a, _)| a == id)))
-            })
+            && self.inference_edits().is_ok_and(|edits| self.dirty_execution() || !edits.is_empty())
+            && (!self.dirty_execution() || self.backend().is_some_and(|b| {
+                b.available && b.missing.is_none()
+                    && (!b.gpu || b.adapters.is_empty() || self.gpu.as_ref().is_some_and(|id| b.adapters.iter().any(|(a, _)| a == id)))
+            }))
+    }
+    fn default_gpu(p: &Package, backend: Option<NativeBackend>, saved: Option<&str>) -> Option<String> {
+        let b = p.backends.iter().find(|b| Some(b.id) == backend && b.gpu)?;
+        saved.filter(|id| b.adapters.iter().any(|(a, _)| a == id)).map(str::to_owned)
+            .or_else(|| b.adapters.first().map(|(id, _)| id.clone()))
     }
     pub fn reviewed(&self) -> bool {
         self.request()
@@ -496,6 +518,7 @@ impl Hub {
             .as_ref()
             .filter(|e| Some(e.0) == backend)
             .and_then(|e| e.1.clone());
+        let gpu = Self::default_gpu(p, backend, gpu.as_deref());
         let parameters = InferenceParameter::parameters(&p.key.package_id)
             .iter()
             .map(|&k| (k, TextEdit::new(m.inference.value(k).to_string())))
@@ -521,6 +544,7 @@ impl Hub {
             .as_ref()
             .filter(|e| Some(e.0) == expected_backend)
             .and_then(|e| e.1.clone());
+        let expected_gpu = Self::default_gpu(p, expected_backend, expected_gpu.as_deref());
         let voice = m.inference.voice(&m.id, self.voice_character);
         self.backend != expected_backend
             || self.gpu != expected_gpu
@@ -568,10 +592,10 @@ impl Hub {
             && self.backend != Some(id)
             && self
                 .package()
-                .is_some_and(|p| p.backends.iter().any(|b| b.id == id && b.available))
+                .is_some_and(|p| p.backends.iter().any(|b| b.id == id && b.available && b.missing.is_none()))
         {
             self.backend = Some(id);
-            self.gpu = None;
+            self.gpu = self.package().and_then(|p| Self::default_gpu(p, Some(id), None));
         }
     }
     pub fn change_artifact(&mut self, key: &Key, model: &str, arg: String, path: Option<PathBuf>) {
@@ -883,10 +907,22 @@ impl State {
         self.hub_start_recipe(key);
     }
     pub fn hub_start_recipe(&mut self, key: Key) {
+        self.hub_start_recipe_with_model(key, None);
+    }
+    pub fn hub_install_selected_model(&mut self, key: Key, model: String) {
+        if self.hub.locked() { return; }
+        if self.hub.package().and_then(|p| p.models.iter().find(|m| m.id == model)).is_some_and(|m| m.artifacts.iter().any(|(_, required)| *required)) {
+            self.hub.detail_tab = DetailTab::Resources;
+            return;
+        }
+        self.hub_show_recipe(key.clone());
+        self.hub_start_recipe_with_model(key, Some(model));
+    }
+    fn hub_start_recipe_with_model(&mut self, key: Key, model: Option<String>) {
         if self.hub.busy() || self.hub.recipe_reserved() { return; }
         if self.preview { self.hub.notice = Some(strings::preview_no_action()); return; }
         self.hub.recipe = Some(RecipeSession::new(key.clone()));
-        self.hub_browse(Pending::RecipePrepare, WorkerBrowserCommand::PrepareRecipe { id: key.package_id, digest: key.archive_sha256 });
+        self.hub_browse(Pending::RecipePrepare, WorkerBrowserCommand::PrepareRecipe { id: key.package_id, digest: key.archive_sha256, model });
         if self.hub.pending != Some(Pending::RecipePrepare) {
             if let Some(recipe) = &mut self.hub.recipe { recipe.fail(self.hub.error.take().unwrap_or_else(|| "Could not start installation".into())); }
         }
@@ -975,19 +1011,11 @@ impl State {
         }
     }
     pub fn hub_save_execution(&mut self) {
-        if !self.hub.can_save() {
-            return;
-        }
-        if let (Some(request), Some(backend)) = (self.hub.request(), self.hub.backend) {
-            self.hub_browse(
-                Pending::Execution,
-                WorkerBrowserCommand::SaveExecution {
-                    request,
-                    backend,
-                    gpu_luid: self.hub.gpu.clone(),
-                },
-            );
-        }
+        if !self.hub.can_save() { return; }
+        let Some(request) = self.hub.request() else { return; };
+        let Ok(edits) = self.hub.inference_edits() else { return; };
+        let execution = self.hub.dirty_execution().then(|| self.hub.backend.map(|b| (b, self.hub.gpu.clone()))).flatten();
+        self.hub_browse(Pending::Inference, WorkerBrowserCommand::SaveConfiguration { request, execution, edits });
     }
     pub fn hub_close(&mut self) {
         if self.hub.locked() {
@@ -1065,63 +1093,7 @@ impl State {
             _ => {}
         }
     }
-    pub fn hub_parameter(&mut self, k: InferenceParameter) {
-        let Some(request) = self.hub.request() else {
-            return;
-        };
-        let (min, max, _) = k.range();
-        let value = self
-            .hub
-            .parameters
-            .get(&k)
-            .and_then(|t| t.text.parse::<i32>().ok())
-            .filter(|v| (min..=max).contains(v));
-        if let Some(value) = value {
-            self.hub_browse(
-                Pending::Inference,
-                WorkerBrowserCommand::SaveInference {
-                    request,
-                    edit: WorkerInferenceEdit::Parameter(k, value),
-                },
-            );
-        } else {
-            self.hub.error = Some(self.t(strings::hub_invalid_number()));
-        }
-    }
-    pub fn hub_voice(&mut self) {
-        let Some(request) = self.hub.request() else {
-            return;
-        };
-        let Some(speaker) = self
-            .hub
-            .voice_speaker
-            .clone()
-            .filter(|s| silero_speakers(&request.model_id).contains(s))
-        else {
-            return;
-        };
-        let Some(pitch) = self
-            .hub
-            .voice_pitch
-            .text
-            .parse::<i32>()
-            .ok()
-            .filter(|v| (-24..=24).contains(v))
-        else {
-            self.hub.error = Some(self.t(strings::hub_invalid_number()));
-            return;
-        };
-        self.hub_browse(
-            Pending::Inference,
-            WorkerBrowserCommand::SaveInference {
-                request,
-                edit: WorkerInferenceEdit::SileroVoice(
-                    self.hub.voice_character,
-                    SileroVoice { speaker, pitch },
-                ),
-            },
-        );
-    }
+
 }
 
 #[cfg(test)]
@@ -1150,9 +1122,10 @@ mod tests {
     #[test]
     fn backend_switch_clears_gpu_and_preserves_dirty_model_selection() {
         let mut hub = open("f5-tts");
-        hub.gpu = Some("fixture-gpu".into());
-        hub.choose_backend(NativeBackend::Cpu);
-        assert!(hub.gpu.is_none());
+        assert_eq!(hub.gpu.as_deref(), Some("fixture-gpu"));
+        hub.gpu = Some("fixture-gpu2".into());
+        hub.choose_backend(NativeBackend::Wgpu);
+        assert_eq!(hub.gpu.as_deref(), Some("fixture-gpu"));
         assert!(hub.can_save());
         hub.select_model("f5_tts_cross_lingual".into());
         assert!(matches!(hub.confirmation, Some(Confirm::Model(_))));

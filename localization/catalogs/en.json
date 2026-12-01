@@ -1,4 +1,7 @@
 {
+  "rune.hub.apply": {"source":"Применить","translation":"Apply"},
+  "rune.hub.not-installed": {"source":"Не установлен","translation":"Not installed"},
+  "rune.hub.gpu-unselectable": {"source":"Воркер не поддерживает выбор устройства","translation":"Worker does not expose device selection"},
   "rune.hub.weights-missing": {"source":"Веса не установлены","translation":"Weights not installed"},
   "rune.hub.diagnostic-review-hint": {"source":"Перед проверочным запуском проверьте план весов.","translation":"Review the weights plan before a diagnostic run."},
   "rune.hub.resources-tab": {"source":"Ресурсы","translation":"Resources"},

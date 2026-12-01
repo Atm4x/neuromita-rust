@@ -1171,6 +1171,31 @@ impl AiHubNativeService {
         Ok(resolved)
     }
 
+    pub async fn save_worker_configuration(
+        &self,
+        request: &WorkerModelRequest,
+        execution: Option<(NativeBackend, Option<String>)>,
+        edits: Vec<crate::settings::WorkerInferenceEdit>,
+    ) -> Result<WorkerPackagePlan, String> {
+        let settings = self.settings.as_ref().ok_or("Worker configuration requires a profile")?;
+        let revision = settings.snapshot_all().map_err(|error| error.to_string())?.revision;
+        let plan = self.worker_package_plan(&request.package_id, &request.archive_sha256).await?;
+        if !plan.package_verified || !plan.models.iter().any(|model| model.model_id == request.model_id) {
+            return Err("Worker model is not listed in a verified package".into());
+        }
+        let choice = execution.map(|(backend, gpu)| {
+            let choice = plan.execution_preference(backend, gpu.as_deref())?;
+            if plan.execution_facts(Some(&plan.resolve_execution(choice))) != (true, true) {
+                return Err("Worker backend dependencies are not installed".into());
+            }
+            Ok::<_, String>(choice)
+        }).transpose()?;
+        settings.commit_worker_configuration(revision, &request.package_id, &request.model_id, choice, edits)
+            .map_err(|error| error.to_string())?;
+        settings.flush().await.map_err(|error| error.to_string())?;
+        self.worker_package_plan(&request.package_id, &request.archive_sha256).await
+    }
+
     pub async fn save_worker_inference(
         &self,
         request: &WorkerModelRequest,

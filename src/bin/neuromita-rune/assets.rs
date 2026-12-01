@@ -15,6 +15,7 @@ impl Assets {
         let background = cache.load(&include_bytes!("../../../assets/launcher_ui/bg.jpg")[..]);
         let logo = cache.load(&include_bytes!("../../../assets/launcher_ui/NM_Logo.png")[..]);
         let sources: &[(&str, &[u8])] = &[
+            ("backend-nvidia", include_bytes!("../../../assets/icons/ai-hub/nvidia.svg")),
             ("provider-aiio", include_bytes!("../../../assets/providers/aiio.svg")),
             ("provider-chutes", include_bytes!("../../../assets/providers/chutes.svg")),
             ("provider-google", include_bytes!("../../../assets/providers/google.svg")),

@@ -2203,33 +2203,39 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         let mut shots=Screenshots::new();
         shots.capture(&mut rt,"hub-parameters-f5");
         assert!(rt.find("hub-weights-section").is_none());
+        assert_eq!(rt.state.hub.gpu.as_deref(),Some("fixture-gpu"));
+        assert!(rt.find("hub-model-install").is_some());
+        assert!(rt.find("hub-save-steps").is_none());
         tap(&mut rt,"hub-gpu");
         shots.capture(&mut rt,"hub-parameters-gpu-choice");
-        tap(&mut rt,"hub-gpu-option-fixture-gpu");
-        assert_eq!(rt.state.hub.gpu.as_deref(),Some("fixture-gpu"));
+        assert!(rt.find("hub-gpu-option-").is_none());
+        tap(&mut rt,"hub-gpu-option-fixture-gpu2");
+        assert_eq!(rt.state.hub.gpu.as_deref(),Some("fixture-gpu2"));
         tap(&mut rt,"hub-backend");
         shots.capture(&mut rt,"hub-parameters-backend-choice");
-        tap(&mut rt,"hub-backend-option-cuda");
-        assert_eq!(rt.state.hub.gpu.as_deref(),Some("fixture-gpu"),"selecting current backend cannot reset GPU");
-        tap(&mut rt,"hub-backend");tap(&mut rt,"hub-backend-option-cpu");
-        assert_eq!(rt.state.hub.backend,Some(NativeBackend::Cpu));
-        assert!(rt.state.hub.gpu.is_none());
-        assert!(rt.find("hub-gpu").is_none());
+        assert!(rt.find("hub-backend-install-trt").is_some());
+        tap(&mut rt,"hub-backend-install-trt");
+        assert!(matches!(rt.state.hub.confirmation,Some(Confirm::Runtime(_))));
+        assert!(commands.try_recv().is_err());
+        tap(&mut rt,"hub-confirm-cancel");
+        tap(&mut rt,"hub-backend");tap(&mut rt,"hub-backend-option-wgpu");
+        assert_eq!(rt.state.hub.backend,Some(NativeBackend::Wgpu));
+        assert_eq!(rt.state.hub.gpu.as_deref(),Some("fixture-gpu"));
         tap(&mut rt,"hub-model");tap(&mut rt,"hub-model-option-f5_tts_cross_lingual");
         assert!(matches!(rt.state.hub.confirmation,Some(Confirm::Model(_))));
         tap(&mut rt,"hub-confirm-cancel");
         assert_eq!(rt.state.hub.model.as_deref(),Some("f5_tts_ru"));
+        rt.update_if(|s,_|{s.hub.parameters.get_mut(&InferenceParameter::Steps).unwrap().replace_text("24");s.hub.parameters.get_mut(&InferenceParameter::Seed).unwrap().replace_text("123");true});
+        rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         tap(&mut rt,"hub-save-execution");assert!(matches!(rt.state.hub.confirmation,Some(Confirm::Execution)));
         tap(&mut rt,"hub-confirm-accept");
-        assert!(matches!(commands.try_recv().unwrap(),Command::BrowseWorkers(WorkerBrowserCommand::SaveExecution{backend:NativeBackend::Cpu,gpu_luid:None,..})));
-        rt.update_if(|s,_|{s.hub.result(Ok(WorkerBrowserUpdate::ExecutionSaved("f5_tts_ru".into(),SavedWorkerExecution{backend:NativeBackend::Cpu,gpu_luid:None,available:true})));true});
-        rt.frame(0.016);rt.settle_all();rt.frame(0.016);
-        assert!(!rt.state.hub.dirty_execution());
-        // Synthesis parameters keep their independent validated Core command.
-        rt.update_if(|s,_|{s.hub.parameters.get_mut(&InferenceParameter::Steps).unwrap().replace_text("24");true});
-        rt.frame(0.016);rt.settle_all();rt.frame(0.016);
-        tap(&mut rt,"hub-save-steps");
-        assert!(matches!(commands.try_recv().unwrap(),Command::BrowseWorkers(WorkerBrowserCommand::SaveInference{edit:neuromita::settings::WorkerInferenceEdit::Parameter(InferenceParameter::Steps,24),..})));
+        match commands.try_recv().unwrap() {
+            Command::BrowseWorkers(WorkerBrowserCommand::SaveConfiguration{execution:Some((NativeBackend::Wgpu,Some(gpu))),edits,..}) => {
+                assert_eq!(gpu,"fixture-gpu");
+                assert_eq!(edits,vec![neuromita::settings::WorkerInferenceEdit::Parameter(InferenceParameter::Steps,24),neuromita::settings::WorkerInferenceEdit::Parameter(InferenceParameter::Seed,123)]);
+            }, _ => panic!("expected one atomic configuration command")
+        }
+        assert!(commands.try_recv().is_err());
         rt.update_if(|s,_|{s.hub.pending=None;let key=s.hub.selected.clone().unwrap();s.hub.select_package(key);true});
         rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         tap(&mut rt,"hub-detail-resources");
@@ -2242,9 +2248,10 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         assert_eq!(rt.state.hub.detail_tab,DetailTab::Parameters);
         assert!(rt.find("hub-gpu").is_none());
+        assert!(rt.find("hub-backend").is_none());
         shots.capture(&mut rt,"hub-parameters-silero");
         rt.set_viewport((1120.0,680.0),1.0);rt.frame(0.016);rt.settle_all();rt.frame(0.016);
-        let save = rt.presented("hub-save-voice").unwrap().0;
+        let save = rt.presented("hub-save-execution").unwrap().0;
         assert!(save[1]+save[3] <= 656.0,"voice save must fit compact viewport: {save:?}");
         rt.set_viewport((1440.0,900.0),1.0);rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         tap(&mut rt,"hub-character");
@@ -2264,8 +2271,10 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         shots.capture(&mut rt,"hub-parameters-speaker-choice");
         rt.key(rune::KeyEvent {key:rune::Key::Escape,mods:Default::default()});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         assert!(rt.state.hub.detail_menu.is_none());
-        // The large catalog remains inside a bounded popup, without extending the page.
+        // Additional model install uses its exact ID, rather than the worker default.
         assert!(commands.try_recv().is_err());
+        tap(&mut rt,"hub-model-install");
+        assert!(matches!(commands.try_recv().unwrap(),Command::BrowseWorkers(WorkerBrowserCommand::PrepareRecipe{model:Some(id),..}) if id=="v3_en"));
     }
 
     #[test]
