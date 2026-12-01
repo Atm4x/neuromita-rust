@@ -822,6 +822,11 @@ impl Hub {
                             if let Some(recipe) = &mut self.recipe {
                                 recipe.transition(RecipeStage::Complete);
                                 recipe.error = None;
+                                if let Some(Confirm::CancelRecipe { key, return_to_recipe }) = &self.confirmation {
+                                    if key == &recipe.key {
+                                        self.confirmation = return_to_recipe.then(|| Confirm::Package(key.clone()));
+                                    }
+                                }
                             }
                         }
                         Some(strings::hub_install_complete())

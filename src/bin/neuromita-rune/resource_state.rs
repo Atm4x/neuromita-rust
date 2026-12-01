@@ -1,9 +1,10 @@
 //! Read-only launcher resources; no additional log or game data owner.
 use super::state::{Page, State};
 use rune::{AppHandle, Image, ImageCache};
-use std::{io::{Read, Seek, SeekFrom}, path::{Path,PathBuf}, sync::Arc, time::SystemTime};
+use std::{io::{Read, Seek, SeekFrom}, path::{Path,PathBuf}, sync::Arc, time::{Duration,SystemTime}};
 
 const PAGE_SIZE:usize=16;
+const LOG_REFRESH_SECONDS:f64=2.0;
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub(super) struct Photo { pub path:PathBuf, pub modified: SystemTime, pub bytes:u64 }
 fn scan(directory:&Path)->Result<Vec<Photo>,String>{
@@ -36,15 +37,22 @@ pub(super) struct Resources {
     pub gallery:Result<Vec<Photo>,String>,pub logs:Result<String,String>,
     pub page:usize,pub newest_first:bool,pub thumbs:Vec<(usize,Image)>,pub selected:Option<(usize,Image)>,
     pub release_expanded:Option<String>,
-    cache:ImageCache, gallery_ticket:u64,log_ticket:u64,
+    cache:ImageCache, gallery_ticket:u64,log_ticket:u64, log_deadline:Option<f64>,
 }
 impl Default for Resources {
-    fn default()->Self {Self{gallery_dir:None,log_file:None,gallery_loading:false,logs_loading:false,gallery:Ok(Vec::new()),logs:Ok(String::new()),page:0,newest_first:true,thumbs:Vec::new(),selected:None,release_expanded:None,cache:ImageCache::new(Arc::new(||{})),gallery_ticket:0,log_ticket:0}}
+    fn default()->Self {Self{gallery_dir:None,log_file:None,gallery_loading:false,logs_loading:false,gallery:Ok(Vec::new()),logs:Ok(String::new()),page:0,newest_first:true,thumbs:Vec::new(),selected:None,release_expanded:None,cache:ImageCache::new(Arc::new(||{})),gallery_ticket:0,log_ticket:0,log_deadline:None}}
 }
 impl Resources {
     pub fn bind(&mut self, gallery:PathBuf, log:PathBuf, handle:AppHandle<State>){
         self.gallery_dir=Some(gallery);self.log_file=Some(log);
         self.cache=ImageCache::new(Arc::new(move||handle.update(|_,_|{})));
+    }
+    fn log_tick(&mut self,active:bool,now:f64)->(bool,Option<Duration>){
+        if !active {self.log_deadline=None;return (false,None);}
+        let deadline=self.log_deadline.get_or_insert(now+LOG_REFRESH_SECONDS);
+        let refresh=now>=*deadline;
+        if refresh{*deadline=now+LOG_REFRESH_SECONDS;}
+        (refresh,Some(Duration::from_secs_f64((*deadline-now).max(0.0))))
     }
     pub fn count(&self)->usize {self.gallery.as_ref().map_or(0,Vec::len)}
     pub fn pages(&self)->usize {self.count().div_ceil(PAGE_SIZE).max(1)}
@@ -60,6 +68,14 @@ impl Resources {
     fn replace_gallery(&mut self,result:Result<Vec<Photo>,String>){self.selected=None;self.thumbs.clear();self.gallery=result;self.page_to(self.page);}
 }
 impl State {
+    pub(super) fn poll_resources(&mut self,now:f64,tx:&mut rune::Tx)->bool{
+        let active=self.page==Page::Logs&&self.resources.log_file.is_some()&&!self.onboarding.requires_consent&&!self.onboarding.requires_guide;
+        let (refresh,wake)=self.resources.log_tick(active,now);
+        if let Some(duration)=wake{tx.wake_after(duration);}
+        if !refresh||self.resources.logs_loading{return false;}
+        self.refresh_resource(Page::Logs);
+        self.resources.logs_loading
+    }
     pub fn refresh_resource(&mut self,page:Page){
         let Some(handle)=self.resource_handle() else{return;};
         let u=&mut self.resources;
@@ -76,6 +92,19 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn log_poll_is_page_scoped_and_does_not_catch_up_after_a_stall(){
+        let mut r=Resources::default();
+        assert_eq!(r.log_tick(false,0.0),(false,None));
+        assert_eq!(r.log_tick(true,0.0),(false,Some(Duration::from_secs(2))));
+        assert_eq!(r.log_tick(true,0.5),(false,Some(Duration::from_millis(1500))));
+        assert_eq!(r.log_tick(true,2.0),(true,Some(Duration::from_secs(2))));
+        assert_eq!(r.log_tick(true,9.0),(true,Some(Duration::from_secs(2))));
+        assert_eq!(r.log_tick(true,9.0),(false,Some(Duration::from_secs(2))));
+        assert_eq!(r.log_tick(false,9.5),(false,None));
+        assert_eq!(r.log_tick(false,20.0),(false,None));
+        assert_eq!(r.log_tick(true,20.0),(false,Some(Duration::from_secs(2))));
+    }
     #[test]
     fn gallery_and_log_tail_are_bounded_and_use_exact_sources(){
         let root=std::env::temp_dir().join(format!("rune-resources-{}",uuid::Uuid::new_v4()));std::fs::create_dir(&root).unwrap();

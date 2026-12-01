@@ -487,6 +487,8 @@ impl State {
     pub fn navigate(&mut self, page: Page) {
         if self.page == Page::AiHub && page != Page::AiHub {
             self.hub.detail_menu = None;
+            self.hub.confirmation = None;
+            self.hub_finish_recipe_models();
         }
         if self.page == Page::Sandbox && page != Page::Sandbox {
             self.sandbox_ui.character_menu = false;
@@ -2418,14 +2420,99 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         assert_eq!(rt.state.hub.pending,Some(Pending::RecipeInstall));
         assert!(commands.try_recv().is_err());
         // Completion is independent of modal visibility, and readiness comes from inventory.
-        rt.update_if(|s,_| { s.hub.download=None; s.hub.result(Ok(WorkerBrowserUpdate::Installed {reused:false})); s.hub.cards.iter_mut().find(|c|c.key.as_ref()==Some(&key)).unwrap().status=SpeechHubResourceState::PackageAndAssets; s.hub_show_recipe(key.clone()); true });
+        rt.update_if(|s,_| { s.hub.download=None; s.apply(UiUpdate::HubWorker(Ok(WorkerBrowserUpdate::Installed {reused:false}))); s.hub.cards.iter_mut().find(|c|c.key.as_ref()==Some(&key)).unwrap().status=SpeechHubResourceState::PackageAndAssets; true });
         assert_eq!(rt.state.hub.recipe.as_ref().unwrap().stage,RecipeStage::Complete);
+        assert!(rt.state.hub.confirmation.is_none(), "background completion must not reopen the popup");
         video.frames(&mut rt,18);
-        video.capture(&mut rt,"install-complete");
-        video.tap(&mut rt,"hub-confirm-cancel");
+        assert!(rt.find("hub-confirm-layer").is_none());
         video.capture(&mut rt,"install-card-complete");
         video.frames(&mut rt,9);
         assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn hub_install_more_opens_review_for_a_missing_model() {
+        use super::super::hub_state::{Confirm, Pending, RecipeStage};
+        use crate::desktop_common::runtime::WorkerBrowserCommand;
+        let mut state = State::fixture();
+        state.hub = super::super::hub_fixture::fixture();
+        state.preview = false;
+        let (owner, mut commands) = DesktopRuntime::test_channel();
+        state.runtime = Some(owner);
+        state.navigate(Page::AiHub);
+        let key = state.hub.packages.iter().find(|p| p.key.package_id == "silero-tts").unwrap().key.clone();
+        state.hub.select_package(key.clone());
+        assert_eq!(state.hub.model.as_deref(),Some("v5_ru"));
+        assert!(state.hub.model().unwrap().readiness.weights_ready);
+        let mut rt = Runtime::new(state, super::super::view, (1440.0,900.0), Env::new(true,1.0));
+        rt.add_font(include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
+        rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+        tap(&mut rt,"hub-model-install");
+        assert!(matches!(rt.state.hub.confirmation,Some(Confirm::Package(ref k)) if k == &key));
+        assert!(rt.find("hub-confirm-layer").is_some());
+        assert_eq!(rt.state.hub.pending,Some(Pending::RecipePrepare));
+        assert_eq!(rt.state.hub.recipe.as_ref().unwrap().stage,RecipeStage::Preparing);
+        assert!(matches!(commands.try_recv().unwrap(),Command::BrowseWorkers(WorkerBrowserCommand::PrepareRecipe { model:Some(id), .. }) if id == "v3_en"));
+        assert!(commands.try_recv().is_err());
+        tap(&mut rt,"hub-confirm-cancel");
+        assert!(rt.state.hub.confirmation.is_none());
+        assert_eq!(rt.state.hub.pending,Some(Pending::RecipePrepare));
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn hub_recipe_completion_preserves_explicit_modal_visibility() {
+        use super::super::hub_state::{Confirm, Pending, RecipeSession, RecipeStage};
+        use crate::desktop_common::runtime::WorkerBrowserUpdate;
+        for (opened, left_page, cancel_prompt) in [(false,false,false), (true,false,false), (true,true,false), (false,false,true), (true,false,true)] {
+            let mut state = State::fixture();
+            state.hub = super::super::hub_fixture::fixture();
+            state.navigate(Page::AiHub);
+            let key = state.hub.packages.iter().find(|p| p.key.package_id == "silero-tts").unwrap().key.clone();
+            let mut recipe = RecipeSession::new(key.clone());
+            recipe.transition(RecipeStage::Installing);
+            state.hub.recipe = Some(recipe);
+            state.hub.pending = Some(Pending::RecipeInstall);
+            if opened { state.hub_show_recipe(key.clone()); }
+            if cancel_prompt { state.hub_request_cancel_recipe(); }
+            if left_page { state.navigate(Page::Home); }
+            assert_eq!(state.hub.pending,Some(Pending::RecipeInstall));
+            assert_eq!(state.hub.recipe.as_ref().unwrap().stage,RecipeStage::Installing);
+            state.apply(UiUpdate::HubWorker(Ok(WorkerBrowserUpdate::Installed {reused:false})));
+            if left_page { state.navigate(Page::AiHub); }
+            assert_eq!(state.hub.recipe.as_ref().unwrap().stage,RecipeStage::Complete);
+            assert_eq!(state.hub.confirmation.is_some(),opened && !left_page);
+            if opened && !left_page {
+                assert!(matches!(state.hub.confirmation,Some(Confirm::Package(ref k)) if k == &key));
+            }
+            let mut rt = Runtime::new(state, super::super::view, (1440.0,900.0), Env::new(true,1.0));
+            rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+            assert_eq!(rt.find("hub-confirm-layer").is_some(),opened && !left_page);
+            if opened && !left_page {
+                let mut video = RecipeVideo::new();
+                video.capture(&mut rt,"install-complete-kept-open");
+            }
+        }
+    }
+
+    #[test]
+    fn logs_page_exposes_native_tail_and_opens_sandbox_debug() {
+        use super::super::sandbox_state::InspectorTab;
+        let mut state=State::fixture();
+        state.navigate(Page::Logs);
+        state.resources.logs=Ok("INFO native logger fixture\nWARN retained line".into());
+        let mut rt=Runtime::new(state,super::super::view,(1440.0,900.0),Env::new(true,1.0));
+        rt.add_font(include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
+        rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        assert!(rt.find("logs-scroll").is_some());
+        assert!(rt.find("logs-copy").is_some());
+        let mut shots=Screenshots::new();
+        shots.capture(&mut rt,"logs-live-tail");
+        tap(&mut rt,"logs-sandbox-debug");
+        assert_eq!(rt.state.page,Page::Sandbox);
+        assert_eq!(rt.state.sandbox_ui.inspector,InspectorTab::Debug);
+        assert!(rt.state.sandbox_ui.inspector_open);
+        assert!(rt.find("sandbox-debug-session").is_some());
     }
 
     #[test]

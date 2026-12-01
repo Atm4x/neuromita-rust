@@ -99,6 +99,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf"),
     ];
     spec.min_size = Some((1120.0, 680.0));
+    spec.poll = Some(State::poll_resources);
     spec.families = (
         "Segoe UI Variable, Segoe UI, Arial, Arimo, Liberation Sans, Inter",
         "ui-monospace",
