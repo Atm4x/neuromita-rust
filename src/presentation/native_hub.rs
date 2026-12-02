@@ -271,12 +271,20 @@ impl NativeHubApi {
         self.owner.preview_worker_recipe(selection).await
     }
 
+    pub async fn worker_update_models(&self, selection: &crate::ai_runtime::native_worker_recipe::WorkerRecipeSelection) -> Result<Vec<String>, String> {
+        self.owner.worker_update_models(selection).await
+    }
+
+    pub async fn stop_service_worker(&self, service: crate::ai_runtime::AiService, model: &crate::settings::InstalledWorkerReference) -> Result<(), String> {
+        self.owner.stop_service_worker(service, model).await
+    }
+
     pub async fn discover_recipe_rvc(&self, selection: crate::ai_runtime::native_worker_recipe::WorkerRecipeSelection, revision: &str, cancel: &tokio_util::sync::CancellationToken) -> Result<crate::ai_runtime::native_worker_recipe::WorkerRecipePlan, String> {
         self.owner.discover_recipe_rvc(selection, revision, cancel).await
     }
 
-    pub async fn install_reviewed_worker_recipe(&self, selection: crate::ai_runtime::native_worker_recipe::WorkerRecipeSelection, revision: &str, license_accepted: bool, cancel: &tokio_util::sync::CancellationToken) -> Result<bool, String> {
-        self.owner.install_reviewed_worker_recipe(selection, revision, license_accepted, cancel).await
+    pub(crate) async fn install_reviewed_worker_recipe(&self, selection: crate::ai_runtime::native_worker_recipe::WorkerRecipeSelection, revision: &str, license_accepted: bool, cancel: &tokio_util::sync::CancellationToken, knowledge: Option<&crate::knowledge::runtime::KnowledgeRuntime>) -> Result<bool, String> {
+        self.owner.install_reviewed_worker_recipe(selection, revision, license_accepted, cancel, knowledge).await
     }
 
     pub async fn install_worker_recipe(

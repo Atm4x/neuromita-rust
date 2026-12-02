@@ -234,7 +234,8 @@ fn model_selector(s: &State, p: &Package, m: &Model, layer: &mut Vec<El>) -> El 
             option
         })
         .collect();
-    let install_target = (!m.readiness.weights_ready).then_some(m);
+    let update_available = s.hub.update_for(&p.key).is_some();
+    let install_target = (!m.readiness.weights_ready && !update_available).then_some(m);
     let select = selector(
         s,
         DetailMenu::Model,
@@ -732,6 +733,37 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>) -> El {
                         .map(|p| status(s, p.verified, tr::hub_worker(), tr::hub_available())),
                 ),
         )
+        .children(s.hub.selected.as_ref().map(|key| {
+            let mut actions = row().key("hub-detail-actions").w_full().max_w(820.0).gap(8.0).justify_end()
+                .child(button("hub-detail-check-updates", s.t(tr::hub_check_updates())).disabled(s.hub.locked())
+                    .on_press(State::hub_check_updates));
+            if let Some(target) = s.hub.update_for(key) {
+                if let Some(recipe) = s.hub.recipe_for(target).filter(|r| r.stage != super::RecipeStage::Complete) {
+                    let target = recipe.key.clone();
+                    actions = actions.child(button("hub-detail-update", super::recipe_caption(s, recipe.stage))
+                        .on_press(move |s: &mut State| s.hub_show_recipe(target.clone())));
+                } else {
+                    let key = key.clone();
+                    let model = s.hub.model().map(|model| model.id.clone());
+                    actions = actions.child(primary("hub-detail-update", s.t(tr::hub_recipe_update())).disabled(s.hub.locked())
+                        .on_press(move |s: &mut State| s.hub_update_worker(key.clone(), model.clone())));
+                }
+            }
+            let active = s.hub.package().into_iter().flat_map(|package| &package.models)
+                .flat_map(|model| &model.receipts).filter(|receipt| {
+                    matches!(receipt.service, AiService::Tts | AiService::Asr | AiService::VoiceConversion)
+                        && s.runtime_status.services.get(&receipt.service).and_then(|status| status.active_model.as_ref())
+                            .is_some_and(|model| model.plugin_id == receipt.reference.model_id
+                                && model.asset_revision.as_deref() == Some(receipt.reference.revision.as_str()))
+                });
+            for receipt in active {
+                let service = receipt.service;
+                let model = receipt.reference.clone();
+                actions = actions.child(button(&format!("hub-stop-{}", model.revision), s.t(tr::hub_stop_worker()))
+                    .disabled(s.hub.locked()).on_press(move |s: &mut State| s.hub_stop_worker(service, model.clone())));
+            }
+            actions
+        }))
         .children(s.hub.model().filter(|m| m.artifacts.iter().any(|(_, required)| *required)).map(|_|
             row()
                 .key("hub-detail-tabs")

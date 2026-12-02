@@ -451,6 +451,20 @@ pub struct IndexedCatalog {
     pub tensorrt_ready: bool,
 }
 
+impl IndexedCatalog {
+    pub fn package_update(&self, installed: &WorkerPackage) -> Option<&WorkerPackage> {
+        self.published.iter().find(|candidate| installed.can_update_to(candidate))
+    }
+}
+
+impl WorkerPackage {
+    pub(super) fn can_update_to(&self, candidate: &Self) -> bool {
+        self.package_id == candidate.package_id
+            && self.archive.sha256 != candidate.archive.sha256
+            && version_key(&candidate.package_version) >= version_key(&self.package_version)
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct WorkerPackagePlan {
     pub package: WorkerPackage,
@@ -2067,6 +2081,26 @@ mod tests {
             worker_ready: false,
             verification_error: (!weights_ready).then(|| "fixture weights missing".into()),
         }
+    }
+
+    #[test]
+    fn package_only_gigaam_can_update_to_the_published_release() {
+        let installed = synthetic_plan("gigaam-v3", "gigaam_v4_rnnt", NativeBackend::Cuda, "asr");
+        assert!(installed.service_installations.is_empty());
+        let old = installed.package.clone();
+        let mut released = old.clone();
+        released.package_version = "1.0.2".into();
+        released.archive.sha256 = "f".repeat(64);
+        let catalog = IndexedCatalog {
+            published: vec![released.clone()],
+            packages: vec![installed],
+            ..Default::default()
+        };
+        assert_eq!(catalog.package_update(&old), Some(&released));
+        assert_eq!(catalog.package_update(&released), None);
+        let mut newer = old;
+        newer.package_version = "1.0.3".into();
+        assert_eq!(catalog.package_update(&newer), None);
     }
 
     #[test]

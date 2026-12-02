@@ -2631,6 +2631,10 @@ pub fn hub_recipe_install_selected() -> LocalizedText { i18n("rune.hub.recipe-in
 pub fn hub_recipe_new_release() -> LocalizedText { i18n("rune.hub.recipe-new-release", "Новый релиз") }
 
 pub fn hub_recipe_update() -> LocalizedText { i18n("rune.hub.recipe-update", "Обновить") }
+pub fn hub_check_updates() -> LocalizedText { i18n("rune.hub.check-updates", "Проверить обновления") }
+pub fn hub_updates_checked() -> LocalizedText { i18n("rune.hub.updates-checked", "Проверка обновлений завершена") }
+pub fn hub_stop_worker() -> LocalizedText { i18n("rune.hub.stop-worker", "Остановить воркер") }
+pub fn hub_update_stops_worker() -> LocalizedText { i18n("rune.hub.update-stops-worker", "После проверки обновления работающий воркер будет остановлен перед переключением версии.") }
 
 pub fn hub_recipe_rvc_optional() -> LocalizedText { i18n("rune.hub.recipe-rvc-optional", "Добавить RVC v2") }
 

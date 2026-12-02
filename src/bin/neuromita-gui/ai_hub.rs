@@ -886,7 +886,7 @@ pub fn worker_browser(window: &AppWindow, result: Result<WorkerBrowserUpdate, St
             });
             ""
         }
-        WorkerBrowserUpdate::RecipePlan(_) | WorkerBrowserUpdate::RecipePrepared { .. } => "",
+        WorkerBrowserUpdate::RecipePlan(_) | WorkerBrowserUpdate::RecipePrepared { .. } | WorkerBrowserUpdate::UpdatesChecked => "",
         WorkerBrowserUpdate::Installed { reused, .. } => {
             if reused {
                 "Установленный пакет проверен"

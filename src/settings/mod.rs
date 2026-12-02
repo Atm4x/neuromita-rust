@@ -330,6 +330,47 @@ impl SettingsOwner {
         Ok(())
     }
 
+    pub(crate) fn commit_worker_update(
+        &self,
+        expected: u64,
+        replacements: &[crate::ai_runtime::native_worker_recipe::WorkerReceiptReplacement],
+        entries: &[crate::ai_runtime::native_worker_recipe::WorkerRecipeEntry],
+    ) -> Result<(), SettingsError> {
+        use crate::ai_runtime::AiService;
+        self.try_change(Some(expected), |values| {
+            for entry in entries {
+                for model in &entry.models {
+                    let package = &entry.package.package_id;
+                    if values.native_workers.for_package(package).is_none_or(|models| !models.contains_key(&model.id)) {
+                        values.native_workers.set(package.clone(), model.id.clone(), entry.execution);
+                    }
+                }
+            }
+            for replacement in replacements {
+                let old = &replacement.previous;
+                let new = &replacement.next;
+                match replacement.service {
+                    service @ (AiService::Tts | AiService::Asr) => {
+                        let before = SpeechModelReference::rust(&old.model_id, &old.revision);
+                        let after = SpeechModelReference::rust(&new.model_id, &new.revision);
+                        if service == AiService::Tts && values.speech.rvc_enabled_for(&before) {
+                            values.speech.set_rvc_enabled(&after, true)?;
+                        }
+                        if values.speech.model_for(service).as_ref() == Some(&before) {
+                            values.speech.select_model(service, Some(after))?;
+                        }
+                    }
+                    AiService::VoiceConversion if values.speech.rvc_model.as_ref() == Some(old) => {
+                        values.speech.rvc_model = Some(new.clone());
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     pub(crate) fn commit_rvc_selection(
         &self,
         expected: Option<InstalledWorkerReference>,

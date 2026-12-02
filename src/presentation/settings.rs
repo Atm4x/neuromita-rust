@@ -392,6 +392,17 @@ pub struct SettingsPresenter {
     pub characters: CharactersSettingsPresenter,
 }
 impl SettingsPresenter {
+    pub async fn install_reviewed_worker_recipe(
+        &self,
+        native: &super::NativeHubApi,
+        selection: crate::ai_runtime::native_worker_recipe::WorkerRecipeSelection,
+        revision: &str,
+        license_accepted: bool,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<bool, String> {
+        native.install_reviewed_worker_recipe(selection, revision, license_accepted, cancel, self.knowledge_runtime.as_deref()).await
+    }
+
     pub fn set_asr_enabled(&self, enabled: bool) -> Result<(), SettingsError> {
         self.owner
             .edit_checked::<SpeechSettings>(|speech| {

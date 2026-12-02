@@ -291,7 +291,8 @@ pub enum WorkerBrowserCommand {
         digest: String,
         backend: Option<NativeBackend>,
     },
-    PrepareRecipe { id: String, digest: String, model: Option<String> },
+    CheckUpdates,
+    PrepareRecipe { id: String, digest: String, model: Option<String>, replace_archive: Option<String> },
     DiscoverRecipeRvc { selection: neuromita::ai_runtime::native_worker_recipe::WorkerRecipeSelection, revision: String },
     PreviewRecipe(neuromita::ai_runtime::native_worker_recipe::WorkerRecipeSelection),
     ConfirmRecipe {
@@ -330,9 +331,11 @@ pub enum WorkerBrowserCommand {
         gpu_luid: Option<String>,
     },
     Stop(uuid::Uuid),
+    StopService(neuromita::ai_runtime::AiService, neuromita::settings::InstalledWorkerReference),
 }
 
 pub enum WorkerBrowserUpdate {
+    UpdatesChecked,
     Plan(Box<WorkerPackagePlan>),
     RecipePrepared {
         package: Box<WorkerPackagePlan>,
@@ -376,10 +379,12 @@ impl WorkerBrowserSelection {
     async fn run(
         self,
         owner: NativeHubApi,
+        settings: Arc<neuromita::presentation::SettingsPresenter>,
         action: WorkerBrowserCommand,
         cancel: CancellationToken,
     ) -> Result<WorkerBrowserUpdate, String> {
         match action {
+            WorkerBrowserCommand::CheckUpdates => owner.refresh_worker_index().await.map(|()| WorkerBrowserUpdate::UpdatesChecked),
             WorkerBrowserCommand::Plan { id, digest } => owner
                 .worker_package_plan(&id, &digest)
                 .await
@@ -392,10 +397,18 @@ impl WorkerBrowserSelection {
                 .install_worker_package(&id, &digest, backend)
                 .await
                 .map(|reused| WorkerBrowserUpdate::Installed { reused }),
-            WorkerBrowserCommand::PrepareRecipe { id, digest, model } => {
-                owner.prepare_worker_package(&id, &digest, &cancel).await?;
+            WorkerBrowserCommand::PrepareRecipe { id, digest, model, replace_archive } => {
+                let mut selection = neuromita::ai_runtime::native_worker_recipe::WorkerRecipeSelection {
+                    model_ids: Vec::new(),
+                    include_rvc: replace_archive.is_none() && id == "silero-tts",
+                    replace_archive, package_id: id, archive_sha256: digest,
+                };
+                if selection.replace_archive.is_some() {
+                    selection.model_ids = owner.worker_update_models(&selection).await?;
+                }
+                owner.prepare_worker_package(&selection.package_id, &selection.archive_sha256, &cancel).await?;
                 if cancel.is_cancelled() { return Err("Installation cancelled".into()); }
-                let package = owner.worker_package_plan(&id, &digest).await?;
+                let package = owner.worker_package_plan(&selection.package_id, &selection.archive_sha256).await?;
                 let initial = match model {
                     Some(id) => {
                         let model = package
@@ -408,18 +421,21 @@ impl WorkerBrowserSelection {
                         }
                         Some(model)
                     }
-                    None => package.default_download_model(),
+                    None if selection.model_ids.is_empty() => package.default_download_model(),
+                    None => None,
                 };
-                let selection = neuromita::ai_runtime::native_worker_recipe::WorkerRecipeSelection {
-                    model_ids: initial.filter(|model| !package.uses_local_artifacts(model)).map(|model| vec![model.model_id.clone()]).unwrap_or_default(),
-                    include_rvc: id == "silero-tts", package_id: id, archive_sha256: digest,
-                };
+                if let Some(model) = initial.filter(|model| !package.uses_local_artifacts(model))
+                    && !selection.model_ids.contains(&model.model_id)
+                {
+                    selection.model_ids.push(model.model_id.clone());
+                    selection.model_ids.sort();
+                }
                 let review = owner.preview_worker_recipe(selection.clone()).await.map(Box::new);
                 Ok(WorkerBrowserUpdate::RecipePrepared { package: Box::new(package), selection, review })
             }
             WorkerBrowserCommand::DiscoverRecipeRvc { selection, revision } => owner.discover_recipe_rvc(selection, &revision, &cancel).await.map(|plan| WorkerBrowserUpdate::RecipePlan(Box::new(plan))),
             WorkerBrowserCommand::PreviewRecipe(selection) => owner.preview_worker_recipe(selection).await.map(|plan| WorkerBrowserUpdate::RecipePlan(Box::new(plan))),
-            WorkerBrowserCommand::ConfirmRecipe { selection, revision, license_accepted } => owner.install_reviewed_worker_recipe(selection, &revision, license_accepted, &cancel).await.map(|reused| WorkerBrowserUpdate::Installed { reused }),
+            WorkerBrowserCommand::ConfirmRecipe { selection, revision, license_accepted } => settings.install_reviewed_worker_recipe(&owner, selection, &revision, license_accepted, &cancel).await.map(|reused| WorkerBrowserUpdate::Installed { reused }),
             WorkerBrowserCommand::InstallRecipe { id, digest } => owner
                 .install_worker_recipe(&id, &digest)
                 .await
@@ -540,6 +556,7 @@ impl WorkerBrowserSelection {
                 .stop_indexed_worker(session)
                 .await
                 .map(|()| WorkerBrowserUpdate::Stopped),
+            WorkerBrowserCommand::StopService(service, model) => owner.stop_service_worker(service, &model).await.map(|()| WorkerBrowserUpdate::Stopped),
         }
     }
 }
@@ -1515,7 +1532,7 @@ async fn observe(
                     if worker_browser.is_empty() {
                         let cancel = CancellationToken::new();
                         worker_recipe_cancel = matches!(&action, WorkerBrowserCommand::PrepareRecipe { .. } | WorkerBrowserCommand::DiscoverRecipeRvc { .. } | WorkerBrowserCommand::ConfirmRecipe { .. }).then(|| cancel.clone());
-                        worker_browser.spawn(worker_selection.clone().run(native_owner.clone(), action, cancel));
+                        worker_browser.spawn(worker_selection.clone().run(native_owner.clone(), administration.settings.clone(), action, cancel));
                     } else {
                         publish(Update::WorkerBrowser(Err("Another AI Hub operation is already running".into())));
                     }
@@ -2015,7 +2032,7 @@ async fn observe(
                     Ok(WorkerBrowserUpdate::WeightsPlan(_, request)) => worker_selection.reviewed = Some(request.clone()),
                     _ => {}
                 }
-                let changed = !matches!(&result, Ok(WorkerBrowserUpdate::Plan(_) | WorkerBrowserUpdate::RecipePlan(_) | WorkerBrowserUpdate::WeightsPlan(..)));
+                let changed = matches!(&result, Ok(update) if !matches!(update, WorkerBrowserUpdate::Plan(_) | WorkerBrowserUpdate::RecipePlan(_) | WorkerBrowserUpdate::WeightsPlan(..)));
                 if changed { publish_indexed_catalog(native_owner, publish).await; }
                 publish(Update::WorkerBrowser(result));
                 refresh_views = false;

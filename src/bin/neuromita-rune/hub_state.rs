@@ -242,7 +242,7 @@ impl Package {
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Pending {
-    Inspect,
+    Stop,
     RecipePrepare,
     RecipeReview,
     RecipeDiscover,
@@ -294,6 +294,7 @@ impl RecipeStage {
 pub struct RecipeSession {
     pub key: Key,
     pub requested_model: Option<String>,
+    pub replaces: Option<Key>,
     pub stage: RecipeStage,
     pub selection: Option<WorkerRecipeSelection>,
     pub plan: Option<Box<WorkerRecipePlan>>,
@@ -302,7 +303,7 @@ pub struct RecipeSession {
 }
 impl RecipeSession {
     pub fn new(key: Key) -> Self {
-        Self { key, requested_model: None, stage: RecipeStage::Preparing, selection: None, plan: None,
+        Self { key, requested_model: None, replaces: None, stage: RecipeStage::Preparing, selection: None, plan: None,
             error: None, model_menu: false }
     }
     pub fn transition(&mut self, stage: RecipeStage) {
@@ -365,6 +366,7 @@ pub struct Hub {
     pub download: Option<(String, i32, bool)>,
     pub session: Option<NativeModelSnapshot>,
     pub discovery_errors: usize,
+    package_updates: Vec<(Key, Key)>,
 }
 impl Hub {
     pub fn new() -> Self {
@@ -397,7 +399,16 @@ impl Hub {
             download: None,
             session: None,
             discovery_errors: 0,
+            package_updates: Vec::new(),
         }
+    }
+    pub fn update_for(&self, key: &Key) -> Option<&Key> {
+        self.package_updates.iter().find(|(old, _)| old == key).map(|(_, next)| next)
+    }
+    pub fn required_update_model(&self, id: &str) -> bool {
+        self.recipe.as_ref().and_then(|recipe| recipe.replaces.as_ref())
+            .and_then(|key| self.packages.iter().find(|package| &package.key == key))
+            .is_some_and(|package| package.models.iter().any(|model| model.id == id && !model.receipts.is_empty()))
     }
     pub fn package(&self) -> Option<&Package> {
         let key = self.selected.as_ref()?;
@@ -701,18 +712,22 @@ impl Hub {
         let metadata = catalog.packages.iter().map(|plan| &plan.package)
             .chain(catalog.discovered.iter()).chain(catalog.issues.iter().map(|issue| &issue.package))
             .collect::<Vec<_>>();
-        let installed = self.cards.iter().filter(|card| card.status == SpeechHubResourceState::PackageAndAssets)
-            .filter_map(|card| card.key.as_ref()).cloned().collect::<Vec<_>>();
+        self.package_updates = catalog.packages.iter().filter(|plan| plan.package_verified).filter_map(|plan| {
+            let update = catalog.package_update(&plan.package)?;
+            let target = catalog.packages.iter().find(|next| &next.package == update);
+            if target.is_some_and(|next| next.service_installations.iter().any(|receipt| receipt.weights_ready))
+                && !plan.service_installations.iter().any(|receipt| receipt.selected || receipt.worker_ready)
+            { return None; }
+            Some((Key { package_id: plan.package.package_id.clone(), archive_sha256: plan.package.archive.sha256.clone() },
+                Key { package_id: update.package_id.clone(), archive_sha256: update.archive.sha256.clone() }))
+        }).collect();
         for card in &mut self.cards {
             let Some(key) = &card.key else { continue; };
             if let Some(package) = metadata.iter().find(|p| p.package_id == key.package_id && p.archive.sha256 == key.archive_sha256) {
                 card.version = Some(package.package_version.clone());
                 card.bytes = Some(package.archive.size_bytes);
             }
-            // A new release must be an actual entry in the publisher index, not merely an old receipt.
-            card.update_available = card.status != SpeechHubResourceState::PackageAndAssets
-                && catalog.published.iter().any(|p| p.package_id == key.package_id && p.archive.sha256 == key.archive_sha256)
-                && installed.iter().any(|old| old.package_id == key.package_id && old.archive_sha256 != key.archive_sha256);
+            card.update_available = self.package_updates.iter().any(|(old, next)| old == key || next == key);
         }
         self.packages = catalog.packages.iter().map(Package::project).collect();
         self.discovery_errors = projected.discovery_error_count;
@@ -769,12 +784,9 @@ impl Hub {
             Ok(update) => {
                 self.error = None;
                 self.notice = match update {
+                    WorkerBrowserUpdate::UpdatesChecked => Some(strings::hub_updates_checked()),
                     WorkerBrowserUpdate::Plan(plan) => {
                         self.replace_plan(&plan);
-                        if pending == Some(Pending::Inspect) {
-                            let model = self.package().and_then(|p| p.preferred_model.clone());
-                            self.reset_draft(model);
-                        }
                         if pending == Some(Pending::Inference) {
                             self.conversion_draft.clear();
                             Some(strings::hub_saved())
@@ -821,10 +833,14 @@ impl Hub {
                     WorkerBrowserUpdate::Installed { .. }
                     | WorkerBrowserUpdate::RuntimeInstalled(..) => {
                         self.review = None;
+                        let mut updated_key = None;
                         if pending == Some(Pending::RecipeInstall) {
                             if let Some(recipe) = &mut self.recipe {
                                 recipe.transition(RecipeStage::Complete);
                                 recipe.error = None;
+                                if recipe.replaces.as_ref().is_some_and(|old| self.selected.as_ref() == Some(old)) {
+                                    updated_key = Some(recipe.key.clone());
+                                }
                                 if let Some(Confirm::CancelRecipe { key, return_to_recipe }) = &self.confirmation {
                                     if key == &recipe.key {
                                         self.confirmation = return_to_recipe.then(|| Confirm::Package(key.clone()));
@@ -832,6 +848,7 @@ impl Hub {
                                 }
                             }
                         }
+                        if let Some(key) = updated_key { self.select_package(key); }
                         Some(strings::hub_install_complete())
                     }
                     WorkerBrowserUpdate::WeightsRequested => Some(strings::hub_install_started()),
@@ -884,16 +901,21 @@ impl State {
         if self.hub.busy() {
             return;
         }
-        self.hub.select_package(key.clone());
-        if !self.preview && self.hub.package().is_some() {
-            self.hub_browse(
-                Pending::Inspect,
-                WorkerBrowserCommand::Plan {
-                    id: key.package_id,
-                    digest: key.archive_sha256,
-                },
-            );
-        }
+        self.hub.select_package(key);
+    }
+    pub fn hub_check_updates(&mut self) {
+        self.hub_browse(Pending::Refresh, WorkerBrowserCommand::CheckUpdates);
+    }
+
+    pub fn hub_stop_worker(&mut self, service: AiService, model: InstalledWorkerReference) {
+        self.hub_browse(Pending::Stop, WorkerBrowserCommand::StopService(service, model));
+    }
+
+    pub fn hub_update_worker(&mut self, old: Key, model: Option<String>) {
+        if self.hub.locked() { return; }
+        let Some(next) = self.hub.update_for(&old).cloned() else { return; };
+        self.hub_show_recipe(next.clone());
+        self.hub_prepare_recipe(next, model, Some(old));
     }
     pub fn hub_review_recipe(&mut self) {
         if self.hub.busy() { return; }
@@ -906,7 +928,7 @@ impl State {
         }
     }
     pub fn hub_toggle_recipe_model(&mut self, id: &str) {
-        if self.hub.busy() { return; }
+        if self.hub.busy() || self.hub.required_update_model(id) { return; }
         let Some(recipe) = &mut self.hub.recipe else { return; };
         if recipe.stage != RecipeStage::Review || recipe.key.package_id == "rvc-v2" { return; }
         let Some(selection) = &mut recipe.selection else { return; };
@@ -944,15 +966,23 @@ impl State {
     }
     pub fn hub_install_selected_model(&mut self, key: Key, model: String) {
         if self.hub.locked() { return; }
+        if self.hub.update_for(&key).is_some() {
+            self.hub_update_worker(key, Some(model));
+            return;
+        }
         self.hub_start_recipe_with_model(key, Some(model));
     }
     fn hub_start_recipe_with_model(&mut self, key: Key, model: Option<String>) {
+        self.hub_prepare_recipe(key, model, None);
+    }
+    fn hub_prepare_recipe(&mut self, key: Key, model: Option<String>, replaces: Option<Key>) {
         if self.hub.busy() || self.hub.recipe_reserved() { return; }
         if self.preview { self.hub.notice = Some(strings::preview_no_action()); return; }
         let mut recipe = RecipeSession::new(key.clone());
         recipe.requested_model.clone_from(&model);
+        recipe.replaces.clone_from(&replaces);
         self.hub.recipe = Some(recipe);
-        self.hub_browse(Pending::RecipePrepare, WorkerBrowserCommand::PrepareRecipe { id: key.package_id, digest: key.archive_sha256, model });
+        self.hub_browse(Pending::RecipePrepare, WorkerBrowserCommand::PrepareRecipe { id: key.package_id, digest: key.archive_sha256, model, replace_archive: replaces.map(|old| old.archive_sha256) });
         if self.hub.pending != Some(Pending::RecipePrepare) {
             if let Some(recipe) = &mut self.hub.recipe { recipe.fail(self.hub.error.take().unwrap_or_else(|| "Could not start installation".into())); }
         }
@@ -972,7 +1002,7 @@ impl State {
         let Some(recipe) = self
             .hub
             .recipe_for(&key)
-            .filter(|r| r.stage == RecipeStage::Review)
+            .filter(|r| r.stage == RecipeStage::Review && r.replaces.is_none())
         else {
             return;
         };
@@ -1097,7 +1127,7 @@ impl State {
                 match recipe.stage {
                     RecipeStage::Complete => { self.hub_cancel_confirmation(); return; }
                     RecipeStage::Failed | RecipeStage::Cancelled => {
-                        self.hub_start_recipe_with_model(key, recipe.requested_model.clone());
+                        self.hub_prepare_recipe(key, recipe.requested_model.clone(), recipe.replaces.clone());
                         return;
                     }
                     RecipeStage::Review => {}

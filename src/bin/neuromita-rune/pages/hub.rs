@@ -223,17 +223,24 @@ fn card_view(s: &State, card: &Card) -> El {
                 let k = key.clone();
                 controls = controls.child(info_button(s, &format!("hub-open-{id}"), k));
             }
+        } else if let Some(target) = s.hub.update_for(key) {
+            let old = key.clone();
+            let model = package.and_then(|p| p.preferred_model.clone());
+            if let Some(recipe) = s.hub.recipe_for(target).filter(|r| r.stage != RecipeStage::Complete) {
+                let target = recipe.key.clone();
+                controls = controls.child(button(&format!("hub-update-{id}"), recipe_caption(s, recipe.stage))
+                    .w(176.0).h(36.0).on_press(move |s: &mut State| s.hub_show_recipe(target.clone())));
+            } else {
+                controls = controls.child(primary(&format!("hub-update-{id}"), s.t(tr::hub_recipe_update()))
+                    .w(176.0).h(36.0).disabled(s.hub.locked())
+                    .on_press(move |s: &mut State| s.hub_update_worker(old.clone(), model.clone())));
+            }
+            controls = controls.child(info_button(s, &format!("hub-open-{id}"), key.clone()));
         } else if installed {
             let k = key.clone();
-            let update = s.hub.cards.iter().find(|other| other.id == card.id && other.update_available).and_then(|other| other.key.clone());
-            let mut status = row().w(176.0).h(36.0).center().gap(6.0)
+            let status = row().w(176.0).h(36.0).center().gap(6.0)
                 .child(el().size(22.0,22.0).radius(11.0).fill(c("#203A30")).center().child(s.assets.icon("check", 12.0, SUCCESS)))
                 .child(label(s.t(tr::hub_installed()), 12.0, 550.0, MUTED).truncate());
-            if let Some(target) = update {
-                status = status.child(action(&format!("hub-update-{id}"), &s.t(tr::hub_recipe_new_release())).size(30.0,30.0).px(0.0)
-                    .border(1.0, c(ACCENT_BORDER)).child(s.assets.icon("refresh", 14.0, ICON))
-                    .on_press(move |s: &mut State| s.hub_show_recipe(target.clone())));
-            }
             controls = controls.child(status);
             controls = controls.child(action(&format!("hub-open-{id}"), &s.t(tr::hub_open()))
                 .size(36.0, 36.0).px(0.0).disabled(s.hub.locked())
@@ -390,16 +397,6 @@ fn catalog(s: &State) -> El {
                         )
                         .child(label(s.t(tr::hub_installed_only()), 12.0, 500.0, TEXT))
                         .on_press(|s: &mut State| s.hub.installed_only = !s.hub.installed_only),
-                )
-                .child(
-                    action("hub-refresh", &s.t(tr::refresh()))
-                        .size(38.0, 38.0)
-                        .px(0.0)
-                        .disabled(s.hub.locked())
-                        .child(s.assets.icon("refresh", 17.0, ICON))
-                        .on_press(|s: &mut State| {
-                            s.hub_submit(Pending::Refresh, Command::RefreshNativeModels)
-                        }),
                 ),
         )
         .child(
@@ -452,7 +449,7 @@ fn recipe_review(s: &State, recipe: &RecipeSession, layer: &mut Vec<El>) -> El {
     if recipe.model_menu {
         let list = col().w_full().gap(2.0).children(package.models.iter().map(|model| {
             let checked = selection.model_ids.contains(&model.id);
-            let enabled = !model.artifacts.iter().any(|(_, required)| *required);
+            let enabled = !model.artifacts.iter().any(|(_, required)| *required) && !s.hub.required_update_model(&model.id);
             let id = model.id.clone();
             row().key(format!("hub-recipe-models-option-{id}")).role("checkbox").label(&model.title).checked(checked).focusable(enabled).disabled(!enabled)
                 .w_full().h(34.0).gap(8.0).px(8.0).items_center().radius(6.0)
@@ -469,7 +466,9 @@ fn recipe_review(s: &State, recipe: &RecipeSession, layer: &mut Vec<El>) -> El {
     }
     let mut result = col().w_full().gap(12.0)
         .child(col().gap(5.0).child(label(s.t(tr::hub_models()),12.0,550.0,MUTED)).child(trigger));
-    if matches!(selection.package_id.as_str(), "silero-tts" | "f5-tts" | "fish-speech-1.5" | "omnivoice") {
+    if selection.replace_archive.is_some() {
+        result = result.child(body(s.t(tr::hub_update_stops_worker())).wrap());
+    } else if matches!(selection.package_id.as_str(), "silero-tts" | "f5-tts" | "fish-speech-1.5" | "omnivoice") {
         let title = s.t(if selection.package_id == "silero-tts" { tr::hub_recipe_rvc() } else { tr::hub_recipe_rvc_optional() });
         result = result.child(row().key("hub-recipe-rvc").role("checkbox").label(&title).checked(selection.include_rvc).focusable(!busy).disabled(busy).items_center().gap(8.0).h(30.0).radius(6.0).hover_fill(c(SETTINGS_BUTTON_HOVER))
             .child(recipe_check(selection.include_rvc)).child(label(title,13.0,500.0,TEXT).wrap()).on_press(|s: &mut State| s.hub_toggle_recipe_rvc()));
@@ -776,6 +775,8 @@ pub fn view(s: &State) -> El {
                         MUTED,
                     )
                 })
+                .child(button("hub-refresh", s.t(tr::hub_check_updates())).h(38.0)
+                    .disabled(s.hub.locked()).on_press(State::hub_check_updates))
         ))
         .children(s.hub.selected.is_none().then(divider));
     let mut layer = Vec::new();

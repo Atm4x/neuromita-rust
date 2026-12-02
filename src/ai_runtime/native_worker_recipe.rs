@@ -6,7 +6,13 @@ use serde::Serialize;
 use super::{
     native_worker_package::{WorkerBackendDependency, WorkerPackage},
 };
-use crate::settings::WorkerExecutionPreference;
+use crate::settings::{InstalledWorkerReference, WorkerExecutionPreference};
+
+pub(crate) struct WorkerReceiptReplacement {
+    pub service: super::AiService,
+    pub previous: InstalledWorkerReference,
+    pub next: InstalledWorkerReference,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WorkerRecipeSelection {
@@ -14,6 +20,8 @@ pub struct WorkerRecipeSelection {
     pub archive_sha256: String,
     pub model_ids: Vec<String>,
     pub include_rvc: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replace_archive: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
