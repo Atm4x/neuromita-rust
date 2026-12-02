@@ -137,6 +137,26 @@ impl PythonSettingsMigration {
                 "SHOW_SYSTEM_MESSAGES" => {
                     proposed.settings.interface.chat_presentation.show_system_messages = python_bool(key, value)?;
                 }
+                "SCREEN_CAPTURE_INTERVAL" | "CAMERA_CAPTURE_INTERVAL" => {
+                    let seconds=value.as_f64().or_else(||value.as_str()?.trim().parse::<f64>().ok())
+                        .filter(|seconds|seconds.is_finite()&&(0.1..=60.0).contains(seconds))
+                        .ok_or_else(||invalid_python(key,"expected interval from 0.1 to 60 seconds"))?;
+                    let milliseconds=(seconds*1000.0).round() as u32;
+                    if key=="SCREEN_CAPTURE_INTERVAL" {proposed.settings.capture.interval_ms=milliseconds;}
+                    else {proposed.settings.capture.camera.interval_ms=milliseconds;}
+                }
+                "SCREEN_CAPTURE_QUALITY" | "CAMERA_CAPTURE_QUALITY" => {
+                    let quality=python_u64(value,key,"expected JPEG quality from 1 to 100")?;
+                    let quality=u8::try_from(quality).ok().filter(|v|(1..=100).contains(v)).ok_or_else(||invalid_python(key,"expected JPEG quality from 1 to 100"))?;
+                    if key=="SCREEN_CAPTURE_QUALITY" {proposed.settings.capture.jpeg_quality=quality;}
+                    else {proposed.settings.capture.camera.jpeg_quality=quality;}
+                }
+                "SCREEN_CAPTURE_WIDTH" | "SCREEN_CAPTURE_HEIGHT" | "CAMERA_CAPTURE_WIDTH" | "CAMERA_CAPTURE_HEIGHT" => {
+                    let dimension=python_u64(value,key,"expected dimensions from 2 to 4096")?;
+                    let dimension=u16::try_from(dimension).ok().filter(|v|(2..=4096).contains(v)).ok_or_else(||invalid_python(key,"expected dimensions from 2 to 4096"))?;
+                    let size=if key.starts_with("SCREEN_"){&mut proposed.settings.capture.screen_size}else{&mut proposed.settings.capture.camera.size};
+                    if key.ends_with("_WIDTH"){size.width=dimension;}else{size.height=dimension;}
+                }
                 "VOICEOVER_LOCAL_VOLUME" => {
                     let volume = python_u64(value, key, "expected integer in range 0..=100")?;
                     let volume = u8::try_from(volume)

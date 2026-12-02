@@ -124,6 +124,7 @@ pub enum Command {
     CancelPresetCheck,
     SaveMcp(neuromita::settings::McpSettings),
     SaveStandard(u64, neuromita::presentation::StandardSettingsEdit),
+    InspectAssets(uuid::Uuid),
     CheckNativeUpdate,
     DownloadNativeUpdate,
     Dataset(super::dataset::Action, super::dataset::Query),
@@ -574,6 +575,7 @@ impl From<neuromita::games::GameReceipt> for SeaBattleView {
 pub enum Update {
     #[cfg(feature = "rune-ui")]
     CharacterInspector(uuid::Uuid, CharacterId, Result<InspectorOutcome, String>),
+    AssetInventory(uuid::Uuid, Result<neuromita::presentation::AssetInventorySummary, String>),
     NativeUpdateChecked(Result<neuromita::updater::check::NativeUpdateResult, String>),
     NativeUpdateDownloaded(Result<neuromita::updater::check::NativeDownloadResult, String>),
     Dataset(Result<Box<super::dataset::DatasetView>, String>),
@@ -943,6 +945,7 @@ async fn observe(
     let mut preset_checks = tokio::task::JoinSet::new();
     let mut update_tasks = tokio::task::JoinSet::<Update>::new();
     let mut dataset_tasks = tokio::task::JoinSet::<Update>::new();
+    let mut asset_tasks = tokio::task::JoinSet::<Update>::new();
     publish(Update::VideoCapture(media.view()));
     let mut connections = administration.connections.observe();
     let mut memories = MemoryWatch::start(administration, CharacterId::Crazy)?;
@@ -1149,6 +1152,10 @@ async fn observe(
                 if let Some(Ok(update)) = result { publish(update); }
                 refresh_views = false;
             }
+            result = asset_tasks.join_next(), if !asset_tasks.is_empty() => {
+                if let Some(Ok(update)) = result { publish(update); }
+                refresh_views = false;
+            },
             result = dataset_tasks.join_next(), if !dataset_tasks.is_empty() => {
                 if let Some(Ok(update)) = result { publish(update); }
                 refresh_views = false;
@@ -1182,6 +1189,16 @@ async fn observe(
                             Update::NativeUpdateDownloaded(result)
                         });
                     }
+                    refresh_views = false;
+                },
+                Some(Command::InspectAssets(ticket)) => {
+                    if asset_tasks.is_empty() {
+                        let owner = presenter.clone();
+                        asset_tasks.spawn(async move {
+                            let result = tokio::task::spawn_blocking(move || owner.inspect_assets()).await.map_err(|error|error.to_string()).and_then(|result|result);
+                            Update::AssetInventory(ticket,result)
+                        });
+                    } else { publish(Update::AssetInventory(ticket,Err("Asset inventory already in progress".into()))); }
                     refresh_views = false;
                 },
                 Some(Command::Dataset(action,query)) => {

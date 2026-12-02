@@ -46,12 +46,57 @@ pub struct VoiceSettings {
     pub voice: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaptureSize {
+    pub width: u16,
+    pub height: u16,
+}
+impl Default for CaptureSize {
+    fn default() -> Self { Self { width: 1280, height: 1280 } }
+}
+impl CaptureSize {
+    fn valid(self) -> bool {
+        [self.width, self.height].into_iter().all(|n| (2..=4096).contains(&n))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CameraCaptureSettings {
+    pub device_id: Option<String>,
+    pub interval_ms: u32,
+    pub jpeg_quality: u8,
+    pub size: CaptureSize,
+}
+impl Default for CameraCaptureSettings {
+    fn default() -> Self {
+        Self { device_id: None, interval_ms: 1000, jpeg_quality: 80, size: CaptureSize { width: 640, height: 480 } }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CaptureSettings {
     pub enabled: bool,
     pub interval_ms: u32,
     pub jpeg_quality: u8,
+    #[serde(default)]
+    pub screen_size: CaptureSize,
+    #[serde(default)]
+    pub camera: CameraCaptureSettings,
+}
+impl CaptureSettings {
+    pub fn validate(&self) -> Result<(), SettingsError> {
+        if !(100..=60_000).contains(&self.interval_ms) || !(100..=60_000).contains(&self.camera.interval_ms)
+            || !(1..=100).contains(&self.jpeg_quality) || !(1..=100).contains(&self.camera.jpeg_quality)
+            || !self.screen_size.valid() || !self.camera.size.valid()
+            || self.camera.device_id.as_ref().is_some_and(|id| id.trim().is_empty() || id.len() > 4096 || id.chars().any(char::is_control))
+        {
+            return Err(SettingsError::Validation("invalid capture interval, JPEG quality, dimensions or camera device".into()));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -534,6 +579,8 @@ impl AppSettings {
                 enabled: false,
                 interval_ms: 1000,
                 jpeg_quality: 80,
+                screen_size: CaptureSize::default(),
+                camera: CameraCaptureSettings::default(),
             },
             interface: InterfaceSettings {
                 language: Language::Russian,
@@ -596,11 +643,7 @@ impl AppSettings {
                 "voice identifier must not be empty".into(),
             ));
         }
-        if self.capture.interval_ms == 0 || !(1..=100).contains(&self.capture.jpeg_quality) {
-            return Err(SettingsError::Validation(
-                "invalid capture interval or JPEG quality".into(),
-            ));
-        }
+        self.capture.validate()?;
         self.interface.chat_presentation.validate()?;
         if !(6..=96).contains(&self.interface.font_size) {
             return Err(SettingsError::Validation(
@@ -659,6 +702,26 @@ pub struct SectionSnapshot<T> {
 #[cfg(test)]
 mod structured_display_tests {
     use super::*;
+
+    #[test]
+    fn capture_profiles_are_validated_and_old_settings_get_source_defaults() {
+        let initial=AppSettings::initial_profile();
+        let mut serialized=serde_json::to_value(&initial).unwrap();
+        let capture=serialized["capture"].as_object_mut().unwrap();
+        capture.remove("screen_size"); capture.remove("camera");
+        let mut restored:AppSettings=serde_json::from_value(serialized).unwrap();
+        assert_eq!(restored.capture,initial.capture);
+        restored.capture.camera.device_id=Some("@device_pnp_second".into());
+        restored.capture.camera.interval_ms=5500;
+        restored.capture.camera.size=CaptureSize{width:320,height:240};
+        restored.capture.validate().unwrap();
+        assert_eq!(serde_json::from_value::<AppSettings>(serde_json::to_value(&restored).unwrap()).unwrap(),restored);
+        for invalid in [0,1,4097] {
+            let mut value=restored.capture.clone();value.camera.size.width=invalid;assert!(value.validate().is_err());
+        }
+        let mut value=restored.capture.clone();value.camera.device_id=Some("bad\nvalue".into());assert!(value.validate().is_err());
+        let mut value=restored.capture.clone();value.interval_ms=60_001;assert!(value.validate().is_err());
+    }
 
     #[test]
     fn historical_onboarding_without_guide_level_defaults_to_basic() {

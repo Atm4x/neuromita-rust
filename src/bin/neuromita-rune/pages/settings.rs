@@ -889,7 +889,7 @@ pub fn view(s: &State) -> El {
         (Tab::Section(SettingsArea::Characters), Some(_)) => super::characters::view(s, &mut layer),
         (Tab::Section(SettingsArea::Games), Some(v)) => super::standard::game(s,v),
         (Tab::Section(SettingsArea::Models), Some(v)) => super::standard::models(s,v),
-        (Tab::Section(SettingsArea::Images), Some(_)) => super::standard::images(s),
+        (Tab::Section(SettingsArea::Images), Some(v)) => super::standard::images(s,v,&mut layer),
         (Tab::Section(SettingsArea::Updates), Some(_)) => super::standard::updates(s),
         (Tab::Section(SettingsArea::Datasets), Some(_)) => {super::standard::dataset::overlay(s,&mut layer);super::standard::data(s)},
     };

@@ -324,20 +324,18 @@ fn capture_panel(s: &State) -> El {
             .on_press(|s: &mut State| s.capture_action(Action::ListCameras)),
         );
     if view.preview_id.is_none() { panel = panel.child(row().w_full().scroll_x().child(sources)); }
-    if view.preview_id.is_none() && !view.cameras.is_empty() {
-        let inventory = view.camera_inventory;
-        let cameras =
-            row()
-                .gap(6.0)
-                .children(view.cameras.iter().enumerate().map(|(index, camera)| {
-                    button(&format!("sandbox-camera-{index}"), camera.clone())
-                        .h(32.0)
-                        .disabled(!ready)
-                        .on_press(move |s: &mut State| {
-                            s.capture_action(Action::Camera(inventory, index, s.sandbox_ui.count))
-                        })
-                }));
-        panel = panel.child(row().w_full().scroll_x().child(cameras));
+    if view.preview_id.is_none() {
+        let selected=s.settings.as_ref().and_then(|v|v.values.capture.camera.device_id.as_deref());
+        let index=selected.and_then(|id|view.camera_index(id));
+        let mut cameras=row().gap(6.0).items_center();
+        if let Some(index)=index {
+            let inventory=view.camera_inventory;
+            cameras=cameras.child(button(&format!("sandbox-camera-{index}"),view.cameras[index].clone()).h(32.0).disabled(!ready).on_press(move|s:&mut State|s.capture_action(Action::Camera(inventory,index,s.sandbox_ui.count))));
+        }else{
+            cameras=cameras.child(label(local(s,if selected.is_some(){"Выбранная камера недоступна"}else{"Выберите камеру в настройках"},if selected.is_some(){"Selected camera unavailable"}else{"Select a camera in settings"}),12.0,400.0,MUTED));
+        }
+        cameras=cameras.child(button("sandbox-capture-settings",local(s,"Настройки","Settings")).h(32.0).on_press(|s:&mut State|{s.select_settings_tab(super::super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Images));s.navigate(Page::Settings);}));
+        panel=panel.child(row().w_full().scroll_x().child(cameras));
     }
     if ui.capture_busy() {
         panel = panel.child(

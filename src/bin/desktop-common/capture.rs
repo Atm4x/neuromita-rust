@@ -26,12 +26,19 @@ pub enum Action {
 pub struct View {
     pub available: bool,
     pub cameras: Vec<String>,
+    pub camera_ids: Vec<String>,
     pub camera_inventory: Uuid,
     pub busy: bool,
     pub frames: Arc<[CapturedJpeg]>,
     pub preview_id: Option<Uuid>,
     pub preview_origin: Option<ChatOrigin>,
     pub status: String,
+}
+
+impl View {
+    pub fn camera_index(&self, id: &str) -> Option<usize> {
+        self.camera_ids.iter().position(|candidate| candidate == id).filter(|&i| i < self.cameras.len())
+    }
 }
 
 enum ResultKind {
@@ -113,6 +120,7 @@ impl State {
                 .iter()
                 .map(|camera| camera.name.clone())
                 .collect(),
+            camera_ids: self.cameras.iter().map(|camera| camera.id().to_owned()).collect(),
             camera_inventory: self.camera_inventory,
             busy: self.job.is_some(),
             frames: self

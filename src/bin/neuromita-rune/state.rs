@@ -155,6 +155,7 @@ pub enum UiUpdate {
     Mcp(neuromita::mcp::McpStatus),
     Chess(Result<Option<Box<neuromita::games::chess::ChessProjection>>,String>),
     SeaBattle(neuromita::character::CharacterId, bool, Result<(crate::desktop_common::runtime::SeaBattleView, Option<String>),String>),
+    AssetInventory(uuid::Uuid,Result<neuromita::presentation::AssetInventorySummary,String>),
     NativeUpdateChecked(Result<neuromita::updater::check::NativeUpdateResult,String>),
     NativeUpdateDownloaded(Result<neuromita::updater::check::NativeDownloadResult,String>),
     Dataset(Result<Box<crate::desktop_common::dataset::DatasetView>,String>),
@@ -220,6 +221,7 @@ impl UiUpdate {
             Update::CharacterDebug { character,fields,error } => Self::CharacterDebug(character,fields,error),
             Update::CharacterMemory(ticket,character,result) => Self::CharacterMemory(ticket,character,result),
             Update::CharacterInspector(ticket,character,result) => Self::CharacterInspector(ticket,character,result),
+            Update::AssetInventory(ticket,result) => Self::AssetInventory(ticket,result),
             Update::MemoryRecallResult(ticket,result) => Self::MemoryRecall(ticket,result),
             Update::GraphCapability(available) => Self::GraphCapability(available),
             Update::CharacterHistoryAction(ticket,character,result) => Self::CharacterHistoryAction(ticket,character,result),
@@ -472,6 +474,7 @@ impl State {
     fn close_settings_popups(&mut self) {
         self.standard_ui.dataset_clear=false;
         self.standard_ui.dataset_browser=None;
+        self.standard_ui.camera_combo.close();
         self.engine_ui.close_confirmation();
         self.api_cancel_check();
         self.asr_ui.close_popups();
@@ -703,6 +706,7 @@ impl State {
             UiUpdate::CharacterDebug(character,fields,error)=>return self.characters_ui.debug_result(character,fields,error),
             UiUpdate::CharacterMemory(ticket,character,result)=>return self.character_memory_result(ticket,character,result),
             UiUpdate::CharacterInspector(ticket,character,result)=>return self.inspector_result(ticket,character,result),
+            UiUpdate::AssetInventory(ticket,result)=>return self.asset_inventory_result(ticket,result),
             UiUpdate::MemoryRecall(ticket,result)=>return self.character_memory_recall_result(ticket,result),
             UiUpdate::GraphCapability(available)=>self.characters_ui.graph_reindex=available,
             UiUpdate::CharacterHistoryAction(ticket,character,result)=>return self.character_history_action_result(ticket,character,result),
@@ -1392,6 +1396,121 @@ mod api_acceptance {
             rt.frame(0.016);
         }
         rt.update_if(|_,_|true);rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+    }
+
+    #[test]
+    fn image_inventory_counts_unique_retained_assets_and_preserves_candidates() {
+        use neuromita::{api::ChatApi,timeline::{conversation::{ConversationAudience,ConversationMessage,ConversationSpeaker},domain::TimelineMessagePart,storage::assets::TimelineAssetStore},settings::SettingsArea};
+        let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
+        let profile=Profile(std::env::temp_dir().join(format!("rune-asset-inventory-{}",uuid::Uuid::new_v4())));
+        std::fs::create_dir_all(&profile.0).unwrap();
+        let (mut rt,rx)=open(&profile);
+        wait_for(&mut rt,&rx,|s|s.selection.is_some()&&s.settings.is_some());
+        let character=rt.state.origin().unwrap().character;
+        let assets=TimelineAssetStore::new(profile.0.join("TimelineAssets"),8*1024*1024).unwrap();
+        let image=assets.import("image/png",include_bytes!("../../../assets/avatars/crazy.png").as_slice()).unwrap();
+        let other=assets.import("image/png",include_bytes!("../../../assets/avatars/kind.png").as_slice()).unwrap();
+        let text=assets.import("text/plain",b"unreferenced data".as_slice()).unwrap();
+        let parts=vec![TimelineMessagePart::Image{asset:image.clone()},TimelineMessagePart::Image{asset:image.clone()}];
+        let mut message=ConversationMessage::new("inventory-fixture",ConversationSpeaker::Player,serde_json::to_value(parts).unwrap(),[character]);
+        message.audience=ConversationAudience::player_to(character);
+        ChatApi::publish_conversation_message(message).unwrap();
+        rt.update_if(|s,_|{s.select_settings_tab(super::super::settings_state::Tab::Section(SettingsArea::Images));s.settings_ui.expanded.insert("images-cleanup",true);true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        rt.update_if(|_,tx|{tx.scroll_into_view("images-asset-inventory");true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        tap(&mut rt,"images-asset-inventory");let ticket=rt.state.standard_ui.asset_ticket.unwrap();
+        wait_for(&mut rt,&rx,|s|s.standard_ui.asset_inventory.is_some());
+        let summary=rt.state.standard_ui.asset_inventory.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!((summary.image_count,summary.image_bytes,summary.retained_count),(1,u128::from(image.size),1));
+        assert_eq!((summary.candidate_count,summary.candidate_bytes),(2,u128::from(other.size)+u128::from(text.size)));
+        for asset in [&image,&other,&text]{assets.verify(asset).unwrap();}
+        assert!(!rt.state.apply(UiUpdate::AssetInventory(ticket,Err("stale".into()))));
+        let mut screenshots=Screenshots::new();screenshots.capture_at(&mut rt,"capture-asset-inventory",Some("images-asset-inventory"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires FFmpeg in PATH; synthetic DirectShow and screen inputs"]
+    fn capture_settings_select_stable_device_and_apply_independent_encoding() {
+        use std::os::unix::fs::PermissionsExt;
+        use neuromita::{settings::SettingsArea,video_capture::VideoCapture};
+        let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
+        let profile=Profile(std::env::temp_dir().join(format!("rune-capture-settings-{}",uuid::Uuid::new_v4())));
+        std::fs::create_dir(&profile.0).unwrap();
+        let executable=profile.0.join("capture-fixture.sh");
+        std::fs::write(&executable,r#"#!/bin/sh
+[ "$1" = -hide_banner ] && [ "$2" = -nostdin ] || exit 91
+shift 2
+if [ "$1" = -f ] && [ "$2" = dshow ] && [ "$3" = -list_devices ]; then
+  if [ -f "$0.missing" ]; then
+    printf '[dshow @ 00] "USB Camera" (video)\n[dshow @ 00]   Alternative name "@device_pnp_first"\n' >&2
+  elif [ -f "$0.reversed" ]; then
+    printf '[dshow @ 00] "USB Camera" (video)\n[dshow @ 00]   Alternative name "@device_pnp_second"\n[dshow @ 00] "USB Camera" (video)\n[dshow @ 00]   Alternative name "@device_pnp_first"\n' >&2
+  else
+    printf '[dshow @ 00] "USB Camera" (video)\n[dshow @ 00]   Alternative name "@device_pnp_first"\n[dshow @ 00] "USB Camera" (video)\n[dshow @ 00]   Alternative name "@device_pnp_second"\n' >&2
+  fi
+  exit 1
+elif [ "$1" = -f ] && [ "$2" = dshow ] && [ "$3" = -i ] && [ "$4" = video=@device_pnp_second ]; then
+  shift 4
+  expected_quality=11
+elif [ "$1" = -f ] && [ "$2" = gdigrab ] && [ "$3" = -draw_mouse ] && [ "$4" = 0 ] && [ "$5" = -i ] && [ "$6" = desktop ]; then
+  shift 6
+  expected_quality=8
+else
+  exit 92
+fi
+# Verify the chosen source's encoding quality without requiring physical hardware.
+previous=
+for arg in "$@"; do
+  if [ "$previous" = -q:v ] && [ "$arg" != "$expected_quality" ]; then exit 93; fi
+  previous="$arg"
+done
+exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
+"#).unwrap();
+        std::fs::set_permissions(&executable,std::fs::Permissions::from_mode(0o700)).unwrap();
+        let capture=VideoCapture::from_binary(executable.clone()).unwrap();
+        let (mut rt,rx)=open_with_capture(&profile,Some(capture.clone()));
+        wait_for(&mut rt,&rx,|s|s.selection.is_some()&&s.settings.is_some()&&s.conversation.is_some()&&s.sandbox_ui.capture.as_ref().is_some_and(|v|v.available));
+        rt.update_if(|s,_|{s.select_settings_tab(super::super::settings_state::Tab::Section(SettingsArea::Images));true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        fn click(rt:&mut Runtime<State>,key:&str){let target=key.to_owned();rt.update_if(move|_,tx|{tx.scroll_into_view(&target);true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);tap(rt,key);}
+        assert!(rt.state.sandbox_live()&&rt.state.sandbox_ui.media_idle());
+        click(&mut rt,"images-refresh-cameras");
+        assert!(rt.state.sandbox_ui.capture_busy(), "refresh click did not dispatch: {:?}, {:?}",rt.presented("images-refresh-cameras"),rt.state.error);
+        wait_for(&mut rt,&rx,|s|{if !s.sandbox_ui.capture_busy(){let v=s.sandbox_ui.capture.as_ref().unwrap();assert_eq!(v.camera_ids.len(),2,"camera enumeration: {}",v.status);true}else{false}});
+        let mut screenshots=Screenshots::new();
+        click(&mut rt,"capture-camera-value");
+        screenshots.capture_at(&mut rt,"capture-camera-list",Some("capture-camera-value"));
+        tap(&mut rt,"capture-camera-option-1");
+        wait_for(&mut rt,&rx,|s|!s.settings_locked()&&s.settings.as_ref().is_some_and(|v|v.values.capture.camera.device_id.as_deref()==Some("@device_pnp_second")&&v.persisted_revision==Some(v.revision)));
+        use super::super::standard_state::Number;
+        for (f,n) in [(Number::ScreenWidth,"48"),(Number::ScreenHeight,"36"),(Number::CameraWidth,"32"),(Number::CameraHeight,"24"),(Number::CameraQuality,"70"),(Number::CameraInterval,"0.100")] {
+            rt.update_if(|s,_|{s.standard_ui.numbers.get_mut(&f).unwrap().replace_text(n);s.standard_number(f,0);true});
+            wait_for(&mut rt,&rx,|s|!s.settings_locked()&&s.settings.as_ref().is_some_and(|v|v.persisted_revision==Some(v.revision)));
+            assert!(rt.state.error.is_none(),"capture settings: {:?}",rt.state.error);
+        }
+        screenshots.capture_at(&mut rt,"capture-screen-settings",Some("capture-quality-up"));
+        screenshots.capture_at(&mut rt,"capture-camera-settings",Some("capture-camera-value"));
+        rt.update_if(|s,_|{s.navigate(Page::Sandbox);true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        tap(&mut rt,"sandbox-toggle-capture");
+        assert!(rt.find("sandbox-camera-1").is_some());assert!(rt.find("sandbox-camera-0").is_none());
+        tap(&mut rt,"sandbox-camera-1");
+        wait_for(&mut rt,&rx,|s|s.sandbox_ui.has_preview()&&s.sandbox_ui.decoded());
+        assert_eq!(rt.state.sandbox_ui.images[0].intrinsic_size(),Some([32.0,24.0]));
+        tap(&mut rt,"sandbox-capture-discard");wait_for(&mut rt,&rx,|s|s.sandbox_ui.media_idle());
+        tap(&mut rt,"sandbox-screen-grab");wait_for(&mut rt,&rx,|s|s.sandbox_ui.has_preview()&&s.sandbox_ui.decoded());
+        assert_eq!(rt.state.sandbox_ui.images[0].intrinsic_size(),Some([48.0,36.0]));
+        tap(&mut rt,"sandbox-capture-discard");wait_for(&mut rt,&rx,|s|s.sandbox_ui.media_idle());
+        std::fs::write(executable.with_extension("sh.reversed"),b"").unwrap();
+        tap(&mut rt,"sandbox-list-cameras");wait_for(&mut rt,&rx,|s|!s.sandbox_ui.capture_busy()&&s.sandbox_ui.capture.as_ref().is_some_and(|v|v.camera_index("@device_pnp_second")==Some(0)));
+        assert!(rt.find("sandbox-camera-0").is_some());assert!(rt.find("sandbox-camera-1").is_none());
+        std::fs::write(executable.with_extension("sh.missing"),b"").unwrap();
+        tap(&mut rt,"sandbox-list-cameras");wait_for(&mut rt,&rx,|s|!s.sandbox_ui.capture_busy()&&s.sandbox_ui.capture.as_ref().is_some_and(|v|v.camera_ids.len()==1));
+        assert!(rt.find("sandbox-camera-0").is_none());assert!(rt.state.settings.as_ref().unwrap().values.capture.camera.device_id.is_some());
+        drop(rt);drop(rx);
+        let (rt,rx)=open_with_capture(&profile,Some(capture));
+        let c=&rt.state.settings.as_ref().unwrap().values.capture;
+        assert_eq!(c.camera.device_id.as_deref(),Some("@device_pnp_second"));
+        assert_eq!((c.screen_size.width,c.screen_size.height,c.camera.size.width,c.camera.size.height,c.camera.jpeg_quality,c.camera.interval_ms),(48,36,32,24,70,100));
+        drop(rt);drop(rx);
     }
 
     #[cfg(unix)]

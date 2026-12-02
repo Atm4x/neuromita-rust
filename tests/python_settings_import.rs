@@ -52,7 +52,8 @@ fn preview_overlays_only_confirmed_python_fields_and_lists_omissions() {
         "SCREEN_CAPTURE_QUALITY": "25"
     }));
     let preview = PythonSettingsMigration.preview(&input, &current).unwrap();
-    assert_eq!(preview.imported_keys.len(), 5);
+    assert_eq!(preview.imported_keys.len(), 6);
+    assert_eq!(preview.transfer.stored().settings.capture.jpeg_quality,25);
     assert!(
         preview
             .skipped_keys
@@ -80,6 +81,22 @@ fn preview_overlays_only_confirmed_python_fields_and_lists_omissions() {
             .unwrap()
             .contains("not copied")
     );
+}
+
+#[test]
+fn imports_independent_screen_and_camera_encoding_but_not_legacy_device_index() {
+    let current=baseline();
+    let preview=PythonSettingsMigration.preview(&source(json!({"SCREEN_CAPTURE_INTERVAL":"1.25","CAMERA_CAPTURE_INTERVAL":5.5,"SCREEN_CAPTURE_QUALITY":"25","CAMERA_CAPTURE_QUALITY":70,"SCREEN_CAPTURE_WIDTH":1024,"SCREEN_CAPTURE_HEIGHT":768,"CAMERA_CAPTURE_WIDTH":640,"CAMERA_CAPTURE_HEIGHT":480,"CAMERA_DEVICE":1,"ENABLE_SCREEN_ANALYSIS":true})),&current).unwrap();
+    assert_eq!(preview.imported_keys.len(),8);
+    let capture=&preview.transfer.stored().settings.capture;
+    assert_eq!((capture.interval_ms,capture.jpeg_quality,capture.screen_size.width,capture.screen_size.height),(1250,25,1024,768));
+    assert_eq!((capture.camera.interval_ms,capture.camera.jpeg_quality,capture.camera.size.width,capture.camera.size.height),(5500,70,640,480));
+    assert!(capture.camera.device_id.is_none());
+    assert!(preview.skipped_keys.contains(&"CAMERA_DEVICE".to_owned()));
+    assert!(preview.skipped_keys.contains(&"ENABLE_SCREEN_ANALYSIS".to_owned()));
+    for input in [json!({"SCREEN_CAPTURE_INTERVAL":"NaN"}),json!({"CAMERA_CAPTURE_INTERVAL":0}),json!({"CAMERA_CAPTURE_WIDTH":4097}),json!({"SCREEN_CAPTURE_QUALITY":101})] {
+        assert!(PythonSettingsMigration.preview(&source(input),&current).is_err());
+    }
 }
 
 #[test]

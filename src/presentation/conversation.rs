@@ -126,6 +126,17 @@ impl RegeneratePreview {
     }
 }
 
+/// Unique, verified retained assets across every local branch; external archives are not scanned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AssetInventorySummary {
+    pub image_count: usize,
+    pub image_bytes: u128,
+    pub retained_count: usize,
+    pub retained_bytes: u128,
+    pub candidate_count: usize,
+    pub candidate_bytes: u128,
+}
+
 pub struct ConversationHistoryPage {
     pub character: CharacterId,
     pub at: ContextAnchor,
@@ -342,6 +353,25 @@ impl ConversationPresenter {
 
     pub fn can_capture_video(&self) -> bool {
         self.video_capture.is_some() && self.assets.is_some()
+    }
+
+    pub fn inspect_assets(&self) -> Result<AssetInventorySummary, String> {
+        #[cfg(feature = "sqlite-system")]
+        {
+            let repository = self.timeline.lock().map_err(|_| "Timeline mutex poisoned")?
+                .dispatch_repository().ok_or("Persistent Timeline repository unavailable")?;
+            let assets = self.assets.as_ref().ok_or("Timeline asset owner unavailable")?;
+            let inventory = crate::timeline::storage::archive::inventory_sqlite(&repository, assets, &[])
+                .map_err(|error| error.to_string())?;
+            let images = inventory.retained.iter().filter(|asset|asset.media_type.starts_with("image/"));
+            Ok(AssetInventorySummary {
+                image_count: images.clone().count(), image_bytes: images.map(|asset|u128::from(asset.size)).sum(),
+                retained_count: inventory.retained.len(), retained_bytes: inventory.retained.iter().map(|asset|u128::from(asset.size)).sum(),
+                candidate_count: inventory.orphan_candidates.len(), candidate_bytes: inventory.orphan_candidates.iter().map(|asset|u128::from(asset.size)).sum(),
+            })
+        }
+        #[cfg(not(feature = "sqlite-system"))]
+        Err("Persistent Timeline repository unavailable".into())
     }
 
     pub async fn list_cameras(
