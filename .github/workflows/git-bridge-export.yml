@@ -47,3 +47,5 @@ jobs:
 # Re-export Data and Sandbox checkpoint for Vision migration (2026-12-02 UTC).
 
 # Export install/navigation fixes for integration into Rune cutover.
+
+# Re-export Rune install/navigation HEAD 17781f44 for local Git Bridge checkout (2026-12-02).
