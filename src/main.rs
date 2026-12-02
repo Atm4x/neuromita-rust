@@ -19,6 +19,8 @@ mod recovery_snapshot_cli;
 mod settings_cli;
 mod terminal;
 #[cfg(feature = "sqlite-system")]
+mod timeline_assets_cli;
+#[cfg(feature = "sqlite-system")]
 mod timeline_backup_cli;
 #[cfg(feature = "sqlite-system")]
 mod timeline_index_cli;
@@ -211,6 +213,15 @@ async fn run_main() -> ExitCode {
         };
         #[cfg(not(feature = "sqlite-system"))]
         return fail("recovery-inventory requires the sqlite-system feature");
+    }
+    if command.as_deref() == Some(std::ffi::OsStr::new("timeline-assets")) {
+        #[cfg(feature = "sqlite-system")]
+        return match timeline_assets_cli::run(arguments.collect()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => fail(error),
+        };
+        #[cfg(not(feature = "sqlite-system"))]
+        return fail("timeline-assets requires the sqlite-system feature");
     }
     if command.as_deref() == Some(std::ffi::OsStr::new("timeline-backup")) {
         #[cfg(feature = "sqlite-system")]

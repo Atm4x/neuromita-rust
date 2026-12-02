@@ -67,7 +67,7 @@ fn io_error(error: io::Error) -> TimelineError {
     storage(error.to_string())
 }
 
-fn verify_sqlite_integrity(connection: &Connection) -> Result<(), TimelineError> {
+pub(super) fn verify_sqlite_integrity(connection: &Connection) -> Result<(), TimelineError> {
     if connection.query("PRAGMA integrity_check(1)", &[])? != [vec!["ok".to_owned()]] {
         return Err(storage("SQLite integrity check failed"));
     }

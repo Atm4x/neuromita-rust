@@ -96,6 +96,7 @@ fn asset_inventory(s:&State)->El {
         };
     }
     body.child(note(s,"Внешние архивы не учтены. Результат не разрешает удаление; тип объектов без ссылок не подтверждён.","External archives are not included. Results do not authorize deletion; the type of unreferenced objects is unverified."))
+        .child(note(s,"Очистка доступна только при остановленном Core: timeline-assets inspect / apply. Укажите все сохраняемые архивы и резервные копии, проверьте план и подтвердите его отпечаток. Автоматического удаления нет.","Cleanup is offline only: timeline-assets inspect / apply. Supply every retained archive and backup, review the plan and confirm its fingerprint. No automatic deletion."))
 }
 pub fn images(s:&State,v:&AppSettings,layer:&mut Vec<El>)->El{
     let cap=s.sandbox_ui.capture.as_ref();let available=cap.is_some_and(|v|v.available);let ready=s.sandbox_live()&&available&&s.sandbox_ui.media_idle()&&s.sandbox_ui.file.is_none();

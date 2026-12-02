@@ -268,6 +268,30 @@ impl SqliteTimelineRepository {
         self.read_snapshot(load)
     }
 
+    /// Hold a writer reservation throughout offline asset maintenance. No schema
+    /// creation or migration is permitted and the transaction is always rolled back.
+    pub(crate) fn with_asset_maintenance_snapshot<T>(
+        path: &Path,
+        operation: impl FnOnce(&TimelineStore, u64) -> Result<T, super::archive::SessionArchiveError>,
+    ) -> Result<T, super::archive::SessionArchiveError> {
+        let connection = Connection::open_existing(path)?;
+        connection.exec("BEGIN IMMEDIATE")?;
+        let result = (|| {
+            let store = checked_asset_snapshot(&connection)?;
+            operation(&store, revision(&connection)?)
+        })();
+        connection.exec("ROLLBACK")?;
+        result
+    }
+
+    pub(crate) fn read_asset_maintenance_snapshot(path: &Path) -> Result<TimelineStore, TimelineError> {
+        let connection = Connection::open_read_only(path)?;
+        connection.exec("BEGIN")?;
+        let result = checked_asset_snapshot(&connection);
+        connection.exec("ROLLBACK")?;
+        result
+    }
+
     /// Publish every new branch in the same SQLite transaction; a failed
     /// validation or storage write leaves no partially restored session.
     pub(crate) fn archive_install_with_provenance(
@@ -629,6 +653,14 @@ fn branch_info(connection: &Connection, branch: BranchId) -> Result<BranchInfo, 
             Some(EventId(parse_uuid(&row[4])?))
         },
     })
+}
+
+fn checked_asset_snapshot(connection: &Connection) -> Result<TimelineStore, TimelineError> {
+    if connection.query("SELECT version FROM timeline_schema", &[])? != [vec!["2".to_owned()]] {
+        return Err(storage("unsupported timeline schema version"));
+    }
+    backup::verify_sqlite_integrity(connection)?;
+    load(connection)
 }
 
 fn load(connection: &Connection) -> Result<TimelineStore, TimelineError> {

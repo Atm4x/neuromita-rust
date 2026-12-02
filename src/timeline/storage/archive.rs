@@ -23,6 +23,11 @@ use crate::timeline::domain::{
 use super::SqliteTimelineRepository;
 use super::assets::{TimelineAssetError, TimelineAssetInventory, TimelineAssetStore};
 
+#[cfg(feature = "sqlite-system")]
+mod cleanup;
+#[cfg(feature = "sqlite-system")]
+pub use cleanup::{ImageCleanupPlan, ImageCleanupReceipt, PinnedTimelineBackup, inspect_profile_images, cleanup_profile_images};
+
 const FORMAT: &str = "neuromita.timeline.session";
 const VERSION: u32 = 1;
 const MAX_ARCHIVE_BYTES: usize = 96 * 1024 * 1024;
