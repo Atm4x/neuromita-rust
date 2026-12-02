@@ -1,5 +1,8 @@
 # Экран, веб-камера, внутриигровая камера Миты и обслуживание изображений
 
+> Historical PyQt reference, not a Rune implementation checklist. The current Rune product contract is the **Vision cutover: manual attachments and game observations** section in [RUNE_CUTOVER_HANDOFF.md](../../RUNE_CUTOVER_HANDOFF.md).
+
+
 **Назначение:** восстановить самостоятельные пользовательские возможности раздела «Экран и камера» без смешивания двух устройств ввода и Unity FrameRecorder. **Статус:** `ACTIVE` UI регистрация; каждое действие `CONDITIONAL` по настройкам, устройству, Unity и разрешению работы с изображениями. Источники: локальный snapshot `CodeNow.zip`; отсутствие runtime проверки отмечается явно.
 
 ## CAP-SCREEN-UI-001 — режимы получения изображения рабочего стола

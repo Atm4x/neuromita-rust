@@ -46,13 +46,12 @@ pub(super) fn steps(id: &str) -> &'static [Step] {
             step!(Characters, "Используйте поиск и просмотр соседних сущностей. Операции обслуживания графа выполняются отдельно через подтверждение; просмотр не удаляет воспоминания.", "Search and inspect neighboring entities. Graph maintenance uses separate confirmed operations; browsing does not delete memories."),
         ],
         "screencapture" => &[
-            step!(Images, "В настройках изображений задайте интервал захвата, качество JPEG и максимальный размер кадра. Для отправки изображений требуется модель с поддержкой изображений.", "In image settings, set capture interval, JPEG quality and maximum frame dimensions. Sending images requires an image-capable model."),
-            step!(Images, "При желании включите прикрепление свежего скриншота к каждому явно отправленному текстовому сообщению в Песочнице.", "Optionally attach a fresh screenshot to each explicitly submitted text message in Sandbox."),
-            step!(Sandbox, "В панели захвата можно сделать снимок, просмотреть кадры буфера или отдельно включить периодический анализ. Само накопление кадров не отправляет их модели.", "Use the capture panel to take a screenshot, preview buffered frames or explicitly enable periodic analysis. Buffering alone does not send frames to the model."),
+            step!(Sandbox, "Нажмите «Прикрепить», чтобы выбрать файл или сделать снимок экрана. Нужна модель с поддержкой изображений.", "Choose Attach to add a file or take a screenshot. An image-capable model is required."),
+            step!(Sandbox, "Проверьте снимок в черновике. Он отправится модели только после нажатия «Отправить».", "Review the image in your draft. It reaches the model only when you choose Send."),
         ],
         "camera" => &[
-            step!(Images, "В настройках камеры обновите список устройств и выберите нужную веб-камеру. Задайте её собственные интервал, качество и размеры кадров.", "Refresh the camera list and select your webcam. Configure its independent interval, quality and frame dimensions."),
-            step!(Sandbox, "Откройте панель захвата в Песочнице и проверьте кадр камеры перед отправкой. Буфер и периодический анализ включаются отдельно.", "Open the Sandbox capture panel and preview a webcam frame before sending it. Buffering and periodic analysis are enabled separately."),
+            step!(Images, "В настройках камеры обновите список устройств и выберите нужную веб-камеру.", "Refresh the camera list and select your webcam."),
+            step!(Sandbox, "В Песочнице нажмите «Прикрепить», выберите веб-камеру и проверьте кадр перед отправкой.", "Choose Attach in Sandbox, then take and review a webcam snapshot before sending."),
         ],
         "cameradependencies" => &[
             step!(Images, "Нативный захват экрана и веб-камеры использует FFmpeg. Если источник недоступен, проверьте наличие FFmpeg и доступ приложения к устройству. Устанавливать Python или OpenCV для этого не нужно.", "Native screen and webcam capture uses FFmpeg. If a source is unavailable, check FFmpeg and device access. Python and OpenCV are not required for this path."),

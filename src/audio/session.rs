@@ -69,6 +69,13 @@ pub trait SpeechTranscriber: Send + Sync {
 
 pub trait SpeechConversation: Send + Sync {
     fn partial(&self, _ticket: &SpeechTicket, _text: Option<&str>) {}
+    fn reply_streamed<'a>(
+        &'a self,
+        ticket: &'a SpeechTicket,
+        transcript: &'a Transcript,
+    ) -> SpeechFuture<'a, Option<AudioArtifact>> {
+        self.reply(ticket, transcript)
+    }
     fn reply<'a>(
         &'a self,
         ticket: &'a SpeechTicket,
@@ -357,6 +364,7 @@ impl SpeechInputHandler {
                 if let Ok(mut active) = worker_active_turn.lock() {
                     *active = Some(turn_stop.clone());
                 }
+                let streamed = matches!(&input, RecognitionInput::Streaming(_));
                 let transcript = match input {
                     RecognitionInput::Batch(segment) => {
                         let wav = segment.as_wav()?;
@@ -376,11 +384,13 @@ impl SpeechInputHandler {
                 if transcript.text.trim().is_empty() {
                     continue;
                 }
+                let reply = if streamed { self.conversation.reply_streamed(&ticket, &transcript) }
+                    else { self.conversation.reply(&ticket, &transcript) };
                 let audio = tokio::select! {
                     biased;
                     _ = turn_stop.cancelled() => continue,
                     _ = worker_stop.cancelled() => return Ok(()),
-                    result = self.conversation.reply(&ticket, &transcript) => result?,
+                    result = reply => result?,
                 };
                 if let Some(audio) = audio {
                     let playing_token = turn_stop.child_token();
@@ -654,6 +664,7 @@ mod tests {
         timeout(Duration::from_secs(3), task).await.unwrap().unwrap().unwrap();
         let final_event = final_events.try_recv().unwrap();
         assert_eq!(final_event.transcript.text, "hello world");
+        assert!(final_event.streamed);
         assert_eq!(final_event.selection_revision, 7);
         assert!(final_events.try_recv().is_err());
         assert!(partial.borrow().is_none());

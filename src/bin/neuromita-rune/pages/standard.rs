@@ -102,64 +102,22 @@ fn camera_selector(s:&State,v:&AppSettings,ready:bool,layer:&mut Vec<El>)->El {
             s.save_standard(Section::Capture(next));
         }).build(&sk::form_kit(),layer)
 }
-fn asset_inventory(s:&State)->El {
-    let pending=s.standard_ui.asset_ticket.is_some();
-    let mut body=col().gap(8.0)
-        .child(note(s,"Подсчёт уникальных объектов во всех локальных ветках Timeline, включая скрытые записи.","Count unique objects across all local Timeline branches, including hidden records."))
-        .child(button(s,"images-asset-inventory",local(s,"Подсчитать файлы и проверить ссылки","Count files and check references"),s.engine_live()&&!pending,|s|s.inspect_assets()));
-    if pending {body=body.child(sk::hint(local(s,"Проверка ссылок и файлов…","Checking references and files…")));}
-    if let Some(result)=&s.standard_ui.asset_inventory {
-        body=match result {
-            Ok(v)=>body.child(sk::value_row(local(s,"Сохранённые изображения","Retained images"),format!("{} · {} B",v.image_count,v.image_bytes)))
-                .child(sk::value_row(local(s,"Все объекты со ссылками","All referenced objects"),format!("{} · {} B",v.retained_count,v.retained_bytes)))
-                .child(sk::value_row(local(s,"Кандидаты без локальных ссылок","Candidates without local references"),format!("{} · {} B",v.candidate_count,v.candidate_bytes))),
-            Err(error)=>body.child(label(error,12.0,400.0,DANGER).wrap()),
-        };
-    }
-    body.child(note(s,"Внешние архивы не учтены. Результат не разрешает удаление; тип объектов без ссылок не подтверждён.","External archives are not included. Results do not authorize deletion; the type of unreferenced objects is unverified."))
-        .child(note(s,"Очистка доступна только при остановленном Core: timeline-assets inspect / apply. Укажите все сохраняемые архивы и резервные копии, проверьте план и подтвердите его отпечаток. Автоматического удаления нет.","Cleanup is offline only: timeline-assets inspect / apply. Supply every retained archive and backup, review the plan and confirm its fingerprint. No automatic deletion."))
-}
 pub fn images(s:&State,v:&AppSettings,layer:&mut Vec<El>)->El{
     let cap=s.sandbox_ui.capture.as_ref();let available=cap.is_some_and(|v|v.available);let ready=s.sandbox_live()&&available&&s.sandbox_ui.media_idle()&&s.sandbox_ui.file.is_none();
     let mut next = v.capture.clone();
-    next.auto_attach_screen = !next.auto_attach_screen;
-    let screen=col().gap(8.0)
-        .child(sk::status_pill("images-capture-status",local(s,if available{"Источник захвата доступен"}else{"Источник захвата недоступен"},if available{"Capture source available"}else{"Capture source unavailable"}),if available{SUCCESS}else{MUTED}))
-        .child(toggle(s,"images-auto-attach",local(s,"Прикладывать скриншот к каждому сообщению","Attach a screenshot to every message"),v.capture.auto_attach_screen,available||v.capture.auto_attach_screen,Section::Capture(next)))
-        .child(note(s,"При отправке текста в Песочнице свежий кадр передаётся выбранной модели. Требуется модель с поддержкой изображений. При ошибке захвата сообщение не отправляется.","On explicit text send in Sandbox, a fresh screenshot is sent to the selected model. An image-capable model is required. Capture failure prevents submission."))
-        .child(number(s,Number::Interval,local(s,"Интервал захвата (сек)","Capture interval (sec)"),true))
-        .child(number(s,Number::Quality,local(s,"Качество JPEG (%)","JPEG quality (%)"),true))
-        .child(number(s,Number::ScreenWidth,local(s,"Макс. ширина кадра","Max frame width"),true))
-        .child(number(s,Number::ScreenHeight,local(s,"Макс. высота кадра","Max frame height"),true))
-        .child(note(s,"Буфер кадров и периодический анализ запускаются отдельно в Песочнице и останавливаются при выходе.","The frame buffer and periodic analysis are started separately in Sandbox and stop when leaving."))
-        .child(button(s,"images-open-sandbox",local(s,"Открыть песочницу","Open sandbox"),true,|s|s.navigate(Page::Sandbox)));
+    let allow_game_camera = v.capture.game_camera.enabled && v.capture.game_camera.on_demand;
+    next.game_camera.enabled = !allow_game_camera;
+    next.game_camera.on_demand = !allow_game_camera;
     let camera=col().gap(8.0)
         .child(sk::field_row(local(s,"Камера","Camera"),camera_selector(s,v,ready,layer)))
         .child(button(s,"images-refresh-cameras",local(s,"Обновить список","Refresh list"),ready,|s|{s.standard_ui.camera_combo.close();s.capture_action(capture::Action::ListCameras)}))
-        .child(number(s,Number::CameraInterval,local(s,"Интервал захвата (сек)","Capture interval (sec)"),true))
-        .child(number(s,Number::CameraQuality,local(s,"Качество JPEG (%)","JPEG quality (%)"),true))
-        .child(number(s,Number::CameraWidth,local(s,"Макс. ширина кадра","Max frame width"),true))
-        .child(number(s,Number::CameraHeight,local(s,"Макс. высота кадра","Max frame height"),true))
         .children(cap.filter(|v|!v.status.is_empty()).map(|v|sk::hint(&v.status)));
-    let mut game_camera = col().gap(8.0);
-    for (field,key,ru,en,on) in [
-        (0,"game-camera-enable","Разрешить приём кадров камеры Миты","Accept Mita camera frames",v.capture.game_camera.enabled),
-        (1,"game-camera-continuous","Разрешить кадры непрерывной записи","Accept continuous capture frames",v.capture.game_camera.continuous),
-        (2,"game-camera-on-demand","Разрешить кадры по запросу","Accept on-demand frames",v.capture.game_camera.on_demand),
-    ] {
-        let mut next = v.capture.clone();
-        match field {0=>next.game_camera.enabled=!on,1=>next.game_camera.continuous=!on,_=>next.game_camera.on_demand=!on}
-        game_camera=game_camera.child(toggle(s,key,local(s,ru,en),on,field==0||v.capture.game_camera.enabled,Section::Capture(next)));
-    }
-    game_camera=game_camera.child(number(s,Number::GameCameraFrames,local(s,"Макс. кадров на передачу","Max frames per transfer"),v.capture.game_camera.enabled))
-        .child(note(s,"Настройки разрешают приём кадров через GameLink. Требуется игровой клиент с новым протоколом камеры; подключение Unity пока не проверено. Сам приём не запускает модель.","These settings permit frame reception through GameLink. A game client supporting the new camera protocol is required; Unity integration is unverified. Receiving frames does not trigger generation."));
+    let game_camera=col().gap(8.0)
+        .child(toggle(s,"game-camera-enable",local(s,"Разрешить снимки по запросу","Allow on-demand snapshots"),allow_game_camera,true,Section::Capture(next)))
+        .child(note(s,"Приём снимка через GameLink сам по себе не запускает модель.","Receiving a snapshot via GameLink does not itself call the model."));
     col().w_full().gap(12.0)
-        .child(section(s,"images-screen",local(s,"Настройки анализа экрана","Screen analysis settings"),local(s,"Параметры явного захвата и передачи кадров модели.","Parameters for explicit capture and frame submission."),'\u{f108}',true,screen))
-        .child(section(s,"images-camera",local(s,"Настройки захвата с камеры","Camera capture settings"),local(s,"Настройки захвата изображения с веб-камеры для отправки модели.","Configure webcam capture for sending frames to the model."),'\u{f030}',true,camera))
-        .child(section(s,"images-fade",local(s,"Настройки угасания кадров","Frame fading settings"),local(s,"Снижение качества старых кадров.","Reduce quality of older frames."),'\u{f252}',false,note(s,"Нет подключённой нативной политики угасания.","No connected native fading policy.")))
-        .child(section(s,"images-describe",local(s,"Описание изображений","Image description"),local(s,"Изображения передаются через активный API-пресет.","Images are sent using the active API preset."),'\u{f075}',false,note(s,"Отдельная модель описания и настройки non-native vision ещё не подключены.","Separate description model and non-native vision settings are not connected.")))
-        .child(section(s,"images-cleanup",local(s,"Хранение и очистка изображений","Image storage and cleanup"),local(s,"Вложения принадлежат Timeline Assets.","Attachments belong to Timeline Assets."),'\u{f1b2}',false,asset_inventory(s)))
-        .child(section(s,"images-mita",local(s,"Камера Миты (FrameRecorder)","Mita camera (FrameRecorder)"),local(s,"Виртуальная камера в игре.","In-game virtual camera."),'\u{f03d}',false,game_camera))
+        .child(section(s,"images-camera",local(s,"Веб-камера","Webcam"),local(s,"Устройство для ручного кадра в Песочнице.","Device for manual snapshots in Sandbox."),'\u{f030}',true,camera))
+        .child(section(s,"images-mita",local(s,"Камера Миты","Mita camera"),local(s,"Игровой источник, отдельный от веб-камеры.","A game source, independent of the webcam."),'\u{f03d}',false,game_camera))
 }
 fn update_status(s:&State,r:&Result<U,String>)->String{match r{Ok(U::NotPublished)=>local(s,"Нативный релиз пока не опубликован.","Native release is not published."),Ok(U::UnsupportedPlatform)=>local(s,"Платформа не поддерживается.","Unsupported platform."),Ok(U::NoCompatibleArtifact{tag})=>format!("{tag}: {}",local(s,"нет подходящего файла с SHA-256","no compatible artifact with SHA-256")),Ok(U::UncomparableVersion{tag})=>format!("{tag}: {}",local(s,"версия несопоставима","version cannot be compared")),Ok(U::Current{tag})=>format!("{tag}: {}",local(s,"версия актуальна","up to date")),Ok(U::OlderPublished{tag})=>format!("{tag}: {}",local(s,"релиз старее установленного","published release is older")),Ok(U::Available{tag,asset_name})=>format!("{tag} · {asset_name}"),Err(e)=>e.clone()}}
 pub fn updates(s:&State)->El{

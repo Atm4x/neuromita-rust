@@ -99,21 +99,6 @@ impl ChatPresenter {
     ) -> Result<RequestHandle, PresenterError> {
         Ok(self.api.reply_with_message(character, message, fence)?)
     }
-    pub(crate) fn character_busy(&self, character: CharacterId) -> bool {
-        self.api.registry.has_active_for(character)
-    }
-
-    pub(crate) fn reply_periodic_capture(
-        &self, character: CharacterId, message: crate::timeline::conversation::ConversationMessage,
-        fence: TimelineFence, revision: u64,
-    ) -> Result<Option<RequestHandle>, PresenterError> {
-        match self.api.reply_periodic_capture(character, message, fence, revision) {
-            Ok(handle) => Ok(Some(handle)),
-            Err(SubmitError::CharacterBusy | SubmitError::QueueFull) => Ok(None),
-            Err(error) => Err(error.into()),
-        }
-    }
-
     pub(crate) fn reply_in_group(&self, character:CharacterId, event:EventId, roster:super::ChatRoster, fence:TimelineFence)->Result<RequestHandle,PresenterError> {
         Ok(self.api.send(ReplyRequest::new(character,event,RequestSource::Presenter)
             .with_audience(roster.audience(crate::timeline::conversation::ConversationSpeaker::Character(character)))

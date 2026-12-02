@@ -1727,6 +1727,13 @@ pub fn asr_recognition_streaming() -> LocalizedText {
     i18n("rune.asr.recognition-streaming", "Потоковый")
 }
 
+pub fn asr_confirm_streamed_text() -> LocalizedText {
+    i18n("rune.asr.confirm-streamed-text", "Подтверждать распознанный текст")
+}
+pub fn asr_confirm_streamed_text_note() -> LocalizedText {
+    i18n("rune.asr.confirm-streamed-text-note", "Только в потоковом режиме. После паузы текст можно исправить и отправить вручную.")
+}
+
 pub fn asr_recognition_streaming_note() -> LocalizedText {
     i18n("rune.asr.recognition-streaming-note", "Потоковый режим показывает текст до завершения фразы.")
 }

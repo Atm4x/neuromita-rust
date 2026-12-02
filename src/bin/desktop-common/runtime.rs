@@ -124,7 +124,6 @@ pub enum Command {
     CancelPresetCheck,
     SaveMcp(neuromita::settings::McpSettings),
     SaveStandard(u64, neuromita::presentation::StandardSettingsEdit),
-    InspectAssets(uuid::Uuid),
     BeatCache(uuid::Uuid, bool),
     CancelBeatIndex(uuid::Uuid),
     CheckNativeUpdate,
@@ -265,13 +264,11 @@ pub enum Command {
     #[cfg(feature = "rune-ui")]
     RetryGroup(ChatOrigin),
     Send(ChatOrigin, String),
-    #[cfg(feature = "rune-ui")]
-    SendWithScreen(ChatOrigin, uuid::Uuid, String),
-    #[cfg(feature = "rune-ui")]
-    CancelScreenSend(ChatOrigin, uuid::Uuid),
     DraftChanged(ChatOrigin, String),
     #[cfg(feature = "rune-ui")]
     EditDraft(ChatOrigin, u64, String),
+    #[cfg(feature = "rune-ui")]
+    ResolveSpeechReview(ChatOrigin, u64, Option<String>),
     AttachFile(ChatOrigin, String, String),
     Capture(ChatOrigin, super::capture::Action),
     Cancel(ChatOrigin, RequestId),
@@ -612,7 +609,6 @@ impl From<neuromita::games::GameReceipt> for SeaBattleView {
 pub enum Update {
     #[cfg(feature = "rune-ui")]
     CharacterInspector(uuid::Uuid, CharacterId, Result<InspectorOutcome, String>),
-    AssetInventory(uuid::Uuid, Result<neuromita::presentation::AssetInventorySummary, String>),
     BeatProgress(uuid::Uuid, neuromita::music::batch::BatchSummary),
     BeatFinished(uuid::Uuid, Option<Result<neuromita::music::batch::BatchSummary,String>>, Result<neuromita::game_link::BeatCacheView,String>),
     NativeUpdateChecked(Result<neuromita::updater::check::NativeUpdateResult, String>),
@@ -630,6 +626,10 @@ pub enum Update {
     MicrophoneTestStatus(MonitorSnapshot),
     SpeechDraft(neuromita::presentation::SpeechDraftSnapshot),
     SpeechPartial(Option<neuromita::audio::transcript_bridge::RoutedPartial>),
+    #[cfg(feature = "rune-ui")]
+    SpeechReview(Option<neuromita::presentation::SpeechReview>),
+    #[cfg(feature = "rune-ui")]
+    SpeechReviewResolved(ChatOrigin, u64, Result<(), String>),
     #[cfg(feature = "rune-ui")]
     DraftEdited(ChatOrigin, u64, Result<neuromita::presentation::SpeechDraftSnapshot, String>),
     SpeechSelection(SpeechSelector, Result<Box<SpeechSettings>, String>),
@@ -714,8 +714,6 @@ pub enum Update {
         Result<neuromita::presentation::ConversationHistoryPage, String>,
     ),
     Sent(ChatOrigin, String),
-    #[cfg(feature = "rune-ui")]
-    ScreenSendCancelled(ChatOrigin, uuid::Uuid),
     FileAttached(ChatOrigin, String, String),
     VideoCapture(super::capture::View),
     #[cfg(feature = "rune-ui")]
@@ -1004,7 +1002,6 @@ async fn observe(
     let mut preset_checks = tokio::task::JoinSet::new();
     let mut update_tasks = tokio::task::JoinSet::<Update>::new();
     let mut dataset_tasks = tokio::task::JoinSet::<Update>::new();
-    let mut asset_tasks = tokio::task::JoinSet::<Update>::new();
     let mut beat_tasks = tokio::task::JoinSet::<Update>::new();
     let mut beat_job: Option<(uuid::Uuid, CancellationToken)> = None;
     let (beat_progress, mut beat_updates) = tokio::sync::watch::channel(None);
@@ -1057,7 +1054,11 @@ async fn observe(
     let mut microphone_test = administration.audio_input.observe_test();
     let mut draft_updates = administration.speech_chat.observe();
     let mut partial_updates = app.observe_partial_transcripts();
+    #[cfg(feature = "rune-ui")]
+    let mut speech_reviews = administration.speech_chat.observe_review();
     publish(Update::SpeechPartial(partial_updates.borrow_and_update().clone()));
+    #[cfg(feature = "rune-ui")]
+    publish(Update::SpeechReview(speech_reviews.borrow_and_update().clone()));
     publish(Update::SpeechDraft(
         draft_updates.borrow_and_update().clone(),
     ));
@@ -1115,14 +1116,11 @@ async fn observe(
             let timeline_selection = *selection.borrow_and_update();
             if timeline_selection != observed_timeline_selection {
                 observed_timeline_selection = timeline_selection;
-                let _cancelled = media.clear();
-                #[cfg(feature = "rune-ui")]
-                if let Some((origin,ticket)) = _cancelled { publish(Update::ScreenSendCancelled(origin,ticket)); }
+                media.clear();
                 publish(Update::VideoCapture(media.view()));
             }
             match administration.settings.snapshot() {
                 Ok(settings) => {
-                    if media.invalidate_buffers(settings.revision) { publish(Update::VideoCapture(media.view())); }
                     let preferences = catalog_preferences(&settings.values);
                     if preferences != observed_catalog_preferences {
                         observed_catalog_preferences = preferences;
@@ -1209,13 +1207,13 @@ async fn observe(
                 character = value.character;
                 selection_revision = value.revision;
                 pending = None;
-                let _cancelled = media.clear();
-                #[cfg(feature = "rune-ui")]
-                if let Some((origin,ticket)) = _cancelled { publish(Update::ScreenSendCancelled(origin,ticket)); }
+                media.clear();
                 publish(Update::VideoCapture(media.view()));
                 publish(Update::Selection(value));
                 let draft = administration.speech_chat.snapshot();
                 if draft.selection == value { publish(Update::SpeechDraft(draft)); }
+                #[cfg(feature = "rune-ui")]
+                publish(Update::SpeechReview(speech_reviews.borrow_and_update().clone().filter(|r| r.selection == value)));
                 publish(Update::Confirmation(ChatOrigin {
                     character, selection_revision,
                 }, None));
@@ -1225,14 +1223,8 @@ async fn observe(
                 group_turns.borrow_and_update();
             },
             completed = media.next() => {
-                let sent = media.complete(completed, &administration.speech_chat).await;
-                refresh_views = sent.is_some();
-                if let Some((origin, text, result)) = sent {
-                    match result {
-                        Ok(()) => publish(Update::Sent(origin, text)),
-                        Err(error) => publish(Update::ChatError(origin, error)),
-                    }
-                }
+                media.complete(completed);
+                refresh_views = false;
                 publish(Update::VideoCapture(media.view()));
             }
             checked = preset_checks.join_next(), if !preset_checks.is_empty() => {
@@ -1261,10 +1253,6 @@ async fn observe(
                         None => publish(Update::BeatFinished(ticket,None,Err("Beat worker stopped".into()))),
                     }
                 }
-                refresh_views = false;
-            },
-            result = asset_tasks.join_next(), if !asset_tasks.is_empty() => {
-                if let Some(Ok(update)) = result { publish(update); }
                 refresh_views = false;
             },
             result = dataset_tasks.join_next(), if !dataset_tasks.is_empty() => {
@@ -1335,16 +1323,6 @@ async fn observe(
                 },
                 Some(Command::CancelBeatIndex(ticket)) => {
                     if let Some((active,cancel)) = &beat_job { if *active == ticket { cancel.cancel(); } }
-                    refresh_views = false;
-                },
-                Some(Command::InspectAssets(ticket)) => {
-                    if asset_tasks.is_empty() {
-                        let owner = presenter.clone();
-                        asset_tasks.spawn(async move {
-                            let result = tokio::task::spawn_blocking(move || owner.inspect_assets()).await.map_err(|error|error.to_string()).and_then(|result|result);
-                            Update::AssetInventory(ticket,result)
-                        });
-                    } else { publish(Update::AssetInventory(ticket,Err("Asset inventory already in progress".into()))); }
                     refresh_views = false;
                 },
                 Some(Command::Dataset(action,query)) => {
@@ -1986,23 +1964,10 @@ async fn observe(
                     refresh_views = false;
                 },
                 #[cfg(feature = "rune-ui")]
-                Some(Command::SendWithScreen(origin, ticket, text)) => {
+                Some(Command::ResolveSpeechReview(origin, revision, text)) => {
                     let expected = ChatSelection { character: origin.character, revision: origin.selection_revision };
-                    if administration.selection.snapshot() != expected {
-                        publish(Update::ChatError(origin, "Chat selection changed before capture".into()));
-                    } else if let Err(error) = media.start_auto_send(origin, ticket, text) {
-                        publish(Update::ChatError(origin, error));
-                    }
-                    publish(Update::VideoCapture(media.view()));
-                    refresh_views = false;
-                },
-                #[cfg(feature = "rune-ui")]
-                Some(Command::CancelScreenSend(origin, ticket)) => {
-                    if media.cancel_auto_send(origin, ticket) {
-                        publish(Update::ScreenSendCancelled(origin, ticket));
-                        publish(Update::VideoCapture(media.view()));
-                    }
-                    refresh_views = false;
+                    let result = administration.speech_chat.resolve_review(expected, revision, text).await;
+                    publish(Update::SpeechReviewResolved(origin, revision, result));
                 },
                 Some(Command::Send(origin, text)) => {
                     if !chat_fence::accepts(
@@ -2050,9 +2015,7 @@ async fn observe(
                     ) {
                         if administration.selection.snapshot() != (ChatSelection { character: origin.character, revision: origin.selection_revision }) {
                             publish(Update::ChatError(origin, "Chat selection changed before capture".into()));
-                            let _cancelled = media.clear();
-                            #[cfg(feature = "rune-ui")]
-                            if let Some((origin,ticket)) = _cancelled { publish(Update::ScreenSendCancelled(origin,ticket)); }
+                            media.clear();
                             publish(Update::VideoCapture(media.view()));
                             continue;
                         }
@@ -2133,6 +2096,17 @@ async fn observe(
                 publish(Update::SpeechPartial(partial_updates.borrow_and_update().clone()));
                 refresh_views = false;
             },
+            changed = async {
+                #[cfg(feature = "rune-ui")]
+                { speech_reviews.changed().await }
+                #[cfg(not(feature = "rune-ui"))]
+                { std::future::pending::<Result<(), tokio::sync::watch::error::RecvError>>().await }
+            } => {
+                changed.map_err(|_| "Speech review observation closed")?;
+                #[cfg(feature = "rune-ui")]
+                publish(Update::SpeechReview(speech_reviews.borrow_and_update().clone()));
+                refresh_views = false;
+            },
             changed = draft_updates.changed() => {
                 changed.map_err(|_| "Speech draft Presenter observation closed")?;
                 publish(Update::SpeechDraft(draft_updates.borrow_and_update().clone()));
@@ -2166,7 +2140,6 @@ async fn observe(
             },
             result = settings.changed() => {
                 result.map_err(|_| "Settings observation closed")?;
-                if media.invalidate_buffers(settings.borrow().revision) { publish(Update::VideoCapture(media.view())); }
             },
             result = presets.changed() => { result.map_err(|_| "Preset observation closed")?; },
             result = selection.changed() => {
@@ -2174,9 +2147,7 @@ async fn observe(
                 let timeline_selection = *selection.borrow_and_update();
                 if timeline_selection != observed_timeline_selection {
                     observed_timeline_selection = timeline_selection;
-                    let _cancelled = media.clear();
-                    #[cfg(feature = "rune-ui")]
-                    if let Some((origin,ticket)) = _cancelled { publish(Update::ScreenSendCancelled(origin,ticket)); }
+                    media.clear();
                     publish(Update::VideoCapture(media.view()));
                 }
             },

@@ -333,3 +333,39 @@ Verified on local earlier bundle + changes: Rust 1.100.0 offline, 10/10 hub_ bin
 ## NEXT_AGENT — physical worker acceptance
 
 - Verify on the installed profile that F5-TTS Russian updates to 1.0.4 with only the worker archive transfer. Preserve the earlier Fish Speech, GigaAM and update-cancellation acceptance items.
+
+## Vision cutover: manual attachments and game observations
+
+**Base:** Git Bridge export of `codex/rune-install-navigation-fixes-20261202` at `710c6c9a`. This section supersedes earlier Vision TODOs to port Python behavior mechanically.
+
+| Scenario | Contract |
+|---|---|
+| Player attaches a file, screen snapshot or webcam snapshot in Rune | One Attach entry point, one staged item, explicit Send. A manual screen/webcam action captures one frame, never submits a request by itself, and can be discarded. Source does not select a different generation path. |
+| Submission | The existing Conversation presenter imports and verifies assets, builds a typed attachment message and checks Timeline selection. The existing speech/chat presenter admits one single-character reply, or publishes once through the existing GroupDialogue owner. A non-image file keeps the previous single-chat storage-only behavior. Explicit administrative publish-only APIs remain publish-only. |
+| Game observation | GameLink on-demand receiver remains bounded and fenced; Timeline stores character perspective and provenance separately from player messages. Continuous uploads are rejected. Receiving a snapshot does not implicitly admit a reaction. TV and easel reactions are scene behavior, not desktop background analysis; preserve those semantics without adding a separate media store or timer. This is not a new Unity producer or scene port. |
+| History | Existing Timeline branches, assets, access scopes, and historical image series stay intact. The generation projection prioritizes the current target, then includes up to four more historical image parts subject to the transport byte limits. Skipped images remain in history and are not transcoded. Offline archive-aware cleanup remains available; no automatic deletion. |
+| Removed | Continuous local screen/webcam buffers, periodic model calls, screenshot-on-every-send, per-source capture knobs in Rune, and placeholder sections for fading/description. Retired opt-ins are ignored on read and omitted on save to avoid accidentally reenabling capture or breaking old profiles. |
+| Deferred | Screen sharing / “watch together” as a future explicit session. Autonomous looking may be a separate opt-in Proactivity behavior that requests snapshots, not a feature of Vision. No dormant sessions, timers or speculative runtime added. Non-native image descriptions are not scheduled. |
+
+### NEXT_AGENT
+
+Start from the actual integrated tree. Do not revive automatic polling, synthetic player inputs, or the old settings panels for parity with PyQt. Keep the two distinct event semantics (player shows image vs. character observes an image). If explicitly asked to work on shared viewing, spec user-visible scope, indicator, stop behavior, privacy and scene triggers first. Physical Windows screen/webcam and a live compatible Unity producer remain separate acceptance work. Keep other unresolved non-Vision tasks from earlier checkpoints.
+
+### Verification and delivery
+
+- Rust 1.100.0 offline: Core/Rune check passed. The test binary and Core integration fixture were built with a local Rune opt-level 0 override; Cargo files did not change.
+- 31 distinct targeted passes: 25 multimedia projection/provider tests, one retired-settings profile test, one single-character PNG send, one group PNG send/retry, two synthetic FFmpeg/Rune tests (webcam and screen), and one GameLink integration test. The screen test checked exact HTTP image bytes, text send without invoking a failing capture source, and reopening the saved image after restart.
+- The all-test-target check still fails in unchanged `tests/local_control.rs` with the known `ChatScope` vs. `ChatSelection` mismatch. Physical Windows/Unity and real remote providers were not exercised. No GitHub writes or workflow triggers.
+
+### Sandbox attachment menu polish
+
+The source picker is an anchored Rune popover above the existing paperclip, outside the composer layout. It presents only File, Screenshot and Webcam; if no webcam is configured, that same row opens the image settings. Choosing an action, Escape, an outside click, or leaving the page closes the menu. A staged attachment appears inside the composer rather than in a separate toolbar. Webcam selection uses the configured stable identity and enumerates only after an explicit request; reordering devices does not change the chosen camera, and an absent device never falls back to another one. The underlying explicit-send and game observation contracts are unchanged.
+
+Rendered via Rune offscreen at 1120×680 and 1440×900. The native Sandbox regressions exercise stable composer geometry, dismissal, screenshot end-to-end, and webcam selection with changed/missing devices. Frames and devices are synthetic fixtures, not a physical Windows acceptance run.
+
+## Sandbox raised frames and optional ASR review
+
+- Restored the raised outer tray for staged attachments from `6899d134`, preserving the single paperclip and floating three-source picker. ASR uses a separate raised rectangle above the composer, with the same border color. A live partial is display-only; the completed result has an editable field with a send/confirm checkmark on the right.
+- **ASR → Recognition parameters → Review recognized text** is off by default; old profiles deserialize it as false. It applies only to actual streaming finals, not batch, and overrides automatic sending for those finals only. Enter or the checkmark submits the edited transcript; Escape in the field discards it. An unrelated typed draft stays untouched. Pending results are in-memory and selection-scoped, FIFO with a 16-utterance bound; changing the roster invalidates them. Further speech does not overwrite the text currently being edited. Confirmation failures preserve that text, and a repeated stale confirmation cannot send the next result. Solo submission uses atomic input/reply admission; group submission uses the existing GroupDialogue owner.
+- Verified on Rust 1.100 offline: 38 audio tests, 5 speech presenter tests, and two native Rune tests passed. The Rune tests cover checkbox default/toggle, frame geometry, edited text on button dispatch, retention on rejection, and the staged capture flow through a local HTTP provider and persisted history. Screenshots are from Rune offscreen, with a synthesized ASR projection and synthetic FFmpeg video. No physical Windows microphone or GigaAM worker verification, and no GitHub write.
+- **NEXT_AGENT:** For Windows acceptance, run supported streaming GigaAM with a real microphone in both toggle states, including several utterances in order and switching chats while one awaits review. Do not reconnect ASR to desktop capture automation.

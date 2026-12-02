@@ -50,7 +50,7 @@ impl CameraDescriptor {
             return Err("camera settings revision changed");
         }
         if !settings.enabled || match self.mode {
-            CameraMode::Continuous => !settings.continuous,
+            CameraMode::Continuous => true,
             CameraMode::OnDemand => !settings.on_demand,
         } {
             return Err("in-game camera mode is disabled");

@@ -207,7 +207,7 @@ async fn live_import_uses_cas_not_file_revision_and_updates_bindings_and_restart
     let mut imported = record(1);
     imported.settings.voice.volume = Volume::new(31).unwrap();
     imported.settings.interface.language = Language::English;
-    imported.settings.capture.enabled = true;
+    imported.settings.capture.jpeg_quality = 65;
     imported.settings.presets.active = PresetId(17);
     let prepared = SettingsTransfer::new(imported.clone()).unwrap();
     assert!(matches!(

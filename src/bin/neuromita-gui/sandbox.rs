@@ -922,7 +922,7 @@ fn apply_with_catalog(
         Update::PresetSaved(id) => super::settings::saved(window, Some(id)),
         #[cfg(feature = "rune-ui")]
         Update::NativeUpdatePrepared(..) => {},
-        Update::NativeUpdateChecked(..) | Update::NativeUpdateDownloaded(..) | Update::Dataset(..) | Update::DatasetExported(..) | Update::AssetInventory(..) | Update::BeatProgress(..) | Update::BeatFinished(..) => {},
+        Update::NativeUpdateChecked(..) | Update::NativeUpdateDownloaded(..) | Update::Dataset(..) | Update::DatasetExported(..) | Update::BeatProgress(..) | Update::BeatFinished(..) => {},
         #[cfg(feature = "rune-ui")]
         Update::CharacterInspector(..) => {},
         Update::PresetEditor(..) | Update::PresetChecked(..) | Update::CharacterHistory(..) | Update::CharacterMemory(..) | Update::CharacterHistoryAction(..) => {},
@@ -1005,8 +1005,6 @@ fn apply_with_catalog(
             }
             pager_status(window, &state);
         }
-        #[cfg(feature = "rune-ui")]
-        Update::ScreenSendCancelled(..) => {},
         Update::Sent(origin, text) => {
             if matches_origin(window, origin, revision) {
                 window.set_chat_sending(false);

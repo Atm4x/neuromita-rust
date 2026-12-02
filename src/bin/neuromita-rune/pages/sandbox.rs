@@ -1,10 +1,10 @@
 use super::super::strings;
 use super::super::{
-    components::{button, error_panel},
+    components::error_panel,
     state::{Page, State},
     theme::*,
 };
-use crate::desktop_common::{capture::{Action, BufferSource, ANALYSIS_INTERVALS_SECS}, runtime::{ChatOrigin, Command}};
+use crate::desktop_common::{capture::Action, runtime::{ChatOrigin, Command}};
 use neuromita::character::{CharacterId, character_definition};
 use rune::{El, FileDialogOptions, ScrollFade, ScrollSpec, SurfaceFit, TextStyle, col, el, row, text_input};
 mod inspector;
@@ -49,17 +49,90 @@ fn header_bar(s: &State, layer: &mut Vec<El>) -> El {
             .child(inspector::trigger(s)))
 }
 
-fn file_button(s: &State) -> El {
-    let title=local(s,"Выберите файл","Choose file");
-    icon_button("sandbox-file-picker",local(s,"Прикрепить файл","Attach file"),'\u{f0c6}',32.0,s.sandbox_live() && !s.group_busy() && s.sandbox_ui.media_idle(),s.sandbox_ui.file.is_some())
+const ATTACH_TRIGGER: &str = "sandbox-toggle-capture";
+
+fn can_attach(s: &State) -> bool {
+    s.sandbox_live() && !s.group_busy() && s.sandbox_ui.media_idle() && s.sandbox_ui.file.is_none()
+}
+
+fn attachment_action(key: &str, title: String, icon: char, enabled: bool) -> El {
+    sk::button_enabled(key, title, Some(icon), false, enabled)
+        .role("menuitem").w_full().h(32.0).justify_start().fill(c(TRANSPARENT)).border(1.0, c(TRANSPARENT))
+}
+
+fn attachments(s: &State, layer: &mut Vec<El>) {
+    if !s.sandbox_ui.attach_menu_open || !can_attach(s) { return; }
+    let close = |s: &mut State| s.sandbox_ui.attach_menu_open = false;
+    let available = s.sandbox_ui.capture.as_ref().is_some_and(|view| view.available);
+    let selected = s.settings.as_ref().and_then(|v| v.values.capture.camera.device_id.as_deref()).is_some();
+    let title = local(s, "Выберите файл", "Choose file");
+    let file = attachment_action("sandbox-file-picker",local(s,"Файл","File"),'\u{f15b}',true)
         .on_press_tx(move |s: &mut State, tx| {
-            if !s.sandbox_live() || s.group_busy() || !s.sandbox_ui.media_idle() {return;}
-            let Some(origin)=s.origin() else{return;};
-            tx.open_file(FileDialogOptions{title:title.clone(),..Default::default()}, move |s: &mut State,result,_| {
-                if s.origin()!=Some(origin) || s.page!=Page::Sandbox{return;}
-                match result {Ok(Some(path))=>s.stage_file(origin,path),Ok(None)=>{},Err(e)=>s.error=Some(e.to_string())}
+            if !can_attach(s) { return; }
+            let Some(origin) = s.origin() else { return; };
+            close(s);
+            tx.open_file(FileDialogOptions { title: title.clone(), ..Default::default() }, move |s: &mut State, result, _| {
+                if s.origin() != Some(origin) || s.page != Page::Sandbox { return; }
+                match result {
+                    Ok(Some(path)) => s.stage_file(origin, path),
+                    Ok(None) => {},
+                    Err(error) => s.error = Some(error.to_string()),
+                }
             });
-        })
+        });
+    let screen = attachment_action("sandbox-screen-grab",local(s,"Снимок экрана","Screenshot"),'\u{f108}',available)
+        .on_press(|s: &mut State| { if can_attach(s) { s.capture_action(Action::Screen(1)); } });
+    let camera = attachment_action("sandbox-camera-grab",
+        if selected { local(s,"Кадр с веб-камеры","Webcam snapshot") } else { local(s,"Выбрать веб-камеру…","Choose webcam…") },
+        '\u{f030}',available)
+        .on_press(move |s: &mut State| {
+            if !can_attach(s) { return; }
+            if selected { s.capture_action(Action::SelectedCamera); }
+            else {
+                close(s);
+                s.navigate(Page::Settings);
+                s.select_settings_tab(super::super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Images));
+            }
+        });
+    layer.push(col().key("sandbox-attachment-menu").role("menu").label(local(s,"Прикрепить","Attach"))
+        .w(216.0).padding(5.0).radius(11.0).fill(c(PANEL)).border(1.0,c(BORDER))
+        .shadow(4.0,18.0,c("#00000066"))
+        .child(file).child(screen).child(camera)
+        .focus_return(ATTACH_TRIGGER).modal(true,close)
+        .anchored_fit(ATTACH_TRIGGER,rune::Side::Top,rune::Align::Start,6.0));
+}
+
+fn speech_strip(s: &State, listening: bool, border: &str) -> Option<El> {
+    let frame = col().key("sandbox-asr-strip").w_full().gap(2.0).px(10.0).py(7.0)
+        .radius(11.0).fill(c(PANEL)).border(1.0, c(border));
+    if let Some(review) = &s.asr_ui.review {
+        let input = text_input(&review.text, TextStyle::new(13.0, 450.0))
+            .key(format!("sandbox-asr-review-{}", review.revision))
+            .label(local(s,"Распознанный текст","Recognized text"))
+            .w_full().min_w(0.0).min_h(27.0).color(c(TEXT)).wrap_anywhere()
+            .disabled(review.pending).on_edit(|s: &mut State| &mut s.asr_ui.review.as_mut().expect("visible review").text)
+            .on_input_key(|s: &mut State, ev, tx| {
+                if ev.mods.shift || ev.mods.ctrl || ev.mods.cmd || ev.mods.alt { return false; }
+                match ev.key {
+                    rune::Key::Enter => { if !tx.key_repeat() { s.resolve_speech_review(true); } true }
+                    rune::Key::Escape => { if !tx.key_repeat() { s.resolve_speech_review(false); } true }
+                    _ => false,
+                }
+            });
+        let confirm = s.can_confirm_speech_review();
+        return Some(frame.child(row().w_full().items_center().gap(8.0)
+            .child(col().grow(1.0).min_w(0.0).gap(1.0)
+                .child(label(local(s,"Распознанный текст","Recognized text"),10.0,600.0,MUTED))
+                .child(rune::auto_grow(input,1,3).max_h(64.0).min_h(27.0)))
+            .child(icon_button("sandbox-asr-confirm",local(s,"Подтвердить и отправить","Confirm and send"),'\u{f00c}',32.0,confirm,confirm)
+                .on_press(|s: &mut State| s.resolve_speech_review(true)))));
+    }
+    let partial = s.asr_ui.partial.as_ref().filter(|p| listening && !p.text.is_empty()
+        && s.origin() == Some(ChatOrigin { character: p.character, selection_revision: p.selection_revision }))?;
+    Some(frame.key("sandbox-asr-partial")
+        .child(row().gap(6.0).items_center().child(sk::glyph('\u{f130}',11.0,ACCENT))
+            .child(label(local(s,"Распознавание · предварительный текст","Recognizing · partial transcript"),10.0,600.0,ACCENT)))
+        .child(label(&partial.text,13.0,450.0,MUTED).wrap().max_h(64.0).clip_rounded(0.0)))
 }
 
 fn composer(s: &State) -> El {
@@ -81,9 +154,14 @@ fn composer(s: &State) -> El {
             }else{false}
         });
     let controls = row().w_full().min_h(36.0).items_center().gap(4.0)
-        .child(file_button(s))
-        .child(icon_button("sandbox-toggle-capture",local(s,"Экран / камера","Screen / camera"),'\u{f030}',32.0,live && !s.group_busy(),s.sandbox_ui.capture_open)
-            .on_press(|s: &mut State|s.sandbox_ui.capture_open=!s.sandbox_ui.capture_open))
+        .child(icon_button(ATTACH_TRIGGER,local(s,"Прикрепить","Attach"),'\u{f0c6}',32.0,can_attach(s),s.sandbox_ui.attach_menu_open)
+            .expanded(s.sandbox_ui.attach_menu_open)
+            .on_press(|s: &mut State| {
+                if can_attach(s) {
+                    s.sandbox_ui.inspector_open = false;
+                    s.sandbox_ui.attach_menu_open = !s.sandbox_ui.attach_menu_open;
+                }
+            }))
         .child(icon_button("sandbox-microphone",local(s,if mic_active{"Остановить голосовой ввод"}else{"Начать голосовой ввод"},if mic_active{"Stop voice input"}else{"Start voice input"}),'\u{f130}',32.0,mic_enabled,mic_active)
             .on_press(|s: &mut State| {
                 if s.sandbox_live() && let Some(origin)=s.origin() {
@@ -95,26 +173,26 @@ fn composer(s: &State) -> El {
         .children(s.sandbox_ui.draft_sync.rejected().then(|| icon_button("sandbox-draft-retry",local(s,"Повторить синхронизацию черновика","Retry draft sync"),'\u{f021}',32.0,live,false)
             .on_press(|s: &mut State|s.draft_changed())))
         .child(spacer())
-        .children(s.sandbox_ui.buffering().then(|| button("sandbox-stop-buffers",local(s,"Стоп захват","Stop capture")).h(28.0).on_press(|s: &mut State| s.capture_action(Action::StopBuffers))))
-        .children((s.settings.as_ref().is_some_and(|v|v.values.capture.auto_attach_screen) && s.sandbox_ui.file.is_none() && !s.sandbox_ui.has_preview()).then(|| label(local(s,if s.sandbox_ui.auto_send_ticket().is_some(){"Получение снимка…"}else{"Снимок при отправке"},if s.sandbox_ui.auto_send_ticket().is_some(){"Capturing screenshot…"}else{"Screenshot on send"}),10.0,500.0,ACCENT_HOVER).key("sandbox-auto-attach-indicator").truncate()))
-        .children(s.sandbox_ui.auto_send_ticket().map(|ticket|icon_button("sandbox-auto-attach-cancel",local(s,"Отменить отправку снимка","Cancel screenshot send"),'\u{f00d}',28.0,live,false).on_press(move|s:&mut State|{if s.sandbox_ui.auto_send_ticket()==Some(ticket) && let Some(origin)=s.origin(){s.dispatch(Command::CancelScreenSend(origin,ticket));}})))
         .child(label("Shift + Enter",10.0,450.0,SUBTLE).truncate())
         .child(request_progress::send_button(s));
+    let border = if mic_active || s.asr_ui.review.is_some() { ACCENT_BORDER } else { BORDER };
     let input_box=col().key("chat-composer").w_full().gap(3.0).padding(8.0).radius(11.0)
-        .fill(c(PANEL)).border(1.0,c(if mic_active{ACCENT_BORDER}else{BORDER}))
-        .children(s.asr_ui.partial.as_ref().filter(|p| mic_active && !p.text.is_empty() && s.origin() == Some(ChatOrigin { character: p.character, selection_revision: p.selection_revision })).map(|p|
-            col().key("sandbox-asr-partial").w_full().gap(4.0).padding(7.0).radius(7.0).fill(c(SIDEBAR))
-                .child(row().gap(6.0).items_center().child(sk::glyph('\u{f130}',12.0,ACCENT)).child(label(local(s,"Распознавание · предварительный текст","Recognizing · partial transcript"),11.0,600.0,ACCENT)))
-                .child(label(&p.text,13.0,450.0,MUTED).wrap())))
+        .fill(c(PANEL)).border(1.0,c(border))
         .child(rune::auto_grow(input,1,4).max_h(80.0).min_h(36.0))
         .child(controls);
-    let media=media_controls(s);
-    let has_media=media.is_some();
-    col().key("sandbox-composer-stack").w_full().max_w(780.0).min_w(0.0).gap(0.0).radius(12.0)
-        .fill(c(if has_media{SIDEBAR}else{TRANSPARENT}))
-        .border(1.0,c(if has_media{BORDER}else{TRANSPARENT}))
-        .children(media.map(|v|col().w_full().px(9.0).pt(7.0).pb(4.0).child(v)))
-        .child(input_box)
+
+    // The staged attachment raises the outer composer outline (6899d134).
+    // Only the explicit preview uses this tray; the source menu stays floating.
+    let composer = if let Some(media) = media_controls(s) {
+        col().key("sandbox-attachment-tray").w_full().gap(0.0).radius(12.0)
+            .fill(c(SIDEBAR)).border(1.0, c(border))
+            .child(col().w_full().px(9.0).pt(7.0).pb(4.0).child(media))
+            .child(input_box)
+    } else {
+        input_box
+    };
+    col().key("sandbox-composer-stack").w_full().max_w(780.0).min_w(0.0).gap(6.0)
+        .children(speech_strip(s, mic_active, border)).child(composer)
 }
 
 fn confirmation(s: &State) -> Option<El> {
@@ -136,7 +214,7 @@ fn confirmation(s: &State) -> Option<El> {
 pub fn view(s: &State) -> El {
     let mut layer=Vec::new();
     let empty = is_empty_conversation(s);
-    let centered = empty && s.sandbox_ui.media_idle() && !s.sandbox_ui.capture_open && !s.sandbox_ui.buffering() && s.sandbox_ui.file.is_none() && s.error.is_none();
+    let centered = empty && s.sandbox_ui.media_idle() && s.sandbox_ui.file.is_none() && s.error.is_none();
     let header=header_bar(s,&mut layer);
     let chat=col().key("sandbox-chat-host").w_full().max_w(980.0).grow(1.0).min_w(0.0).min_h(0.0).gap(10.0).items_center()
         .child(chat_history(s,&mut layer,empty,centered))
@@ -144,6 +222,7 @@ pub fn view(s: &State) -> El {
         .children(error_panel(s))
         .child(composer(s))
         .children(centered.then(||el().key("sandbox-empty-bottom-space").grow(1.0).min_h(0.0)));
+    attachments(s,&mut layer);
     inspector::overlay(s,&mut layer);
     super::super::sandbox_diagnostics::overlay(s,&mut layer);
     messages::edit_dialog(s,&mut layer);
@@ -227,9 +306,8 @@ fn local(s: &State, ru: &str, en: &str) -> String {
 
 fn media_controls(s: &State) -> Option<El> {
     let ui=&s.sandbox_ui;
-    if ui.auto_send_ticket().is_some() { return None; }
     let has_status=ui.capture.as_ref().is_some_and(|v|!v.status.is_empty());
-    if ui.file.is_none() && !ui.capture_open && !ui.capture_busy() && !ui.has_preview() && !ui.buffering() && !has_status { return None; }
+    if ui.file.is_none() && !ui.capture_busy() && !ui.has_preview() && !has_status { return None; }
     let idle=ui.media_idle();
     let mut group=col().key("sandbox-media").w_full().gap(6.0);
     if let Some(file) = &ui.file {
@@ -260,7 +338,7 @@ fn media_controls(s: &State) -> Option<El> {
                 ),
         );
     }
-    if ui.capture_open || ui.capture_busy() || ui.has_preview() || ui.buffering() || has_status {
+    if ui.file.is_none() && (ui.capture_busy() || ui.has_preview() || has_status) {
         group = group.child(capture_panel(s));
     }
     Some(col().key("sandbox-media-scroll").w_full().max_h(180.0).min_h(0.0)
@@ -270,85 +348,7 @@ fn media_controls(s: &State) -> Option<El> {
 fn capture_panel(s: &State) -> El {
     let ui = &s.sandbox_ui;
     let mut panel = col().key("sandbox-capture").w_full().gap(6.0);
-    let Some(view) = &ui.capture else {
-        return panel.child(body(local(
-            s,
-            "Ожидание службы захвата",
-            "Waiting for capture service",
-        )));
-    };
     let live = s.sandbox_live();
-    let ready = live && view.available && ui.media_idle() && ui.file.is_none();
-    if !view.available {
-        panel = panel.child(label(
-            local(
-                s,
-                "Нативный захват недоступен",
-                "Native capture unavailable",
-            ),
-            12.0,
-            500.0,
-            MUTED,
-        ));
-    }
-    let counts = row()
-        .gap(4.0)
-        .items_center()
-        .child(label(local(s, "Кадры", "Frames"), 12.0, 500.0, MUTED))
-        .children(
-            (1..=neuromita::video_capture::MAX_CAPTURE_FRAMES).map(|count| {
-                button(&format!("sandbox-capture-count-{count}"), count.to_string())
-                    .h(30.0)
-                    .px(8.0)
-                    .fill(c(if ui.count == count {
-                        ACCENT_SOFT
-                    } else {
-                        CONTROL
-                    }))
-                    .disabled(!ready)
-                    .on_press(move |s: &mut State| {
-                        if s.sandbox_ui.media_idle() {
-                            s.sandbox_ui.count = count;
-                        }
-                    })
-            }),
-        );
-    let sources = row()
-        .gap(6.0)
-        .items_center()
-        .child(counts)
-        .child(
-            button(
-                "sandbox-screen-grab",
-                local(s, "Снять экран", "Capture screen"),
-            )
-            .h(32.0)
-            .disabled(!ready)
-            .on_press(|s: &mut State| s.capture_action(Action::Screen(s.sandbox_ui.count))),
-        )
-        .child(
-            button(
-                "sandbox-list-cameras",
-                local(s, "Найти камеры", "Find cameras"),
-            )
-            .h(32.0)
-            .disabled(!ready)
-            .on_press(|s: &mut State| s.capture_action(Action::ListCameras)),
-        );
-    if view.preview_id.is_none() { panel = panel.child(row().w_full().scroll_x().child(sources)); }
-    if view.preview_id.is_none() {
-        let selected=s.settings.as_ref().and_then(|v|v.values.capture.camera.device_id.as_deref());
-        let index=selected.and_then(|id|view.camera_index(id));
-        let mut cameras=row().gap(6.0).items_center();
-        if let Some(index)=index {
-            let inventory=view.camera_inventory;
-            cameras=cameras.child(button(&format!("sandbox-camera-{index}"),view.cameras[index].clone()).h(32.0).disabled(!ready).on_press(move|s:&mut State|s.capture_action(Action::Camera(inventory,index,s.sandbox_ui.count))));
-        }else{
-            cameras=cameras.child(label(local(s,if selected.is_some(){"Выбранная камера недоступна"}else{"Выберите камеру в настройках"},if selected.is_some(){"Selected camera unavailable"}else{"Select a camera in settings"}),12.0,400.0,MUTED));
-        }
-        cameras=cameras.child(button("sandbox-capture-settings",local(s,"Настройки","Settings")).h(32.0).on_press(|s:&mut State|{s.select_settings_tab(super::super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Images));s.navigate(Page::Settings);}));
-        panel=panel.child(row().w_full().scroll_x().child(cameras));
-    }
     if ui.capture_busy() {
         panel = panel.child(
             row()
@@ -361,16 +361,14 @@ fn capture_panel(s: &State) -> El {
                 )))
                 .child(spacer())
                 .child(
-                    button("sandbox-capture-cancel", local(s, "Отмена", "Cancel"))
-                        .h(32.0)
-                        .disabled(!live || ui.message_pending())
+                    icon_button("sandbox-capture-cancel",local(s,"Отменить снимок","Cancel snapshot"),'\u{f00d}',28.0,live&&!ui.message_pending(),false)
                         .on_press(|s: &mut State| s.capture_action(Action::Discard)),
                 ),
         );
     }
-    if let Some(id) = view.preview_id {
+    if let Some(id) = ui.capture.as_ref().and_then(|view| view.preview_id) {
         let open=ui.capture_preview_open;
-        let title=format!("{} · {}",local(s,"Снимки","Images"),ui.images.len());
+        let title=local(s,"Снимок","Snapshot");
         let trigger=row().key("sandbox-capture-preview-toggle").grow(1.0).min_w(0.0).h(32.0).gap(8.0).items_center().px(5.0).radius(7.0)
             .role("button").focusable(true).expanded(open).label(&title).hover_fill(c(CONTROL))
             .child(message_media::album_icon(ui.images.len(),Some(&ui.images)))
@@ -378,7 +376,7 @@ fn capture_panel(s: &State) -> El {
             .child(sk::glyph(if open{'\u{f077}'}else{'\u{f078}'},10.0,MUTED))
             .on_press(move|s:&mut State|{if s.sandbox_ui.capture.as_ref().and_then(|v|v.preview_id)==Some(id){s.sandbox_ui.capture_preview_open=!s.sandbox_ui.capture_preview_open;}});
         panel=panel.child(row().w_full().gap(4.0).items_center().child(trigger)
-            .child(icon_button("sandbox-capture-discard",local(s,"Удалить кадры","Discard frames"),'\u{f00d}',28.0,live&&!ui.message_pending(),false)
+            .child(icon_button("sandbox-capture-discard",local(s,"Убрать снимок","Discard snapshot"),'\u{f00d}',28.0,live&&!ui.message_pending(),false)
                 .on_press(|s:&mut State|s.capture_action(Action::Discard))));
         if open {
             let thumbnails=row().gap(6.0).children(ui.images.iter().enumerate().map(|(i,image)|{
@@ -389,54 +387,11 @@ fn capture_panel(s: &State) -> El {
             panel=panel.child(row().w_full().scroll_x().child(thumbnails));
         }
     }
-    let buffer_controls = |source: BufferSource, start: Option<Action>, key: &str, title: String| {
-        let active = view.buffers.iter().find(|buffer| buffer.source == source);
-        let mut controls = row().w_full().gap(6.0).items_center();
-        if let Some(buffer) = active {
-            controls = controls.child(label(format!("{title} · {}/{}", buffer.frames, neuromita::video_capture::MAX_CAPTURE_FRAMES), 12.0, 550.0, TEXT).grow(1.0).wrap())
-                .child(button(&format!("sandbox-buffer-{key}-stage"), local(s,"Прикрепить кадры","Attach frames")).h(30.0)
-                    .disabled(!ready || buffer.frames < usize::from(ui.count))
-                    .on_press(move |s: &mut State| s.capture_action(Action::StageBuffer(source,s.sandbox_ui.count))))
-                .child(button(&format!("sandbox-buffer-{key}-stop"), local(s,"Стоп","Stop")).h(30.0)
-                    .on_press(move |s: &mut State| s.capture_action(Action::StopBuffer(source))));
-        } else if let Some(start) = start {
-            controls = controls.child(button(&format!("sandbox-buffer-{key}-start"), title).h(30.0).disabled(!ready)
-                .on_press(move |s: &mut State| s.capture_action(start.clone())));
+    if let Some(status) = ui.capture.as_ref().map(|view| view.status.as_str()).filter(|status| !status.is_empty()) {
+        panel = panel.child(label(status, 12.0, 500.0, DANGER).wrap());
+        if ui.media_idle() && !s.draft.text.trim().is_empty() {
+            panel = panel.child(label(local(s, "Можно отправить текст без снимка.", "You can send the text without a snapshot."), 11.0, 400.0, MUTED));
         }
-        let mut section = col().w_full().gap(4.0).child(controls);
-        if let Some(buffer) = active {
-            let mut analysis = row().w_full().gap(6.0).items_center();
-            if let Some(state) = &buffer.analysis {
-                let status = if state.pending { local(s,"Запрос выполняется","Request running") } else { local(s,"Ожидание","Waiting") };
-                analysis = analysis.child(label(format!("{} · {} / {} {} · {status}",local(s,"Автоанализ","Periodic analysis"),state.count,state.interval_secs,local(s,"с","s")),11.0,500.0,ACCENT_HOVER).grow(1.0).wrap())
-                    .child(button(&format!("sandbox-analysis-{key}-stop"),local(s,"Остановить анализ","Stop analysis")).h(30.0)
-                        .on_press(move|s:&mut State|s.capture_action(Action::StopAnalysis(source))));
-            } else {
-                analysis = analysis.child(button(&format!("sandbox-analysis-{key}-start"),local(s,"Начать автоанализ","Start periodic analysis")).h(30.0)
-                    .disabled(!ready || s.chat_roster().is_none_or(|roster|roster.is_group()))
-                    .on_press(move|s:&mut State|s.capture_action(Action::StartAnalysis(source,s.sandbox_ui.count,s.sandbox_ui.analysis_interval_secs))));
-            }
-            section = section.child(analysis);
-        }
-        section
-    };
-    if ui.buffering() || (ui.capture_open && view.preview_id.is_none() && !ui.capture_busy()) {
-        if ui.buffering() {
-            panel = panel.child(label(local(s,"Буфер хранится локально. Автоанализ отдельно отправляет кадры выбранной модели и создаёт сообщения в истории; остановка буфера или выход из Песочницы прекращает новые запросы.","The buffer stays local. Periodic analysis separately sends frames to the selected model and creates chat history; stopping the buffer or leaving Sandbox stops new requests."),11.0,400.0,MUTED).wrap())
-                .child(row().w_full().items_center().gap(4.0)
-                .child(label(local(s,"Интервал нового анализа","New analysis interval"),11.0,500.0,MUTED).grow(1.0).wrap())
-                .children(ANALYSIS_INTERVALS_SECS.into_iter().map(|secs| button(&format!("sandbox-analysis-interval-{secs}"),format!("{secs} {}",local(s,"с","s"))).h(28.0).px(6.0)
-                    .fill(c(if ui.analysis_interval_secs==secs { ACCENT_SOFT } else { CONTROL }))
-                    .disabled(!ready).on_press(move|s:&mut State|s.sandbox_ui.analysis_interval_secs=secs))));
-        }
-        let screen_start = Some(Action::StartScreenBuffer);
-        panel = panel.child(buffer_controls(BufferSource::Screen, screen_start, "screen", local(s,"Буфер экрана","Screen buffer")));
-        let selected = s.settings.as_ref().and_then(|v|v.values.capture.camera.device_id.as_deref());
-        let camera_start = selected.and_then(|id| view.camera_index(id)).map(|index| Action::StartCameraBuffer(view.camera_inventory,index));
-        panel = panel.child(buffer_controls(BufferSource::Camera, camera_start, "camera", local(s,"Буфер камеры","Camera buffer")));
-    }
-    if !view.status.is_empty() {
-        panel = panel.child(label(&view.status, 12.0, 500.0, DANGER).wrap());
     }
     panel
 }

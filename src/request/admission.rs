@@ -34,7 +34,7 @@ enum Regeneration {
 enum Submission {
     Existing,
     Regenerate(Regeneration),
-    NewReply { message: ConversationMessage, fence: TimelineFence, idle_revision: Option<u64> },
+    NewReply { message: ConversationMessage, fence: TimelineFence },
 }
 
 pub(crate) trait RegenerateCancellation: Send + Sync {
@@ -207,19 +207,12 @@ impl ChatApiState {
         self.submit(request, Submission::Existing)
     }
 
-    /// Reserve the request and its configuration before committing a new attachment event.
+    /// Reserve the request and its configuration before committing a new conversation input.
     pub(crate) fn reply_with_message(
         &self, character: CharacterId, message: ConversationMessage, fence: TimelineFence,
     ) -> Result<RequestHandle, SubmitError> {
         let request = super::ReplyRequest::new(character, message.id, super::RequestSource::Presenter);
-        self.submit(request, Submission::NewReply { message, fence, idle_revision: None })
-    }
-
-    pub(crate) fn reply_periodic_capture(
-        &self, character: CharacterId, message: ConversationMessage, fence: TimelineFence, revision: u64,
-    ) -> Result<RequestHandle, SubmitError> {
-        let request = super::ReplyRequest::new(character, message.id, super::RequestSource::Scheduler);
-        self.submit(request, Submission::NewReply { message, fence, idle_revision: Some(revision) })
+        self.submit(request, Submission::NewReply { message, fence })
     }
 
     /// Internal-only submission: no UI/public API until restart-safe durable
@@ -369,15 +362,7 @@ impl ChatApiState {
                     }
                 }
             }
-            Submission::NewReply { message, fence, idle_revision } => {
-                if let Some(revision) = idle_revision {
-                    if settings.revision != revision || self.settings.snapshot_all().map_err(|_| SubmitError::Stopped)?.revision != revision {
-                        return Err(SubmitError::StaleSettings);
-                    }
-                    if self.registry.has_active_for(request.character_id()) {
-                        return Err(SubmitError::CharacterBusy);
-                    }
-                }
+            Submission::NewReply { message, fence } => {
                 if request.intent() != TurnIntent::Reply(message.id) {
                     return Err(SubmitError::InvalidTargetEvent);
                 }

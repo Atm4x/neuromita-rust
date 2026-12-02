@@ -102,6 +102,12 @@ impl Number {
     }
 }
 
+pub struct ReviewEdit {
+    pub revision: u64,
+    pub text: TextEdit,
+    pub pending: bool,
+}
+
 pub struct AsrUi {
     pub devices: Vec<AudioInputDevice>,
     pub monitor: MonitorSnapshot,
@@ -111,6 +117,7 @@ pub struct AsrUi {
     pub mode_combo: ComboboxState,
     pub recognition_combo: ComboboxState,
     pub partial: Option<neuromita::audio::transcript_bridge::RoutedPartial>,
+    pub review: Option<ReviewEdit>,
     pub language_combo: ComboboxState,
     pub numbers: BTreeMap<Number, TextEdit>,
     observed: BTreeMap<Number, u32>,
@@ -127,6 +134,7 @@ impl Default for AsrUi {
             mode_combo: Default::default(),
             recognition_combo: Default::default(),
             partial: None,
+            review: None,
             language_combo: Default::default(),
             numbers: Number::ALL
                 .into_iter()
@@ -169,6 +177,23 @@ impl AsrUi {
     }
 }
 impl State {
+    pub fn can_confirm_speech_review(&self) -> bool {
+        self.sandbox_live() && self.sandbox_ui.media_idle() && !self.group_busy()
+            && self.asr_ui.review.as_ref().is_some_and(|r| !r.pending && !r.text.text.trim().is_empty())
+    }
+
+    pub fn resolve_speech_review(&mut self, confirm: bool) {
+        use crate::desktop_common::runtime::Command;
+        if confirm && !self.can_confirm_speech_review() { return; }
+        let Some(origin) = self.origin() else { return; };
+        let Some(review) = self.asr_ui.review.as_ref().filter(|r| !r.pending) else { return; };
+        let revision = review.revision;
+        let text = confirm.then(|| review.text.text.clone());
+        if self.dispatch(Command::ResolveSpeechReview(origin, revision, text)) {
+            self.asr_ui.review.as_mut().expect("same review").pending = true;
+        }
+    }
+
     pub fn commit_asr_number(&mut self, n: Number, step: i32) {
         if self.settings_locked() || (step == 0 && !self.asr_ui.changed(n)) {
             return;
