@@ -143,6 +143,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             }),
             ("english", |s| s.change_language(LocaleId::english())),
             ("sandbox", |s| s.navigate(Page::Sandbox)),
+            ("asr-streaming", |s| s.preview_asr_streaming(false)),
+            ("sandbox-asr-streaming", |s| s.preview_asr_streaming(true)),
             ("hub", |s| s.navigate(Page::AiHub)),
             ("consent", |s| s.onboarding.requires_consent = true),
             ("guide", |s| s.onboarding.requires_guide = true),

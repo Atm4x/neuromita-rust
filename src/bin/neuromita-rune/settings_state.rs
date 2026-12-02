@@ -5,7 +5,7 @@ use neuromita::{
     ai_runtime::{AiService, voice_set::VoiceSetReference},
     localization::LocalizedText,
     settings::{
-        AppSettings, PersistenceState, SettingsArea, SettingsSnapshot, SpeechModelReference,
+        AppSettings, AsrRecognitionMode, PersistenceState, SettingsArea, SettingsSnapshot, SpeechModelReference,
         StructuredDisplayMode, TtsBackend, Volume,
     },
 };
@@ -106,6 +106,7 @@ pub enum Edit {
     VoiceSet(VoiceSetReference),
     AsrEnabled(bool),
     InputMode(String),
+    RecognitionMode(AsrRecognitionMode),
     InstantSend(bool),
     DelayedSend(bool),
     MergeChat(bool),
@@ -142,6 +143,7 @@ impl Edit {
             Self::VoiceSet(reference) => v.speech.voice_set = Some(reference.clone()),
             Self::AsrEnabled(on) => v.speech.asr.enabled = *on,
             Self::InputMode(mode) => v.speech.asr.input_mode = mode.clone(),
+            Self::RecognitionMode(mode) => v.speech.asr.recognition_mode = *mode,
             Self::InstantSend(on) => v.speech.asr.instant_send = *on,
             Self::DelayedSend(on) => v.speech.asr.delayed_send = *on,
             Self::MergeChat(on) => v.speech.asr.merge_chat = *on,
@@ -199,6 +201,7 @@ impl Edit {
             Self::VoiceSet(reference) => Command::SelectVoiceSet(reference.clone()),
             Self::AsrEnabled(on) => Command::AsrWorkerEnabled(*on),
             Self::InputMode(_)
+            | Self::RecognitionMode(_)
             | Self::InstantSend(_)
             | Self::DelayedSend(_)
             | Self::MergeChat(_)

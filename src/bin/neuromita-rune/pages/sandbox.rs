@@ -4,7 +4,7 @@ use super::super::{
     state::{Page, State},
     theme::*,
 };
-use crate::desktop_common::{capture::{Action, BufferSource, ANALYSIS_INTERVALS_SECS}, runtime::Command};
+use crate::desktop_common::{capture::{Action, BufferSource, ANALYSIS_INTERVALS_SECS}, runtime::{ChatOrigin, Command}};
 use neuromita::character::{CharacterId, character_definition};
 use rune::{El, FileDialogOptions, ScrollFade, ScrollSpec, SurfaceFit, TextStyle, col, el, row, text_input};
 mod inspector;
@@ -102,6 +102,10 @@ fn composer(s: &State) -> El {
         .child(request_progress::send_button(s));
     let input_box=col().key("chat-composer").w_full().gap(3.0).padding(8.0).radius(11.0)
         .fill(c(PANEL)).border(1.0,c(if mic_active{ACCENT_BORDER}else{BORDER}))
+        .children(s.asr_ui.partial.as_ref().filter(|p| mic_active && !p.text.is_empty() && s.origin() == Some(ChatOrigin { character: p.character, selection_revision: p.selection_revision })).map(|p|
+            col().key("sandbox-asr-partial").w_full().gap(4.0).padding(7.0).radius(7.0).fill(c(SIDEBAR))
+                .child(row().gap(6.0).items_center().child(sk::glyph('\u{f130}',12.0,ACCENT)).child(label(local(s,"Распознавание · предварительный текст","Recognizing · partial transcript"),11.0,600.0,ACCENT)))
+                .child(label(&p.text,13.0,450.0,MUTED).wrap())))
         .child(rune::auto_grow(input,1,4).max_h(80.0).min_h(36.0))
         .child(controls);
     let media=media_controls(s);

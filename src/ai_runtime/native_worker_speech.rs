@@ -166,9 +166,17 @@ impl IndexedSpeechSession {
         let capability = self.asr_capabilities.and_then(|caps| caps.streaming).ok_or("Selected ASR worker does not advertise streaming")?;
         let mut guard = self.worker.lock().await;
         let worker = guard.as_mut().ok_or("Indexed ASR worker stopped")?;
-        let start = worker.asr_stream_command("stream_start", json!({"gigaam_version":1,"word_timestamps":false})).await?;
-        let id = start["stream_id"].as_str().and_then(|id| uuid::Uuid::parse_str(id).ok()).ok_or("Invalid stream identity")?;
-        if start["next_packet_index"] != 0 { return Err("Invalid initial stream packet index".into()); }
+        if stop.is_cancelled() { return Err("ASR streaming cancelled".into()); }
+        let start = match worker.asr_stream_command("stream_start", json!({"gigaam_version":1,"word_timestamps":false})).await {
+            Ok(start) => start,
+            Err(error) => { self.observed.send_replace(worker.snapshot()); return Err(error); }
+        };
+        let id = start["stream_id"].as_str().and_then(|id| uuid::Uuid::parse_str(id).ok());
+        let Some(id) = id.filter(|_| start["next_packet_index"] == 0) else {
+            worker.invalidate_asr_stream().await;
+            self.observed.send_replace(worker.snapshot());
+            return Err("Invalid initial stream identity or packet index".into());
+        };
         let mut sequence = 0u64;
         let mut samples = 0usize;
         let mut text = String::new();
@@ -194,7 +202,9 @@ impl IndexedSpeechSession {
                 }
             }
         }.await;
-        if result.is_err() { let _ = worker.asr_stream_command("stream_cancel", json!({"stream_id":id})).await; }
+        if result.is_err() && worker.asr_stream_command("stream_cancel", json!({"stream_id":id})).await.is_err() {
+            worker.invalidate_asr_stream().await;
+        }
         self.observed.send_replace(worker.snapshot());
         result
     }

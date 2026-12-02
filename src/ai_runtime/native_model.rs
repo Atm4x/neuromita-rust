@@ -311,7 +311,9 @@ impl VendorWorkerContract {
 
 fn gigaam_asr_capabilities(caps: &Value) -> Result<super::speech::AsrCapabilities, NativeModelError> {
     use super::speech::{AsrCapabilities, AsrStreamingCapability};
-    let Some(stream) = caps.get("gigaam_capability").and_then(|value| value.get("streaming")).filter(|value| !value.is_null()) else {
+    let capability = caps.get("gigaam_capability").filter(|value| !value.is_null());
+    if capability.is_some_and(|value| !value.is_object()) { return Err(NativeModelError::Protocol); }
+    let Some(stream) = capability.and_then(|value| value.get("streaming")).filter(|value| !value.is_null()) else {
         return Ok(AsrCapabilities::default());
     };
     if stream["pcm_format"] != "f32le" || stream["sample_rate_hz"] != 16_000 || stream["channels"] != 1 || stream["max_active_streams"] != 1 {
@@ -529,7 +531,7 @@ impl NativeModelProcess {
         self.child.id()
     }
 
-    async fn invalidate(&mut self, cause: NativeFailure) {
+    pub(super) async fn invalidate(&mut self, cause: NativeFailure) {
         self.phase = NativePhase::Failed;
         self.last_failure = Some(cause);
         let _ = self.child.start_kill();
@@ -562,7 +564,9 @@ impl NativeModelProcess {
         } else {
             MAX_FRAME_BYTES
         };
-        let deadline = if matches!(command, "warmup" | "infer")
+        let deadline = if matches!(command, "stream_start" | "stream_push" | "stream_finish" | "stream_cancel") {
+            self.launch.request_timeout.min(Duration::from_secs(10))
+        } else if matches!(command, "warmup" | "infer")
             && (matches!(self.vendor_contract, Some(VendorWorkerContract::F5))
                 || (self.launch.backend == NativeBackend::Trt
                     && matches!(self.vendor_contract, Some(VendorWorkerContract::FishSpeech))))

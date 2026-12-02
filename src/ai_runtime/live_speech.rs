@@ -143,8 +143,13 @@ impl LiveSpeechRuntime {
         });
     }
 
-    fn publish_worker(&self, service: AiService, worker: &NativeModelSnapshot, revision: String) {
-        self.set_status(service, ServiceRuntimeStatus::from_native(worker, Some(revision)));
+    async fn publish_worker(&self, service: AiService, worker: &NativeModelSnapshot, revision: String) {
+        let mut status = ServiceRuntimeStatus::from_native(worker, Some(revision.clone()));
+        if service == AiService::Asr && status.phase == RuntimePhase::ModelReady {
+            let model = SpeechModelReference::rust(worker.model_id.clone(), revision);
+            status.asr_capabilities = self.native.asr_capabilities(&model).await.ok();
+        }
+        self.set_status(service, status);
     }
 
     async fn retire(&self, service: AiService) -> Result<(), String> {
@@ -307,7 +312,7 @@ impl LiveSpeechRuntime {
                     .as_ref()
                     .and_then(|model| model.revision.clone())
                     .expect("validated revision"),
-            ),
+            ).await,
             Ok(None) => self.set_status(service, ServiceRuntimeStatus::default()),
             Err(error) => {
                 // Failed desired selection cannot leave a different generation available to inference.
@@ -356,7 +361,7 @@ impl LiveSpeechRuntime {
                         service,
                         &worker,
                         model.revision.clone().expect("validated revision"),
-                    );
+                    ).await;
                 } else if self.snapshot().service(service).phase == RuntimePhase::ModelReady {
                     self.set_status(
                         service,
@@ -389,11 +394,17 @@ pub(crate) async fn watch_speech_settings(
     let mut incoming = runtime.incoming.lock().await;
     let mut poll = tokio::time::interval(Duration::from_secs(3));
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut previous_asr = None;
     loop {
         let settings = updates.borrow_and_update().clone();
         if stop.is_cancelled() || settings.closed {
             break;
         }
+        let current_asr = (&settings.values.speech.asr, &settings.values.speech.asr_model_options);
+        if previous_asr.as_ref().is_some_and(|(asr, options)| asr != current_asr.0 || options != current_asr.1) {
+            capture.lock().await.stop().await;
+        }
+        previous_asr = Some((current_asr.0.clone(), current_asr.1.clone()));
         tokio::join!(
             runtime.reconcile_service(
                 AiService::Tts,

@@ -188,6 +188,7 @@ pub enum UiUpdate {
     Selection(ChatSelection),
     Conversation(ChatOrigin, Box<ConversationSnapshot>),
     Draft(SpeechDraftSnapshot),
+    SpeechPartial(Option<neuromita::audio::transcript_bridge::RoutedPartial>),
     DraftEdited(ChatOrigin, u64, Result<SpeechDraftSnapshot, String>),
     Sent(ChatOrigin, String),
     ScreenSendCancelled(ChatOrigin, uuid::Uuid),
@@ -258,6 +259,7 @@ impl UiUpdate {
             Update::Selection(v) => Self::Selection(v),
             Update::Snapshot(o, v) => Self::Conversation(o, v),
             Update::SpeechDraft(v) => Self::Draft(v),
+            Update::SpeechPartial(v) => Self::SpeechPartial(v),
             Update::DraftEdited(o, ticket, v) => Self::DraftEdited(o, ticket, v),
             Update::Sent(o, v) => Self::Sent(o, v),
             Update::ScreenSendCancelled(o, ticket) => Self::ScreenSendCancelled(o, ticket),
@@ -437,6 +439,32 @@ impl State {
         }
         state
     }
+    pub(super) fn preview_asr_streaming(&mut self, sandbox: bool) {
+        assert!(self.preview);
+        use neuromita::{ai_runtime::{AiService, runtime_status::{LoadedModel, RuntimePhase, ServiceRuntimeStatus}, speech::{AsrCapabilities, AsrStreamingCapability}}, settings::{AsrRecognitionMode, SpeechModelReference}};
+        let model = SpeechModelReference::rust("gigaam_v4_rnnt", "b".repeat(64));
+        self.edit_settings(super::settings_state::Edit::Model(AiService::Asr, model.clone()));
+        self.edit_settings(super::settings_state::Edit::AsrDevice("native".into(), "preview-mic".into()));
+        self.edit_settings(super::settings_state::Edit::AsrEnabled(true));
+        self.edit_settings(super::settings_state::Edit::RecognitionMode(AsrRecognitionMode::Streaming));
+        self.runtime_status.services.insert(AiService::Asr, ServiceRuntimeStatus {
+            phase: RuntimePhase::ModelReady,
+            active_model: Some(LoadedModel { plugin_id: model.model_id, asset_revision: model.revision }),
+            asr_capabilities: Some(AsrCapabilities { streaming: Some(AsrStreamingCapability { sample_rate_hz: 16000, max_packet_samples: 160000, max_utterance_samples: 4800000 }) }),
+            ..Default::default()
+        });
+        if sandbox {
+            let selection = ChatSelection { character: neuromita::character::CharacterId::Crazy, revision: 1 };
+            self.selection = Some(selection);
+            self.asr_ui.session.phase = neuromita::audio::controller::SpeechSessionPhase::Listening;
+            self.asr_ui.partial = Some(neuromita::audio::transcript_bridge::RoutedPartial { ticket: uuid::Uuid::new_v4(), character: selection.character, selection_revision: selection.revision, text: "Привет, Мита! Сегодня я хотел рассказать тебе…".into() });
+            self.navigate(Page::Sandbox);
+        } else {
+            self.navigate(Page::Settings);
+            self.select_settings_tab(super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Asr));
+        }
+    }
+
     pub(super) fn start_services(&mut self) {
         if self.runtime.is_some() || self.preview || self.onboarding.requires_consent {
             return;
@@ -837,6 +865,7 @@ impl State {
                 if self.asr_ui.session == v {
                     return false;
                 }
+                if v.phase != neuromita::audio::controller::SpeechSessionPhase::Listening { self.asr_ui.partial = None; }
                 self.asr_ui.session = v;
             }
             UiUpdate::Microphone(v) => {
@@ -862,6 +891,7 @@ impl State {
                     return false;
                 }
                 self.sandbox_ui.selection_changed();
+                self.asr_ui.partial = None;
                 self.selection = Some(v);
                 self.draft.replace_text("");
             }
@@ -875,6 +905,11 @@ impl State {
                 if reset { ui.chat_at_bottom = true; }
                 ui.messages.observe(&v.messages, reset, neuromita::request::TimelineFence{at:v.at,selection:v.selection});
                 self.conversation = Some(v);
+            }
+            UiUpdate::SpeechPartial(v) => {
+                let v = v.filter(|p| self.origin() == Some(ChatOrigin { character: p.character, selection_revision: p.selection_revision }));
+                if self.asr_ui.partial == v { return false; }
+                self.asr_ui.partial = v;
             }
             UiUpdate::Draft(v) => {
                 if Some(v.selection) != self.selection { return false; }

@@ -3121,6 +3121,9 @@ impl AiHubNativeService {
         let indexed = self.state.lock().await.indexed_speech.get(&NativeSpeechKind::Asr).cloned();
         if let Some(session) = indexed {
             session.check(&model.model_id, super::native_registry::parse_sha256(revision).map_err(|e| e.to_string())?)?;
+            if session.snapshot(NativeSpeechKind::Asr).worker.is_none_or(|worker| worker.phase != super::native_model::NativePhase::Ready) {
+                return Err("ASR worker is not ready".into());
+            }
             return session.asr_capabilities().ok_or_else(|| "Active model does not expose ASR capabilities".into());
         }
         Ok(Default::default())

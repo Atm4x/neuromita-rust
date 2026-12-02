@@ -1136,6 +1136,10 @@ impl IndexedWorkerSession {
         self.process.asr_capabilities()
     }
 
+    pub(super) async fn invalidate_asr_stream(&mut self) {
+        self.process.invalidate(super::native_model::NativeFailure::Protocol).await;
+    }
+
     pub(super) async fn asr_stream_command(&mut self, command: &'static str, payload: serde_json::Value) -> Result<serde_json::Value, String> {
         self.process.asr_stream_command(command, payload).await.map_err(|e| e.to_string())
     }

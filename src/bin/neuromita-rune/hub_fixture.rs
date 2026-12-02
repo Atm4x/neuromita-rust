@@ -56,12 +56,12 @@ pub fn fixture() -> Hub {
         ),
         (
             "gigaam-v3",
-            "GigaAM v3",
+            "GigaAM",
             "asr",
-            "3.0.0",
-            vec![("gigaam_ctc", "GigaAM CTC", "RU")],
+            "1.0.2",
+            vec![("gigaam_v4_rnnt", "GigaAM v4 RNNT", "RU")],
             NativeBackend::Cuda,
-            false,
+            true,
         ),
         (
             "whisper",

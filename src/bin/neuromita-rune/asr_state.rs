@@ -109,6 +109,8 @@ pub struct AsrUi {
     pub device_combo: ComboboxState,
     pub backend_combo: ComboboxState,
     pub mode_combo: ComboboxState,
+    pub recognition_combo: ComboboxState,
+    pub partial: Option<neuromita::audio::transcript_bridge::RoutedPartial>,
     pub language_combo: ComboboxState,
     pub numbers: BTreeMap<Number, TextEdit>,
     observed: BTreeMap<Number, u32>,
@@ -123,6 +125,8 @@ impl Default for AsrUi {
             device_combo: Default::default(),
             backend_combo: Default::default(),
             mode_combo: Default::default(),
+            recognition_combo: Default::default(),
+            partial: None,
             language_combo: Default::default(),
             numbers: Number::ALL
                 .into_iter()
@@ -137,6 +141,7 @@ impl AsrUi {
         self.device_combo.close();
         self.backend_combo.close();
         self.mode_combo.close();
+        self.recognition_combo.close();
         self.language_combo.close();
     }
     fn changed(&self, n: Number) -> bool {

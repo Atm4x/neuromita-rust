@@ -59,6 +59,8 @@ impl Default for TtsPreferences {
 #[serde(deny_unknown_fields)]
 pub struct AsrPreferences {
     #[serde(default)]
+    pub recognition_mode: AsrRecognitionMode,
+    #[serde(default)]
     pub enabled: bool,
     pub recognizer_id: String,
     pub device_id: String,
@@ -78,10 +80,19 @@ pub struct AsrPreferences {
     pub min_speech_ms: u32,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AsrRecognitionMode {
+    #[default]
+    Batch,
+    Streaming,
+}
+
 impl Default for AsrPreferences {
     fn default() -> Self {
         Self {
             enabled: false,
+            recognition_mode: AsrRecognitionMode::Batch,
             recognizer_id: String::new(),
             device_id: String::new(),
             audio_backend: String::new(),

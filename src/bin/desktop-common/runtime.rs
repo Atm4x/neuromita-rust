@@ -606,6 +606,7 @@ pub enum Update {
     SpeechSessionStatus(SpeechSessionSnapshot),
     MicrophoneTestStatus(MonitorSnapshot),
     SpeechDraft(neuromita::presentation::SpeechDraftSnapshot),
+    SpeechPartial(Option<neuromita::audio::transcript_bridge::RoutedPartial>),
     #[cfg(feature = "rune-ui")]
     DraftEdited(ChatOrigin, u64, Result<neuromita::presentation::SpeechDraftSnapshot, String>),
     SpeechSelection(SpeechSelector, Result<Box<SpeechSettings>, String>),
@@ -1029,6 +1030,8 @@ async fn observe(
     let mut speech_status = administration.speech.observe();
     let mut microphone_test = administration.audio_input.observe_test();
     let mut draft_updates = administration.speech_chat.observe();
+    let mut partial_updates = app.observe_partial_transcripts();
+    publish(Update::SpeechPartial(partial_updates.borrow_and_update().clone()));
     publish(Update::SpeechDraft(
         draft_updates.borrow_and_update().clone(),
     ));
@@ -2018,6 +2021,11 @@ async fn observe(
                 remote_revision = state.revision;
                 publish(Update::RemoteVoices(remote_admin.config()));
                 publish(Update::RemoteVoiceState(remote_message(&state.phase).into(), state.busy));
+                refresh_views = false;
+            },
+            changed = partial_updates.changed() => {
+                changed.map_err(|_| "Speech partial observation closed")?;
+                publish(Update::SpeechPartial(partial_updates.borrow_and_update().clone()));
                 refresh_views = false;
             },
             changed = draft_updates.changed() => {

@@ -619,6 +619,7 @@ fn apply_with_catalog(
                 render_chat_selection(window, revision, selected);
             }
         }
+        Update::SpeechPartial(_) => {},
         Update::SpeechDraft(snapshot) => {
             if matches_origin(
                 window,

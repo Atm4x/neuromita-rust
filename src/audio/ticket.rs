@@ -39,6 +39,7 @@ impl SpeechStream {
     pub fn ticket(self: &Arc<Self>) -> SpeechTicket {
         let generation = self.generation.lock().expect("speech generation poisoned");
         SpeechTicket {
+            id: Uuid::new_v4(),
             stream: Arc::clone(self),
             generation: generation.id,
             stop: generation.stop.child_token(),
@@ -56,6 +57,7 @@ impl Drop for SpeechStream {
 }
 
 pub struct SpeechTicket {
+    id: Uuid,
     stream: Arc<SpeechStream>,
     generation: Uuid,
     stop: CancellationToken,
@@ -74,6 +76,15 @@ impl SpeechTicket {
             .lock()
             .expect("speech generation poisoned");
         generation.id == self.generation && !self.stop.is_cancelled()
+    }
+
+    pub fn id(&self) -> Uuid {
+        self.id
+    }
+
+    pub fn with_current<T>(&self, publish: impl FnOnce() -> T) -> Option<T> {
+        let generation = self.stream.generation.lock().expect("speech generation poisoned");
+        (generation.id == self.generation && !self.stop.is_cancelled() && !self.admitted.load(Ordering::Acquire)).then(publish)
     }
 
     pub fn admit<T>(&self, admission: impl FnOnce() -> T) -> Option<T> {

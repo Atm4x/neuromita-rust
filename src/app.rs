@@ -1509,6 +1509,10 @@ impl ApplicationLifecycle {
         self.speech_capture.transcripts.subscribe()
     }
 
+    pub fn observe_partial_transcripts(&self) -> tokio::sync::watch::Receiver<Option<crate::audio::transcript_bridge::RoutedPartial>> {
+        self.speech_capture.transcripts.observe_partial()
+    }
+
     pub async fn stop_speech_capture(&self) {
         self.speech_capture.stop().await;
     }
