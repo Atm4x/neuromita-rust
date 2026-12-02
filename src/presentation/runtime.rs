@@ -131,7 +131,7 @@ mod tests {
         let native = crate::ai_runtime::native_service::AiHubNativeService::new(root.clone());
         let knowledge = std::sync::Arc::new(KnowledgeRuntime::new(
             Err(EmbeddingError::Configuration("missing selected embedding".into())),
-            Some(NativeKnowledgeSelection { embedding: InstalledWorkerReference { model_id: "missing".into(), revision: "a".repeat(64) }, cache_entries: 128, fusion: FusionMode::VectorOnly, reranker: None }),
+            Some(NativeKnowledgeSelection { embedding: InstalledWorkerReference { model_id: "missing".into(), package_id: "semantic".into() }, cache_entries: 128, fusion: FusionMode::VectorOnly, reranker: None }),
             std::sync::Arc::new(|_,_| Box::pin(async { Err(EmbeddingError::StaleKnowledge) })),
         ).unwrap());
         let presenter = RuntimeStatePresenter::new(None).with_native_owner(std::sync::Arc::downgrade(&native),std::sync::Arc::downgrade(&knowledge));

@@ -143,7 +143,7 @@ pub fn fixture() -> Hub {
                         vec![Receipt {
                             reference: InstalledWorkerReference {
                                 model_id: model.into(),
-                                revision: "b".repeat(64),
+                                package_id: id.into(),
                             },
                             service,
                             selectable: true,

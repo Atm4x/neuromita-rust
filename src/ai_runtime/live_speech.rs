@@ -25,6 +25,7 @@ struct Selection {
     requested: bool,
     preload: bool,
     model: Option<SpeechModelReference>,
+    content: Option<String>,
     execution: std::collections::BTreeMap<String, crate::settings::WorkerExecutionPreference>,
 }
 
@@ -39,6 +40,7 @@ impl Selection {
             requested,
             preload: requested && (service != AiService::Tts || settings.tts.local_auto_load),
             model: requested.then(|| settings.model_for(service)).flatten(),
+            content: None,
             execution: Default::default(),
         }
     }
@@ -65,7 +67,7 @@ impl Selection {
                     .into(),
             );
         }
-        if model.revision.is_none() {
+        if model.source.is_none() {
             return Err("Native model revision missing".into());
         }
         Ok(Some(model))
@@ -155,9 +157,7 @@ impl LiveSpeechRuntime {
     async fn retire(&self, service: AiService) -> Result<(), String> {
         if let Some(active) = self.registry.active(service).map_err(|e| e.to_string())? {
             let revision = active
-                .model
-                .revision
-                .as_deref()
+                .model.source_key()
                 .ok_or("Active model revision missing")?;
             self.native
                 .deactivate_exact_for_service(Self::kind(service), &active.model.model_id, revision)
@@ -175,9 +175,7 @@ impl LiveSpeechRuntime {
         self.native
             .validate_speech_selection(service, model)
             .await?;
-        let revision = model
-            .revision
-            .as_deref()
+        let revision = model.source_key()
             .ok_or("Native model revision missing")?;
         let expected = ServiceModel {
             service,
@@ -210,7 +208,7 @@ impl LiveSpeechRuntime {
     async fn reconcile_service(
         &self,
         service: AiService,
-        desired: Selection,
+        mut desired: Selection,
         owner: &SettingsOwner,
         capture: &Mutex<SpeechSessionController>,
         stop: &CancellationToken,
@@ -225,6 +223,7 @@ impl LiveSpeechRuntime {
         if stop.is_cancelled() {
             return;
         }
+        desired.content = desired.model.as_ref().and_then(|model| self.native.selected_worker_content(model));
         let active = self.registry.active(service);
         let disabled_worker =
             !desired.requested && active.as_ref().is_ok_and(|active| active.is_some());
@@ -241,7 +240,7 @@ impl LiveSpeechRuntime {
                     model: model.clone().into(),
                 };
                 let execution_changed = applied.as_ref().is_some_and(|current| {
-                    current.model == desired.model && current.execution != desired.execution
+                    current.model == desired.model && (current.execution != desired.execution || current.content != desired.content)
                 });
                 match active {
                     Ok(Some(active)) if active == expected && !execution_changed => {
@@ -272,7 +271,7 @@ impl LiveSpeechRuntime {
                     },
                 );
                 let execution_changed = applied.as_ref().is_some_and(|current| {
-                    current.model == desired.model && current.execution != desired.execution
+                    current.model == desired.model && (current.execution != desired.execution || current.content != desired.content)
                 });
                 if execution_changed || (explicit && service == AiService::Asr) {
                     match self.retire(service).await {
@@ -294,7 +293,7 @@ impl LiveSpeechRuntime {
         };
         let current = owner
             .snapshot_all()
-            .is_ok_and(|snapshot| Selection::from_profile(&snapshot.values, service) == desired);
+            .is_ok_and(|snapshot| { let mut current = Selection::from_profile(&snapshot.values, service); current.content = current.model.as_ref().and_then(|model| self.native.selected_worker_content(model)); current == desired });
         if stop.is_cancelled() || !current {
             if let Err(error) = self.retire(service).await {
                 tracing::warn!(?service, %error, "stale speech worker shutdown failed");
@@ -310,7 +309,7 @@ impl LiveSpeechRuntime {
                 desired
                     .model
                     .as_ref()
-                    .and_then(|model| model.revision.clone())
+                    .and_then(|model| model.source_key().map(str::to_owned))
                     .expect("validated revision"),
             ).await,
             Ok(None) => self.set_status(service, ServiceRuntimeStatus::default()),
@@ -347,20 +346,13 @@ impl LiveSpeechRuntime {
                 if let Some(session) = snapshot.service_workers.into_iter().find(|session| {
                     session.service == Self::kind(service)
                         && session.choice.model_id == model.model_id
-                        && model.revision.as_deref().is_some_and(|rev| {
-                            rev == session
-                                .choice
-                                .manifest_sha256
-                                .iter()
-                                .map(|byte| format!("{byte:02x}"))
-                                .collect::<String>()
-                        })
+                        && self.registry.active(service).is_ok_and(|active| active.is_some_and(|active| active.model == model.clone().into()))
                 }) && let Some(worker) = session.worker
                 {
                     self.publish_worker(
                         service,
                         &worker,
-                        model.revision.clone().expect("validated revision"),
+                        model.source_key().map(str::to_owned).expect("validated revision"),
                     ).await;
                 } else if self.snapshot().service(service).phase == RuntimePhase::ModelReady {
                     self.set_status(

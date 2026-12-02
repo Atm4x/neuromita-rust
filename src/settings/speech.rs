@@ -113,7 +113,7 @@ impl Default for AsrPreferences {
     }
 }
 
-use crate::ai_runtime::model_identity::AiModelIdentity;
+use crate::ai_runtime::model_identity::{AiModelIdentity, NativeModelSource};
 pub use crate::ai_runtime::model_identity::WorkerImplementation;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,7 +122,7 @@ pub struct SpeechModelReference {
     pub model_id: String,
     pub implementation: WorkerImplementation,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revision: Option<String>,
+    pub source: Option<NativeModelSource>,
 }
 
 impl From<SpeechModelReference> for AiModelIdentity {
@@ -130,7 +130,7 @@ impl From<SpeechModelReference> for AiModelIdentity {
         Self {
             model_id: model.model_id,
             implementation: model.implementation,
-            revision: model.revision,
+            source: model.source,
         }
     }
 }
@@ -140,30 +140,26 @@ impl SpeechModelReference {
         Self {
             model_id: model_id.into(),
             implementation: WorkerImplementation::Python,
-            revision: None,
+            source: None,
         }
     }
 
-    pub fn rust(model_id: impl Into<String>, manifest_sha256: impl Into<String>) -> Self {
+    pub fn rust(model_id: impl Into<String>, source_key: impl Into<String>) -> Self {
         Self {
             model_id: model_id.into(),
             implementation: WorkerImplementation::Rust,
-            revision: Some(manifest_sha256.into()),
+            source: Some(NativeModelSource::from_key(source_key)),
         }
     }
 
-    /// Distinguishes same-named model implementations without changing the model name.
+    pub fn source_key(&self) -> Option<&str> { self.source.as_ref().map(NativeModelSource::key) }
+
+    pub fn worker_id(&self) -> Option<&str> { self.source.as_ref().and_then(NativeModelSource::worker_id) }
+
     pub fn variant_key(&self) -> String {
         match self.implementation {
-            WorkerImplementation::Python => match &self.revision {
-                Some(revision) => format!("python:{}@{revision}", self.model_id),
-                None => format!("python:{}", self.model_id),
-            },
-            WorkerImplementation::Rust => format!(
-                "rust:{}@{}",
-                self.model_id,
-                self.revision.as_deref().unwrap_or_default()
-            ),
+            WorkerImplementation::Python => format!("python:{}", self.model_id),
+            WorkerImplementation::Rust => format!("rust:{}@{}", self.model_id, self.source_key().unwrap_or_default()),
         }
     }
 
@@ -177,16 +173,11 @@ impl SpeechModelReference {
         {
             return Err(SettingsError::Validation("invalid model identity".into()));
         }
-        if self.implementation == WorkerImplementation::Rust
-            && !self.revision.as_ref().is_some_and(|s| {
-                s.len() == 64
-                    && s.bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            })
-        {
-            return Err(SettingsError::Validation(
-                "Rust model requires a canonical lowercase manifest SHA-256".into(),
-            ));
+        if match self.implementation {
+            WorkerImplementation::Rust => self.source.as_ref().is_none_or(|source| !source.valid()),
+            WorkerImplementation::Python => self.source.is_some(),
+        } {
+            return Err(SettingsError::Validation("invalid model source".into()));
         }
         Ok(())
     }
@@ -199,12 +190,8 @@ pub struct SpeechSettings {
     pub voice_set: Option<crate::ai_runtime::voice_set::VoiceSetReference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rvc_model: Option<super::InstalledWorkerReference>,
-    #[serde(
-        default,
-        alias = "tts_voice_conversion",
-        deserialize_with = "deserialize_rvc_revisions"
-    )]
-    pub tts_rvc_revisions: BTreeSet<String>,
+    #[serde(default)]
+    pub tts_conversion: BTreeMap<String, BTreeSet<String>>,
     pub tts: TtsPreferences,
     pub asr: AsrPreferences,
     pub tts_model_options: BTreeMap<String, serde_json::Value>,
@@ -215,46 +202,20 @@ pub struct SpeechSettings {
     pub asr_model: Option<SpeechModelReference>,
 }
 
-fn deserialize_rvc_revisions<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<BTreeSet<String>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Stored {
-        Revisions(BTreeSet<String>),
-        Legacy(bool),
-    }
-    match Stored::deserialize(deserializer)? {
-        Stored::Revisions(revisions) => Ok(revisions),
-        Stored::Legacy(_enabled) => Ok(BTreeSet::new()),
-    }
-}
-
 impl SpeechSettings {
     pub fn rvc_enabled_for(&self, model: &SpeechModelReference) -> bool {
-        model.implementation == WorkerImplementation::Rust
-            && model
-                .revision
-                .as_ref()
-                .is_some_and(|revision| self.tts_rvc_revisions.contains(revision))
+        model.worker_id().and_then(|id| self.tts_conversion.get(id))
+            .is_some_and(|models| models.contains(&model.model_id))
     }
 
-    pub fn set_rvc_enabled(
-        &mut self,
-        model: &SpeechModelReference,
-        enabled: bool,
-    ) -> Result<(), SettingsError> {
+    pub fn set_rvc_enabled(&mut self, model: &SpeechModelReference, enabled: bool) -> Result<(), SettingsError> {
         model.validate()?;
-        if model.implementation != WorkerImplementation::Rust {
-            return Err(SettingsError::Validation(
-                "RVC requires an exact native TTS receipt".into(),
-            ));
-        }
-        let revision = model.revision.as_ref().expect("validated native revision");
+        let worker = model.worker_id().ok_or_else(|| SettingsError::Validation("RVC requires a publisher TTS worker".into()))?;
         if enabled {
-            self.tts_rvc_revisions.insert(revision.clone());
-        } else {
-            self.tts_rvc_revisions.remove(revision);
+            self.tts_conversion.entry(worker.into()).or_default().insert(model.model_id.clone());
+        } else if let Some(models) = self.tts_conversion.get_mut(worker) {
+            models.remove(&model.model_id);
+            if models.is_empty() { self.tts_conversion.remove(worker); }
         }
         Ok(())
     }
@@ -300,24 +261,18 @@ impl SpeechSettings {
     pub fn validate(&self) -> Result<(), SettingsError> {
         if self.asr.enabled
             && self.asr_model.as_ref().is_none_or(|model| {
-                model.implementation != WorkerImplementation::Rust || model.revision.is_none()
+                model.implementation != WorkerImplementation::Rust || model.source.is_none()
             })
         {
             return Err(SettingsError::Validation(
                 "Выберите установленную модель распознавания".into(),
             ));
         }
-        if self.tts_rvc_revisions.len() > 64
-            || self.tts_rvc_revisions.iter().any(|revision| {
-                revision.len() != 64
-                    || !revision
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            })
-        {
-            return Err(SettingsError::Validation(
-                "invalid TTS RVC receipt preferences".into(),
-            ));
+        if self.tts_conversion.len() > 128 || self.tts_conversion.iter().any(|(worker, models)| {
+            !crate::ai_runtime::model_identity::valid_worker_id(worker) || models.is_empty() || models.len() > 256
+                || models.iter().any(|model| SpeechModelReference::rust(model, worker).validate().is_err())
+        }) {
+            return Err(SettingsError::Validation("invalid TTS conversion preferences".into()));
         }
         if self.voice_set.as_ref().is_some_and(|set| !set.valid())
             || self
@@ -488,9 +443,9 @@ mod tests {
         assert_eq!(presenter.tts.model.get(), None);
     }
     #[test]
-    fn rvc_preferences_are_pinned_to_exact_revisions() {
-        let first = SpeechModelReference::rust("voice", "a".repeat(64));
-        let second = SpeechModelReference::rust("voice", "b".repeat(64));
+    fn rvc_preferences_are_scoped_to_worker_and_model() {
+        let first = SpeechModelReference::rust("voice", "silero-tts");
+        let second = SpeechModelReference::rust("voice", "f5-tts");
         let mut settings = SpeechSettings::default();
         settings.set_rvc_enabled(&first, true).unwrap();
         assert!(settings.rvc_enabled_for(&first));
@@ -504,10 +459,8 @@ mod tests {
         let decoded: SpeechSettings = serde_json::from_value(encoded.clone()).unwrap();
         assert!(decoded.rvc_enabled_for(&first));
         let mut legacy = encoded;
-        legacy.as_object_mut().unwrap().remove("tts_rvc_revisions");
-        legacy["tts_voice_conversion"] = serde_json::json!(true);
-        let decoded: SpeechSettings = serde_json::from_value(legacy).unwrap();
-        assert!(!decoded.rvc_enabled_for(&first));
+        legacy["tts_rvc_revisions"] = serde_json::json!(["a".repeat(64)]);
+        assert!(serde_json::from_value::<SpeechSettings>(legacy).is_err());
         settings.set_rvc_enabled(&second, true).unwrap();
         settings.set_rvc_enabled(&first, false).unwrap();
         assert!(settings.rvc_enabled_for(&second));

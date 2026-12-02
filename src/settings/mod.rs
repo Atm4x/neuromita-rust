@@ -288,7 +288,7 @@ impl SettingsOwner {
                 values.native_workers.set(package.into(), model.into(), choice);
             }
             for edit in conversion.edits {
-                if edit.model.model_id != model {
+                if edit.model.model_id != model || edit.model.worker_id() != Some(package) {
                     return Err(SettingsError::Validation("Voice conversion belongs to another model".into()));
                 }
                 values.speech.set_rvc_enabled(&edit.model, edit.enabled)?;
@@ -326,47 +326,6 @@ impl SettingsOwner {
                     .set(package, model.model_id.clone(), preference);
             }
             values.speech.select_model(service, model)
-        })?;
-        Ok(())
-    }
-
-    pub(crate) fn commit_worker_update(
-        &self,
-        expected: u64,
-        replacements: &[crate::ai_runtime::native_worker_recipe::WorkerReceiptReplacement],
-        entries: &[crate::ai_runtime::native_worker_recipe::WorkerRecipeEntry],
-    ) -> Result<(), SettingsError> {
-        use crate::ai_runtime::AiService;
-        self.try_change(Some(expected), |values| {
-            for entry in entries {
-                for model in &entry.models {
-                    let package = &entry.package.package_id;
-                    if values.native_workers.for_package(package).is_none_or(|models| !models.contains_key(&model.id)) {
-                        values.native_workers.set(package.clone(), model.id.clone(), entry.execution);
-                    }
-                }
-            }
-            for replacement in replacements {
-                let old = &replacement.previous;
-                let new = &replacement.next;
-                match replacement.service {
-                    service @ (AiService::Tts | AiService::Asr) => {
-                        let before = SpeechModelReference::rust(&old.model_id, &old.revision);
-                        let after = SpeechModelReference::rust(&new.model_id, &new.revision);
-                        if service == AiService::Tts && values.speech.rvc_enabled_for(&before) {
-                            values.speech.set_rvc_enabled(&after, true)?;
-                        }
-                        if values.speech.model_for(service).as_ref() == Some(&before) {
-                            values.speech.select_model(service, Some(after))?;
-                        }
-                    }
-                    AiService::VoiceConversion if values.speech.rvc_model.as_ref() == Some(old) => {
-                        values.speech.rvc_model = Some(new.clone());
-                    }
-                    _ => {}
-                }
-            }
-            Ok(())
         })?;
         Ok(())
     }
@@ -612,8 +571,8 @@ mod tests {
         let revision = owner.snapshot_all().unwrap().revision;
         let preference = WorkerExecutionPreference { backend: crate::ai_runtime::native_model::NativeBackend::Wgpu, gpu: None };
         let edits = vec![WorkerInferenceEdit::Parameter(InferenceParameter::Steps, 20), WorkerInferenceEdit::Parameter(InferenceParameter::Seed, 123)];
-        let tts = SpeechModelReference::rust("f5_tts_ru", "a".repeat(64));
-        let rvc = InstalledWorkerReference { model_id: "rvc_v2".into(), revision: "b".repeat(64) };
+        let tts = SpeechModelReference::rust("f5_tts_ru", "f5-tts");
+        let rvc = InstalledWorkerReference { model_id: "rvc_v2".into(), package_id: "rvc-v2".into() };
         let conversion = WorkerConversionCommit {
             edits: vec![WorkerVoiceConversionEdit { model: tts.clone(), enabled: true }],
             rvc_selection: Some((rvc.clone(), Some(preference))),
@@ -652,7 +611,7 @@ mod tests {
         .unwrap();
         let model = InstalledWorkerReference {
             model_id: "rvc_v2".into(),
-            revision: "a".repeat(64),
+            package_id: "rvc-v2".into(),
         };
         let preference = WorkerExecutionPreference {
             backend: crate::ai_runtime::native_model::NativeBackend::Cpu,

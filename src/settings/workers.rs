@@ -46,17 +46,12 @@ impl TensorRtSettings {
 #[serde(deny_unknown_fields)]
 pub struct InstalledWorkerReference {
     pub model_id: String,
-    pub revision: String,
+    pub package_id: String,
 }
 
 impl InstalledWorkerReference {
     pub(super) fn validate(&self) -> bool {
-        self.revision.len() == 64
-            && self
-                .revision
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            && valid_model_id(&self.model_id)
+        crate::ai_runtime::model_identity::valid_worker_id(&self.package_id) && valid_model_id(&self.model_id)
     }
 }
 

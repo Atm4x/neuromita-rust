@@ -94,12 +94,12 @@ impl RvcSession {
         AiModelIdentity {
             model_id: self.model.model_id.clone(),
             implementation: WorkerImplementation::Rust,
-            revision: Some(self.model.revision.clone()),
+            source: Some(super::model_identity::NativeModelSource::from_key(&self.model.package_id)),
         }
     }
 
     pub(super) fn runtime_status(&mut self) -> super::runtime_status::ServiceRuntimeStatus {
-        super::runtime_status::ServiceRuntimeStatus::from_native(&self.worker.poll_liveness(), Some(self.model.revision.clone()))
+        super::runtime_status::ServiceRuntimeStatus::from_native(&self.worker.poll_liveness(), Some(self.model.package_id.clone()))
     }
 
     pub fn poll_ready(&mut self) -> bool {

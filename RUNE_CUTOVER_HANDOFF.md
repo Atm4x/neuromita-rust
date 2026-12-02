@@ -333,3 +333,15 @@ Verified on local earlier bundle + changes: Rust 1.100.0 offline, 10/10 hub_ bin
 ## NEXT_AGENT — physical worker acceptance
 
 - Verify on the installed profile that F5-TTS Russian updates to 1.0.4 with only the worker archive transfer. Preserve the earlier Fish Speech, GigaAM and update-cancellation acceptance items.
+
+## Latest checkpoint — Vendor-for-burn single-worker cutover (2026-12-02)
+
+- Base: `710c6c9a25e5de59e799cb71b3affa104d4d3df1` (verified Git Bridge artifact 15651817634, run 46967255801). The new architecture is specified in `VENDOR_WORKER_ARCHITECTURE.md`; its contract supersedes the revision-based Vendor installation material above. No compatibility migration or fallback. Use a fresh dev installation/profile, not old receipt directories. Independent standalone native packages, VoiceSets and shared runtimes are outside this cutover.
+- Canonical worker directory is keyed by publisher package ID; runtime and resource inputs live below it. Resource metadata does not duplicate package metadata. One transient candidate/previous/discovery area, with recovery and cleanup. Update retains verified unchanged inputs via hardlinks and publishes one current package; the current signed-index-pinned ZIP is retained once for verification. No settings rewrite on update. Native references use stable package/model IDs, with separate standalone source identity; TTS conversion is keyed by worker/model. Content fingerprints still guard runtime and semantic cache invalidation. Core, speech/RVC/semantic owners, settings, catalog, Rune, active Slint adapter and MCP/IPC contracts were adjusted.
+- Verification in Linux Rust 1.100 offline: library and Rune executable `cargo check` passed; 20 focused native-worker tests passed before expansion of the store recovery/repeated-update regression. The first expanded test build found a test-local name shadowing error, corrected in source. All-target check remains blocked by pre-existing `ChatScope`/`ChatSelection` errors in `tests/local_control.rs` (4761/4806). No Windows GPU/real publisher download acceptance, full workspace test pass, or full Slint acceptance is claimed. No source changes to Vendor-for-burn or legacy standalone revision store.
+
+## NEXT_AGENT — single-worker acceptance
+
+- Continue from the separate single-worker branch, not the old revision-based store. Recheck full native install/update/cancel with real manifests and model files, archive-only and locally imported input updates, all GUI/IPC paths, live speech/RVC/knowledge reconciliation after cancelled replacement, actual embedding-space invalidation, Windows hardlink/rename/recovery and startup. Crash recovery has bounded filesystem rollback; power-loss durability is not certified. The focused repeated-update test now passes; check the remaining full suite. Do not recreate per-install settings or history. Keep older unrelated Rune residuals; do not reintroduce migration/legacy fallback.
+
+Final focused verification: 20/20 passed, including three sequential replacements preserving unchanged weight bytes/inode, interrupted rename recovery and cancelled candidate cleanup.

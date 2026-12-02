@@ -155,7 +155,7 @@ fn ready(s: &State, v: &AppSettings) -> bool {
             r.service == AiService::Asr
                 && r.selectable
                 && r.reference.model_id == reference.model_id
-                && reference.revision.as_deref() == Some(r.reference.revision.as_str())
+                && reference.source_key() == Some(r.reference.package_id.as_str())
         })
 }
 fn toolbar(s: &State, v: &AppSettings, available: bool, wide: bool, layer: &mut Vec<El>) -> El {
@@ -559,7 +559,7 @@ pub(super) fn streaming_support(s: &State) -> Option<bool> {
     let selected = s.settings.as_ref()?.values.speech.model_for(AiService::Asr)?;
     let phase = s.runtime_status.service(AiService::Asr);
     let active = phase.active_model.as_ref()?;
-    if phase.phase != RuntimePhase::ModelReady || active.plugin_id != selected.model_id || active.asset_revision != selected.revision { return None; }
+    if phase.phase != RuntimePhase::ModelReady || active.plugin_id != selected.model_id || active.asset_revision.as_deref() != selected.source_key() { return None; }
     phase.asr_capabilities.map(|c| c.streaming.is_some())
 }
 

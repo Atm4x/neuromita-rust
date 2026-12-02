@@ -344,7 +344,7 @@ pub fn bind(window: &AppWindow, send: Rc<dyn Fn(Command)>) {
                 choose_worker(Command::SelectRvcModel(
                     neuromita::settings::InstalledWorkerReference {
                         model_id: model.into(),
-                        revision: revision.into(),
+                        package_id: revision.into(),
                     },
                 ));
                 return;
@@ -368,7 +368,7 @@ pub fn bind(window: &AppWindow, send: Rc<dyn Fn(Command)>) {
                     service,
                     neuromita::settings::InstalledWorkerReference {
                         model_id: model.into(),
-                        revision: revision.into(),
+                        package_id: revision.into(),
                     },
                 ));
                 return;
@@ -604,9 +604,9 @@ fn worker_installations(
                     rvc_available,
                     rvc_required,
                     rvc_enabled: rvc_available
-                        && (rvc_required || plan.tts_rvc_revisions.contains(&receipt.revision)),
+                        && (rvc_required || plan.rvc_enabled_models.contains(&receipt.model_id)),
                     service: service.into(),
-                    revision: receipt.revision.as_str().into(),
+                    revision: receipt.package_id.as_str().into(),
                     selectable: readiness.selectable,
                     selected: readiness.selected,
                     worker_ready: readiness.worker_ready,
@@ -991,7 +991,7 @@ fn model(entry: UnifiedHubEntry) -> HubModel {
         WorkerImplementation::Rust => "rust",
     };
     HubModel {
-        id: entry.identity.model_id.into(),
+        id: entry.identity.model_id.clone().into(),
         category: entry.service.into(),
         implementation: match entry.identity.implementation {
             WorkerImplementation::Python => HubImplementation::Unknown,
@@ -1001,7 +1001,7 @@ fn model(entry: UnifiedHubEntry) -> HubModel {
             .indexed_key
             .as_ref()
             .map(|key| key.archive_sha256.clone())
-            .or(entry.identity.revision)
+            .or_else(|| entry.identity.source_key().map(str::to_owned))
             .unwrap_or_default()
             .into(),
         indexed_package: entry

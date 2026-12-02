@@ -273,8 +273,7 @@ impl WorkerWeightsPlan {
     }
 
     pub(super) fn directory(&self, root: &Path) -> Result<PathBuf, NativeHttpsError> {
-        let id: String = self.digest()?.iter().map(|b| format!("{b:02x}")).collect();
-        Ok(root.join(id))
+        Ok(super::native_worker_store::model_directory(root, &self.model_id)?.join("weights"))
     }
 
     pub(super) fn verify_installed(&self, directory: &Path) -> Result<(), NativeHttpsError> {
@@ -330,9 +329,9 @@ impl WorkerWeightsPlan {
                 let source = input.source.as_deref().ok_or(NativeHttpsError::Invalid(
                     "missing local model artifact source",
                 ))?;
-                if !input.retained || !link_retained(source, &stage.package, &item.file, stop).await? {
-                    copy_local(source, &dest, &item.file, stop).await?;
-                }
+                if input.retained {
+                    if !link_retained(source, &stage.package, &item.file, stop).await? { return Err(NativeHttpsError::Invalid("cannot retain unchanged resource without copying")); }
+                } else { copy_local(source, &dest, &item.file, stop).await?; }
             } else if let Some(url) = &item.url {
                 let url = Url::parse(url)
                     .map_err(|_| NativeHttpsError::Invalid("invalid model artifact URL"))?;
@@ -364,6 +363,9 @@ impl WorkerWeightsPlan {
             transferred_bytes: total,
             planned_bytes: Some(total),
         });
+        let parent = destination.parent().expect("model directory");
+        std::fs::create_dir_all(parent)?;
+        check_path(parent, true)?;
         std::fs::rename(&stage.package, destination)?;
         Ok(NativePackageInstallResult {
             model_id: self.model_id,

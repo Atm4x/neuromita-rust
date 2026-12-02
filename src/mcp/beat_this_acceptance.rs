@@ -434,7 +434,7 @@ async fn indexed_rvc_imports_weights_and_uses_selected_gpu_through_mcp() {
         .iter()
         .find(|receipt| receipt["model_id"] == rvc["model_id"])
         .unwrap();
-    mcp.call("presenter_speech_settings",json!({"action":"select_rvc","rvc_model":{"model_id":receipt["model_id"],"revision":receipt["revision"]}})).await;
+    mcp.call("presenter_speech_settings",json!({"action":"select_rvc","rvc_model":{"model_id":receipt["model_id"],"package_id":receipt["package_id"]}})).await;
     let archive = root.join("rvc-fixture.tar");
     // The fixture explicitly maps the available checkpoint to the probe's character.
     let created = mcp.call("presenter_speech_settings",json!({"action":"create_voice_set_archive","path":archive,"draft":{"id":"rvc-acceptance","version":"1","name":"RVC acceptance","locale":"ru","authors":["Test"],"license":"test","characters":[{"character":"Crazy","rvc_v2":{"checkpoint":inputs.join("Models/MitaKind.pth")}}]}})).await;
@@ -481,7 +481,7 @@ async fn indexed_rvc_imports_weights_and_uses_selected_gpu_through_mcp() {
     tts.local_auto_load = true;
     tts.backend = crate::settings::TtsBackend::Local;
     app.presenter().settings.tts.preferences.set(tts).unwrap();
-    mcp.call("presenter_speech_settings",json!({"action":"select_model","service":"tts","model":{"model_id":"v3_en","implementation":"rust","revision":receipt["revision"]}})).await;
+    mcp.call("presenter_speech_settings",json!({"action":"select_model","service":"tts","model":{"model_id":"v3_en","implementation":"rust","source":{"kind":"worker","package_id":receipt["package_id"]}}})).await;
     wait_for_service_model(&app, "v3_en", Duration::from_secs(180)).await;
     let audio = native
         .probe_routed_tts("Hello, world!", "en_0")
@@ -690,7 +690,7 @@ async fn indexed_local_f5_worker_through_mcp() {
             .await;
         let receipt = &saved["snapshot"]["plan"]["service_installations"][0];
         assert_eq!(receipt["model_id"], model);
-        let revision = receipt["revision"].as_str().unwrap();
+        let revision = receipt["package_id"].as_str().unwrap();
         let selection = fixture_voice_set(
             &root,
             include_bytes!("../../assets/eval/ru-01.wav"),
@@ -709,7 +709,7 @@ async fn indexed_local_f5_worker_through_mcp() {
         mcp.call(
             "presenter_speech_settings",
             json!({"action":"select_model","service":"tts",
-            "model":{"model_id":model,"implementation":"rust","revision":revision}}),
+            "model":{"model_id":model,"implementation":"rust","source":{"kind":"worker","package_id":revision}}}),
         )
         .await;
         wait_for_service_model(&app, model, Duration::from_secs(270)).await;
@@ -1012,7 +1012,7 @@ async fn indexed_worker_weights_install_and_start_through_mcp() {
             })).await;
             let plan = mcp.call("presenter_worker_package_plan", identity).await;
             let receipt = &plan["snapshot"]["plan"]["service_installations"][0];
-            let revision = receipt["revision"]
+            let revision = receipt["package_id"]
                 .as_str()
                 .expect("installed speech receipt");
             let service = receipt["service"].as_str().expect("speech service");
@@ -1026,7 +1026,7 @@ async fn indexed_worker_weights_install_and_start_through_mcp() {
             mcp.call(
                 "presenter_speech_settings",
                 json!({"action":"select_model","service":service,
-                "model":{"model_id":model,"implementation":"rust","revision":revision}}),
+                "model":{"model_id":model,"implementation":"rust","source":{"kind":"worker","package_id":revision}}}),
             )
             .await;
             wait_for_service_model(&app, model, Duration::from_secs(90)).await;
@@ -1093,12 +1093,12 @@ async fn indexed_knowledge_workers_match_core_recall_after_restart_through_mcp()
         installed
             .iter()
             .find(|record| record["model_id"] == model)
-            .unwrap()["revision"]
+            .unwrap()["package_id"]
             .clone()
     };
     let config = json!({
-        "embedding":{"model_id":embedding,"revision":revision(embedding)},
-        "reranker":{"model":{"model_id":reranker,"revision":revision(reranker)},"weight_per_mille":500,"limit":8},
+        "embedding":{"model_id":embedding,"package_id":revision(embedding)},
+        "reranker":{"model":{"model_id":reranker,"package_id":revision(reranker)},"weight_per_mille":500,"limit":8},
         "cache_entries":32,"fusion":"vector_only"
     });
     let saved = mcp
@@ -1312,7 +1312,7 @@ async fn indexed_vendor_worker_packages_install_through_mcp() {
             )
             .await;
         assert_eq!(result["result"]["result"]["reused"], false, "{result}");
-        let package_root = root.join("AIData/WorkerPackages").join(id).join(sha);
+        let package_root = root.join("AIData/WorkerPackages").join(id).join("runtime");
         let executable = package_root.join(plan["executable"]["path"].as_str().unwrap());
         assert!(executable.is_file(), "{executable:?}");
         println!("{id} {} ({backend}) installed", package["package_version"]);

@@ -429,7 +429,7 @@ impl State {
                     phase: RuntimePhase::ModelReady,
                     active_model: Some(LoadedModel {
                         plugin_id: "f5_tts_ru".into(),
-                        asset_revision: Some("b".repeat(64)),
+                        asset_revision: Some("f5-tts".into()),
                     }),
                     ..Default::default()
                 },
@@ -465,14 +465,14 @@ impl State {
     pub(super) fn preview_asr_streaming(&mut self, sandbox: bool) {
         assert!(self.preview);
         use neuromita::{ai_runtime::{AiService, runtime_status::{LoadedModel, RuntimePhase, ServiceRuntimeStatus}, speech::{AsrCapabilities, AsrStreamingCapability}}, settings::{AsrRecognitionMode, SpeechModelReference}};
-        let model = SpeechModelReference::rust("gigaam_v4_rnnt", "b".repeat(64));
+        let model = SpeechModelReference::rust("gigaam_v4_rnnt", "gigaam-v3");
         self.edit_settings(super::settings_state::Edit::Model(AiService::Asr, model.clone()));
         self.edit_settings(super::settings_state::Edit::AsrDevice("native".into(), "preview-mic".into()));
         self.edit_settings(super::settings_state::Edit::AsrEnabled(true));
         self.edit_settings(super::settings_state::Edit::RecognitionMode(AsrRecognitionMode::Streaming));
         self.runtime_status.services.insert(AiService::Asr, ServiceRuntimeStatus {
             phase: RuntimePhase::ModelReady,
-            active_model: Some(LoadedModel { plugin_id: model.model_id, asset_revision: model.revision }),
+            active_model: Some(LoadedModel { plugin_id: model.model_id.clone(), asset_revision: model.source_key().map(str::to_owned) }),
             asr_capabilities: Some(AsrCapabilities { streaming: Some(AsrStreamingCapability { sample_rate_hz: 16000, max_packet_samples: 160000, max_utterance_samples: 4800000 }) }),
             ..Default::default()
         });
@@ -3134,7 +3134,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         assert!(matches!(rt.state.hub.confirmation,Some(Confirm::Model(_))));
         tap(&mut rt,"hub-confirm-cancel");
         assert_eq!(rt.state.hub.model.as_deref(),Some("f5_tts_ru"));
-        tap(&mut rt,&format!("hub-rvc-toggle-{}", "b".repeat(64)));
+        tap(&mut rt,&"hub-rvc-toggle-f5-tts".to_owned());
         assert!(commands.try_recv().is_err());
         assert!(rt.state.hub.voice_conversion_enabled(&rt.state.hub.model().unwrap().receipts[0]));
         assert!(!rt.state.hub.model().unwrap().receipts[0].rvc_enabled);
@@ -3145,7 +3145,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         match commands.try_recv().unwrap() {
             Command::BrowseWorkers(WorkerBrowserCommand::SaveConfiguration{execution:Some((NativeBackend::Wgpu,Some(gpu))),edits,conversions,..}) => {
                 assert_eq!(gpu,"fixture-gpu");
-                assert_eq!(conversions, vec![neuromita::settings::WorkerVoiceConversionEdit { model: neuromita::settings::SpeechModelReference::rust("f5_tts_ru", "b".repeat(64)), enabled: true }]);
+                assert_eq!(conversions, vec![neuromita::settings::WorkerVoiceConversionEdit { model: neuromita::settings::SpeechModelReference::rust("f5_tts_ru", "f5-tts"), enabled: true }]);
                 assert_eq!(edits,vec![neuromita::settings::WorkerInferenceEdit::Parameter(InferenceParameter::Steps,24),neuromita::settings::WorkerInferenceEdit::Parameter(InferenceParameter::Seed,123)]);
             }, _ => panic!("expected one atomic configuration command")
         }

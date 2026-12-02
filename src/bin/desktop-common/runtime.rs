@@ -1041,7 +1041,7 @@ async fn observe(
             values.speech.asr_model.clone(),
             values.speech.voice_set.clone(),
             values.speech.rvc_model.clone(),
-            values.speech.tts_rvc_revisions.clone(),
+            values.speech.tts_conversion.clone(),
             values.native_knowledge.clone(),
             values.native_workers.clone(),
             values.tensorrt.clone(),

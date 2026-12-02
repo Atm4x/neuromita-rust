@@ -284,7 +284,7 @@ fn receipt(s: &State, r: &Receipt) -> El {
             .child(label(s.t(tr::hub_selected()), 12.0, 500.0, TEXT))
     } else {
         primary_enabled(
-            &format!("hub-select-{name}-{}", r.reference.revision),
+            &format!("hub-select-{name}-{}", r.reference.package_id),
             s.t(if r.selected {
                 tr::hub_reload()
             } else {
@@ -314,7 +314,7 @@ fn receipt(s: &State, r: &Receipt) -> El {
             .wrap(),
         );
     } else if r.rvc_available || r.rvc_enabled || s.hub.voice_conversion_enabled(r) {
-        let revision = r.reference.revision.clone();
+        let revision = r.reference.package_id.clone();
         let enabled = s.hub.voice_conversion_enabled(r);
         let title = s.t(tr::hub_rvc_conversion());
         result = result.child(line(
@@ -758,12 +758,12 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>) -> El {
                     matches!(receipt.service, AiService::Tts | AiService::Asr | AiService::VoiceConversion)
                         && s.runtime_status.services.get(&receipt.service).and_then(|status| status.active_model.as_ref())
                             .is_some_and(|model| model.plugin_id == receipt.reference.model_id
-                                && model.asset_revision.as_deref() == Some(receipt.reference.revision.as_str()))
+                                && model.asset_revision.as_deref() == Some(receipt.reference.package_id.as_str()))
                 });
             for receipt in active {
                 let service = receipt.service;
                 let model = receipt.reference.clone();
-                actions = actions.child(button(&format!("hub-stop-{}", model.revision), s.t(tr::hub_stop_worker()))
+                actions = actions.child(button(&format!("hub-stop-{}", model.package_id), s.t(tr::hub_stop_worker()))
                     .disabled(s.hub.locked()).on_press(move |s: &mut State| s.hub_stop_worker(service, model.clone())));
             }
             actions

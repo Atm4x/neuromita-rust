@@ -18,6 +18,7 @@ pub mod native_speech;
 pub mod native_trust;
 mod native_vendor_release;
 mod native_worker_installation;
+mod native_worker_store;
 pub mod native_worker_package;
 pub mod native_worker_recipe;
 pub mod native_worker_runtime;

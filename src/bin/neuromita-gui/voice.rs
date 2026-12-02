@@ -495,7 +495,7 @@ pub fn render(window: &AppWindow, speech: &neuromita::settings::SpeechSettings) 
     ui.set_selected_revision(
         selected
             .as_ref()
-            .and_then(|model| model.revision.as_deref())
+            .and_then(|model| model.source_key())
             .unwrap_or_default()
             .into(),
     );
@@ -592,7 +592,7 @@ pub fn installed_choices(
         neuromita::presentation::ai_hub_catalog::indexed_speech_choices(catalog, service)
             .into_iter()
             .filter_map(|choice| {
-                let revision = choice.identity.revision?;
+                let revision = choice.identity.source_key()?.to_owned();
                 Some(LocalModelChoice {
                     disabled: !choice.selectable,
                     badge: if choice.selectable {

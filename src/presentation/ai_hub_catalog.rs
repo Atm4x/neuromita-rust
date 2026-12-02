@@ -23,8 +23,7 @@ impl SpeechHubResourceState {
     }
 }
 
-/// An installed speech model is identified by its verified installation receipt,
-/// not by the archive digest or the display name of the package.
+/// An installed speech resource is identified by its owning worker and model ID.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstalledSpeechChoice {
     pub identity: crate::settings::SpeechModelReference,
@@ -68,7 +67,7 @@ pub fn indexed_speech_choices(
             choices.push(InstalledSpeechChoice {
                 identity: crate::settings::SpeechModelReference::rust(
                     &receipt.model_id,
-                    &receipt.revision,
+                    &receipt.package_id,
                 ),
                 title: model.catalog_title(),
                 backend,
@@ -80,7 +79,7 @@ pub fn indexed_speech_choices(
         a.title
             .cmp(&b.title)
             .then(a.identity.model_id.cmp(&b.identity.model_id))
-            .then(a.identity.revision.cmp(&b.identity.revision))
+            .then(a.identity.source.cmp(&b.identity.source))
     });
     choices.dedup_by(|a, b| a.identity == b.identity);
     choices
@@ -207,7 +206,7 @@ impl UnifiedHubCatalog {
             let (title, description) = worker_label(&package.package_id);
             self.entries.push(UnifiedHubEntry {
                 service: category.into(),
-                identity: AiModelIdentity { model_id: package.package_id.clone(), implementation: WorkerImplementation::Rust, revision: None },
+                identity: AiModelIdentity { model_id: package.package_id.clone(), implementation: WorkerImplementation::Rust, source: None },
                 title: title.into(),
                 description: description.into(),
                 state: SpeechHubResourceState::Discovered,
@@ -235,7 +234,7 @@ impl UnifiedHubCatalog {
                         .map(|receipt| IndexedInstallationView {
                             model: crate::settings::InstalledWorkerReference {
                                 model_id: receipt.model_id.clone(),
-                                revision: receipt.revision.clone(),
+                                package_id: receipt.package_id.clone(),
                             },
                             service: receipt.service,
                             readiness: plan.receipt_readiness(model, receipt),
@@ -249,7 +248,7 @@ impl UnifiedHubCatalog {
                 identity: AiModelIdentity {
                     model_id: plan.package.package_id.clone(),
                     implementation: WorkerImplementation::Rust,
-                    revision: None,
+                    source: None,
                 },
                 title: title.into(),
                 description: format!("{summary} Версия {}.", plan.package.package_version),
@@ -278,7 +277,7 @@ impl UnifiedHubCatalog {
                 identity: AiModelIdentity {
                     model_id: id.into(),
                     implementation: WorkerImplementation::Rust,
-                    revision: None,
+                    source: None,
                 },
                 title: title.into(),
                 description: "Общая зависимость нативных моделей".into(),
@@ -353,7 +352,7 @@ impl UnifiedHubCatalog {
                     identity: AiModelIdentity {
                         model_id: release.model_id.clone(),
                         implementation: WorkerImplementation::Rust,
-                        revision: Some(release.manifest_sha256.clone()),
+                        source: Some(crate::ai_runtime::model_identity::NativeModelSource::from_key(release.manifest_sha256.clone())),
                     },
                     title: release
                         .display_name
@@ -398,7 +397,7 @@ impl UnifiedHubCatalog {
                 .then(a.title.cmp(&b.title))
                 .then(a.identity.model_id.cmp(&b.identity.model_id))
                 .then(a.identity.implementation.cmp(&b.identity.implementation))
-                .then(a.identity.revision.cmp(&b.identity.revision))
+                .then(a.identity.source.cmp(&b.identity.source))
         });
         // Duplicate immutable identities are rejected, not silently mapped to
         // the first matching row (which could install a different revision).

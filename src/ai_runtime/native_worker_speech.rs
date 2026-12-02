@@ -54,8 +54,8 @@ impl IndexedSpeechSession {
         }
     }
 
-    pub fn check(&self, model_id: &str, digest: [u8; 32]) -> Result<(), String> {
-        if self.choice.model_id != model_id || self.choice.manifest_sha256 != digest {
+    pub fn check(&self, model_id: &str, worker_id: &str) -> Result<(), String> {
+        if self.choice.model_id != model_id || self.family != worker_id {
             return Err("Indexed speech selection differs from the active model".into());
         }
         Ok(())
@@ -90,8 +90,7 @@ impl IndexedSpeechSession {
     ) -> Result<AudioArtifact, String> {
         self.check(
             request.model_id,
-            super::native_registry::parse_sha256(request.manifest_sha256)
-                .map_err(|error| error.to_string())?,
+            request.source_key,
         )?;
         if request.text.is_empty()
             || request.text.len() > 16_384
@@ -162,7 +161,7 @@ impl IndexedSpeechSession {
         partial: &watch::Sender<String>, stop: &tokio_util::sync::CancellationToken,
     ) -> Result<Transcript, String> {
         use super::speech::AsrStreamInput;
-        self.check(model_id, super::native_registry::parse_sha256(revision).map_err(|e| e.to_string())?)?;
+        self.check(model_id, revision)?;
         let capability = self.asr_capabilities.and_then(|caps| caps.streaming).ok_or("Selected ASR worker does not advertise streaming")?;
         let mut guard = self.worker.lock().await;
         let worker = guard.as_mut().ok_or("Indexed ASR worker stopped")?;
@@ -218,7 +217,7 @@ impl IndexedSpeechSession {
     ) -> Result<Transcript, String> {
         self.check(
             model_id,
-            super::native_registry::parse_sha256(revision).map_err(|error| error.to_string())?,
+            revision,
         )?;
         if wav.len() > 8 * 1024 * 1024 || crate::audio::wave::mono_pcm16(wav, 16_000).is_err() {
             return Err("Indexed ASR requires 16 kHz PCM WAV".into());

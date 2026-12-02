@@ -362,7 +362,7 @@ pub(super) fn model_selector(
             for r in &m.receipts {
                 if r.service == service && r.selectable {
                     let reference =
-                        SpeechModelReference::rust(&r.reference.model_id, &r.reference.revision);
+                        SpeechModelReference::rust(&r.reference.model_id, &r.reference.package_id);
                     let key = reference.variant_key();
                     if !models.iter().any(|(id, _, _, _)| id == &key) {
                         let badge = m
@@ -643,7 +643,7 @@ fn voice(s: &State, v: &AppSettings, layer: &mut Vec<El>) -> El {
                 r.service == AiService::Tts
                     && r.selectable
                     && r.reference.model_id == selected.model_id
-                    && Some(r.reference.revision.as_str()) == selected.revision.as_deref()
+                    && Some(r.reference.package_id.as_str()) == selected.source_key()
             })
     });
     let ready = phase.phase == RuntimePhase::ModelReady
@@ -652,7 +652,7 @@ fn voice(s: &State, v: &AppSettings, layer: &mut Vec<El>) -> El {
             .as_ref()
             .zip(selected.as_ref())
             .is_some_and(|(active, selected)| {
-                active.plugin_id == selected.model_id && active.asset_revision == selected.revision
+                active.plugin_id == selected.model_id && active.asset_revision.as_deref() == selected.source_key()
             });
     let starting = phase.phase == RuntimePhase::Starting;
     let (left, runtime_card) = if p.backend == TtsBackend::Local {

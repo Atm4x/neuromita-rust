@@ -316,7 +316,7 @@ pub fn fixture() -> Arc<SettingsSnapshot> {
         .speech
         .select_model(
             AiService::Tts,
-            Some(SpeechModelReference::rust("f5_tts_ru", "b".repeat(64))),
+            Some(SpeechModelReference::rust("f5_tts_ru", "f5-tts")),
         )
         .unwrap();
     values
@@ -325,7 +325,7 @@ pub fn fixture() -> Arc<SettingsSnapshot> {
             AiService::Asr,
             Some(SpeechModelReference::rust(
                 "whisper_large_v3_turbo",
-                "b".repeat(64),
+                "f5-tts",
             )),
         )
         .unwrap();

@@ -273,7 +273,7 @@ pub fn render(window: &AppWindow, speech: &neuromita::settings::SpeechSettings) 
     ui.set_selected_revision(
         native
             .as_ref()
-            .and_then(|model| model.revision.as_deref())
+            .and_then(|model| model.source_key())
             .unwrap_or_default()
             .into(),
     );

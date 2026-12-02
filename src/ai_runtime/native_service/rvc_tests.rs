@@ -30,7 +30,7 @@ async fn receipt(root: &Path, family: &str, model: &str, service: &str) -> Strin
         .into_iter()
         .find(|package| package.package_id == family)
         .unwrap();
-    let record = WorkerInstallation::new(
+    let record = InstalledWorkerResource::new(
         package.clone(),
         WorkerModelRequest {
             package_id: family.into(),
@@ -41,13 +41,16 @@ async fn receipt(root: &Path, family: &str, model: &str, service: &str) -> Strin
         },
         Some(service),
     );
+    if !package.is_active(root) {
+        let slot = package.worker_dir(root).unwrap();
+        fs::create_dir_all(&slot).unwrap();
+        worker_store::write_descriptor(&slot, &package).unwrap();
+    }
     record
         .publish(root, &CancellationToken::new())
         .await
         .unwrap();
-    WorkerInstallation::services_for_package(root, &package).unwrap()[0]
-        .revision
-        .clone()
+    family.to_owned()
 }
 
 fn create_voice_set(root: &Path) -> VoiceSetReference {
@@ -156,13 +159,13 @@ async fn all_four_tts_route_through_one_rvc_session_and_release_on_disable() {
             .unwrap()
             .success()
     );
-    let receipts = root.0.join("AIData/WorkerInstallations");
+    let receipts = root.0.join("AIData/WorkerPackages");
     fs::create_dir_all(&receipts).unwrap();
     let set_root = root.0.join("AIData/VoiceSets");
     let voice_set = create_voice_set(&set_root);
     let rvc = InstalledWorkerReference {
         model_id: "rvc_fixture".into(),
-        revision: receipt(&receipts, "rvc-v2", "rvc_fixture", "voice_conversion").await,
+        package_id: receipt(&receipts, "rvc-v2", "rvc_fixture", "voice_conversion").await,
     };
     let execution = WorkerExecutionPreference {
         backend: NativeBackend::Cpu,
@@ -205,7 +208,7 @@ async fn all_four_tts_route_through_one_rvc_session_and_release_on_disable() {
             model: AiModelIdentity {
                 model_id: rvc.model_id.clone(),
                 implementation: WorkerImplementation::Rust,
-                revision: Some(rvc.revision.clone()),
+                source: Some(NativeModelSource::from_key(&rvc.package_id)),
             },
         })
         .unwrap();
@@ -259,7 +262,7 @@ async fn all_four_tts_route_through_one_rvc_session_and_release_on_disable() {
             worker(&root.0, &exe, family, "fixture", contract).await,
             NativeRevisionChoice {
                 model_id: "fixture".into(),
-                manifest_sha256: super::super::native_registry::parse_sha256(&revision).unwrap(),
+                manifest_sha256: [0xa; 32],
                 backend: NativeBackend::Cpu,
             },
             family.into(),
@@ -361,7 +364,7 @@ async fn all_four_tts_route_through_one_rvc_session_and_release_on_disable() {
             model: AiModelIdentity {
                 model_id: rvc.model_id.clone(),
                 implementation: WorkerImplementation::Rust,
-                revision: Some(rvc.revision.clone()),
+                source: Some(NativeModelSource::from_key(&rvc.package_id)),
             },
         })
         .unwrap();
@@ -406,7 +409,7 @@ async fn manually_initialized_tts_is_retired_when_voice_is_disabled() {
         .args(["--edition=2024", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/native_rvc_protocol_worker.rs"), "-o"])
         .arg(&exe).status().unwrap().success());
 
-    let revision = "a".repeat(64);
+    let revision = "f5-tts".to_owned();
     let model = SpeechModelReference::rust("fixture", &revision);
     let mut initial = AppSettings::initial_profile();
     initial.speech.tts.enabled = true;
@@ -427,7 +430,7 @@ async fn manually_initialized_tts_is_retired_when_voice_is_disabled() {
         worker(&root.0, &exe, "f5-tts", "fixture", VendorWorkerContract::F5).await,
         NativeRevisionChoice {
             model_id: "fixture".into(),
-            manifest_sha256: super::super::native_registry::parse_sha256(&revision).unwrap(),
+            manifest_sha256: [0xa; 32],
             backend: NativeBackend::Cpu,
         },
         "f5-tts".into(), claim,

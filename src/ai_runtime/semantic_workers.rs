@@ -120,7 +120,7 @@ mod tests {
             model: AiModelIdentity {
                 model_id: id.into(),
                 implementation: WorkerImplementation::Python,
-                revision: None,
+                source: None,
             },
         }
     }

@@ -319,9 +319,9 @@ impl ServerHandler for NeuroMita {
                     ("properties".into(),json!({
                         "action":{"type":"string","enum":["select_model","save_tts","save_asr","save_character_voice","select_voice_set","select_rvc","set_voice_conversion","refresh_voice_sets","install_voice_set","import_voice_set","export_voice_set","create_voice_set_archive"]},
                         "service":{"type":"string","enum":["tts","asr"]},
-                        "model":{"type":["object","null"],"description":"Exact official Rust receipt; null clears selection","additionalProperties":false,"required":["model_id","implementation","revision"],"properties":{"model_id":{"type":"string"},"implementation":{"const":"rust"},"revision":{"type":"string","pattern":"^[0-9a-f]{64}$"}}},
+                        "model":{"type":["object","null"],"description":"Stable publisher worker resource or pinned standalone native model; null clears selection","additionalProperties":false,"required":["model_id","implementation","source"],"properties":{"model_id":{"type":"string"},"implementation":{"const":"rust"},"source":{"oneOf":[{"type":"object","additionalProperties":false,"required":["kind","package_id"],"properties":{"kind":{"const":"worker"},"package_id":{"type":"string"}}},{"type":"object","additionalProperties":false,"required":["kind","manifest_sha256"],"properties":{"kind":{"const":"standalone"},"manifest_sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"}}}]}}},
                         "selection":{"type":["object","null"],"additionalProperties":false,"required":["id","revision"],"properties":{"id":{"type":"string"},"revision":{"type":"string"}}},
-                        "rvc_model":{"type":["object","null"],"additionalProperties":false,"required":["model_id","revision"],"properties":{"model_id":{"type":"string"},"revision":{"type":"string"}}},
+                        "rvc_model":{"type":["object","null"],"additionalProperties":false,"required":["model_id","package_id"],"properties":{"model_id":{"type":"string"},"package_id":{"type":"string"}}},
                         "enabled":{"type":"boolean"},
                         "confirmation":{"type":"string","pattern":"^[0-9a-f]{64}$"},
                         "path":{"type":"string","description":"Absolute path to local VoiceSet TAR; export and creation never overwrite"},
@@ -386,15 +386,15 @@ impl ServerHandler for NeuroMita {
                 })),
             admin_write_tool("presenter_worker_knowledge_select",
                 "Select an exact installed embedding or reranker receipt using the same owner as AI Hub. Applies live; embedding must be selected first.",
-                &["service","model"], json!({"service":{"type":"string","enum":["embedding","reranker"]},"model":{"type":"object","additionalProperties":false,"required":["model_id","revision"],"properties":{"model_id":{"type":"string"},"revision":{"type":"string","pattern":"^[0-9a-f]{64}$"}}}})),
+                &["service","model"], json!({"service":{"type":"string","enum":["embedding","reranker"]},"model":{"type":"object","additionalProperties":false,"required":["model_id","package_id"],"properties":{"model_id":{"type":"string"},"package_id":{"type":"string"}}}})),
             admin_write_tool("presenter_worker_knowledge_save",
                 "Save an exact installed embedding model and optional reranker for Core RAG. Set selection to null to clear it. Applies live after the selected workers are ready.",
                 &["selection"], json!({"selection":{
                     "type":["object","null"],"additionalProperties":false,
                     "required":["embedding","cache_entries","fusion"],
                     "properties":{
-                        "embedding":{"type":"object","additionalProperties":false,"required":["model_id","revision"],
-                            "properties":{"model_id":{"type":"string"},"revision":{"type":"string","pattern":"^[0-9a-f]{64}$"}}},
+                        "embedding":{"type":"object","additionalProperties":false,"required":["model_id","package_id"],
+                            "properties":{"model_id":{"type":"string"},"package_id":{"type":"string"}}},
                         "cache_entries":{"type":"integer","minimum":1,"maximum":32768},
                         "fusion":{"type":["string","object"],"description":"vector_only, union, two_stage, or a typed intersect/rrf policy"},
                         "reranker":{"type":["object","null"],"description":"Optional model reference, weight_per_mille (0-1000) and limit (1-32)"}
@@ -1719,12 +1719,7 @@ fn command_for_tool(name: &str, mut args: Map<String, Value>) -> Result<Value, E
                                 ErrorData::invalid_params("invalid speech model reference", None)
                             })?;
                         if reference.implementation != crate::settings::WorkerImplementation::Rust
-                            || !reference.revision.as_deref().is_some_and(|revision| {
-                                revision.len() == 64
-                                    && revision
-                                        .bytes()
-                                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                            })
+                            || reference.source.as_ref().is_none_or(|source| !source.valid())
                         {
                             return Err(ErrorData::invalid_params(
                                 "official native model with exact revision required",
@@ -1788,12 +1783,7 @@ fn command_for_tool(name: &str, mut args: Map<String, Value>) -> Result<Value, E
                             ErrorData::invalid_params("invalid TTS model reference", None)
                         })?;
                     if reference.implementation != crate::settings::WorkerImplementation::Rust
-                        || !reference.revision.as_deref().is_some_and(|revision| {
-                            revision.len() == 64
-                                && revision
-                                    .bytes()
-                                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                        })
+                        || reference.worker_id().is_none() || reference.source.as_ref().is_none_or(|source| !source.valid())
                     {
                         return Err(ErrorData::invalid_params(
                             "exact native TTS model required",
@@ -2581,7 +2571,7 @@ mod speech_admin_tests {
 
     #[test]
     fn voice_conversion_requires_exact_native_tts_selection() {
-        let model = json!({"model_id":"voice","implementation":"rust","revision":"a".repeat(64)});
+        let model = json!({"model_id":"voice","implementation":"rust","source":{"kind":"worker","package_id":"silero-tts"}});
         let action = command_for_tool(
             "presenter_speech_settings",
             args(json!({"action":"set_voice_conversion","model":model,"enabled":true})),
@@ -2635,7 +2625,7 @@ mod speech_admin_tests {
     #[test]
     fn speech_settings_tool_maps_typed_actions_and_rejects_unknown_fields() {
         let asr=command_for_tool("presenter_speech_settings",args(json!({
-            "action":"select_model","service":"asr","model":{"model_id":"demo_asr","implementation":"rust","revision":"a".repeat(64)}
+            "action":"select_model","service":"asr","model":{"model_id":"demo_asr","implementation":"rust","source":{"kind":"worker","package_id":"silero-tts"}}
         }))).unwrap();
         assert_eq!(asr["action"]["action"], "speech_select_model");
         assert_eq!(asr["action"]["model"]["model_id"], "demo_asr");

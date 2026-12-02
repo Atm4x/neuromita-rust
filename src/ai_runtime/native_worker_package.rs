@@ -382,7 +382,7 @@ async fn read_catalog_metadata(
     stop: &CancellationToken,
 ) -> Result<PackageMetadata, NativeHttpsError> {
     if package.has_retained_archive(root) {
-        let directory = package.installed_dir(root);
+        let directory = package.installed_dir(root)?;
         let archive = directory.join(INSTALLED_ARCHIVE);
         let expected = NativeFileRef {
             path: INSTALLED_ARCHIVE.into(),
@@ -480,7 +480,7 @@ pub struct WorkerPackagePlan {
     pub backends: Vec<WorkerBackend>,
     pub inference_options: BTreeMap<String, crate::settings::WorkerInferenceOptions>,
     pub saved_execution: BTreeMap<String, SavedWorkerExecution>,
-    pub tts_rvc_revisions: std::collections::BTreeSet<String>,
+    pub rvc_enabled_models: std::collections::BTreeSet<String>,
     pub rvc_available: bool,
     pub service_installations: Vec<super::native_worker_installation::InstalledServiceWorker>,
     pub metadata_origin: WorkerMetadataOrigin,
@@ -643,10 +643,11 @@ impl WorkerPackagePlan {
             WorkerPurpose::from_declaration(&self.package.package_id, model.service.as_deref());
         let service = purpose.and_then(WorkerPurpose::service);
         let receipts = self.service_installations.iter().filter(|receipt| {
-            receipt.model_id == model.model_id
+            receipt.package_id == self.package.package_id
+                && receipt.model_id == model.model_id
                 && Some(receipt.service) == service
                 && exact.is_none_or(|exact| {
-                    exact.revision == receipt.revision
+                    exact.package_id == receipt.package_id
                         && exact.service == receipt.service
                         && exact.model_id == receipt.model_id
                 })
@@ -685,7 +686,7 @@ impl WorkerPackagePlan {
             diagnostics.push("Worker package is not verified".into());
         }
         if !weights_ready {
-            diagnostics.push("No verified installation receipt for this service".into());
+            diagnostics.push("No verified installed resource for this service".into());
         }
         if !self.host_supported {
             diagnostics
@@ -710,7 +711,7 @@ impl WorkerPackagePlan {
         }
         for receipt in receipts {
             if let Some(error) = &receipt.verification_error {
-                diagnostics.push(format!("{}: {error}", receipt.revision));
+                diagnostics.push(format!("{}: {error}", receipt.model_id));
             }
         }
         IndexedModelReadiness {
@@ -870,16 +871,25 @@ impl WorkerPackage {
         Ok(())
     }
 
-    pub(super) fn installed_dir(&self, root: &Path) -> PathBuf {
-        root.join(&self.package_id).join(&self.archive.sha256)
+    pub(super) fn worker_dir(&self, root: &Path) -> Result<PathBuf, NativeHttpsError> {
+        super::native_worker_store::directory(root, self)
+    }
+
+    pub(super) fn installed_dir(&self, root: &Path) -> Result<PathBuf, NativeHttpsError> {
+        Ok(self.worker_dir(root)?.join("runtime"))
+    }
+
+    pub(super) fn is_active(&self, root: &Path) -> bool {
+        super::native_worker_store::is_active(root, self).unwrap_or(false)
     }
 
     pub(super) fn discovery_archive(&self, root: &Path) -> PathBuf {
-        root.join(".discovery").join(&self.package_id).join(format!("{}.zip", self.archive.sha256))
+        root.join(".staging").join(&self.package_id).join("discovery.zip")
     }
 
     pub(super) fn has_retained_archive(&self, root: &Path) -> bool {
-        check_path(&self.installed_dir(root).join(INSTALLED_ARCHIVE), false).is_ok()
+        super::native_worker_store::installed(root, self).unwrap_or(false)
+            && self.installed_dir(root).is_ok_and(|dir| check_path(&dir.join(INSTALLED_ARCHIVE), false).is_ok())
     }
 }
 
@@ -1109,12 +1119,20 @@ pub(super) struct IndexedWorkerModel {
     pub(super) backends: Vec<NativeBackend>,
     pub(super) executable: NativeFileRef,
     pub(super) installed_package: PathBuf,
+    pub(super) storage: PathBuf,
     pub(super) bundled_runtime: Vec<NativeFileRef>,
     pub(super) service: Option<String>,
     backend_arguments: BTreeMap<String, BackendArguments>,
 }
 
 impl IndexedWorkerModel {
+    pub(super) fn content_digest(&self) -> Result<[u8; 32], NativeHttpsError> {
+        let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+        digest.update(&parse_sha256(&self.package.archive.sha256)?);
+        digest.update(&self.weights.digest()?);
+        Ok(digest.finish().as_ref().try_into().expect("SHA-256 length"))
+    }
+
     pub(super) fn verify_package(&self) -> Result<(), NativeHttpsError> {
         check_path(&self.installed_package, true)?;
         for file in std::iter::once(&self.executable).chain(&self.bundled_runtime) {
@@ -1134,6 +1152,7 @@ pub(crate) enum WorkerProbe {
 pub(super) struct IndexedWorkerSession {
     process: NativeModelProcess,
     directories: DownloadStage,
+    package_id: String,
 }
 
 impl IndexedWorkerSession {
@@ -1142,8 +1161,11 @@ impl IndexedWorkerSession {
         Self {
             process,
             directories,
+            package_id: "rvc-v2".into(),
         }
     }
+
+    pub(super) fn belongs_to(&self, package_id: &str) -> bool { self.package_id == package_id }
 
     pub(super) fn asr_capabilities(&self) -> Option<super::speech::AsrCapabilities> {
         self.process.asr_capabilities()
@@ -1331,7 +1353,6 @@ pub(super) async fn launch_model(
     request: &WorkerModelRequest,
     backend: NativeBackend,
     gpu_luid: Option<&str>,
-    weights_root: &Path,
     runtime_root: &Path,
     session_root: &Path,
     initial_rvc_voice: Option<&super::voice_set::ResolvedRvcVoice>,
@@ -1362,7 +1383,7 @@ pub(super) async fn launch_model(
     };
     let weights_dir = model
         .weights
-        .directory(weights_root)
+        .directory(&model.storage)
         .map_err(|e| e.to_string())?;
     let mut args = model_arguments(&model.weights).map_err(str::to_string)?;
     for file in &model.weights.downloads {
@@ -1499,6 +1520,7 @@ pub(super) async fn launch_model(
         IndexedWorkerSession {
             process,
             directories: dirs,
+            package_id: request.package_id.clone(),
         },
         snapshot,
     ))
@@ -1735,7 +1757,8 @@ fn project_model(
         executable: m.executable.clone(),
         bundled_runtime: m.runtime_files.clone(),
         service: declared.service.clone(),
-        installed_package: package.installed_dir(root),
+        installed_package: package.installed_dir(root)?,
+        storage: package.worker_dir(root)?,
     })
 }
 
@@ -1783,9 +1806,9 @@ async fn prepare(
     progress: &tokio::sync::mpsc::UnboundedSender<NativeTransferProgress>,
 ) -> Result<PreparedPackage, NativeHttpsError> {
     let stage = DownloadStage::new(root, &package.package_id)?;
-    let target = package.installed_dir(root);
+    let target = package.installed_dir(root)?;
     let installed_archive = target.join(INSTALLED_ARCHIVE);
-    let archive = if tokio::fs::try_exists(&installed_archive).await? {
+    let archive = if package.has_retained_archive(root) {
         let file = NativeFileRef {
             path: INSTALLED_ARCHIVE.into(),
             ..package.archive.clone()
@@ -1794,7 +1817,7 @@ async fn prepare(
             .await
             .map_err(|_| NativeHttpsError::InstallerTask)??;
         installed_archive
-    } else if package.discovery_archive(root).try_exists()? {
+    } else if package.discovery_archive(root).try_exists()? && verify_file(package.discovery_archive(root).parent().unwrap(), &NativeFileRef { path: "discovery.zip".into(), ..package.archive.clone() }).is_ok() {
         let cached = package.discovery_archive(root);
         let expected = NativeFileRef { path: cached.file_name().unwrap().to_string_lossy().into_owned(), ..package.archive.clone() };
         let parent = cached.parent().unwrap().to_owned();
@@ -1840,7 +1863,11 @@ pub(super) async fn cache_archive(
     if package.has_retained_archive(root) { return Ok(true); }
     let cached = package.discovery_archive(root);
     let staged = prepare(root, package, stop, progress).await?;
-    if cached.try_exists()? { return Ok(true); }
+    if cached.try_exists()? {
+        let expected = NativeFileRef { path: "discovery.zip".into(), ..package.archive.clone() };
+        if verify_file(cached.parent().unwrap(), &expected).is_ok() { return Ok(true); }
+        std::fs::remove_file(&cached)?;
+    }
     ensure_not_cancelled(stop)?;
     let parent = cached.parent().unwrap();
     std::fs::create_dir_all(parent)?;
@@ -1876,7 +1903,7 @@ pub(super) async fn catalog_plan(
         hardware,
     )?;
     if plan.metadata_origin == WorkerMetadataOrigin::VerifiedArchive {
-        let directory = plan.package.installed_dir(root);
+        let directory = plan.package.installed_dir(root)?;
         let files = std::iter::once(&plan.executable)
             .chain(&plan.bundled_runtime)
             .cloned()
@@ -1935,7 +1962,8 @@ fn project_plan(
     {
         if model.model_id.is_empty()
             || model.model_id.len() > 128
-            || !ids.insert(&model.model_id)
+            || super::native_worker_store::model_directory(Path::new(""), &model.model_id).is_err()
+            || !ids.insert(model.model_id.to_ascii_lowercase())
             || WorkerPurpose::from_declaration(&package.package_id, model.service.as_deref())
                 .is_none()
         {
@@ -1971,7 +1999,7 @@ fn project_plan(
         backends,
         inference_options: BTreeMap::new(),
         saved_execution: BTreeMap::new(),
-        tts_rvc_revisions: Default::default(),
+        rvc_enabled_models: Default::default(),
         rvc_available: false,
         service_installations: Vec::new(),
         metadata_origin: origin,
@@ -1998,26 +2026,23 @@ pub(super) async fn install(
             "worker package does not support the selected backend",
         ));
     }
-    let family = root.join(&package.package_id);
-    if !family.try_exists()? {
-        std::fs::create_dir(&family)?;
+    use super::native_worker_store as slots;
+    let active = slots::active_package(root, &package.package_id)?;
+    if active.as_ref().is_some_and(|old| old != package && !old.can_update_to(package)) {
+        return Err(NativeHttpsError::Invalid("worker downgrade is not allowed"));
     }
-    check_path(&family, true)?;
-    let target = family.join(&package.archive.sha256);
+    let target_slot = package.worker_dir(root)?;
+    let target = target_slot.join("runtime");
     let files = std::iter::once(&staged.manifest.executable).chain(&staged.manifest.runtime_files);
-    if target.try_exists()? {
+    if slots::descriptor(&target_slot)?.as_ref() == Some(package) {
         check_path(&target, true)?;
-        for file in files {
-            verify_file(&target, file)?;
-        }
+        for file in files { verify_file(&target, file)?; }
         if tokio::fs::read(target.join(staged.manifest_path)).await? != staged.manifest_bytes {
             return Err(NativeHttpsError::Integrity);
         }
         if let (Some(path), Some(bytes)) = (&staged.manifest.install_plan, &staged.model_plan)
             && tokio::fs::read(target.join(path)).await? != *bytes
-        {
-            return Err(NativeHttpsError::Integrity);
-        }
+        { return Err(NativeHttpsError::Integrity); }
         let cached = target.join(INSTALLED_ARCHIVE);
         if staged.archive != cached {
             ensure_not_cancelled(stop)?;
@@ -2025,25 +2050,26 @@ pub(super) async fn install(
         }
         return Ok(true);
     }
+    let payload = staged.stage.package.join("runtime");
+    std::fs::create_dir(&payload)?;
     for file in files {
         let bytes = archive_member(&staged.archive, &file.path, file, stop).await?;
-        write_member(&staged.stage.package, &file.path, &bytes).await?;
+        write_member(&payload, &file.path, &bytes).await?;
     }
-    write_member(
-        &staged.stage.package,
-        staged.manifest_path,
-        &staged.manifest_bytes,
-    )
-    .await?;
+    write_member(&payload, staged.manifest_path, &staged.manifest_bytes).await?;
     if let (Some(path), Some(bytes)) = (&staged.manifest.install_plan, &staged.model_plan) {
-        write_member(&staged.stage.package, path, bytes).await?;
+        write_member(&payload, path, bytes).await?;
     }
+    slots::write_descriptor(&staged.stage.package, package)?;
     ensure_not_cancelled(stop)?;
-    std::fs::rename(
-        &staged.archive,
-        staged.stage.package.join(INSTALLED_ARCHIVE),
-    )?;
-    std::fs::rename(&staged.stage.package, target)?;
+    if target_slot.try_exists()? {
+        if active.as_ref() == Some(package) { return Err(NativeHttpsError::Integrity); }
+        check_path(&target_slot, true)?;
+        std::fs::remove_dir_all(&target_slot)?;
+    }
+    std::fs::create_dir_all(target_slot.parent().unwrap())?;
+    std::fs::rename(&staged.archive, payload.join(INSTALLED_ARCHIVE))?;
+    std::fs::rename(&staged.stage.package, target_slot)?;
     let _ = std::fs::remove_file(package.discovery_archive(root));
     Ok(false)
 }
@@ -2063,7 +2089,7 @@ async fn write_member(root: &Path, path: &str, bytes: &[u8]) -> Result<(), Nativ
 }
 
 pub(super) fn installed(root: &Path, package: &WorkerPackage) -> bool {
-    check_path(&package.installed_dir(root), true).is_ok()
+    package.is_active(root) && package.has_retained_archive(root)
 }
 
 #[cfg(test)]
@@ -2115,13 +2141,13 @@ mod tests {
 
     fn receipt(
         model: &str,
-        revision: &str,
+        package_id: &str,
         service: super::super::AiService,
         weights_ready: bool,
     ) -> super::super::native_worker_installation::InstalledServiceWorker {
         super::super::native_worker_installation::InstalledServiceWorker {
             model_id: model.into(),
-            revision: revision.into(),
+            package_id: package_id.into(),
             service,
             weights_ready,
             selected: false,
@@ -2191,7 +2217,7 @@ mod tests {
         plan.models.insert(0, english);
         assert_eq!(plan.default_download_model().unwrap().model_id, "v5_ru");
         plan.service_installations
-            .push(receipt("v5_ru", &"a".repeat(64), AiService::Tts, true));
+            .push(receipt("v5_ru", "silero-tts", AiService::Tts, true));
         assert!(plan.readiness(&plan.models[1]).selectable);
         plan.rvc_available = true;
         assert!(plan.readiness(&plan.models[1]).selectable);
@@ -2234,66 +2260,29 @@ mod tests {
     }
 
     #[test]
-    fn receipt_readiness_never_borrows_weights_from_another_installation() {
-        use crate::{
-            ai_runtime::AiService,
-            presentation::ai_hub_catalog::{UnifiedHubCatalog, indexed_speech_choices},
-        };
+    fn resource_readiness_is_scoped_to_worker_and_model() {
+        use crate::{ai_runtime::AiService, presentation::ai_hub_catalog::{UnifiedHubCatalog, indexed_speech_choices}};
         let id = "v3_en";
         let mut plan = synthetic_plan("silero-tts", id, NativeBackend::Cpu, "tts");
-        plan.rvc_available = true;
-        let healthy = "b".repeat(64);
-        let missing = "c".repeat(64);
-        let mut failed = receipt(id, &missing, AiService::Tts, false);
+        let mut failed = receipt(id, "silero-tts", AiService::Tts, false);
         failed.selected = true;
-        let mut verified = receipt(id, &healthy, AiService::Tts, true);
-        verified.worker_ready = true;
-        plan.service_installations = vec![failed, verified];
-        let model = &plan.models[0];
-        assert!(plan.readiness(model).selectable);
-        assert!(
-            !plan
-                .receipt_readiness(model, &plan.service_installations[0])
-                .selectable
-        );
-        assert!(
-            plan.receipt_readiness(model, &plan.service_installations[0])
-                .selected
-        );
-        assert!(
-            !plan
-                .receipt_readiness(model, &plan.service_installations[0])
-                .worker_ready
-        );
-        assert!(
-            plan.receipt_readiness(model, &plan.service_installations[1])
-                .worker_ready
-        );
+        let foreign = receipt(id, "f5-tts", AiService::Tts, true);
+        plan.service_installations = vec![failed];
+        assert!(!plan.readiness(&plan.models[0]).selectable);
+        assert!(!plan.receipt_readiness(&plan.models[0], &foreign).selectable);
+        plan.service_installations[0].weights_ready = true;
+        plan.service_installations[0].verification_error = None;
         let archive = plan.package.archive.sha256.clone();
-        let indexed = IndexedCatalog {
-            packages: vec![plan],
-            ..Default::default()
-        };
+        let indexed = IndexedCatalog { packages: vec![plan], ..Default::default() };
         let choices = indexed_speech_choices(&indexed, AiService::Tts);
         assert_eq!(choices.len(), 1);
-        assert_eq!(
-            choices[0].identity.revision.as_deref(),
-            Some(healthy.as_str())
-        );
+        assert_eq!(choices[0].identity.worker_id(), Some("silero-tts"));
         let catalog = UnifiedHubCatalog::from_indexed(&indexed);
-        let entry = catalog
-            .entries
-            .iter()
-            .find(|entry| entry.service == "tts")
-            .unwrap();
-        assert_eq!(entry.identity.model_id, "silero-tts");
-        assert!(entry.identity.revision.is_none());
+        let entry = catalog.entries.iter().find(|entry| entry.service == "tts").unwrap();
         assert_eq!(entry.indexed_key.as_ref().unwrap().archive_sha256, archive);
-        assert_eq!(entry.installations.len(), 2);
-        assert_eq!(entry.installations[0].model.revision, missing);
-        assert!(!entry.installations[0].readiness.selectable);
-        assert_eq!(entry.installations[1].model.revision, healthy);
-        assert!(entry.installations[1].readiness.selectable);
+        assert_eq!(entry.installations.len(), 1);
+        assert_eq!(entry.installations[0].model.package_id, "silero-tts");
+        assert!(entry.installations[0].readiness.selectable);
     }
 
     #[test]
@@ -2302,7 +2291,7 @@ mod tests {
         let id = "fish_speech_1_5";
         let mut plan = synthetic_plan("fish-speech-1.5", id, NativeBackend::Cuda, "tts");
         plan.service_installations
-            .push(receipt(id, &"b".repeat(64), AiService::Tts, true));
+            .push(receipt(id, "fish-speech-1.5", AiService::Tts, true));
         assert!(plan.readiness(&plan.models[0]).weights_ready);
         assert!(!plan.readiness(&plan.models[0]).dependencies_ready);
         assert!(!plan.readiness(&plan.models[0]).selectable);
@@ -2326,7 +2315,7 @@ mod tests {
         plan.saved_execution.clear();
         plan.cuda_ready = true;
         plan.service_installations
-            .push(receipt(model, &"a".repeat(64), AiService::Tts, true));
+            .push(receipt(model, "f5-tts", AiService::Tts, true));
         let readiness = plan.readiness(&plan.models[0]);
         assert!(readiness.selectable && readiness.execution_suggested);
         assert!(!readiness.execution_configured);

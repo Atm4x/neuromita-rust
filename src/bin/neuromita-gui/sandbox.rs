@@ -824,7 +824,7 @@ fn apply_with_catalog(
                     if matches(
                         asr.get_pending_recognizer(),
                         &model.model_id,
-                        model.revision.as_deref().unwrap_or_default(),
+                        model.source_key().unwrap_or_default(),
                     ) =>
                 {
                     asr.set_pending_recognizer(Default::default());
@@ -833,7 +833,7 @@ fn apply_with_catalog(
                     if matches(
                         voice.get_pending_local_model(),
                         &model.model_id,
-                        model.revision.as_deref().unwrap_or_default(),
+                        model.source_key().unwrap_or_default(),
                     ) =>
                 {
                     voice.set_pending_local_model(Default::default());

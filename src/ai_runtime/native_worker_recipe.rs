@@ -6,13 +6,7 @@ use serde::Serialize;
 use super::{
     native_worker_package::{WorkerBackendDependency, WorkerPackage},
 };
-use crate::settings::{InstalledWorkerReference, WorkerExecutionPreference};
-
-pub(crate) struct WorkerReceiptReplacement {
-    pub service: super::AiService,
-    pub previous: InstalledWorkerReference,
-    pub next: InstalledWorkerReference,
-}
+use crate::settings::WorkerExecutionPreference;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WorkerRecipeSelection {

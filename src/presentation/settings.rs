@@ -423,7 +423,7 @@ impl SettingsPresenter {
             if speech.tts.backend != crate::settings::TtsBackend::Local
                 || speech.tts_model.as_ref().is_none_or(|model| {
                     model.implementation != crate::settings::WorkerImplementation::Rust
-                        || model.revision.is_none()
+                        || model.source.is_none()
                 })
             {
                 return Err(SettingsError::Validation(

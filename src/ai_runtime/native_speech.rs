@@ -334,7 +334,7 @@ impl TtsWorker for RustTtsWorker {
             if speech.tts.backend != TtsBackend::Local || !speech.tts.enabled {
                 return Err(VoiceError::Unavailable);
             }
-            let revision = model.revision.as_deref().ok_or(VoiceError::Unavailable)?;
+            let revision = model.source_key().ok_or(VoiceError::Unavailable)?;
             let voice = options
                 .character
                 .and_then(|character| speech.tts.character_voice_ids.get(&character))
@@ -350,7 +350,7 @@ impl TtsWorker for RustTtsWorker {
                     permit,
                     super::native_service::NativeSynthesisRequest {
                         model_id: &model.model_id,
-                        manifest_sha256: revision,
+                        source_key: revision,
                         text: &text,
                         voice,
                         language: &speech.tts.local_language,
@@ -386,7 +386,7 @@ impl AsrWorker for RustAsrWorker {
         wav: &'a [u8],
     ) -> SpeechFuture<'a, Transcript> {
         Box::pin(async move {
-            let revision = model.revision.as_deref().ok_or_else(|| {
+            let revision = model.source_key().ok_or_else(|| {
                 SpeechSessionError::Asr("native model revision is missing".into())
             })?;
             let language = speech

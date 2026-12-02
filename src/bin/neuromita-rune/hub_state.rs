@@ -161,7 +161,7 @@ impl Package {
                         Receipt {
                             reference: InstalledWorkerReference {
                                 model_id: r.model_id.clone(),
-                                revision: r.revision.clone(),
+                                package_id: r.package_id.clone(),
                             },
                             service: r.service,
                             selectable: ready.selectable,
@@ -170,7 +170,7 @@ impl Package {
                             rvc_available,
                             rvc_required: r.service == AiService::Tts && required,
                             rvc_enabled: r.service == AiService::Tts
-                                && plan.tts_rvc_revisions.contains(&r.revision),
+                                && plan.rvc_enabled_models.contains(&r.model_id),
                         }
                     })
                     .collect();
@@ -481,11 +481,11 @@ impl Hub {
         Ok(edits)
     }
     pub fn voice_conversion_enabled(&self, receipt: &Receipt) -> bool {
-        self.conversion_draft.get(&receipt.reference.revision).copied().unwrap_or(receipt.rvc_enabled)
+        self.conversion_draft.get(&receipt.reference.package_id).copied().unwrap_or(receipt.rvc_enabled)
     }
     pub fn toggle_voice_conversion(&mut self, revision: &str) {
         if self.locked() { return; }
-        let Some(receipt) = self.model().and_then(|m| m.receipts.iter().find(|r| r.service == AiService::Tts && r.reference.revision == revision && !r.rvc_required)) else { return; };
+        let Some(receipt) = self.model().and_then(|m| m.receipts.iter().find(|r| r.service == AiService::Tts && r.reference.package_id == revision && !r.rvc_required)) else { return; };
         let enabled = !self.voice_conversion_enabled(receipt);
         if enabled && !receipt.rvc_available { return; }
         if enabled == receipt.rvc_enabled { self.conversion_draft.remove(revision); }
@@ -494,7 +494,7 @@ impl Hub {
     pub fn conversion_edits(&self) -> Result<Vec<WorkerVoiceConversionEdit>, ()> {
         let model = self.model().ok_or(())?;
         self.conversion_draft.iter().filter_map(|(revision, &enabled)| {
-            let Some(receipt) = model.receipts.iter().find(|r| r.service == AiService::Tts && r.reference.revision == *revision && !r.rvc_required) else { return Some(Err(())); };
+            let Some(receipt) = model.receipts.iter().find(|r| r.service == AiService::Tts && r.reference.package_id == *revision && !r.rvc_required) else { return Some(Err(())); };
             if enabled && !receipt.rvc_available { return Some(Err(())); }
             (enabled != receipt.rvc_enabled).then(|| Ok(WorkerVoiceConversionEdit {
                 model: SpeechModelReference::rust(&receipt.reference.model_id, revision), enabled,
@@ -1232,7 +1232,7 @@ impl State {
                 Pending::Selection,
                 Command::SelectSpeechModel(
                     receipt.service,
-                    SpeechModelReference::rust(r.model_id, r.revision),
+                    SpeechModelReference::rust(r.model_id, r.package_id),
                 ),
             ),
             AiService::Embedding | AiService::Reranker => self.hub_submit(
