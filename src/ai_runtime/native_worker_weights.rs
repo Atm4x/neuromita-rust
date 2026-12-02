@@ -443,6 +443,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn gigaam_download_origin_requires_official_https_path() {
+        let official = Url::parse("https://cdn.chatwm.opensmodel.sberdevices.ru/GigaAM/v3_ctc.ckpt").unwrap();
+        assert!(allowed_url(&official, None));
+        for invalid in [
+            "http://cdn.chatwm.opensmodel.sberdevices.ru/GigaAM/v3_ctc.ckpt",
+            "https://cdn.chatwm.opensmodel.sberdevices.ru/Other/file",
+            "https://cdn.chatwm.opensmodel.sberdevices.ru/GigaAM/file?token=1",
+            "https://cdn.chatwm.opensmodel.sberdevices.ru.evil.example/GigaAM/file",
+        ] {
+            let url = Url::parse(invalid).unwrap();
+            assert!(!allowed_url(&url, None));
+            assert!(!allowed_url(&url, Some(&official)));
+        }
+    }
+
+    #[test]
     fn worker_model_assets_can_redirect_only_from_the_pinned_release() {
         let asset = Url::parse("https://github.com/Atm4x/Vendor-for-burn/releases/download/native-workers-v1.0.0/fish-speech-1.5-model-0123456789abcdef-semantic-weights.safetensors").unwrap();
         let cdn = Url::parse("https://release-assets.githubusercontent.com/asset?signature=test")
