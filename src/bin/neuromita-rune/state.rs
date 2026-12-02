@@ -122,6 +122,10 @@ pub struct State {
     pub error: Option<String>,
     pub onboarding: StartupState,
     pub guide_pending: bool,
+    manual_guide_page: Option<u8>,
+    manual_guide_generation: u64,
+    pub(super) guide_window: Option<AppHandle<super::guide_window::GuideWindow>>,
+    guide_language: Option<bool>,
     guide_request: u64,
     explicit_language: bool,
     config: Option<LiveConfig>,
@@ -339,6 +343,10 @@ impl State {
             error: None,
             onboarding,
             guide_pending: false,
+            manual_guide_page: None,
+            manual_guide_generation: 0,
+            guide_window: None,
+            guide_language: None,
             guide_request: 0,
             explicit_language: false,
             config: None,
@@ -604,6 +612,79 @@ impl State {
             Err(e) => self.error = Some(e.to_string()),
         }
     }
+    pub(super) fn guide_index(&self) -> usize {
+        usize::from(self.manual_guide_page.unwrap_or(self.onboarding.guide_page))
+    }
+    pub(super) fn guide_code(&self) -> &'static str {
+        if self.guide_language.unwrap_or(self.locale.as_str() == "ru") { "ru" } else { "en" }
+    }
+    pub(super) fn guide_select_language(&mut self, russian: bool) {
+        self.guide_language = Some(russian);
+    }
+    pub(super) fn open_guide(&mut self) {
+        if self.onboarding.requires_consent || self.onboarding.requires_guide || self.guide_pending || self.guide_window.is_none() { return; }
+        if let Some(window) = &self.guide_window {
+            if self.manual_guide_page.is_some() && window.is_visible() { window.focus(); return; }
+        }
+        if let Some(settings) = &self.settings {
+            self.onboarding.guide_level = settings.values.onboarding.guide_level;
+        }
+        self.manual_guide_generation = self.manual_guide_generation.wrapping_add(1);
+        self.manual_guide_page = Some(0);
+        self.guide_language = None;
+        self.sync_guide_window();
+        if let Some(window) = &self.guide_window { window.open(); }
+    }
+    pub(super) fn guide_select_page(&mut self, page: usize) {
+        if self.guide_pending || page >= onboarding::guide::count(self.onboarding.guide_level) { return; }
+        if self.manual_guide_page.is_some() {
+            self.manual_guide_page = Some(page as u8);
+        } else {
+            self.guide_change(GuideChange::Page(page as u8));
+        }
+    }
+    pub(super) fn guide_close(&mut self) {
+        if self.manual_guide_page.take().is_some() {
+            self.guide_language = None;
+            if let Some(window) = &self.guide_window { window.hide(); }
+        } else if self.onboarding.requires_guide && !self.guide_pending {
+            self.guide_change(GuideChange::Complete);
+        }
+    }
+    pub(super) fn guide_action(&mut self, action: super::pages::onboarding::GuideAction) {
+        use super::pages::onboarding::GuideAction;
+        match action {
+            GuideAction::Page(page) => self.guide_select_page(page),
+            GuideAction::Level(level) if level != self.onboarding.guide_level => self.guide_change(GuideChange::Level(level)),
+            GuideAction::Level(_) => {},
+            GuideAction::Language(russian) => self.guide_select_language(russian),
+            GuideAction::Close => self.guide_close(),
+            GuideAction::Open(target) => {
+                if self.manual_guide_page.is_some() && !self.guide_pending && target.available(self) {
+                    let (page, tab) = target.destination();
+                    self.navigate(page);
+                    if self.page == page {
+                        if let Some(tab) = tab { self.select_settings_tab(tab); }
+                        if let Some(main) = &self.handle { main.focus(); }
+                    }
+                }
+            }
+        }
+        self.sync_guide_window();
+    }
+    pub(super) fn guide_window_action(&mut self, generation: u64, action: super::pages::onboarding::GuideAction) {
+        if self.manual_guide_generation == generation && self.manual_guide_page.is_some() {
+            self.guide_action(action);
+        }
+    }
+    fn sync_guide_window(&self) {
+        let Some(window) = &self.guide_window else { return; };
+        if self.manual_guide_page.is_none() { return; }
+        let snapshot = super::pages::onboarding::GuideSnapshot::from_state(self, true);
+        let generation = self.manual_guide_generation;
+        let logo = self.assets.logo.clone();
+        window.update_if(move |window, _| window.project(generation, snapshot, logo));
+    }
     pub fn guide_change(&mut self, change: GuideChange) {
         if self.guide_pending {
             return;
@@ -693,8 +774,10 @@ impl State {
             }),
             _=>false,
         };
+        let refresh_guide = matches!(&event, UiUpdate::Settings(_) | UiUpdate::GuideSaved(..) | UiUpdate::GuideError(..));
         let changed=self.apply(event);
         if changed { self.sync_game_windows(); }
+        if changed && refresh_guide { self.sync_guide_window(); }
         if changed&&animate {tx.animated();}
         changed
     }
@@ -986,11 +1069,21 @@ impl State {
                 match change {
                     GuideChange::Page(p) => self.onboarding.guide_page = p,
                     GuideChange::Level(l) => {
+                        if let Some(page) = self.manual_guide_page.as_mut() {
+                            *page = onboarding::guide::remap_index(self.onboarding.guide_level, usize::from(*page), l) as u8;
+                        }
                         self.onboarding.guide_level = l;
                         self.onboarding.guide_page = 0;
                     }
-                    GuideChange::Complete => self.onboarding.requires_guide = false,
-                    GuideChange::MarkIncomplete => self.onboarding.requires_guide = true,
+                    GuideChange::Complete => {
+                        self.onboarding.requires_guide = false;
+                        self.guide_language = None;
+                    }
+                    GuideChange::MarkIncomplete => {
+                        self.manual_guide_page = None;
+                        if let Some(window) = &self.guide_window { window.hide(); }
+                        self.onboarding.requires_guide = true;
+                    }
                     GuideChange::Language(l) => self.locale = l.locale(),
                 }
             }
@@ -1184,10 +1277,10 @@ mod api_acceptance {
                 (std::path::PathBuf::from(dir), gpu, renderer)
             }) }
         }
-        fn capture(&mut self, rt: &mut Runtime<State>, name: &str) {
+        fn capture<S: 'static>(&mut self, rt: &mut Runtime<S>, name: &str) {
             self.capture_at(rt,name,None);
         }
-        fn capture_at(&mut self, rt: &mut Runtime<State>, name: &str, focus: Option<&str>) {
+        fn capture_at<S: 'static>(&mut self, rt: &mut Runtime<S>, name: &str, focus: Option<&str>) {
             let Some((dir,gpu,renderer)) = &mut self.target else { return; };
             use rune::render::{Offscreen,write_png};
             for (w,h) in [(1440,900),(1120,680)] {
@@ -1203,6 +1296,58 @@ mod api_acceptance {
             }
             rt.set_viewport((1440.0,900.0),1.0);rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         }
+    }
+
+    #[test]
+    fn manual_guide_is_nonmodal_and_never_changes_onboarding_completion() {
+        use super::super::{guide_window::GuideWindow, pages::onboarding::{GuideAction, GuideTarget, GuideSnapshot}, settings_state::Tab};
+        use neuromita::settings::{GuideLevel, SettingsArea};
+        let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
+        let profile=Profile(std::env::temp_dir().join(format!("rune-guide-native-{}",uuid::Uuid::new_v4())));
+        std::fs::create_dir(&profile.0).unwrap();
+        onboarding::accept(&profile.0,"ru").unwrap();
+        GuideChange::Complete.persist_offline(&profile.0).unwrap();
+        let (mut rt, rx)=open(&profile);
+        let mut host=rune::App::new(rune::AppSpec::new("Guide test host",(1440.0,900.0),State::fixture,super::super::view));
+        let main=host.handle();
+        let fonts:&'static [&'static [u8]]=&[include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf")];
+        let window=GuideWindow::register(&mut host,main,fonts);
+        rt.update_if(|s,_|{s.guide_window=Some(window);true});
+        rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        tap(&mut rt,"settings-guide");
+        assert_eq!(rt.state.manual_guide_page,Some(0));
+        assert!(!rt.state.onboarding.requires_guide);
+        assert!(rt.find("guide-page").is_none());
+        let ticket=rt.state.manual_guide_generation;
+        let (sink,intents)=mpsc::channel();
+        let mut guide=Runtime::new(GuideWindow::fixture(&rt.state,ticket,move|generation,action|{let _=sink.send((generation,action));}),super::super::guide_window::view,(1440.0,900.0),Env::new(true,1.0));
+        guide.add_font(include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
+        guide.frame(0.016);guide.settle_all();guide.frame(0.016);
+        fn click(guide:&mut Runtime<GuideWindow>,key:&str){let(x,y)=guide.find(key).unwrap_or_else(||panic!("missing {key}"));guide.pointer_down(x,y);guide.pointer_up(x,y);guide.frame(0.016);guide.settle_all();guide.frame(0.016);}
+        fn action(rt:&mut Runtime<State>,guide:&mut Runtime<GuideWindow>,generation:u64,action:GuideAction){
+            rt.update_if(|s,_|{s.guide_window_action(generation,action);true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+            let snapshot=GuideSnapshot::from_state(&rt.state,true);let logo=rt.state.assets.logo.clone();
+            guide.update_if(move|s,_|s.project(generation,snapshot,logo));guide.frame(0.016);guide.settle_all();guide.frame(0.016);
+        }
+        click(&mut guide,"guide-content-preset");
+        let (generation,event)=intents.try_recv().unwrap();assert_eq!(event,GuideAction::Page(1));action(&mut rt,&mut guide,generation,event);
+        click(&mut guide,"guide-level-2");let(generation,event)=intents.try_recv().unwrap();assert_eq!(event,GuideAction::Level(GuideLevel::Full));action(&mut rt,&mut guide,generation,event);
+        wait_for(&mut rt,&rx,|s|!s.guide_pending&&s.onboarding.guide_level==GuideLevel::Full);
+        let snapshot=GuideSnapshot::from_state(&rt.state,true);let logo=rt.state.assets.logo.clone();guide.update_if(move|s,_|s.project(ticket,snapshot,logo));guide.frame(0.016);guide.settle_all();guide.frame(0.016);
+        assert_eq!(rt.state.manual_guide_page,Some(1));
+        let mut screenshots=Screenshots::new();screenshots.capture(&mut guide,"guide-corrected-preset");
+        click(&mut guide,"guide-open-0");let(generation,event)=intents.try_recv().unwrap();assert_eq!(event,GuideAction::Open(GuideTarget::Api));action(&mut rt,&mut guide,generation,event);
+        assert_eq!(rt.state.page,Page::Settings);assert_eq!(rt.state.settings_ui.tab,Tab::Section(SettingsArea::Api));
+        assert_eq!(rt.state.manual_guide_page,Some(1));assert!(!rt.state.onboarding.requires_guide);assert!(rt.find("guide-page").is_none());
+        let locale=rt.state.locale.clone();click(&mut guide,"guide-language-en");let(generation,event)=intents.try_recv().unwrap();action(&mut rt,&mut guide,generation,event);
+        assert_eq!(rt.state.guide_code(),"en");assert_eq!(rt.state.locale,locale);
+        screenshots.capture(&mut guide,"guide-corrected-english");
+        click(&mut guide,"guide-close");let(generation,event)=intents.try_recv().unwrap();action(&mut rt,&mut guide,generation,event);
+        assert!(rt.state.manual_guide_page.is_none());assert!(!rt.state.onboarding.requires_guide);
+        tap(&mut rt,"settings-guide");assert_eq!(rt.state.manual_guide_page,Some(0));assert_ne!(rt.state.manual_guide_generation,ticket);
+        rt.update_if(|s,_|{s.guide_window_action(ticket,GuideAction::Close);true});assert_eq!(rt.state.manual_guide_page,Some(0));
+        drop(guide);drop(rt);drop(rx);drop(host);
+        let persisted=onboarding::startup_state(&profile.0).unwrap();assert!(!persisted.requires_guide);assert_eq!(persisted.guide_level,GuideLevel::Full);assert_eq!(persisted.guide_page,0);
     }
 
     #[test]
@@ -2871,7 +3016,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
             self.clip = clip.to_owned(); self.frame = 0;
             if let Some(dir) = &self.output { std::fs::create_dir_all(dir.join(clip)).unwrap(); }
         }
-        fn capture(&mut self, rt: &mut Runtime<State>, name: &str) {
+        fn capture<S: 'static>(&mut self, rt: &mut Runtime<S>, name: &str) {
             self.screenshots.capture(rt,name);
         }
         fn frames(&mut self, rt: &mut Runtime<State>, count: usize) {

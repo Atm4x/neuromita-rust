@@ -14,6 +14,7 @@ mod character_inspector;
 mod engine_state;
 mod hub_fixture;
 mod game_windows;
+mod guide_window;
 mod hub_state;
 mod options;
 mod resource_state;
@@ -152,6 +153,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut app = App::new(spec).wheel_line(36.0);
     let handle = app.handle();
     let windows=game_windows::Windows::register(&mut app,handle.clone(),fonts);
+    let guide_window=guide_window::GuideWindow::register(&mut app,handle.clone(),fonts);
     let args = options.rune_args.clone();
     let ready = handle.clone();
     let mut readiness_attempted = false;
@@ -160,6 +162,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .init(move || {
             let mut state = State::from_options(options, onboarding, handle);
             state.game_windows = Some(windows);
+            state.guide_window = Some(guide_window);
             state.sync_game_windows();
             if let Some(log) = log_file {
                 state.bind_resources(log);
