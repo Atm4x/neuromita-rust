@@ -73,14 +73,14 @@ impl Options {
                 // Rune owns its tooling arguments, but only in the explicitly isolated mode.
                 "--snap" | "--tree" | "--script" | "--size" | "--scale" | "--scene" | "--at"
                 | "--video" | "--trace" | "--fps" | "--duration" | "--frames" | "--out"
-                | "--theme" => {
+                | "--theme" | "--window-script" => {
                     rune_args.push(arg.clone());
                     rune_args.push(
                         args.next()
                             .ok_or_else(|| format!("{arg} requires a value"))?,
                     );
                 }
-                "--settle" | "--list-scenes" | "--pointer" => rune_args.push(arg),
+                "--settle" | "--list-scenes" | "--pointer" | "--native" => rune_args.push(arg),
                 _ => return Err(format!("Unknown desktop argument: {arg}").into()),
             }
         }

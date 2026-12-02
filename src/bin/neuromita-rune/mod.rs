@@ -94,6 +94,18 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let options = options::Options::parse(std::env::args().skip(1).collect())?;
     let logging = neuromita::diagnostics::init().map_err(std::io::Error::other)?;
     let log_file=options.data.as_ref().map(|root|logging.attach(root)).transpose()?;
+    let previous_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        if let Some(location) = panic.location() {
+            tracing::error!(
+                target: "neuromita::diagnostics",
+                file = location.file(),
+                line = location.line(),
+                "panic in the desktop process"
+            );
+        }
+        previous_hook(panic);
+    }));
     neuromita::diagnostics::boundary(Boundary::GuiStart, Outcome::Started);
     let onboarding = match &options.data {
         Some(root) => onboarding::startup_state(root.path())?,
@@ -141,9 +153,19 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let handle = app.handle();
     let windows=game_windows::Windows::register(&mut app,handle.clone(),fonts);
     let args = options.rune_args.clone();
+    let ready = handle.clone();
     let result = app
         .args(args)
-        .init(move || { let mut s=State::from_options(options, onboarding, handle);s.game_windows=Some(windows);s.sync_game_windows();if let Some(log)=log_file{s.bind_resources(log);}s })
+        .init(move || {
+            let mut state = State::from_options(options, onboarding, handle);
+            state.game_windows = Some(windows);
+            state.sync_game_windows();
+            if let Some(log) = log_file {
+                state.bind_resources(log);
+            }
+            state
+        })
+        .on_ready(move |_| ready.update(|state, _| state.start_services()))
         .try_run();
     neuromita::diagnostics::boundary(
         Boundary::GuiFinish,

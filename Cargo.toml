@@ -11,6 +11,9 @@ members = ["."]
 exclude = ["third_party/cozy-chess/cozy-chess", "third_party/cozy-chess/types"]
 resolver = "2"
 
+[profile.dev.package.rune]
+opt-level = 2
+
 [[bin]]
 name = "neuromita"
 path = "src/main.rs"

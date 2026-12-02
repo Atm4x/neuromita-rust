@@ -714,14 +714,28 @@ impl DesktopRuntime {
         model: Option<String>,
         publish: impl Fn(Update) + Send + Sync + 'static,
     ) -> std::io::Result<Self> {
-        let capture = neuromita::video_capture::VideoCapture::for_desktop(&directory);
-        Self::spawn_with_capture(directory, model, capture, publish)
+        Self::spawn_with_capture_source(
+            directory,
+            model,
+            neuromita::video_capture::VideoCapture::for_desktop,
+            publish,
+        )
     }
 
+    #[cfg(test)]
     pub(crate) fn spawn_with_capture(
         directory: PathBuf,
         model: Option<String>,
         capture: Option<neuromita::video_capture::VideoCapture>,
+        publish: impl Fn(Update) + Send + Sync + 'static,
+    ) -> std::io::Result<Self> {
+        Self::spawn_with_capture_source(directory, model, move |_| capture, publish)
+    }
+
+    fn spawn_with_capture_source(
+        directory: PathBuf,
+        model: Option<String>,
+        capture: impl FnOnce(&std::path::Path) -> Option<neuromita::video_capture::VideoCapture> + Send + 'static,
         publish: impl Fn(Update) + Send + Sync + 'static,
     ) -> std::io::Result<Self> {
         let (commands, receive) = mpsc::channel(32);
@@ -730,6 +744,7 @@ impl DesktopRuntime {
         let thread = thread::Builder::new()
             .name("neuromita-desktop".into())
             .spawn(move || {
+                let capture = capture(&directory);
                 match tokio::runtime::Builder::new_multi_thread()
                     .enable_all()
                     .build()

@@ -342,8 +342,14 @@ impl State {
         onboarding: StartupState,
         handle: AppHandle<Self>,
     ) -> Self {
+        let assets = if options.preview {
+            Assets::load()
+        } else {
+            let handle = handle.clone();
+            Assets::queue(Arc::new(move || handle.wake()))
+        };
         let mut state = Self::base(
-            Assets::load(),
+            assets,
             options.catalog,
             options.locale,
             options.initial_page,
@@ -425,12 +431,9 @@ impl State {
                     .into(),
             });
         }
-        if !state.onboarding.requires_consent && !state.preview {
-            state.start_services();
-        }
         state
     }
-    fn start_services(&mut self) {
+    pub(super) fn start_services(&mut self) {
         if self.runtime.is_some() || self.preview || self.onboarding.requires_consent {
             return;
         }
@@ -1039,6 +1042,37 @@ mod api_acceptance {
         assert!(incoming > 0.0 && incoming < 1.0);
         assert!((incoming + outgoing - 1.0).abs() < 0.01);
         assert_eq!(rt.presented("nav-home").unwrap().1, 1.0);
+    }
+
+    #[test]
+    fn scrolling_cloud_voice_reuses_the_view_until_capacity_changes() {
+        use std::cell::Cell;
+        thread_local! { static VIEWS: Cell<usize> = const { Cell::new(0) }; }
+        let mut state = State::fixture();
+        let mut settings = super::super::settings_state::fixture();
+        Arc::make_mut(&mut settings).values.speech.tts.backend = neuromita::settings::TtsBackend::Api;
+        state.settings = Some(settings);
+        state.navigate(Page::Settings);
+        state.select_settings_tab(super::super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Voice));
+        let mut rt = Runtime::new(state, |state, cx| {
+            VIEWS.set(VIEWS.get() + 1);
+            super::super::view(state, cx)
+        }, (1120.0, 680.0), Env::new(true, 1.0));
+        rt.check_live_only(false);
+        for _ in 0..10 { rt.frame(1.0 / 120.0); }
+        let viewport = rt.presented("settings-scroll-voice").unwrap().0;
+        let initial_y = rt.presented("settings-cloud-characters").unwrap().0[1];
+        let views = VIEWS.get();
+        for _ in 0..16 {
+            rt.wheel(viewport[0] + 30.0, viewport[1] + 20.0, -5.0);
+            rt.frame(1.0 / 120.0);
+        }
+        assert!(rt.presented("settings-cloud-characters").unwrap().0[1] < initial_y);
+        assert_eq!(VIEWS.get(), views, "scrolling vertically must reuse the view");
+        let previous_slots = rt.state.voice_ui.character_slots;
+        rt.set_viewport((1920.0, 680.0), 1.0);
+        for _ in 0..10 { rt.frame(1.0 / 120.0); }
+        assert_ne!(rt.state.voice_ui.character_slots, previous_slots);
     }
 
     #[test]

@@ -259,6 +259,7 @@ const TAB_PITCH: f32 = 96.0;
 const TAB_WIDTH: f32 = 88.0;
 const STRIP_HEIGHT: f32 = 82.0;
 const CHROME_HEIGHT: f32 = 207.0;
+const INITIAL_VOICE_WIDTH: f32 = 620.0;
 
 fn portrait_slots(width: f32, count: usize) -> usize {
     if width >= count as f32 * TAB_PITCH + 44.0 {
@@ -305,12 +306,7 @@ fn character_tabs(s: &State, enabled: bool) -> El {
         .chain(character_catalog().map(|d| Some(d.id)))
         .collect();
     let count = characters.len();
-    let width = if s.voice_ui.character_width > 0.0 {
-        s.voice_ui.character_width
-    } else {
-        620.0
-    };
-    let slots = portrait_slots(width, count);
+    let slots = s.voice_ui.character_slots.unwrap_or_else(|| portrait_slots(INITIAL_VOICE_WIDTH, count));
     let offset = s.voice_ui.character_offset.min(count.saturating_sub(slots));
     let selected_index = characters
         .iter()
@@ -456,19 +452,21 @@ fn character_tabs(s: &State, enabled: bool) -> El {
                 .w_full()
                 .h(CHROME_HEIGHT)
                 .min_w(0.0)
-                .on_layout(move |s: &mut State, rect| {
-                    if (s.voice_ui.character_width - rect[2]).abs() > 0.5 {
-                        s.voice_ui.character_width = rect[2];
-                        let slots = portrait_slots(rect[2], count);
-                        let offset = s.voice_ui.character_offset.min(count.saturating_sub(slots));
-                        s.voice_ui.character_offset = if selected_index < offset {
-                            selected_index
-                        } else if selected_index >= offset + slots {
-                            (selected_index + 1 - slots).min(count.saturating_sub(slots))
-                        } else {
-                            offset
-                        };
+                .on_layout_tx(move |s: &mut State, [_, _, width, _], tx| {
+                    let new_slots = portrait_slots(width, count);
+                    if new_slots == slots {
+                        tx.live_only();
+                        return;
                     }
+                    s.voice_ui.character_slots = Some(new_slots);
+                    let offset = s.voice_ui.character_offset.min(count.saturating_sub(new_slots));
+                    s.voice_ui.character_offset = if selected_index < offset {
+                        selected_index
+                    } else if selected_index >= offset + new_slots {
+                        (selected_index + 1 - new_slots).min(count.saturating_sub(new_slots))
+                    } else {
+                        offset
+                    };
                 })
                 .child(
                     rune::canvas_with(move |[w, h], _| {

@@ -114,3 +114,9 @@ NEXT_AGENT: start from verified actual HEAD. Prefer closing structured diagnosti
 ## NEXT_AGENT — installation acceptance
 
 - Wait for Vendor-for-burn #7 to merge and the Windows package to publish. Refresh AI Hub and verify a single click installs a missing GigaAM model, including its tokenizer files, through the official release. Use the same Core verification for v4 RNNT and a multilingual variant. Record live worker initialization separately from package validation.
+
+## Windows Rune startup and scrolling
+
+- Production startup queues embedded image decodes with Rune's wake handle and starts desktop services after the first frame. FFmpeg discovery runs on the desktop worker. Preview builds still wait for embedded images to keep deterministic captures. Desktop panics now record their source location in the session diagnostics.
+- The API voice avatar strip commits only when its visible capacity changes. A vertical scroll with stable capacity reuses the existing view. Rune native replay and submit traces are available in isolated preview mode with `--window-script` and `--native`.
+- On the same Windows machine, the production launch went from 343 ms in init and 1,385 ms overall to 10 ms in init and 1,067 ms overall before the Rune debug optimisation. Rune's setup bucket includes elapsed time from process creation. No fresh crash was recorded in the application log or Windows Error Reporting, and the original crash was not reproduced.
