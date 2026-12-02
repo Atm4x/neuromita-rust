@@ -46,3 +46,5 @@ jobs:
 # Re-export Data and Sandbox checkpoint for Vision migration (2026-12-02 UTC).
 
 # Export current Rune cutover for AI Hub visual acceptance and continuation (2026-12-02 UTC).
+
+# Export baseline for isolated AI Hub lifecycle and ASR fixes (2026-12-02 UTC).
