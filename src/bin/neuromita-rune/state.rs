@@ -122,6 +122,10 @@ pub struct State {
     pub error: Option<String>,
     pub onboarding: StartupState,
     pub guide_pending: bool,
+    manual_guide_page: Option<u8>,
+    manual_guide_generation: u64,
+    pub(super) guide_window: Option<AppHandle<super::guide_window::GuideWindow>>,
+    guide_language: Option<bool>,
     guide_request: u64,
     explicit_language: bool,
     config: Option<LiveConfig>,
@@ -156,8 +160,11 @@ pub enum UiUpdate {
     Chess(Result<Option<Box<neuromita::games::chess::ChessProjection>>,String>),
     SeaBattle(neuromita::character::CharacterId, bool, Result<(crate::desktop_common::runtime::SeaBattleView, Option<String>),String>),
     AssetInventory(uuid::Uuid,Result<neuromita::presentation::AssetInventorySummary,String>),
+    BeatProgress(uuid::Uuid,neuromita::music::batch::BatchSummary),
+    BeatFinished(uuid::Uuid,Option<Result<neuromita::music::batch::BatchSummary,String>>,Result<neuromita::game_link::BeatCacheView,String>),
     NativeUpdateChecked(Result<neuromita::updater::check::NativeUpdateResult,String>),
     NativeUpdateDownloaded(Result<neuromita::updater::check::NativeDownloadResult,String>),
+    NativeUpdatePrepared(uuid::Uuid,Result<neuromita::updater::install::PreparedNativeUpdate,String>),
     Dataset(Result<Box<crate::desktop_common::dataset::DatasetView>,String>),
     DatasetExported(Result<neuromita::finetune::ExportReport,String>),
     Language(Language),
@@ -210,6 +217,7 @@ impl UiUpdate {
             Update::SeaBattle(id, explicit, result) => Self::SeaBattle(id, explicit, result),
             Update::NativeUpdateChecked(v) => Self::NativeUpdateChecked(v),
             Update::NativeUpdateDownloaded(v) => Self::NativeUpdateDownloaded(v),
+            Update::NativeUpdatePrepared(ticket,v) => Self::NativeUpdatePrepared(ticket,v),
             Update::Dataset(v) => Self::Dataset(v),
             Update::DatasetExported(v) => Self::DatasetExported(v),
             Update::Connecting => Self::Connecting,
@@ -224,6 +232,8 @@ impl UiUpdate {
             Update::CharacterMemory(ticket,character,result) => Self::CharacterMemory(ticket,character,result),
             Update::CharacterInspector(ticket,character,result) => Self::CharacterInspector(ticket,character,result),
             Update::AssetInventory(ticket,result) => Self::AssetInventory(ticket,result),
+            Update::BeatProgress(ticket,summary) => Self::BeatProgress(ticket,summary),
+            Update::BeatFinished(ticket,result,view) => Self::BeatFinished(ticket,result,view),
             Update::MemoryRecallResult(ticket,result) => Self::MemoryRecall(ticket,result),
             Update::GraphCapability(available) => Self::GraphCapability(available),
             Update::CharacterHistoryAction(ticket,character,result) => Self::CharacterHistoryAction(ticket,character,result),
@@ -335,6 +345,10 @@ impl State {
             error: None,
             onboarding,
             guide_pending: false,
+            manual_guide_page: None,
+            manual_guide_generation: 0,
+            guide_window: None,
+            guide_language: None,
             guide_request: 0,
             explicit_language: false,
             config: None,
@@ -505,6 +519,7 @@ impl State {
             })
     }
     fn close_settings_popups(&mut self) {
+        self.standard_ui.update_review=None;
         self.standard_ui.dataset_clear=false;
         self.standard_ui.dataset_browser=None;
         self.standard_ui.camera_combo.close();
@@ -522,6 +537,7 @@ impl State {
         self.settings_ui.navigate(tab);
         if tab==super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Characters) {self.characters_enter();}
         if tab==super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Datasets) {self.refresh_dataset();}
+        if tab==super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Games) {self.beat_cache(false);}
     }
     pub fn navigate(&mut self, page: Page) {
         if self.page == Page::AiHub && page != Page::AiHub {
@@ -550,6 +566,7 @@ impl State {
         self.menu = false;
         self.refresh_resource(page);
         if enter && self.settings_ui.tab == super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Datasets) {self.refresh_dataset();}
+        if enter && self.settings_ui.tab == super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Games) {self.beat_cache(false);}
         if enter && self.settings_ui.tab == super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Characters) {
             self.characters_enter();
         }
@@ -623,6 +640,79 @@ impl State {
             Err(e) => self.error = Some(e.to_string()),
         }
     }
+    pub(super) fn guide_index(&self) -> usize {
+        usize::from(self.manual_guide_page.unwrap_or(self.onboarding.guide_page))
+    }
+    pub(super) fn guide_code(&self) -> &'static str {
+        if self.guide_language.unwrap_or(self.locale.as_str() == "ru") { "ru" } else { "en" }
+    }
+    pub(super) fn guide_select_language(&mut self, russian: bool) {
+        self.guide_language = Some(russian);
+    }
+    pub(super) fn open_guide(&mut self) {
+        if self.onboarding.requires_consent || self.onboarding.requires_guide || self.guide_pending || self.guide_window.is_none() { return; }
+        if let Some(window) = &self.guide_window {
+            if self.manual_guide_page.is_some() && window.is_visible() { window.focus(); return; }
+        }
+        if let Some(settings) = &self.settings {
+            self.onboarding.guide_level = settings.values.onboarding.guide_level;
+        }
+        self.manual_guide_generation = self.manual_guide_generation.wrapping_add(1);
+        self.manual_guide_page = Some(0);
+        self.guide_language = None;
+        self.sync_guide_window();
+        if let Some(window) = &self.guide_window { window.open(); }
+    }
+    pub(super) fn guide_select_page(&mut self, page: usize) {
+        if self.guide_pending || page >= onboarding::guide::count(self.onboarding.guide_level) { return; }
+        if self.manual_guide_page.is_some() {
+            self.manual_guide_page = Some(page as u8);
+        } else {
+            self.guide_change(GuideChange::Page(page as u8));
+        }
+    }
+    pub(super) fn guide_close(&mut self) {
+        if self.manual_guide_page.take().is_some() {
+            self.guide_language = None;
+            if let Some(window) = &self.guide_window { window.hide(); }
+        } else if self.onboarding.requires_guide && !self.guide_pending {
+            self.guide_change(GuideChange::Complete);
+        }
+    }
+    pub(super) fn guide_action(&mut self, action: super::pages::onboarding::GuideAction) {
+        use super::pages::onboarding::GuideAction;
+        match action {
+            GuideAction::Page(page) => self.guide_select_page(page),
+            GuideAction::Level(level) if level != self.onboarding.guide_level => self.guide_change(GuideChange::Level(level)),
+            GuideAction::Level(_) => {},
+            GuideAction::Language(russian) => self.guide_select_language(russian),
+            GuideAction::Close => self.guide_close(),
+            GuideAction::Open(target) => {
+                if self.manual_guide_page.is_some() && !self.guide_pending && target.available(self) {
+                    let (page, tab) = target.destination();
+                    self.navigate(page);
+                    if self.page == page {
+                        if let Some(tab) = tab { self.select_settings_tab(tab); }
+                        if let Some(main) = &self.handle { main.focus(); }
+                    }
+                }
+            }
+        }
+        self.sync_guide_window();
+    }
+    pub(super) fn guide_window_action(&mut self, generation: u64, action: super::pages::onboarding::GuideAction) {
+        if self.manual_guide_generation == generation && self.manual_guide_page.is_some() {
+            self.guide_action(action);
+        }
+    }
+    fn sync_guide_window(&self) {
+        let Some(window) = &self.guide_window else { return; };
+        if self.manual_guide_page.is_none() { return; }
+        let snapshot = super::pages::onboarding::GuideSnapshot::from_state(self, true);
+        let generation = self.manual_guide_generation;
+        let logo = self.assets.logo.clone();
+        window.update_if(move |window, _| window.project(generation, snapshot, logo));
+    }
     pub fn guide_change(&mut self, change: GuideChange) {
         if self.guide_pending {
             return;
@@ -683,6 +773,22 @@ impl State {
         }
     }
     fn apply_rendered(&mut self, event: UiUpdate, tx: &mut rune::Tx) -> bool {
+        let event=match event {
+            UiUpdate::NativeUpdatePrepared(ticket,result) => {
+                if self.standard_ui.update_ticket!=Some(ticket){return false;}
+                self.standard_ui.update_ticket=None;
+                match result {
+                    Ok(prepared) if self.engine_live() => match prepared.schedule(){
+                        Ok(_) => tx.quit(),
+                        Err(error) => self.standard_ui.update_error=Some(error.to_string()),
+                    },
+                    Ok(_) => self.standard_ui.update_error=Some("Core is no longer available".into()),
+                    Err(error) => self.standard_ui.update_error=Some(error),
+                }
+                return true;
+            },
+            event=>event,
+        };
         let animate=match &event {
             UiUpdate::Conversation(o,next) if self.page==Page::Sandbox && self.accepts(*o) => self.conversation.as_ref().is_some_and(|old| {
                 let before = super::pages::sandbox::streaming_content(old);
@@ -696,8 +802,10 @@ impl State {
             }),
             _=>false,
         };
+        let refresh_guide = matches!(&event, UiUpdate::Settings(_) | UiUpdate::GuideSaved(..) | UiUpdate::GuideError(..));
         let changed=self.apply(event);
         if changed { self.sync_game_windows(); }
+        if changed && refresh_guide { self.sync_guide_window(); }
         if changed&&animate {tx.animated();}
         changed
     }
@@ -746,6 +854,17 @@ impl State {
             UiUpdate::CharacterMemory(ticket,character,result)=>return self.character_memory_result(ticket,character,result),
             UiUpdate::CharacterInspector(ticket,character,result)=>return self.inspector_result(ticket,character,result),
             UiUpdate::AssetInventory(ticket,result)=>return self.asset_inventory_result(ticket,result),
+            UiUpdate::BeatProgress(ticket,summary)=>{
+                if self.standard_ui.beat_ticket!=Some(ticket)||!self.standard_ui.beat_indexing{return false;}
+                self.standard_ui.beat_progress=Some(summary);
+            },
+            UiUpdate::BeatFinished(ticket,result,view)=>{
+                if self.standard_ui.beat_ticket!=Some(ticket){return false;}
+                let ui=&mut self.standard_ui;
+                ui.beat_ticket=None;ui.beat_indexing=false;ui.beat_cancelling=false;
+                if let Some(result)=result {if let Ok(summary)=&result{ui.beat_progress=Some(*summary);}ui.beat_result=Some(result);}
+                ui.beat_view=Some(view);
+            },
             UiUpdate::MemoryRecall(ticket,result)=>return self.character_memory_recall_result(ticket,result),
             UiUpdate::GraphCapability(available)=>self.characters_ui.graph_reindex=available,
             UiUpdate::CharacterHistoryAction(ticket,character,result)=>return self.character_history_action_result(ticket,character,result),
@@ -799,7 +918,8 @@ impl State {
             },
             UiUpdate::Chess(v)=>{let ui=&mut self.standard_ui.chess;ui.pending=false;ui.selected=None;match v{Ok(game)=>{ui.game=game;ui.error=None;},Err(e)=>ui.error=Some(e)}},
             UiUpdate::NativeUpdateChecked(v)=>{self.standard_ui.checking_update=false;self.standard_ui.update=Some(v);},
-            UiUpdate::NativeUpdateDownloaded(v)=>{self.standard_ui.downloading_update=false;self.standard_ui.download=Some(v);},
+            UiUpdate::NativeUpdateDownloaded(v)=>{self.standard_ui.downloading_update=false;self.standard_ui.update_review=None;self.standard_ui.download=Some(v);},
+            UiUpdate::NativeUpdatePrepared(..)=>return false,
             UiUpdate::Dataset(v)=>{self.standard_ui.dataset_busy=false;self.standard_ui.dataset_clear=false;if let Ok(view)=&v{self.standard_ui.dataset_draft.observe(view);}self.standard_ui.dataset=Some(v);},
             UiUpdate::DatasetExported(v)=>{self.standard_ui.dataset_busy=false;self.standard_ui.dataset_export=Some(v);},
             UiUpdate::Releases(v) => {
@@ -984,11 +1104,21 @@ impl State {
                 match change {
                     GuideChange::Page(p) => self.onboarding.guide_page = p,
                     GuideChange::Level(l) => {
+                        if let Some(page) = self.manual_guide_page.as_mut() {
+                            *page = onboarding::guide::remap_index(self.onboarding.guide_level, usize::from(*page), l) as u8;
+                        }
                         self.onboarding.guide_level = l;
                         self.onboarding.guide_page = 0;
                     }
-                    GuideChange::Complete => self.onboarding.requires_guide = false,
-                    GuideChange::MarkIncomplete => self.onboarding.requires_guide = true,
+                    GuideChange::Complete => {
+                        self.onboarding.requires_guide = false;
+                        self.guide_language = None;
+                    }
+                    GuideChange::MarkIncomplete => {
+                        self.manual_guide_page = None;
+                        if let Some(window) = &self.guide_window { window.hide(); }
+                        self.onboarding.requires_guide = true;
+                    }
                     GuideChange::Language(l) => self.locale = l.locale(),
                 }
             }
@@ -1182,10 +1312,10 @@ mod api_acceptance {
                 (std::path::PathBuf::from(dir), gpu, renderer)
             }) }
         }
-        fn capture(&mut self, rt: &mut Runtime<State>, name: &str) {
+        fn capture<S: 'static>(&mut self, rt: &mut Runtime<S>, name: &str) {
             self.capture_at(rt,name,None);
         }
-        fn capture_at(&mut self, rt: &mut Runtime<State>, name: &str, focus: Option<&str>) {
+        fn capture_at<S: 'static>(&mut self, rt: &mut Runtime<S>, name: &str, focus: Option<&str>) {
             let Some((dir,gpu,renderer)) = &mut self.target else { return; };
             use rune::render::{Offscreen,write_png};
             for (w,h) in [(1440,900),(1120,680)] {
@@ -1201,6 +1331,58 @@ mod api_acceptance {
             }
             rt.set_viewport((1440.0,900.0),1.0);rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         }
+    }
+
+    #[test]
+    fn manual_guide_is_nonmodal_and_never_changes_onboarding_completion() {
+        use super::super::{guide_window::GuideWindow, pages::onboarding::{GuideAction, GuideTarget, GuideSnapshot}, settings_state::Tab};
+        use neuromita::settings::{GuideLevel, SettingsArea};
+        let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
+        let profile=Profile(std::env::temp_dir().join(format!("rune-guide-native-{}",uuid::Uuid::new_v4())));
+        std::fs::create_dir(&profile.0).unwrap();
+        onboarding::accept(&profile.0,"ru").unwrap();
+        GuideChange::Complete.persist_offline(&profile.0).unwrap();
+        let (mut rt, rx)=open(&profile);
+        let mut host=rune::App::new(rune::AppSpec::new("Guide test host",(1440.0,900.0),State::fixture,super::super::view));
+        let main=host.handle();
+        let fonts:&'static [&'static [u8]]=&[include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf")];
+        let window=GuideWindow::register(&mut host,main,fonts);
+        rt.update_if(|s,_|{s.guide_window=Some(window);true});
+        rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        tap(&mut rt,"settings-guide");
+        assert_eq!(rt.state.manual_guide_page,Some(0));
+        assert!(!rt.state.onboarding.requires_guide);
+        assert!(rt.find("guide-page").is_none());
+        let ticket=rt.state.manual_guide_generation;
+        let (sink,intents)=mpsc::channel();
+        let mut guide=Runtime::new(GuideWindow::fixture(&rt.state,ticket,move|generation,action|{let _=sink.send((generation,action));}),super::super::guide_window::view,(1440.0,900.0),Env::new(true,1.0));
+        guide.add_font(include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
+        guide.frame(0.016);guide.settle_all();guide.frame(0.016);
+        fn click(guide:&mut Runtime<GuideWindow>,key:&str){let(x,y)=guide.find(key).unwrap_or_else(||panic!("missing {key}"));guide.pointer_down(x,y);guide.pointer_up(x,y);guide.frame(0.016);guide.settle_all();guide.frame(0.016);}
+        fn action(rt:&mut Runtime<State>,guide:&mut Runtime<GuideWindow>,generation:u64,action:GuideAction){
+            rt.update_if(|s,_|{s.guide_window_action(generation,action);true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+            let snapshot=GuideSnapshot::from_state(&rt.state,true);let logo=rt.state.assets.logo.clone();
+            guide.update_if(move|s,_|s.project(generation,snapshot,logo));guide.frame(0.016);guide.settle_all();guide.frame(0.016);
+        }
+        click(&mut guide,"guide-content-preset");
+        let (generation,event)=intents.try_recv().unwrap();assert_eq!(event,GuideAction::Page(1));action(&mut rt,&mut guide,generation,event);
+        click(&mut guide,"guide-level-2");let(generation,event)=intents.try_recv().unwrap();assert_eq!(event,GuideAction::Level(GuideLevel::Full));action(&mut rt,&mut guide,generation,event);
+        wait_for(&mut rt,&rx,|s|!s.guide_pending&&s.onboarding.guide_level==GuideLevel::Full);
+        let snapshot=GuideSnapshot::from_state(&rt.state,true);let logo=rt.state.assets.logo.clone();guide.update_if(move|s,_|s.project(ticket,snapshot,logo));guide.frame(0.016);guide.settle_all();guide.frame(0.016);
+        assert_eq!(rt.state.manual_guide_page,Some(1));
+        let mut screenshots=Screenshots::new();screenshots.capture(&mut guide,"guide-corrected-preset");
+        click(&mut guide,"guide-open-0");let(generation,event)=intents.try_recv().unwrap();assert_eq!(event,GuideAction::Open(GuideTarget::Api));action(&mut rt,&mut guide,generation,event);
+        assert_eq!(rt.state.page,Page::Settings);assert_eq!(rt.state.settings_ui.tab,Tab::Section(SettingsArea::Api));
+        assert_eq!(rt.state.manual_guide_page,Some(1));assert!(!rt.state.onboarding.requires_guide);assert!(rt.find("guide-page").is_none());
+        let locale=rt.state.locale.clone();click(&mut guide,"guide-language-en");let(generation,event)=intents.try_recv().unwrap();action(&mut rt,&mut guide,generation,event);
+        assert_eq!(rt.state.guide_code(),"en");assert_eq!(rt.state.locale,locale);
+        screenshots.capture(&mut guide,"guide-corrected-english");
+        click(&mut guide,"guide-close");let(generation,event)=intents.try_recv().unwrap();action(&mut rt,&mut guide,generation,event);
+        assert!(rt.state.manual_guide_page.is_none());assert!(!rt.state.onboarding.requires_guide);
+        tap(&mut rt,"settings-guide");assert_eq!(rt.state.manual_guide_page,Some(0));assert_ne!(rt.state.manual_guide_generation,ticket);
+        rt.update_if(|s,_|{s.guide_window_action(ticket,GuideAction::Close);true});assert_eq!(rt.state.manual_guide_page,Some(0));
+        drop(guide);drop(rt);drop(rx);drop(host);
+        let persisted=onboarding::startup_state(&profile.0).unwrap();assert!(!persisted.requires_guide);assert_eq!(persisted.guide_level,GuideLevel::Full);assert_eq!(persisted.guide_page,0);
     }
 
     #[test]
@@ -2161,6 +2343,88 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
     }
 
     #[test]
+    fn native_update_review_fences_receipt_and_reports_preflight_failure() {
+        use neuromita::updater::check::{NativeDownloadResult as D, NativeUpdateResult as U};
+        let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
+        let profile=Profile(std::env::temp_dir().join(format!("rune-update-{}",uuid::Uuid::new_v4())));
+        std::fs::create_dir_all(&profile.0).unwrap();
+        let (mut rt,rx)=open(&profile);
+        wait_for(&mut rt,&rx,|s|s.standard_editable());
+        rt.update_if(|s,_|{s.select_settings_tab(super::super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Updates));true});
+        rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        fn click(rt:&mut Runtime<State>,key:&str){let target=key.to_owned();rt.update_if(move|_,tx|{tx.scroll_into_view(&target);true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);tap(rt,key);}
+        assert!(!rt.state.can_install_update());
+        click(&mut rt,"updates-install");assert!(rt.state.standard_ui.update_review.is_none());
+        let name=neuromita::updater::check::native_asset_name(std::env::consts::OS,std::env::consts::ARCH).unwrap().to_owned();
+        let receipt=D::Verified{tag:"v9.0.0".into(),asset_name:name.clone(),size:1234,sha256:"a".repeat(64),reused:true};
+        rt.update_if(|s,_|{s.apply(UiUpdate::NativeUpdateChecked(Ok(U::Available{tag:"v9.0.0".into(),asset_name:name})));s.apply(UiUpdate::NativeUpdateDownloaded(Ok(receipt.clone())))});
+        rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        assert!(rt.state.can_install_update());
+        click(&mut rt,"updates-install");assert_eq!(rt.state.standard_ui.update_review.as_ref(),Some(&receipt));
+        let mut screenshots=Screenshots::new();screenshots.capture_at(&mut rt,"native-update-review",Some("updates-install-confirm"));
+        click(&mut rt,"updates-install-cancel");assert!(rt.state.standard_ui.update_review.is_none());assert!(!rt.state.update_busy());
+        click(&mut rt,"updates-install");rt.update_if(|s,_|{s.select_settings_tab(super::super::settings_state::Tab::General);true});
+        assert!(rt.state.standard_ui.update_review.is_none());
+        rt.update_if(|s,_|{s.select_settings_tab(super::super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Updates));true});
+        rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        click(&mut rt,"updates-install");
+        rt.update_if(|s,tx|{assert!(!s.apply_rendered(UiUpdate::NativeUpdatePrepared(uuid::Uuid::new_v4(),Err("stale".into())),tx));false});
+        assert!(rt.state.standard_ui.update_error.is_none());
+        rt.update_if(|s,_|{s.apply(UiUpdate::NativeUpdateDownloaded(Ok(D::NotEligible(U::NotPublished))));true});
+        assert!(rt.state.standard_ui.update_review.is_none());assert!(!rt.state.can_install_update());
+        rt.update_if(|s,_|s.apply(UiUpdate::NativeUpdateDownloaded(Ok(receipt))));
+        rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        click(&mut rt,"updates-install");click(&mut rt,"updates-install-confirm");
+        assert!(rt.state.standard_ui.update_ticket.is_some());assert!(rt.state.update_busy());
+        wait_for(&mut rt,&rx,|s|s.standard_ui.update_ticket.is_none());
+        assert!(rt.state.standard_ui.update_error.as_ref().is_some_and(|e|e.contains("installed GUI executable")));
+        assert!(rt.state.engine_live());
+        assert!(!profile.0.join("updates/staged").exists());
+    }
+
+    #[test]
+    fn beat_settings_index_shared_profile_cache_and_persist() {
+        let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
+        let profile=Profile(std::env::temp_dir().join(format!("rune-beats-{}",uuid::Uuid::new_v4())));
+        let music=profile.0.join("music");std::fs::create_dir_all(&music).unwrap();
+        let sr=16000u32;let frames=sr*2;let mut wav=Vec::new();
+        wav.extend_from_slice(b"RIFF");wav.extend_from_slice(&(36+frames*2).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&sr.to_le_bytes());wav.extend_from_slice(&(sr*2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");wav.extend_from_slice(&(frames*2).to_le_bytes());
+        for n in 0..frames {let value:i16=if n%(sr/2)<sr/100&&n>0{20000}else{0};wav.extend_from_slice(&value.to_le_bytes());}
+        std::fs::write(music.join("a.wav"),&wav).unwrap();std::fs::write(music.join("b.wav"),&wav).unwrap();
+        fn click(rt:&mut Runtime<State>,key:&str){let target=key.to_owned();rt.update_if(move|_,tx|{tx.scroll_into_view(&target);true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);tap(rt,key);}
+        fn enter(rt:&mut Runtime<State>){rt.update_if(|s,_|{s.select_settings_tab(super::super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Games));s.settings_ui.expanded.insert("game-beat",true);true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);}
+        let (mut rt,rx)=open(&profile);wait_for(&mut rt,&rx,|s|s.standard_editable());enter(&mut rt);
+        wait_for(&mut rt,&rx,|s|s.standard_ui.beat_ticket.is_none()&&s.standard_ui.beat_view.is_some());
+        assert!(!rt.state.standard_ui.beat_view.as_ref().unwrap().as_ref().unwrap().ready);
+        click(&mut rt,"beats-folder");assert_eq!(rt.file_dialog().unwrap().0,rune::FileDialogKind::Folder);
+        rt.resolve_file_dialog(Some(music.clone())).unwrap();rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        wait_for(&mut rt,&rx,|s|s.standard_editable()&&s.settings.as_ref().unwrap().values.beats.media_root.as_ref()==Some(&music));
+        click(&mut rt,"beats-enable");wait_for(&mut rt,&rx,|s|s.standard_editable()&&s.settings.as_ref().unwrap().values.beats.enabled);
+        click(&mut rt,"beats-index");assert!(rt.state.standard_ui.beat_indexing);
+        wait_for(&mut rt,&rx,|s|s.standard_ui.beat_ticket.is_none());
+        let summary=rt.state.standard_ui.beat_result.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!((summary.scanned,summary.generated,summary.cache_hits,summary.failed),(2,1,1,0));
+        assert_eq!(rt.state.standard_ui.beat_view.as_ref().unwrap().as_ref().unwrap().stats.entries,1);
+        click(&mut rt,"beats-index");wait_for(&mut rt,&rx,|s|s.standard_ui.beat_ticket.is_none());
+        assert_eq!(rt.state.standard_ui.beat_result.as_ref().unwrap().as_ref().unwrap().cache_hits,2);
+        assert!(!rt.state.apply(UiUpdate::BeatProgress(uuid::Uuid::new_v4(),Default::default())));
+        let mut screenshots=Screenshots::new();screenshots.capture_at(&mut rt,"beat-cache",Some("beats-index"));
+        drop(rt);drop(rx);
+        let (mut rt,rx)=open(&profile);wait_for(&mut rt,&rx,|s|s.standard_editable());enter(&mut rt);
+        assert_eq!(rt.state.settings.as_ref().unwrap().values.beats,neuromita::settings::BeatSettings{enabled:true,media_root:Some(music.clone())});
+        wait_for(&mut rt,&rx,|s|s.standard_ui.beat_ticket.is_none()&&s.standard_ui.beat_view.is_some());
+        assert_eq!(rt.state.standard_ui.beat_view.as_ref().unwrap().as_ref().unwrap().stats.entries,1);
+        click(&mut rt,"beats-clear");wait_for(&mut rt,&rx,|s|s.standard_editable()&&s.settings.as_ref().unwrap().values.beats==Default::default());
+        click(&mut rt,"beats-refresh");wait_for(&mut rt,&rx,|s|s.standard_ui.beat_ticket.is_none());
+        let view=rt.state.standard_ui.beat_view.as_ref().unwrap().as_ref().unwrap();assert!(!view.ready);assert_eq!(view.stats.entries,1);
+    }
+
+    #[test]
     fn standard_games_and_reminders_use_durable_core_owners() {
         let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
         use neuromita::{games::{UserGameCommand,seabattle::Phase}, reminders::{AmbiguousPolicy,NonexistentPolicy}};
@@ -2787,7 +3051,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
             self.clip = clip.to_owned(); self.frame = 0;
             if let Some(dir) = &self.output { std::fs::create_dir_all(dir.join(clip)).unwrap(); }
         }
-        fn capture(&mut self, rt: &mut Runtime<State>, name: &str) {
+        fn capture<S: 'static>(&mut self, rt: &mut Runtime<S>, name: &str) {
             self.screenshots.capture(rt,name);
         }
         fn frames(&mut self, rt: &mut Runtime<State>, count: usize) {

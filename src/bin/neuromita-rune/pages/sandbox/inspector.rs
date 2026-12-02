@@ -277,7 +277,7 @@ fn actions(s: &State) -> El {
         .child(action("sandbox-history",local(s,"История диалога","Conversation history"),Some('\u{f1c0}'),live && !s.group_mode(),|s|s.sandbox_open_character_settings(true)))
         .child(action("sandbox-refresh",local(s,"Обновить диалог","Refresh conversation"),Some('\u{f021}'),live,|s|{if s.dispatch(Command::Refresh){close(s);}}))
         .child(action("sandbox-last-request",local(s,"Последний запрос","Last request"),Some('\u{f188}'),live,State::sandbox_diagnostics))
-        .child(action("sandbox-header-guide",s.t(super::super::super::strings::ref_sandbox_header_guide()),Some('\u{f05a}'),live && !s.guide_pending,|s|{close(s);s.guide_change(neuromita::onboarding::GuideChange::MarkIncomplete);}))
+        .child(action("sandbox-header-guide",s.t(super::super::super::strings::ref_sandbox_header_guide()),Some('\u{f05a}'),live && !s.guide_pending,|s|{close(s);s.open_guide();}))
         .child(divider())
         .child(action("sandbox-clear",if s.group_mode(){local(s,"Очистить общий диалог","Clear group dialogue")}else{local(s,"Очистить диалог Миты","Clear Mita’s dialogue")},Some('\u{f1f8}'),can_change,|s|s.sandbox_change(ChangeKind::Clear)))
         .child(action("sandbox-reset-character",local(s,"Сбросить контекст","Reset context"),Some('\u{f0e2}'),can_change&&!s.group_mode(),|s|s.sandbox_change(ChangeKind::Reset)))

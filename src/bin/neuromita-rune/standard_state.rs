@@ -159,6 +159,12 @@ impl DatasetBrowser {
 pub(super) struct StandardUi {
     pub numbers:BTreeMap<Number,TextEdit>, last:BTreeMap<Number,u32>,
     pub camera_combo:rune_kit::ComboboxState,
+    pub beat_ticket:Option<uuid::Uuid>,
+    pub beat_indexing:bool,
+    pub beat_cancelling:bool,
+    pub beat_view:Option<Result<neuromita::game_link::BeatCacheView,String>>,
+    pub beat_progress:Option<neuromita::music::batch::BatchSummary>,
+    pub beat_result:Option<Result<neuromita::music::batch::BatchSummary,String>>,
     pub asset_ticket:Option<uuid::Uuid>,
     pub asset_inventory:Option<Result<neuromita::presentation::AssetInventorySummary,String>>,
     pub last_history_mode: Option<HistoryGenerationMode>,
@@ -169,6 +175,9 @@ pub(super) struct StandardUi {
     pub reminder_zone: TextEdit,
     last_reminder_zone: Option<TimeZoneId>,
     pub checking_update:bool,pub downloading_update:bool,pub update:Option<Result<NativeUpdateResult,String>>,pub download:Option<Result<NativeDownloadResult,String>>,
+    pub update_review:Option<NativeDownloadResult>,
+    pub update_ticket:Option<uuid::Uuid>,
+    pub update_error:Option<String>,
     pub dataset_browser:Option<DatasetBrowser>,
     pub dataset_busy:bool,pub dataset:Option<Result<Box<DatasetView>,String>>,pub dataset_draft:DatasetDraft,pub dataset_clear:bool,pub dataset_export:Option<Result<neuromita::finetune::ExportReport,String>>,
 }
@@ -188,16 +197,32 @@ impl StandardUi {
         self.last_history_mode=None;
         self.mcp_status=None;
         self.asset_ticket=None;self.asset_inventory=None;self.camera_combo.close();
+        self.beat_ticket=None;self.beat_indexing=false;self.beat_cancelling=false;self.beat_view=None;self.beat_progress=None;self.beat_result=None;
         if self.chess.pending {self.chess.error=Some(error.into());} self.chess.pending=false;
         self.sea_battle = SeaBattleUi::default();
         if self.checking_update {self.update=Some(Err(error.into()));}self.checking_update=false;
         if self.downloading_update {self.download=Some(Err(error.into()));}self.downloading_update=false;
+        self.update_review=None;
+        if self.update_ticket.take().is_some(){self.update_error=Some(error.into());}
         if self.dataset_busy {self.dataset=Some(Err(error.into()));}self.dataset_busy=false;self.dataset_clear=false;self.dataset_browser=None;
     }
 }
 impl State {
     pub fn standard_editable(&self)->bool { (self.preview||matches!(self.connection,Connection::Connected(_)))&&!self.settings_locked() }
     pub fn save_standard(&mut self,edit:Section){if self.standard_editable(){self.edit_settings(Edit::Standard(edit));}}
+    pub fn beat_cache(&mut self,index:bool){
+        if !self.engine_live() || self.standard_ui.beat_ticket.is_some(){return;}
+        let ticket=uuid::Uuid::new_v4();
+        if self.dispatch(Command::BeatCache(ticket,index)){
+            self.standard_ui.beat_ticket=Some(ticket);self.standard_ui.beat_indexing=index;self.standard_ui.beat_cancelling=false;
+            if index {self.standard_ui.beat_progress=None;self.standard_ui.beat_result=None;}
+        }
+    }
+    pub fn cancel_beat_index(&mut self){
+        if self.standard_ui.beat_indexing&&!self.standard_ui.beat_cancelling {
+            if let Some(ticket)=self.standard_ui.beat_ticket {if self.dispatch(Command::CancelBeatIndex(ticket)){self.standard_ui.beat_cancelling=true;}}
+        }
+    }
     pub fn standard_number(&mut self,f:Number,step:i32){
         if !self.standard_editable(){return;}
         let Some(v)=self.settings.as_ref().map(|s|&s.values)else{return;};
@@ -288,8 +313,23 @@ impl State {
         let Some(active)=self.dataset_active()else{return;};
         if self.dispatch(Command::ExportDataset(format,path,active.directory.clone(),active.query.filters.clone())){self.standard_ui.dataset_busy=true;self.standard_ui.dataset_export=None;}
     }
-    pub fn check_update(&mut self){if self.engine_live()&&!self.standard_ui.checking_update&&!self.standard_ui.downloading_update&&self.dispatch(Command::CheckNativeUpdate){self.standard_ui.checking_update=true;self.standard_ui.download=None;}}
-    pub fn download_update(&mut self){if self.engine_live()&&!self.standard_ui.checking_update&&!self.standard_ui.downloading_update&&matches!(self.standard_ui.update,Some(Ok(NativeUpdateResult::Available{..})))&&self.dispatch(Command::DownloadNativeUpdate){self.standard_ui.downloading_update=true;self.standard_ui.download=None;}}
+    pub fn update_busy(&self)->bool { let u=&self.standard_ui;u.checking_update||u.downloading_update||u.update_ticket.is_some() }
+    pub fn can_install_update(&self)->bool {
+        self.engine_live()&&!self.update_busy()&&matches!(self.standard_ui.download,Some(Ok(NativeDownloadResult::Verified{..})))
+    }
+    pub fn check_update(&mut self){if self.engine_live()&&!self.update_busy()&&self.dispatch(Command::CheckNativeUpdate){self.standard_ui.checking_update=true;self.standard_ui.download=None;self.standard_ui.update_review=None;self.standard_ui.update_error=None;}}
+    pub fn download_update(&mut self){if self.engine_live()&&!self.update_busy()&&matches!(self.standard_ui.update,Some(Ok(NativeUpdateResult::Available{..})))&&self.dispatch(Command::DownloadNativeUpdate){self.standard_ui.downloading_update=true;self.standard_ui.download=None;self.standard_ui.update_review=None;self.standard_ui.update_error=None;}}
+    pub fn review_update(&mut self){if self.can_install_update(){self.standard_ui.update_review=self.standard_ui.download.as_ref().and_then(|r|r.as_ref().ok()).cloned();self.standard_ui.update_error=None;}}
+    pub fn prepare_update(&mut self){
+        if !self.can_install_update(){return;}
+        let Some(review)=self.standard_ui.update_review.clone() else{return;};
+        if self.standard_ui.download.as_ref().and_then(|r|r.as_ref().ok())!=Some(&review){self.standard_ui.update_review=None;return;}
+        let ticket=uuid::Uuid::new_v4();
+        if self.dispatch(Command::PrepareNativeUpdate(ticket,review)){
+            self.standard_ui.update_ticket=Some(ticket);self.standard_ui.update_review=None;self.standard_ui.update_error=None;
+        }
+    }
+
 }
 
 #[cfg(test)]

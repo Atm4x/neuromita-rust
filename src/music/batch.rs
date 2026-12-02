@@ -129,7 +129,11 @@ impl BeatRuntime {
             backend: template.backend,
             enabled: template.enabled,
         };
-        self.analyze(&bytes, &job, cancelled)
-            .map(|result| result.origin)
+        let outcome = self.analyze(&bytes, &job, cancelled)?;
+        // Unlike a playback response, indexing promises usable cache entries.
+        if let Some(warning) = outcome.cache_warning {
+            return Err(warning.into());
+        }
+        Ok(outcome.origin)
     }
 }

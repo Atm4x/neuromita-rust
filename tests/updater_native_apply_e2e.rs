@@ -307,6 +307,57 @@ fn case(mode: Scenario, base: &Path) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[cfg(all(target_os = "linux", feature = "rune-ui"))]
+fn case_real_rune_window(base: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    use neuromita::settings::{AppSettings, JsonSettingsRepository, SettingsRepository, StoredSettings};
+    use std::os::unix::process::CommandExt;
+
+    struct ProcessGroup(u32);
+    impl Drop for ProcessGroup {
+        fn drop(&mut self) {
+            // Only the isolated test launcher group and its descendants belong here.
+            unsafe { libc::kill(-(self.0 as i32), libc::SIGTERM); }
+        }
+    }
+
+    let install = base.join("real-rune");
+    let data_path = install.join("UserData");
+    fs::create_dir_all(&data_path)?;
+    let repository = JsonSettingsRepository::new(data_path.join("settings.json"));
+    let mut settings = AppSettings::initial_profile();
+    settings.onboarding.eula_accepted = true;
+    settings.onboarding.guide_completed = true;
+    settings.interface.font_size = 27;
+    repository.save(&StoredSettings { revision: 1, settings })?;
+    let gui = install.join("neuromita");
+    fs::copy(env::current_exe()?, &gui)?;
+    let source = Path::new(env!("CARGO_BIN_EXE_neuromita"));
+    let next = fs::read(source)?;
+    let digest = sha256(&next);
+    let data = PortableDataRoot::resolve(Some(&data_path))?;
+    let asset = UpdateAsset::new(native_asset_name("linux", env::consts::ARCH).ok_or("unsupported platform")?,
+        "https://example.invalid/rune", next.len() as u64, &format!("sha256:{digest}"))?;
+    let stage = data_path.join("updates/staged");
+    fs::create_dir_all(&stage)?;
+    fs::write(stage.join(format!("sha256-{digest}.artifact")), &next)?;
+    drop(next);
+    let runtime = tokio::runtime::Runtime::new()?;
+    let artifact = runtime.block_on(UpdateStager::new(&data)?.stage(&asset, &CancellationToken::new()))?;
+    let activator = SingleFileActivator::new(&install, &data, "neuromita")?;
+    activator.prepare_native_gui(&asset, &artifact)?;
+    let mut parent = Command::new(&gui).arg("--e2e-install-parent")
+        .process_group(0).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+    let group = ProcessGroup(parent.id());
+    assert!(parent.wait()?.success());
+    assert_eq!(wait_until_report(&data_path)?, "updated-and-restarted");
+    assert_eq!(sha256(&fs::read(&gui)?), digest);
+    assert!(!install.join(".neuromita-update").exists());
+    assert_eq!(repository.load()?.settings.interface.font_size, 27);
+    eprintln!("Real Rune window acknowledged native startup and preserved profile settings");
+    drop(group);
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 fn conductor() -> Result<(), Box<dyn std::error::Error>> {
     let base = env::temp_dir().join(format!("nm-apply-e2e-{}", Uuid::new_v4()));
@@ -320,6 +371,10 @@ fn conductor() -> Result<(), Box<dyn std::error::Error>> {
         case(Scenario::HelperDirectoryBlocked, &base)?;
         case(Scenario::ConflictingHandoff, &base)?;
         case(Scenario::CancelledAfterScheduling, &base)?;
+        #[cfg(feature = "rune-ui")]
+        if env::var_os("NEUROMITA_TEST_RUNE_RESTART").is_some() {
+            case_real_rune_window(&base)?;
+        }
         Ok::<(), Box<dyn std::error::Error>>(())
     })();
     thread::sleep(Duration::from_secs(3));

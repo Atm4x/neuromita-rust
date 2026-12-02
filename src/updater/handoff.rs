@@ -695,7 +695,7 @@ fn ensure_no_running_linux_inodes(activator: &SingleFileActivator) -> Result<(),
     Ok(())
 }
 
-/// Called only after Slint has entered its event loop and the window is visible.
+/// Called only after the native GUI has entered its event loop and the window is visible.
 /// The nonce comes from the private helper-started child environment and the
 /// durable journal is checked before any receipt is written.
 pub fn acknowledge_gui_ready() -> Result<bool, HandoffError> {

@@ -583,9 +583,29 @@ impl MinigameSettings {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BeatSettings {
+    pub enabled: bool,
+    pub media_root: Option<PathBuf>,
+}
+
+impl BeatSettings {
+    pub fn validate(&self) -> Result<(), SettingsError> {
+        if self.media_root.as_ref().is_some_and(|p| !p.is_absolute())
+            || (self.enabled && self.media_root.is_none())
+        {
+            return Err(SettingsError::Validation("Beat Sync requires an explicit absolute music directory".into()));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AppSettings {
+    #[serde(default)]
+    pub beats: BeatSettings,
     #[serde(default)]
     pub minigames: MinigameSettings,
     #[serde(default)]
@@ -621,6 +641,7 @@ pub struct AppSettings {
 impl AppSettings {
     pub fn initial_profile() -> Self {
         Self {
+            beats: BeatSettings::default(),
             game_link: GameLinkSettings::default(),
             minigames: MinigameSettings::default(),
             presets: PresetSettings::default(),
@@ -680,6 +701,7 @@ impl AppSettings {
     }
 
     pub fn validate(&self) -> Result<(), SettingsError> {
+        self.beats.validate()?;
         self.mcp.validate()?;
         for character in crate::character::CharacterId::ALL {
             if let Some(name) = &self.characters.for_character(character).prompt_set {
@@ -754,6 +776,7 @@ section!(ToolSettings, tools);
 section!(super::McpSettings, mcp);
 section!(GameLinkSettings, game_link);
 section!(MinigameSettings, minigames);
+section!(BeatSettings, beats);
 
 #[derive(Debug, Clone)]
 pub struct SectionSnapshot<T> {

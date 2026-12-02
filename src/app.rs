@@ -117,6 +117,8 @@ pub struct ApplicationConfig {
     pub game_link: Option<GameLinkConfig>,
     /// Optional, explicitly scoped game Beat Sync; disabled by default.
     pub game_beats: Option<GameBeatConfig>,
+    /// Desktop profile-owned Beat Sync cache; mutually exclusive with fixed scope.
+    pub profile_beat_cache: Option<std::path::PathBuf>,
     pub finetune: Option<FineTuneSettings>,
     /// Explicit gates for the character-owned mini-games.
     pub games: GamePolicy,
@@ -145,6 +147,7 @@ impl ApplicationConfig {
             server: ServerConfig::local_control(bind),
             game_link: None,
             game_beats: None,
+            profile_beat_cache: None,
             timeline: TimelineConfig::Transient,
             timeline_assets: None,
             video_capture: None,
@@ -907,6 +910,7 @@ impl ApplicationLifecycle {
             server,
             game_link,
             game_beats,
+            profile_beat_cache,
             finetune,
             games,
             reminders: reminders_config,
@@ -993,7 +997,11 @@ impl ApplicationLifecycle {
             });
         let (server_lifecycle, server) = ServerLifecycle::bind(server).await?;
         let game_link = match game_link {
-            Some(config) => Some(GameLinkLifecycle::bind_with_beats(config, game_beats).await?),
+            Some(config) => Some(match profile_beat_cache {
+                Some(cache) if game_beats.is_none() => GameLinkLifecycle::bind_profile_beats(config, cache, Arc::clone(&settings_owner)).await?,
+                Some(_) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "conflicting Beat Sync scopes").into()),
+                None => GameLinkLifecycle::bind_with_beats(config, game_beats).await?,
+            }),
             None => None,
         };
         let timeline = Arc::new(Mutex::new(SessionTimeline::from_config(timeline)?));

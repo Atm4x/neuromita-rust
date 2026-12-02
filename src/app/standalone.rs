@@ -68,6 +68,7 @@ pub async fn start(
             .parse()
             .expect("valid Unity loopback endpoint"),
     ));
+    config.profile_beat_cache = Some(directory.join("cache").join("beats"));
     config.voice = telegram_voice;
     config.telegram_admin = Some(telegram_admin);
     config.remote_voice_store = Some(directory.join("remote_voice.rust.json"));

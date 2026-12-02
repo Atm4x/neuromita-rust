@@ -937,7 +937,7 @@ pub fn view(s: &State) -> El {
                 false,
             )
             .on_press(|s: &mut State| {
-                s.guide_change(neuromita::onboarding::GuideChange::MarkIncomplete)
+                s.open_guide()
             }),
         )
         .child(

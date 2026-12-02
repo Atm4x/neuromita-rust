@@ -74,6 +74,7 @@ impl GameLinkConfig {
 pub struct GameLinkHandle {
     address: SocketAddr,
     sessions: Arc<Sessions>,
+    beats: Option<Arc<GameBeatService>>,
 }
 impl GameLinkHandle {
     pub fn address(&self) -> SocketAddr {
@@ -82,6 +83,15 @@ impl GameLinkHandle {
 
     pub fn connected_sessions(&self) -> usize {
         self.sessions.0.lock().expect("game sessions poisoned").values().filter(|session| session.connection.is_some()).count()
+    }
+
+    pub fn beat_cache_view(&self) -> Result<BeatCacheView, String> {
+        self.beats.as_ref().ok_or("Beat Sync is not configured")?.view().map_err(|e| e.to_string())
+    }
+
+    /// Blocking indexing operation. Desktop callers run it on a blocking worker.
+    pub fn index_beats(&self, cancel: &CancellationToken, progress: impl FnMut(crate::music::batch::BatchSummary)) -> Result<crate::music::batch::BatchSummary, String> {
+        self.beats.as_ref().ok_or("Beat Sync is not configured")?.index(cancel, progress)
     }
 
     /// Inspect request and playback state owned by the GameLink session.
@@ -647,47 +657,87 @@ pub struct GameBeatConfig {
     pub enabled: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BeatCacheView {
+    pub cache_root: PathBuf,
+    pub media_root: Option<PathBuf>,
+    pub enabled: bool,
+    pub ready: bool,
+    pub stats: crate::music::BeatCacheStats,
+}
+
+enum BeatScope {
+    Fixed(crate::settings::BeatSettings),
+    Profile(Arc<crate::settings::SettingsOwner>),
+}
+
 struct GameBeatService {
-    media_root: PathBuf,
+    scope: BeatScope,
     runtime: BeatRuntime,
-    enabled: bool,
     permits: Arc<Semaphore>,
+    indexing: Mutex<()>,
 }
 
 impl GameBeatService {
     fn new(config: GameBeatConfig) -> io::Result<Self> {
-        let root = std::fs::canonicalize(config.media_root)?;
-        if !root.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "music root is not a directory",
-            ));
-        }
-        Ok(Self {
-            media_root: root,
-            runtime: BeatRuntime::new(BeatCache::new(config.cache_root)),
-            enabled: config.enabled,
-            permits: Arc::new(Semaphore::new(2)),
-        })
+        let root = Self::canonical_root(&config.media_root)?;
+        Ok(Self::with_scope(BeatScope::Fixed(crate::settings::BeatSettings {
+            media_root: Some(root), enabled: config.enabled,
+        }), config.cache_root))
     }
-    fn resolve_source(&self, source: &str) -> io::Result<PathBuf> {
+
+    fn with_scope(scope: BeatScope, cache_root: PathBuf) -> Self {
+        Self { scope, runtime: BeatRuntime::new(BeatCache::new(cache_root)), permits: Arc::new(Semaphore::new(2)), indexing: Mutex::new(()) }
+    }
+
+    fn settings(&self) -> io::Result<crate::settings::BeatSettings> {
+        match &self.scope {
+            BeatScope::Fixed(value) => Ok(value.clone()),
+            BeatScope::Profile(owner) => owner.snapshot::<crate::settings::BeatSettings>().map(|v| v.value).map_err(io::Error::other),
+        }
+    }
+
+    fn canonical_root(path: &Path) -> io::Result<PathBuf> {
+        let root = std::fs::canonicalize(path)?;
+        if !root.is_dir() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "music root is not a directory")); }
+        Ok(root)
+    }
+
+    fn root(settings: &crate::settings::BeatSettings) -> io::Result<PathBuf> {
+        if !settings.enabled { return Err(io::Error::other("Beat Sync is disabled")); }
+        Self::canonical_root(settings.media_root.as_deref().ok_or_else(|| io::Error::other("music directory is not configured"))?)
+    }
+
+    fn backend(&self, requested: BeatBackend) -> BeatBackend {
+        if matches!(&self.scope, BeatScope::Profile(_)) && requested == BeatBackend::Auto { BeatBackend::Dsp } else { requested }
+    }
+
+    fn changed(&self, expected: &crate::settings::BeatSettings) -> bool {
+        self.settings().as_ref().map_or(true, |v| v != expected)
+    }
+
+    fn view(&self) -> io::Result<BeatCacheView> {
+        let settings = self.settings()?;
+        Ok(BeatCacheView { cache_root: self.runtime.cache.root().to_owned(), ready: Self::root(&settings).is_ok(), enabled: settings.enabled, media_root: settings.media_root, stats: self.runtime.cache.stats()? })
+    }
+
+    fn index(&self, cancel: &CancellationToken, progress: impl FnMut(crate::music::batch::BatchSummary)) -> Result<crate::music::batch::BatchSummary, String> {
+        let _index = self.indexing.try_lock().map_err(|_| "Beat indexing already in progress")?;
+        let _permit = self.permits.clone().try_acquire_owned().map_err(|_| "Beat Sync is busy")?;
+        let settings = self.settings().map_err(|e| e.to_string())?;
+        let root = Self::root(&settings).map_err(|e| e.to_string())?;
+        let job = MusicJob { request_id: "index", track_name: "", audio_path: "", stream: false, min_confidence: 0.0, backend: BeatBackend::Dsp, enabled: true };
+        self.runtime.index_wav_directory(&root, &job, &|| cancel.is_cancelled() || self.changed(&settings), progress).map_err(|e| e.to_string())
+    }
+
+    fn resolve_source(root: &Path, source: &str) -> io::Result<PathBuf> {
         let path = Path::new(source);
-        let candidate = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            self.media_root.join(path)
-        };
+        let candidate = if path.is_absolute() { path.to_path_buf() } else { root.join(path) };
         let resolved = std::fs::canonicalize(candidate)?;
-        if !resolved.starts_with(&self.media_root)
-            || !resolved.is_file()
-            || resolved
-                .extension()
-                .is_none_or(|ext| !ext.eq_ignore_ascii_case("wav"))
+        if !resolved.starts_with(root) || !resolved.is_file()
+            || resolved.extension().is_none_or(|ext| !ext.eq_ignore_ascii_case("wav"))
         {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "music source is not an allowed WAV",
-            ));
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "music source is not an allowed WAV"));
         }
         Ok(resolved)
     }
@@ -709,6 +759,14 @@ impl GameLinkLifecycle {
         music: Option<GameBeatConfig>,
     ) -> io::Result<(Self, GameLinkHandle)> {
         let beats = music.map(GameBeatService::new).transpose()?.map(Arc::new);
+        Self::bind_service(config, beats).await
+    }
+
+    pub(crate) async fn bind_profile_beats(config: GameLinkConfig, cache: PathBuf, owner: Arc<crate::settings::SettingsOwner>) -> io::Result<(Self, GameLinkHandle)> {
+        Self::bind_service(config, Some(Arc::new(GameBeatService::with_scope(BeatScope::Profile(owner), cache)))).await
+    }
+
+    async fn bind_service(config: GameLinkConfig, beats: Option<Arc<GameBeatService>>) -> io::Result<(Self, GameLinkHandle)> {
         if !config.bind.ip().is_loopback() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -723,9 +781,9 @@ impl GameLinkLifecycle {
                 listener,
                 config,
                 sessions: Arc::clone(&sessions),
-                beats,
+                beats: beats.clone(),
             },
-            GameLinkHandle { address, sessions },
+            GameLinkHandle { address, sessions, beats },
         ))
     }
     pub(crate) async fn run_with_api(
@@ -1047,9 +1105,10 @@ async fn client(
                             }
                         }
                         GameCommand::GetMusicBeatStatus {} => {
-                            let (enabled, root) = beats.as_ref().map_or((false, None), |service| (
-                                service.enabled, Some(service.media_root.to_string_lossy().to_string()),
-                            ));
+                            let settings = beats.as_ref().and_then(|service| service.settings().ok());
+                            let root = settings.as_ref().and_then(|v| GameBeatService::root(v).ok());
+                            let enabled = root.is_some();
+                            let root = root.map(|p| p.to_string_lossy().to_string());
                             tx.send(json!({
                                 "type":"music_beats_status",
                                 "command_id":id,
@@ -1066,15 +1125,20 @@ async fn client(
                                 tx.send(error(Some(id),"beat_disabled","Beat Sync is not configured")).await.map_err(io::Error::other)?;
                                 continue;
                             };
-                            if !service.enabled {
-                                tx.send(error(Some(id),"beat_disabled","Beat Sync is disabled")).await.map_err(io::Error::other)?;
-                                continue;
-                            }
+                            let settings = match service.settings() {
+                                Ok(value) => value,
+                                Err(reason) => { tx.send(error(Some(id),"beat_disabled",reason)).await.map_err(io::Error::other)?; continue; }
+                            };
+                            let root = match GameBeatService::root(&settings) {
+                                Ok(root) => root,
+                                Err(reason) => { tx.send(error(Some(id),"beat_disabled",reason)).await.map_err(io::Error::other)?; continue; }
+                            };
+                            let backend = service.backend(backend);
                             if !min_confidence.is_finite() || !(0.0..=1.0).contains(&min_confidence) {
                                 tx.send(error(Some(id),"invalid_confidence","min_confidence must be within [0,1]")).await.map_err(io::Error::other)?;
                                 continue;
                             }
-                            let path = match service.resolve_source(&audio_path) {
+                            let path = match GameBeatService::resolve_source(&root, &audio_path) {
                                 Ok(path) => path,
                                 Err(reason) => {
                                     tx.send(error(Some(id),"music_source_denied",reason)).await.map_err(io::Error::other)?;
@@ -1122,7 +1186,7 @@ async fn client(
                                             backend,
                                             enabled: true,
                                         };
-                                        let _ = runtime.runtime.run(&bytes, &job, &|| token.is_cancelled(), |frame| {
+                                        let _ = runtime.runtime.run(&bytes, &job, &|| token.is_cancelled() || runtime.changed(&settings), |frame| {
                                             if output.blocking_send(frame).is_err() { token.cancel(); }
                                         });
                                     }
