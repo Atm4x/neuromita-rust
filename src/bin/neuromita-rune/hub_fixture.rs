@@ -195,7 +195,7 @@ pub fn fixture() -> Hub {
             selected: id == "f5-tts",
             dependency: None,
             issue: None,
-            version: Some(version.into()), bytes: Some(24 * 1024 * 1024), update_available: false,
+            version: Some(version.into()), bytes: Some(24 * 1024 * 1024), update_target: None,
         });
         hub.packages.push(Package {
             key,
@@ -239,7 +239,7 @@ pub fn fixture() -> Hub {
             selected: false,
             dependency: Some(dependency),
             issue: None,
-            version: None, bytes: None, update_available: false,
+            version: None, bytes: None, update_target: None,
         });
     }
     hub

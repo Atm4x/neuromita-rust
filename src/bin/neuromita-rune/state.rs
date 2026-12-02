@@ -2904,7 +2904,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         package.version = descriptor.package_version.clone();
         card.version = Some(descriptor.package_version.clone());
         card.bytes = Some(descriptor.archive.size_bytes);
-        let selection = WorkerRecipeSelection { package_id: key.package_id.clone(), archive_sha256: key.archive_sha256.clone(), model_ids: vec!["v5_ru".into()], include_rvc: true };
+        let selection = WorkerRecipeSelection { package_id: key.package_id.clone(), archive_sha256: key.archive_sha256.clone(), model_ids: vec!["v5_ru".into()], include_rvc: true, update_from: None };
         let review = |selection: WorkerRecipeSelection| {
             let models = selection.model_ids.iter().map(|id| WorkerRecipeModel { id: id.clone(), title: if id == "v5_ru" { "Silero v5 Russian".into() } else { "Silero v3 English".into() }, bytes: if id == "v5_ru" { 145_380_000 } else { 57_194_546 }, installed: false, destination: "fixture/weights".into(), revision: [0;32] }).collect();
             Box::new(WorkerRecipePlan { entries: vec![WorkerRecipeEntry { package: descriptor.clone(), execution: WorkerExecutionPreference { backend: NativeBackend::Flex, gpu: None }, recommended: false, installed: true, destination: "fixture/worker".into(), models, archive_cached: false }], pending_rvc: selection.include_rvc.then(|| packages.iter().find(|p| p.package_id == "rvc-v2").unwrap().clone()), selection, runtimes: vec![], settings_revision: None, inventory_revision: 0 })
@@ -3075,7 +3075,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         state.hub.select_package(key.clone());
         let mut recipe = RecipeSession::new(key.clone());
         recipe.transition(RecipeStage::Review);
-        recipe.selection = Some(WorkerRecipeSelection {package_id:key.package_id.clone(),archive_sha256:key.archive_sha256.clone(),model_ids:vec!["v3_en".into()],include_rvc:false});
+        recipe.selection = Some(WorkerRecipeSelection {package_id:key.package_id.clone(),archive_sha256:key.archive_sha256.clone(),model_ids:vec!["v3_en".into()],include_rvc:false,update_from:None});
         state.hub.recipe = Some(recipe);
         state.hub_show_recipe(key);
         let mut rt = Runtime::new(state, super::super::view, (1440.0,900.0), Env::new(true,1.0));

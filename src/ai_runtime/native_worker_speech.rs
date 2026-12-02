@@ -19,6 +19,7 @@ pub(super) struct IndexedSpeechSession {
     worker: Mutex<Option<IndexedWorkerSession>>,
     choice: NativeRevisionChoice,
     family: String,
+    asr_capabilities: Option<super::speech::AsrCapabilities>,
     observed: watch::Sender<NativeModelSnapshot>,
     _claim: WorkerClaim,
 }
@@ -32,6 +33,7 @@ impl IndexedSpeechSession {
     ) -> Self {
         Self {
             observed: watch::channel(worker.snapshot()).0,
+            asr_capabilities: worker.asr_capabilities(),
             worker: Mutex::new(Some(worker)),
             choice,
             family,
@@ -150,6 +152,53 @@ impl IndexedSpeechSession {
         )
     }
 
+    pub fn asr_capabilities(&self) -> Option<super::speech::AsrCapabilities> {
+        self.asr_capabilities
+    }
+
+    pub async fn transcribe_stream(
+        &self, model_id: &str, revision: &str,
+        mut input: tokio::sync::mpsc::Receiver<super::speech::AsrStreamInput>,
+        partial: &watch::Sender<String>, stop: &tokio_util::sync::CancellationToken,
+    ) -> Result<Transcript, String> {
+        use super::speech::AsrStreamInput;
+        self.check(model_id, super::native_registry::parse_sha256(revision).map_err(|e| e.to_string())?)?;
+        let capability = self.asr_capabilities.and_then(|caps| caps.streaming).ok_or("Selected ASR worker does not advertise streaming")?;
+        let mut guard = self.worker.lock().await;
+        let worker = guard.as_mut().ok_or("Indexed ASR worker stopped")?;
+        let start = worker.asr_stream_command("stream_start", json!({"gigaam_version":1,"word_timestamps":false})).await?;
+        let id = start["stream_id"].as_str().and_then(|id| uuid::Uuid::parse_str(id).ok()).ok_or("Invalid stream identity")?;
+        if start["next_packet_index"] != 0 { return Err("Invalid initial stream packet index".into()); }
+        let mut sequence = 0u64;
+        let mut samples = 0usize;
+        let mut text = String::new();
+        let result = async {
+            loop {
+                let event = tokio::select! { biased; _ = stop.cancelled() => Some(AsrStreamInput::Cancel), event = input.recv() => event };
+                match event {
+                    Some(AsrStreamInput::Samples(pcm)) => {
+                        if pcm.is_empty() || pcm.len() > capability.max_packet_samples || samples.saturating_add(pcm.len()) > capability.max_utterance_samples { return Err("Invalid ASR PCM packet length".into()); }
+                        samples += pcm.len();
+                        let reply = worker.asr_stream_packet(json!({"stream_id":id,"packet_index":sequence}), &pcm).await?;
+                        append_stream_reply(&reply, id, sequence, samples, false, &mut text)?;
+                        sequence += 1;
+                        partial.send_replace(text.clone());
+                    }
+                    Some(AsrStreamInput::Finish) => {
+                        let reply = worker.asr_stream_command("stream_finish", json!({"stream_id":id,"packet_index":sequence})).await?;
+                        append_stream_reply(&reply, id, sequence, samples, true, &mut text)?;
+                        partial.send_replace(text.clone());
+                        return Ok(Transcript { text, language: None });
+                    }
+                    Some(AsrStreamInput::Cancel) | None => return Err("ASR streaming cancelled".into()),
+                }
+            }
+        }.await;
+        if result.is_err() { let _ = worker.asr_stream_command("stream_cancel", json!({"stream_id":id})).await; }
+        self.observed.send_replace(worker.snapshot());
+        result
+    }
+
     pub async fn transcribe(
         &self,
         model_id: &str,
@@ -192,6 +241,18 @@ impl IndexedSpeechSession {
             language,
         })
     }
+}
+
+fn append_stream_reply(reply: &Value, id: uuid::Uuid, sequence: u64, samples: usize, finished: bool, text: &mut String) -> Result<(), String> {
+    if reply["gigaam_version"] != 1 || reply["stream_id"].as_str().and_then(|id| uuid::Uuid::parse_str(id).ok()) != Some(id)
+        || reply["packet_index"].as_u64() != Some(sequence) || reply["accepted_samples"].as_u64() != Some(samples as u64) || reply["finished"].as_bool() != Some(finished) {
+        return Err("Invalid ASR stream packet response".into());
+    }
+    let heads = &reply["heads"];
+    let delta = heads.get("e2e").or_else(|| heads.get("single")).and_then(|head| head["text"].as_str()).ok_or("Missing ASR publication delta")?;
+    if delta.contains('\0') || text.len().saturating_add(delta.len()) > 65_536 { return Err("Invalid ASR publication delta".into()); }
+    text.push_str(delta);
+    Ok(())
 }
 
 pub(super) fn scale_volume(audio: AudioArtifact, volume: u8) -> Result<AudioArtifact, String> {

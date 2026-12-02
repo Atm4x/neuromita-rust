@@ -304,6 +304,34 @@ impl SettingsOwner {
         Ok(())
     }
 
+    pub(crate) fn commit_worker_update(
+        &self, expected: u64, replacements: Vec<(crate::ai_runtime::AiService, String, String, String)>,
+    ) -> Result<(), SettingsError> {
+        use crate::ai_runtime::AiService;
+        self.try_change(Some(expected), |values| {
+            for (service, model, previous, next) in replacements {
+                match service {
+                    AiService::Tts | AiService::Asr => {
+                        if values.speech.model_for(service).is_some_and(|selected| selected == SpeechModelReference::rust(&model, &previous)) {
+                            values.speech.select_model(service, Some(SpeechModelReference::rust(&model, &next)))?;
+                        }
+                        if service == AiService::Tts && values.speech.tts_rvc_revisions.remove(&previous) {
+                            values.speech.tts_rvc_revisions.insert(next);
+                        }
+                    }
+                    AiService::VoiceConversion => {
+                        if values.speech.rvc_model.as_ref().is_some_and(|selected| selected.model_id == model && selected.revision == previous) {
+                            values.speech.rvc_model = Some(InstalledWorkerReference { model_id: model, revision: next });
+                        }
+                    }
+                    AiService::Embedding | AiService::Reranker | AiService::Beats => {}
+                }
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     pub(crate) fn commit_speech_selection(
         &self,
         service: crate::ai_runtime::AiService,

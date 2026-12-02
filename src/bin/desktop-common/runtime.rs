@@ -296,7 +296,7 @@ pub enum WorkerBrowserCommand {
         digest: String,
         backend: Option<NativeBackend>,
     },
-    PrepareRecipe { id: String, digest: String, model: Option<String> },
+    PrepareRecipe { id: String, digest: String, model: Option<String>, update_from: Option<String> },
     DiscoverRecipeRvc { selection: neuromita::ai_runtime::native_worker_recipe::WorkerRecipeSelection, revision: String },
     PreviewRecipe(neuromita::ai_runtime::native_worker_recipe::WorkerRecipeSelection),
     ConfirmRecipe {
@@ -397,7 +397,11 @@ impl WorkerBrowserSelection {
                 .install_worker_package(&id, &digest, backend)
                 .await
                 .map(|reused| WorkerBrowserUpdate::Installed { reused }),
-            WorkerBrowserCommand::PrepareRecipe { id, digest, model } => {
+            WorkerBrowserCommand::PrepareRecipe { id, digest, model, update_from } => {
+                let retained = match &update_from {
+                    Some(source) => Some(owner.worker_update_models(&id, source, &digest).await?),
+                    None => None,
+                };
                 owner.prepare_worker_package(&id, &digest, &cancel).await?;
                 if cancel.is_cancelled() { return Err("Installation cancelled".into()); }
                 let package = owner.worker_package_plan(&id, &digest).await?;
@@ -416,8 +420,8 @@ impl WorkerBrowserSelection {
                     None => package.default_download_model(),
                 };
                 let selection = neuromita::ai_runtime::native_worker_recipe::WorkerRecipeSelection {
-                    model_ids: initial.filter(|model| !package.uses_local_artifacts(model) && !package.readiness(model).weights_ready).map(|model| vec![model.model_id.clone()]).unwrap_or_default(),
-                    include_rvc: id == "silero-tts" && !package.rvc_available, package_id: id, archive_sha256: digest,
+                    model_ids: retained.unwrap_or_else(|| initial.filter(|model| !package.uses_local_artifacts(model) && !package.readiness(model).weights_ready).map(|model| vec![model.model_id.clone()]).unwrap_or_default()),
+                    include_rvc: update_from.is_none() && id == "silero-tts" && !package.rvc_available, package_id: id, archive_sha256: digest, update_from,
                 };
                 let review = owner.preview_worker_recipe(selection.clone()).await.map(Box::new);
                 Ok(WorkerBrowserUpdate::RecipePrepared { package: Box::new(package), selection, review })

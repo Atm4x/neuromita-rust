@@ -143,11 +143,9 @@ fn category_bar(s: &State) -> El {
         }))
 }
 fn card_view(s: &State, card: &Card) -> El {
-    let id = if s.hub.cards.iter().filter(|other| other.id == card.id).count() > 1 {
-        format!("{}-{}", card.id, card.key.as_ref().map(|key| key.archive_sha256.as_str()).unwrap_or(""))
-    } else { card.id.clone() };
+    let id = card.id.clone();
     let key = format!("hub-card-{id}");
-    let session = card.key.as_ref().and_then(|key| s.hub.recipe_for(key));
+    let session = s.hub.recipe.as_ref().filter(|r| r.key.package_id == card.id);
     let installed = card.status == SpeechHubResourceState::PackageAndAssets;
 
     let package = card
@@ -179,7 +177,7 @@ fn card_view(s: &State, card: &Card) -> El {
     if let Some(version) = card.version.as_ref().or_else(|| package.map(|p| &p.version)) {
         title = title.child(label(format!("v{version}"), 11.0, 400.0, SUBTLE));
     }
-    if card.update_available { title = title.child(badge(s.t(tr::hub_recipe_new_release()), ICON)); }
+    if card.update_target.is_some() { title = title.child(badge(s.t(tr::hub_recipe_new_release()), ICON)); }
     let info = col().grow(1.0).min_w(0.0).gap(4.0).child(title).child(
         label(
             if card.issue.is_some() {
@@ -205,7 +203,7 @@ fn card_view(s: &State, card: &Card) -> El {
         let active = session.filter(|r| r.stage != RecipeStage::Complete);
         if let Some(recipe) = active {
             let caption = recipe_caption(s, recipe.stage);
-            let k = key.clone();
+            let k = recipe.key.clone();
             let is_transfer = recipe.stage.transferring();
             let percent = if is_transfer { recipe_percent(s) } else { None };
             let display = if let Some(p) = percent { format!("{caption} · {p}%") } else { caption.clone() };
@@ -225,14 +223,15 @@ fn card_view(s: &State, card: &Card) -> El {
             }
         } else if installed {
             let k = key.clone();
-            let update = s.hub.cards.iter().find(|other| other.id == card.id && other.update_available).and_then(|other| other.key.clone());
+            let update = card.update_target.clone();
             let mut status = row().w(176.0).h(36.0).center().gap(6.0)
                 .child(el().size(22.0,22.0).radius(11.0).fill(c("#203A30")).center().child(s.assets.icon("check", 12.0, SUCCESS)))
                 .child(label(s.t(tr::hub_installed()), 12.0, 550.0, MUTED).truncate());
             if let Some(target) = update {
                 status = status.child(action(&format!("hub-update-{id}"), &s.t(tr::hub_recipe_new_release())).size(30.0,30.0).px(0.0)
                     .border(1.0, c(ACCENT_BORDER)).child(s.assets.icon("refresh", 14.0, ICON))
-                    .on_press(move |s: &mut State| s.hub_show_recipe(target.clone())));
+                    .disabled(s.hub.locked())
+                    .on_press(move |s: &mut State| s.hub_open_recipe(target.clone())));
             }
             controls = controls.child(status);
             controls = controls.child(action(&format!("hub-open-{id}"), &s.t(tr::hub_open()))
@@ -242,11 +241,12 @@ fn card_view(s: &State, card: &Card) -> El {
         } else {
             let k = key.clone();
             let prepared = card.status == SpeechHubResourceState::PackageOnly;
-            let caption = s.t(if prepared { tr::hub_recipe_resources() } else if card.update_available { tr::hub_recipe_update() } else { tr::hub_install() });
+            let caption = s.t(if card.update_target.is_some() { tr::hub_recipe_update() } else if prepared { tr::hub_recipe_resources() } else { tr::hub_install() });
+            let target = card.update_target.clone();
             controls = controls.child(primary(&format!("hub-install-{id}"), caption)
                 .w(176.0).h(36.0).disabled(s.hub.locked())
                 .on_press(move |s: &mut State| {
-                    if prepared { s.hub_open_recipe(k.clone()); } else { s.hub_start_recipe(k.clone()); }
+                    if let Some(target) = &target { s.hub_open_recipe(target.clone()); } else if prepared { s.hub_open_recipe(k.clone()); } else { s.hub_start_recipe(k.clone()); }
                 }));
             controls = controls.child(info_button(s, &format!("hub-open-{id}"), key.clone()));
         }
@@ -432,7 +432,8 @@ fn recipe_review(s: &State, recipe: &RecipeSession, layer: &mut Vec<El>) -> El {
     let Some(selection) = &recipe.selection else { return body(s.t(tr::hub_issue())); };
     let Some(package) = s.hub.packages.iter().find(|p| p.key.package_id == selection.package_id && p.key.archive_sha256 == selection.archive_sha256) else { return body(s.t(tr::hub_issue())); };
     let busy = s.hub.busy();
-    let enabled = !busy && selection.package_id != "rvc-v2" && package.models.iter().any(|m| m.recipe_installable());
+    let updating = selection.update_from.is_some();
+    let enabled = !updating && !busy && selection.package_id != "rvc-v2" && package.models.iter().any(|m| m.recipe_installable());
     let count = selection.model_ids.len();
     let caption = match count {
         0 => s.t(tr::hub_recipe_no_models()),
@@ -469,7 +470,7 @@ fn recipe_review(s: &State, recipe: &RecipeSession, layer: &mut Vec<El>) -> El {
     }
     let mut result = col().w_full().gap(12.0)
         .child(col().gap(5.0).child(label(s.t(tr::hub_models()),12.0,550.0,MUTED)).child(trigger));
-    if matches!(selection.package_id.as_str(), "silero-tts" | "f5-tts" | "fish-speech-1.5" | "omnivoice") {
+    if !updating && matches!(selection.package_id.as_str(), "silero-tts" | "f5-tts" | "fish-speech-1.5" | "omnivoice") {
         let title = s.t(if selection.package_id == "silero-tts" { tr::hub_recipe_rvc() } else { tr::hub_recipe_rvc_optional() });
         result = if package.rvc_available {
             result.child(row().key("hub-recipe-rvc-installed").items_center().gap(8.0).h(30.0).child(label("RVC v2",13.0,500.0,TEXT).grow(1.0)).child(label(s.t(tr::hub_installed()),11.0,500.0,SUCCESS)))

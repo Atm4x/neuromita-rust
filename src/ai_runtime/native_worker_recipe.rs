@@ -14,11 +14,12 @@ pub struct WorkerRecipeSelection {
     pub archive_sha256: String,
     pub model_ids: Vec<String>,
     pub include_rvc: bool,
+    pub update_from: Option<String>,
 }
 
 impl WorkerRecipeSelection {
     pub fn has_resources(&self) -> bool {
-        !self.model_ids.is_empty() || self.include_rvc
+        !self.model_ids.is_empty() || self.include_rvc || self.update_from.is_some()
     }
 }
 

@@ -320,6 +320,10 @@ impl NativeHubApi {
             .await
     }
 
+    pub async fn worker_update_models(&self, package_id: &str, from: &str, to: &str) -> Result<Vec<String>, String> {
+        self.owner.worker_update_models(package_id, from, to).await
+    }
+
     pub async fn prepare_worker_package(&self, package_id: &str, archive_sha256: &str, cancel: &tokio_util::sync::CancellationToken) -> Result<bool, String> {
         self.owner.install_worker_package_cancellable(package_id, archive_sha256, None, cancel).await
     }

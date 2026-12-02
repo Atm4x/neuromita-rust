@@ -266,6 +266,7 @@ pub struct NativeModelProcess {
     phase: NativePhase,
     last_failure: Option<NativeFailure>,
     vendor_contract: Option<VendorWorkerContract>,
+    asr_capabilities: Option<super::speech::AsrCapabilities>,
 }
 
 #[derive(Clone, Copy)]
@@ -306,6 +307,30 @@ impl VendorWorkerContract {
             _ => "model_id",
         }
     }
+}
+
+fn gigaam_asr_capabilities(caps: &Value) -> Result<super::speech::AsrCapabilities, NativeModelError> {
+    use super::speech::{AsrCapabilities, AsrStreamingCapability};
+    let Some(stream) = caps.get("gigaam_capability").and_then(|value| value.get("streaming")).filter(|value| !value.is_null()) else {
+        return Ok(AsrCapabilities::default());
+    };
+    if stream["pcm_format"] != "f32le" || stream["sample_rate_hz"] != 16_000 || stream["channels"] != 1 || stream["max_active_streams"] != 1 {
+        return Err(NativeModelError::Protocol);
+    }
+    let bytes = stream["max_packet_bytes"].as_u64().filter(|n| *n >= 4 && *n <= 8 * 1024 * 1024 && n % 4 == 0).ok_or(NativeModelError::Protocol)?;
+    let samples = stream["max_utterance_samples"].as_u64().filter(|n| *n >= bytes / 4 && *n <= 16_000 * 600).ok_or(NativeModelError::Protocol)?;
+    Ok(AsrCapabilities { streaming: Some(AsrStreamingCapability { sample_rate_hz: 16_000, max_packet_samples: (bytes / 4) as usize, max_utterance_samples: samples as usize }) })
+}
+
+#[cfg(test)]
+#[test]
+fn gigaam_streaming_capability_is_attested_not_inferred_from_version() {
+    assert!(gigaam_asr_capabilities(&json!({"model_id":"gigaam_v4_rnnt"})).unwrap().streaming.is_none());
+    assert!(gigaam_asr_capabilities(&json!({"gigaam_capability":{"streaming":null}})).unwrap().streaming.is_none());
+    let mut caps = json!({"model_id":"arbitrary","gigaam_capability":{"streaming":{"pcm_format":"f32le","sample_rate_hz":16000,"channels":1,"max_packet_bytes":640000,"max_utterance_samples":4800000,"max_active_streams":1}}});
+    assert_eq!(gigaam_asr_capabilities(&caps).unwrap().streaming.unwrap().max_packet_samples, 160000);
+    caps["gigaam_capability"]["streaming"]["max_packet_bytes"] = json!(3);
+    assert!(gigaam_asr_capabilities(&caps).is_err());
 }
 
 impl NativeModelProcess {
@@ -390,7 +415,27 @@ impl NativeModelProcess {
             process.invalidate(NativeFailure::Protocol).await;
             return Err(NativeModelError::Protocol);
         }
+        process.asr_capabilities = match contract {
+            VendorWorkerContract::Whisper => Some(Default::default()),
+            VendorWorkerContract::GigaAm => match gigaam_asr_capabilities(&caps) {
+                Ok(capability) => Some(capability),
+                Err(error) => { process.invalidate(NativeFailure::Protocol).await; return Err(error); }
+            },
+            _ => None,
+        };
         Ok(process)
+    }
+
+    pub(super) fn asr_capabilities(&self) -> Option<super::speech::AsrCapabilities> {
+        self.asr_capabilities
+    }
+
+    pub(super) async fn asr_stream_command(&mut self, command: &'static str, payload: Value) -> Result<Value, NativeModelError> {
+        if self.phase != NativePhase::Ready || !self.asr_capabilities.is_some_and(|caps| caps.streaming.is_some())
+            || !matches!(command, "stream_start" | "stream_push" | "stream_finish" | "stream_cancel") {
+            return Err(NativeModelError::Phase);
+        }
+        self.request(command, payload).await
     }
 
     fn silero(&self) -> bool {
@@ -432,6 +477,7 @@ impl NativeModelProcess {
             phase: NativePhase::Started,
             last_failure: None,
             vendor_contract,
+            asr_capabilities: None,
         };
         let capabilities = process.request("capabilities", json!({})).await?;
         Ok((process, capabilities))

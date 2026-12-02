@@ -516,8 +516,8 @@ fn voice_sets(s: &State, v: &AppSettings, layer: &mut Vec<El>) -> El {
             .width(360.0)
             .max_height(280.0)
             .disabled(s.settings_locked() || sets.is_empty())
-            .search_label(s.t(tr::hub_search()))
-            .search_placeholder(s.t(tr::hub_search()))
+            .search_label(s.t(tr::models_search()))
+            .search_placeholder(s.t(tr::models_search()))
             .empty_message(s.t(tr::hub_empty_filter()))
             .on_choose(move |s: &mut State, id, _| {
                 if let Some((_, _, r)) = sets.iter().find(|(k, _, _)| k == id) {
