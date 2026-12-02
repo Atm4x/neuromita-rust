@@ -221,3 +221,26 @@ fn batch_preflight_cancellation_never_publishes_cache_entries() {
     assert!(matches!(result, Err(BatchError::Cancelled)));
     assert!(!service.cache.root().exists());
 }
+
+#[test]
+fn batch_reports_cache_write_failures_and_stats_are_physical() {
+    let tmp = Temp::new();
+    let music = tmp.0.join("media");
+    fs::create_dir(&music).unwrap();
+    fs::write(music.join("track.wav"), wav_pulses()).unwrap();
+    let cache = tmp.0.join("cache");
+    fs::write(&cache, b"not a directory").unwrap();
+    let runtime = BeatRuntime::new(BeatCache::new(&cache));
+    let summary = runtime.index_wav_directory(&music, &job(false), &|| false, |_| {}).unwrap();
+    assert_eq!((summary.scanned, summary.generated, summary.failed), (1, 0, 1));
+    assert!(runtime.cache.stats().is_err());
+    fs::remove_file(&cache).unwrap();
+    assert_eq!(runtime.cache.stats().unwrap().entries, 0);
+    let summary = runtime.index_wav_directory(&music, &job(false), &|| false, |_| {}).unwrap();
+    assert_eq!(summary.generated, 1);
+    fs::write(cache.join("other.json"), b"not a cache entry").unwrap();
+    fs::write(cache.join("beat-v2-fake.json"), b"not a cache entry").unwrap();
+    let stats = runtime.cache.stats().unwrap();
+    assert_eq!(stats.entries, 1);
+    assert!(stats.bytes > 0);
+}

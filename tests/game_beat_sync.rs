@@ -88,6 +88,16 @@ async fn receive(reader: &mut BufReader<OwnedReadHalf>) -> Value {
     .await
     .unwrap()
 }
+async fn response(reader: &mut BufReader<OwnedReadHalf>) -> Value {
+    timeout(Duration::from_secs(15), async {
+        loop {
+            let frame = receive(reader).await;
+            if frame["type"] != "game_settings_updated" {
+                return frame;
+            }
+        }
+    }).await.unwrap()
+}
 fn config(root: &Temp) -> ApplicationConfig {
     let preset = GenerationPreset::new(ProviderTemplate::Gemini(
         GeminiTemplate::google(
@@ -137,13 +147,13 @@ async fn game_link_really_delivers_beats_and_blocks_out_of_root_media() {
         json!({"command":"hello","command_id":Uuid::new_v4()}),
     )
     .await;
-    assert_eq!(receive(&mut reader).await["type"], "hello_ack");
+    assert_eq!(response(&mut reader).await["type"], "hello_ack");
     send(
         &mut write,
         json!({"command":"get_music_beat_status","command_id":Uuid::new_v4()}),
     )
     .await;
-    let status = receive(&mut reader).await;
+    let status = response(&mut reader).await;
     assert_eq!(status["type"], "music_beats_status");
     assert_eq!(status["enabled"], true);
     assert_eq!(status["available_backends"], json!(["dsp"]));
@@ -157,12 +167,12 @@ async fn game_link_really_delivers_beats_and_blocks_out_of_root_media() {
         }),
     )
     .await;
-    assert_eq!(receive(&mut reader).await["type"], "music_beats_accepted");
+    assert_eq!(response(&mut reader).await["type"], "music_beats_accepted");
     assert_eq!(
-        receive(&mut reader).await["type"],
+        response(&mut reader).await["type"],
         "music_beats_job_started"
     );
-    let result = receive(&mut reader).await;
+    let result = response(&mut reader).await;
     assert_eq!(result["type"], "music_beats_ready", "{result}");
     assert_eq!(result["body"]["request_id"], request_id.to_string());
     assert!(result["body"]["beats_count"].as_u64().unwrap() >= 5);
@@ -177,9 +187,67 @@ async fn game_link_really_delivers_beats_and_blocks_out_of_root_media() {
         }),
     )
     .await;
-    let denied = receive(&mut reader).await;
+    let denied = response(&mut reader).await;
     assert_eq!(denied["type"], "error");
     assert_eq!(denied["code"], "music_source_denied");
+    drop(write);
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn profile_beat_scope_live_settings_shared_index_and_tcp() {
+    use neuromita::settings::{BeatSettings, SettingsApi};
+    use tokio_util::sync::CancellationToken;
+    let root = Temp::new();
+    let music = root.0.join("music");
+    std::fs::create_dir_all(&music).unwrap();
+    std::fs::write(music.join("a.wav"), wav_fixture()).unwrap();
+    std::fs::write(music.join("b.wav"), wav_fixture()).unwrap();
+    std::fs::write(music.join("c.wav"), b"invalid audio").unwrap();
+    std::fs::write(root.0.join("outside.wav"), wav_fixture()).unwrap();
+    let mut config = config(&root);
+    config.game_beats = None;
+    config.profile_beat_cache = Some(root.0.join("cache"));
+    let app = ApplicationLifecycle::start(config).await.unwrap();
+    let owner = app.game_link().unwrap().clone();
+    assert!(!owner.beat_cache_view().unwrap().ready);
+    assert!(owner.index_beats(&CancellationToken::new(), |_| {}).is_err());
+    let stream = TcpStream::connect(owner.address()).await.unwrap();
+    let (read, mut write) = stream.into_split();
+    let mut reader = BufReader::new(read);
+    send(&mut write,json!({"command":"hello","command_id":Uuid::new_v4()})).await;
+    assert_eq!(response(&mut reader).await["type"], "hello_ack");
+    async fn status(writer:&mut OwnedWriteHalf,reader:&mut BufReader<OwnedReadHalf>)->Value {
+        send(writer,json!({"command":"get_music_beat_status","command_id":Uuid::new_v4()})).await;
+        response(reader).await
+    }
+    assert_eq!(status(&mut write,&mut reader).await["enabled"],false);
+    assert!(SettingsApi::edit::<BeatSettings>(|v| v.enabled=true).is_err());
+    SettingsApi::edit::<BeatSettings>(|v| {v.enabled=true;v.media_root=Some(music.clone());}).unwrap();
+    assert_eq!(status(&mut write,&mut reader).await["enabled"],true);
+    assert!(owner.beat_cache_view().unwrap().ready);
+    let token=CancellationToken::new();
+    let first=owner.index_beats(&token, |_| {
+        assert!(owner.index_beats(&token, |_| {}).is_err());
+    }).unwrap();
+    assert_eq!((first.scanned,first.generated,first.cache_hits,first.failed),(3,1,1,1));
+    let stats=owner.beat_cache_view().unwrap().stats;
+    assert_eq!(stats.entries,1);
+    send(&mut write,json!({"command":"get_music_beats","command_id":Uuid::new_v4(),"request_id":Uuid::new_v4(),"audio_path":"a.wav","backend":"auto","stream":false})).await;
+    assert_eq!(response(&mut reader).await["type"],"music_beats_accepted");
+    assert_eq!(response(&mut reader).await["type"],"music_beats_job_started");
+    assert_eq!(response(&mut reader).await["type"],"music_beats_ready");
+    assert_eq!(owner.beat_cache_view().unwrap().stats,stats,"Auto and indexing must share the DSP cache identity");
+    send(&mut write,json!({"command":"get_music_beats","command_id":Uuid::new_v4(),"request_id":Uuid::new_v4(),"audio_path":"../outside.wav","backend":"dsp"})).await;
+    assert_eq!(response(&mut reader).await["code"],"music_source_denied");
+    let token=CancellationToken::new();
+    assert!(owner.index_beats(&token, |_| token.cancel()).is_err());
+    assert!(owner.index_beats(&CancellationToken::new(), |_| {
+        SettingsApi::edit::<BeatSettings>(|v|v.enabled=false).unwrap();
+    }).is_err());
+    assert_eq!(status(&mut write,&mut reader).await["enabled"],false);
+    send(&mut write,json!({"command":"get_music_beats","command_id":Uuid::new_v4(),"request_id":Uuid::new_v4(),"audio_path":"a.wav","backend":"dsp"})).await;
+    assert_eq!(response(&mut reader).await["code"],"beat_disabled");
     drop(write);
     app.shutdown().await.unwrap();
 }

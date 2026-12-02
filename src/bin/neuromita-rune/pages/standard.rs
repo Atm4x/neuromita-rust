@@ -4,6 +4,7 @@ use crate::desktop_common::{capture,runtime::Command};
 use neuromita::{localization::i18n, presentation::{StandardSettingsEdit as Section,ReleaseLoadState}, settings::{AppSettings,HistoryGenerationMode}, updater::check::{NativeUpdateResult as U,NativeDownloadResult as D}};
 use rune::{El,col,row};
 mod reminders;
+mod beats;
 mod web_tools;
 pub(super) mod dataset;
 
@@ -44,7 +45,7 @@ pub fn game(s:&State,v:&AppSettings)->El{
         .child(section(s,"game-mod",local(s,"Настройки мода","Mod settings"),local(s,"Внутриигровые меню мода и обработка запросов из игры.","In-game menus and game request handling."),'\u{f0b0}',true,col().gap(8.0).child(sk::toggle_row(s,"game-voice",s.t(strings::settings_game_voice()),None,v.voice.in_game,Edit::VoiceInGame(!v.voice.in_game),s.standard_editable())).child(toggle(s,"game-ignore-requests",local(s,"Игнорировать запросы из игры","Ignore game requests"),v.game_link.ignore_requests,true,Section::GameLink(requests))).child(note(s,"Блокирует новые Reply, React и Initiate из GameLink. Сообщения, события, контекст и соединение сохраняются; уже принятые запросы не отменяются.","Blocks new Reply, React and Initiate from GameLink. Messages, events, context and connection remain active; admitted requests are not cancelled."))))
         .child(section(s,"game-dialogues",local(s,"Диалоги","Dialogues"),local(s,"Автоматические разговоры персонажей и продолжения.","Automatic character dialogue and continuations."),'\u{f086}',false,note(s,"Ограничения цепочек из Python ещё не перенесены в нативную политику диалогов.","Python chain limits are not yet native dialogue policy settings.")))
         .child(section(s,"game-minigames",local(s,"Игры","Games"),local(s,"Включение и выбор доступных мини-игр с Митой.","Enable and choose available minigames with Mita."),'\u{f11b}',true,games))
-        .child(section(s,"game-beat",local(s,"Бит-синхронизация (Beat This)","Beat synchronization (Beat This)"),local(s,"Синхронизация покачивания головы Миты с битами музыки.","Synchronize Mita's head movement with music beats."),'\u{f001}',false,col().gap(8.0).child(note(s,"Модели и зависимости управляются через AI Hub. Настройки кеша Beat This пока не подключены.","Models and dependencies are managed through AI Hub. Beat This cache settings are not connected.")).child(button(s,"game-open-hub","AI Hub".into(),true,|s|s.navigate(Page::AiHub)))))
+        .child(section(s,"game-beat",local(s,"Бит-синхронизация","Beat synchronization"),local(s,"Синхронизация покачивания головы Миты с битами музыки.","Synchronize Mita's head movement with music beats."),'\u{f001}',false,beats::view(s,&v.beats)))
 }
 fn tools(s:&State,v:&AppSettings)->El{
     let p=&v.tools;let mut body=col().gap(8.0);

@@ -125,6 +125,8 @@ pub enum Command {
     SaveMcp(neuromita::settings::McpSettings),
     SaveStandard(u64, neuromita::presentation::StandardSettingsEdit),
     InspectAssets(uuid::Uuid),
+    BeatCache(uuid::Uuid, bool),
+    CancelBeatIndex(uuid::Uuid),
     CheckNativeUpdate,
     DownloadNativeUpdate,
     Dataset(super::dataset::Action, super::dataset::Query),
@@ -590,6 +592,8 @@ pub enum Update {
     #[cfg(feature = "rune-ui")]
     CharacterInspector(uuid::Uuid, CharacterId, Result<InspectorOutcome, String>),
     AssetInventory(uuid::Uuid, Result<neuromita::presentation::AssetInventorySummary, String>),
+    BeatProgress(uuid::Uuid, neuromita::music::batch::BatchSummary),
+    BeatFinished(uuid::Uuid, Option<Result<neuromita::music::batch::BatchSummary,String>>, Result<neuromita::game_link::BeatCacheView,String>),
     NativeUpdateChecked(Result<neuromita::updater::check::NativeUpdateResult, String>),
     NativeUpdateDownloaded(Result<neuromita::updater::check::NativeDownloadResult, String>),
     Dataset(Result<Box<super::dataset::DatasetView>, String>),
@@ -977,6 +981,9 @@ async fn observe(
     let mut update_tasks = tokio::task::JoinSet::<Update>::new();
     let mut dataset_tasks = tokio::task::JoinSet::<Update>::new();
     let mut asset_tasks = tokio::task::JoinSet::<Update>::new();
+    let mut beat_tasks = tokio::task::JoinSet::<Update>::new();
+    let mut beat_job: Option<(uuid::Uuid, CancellationToken)> = None;
+    let (beat_progress, mut beat_updates) = tokio::sync::watch::channel(None);
     publish(Update::VideoCapture(media.view()));
     let mut connections = administration.connections.observe();
     let mut memories = MemoryWatch::start(administration, CharacterId::Crazy)?;
@@ -1143,6 +1150,8 @@ async fn observe(
         tokio::select! {
             biased;
             _ = stop.cancelled() => {
+                if let Some((_, cancel)) = beat_job.take() { cancel.cancel(); }
+                while beat_tasks.join_next().await.is_some() {}
                 return Ok(());
             },
             changed = mcp_status.changed() => {
@@ -1200,6 +1209,26 @@ async fn observe(
                 if let Some(Ok(update)) = result { publish(update); }
                 refresh_views = false;
             }
+            changed = beat_updates.changed() => {
+                if changed.is_ok() {
+                    if let Some((ticket,summary)) = *beat_updates.borrow_and_update() {
+                        if beat_job.as_ref().is_some_and(|(active,_)| *active == ticket) {
+                            publish(Update::BeatProgress(ticket,summary));
+                        }
+                    }
+                }
+                refresh_views = false;
+            },
+            result = beat_tasks.join_next(), if !beat_tasks.is_empty() => {
+                if let Some((ticket,_)) = beat_job.take() {
+                    match result {
+                        Some(Ok(update)) => publish(update),
+                        Some(Err(e)) => publish(Update::BeatFinished(ticket,None,Err(e.to_string()))),
+                        None => publish(Update::BeatFinished(ticket,None,Err("Beat worker stopped".into()))),
+                    }
+                }
+                refresh_views = false;
+            },
             result = asset_tasks.join_next(), if !asset_tasks.is_empty() => {
                 if let Some(Ok(update)) = result { publish(update); }
                 refresh_views = false;
@@ -1237,6 +1266,24 @@ async fn observe(
                             Update::NativeUpdateDownloaded(result)
                         });
                     }
+                    refresh_views = false;
+                },
+                Some(Command::BeatCache(ticket,index)) => {
+                    if beat_job.is_some() {
+                        publish(Update::BeatFinished(ticket,None,Err("Beat operation already in progress".into())));
+                    } else if let Some(owner) = app.game_link().cloned() {
+                        let cancel = stop.child_token();
+                        beat_job = Some((ticket,cancel.clone()));
+                        let progress = beat_progress.clone();
+                        beat_tasks.spawn_blocking(move || {
+                            let result = index.then(|| owner.index_beats(&cancel, |summary| { progress.send_replace(Some((ticket,summary))); }));
+                            Update::BeatFinished(ticket,result,owner.beat_cache_view())
+                        });
+                    } else { publish(Update::BeatFinished(ticket,None,Err("GameLink is unavailable".into()))); }
+                    refresh_views = false;
+                },
+                Some(Command::CancelBeatIndex(ticket)) => {
+                    if let Some((active,cancel)) = &beat_job { if *active == ticket { cancel.cancel(); } }
                     refresh_views = false;
                 },
                 Some(Command::InspectAssets(ticket)) => {
@@ -1674,7 +1721,11 @@ async fn observe(
                     publish_indexed_catalog(native_owner, publish).await;
                 },
                 Some(Command::RefreshReleases) => { if let Err(error) = administration.releases.refresh() { publish(Update::ReleaseError(error.to_string())); } },
-                None => return Ok(()),
+                None => {
+                    if let Some((_, cancel)) = beat_job.take() { cancel.cancel(); }
+                    while beat_tasks.join_next().await.is_some() {}
+                    return Ok(());
+                },
                 Some(Command::CharacterMemory(ticket, character, action)) => {
                     let result = super::administration::character_memory(administration, character, action, &stop).await;
                     publish(Update::CharacterMemory(ticket, character, result));

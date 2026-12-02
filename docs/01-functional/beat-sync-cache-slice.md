@@ -133,13 +133,19 @@ identity. The `beat_sync` binary provides a direct reproducible smoke route:
 cargo run --locked --offline --bin beat_sync -- /absolute/path/track.wav /absolute/path/cache
 ```
 
-GameLink is opt-in via `ApplicationConfig::game_beats` with a
-`GameBeatConfig { media_root, cache_root, enabled }`. Without an explicit
-config it is **disabled**. The root is canonicalized at binding; the GameLink
-command accepts only WAV files whose canonical resolved path is inside this
-root. At most two parallel jobs are admitted; each carries a cancellation
-token and an owned game-session request ID. The job runs off the async
-transport executor. A session can ask for:
+Desktop profiles configure Beat Sync through the existing SettingsOwner
+(`BeatSettings`, disabled by default, explicit absolute music directory).
+The standalone desktop application binds the same GameBeatService used by
+GameLink, with a cache under `cache/beats` in the profile. Fixed headless
+callers can instead opt in using `ApplicationConfig::game_beats` and
+`GameBeatConfig { media_root, cache_root, enabled }`; the two configurations
+are mutually exclusive. The music root is canonicalized at admission;
+GameLink accepts only WAV files whose resolved path stays inside that root.
+At most two parallel jobs share the service's permits, including desktop
+indexing, and only one index job can run at a time. Requests carry cancellation
+tokens; changed profile BeatSettings also cause cooperative cancellation.
+This compares settings values, not a revision fence or atomic revocation.
+A session can ask for:
 
 ```json
 {"command_id":"<uuid>","command":"get_music_beat_status"}
@@ -158,10 +164,19 @@ the single completed chunk represents progressive decoding or inference.
 Readiness reports only DSP as available. `BeatThis` and `Librosa`
 preferences are explicitly rejected rather than silently pretending a
 model was initialized. `Auto` uses the native DSP implementation as
-the only available fallback. Model installation, GPU readiness, external
-Python worker activation, non-WAV codec support, interactive GUI cache
-management, and verified live Unity animations are NOT included in this
-native fallback scope.
+the only available fallback. Model installation, GPU readiness, external Python worker activation,
+non-WAV codec support and verified live Unity animations are NOT included
+in this native fallback scope.
+
+Rune Game settings exposes the profile switch, music-folder selection,
+cache directory and physical entry/byte counts, refresh, open directory,
+build-missing indexing and cancellation. Progress and final counts are
+reported by the existing batch indexer; cache write failures count as
+failed indexing entries. Statistics are snapshots of current-format
+regular files, not a content integrity audit. Indexing and GameLink Auto/DSP
+share the same DSP cache identity for desktop profiles. No automatic
+indexing or destructive cache deletion is performed. Settings changes apply
+without restarting Core and persist on the existing settings save path.
 
 ### Validation and residual risks
 

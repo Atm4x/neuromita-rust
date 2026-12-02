@@ -159,6 +159,12 @@ impl DatasetBrowser {
 pub(super) struct StandardUi {
     pub numbers:BTreeMap<Number,TextEdit>, last:BTreeMap<Number,u32>,
     pub camera_combo:rune_kit::ComboboxState,
+    pub beat_ticket:Option<uuid::Uuid>,
+    pub beat_indexing:bool,
+    pub beat_cancelling:bool,
+    pub beat_view:Option<Result<neuromita::game_link::BeatCacheView,String>>,
+    pub beat_progress:Option<neuromita::music::batch::BatchSummary>,
+    pub beat_result:Option<Result<neuromita::music::batch::BatchSummary,String>>,
     pub asset_ticket:Option<uuid::Uuid>,
     pub asset_inventory:Option<Result<neuromita::presentation::AssetInventorySummary,String>>,
     pub last_history_mode: Option<HistoryGenerationMode>,
@@ -188,6 +194,7 @@ impl StandardUi {
         self.last_history_mode=None;
         self.mcp_status=None;
         self.asset_ticket=None;self.asset_inventory=None;self.camera_combo.close();
+        self.beat_ticket=None;self.beat_indexing=false;self.beat_cancelling=false;self.beat_view=None;self.beat_progress=None;self.beat_result=None;
         if self.chess.pending {self.chess.error=Some(error.into());} self.chess.pending=false;
         self.sea_battle = SeaBattleUi::default();
         if self.checking_update {self.update=Some(Err(error.into()));}self.checking_update=false;
@@ -198,6 +205,19 @@ impl StandardUi {
 impl State {
     pub fn standard_editable(&self)->bool { (self.preview||matches!(self.connection,Connection::Connected(_)))&&!self.settings_locked() }
     pub fn save_standard(&mut self,edit:Section){if self.standard_editable(){self.edit_settings(Edit::Standard(edit));}}
+    pub fn beat_cache(&mut self,index:bool){
+        if !self.engine_live() || self.standard_ui.beat_ticket.is_some(){return;}
+        let ticket=uuid::Uuid::new_v4();
+        if self.dispatch(Command::BeatCache(ticket,index)){
+            self.standard_ui.beat_ticket=Some(ticket);self.standard_ui.beat_indexing=index;self.standard_ui.beat_cancelling=false;
+            if index {self.standard_ui.beat_progress=None;self.standard_ui.beat_result=None;}
+        }
+    }
+    pub fn cancel_beat_index(&mut self){
+        if self.standard_ui.beat_indexing&&!self.standard_ui.beat_cancelling {
+            if let Some(ticket)=self.standard_ui.beat_ticket {if self.dispatch(Command::CancelBeatIndex(ticket)){self.standard_ui.beat_cancelling=true;}}
+        }
+    }
     pub fn standard_number(&mut self,f:Number,step:i32){
         if !self.standard_editable(){return;}
         let Some(v)=self.settings.as_ref().map(|s|&s.values)else{return;};

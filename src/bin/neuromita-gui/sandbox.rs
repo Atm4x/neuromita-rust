@@ -919,7 +919,7 @@ fn apply_with_catalog(
             }
         }
         Update::PresetSaved(id) => super::settings::saved(window, Some(id)),
-        Update::NativeUpdateChecked(..) | Update::NativeUpdateDownloaded(..) | Update::Dataset(..) | Update::DatasetExported(..) | Update::AssetInventory(..) => {},
+        Update::NativeUpdateChecked(..) | Update::NativeUpdateDownloaded(..) | Update::Dataset(..) | Update::DatasetExported(..) | Update::AssetInventory(..) | Update::BeatProgress(..) | Update::BeatFinished(..) => {},
         #[cfg(feature = "rune-ui")]
         Update::CharacterInspector(..) => {},
         Update::PresetEditor(..) | Update::PresetChecked(..) | Update::CharacterHistory(..) | Update::CharacterMemory(..) | Update::CharacterHistoryAction(..) => {},

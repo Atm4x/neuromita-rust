@@ -156,6 +156,8 @@ pub enum UiUpdate {
     Chess(Result<Option<Box<neuromita::games::chess::ChessProjection>>,String>),
     SeaBattle(neuromita::character::CharacterId, bool, Result<(crate::desktop_common::runtime::SeaBattleView, Option<String>),String>),
     AssetInventory(uuid::Uuid,Result<neuromita::presentation::AssetInventorySummary,String>),
+    BeatProgress(uuid::Uuid,neuromita::music::batch::BatchSummary),
+    BeatFinished(uuid::Uuid,Option<Result<neuromita::music::batch::BatchSummary,String>>,Result<neuromita::game_link::BeatCacheView,String>),
     NativeUpdateChecked(Result<neuromita::updater::check::NativeUpdateResult,String>),
     NativeUpdateDownloaded(Result<neuromita::updater::check::NativeDownloadResult,String>),
     Dataset(Result<Box<crate::desktop_common::dataset::DatasetView>,String>),
@@ -223,6 +225,8 @@ impl UiUpdate {
             Update::CharacterMemory(ticket,character,result) => Self::CharacterMemory(ticket,character,result),
             Update::CharacterInspector(ticket,character,result) => Self::CharacterInspector(ticket,character,result),
             Update::AssetInventory(ticket,result) => Self::AssetInventory(ticket,result),
+            Update::BeatProgress(ticket,summary) => Self::BeatProgress(ticket,summary),
+            Update::BeatFinished(ticket,result,view) => Self::BeatFinished(ticket,result,view),
             Update::MemoryRecallResult(ticket,result) => Self::MemoryRecall(ticket,result),
             Update::GraphCapability(available) => Self::GraphCapability(available),
             Update::CharacterHistoryAction(ticket,character,result) => Self::CharacterHistoryAction(ticket,character,result),
@@ -494,6 +498,7 @@ impl State {
         self.settings_ui.navigate(tab);
         if tab==super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Characters) {self.characters_enter();}
         if tab==super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Datasets) {self.refresh_dataset();}
+        if tab==super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Games) {self.beat_cache(false);}
     }
     pub fn navigate(&mut self, page: Page) {
         if self.page == Page::AiHub && page != Page::AiHub {
@@ -522,6 +527,7 @@ impl State {
         self.menu = false;
         self.refresh_resource(page);
         if enter && self.settings_ui.tab == super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Datasets) {self.refresh_dataset();}
+        if enter && self.settings_ui.tab == super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Games) {self.beat_cache(false);}
         if enter && self.settings_ui.tab == super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Characters) {
             self.characters_enter();
         }
@@ -718,6 +724,17 @@ impl State {
             UiUpdate::CharacterMemory(ticket,character,result)=>return self.character_memory_result(ticket,character,result),
             UiUpdate::CharacterInspector(ticket,character,result)=>return self.inspector_result(ticket,character,result),
             UiUpdate::AssetInventory(ticket,result)=>return self.asset_inventory_result(ticket,result),
+            UiUpdate::BeatProgress(ticket,summary)=>{
+                if self.standard_ui.beat_ticket!=Some(ticket)||!self.standard_ui.beat_indexing{return false;}
+                self.standard_ui.beat_progress=Some(summary);
+            },
+            UiUpdate::BeatFinished(ticket,result,view)=>{
+                if self.standard_ui.beat_ticket!=Some(ticket){return false;}
+                let ui=&mut self.standard_ui;
+                ui.beat_ticket=None;ui.beat_indexing=false;ui.beat_cancelling=false;
+                if let Some(result)=result {if let Ok(summary)=&result{ui.beat_progress=Some(*summary);}ui.beat_result=Some(result);}
+                ui.beat_view=Some(view);
+            },
             UiUpdate::MemoryRecall(ticket,result)=>return self.character_memory_recall_result(ticket,result),
             UiUpdate::GraphCapability(available)=>self.characters_ui.graph_reindex=available,
             UiUpdate::CharacterHistoryAction(ticket,character,result)=>return self.character_history_action_result(ticket,character,result),
@@ -2123,6 +2140,48 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
             true
         });
         rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+    }
+
+    #[test]
+    fn beat_settings_index_shared_profile_cache_and_persist() {
+        let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
+        let profile=Profile(std::env::temp_dir().join(format!("rune-beats-{}",uuid::Uuid::new_v4())));
+        let music=profile.0.join("music");std::fs::create_dir_all(&music).unwrap();
+        let sr=16000u32;let frames=sr*2;let mut wav=Vec::new();
+        wav.extend_from_slice(b"RIFF");wav.extend_from_slice(&(36+frames*2).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&sr.to_le_bytes());wav.extend_from_slice(&(sr*2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");wav.extend_from_slice(&(frames*2).to_le_bytes());
+        for n in 0..frames {let value:i16=if n%(sr/2)<sr/100&&n>0{20000}else{0};wav.extend_from_slice(&value.to_le_bytes());}
+        std::fs::write(music.join("a.wav"),&wav).unwrap();std::fs::write(music.join("b.wav"),&wav).unwrap();
+        fn click(rt:&mut Runtime<State>,key:&str){let target=key.to_owned();rt.update_if(move|_,tx|{tx.scroll_into_view(&target);true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);tap(rt,key);}
+        fn enter(rt:&mut Runtime<State>){rt.update_if(|s,_|{s.select_settings_tab(super::super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Games));s.settings_ui.expanded.insert("game-beat",true);true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);}
+        let (mut rt,rx)=open(&profile);wait_for(&mut rt,&rx,|s|s.standard_editable());enter(&mut rt);
+        wait_for(&mut rt,&rx,|s|s.standard_ui.beat_ticket.is_none()&&s.standard_ui.beat_view.is_some());
+        assert!(!rt.state.standard_ui.beat_view.as_ref().unwrap().as_ref().unwrap().ready);
+        click(&mut rt,"beats-folder");assert_eq!(rt.file_dialog().unwrap().0,rune::FileDialogKind::Folder);
+        rt.resolve_file_dialog(Some(music.clone())).unwrap();rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        wait_for(&mut rt,&rx,|s|s.standard_editable()&&s.settings.as_ref().unwrap().values.beats.media_root.as_ref()==Some(&music));
+        click(&mut rt,"beats-enable");wait_for(&mut rt,&rx,|s|s.standard_editable()&&s.settings.as_ref().unwrap().values.beats.enabled);
+        click(&mut rt,"beats-index");assert!(rt.state.standard_ui.beat_indexing);
+        wait_for(&mut rt,&rx,|s|s.standard_ui.beat_ticket.is_none());
+        let summary=rt.state.standard_ui.beat_result.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!((summary.scanned,summary.generated,summary.cache_hits,summary.failed),(2,1,1,0));
+        assert_eq!(rt.state.standard_ui.beat_view.as_ref().unwrap().as_ref().unwrap().stats.entries,1);
+        click(&mut rt,"beats-index");wait_for(&mut rt,&rx,|s|s.standard_ui.beat_ticket.is_none());
+        assert_eq!(rt.state.standard_ui.beat_result.as_ref().unwrap().as_ref().unwrap().cache_hits,2);
+        assert!(!rt.state.apply(UiUpdate::BeatProgress(uuid::Uuid::new_v4(),Default::default())));
+        let mut screenshots=Screenshots::new();screenshots.capture_at(&mut rt,"beat-cache",Some("beats-index"));
+        drop(rt);drop(rx);
+        let (mut rt,rx)=open(&profile);wait_for(&mut rt,&rx,|s|s.standard_editable());enter(&mut rt);
+        assert_eq!(rt.state.settings.as_ref().unwrap().values.beats,neuromita::settings::BeatSettings{enabled:true,media_root:Some(music.clone())});
+        wait_for(&mut rt,&rx,|s|s.standard_ui.beat_ticket.is_none()&&s.standard_ui.beat_view.is_some());
+        assert_eq!(rt.state.standard_ui.beat_view.as_ref().unwrap().as_ref().unwrap().stats.entries,1);
+        click(&mut rt,"beats-clear");wait_for(&mut rt,&rx,|s|s.standard_editable()&&s.settings.as_ref().unwrap().values.beats==Default::default());
+        click(&mut rt,"beats-refresh");wait_for(&mut rt,&rx,|s|s.standard_ui.beat_ticket.is_none());
+        let view=rt.state.standard_ui.beat_view.as_ref().unwrap().as_ref().unwrap();assert!(!view.ready);assert_eq!(view.stats.entries,1);
     }
 
     #[test]

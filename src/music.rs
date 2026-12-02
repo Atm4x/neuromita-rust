@@ -189,7 +189,38 @@ struct CacheEnvelope {
     timeline_sha256: String,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BeatCacheStats {
+    pub entries: usize,
+    pub bytes: u64,
+}
+
 impl BeatCache {
+
+    /// Physical current-format entries, not a certificate of valid contents.
+    pub fn stats(&self) -> io::Result<BeatCacheStats> {
+        let entries = match fs::read_dir(&self.root) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(BeatCacheStats::default()),
+            Err(e) => return Err(e),
+        };
+        let prefix = format!("beat-v{CACHE_FORMAT_VERSION}-");
+        let mut stats = BeatCacheStats::default();
+        for (index, entry) in entries.enumerate() {
+            if index >= 100_000 {
+                return Err(io::Error::other("Beat cache inventory exceeds limit"));
+            }
+            let entry = entry?;
+            if !entry.file_type()?.is_file() { continue; }
+            let name = entry.file_name();
+            let Some(digest) = name.to_str().and_then(|n| n.strip_prefix(&prefix)).and_then(|n| n.strip_suffix(".json")) else { continue; };
+            if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) { continue; }
+            stats.entries += 1;
+            stats.bytes = stats.bytes.checked_add(entry.metadata()?.len()).ok_or_else(|| io::Error::other("Beat cache size overflow"))?;
+        }
+        Ok(stats)
+    }
+
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into() }
     }
