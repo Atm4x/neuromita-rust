@@ -1299,8 +1299,9 @@ impl AiHubNativeService {
         }
         let mut runtimes = Vec::new();
         let mut requests = BTreeMap::new();
-        let mut entries = vec![self.recipe_entry(&plan, &metadata, &selection.model_ids, false, false, &mut runtimes)?];
-        if selection.replace_archive.is_some() {
+        let updating = selection.replace_archive.is_some();
+        let mut entries = vec![self.recipe_entry(&plan, &metadata, &selection.model_ids, updating, false, false, &mut runtimes)?];
+        if updating {
             if plan.saved_execution.iter().any(|(id, execution)| selection.model_ids.contains(id) && !execution.available) {
                 return Err("The new release does not support the configured execution backend/device".into());
             }
@@ -1316,8 +1317,7 @@ impl AiHubNativeService {
                 let weights = metadata.preview_model(&self.worker_package_root(), &plan.package, &request).map_err(|e| e.to_string())?.weights;
                 model.revision = weights.digest().map_err(|e| e.to_string())?;
                 model.destination = weights.directory(&self.root.join("AIData/WorkerModels")).map_err(|e| e.to_string())?;
-                model.bytes = weights.downloads.iter().filter(|item| !request.local_artifacts.contains_key(&item.argument))
-                    .map(|item| item.file.size_bytes).sum();
+                model.bytes = weights.download_size_bytes(&request.local_artifacts);
                 let destination = model.destination.clone();
                 if model.bytes > 0 && tokio::task::spawn_blocking(move || weights.verify_installed(&destination).is_ok())
                     .await.map_err(|e| e.to_string())? { model.bytes = 0; }
@@ -1339,7 +1339,7 @@ impl AiHubNativeService {
             } else { None };
             if let Some((plan, metadata)) = available {
                 let model = plan.default_download_model().ok_or("RVC engine model is absent")?;
-                entries.push(self.recipe_entry(&plan, &metadata, &[model.model_id.clone()], true, cached, &mut runtimes)?);
+                entries.push(self.recipe_entry(&plan, &metadata, &[model.model_id.clone()], false, true, cached, &mut runtimes)?);
             } else { pending_rvc = Some(package); }
         }
         if self.settings_revision()? != settings_revision
@@ -1421,6 +1421,7 @@ impl AiHubNativeService {
         plan: &WorkerPackagePlan,
         metadata: &PackageMetadata,
         model_ids: &[String],
+        preserve_execution: bool,
         recommended: bool,
         archive_cached: bool,
         runtimes: &mut Vec<WorkerRecipeRuntime>,
@@ -1428,12 +1429,15 @@ impl AiHubNativeService {
         use super::native_worker_package::WorkerBackendDependency;
         let backend = plan.installation_backend().ok_or("No compatible default backend for this worker")?;
         let execution = plan.execution_preference(backend, None)?;
-        let backend_plan = plan
-            .backends
-            .iter()
-            .find(|item| item.backend == backend)
-            .ok_or("Backend absent from package")?;
-        for (dependency, installed) in plan.backend_dependencies(backend_plan).into_iter().filter(|_| !model_ids.is_empty()) {
+        let dependencies = plan.backends.iter().filter(|candidate| model_ids.iter().any(|id| {
+            let selected = if preserve_execution {
+                plan.saved_execution.get(id).map_or(backend, |saved| saved.backend)
+            } else {
+                backend
+            };
+            candidate.backend == selected
+        })).flat_map(|candidate| plan.backend_dependencies(candidate));
+        for (dependency, installed) in dependencies {
             if let Some(runtime) = runtimes
                 .iter_mut()
                 .find(|runtime| runtime.dependency == dependency)

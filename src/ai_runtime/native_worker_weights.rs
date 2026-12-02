@@ -184,6 +184,11 @@ impl WorkerWeightsPlan {
         self.downloads.iter().map(|item| item.file.size_bytes).sum()
     }
 
+    pub(super) fn download_size_bytes(&self, sources: &BTreeMap<String, LocalWorkerArtifact>) -> u64 {
+        self.downloads.iter().filter(|item| !sources.contains_key(&item.argument))
+            .map(|item| item.file.size_bytes).sum()
+    }
+
     pub(super) fn validate_sources(
         &self,
         sources: &BTreeMap<String, LocalWorkerArtifact>,
@@ -317,7 +322,7 @@ impl WorkerWeightsPlan {
         let client =
             NativeHttpsPackageTransfer::with_redirect_policy(Duration::from_secs(3600), redirect)?;
         let mut transferred = 0;
-        let total = self.size_bytes();
+        let total = self.download_size_bytes(sources);
         for item in &self.downloads {
             let dest = stage.package.join(&item.file.path);
             tokio::fs::create_dir_all(dest.parent().expect("verified model artifact path")).await?;
@@ -341,17 +346,17 @@ impl WorkerWeightsPlan {
                         Some((progress, transferred, total)),
                     )
                     .await?;
+                transferred += item.file.size_bytes;
+                let _ = progress.send(NativeTransferProgress {
+                    phase: NativeTransferPhase::Downloading,
+                    transferred_bytes: transferred,
+                    planned_bytes: Some(total),
+                });
             } else {
                 return Err(NativeHttpsError::Invalid(
                     "missing local model artifact source",
                 ));
             }
-            transferred += item.file.size_bytes;
-            let _ = progress.send(NativeTransferProgress {
-                phase: NativeTransferPhase::Downloading,
-                transferred_bytes: transferred,
-                planned_bytes: Some(total),
-            });
         }
         ensure_not_cancelled(stop)?;
         let _ = progress.send(NativeTransferProgress {
@@ -474,6 +479,41 @@ fn allowed_url(url: &Url, redirect_from: Option<&Url>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn retained_weights_publish_without_a_download() {
+        let stage = DownloadStage::new(&std::env::temp_dir(), "fixture").unwrap();
+        let root = &stage.package;
+        let source = root.join("old.safetensors");
+        std::fs::write(&source, b"verified weights").unwrap();
+        let stop = CancellationToken::new();
+        let mut artifact = LocalWorkerArtifact::fingerprint(source, None, 1024, &stop).await.unwrap();
+        artifact.retained = true;
+        let mut file = artifact.file.clone();
+        file.path = "new/model.safetensors".into();
+        let argument = "--weights".to_owned();
+        let plan = WorkerWeightsPlan {
+            model_id: "fixture".into(),
+            source_revision: "a".repeat(40),
+            launch_arguments: Vec::new(),
+            downloads: vec![ModelArtifact {
+                argument: argument.clone(),
+                role: "weights".into(),
+                file,
+                url: None,
+            }],
+        };
+        let sources = BTreeMap::from([(argument, artifact)]);
+        let destination = plan.directory(root).unwrap();
+        assert_eq!(plan.download_size_bytes(&sources), 0);
+        let (progress, mut events) = mpsc::unbounded_channel();
+        plan.install(root, &sources, &stop, &progress).await.unwrap();
+        let event = events.try_recv().unwrap();
+        assert!(matches!(event.phase, NativeTransferPhase::Publishing));
+        assert_eq!(event.planned_bytes, Some(0));
+        assert!(events.try_recv().is_err());
+        assert_eq!(std::fs::read(destination.join("new/model.safetensors")).unwrap(), b"verified weights");
+    }
 
     #[test]
     fn gigaam_download_origin_requires_official_https_path() {
