@@ -4,6 +4,7 @@ on:
     branches:
       - codex/native-ai-hub-cutover-20261129
       - codex/rune-gui-cutover-20261130
+      - codex/rune-install-navigation-fixes-20261202
     paths:
       - .github/workflows/git-bridge-export.yml
   workflow_dispatch:
@@ -44,3 +45,5 @@ jobs:
 # Export current AI Hub model configuration tree for local Rune acceptance (2026-12-01 UTC).
 
 # Re-export Data and Sandbox checkpoint for Vision migration (2026-12-02 UTC).
+
+# Export install/navigation fixes for integration into Rune cutover.
