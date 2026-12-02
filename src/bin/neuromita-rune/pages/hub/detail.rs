@@ -235,7 +235,7 @@ fn model_selector(s: &State, p: &Package, m: &Model, layer: &mut Vec<El>) -> El 
         })
         .collect();
     let update_available = s.hub.update_for(&p.key).is_some();
-    let install_target = (!m.readiness.weights_ready && !update_available).then_some(m);
+    let install_target = (m.recipe_installable() && !update_available).then_some(m);
     let select = selector(
         s,
         DetailMenu::Model,
@@ -258,6 +258,10 @@ fn model_selector(s: &State, p: &Package, m: &Model, layer: &mut Vec<El>) -> El 
             let key = p.key.clone(); let model = target.id.clone();
             primary_enabled("hub-model-install", s.t(tr::hub_install()), !s.hub.locked() && p.supported)
                 .h(34.0).on_press(move |s: &mut State| s.hub_install_selected_model(key.clone(), model.clone()))
+        }))
+        .children((!m.readiness.weights_ready && !m.automatic_download).then(|| {
+            let reason = if s.locale.as_str() == "ru" { "Релиз не содержит ссылок для загрузки" } else { "Release has no download sources" };
+            label(reason,11.0,500.0,MUTED).wrap().max_w(160.0)
         }))
 
 }

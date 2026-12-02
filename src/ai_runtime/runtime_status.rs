@@ -37,6 +37,7 @@ pub struct ServiceRuntimeStatus {
     pub pending_model: Option<String>,
     pub last_error: Option<String>,
     pub recovery: Option<RecoveryAttempts>,
+    pub asr_capabilities: Option<super::speech::AsrCapabilities>,
 }
 
 impl ServiceRuntimeStatus {
@@ -69,6 +70,7 @@ impl Default for ServiceRuntimeStatus {
             pending_model: None,
             last_error: None,
             recovery: None,
+            asr_capabilities: None,
         }
     }
 }

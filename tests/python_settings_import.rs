@@ -52,7 +52,8 @@ fn preview_overlays_only_confirmed_python_fields_and_lists_omissions() {
         "SCREEN_CAPTURE_QUALITY": "25"
     }));
     let preview = PythonSettingsMigration.preview(&input, &current).unwrap();
-    assert_eq!(preview.imported_keys.len(), 5);
+    assert_eq!(preview.imported_keys.len(), 6);
+    assert_eq!(preview.transfer.stored().settings.capture.jpeg_quality,25);
     assert!(
         preview
             .skipped_keys
@@ -83,12 +84,39 @@ fn preview_overlays_only_confirmed_python_fields_and_lists_omissions() {
 }
 
 #[test]
+fn imports_independent_screen_and_camera_encoding_but_not_legacy_device_index() {
+    let current=baseline();
+    let preview=PythonSettingsMigration.preview(&source(json!({"SCREEN_CAPTURE_INTERVAL":"1.25","CAMERA_CAPTURE_INTERVAL":5.5,"SCREEN_CAPTURE_QUALITY":"25","CAMERA_CAPTURE_QUALITY":70,"SCREEN_CAPTURE_WIDTH":1024,"SCREEN_CAPTURE_HEIGHT":768,"CAMERA_CAPTURE_WIDTH":640,"CAMERA_CAPTURE_HEIGHT":480,"CAMERA_DEVICE":1,"ENABLE_SCREEN_ANALYSIS":true})),&current).unwrap();
+    assert_eq!(preview.imported_keys.len(),8);
+    let capture=&preview.transfer.stored().settings.capture;
+    assert_eq!((capture.interval_ms,capture.jpeg_quality,capture.screen_size.width,capture.screen_size.height),(1250,25,1024,768));
+    assert_eq!((capture.camera.interval_ms,capture.camera.jpeg_quality,capture.camera.size.width,capture.camera.size.height),(5500,70,640,480));
+    assert!(capture.camera.device_id.is_none());
+    assert!(preview.skipped_keys.contains(&"CAMERA_DEVICE".to_owned()));
+    assert!(preview.skipped_keys.contains(&"ENABLE_SCREEN_ANALYSIS".to_owned()));
+    for input in [json!({"SCREEN_CAPTURE_INTERVAL":"NaN"}),json!({"CAMERA_CAPTURE_INTERVAL":0}),json!({"CAMERA_CAPTURE_WIDTH":4097}),json!({"SCREEN_CAPTURE_QUALITY":101})] {
+        assert!(PythonSettingsMigration.preview(&source(input),&current).is_err());
+    }
+}
+
+#[test]
 fn imports_pyqt_chat_presentation_values() {
     let current=baseline();
     let preview=PythonSettingsMigration.preview(&source(json!({"CHAT_MAX_BUBBLE_WIDTH":"0","SHOW_CHAT_TIMESTAMPS":false,"SHOW_SYSTEM_MESSAGES":false})),&current).unwrap();
     assert_eq!(preview.imported_keys.len(),3);
     assert_eq!(preview.transfer.stored().settings.interface.chat_presentation,neuromita::settings::ChatPresentationSettings{max_bubble_width:0,show_timestamps:false,show_system_messages:false});
     for input in [json!({"CHAT_MAX_BUBBLE_WIDTH":8193}),json!({"SHOW_CHAT_TIMESTAMPS":"invalid"})] {assert!(PythonSettingsMigration.preview(&source(input),&current).is_err());}
+}
+
+#[test]
+fn imports_explicit_minigame_permissions_without_replacing_other_settings() {
+    let current=baseline();
+    let preview=PythonSettingsMigration.preview(&source(json!({"ENABLE_GAMES":true,"ALLOW_GAMES_WHEN_CONNECTED":false,"ENABLE_GAME_CHESS":false,"ENABLE_GAME_SEABATTLE":true})),&current).unwrap();
+    assert_eq!(preview.imported_keys.len(),4);
+    let mut expected=current.settings.clone();
+    expected.minigames=neuromita::settings::MinigameSettings{enabled:true,allow_with_unity:false,chess:false,sea_battle:true};
+    assert_eq!(preview.transfer.stored().settings,expected);
+    assert!(PythonSettingsMigration.preview(&source(json!({"ENABLE_GAME_CHESS":"invalid"})),&current).is_err());
 }
 
 #[test]

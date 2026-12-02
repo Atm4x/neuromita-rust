@@ -50,6 +50,7 @@ pub(crate) mod memory_purge;
 #[cfg(test)]
 mod memory_purge_tests;
 pub mod message_actions;
+pub(crate) mod camera_observation;
 pub mod selection;
 pub mod storage;
 pub mod view;

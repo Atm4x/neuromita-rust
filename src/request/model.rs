@@ -409,6 +409,12 @@ pub enum SubmitError {
     Stopped,
     #[error("request queue is full")]
     QueueFull,
+    #[error("generation requests from the game are disabled")]
+    GameRequestsDisabled,
+    #[error("character already has an active request")]
+    CharacterBusy,
+    #[error("capture settings changed before request admission")]
+    StaleSettings,
     #[error("request queue is closed")]
     QueueClosed,
     #[error("character is unavailable")]

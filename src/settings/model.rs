@@ -46,12 +46,79 @@ pub struct VoiceSettings {
     pub voice: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaptureSize {
+    pub width: u16,
+    pub height: u16,
+}
+impl Default for CaptureSize {
+    fn default() -> Self { Self { width: 1280, height: 1280 } }
+}
+impl CaptureSize {
+    fn valid(self) -> bool {
+        [self.width, self.height].into_iter().all(|n| (2..=4096).contains(&n))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CameraCaptureSettings {
+    pub device_id: Option<String>,
+    pub interval_ms: u32,
+    pub jpeg_quality: u8,
+    pub size: CaptureSize,
+}
+impl Default for CameraCaptureSettings {
+    fn default() -> Self {
+        Self { device_id: None, interval_ms: 1000, jpeg_quality: 80, size: CaptureSize { width: 640, height: 480 } }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GameCameraSettings {
+    pub enabled: bool,
+    pub continuous: bool,
+    pub on_demand: bool,
+    pub frames_to_send: u8,
+}
+
+impl Default for GameCameraSettings {
+    fn default() -> Self {
+        Self { enabled: false, continuous: false, on_demand: true, frames_to_send: 4 }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CaptureSettings {
     pub enabled: bool,
+    #[serde(default)]
+    pub auto_attach_screen: bool,
     pub interval_ms: u32,
     pub jpeg_quality: u8,
+    #[serde(default)]
+    pub screen_size: CaptureSize,
+    #[serde(default)]
+    pub camera: CameraCaptureSettings,
+    #[serde(default)]
+    pub game_camera: GameCameraSettings,
+}
+impl CaptureSettings {
+    pub fn validate(&self) -> Result<(), SettingsError> {
+        if !(100..=60_000).contains(&self.interval_ms) || !(100..=60_000).contains(&self.camera.interval_ms)
+            || !(1..=100).contains(&self.jpeg_quality) || !(1..=100).contains(&self.camera.jpeg_quality)
+            || !self.screen_size.valid() || !self.camera.size.valid()
+            || self.camera.device_id.as_ref().is_some_and(|id| id.trim().is_empty() || id.len() > 4096 || id.chars().any(char::is_control))
+        {
+            return Err(SettingsError::Validation("invalid capture interval, JPEG quality, dimensions or camera device".into()));
+        }
+        if !(1..=4).contains(&self.game_camera.frames_to_send) {
+            return Err(SettingsError::Validation("invalid in-game camera transfer frame limit".into()));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -486,9 +553,43 @@ const fn legacy_guide_completed() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GameLinkSettings {
+    pub ignore_requests: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MinigameSettings {
+    pub enabled: bool,
+    pub allow_with_unity: bool,
+    pub chess: bool,
+    pub sea_battle: bool,
+}
+
+impl Default for MinigameSettings {
+    fn default() -> Self {
+        Self { enabled: true, allow_with_unity: true, chess: true, sea_battle: true }
+    }
+}
+
+impl MinigameSettings {
+    pub fn permits_start(self, game: crate::games::GameId, unity_connected: bool) -> bool {
+        self.enabled && (!unity_connected || self.allow_with_unity) && match game {
+            crate::games::GameId::Chess => self.chess,
+            crate::games::GameId::SeaBattle => self.sea_battle,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AppSettings {
+    #[serde(default)]
+    pub minigames: MinigameSettings,
+    #[serde(default)]
+    pub game_link: GameLinkSettings,
     pub mcp: super::McpSettings,
     pub presets: PresetSettings,
     #[serde(default)]
@@ -520,6 +621,8 @@ pub struct AppSettings {
 impl AppSettings {
     pub fn initial_profile() -> Self {
         Self {
+            game_link: GameLinkSettings::default(),
+            minigames: MinigameSettings::default(),
             presets: PresetSettings::default(),
             mcp: super::McpSettings::default(),
             onboarding: OnboardingSettings::default(),
@@ -532,8 +635,12 @@ impl AppSettings {
             },
             capture: CaptureSettings {
                 enabled: false,
+                auto_attach_screen: false,
                 interval_ms: 1000,
                 jpeg_quality: 80,
+                screen_size: CaptureSize::default(),
+                camera: CameraCaptureSettings::default(),
+                game_camera: GameCameraSettings::default(),
             },
             interface: InterfaceSettings {
                 language: Language::Russian,
@@ -596,11 +703,7 @@ impl AppSettings {
                 "voice identifier must not be empty".into(),
             ));
         }
-        if self.capture.interval_ms == 0 || !(1..=100).contains(&self.capture.jpeg_quality) {
-            return Err(SettingsError::Validation(
-                "invalid capture interval or JPEG quality".into(),
-            ));
-        }
+        self.capture.validate()?;
         self.interface.chat_presentation.validate()?;
         if !(6..=96).contains(&self.interface.font_size) {
             return Err(SettingsError::Validation(
@@ -649,6 +752,8 @@ section!(InterfaceSettings, interface);
 section!(RemindersSettings, reminders);
 section!(ToolSettings, tools);
 section!(super::McpSettings, mcp);
+section!(GameLinkSettings, game_link);
+section!(MinigameSettings, minigames);
 
 #[derive(Debug, Clone)]
 pub struct SectionSnapshot<T> {
@@ -659,6 +764,32 @@ pub struct SectionSnapshot<T> {
 #[cfg(test)]
 mod structured_display_tests {
     use super::*;
+
+    #[test]
+    fn capture_profiles_are_validated_and_old_settings_get_source_defaults() {
+        let initial=AppSettings::initial_profile();
+        let mut serialized=serde_json::to_value(&initial).unwrap();
+        let capture=serialized["capture"].as_object_mut().unwrap();
+        capture.remove("screen_size"); capture.remove("camera"); capture.remove("game_camera");
+        let mut restored:AppSettings=serde_json::from_value(serialized).unwrap();
+        assert_eq!(restored.capture,initial.capture);
+        restored.capture.camera.device_id=Some("@device_pnp_second".into());
+        restored.capture.camera.interval_ms=5500;
+        restored.capture.camera.size=CaptureSize{width:320,height:240};
+        restored.capture.game_camera.enabled=true;
+        restored.capture.game_camera.continuous=true;
+        restored.capture.game_camera.frames_to_send=2;
+        restored.capture.validate().unwrap();
+        for invalid in [0,5] {
+            let mut value=restored.capture.clone();value.game_camera.frames_to_send=invalid;assert!(value.validate().is_err());
+        }
+        assert_eq!(serde_json::from_value::<AppSettings>(serde_json::to_value(&restored).unwrap()).unwrap(),restored);
+        for invalid in [0,1,4097] {
+            let mut value=restored.capture.clone();value.camera.size.width=invalid;assert!(value.validate().is_err());
+        }
+        let mut value=restored.capture.clone();value.camera.device_id=Some("bad\nvalue".into());assert!(value.validate().is_err());
+        let mut value=restored.capture.clone();value.interval_ms=60_001;assert!(value.validate().is_err());
+    }
 
     #[test]
     fn historical_onboarding_without_guide_level_defaults_to_basic() {

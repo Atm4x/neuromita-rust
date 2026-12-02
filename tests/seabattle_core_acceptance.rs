@@ -5,7 +5,8 @@ use neuromita::{
     app::{ApplicationConfig, ApplicationLifecycle, RuntimeLimits},
     character::CharacterId,
     games::{
-        GameApi, GamePolicy, UserGameCommand,
+        GameApi, GameError, GamePolicy, UserGameCommand,
+        chess::{ChessDifficulty, ChessUserCommand},
         seabattle::{Coordinate, Orientation},
     },
     generation::{
@@ -13,6 +14,7 @@ use neuromita::{
         ProviderKind, ProviderTemplate, ResponseGenerator, StructuredResponse,
         gemini::{GeminiTemplate, GenerationSettings},
     },
+    settings::{MinigameSettings, SettingsApi},
     request::{
         ReplyRequest, RequestHandle, RequestOutcome, RequestSource, RequestState, UserInput,
     },
@@ -70,6 +72,7 @@ async fn start(policy: GamePolicy) -> (ApplicationLifecycle, mpsc::UnboundedRece
         "127.0.0.1:0".parse().unwrap(),
     );
     config.games = policy;
+    config.game_link = Some(neuromita::game_link::GameLinkConfig::new("127.0.0.1:0".parse().unwrap()));
     (ApplicationLifecycle::start(config).await.unwrap(), receive)
 }
 
@@ -220,5 +223,67 @@ async fn owner_transactions_reject_partial_stale_and_cancelled_model_moves() {
     call.reply.send(start_response).unwrap();
     finish(&disabled).await;
     assert!(GameApi::view(character).await.unwrap().view.is_none());
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn live_minigame_permissions_gate_owner_and_model_starts_without_closing_matches() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (app, mut calls) = start(GamePolicy { enabled: true, auto_reactions: false }).await;
+    let character = CharacterId::Crazy;
+    let chess = || UserGameCommand::Chess(ChessUserCommand::Start {
+        player_white: true, difficulty: ChessDifficulty::Medium, auto_engine: false, auto_reactions: false,
+    });
+    SettingsApi::edit::<MinigameSettings>(|v| v.chess = false).unwrap();
+    assert_eq!(GameApi::command(character, chess()).await.unwrap_err(), GameError::Disabled);
+    let opened = GameApi::start(character, false).await.unwrap().receipt.key.unwrap();
+    SettingsApi::edit::<MinigameSettings>(|v| v.enabled = false).unwrap();
+    assert_eq!(GameApi::view(character).await.unwrap().key, Some(opened));
+    assert_eq!(GameApi::start(character, false).await.unwrap_err(), GameError::Disabled);
+    assert!(GameApi::place_ship(character, Coordinate::parse("A1").unwrap(),4,Orientation::Horizontal).await.unwrap().receipt.view.unwrap().own_board[0].starts_with("SSSS"));
+    GameApi::close(character).await.unwrap();
+    SettingsApi::edit::<MinigameSettings>(|v| { v.enabled=true; v.chess=true; }).unwrap();
+    GameApi::command(character, chess()).await.unwrap();
+    SettingsApi::edit::<MinigameSettings>(|v| v.chess=false).unwrap();
+    let current=GameApi::view(character).await.unwrap().key;
+    assert!(current.is_some());
+    assert_eq!(GameApi::command(character, chess()).await.unwrap_err(), GameError::Disabled);
+    assert_eq!(GameApi::view(character).await.unwrap().key,current);
+    GameApi::command(character, UserGameCommand::Chess(ChessUserCommand::Close)).await.unwrap();
+
+    let pending = request();
+    let call=next(&mut calls).await;
+    SettingsApi::edit::<MinigameSettings>(|v| v.sea_battle=false).unwrap();
+    let mut proposed=response(&[]);
+    proposed.segments[0].start_game=Some("seabattle".into());
+    call.reply.send(proposed.clone()).unwrap();
+    assert!(matches!(finish(&pending).await.state,RequestState::Finished(RequestOutcome::InternalError(_))));
+    assert!(GameApi::view(character).await.unwrap().key.is_none());
+    assert_eq!(GameApi::start(character,false).await.unwrap_err(),GameError::Disabled);
+    SettingsApi::edit::<MinigameSettings>(|v| {v.sea_battle=true;v.chess=true;v.allow_with_unity=false;}).unwrap();
+    let accepted=request();next(&mut calls).await.reply.send(proposed.clone()).unwrap();
+    assert!(matches!(finish(&accepted).await.state,RequestState::Finished(RequestOutcome::Success(_))));
+    assert!(GameApi::view(character).await.unwrap().view.is_some());
+    GameApi::close(character).await.unwrap();
+
+    let link=app.game_link().unwrap();
+    let mut client=BufReader::new(tokio::net::TcpStream::connect(link.address()).await.unwrap());
+    client.get_mut().write_all(format!("{}\n",serde_json::json!({"command":"hello","command_id":uuid::Uuid::new_v4()})).as_bytes()).await.unwrap();
+    let mut line=String::new();
+    timeout(Duration::from_secs(5),client.read_line(&mut line)).await.unwrap().unwrap();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap()["type"],"hello_ack");
+    assert_eq!(link.connected_sessions(),1);
+    assert_eq!(GameApi::start(character,false).await.unwrap_err(),GameError::UnityConnected);
+    assert_eq!(GameApi::command(character,chess()).await.unwrap_err(),GameError::UnityConnected);
+    let blocked=request();next(&mut calls).await.reply.send(proposed).unwrap();
+    assert!(matches!(finish(&blocked).await.state,RequestState::Finished(RequestOutcome::InternalError(_))));
+    assert!(GameApi::view(character).await.unwrap().key.is_none());
+    SettingsApi::edit::<MinigameSettings>(|v|v.allow_with_unity=true).unwrap();
+    GameApi::start(character,false).await.unwrap();
+    SettingsApi::edit::<MinigameSettings>(|v|v.allow_with_unity=false).unwrap();
+    GameApi::close(character).await.unwrap();
+    drop(client);
+    timeout(Duration::from_secs(5),async {while link.connected_sessions()!=0 {tokio::time::sleep(Duration::from_millis(10)).await;}}).await.unwrap();
+    GameApi::start(character,false).await.unwrap();
     app.shutdown().await.unwrap();
 }

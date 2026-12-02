@@ -8,24 +8,33 @@ use crate::desktop_common::runtime::SeaBattleView;
 use std::collections::BTreeMap;
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq,Ord,PartialOrd)]
-pub(super) enum Number { ChatFont, BubbleWidth, Interval, Quality, ToolDepth, Dedup, Results, Content, Window }
+pub(super) enum Number { ChatFont, BubbleWidth, Interval, Quality, ScreenWidth, ScreenHeight, CameraInterval, CameraQuality, CameraWidth, CameraHeight, GameCameraFrames, ToolDepth, Dedup, Results, Content, Window }
 impl Number {
-    const ALL:[Self;9]=[Self::ChatFont,Self::BubbleWidth,Self::Interval,Self::Quality,Self::ToolDepth,Self::Dedup,Self::Results,Self::Content,Self::Window];
-    pub fn key(self)->&'static str { match self {Self::ChatFont=>"chat-font",Self::BubbleWidth=>"chat-bubble-width",Self::Interval=>"capture-interval",Self::Quality=>"capture-quality",Self::ToolDepth=>"tool-depth",Self::Dedup=>"dedup-threshold",Self::Results=>"rag-results",Self::Content=>"rag-chars",Self::Window=>"rag-window"} }
-    fn bounds(self)->(u32,u32,u32) {match self {Self::ChatFont=>(6,96,1),Self::BubbleWidth=>(0,8192,50),Self::Interval=>(100,5000,100),Self::Quality=>(1,100,1),Self::ToolDepth=>(1,5,1),Self::Dedup=>(500,1000,10),Self::Results=>(1,8,1),Self::Content=>(64,1200,16),Self::Window=>(1,64,1)}}
-    fn value(self,v:&AppSettings)->u32 {match self {Self::ChatFont=>v.interface.font_size.into(),Self::BubbleWidth=>v.interface.chat_presentation.max_bubble_width.into(),Self::Interval=>v.capture.interval_ms,Self::Quality=>v.capture.jpeg_quality.into(),Self::ToolDepth=>v.tools.max_depth.into(),Self::Dedup=>v.memory.threshold_per_mille.into(),Self::Results=>v.history_generation.max_results.into(),Self::Content=>v.history_generation.max_content_chars.into(),Self::Window=>v.history_generation.active_messages.into()}}
-    fn display(self,n:u32)->String {if self==Self::Dedup {format!("{}.{:03}",n/1000,n%1000)}else{n.to_string()}}
+    const ALL:[Self;16]=[Self::ChatFont,Self::BubbleWidth,Self::Interval,Self::Quality,Self::ScreenWidth,Self::ScreenHeight,Self::CameraInterval,Self::CameraQuality,Self::CameraWidth,Self::CameraHeight,Self::GameCameraFrames,Self::ToolDepth,Self::Dedup,Self::Results,Self::Content,Self::Window];
+    pub fn key(self)->&'static str { match self {Self::ChatFont=>"chat-font",Self::BubbleWidth=>"chat-bubble-width",Self::Interval=>"capture-interval",Self::Quality=>"capture-quality",Self::ScreenWidth=>"capture-screen-width",Self::ScreenHeight=>"capture-screen-height",Self::CameraInterval=>"capture-camera-interval",Self::CameraQuality=>"capture-camera-quality",Self::CameraWidth=>"capture-camera-width",Self::CameraHeight=>"capture-camera-height",Self::GameCameraFrames=>"capture-game-camera-frames",Self::ToolDepth=>"tool-depth",Self::Dedup=>"dedup-threshold",Self::Results=>"rag-results",Self::Content=>"rag-chars",Self::Window=>"rag-window"} }
+    fn bounds(self)->(u32,u32,u32) {match self {Self::ChatFont=>(6,96,1),Self::BubbleWidth=>(0,8192,50),Self::Interval|Self::CameraInterval=>(100,60_000,100),Self::Quality|Self::CameraQuality=>(1,100,1),Self::ScreenWidth|Self::ScreenHeight|Self::CameraWidth|Self::CameraHeight=>(2,4096,16),Self::GameCameraFrames=>(1,4,1),Self::ToolDepth=>(1,5,1),Self::Dedup=>(500,1000,10),Self::Results=>(1,8,1),Self::Content=>(64,1200,16),Self::Window=>(1,64,1)}}
+    fn value(self,v:&AppSettings)->u32 {match self {Self::ChatFont=>v.interface.font_size.into(),Self::BubbleWidth=>v.interface.chat_presentation.max_bubble_width.into(),Self::Interval=>v.capture.interval_ms,Self::Quality=>v.capture.jpeg_quality.into(),Self::ScreenWidth=>v.capture.screen_size.width.into(),Self::ScreenHeight=>v.capture.screen_size.height.into(),Self::CameraInterval=>v.capture.camera.interval_ms,Self::CameraQuality=>v.capture.camera.jpeg_quality.into(),Self::CameraWidth=>v.capture.camera.size.width.into(),Self::CameraHeight=>v.capture.camera.size.height.into(),Self::GameCameraFrames=>v.capture.game_camera.frames_to_send.into(),Self::ToolDepth=>v.tools.max_depth.into(),Self::Dedup=>v.memory.threshold_per_mille.into(),Self::Results=>v.history_generation.max_results.into(),Self::Content=>v.history_generation.max_content_chars.into(),Self::Window=>v.history_generation.active_messages.into()}}
+    fn display(self,n:u32)->String {if matches!(self,Self::Dedup|Self::Interval|Self::CameraInterval) {format!("{}.{:03}",n/1000,n%1000)}else{n.to_string()}}
     fn parse(self,text:&str)->Option<u32> {
         let t=text.trim();
-        if self!=Self::Dedup {return t.parse().ok();}
+        if !matches!(self,Self::Dedup|Self::Interval|Self::CameraInterval) {return t.parse().ok();}
         let (whole,frac)=t.split_once('.').unwrap_or((t,""));
-        if !matches!(whole,"0"|"1")||frac.len()>3||!frac.bytes().all(|b|b.is_ascii_digit()) {return None;}
-        Some(whole.parse::<u32>().ok()?*1000+if frac.is_empty(){0}else{frac.parse::<u32>().ok()?*10u32.pow(3-frac.len() as u32)})
+        if whole.is_empty()||!whole.bytes().all(|b|b.is_ascii_digit())||frac.len()>3||!frac.bytes().all(|b|b.is_ascii_digit()) {return None;}
+        whole.parse::<u32>().ok()?.checked_mul(1000)?.checked_add(if frac.is_empty(){0}else{frac.parse::<u32>().ok()?*10u32.pow(3-frac.len() as u32)})
     }
     fn edit(self,v:&AppSettings,n:u32)->Section {match self {
         Self::ChatFont=>Section::InterfaceFontSize(n as u16),
         Self::BubbleWidth=>{let mut p=v.interface.chat_presentation;p.max_bubble_width=n as u16;Section::ChatPresentation(p)},
-        Self::Interval|Self::Quality=>{let mut p=v.capture.clone();if self==Self::Interval{p.interval_ms=n;}else{p.jpeg_quality=n as u8;}Section::Capture(p)},
+        Self::Interval|Self::Quality|Self::ScreenWidth|Self::ScreenHeight|Self::CameraInterval|Self::CameraQuality|Self::CameraWidth|Self::CameraHeight|Self::GameCameraFrames=>{
+            let mut p=v.capture.clone();match self {
+                Self::Interval=>p.interval_ms=n,Self::Quality=>p.jpeg_quality=n as u8,
+                Self::ScreenWidth=>p.screen_size.width=n as u16,Self::ScreenHeight=>p.screen_size.height=n as u16,
+                Self::CameraInterval=>p.camera.interval_ms=n,Self::CameraQuality=>p.camera.jpeg_quality=n as u8,
+                Self::CameraWidth=>p.camera.size.width=n as u16,Self::CameraHeight=>p.camera.size.height=n as u16,
+                Self::GameCameraFrames=>p.game_camera.frames_to_send=n as u8,
+                _=>unreachable!(),
+            }Section::Capture(p)
+        },
         Self::ToolDepth=>{let mut p=v.tools.clone();p.max_depth=n as u8;Section::Tools(p)},
         Self::Dedup=>{let mut p=v.memory;p.threshold_per_mille=n as u16;Section::Memory(p)},
         _=>{let mut p=v.history_generation;match self {Self::Results=>p.max_results=n as u8,Self::Content=>p.max_content_chars=n as u16,Self::Window=>p.active_messages=n as u8,_=>unreachable!()}Section::History(p)}
@@ -149,6 +158,9 @@ impl DatasetBrowser {
 #[derive(Default)]
 pub(super) struct StandardUi {
     pub numbers:BTreeMap<Number,TextEdit>, last:BTreeMap<Number,u32>,
+    pub camera_combo:rune_kit::ComboboxState,
+    pub asset_ticket:Option<uuid::Uuid>,
+    pub asset_inventory:Option<Result<neuromita::presentation::AssetInventorySummary,String>>,
     pub last_history_mode: Option<HistoryGenerationMode>,
     pub web:WebDraft,
     pub mcp:McpDraft, pub mcp_status:Option<neuromita::mcp::McpStatus>,
@@ -175,6 +187,7 @@ impl StandardUi {
     pub fn interrupted(&mut self,error:&str){
         self.last_history_mode=None;
         self.mcp_status=None;
+        self.asset_ticket=None;self.asset_inventory=None;self.camera_combo.close();
         if self.chess.pending {self.chess.error=Some(error.into());} self.chess.pending=false;
         self.sea_battle = SeaBattleUi::default();
         if self.checking_update {self.update=Some(Err(error.into()));}self.checking_update=false;
@@ -193,6 +206,15 @@ impl State {
         let n=if step==0{f.parse(&edit.text).filter(|n|(min..=max).contains(n))}else{Some((i64::from(old)+i64::from(step)*i64::from(inc)).clamp(i64::from(min),i64::from(max)) as u32)};
         let Some(n)=n else{edit.replace_text(f.display(old));self.error=Some(format!("{}: {}–{}",f.key(),f.display(min),f.display(max)));return;};
         edit.replace_text(f.display(n));let action=f.edit(v,n);self.save_standard(action);
+    }
+    pub fn inspect_assets(&mut self){
+        if !self.engine_live()||self.standard_ui.asset_ticket.is_some(){return;}
+        let ticket=uuid::Uuid::new_v4();
+        if self.dispatch(Command::InspectAssets(ticket)){self.standard_ui.asset_ticket=Some(ticket);self.standard_ui.asset_inventory=None;}
+    }
+    pub fn asset_inventory_result(&mut self,ticket:uuid::Uuid,result:Result<neuromita::presentation::AssetInventorySummary,String>)->bool {
+        if self.standard_ui.asset_ticket!=Some(ticket){return false;}
+        self.standard_ui.asset_ticket=None;self.standard_ui.asset_inventory=Some(result);true
     }
     pub fn save_mcp_draft(&mut self){if !self.standard_editable()||self.standard_ui.mcp.conflict||!self.standard_ui.mcp.dirty(){return;}self.save_standard(Section::Mcp(self.standard_ui.mcp.value()));}
     pub fn save_web_draft(&mut self){
@@ -278,6 +300,9 @@ mod tests {
         let v=AppSettings::initial_profile();let mut ui=StandardUi::default();ui.observe(&v);
         assert_eq!(Number::Dedup.parse("0.850"),Some(850));
         assert_eq!(Number::Dedup.parse("0.8501"),None);
+        assert_eq!(Number::Interval.parse("5.125"),Some(5125));
+        assert_eq!(Number::CameraInterval.parse("60"),Some(60_000));
+        assert_eq!(Number::CameraInterval.parse("4294967295.000"),None);
         ui.numbers.get_mut(&Number::Quality).unwrap().replace_text("invalid");ui.reload_numbers(&v);
         assert_eq!(ui.numbers[&Number::Quality].text,Number::Quality.display(Number::Quality.value(&v)));
         ui.mcp.enabled=!ui.mcp.enabled;

@@ -299,6 +299,16 @@ trait TtsWorker: Send + Sync {
 }
 
 trait AsrWorker: Send + Sync {
+    fn capabilities<'a>(&'a self, _model: &'a SpeechModelReference) -> SpeechFuture<'a, super::speech::AsrCapabilities> {
+        Box::pin(async { Ok(Default::default()) })
+    }
+
+    fn stream<'a>(&'a self, _model: &'a SpeechModelReference, _permit: &'a ServiceInferencePermit<'_>,
+        _input: tokio::sync::mpsc::Receiver<super::speech::AsrStreamInput>, _partial: &'a tokio::sync::watch::Sender<String>, _stop: &'a tokio_util::sync::CancellationToken,
+    ) -> SpeechFuture<'a, Transcript> {
+        Box::pin(async { Err(SpeechSessionError::Asr("Worker does not support streaming".into())) })
+    }
+
     fn transcribe<'a>(
         &'a self,
         model: &'a SpeechModelReference,
@@ -358,6 +368,16 @@ impl TtsWorker for RustTtsWorker {
 }
 
 impl AsrWorker for RustAsrWorker {
+    fn capabilities<'a>(&'a self, model: &'a SpeechModelReference) -> SpeechFuture<'a, super::speech::AsrCapabilities> {
+        Box::pin(async move { self.0.asr_capabilities(model).await.map_err(SpeechSessionError::Asr) })
+    }
+
+    fn stream<'a>(&'a self, model: &'a SpeechModelReference, permit: &'a ServiceInferencePermit<'_>,
+        input: tokio::sync::mpsc::Receiver<super::speech::AsrStreamInput>, partial: &'a tokio::sync::watch::Sender<String>, stop: &'a tokio_util::sync::CancellationToken,
+    ) -> SpeechFuture<'a, Transcript> {
+        Box::pin(async move { self.0.transcribe_speech_stream(permit, model, input, partial, stop).await.map_err(SpeechSessionError::Asr) })
+    }
+
     fn transcribe<'a>(
         &'a self,
         model: &'a SpeechModelReference,
@@ -493,6 +513,39 @@ impl RoutedSpeechTranscriber {
 }
 
 impl SpeechTranscriber for RoutedSpeechTranscriber {
+    fn streaming_capability(&self) -> SpeechFuture<'_, Option<super::speech::AsrStreamingCapability>> {
+        Box::pin(async move {
+            let saved = self.settings.snapshot_all().map_err(|e| SpeechSessionError::Asr(e.to_string()))?;
+            if saved.values.speech.asr.recognition_mode == crate::settings::AsrRecognitionMode::Batch { return Ok(None); }
+            let model = saved.values.speech.model_for(super::AiService::Asr).ok_or_else(|| SpeechSessionError::Asr("No exact ASR model selected".into()))?;
+            let worker = self.worker.as_ref().ok_or_else(|| SpeechSessionError::Asr("ASR worker unavailable".into()))?;
+            let binding = self.registry.connect(ServiceModel { service: super::AiService::Asr, model: model.clone().into() }, Arc::clone(worker)).map_err(|e| SpeechSessionError::Asr(e.to_string()))?;
+            let call = binding.begin().await.map_err(|e| SpeechSessionError::Asr(e.to_string()))?;
+            let caps = call.dispatch(call.backend().capabilities(&model)).await.map_err(|e| SpeechSessionError::Asr(e.to_string()))??;
+            caps.streaming.map(Some).ok_or_else(|| SpeechSessionError::Asr("Selected ASR model does not advertise streaming; choose batch recognition".into()))
+        })
+    }
+
+    fn transcribe_stream<'a>(&'a self, input: tokio::sync::mpsc::Receiver<super::speech::AsrStreamInput>, partial: &'a tokio::sync::watch::Sender<String>, stop: &'a tokio_util::sync::CancellationToken) -> SpeechFuture<'a, Transcript> {
+        Box::pin(async move {
+            let saved = self.settings.snapshot_all().map_err(|e| SpeechSessionError::Asr(e.to_string()))?;
+            let speech = &saved.values.speech;
+            if speech.asr.recognition_mode != crate::settings::AsrRecognitionMode::Streaming || stop.is_cancelled() {
+                return Err(SpeechSessionError::Asr("Streaming selection changed or capture cancelled".into()));
+            }
+            let model = speech.model_for(super::AiService::Asr).ok_or_else(|| SpeechSessionError::Asr("No exact ASR model selected".into()))?;
+            let worker = self.worker.as_ref().ok_or_else(|| SpeechSessionError::Asr("ASR worker unavailable".into()))?;
+            let binding = self.registry.connect(ServiceModel { service: super::AiService::Asr, model: model.clone().into() }, Arc::clone(worker)).map_err(|e| SpeechSessionError::Asr(e.to_string()))?;
+            let call = binding.begin().await.map_err(|e| SpeechSessionError::Asr(e.to_string()))?;
+            let result = call.dispatch(call.backend().stream(&model, call.permit(), input, partial, stop)).await.map_err(|e| SpeechSessionError::Asr(e.to_string()))??;
+            let current = self.settings.snapshot_all().map_err(|e| SpeechSessionError::Asr(e.to_string()))?;
+            if current.values.speech.model_for(super::AiService::Asr) != Some(model) || current.values.speech.asr != speech.asr || current.values.speech.asr_model_options != speech.asr_model_options {
+                return Err(SpeechSessionError::Asr("ASR selection changed during streaming".into()));
+            }
+            Ok(result)
+        })
+    }
+
     fn transcribe<'a>(&'a self, wav: &'a [u8]) -> SpeechFuture<'a, Transcript> {
         Box::pin(async move {
             let saved = self

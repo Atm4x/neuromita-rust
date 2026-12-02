@@ -214,7 +214,56 @@ impl SpeechChatPresenter {
     }
 
     pub async fn commit_capture(&self, expected: ChatSelection, preview: &super::CapturePreview, text: String) -> Result<crate::identity::EventId, String> {
-        self.commit_attachment(expected, &text, |roster| self.conversation.commit_capture_for(roster, preview, text.clone())).await
+        self.send_capture(expected, preview, text, false).await
+    }
+
+    pub async fn commit_auto_capture(&self, expected: ChatSelection, preview: &super::CapturePreview, text: String) -> Result<crate::identity::EventId, String> {
+        self.send_capture(expected, preview, text, true).await
+    }
+
+    pub async fn check_periodic_capture(&self, expected: ChatSelection) -> Result<(), String> {
+        self.selection.run_fenced(expected, || {
+            if self.selection.scope().roster.is_group() {
+                return Err("Periodic analysis is available only in single-character chat".into());
+            }
+            Ok(())
+        }).await
+    }
+
+    pub async fn send_periodic_capture(&self, expected: ChatSelection, scope: &super::CaptureBufferScope, frames: Vec<crate::video_capture::CapturedJpeg>) -> Result<Option<RequestHandle>, String> {
+        self.selection.run_fenced(expected, || {
+            if self.selection.scope().roster.is_group() || scope.character() != expected.character {
+                return Err("Periodic analysis selection changed".into());
+            }
+            let handle = self.conversation.reply_periodic_capture(scope, frames)?;
+            if let Some(handle) = &handle { self.enqueue_playback(expected, handle); }
+            Ok(handle)
+        }).await
+    }
+
+    async fn send_capture(&self, expected: ChatSelection, preview: &super::CapturePreview, text: String, automatic: bool) -> Result<crate::identity::EventId, String> {
+        self.selection.run_fenced(expected, || {
+            let scope = self.selection.scope();
+            if preview.character() != expected.character {
+                return Err("Capture belongs to another selected character".into());
+            }
+            if automatic {
+                let settings = self.settings.snapshot().map_err(|error| error.to_string())?;
+                if !settings.values.capture.auto_attach_screen || settings.revision != preview.settings_revision {
+                    return Err("Capture settings changed before send; review and send again".into());
+                }
+            }
+            let event = if scope.roster.is_group() {
+                self.start_group(scope, || self.conversation.commit_capture_for(scope.roster, preview, text.clone()))?
+            } else {
+                let (event, handle) = self.conversation.reply_capture(preview, text.clone())?;
+                self.play_admitted_reply(scope.selection, &handle);
+                event
+            };
+            let mut state = self.state.lock().expect("speech draft mutex poisoned");
+            self.clear_sent_draft(&mut state, scope, &text);
+            Ok(event)
+        }).await
     }
 
     async fn commit_attachment(&self, expected: ChatSelection, text: &str,
@@ -237,8 +286,13 @@ impl SpeechChatPresenter {
     /// A snapshot refresh, game reply or direct microphone session never enqueues one.
     pub fn play_admitted_reply(&self, expected: ChatSelection, handle: &RequestHandle) {
         let snapshot = handle.snapshot();
-        if snapshot.metadata.source != RequestSource::Presenter
-            || snapshot.metadata.character_id != expected.character
+        if snapshot.metadata.source != RequestSource::Presenter { return; }
+        self.enqueue_playback(expected, handle);
+    }
+
+    fn enqueue_playback(&self, expected: ChatSelection, handle: &RequestHandle) {
+        let snapshot = handle.snapshot();
+        if snapshot.metadata.character_id != expected.character
             || self.selection.snapshot() != expected
         {
             return;

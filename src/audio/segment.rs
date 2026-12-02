@@ -167,6 +167,16 @@ impl<G: VoiceGate> SpeechSegmenter<G> {
         None
     }
 
+    pub(super) fn is_pressed(&self) -> bool { self.pressed }
+
+    pub(super) fn pending_samples(&self) -> &[i16] {
+        &self.active
+    }
+
+    pub(super) fn streaming_bounds(&self) -> (usize, usize) {
+        (self.config.min_segment_frames * FRAME_SAMPLES, self.config.max_segment_frames * FRAME_SAMPLES)
+    }
+
     pub fn set_pressed(&mut self, pressed: bool) -> Option<SpeechSegment> {
         if self.config.mode != SpeechMode::PushToTalk || pressed == self.pressed {
             return None;

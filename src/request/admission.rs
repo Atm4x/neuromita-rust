@@ -31,6 +31,12 @@ enum Regeneration {
     SameBranch(RegenerateSource, TimelineFence),
 }
 
+enum Submission {
+    Existing,
+    Regenerate(Regeneration),
+    NewReply { message: ConversationMessage, fence: TimelineFence, idle_revision: Option<u64> },
+}
+
 pub(crate) trait RegenerateCancellation: Send + Sync {
     fn abandon_regenerate(
         &self,
@@ -79,6 +85,13 @@ pub(crate) trait RequestIngress: RegenerateCancellation {
         character: CharacterId,
         intent: TurnIntent,
         fence: Option<TimelineFence>,
+    ) -> Result<TimelineAdmission, SubmitError>;
+
+    fn publish_and_admit_reply(
+        &self,
+        character: CharacterId,
+        message: ConversationMessage,
+        fence: TimelineFence,
     ) -> Result<TimelineAdmission, SubmitError>;
 
     fn admit_regenerate(
@@ -191,7 +204,22 @@ impl ChatApiState {
         &self,
         request: impl GenerationCommand + 'static,
     ) -> Result<RequestHandle, SubmitError> {
-        self.send_with_regeneration(request, None)
+        self.submit(request, Submission::Existing)
+    }
+
+    /// Reserve the request and its configuration before committing a new attachment event.
+    pub(crate) fn reply_with_message(
+        &self, character: CharacterId, message: ConversationMessage, fence: TimelineFence,
+    ) -> Result<RequestHandle, SubmitError> {
+        let request = super::ReplyRequest::new(character, message.id, super::RequestSource::Presenter);
+        self.submit(request, Submission::NewReply { message, fence, idle_revision: None })
+    }
+
+    pub(crate) fn reply_periodic_capture(
+        &self, character: CharacterId, message: ConversationMessage, fence: TimelineFence, revision: u64,
+    ) -> Result<RequestHandle, SubmitError> {
+        let request = super::ReplyRequest::new(character, message.id, super::RequestSource::Scheduler);
+        self.submit(request, Submission::NewReply { message, fence, idle_revision: Some(revision) })
     }
 
     /// Internal-only submission: no UI/public API until restart-safe durable
@@ -208,10 +236,7 @@ impl ChatApiState {
             source.original_input,
             super::RequestSource::Presenter,
         );
-        self.send_with_regeneration(
-            request,
-            Some(Regeneration::LegacyFork(source, fence, child)),
-        )
+        self.submit(request, Submission::Regenerate(Regeneration::LegacyFork(source, fence, child)))
     }
 
     /// Backend-only same-branch admission. No public/UI entry point yet.
@@ -226,13 +251,13 @@ impl ChatApiState {
             source.original_input,
             super::RequestSource::Presenter,
         );
-        self.send_with_regeneration(request, Some(Regeneration::SameBranch(source, fence)))
+        self.submit(request, Submission::Regenerate(Regeneration::SameBranch(source, fence)))
     }
 
-    fn send_with_regeneration(
+    fn submit(
         &self,
         request: impl GenerationCommand + 'static,
-        regeneration: Option<Regeneration>,
+        submission: Submission,
     ) -> Result<RequestHandle, SubmitError> {
         if !*self.accepting.lock().expect("admission mutex poisoned") {
             return Err(SubmitError::Stopped);
@@ -249,6 +274,10 @@ impl ChatApiState {
             .settings
             .snapshot_all()
             .map_err(|_| SubmitError::Stopped)?;
+        let from_game = matches!(request.source(), super::RequestSource::Game(_));
+        if from_game && settings.values.game_link.ignore_requests {
+            return Err(SubmitError::GameRequestsDisabled);
+        }
         let preset_id = settings
             .values
             .selected_preset(request.character_id(), request.intent());
@@ -289,6 +318,11 @@ impl ChatApiState {
         if !*accepting {
             return Err(SubmitError::Stopped);
         }
+        if from_game
+            && self.settings.snapshot_all().map_err(|_| SubmitError::Stopped)?.values.game_link.ignore_requests
+        {
+            return Err(SubmitError::GameRequestsDisabled);
+        }
         let id = RequestId::new();
         let configuration = RegenerateConfigurationReference {
             settings_revision: settings.revision,
@@ -296,49 +330,63 @@ impl ChatApiState {
             provider_model: preset.template().model().to_owned(),
             prompt_set: prompt.as_ref().map(|snapshot| snapshot.name().to_owned()),
         };
-        let admission = if let Some(regeneration) = regeneration {
-            let source = match regeneration {
-                Regeneration::LegacyFork(source, _, _) | Regeneration::SameBranch(source, _) => {
-                    source
+        let mut protocol = None;
+        let admission = match submission {
+            Submission::Regenerate(regeneration) => {
+                protocol = Some(match regeneration {
+                    Regeneration::LegacyFork(..) => RegenerateProtocol::LegacyFork,
+                    Regeneration::SameBranch(..) => RegenerateProtocol::SameBranch,
+                });
+                let source = match regeneration {
+                    Regeneration::LegacyFork(source, _, _) | Regeneration::SameBranch(source, _) => {
+                        source
+                    }
+                };
+                if request.character_id() != source.character
+                    || request.intent() != TurnIntent::Reply(source.original_input)
+                {
+                    return Err(SubmitError::InvalidTargetEvent);
                 }
-            };
-            if request.character_id() != source.character
-                || request.intent() != TurnIntent::Reply(source.original_input)
-            {
-                return Err(SubmitError::InvalidTargetEvent);
-            }
-            match regeneration {
-                Regeneration::SameBranch(source, fence) => self
-                    .ingress
-                    .admit_same_branch_regenerate(source, fence, id, configuration)?,
-                Regeneration::LegacyFork(source, fence, child) => {
-                    let receipt = RegenerateAdmissionReceipt {
-                        request: id,
-                        accepted_request: source.accepted_request,
-                        accepted_message: source.accepted_message,
-                        original_input: source.original_input,
-                        character: source.character,
-                        parent_branch: fence.selection.branch_id,
-                        parent_head: fence.at.through,
-                        parent_generation: fence.selection.generation,
-                        child_branch: child,
-                        configuration,
-                    };
-                    self.ingress
-                        .admit_regenerate(source, fence, child, &receipt)?
+                match regeneration {
+                    Regeneration::SameBranch(source, fence) => self
+                        .ingress
+                        .admit_same_branch_regenerate(source, fence, id, configuration)?,
+                    Regeneration::LegacyFork(source, fence, child) => {
+                        let receipt = RegenerateAdmissionReceipt {
+                            request: id,
+                            accepted_request: source.accepted_request,
+                            accepted_message: source.accepted_message,
+                            original_input: source.original_input,
+                            character: source.character,
+                            parent_branch: fence.selection.branch_id,
+                            parent_head: fence.at.through,
+                            parent_generation: fence.selection.generation,
+                            child_branch: child,
+                            configuration,
+                        };
+                        self.ingress
+                            .admit_regenerate(source, fence, child, &receipt)?
+                    }
                 }
             }
-        } else {
-            self.ingress.admit(
-                request.character_id(),
-                request.intent(),
-                request.timeline_fence(),
-            )?
+            Submission::NewReply { message, fence, idle_revision } => {
+                if let Some(revision) = idle_revision {
+                    if settings.revision != revision || self.settings.snapshot_all().map_err(|_| SubmitError::Stopped)?.revision != revision {
+                        return Err(SubmitError::StaleSettings);
+                    }
+                    if self.registry.has_active_for(request.character_id()) {
+                        return Err(SubmitError::CharacterBusy);
+                    }
+                }
+                if request.intent() != TurnIntent::Reply(message.id) {
+                    return Err(SubmitError::InvalidTargetEvent);
+                }
+                self.ingress.publish_and_admit_reply(request.character_id(), message, fence)?
+            }
+            Submission::Existing => self.ingress.admit(
+                request.character_id(), request.intent(), request.timeline_fence(),
+            )?,
         };
-        let protocol = regeneration.map(|kind| match kind {
-            Regeneration::LegacyFork(..) => RegenerateProtocol::LegacyFork,
-            Regeneration::SameBranch(..) => RegenerateProtocol::SameBranch,
-        });
         let handle = self.registry.register_with_regenerate_protocol(
             Box::new(request),
             id,

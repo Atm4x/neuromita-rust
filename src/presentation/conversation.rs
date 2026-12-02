@@ -126,6 +126,17 @@ impl RegeneratePreview {
     }
 }
 
+/// Unique, verified retained assets across every local branch; external archives are not scanned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AssetInventorySummary {
+    pub image_count: usize,
+    pub image_bytes: u128,
+    pub retained_count: usize,
+    pub retained_bytes: u128,
+    pub candidate_count: usize,
+    pub candidate_bytes: u128,
+}
+
 pub struct ConversationHistoryPage {
     pub character: CharacterId,
     pub at: ContextAnchor,
@@ -176,13 +187,37 @@ impl AsRef<[ProjectedMessage]> for ImageProjection {
     }
 }
 
+#[derive(Clone)]
+pub struct CaptureBufferScope {
+    character: CharacterId,
+    selection: TimelineSelection,
+    source: VideoSource,
+    settings_revision: u64,
+    settings: crate::settings::CaptureSettings,
+}
+
+impl CaptureBufferScope {
+    pub(crate) fn character(&self) -> CharacterId { self.character }
+    pub fn settings_revision(&self) -> u64 { self.settings_revision }
+    pub fn interval(&self) -> std::time::Duration {
+        let millis = match &self.source {
+            VideoSource::Camera(_) => self.settings.camera.interval_ms,
+            _ => self.settings.interval_ms,
+        };
+        std::time::Duration::from_millis(u64::from(millis))
+    }
+}
+
 pub struct CapturePreview {
     character: CharacterId,
     fence: TimelineFence,
+    pub(crate) settings_revision: u64,
+    buffered: bool,
     frames: Arc<[CapturedJpeg]>,
 }
 
 impl CapturePreview {
+    pub fn character(&self) -> CharacterId { self.character }
     pub fn frames(&self) -> Arc<[CapturedJpeg]> {
         Arc::clone(&self.frames)
     }
@@ -344,6 +379,25 @@ impl ConversationPresenter {
         self.video_capture.is_some() && self.assets.is_some()
     }
 
+    pub fn inspect_assets(&self) -> Result<AssetInventorySummary, String> {
+        #[cfg(feature = "sqlite-system")]
+        {
+            let repository = self.timeline.lock().map_err(|_| "Timeline mutex poisoned")?
+                .dispatch_repository().ok_or("Persistent Timeline repository unavailable")?;
+            let assets = self.assets.as_ref().ok_or("Timeline asset owner unavailable")?;
+            let inventory = crate::timeline::storage::archive::inventory_sqlite(&repository, assets, &[])
+                .map_err(|error| error.to_string())?;
+            let images = inventory.retained.iter().filter(|asset|asset.media_type.starts_with("image/"));
+            Ok(AssetInventorySummary {
+                image_count: images.clone().count(), image_bytes: images.map(|asset|u128::from(asset.size)).sum(),
+                retained_count: inventory.retained.len(), retained_bytes: inventory.retained.iter().map(|asset|u128::from(asset.size)).sum(),
+                candidate_count: inventory.orphan_candidates.len(), candidate_bytes: inventory.orphan_candidates.iter().map(|asset|u128::from(asset.size)).sum(),
+            })
+        }
+        #[cfg(not(feature = "sqlite-system"))]
+        Err("Persistent Timeline repository unavailable".into())
+    }
+
     pub async fn list_cameras(
         &self,
         cancelled: &CancellationToken,
@@ -355,12 +409,59 @@ impl ConversationPresenter {
             .await
     }
 
+    pub fn capture_buffer_scope(&self, character: CharacterId, source: VideoSource) -> Result<CaptureBufferScope, String> {
+        if !self.can_capture_video() { return Err(CaptureError::Unavailable.to_string()); }
+        let settings = self.settings.snapshot::<crate::settings::CaptureSettings>().map_err(|error| error.to_string())?;
+        if let VideoSource::Camera(camera) = &source {
+            if settings.value.camera.device_id.as_deref() != Some(camera.id()) {
+                return Err("Select the camera in settings before buffering".into());
+            }
+        }
+        Ok(CaptureBufferScope { character, selection: self.current_fence()?.selection, source, settings_revision: settings.revision, settings: settings.value })
+    }
+
+    fn check_buffer_scope(&self, scope: &CaptureBufferScope) -> Result<(TimelineFence, u64), String> {
+        let settings = self.settings.snapshot::<crate::settings::CaptureSettings>().map_err(|error| error.to_string())?;
+        let fence = self.current_fence()?;
+        if fence.selection != scope.selection || settings.revision != scope.settings_revision {
+            return Err("Capture selection or settings changed; start a new buffer".into());
+        }
+        Ok((fence, settings.revision))
+    }
+
+    pub async fn capture_buffer_frame(&self, scope: &CaptureBufferScope, cancelled: &CancellationToken) -> Result<CapturedJpeg, String> {
+        self.check_buffer_scope(scope)?;
+        let capture = self.video_capture.as_ref().ok_or_else(|| CaptureError::Unavailable.to_string())?;
+        let mut frames = capture.capture(&scope.source, 1, &scope.settings, cancelled).await.map_err(|error| error.to_string())?;
+        self.check_buffer_scope(scope)?;
+        frames.pop().ok_or_else(|| CaptureError::InvalidFrame.to_string())
+    }
+
+    pub fn stage_capture_buffer(&self, scope: &CaptureBufferScope, frames: Vec<CapturedJpeg>) -> Result<CapturePreview, String> {
+        if frames.is_empty() || frames.len() > usize::from(crate::video_capture::MAX_CAPTURE_FRAMES) {
+            return Err(CaptureError::InvalidCount.to_string());
+        }
+        let (fence, settings_revision) = self.check_buffer_scope(scope)?;
+        Ok(CapturePreview { character: scope.character, fence, settings_revision, buffered: true, frames: frames.into() })
+    }
+
     pub async fn prepare_capture(
         &self,
         character: CharacterId,
         source: VideoSource,
         count: u8,
         cancelled: &CancellationToken,
+    ) -> Result<CapturePreview, String> {
+        self.prepare_capture_inner(character, source, count, cancelled, false).await
+    }
+
+    pub async fn prepare_auto_capture(&self, character: CharacterId, cancelled: &CancellationToken) -> Result<CapturePreview, String> {
+        self.prepare_capture_inner(character, VideoSource::Screen, 1, cancelled, true).await
+    }
+
+    async fn prepare_capture_inner(
+        &self, character: CharacterId, source: VideoSource, count: u8,
+        cancelled: &CancellationToken, require_auto: bool,
     ) -> Result<CapturePreview, String> {
         let capture = self
             .video_capture
@@ -371,6 +472,9 @@ impl ConversationPresenter {
             .settings
             .snapshot::<crate::settings::CaptureSettings>()
             .map_err(|error| error.to_string())?;
+        if require_auto && !settings.value.auto_attach_screen {
+            return Err("Automatic screenshot attachment is disabled".into());
+        }
         let fence = self.current_fence()?;
         let frames = capture
             .capture(&source, count, &settings.value, cancelled)
@@ -380,6 +484,8 @@ impl ConversationPresenter {
         Ok(CapturePreview {
             character,
             fence,
+            settings_revision: settings.revision,
+            buffered: false,
             frames: frames.into(),
         })
     }
@@ -395,8 +501,39 @@ impl ConversationPresenter {
     pub(crate) fn commit_capture_for(
         &self, roster: super::ChatRoster, preview: &CapturePreview, text: String,
     ) -> Result<(crate::identity::EventId, TimelineFence), String> {
+        let message = self.capture_message(roster, preview, text)?;
+        self.commit_attachment(message, preview.fence)
+    }
+
+    pub(crate) fn reply_capture(&self, preview: &CapturePreview, text: String) -> Result<(crate::identity::EventId, RequestHandle), String> {
+        let message = self.capture_message(super::ChatRoster::single(preview.character), preview, text)?;
+        self.verify_attachment(&message)?;
+        let event = message.id;
+        let handle = self.chat.reply_with_message(preview.character, message, preview.fence).map_err(|error| error.to_string())?;
+        Ok((event, handle))
+    }
+
+    pub(crate) fn reply_periodic_capture(&self, scope: &CaptureBufferScope, frames: Vec<CapturedJpeg>) -> Result<Option<RequestHandle>, String> {
+        let preview = self.stage_capture_buffer(scope, frames)?;
+        if self.chat.character_busy(scope.character) { return Ok(None); }
+        let (source, instruction) = match &scope.source {
+            VideoSource::Screen => ("screen", "[Automatic screen analysis] Observe the current desktop frames and respond to relevant changes."),
+            VideoSource::Camera(_) => ("camera", "[Automatic webcam analysis] Observe the current webcam frames and respond to relevant changes."),
+            #[cfg(test)]
+            VideoSource::Fixture => return Err("Unsupported periodic capture source".into()),
+        };
+        let mut message = self.capture_message(super::ChatRoster::single(scope.character), &preview, instruction.into())?;
+        message.message_id = format!("periodic-vision:{source}:{}", message.id.0);
+        self.verify_attachment(&message)?;
+        self.chat.reply_periodic_capture(scope.character, message, preview.fence, preview.settings_revision).map_err(|error| error.to_string())
+    }
+
+    fn capture_message(&self, roster: super::ChatRoster, preview: &CapturePreview, text: String) -> Result<crate::timeline::conversation::ConversationMessage, String> {
         if !roster.contains(preview.character) { return Err("Capture belongs to another audience".into()); }
         self.check_attachment_fence(preview.fence)?;
+        if preview.buffered && self.settings.snapshot::<crate::settings::CaptureSettings>().map_err(|error| error.to_string())?.revision != preview.settings_revision {
+            return Err("Capture settings changed; discard the buffered preview".into());
+        }
         if text.len() > 64 * 1024 {
             return Err("attachment text exceeds 64 KiB".into());
         }
@@ -421,7 +558,7 @@ impl ConversationPresenter {
         )
         .map_err(|error| error.to_string())?;
         message.audience = roster.audience(crate::timeline::conversation::ConversationSpeaker::Player);
-        self.commit_attachment(message, preview.fence)
+        Ok(message)
     }
 
     fn check_attachment_fence(&self, fence: TimelineFence) -> Result<(), String> {
@@ -474,11 +611,7 @@ impl ConversationPresenter {
         self.commit_attachment(message, fence)
     }
 
-    fn commit_attachment(
-        &self,
-        message: crate::timeline::conversation::ConversationMessage,
-        fence: TimelineFence,
-    ) -> Result<(crate::identity::EventId, TimelineFence), String> {
+    fn verify_attachment(&self, message: &crate::timeline::conversation::ConversationMessage) -> Result<(), String> {
         let assets = self
             .assets
             .as_ref()
@@ -493,6 +626,13 @@ impl ConversationPresenter {
                 assets.verify(reference).map_err(|e| e.to_string())?;
             }
         }
+        Ok(())
+    }
+
+    fn commit_attachment(
+        &self, message: crate::timeline::conversation::ConversationMessage, fence: TimelineFence,
+    ) -> Result<(crate::identity::EventId, TimelineFence), String> {
+        self.verify_attachment(&message)?;
         let mut timeline = self
             .timeline
             .lock()

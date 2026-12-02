@@ -20,11 +20,31 @@ pub(super) fn number(s:&State,f:Number,title:String,enabled:bool)->El{
         .child(sk::spinbox(edit,f.key(),&title,enabled,move|s:&mut State|s.standard_ui.numbers.get_mut(&f).expect("fixed numeric field"),move|s:&mut State,step|s.standard_number(f,step)))
 }
 pub fn game(s:&State,v:&AppSettings)->El{
+    let mut requests = v.game_link;
+    requests.ignore_requests = !requests.ignore_requests;
+    let policy = v.minigames;
+    let mut games = col().w_full().gap(8.0);
+    for (field,key,ru,en,value) in [
+        (0,"minigames-enable","Включить игры","Enable games",policy.enabled),
+        (1,"minigames-unity","Разрешить запуск игр при подключённом Unity","Allow new games while Unity is connected",policy.allow_with_unity),
+        (2,"minigames-chess","Шахматы","Chess",policy.chess),
+        (3,"minigames-sea","Морской бой","Sea Battle",policy.sea_battle),
+    ] {
+        let mut next=policy;
+        match field {0=>next.enabled=!value,1=>next.allow_with_unity=!value,2=>next.chess=!value,_=>next.sea_battle=!value}
+        games=games.child(toggle(s,key,local(s,ru,en),value,field==0||policy.enabled,Section::Minigames(next)));
+    }
+    let owner = s.selection.map(|selection| s.t(neuromita::character::character_definition(selection.character).name));
+    games=games.child(note(s,"Разрешения ограничивают новые партии. Уже начатые партии можно продолжать и завершать.","Permissions restrict new matches. Existing matches can still be played or closed."))
+        .child(sk::value_row(local(s,"Персонаж Sandbox","Sandbox character"),owner.unwrap_or_else(||"—".into())))
+        .child(row().w_full().gap(10.0)
+            .child(button(s,"game-chess-open",local(s,"Шахматы","Chess"),s.engine_live()&&s.selection.is_some(),|s|s.open_game(super::super::game_windows::Kind::Chess)))
+            .child(button(s,"sea-open",local(s,"Морской бой","Sea Battle"),s.engine_live()&&s.selection.is_some(),|s|s.open_game(super::super::game_windows::Kind::SeaBattle))));
     col().w_full().gap(12.0)
-        .child(section(s,"game-mod",local(s,"Настройки мода","Mod settings"),local(s,"Внутриигровые меню мода и обработка запросов из игры.","In-game menus and game request handling."),'\u{f0b0}',true,col().gap(8.0).child(sk::toggle_row(s,"game-voice",s.t(strings::settings_game_voice()),None,v.voice.in_game,Edit::VoiceInGame(!v.voice.in_game),s.standard_editable())).child(note(s,"Дерево мира и блокировка запросов не имеют подключённой настройки в нативном Core.","World tree and request blocking have no connected native Core setting."))))
+        .child(section(s,"game-mod",local(s,"Настройки мода","Mod settings"),local(s,"Внутриигровые меню мода и обработка запросов из игры.","In-game menus and game request handling."),'\u{f0b0}',true,col().gap(8.0).child(sk::toggle_row(s,"game-voice",s.t(strings::settings_game_voice()),None,v.voice.in_game,Edit::VoiceInGame(!v.voice.in_game),s.standard_editable())).child(toggle(s,"game-ignore-requests",local(s,"Игнорировать запросы из игры","Ignore game requests"),v.game_link.ignore_requests,true,Section::GameLink(requests))).child(note(s,"Блокирует новые Reply, React и Initiate из GameLink. Сообщения, события, контекст и соединение сохраняются; уже принятые запросы не отменяются.","Blocks new Reply, React and Initiate from GameLink. Messages, events, context and connection remain active; admitted requests are not cancelled."))))
         .child(section(s,"game-dialogues",local(s,"Диалоги","Dialogues"),local(s,"Автоматические разговоры персонажей и продолжения.","Automatic character dialogue and continuations."),'\u{f086}',false,note(s,"Ограничения цепочек из Python ещё не перенесены в нативную политику диалогов.","Python chain limits are not yet native dialogue policy settings.")))
-        .child(section(s,"game-minigames",local(s,"Игры","Games"),local(s,"Ручной запуск мини-игр с Митой.","Launch minigames with Mita."),'\u{f11b}',true,row().w_full().gap(10.0).child(button(s,"game-chess-open",local(s,"Шахматы","Chess"),s.engine_live()&&s.selection.is_some(),|s|s.open_game(super::super::game_windows::Kind::Chess))).child(button(s,"sea-open",local(s,"Морской бой","Sea Battle"),s.engine_live()&&s.selection.is_some(),|s|s.open_game(super::super::game_windows::Kind::SeaBattle)))))
-        .child(section(s,"game-beat",local(s,"Бит-синхронизация (Beat This)","Beat synchronization (Beat This)"),local(s,"Синхронизация покачивания головы Миты с битами музыки.","Synchronize Mita's head movement with music beats."),'\u{f001}',false,col().gap(8.0).child(note(s,"Модели и зависимости управляются через AI Hub. Настройки кеша и FrameRecorder не подключены.","Models and dependencies are managed through AI Hub. Cache and FrameRecorder settings are not connected.")).child(button(s,"game-open-hub","AI Hub".into(),true,|s|s.navigate(Page::AiHub)))))
+        .child(section(s,"game-minigames",local(s,"Игры","Games"),local(s,"Включение и выбор доступных мини-игр с Митой.","Enable and choose available minigames with Mita."),'\u{f11b}',true,games))
+        .child(section(s,"game-beat",local(s,"Бит-синхронизация (Beat This)","Beat synchronization (Beat This)"),local(s,"Синхронизация покачивания головы Миты с битами музыки.","Synchronize Mita's head movement with music beats."),'\u{f001}',false,col().gap(8.0).child(note(s,"Модели и зависимости управляются через AI Hub. Настройки кеша Beat This пока не подключены.","Models and dependencies are managed through AI Hub. Beat This cache settings are not connected.")).child(button(s,"game-open-hub","AI Hub".into(),true,|s|s.navigate(Page::AiHub)))))
 }
 fn tools(s:&State,v:&AppSettings)->El{
     let p=&v.tools;let mut body=col().gap(8.0);
@@ -49,15 +69,96 @@ pub fn models(s:&State,v:&AppSettings)->El{
         .child(section(s,"models-reminders",local(s,"Напоминания","Reminders"),local(s,"Планирование и локальное время.","Scheduling and local time."),'\u{f0f3}',false,reminders::view(s,&v.reminders)))
         .child(section(s,"models-rag",local(s,"RAG и эмбеддинги","RAG and embeddings"),local(s,"Поиск по истории и подключённые семантические модели.","History retrieval and configured semantic models."),'\u{f1c0}',true,rag))
 }
-pub fn images(s:&State)->El{
+fn camera_selector(s:&State,v:&AppSettings,ready:bool,layer:&mut Vec<El>)->El {
+    use rune_kit::{Combobox,ComboboxOption};
+    let inventory=s.sandbox_ui.capture.as_ref();
+    let receipt=inventory.map(|v|v.camera_inventory);
+    let mut options=vec![ComboboxOption::new("none",local(s,"Не выбрана","Not selected"))];
+    if let Some(view)=inventory {
+        for (index,name) in view.cameras.iter().enumerate() {
+            let duplicates=view.cameras.iter().filter(|n|*n==name).count();
+            let title=if duplicates>1 {format!("{name} ({})",index+1)}else{name.clone()};
+            options.push(ComboboxOption::new(index.to_string(),title));
+        }
+    }
+    let selected=v.capture.camera.device_id.as_deref();
+    let index=selected.and_then(|id|inventory.and_then(|view|view.camera_index(id)));
+    let current=index.map(|i|i.to_string()).or_else(||selected.is_none().then(||"none".into()));
+    let shown=index.and_then(|i|options.get(i+1)).map(|o|o.label.clone()).unwrap_or_else(||local(s,if selected.is_some(){"Выбранная камера недоступна"}else{"Не выбрана"},if selected.is_some(){"Selected camera unavailable"}else{"Not selected"}));
+    let enabled=ready&&s.standard_editable();
+    Combobox::new("capture-camera",&s.standard_ui.camera_combo,&options,|s:&mut State|&mut s.standard_ui.camera_combo)
+        .current(current.as_deref()).trigger(sk::field_trigger(s,"capture-camera-value",shown,None).w_full()).width(300.0).max_height(240.0).disabled(!enabled)
+        .on_choose(move|s:&mut State,id,_|{
+            if !s.standard_editable(){return;}
+            let Some(values)=s.settings.as_ref()else{return;};
+            let mut next=values.values.capture.clone();
+            next.camera.device_id=if id=="none"{None}else{
+                let Some(view)=s.sandbox_ui.capture.as_ref().filter(|view|Some(view.camera_inventory)==receipt)else{return;};
+                let Some(index)=id.parse::<usize>().ok()else{return;};
+                let Some(device)=view.camera_ids.get(index)else{return;};
+                Some(device.clone())
+            };
+            s.save_standard(Section::Capture(next));
+        }).build(&sk::form_kit(),layer)
+}
+fn asset_inventory(s:&State)->El {
+    let pending=s.standard_ui.asset_ticket.is_some();
+    let mut body=col().gap(8.0)
+        .child(note(s,"Подсчёт уникальных объектов во всех локальных ветках Timeline, включая скрытые записи.","Count unique objects across all local Timeline branches, including hidden records."))
+        .child(button(s,"images-asset-inventory",local(s,"Подсчитать файлы и проверить ссылки","Count files and check references"),s.engine_live()&&!pending,|s|s.inspect_assets()));
+    if pending {body=body.child(sk::hint(local(s,"Проверка ссылок и файлов…","Checking references and files…")));}
+    if let Some(result)=&s.standard_ui.asset_inventory {
+        body=match result {
+            Ok(v)=>body.child(sk::value_row(local(s,"Сохранённые изображения","Retained images"),format!("{} · {} B",v.image_count,v.image_bytes)))
+                .child(sk::value_row(local(s,"Все объекты со ссылками","All referenced objects"),format!("{} · {} B",v.retained_count,v.retained_bytes)))
+                .child(sk::value_row(local(s,"Кандидаты без локальных ссылок","Candidates without local references"),format!("{} · {} B",v.candidate_count,v.candidate_bytes))),
+            Err(error)=>body.child(label(error,12.0,400.0,DANGER).wrap()),
+        };
+    }
+    body.child(note(s,"Внешние архивы не учтены. Результат не разрешает удаление; тип объектов без ссылок не подтверждён.","External archives are not included. Results do not authorize deletion; the type of unreferenced objects is unverified."))
+        .child(note(s,"Очистка доступна только при остановленном Core: timeline-assets inspect / apply. Укажите все сохраняемые архивы и резервные копии, проверьте план и подтвердите его отпечаток. Автоматического удаления нет.","Cleanup is offline only: timeline-assets inspect / apply. Supply every retained archive and backup, review the plan and confirm its fingerprint. No automatic deletion."))
+}
+pub fn images(s:&State,v:&AppSettings,layer:&mut Vec<El>)->El{
     let cap=s.sandbox_ui.capture.as_ref();let available=cap.is_some_and(|v|v.available);let ready=s.sandbox_live()&&available&&s.sandbox_ui.media_idle()&&s.sandbox_ui.file.is_none();
+    let mut next = v.capture.clone();
+    next.auto_attach_screen = !next.auto_attach_screen;
+    let screen=col().gap(8.0)
+        .child(sk::status_pill("images-capture-status",local(s,if available{"Источник захвата доступен"}else{"Источник захвата недоступен"},if available{"Capture source available"}else{"Capture source unavailable"}),if available{SUCCESS}else{MUTED}))
+        .child(toggle(s,"images-auto-attach",local(s,"Прикладывать скриншот к каждому сообщению","Attach a screenshot to every message"),v.capture.auto_attach_screen,available||v.capture.auto_attach_screen,Section::Capture(next)))
+        .child(note(s,"При отправке текста в Песочнице свежий кадр передаётся выбранной модели. Требуется модель с поддержкой изображений. При ошибке захвата сообщение не отправляется.","On explicit text send in Sandbox, a fresh screenshot is sent to the selected model. An image-capable model is required. Capture failure prevents submission."))
+        .child(number(s,Number::Interval,local(s,"Интервал захвата (сек)","Capture interval (sec)"),true))
+        .child(number(s,Number::Quality,local(s,"Качество JPEG (%)","JPEG quality (%)"),true))
+        .child(number(s,Number::ScreenWidth,local(s,"Макс. ширина кадра","Max frame width"),true))
+        .child(number(s,Number::ScreenHeight,local(s,"Макс. высота кадра","Max frame height"),true))
+        .child(note(s,"Буфер кадров и периодический анализ запускаются отдельно в Песочнице и останавливаются при выходе.","The frame buffer and periodic analysis are started separately in Sandbox and stop when leaving."))
+        .child(button(s,"images-open-sandbox",local(s,"Открыть песочницу","Open sandbox"),true,|s|s.navigate(Page::Sandbox)));
+    let camera=col().gap(8.0)
+        .child(sk::field_row(local(s,"Камера","Camera"),camera_selector(s,v,ready,layer)))
+        .child(button(s,"images-refresh-cameras",local(s,"Обновить список","Refresh list"),ready,|s|{s.standard_ui.camera_combo.close();s.capture_action(capture::Action::ListCameras)}))
+        .child(number(s,Number::CameraInterval,local(s,"Интервал захвата (сек)","Capture interval (sec)"),true))
+        .child(number(s,Number::CameraQuality,local(s,"Качество JPEG (%)","JPEG quality (%)"),true))
+        .child(number(s,Number::CameraWidth,local(s,"Макс. ширина кадра","Max frame width"),true))
+        .child(number(s,Number::CameraHeight,local(s,"Макс. высота кадра","Max frame height"),true))
+        .children(cap.filter(|v|!v.status.is_empty()).map(|v|sk::hint(&v.status)));
+    let mut game_camera = col().gap(8.0);
+    for (field,key,ru,en,on) in [
+        (0,"game-camera-enable","Разрешить приём кадров камеры Миты","Accept Mita camera frames",v.capture.game_camera.enabled),
+        (1,"game-camera-continuous","Разрешить кадры непрерывной записи","Accept continuous capture frames",v.capture.game_camera.continuous),
+        (2,"game-camera-on-demand","Разрешить кадры по запросу","Accept on-demand frames",v.capture.game_camera.on_demand),
+    ] {
+        let mut next = v.capture.clone();
+        match field {0=>next.game_camera.enabled=!on,1=>next.game_camera.continuous=!on,_=>next.game_camera.on_demand=!on}
+        game_camera=game_camera.child(toggle(s,key,local(s,ru,en),on,field==0||v.capture.game_camera.enabled,Section::Capture(next)));
+    }
+    game_camera=game_camera.child(number(s,Number::GameCameraFrames,local(s,"Макс. кадров на передачу","Max frames per transfer"),v.capture.game_camera.enabled))
+        .child(note(s,"Настройки разрешают приём кадров через GameLink. Требуется игровой клиент с новым протоколом камеры; подключение Unity пока не проверено. Сам приём не запускает модель.","These settings permit frame reception through GameLink. A game client supporting the new camera protocol is required; Unity integration is unverified. Receiving frames does not trigger generation."));
     col().w_full().gap(12.0)
-        .child(section(s,"images-screen",local(s,"Настройки анализа экрана","Screen analysis settings"),local(s,"Параметры явного захвата и передачи кадров модели.","Parameters for explicit capture and frame submission."),'\u{f108}',true,col().gap(8.0).child(sk::status_pill("images-capture-status",local(s,if available{"Источник захвата доступен"}else{"Источник захвата недоступен"},if available{"Capture source available"}else{"Capture source unavailable"}),if available{SUCCESS}else{MUTED})).child(number(s,Number::Interval,local(s,"Интервал захвата (мс)","Capture interval (ms)"),true)).child(number(s,Number::Quality,local(s,"Качество JPEG (%)","JPEG quality (%)"),true)).child(note(s,"Захват выполняется только по явной команде. Фоновая отправка кадров не подключена.","Capture requires an explicit command. Background frame submission is not connected.")).child(button(s,"images-open-sandbox",local(s,"Открыть песочницу","Open sandbox"),true,|s|s.navigate(Page::Sandbox)))))
-        .child(section(s,"images-camera",local(s,"Настройки захвата с камеры","Camera capture settings"),local(s,"Список устройств нативного видеозахвата.","Native capture device inventory."),'\u{f030}',true,col().gap(8.0).child(button(s,"images-refresh-cameras",local(s,"Обновить список","Refresh devices"),ready,|s|s.capture_action(capture::Action::ListCameras))).children(cap.into_iter().flat_map(|v|v.cameras.iter()).map(|n|sk::ink(n))).children(cap.filter(|v|!v.status.is_empty()).map(|v|sk::hint(&v.status)))))
+        .child(section(s,"images-screen",local(s,"Настройки анализа экрана","Screen analysis settings"),local(s,"Параметры явного захвата и передачи кадров модели.","Parameters for explicit capture and frame submission."),'\u{f108}',true,screen))
+        .child(section(s,"images-camera",local(s,"Настройки захвата с камеры","Camera capture settings"),local(s,"Настройки захвата изображения с веб-камеры для отправки модели.","Configure webcam capture for sending frames to the model."),'\u{f030}',true,camera))
         .child(section(s,"images-fade",local(s,"Настройки угасания кадров","Frame fading settings"),local(s,"Снижение качества старых кадров.","Reduce quality of older frames."),'\u{f252}',false,note(s,"Нет подключённой нативной политики угасания.","No connected native fading policy.")))
         .child(section(s,"images-describe",local(s,"Описание изображений","Image description"),local(s,"Изображения передаются через активный API-пресет.","Images are sent using the active API preset."),'\u{f075}',false,note(s,"Отдельная модель описания и настройки non-native vision ещё не подключены.","Separate description model and non-native vision settings are not connected.")))
-        .child(section(s,"images-cleanup",local(s,"Хранение и очистка изображений","Image storage and cleanup"),local(s,"Вложения принадлежат Timeline Assets.","Attachments belong to Timeline Assets."),'\u{f1b2}',false,note(s,"Прямое удаление файлов не допускается без проверки ссылок Timeline.","Direct file deletion requires Timeline reference verification.")))
-        .child(section(s,"images-mita",local(s,"Камера Миты (FrameRecorder)","Mita camera (FrameRecorder)"),local(s,"Виртуальная камера в игре.","In-game virtual camera."),'\u{f03d}',false,note(s,"Управление FrameRecorder пока не подключено.","FrameRecorder controls are not connected yet.")))
+        .child(section(s,"images-cleanup",local(s,"Хранение и очистка изображений","Image storage and cleanup"),local(s,"Вложения принадлежат Timeline Assets.","Attachments belong to Timeline Assets."),'\u{f1b2}',false,asset_inventory(s)))
+        .child(section(s,"images-mita",local(s,"Камера Миты (FrameRecorder)","Mita camera (FrameRecorder)"),local(s,"Виртуальная камера в игре.","In-game virtual camera."),'\u{f03d}',false,game_camera))
 }
 fn update_status(s:&State,r:&Result<U,String>)->String{match r{Ok(U::NotPublished)=>local(s,"Нативный релиз пока не опубликован.","Native release is not published."),Ok(U::UnsupportedPlatform)=>local(s,"Платформа не поддерживается.","Unsupported platform."),Ok(U::NoCompatibleArtifact{tag})=>format!("{tag}: {}",local(s,"нет подходящего файла с SHA-256","no compatible artifact with SHA-256")),Ok(U::UncomparableVersion{tag})=>format!("{tag}: {}",local(s,"версия несопоставима","version cannot be compared")),Ok(U::Current{tag})=>format!("{tag}: {}",local(s,"версия актуальна","up to date")),Ok(U::OlderPublished{tag})=>format!("{tag}: {}",local(s,"релиз старее установленного","published release is older")),Ok(U::Available{tag,asset_name})=>format!("{tag} · {asset_name}"),Err(e)=>e.clone()}}
 pub fn updates(s:&State)->El{
@@ -70,9 +171,9 @@ pub fn updates(s:&State)->El{
     for (i,r) in s.releases.records.iter().take(3).enumerate(){let url=r.url.clone();releases=releases.child(row().gap(8.0).items_center().child(sk::ink(&r.title).grow(1.0).wrap()).child(sk::hint(&r.date)).child(sk::button(&format!("updates-release-{i}"),s.t(strings::releases_open()),None,false).on_press_tx(move|_:&mut State,tx|{let _=tx.open_url(&url);})));}
     col().w_full().gap(12.0).child(section(s,"updates-native",local(s,"Обновление Rust-приложения","Rust application update"),local(s,"Нативный релиз и проверка контрольной суммы.","Native release and checksum verification."),'\u{f2f1}',true,native.child(note(s,"Применение пакета с перезапуском пока не подключено в Rune.","Package activation and restart are not connected in Rune yet.")))).child(section(s,"updates-feed",local(s,"История релизов","Release history"),local(s,"Лента релизов проекта.","Project release feed."),'\u{f1da}',true,releases))
 }
-fn mcp(s:&State)->El{
+pub fn mcp(s:&State)->El{
     let u=&s.standard_ui.mcp;let enabled=s.standard_editable()&&!u.conflict;let title=|id,ru|t(s,id,ru);
-    let mut body=col().gap(10.0);
+    let mut body=col().w_full().gap(10.0);
     for (i,key,name,on) in [(0,"mcp-enable",title("settings.mcp.enable","Включить MCP"),u.enabled),(1,"mcp-write",title("settings.mcp.write","Разрешить изменение данных"),u.write),(2,"mcp-content",title("settings.mcp.content","Разрешить чтение содержимого"),u.content)]{
         body=body.child(row().w_full().min_h(30.0).items_center().child(sk::ink(name.clone()).grow(1.0).wrap()).child(sk::switch_control(key,name,on,enabled,move|s|{let u=&mut s.standard_ui.mcp;match i{0=>u.enabled=!u.enabled,1=>u.write=!u.write,_=>u.content=!u.content}})));
         if i==0{body=body.child(sk::field_row("HTTP URL".into(),sk::line_edit(&u.endpoint,"mcp-endpoint","HTTP URL","http://127.0.0.1:8766/mcp".into(),enabled,false,false,|s:&mut State|&mut s.standard_ui.mcp.endpoint)));}
@@ -82,4 +183,4 @@ fn mcp(s:&State)->El{
     let valid=u.value().validate().is_ok();if !valid{body=body.child(note(s,"Допустим HTTP loopback IP с явным портом и путём.","Use an HTTP loopback IP with an explicit port and path."));}
     body.child(row().gap(8.0).child(button(s,"mcp-reset",local(s,"Сбросить","Reset"),s.standard_editable()&&(u.dirty()||u.conflict),|s|if let Some(v)=&s.settings{s.standard_ui.mcp.load(&v.values.mcp)})).child(sk::button_enabled("mcp-apply",title("settings.mcp.apply","Применить"),None,true,enabled&&valid&&u.dirty()).on_press(|s:&mut State|s.save_mcp_draft())))
 }
-pub fn data(s:&State)->El{col().w_full().gap(12.0).child(section(s,"dataset",local(s,"Сбор данных","Data collection"),local(s,"Наборы данных для дообучения.","Datasets for fine-tuning."),'\u{f1c0}',true,dataset::view(s))).child(section(s,"mcp","MCP".into(),local(s,"Локальный сервер Model Context Protocol.","Local Model Context Protocol server."),'\u{e55d}',true,mcp(s)))}
+pub fn data(s:&State)->El{col().w_full().gap(12.0).child(section(s,"dataset",local(s,"Сбор данных","Data collection"),local(s,"Наборы данных для дообучения.","Datasets for fine-tuning."),'\u{f1c0}',true,dataset::view(s)))}

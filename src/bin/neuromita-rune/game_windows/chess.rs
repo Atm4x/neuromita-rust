@@ -10,8 +10,9 @@ pub(super) fn view(s:&GameWindow)->El{
         body=body.child(sk::value_row(local(s,"Персонаж","Character"),s.t(character_definition(id).name)))
         .child(row().gap(8.0).children([(true,"chess.white","Белые"),(false,"chess.black","Чёрные")].into_iter().map(|(white,id,ru)|sk::button_enabled(&format!("game-chess-{white}"),t(s,id,ru),None,u.white==white,ready).on_press(move|s:&mut GameWindow|s.send(Intent::White(white))))))
         .child(row().gap(8.0).children([(ChessDifficulty::Easy,"chess.easy","Легко"),(ChessDifficulty::Medium,"chess.medium","Средне"),(ChessDifficulty::Hard,"chess.hard","Сложно")].into_iter().enumerate().map(|(i,(difficulty,id,ru))|sk::button_enabled(&format!("game-chess-difficulty-{i}"),t(s,id,ru),None,u.difficulty==difficulty,ready).on_press(move|s:&mut GameWindow|s.send(Intent::Difficulty(difficulty))))))
-        .child(row().gap(8.0).child(button(s,"game-chess-new",t(s,"chess.new","Новая партия"),ready,|s|s.send(Intent::Chess(ChessAction::Start{player_white:s.snapshot.chess.white,difficulty:s.snapshot.chess.difficulty})))).children(u.game.is_some().then(||button(s,"game-chess-close",t(s,"chess.close","Завершить"),ready,|s|s.send(Intent::Chess(ChessAction::Close))))));
+        .child(row().gap(8.0).child(button(s,"game-chess-new",t(s,"chess.new","Новая партия"),ready&&s.snapshot.chess_start,|s|s.send(Intent::Chess(ChessAction::Start{player_white:s.snapshot.chess.white,difficulty:s.snapshot.chess.difficulty})))).children(u.game.is_some().then(||button(s,"game-chess-close",t(s,"chess.close","Завершить"),ready,|s|s.send(Intent::Chess(ChessAction::Close))))));
     }
+    if !s.snapshot.chess_start && s.snapshot.ready {body=body.child(note(s,"Новые партии запрещены настройками игр.","New matches are blocked by game settings."));}
     if u.pending{body=body.child(note(s,"Ожидание владельца игры…","Waiting for game owner…"));}
     if let Some(e)=&u.error{body=body.child(label(e,12.0,400.0,DANGER).wrap());}
     if let Some(g)=&u.game{

@@ -458,7 +458,7 @@ impl IndexedCatalog {
 }
 
 impl WorkerPackage {
-    pub(super) fn can_update_to(&self, candidate: &Self) -> bool {
+    pub fn can_update_to(&self, candidate: &Self) -> bool {
         self.package_id == candidate.package_id
             && self.archive.sha256 != candidate.archive.sha256
             && version_key(&candidate.package_version) >= version_key(&self.package_version)
@@ -838,6 +838,10 @@ fn parse_index(bytes: &[u8]) -> Result<Vec<WorkerPackage>, NativeHttpsError> {
 }
 
 impl WorkerPackage {
+    pub fn release_version(&self) -> Option<[u32; 3]> {
+        version_key(&self.package_version)
+    }
+
     pub(super) fn is_official(&self) -> bool {
         [None, Some("embedding"), Some("voice_conversion")]
             .into_iter()
@@ -1139,6 +1143,30 @@ impl IndexedWorkerSession {
             process,
             directories,
         }
+    }
+
+    pub(super) fn asr_capabilities(&self) -> Option<super::speech::AsrCapabilities> {
+        self.process.asr_capabilities()
+    }
+
+    pub(super) async fn invalidate_asr_stream(&mut self) {
+        self.process.invalidate(super::native_model::NativeFailure::Protocol).await;
+    }
+
+    pub(super) async fn asr_stream_command(&mut self, command: &'static str, payload: serde_json::Value) -> Result<serde_json::Value, String> {
+        self.process.asr_stream_command(command, payload).await.map_err(|e| e.to_string())
+    }
+
+    pub(super) async fn asr_stream_packet(&mut self, mut payload: serde_json::Value, pcm: &[i16]) -> Result<serde_json::Value, String> {
+        let bytes = pcm.iter().flat_map(|sample| (f32::from(*sample) / 32768.0).to_le_bytes()).collect::<Vec<_>>();
+        let name = format!("{}.f32", uuid::Uuid::new_v4());
+        let path = self.directories.package.join(&name);
+        std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+        let sha256 = ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref().iter().map(|b| format!("{b:02x}")).collect::<String>();
+        payload["input"] = serde_json::json!({"file_name":name,"size_bytes":bytes.len(),"sha256":sha256});
+        let result = self.asr_stream_command("stream_push", payload).await;
+        let _ = std::fs::remove_file(path);
+        result
     }
 
     pub(super) fn snapshot(&self) -> NativeModelSnapshot {

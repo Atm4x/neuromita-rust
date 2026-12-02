@@ -21,10 +21,19 @@ pub struct RoutedTranscript {
     pub transcript: Transcript,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutedPartial {
+    pub ticket: uuid::Uuid,
+    pub character: CharacterId,
+    pub selection_revision: u64,
+    pub text: String,
+}
+
 pub struct SpeechTranscriptHub {
     revision: AtomicU64,
     stream: broadcast::Sender<RoutedTranscript>,
     latest: watch::Sender<Option<RoutedTranscript>>,
+    partial: watch::Sender<Option<RoutedPartial>>,
 }
 
 impl Default for SpeechTranscriptHub {
@@ -35,6 +44,7 @@ impl Default for SpeechTranscriptHub {
             revision: AtomicU64::new(0),
             stream,
             latest,
+            partial: watch::channel(None).0,
         }
     }
 }
@@ -46,6 +56,10 @@ impl SpeechTranscriptHub {
 
     pub fn observe(&self) -> watch::Receiver<Option<RoutedTranscript>> {
         self.latest.subscribe()
+    }
+
+    pub fn observe_partial(&self) -> watch::Receiver<Option<RoutedPartial>> {
+        self.partial.subscribe()
     }
 
     pub fn latest(&self) -> Option<RoutedTranscript> {
@@ -83,6 +97,19 @@ struct RoutedDestination {
 }
 
 impl SpeechConversation for RoutedDestination {
+    fn partial(&self, ticket: &SpeechTicket, text: Option<&str>) {
+        if let Some(text) = text {
+            if text.len() > 65_536 { return; }
+            let _ = ticket.with_current(|| {
+                self.hub.partial.send_replace(Some(RoutedPartial { ticket: ticket.id(), character: self.character, selection_revision: self.selection_revision, text: text.into() }));
+            });
+        } else {
+            self.hub.partial.send_if_modified(|current| {
+                if current.as_ref().is_some_and(|p| p.ticket == ticket.id()) { *current = None; true } else { false }
+            });
+        }
+    }
+
     fn reply<'a>(
         &'a self,
         ticket: &'a SpeechTicket,

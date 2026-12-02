@@ -330,6 +330,60 @@ impl TimelineAssetStore {
         })
     }
 
+    /// Reconstruct only the four image MIME identities admitted by native file
+    /// ingress. An unrecognized or corrupt object is never a cleanup candidate.
+    #[cfg(feature = "sqlite-system")]
+    pub(super) fn identify_orphan_image(
+        &self, candidate: &OrphanAssetCandidate,
+    ) -> Result<Option<TimelineAssetRef>, TimelineAssetError> {
+        if candidate.size > self.max_bytes { return Ok(None); }
+        let mut reference = TimelineAssetRef {
+            digest: candidate.digest.clone(), size: candidate.size, media_type: "image/jpeg".into(),
+        };
+        let path = self.path_for(&reference)?;
+        self.check_object_directories(&path)?;
+        real_regular_file(&path)?;
+        let mut file = File::open(&path)?;
+        if file.metadata()?.len() != reference.size { return Err(TimelineAssetError::Corrupt); }
+        let mut hashers = ["image/jpeg", "image/png", "image/webp", "image/gif"].map(|mime| {
+            let mut context = Context::new(&SHA256);
+            context.update(mime.as_bytes());
+            context.update(&[0]);
+            (mime, context)
+        });
+        let mut remaining = reference.size;
+        let mut buffer = [0_u8; CHUNK];
+        loop {
+            let count = file.read(&mut buffer)?;
+            if count == 0 { break; }
+            remaining = remaining.checked_sub(count as u64).ok_or(TimelineAssetError::Corrupt)?;
+            for (_, hash) in &mut hashers { hash.update(&buffer[..count]); }
+        }
+        if remaining != 0 { return Err(TimelineAssetError::Corrupt); }
+        for (mime, hash) in hashers {
+            if digest_hex(hash.finish()) == reference.digest {
+                reference.media_type = mime.into();
+                return Ok(Some(reference));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Private primitive used only while the profile and canonical DB are
+    /// exclusively owned by offline maintenance. Reverify before unlinking.
+    #[cfg(feature = "sqlite-system")]
+    pub(super) fn remove_confirmed_image(&self, reference: &TimelineAssetRef) -> Result<Option<io::Error>, TimelineAssetError> {
+        self.verify(reference)?;
+        let path = self.path_for(reference)?;
+        self.check_object_directories(&path)?;
+        real_regular_file(&path)?;
+        fs::remove_file(&path)?;
+        #[cfg(unix)]
+        return Ok(File::open(path.parent().expect("asset shard")).and_then(|dir| dir.sync_all()).err());
+        #[cfg(not(unix))]
+        Ok(None)
+    }
+
     /// Validate all uploaded parts before making the canonical append attempt.
     /// No receipt is issued when an asset is missing or corrupted. If the
     /// Timeline append fails, the unreferenced blob remains eligible for later

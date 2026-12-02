@@ -20,6 +20,7 @@ fn toggle(s: &State, key: &str, title: String, on: bool, edit: Edit, enabled: bo
 fn tab_icon(tab: Tab) -> char {
     match tab {
         Tab::General => '\u{f013}',
+        Tab::Mcp => '\u{f1e6}',
         Tab::Section(area) => match area {
             SettingsArea::Language => '\u{f0ac}',
             SettingsArea::Api => '\u{f1e6}',
@@ -515,8 +516,8 @@ fn voice_sets(s: &State, v: &AppSettings, layer: &mut Vec<El>) -> El {
             .width(360.0)
             .max_height(280.0)
             .disabled(s.settings_locked() || sets.is_empty())
-            .search_label(s.t(tr::hub_search()))
-            .search_placeholder(s.t(tr::hub_search()))
+            .search_label(s.t(tr::asr_search_generic()))
+            .search_placeholder(s.t(tr::asr_search_generic()))
             .empty_message(s.t(tr::hub_empty_filter()))
             .on_choose(move |s: &mut State, id, _| {
                 if let Some((_, _, r)) = sets.iter().find(|(k, _, _)| k == id) {
@@ -845,6 +846,7 @@ fn voice(s: &State, v: &AppSettings, layer: &mut Vec<El>) -> El {
 }
 fn section_header(s: &State, active: Tab) -> El {
     let (title, description) = match active {
+        Tab::Mcp => (active.title(), tr::standard_mcp_desc()),
         Tab::General => (
             tr::ref_settings_general_title(),
             tr::ref_settings_general_pyqt_description(),
@@ -900,13 +902,14 @@ pub fn view(s: &State) -> El {
         (Tab::Section(SettingsArea::AiEngine), _) => super::engine::view(s),
         (_, None) => sk::hint(s.t(tr::settings_waiting())),
         (Tab::General, Some(v)) => general(s, v),
+        (Tab::Mcp, Some(_)) => super::standard::mcp(s),
         (Tab::Section(SettingsArea::Voice), Some(v)) => voice(s, v, &mut layer),
         (Tab::Section(SettingsArea::Asr), Some(v)) => super::asr::view(s, v, &mut layer),
         (Tab::Section(SettingsArea::Api), Some(_)) => super::api::view(s, &mut layer),
         (Tab::Section(SettingsArea::Characters), Some(_)) => super::characters::view(s, &mut layer),
         (Tab::Section(SettingsArea::Games), Some(v)) => super::standard::game(s,v),
         (Tab::Section(SettingsArea::Models), Some(v)) => super::standard::models(s,v),
-        (Tab::Section(SettingsArea::Images), Some(_)) => super::standard::images(s),
+        (Tab::Section(SettingsArea::Images), Some(v)) => super::standard::images(s,v,&mut layer),
         (Tab::Section(SettingsArea::Updates), Some(_)) => super::standard::updates(s),
         (Tab::Section(SettingsArea::Datasets), Some(_)) => {super::standard::dataset::overlay(s,&mut layer);super::standard::data(s)},
     };

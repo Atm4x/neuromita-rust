@@ -14,7 +14,7 @@ use neuromita::{
     },
     audio::controller::SpeechSessionPhase,
     localization::LocalizedText,
-    settings::{AppSettings, AsrPreferences},
+    settings::{AppSettings, AsrPreferences, AsrRecognitionMode},
 };
 use rune::{El, Phase, col, el, row};
 use rune_kit::{Combobox, ComboboxOption, ComboboxState};
@@ -24,6 +24,7 @@ enum Select {
     Device,
     Backend,
     Mode,
+    Recognition,
     Language,
 }
 impl Select {
@@ -32,6 +33,7 @@ impl Select {
             Self::Device => "settings-asr-device",
             Self::Backend => "settings-asr-backend",
             Self::Mode => "settings-asr-mode",
+            Self::Recognition => "settings-asr-recognition-mode",
             Self::Language => "settings-asr-language",
         }
     }
@@ -40,6 +42,7 @@ impl Select {
             Self::Device => &s.device_combo,
             Self::Backend => &s.backend_combo,
             Self::Mode => &s.mode_combo,
+            Self::Recognition => &s.recognition_combo,
             Self::Language => &s.language_combo,
         }
     }
@@ -48,6 +51,7 @@ impl Select {
             Self::Device => &mut s.device_combo,
             Self::Backend => &mut s.backend_combo,
             Self::Mode => &mut s.mode_combo,
+            Self::Recognition => &mut s.recognition_combo,
             Self::Language => &mut s.language_combo,
         }
     }
@@ -66,6 +70,11 @@ impl Select {
             }
             Self::Backend => Edit::AsrBackend(id.into()),
             Self::Mode => Edit::InputMode(id.into()),
+            Self::Recognition => match id {
+                "batch" => Edit::RecognitionMode(AsrRecognitionMode::Batch),
+                "streaming" if streaming_support(s) == Some(true) => Edit::RecognitionMode(AsrRecognitionMode::Streaming),
+                _ => return,
+            },
             Self::Language => Edit::AsrLanguage(id.into()),
         };
         s.edit_settings(edit);
@@ -84,6 +93,11 @@ fn select(
     enabled: bool,
     layer: &mut Vec<El>,
 ) -> El {
+    let search = s.t(match kind {
+        Select::Device => tr::asr_search_devices(),
+        Select::Language => tr::asr_search_languages(),
+        _ => tr::asr_search_generic(),
+    });
     Combobox::new(
         kind.key(),
         kind.state(&s.asr_ui),
@@ -100,8 +114,8 @@ fn select(
     ))
     .width(320.0)
     .max_height(280.0)
-    .search_label(s.t(tr::hub_search()))
-    .search_placeholder(s.t(tr::hub_search()))
+    .search_label(search.clone())
+    .search_placeholder(search)
     .empty_message(s.t(tr::hub_empty_filter()))
     .disabled(!enabled || options.is_empty() || s.settings_locked())
     .on_choose(move |s: &mut State, id, _| kind.choose(s, id))
@@ -541,6 +555,14 @@ fn behavior(s: &State, p: &AsrPreferences, layer: &mut Vec<El>) -> El {
         )),
     ))
 }
+pub(super) fn streaming_support(s: &State) -> Option<bool> {
+    let selected = s.settings.as_ref()?.values.speech.model_for(AiService::Asr)?;
+    let phase = s.runtime_status.service(AiService::Asr);
+    let active = phase.active_model.as_ref()?;
+    if phase.phase != RuntimePhase::ModelReady || active.plugin_id != selected.model_id || active.asset_revision != selected.revision { return None; }
+    phase.asr_capabilities.map(|c| c.streaming.is_some())
+}
+
 fn recognition(s: &State, p: &AsrPreferences, available: bool, layer: &mut Vec<El>) -> El {
     let capability = asr_language_capability(&p.recognizer_id);
     let current = capability.map(|c| {
@@ -562,12 +584,31 @@ fn recognition(s: &State, p: &AsrPreferences, available: bool, layer: &mut Vec<E
         })
         .unwrap_or_default();
     let title = s.t(tr::ref_asr_language());
+    let support = streaming_support(s);
+    let mode_title = s.t(tr::asr_recognition_mode());
+    let batch = s.t(tr::asr_recognition_batch());
+    let streaming = s.t(tr::asr_recognition_streaming());
+    let (selected, shown) = match p.recognition_mode {
+        AsrRecognitionMode::Batch => ("batch", batch.clone()),
+        AsrRecognitionMode::Streaming => ("streaming", streaming.clone()),
+    };
+    let mut stream_option = ComboboxOption::new("streaming", streaming);
+    stream_option.disabled = support != Some(true);
+    let note = s.t(match support {
+        Some(true) => tr::asr_recognition_streaming_note(),
+        Some(false) => tr::asr_recognition_unsupported(),
+        None => tr::asr_recognition_unknown(),
+    });
     let mut card = sk::card("settings-asr-recognition", 16.0, 9.0)
         .child(sk::heading(
             s.t(tr::ref_asr_parameters()),
             String::new(),
             '\u{f83e}',
             false,
+        ))
+        .child(sk::icon_setting_row(
+            "settings-asr-recognition-mode-row", mode_title.clone(), note, '\u{f130}',
+            col().w(180.0).child(select(s, Select::Recognition, mode_title, vec![ComboboxOption::new("batch", batch), stream_option], Some(selected.into()), shown, true, layer)),
         ))
         .child(top(
             title.clone(),

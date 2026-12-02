@@ -56,12 +56,12 @@ pub fn fixture() -> Hub {
         ),
         (
             "gigaam-v3",
-            "GigaAM v3",
+            "GigaAM",
             "asr",
-            "3.0.0",
-            vec![("gigaam_ctc", "GigaAM CTC", "RU")],
+            "1.0.2",
+            vec![("gigaam_v4_rnnt", "GigaAM v4 RNNT", "RU")],
             NativeBackend::Cuda,
-            false,
+            true,
         ),
         (
             "whisper",
@@ -159,6 +159,7 @@ pub fn fixture() -> Hub {
                     execution: ready.then_some((backend, matches!(backend, NativeBackend::Cuda | NativeBackend::Wgpu).then(|| "fixture-gpu".into()), true)),
                     inference: WorkerInferenceOptions::default(),
                     artifacts: vec![],
+                    automatic_download: true,
                 }
             })
             .collect();
@@ -194,7 +195,7 @@ pub fn fixture() -> Hub {
             selected: id == "f5-tts",
             dependency: None,
             issue: None,
-            version: Some(version.into()), bytes: Some(24 * 1024 * 1024), update_available: false,
+            version: Some(version.into()), bytes: Some(24 * 1024 * 1024), update_target: None,
         });
         hub.packages.push(Package {
             key,
@@ -238,7 +239,7 @@ pub fn fixture() -> Hub {
             selected: false,
             dependency: Some(dependency),
             issue: None,
-            version: None, bytes: None, update_available: false,
+            version: None, bytes: None, update_target: None,
         });
     }
     hub

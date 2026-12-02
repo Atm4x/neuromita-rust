@@ -124,6 +124,7 @@ pub enum Command {
     CancelPresetCheck,
     SaveMcp(neuromita::settings::McpSettings),
     SaveStandard(u64, neuromita::presentation::StandardSettingsEdit),
+    InspectAssets(uuid::Uuid),
     CheckNativeUpdate,
     DownloadNativeUpdate,
     Dataset(super::dataset::Action, super::dataset::Query),
@@ -259,6 +260,10 @@ pub enum Command {
     #[cfg(feature = "rune-ui")]
     RetryGroup(ChatOrigin),
     Send(ChatOrigin, String),
+    #[cfg(feature = "rune-ui")]
+    SendWithScreen(ChatOrigin, uuid::Uuid, String),
+    #[cfg(feature = "rune-ui")]
+    CancelScreenSend(ChatOrigin, uuid::Uuid),
     DraftChanged(ChatOrigin, String),
     #[cfg(feature = "rune-ui")]
     EditDraft(ChatOrigin, u64, String),
@@ -400,7 +405,7 @@ impl WorkerBrowserSelection {
             WorkerBrowserCommand::PrepareRecipe { id, digest, model, replace_archive } => {
                 let mut selection = neuromita::ai_runtime::native_worker_recipe::WorkerRecipeSelection {
                     model_ids: Vec::new(),
-                    include_rvc: replace_archive.is_none() && id == "silero-tts",
+                    include_rvc: false,
                     replace_archive, package_id: id, archive_sha256: digest,
                 };
                 if selection.replace_archive.is_some() {
@@ -409,7 +414,10 @@ impl WorkerBrowserSelection {
                 owner.prepare_worker_package(&selection.package_id, &selection.archive_sha256, &cancel).await?;
                 if cancel.is_cancelled() { return Err("Installation cancelled".into()); }
                 let package = owner.worker_package_plan(&selection.package_id, &selection.archive_sha256).await?;
+                selection.include_rvc = selection.replace_archive.is_none()
+                    && selection.package_id == "silero-tts" && !package.rvc_available;
                 let initial = match model {
+                    _ if selection.replace_archive.is_some() => None,
                     Some(id) => {
                         let model = package
                             .models
@@ -424,7 +432,7 @@ impl WorkerBrowserSelection {
                     None if selection.model_ids.is_empty() => package.default_download_model(),
                     None => None,
                 };
-                if let Some(model) = initial.filter(|model| !package.uses_local_artifacts(model))
+                if let Some(model) = initial.filter(|model| !package.uses_local_artifacts(model) && !package.readiness(model).weights_ready)
                     && !selection.model_ids.contains(&model.model_id)
                 {
                     selection.model_ids.push(model.model_id.clone());
@@ -601,6 +609,7 @@ impl From<neuromita::games::GameReceipt> for SeaBattleView {
 pub enum Update {
     #[cfg(feature = "rune-ui")]
     CharacterInspector(uuid::Uuid, CharacterId, Result<InspectorOutcome, String>),
+    AssetInventory(uuid::Uuid, Result<neuromita::presentation::AssetInventorySummary, String>),
     NativeUpdateChecked(Result<neuromita::updater::check::NativeUpdateResult, String>),
     NativeUpdateDownloaded(Result<neuromita::updater::check::NativeDownloadResult, String>),
     Dataset(Result<Box<super::dataset::DatasetView>, String>),
@@ -613,6 +622,7 @@ pub enum Update {
     SpeechSessionStatus(SpeechSessionSnapshot),
     MicrophoneTestStatus(MonitorSnapshot),
     SpeechDraft(neuromita::presentation::SpeechDraftSnapshot),
+    SpeechPartial(Option<neuromita::audio::transcript_bridge::RoutedPartial>),
     #[cfg(feature = "rune-ui")]
     DraftEdited(ChatOrigin, u64, Result<neuromita::presentation::SpeechDraftSnapshot, String>),
     SpeechSelection(SpeechSelector, Result<Box<SpeechSettings>, String>),
@@ -697,6 +707,8 @@ pub enum Update {
         Result<neuromita::presentation::ConversationHistoryPage, String>,
     ),
     Sent(ChatOrigin, String),
+    #[cfg(feature = "rune-ui")]
+    ScreenSendCancelled(ChatOrigin, uuid::Uuid),
     FileAttached(ChatOrigin, String, String),
     VideoCapture(super::capture::View),
     #[cfg(feature = "rune-ui")]
@@ -985,6 +997,7 @@ async fn observe(
     let mut preset_checks = tokio::task::JoinSet::new();
     let mut update_tasks = tokio::task::JoinSet::<Update>::new();
     let mut dataset_tasks = tokio::task::JoinSet::<Update>::new();
+    let mut asset_tasks = tokio::task::JoinSet::<Update>::new();
     publish(Update::VideoCapture(media.view()));
     let mut connections = administration.connections.observe();
     let mut memories = MemoryWatch::start(administration, CharacterId::Crazy)?;
@@ -1028,10 +1041,13 @@ async fn observe(
     publish(Update::McpConfiguration(mcp_configuration.clone()));
     let mut presets = presenter.observe_presets();
     let mut selection = presenter.observe_selection().map_err(|e| e.to_string())?;
+    let mut observed_timeline_selection = *selection.borrow();
     let mut runtime_status = administration.ai_runtime.observe();
     let mut speech_status = administration.speech.observe();
     let mut microphone_test = administration.audio_input.observe_test();
     let mut draft_updates = administration.speech_chat.observe();
+    let mut partial_updates = app.observe_partial_transcripts();
+    publish(Update::SpeechPartial(partial_updates.borrow_and_update().clone()));
     publish(Update::SpeechDraft(
         draft_updates.borrow_and_update().clone(),
     ));
@@ -1078,9 +1094,17 @@ async fn observe(
             requests.borrow_and_update();
             settings.borrow_and_update();
             presets.borrow_and_update();
-            selection.borrow_and_update();
+            let timeline_selection = *selection.borrow_and_update();
+            if timeline_selection != observed_timeline_selection {
+                observed_timeline_selection = timeline_selection;
+                let _cancelled = media.clear();
+                #[cfg(feature = "rune-ui")]
+                if let Some((origin,ticket)) = _cancelled { publish(Update::ScreenSendCancelled(origin,ticket)); }
+                publish(Update::VideoCapture(media.view()));
+            }
             match administration.settings.snapshot() {
                 Ok(settings) => {
+                    if media.invalidate_buffers(settings.revision) { publish(Update::VideoCapture(media.view())); }
                     let preferences = catalog_preferences(&settings.values);
                     if preferences != observed_catalog_preferences {
                         observed_catalog_preferences = preferences;
@@ -1165,7 +1189,9 @@ async fn observe(
                 character = value.character;
                 selection_revision = value.revision;
                 pending = None;
-                media.clear();
+                let _cancelled = media.clear();
+                #[cfg(feature = "rune-ui")]
+                if let Some((origin,ticket)) = _cancelled { publish(Update::ScreenSendCancelled(origin,ticket)); }
                 publish(Update::VideoCapture(media.view()));
                 publish(Update::Selection(value));
                 let draft = administration.speech_chat.snapshot();
@@ -1179,9 +1205,15 @@ async fn observe(
                 group_turns.borrow_and_update();
             },
             completed = media.next() => {
-                media.complete(completed);
+                let sent = media.complete(completed, &administration.speech_chat).await;
+                refresh_views = sent.is_some();
+                if let Some((origin, text, result)) = sent {
+                    match result {
+                        Ok(()) => publish(Update::Sent(origin, text)),
+                        Err(error) => publish(Update::ChatError(origin, error)),
+                    }
+                }
                 publish(Update::VideoCapture(media.view()));
-                refresh_views = false;
             }
             checked = preset_checks.join_next(), if !preset_checks.is_empty() => {
                 if let Some(Ok((ticket, result))) = checked { publish(Update::PresetChecked(ticket, result)); }
@@ -1191,6 +1223,10 @@ async fn observe(
                 if let Some(Ok(update)) = result { publish(update); }
                 refresh_views = false;
             }
+            result = asset_tasks.join_next(), if !asset_tasks.is_empty() => {
+                if let Some(Ok(update)) = result { publish(update); }
+                refresh_views = false;
+            },
             result = dataset_tasks.join_next(), if !dataset_tasks.is_empty() => {
                 if let Some(Ok(update)) = result { publish(update); }
                 refresh_views = false;
@@ -1224,6 +1260,16 @@ async fn observe(
                             Update::NativeUpdateDownloaded(result)
                         });
                     }
+                    refresh_views = false;
+                },
+                Some(Command::InspectAssets(ticket)) => {
+                    if asset_tasks.is_empty() {
+                        let owner = presenter.clone();
+                        asset_tasks.spawn(async move {
+                            let result = tokio::task::spawn_blocking(move || owner.inspect_assets()).await.map_err(|error|error.to_string()).and_then(|result|result);
+                            Update::AssetInventory(ticket,result)
+                        });
+                    } else { publish(Update::AssetInventory(ticket,Err("Asset inventory already in progress".into()))); }
                     refresh_views = false;
                 },
                 Some(Command::Dataset(action,query)) => {
@@ -1850,6 +1896,25 @@ async fn observe(
                     publish(Update::DraftEdited(origin, ticket, result));
                     refresh_views = false;
                 },
+                #[cfg(feature = "rune-ui")]
+                Some(Command::SendWithScreen(origin, ticket, text)) => {
+                    let expected = ChatSelection { character: origin.character, revision: origin.selection_revision };
+                    if administration.selection.snapshot() != expected {
+                        publish(Update::ChatError(origin, "Chat selection changed before capture".into()));
+                    } else if let Err(error) = media.start_auto_send(origin, ticket, text) {
+                        publish(Update::ChatError(origin, error));
+                    }
+                    publish(Update::VideoCapture(media.view()));
+                    refresh_views = false;
+                },
+                #[cfg(feature = "rune-ui")]
+                Some(Command::CancelScreenSend(origin, ticket)) => {
+                    if media.cancel_auto_send(origin, ticket) {
+                        publish(Update::ScreenSendCancelled(origin, ticket));
+                        publish(Update::VideoCapture(media.view()));
+                    }
+                    refresh_views = false;
+                },
                 Some(Command::Send(origin, text)) => {
                     if !chat_fence::accepts(
                         origin.character.index() as i32,
@@ -1896,7 +1961,9 @@ async fn observe(
                     ) {
                         if administration.selection.snapshot() != (ChatSelection { character: origin.character, revision: origin.selection_revision }) {
                             publish(Update::ChatError(origin, "Chat selection changed before capture".into()));
-                            media.clear();
+                            let _cancelled = media.clear();
+                            #[cfg(feature = "rune-ui")]
+                            if let Some((origin,ticket)) = _cancelled { publish(Update::ScreenSendCancelled(origin,ticket)); }
                             publish(Update::VideoCapture(media.view()));
                             continue;
                         }
@@ -1972,6 +2039,11 @@ async fn observe(
                 publish(Update::RemoteVoiceState(remote_message(&state.phase).into(), state.busy));
                 refresh_views = false;
             },
+            changed = partial_updates.changed() => {
+                changed.map_err(|_| "Speech partial observation closed")?;
+                publish(Update::SpeechPartial(partial_updates.borrow_and_update().clone()));
+                refresh_views = false;
+            },
             changed = draft_updates.changed() => {
                 changed.map_err(|_| "Speech draft Presenter observation closed")?;
                 publish(Update::SpeechDraft(draft_updates.borrow_and_update().clone()));
@@ -2003,12 +2075,21 @@ async fn observe(
                 }
                 refresh_views = false;
             },
-            result = settings.changed() => { result.map_err(|_| "Settings observation closed")?; },
+            result = settings.changed() => {
+                result.map_err(|_| "Settings observation closed")?;
+                if media.invalidate_buffers(settings.borrow().revision) { publish(Update::VideoCapture(media.view())); }
+            },
             result = presets.changed() => { result.map_err(|_| "Preset observation closed")?; },
             result = selection.changed() => {
                 result.map_err(|_| "Timeline observation closed")?;
-                media.clear();
-                publish(Update::VideoCapture(media.view()));
+                let timeline_selection = *selection.borrow_and_update();
+                if timeline_selection != observed_timeline_selection {
+                    observed_timeline_selection = timeline_selection;
+                    let _cancelled = media.clear();
+                    #[cfg(feature = "rune-ui")]
+                    if let Some((origin,ticket)) = _cancelled { publish(Update::ScreenSendCancelled(origin,ticket)); }
+                    publish(Update::VideoCapture(media.view()));
+                }
             },
             result = async {
                 match runtime_status.as_mut() {

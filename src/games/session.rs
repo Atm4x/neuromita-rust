@@ -23,6 +23,8 @@ to the end of this match.";
 pub enum GameError {
     #[error("mini-games are disabled")]
     Disabled,
+    #[error("starting mini-games while Unity is connected is disabled")]
+    UnityConnected,
     #[error("there is no active game")]
     NoActiveGame,
     #[error("the game is not in that phase")]

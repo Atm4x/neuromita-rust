@@ -24,6 +24,12 @@ pub struct WorkerRecipeSelection {
     pub replace_archive: Option<String>,
 }
 
+impl WorkerRecipeSelection {
+    pub fn has_resources(&self) -> bool {
+        !self.model_ids.is_empty() || self.include_rvc || self.replace_archive.is_some()
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct WorkerRecipeModel {
     pub id: String,

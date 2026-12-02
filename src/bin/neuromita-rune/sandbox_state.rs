@@ -11,6 +11,7 @@ use uuid::Uuid;
 #[derive(Debug, PartialEq, Eq)]
 enum Pending {
     Send(ChatOrigin, String),
+    AutoSend(ChatOrigin, String, Uuid),
     File(ChatOrigin, String, String),
     Capture(ChatOrigin, String, Uuid),
 }
@@ -18,7 +19,7 @@ enum Pending {
 impl Pending {
     fn origin(&self) -> ChatOrigin {
         match self {
-            Self::Send(o, _) | Self::File(o, ..) | Self::Capture(o, ..) => *o,
+            Self::Send(o, _) | Self::AutoSend(o, ..) | Self::File(o, ..) | Self::Capture(o, ..) => *o,
         }
     }
 }
@@ -95,11 +96,13 @@ pub(super) struct SandboxUi {
     pub capture_open: bool,
     pub capture_preview_open: bool,
     pub count: u8,
+    pub analysis_interval_secs: u32,
     pub images: Vec<Image>,
     pub file: Option<StagedFile>,
     cache: ImageCache,
     decoded_id: Option<Uuid>,
     capture_pending: bool,
+    buffer_requested: bool,
     pending: Option<Pending>,
     pub draft_sync: DraftSync,
 }
@@ -123,11 +126,13 @@ impl Default for SandboxUi {
             capture_open: false,
             capture_preview_open: false,
             count: 1,
+            analysis_interval_secs: 30,
             images: Vec::new(),
             file: None,
             cache: ImageCache::new(Arc::new(|| {})),
             decoded_id: None,
             capture_pending: false,
+            buffer_requested: false,
             pending: None,
             draft_sync: DraftSync::default(),
         }
@@ -143,7 +148,7 @@ impl SandboxUi {
     }
 
     pub fn observe_capture(&mut self, view: View, origin: Option<ChatOrigin>) {
-        if view.preview_origin.is_some() && view.preview_origin != origin {
+        if (view.preview_origin.is_some() && view.preview_origin != origin) || view.buffers.iter().any(|buffer| Some(buffer.origin) != origin) {
             return;
         }
         if self.decoded_id != view.preview_id {
@@ -177,13 +182,14 @@ impl SandboxUi {
         self.draft_sync.reset_selection();
         self.file = None;
         self.capture_pending = false;
+        self.buffer_requested = false;
         self.decoded_id = None;
         self.capture_preview_open = false;
         self.images.clear();
         if self
             .capture
             .as_ref()
-            .is_some_and(|v| v.busy || v.preview_id.is_some())
+            .is_some_and(|v| v.busy || v.preview_id.is_some() || !v.buffers.is_empty())
         {
             self.capture = None;
         }
@@ -197,6 +203,19 @@ impl SandboxUi {
     pub fn message_pending(&self) -> bool {
         self.pending.is_some()
     }
+    pub fn auto_send_ticket(&self) -> Option<Uuid> {
+        match self.pending { Some(Pending::AutoSend(_, _, ticket)) => Some(ticket), _ => None }
+    }
+    pub fn ack_auto_cancel(&mut self, origin: ChatOrigin, ticket: Uuid) -> bool {
+        if matches!(self.pending, Some(Pending::AutoSend(o, _, id)) if o == origin && id == ticket) {
+            self.pending = None;
+            true
+        } else { false }
+    }
+    pub fn buffering(&self) -> bool {
+        self.capture.as_ref().is_some_and(|v| !v.buffers.is_empty())
+    }
+
     pub fn capture_busy(&self) -> bool {
         self.capture_pending || self.capture.as_ref().is_some_and(|v| v.busy)
     }
@@ -238,7 +257,7 @@ impl SandboxUi {
     }
 
     pub fn ack_sent(&mut self, origin: ChatOrigin, text: &str) -> bool {
-        if !matches!(&self.pending, Some(Pending::Send(o, t) | Pending::Capture(o, t, _)) if *o == origin && t == text)
+        if !matches!(&self.pending, Some(Pending::Send(o, t) | Pending::AutoSend(o, t, _) | Pending::Capture(o, t, _)) if *o == origin && t == text)
         {
             return false;
         }
@@ -427,9 +446,14 @@ impl State {
         }
         let origin = self.origin().expect("live sandbox");
         let text = self.draft.text.clone();
-        if self.dispatch(Command::Send(origin, text.clone())) {
-            self.sandbox_ui.pending = Some(Pending::Send(origin, text));
-        }
+        let auto = self.settings.as_ref().is_some_and(|v| v.values.capture.auto_attach_screen);
+        let (command, pending) = if auto {
+            let ticket = Uuid::new_v4();
+            (Command::SendWithScreen(origin, ticket, text.clone()), Pending::AutoSend(origin, text, ticket))
+        } else {
+            (Command::Send(origin, text.clone()), Pending::Send(origin, text))
+        };
+        if self.dispatch(command) { self.sandbox_ui.pending = Some(pending); }
     }
 
     pub fn stage_file(&mut self, origin: ChatOrigin, path: PathBuf) {
@@ -464,7 +488,23 @@ impl State {
         }
     }
 
+    pub(super) fn stop_capture_buffers_on_leave(&mut self) -> bool {
+        if !self.sandbox_ui.buffer_requested && !self.sandbox_ui.buffering() { return true; }
+        if let Some(origin) = self.origin() {
+            if !self.dispatch(Command::Capture(origin, Action::StopBuffers)) { return false; }
+        }
+        self.sandbox_ui.buffer_requested = false;
+        true
+    }
+
     pub fn capture_action(&mut self, action: Action) {
+        if matches!(&action, Action::StopBuffer(_) | Action::StopBuffers | Action::StopAnalysis(_)) {
+            if let Some(origin) = self.origin() {
+                let all = matches!(&action, Action::StopBuffers);
+                if self.dispatch(Command::Capture(origin, action)) && all { self.sandbox_ui.buffer_requested = false; }
+            }
+            return;
+        }
         if self.group_busy() || !self.sandbox_live() || self.sandbox_ui.message_pending() || self.sandbox_ui.change.is_some() {
             return;
         }
@@ -479,7 +519,9 @@ impl State {
             Action::Save(_) => false,
             _ => view.available && self.sandbox_ui.media_idle() && self.sandbox_ui.file.is_none(),
         };
+        let starting = matches!(&action, Action::StartScreenBuffer | Action::StartCameraBuffer(..));
         if allowed && self.dispatch(Command::Capture(origin, action)) {
+            if starting { self.sandbox_ui.buffer_requested = true; }
             self.sandbox_ui.capture_pending = true;
         }
     }
@@ -541,6 +583,19 @@ mod tests {
         ui.pending = Some(Pending::File(origin(7), "draft".into(), "one.jpg".into()));
         assert!(ui.ack_file(origin(7), "draft", "one.jpg"));
         assert!(ui.file.is_none());
+    }
+
+    #[test]
+    fn automatic_capture_cancellation_requires_exact_origin_and_ticket() {
+        let mut ui = SandboxUi::default();
+        let ticket = Uuid::new_v4();
+        ui.pending = Some(Pending::AutoSend(origin(7), "draft".into(), ticket));
+        assert!(!ui.ack_auto_cancel(origin(8), ticket));
+        assert!(!ui.ack_auto_cancel(origin(7), Uuid::new_v4()));
+        assert_eq!(ui.auto_send_ticket(), Some(ticket));
+        assert!(ui.ack_auto_cancel(origin(7), ticket));
+        assert!(!ui.message_pending());
+        assert!(!ui.ack_auto_cancel(origin(7), ticket));
     }
 
     #[test]

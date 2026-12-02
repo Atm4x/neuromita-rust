@@ -5,7 +5,7 @@ use neuromita::{
     ai_runtime::{AiService, voice_set::VoiceSetReference},
     localization::LocalizedText,
     settings::{
-        AppSettings, PersistenceState, SettingsArea, SettingsSnapshot, SpeechModelReference,
+        AppSettings, AsrRecognitionMode, PersistenceState, SettingsArea, SettingsSnapshot, SpeechModelReference,
         StructuredDisplayMode, TtsBackend, Volume,
     },
 };
@@ -17,6 +17,7 @@ pub enum Tab {
     #[default]
     General,
     Section(SettingsArea),
+    Mcp,
 }
 impl Tab {
     pub fn all() -> impl Iterator<Item = Self> {
@@ -37,10 +38,12 @@ impl Tab {
             .into_iter()
             .map(Self::Section),
         )
+        .chain(std::iter::once(Self::Mcp))
     }
     pub fn key(self) -> &'static str {
         match self {
             Self::General => "general",
+            Self::Mcp => "mcp",
             Self::Section(area) => match area {
                 SettingsArea::Language => "language",
                 SettingsArea::Api => "runtime",
@@ -59,6 +62,7 @@ impl Tab {
     pub fn title(self) -> LocalizedText {
         match self {
             Self::General => tr::settings_tab_general(),
+            Self::Mcp => tr::settings_tab_mcp(),
             Self::Section(area) => match area {
                 SettingsArea::Language => tr::settings_tab_language(),
                 SettingsArea::Api => tr::settings_tab_api(),
@@ -76,7 +80,7 @@ impl Tab {
     }
     pub fn visible(self, values: Option<&AppSettings>) -> bool {
         match self {
-            Self::General => true,
+            Self::General | Self::Mcp => true,
             Self::Section(area) => values.is_none_or(|v| v.interface.visibility.is_visible(area)),
         }
     }
@@ -102,6 +106,7 @@ pub enum Edit {
     VoiceSet(VoiceSetReference),
     AsrEnabled(bool),
     InputMode(String),
+    RecognitionMode(AsrRecognitionMode),
     InstantSend(bool),
     DelayedSend(bool),
     MergeChat(bool),
@@ -138,6 +143,7 @@ impl Edit {
             Self::VoiceSet(reference) => v.speech.voice_set = Some(reference.clone()),
             Self::AsrEnabled(on) => v.speech.asr.enabled = *on,
             Self::InputMode(mode) => v.speech.asr.input_mode = mode.clone(),
+            Self::RecognitionMode(mode) => v.speech.asr.recognition_mode = *mode,
             Self::InstantSend(on) => v.speech.asr.instant_send = *on,
             Self::DelayedSend(on) => v.speech.asr.delayed_send = *on,
             Self::MergeChat(on) => v.speech.asr.merge_chat = *on,
@@ -195,6 +201,7 @@ impl Edit {
             Self::VoiceSet(reference) => Command::SelectVoiceSet(reference.clone()),
             Self::AsrEnabled(on) => Command::AsrWorkerEnabled(*on),
             Self::InputMode(_)
+            | Self::RecognitionMode(_)
             | Self::InstantSend(_)
             | Self::DelayedSend(_)
             | Self::MergeChat(_)

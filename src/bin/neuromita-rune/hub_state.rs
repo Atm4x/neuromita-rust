@@ -76,7 +76,7 @@ pub struct Card {
     pub issue: Option<String>,
     pub version: Option<String>,
     pub bytes: Option<u64>,
-    pub update_available: bool,
+    pub update_target: Option<Key>,
 }
 #[derive(Clone, Debug)]
 pub struct Backend {
@@ -120,6 +120,12 @@ pub struct Model {
     pub execution: Option<(NativeBackend, Option<String>, bool)>,
     pub inference: WorkerInferenceOptions,
     pub artifacts: Vec<(String, bool)>,
+    pub automatic_download: bool,
+}
+impl Model {
+    pub fn recipe_installable(&self) -> bool {
+        self.automatic_download && !self.readiness.weights_ready
+    }
 }
 #[derive(Clone)]
 pub struct Package {
@@ -196,6 +202,7 @@ impl Package {
                         .cloned()
                         .unwrap_or_default(),
                     artifacts,
+                    automatic_download: !local,
                 }
             })
             .collect();
@@ -295,6 +302,7 @@ pub struct RecipeSession {
     pub key: Key,
     pub requested_model: Option<String>,
     pub replaces: Option<Key>,
+    pub review_auto_open: bool,
     pub stage: RecipeStage,
     pub selection: Option<WorkerRecipeSelection>,
     pub plan: Option<Box<WorkerRecipePlan>>,
@@ -303,7 +311,7 @@ pub struct RecipeSession {
 }
 impl RecipeSession {
     pub fn new(key: Key) -> Self {
-        Self { key, requested_model: None, replaces: None, stage: RecipeStage::Preparing, selection: None, plan: None,
+        Self { key, requested_model: None, replaces: None, review_auto_open: false, stage: RecipeStage::Preparing, selection: None, plan: None,
             error: None, model_menu: false }
     }
     pub fn transition(&mut self, stage: RecipeStage) {
@@ -366,7 +374,6 @@ pub struct Hub {
     pub download: Option<(String, i32, bool)>,
     pub session: Option<NativeModelSnapshot>,
     pub discovery_errors: usize,
-    package_updates: Vec<(Key, Key)>,
 }
 impl Hub {
     pub fn new() -> Self {
@@ -399,16 +406,16 @@ impl Hub {
             download: None,
             session: None,
             discovery_errors: 0,
-            package_updates: Vec::new(),
         }
     }
     pub fn update_for(&self, key: &Key) -> Option<&Key> {
-        self.package_updates.iter().find(|(old, _)| old == key).map(|(_, next)| next)
-    }
-    pub fn required_update_model(&self, id: &str) -> bool {
-        self.recipe.as_ref().and_then(|recipe| recipe.replaces.as_ref())
-            .and_then(|key| self.packages.iter().find(|package| &package.key == key))
-            .is_some_and(|package| package.models.iter().any(|model| model.id == id && !model.receipts.is_empty()))
+        self.cards.iter().find(|card| card.key.as_ref() == Some(key))
+            .and_then(|card| card.update_target.as_ref())
+            .or_else(|| {
+                self.recipe.as_ref().filter(|recipe| {
+                    recipe.replaces.as_ref() == Some(key) && recipe.stage != RecipeStage::Complete
+                }).map(|recipe| &recipe.key)
+            })
     }
     pub fn package(&self) -> Option<&Package> {
         let key = self.selected.as_ref()?;
@@ -691,7 +698,7 @@ impl Hub {
                     _ => None,
                 },
                 issue: None,
-                version: None, bytes: None, update_available: false,
+                version: None, bytes: None, update_target: None,
             })
             .chain(projected.pending_packages.into_iter().map(|p| Card {
                 key: Some(Key {
@@ -706,29 +713,20 @@ impl Hub {
                 selected: false,
                 dependency: None,
                 issue: Some(p.metadata_error),
-                version: None, bytes: None, update_available: false,
+                version: None, bytes: None, update_target: None,
             }))
             .collect();
         let metadata = catalog.packages.iter().map(|plan| &plan.package)
             .chain(catalog.discovered.iter()).chain(catalog.issues.iter().map(|issue| &issue.package))
             .collect::<Vec<_>>();
-        self.package_updates = catalog.packages.iter().filter(|plan| plan.package_verified).filter_map(|plan| {
-            let update = catalog.package_update(&plan.package)?;
-            let target = catalog.packages.iter().find(|next| &next.package == update);
-            if target.is_some_and(|next| next.service_installations.iter().any(|receipt| receipt.weights_ready))
-                && !plan.service_installations.iter().any(|receipt| receipt.selected || receipt.worker_ready)
-            { return None; }
-            Some((Key { package_id: plan.package.package_id.clone(), archive_sha256: plan.package.archive.sha256.clone() },
-                Key { package_id: update.package_id.clone(), archive_sha256: update.archive.sha256.clone() }))
-        }).collect();
         for card in &mut self.cards {
             let Some(key) = &card.key else { continue; };
             if let Some(package) = metadata.iter().find(|p| p.package_id == key.package_id && p.archive.sha256 == key.archive_sha256) {
                 card.version = Some(package.package_version.clone());
                 card.bytes = Some(package.archive.size_bytes);
             }
-            card.update_available = self.package_updates.iter().any(|(old, next)| old == key || next == key);
         }
+        self.cards = logical_cards(std::mem::take(&mut self.cards), &metadata, &catalog.published);
         self.packages = catalog.packages.iter().map(Package::project).collect();
         self.discovery_errors = projected.discovery_error_count;
         self.loaded = true;
@@ -839,7 +837,7 @@ impl Hub {
                                 recipe.transition(RecipeStage::Complete);
                                 recipe.error = None;
                                 if recipe.replaces.as_ref().is_some_and(|old| self.selected.as_ref() == Some(old)) {
-                                    updated_key = Some(recipe.key.clone());
+                                    updated_key = Some((recipe.key.clone(), recipe.requested_model.clone().or_else(|| self.model.clone())));
                                 }
                                 if let Some(Confirm::CancelRecipe { key, return_to_recipe }) = &self.confirmation {
                                     if key == &recipe.key {
@@ -848,7 +846,12 @@ impl Hub {
                                 }
                             }
                         }
-                        if let Some(key) = updated_key { self.select_package(key); }
+                        if let Some((key, model)) = updated_key {
+                            self.select_package(key);
+                            if let Some(model) = model.filter(|id| self.package().is_some_and(|p| p.models.iter().any(|m| &m.id == id))) {
+                                self.reset_draft(Some(model));
+                            }
+                        }
                         Some(strings::hub_install_complete())
                     }
                     WorkerBrowserUpdate::WeightsRequested => Some(strings::hub_install_started()),
@@ -928,9 +931,10 @@ impl State {
         }
     }
     pub fn hub_toggle_recipe_model(&mut self, id: &str) {
-        if self.hub.busy() || self.hub.required_update_model(id) { return; }
+        if self.hub.busy() { return; }
         let Some(recipe) = &mut self.hub.recipe else { return; };
-        if recipe.stage != RecipeStage::Review || recipe.key.package_id == "rvc-v2" { return; }
+        if recipe.stage != RecipeStage::Review || recipe.key.package_id == "rvc-v2" || recipe.selection.as_ref().is_some_and(|s| s.replace_archive.is_some()) { return; }
+        if !self.hub.packages.iter().find(|p| p.key == recipe.key).is_some_and(|p| p.models.iter().any(|m| m.id == id && m.recipe_installable())) { return; }
         let Some(selection) = &mut recipe.selection else { return; };
         if selection.model_ids.iter().any(|m| m == id) { selection.model_ids.retain(|m| m != id); }
         else { selection.model_ids.push(id.into()); selection.model_ids.sort(); }
@@ -947,7 +951,7 @@ impl State {
     pub fn hub_toggle_recipe_rvc(&mut self) {
         if self.hub.busy() { return; }
         if let Some(recipe) = &mut self.hub.recipe {
-            if recipe.stage != RecipeStage::Review { return; }
+            if recipe.stage != RecipeStage::Review || recipe.selection.as_ref().is_some_and(|s| s.replace_archive.is_some()) || self.hub.packages.iter().find(|p| p.key == recipe.key).is_some_and(|p| p.rvc_available) { return; }
             if let Some(selection) = &mut recipe.selection { selection.include_rvc = !selection.include_rvc; }
         }
         self.hub_review_recipe();
@@ -970,7 +974,11 @@ impl State {
             self.hub_update_worker(key, Some(model));
             return;
         }
-        self.hub_start_recipe_with_model(key, Some(model));
+        if self.hub.packages.iter().find(|p| p.key == key)
+            .is_some_and(|p| p.models.iter().any(|m| m.id == model && m.recipe_installable()))
+        {
+            self.hub_start_recipe_with_model(key, Some(model));
+        }
     }
     fn hub_start_recipe_with_model(&mut self, key: Key, model: Option<String>) {
         self.hub_prepare_recipe(key, model, None);
@@ -979,6 +987,7 @@ impl State {
         if self.hub.busy() || self.hub.recipe_reserved() { return; }
         if self.preview { self.hub.notice = Some(strings::preview_no_action()); return; }
         let mut recipe = RecipeSession::new(key.clone());
+        recipe.review_auto_open = model.is_some();
         recipe.requested_model.clone_from(&model);
         recipe.replaces.clone_from(&replaces);
         self.hub.recipe = Some(recipe);
@@ -1002,10 +1011,16 @@ impl State {
         let Some(recipe) = self
             .hub
             .recipe_for(&key)
-            .filter(|r| r.stage == RecipeStage::Review && r.replaces.is_none())
+            .filter(|r| r.stage == RecipeStage::Review)
         else {
             return;
         };
+        if let Some(plan) = recipe.plan.as_ref().filter(|plan| plan.selection.replace_archive.is_some()) {
+            if plan.download_bytes() == 0 && !plan.requires_license() {
+                self.hub_apply_recipe_plan();
+            }
+            return;
+        }
         let Some(model) = recipe.requested_model.as_ref() else {
             return;
         };
@@ -1018,6 +1033,7 @@ impl State {
         {
             self.hub_apply_recipe_plan();
         } else if recipe.plan.is_some()
+            && recipe.review_auto_open
             && self.page == crate::desktop::state::Page::AiHub
             && self.hub.selected.as_ref() == Some(&recipe.key)
         {
@@ -1037,7 +1053,7 @@ impl State {
             self.hub_review_recipe();
             return;
         }
-        if plan.selection.model_ids.is_empty() {
+        if !plan.selection.has_resources() {
             return;
         }
         let revision = match plan.revision() {
@@ -1108,6 +1124,9 @@ impl State {
     }
     pub fn hub_cancel_confirmation(&mut self) {
         let previous = self.hub.confirmation.take();
+        if let Some(Confirm::Package(key)) = &previous {
+            if let Some(recipe) = self.hub.recipe.as_mut().filter(|r| &r.key == key) { recipe.review_auto_open = false; }
+        }
         self.hub_finish_recipe_models();
         if let Some(Confirm::CancelRecipe { key, return_to_recipe: true }) = previous {
             self.hub.confirmation = Some(Confirm::Package(key));
@@ -1215,6 +1234,42 @@ impl State {
 
 }
 
+fn logical_cards(
+    cards: Vec<Card>,
+    metadata: &[&neuromita::ai_runtime::native_worker_package::WorkerPackage],
+    published: &[neuromita::ai_runtime::native_worker_package::WorkerPackage],
+) -> Vec<Card> {
+    let version = |card: &Card| {
+        let key = card.key.as_ref()?;
+        metadata.iter().find(|p| p.package_id == key.package_id && p.archive.sha256 == key.archive_sha256)?.release_version()
+    };
+    let installed_rank = |card: &Card| match card.status {
+        SpeechHubResourceState::PackageAndAssets => 2,
+        SpeechHubResourceState::PackageOnly => 1,
+        _ => 0,
+    };
+    let mut groups = BTreeMap::<String, Vec<Card>>::new();
+    for card in cards { groups.entry(card.id.clone()).or_default().push(card); }
+    groups.into_values().filter_map(|mut group| {
+        group.sort_by_key(|card| {
+            let is_published = card.key.as_ref().is_some_and(|key| published.iter()
+                .any(|p| p.package_id == key.package_id && p.archive.sha256 == key.archive_sha256));
+            (card.selected || card.ready, installed_rank(card), version(card), is_published, card.issue.is_none())
+        });
+        let mut card = group.pop()?;
+        if installed_rank(&card) != 0
+            && let Some(key) = &card.key
+            && let Some(installed) = metadata.iter().find(|p| p.package_id == key.package_id && p.archive.sha256 == key.archive_sha256)
+        {
+            card.update_target = published.iter()
+                .filter(|p| installed.can_update_to(p))
+                .max_by_key(|p| p.release_version())
+                .map(|p| Key { package_id: p.package_id.clone(), archive_sha256: p.archive.sha256.clone() });
+        }
+        Some(card)
+    }).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1229,6 +1284,33 @@ mod tests {
             .clone();
         hub.select_package(key);
         hub
+    }
+    #[test]
+    fn hub_groups_releases_and_never_offers_a_downgrade() {
+        use neuromita::ai_runtime::{native_registry::NativeFileRef, native_worker_package::WorkerPackage};
+        let hub = super::super::hub_fixture::fixture();
+        let make = |version: &str, digest: &str| WorkerPackage {
+            package_id: "gigaam-v3".into(), package_version: version.into(),
+            source_revision: "a".repeat(40), archive: NativeFileRef {
+                path: "test.zip".into(), size_bytes: 1, sha256: digest.repeat(64),
+            },
+        };
+        let old = make("1.0.2", "a");
+        let latest = make("1.0.10", "b");
+        let mut installed = hub.cards.iter().find(|card| card.id == old.package_id).unwrap().clone();
+        installed.status = SpeechHubResourceState::PackageAndAssets;
+        let mut available = installed.clone();
+        available.status = SpeechHubResourceState::Discovered;
+        available.key.as_mut().unwrap().archive_sha256 = latest.archive.sha256.clone();
+        let cards = logical_cards(vec![available.clone(), installed.clone()], &[&old, &latest], &[latest.clone()]);
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].key, installed.key);
+        assert_eq!(cards[0].update_target, available.key);
+        available.status = SpeechHubResourceState::PackageAndAssets;
+        let cards = logical_cards(vec![installed, available.clone()], &[&old, &latest], &[old.clone()]);
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].key, available.key);
+        assert!(cards[0].update_target.is_none());
     }
     #[test]
     fn silero_prefers_russian_and_cpu_has_no_gpu() {

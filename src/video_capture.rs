@@ -2,6 +2,7 @@ use std::{
     ffi::OsString,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::Arc,
     time::Duration,
 };
 
@@ -18,6 +19,10 @@ pub struct CameraDevice {
     input: String,
 }
 
+impl CameraDevice {
+    pub fn id(&self) -> &str { &self.input }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VideoSource {
     Screen,
@@ -27,7 +32,7 @@ pub enum VideoSource {
 }
 
 #[derive(Clone, Debug)]
-pub struct CapturedJpeg(Vec<u8>);
+pub struct CapturedJpeg(Arc<[u8]>);
 
 impl CapturedJpeg {
     pub fn bytes(&self) -> &[u8] {
@@ -38,7 +43,7 @@ impl CapturedJpeg {
         if bytes.len() < 4 || !bytes.starts_with(&[255, 216]) || !bytes.ends_with(&[255, 217]) {
             return Err(CaptureError::InvalidFrame);
         }
-        Ok(Self(bytes))
+        Ok(Self(bytes.into()))
     }
 }
 
@@ -152,8 +157,12 @@ impl VideoCapture {
                 "color=red:s=64x48".into(),
             ],
         };
+        let (interval_ms, quality, size) = match source {
+            VideoSource::Camera(_) => (settings.camera.interval_ms, settings.camera.jpeg_quality, settings.camera.size),
+            _ => (settings.interval_ms, settings.jpeg_quality, settings.screen_size),
+        };
         let mut frames = Vec::with_capacity(usize::from(count));
-        let interval = Duration::from_millis(u64::from(settings.interval_ms.clamp(100, 5000)));
+        let interval = Duration::from_millis(u64::from(interval_ms.clamp(100, 60_000)));
         for index in 0..count {
             if index != 0 {
                 tokio::select! {
@@ -162,7 +171,7 @@ impl VideoCapture {
                     _ = tokio::time::sleep(interval) => {}
                 }
             }
-            frames.push(self.frame(&input, settings.jpeg_quality, cancelled).await?);
+            frames.push(self.frame(&input, quality, size, cancelled).await?);
         }
         Ok(frames)
     }
@@ -178,17 +187,19 @@ impl VideoCapture {
         &self,
         input: &[OsString],
         quality: u8,
+        size: crate::settings::CaptureSize,
         cancelled: &CancellationToken,
     ) -> Result<CapturedJpeg, CaptureError> {
         let quality = 31_u32 - u32::from(quality.min(100)) * 29 / 100;
         let mut args = input.to_vec();
+        let scale = format!("scale=w='min(iw,{})':h='min(ih,{})':force_original_aspect_ratio=decrease:force_divisible_by=2", size.width, size.height);
         args.extend(
             [
                 "-an",
                 "-frames:v",
                 "1",
                 "-vf",
-                "scale=w='min(iw,1280)':h='min(ih,1280)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+                &scale,
                 "-threads",
                 "1",
                 "-c:v",
@@ -325,7 +336,7 @@ mod tests {
         let stop = CancellationToken::new();
         assert!(
             capture
-                .frame(&input, 80, &stop)
+                .frame(&input, 80, Default::default(), &stop)
                 .await
                 .unwrap()
                 .bytes()
@@ -334,7 +345,7 @@ mod tests {
         );
         stop.cancel();
         assert!(matches!(
-            capture.frame(&input, 80, &stop).await,
+            capture.frame(&input, 80, Default::default(), &stop).await,
             Err(CaptureError::Cancelled)
         ));
     }

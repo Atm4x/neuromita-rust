@@ -33,6 +33,7 @@ pub(super) fn view(s: &GameWindow) -> El {
     if let Some(id) = ui.character {
         body = body.child(sk::value_row(local(s,"Персонаж","Character"),s.t(character_definition(id).name)));
     }
+    if !s.snapshot.sea_start && s.snapshot.ready {body=body.child(note(s,"Новые партии запрещены настройками игр.","New matches are blocked by game settings."));}
     if ui.pending {body = body.child(note(s,"Ожидание владельца игры…","Waiting for game owner…"));}
     if let Some(error) = &ui.error {body = body.child(label(error,12.0,400.0,DANGER).wrap());}
     let Some(view) = &ui.view else {return body;};
@@ -41,7 +42,7 @@ pub(super) fn view(s: &GameWindow) -> El {
         return body.child(row().w_full().items_center().gap(8.0)
             .child(sk::ink(local(s,"Автоматический ход Миты","Automatically request Mita's turn")).grow(1.0).wrap())
             .child(sk::switch_for("sea-auto",local(s,"Автоматический ход Миты","Automatically request Mita's turn"),ui.auto_reactions,ready,|s:&mut GameWindow|s.send(Intent::Auto))))
-            .child(button(s,"sea-start",local(s,"Новая партия","New match"),ready,|s|s.send(Intent::Sea(UserGameCommand::Start{auto_reactions:s.snapshot.sea_battle.auto_reactions}))));
+            .child(button(s,"sea-start",local(s,"Новая партия","New match"),ready&&s.snapshot.sea_start,|s|s.send(Intent::Sea(UserGameCommand::Start{auto_reactions:s.snapshot.sea_battle.auto_reactions}))));
     };
     let status = match game.phase {
         Phase::Placement => local(s,"Расстановка кораблей","Ship placement"),

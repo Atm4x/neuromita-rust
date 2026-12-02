@@ -221,8 +221,19 @@ fn status(s: &State) -> El {
         Some(0) => local(s,"Нет подключений","No connections"),
         Some(n) => format!("{}: {n}",local(s,"Подключено","Connected")),
     };
+    let game_requests=values.map(|v| {
+        let mut next=v.game_link;
+        let allowed=!next.ignore_requests;
+        next.ignore_requests=allowed;
+        let title=local(s,"Запросы из игры","Game requests");
+        row().key("sandbox-game-requests-row").w_full().min_h(24.0).pl(10.0).gap(6.0).items_center()
+            .child(label(&title,11.0,500.0,MUTED).grow(1.0).min_w(0.0).wrap())
+            .child(sk::switch(s,"sandbox-game-requests-toggle",title,allowed,Edit::Standard(neuromita::presentation::StandardSettingsEdit::GameLink(next)),ready&&s.standard_editable()))
+            .child(el().w(28.0))
+    });
     let mut result=col().w_full().gap(8.0)
         .child(status_row(s,"sandbox-status-game",local(s,"Связь с игрой","Game connection"),game,if s.game_sessions.is_some_and(|n|n>0){SUCCESS}else{SUBTLE},SettingsArea::Games,None))
+        .children(game_requests)
         .child(status_row(s,"sandbox-status-voice",local(s,"Голос","Voice"),voice,if voice_active {SUCCESS}else{SUBTLE},SettingsArea::Voice,Some(sk::switch(s,"sandbox-voice-toggle",local(s,"Голос в лаунчере","Voice in launcher"),voice_on,Edit::VoiceInChat(!voice_on),ready))))
         .child(status_row(s,"sandbox-status-mic",local(s,"Микрофон","Microphone"),mic,if asr.phase==SpeechSessionPhase::Listening {SUCCESS}else if asr.phase==SpeechSessionPhase::Failed {DANGER}else{SUBTLE},SettingsArea::Asr,Some(sk::switch(s,"sandbox-mic-toggle",local(s,"Распознавание речи","Speech recognition"),mic_on,Edit::AsrEnabled(!mic_on),ready))));
     if let Some(v)=values.filter(|_|mic_on) {

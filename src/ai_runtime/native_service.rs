@@ -1281,17 +1281,28 @@ impl AiHubNativeService {
         let package = self.resolve_worker_package(&selection.package_id, &selection.archive_sha256).await?;
         if selection.replace_archive.is_some() {
             let installed = self.worker_update_models(&selection).await?;
-            if installed.iter().any(|id| !selection.model_ids.contains(id)) {
-                return Err("The update must include all installed models from this worker".into());
+            if selection.include_rvc || selection.model_ids != installed {
+                return Err("The update must retain exactly the installed models from this worker".into());
             }
         }
         let (plan, metadata) = self.observed_package(package, &observed).await?;
         if !plan.package_verified { return Err("Install and verify the worker first".into()); }
-        if plan.package.package_id == "rvc-v2" && plan.default_download_model().is_none_or(|model| !selection.model_ids.contains(&model.model_id)) {
+        if selection.replace_archive.is_none() && plan.package.package_id == "rvc-v2" && plan.default_download_model().is_none_or(|model| !selection.model_ids.contains(&model.model_id)) {
             return Err("RVC requires its engine model and all declared dependencies".into());
         }
         let mut runtimes = Vec::new();
         let mut entries = vec![self.recipe_entry(&plan, &metadata, &selection.model_ids, false, false, &mut runtimes)?];
+        if selection.replace_archive.is_some() {
+            if plan.saved_execution.iter().any(|(id, execution)| selection.model_ids.contains(id) && !execution.available) {
+                return Err("The new release does not support the configured execution backend/device".into());
+            }
+            for model in &mut entries[0].models {
+                let request = WorkerModelRequest { package_id: selection.package_id.clone(), archive_sha256: selection.archive_sha256.clone(), model_id: model.id.clone(), local_artifacts: Default::default(), tensorrt: None };
+                let weights = metadata.preview_model(&self.worker_package_root(), &plan.package, &request).map_err(|e| e.to_string())?.weights;
+                let destination = model.destination.clone();
+                if tokio::task::spawn_blocking(move || weights.verify_installed(&destination).is_ok()).await.map_err(|e| e.to_string())? { model.bytes = 0; }
+            }
+        }
         let mut pending_rvc = None;
         if selection.include_rvc {
             let package = self.known_worker_packages()?.into_iter().find(|p| p.package_id == "rvc-v2")
@@ -1472,7 +1483,7 @@ impl AiHubNativeService {
         if plan.revision()? != revision {
             return Err("Installation plan changed; review it again".into());
         }
-        if plan.selection.model_ids.is_empty() { return Err("Select at least one model; the verified worker package can be retained without installing resources".into()); }
+        if !plan.selection.has_resources() { return Err("Select at least one model or RVC; the verified worker package can be retained without installing resources".into()); }
         if plan.pending_rvc.is_some() { return Err("Discover RVC dependencies and confirm the complete plan first".into()); }
         if plan.requires_license() && !license_accepted {
             return Err("Confirm the NVIDIA license before installing TensorRT-RTX".into());
@@ -3167,6 +3178,29 @@ impl AiHubNativeService {
             )
             .await
             .map_err(|error| error.to_string())
+    }
+
+    pub async fn asr_capabilities(&self, model: &crate::settings::SpeechModelReference) -> Result<super::speech::AsrCapabilities, String> {
+        let revision = model.revision.as_deref().ok_or("Exact ASR revision required")?;
+        let indexed = self.state.lock().await.indexed_speech.get(&NativeSpeechKind::Asr).cloned();
+        if let Some(session) = indexed {
+            session.check(&model.model_id, super::native_registry::parse_sha256(revision).map_err(|e| e.to_string())?)?;
+            if session.snapshot(NativeSpeechKind::Asr).worker.is_none_or(|worker| worker.phase != super::native_model::NativePhase::Ready) {
+                return Err("ASR worker is not ready".into());
+            }
+            return session.asr_capabilities().ok_or_else(|| "Active model does not expose ASR capabilities".into());
+        }
+        Ok(Default::default())
+    }
+
+    pub(crate) async fn transcribe_speech_stream(
+        &self, permit: &ServiceInferencePermit<'_>, model: &crate::settings::SpeechModelReference,
+        input: mpsc::Receiver<super::speech::AsrStreamInput>, partial: &watch::Sender<String>, stop: &CancellationToken,
+    ) -> Result<super::speech::Transcript, String> {
+        if !permit.authorizes(self.registry.as_ref(), AiService::Asr) { return Err("Inference permit does not belong to ASR owner".into()); }
+        let revision = model.revision.as_deref().ok_or("Exact ASR revision required")?;
+        let session = self.state.lock().await.indexed_speech.get(&NativeSpeechKind::Asr).cloned().ok_or("No active indexed ASR session")?;
+        session.transcribe_stream(&model.model_id, revision, input, partial, stop).await
     }
 
     pub(crate) async fn transcribe_speech(

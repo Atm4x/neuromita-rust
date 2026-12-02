@@ -1703,6 +1703,42 @@ pub fn ref_asr_input_mode_note() -> LocalizedText {
     )
 }
 
+pub fn asr_search_generic() -> LocalizedText {
+    i18n("rune.search.generic", "Поиск…")
+}
+
+pub fn asr_search_devices() -> LocalizedText {
+    i18n("rune.search.devices", "Поиск устройств…")
+}
+
+pub fn asr_search_languages() -> LocalizedText {
+    i18n("rune.search.languages", "Поиск языков…")
+}
+
+pub fn asr_recognition_mode() -> LocalizedText {
+    i18n("rune.asr.recognition-mode", "Режим распознавания")
+}
+
+pub fn asr_recognition_batch() -> LocalizedText {
+    i18n("rune.asr.recognition-batch", "Обычный")
+}
+
+pub fn asr_recognition_streaming() -> LocalizedText {
+    i18n("rune.asr.recognition-streaming", "Потоковый")
+}
+
+pub fn asr_recognition_streaming_note() -> LocalizedText {
+    i18n("rune.asr.recognition-streaming-note", "Потоковый режим показывает текст до завершения фразы.")
+}
+
+pub fn asr_recognition_unsupported() -> LocalizedText {
+    i18n("rune.asr.recognition-unsupported", "Модель не поддерживает потоковое распознавание.")
+}
+
+pub fn asr_recognition_unknown() -> LocalizedText {
+    i18n("rune.asr.recognition-unknown", "Включите модель, чтобы проверить поддержку потокового режима.")
+}
+
 pub fn ref_asr_parameters() -> LocalizedText {
     i18n("asr.parameters", "Параметры распознавания")
 }
@@ -2556,7 +2592,9 @@ pub fn engine_stale() -> LocalizedText {
 }
 
 pub fn standard_updates_desc() -> LocalizedText { i18n("rune.settings.updates-desc", "Проверка нативных релизов и скачивание обновлений.") }
-pub fn standard_data_desc() -> LocalizedText { i18n("rune.settings.data-desc", "Сбор данных для дообучения и локальный MCP-сервер.") }
+pub fn standard_data_desc() -> LocalizedText { i18n("rune.settings.data-desc", "Сбор данных для дообучения.") }
+pub fn settings_tab_mcp() -> LocalizedText { i18n("rune.settings.tab-mcp", "MCP") }
+pub fn standard_mcp_desc() -> LocalizedText { i18n("rune.settings.mcp-desc", "Model Context Protocol") }
 
 pub fn hub_recipe_package_only() -> LocalizedText {
     i18n("rune.hub.recipe-package-only", "Только пакет")

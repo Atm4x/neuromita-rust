@@ -54,7 +54,7 @@ pub use chat::{ChatModel, ChatPresenter, PresenterError, RequestView};
 pub use chess::ChessAction;
 pub use connections::ConnectionsPresenter;
 pub use conversation::{
-    CapturePreview, ConversationChange, ConversationChangePreview, ConversationError,
+    AssetInventorySummary, CaptureBufferScope, CapturePreview, ConversationChange, ConversationChangePreview, ConversationError,
     ConversationHistoryPage, ConversationPresenter, ConversationSnapshot, RegeneratePreview,
 };
 pub(crate) use ipc::{PresenterAction, PresenterActionResult, PresenterProbe, PresenterSurface};

@@ -1,5 +1,7 @@
 //! Game-origin command and result channel. A session survives TCP reconnects for
 //! the lifetime of the application; request state is owned by RequestHandle.
+mod camera;
+
 use crate::{
     character::CharacterId,
     game_context::GameRuntimeContext,
@@ -166,6 +168,7 @@ struct Session {
 enum Receipt {
     Request(RequestHandle),
     Published(EventId),
+    CameraObservation(EventId),
     Events(Vec<EventId>),
     Ack(Value),
 }
@@ -499,6 +502,10 @@ enum GameCommand {
     },
     Ping {},
     GetGameSettings {},
+    BeginCameraObservation { descriptor: camera::CameraDescriptor },
+    CameraObservationChunk { upload_id: Uuid, frame_index: usize, offset: usize, data_base64: String },
+    CommitCameraObservation { upload_id: Uuid },
+    AbortCameraObservation { upload_id: Uuid },
     GetMusicBeatStatus {},
     GetMusicBeats {
         request_id: Uuid,
@@ -594,7 +601,7 @@ fn game_settings_frame(
     kind: &str,
 ) -> Value {
     let voice = &snapshot.values.voice;
-    json!({"type":kind,"command_id":command_id,"revision":snapshot.revision,"voice":{"enabled":voice.in_game,"volume":voice.volume,"profile":voice.voice}})
+    json!({"type":kind,"command_id":command_id,"revision":snapshot.revision,"voice":{"enabled":voice.in_game,"volume":voice.volume,"profile":voice.voice},"game_camera":snapshot.values.capture.game_camera,"requests":snapshot.values.game_link})
 }
 
 fn error(command_id: Option<Uuid>, code: &str, reason: impl std::fmt::Display) -> Value {
@@ -729,6 +736,7 @@ impl GameLinkLifecycle {
         let mut settings_updates = api.settings.observe().map_err(io::Error::other)?;
         let mut connections = JoinSet::new();
         let permits = Arc::new(Semaphore::new(self.config.max_connections.max(1)));
+        let camera_validation = Arc::new(Semaphore::new(2));
         loop {
             tokio::select! {
                 biased;
@@ -750,7 +758,8 @@ impl GameLinkLifecycle {
                     let config = self.config;
                     let connection_stop = stop.child_token();
                     let beats = self.beats.clone();
-                    connections.spawn(async move { let _permit = permit; let _ = client(stream,config,sessions,api,connection_stop,beats).await; });
+                    let camera_validation = Arc::clone(&camera_validation);
+                    connections.spawn(async move { let _permit = permit; let _ = client(stream,config,sessions,api,connection_stop,beats,camera_validation).await; });
                 }
             }
         }
@@ -767,6 +776,7 @@ async fn client(
     api: Arc<ApiBindings>,
     stop: CancellationToken,
     beats: Option<Arc<GameBeatService>>,
+    camera_validation: Arc<Semaphore>,
 ) -> io::Result<()> {
     let connection = Uuid::new_v4();
     let beat_jobs = Arc::new(Mutex::new(HashMap::<Uuid, CancellationToken>::new()));
@@ -785,9 +795,12 @@ async fn client(
     });
     let mut reader = BufReader::new(read);
     let mut session_id = None;
+    let mut camera_upload: Option<camera::Upload> = None;
+    let mut partial_line = Vec::new();
     let deadline = tokio::time::Instant::now() + config.handshake_timeout;
     let result = async {
         loop {
+            let camera_deadline = camera_upload.as_ref().map(|upload| upload.deadline).unwrap_or(deadline);
             let line = tokio::select! {
                 biased;
                 _ = stop.cancelled() => break,
@@ -796,7 +809,12 @@ async fn client(
                     tx.send(error(None,"handshake_timeout","game session handshake timed out")).await.map_err(io::Error::other)?;
                     break;
                 },
-                incoming = read_bounded_line(&mut reader, config.max_command_bytes) => match incoming {
+                _ = tokio::time::sleep_until(camera_deadline), if camera_upload.is_some() => {
+                    let upload_id = camera_upload.take().expect("active upload").id;
+                    tx.send(json!({"type":"camera_upload_expired","upload_id":upload_id})).await.map_err(io::Error::other)?;
+                    continue;
+                },
+                incoming = read_bounded_line(&mut reader, &mut partial_line, config.max_command_bytes) => match incoming {
                     Ok(Some(line)) => line,
                     Ok(None) => break,
                     Err(e) if e.kind() == io::ErrorKind::InvalidData && e.to_string().contains("exceeds configured limit") => {
@@ -842,11 +860,17 @@ async fn client(
                         tx.send(error(Some(id),"session_replaced","another connection owns this session")).await.map_err(io::Error::other)?;
                         break;
                     }
-                    let fingerprint = serde_json::to_value(&command).map_err(io::Error::other)?;
+                    if camera_upload.as_ref().is_some_and(|upload| upload.deadline <= tokio::time::Instant::now()) {
+                        camera_upload = None;
+                    }
+                    let fingerprint = if matches!(&command, GameCommand::CameraObservationChunk { .. }) {
+                        Value::Null
+                    } else { serde_json::to_value(&command).map_err(io::Error::other)? };
                     if let Some((previous,receipt)) = sessions.receipt(session,id) {
                         if previous != fingerprint { tx.send(error(Some(id),"command_id_conflict","command ID has different payload")).await.map_err(io::Error::other)?; }
                         else { match receipt {
                             Receipt::Published(event)=> tx.send(json!({"type":"published","command_id":id,"event_id":event.0,"replayed":true})).await.map_err(io::Error::other)?,
+                            Receipt::CameraObservation(event)=>tx.send(json!({"type":"camera_observation_published","command_id":id,"event_id":event.0,"replayed":true})).await.map_err(io::Error::other)?,
                             Receipt::Events(events)=> tx.send(json!({"type":"events_published","command_id":id,"event_ids":events.iter().map(|e|e.0).collect::<Vec<_>>(),"replayed":true})).await.map_err(io::Error::other)?,
                             Receipt::Request(handle)=> { tx.send(json!({"type":"request_accepted","command_id":id,"request_id":handle.id().0,"replayed":true})).await.map_err(io::Error::other)?; tx.send(request_frame(&handle.snapshot(),session)).await.map_err(io::Error::other)?; },
                             Receipt::Ack(frame)=>tx.send(frame).await.map_err(io::Error::other)?,
@@ -854,6 +878,80 @@ async fn client(
                         continue;
                     }
                     match command {
+                        GameCommand::BeginCameraObservation { descriptor } => {
+                            let result = (|| -> Result<Uuid, String> {
+                                if api.timeline_assets.is_none() { return Err("Timeline asset owner unavailable".into()); }
+                                sessions.can_record(session,config.max_requests_per_session)?;
+                                let settings = api.settings.snapshot_all().map_err(|e| e.to_string())?;
+                                descriptor.validate(settings.values.capture.game_camera, settings.revision)?;
+                                let timeline = api.timeline.lock().map_err(|_| "timeline poisoned")?;
+                                let admission = timeline.admission(descriptor.character, timeline.selection()).map_err(|e| e.to_string())?;
+                                if let Some(upload) = &camera_upload {
+                                    if upload.descriptor == descriptor && upload.admission == admission {
+                                        return Ok(upload.id);
+                                    }
+                                    return Err("another camera upload is active; abort it first".into());
+                                }
+                                let upload = camera::Upload::new(descriptor, admission);
+                                let upload_id = upload.id;
+                                camera_upload = Some(upload);
+                                Ok(upload_id)
+                            })();
+                            let response = match result {
+                                Ok(upload_id) => json!({"type":"camera_observation_ready","command_id":id,"upload_id":upload_id,"max_chunk_bytes":camera::MAX_CHUNK_BYTES}),
+                                Err(reason) => error(Some(id),"camera_rejected",reason),
+                            };
+                            tx.send(response).await.map_err(io::Error::other)?;
+                        }
+                        GameCommand::CameraObservationChunk {upload_id,frame_index,offset,data_base64} => {
+                            let result = camera_upload.as_mut().filter(|upload|upload.id==upload_id)
+                                .ok_or("unknown camera upload").and_then(|upload|upload.chunk(frame_index,offset,&data_base64));
+                            let response = match result {
+                                Ok(next_offset)=>json!({"type":"camera_chunk_accepted","command_id":id,"upload_id":upload_id,"frame_index":frame_index,"next_offset":next_offset}),
+                                Err(reason)=>error(Some(id),"camera_chunk_rejected",reason),
+                            };
+                            tx.send(response).await.map_err(io::Error::other)?;
+                        }
+                        GameCommand::AbortCameraObservation { upload_id } => {
+                            let response = if camera_upload.as_ref().is_some_and(|upload|upload.id==upload_id) {
+                                camera_upload=None;
+                                json!({"type":"camera_observation_aborted","command_id":id,"upload_id":upload_id})
+                            } else {error(Some(id),"camera_rejected","unknown camera upload")};
+                            tx.send(response).await.map_err(io::Error::other)?;
+                        }
+                        GameCommand::CommitCameraObservation { upload_id } => {
+                            let result = async {
+                                sessions.can_record(session,config.max_requests_per_session)?;
+                                let upload = camera_upload.as_ref().filter(|upload|upload.id==upload_id).ok_or("unknown camera upload")?;
+                                if !upload.complete() { return Err("camera upload incomplete".into()); }
+                                let settings = api.settings.snapshot_all().map_err(|e|e.to_string())?;
+                                upload.descriptor.validate(settings.values.capture.game_camera,settings.revision)?;
+                                let admission = upload.admission;
+                                let descriptor = upload.descriptor.clone();
+                                api.timeline.lock().map_err(|_|"timeline poisoned")?.assert_admission(descriptor.character,admission).map_err(|e|e.to_string())?;
+                                let assets = api.timeline_assets.clone().ok_or("Timeline asset owner unavailable")?;
+                                let permit = Arc::clone(&camera_validation).try_acquire_owned().map_err(|_|"camera validation busy; retry commit")?;
+                                let upload = camera_upload.take().expect("validated upload");
+                                let deadline = upload.deadline;
+                                let observation = tokio::task::spawn_blocking(move || { let _permit = permit; upload.into_observation(&assets,session) }).await.map_err(|e|e.to_string())??;
+                                if tokio::time::Instant::now() >= deadline { return Err("camera upload expired".into()); }
+                                if connection_stop.is_cancelled() { return Err("game connection closed".into()); }
+                                let settings = api.settings.snapshot_all().map_err(|e|e.to_string())?;
+                                descriptor.validate(settings.values.capture.game_camera,settings.revision)?;
+                                let mut timeline = api.timeline.lock().map_err(|_|"timeline poisoned")?;
+                                let head = timeline.anchor().through;
+                                let fact = timeline.publish_camera_observation(admission,observation).map_err(|e|e.to_string())?;
+                                Ok::<_,String>((fact.draft.id,fact.sequence<=head))
+                            }.await;
+                            let response = match result {
+                                Ok((event,replayed))=>{
+                                    sessions.record(session,id,fingerprint,Receipt::CameraObservation(event),config.max_requests_per_session).map_err(io::Error::other)?;
+                                    json!({"type":"camera_observation_published","command_id":id,"event_id":event.0,"replayed":replayed})
+                                }
+                                Err(reason)=>error(Some(id),"camera_rejected",reason),
+                            };
+                            tx.send(response).await.map_err(io::Error::other)?;
+                        }
                         GameCommand::PublishMessage {event_id,occurred_at_unix_ms,content,character,audience} => {
                             if let Err(reason) = sessions.can_record(session,config.max_requests_per_session) {
                                 tx.send(error(Some(id),"capacity",reason)).await.map_err(io::Error::other)?;
@@ -1187,9 +1285,9 @@ async fn accept_request(
 
 async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     reader: &mut R,
+    line: &mut Vec<u8>,
     limit: usize,
 ) -> io::Result<Option<String>> {
-    let mut line = Vec::new();
     loop {
         let available = reader.fill_buf().await?;
         if available.is_empty() {
@@ -1218,7 +1316,7 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
             if line.last() == Some(&b'\r') {
                 line.pop();
             }
-            return String::from_utf8(line)
+            return String::from_utf8(std::mem::take(line))
                 .map(Some)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e));
         }
@@ -1228,6 +1326,19 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
 #[cfg(test)]
 mod ownership_linearization_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn interrupted_read_preserves_partial_command() {
+        let (mut writer, reader) = tokio::io::duplex(128);
+        let mut reader = BufReader::new(reader);
+        let mut line = Vec::new();
+        writer.write_all(b"partial").await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(20), read_bounded_line(&mut reader, &mut line, 64)).await.is_err());
+        assert_eq!(line, b"partial");
+        writer.write_all(b" command\nnext\n").await.unwrap();
+        assert_eq!(read_bounded_line(&mut reader, &mut line, 64).await.unwrap().as_deref(), Some("partial command"));
+        assert_eq!(read_bounded_line(&mut reader, &mut line, 64).await.unwrap().as_deref(), Some("next"));
+    }
 
     #[tokio::test]
     async fn resume_waits_for_an_admitted_command_before_transferring_ownership() {

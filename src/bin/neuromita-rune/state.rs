@@ -155,6 +155,7 @@ pub enum UiUpdate {
     Mcp(neuromita::mcp::McpStatus),
     Chess(Result<Option<Box<neuromita::games::chess::ChessProjection>>,String>),
     SeaBattle(neuromita::character::CharacterId, bool, Result<(crate::desktop_common::runtime::SeaBattleView, Option<String>),String>),
+    AssetInventory(uuid::Uuid,Result<neuromita::presentation::AssetInventorySummary,String>),
     NativeUpdateChecked(Result<neuromita::updater::check::NativeUpdateResult,String>),
     NativeUpdateDownloaded(Result<neuromita::updater::check::NativeDownloadResult,String>),
     Dataset(Result<Box<crate::desktop_common::dataset::DatasetView>,String>),
@@ -187,8 +188,10 @@ pub enum UiUpdate {
     Selection(ChatSelection),
     Conversation(ChatOrigin, Box<ConversationSnapshot>),
     Draft(SpeechDraftSnapshot),
+    SpeechPartial(Option<neuromita::audio::transcript_bridge::RoutedPartial>),
     DraftEdited(ChatOrigin, u64, Result<SpeechDraftSnapshot, String>),
     Sent(ChatOrigin, String),
+    ScreenSendCancelled(ChatOrigin, uuid::Uuid),
     FileAttached(ChatOrigin, String, String),
     ConversationError(ChatOrigin, String),
     ConversationConfirmation(ChatOrigin, Option<(neuromita::presentation::ConversationChange, usize)>),
@@ -220,6 +223,7 @@ impl UiUpdate {
             Update::CharacterDebug { character,fields,error } => Self::CharacterDebug(character,fields,error),
             Update::CharacterMemory(ticket,character,result) => Self::CharacterMemory(ticket,character,result),
             Update::CharacterInspector(ticket,character,result) => Self::CharacterInspector(ticket,character,result),
+            Update::AssetInventory(ticket,result) => Self::AssetInventory(ticket,result),
             Update::MemoryRecallResult(ticket,result) => Self::MemoryRecall(ticket,result),
             Update::GraphCapability(available) => Self::GraphCapability(available),
             Update::CharacterHistoryAction(ticket,character,result) => Self::CharacterHistoryAction(ticket,character,result),
@@ -255,8 +259,10 @@ impl UiUpdate {
             Update::Selection(v) => Self::Selection(v),
             Update::Snapshot(o, v) => Self::Conversation(o, v),
             Update::SpeechDraft(v) => Self::Draft(v),
+            Update::SpeechPartial(v) => Self::SpeechPartial(v),
             Update::DraftEdited(o, ticket, v) => Self::DraftEdited(o, ticket, v),
             Update::Sent(o, v) => Self::Sent(o, v),
+            Update::ScreenSendCancelled(o, ticket) => Self::ScreenSendCancelled(o, ticket),
             Update::FileAttached(o, text, path) => Self::FileAttached(o, text, path),
             Update::VideoCapture(v) => Self::Capture(v),
             Update::MessageImage(o,ticket,result) => Self::MessageImage(o,ticket,result),
@@ -433,6 +439,32 @@ impl State {
         }
         state
     }
+    pub(super) fn preview_asr_streaming(&mut self, sandbox: bool) {
+        assert!(self.preview);
+        use neuromita::{ai_runtime::{AiService, runtime_status::{LoadedModel, RuntimePhase, ServiceRuntimeStatus}, speech::{AsrCapabilities, AsrStreamingCapability}}, settings::{AsrRecognitionMode, SpeechModelReference}};
+        let model = SpeechModelReference::rust("gigaam_v4_rnnt", "b".repeat(64));
+        self.edit_settings(super::settings_state::Edit::Model(AiService::Asr, model.clone()));
+        self.edit_settings(super::settings_state::Edit::AsrDevice("native".into(), "preview-mic".into()));
+        self.edit_settings(super::settings_state::Edit::AsrEnabled(true));
+        self.edit_settings(super::settings_state::Edit::RecognitionMode(AsrRecognitionMode::Streaming));
+        self.runtime_status.services.insert(AiService::Asr, ServiceRuntimeStatus {
+            phase: RuntimePhase::ModelReady,
+            active_model: Some(LoadedModel { plugin_id: model.model_id, asset_revision: model.revision }),
+            asr_capabilities: Some(AsrCapabilities { streaming: Some(AsrStreamingCapability { sample_rate_hz: 16000, max_packet_samples: 160000, max_utterance_samples: 4800000 }) }),
+            ..Default::default()
+        });
+        if sandbox {
+            let selection = ChatSelection { character: neuromita::character::CharacterId::Crazy, revision: 1 };
+            self.selection = Some(selection);
+            self.asr_ui.session.phase = neuromita::audio::controller::SpeechSessionPhase::Listening;
+            self.asr_ui.partial = Some(neuromita::audio::transcript_bridge::RoutedPartial { ticket: uuid::Uuid::new_v4(), character: selection.character, selection_revision: selection.revision, text: "Привет, Мита! Сегодня я хотел рассказать тебе…".into() });
+            self.navigate(Page::Sandbox);
+        } else {
+            self.navigate(Page::Settings);
+            self.select_settings_tab(super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Asr));
+        }
+    }
+
     pub(super) fn start_services(&mut self) {
         if self.runtime.is_some() || self.preview || self.onboarding.requires_consent {
             return;
@@ -475,6 +507,7 @@ impl State {
     fn close_settings_popups(&mut self) {
         self.standard_ui.dataset_clear=false;
         self.standard_ui.dataset_browser=None;
+        self.standard_ui.camera_combo.close();
         self.engine_ui.close_confirmation();
         self.api_cancel_check();
         self.asr_ui.close_popups();
@@ -494,9 +527,11 @@ impl State {
         if self.page == Page::AiHub && page != Page::AiHub {
             self.hub.detail_menu = None;
             self.hub.confirmation = None;
+            if let Some(recipe) = &mut self.hub.recipe { recipe.review_auto_open = false; }
             self.hub_finish_recipe_models();
         }
         if self.page == Page::Sandbox && page != Page::Sandbox {
+            if !self.stop_capture_buffers_on_leave() { return; }
             self.sandbox_ui.character_menu = false;
             self.sandbox_ui.inspector_open = false;
             self.sandbox_ui.messages.menu = None;
@@ -710,6 +745,7 @@ impl State {
             UiUpdate::CharacterDebug(character,fields,error)=>return self.characters_ui.debug_result(character,fields,error),
             UiUpdate::CharacterMemory(ticket,character,result)=>return self.character_memory_result(ticket,character,result),
             UiUpdate::CharacterInspector(ticket,character,result)=>return self.inspector_result(ticket,character,result),
+            UiUpdate::AssetInventory(ticket,result)=>return self.asset_inventory_result(ticket,result),
             UiUpdate::MemoryRecall(ticket,result)=>return self.character_memory_recall_result(ticket,result),
             UiUpdate::GraphCapability(available)=>self.characters_ui.graph_reindex=available,
             UiUpdate::CharacterHistoryAction(ticket,character,result)=>return self.character_history_action_result(ticket,character,result),
@@ -829,6 +865,7 @@ impl State {
                 if self.asr_ui.session == v {
                     return false;
                 }
+                if v.phase != neuromita::audio::controller::SpeechSessionPhase::Listening { self.asr_ui.partial = None; }
                 self.asr_ui.session = v;
             }
             UiUpdate::Microphone(v) => {
@@ -854,6 +891,7 @@ impl State {
                     return false;
                 }
                 self.sandbox_ui.selection_changed();
+                self.asr_ui.partial = None;
                 self.selection = Some(v);
                 self.draft.replace_text("");
             }
@@ -867,6 +905,11 @@ impl State {
                 if reset { ui.chat_at_bottom = true; }
                 ui.messages.observe(&v.messages, reset, neuromita::request::TimelineFence{at:v.at,selection:v.selection});
                 self.conversation = Some(v);
+            }
+            UiUpdate::SpeechPartial(v) => {
+                let v = v.filter(|p| self.origin() == Some(ChatOrigin { character: p.character, selection_revision: p.selection_revision }));
+                if self.asr_ui.partial == v { return false; }
+                self.asr_ui.partial = v;
             }
             UiUpdate::Draft(v) => {
                 if Some(v.selection) != self.selection { return false; }
@@ -897,6 +940,9 @@ impl State {
                     return false;
                 }
                 if self.draft.text == v { self.draft.replace_text(""); }
+            }
+            UiUpdate::ScreenSendCancelled(o, ticket) => {
+                if !self.accepts(o) || !self.sandbox_ui.ack_auto_cancel(o, ticket) { return false; }
             }
             UiUpdate::FileAttached(o, text, path) => {
                 if !self.accepts(o) || !self.sandbox_ui.ack_file(o, &text, &path) {
@@ -981,11 +1027,13 @@ mod api_acceptance {
     struct Profile(std::path::PathBuf);
     impl Drop for Profile { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
 
+    #[track_caller]
     fn wait_for(rt: &mut Runtime<State>, rx: &mpsc::Receiver<Update>, ready: impl Fn(&State) -> bool) {
+        let caller=std::panic::Location::caller();
         let deadline = Instant::now() + Duration::from_secs(30);
         while !ready(&rt.state) {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            let update = rx.recv_timeout(remaining).unwrap_or_else(|e| panic!("desktop acceptance: {e}; state error {:?}", rt.state.error));
+            let update = rx.recv_timeout(remaining).unwrap_or_else(|e| panic!("desktop acceptance at {caller}: {e}; state error {:?}", rt.state.error));
             if let Some(update) = UiUpdate::project(update) { rt.update_if(|s, tx| s.apply_rendered(update,tx)); }
             if let Connection::Failed(e) = &rt.state.connection { panic!("desktop startup failed: {e}"); }
         }
@@ -1086,7 +1134,7 @@ mod api_acceptance {
         rt.frame(0.016);
         let viewport = rt.presented("settings-tab-viewport").unwrap().0;
         let first = rt.presented("settings-tab-general").unwrap().0;
-        let last = rt.presented("settings-tab-data").unwrap().0;
+        let last = rt.presented("settings-tab-mcp").unwrap().0;
         assert!((first[0] + last[0] + last[2] - 2.0 * viewport[0] - viewport[2]).abs() < 2.0);
 
         rt.set_viewport((920.0, 680.0), 1.0);
@@ -1099,6 +1147,9 @@ mod api_acceptance {
         rt.frame(0.016);
         rt.frame(0.016);
         assert!(rt.state.settings_ui.tab_scroll.get().offset[0] > 0.0);
+        let mut values=neuromita::settings::AppSettings::initial_profile();
+        values.interface.visibility.set_visible(neuromita::settings::SettingsArea::Datasets,false);
+        assert!(super::super::settings_state::Tab::Mcp.visible(Some(&values)));
     }
 
     fn open(profile: &Profile) -> (Runtime<State>, mpsc::Receiver<Update>) {
@@ -1507,12 +1558,155 @@ mod api_acceptance {
         rt.update_if(|_,_|true);rt.frame(0.016);rt.settle_all();rt.frame(0.016);
     }
 
+    #[test]
+    fn image_inventory_counts_unique_retained_assets_and_preserves_candidates() {
+        use neuromita::{api::ChatApi,timeline::{conversation::{ConversationAudience,ConversationMessage,ConversationSpeaker},domain::TimelineMessagePart,storage::assets::TimelineAssetStore},settings::SettingsArea};
+        let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
+        let profile=Profile(std::env::temp_dir().join(format!("rune-asset-inventory-{}",uuid::Uuid::new_v4())));
+        std::fs::create_dir_all(&profile.0).unwrap();
+        let (mut rt,rx)=open(&profile);
+        wait_for(&mut rt,&rx,|s|s.selection.is_some()&&s.settings.is_some());
+        let character=rt.state.origin().unwrap().character;
+        let assets=TimelineAssetStore::new(profile.0.join("TimelineAssets"),8*1024*1024).unwrap();
+        let image=assets.import("image/png",include_bytes!("../../../assets/avatars/crazy.png").as_slice()).unwrap();
+        let other=assets.import("image/png",include_bytes!("../../../assets/avatars/kind.png").as_slice()).unwrap();
+        let text=assets.import("text/plain",b"unreferenced data".as_slice()).unwrap();
+        let parts=vec![TimelineMessagePart::Image{asset:image.clone()},TimelineMessagePart::Image{asset:image.clone()}];
+        let mut message=ConversationMessage::new("inventory-fixture",ConversationSpeaker::Player,serde_json::to_value(parts).unwrap(),[character]);
+        message.audience=ConversationAudience::player_to(character);
+        ChatApi::publish_conversation_message(message).unwrap();
+        rt.update_if(|s,_|{s.select_settings_tab(super::super::settings_state::Tab::Section(SettingsArea::Images));s.settings_ui.expanded.insert("images-cleanup",true);true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        rt.update_if(|_,tx|{tx.scroll_into_view("images-asset-inventory");true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        tap(&mut rt,"images-asset-inventory");let ticket=rt.state.standard_ui.asset_ticket.unwrap();
+        wait_for(&mut rt,&rx,|s|s.standard_ui.asset_inventory.is_some());
+        let summary=rt.state.standard_ui.asset_inventory.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!((summary.image_count,summary.image_bytes,summary.retained_count),(1,u128::from(image.size),1));
+        assert_eq!((summary.candidate_count,summary.candidate_bytes),(2,u128::from(other.size)+u128::from(text.size)));
+        for asset in [&image,&other,&text]{assets.verify(asset).unwrap();}
+        assert!(!rt.state.apply(UiUpdate::AssetInventory(ticket,Err("stale".into()))));
+        let mut screenshots=Screenshots::new();screenshots.capture_at(&mut rt,"capture-asset-inventory",Some("images-asset-inventory"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires FFmpeg in PATH; synthetic DirectShow and screen inputs"]
+    fn capture_settings_select_stable_device_and_apply_independent_encoding() {
+        use std::os::unix::fs::PermissionsExt;
+        use neuromita::{settings::SettingsArea,video_capture::VideoCapture};
+        let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
+        let profile=Profile(std::env::temp_dir().join(format!("rune-capture-settings-{}",uuid::Uuid::new_v4())));
+        std::fs::create_dir(&profile.0).unwrap();
+        let executable=profile.0.join("capture-fixture.sh");
+        std::fs::write(&executable,r#"#!/bin/sh
+[ "$1" = -hide_banner ] && [ "$2" = -nostdin ] || exit 91
+shift 2
+if [ "$1" = -f ] && [ "$2" = dshow ] && [ "$3" = -list_devices ]; then
+  if [ -f "$0.missing" ]; then
+    printf '[dshow @ 00] "USB Camera" (video)\n[dshow @ 00]   Alternative name "@device_pnp_first"\n' >&2
+  elif [ -f "$0.reversed" ]; then
+    printf '[dshow @ 00] "USB Camera" (video)\n[dshow @ 00]   Alternative name "@device_pnp_second"\n[dshow @ 00] "USB Camera" (video)\n[dshow @ 00]   Alternative name "@device_pnp_first"\n' >&2
+  else
+    printf '[dshow @ 00] "USB Camera" (video)\n[dshow @ 00]   Alternative name "@device_pnp_first"\n[dshow @ 00] "USB Camera" (video)\n[dshow @ 00]   Alternative name "@device_pnp_second"\n' >&2
+  fi
+  exit 1
+elif [ "$1" = -f ] && [ "$2" = dshow ] && [ "$3" = -i ] && [ "$4" = video=@device_pnp_second ]; then
+  shift 4
+  expected_quality=11
+elif [ "$1" = -f ] && [ "$2" = gdigrab ] && [ "$3" = -draw_mouse ] && [ "$4" = 0 ] && [ "$5" = -i ] && [ "$6" = desktop ]; then
+  shift 6
+  expected_quality=8
+else
+  exit 92
+fi
+# Verify the chosen source's encoding quality without requiring physical hardware.
+previous=
+for arg in "$@"; do
+  if [ "$previous" = -q:v ] && [ "$arg" != "$expected_quality" ]; then exit 93; fi
+  previous="$arg"
+done
+exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
+"#).unwrap();
+        std::fs::set_permissions(&executable,std::fs::Permissions::from_mode(0o700)).unwrap();
+        let capture=VideoCapture::from_binary(executable.clone()).unwrap();
+        let (mut rt,rx)=open_with_capture(&profile,Some(capture.clone()));
+        wait_for(&mut rt,&rx,|s|s.selection.is_some()&&s.settings.is_some()&&s.conversation.is_some()&&s.sandbox_ui.capture.as_ref().is_some_and(|v|v.available));
+        rt.update_if(|s,_|{s.select_settings_tab(super::super::settings_state::Tab::Section(SettingsArea::Images));true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        fn click(rt:&mut Runtime<State>,key:&str){let target=key.to_owned();rt.update_if(move|_,tx|{tx.scroll_into_view(&target);true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);tap(rt,key);}
+        assert!(rt.state.sandbox_live()&&rt.state.sandbox_ui.media_idle());
+        click(&mut rt,"images-refresh-cameras");
+        assert!(rt.state.sandbox_ui.capture_busy(), "refresh click did not dispatch: {:?}, {:?}",rt.presented("images-refresh-cameras"),rt.state.error);
+        wait_for(&mut rt,&rx,|s|{if !s.sandbox_ui.capture_busy(){let v=s.sandbox_ui.capture.as_ref().unwrap();assert_eq!(v.camera_ids.len(),2,"camera enumeration: {}",v.status);true}else{false}});
+        let mut screenshots=Screenshots::new();
+        click(&mut rt,"capture-camera-value");
+        screenshots.capture_at(&mut rt,"capture-camera-list",Some("capture-camera-value"));
+        tap(&mut rt,"capture-camera-option-1");
+        wait_for(&mut rt,&rx,|s|!s.settings_locked()&&s.settings.as_ref().is_some_and(|v|v.values.capture.camera.device_id.as_deref()==Some("@device_pnp_second")&&v.persisted_revision==Some(v.revision)));
+        use super::super::standard_state::Number;
+        for (f,n) in [(Number::ScreenWidth,"48"),(Number::ScreenHeight,"36"),(Number::CameraWidth,"32"),(Number::CameraHeight,"24"),(Number::CameraQuality,"70"),(Number::CameraInterval,"0.100")] {
+            rt.update_if(|s,_|{s.standard_ui.numbers.get_mut(&f).unwrap().replace_text(n);s.standard_number(f,0);true});
+            wait_for(&mut rt,&rx,|s|!s.settings_locked()&&s.settings.as_ref().is_some_and(|v|v.persisted_revision==Some(v.revision)));
+            assert!(rt.state.error.is_none(),"capture settings: {:?}",rt.state.error);
+        }
+        screenshots.capture_at(&mut rt,"capture-screen-settings",Some("capture-quality-up"));
+        screenshots.capture_at(&mut rt,"capture-camera-settings",Some("capture-camera-value"));
+        rt.update_if(|s,_|{s.navigate(Page::Sandbox);true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        tap(&mut rt,"sandbox-toggle-capture");
+        assert!(rt.find("sandbox-camera-1").is_some());assert!(rt.find("sandbox-camera-0").is_none());
+        tap(&mut rt,"sandbox-camera-1");
+        wait_for(&mut rt,&rx,|s|s.sandbox_ui.has_preview()&&s.sandbox_ui.decoded());
+        assert_eq!(rt.state.sandbox_ui.images[0].intrinsic_size(),Some([32.0,24.0]));
+        tap(&mut rt,"sandbox-capture-discard");wait_for(&mut rt,&rx,|s|s.sandbox_ui.media_idle());
+        tap(&mut rt,"sandbox-screen-grab");wait_for(&mut rt,&rx,|s|s.sandbox_ui.has_preview()&&s.sandbox_ui.decoded());
+        assert_eq!(rt.state.sandbox_ui.images[0].intrinsic_size(),Some([48.0,36.0]));
+        tap(&mut rt,"sandbox-capture-discard");wait_for(&mut rt,&rx,|s|s.sandbox_ui.media_idle());
+        use crate::desktop_common::capture::BufferSource;
+        let before = rt.state.conversation.as_ref().unwrap().messages.len();
+        fn frames(s: &State, source: BufferSource) -> Option<usize> {
+            s.sandbox_ui.capture.as_ref()?.buffers.iter().find(|buffer| buffer.source == source).map(|buffer| buffer.frames)
+        }
+        click(&mut rt,"sandbox-buffer-screen-start");
+        wait_for(&mut rt,&rx,|s|frames(s,BufferSource::Screen).is_some_and(|n|n>0));
+        click(&mut rt,"sandbox-buffer-camera-start");
+        wait_for(&mut rt,&rx,|s|frames(s,BufferSource::Camera)==Some(4));
+        assert_eq!(rt.state.conversation.as_ref().unwrap().messages.len(),before);
+        click(&mut rt,"sandbox-capture-count-3");
+        click(&mut rt,"sandbox-buffer-camera-stage");
+        wait_for(&mut rt,&rx,|s|s.sandbox_ui.has_preview()&&s.sandbox_ui.decoded());
+        assert_eq!(rt.state.sandbox_ui.images.len(),3);
+        assert!(rt.state.sandbox_ui.images.iter().all(|image|image.intrinsic_size()==Some([32.0,24.0])));
+        assert_eq!(rt.state.conversation.as_ref().unwrap().messages.len(),before);
+        click(&mut rt,"sandbox-capture-discard");
+        wait_for(&mut rt,&rx,|s|s.sandbox_ui.media_idle());
+        click(&mut rt,"sandbox-buffer-camera-stop");
+        wait_for(&mut rt,&rx,|s|frames(s,BufferSource::Camera).is_none()&&frames(s,BufferSource::Screen).is_some());
+        rt.update_if(|s,_|{s.navigate(Page::Home);true});
+        wait_for(&mut rt,&rx,|s|!s.sandbox_ui.buffering());
+        rt.update_if(|s,_|{s.navigate(Page::Sandbox);true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        assert!(!rt.state.sandbox_ui.buffering());
+        rt.update_if(|s,_|{s.sandbox_ui.count=1;true});rt.frame(0.016);
+        std::fs::write(executable.with_extension("sh.reversed"),b"").unwrap();
+        tap(&mut rt,"sandbox-list-cameras");wait_for(&mut rt,&rx,|s|!s.sandbox_ui.capture_busy()&&s.sandbox_ui.capture.as_ref().is_some_and(|v|v.camera_index("@device_pnp_second")==Some(0)));
+        assert!(rt.find("sandbox-camera-0").is_some());assert!(rt.find("sandbox-camera-1").is_none());
+        std::fs::write(executable.with_extension("sh.missing"),b"").unwrap();
+        tap(&mut rt,"sandbox-list-cameras");wait_for(&mut rt,&rx,|s|!s.sandbox_ui.capture_busy()&&s.sandbox_ui.capture.as_ref().is_some_and(|v|v.camera_ids.len()==1));
+        assert!(rt.find("sandbox-camera-0").is_none());assert!(rt.state.settings.as_ref().unwrap().values.capture.camera.device_id.is_some());
+        drop(rt);drop(rx);
+        let (rt,rx)=open_with_capture(&profile,Some(capture));
+        let c=&rt.state.settings.as_ref().unwrap().values.capture;
+        assert_eq!(c.camera.device_id.as_deref(),Some("@device_pnp_second"));
+        assert_eq!((c.screen_size.width,c.screen_size.height,c.camera.size.width,c.camera.size.height,c.camera.jpeg_quality,c.camera.interval_ms),(48,36,32,24,70,100));
+        drop(rt);drop(rx);
+    }
+
     #[cfg(unix)]
     #[test]
     #[ignore = "requires FFmpeg in PATH; synthetic screen input"]
     fn sandbox_capture_uses_real_native_owner_from_preview_through_persistent_history() {
         use std::os::unix::fs::PermissionsExt;
-        use neuromita::{api::ChatApi, character::CharacterId, request::UserInput, timeline::domain::parse_message_content, video_capture::VideoCapture};
+        use neuromita::{api::ChatApi, character::CharacterId, request::{RequestOutcome,RequestState,UserInput}, timeline::domain::{MessageRole,parse_message_content}, video_capture::VideoCapture};
+        use super::super::{api_state::Field,settings_state::Tab};
+        use std::io::{BufRead,BufReader};
+        use base64::Engine;
         let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
         let profile=Profile(std::env::temp_dir().join(format!("rune-capture-{}",uuid::Uuid::new_v4())));
         std::fs::create_dir(&profile.0).unwrap();
@@ -1520,13 +1714,52 @@ mod api_acceptance {
         std::fs::write(&executable,r#"#!/bin/sh
 [ "$1" = -hide_banner ] && [ "$2" = -nostdin ] && [ "$3" = -f ] && [ "$4" = gdigrab ] && [ "$5" = -draw_mouse ] && [ "$6" = 0 ] && [ "$7" = -i ] && [ "$8" = desktop ] || exit 91
 shift 8
+[ ! -f "$0.fail" ] || exit 92
+while [ -f "$0.hold" ]; do sleep 0.05; done
 exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
 "#).unwrap();
         std::fs::set_permissions(&executable,std::fs::Permissions::from_mode(0o700)).unwrap();
-        let capture=VideoCapture::from_binary(executable).unwrap();
+        let capture=VideoCapture::from_binary(executable.clone()).unwrap();
+        let hold=executable.with_extension("sh.hold");
+        let fail=executable.with_extension("sh.fail");
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let address=listener.local_addr().unwrap().to_string();
+        listener.set_nonblocking(true).unwrap();
+        let (wire,requests)=mpsc::channel();
+        let (release_analysis,gate)=mpsc::channel::<()>();
+        let server=std::thread::spawn(move||{
+            for step in 0..4 {
+                let deadline=Instant::now()+Duration::from_secs(60);
+                let mut socket=loop{match listener.accept(){Ok((socket,_))=>break socket,Err(e) if e.kind()==std::io::ErrorKind::WouldBlock&&Instant::now()<deadline=>std::thread::sleep(Duration::from_millis(10)),Err(e)=>panic!("capture provider: {e}")}};
+                socket.set_nonblocking(false).unwrap();socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                let body={let mut reader=BufReader::new(&mut socket);let mut len=0;loop{let mut line=String::new();assert!(reader.read_line(&mut line).unwrap()>0);if line=="\r\n"{break;}if let Some(value)=line.to_ascii_lowercase().strip_prefix("content-length:"){len=value.trim().parse::<usize>().unwrap();}}let mut bytes=vec![0;len];reader.read_exact(&mut bytes).unwrap();serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()};
+                wire.send(body).unwrap();
+                if step >= 2 { gate.recv_timeout(Duration::from_secs(45)).unwrap(); }
+                if step == 3 { continue; }
+                let frames=format!("data: {}\r\n\r\ndata: {}\r\n\r\ndata: [DONE]\r\n\r\n",serde_json::json!({"choices":[{"index":0,"delta":{"content":"{\"segments\":[{\"text\":\"Кадр получен\"}]}"},"finish_reason":null}]}),serde_json::json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}));
+                write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",frames.len(),frames).unwrap();socket.flush().unwrap();
+            }
+        });
+        fn assert_wire(body:serde_json::Value,text:&str,parts:&[neuromita::timeline::domain::TimelineMessagePart]){
+            assert_eq!(body["model"],"capture-fixture");
+            let message=body["messages"].as_array().unwrap().iter().find(|m|m["role"]=="user"&&m["content"].as_array().is_some_and(|p|p.iter().any(|v|v["text"].as_str().is_some_and(|t|t.contains(text))))).expect("capture input reached provider");
+            let actual:Vec<_>=message["content"].as_array().unwrap().iter().filter_map(|p|p["image_url"]["url"].as_str()).map(|url|{
+                let bytes=base64::engine::general_purpose::STANDARD.decode(url.strip_prefix("data:image/jpeg;base64,").unwrap()).unwrap();
+                let mut hash=ring::digest::Context::new(&ring::digest::SHA256);hash.update(b"image/jpeg\0");hash.update(&bytes);hash.finish().as_ref().iter().map(|b|format!("{b:02x}")).collect::<String>()
+            }).collect();
+            let expected:Vec<_>=parts.iter().filter_map(|p|p.asset()).map(|a|a.digest.clone()).collect();
+            assert!(!expected.is_empty());assert_eq!(actual,expected);
+        }
         let (mut rt,rx)=open_with_capture(&profile,Some(capture.clone()));
         let mut screenshots=Screenshots::new();
         wait_for(&mut rt,&rx,|s|s.selection.is_some() && s.conversation.is_some() && s.sandbox_ui.capture.as_ref().is_some_and(|v|v.available));
+        assert!(!rt.state.settings.as_ref().unwrap().values.capture.auto_attach_screen);
+        tap(&mut rt,"api-add");wait_for(&mut rt,&rx,|s|s.api_ui.selected.is_some()&&!s.api_ui.busy());
+        let preset=rt.state.api_ui.selected.unwrap();let who=rt.state.selection.unwrap().character;
+        rt.update_if(|s,_|{s.api_ui.choose_template("ollama");s.api_ui.field_mut(Field::Endpoint).replace_text(&address);s.api_ui.field_mut(Field::Model).replace_text("capture-fixture");s.api_ui.model_changed();s.api_ui.field_mut(Field::Timeout).replace_text("30000");s.api_ui.field_mut(Field::Retries).replace_text("0");s.api_ui.stream=true;s.api_save();true});
+        wait_for(&mut rt,&rx,|s|!s.api_ui.busy());assert!(rt.state.api_ui.record().is_some_and(|r|r.configured&&r.stream),"{:?}",rt.state.api_ui.error);
+        rt.update_if(|s,_|{s.dispatch(Command::ActivePreset(preset));s.dispatch(Command::AssignAllPresets(who,neuromita::settings::PresetSelection::Specific(preset)));s.dispatch(Command::VoiceInLauncher(false));true});
+        wait_for(&mut rt,&rx,|s|s.conversation.as_ref().is_some_and(|v|v.model.as_ref().is_ok_and(|m|m=="capture-fixture"))&&s.settings.as_ref().is_some_and(|v|!v.values.voice.in_launcher));
         rt.update_if(|s,_|{s.navigate(Page::Sandbox);true});
         rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         let origin=rt.state.origin().unwrap();
@@ -1568,17 +1801,105 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         wait_for(&mut rt,&rx,|s|s.sandbox_ui.has_preview() && s.sandbox_ui.decoded());
         rt.update_if(|s,_|{s.draft.replace_text("Кадры для проверки");s.draft_changed();true});
         tap(&mut rt,"chat-send");
-        wait_for(&mut rt,&rx,|s|!s.sandbox_ui.has_preview() && !s.sandbox_ui.message_pending() && s.conversation.as_ref().is_some_and(|v|v.messages.len()==count+2));
-        let message=rt.state.conversation.as_ref().unwrap().messages.last().unwrap();
-        let id=message.event_id;
-        let parts=parse_message_content(&message.fields["content"]).unwrap();
+        wait_for(&mut rt,&rx,|s|!s.sandbox_ui.has_preview()&&!s.sandbox_ui.message_pending()&&s.conversation.as_ref().is_some_and(|v|v.requests.requests.iter().any(|r|matches!(r.snapshot.state,RequestState::Finished(RequestOutcome::Success(_))))));
+        let message=rt.state.conversation.as_ref().unwrap().messages.iter().find(|m|m.role==MessageRole::User&&m.content=="Кадры для проверки").unwrap();
+        let id=message.event_id;let parts=parse_message_content(&message.fields["content"]).unwrap();
         assert_eq!(parts.iter().filter(|part|part.asset().is_some()).count(),3);
-        assert_eq!(message.content,"Кадры для проверки");
+        assert_wire(requests.recv_timeout(Duration::from_secs(3)).unwrap(),"Кадры для проверки",&parts);
         assert!(rt.state.draft.text.is_empty());
+        let before=rt.state.conversation.as_ref().unwrap().messages.iter().filter(|m|m.role==MessageRole::User).count();
+        rt.update_if(|s,_|{s.navigate(Page::Settings);s.select_settings_tab(Tab::Section(neuromita::settings::SettingsArea::Images));true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        tap(&mut rt,"images-auto-attach");
+        wait_for(&mut rt,&rx,|s|!s.settings_locked()&&s.settings.as_ref().is_some_and(|v|v.values.capture.auto_attach_screen&&v.persisted_revision==Some(v.revision)));
+        screenshots.capture_at(&mut rt,"capture-auto-attach-settings",Some("images-auto-attach"));
+        rt.update_if(|s,_|{s.navigate(Page::Sandbox);true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        assert!(rt.find("sandbox-auto-attach-indicator").is_some());
+        std::fs::write(&hold,b"").unwrap();
+        rt.update_if(|s,_|{s.draft.replace_text("Не отправлять");s.draft_changed();true});tap(&mut rt,"chat-send");
+        wait_for(&mut rt,&rx,|s|s.sandbox_ui.auto_send_ticket().is_some()&&s.sandbox_ui.capture_busy());
+        screenshots.capture(&mut rt,"capture-auto-attach-pending");
+        tap(&mut rt,"sandbox-auto-attach-cancel");wait_for(&mut rt,&rx,|s|!s.sandbox_ui.message_pending()&&!s.sandbox_ui.capture_busy());std::fs::remove_file(&hold).unwrap();
+        assert_eq!(rt.state.draft.text,"Не отправлять");
+        assert_eq!(rt.state.conversation.as_ref().unwrap().messages.iter().filter(|m|m.role==MessageRole::User).count(),before);
+        assert!(requests.try_recv().is_err());
+        std::fs::write(&fail,b"").unwrap();tap(&mut rt,"chat-send");wait_for(&mut rt,&rx,|s|!s.sandbox_ui.message_pending()&&s.sandbox_ui.capture.as_ref().is_some_and(|v|!v.status.is_empty()));std::fs::remove_file(&fail).unwrap();
+        assert_eq!(rt.state.draft.text,"Не отправлять");assert!(requests.try_recv().is_err());
+        std::fs::write(&hold,b"").unwrap();tap(&mut rt,"chat-send");wait_for(&mut rt,&rx,|s|s.sandbox_ui.capture_busy());
+        rt.update_if(|s,_|{let mut next=s.settings.as_ref().unwrap().values.capture.clone();next.auto_attach_screen=false;s.save_standard(neuromita::presentation::StandardSettingsEdit::Capture(next));true});
+        wait_for(&mut rt,&rx,|s|!s.settings_locked()&&s.settings.as_ref().is_some_and(|v|!v.values.capture.auto_attach_screen));std::fs::remove_file(&hold).unwrap();
+        wait_for(&mut rt,&rx,|s|!s.sandbox_ui.message_pending()&&s.sandbox_ui.capture.as_ref().is_some_and(|v|!v.status.is_empty()));
+        assert!(rt.state.sandbox_ui.capture.as_ref().unwrap().status.contains("Capture settings changed"));
+        assert_eq!(rt.state.draft.text,"Не отправлять");assert!(requests.try_recv().is_err());
+        rt.update_if(|s,_|{let mut next=s.settings.as_ref().unwrap().values.capture.clone();next.auto_attach_screen=true;s.save_standard(neuromita::presentation::StandardSettingsEdit::Capture(next));true});
+        wait_for(&mut rt,&rx,|s|!s.settings_locked()&&s.settings.as_ref().is_some_and(|v|v.values.capture.auto_attach_screen));
+        rt.update_if(|s,_|{s.draft.replace_text("Автокадр");s.draft_changed();true});tap(&mut rt,"chat-send");
+        wait_for(&mut rt,&rx,|s|!s.sandbox_ui.message_pending()&&!s.sandbox_ui.capture_busy()&&s.conversation.as_ref().is_some_and(|v|v.messages.iter().any(|m|m.role==MessageRole::User&&m.content=="Автокадр")&&v.requests.requests.iter().filter(|r|matches!(r.snapshot.state,RequestState::Finished(RequestOutcome::Success(_)))).count()==2));
+        let snapshot=rt.state.conversation.as_ref().unwrap();let auto=snapshot.messages.iter().find(|m|m.role==MessageRole::User&&m.content=="Автокадр").unwrap();
+        let auto_parts=parse_message_content(&auto.fields["content"]).unwrap();assert_eq!(auto_parts.iter().filter(|p|p.asset().is_some()).count(),1);
+        assert_eq!(snapshot.messages.iter().filter(|m|m.role==MessageRole::User).count(),before+1);
+        assert_wire(requests.recv_timeout(Duration::from_secs(3)).unwrap(),"Автокадр",&auto_parts);
+        screenshots.capture(&mut rt,"capture-auto-attach-complete");
+
+        use crate::desktop_common::capture::{Action, BufferSource};
+        use neuromita::request::RequestSource;
+        fn click(rt: &mut Runtime<State>, key: &str) {
+            let target = key.to_owned();
+            rt.update_if(move |_,tx| {tx.scroll_into_view(&target);true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);tap(rt,key);
+        }
+        fn buffer(s: &State) -> Option<&crate::desktop_common::capture::BufferView> {
+            s.sandbox_ui.capture.as_ref()?.buffers.iter().find(|buffer|buffer.source==BufferSource::Screen)
+        }
+        fn scheduled(s: &State) -> Vec<&neuromita::presentation::RequestView> {
+            s.conversation.as_ref().unwrap().requests.requests.iter().filter(|r|r.metadata.source==RequestSource::Scheduler).collect()
+        }
+        fn inputs(s: &State) -> usize {s.conversation.as_ref().unwrap().messages.iter().filter(|m|m.role==MessageRole::User).count()}
+        let before_periodic = inputs(&rt.state);
+        rt.update_if(|s,_|{s.sandbox_ui.capture_open=true;s.draft.replace_text("Не очищать черновик");s.draft_changed();true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        click(&mut rt,"sandbox-capture-count-2");
+        click(&mut rt,"sandbox-buffer-screen-start");
+        wait_for(&mut rt,&rx,|s|buffer(s).is_some_and(|b|b.frames>=2));
+        assert!(requests.try_recv().is_err());assert!(scheduled(&rt.state).is_empty());assert_eq!(inputs(&rt.state),before_periodic);
+        click(&mut rt,"sandbox-analysis-interval-5");
+        screenshots.capture_at(&mut rt,"capture-periodic-disabled",Some("sandbox-analysis-screen-start"));
+        click(&mut rt,"sandbox-analysis-screen-start");
+        let wire=requests.recv_timeout(Duration::from_secs(15)).unwrap();
+        wait_for(&mut rt,&rx,|s|buffer(s).and_then(|b|b.analysis.as_ref()).is_some_and(|a|a.pending&&a.count==2&&a.interval_secs==5)&&scheduled(s).len()==1&&inputs(s)==before_periodic+1);
+        let first = scheduled(&rt.state)[0].metadata.id;
+        let message = rt.state.conversation.as_ref().unwrap().messages.iter().find(|m|m.content.contains("[Automatic screen analysis]")).unwrap();
+        let periodic_parts=parse_message_content(&message.fields["content"]).unwrap();
+        assert_eq!(periodic_parts.iter().filter(|p|p.asset().is_some()).count(),2);
+        assert_wire(wire,"[Automatic screen analysis]",&periodic_parts);
+        let deadline=Instant::now()+Duration::from_secs(6);
+        wait_for(&mut rt,&rx,|s|Instant::now()>=deadline&&buffer(s).is_some_and(|b|b.frames==4));
+        assert_eq!(scheduled(&rt.state).len(),1);assert_eq!(inputs(&rt.state),before_periodic+1);assert!(requests.try_recv().is_err());
+        assert_eq!(rt.state.draft.text,"Не очищать черновик");
+        release_analysis.send(()).unwrap();
+        wait_for(&mut rt,&rx,|s|scheduled(s).iter().any(|r|r.metadata.id==first&&matches!(r.snapshot.state,RequestState::Finished(RequestOutcome::Success(_)))));
+        let _second_wire=requests.recv_timeout(Duration::from_secs(20)).unwrap();
+        wait_for(&mut rt,&rx,|s|scheduled(s).len()==2&&buffer(s).and_then(|b|b.analysis.as_ref()).is_some_and(|a|a.pending));
+        let second=scheduled(&rt.state).iter().find(|r|r.metadata.id!=first).unwrap().metadata.id;
+        screenshots.capture_at(&mut rt,"capture-periodic-running",Some("sandbox-analysis-screen-stop"));
+        click(&mut rt,"sandbox-analysis-screen-stop");
+        wait_for(&mut rt,&rx,|s|buffer(s).is_some_and(|b|b.analysis.is_none())&&scheduled(s).iter().any(|r|r.metadata.id==second&&matches!(r.snapshot.state,RequestState::Cancelled)));
+        release_analysis.send(()).unwrap();server.join().unwrap();
+        assert_eq!(inputs(&rt.state),before_periodic+2);assert_eq!(rt.state.draft.text,"Не очищать черновик");
+        let deadline=Instant::now()+Duration::from_secs(6);
+        wait_for(&mut rt,&rx,|s|Instant::now()>=deadline&&buffer(s).is_some_and(|b|b.frames==4));
+        assert_eq!(inputs(&rt.state),before_periodic+2);
+
+        std::fs::write(&hold,b"").unwrap();
+        rt.update_if(|s,_|{s.capture_action(Action::StartAnalysis(BufferSource::Screen,2,5));true});
+        wait_for(&mut rt,&rx,|s|buffer(s).and_then(|b|b.analysis.as_ref()).is_some());
+        rt.update_if(|s,_|{let mut next=s.settings.as_ref().unwrap().values.capture.clone();next.jpeg_quality=next.jpeg_quality.saturating_sub(1).max(1);s.save_standard(neuromita::presentation::StandardSettingsEdit::Capture(next));true});
+        wait_for(&mut rt,&rx,|s|!s.settings_locked()&&!s.sandbox_ui.buffering());
+        std::fs::remove_file(&hold).unwrap();
+        assert_eq!(inputs(&rt.state),before_periodic+2);
+        assert!(scheduled(&rt.state).iter().all(|r|r.snapshot.is_resolved()));
         drop(rt);drop(rx);
         let (mut rt,rx)=open_with_capture(&profile,Some(capture));
         wait_for(&mut rt,&rx,|s|s.conversation.as_ref().is_some_and(|v|v.messages.iter().any(|m|m.event_id==id)));
         rt.update_if(|s,_|{s.navigate(Page::Sandbox);true});
+        assert!(rt.state.settings.as_ref().unwrap().values.capture.auto_attach_screen);
         let snapshot=rt.state.conversation.as_ref().unwrap();
         let message=snapshot.messages.iter().find(|m|m.event_id==id).unwrap();
         assert_eq!(parse_message_content(&message.fields["content"]).unwrap(),parts);
@@ -1903,6 +2224,13 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         let saved=rt.state.standard_ui.sea_battle.view.as_ref().unwrap().clone();
         game_capture(&rt,&mut game,&mut screenshots,"sea-battle-window",(800,650));
         assert!(rt.find("sea-board-own").is_none());
+        rt.update_if(|s,_|{s.select_settings_tab(super::super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Games));true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        click(&mut rt,"minigames-sea");
+        wait_for(&mut rt,&rx,|s|s.standard_editable()&&!s.settings.as_ref().unwrap().values.minigames.sea_battle);
+        assert!(!rt.state.permits_game_start(neuromita::games::GameId::SeaBattle));
+        assert!(rt.state.permits_game_start(neuromita::games::GameId::Chess));
+        assert_eq!(rt.state.standard_ui.sea_battle.view.as_ref(),Some(&saved));
+        screenshots.capture_at(&mut rt,"game-permissions",Some("minigames-sea"));
         drop(game);drop(game_rx);
         tap(&mut rt,"settings-tab-models");click(&mut rt,"settings-section-models-reminders");
         rt.update_if(|s,_|{s.standard_ui.reminder_zone.replace_text("Europe/Berlin");true});rt.frame(0.016);rt.settle_all();
@@ -1921,11 +2249,17 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         wait_for(&mut rt,&rx,|s|s.selection.is_some()&&s.standard_editable());
         assert_eq!(rt.state.settings.as_ref().unwrap().values.reminders,expected);
         assert_eq!(rt.state.settings.as_ref().unwrap().values.tools.web,web);
+        assert!(!rt.state.settings.as_ref().unwrap().values.minigames.sea_battle);
         tap(&mut rt,"settings-tab-home");click(&mut rt,"sea-open");settled(&mut rt,&rx);
         assert_eq!(rt.state.standard_ui.sea_battle.view.as_ref(),Some(&saved));
         let (mut game,game_rx)=game_runtime(&rt.state,Kind::SeaBattle);
         game_click(&mut rt,&mut game,&game_rx,"sea-close");settled(&mut rt,&rx);
         assert!(rt.state.standard_ui.sea_battle.view.as_ref().unwrap().board.is_none());
+        let snapshot=Snapshot::from_state(&rt.state);
+        game.update_if(move|s,tx|{s.observe(snapshot);tx.scroll_into_view("sea-start");true});game.frame(0.016);game.settle_all();game.frame(0.016);
+        let (x,y)=game.find("sea-start").unwrap();game.pointer_down(x,y);game.pointer_up(x,y);game.frame(0.016);
+        assert!(game_rx.try_recv().is_err(),"disabled match start dispatched");
+        drop(game);drop(game_rx);
         click(&mut rt,"game-chess-open");wait_for(&mut rt,&rx,|s|!s.standard_ui.chess.pending);
         let (mut game,game_rx)=game_runtime(&rt.state,Kind::Chess);
         game_click(&mut rt,&mut game,&game_rx,"game-chess-new");wait_for(&mut rt,&rx,|s|!s.standard_ui.chess.pending);
@@ -2017,6 +2351,14 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         assert!(rt.state.standard_ui.dataset.as_ref().is_some_and(|v|v.as_ref().is_ok_and(|d|d.config.is_some())),"dataset save: {:?}",rt.state.standard_ui.dataset.as_ref().and_then(|v|v.as_ref().err()));
         assert!(!neuromita::finetune::FineTuneSettings::load(&profile.0.join("finetune.json")).unwrap().enabled);
         screenshots.capture_at(&mut rt,"data-config",Some("dataset-config-save"));
+        assert!(rt.find("mcp-enable").is_none());
+        rt.update_if(|s,tx|{tx.scroll_to_x("settings-tab-viewport",s.settings_ui.tab_scroll.get().max[0]);true});
+        rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        tap(&mut rt,"settings-tab-mcp");
+        rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        assert_eq!(rt.state.settings_ui.tab,super::super::settings_state::Tab::Mcp);
+        assert!(rt.find("dataset-config-save").is_none());
+        assert!(rt.find("mcp-enable").is_some());
         let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();let address=listener.local_addr().unwrap();drop(listener);
         rt.update_if(|s,_|{s.standard_ui.mcp.endpoint.replace_text(format!("http://{address}/mcp"));s.standard_ui.mcp.enabled=true;s.standard_ui.mcp.write=false;s.standard_ui.mcp.content=false;true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         click(&mut rt,"mcp-apply");
@@ -2041,10 +2383,24 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         click(&mut rt,"mcp-enable");click(&mut rt,"mcp-apply");
         wait_for(&mut rt,&rx,|s|s.standard_ui.mcp_status.as_ref().is_some_and(|v|!v.active));
         assert!(std::net::TcpStream::connect_timeout(&address,Duration::from_secs(1)).is_err());
+        wait_for(&mut rt,&rx,|s|s.standard_editable()&&!s.settings.as_ref().unwrap().values.mcp.enabled);
+        rt.update_if(|s,_|{s.select_settings_tab(super::super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Games));true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        assert!(!rt.state.settings.as_ref().unwrap().values.game_link.ignore_requests);
+        click(&mut rt,"game-ignore-requests");
+        wait_for(&mut rt,&rx,|s|s.standard_editable()&&s.settings.as_ref().unwrap().values.game_link.ignore_requests);
         drop(rt);drop(rx);
         let (mut rt,rx)=open(&profile);rt.update_if(|s,_|{s.select_settings_tab(super::super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Datasets));true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         wait_for(&mut rt,&rx,|s|s.standard_ui.dataset.as_ref().is_some_and(|v|v.as_ref().is_ok_and(|d|d.active.is_some())));
         screenshots.capture_at(&mut rt,"data-active",Some("dataset-clear"));
+        assert!(rt.state.settings.as_ref().unwrap().values.game_link.ignore_requests);
+        tap(&mut rt,"nav-sandbox");
+        wait_for(&mut rt,&rx,|s|s.sandbox_live()&&s.standard_editable());
+        tap(&mut rt,"sandbox-inspector-toggle");
+        let connections=rt.state.game_sessions;
+        click(&mut rt,"sandbox-game-requests-toggle");
+        wait_for(&mut rt,&rx,|s|s.standard_editable()&&!s.settings.as_ref().unwrap().values.game_link.ignore_requests);
+        assert_eq!(rt.state.game_sessions,connections);
+        screenshots.capture_at(&mut rt,"sandbox-game-requests",Some("sandbox-game-requests-toggle"));
     }
 
     #[test]
@@ -2571,6 +2927,8 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         let pos = state.hub.packages.iter().position(|p| p.key.package_id == "silero-tts").unwrap();
         let mut package = state.hub.packages.remove(pos);
         package.verified = false;
+        package.rvc_available = false;
+        for model in &mut package.models { model.readiness.weights_ready = false; }
         let key = package.key.clone();
         let card = state.hub.cards.iter_mut().find(|c| c.key.as_ref() == Some(&key)).unwrap();
         card.status = SpeechHubResourceState::Discovered;
@@ -2755,8 +3113,38 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         assert!(matches!(rt.state.hub.confirmation,Some(Confirm::Package(ref k)) if k == &key));
         tap(&mut rt,"hub-confirm-cancel");
         assert!(rt.state.hub.confirmation.is_none());
+        assert!(!rt.state.hub.recipe.as_ref().unwrap().review_auto_open);
         assert_eq!(rt.state.hub.pending,Some(Pending::RecipePrepare));
         assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn hub_review_excludes_installed_models_and_rvc() {
+        use super::super::hub_state::{RecipeSession, RecipeStage};
+        use neuromita::ai_runtime::native_worker_recipe::WorkerRecipeSelection;
+        let mut state = State::fixture();
+        state.hub = super::super::hub_fixture::fixture();
+        state.preview = false;
+        state.navigate(Page::AiHub);
+        let key = state.hub.packages.iter().find(|p|p.key.package_id=="silero-tts").unwrap().key.clone();
+        state.hub.select_package(key.clone());
+        let mut recipe = RecipeSession::new(key.clone());
+        recipe.transition(RecipeStage::Review);
+        recipe.selection = Some(WorkerRecipeSelection {package_id:key.package_id.clone(),archive_sha256:key.archive_sha256.clone(),model_ids:vec!["v3_en".into()],include_rvc:false,replace_archive:None});
+        state.hub.recipe = Some(recipe);
+        state.hub_show_recipe(key);
+        let mut rt = Runtime::new(state, super::super::view, (1440.0,900.0), Env::new(true,1.0));
+        rt.add_font(include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
+        rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+        assert!(rt.find("hub-recipe-rvc-installed").is_some());
+        assert!(rt.find("hub-recipe-rvc").is_none());
+        tap(&mut rt,"hub-recipe-model-trigger");
+        assert!(rt.find("hub-recipe-models-option-v5_ru").is_some());
+        rt.update_if(|s,_| { s.hub_toggle_recipe_model("v5_ru"); s.hub_toggle_recipe_rvc(); true });
+        let selection = rt.state.hub.recipe.as_ref().unwrap().selection.as_ref().unwrap();
+        assert_eq!(selection.model_ids,vec!["v3_en"]);
+        assert!(!selection.include_rvc);
+        let mut video=RecipeVideo::new(); video.capture(&mut rt,"install-review-missing-only");
     }
 
     #[test]
