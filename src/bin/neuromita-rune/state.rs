@@ -3323,6 +3323,27 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
     }
 
     #[test]
+    fn hub_update_starts_without_opening_a_resource_modal() {
+        use crate::desktop_common::runtime::WorkerBrowserCommand;
+        let mut state = State::fixture();
+        state.hub = super::super::hub_fixture::fixture();
+        state.preview = false;
+        let (owner, mut commands) = DesktopRuntime::test_channel();
+        state.runtime = Some(owner);
+        state.navigate(Page::AiHub);
+        let card = state.hub.cards.iter_mut().find(|card| card.id == "f5-tts").unwrap();
+        let old = card.key.clone().unwrap();
+        let mut next = old.clone();
+        next.archive_sha256 = "e".repeat(64);
+        card.update_target = Some(next.clone());
+        state.hub_update_worker(old.clone(), Some("f5_tts_ru".into()));
+        assert!(state.hub.confirmation.is_none());
+        assert!(matches!(commands.try_recv().unwrap(),
+            Command::BrowseWorkers(WorkerBrowserCommand::PrepareRecipe { digest, replace_archive: Some(source), .. })
+            if digest == next.archive_sha256 && source == old.archive_sha256));
+    }
+
+    #[test]
     fn hub_opens_a_cached_package_and_checks_updates_on_request() {
         use crate::desktop_common::runtime::WorkerBrowserCommand;
         let mut state = State::fixture();

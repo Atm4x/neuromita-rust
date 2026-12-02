@@ -42,6 +42,8 @@ pub struct WorkerModelRequest {
 pub struct LocalWorkerArtifact {
     pub(super) file: NativeFileRef,
     pub(super) source: Option<PathBuf>,
+    #[serde(skip)]
+    pub(super) retained: bool,
 }
 
 impl LocalWorkerArtifact {
@@ -99,6 +101,7 @@ impl LocalWorkerArtifact {
                 sha256,
             },
             source: Some(source),
+            retained: false,
         })
     }
 }
@@ -147,6 +150,15 @@ pub(super) struct PublishedModel {
     pub(super) source_revision: String,
     pub(super) launch_arguments: Vec<String>,
     pub(super) downloads: Vec<ModelArtifact>,
+    #[serde(default)]
+    pub(super) compatible_local: BTreeMap<String, Vec<ArtifactPin>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ArtifactPin {
+    pub(super) size_bytes: u64,
+    pub(super) sha256: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -313,7 +325,9 @@ impl WorkerWeightsPlan {
                 let source = input.source.as_deref().ok_or(NativeHttpsError::Invalid(
                     "missing local model artifact source",
                 ))?;
-                copy_local(source, &dest, &item.file, stop).await?;
+                if !input.retained || !link_retained(source, &stage.package, &item.file, stop).await? {
+                    copy_local(source, &dest, &item.file, stop).await?;
+                }
             } else if let Some(url) = &item.url {
                 let url = Url::parse(url)
                     .map_err(|_| NativeHttpsError::Invalid("invalid model artifact URL"))?;
@@ -353,6 +367,25 @@ impl WorkerWeightsPlan {
             new_runtime_files: 0,
         })
     }
+}
+
+async fn link_retained(
+    source: &Path,
+    directory: &Path,
+    file: &NativeFileRef,
+    stop: &CancellationToken,
+) -> Result<bool, NativeHttpsError> {
+    ensure_not_cancelled(stop)?;
+    check_path(source, false)?;
+    if tokio::fs::hard_link(source, directory.join(&file.path)).await.is_err() {
+        return Ok(false);
+    }
+    let directory = directory.to_owned();
+    let file = file.clone();
+    tokio::task::spawn_blocking(move || verify_file(&directory, &file))
+        .await.map_err(|_| NativeHttpsError::InstallerTask)??;
+    ensure_not_cancelled(stop)?;
+    Ok(true)
 }
 
 pub(super) async fn copy_local(

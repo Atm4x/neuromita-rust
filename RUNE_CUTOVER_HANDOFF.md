@@ -313,3 +313,13 @@ Verified on local earlier bundle + changes: Rust 1.100.0 offline, 10/10 hub_ bin
 ## NEXT_AGENT — combined Rune acceptance
 
 - Use the merged branch for an actual Windows GigaAM stream with a supported checkpoint and for an AI Hub update from an installed release, including a running worker, cancellation, and a package-only source. Keep hardware acceptance distinct from fixtures. For Fish Speech use the upstream checkpoint path discussed in the worker update checkpoint. Preserve the nonmodal Guide and the reviewed updater flows. Carry forward each unresolved item recorded under its owner.
+
+## Latest checkpoint — Fish Speech upstream weights and worker-only F5 updates
+
+- [Vendor-for-burn PR #10](https://github.com/Atm4x/Vendor-for-burn/pull/10) packages Fish Speech 1.0.4 with four pinned Fish Audio files. It reads the original PyTorch weights natively. The existing PyTorch reader keeps its strict ZIP path by default. Fish Speech verifies the complete checkpoints and uses the known SHA-256 for the one semantic metadata record that has a stale CRC32. Firefly normalization happens in memory. All 61 Fish Speech library tests passed including the real original checkpoints and rejection of unmatched metadata verification. Runtime inference on physical GPU was not tested.
+- AI Hub resolves reusable inputs individually from the prior verified receipt, accepts exact publisher-declared file pins, and counts only missing downloads. Core re-verifies reused files and links its own retained assets into the new installation. F5-TTS 1.0.4 recognizes the two byte layouts of Vocos. The original installed Russian checkpoint and vocabulary match the canonical pins. All 83 tensors of both Vocos files matched dtype, shape and hash. An update begins without a resources dialog and opens review only for missing resources or licensing.
+- Windows `target/debug/neuromita.exe` rebuilt. All 18 focused native worker and 12 Rune AI Hub tests passed. The previous Russian installation uses an F5-TTS 1.0.1 receipt with all three local files. The 1.0.3 archive also exists, without an installed Russian receipt for that revision. Live user-profile update was not executed.
+
+## NEXT_AGENT — worker releases and use
+
+- Confirm release index publication of Fish Speech 1.0.4 and F5-TTS 1.0.4. Exercise F5 update from the retained Russian installation with no resource dialog and no weight download. Exercise Fish Speech initialization and a reference-audio inference on actual Windows hardware after installing the original publisher files.

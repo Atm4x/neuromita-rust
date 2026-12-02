@@ -917,7 +917,6 @@ impl State {
     pub fn hub_update_worker(&mut self, old: Key, model: Option<String>) {
         if self.hub.locked() { return; }
         let Some(next) = self.hub.update_for(&old).cloned() else { return; };
-        self.hub_show_recipe(next.clone());
         self.hub_prepare_recipe(next, model, Some(old));
     }
     pub fn hub_review_recipe(&mut self) {
@@ -987,7 +986,7 @@ impl State {
         if self.hub.busy() || self.hub.recipe_reserved() { return; }
         if self.preview { self.hub.notice = Some(strings::preview_no_action()); return; }
         let mut recipe = RecipeSession::new(key.clone());
-        recipe.review_auto_open = model.is_some();
+        recipe.review_auto_open = model.is_some() || replaces.is_some();
         recipe.requested_model.clone_from(&model);
         recipe.replaces.clone_from(&replaces);
         self.hub.recipe = Some(recipe);
@@ -1018,6 +1017,10 @@ impl State {
         if let Some(plan) = recipe.plan.as_ref().filter(|plan| plan.selection.replace_archive.is_some()) {
             if plan.download_bytes() == 0 && !plan.requires_license() {
                 self.hub_apply_recipe_plan();
+            } else if recipe.review_auto_open && self.page == crate::desktop::state::Page::AiHub
+                && (self.hub.selected.is_none() || self.hub.selected == recipe.replaces)
+            {
+                self.hub_show_recipe(key);
             }
             return;
         }

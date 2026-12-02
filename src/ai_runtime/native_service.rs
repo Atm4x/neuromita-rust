@@ -1270,6 +1270,13 @@ impl AiHubNativeService {
         &self,
         selection: WorkerRecipeSelection,
     ) -> Result<WorkerRecipePlan, String> {
+        self.review_worker_recipe(selection).await.map(|(plan, _)| plan)
+    }
+
+    async fn review_worker_recipe(
+        &self,
+        selection: WorkerRecipeSelection,
+    ) -> Result<(WorkerRecipePlan, BTreeMap<String, WorkerModelRequest>), String> {
         let settings_revision = self.settings_revision()?;
         let inventory_revision = *self.observe_inventory().borrow();
         let observed = self.observe_catalog().await?;
@@ -1291,16 +1298,30 @@ impl AiHubNativeService {
             return Err("RVC requires its engine model and all declared dependencies".into());
         }
         let mut runtimes = Vec::new();
+        let mut requests = BTreeMap::new();
         let mut entries = vec![self.recipe_entry(&plan, &metadata, &selection.model_ids, false, false, &mut runtimes)?];
         if selection.replace_archive.is_some() {
             if plan.saved_execution.iter().any(|(id, execution)| selection.model_ids.contains(id) && !execution.available) {
                 return Err("The new release does not support the configured execution backend/device".into());
             }
+            let source = self.update_source(&selection).await?;
+            let (_, source_metadata) = native_worker_package::catalog_plan(
+                &self.worker_package_root(), source.clone(), &observed.hardware, &self.stop,
+            ).await.map_err(|error| error.to_string())?;
             for model in &mut entries[0].models {
-                let request = WorkerModelRequest { package_id: selection.package_id.clone(), archive_sha256: selection.archive_sha256.clone(), model_id: model.id.clone(), local_artifacts: Default::default(), tensorrt: None };
+                let mut request = WorkerModelRequest { package_id: selection.package_id.clone(), archive_sha256: selection.archive_sha256.clone(), model_id: model.id.clone(), local_artifacts: Default::default(), tensorrt: None };
+                if !model.installed {
+                    self.reuse_worker_inputs(&mut request, &source, &source_metadata, &plan.package, &metadata).await?;
+                }
                 let weights = metadata.preview_model(&self.worker_package_root(), &plan.package, &request).map_err(|e| e.to_string())?.weights;
+                model.revision = weights.digest().map_err(|e| e.to_string())?;
+                model.destination = weights.directory(&self.root.join("AIData/WorkerModels")).map_err(|e| e.to_string())?;
+                model.bytes = weights.downloads.iter().filter(|item| !request.local_artifacts.contains_key(&item.argument))
+                    .map(|item| item.file.size_bytes).sum();
                 let destination = model.destination.clone();
-                if tokio::task::spawn_blocking(move || weights.verify_installed(&destination).is_ok()).await.map_err(|e| e.to_string())? { model.bytes = 0; }
+                if model.bytes > 0 && tokio::task::spawn_blocking(move || weights.verify_installed(&destination).is_ok())
+                    .await.map_err(|e| e.to_string())? { model.bytes = 0; }
+                requests.insert(model.id.clone(), request);
             }
         }
         let mut pending_rvc = None;
@@ -1326,14 +1347,54 @@ impl AiHubNativeService {
         {
             return Err("Settings changed during installation review; refresh the plan".into());
         }
-        Ok(WorkerRecipePlan {
+        Ok((WorkerRecipePlan {
             selection,
             entries,
             runtimes,
             pending_rvc,
             settings_revision,
             inventory_revision,
-        })
+        }, requests))
+    }
+
+    async fn reuse_worker_inputs(
+        &self,
+        request: &mut WorkerModelRequest,
+        source: &WorkerPackage,
+        source_metadata: &PackageMetadata,
+        target: &WorkerPackage,
+        target_metadata: &PackageMetadata,
+    ) -> Result<(), String> {
+        use super::native_worker_weights::LocalWorkerArtifact;
+        let receipts_root = self.root.join("AIData/WorkerInstallations");
+        let weights_root = self.root.join("AIData/WorkerModels");
+        let package_root = self.worker_package_root();
+        let receipts = WorkerInstallation::services_for_package(&receipts_root, source)
+            .map_err(|error| error.to_string())?;
+        let mut reusable = Vec::new();
+        for info in receipts.iter().filter(|info| info.model_id == request.model_id) {
+            let Some(receipt) = WorkerInstallation::read(&receipts_root, &info.revision)
+                .map_err(|error| error.to_string())? else { continue; };
+            let previous = source_metadata.installed_model(&package_root, source, &receipt.request)
+                .map_err(|error| error.to_string())?.weights;
+            let directory = previous.directory(&weights_root).map_err(|error| error.to_string())?;
+            for item in previous.downloads {
+                reusable.push((item.argument, directory.clone(), item.file));
+            }
+        }
+        for (argument, directory, file) in reusable {
+            if request.local_artifacts.contains_key(&argument) { continue; }
+            request.local_artifacts.insert(argument.clone(), LocalWorkerArtifact {
+                source: Some(directory.join(&file.path)), file: file.clone(), retained: true,
+            });
+            let accepted = target_metadata.preview_model(&package_root, target, request).is_ok();
+            if !accepted || !tokio::task::spawn_blocking(move || super::native_registry::verify_file(&directory, &file).is_ok())
+                .await.map_err(|error| error.to_string())?
+            {
+                request.local_artifacts.remove(&argument);
+            }
+        }
+        Ok(())
     }
 
     async fn update_source(&self, selection: &WorkerRecipeSelection) -> Result<WorkerPackage, String> {
@@ -1478,7 +1539,7 @@ impl AiHubNativeService {
     ) -> Result<bool, String> {
         use super::native_worker_package::WorkerBackendDependency;
         Self::check_recipe_cancel(cancel)?;
-        let plan = self.preview_worker_recipe(selection).await?;
+        let (plan, requests) = self.review_worker_recipe(selection).await?;
         Self::check_recipe_cancel(cancel)?;
         if plan.revision()? != revision {
             return Err("Installation plan changed; review it again".into());
@@ -1515,13 +1576,13 @@ impl AiHubNativeService {
             }
             for model in &entry.models {
                 Self::check_recipe_cancel(cancel)?;
-                let request = WorkerModelRequest {
+                let request = requests.get(&model.id).cloned().unwrap_or_else(|| WorkerModelRequest {
                     package_id: package.package_id.clone(),
                     archive_sha256: package.archive.sha256.clone(),
                     model_id: model.id.clone(),
                     local_artifacts: Default::default(),
                     tensorrt: None,
-                };
+                });
                 let actual = self.worker_weights_plan(&request).await?;
                 if actual.digest().map_err(|error| error.to_string())? != model.revision {
                     return Err("Verified archive model plan changed; review it again".into());
@@ -1537,7 +1598,7 @@ impl AiHubNativeService {
         }
         Self::check_recipe_cancel(cancel)?;
         if plan.selection.replace_archive.is_some() {
-            self.apply_worker_update(&plan, knowledge).await?;
+            self.apply_worker_update(&plan, &requests, knowledge).await?;
         } else if let Some(settings) = &self.settings {
             let expected = plan
                 .settings_revision
@@ -1560,14 +1621,19 @@ impl AiHubNativeService {
         Ok(reused)
     }
 
-    async fn apply_worker_update(&self, plan: &WorkerRecipePlan, knowledge: Option<&KnowledgeRuntime>) -> Result<(), String> {
+    async fn apply_worker_update(&self, plan: &WorkerRecipePlan, requests: &BTreeMap<String, WorkerModelRequest>, knowledge: Option<&KnowledgeRuntime>) -> Result<(), String> {
         let previous = self.update_source(&plan.selection).await?;
         let entry = plan.entries.first().ok_or("Missing updated worker")?;
         let root = self.root.join("AIData/WorkerInstallations");
         let old = WorkerInstallation::services_for_package(&root, &previous).map_err(|e| e.to_string())?;
         let next = WorkerInstallation::services_for_package(&root, &entry.package).map_err(|e| e.to_string())?;
         let replacements = old.into_iter().map(|old| {
-            let new = next.iter().find(|new| new.model_id == old.model_id && new.service == old.service)
+            let request = requests.get(&old.model_id).ok_or("Missing updated model request")?;
+            let new = next.iter().filter(|new| new.model_id == old.model_id && new.service == old.service)
+                .find(|new| WorkerInstallation::read(&root, &new.revision).is_ok_and(|record| record.is_some_and(|record| {
+                    record.request.local_artifacts.iter().map(|(key, artifact)| (key, &artifact.file))
+                        .eq(request.local_artifacts.iter().map(|(key, artifact)| (key, &artifact.file)))
+                })))
                 .ok_or("The new worker does not provide a receipt for an installed model")?;
             Ok::<_, String>(WorkerReceiptReplacement {
                 service: old.service,

@@ -1618,7 +1618,7 @@ fn project_model(
             .models
             .into_iter()
             .filter(|model| model.model_id == id);
-        let plan = plans.next().ok_or(NativeHttpsError::Invalid(
+        let mut plan = plans.next().ok_or(NativeHttpsError::Invalid(
             "published weight plan is missing the model",
         ))?;
         if plans.next().is_some()
@@ -1628,6 +1628,25 @@ fn project_model(
             return Err(NativeHttpsError::Invalid(
                 "weight plan does not match the worker model declaration",
             ));
+        }
+        for (argument, pins) in &plan.compatible_local {
+            if pins.is_empty() || pins.len() > 8
+                || !plan.downloads.iter().any(|file| &file.argument == argument)
+                || pins.iter().any(|file| file.size_bytes == 0 || parse_sha256(&file.sha256).is_err())
+            {
+                return Err(NativeHttpsError::Invalid("invalid compatible artifact pin"));
+            }
+        }
+        for item in &mut plan.downloads {
+            if let Some(local) = request.local_artifacts.get(&item.argument)
+                && (local.file.sha256 != item.file.sha256 || local.file.size_bytes != item.file.size_bytes)
+                && plan.compatible_local.get(&item.argument).is_some_and(|pins| pins.iter()
+                    .any(|pin| pin.sha256 == local.file.sha256 && pin.size_bytes == local.file.size_bytes))
+            {
+                item.file.sha256.clone_from(&local.file.sha256);
+                item.file.size_bytes = local.file.size_bytes;
+                item.url = None;
+            }
         }
         WorkerWeightsPlan {
             model_id: plan.model_id,
@@ -2109,6 +2128,38 @@ mod tests {
             worker_ready: false,
             verification_error: (!weights_ready).then(|| "fixture weights missing".into()),
         }
+    }
+
+    #[test]
+    fn f5_published_plan_accepts_only_the_pinned_local_vocoder() {
+        use super::super::native_worker_weights::LocalWorkerArtifact;
+        let package = synthetic_plan("f5-tts", "f5_tts_ru", NativeBackend::Cuda, "tts").package;
+        let manifest = parse_manifest(&serde_json::to_vec(&json!({
+            "schema_version":1,"worker_protocol":1,"package_id":package.package_id,
+            "package_version":package.package_version,"source_revision":package.source_revision,
+            "os":"windows","arch":"x86_64","executable":{"path":"fixture.exe","size_bytes":1,"sha256":"a".repeat(64)},
+            "backends":["cuda"],"models":[{"model_id":"f5_tts_ru","service":"tts","artifact_arguments":["--vocos-weights"]}]
+        })).unwrap(), &package).unwrap();
+        let published = serde_json::to_vec(&json!({"schema_version":1,"models":[{
+            "model_id":"f5_tts_ru","service":"tts","source_revision":package.source_revision,"launch_arguments":[],
+            "downloads":[{"role":"vocos","argument":"--vocos-weights","path":"vocos/model.safetensors",
+                "size_bytes":2,"sha256":"b".repeat(64),"url":"https://huggingface.co/example/model"}],
+            "compatible_local":{"--vocos-weights":[{"size_bytes":1,"sha256":"c".repeat(64)}]}
+        }]})).unwrap();
+        let mut request = WorkerModelRequest {
+            package_id: package.package_id.clone(), archive_sha256: package.archive.sha256.clone(),
+            model_id: "f5_tts_ru".into(), tensorrt: None,
+            local_artifacts: BTreeMap::from([("--vocos-weights".into(), LocalWorkerArtifact {
+                file: NativeFileRef { path: "prior.safetensors".into(), size_bytes: 1, sha256: "c".repeat(64) },
+                source: None, retained: true,
+            })]),
+        };
+        let admitted = project_model(Path::new("."), &package, &request, &manifest, Some(&published)).unwrap();
+        assert_eq!(admitted.weights.downloads[0].file.sha256, "c".repeat(64));
+        assert_eq!(admitted.weights.downloads[0].file.path, "vocos/model.safetensors");
+        assert!(admitted.weights.downloads[0].url.is_none());
+        request.local_artifacts.get_mut("--vocos-weights").unwrap().file.sha256 = "d".repeat(64);
+        assert!(project_model(Path::new("."), &package, &request, &manifest, Some(&published)).is_err());
     }
 
     #[test]
