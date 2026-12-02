@@ -48,3 +48,5 @@ jobs:
 # Export current Rune cutover for AI Hub visual acceptance and continuation (2026-12-02 UTC).
 
 # Export baseline for isolated AI Hub lifecycle and ASR fixes (2026-12-02 UTC).
+
+# Retry isolated AI Hub export via contents API.
