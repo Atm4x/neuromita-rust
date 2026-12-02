@@ -50,3 +50,5 @@ jobs:
 # Export baseline for isolated AI Hub lifecycle and ASR fixes (2026-12-02 UTC).
 
 # Retry isolated AI Hub export via contents API.
+
+# Re-export verified pre-Guide checkpoint for PyQt parity correction (2026-12-02 UTC).
