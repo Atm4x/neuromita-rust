@@ -4,6 +4,7 @@ on:
     branches:
       - codex/native-ai-hub-cutover-20261129
       - codex/rune-gui-cutover-20261130
+      - codex/rune-ai-hub-lifecycle-asr-20261202
     paths:
       - .github/workflows/git-bridge-export.yml
   workflow_dispatch:
@@ -50,3 +51,5 @@ jobs:
 # Export baseline for isolated AI Hub lifecycle and ASR fixes (2026-12-02 UTC).
 
 # Retry isolated AI Hub export via contents API.
+
+# Export isolated lifecycle/ASR branch for local continuation.
