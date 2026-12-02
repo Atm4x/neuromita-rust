@@ -137,6 +137,10 @@ impl PythonSettingsMigration {
                 "SHOW_SYSTEM_MESSAGES" => {
                     proposed.settings.interface.chat_presentation.show_system_messages = python_bool(key, value)?;
                 }
+                "ENABLE_GAMES" => proposed.settings.minigames.enabled = python_bool(key, value)?,
+                "ALLOW_GAMES_WHEN_CONNECTED" => proposed.settings.minigames.allow_with_unity = python_bool(key, value)?,
+                "ENABLE_GAME_CHESS" => proposed.settings.minigames.chess = python_bool(key, value)?,
+                "ENABLE_GAME_SEABATTLE" => proposed.settings.minigames.sea_battle = python_bool(key, value)?,
                 "SCREEN_CAPTURE_INTERVAL" | "CAMERA_CAPTURE_INTERVAL" => {
                     let seconds=value.as_f64().or_else(||value.as_str()?.trim().parse::<f64>().ok())
                         .filter(|seconds|seconds.is_finite()&&(0.1..=60.0).contains(seconds))

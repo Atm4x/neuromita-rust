@@ -27,7 +27,7 @@ use crate::{
         CharacterVariablesSnapshot, edit_variables_snapshot, read_variables_snapshot,
     },
     games::{
-        GameError, GameExpectation, GamePolicy, GameReceipt, GameReply, GameSlot, InviteCause, PendingInvite,
+        GameError, GameExpectation, GameId, GamePolicy, GameReceipt, GameReply, GameSlot, GameStartGate, InviteCause, PendingInvite,
         ReactionInvite, UserGameCommand, seabattle::Side as GameSide,
     },
     identity::RequestId,
@@ -164,7 +164,6 @@ enum Command {
     GameView {
         reply: oneshot::Sender<Result<GameReceipt, CharacterError>>,
     },
-    GamePolicy(GamePolicy),
 }
 
 #[derive(Clone)]
@@ -350,15 +349,6 @@ impl CharacterHandle {
         receive.await.map_err(|_| CharacterError::Unavailable)?
     }
 
-    pub(crate) async fn configure_game_policy(
-        &self,
-        policy: GamePolicy,
-    ) -> Result<(), CharacterError> {
-        self.commands
-            .send(Command::GamePolicy(policy))
-            .await
-            .map_err(|_| CharacterError::Unavailable)
-    }
     pub(crate) async fn prepare(
         &self,
         request: RequestId,
@@ -418,7 +408,7 @@ impl CharacterRegistry {
         stop: CancellationToken,
         capacity: usize,
     ) -> (Self, Vec<JoinHandle<()>>) {
-        Self::spawn_inner(timeline, stop, capacity, Duration::from_secs(60), None)
+        Self::spawn_inner(timeline, stop, capacity, Duration::from_secs(60), None, GamePolicy::default(), None)
     }
 
     pub(crate) fn spawn_with_reminders(
@@ -426,6 +416,8 @@ impl CharacterRegistry {
         stop: CancellationToken,
         capacity: usize,
         reminders: ReminderBridge,
+        policy: GamePolicy,
+        game_start: GameStartGate,
     ) -> (Self, Vec<JoinHandle<()>>) {
         Self::spawn_inner(
             timeline,
@@ -433,6 +425,8 @@ impl CharacterRegistry {
             capacity,
             Duration::from_secs(60),
             Some(reminders),
+            policy,
+            Some(game_start),
         )
     }
 
@@ -464,7 +458,7 @@ impl CharacterRegistry {
         capacity: usize,
         interval: Duration,
     ) -> (Self, Vec<JoinHandle<()>>) {
-        Self::spawn_inner(timeline, stop, capacity, interval, None)
+        Self::spawn_inner(timeline, stop, capacity, interval, None, GamePolicy::default(), None)
     }
 
     fn spawn_inner(
@@ -473,6 +467,8 @@ impl CharacterRegistry {
         capacity: usize,
         interval: Duration,
         reminders: Option<ReminderBridge>,
+        policy: GamePolicy,
+        game_start: Option<GameStartGate>,
     ) -> (Self, Vec<JoinHandle<()>>) {
         assert!(
             !interval.is_zero(),
@@ -495,7 +491,8 @@ impl CharacterRegistry {
             let handler = CharacterHandler {
                 character,
                 timeline: Arc::clone(&timeline),
-                policy: GamePolicy::default(),
+                policy,
+                game_start: game_start.clone(),
                 reminders: reminders.clone(),
             };
             let memory_updates = timeline
@@ -544,10 +541,21 @@ struct CharacterHandler {
     character: Character,
     timeline: Arc<Mutex<SessionTimeline>>,
     policy: GamePolicy,
+    game_start: Option<GameStartGate>,
     reminders: Option<ReminderBridge>,
 }
 
 impl CharacterHandler {
+    fn check_game_start(&self, game: GameId) -> Result<(), CharacterError> {
+        if !self.policy.enabled {
+            return Err(CharacterError::InvalidGame(GameError::Disabled));
+        }
+        if let Some(gate) = &self.game_start {
+            gate.check(game).map_err(CharacterError::InvalidGame)?;
+        }
+        Ok(())
+    }
+
     async fn run(mut self, mut commands: mpsc::Receiver<Command>, stop: CancellationToken) {
         loop {
             let command = tokio::select! {
@@ -760,7 +768,6 @@ impl CharacterHandler {
                 Command::GameView { reply } => {
                     let _ = reply.send(self.game_view());
                 }
-                Command::GamePolicy(policy) => self.policy = policy,
             }
         }
     }
@@ -988,8 +995,8 @@ impl CharacterHandler {
             ResponseEffect::Game(actions) => Some(actions.as_slice()),
             _ => None,
         }) {
-            if !self.policy.enabled && actions.contains(&crate::games::ModelGameAction::Start) {
-                return Err(CharacterError::InvalidGame(GameError::Disabled));
+            if actions.contains(&crate::games::ModelGameAction::Start) {
+                self.check_game_start(GameId::SeaBattle)?;
             }
             if context.game != current.game_token {
                 return Err(CharacterError::StaleState);
@@ -1207,14 +1214,8 @@ impl CharacterHandler {
             .lock()
             .map_err(|_| CharacterError::Internal("timeline lock poisoned".into()))?;
         let branch = timeline.selection().branch_id;
-        if !self.policy.enabled
-            && matches!(
-                &command,
-                UserGameCommand::Start { .. }
-                    | UserGameCommand::Chess(crate::games::chess::ChessUserCommand::Start { .. })
-            )
-        {
-            return Err(CharacterError::InvalidGame(GameError::Disabled));
+        if let Some(game) = command.starting_game() {
+            self.check_game_start(game)?;
         }
         let at = timeline.anchor();
         let (mut next, _) = timeline
@@ -1321,6 +1322,7 @@ mod turn_tests {
             character: Character::create(CharacterId::Crazy),
             timeline: Arc::new(Mutex::new(SessionTimeline::new())),
             policy: GamePolicy::default(),
+            game_start: None,
             reminders: None,
         }
     }
@@ -1671,6 +1673,7 @@ mod turn_tests {
                 character: Character::create(CharacterId::Crazy),
                 timeline: Arc::new(Mutex::new(timeline)),
                 policy: GamePolicy::default(),
+                game_start: None,
                 reminders: None,
             };
             let (request, context) = prepare(&mut owner);
@@ -1824,6 +1827,7 @@ mod turn_tests {
                 character: Character::create(CharacterId::Crazy),
                 timeline: Arc::new(Mutex::new(timeline)),
                 policy: GamePolicy::default(),
+                game_start: None,
                 reminders: None,
             };
             let (request, context) = prepare(&mut handler);
@@ -2052,6 +2056,7 @@ mod turn_tests {
                 character: Character::create(CharacterId::Crazy),
                 timeline: Arc::new(Mutex::new(timeline)),
                 policy: GamePolicy::default(),
+                game_start: None,
                 reminders: None,
             };
             let (request, context) = prepare(&mut handler);
@@ -2072,6 +2077,7 @@ mod turn_tests {
                 character: Character::create(CharacterId::Crazy),
                 timeline: Arc::new(Mutex::new(timeline)),
                 policy: GamePolicy::default(),
+                game_start: None,
                 reminders: None,
             };
             let (request, context) = prepare(&mut handler);
@@ -2155,6 +2161,7 @@ mod turn_tests {
             character: Character::create(CharacterId::Crazy),
             timeline: Arc::new(Mutex::new(timeline)),
             policy: GamePolicy::default(),
+            game_start: None,
             reminders: None,
         };
         let (request, context) = prepare(&mut handler);

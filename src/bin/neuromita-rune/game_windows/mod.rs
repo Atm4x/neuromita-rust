@@ -2,7 +2,7 @@
 mod chess;
 mod sea_battle;
 use super::{settings_kit as sk, standard_state::{ChessUi, SeaBattleUi}, state::State, theme::*};
-use neuromita::{games::{UserGameCommand, chess::ChessDifficulty, seabattle::Orientation}, localization::{LocaleId, LocalizedText, Localizer, i18n}, presentation::ChessAction};
+use neuromita::{games::{GameId, UserGameCommand, chess::ChessDifficulty, seabattle::Orientation}, localization::{LocaleId, LocalizedText, Localizer, i18n}, presentation::ChessAction};
 use rune::{App, AppHandle, AppSpec, Cx, El, ScrollSpec, WindowOptions, WindowSpec, col, row};
 use std::sync::Arc;
 
@@ -22,12 +22,14 @@ pub(super) enum Intent {
 pub(super) struct Snapshot {
     locale: LocaleId,
     ready: bool,
+    chess_start: bool,
+    sea_start: bool,
     chess: ChessUi,
     sea_battle: SeaBattleUi,
 }
 impl Snapshot {
     pub(super) fn from_state(s: &State) -> Self {
-        Self { locale: s.locale.clone(), ready: s.engine_live(), chess: s.standard_ui.chess.clone(), sea_battle: s.standard_ui.sea_battle.clone() }
+        Self { locale: s.locale.clone(), ready: s.engine_live(), chess_start: s.permits_game_start(GameId::Chess), sea_start: s.permits_game_start(GameId::SeaBattle), chess: s.standard_ui.chess.clone(), sea_battle: s.standard_ui.sea_battle.clone() }
     }
 }
 
@@ -40,7 +42,7 @@ pub(super) struct GameWindow {
 }
 impl GameWindow {
     fn empty(kind: Kind) -> Self {
-        Self { kind, snapshot: Snapshot { locale: LocaleId::russian(), ready:false, chess:Default::default(), sea_battle:Default::default() }, catalog:Localizer::bundled(neuromita::localization::FallbackPolicy::EnglishThenSource).expect("bundled locales"), revision:0, sink:None }
+        Self { kind, snapshot: Snapshot { locale: LocaleId::russian(), ready:false, chess_start:false, sea_start:false, chess:Default::default(), sea_battle:Default::default() }, catalog:Localizer::bundled(neuromita::localization::FallbackPolicy::EnglishThenSource).expect("bundled locales"), revision:0, sink:None }
     }
     pub(super) fn send(&self, intent: Intent) { if let Some(sink) = &self.sink { sink(self.kind,self.revision,intent); } }
     fn t(&self, text: LocalizedText) -> String { self.catalog.resolve(&self.snapshot.locale,&text).unwrap_or_else(|_|text.source().to_owned()) }
@@ -94,6 +96,11 @@ impl Windows {
     }
 }
 impl State {
+    pub(super) fn permits_game_start(&self, game: GameId) -> bool {
+        self.engine_live() && self.settings.as_ref().is_some_and(|settings| {
+            settings.values.minigames.permits_start(game, self.game_sessions.is_some_and(|n| n != 0))
+        })
+    }
     pub(super) fn sync_game_windows(&mut self) {
         if self.game_windows.is_none(){return;}
         let snapshot=Snapshot::from_state(self);

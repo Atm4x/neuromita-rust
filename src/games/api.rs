@@ -48,9 +48,6 @@ impl GameApi {
     ) -> Result<GameOutcome, GameError> {
         let bindings = crate::runtime::current().map_err(|_| GameError::Unavailable)?;
         let policy = &bindings.games;
-        if !policy.enabled && matches!(command, UserGameCommand::Start { .. }) {
-            return Err(GameError::Disabled);
-        }
         let handle = bindings
             .characters
             .get(character)

@@ -22,10 +22,28 @@ pub(super) fn number(s:&State,f:Number,title:String,enabled:bool)->El{
 pub fn game(s:&State,v:&AppSettings)->El{
     let mut requests = v.game_link;
     requests.ignore_requests = !requests.ignore_requests;
+    let policy = v.minigames;
+    let mut games = col().w_full().gap(8.0);
+    for (field,key,ru,en,value) in [
+        (0,"minigames-enable","Включить игры","Enable games",policy.enabled),
+        (1,"minigames-unity","Разрешить запуск игр при подключённом Unity","Allow new games while Unity is connected",policy.allow_with_unity),
+        (2,"minigames-chess","Шахматы","Chess",policy.chess),
+        (3,"minigames-sea","Морской бой","Sea Battle",policy.sea_battle),
+    ] {
+        let mut next=policy;
+        match field {0=>next.enabled=!value,1=>next.allow_with_unity=!value,2=>next.chess=!value,_=>next.sea_battle=!value}
+        games=games.child(toggle(s,key,local(s,ru,en),value,field==0||policy.enabled,Section::Minigames(next)));
+    }
+    let owner = s.selection.map(|selection| s.t(neuromita::character::character_definition(selection.character).name));
+    games=games.child(note(s,"Разрешения ограничивают новые партии. Уже начатые партии можно продолжать и завершать.","Permissions restrict new matches. Existing matches can still be played or closed."))
+        .child(sk::value_row(local(s,"Персонаж Sandbox","Sandbox character"),owner.unwrap_or_else(||"—".into())))
+        .child(row().w_full().gap(10.0)
+            .child(button(s,"game-chess-open",local(s,"Шахматы","Chess"),s.engine_live()&&s.selection.is_some(),|s|s.open_game(super::super::game_windows::Kind::Chess)))
+            .child(button(s,"sea-open",local(s,"Морской бой","Sea Battle"),s.engine_live()&&s.selection.is_some(),|s|s.open_game(super::super::game_windows::Kind::SeaBattle))));
     col().w_full().gap(12.0)
         .child(section(s,"game-mod",local(s,"Настройки мода","Mod settings"),local(s,"Внутриигровые меню мода и обработка запросов из игры.","In-game menus and game request handling."),'\u{f0b0}',true,col().gap(8.0).child(sk::toggle_row(s,"game-voice",s.t(strings::settings_game_voice()),None,v.voice.in_game,Edit::VoiceInGame(!v.voice.in_game),s.standard_editable())).child(toggle(s,"game-ignore-requests",local(s,"Игнорировать запросы из игры","Ignore game requests"),v.game_link.ignore_requests,true,Section::GameLink(requests))).child(note(s,"Блокирует новые Reply, React и Initiate из GameLink. Сообщения, события, контекст и соединение сохраняются; уже принятые запросы не отменяются.","Blocks new Reply, React and Initiate from GameLink. Messages, events, context and connection remain active; admitted requests are not cancelled."))))
         .child(section(s,"game-dialogues",local(s,"Диалоги","Dialogues"),local(s,"Автоматические разговоры персонажей и продолжения.","Automatic character dialogue and continuations."),'\u{f086}',false,note(s,"Ограничения цепочек из Python ещё не перенесены в нативную политику диалогов.","Python chain limits are not yet native dialogue policy settings.")))
-        .child(section(s,"game-minigames",local(s,"Игры","Games"),local(s,"Ручной запуск мини-игр с Митой.","Launch minigames with Mita."),'\u{f11b}',true,row().w_full().gap(10.0).child(button(s,"game-chess-open",local(s,"Шахматы","Chess"),s.engine_live()&&s.selection.is_some(),|s|s.open_game(super::super::game_windows::Kind::Chess))).child(button(s,"sea-open",local(s,"Морской бой","Sea Battle"),s.engine_live()&&s.selection.is_some(),|s|s.open_game(super::super::game_windows::Kind::SeaBattle)))))
+        .child(section(s,"game-minigames",local(s,"Игры","Games"),local(s,"Включение и выбор доступных мини-игр с Митой.","Enable and choose available minigames with Mita."),'\u{f11b}',true,games))
         .child(section(s,"game-beat",local(s,"Бит-синхронизация (Beat This)","Beat synchronization (Beat This)"),local(s,"Синхронизация покачивания головы Миты с битами музыки.","Synchronize Mita's head movement with music beats."),'\u{f001}',false,col().gap(8.0).child(note(s,"Модели и зависимости управляются через AI Hub. Настройки кеша Beat This пока не подключены.","Models and dependencies are managed through AI Hub. Beat This cache settings are not connected.")).child(button(s,"game-open-hub","AI Hub".into(),true,|s|s.navigate(Page::AiHub)))))
 }
 fn tools(s:&State,v:&AppSettings)->El{

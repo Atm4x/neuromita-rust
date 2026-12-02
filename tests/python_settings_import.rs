@@ -109,6 +109,17 @@ fn imports_pyqt_chat_presentation_values() {
 }
 
 #[test]
+fn imports_explicit_minigame_permissions_without_replacing_other_settings() {
+    let current=baseline();
+    let preview=PythonSettingsMigration.preview(&source(json!({"ENABLE_GAMES":true,"ALLOW_GAMES_WHEN_CONNECTED":false,"ENABLE_GAME_CHESS":false,"ENABLE_GAME_SEABATTLE":true})),&current).unwrap();
+    assert_eq!(preview.imported_keys.len(),4);
+    let mut expected=current.settings.clone();
+    expected.minigames=neuromita::settings::MinigameSettings{enabled:true,allow_with_unity:false,chess:false,sea_battle:true};
+    assert_eq!(preview.transfer.stored().settings,expected);
+    assert!(PythonSettingsMigration.preview(&source(json!({"ENABLE_GAME_CHESS":"invalid"})),&current).is_err());
+}
+
+#[test]
 fn preview_rejects_malformed_or_invalid_known_values_without_defaults() {
     let current = baseline();
     for input in [

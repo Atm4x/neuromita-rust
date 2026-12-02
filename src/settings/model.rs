@@ -559,9 +559,35 @@ pub struct GameLinkSettings {
     pub ignore_requests: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MinigameSettings {
+    pub enabled: bool,
+    pub allow_with_unity: bool,
+    pub chess: bool,
+    pub sea_battle: bool,
+}
+
+impl Default for MinigameSettings {
+    fn default() -> Self {
+        Self { enabled: true, allow_with_unity: true, chess: true, sea_battle: true }
+    }
+}
+
+impl MinigameSettings {
+    pub fn permits_start(self, game: crate::games::GameId, unity_connected: bool) -> bool {
+        self.enabled && (!unity_connected || self.allow_with_unity) && match game {
+            crate::games::GameId::Chess => self.chess,
+            crate::games::GameId::SeaBattle => self.sea_battle,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AppSettings {
+    #[serde(default)]
+    pub minigames: MinigameSettings,
     #[serde(default)]
     pub game_link: GameLinkSettings,
     pub mcp: super::McpSettings,
@@ -596,6 +622,7 @@ impl AppSettings {
     pub fn initial_profile() -> Self {
         Self {
             game_link: GameLinkSettings::default(),
+            minigames: MinigameSettings::default(),
             presets: PresetSettings::default(),
             mcp: super::McpSettings::default(),
             onboarding: OnboardingSettings::default(),
@@ -726,6 +753,7 @@ section!(RemindersSettings, reminders);
 section!(ToolSettings, tools);
 section!(super::McpSettings, mcp);
 section!(GameLinkSettings, game_link);
+section!(MinigameSettings, minigames);
 
 #[derive(Debug, Clone)]
 pub struct SectionSnapshot<T> {

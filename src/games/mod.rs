@@ -87,6 +87,24 @@ impl Default for GamePolicy {
     }
 }
 
+/// Live start permissions sampled by the character owner at admission.
+#[derive(Clone)]
+pub(crate) struct GameStartGate {
+    pub(crate) settings: Arc<crate::settings::SettingsOwner>,
+    pub(crate) game_link: Option<crate::game_link::GameLinkHandle>,
+}
+
+impl GameStartGate {
+    pub(crate) fn check(&self, game: GameId) -> Result<(), GameError> {
+        let permissions = self.settings.snapshot::<crate::settings::MinigameSettings>()
+            .map_err(|_| GameError::Unavailable)?.value;
+        let connected = self.game_link.as_ref().is_some_and(|link| link.connected_sessions() != 0);
+        if permissions.permits_start(game, connected) { Ok(()) }
+        else if permissions.permits_start(game, false) && connected { Err(GameError::UnityConnected) }
+        else { Err(GameError::Disabled) }
+    }
+}
+
 /// Commands accepted from the human owner. They never carry an acting side:
 /// the owner always plays the player side.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,6 +144,16 @@ pub enum ModelGameAction {
         coord: Coordinate,
     },
     End,
+}
+
+impl UserGameCommand {
+    pub(crate) fn starting_game(&self) -> Option<GameId> {
+        match self {
+            Self::Start { .. } => Some(GameId::SeaBattle),
+            Self::Chess(chess::ChessUserCommand::Start { .. }) => Some(GameId::Chess),
+            _ => None,
+        }
+    }
 }
 
 impl ModelGameAction {

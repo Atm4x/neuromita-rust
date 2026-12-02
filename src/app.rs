@@ -1114,6 +1114,11 @@ impl ApplicationLifecycle {
                 wake: Arc::clone(&reminders_wake),
                 clock: Arc::clone(&reminders_config.clock),
             },
+            games,
+            crate::games::GameStartGate {
+                settings: Arc::clone(&settings_owner),
+                game_link: game_link.as_ref().map(|(_, handle)| handle.clone()),
+            },
         );
         #[cfg(feature = "sqlite-system")]
         if timeline
@@ -1149,14 +1154,6 @@ impl ApplicationLifecycle {
             )));
         }
         let games = Arc::new(games);
-        for id in CharacterId::ALL {
-            characters
-                .get(id)
-                .expect("hardcoded character exists")
-                .configure_game_policy(*games)
-                .await
-                .map_err(|error| ApplicationError::Task(error.to_string()))?;
-        }
         let shared_ingress = Arc::new(TimelineRequestIngress {
             timeline: Arc::clone(&timeline),
         });
