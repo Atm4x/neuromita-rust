@@ -24,6 +24,17 @@ fn staging(root: &Path, id: &str) -> Result<PathBuf, NativeHttpsError> {
     Ok(path)
 }
 
+pub(super) fn transfer_root(root: &Path, id: &str) -> Result<PathBuf, NativeHttpsError> {
+    let path = staging(root, id)?;
+    fs::create_dir_all(&path)?;
+    check_path(&path, true)?;
+    Ok(path)
+}
+
+pub(super) fn prune_empty_stage(root: &Path, id: &str) {
+    if let Ok(path) = staging(root, id) { let _ = fs::remove_dir(path); }
+}
+
 pub(super) fn descriptor(directory: &Path) -> Result<Option<WorkerPackage>, NativeHttpsError> {
     if !directory.try_exists()? { return Ok(None); }
     check_path(directory, true)?;
@@ -118,7 +129,7 @@ pub(super) fn replace(root: &Path, expected: &WorkerPackage, next: &WorkerPackag
 pub(super) fn finish(root: &Path, id: &str) -> Result<(), NativeHttpsError> {
     let stage = staging(root, id)?;
     if stage.try_exists()? {
-        if stage.join("previous").try_exists()? && !family(root, id)?.try_exists()? { return Err(NativeHttpsError::Integrity); }
+        if stage.join("previous").try_exists()? && active_package(root, id)?.is_none() { return Err(NativeHttpsError::Integrity); }
         fs::remove_dir_all(stage)?;
     }
     Ok(())
@@ -213,6 +224,13 @@ mod tests {
             assert!(!staged.parent().unwrap().exists());
             current = next;
         }
+        let transfer = transfer_root(root, &current.package_id).unwrap();
+        let orphan = transfer.join(".native-download-interrupted");
+        fs::create_dir_all(&orphan).unwrap();
+        fs::write(orphan.join("partial.zip"), b"partial transfer").unwrap();
+        recover(root).unwrap();
+        assert!(!transfer.exists());
+        assert_eq!(active_packages(root).unwrap(), vec![current.clone()]);
         let cancelled = super::candidate(root, &current.package_id).unwrap();
         fs::create_dir_all(&cancelled).unwrap();
         { let _cleanup = StageCleanup::new(root.clone(), current.package_id.clone()); }

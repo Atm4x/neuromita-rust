@@ -137,7 +137,8 @@ impl InstalledWorkerResource {
             if Self::read_path(&self.package, &target)?.record() != record { return Err(NativeHttpsError::Invalid("model already has different resource pins")); }
             return Ok(());
         }
-        let stage = DownloadStage::new(&worker, "resource")?;
+        let staging = store::transfer_root(root, &self.package.package_id)?;
+        let stage = DownloadStage::new(&staging, "resource")?;
         let path = stage.root.join("resource.json");
         use tokio::io::AsyncWriteExt as _;
         let mut file = tokio::fs::OpenOptions::new().write(true).create_new(true).open(&path).await?;

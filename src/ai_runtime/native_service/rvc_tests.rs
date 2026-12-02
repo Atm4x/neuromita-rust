@@ -140,6 +140,59 @@ async fn worker(
 }
 
 #[tokio::test]
+async fn cancelled_update_waiting_for_inference_keeps_running_worker() {
+    let root = FixtureRoot(std::env::temp_dir().join(format!("worker-update-cancel-{}", Uuid::new_v4())));
+    fs::create_dir_all(&root.0).unwrap();
+    let exe = root.0.join("worker");
+    assert!(std::process::Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .args(["--edition=2024", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/native_rvc_protocol_worker.rs"), "-o"])
+        .arg(&exe).status().unwrap().success());
+    let packages = root.0.join("AIData/WorkerPackages");
+    let family = receipt(&packages, "silero-tts", "fixture", "tts").await;
+    let old = worker_store::active_package(&packages, &family).unwrap().unwrap();
+    let mut next = old.clone();
+    next.package_version = "999.0.0".into();
+    next.archive.sha256 = "a".repeat(64);
+    next.archive.path = format!("{}_v{}_win_x86_64.zip", next.package_id, next.package_version);
+    let candidate = worker_store::candidate(&packages, &family).unwrap();
+    fs::create_dir_all(&candidate).unwrap();
+    worker_store::write_descriptor(&candidate, &next).unwrap();
+    let records = InstalledWorkerResource::models_for_package(&packages, &old).unwrap();
+    let registry = ServiceWorkerRegistry::new();
+    let native = AiHubNativeService::with_registry(root.0.clone(), registry.clone());
+    // Startup recovery discards unfinished staging. Recreate the verified test
+    // candidate as a post-preflight publication fixture, not a publisher ZIP.
+    fs::create_dir_all(&candidate).unwrap();
+    if !candidate.join("package.json").exists() { worker_store::write_descriptor(&candidate, &next).unwrap(); }
+    let expected = ServiceModel { service: AiService::Tts, model: SpeechModelReference::rust("fixture", &family).into() };
+    let claim = registry.claim(expected.clone()).unwrap();
+    let session = Arc::new(IndexedSpeechSession::new(
+        worker(&root.0, &exe, &family, "fixture", VendorWorkerContract::Silero).await,
+        NativeRevisionChoice { model_id: "fixture".into(), manifest_sha256: [0xa; 32], backend: NativeBackend::Cpu },
+        family.clone(), claim,
+    ));
+    native.state.lock().await.indexed_speech.insert(NativeSpeechKind::Tts, session.clone());
+    let inference = registry.inference_gate(AiService::Tts).await;
+    let cancel = CancellationToken::new();
+    let result = {
+        let publication = native.publish_worker_update(&old, &next, &records, None, None, &cancel);
+        tokio::pin!(publication);
+        assert!(tokio::time::timeout(Duration::from_millis(20), &mut publication).await.is_err());
+        cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(1), &mut publication).await.unwrap();
+        drop(inference);
+        result
+    };
+    assert_eq!(result.unwrap_err(), "Installation cancelled");
+    assert_eq!(worker_store::active_package(&packages, &family).unwrap(), Some(old));
+    assert_eq!(registry.active(AiService::Tts).unwrap(), Some(expected));
+    assert!(Arc::ptr_eq(native.state.lock().await.indexed_speech.get(&NativeSpeechKind::Tts).unwrap(), &session));
+    assert_eq!(session.snapshot(NativeSpeechKind::Tts).worker.unwrap().phase, NativePhase::Ready);
+    drop(session);
+    native.shutdown().await;
+}
+
+#[tokio::test]
 async fn all_four_tts_route_through_one_rvc_session_and_release_on_disable() {
     let root = FixtureRoot(std::env::temp_dir().join(format!("rvc-routing-{}", Uuid::new_v4())));
     fs::create_dir_all(&root.0).unwrap();

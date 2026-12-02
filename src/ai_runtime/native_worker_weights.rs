@@ -287,6 +287,7 @@ impl WorkerWeightsPlan {
     pub(super) async fn install(
         self,
         root: &Path,
+        staging: &Path,
         sources: &BTreeMap<String, LocalWorkerArtifact>,
         stop: &CancellationToken,
         progress: &mpsc::UnboundedSender<NativeTransferProgress>,
@@ -308,7 +309,7 @@ impl WorkerWeightsPlan {
             .await
             .map_err(|_| NativeHttpsError::InstallerTask)?;
         }
-        let stage = DownloadStage::new(root, "weights")?;
+        let stage = DownloadStage::new(staging, "weights")?;
         let redirect = Policy::custom(|attempt| {
             if attempt.previous().len() < 5
                 && allowed_url(attempt.url(), attempt.previous().first())
@@ -509,7 +510,7 @@ mod tests {
         let destination = plan.directory(root).unwrap();
         assert_eq!(plan.download_size_bytes(&sources), 0);
         let (progress, mut events) = mpsc::unbounded_channel();
-        plan.install(root, &sources, &stop, &progress).await.unwrap();
+        plan.install(root, &stage.root, &sources, &stop, &progress).await.unwrap();
         let event = events.try_recv().unwrap();
         assert!(matches!(event.phase, NativeTransferPhase::Publishing));
         assert_eq!(event.planned_bytes, Some(0));

@@ -115,17 +115,6 @@ fn valid_model_id(id: &str) -> bool {
 pub struct NativeWorkerSettings(BTreeMap<String, BTreeMap<String, WorkerExecutionPreference>>);
 
 impl NativeWorkerSettings {
-    pub(crate) fn for_model(&self, model: &str) -> BTreeMap<String, WorkerExecutionPreference> {
-        self.0
-            .iter()
-            .filter_map(|(package, models)| {
-                models
-                    .get(model)
-                    .map(|preference| (package.clone(), *preference))
-            })
-            .collect()
-    }
-
     pub fn for_package(
         &self,
         package: &str,

@@ -405,7 +405,7 @@ impl SettingsPresenter {
         revision: &str,
         license_accepted: bool,
         cancel: &tokio_util::sync::CancellationToken,
-    ) -> Result<bool, String> {
+    ) -> Result<crate::ai_runtime::native_worker_recipe::WorkerRecipeInstallOutcome, String> {
         native.install_reviewed_worker_recipe(selection, revision, license_accepted, cancel, self.knowledge_runtime.as_deref()).await
     }
 

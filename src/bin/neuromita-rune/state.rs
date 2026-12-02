@@ -3325,7 +3325,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         assert_eq!(rt.state.hub.pending,Some(Pending::RecipeInstall));
         assert!(commands.try_recv().is_err());
         // Completion is independent of modal visibility, and readiness comes from inventory.
-        rt.update_if(|s,_| { s.hub.download=None; s.apply(UiUpdate::HubWorker(Ok(WorkerBrowserUpdate::Installed {reused:false}))); s.hub.cards.iter_mut().find(|c|c.key.as_ref()==Some(&key)).unwrap().status=SpeechHubResourceState::PackageAndAssets; true });
+        rt.update_if(|s,_| { s.hub.download=None; s.apply(UiUpdate::HubWorker(Ok(WorkerBrowserUpdate::Installed {reused:false,warning:None}))); s.hub.cards.iter_mut().find(|c|c.key.as_ref()==Some(&key)).unwrap().status=SpeechHubResourceState::PackageAndAssets; true });
         assert_eq!(rt.state.hub.recipe.as_ref().unwrap().stage,RecipeStage::Complete);
         assert!(rt.state.hub.confirmation.is_none(), "background completion must not reopen the popup");
         video.frames(&mut rt,18);
@@ -3466,7 +3466,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
             if left_page { state.navigate(Page::Home); }
             assert_eq!(state.hub.pending,Some(Pending::RecipeInstall));
             assert_eq!(state.hub.recipe.as_ref().unwrap().stage,RecipeStage::Installing);
-            state.apply(UiUpdate::HubWorker(Ok(WorkerBrowserUpdate::Installed {reused:false})));
+            state.apply(UiUpdate::HubWorker(Ok(WorkerBrowserUpdate::Installed {reused:false,warning:None})));
             if left_page { state.navigate(Page::AiHub); }
             assert_eq!(state.hub.recipe.as_ref().unwrap().stage,RecipeStage::Complete);
             assert_eq!(state.hub.confirmation.is_some(),opened && !left_page);
@@ -3481,6 +3481,26 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
                 video.capture(&mut rt,"install-complete-kept-open");
             }
         }
+    }
+
+    #[test]
+    fn hub_published_update_warning_is_not_cancellation() {
+        use super::super::hub_state::{Pending, RecipeSession, RecipeStage};
+        use crate::desktop_common::runtime::WorkerBrowserUpdate;
+        let mut state = State::fixture();
+        state.hub = super::super::hub_fixture::fixture();
+        let key = state.hub.packages.iter().find(|p| p.key.package_id == "silero-tts").unwrap().key.clone();
+        let mut recipe = RecipeSession::new(key);
+        recipe.transition(RecipeStage::Installing);
+        recipe.transition(RecipeStage::Cancelling);
+        state.hub.recipe = Some(recipe);
+        state.hub.pending = Some(Pending::RecipeInstall);
+        let warning = "TTS worker reinitialization failed".to_owned();
+        state.apply(UiUpdate::HubWorker(Ok(WorkerBrowserUpdate::Installed { reused: false, warning: Some(warning.clone()) })));
+        let recipe = state.hub.recipe.as_ref().unwrap();
+        assert_eq!(recipe.stage, RecipeStage::Complete);
+        assert_eq!(recipe.error.as_ref(), Some(&warning));
+        assert_eq!(state.hub.error.as_ref(), Some(&warning));
     }
 
     #[test]

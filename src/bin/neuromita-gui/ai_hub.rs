@@ -887,7 +887,12 @@ pub fn worker_browser(window: &AppWindow, result: Result<WorkerBrowserUpdate, St
             ""
         }
         WorkerBrowserUpdate::RecipePlan(_) | WorkerBrowserUpdate::RecipePrepared { .. } | WorkerBrowserUpdate::UpdatesChecked => "",
-        WorkerBrowserUpdate::Installed { reused, .. } => {
+        WorkerBrowserUpdate::Installed { reused, warning } => {
+            if let Some(warning) = warning {
+                window.set_worker_package_error(false);
+                window.set_worker_package_status(format!("Пакет установлен; {warning}").into());
+                return;
+            }
             if reused {
                 "Установленный пакет проверен"
             } else {

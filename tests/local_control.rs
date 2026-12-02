@@ -4758,7 +4758,7 @@ async fn chat_selection_presenter_is_single_owner_for_gui_and_local_control() {
     assert_eq!(selected.character, CharacterId::Kind);
     assert_eq!(selected.revision, 1);
     bounded(observer.changed()).await.unwrap();
-    assert_eq!(*observer.borrow_and_update(), selected);
+    assert_eq!(observer.borrow_and_update().selection, selected);
     assert_eq!(owner.snapshot(), selected);
     assert!(owner.select(start, CharacterId::Crazy).await.is_err());
     assert_eq!(owner.snapshot(), selected);
@@ -4803,7 +4803,7 @@ async fn chat_selection_presenter_is_single_owner_for_gui_and_local_control() {
     assert_eq!(second.revision, 2);
     assert_eq!(second.character, CharacterId::Crazy);
     bounded(observer.changed()).await.unwrap();
-    assert_eq!(*observer.borrow_and_update(), second);
+    assert_eq!(observer.borrow_and_update().selection, second);
     let (left, right) = tokio::join!(
         owner.select(second, CharacterId::Kind),
         owner.select(second, CharacterId::Kind),

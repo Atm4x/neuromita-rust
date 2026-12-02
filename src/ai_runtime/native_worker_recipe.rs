@@ -24,6 +24,12 @@ impl WorkerRecipeSelection {
     }
 }
 
+#[derive(Debug)]
+pub struct WorkerRecipeInstallOutcome {
+    pub reused: bool,
+    pub warning: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct WorkerRecipeModel {
     pub id: String,

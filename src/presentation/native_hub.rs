@@ -283,7 +283,7 @@ impl NativeHubApi {
         self.owner.discover_recipe_rvc(selection, revision, cancel).await
     }
 
-    pub(crate) async fn install_reviewed_worker_recipe(&self, selection: crate::ai_runtime::native_worker_recipe::WorkerRecipeSelection, revision: &str, license_accepted: bool, cancel: &tokio_util::sync::CancellationToken, knowledge: Option<&crate::knowledge::runtime::KnowledgeRuntime>) -> Result<bool, String> {
+    pub(crate) async fn install_reviewed_worker_recipe(&self, selection: crate::ai_runtime::native_worker_recipe::WorkerRecipeSelection, revision: &str, license_accepted: bool, cancel: &tokio_util::sync::CancellationToken, knowledge: Option<&crate::knowledge::runtime::KnowledgeRuntime>) -> Result<crate::ai_runtime::native_worker_recipe::WorkerRecipeInstallOutcome, String> {
         self.owner.install_reviewed_worker_recipe(selection, revision, license_accepted, cancel, knowledge).await
     }
 

@@ -26,7 +26,7 @@ struct Selection {
     preload: bool,
     model: Option<SpeechModelReference>,
     content: Option<String>,
-    execution: std::collections::BTreeMap<String, crate::settings::WorkerExecutionPreference>,
+    execution: Option<crate::settings::WorkerExecutionPreference>,
 }
 
 impl Selection {
@@ -47,9 +47,9 @@ impl Selection {
 
     fn from_profile(settings: &crate::settings::AppSettings, service: AiService) -> Self {
         let mut selection = Self::read(&settings.speech, service);
-        if let Some(model) = &selection.model {
-            selection.execution = settings.native_workers.for_model(&model.model_id);
-        }
+        selection.execution = selection.model.as_ref().and_then(|model| {
+            settings.native_workers.for_package(model.worker_id()?)?.get(&model.model_id).copied()
+        });
         selection
     }
 
@@ -240,7 +240,7 @@ impl LiveSpeechRuntime {
                     model: model.clone().into(),
                 };
                 let execution_changed = applied.as_ref().is_some_and(|current| {
-                    current.model == desired.model && (current.execution != desired.execution || current.content != desired.content)
+                    current.model == desired.model && current.execution != desired.execution
                 });
                 match active {
                     Ok(Some(active)) if active == expected && !execution_changed => {
@@ -271,7 +271,7 @@ impl LiveSpeechRuntime {
                     },
                 );
                 let execution_changed = applied.as_ref().is_some_and(|current| {
-                    current.model == desired.model && (current.execution != desired.execution || current.content != desired.content)
+                    current.model == desired.model && current.execution != desired.execution
                 });
                 if execution_changed || (explicit && service == AiService::Asr) {
                     match self.retire(service).await {
@@ -291,15 +291,25 @@ impl LiveSpeechRuntime {
                 Err(error)
             }
         };
-        let current = owner
-            .snapshot_all()
-            .is_ok_and(|snapshot| { let mut current = Selection::from_profile(&snapshot.values, service); current.content = current.model.as_ref().and_then(|model| self.native.selected_worker_content(model)); current == desired });
-        if stop.is_cancelled() || !current {
-            if let Err(error) = self.retire(service).await {
-                tracing::warn!(?service, %error, "stale speech worker shutdown failed");
+        let current = owner.snapshot_all().ok().map(|snapshot| {
+            let mut current = Selection::from_profile(&snapshot.values, service);
+            current.content = current.model.as_ref().and_then(|model| self.native.selected_worker_content(model));
+            current
+        });
+        if stop.is_cancelled() || current.as_ref() != Some(&desired) {
+            // A package cutover owns process replacement. A watcher that read
+            // the old content pin must not retire the newly published process.
+            let only_content_changed = current.is_some_and(|mut current| {
+                current.content.clone_from(&desired.content);
+                current == desired
+            });
+            if stop.is_cancelled() || !only_content_changed {
+                if let Err(error) = self.retire(service).await {
+                    tracing::warn!(?service, %error, "stale speech worker shutdown failed");
+                }
+                self.set_status(service, ServiceRuntimeStatus::default());
             }
             *applied = None;
-            self.set_status(service, ServiceRuntimeStatus::default());
             return;
         }
         match result {
@@ -464,6 +474,25 @@ mod tests {
         let automatic = Selection::read(&speech, AiService::Tts);
         assert!(automatic.preload);
         assert_eq!(automatic.native_model().unwrap(), Some(&model));
+    }
+
+    #[test]
+    fn execution_preferences_are_scoped_to_the_selected_worker() {
+        use crate::settings::{AppSettings, WorkerExecutionPreference};
+        use crate::ai_runtime::native_model::NativeBackend;
+        let mut settings = AppSettings::initial_profile();
+        settings.speech.tts.enabled = true;
+        settings.speech.tts.backend = TtsBackend::Local;
+        settings.speech.select_model(AiService::Tts, Some(SpeechModelReference::rust("shared", "silero-tts"))).unwrap();
+        let cpu = WorkerExecutionPreference { backend: NativeBackend::Cpu, gpu: None };
+        let cuda = WorkerExecutionPreference { backend: NativeBackend::Cuda, gpu: None };
+        settings.native_workers.set("silero-tts".into(), "shared".into(), cpu);
+        let before = Selection::from_profile(&settings, AiService::Tts);
+        assert_eq!(before.execution, Some(cpu));
+        settings.native_workers.set("f5-tts".into(), "shared".into(), cuda);
+        assert_eq!(Selection::from_profile(&settings, AiService::Tts), before);
+        settings.native_workers.set("silero-tts".into(), "shared".into(), cuda);
+        assert_eq!(Selection::from_profile(&settings, AiService::Tts).execution, Some(cuda));
     }
 
     #[test]

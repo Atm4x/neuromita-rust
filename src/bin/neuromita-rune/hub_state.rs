@@ -781,6 +781,10 @@ impl Hub {
             }
             Ok(update) => {
                 self.error = None;
+                let install_warning = match &update {
+                    WorkerBrowserUpdate::Installed { warning, .. } => warning.clone(),
+                    _ => None,
+                };
                 self.notice = match update {
                     WorkerBrowserUpdate::UpdatesChecked => Some(strings::hub_updates_checked()),
                     WorkerBrowserUpdate::Plan(plan) => {
@@ -835,7 +839,7 @@ impl Hub {
                         if pending == Some(Pending::RecipeInstall) {
                             if let Some(recipe) = &mut self.recipe {
                                 recipe.transition(RecipeStage::Complete);
-                                recipe.error = None;
+                                recipe.error = install_warning.clone();
                                 if recipe.replaces.as_ref().is_some_and(|old| self.selected.as_ref() == Some(old)) {
                                     updated_key = Some((recipe.key.clone(), recipe.requested_model.clone().or_else(|| self.model.clone())));
                                 }
@@ -852,6 +856,7 @@ impl Hub {
                                 self.reset_draft(Some(model));
                             }
                         }
+                        self.error = install_warning;
                         Some(strings::hub_install_complete())
                     }
                     WorkerBrowserUpdate::WeightsRequested => Some(strings::hub_install_started()),

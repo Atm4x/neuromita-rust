@@ -354,6 +354,7 @@ pub enum WorkerBrowserUpdate {
     RecipePlan(Box<neuromita::ai_runtime::native_worker_recipe::WorkerRecipePlan>),
     Installed {
         reused: bool,
+        warning: Option<String>,
     },
     RuntimeInstalled(
         neuromita::ai_runtime::native_worker_package::WorkerBackendDependency,
@@ -404,7 +405,7 @@ impl WorkerBrowserSelection {
             } => owner
                 .install_worker_package(&id, &digest, backend)
                 .await
-                .map(|reused| WorkerBrowserUpdate::Installed { reused }),
+                .map(|reused| WorkerBrowserUpdate::Installed { reused, warning: None }),
             WorkerBrowserCommand::PrepareRecipe { id, digest, model, replace_archive } => {
                 let mut selection = neuromita::ai_runtime::native_worker_recipe::WorkerRecipeSelection {
                     model_ids: Vec::new(),
@@ -446,11 +447,11 @@ impl WorkerBrowserSelection {
             }
             WorkerBrowserCommand::DiscoverRecipeRvc { selection, revision } => owner.discover_recipe_rvc(selection, &revision, &cancel).await.map(|plan| WorkerBrowserUpdate::RecipePlan(Box::new(plan))),
             WorkerBrowserCommand::PreviewRecipe(selection) => owner.preview_worker_recipe(selection).await.map(|plan| WorkerBrowserUpdate::RecipePlan(Box::new(plan))),
-            WorkerBrowserCommand::ConfirmRecipe { selection, revision, license_accepted } => settings.install_reviewed_worker_recipe(&owner, selection, &revision, license_accepted, &cancel).await.map(|reused| WorkerBrowserUpdate::Installed { reused }),
+            WorkerBrowserCommand::ConfirmRecipe { selection, revision, license_accepted } => settings.install_reviewed_worker_recipe(&owner, selection, &revision, license_accepted, &cancel).await.map(|outcome| WorkerBrowserUpdate::Installed { reused: outcome.reused, warning: outcome.warning }),
             WorkerBrowserCommand::InstallRecipe { id, digest } => owner
                 .install_worker_recipe(&id, &digest)
                 .await
-                .map(|reused| WorkerBrowserUpdate::Installed { reused }),
+                .map(|reused| WorkerBrowserUpdate::Installed { reused, warning: None }),
             WorkerBrowserCommand::SaveConfiguration { request, execution, edits, conversions } => owner
                 .save_worker_configuration(&request, execution, edits, conversions).await
                 .map(|plan| WorkerBrowserUpdate::Plan(Box::new(plan))),
@@ -510,6 +511,7 @@ impl WorkerBrowserSelection {
                             Some(true) => {
                                 return Ok(WorkerBrowserUpdate::Installed {
                                     reused: status.reused.unwrap_or(false),
+                                    warning: None,
                                 });
                             }
                             Some(false) => {

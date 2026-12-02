@@ -524,6 +524,9 @@ fn recipe_dialog(s: &State, key: &Key, layer: &mut Vec<El>) -> El {
             content = content.child(col().w_full().items_center().py(14.0).gap(12.0)
                 .child(el().size(64.0,64.0).radius(32.0).fill(c("#203A30")).center().child(s.assets.icon("check",30.0,SUCCESS)))
                 .child(label(s.t(tr::hub_installed()),21.0,650.0,TEXT).align(Align::Center)));
+            if let Some(warning) = recipe.and_then(|r| r.error.as_ref()) {
+                content = content.child(body(warning).wrap());
+            }
         }
         (Some(RecipeStage::Failed | RecipeStage::Cancelled), Some(recipe)) => {
             content = content.child(label(heading_text.clone(), 18.0, 650.0, if stage == Some(RecipeStage::Failed) { DANGER } else { MUTED }));

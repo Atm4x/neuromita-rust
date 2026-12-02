@@ -1576,6 +1576,35 @@ impl PackageMetadata {
         self.preview_model(root, package, request)
     }
 
+    pub(super) fn retain_verified_inputs(
+        &self,
+        root: &Path,
+        package: &WorkerPackage,
+        request: &mut WorkerModelRequest,
+        candidates: BTreeMap<String, super::native_worker_weights::LocalWorkerArtifact>,
+    ) -> Result<(), NativeHttpsError> {
+        let mut complete = request.clone();
+        for (argument, artifact) in &candidates {
+            complete.local_artifacts.entry(argument.clone()).or_insert_with(|| artifact.clone());
+        }
+        if self.preview_model(root, package, &complete).is_ok() {
+            *request = complete;
+            return Ok(());
+        }
+        // A locally supplied plan may need several required inputs at once. If
+        // the complete retained set was rejected, retry only against an
+        // independently valid publisher plan, not an incomplete local plan.
+        self.preview_model(root, package, request)?;
+        for (argument, artifact) in candidates {
+            if request.local_artifacts.contains_key(&argument) { continue; }
+            request.local_artifacts.insert(argument.clone(), artifact);
+            if self.preview_model(root, package, request).is_err() {
+                request.local_artifacts.remove(&argument);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn preview_model(
         &self,
         root: &Path,
@@ -1676,7 +1705,7 @@ fn project_model(
             launch_arguments: plan.launch_arguments,
             downloads: plan.downloads,
         }
-    } else if package.package_id == "rvc-v2" && request.local_artifacts.is_empty() {
+    } else if package.package_id == "rvc-v2" {
         WorkerWeightsPlan {
             model_id: id.into(),
             source_revision: RVC_WEIGHT_REVISION.into(),
@@ -1805,7 +1834,8 @@ async fn prepare(
     stop: &CancellationToken,
     progress: &tokio::sync::mpsc::UnboundedSender<NativeTransferProgress>,
 ) -> Result<PreparedPackage, NativeHttpsError> {
-    let stage = DownloadStage::new(root, &package.package_id)?;
+    let staging = super::native_worker_store::transfer_root(root, &package.package_id)?;
+    let stage = DownloadStage::new(&staging, &package.package_id)?;
     let target = package.installed_dir(root)?;
     let installed_archive = target.join(INSTALLED_ARCHIVE);
     let archive = if package.has_retained_archive(root) {
@@ -2189,6 +2219,42 @@ mod tests {
     }
 
     #[test]
+    fn update_retains_complete_local_resource_set() {
+        use super::super::native_worker_weights::LocalWorkerArtifact;
+        let package = synthetic_plan("f5-tts", "f5_tts_ru", NativeBackend::Cuda, "tts").package;
+        let manifest_bytes = serde_json::to_vec(&json!({
+            "schema_version":1,"worker_protocol":1,"package_id":package.package_id,
+            "package_version":package.package_version,"source_revision":package.source_revision,
+            "os":"windows","arch":"x86_64","executable":{"path":"fixture.exe","size_bytes":1,"sha256":"a".repeat(64)},
+            "backends":["cuda"],"models":[{"model_id":"f5_tts_ru","service":"tts","artifact_arguments":["--vocos-weights","--checkpoint"]}]
+        })).unwrap();
+        let metadata = PackageMetadata {
+            manifest: parse_manifest(&manifest_bytes, &package).unwrap(),
+            manifest_bytes, manifest_path: manifest_path(&package), model_plan: None,
+            origin: WorkerMetadataOrigin::VerifiedArchive,
+        };
+        let mut request = WorkerModelRequest {
+            package_id: package.package_id.clone(), archive_sha256: package.archive.sha256.clone(),
+            model_id: "f5_tts_ru".into(), tensorrt: None, local_artifacts: Default::default(),
+        };
+        let mut candidates = BTreeMap::new();
+        for (argument, path) in [("--vocos-weights", "vocos.bin"), ("--checkpoint", "checkpoint.bin")] {
+            candidates.insert(argument.into(), LocalWorkerArtifact {
+                file: NativeFileRef { path: path.into(), size_bytes: 1, sha256: "b".repeat(64) },
+                source: Some(PathBuf::from(path)), retained: true,
+            });
+        }
+        let mut incomplete = candidates.clone();
+        incomplete.remove("--checkpoint");
+        assert!(metadata.retain_verified_inputs(Path::new("."), &package, &mut request, incomplete).is_err());
+        assert!(request.local_artifacts.is_empty());
+        metadata.retain_verified_inputs(Path::new("."), &package, &mut request, candidates).unwrap();
+        let model = metadata.preview_model(Path::new("."), &package, &request).unwrap();
+        assert_eq!(request.local_artifacts.len(), 2);
+        assert_eq!(model.weights.download_size_bytes(&request.local_artifacts), 0);
+    }
+
+    #[test]
     fn package_only_gigaam_can_update_to_the_published_release() {
         let installed = synthetic_plan("gigaam-v3", "gigaam_v4_rnnt", NativeBackend::Cuda, "asr");
         assert!(installed.service_installations.is_empty());
@@ -2232,7 +2298,7 @@ mod tests {
             .find(|p| p.package_id == "rvc-v2")
             .unwrap();
         let metadata = read_bundled_metadata(&package).unwrap().unwrap();
-        let request = WorkerModelRequest {
+        let mut request = WorkerModelRequest {
             package_id: package.package_id.clone(),
             archive_sha256: package.archive.sha256.clone(),
             model_id: "rvc_v2".into(),
@@ -2257,6 +2323,11 @@ mod tests {
                 .unwrap()
                 .contains(RVC_WEIGHT_REVISION))
         );
+        request.local_artifacts.insert("--hubert".into(), super::super::native_worker_weights::LocalWorkerArtifact {
+            file: NativeFileRef { path: "hubert_base.pt".into(), size_bytes: 1, sha256: "a".repeat(64) },
+            source: None, retained: true,
+        });
+        assert!(metadata.preview_model(Path::new("."), &package, &request).is_err());
     }
 
     #[test]
