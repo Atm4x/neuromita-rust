@@ -42,3 +42,5 @@ jobs:
 # Export current game/data tree for AI Hub cutover (2026-12-01).
 
 # Export current AI Hub model configuration tree for local Rune acceptance (2026-12-01 UTC).
+
+# Re-export Data and Sandbox checkpoint for Vision migration (2026-12-02 UTC).
