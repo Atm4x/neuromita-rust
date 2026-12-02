@@ -221,6 +221,26 @@ impl SpeechChatPresenter {
         self.send_capture(expected, preview, text, true).await
     }
 
+    pub async fn check_periodic_capture(&self, expected: ChatSelection) -> Result<(), String> {
+        self.selection.run_fenced(expected, || {
+            if self.selection.scope().roster.is_group() {
+                return Err("Periodic analysis is available only in single-character chat".into());
+            }
+            Ok(())
+        }).await
+    }
+
+    pub async fn send_periodic_capture(&self, expected: ChatSelection, scope: &super::CaptureBufferScope, frames: Vec<crate::video_capture::CapturedJpeg>) -> Result<Option<RequestHandle>, String> {
+        self.selection.run_fenced(expected, || {
+            if self.selection.scope().roster.is_group() || scope.character() != expected.character {
+                return Err("Periodic analysis selection changed".into());
+            }
+            let handle = self.conversation.reply_periodic_capture(scope, frames)?;
+            if let Some(handle) = &handle { self.enqueue_playback(expected, handle); }
+            Ok(handle)
+        }).await
+    }
+
     async fn send_capture(&self, expected: ChatSelection, preview: &super::CapturePreview, text: String, automatic: bool) -> Result<crate::identity::EventId, String> {
         self.selection.run_fenced(expected, || {
             let scope = self.selection.scope();
@@ -266,8 +286,13 @@ impl SpeechChatPresenter {
     /// A snapshot refresh, game reply or direct microphone session never enqueues one.
     pub fn play_admitted_reply(&self, expected: ChatSelection, handle: &RequestHandle) {
         let snapshot = handle.snapshot();
-        if snapshot.metadata.source != RequestSource::Presenter
-            || snapshot.metadata.character_id != expected.character
+        if snapshot.metadata.source != RequestSource::Presenter { return; }
+        self.enqueue_playback(expected, handle);
+    }
+
+    fn enqueue_playback(&self, expected: ChatSelection, handle: &RequestHandle) {
+        let snapshot = handle.snapshot();
+        if snapshot.metadata.character_id != expected.character
             || self.selection.snapshot() != expected
         {
             return;

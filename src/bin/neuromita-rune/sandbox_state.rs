@@ -96,6 +96,7 @@ pub(super) struct SandboxUi {
     pub capture_open: bool,
     pub capture_preview_open: bool,
     pub count: u8,
+    pub analysis_interval_secs: u32,
     pub images: Vec<Image>,
     pub file: Option<StagedFile>,
     cache: ImageCache,
@@ -125,6 +126,7 @@ impl Default for SandboxUi {
             capture_open: false,
             capture_preview_open: false,
             count: 1,
+            analysis_interval_secs: 30,
             images: Vec::new(),
             file: None,
             cache: ImageCache::new(Arc::new(|| {})),
@@ -496,7 +498,7 @@ impl State {
     }
 
     pub fn capture_action(&mut self, action: Action) {
-        if matches!(&action, Action::StopBuffer(_) | Action::StopBuffers) {
+        if matches!(&action, Action::StopBuffer(_) | Action::StopBuffers | Action::StopAnalysis(_)) {
             if let Some(origin) = self.origin() {
                 let all = matches!(&action, Action::StopBuffers);
                 if self.dispatch(Command::Capture(origin, action)) && all { self.sandbox_ui.buffer_requested = false; }

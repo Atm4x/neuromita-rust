@@ -197,6 +197,7 @@ pub struct CaptureBufferScope {
 }
 
 impl CaptureBufferScope {
+    pub(crate) fn character(&self) -> CharacterId { self.character }
     pub fn settings_revision(&self) -> u64 { self.settings_revision }
     pub fn interval(&self) -> std::time::Duration {
         let millis = match &self.source {
@@ -510,6 +511,21 @@ impl ConversationPresenter {
         let event = message.id;
         let handle = self.chat.reply_with_message(preview.character, message, preview.fence).map_err(|error| error.to_string())?;
         Ok((event, handle))
+    }
+
+    pub(crate) fn reply_periodic_capture(&self, scope: &CaptureBufferScope, frames: Vec<CapturedJpeg>) -> Result<Option<RequestHandle>, String> {
+        let preview = self.stage_capture_buffer(scope, frames)?;
+        if self.chat.character_busy(scope.character) { return Ok(None); }
+        let (source, instruction) = match &scope.source {
+            VideoSource::Screen => ("screen", "[Automatic screen analysis] Observe the current desktop frames and respond to relevant changes."),
+            VideoSource::Camera(_) => ("camera", "[Automatic webcam analysis] Observe the current webcam frames and respond to relevant changes."),
+            #[cfg(test)]
+            VideoSource::Fixture => return Err("Unsupported periodic capture source".into()),
+        };
+        let mut message = self.capture_message(super::ChatRoster::single(scope.character), &preview, instruction.into())?;
+        message.message_id = format!("periodic-vision:{source}:{}", message.id.0);
+        self.verify_attachment(&message)?;
+        self.chat.reply_periodic_capture(scope.character, message, preview.fence, preview.settings_revision).map_err(|error| error.to_string())
     }
 
     fn capture_message(&self, roster: super::ChatRoster, preview: &CapturePreview, text: String) -> Result<crate::timeline::conversation::ConversationMessage, String> {

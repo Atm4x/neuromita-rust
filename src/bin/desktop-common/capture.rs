@@ -3,11 +3,13 @@ use std::{
     future::{Future, pending},
     pin::Pin,
     sync::Arc,
+    time::Duration,
 };
 
 use neuromita::{
     presentation::{CaptureBufferScope, CapturePreview, ChatSelection, ConversationPresenter, SpeechChatPresenter},
     video_capture::{CameraDevice, CapturedJpeg, VideoSource},
+    request::{RequestHandle, RequestOutcome, RequestState},
 };
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -18,10 +20,19 @@ use super::runtime::ChatOrigin;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum BufferSource { Screen, Camera }
 
+pub const ANALYSIS_INTERVALS_SECS: [u32; 4] = [5, 15, 30, 60];
+
+pub struct AnalysisView {
+    pub count: u8,
+    pub interval_secs: u32,
+    pub pending: bool,
+}
+
 pub struct BufferView {
     pub source: BufferSource,
     pub frames: usize,
     pub origin: ChatOrigin,
+    pub analysis: Option<AnalysisView>,
 }
 
 #[derive(Clone)]
@@ -35,6 +46,8 @@ pub enum Action {
     StopBuffer(BufferSource),
     StopBuffers,
     StageBuffer(BufferSource, u8),
+    StartAnalysis(BufferSource, u8, u32),
+    StopAnalysis(BufferSource),
     Commit(Uuid, String),
     #[cfg(feature = "gui")]
     Save(String),
@@ -108,11 +121,55 @@ async fn commit_staged<T, R>(
     Ok(result)
 }
 
+struct AnalysisSession {
+    count: u8,
+    interval_secs: u32,
+    due: Instant,
+    pending: Option<RequestHandle>,
+}
+
+impl AnalysisSession {
+    fn new(count: u8, interval_secs: u32) -> Result<Self, String> {
+        if count == 0 || count > neuromita::video_capture::MAX_CAPTURE_FRAMES || !ANALYSIS_INTERVALS_SECS.contains(&interval_secs) {
+            return Err("Invalid periodic analysis frame count or interval".into());
+        }
+        Ok(Self { count, interval_secs, due: Instant::now(), pending: None })
+    }
+
+    fn defer(&mut self, now: Instant) {
+        self.due = now + Duration::from_secs(u64::from(self.interval_secs));
+    }
+
+    fn ready(&mut self, now: Instant, available_frames: usize) -> Result<bool, String> {
+        if let Some(handle) = &self.pending {
+            let snapshot = handle.snapshot();
+            if !snapshot.is_resolved() { return Ok(false); }
+            if !matches!(snapshot.state, RequestState::Finished(RequestOutcome::Success(_))) {
+                return Err("Periodic analysis stopped: the preceding request did not succeed".into());
+            }
+            self.pending = None;
+            self.defer(now);
+        }
+        Ok(now >= self.due && available_frames >= usize::from(self.count))
+    }
+
+    fn view(&self) -> AnalysisView {
+        AnalysisView { count: self.count, interval_secs: self.interval_secs, pending: self.pending.as_ref().is_some_and(|handle| !handle.snapshot().is_resolved()) }
+    }
+}
+
+impl Drop for AnalysisSession {
+    fn drop(&mut self) {
+        if let Some(handle) = &self.pending { let _ = handle.cancel(); }
+    }
+}
+
 struct BufferSession {
     origin: ChatOrigin,
     scope: CaptureBufferScope,
     frames: VecDeque<CapturedJpeg>,
     due: Instant,
+    analysis: Option<AnalysisSession>,
 }
 
 impl BufferSession {
@@ -179,7 +236,7 @@ impl State {
             preview_id: self.preview.as_ref().map(|p| p.id),
             preview_origin: self.preview.as_ref().map(|p| p.origin),
             status: self.status.clone(),
-            buffers: self.buffers.iter().map(|(&source, session)| BufferView { source, frames: session.frames.len(), origin: session.origin }).collect(),
+            buffers: self.buffers.iter().map(|(&source, session)| BufferView { source, frames: session.frames.len(), origin: session.origin, analysis: session.analysis.as_ref().map(AnalysisSession::view) }).collect(),
         }
     }
 
@@ -200,6 +257,12 @@ impl State {
                 } else { self.status = "Camera inventory changed; choose the source again".into(); }
             }
             Action::StageBuffer(source, count) => self.stage_buffer(origin, source, count),
+            Action::StartAnalysis(source, count, interval) => self.start_analysis(origin, source, count, interval, speech).await,
+            Action::StopAnalysis(source) => {
+                if let Some(session) = self.buffers.get_mut(&source).filter(|session| session.origin == origin) {
+                    session.analysis = None;
+                }
+            },
             Action::Commit(id, text) => return self.commit(origin, id, text, speech).await,
             #[cfg(feature = "gui")]
             Action::Save(text) => {
@@ -281,9 +344,40 @@ impl State {
         match self.presenter.capture_buffer_scope(origin.character, source) {
             Ok(scope) => {
                 self.status.clear();
-                self.buffers.insert(key, BufferSession { origin, scope, frames: VecDeque::new(), due: Instant::now() });
+                self.buffers.insert(key, BufferSession { origin, scope, frames: VecDeque::new(), due: Instant::now(), analysis: None });
             }
             Err(error) => self.status = error,
+        }
+    }
+
+    async fn start_analysis(&mut self, origin: ChatOrigin, source: BufferSource, count: u8, interval: u32, speech: &SpeechChatPresenter) {
+        if self.foreground_busy() || self.preview.is_some() { return; }
+        let result = async {
+            speech.check_periodic_capture(ChatSelection { character: origin.character, revision: origin.selection_revision }).await?;
+            let session = self.buffers.get_mut(&source).filter(|session| session.origin == origin).ok_or("Start the local buffer before enabling periodic analysis")?;
+            if session.analysis.is_none() {
+                session.analysis = Some(AnalysisSession::new(count, interval)?);
+            }
+            Ok::<(), String>(())
+        }.await;
+        match result { Ok(()) => self.status.clear(), Err(error) => self.status = error }
+    }
+
+    async fn analyze_buffer(&mut self, source: BufferSource, speech: &SpeechChatPresenter) {
+        let Some(session) = self.buffers.get_mut(&source) else { return; };
+        let Some(analysis) = session.analysis.as_mut() else { return; };
+        let now = Instant::now();
+        match analysis.ready(now, session.frames.len()) {
+            Ok(false) => return,
+            Err(error) => { session.analysis = None; self.status = error; return; }
+            Ok(true) => {}
+        }
+        let frames = session.frames.iter().skip(session.frames.len() - usize::from(analysis.count)).cloned().collect();
+        analysis.defer(now);
+        let expected = ChatSelection { character: session.origin.character, revision: session.origin.selection_revision };
+        match speech.send_periodic_capture(expected, &session.scope, frames).await {
+            Ok(handle) => analysis.pending = handle,
+            Err(error) => { session.analysis = None; self.status = error; }
         }
     }
 
@@ -429,9 +523,12 @@ impl State {
             ResultKind::Buffer(result) => {
                 let source = job.buffer.expect("buffer result belongs to a buffer job");
                 match result {
-                    Ok(frame) => if let Some(session) = self.buffers.get_mut(&source) {
-                        session.push(frame);
-                        session.due = Instant::now() + session.scope.interval();
+                    Ok(frame) => {
+                        if let Some(session) = self.buffers.get_mut(&source) {
+                            session.push(frame);
+                            session.due = Instant::now() + session.scope.interval();
+                        }
+                        self.analyze_buffer(source, _speech).await;
                     },
                     Err(error) => { self.stop_buffer(source); self.status = error; }
                 }
@@ -507,6 +604,23 @@ mod tests {
             .await
             .is_err()
         );
+    }
+
+    #[test]
+    fn periodic_analysis_validates_limits_and_does_not_catch_up() {
+        assert!(AnalysisSession::new(0, 5).is_err());
+        assert!(AnalysisSession::new(neuromita::video_capture::MAX_CAPTURE_FRAMES + 1, 5).is_err());
+        assert!(AnalysisSession::new(1, 0).is_err());
+        let mut session = AnalysisSession::new(3, 5).unwrap();
+        let now = Instant::now();
+        assert!(!session.ready(now, 2).unwrap());
+        assert!(session.ready(now, 3).unwrap());
+        session.defer(now);
+        assert!(!session.ready(now + Duration::from_secs(4), 4).unwrap());
+        let late = now + Duration::from_secs(300);
+        assert!(session.ready(late, 4).unwrap());
+        session.defer(late);
+        assert!(!session.ready(late, 4).unwrap());
     }
 
     #[test]

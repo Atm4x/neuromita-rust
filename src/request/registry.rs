@@ -373,6 +373,13 @@ impl RequestRegistry {
             .take();
     }
 
+    pub(crate) fn has_active_for(&self, character: crate::identity::CharacterId) -> bool {
+        self.inner.records.lock().expect("registry mutex poisoned").values().any(|record| {
+            let snapshot = record.snapshot();
+            snapshot.metadata.character_id == character && !snapshot.is_resolved()
+        })
+    }
+
     pub(crate) fn active_count(&self) -> usize {
         self.inner
             .records

@@ -1688,13 +1688,16 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         let address=listener.local_addr().unwrap().to_string();
         listener.set_nonblocking(true).unwrap();
         let (wire,requests)=mpsc::channel();
+        let (release_analysis,gate)=mpsc::channel::<()>();
         let server=std::thread::spawn(move||{
-            for _ in 0..2 {
+            for step in 0..4 {
                 let deadline=Instant::now()+Duration::from_secs(60);
                 let mut socket=loop{match listener.accept(){Ok((socket,_))=>break socket,Err(e) if e.kind()==std::io::ErrorKind::WouldBlock&&Instant::now()<deadline=>std::thread::sleep(Duration::from_millis(10)),Err(e)=>panic!("capture provider: {e}")}};
                 socket.set_nonblocking(false).unwrap();socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
                 let body={let mut reader=BufReader::new(&mut socket);let mut len=0;loop{let mut line=String::new();assert!(reader.read_line(&mut line).unwrap()>0);if line=="\r\n"{break;}if let Some(value)=line.to_ascii_lowercase().strip_prefix("content-length:"){len=value.trim().parse::<usize>().unwrap();}}let mut bytes=vec![0;len];reader.read_exact(&mut bytes).unwrap();serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()};
                 wire.send(body).unwrap();
+                if step >= 2 { gate.recv_timeout(Duration::from_secs(45)).unwrap(); }
+                if step == 3 { continue; }
                 let frames=format!("data: {}\r\n\r\ndata: {}\r\n\r\ndata: [DONE]\r\n\r\n",serde_json::json!({"choices":[{"index":0,"delta":{"content":"{\"segments\":[{\"text\":\"Кадр получен\"}]}"},"finish_reason":null}]}),serde_json::json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}));
                 write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",frames.len(),frames).unwrap();socket.flush().unwrap();
             }
@@ -1796,8 +1799,64 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         let snapshot=rt.state.conversation.as_ref().unwrap();let auto=snapshot.messages.iter().find(|m|m.role==MessageRole::User&&m.content=="Автокадр").unwrap();
         let auto_parts=parse_message_content(&auto.fields["content"]).unwrap();assert_eq!(auto_parts.iter().filter(|p|p.asset().is_some()).count(),1);
         assert_eq!(snapshot.messages.iter().filter(|m|m.role==MessageRole::User).count(),before+1);
-        assert_wire(requests.recv_timeout(Duration::from_secs(3)).unwrap(),"Автокадр",&auto_parts);server.join().unwrap();
+        assert_wire(requests.recv_timeout(Duration::from_secs(3)).unwrap(),"Автокадр",&auto_parts);
         screenshots.capture(&mut rt,"capture-auto-attach-complete");
+
+        use crate::desktop_common::capture::{Action, BufferSource};
+        use neuromita::request::RequestSource;
+        fn click(rt: &mut Runtime<State>, key: &str) {
+            let target = key.to_owned();
+            rt.update_if(move |_,tx| {tx.scroll_into_view(&target);true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);tap(rt,key);
+        }
+        fn buffer(s: &State) -> Option<&crate::desktop_common::capture::BufferView> {
+            s.sandbox_ui.capture.as_ref()?.buffers.iter().find(|buffer|buffer.source==BufferSource::Screen)
+        }
+        fn scheduled(s: &State) -> Vec<&neuromita::presentation::RequestView> {
+            s.conversation.as_ref().unwrap().requests.requests.iter().filter(|r|r.metadata.source==RequestSource::Scheduler).collect()
+        }
+        fn inputs(s: &State) -> usize {s.conversation.as_ref().unwrap().messages.iter().filter(|m|m.role==MessageRole::User).count()}
+        let before_periodic = inputs(&rt.state);
+        rt.update_if(|s,_|{s.sandbox_ui.capture_open=true;s.draft.replace_text("Не очищать черновик");s.draft_changed();true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        click(&mut rt,"sandbox-capture-count-2");
+        click(&mut rt,"sandbox-buffer-screen-start");
+        wait_for(&mut rt,&rx,|s|buffer(s).is_some_and(|b|b.frames>=2));
+        assert!(requests.try_recv().is_err());assert!(scheduled(&rt.state).is_empty());assert_eq!(inputs(&rt.state),before_periodic);
+        click(&mut rt,"sandbox-analysis-interval-5");
+        screenshots.capture_at(&mut rt,"capture-periodic-disabled",Some("sandbox-analysis-screen-start"));
+        click(&mut rt,"sandbox-analysis-screen-start");
+        let wire=requests.recv_timeout(Duration::from_secs(15)).unwrap();
+        wait_for(&mut rt,&rx,|s|buffer(s).and_then(|b|b.analysis.as_ref()).is_some_and(|a|a.pending&&a.count==2&&a.interval_secs==5)&&scheduled(s).len()==1&&inputs(s)==before_periodic+1);
+        let first = scheduled(&rt.state)[0].metadata.id;
+        let message = rt.state.conversation.as_ref().unwrap().messages.iter().find(|m|m.content.contains("[Automatic screen analysis]")).unwrap();
+        let periodic_parts=parse_message_content(&message.fields["content"]).unwrap();
+        assert_eq!(periodic_parts.iter().filter(|p|p.asset().is_some()).count(),2);
+        assert_wire(wire,"[Automatic screen analysis]",&periodic_parts);
+        let deadline=Instant::now()+Duration::from_secs(6);
+        wait_for(&mut rt,&rx,|s|Instant::now()>=deadline&&buffer(s).is_some_and(|b|b.frames==4));
+        assert_eq!(scheduled(&rt.state).len(),1);assert_eq!(inputs(&rt.state),before_periodic+1);assert!(requests.try_recv().is_err());
+        assert_eq!(rt.state.draft.text,"Не очищать черновик");
+        release_analysis.send(()).unwrap();
+        wait_for(&mut rt,&rx,|s|scheduled(s).iter().any(|r|r.metadata.id==first&&matches!(r.snapshot.state,RequestState::Finished(RequestOutcome::Success(_)))));
+        let _second_wire=requests.recv_timeout(Duration::from_secs(20)).unwrap();
+        wait_for(&mut rt,&rx,|s|scheduled(s).len()==2&&buffer(s).and_then(|b|b.analysis.as_ref()).is_some_and(|a|a.pending));
+        let second=scheduled(&rt.state).iter().find(|r|r.metadata.id!=first).unwrap().metadata.id;
+        screenshots.capture_at(&mut rt,"capture-periodic-running",Some("sandbox-analysis-screen-stop"));
+        click(&mut rt,"sandbox-analysis-screen-stop");
+        wait_for(&mut rt,&rx,|s|buffer(s).is_some_and(|b|b.analysis.is_none())&&scheduled(s).iter().any(|r|r.metadata.id==second&&matches!(r.snapshot.state,RequestState::Cancelled)));
+        release_analysis.send(()).unwrap();server.join().unwrap();
+        assert_eq!(inputs(&rt.state),before_periodic+2);assert_eq!(rt.state.draft.text,"Не очищать черновик");
+        let deadline=Instant::now()+Duration::from_secs(6);
+        wait_for(&mut rt,&rx,|s|Instant::now()>=deadline&&buffer(s).is_some_and(|b|b.frames==4));
+        assert_eq!(inputs(&rt.state),before_periodic+2);
+
+        std::fs::write(&hold,b"").unwrap();
+        rt.update_if(|s,_|{s.capture_action(Action::StartAnalysis(BufferSource::Screen,2,5));true});
+        wait_for(&mut rt,&rx,|s|buffer(s).and_then(|b|b.analysis.as_ref()).is_some());
+        rt.update_if(|s,_|{let mut next=s.settings.as_ref().unwrap().values.capture.clone();next.jpeg_quality=next.jpeg_quality.saturating_sub(1).max(1);s.save_standard(neuromita::presentation::StandardSettingsEdit::Capture(next));true});
+        wait_for(&mut rt,&rx,|s|!s.settings_locked()&&!s.sandbox_ui.buffering());
+        std::fs::remove_file(&hold).unwrap();
+        assert_eq!(inputs(&rt.state),before_periodic+2);
+        assert!(scheduled(&rt.state).iter().all(|r|r.snapshot.is_resolved()));
         drop(rt);drop(rx);
         let (mut rt,rx)=open_with_capture(&profile,Some(capture));
         wait_for(&mut rt,&rx,|s|s.conversation.as_ref().is_some_and(|v|v.messages.iter().any(|m|m.event_id==id)));

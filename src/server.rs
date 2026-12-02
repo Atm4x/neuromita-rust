@@ -414,11 +414,11 @@ fn submit_code(error: &SubmitError) -> ErrorCode {
     match error {
         SubmitError::InvalidTargetEvent
         | SubmitError::PromptUnavailable(_)
-        | SubmitError::StaleTimeline => ErrorCode::InvalidValue,
+        | SubmitError::StaleTimeline | SubmitError::StaleSettings => ErrorCode::InvalidValue,
         SubmitError::TimelineUnavailable | SubmitError::PresetUnavailable => {
             ErrorCode::CoreUnavailable
         }
-        SubmitError::QueueFull => ErrorCode::QueueFull,
+        SubmitError::QueueFull | SubmitError::CharacterBusy => ErrorCode::QueueFull,
         SubmitError::Uninitialized
         | SubmitError::Stopped
         | SubmitError::QueueClosed

@@ -1020,6 +1020,7 @@ async fn observe(
     publish(Update::McpConfiguration(mcp_configuration.clone()));
     let mut presets = presenter.observe_presets();
     let mut selection = presenter.observe_selection().map_err(|e| e.to_string())?;
+    let mut observed_timeline_selection = *selection.borrow();
     let mut runtime_status = administration.ai_runtime.observe();
     let mut speech_status = administration.speech.observe();
     let mut microphone_test = administration.audio_input.observe_test();
@@ -1070,9 +1071,17 @@ async fn observe(
             requests.borrow_and_update();
             settings.borrow_and_update();
             presets.borrow_and_update();
-            selection.borrow_and_update();
+            let timeline_selection = *selection.borrow_and_update();
+            if timeline_selection != observed_timeline_selection {
+                observed_timeline_selection = timeline_selection;
+                let _cancelled = media.clear();
+                #[cfg(feature = "rune-ui")]
+                if let Some((origin,ticket)) = _cancelled { publish(Update::ScreenSendCancelled(origin,ticket)); }
+                publish(Update::VideoCapture(media.view()));
+            }
             match administration.settings.snapshot() {
                 Ok(settings) => {
+                    if media.invalidate_buffers(settings.revision) { publish(Update::VideoCapture(media.view())); }
                     let preferences = catalog_preferences(&settings.values);
                     if preferences != observed_catalog_preferences {
                         observed_catalog_preferences = preferences;
@@ -2045,10 +2054,14 @@ async fn observe(
             result = presets.changed() => { result.map_err(|_| "Preset observation closed")?; },
             result = selection.changed() => {
                 result.map_err(|_| "Timeline observation closed")?;
-                let _cancelled = media.clear();
-                #[cfg(feature = "rune-ui")]
-                if let Some((origin,ticket)) = _cancelled { publish(Update::ScreenSendCancelled(origin,ticket)); }
-                publish(Update::VideoCapture(media.view()));
+                let timeline_selection = *selection.borrow_and_update();
+                if timeline_selection != observed_timeline_selection {
+                    observed_timeline_selection = timeline_selection;
+                    let _cancelled = media.clear();
+                    #[cfg(feature = "rune-ui")]
+                    if let Some((origin,ticket)) = _cancelled { publish(Update::ScreenSendCancelled(origin,ticket)); }
+                    publish(Update::VideoCapture(media.view()));
+                }
             },
             result = async {
                 match runtime_status.as_mut() {

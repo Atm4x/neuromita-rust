@@ -121,6 +121,53 @@ fn unchanged(fixture: &Fixture, child: BranchId) {
 }
 
 #[tokio::test]
+async fn periodic_capture_admission_rejects_busy_and_stale_settings_before_publication() {
+    use crate::request::{ReplyRequest, RequestSource};
+    use crate::settings::CaptureSettings;
+    use crate::timeline::conversation::ConversationAudience;
+
+    let mut f = fixture(TimelineConfig::Transient, 8, true).await;
+    let character = f.source.character;
+    let message = || {
+        let mut message = ConversationMessage::new("periodic-vision", ConversationSpeaker::Player, json!("scheduled capture"), [character]);
+        message.audience = ConversationAudience::player_to(character);
+        message
+    };
+    let revision = f.settings_owner.snapshot_all().unwrap().revision;
+    let manual = f.api.send(ReplyRequest::new(character, f.source.original_input, RequestSource::Presenter)).unwrap();
+    assert!(matches!(f.api.reply_periodic_capture(character, message(), f.fence, revision), Err(SubmitError::CharacterBusy)));
+    assert_eq!(f.timeline.lock().unwrap().anchor(), f.fence.at);
+    assert_eq!(f.queue.try_recv().unwrap(), manual.id());
+    assert!(f.queue.try_recv().is_err());
+    assert_eq!(manual.cancel(), crate::request::CancelResult::Cancelled);
+
+    f.settings_owner.edit_at_revision::<CaptureSettings>(revision, |settings| settings.auto_attach_screen = !settings.auto_attach_screen).unwrap();
+    assert!(matches!(f.api.reply_periodic_capture(character, message(), f.fence, revision), Err(SubmitError::StaleSettings)));
+    assert_eq!(f.timeline.lock().unwrap().anchor(), f.fence.at);
+    assert!(f.queue.try_recv().is_err());
+
+    let revision = f.settings_owner.snapshot_all().unwrap().revision;
+    let second = message();
+    let first = message();
+    let barrier = std::sync::Barrier::new(2);
+    let (a, b) = std::thread::scope(|scope| {
+        let a = scope.spawn(|| { barrier.wait(); f.api.reply_periodic_capture(character, first, f.fence, revision) });
+        let b = scope.spawn(|| { barrier.wait(); f.api.reply_periodic_capture(character, second, f.fence, revision) });
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    let handle = match (a, b) {
+        (Ok(handle), Err(SubmitError::CharacterBusy)) | (Err(SubmitError::CharacterBusy), Ok(handle)) => handle,
+        unexpected => panic!("expected one admitted periodic request: {unexpected:?}"),
+    };
+    assert_eq!(handle.snapshot().metadata.source, RequestSource::Scheduler);
+    assert_ne!(f.timeline.lock().unwrap().anchor(), f.fence.at);
+    assert_eq!(f.queue.try_recv().unwrap(), handle.id());
+    assert!(f.queue.try_recv().is_err());
+    assert_eq!(f.api.registry.active_count(), 1);
+    assert_eq!(handle.cancel(), crate::request::CancelResult::Cancelled);
+}
+
+#[tokio::test]
 async fn queue_full_and_closed_leave_original_world_unchanged() {
     let mut full = fixture(TimelineConfig::Transient, 1, true).await;
     let child = BranchId::new();

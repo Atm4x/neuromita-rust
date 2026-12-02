@@ -4,7 +4,7 @@ use super::super::{
     state::{Page, State},
     theme::*,
 };
-use crate::desktop_common::{capture::{Action, BufferSource}, runtime::Command};
+use crate::desktop_common::{capture::{Action, BufferSource, ANALYSIS_INTERVALS_SECS}, runtime::Command};
 use neuromita::character::{CharacterId, character_definition};
 use rune::{El, FileDialogOptions, ScrollFade, ScrollSpec, SurfaceFit, TextStyle, col, el, row, text_input};
 mod inspector;
@@ -399,15 +399,37 @@ fn capture_panel(s: &State) -> El {
             controls = controls.child(button(&format!("sandbox-buffer-{key}-start"), title).h(30.0).disabled(!ready)
                 .on_press(move |s: &mut State| s.capture_action(start.clone())));
         }
-        controls
+        let mut section = col().w_full().gap(4.0).child(controls);
+        if let Some(buffer) = active {
+            let mut analysis = row().w_full().gap(6.0).items_center();
+            if let Some(state) = &buffer.analysis {
+                let status = if state.pending { local(s,"Запрос выполняется","Request running") } else { local(s,"Ожидание","Waiting") };
+                analysis = analysis.child(label(format!("{} · {} / {} {} · {status}",local(s,"Автоанализ","Periodic analysis"),state.count,state.interval_secs,local(s,"с","s")),11.0,500.0,ACCENT_HOVER).grow(1.0).wrap())
+                    .child(button(&format!("sandbox-analysis-{key}-stop"),local(s,"Остановить анализ","Stop analysis")).h(30.0)
+                        .on_press(move|s:&mut State|s.capture_action(Action::StopAnalysis(source))));
+            } else {
+                analysis = analysis.child(button(&format!("sandbox-analysis-{key}-start"),local(s,"Начать автоанализ","Start periodic analysis")).h(30.0)
+                    .disabled(!ready || s.chat_roster().is_none_or(|roster|roster.is_group()))
+                    .on_press(move|s:&mut State|s.capture_action(Action::StartAnalysis(source,s.sandbox_ui.count,s.sandbox_ui.analysis_interval_secs))));
+            }
+            section = section.child(analysis);
+        }
+        section
     };
     if ui.buffering() || (ui.capture_open && view.preview_id.is_none() && !ui.capture_busy()) {
+        if ui.buffering() {
+            panel = panel.child(label(local(s,"Буфер хранится локально. Автоанализ отдельно отправляет кадры выбранной модели и создаёт сообщения в истории; остановка буфера или выход из Песочницы прекращает новые запросы.","The buffer stays local. Periodic analysis separately sends frames to the selected model and creates chat history; stopping the buffer or leaving Sandbox stops new requests."),11.0,400.0,MUTED).wrap())
+                .child(row().w_full().items_center().gap(4.0)
+                .child(label(local(s,"Интервал нового анализа","New analysis interval"),11.0,500.0,MUTED).grow(1.0).wrap())
+                .children(ANALYSIS_INTERVALS_SECS.into_iter().map(|secs| button(&format!("sandbox-analysis-interval-{secs}"),format!("{secs} {}",local(s,"с","s"))).h(28.0).px(6.0)
+                    .fill(c(if ui.analysis_interval_secs==secs { ACCENT_SOFT } else { CONTROL }))
+                    .disabled(!ready).on_press(move|s:&mut State|s.sandbox_ui.analysis_interval_secs=secs))));
+        }
         let screen_start = Some(Action::StartScreenBuffer);
         panel = panel.child(buffer_controls(BufferSource::Screen, screen_start, "screen", local(s,"Буфер экрана","Screen buffer")));
-        let selected = s.settings.as_ref().and_then(|v| v.values.capture.camera.device_id.as_deref());
+        let selected = s.settings.as_ref().and_then(|v|v.values.capture.camera.device_id.as_deref());
         let camera_start = selected.and_then(|id| view.camera_index(id)).map(|index| Action::StartCameraBuffer(view.camera_inventory,index));
-        panel = panel.child(buffer_controls(BufferSource::Camera, camera_start, "camera", local(s,"Буфер камеры","Camera buffer")))
-            .child(label(local(s,"Кадры остаются в памяти до остановки или выхода из Песочницы. Передача только после предпросмотра и отправки.","Frames stay in memory until stopped or Sandbox is closed. Review and send explicitly to transmit."),11.0,400.0,MUTED).wrap());
+        panel = panel.child(buffer_controls(BufferSource::Camera, camera_start, "camera", local(s,"Буфер камеры","Camera buffer")));
     }
     if !view.status.is_empty() {
         panel = panel.child(label(&view.status, 12.0, 500.0, DANGER).wrap());
