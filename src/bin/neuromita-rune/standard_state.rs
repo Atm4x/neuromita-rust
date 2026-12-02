@@ -8,12 +8,12 @@ use crate::desktop_common::runtime::SeaBattleView;
 use std::collections::BTreeMap;
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq,Ord,PartialOrd)]
-pub(super) enum Number { ChatFont, BubbleWidth, Interval, Quality, ScreenWidth, ScreenHeight, CameraInterval, CameraQuality, CameraWidth, CameraHeight, ToolDepth, Dedup, Results, Content, Window }
+pub(super) enum Number { ChatFont, BubbleWidth, Interval, Quality, ScreenWidth, ScreenHeight, CameraInterval, CameraQuality, CameraWidth, CameraHeight, GameCameraFrames, ToolDepth, Dedup, Results, Content, Window }
 impl Number {
-    const ALL:[Self;15]=[Self::ChatFont,Self::BubbleWidth,Self::Interval,Self::Quality,Self::ScreenWidth,Self::ScreenHeight,Self::CameraInterval,Self::CameraQuality,Self::CameraWidth,Self::CameraHeight,Self::ToolDepth,Self::Dedup,Self::Results,Self::Content,Self::Window];
-    pub fn key(self)->&'static str { match self {Self::ChatFont=>"chat-font",Self::BubbleWidth=>"chat-bubble-width",Self::Interval=>"capture-interval",Self::Quality=>"capture-quality",Self::ScreenWidth=>"capture-screen-width",Self::ScreenHeight=>"capture-screen-height",Self::CameraInterval=>"capture-camera-interval",Self::CameraQuality=>"capture-camera-quality",Self::CameraWidth=>"capture-camera-width",Self::CameraHeight=>"capture-camera-height",Self::ToolDepth=>"tool-depth",Self::Dedup=>"dedup-threshold",Self::Results=>"rag-results",Self::Content=>"rag-chars",Self::Window=>"rag-window"} }
-    fn bounds(self)->(u32,u32,u32) {match self {Self::ChatFont=>(6,96,1),Self::BubbleWidth=>(0,8192,50),Self::Interval|Self::CameraInterval=>(100,60_000,100),Self::Quality|Self::CameraQuality=>(1,100,1),Self::ScreenWidth|Self::ScreenHeight|Self::CameraWidth|Self::CameraHeight=>(2,4096,16),Self::ToolDepth=>(1,5,1),Self::Dedup=>(500,1000,10),Self::Results=>(1,8,1),Self::Content=>(64,1200,16),Self::Window=>(1,64,1)}}
-    fn value(self,v:&AppSettings)->u32 {match self {Self::ChatFont=>v.interface.font_size.into(),Self::BubbleWidth=>v.interface.chat_presentation.max_bubble_width.into(),Self::Interval=>v.capture.interval_ms,Self::Quality=>v.capture.jpeg_quality.into(),Self::ScreenWidth=>v.capture.screen_size.width.into(),Self::ScreenHeight=>v.capture.screen_size.height.into(),Self::CameraInterval=>v.capture.camera.interval_ms,Self::CameraQuality=>v.capture.camera.jpeg_quality.into(),Self::CameraWidth=>v.capture.camera.size.width.into(),Self::CameraHeight=>v.capture.camera.size.height.into(),Self::ToolDepth=>v.tools.max_depth.into(),Self::Dedup=>v.memory.threshold_per_mille.into(),Self::Results=>v.history_generation.max_results.into(),Self::Content=>v.history_generation.max_content_chars.into(),Self::Window=>v.history_generation.active_messages.into()}}
+    const ALL:[Self;16]=[Self::ChatFont,Self::BubbleWidth,Self::Interval,Self::Quality,Self::ScreenWidth,Self::ScreenHeight,Self::CameraInterval,Self::CameraQuality,Self::CameraWidth,Self::CameraHeight,Self::GameCameraFrames,Self::ToolDepth,Self::Dedup,Self::Results,Self::Content,Self::Window];
+    pub fn key(self)->&'static str { match self {Self::ChatFont=>"chat-font",Self::BubbleWidth=>"chat-bubble-width",Self::Interval=>"capture-interval",Self::Quality=>"capture-quality",Self::ScreenWidth=>"capture-screen-width",Self::ScreenHeight=>"capture-screen-height",Self::CameraInterval=>"capture-camera-interval",Self::CameraQuality=>"capture-camera-quality",Self::CameraWidth=>"capture-camera-width",Self::CameraHeight=>"capture-camera-height",Self::GameCameraFrames=>"capture-game-camera-frames",Self::ToolDepth=>"tool-depth",Self::Dedup=>"dedup-threshold",Self::Results=>"rag-results",Self::Content=>"rag-chars",Self::Window=>"rag-window"} }
+    fn bounds(self)->(u32,u32,u32) {match self {Self::ChatFont=>(6,96,1),Self::BubbleWidth=>(0,8192,50),Self::Interval|Self::CameraInterval=>(100,60_000,100),Self::Quality|Self::CameraQuality=>(1,100,1),Self::ScreenWidth|Self::ScreenHeight|Self::CameraWidth|Self::CameraHeight=>(2,4096,16),Self::GameCameraFrames=>(1,4,1),Self::ToolDepth=>(1,5,1),Self::Dedup=>(500,1000,10),Self::Results=>(1,8,1),Self::Content=>(64,1200,16),Self::Window=>(1,64,1)}}
+    fn value(self,v:&AppSettings)->u32 {match self {Self::ChatFont=>v.interface.font_size.into(),Self::BubbleWidth=>v.interface.chat_presentation.max_bubble_width.into(),Self::Interval=>v.capture.interval_ms,Self::Quality=>v.capture.jpeg_quality.into(),Self::ScreenWidth=>v.capture.screen_size.width.into(),Self::ScreenHeight=>v.capture.screen_size.height.into(),Self::CameraInterval=>v.capture.camera.interval_ms,Self::CameraQuality=>v.capture.camera.jpeg_quality.into(),Self::CameraWidth=>v.capture.camera.size.width.into(),Self::CameraHeight=>v.capture.camera.size.height.into(),Self::GameCameraFrames=>v.capture.game_camera.frames_to_send.into(),Self::ToolDepth=>v.tools.max_depth.into(),Self::Dedup=>v.memory.threshold_per_mille.into(),Self::Results=>v.history_generation.max_results.into(),Self::Content=>v.history_generation.max_content_chars.into(),Self::Window=>v.history_generation.active_messages.into()}}
     fn display(self,n:u32)->String {if matches!(self,Self::Dedup|Self::Interval|Self::CameraInterval) {format!("{}.{:03}",n/1000,n%1000)}else{n.to_string()}}
     fn parse(self,text:&str)->Option<u32> {
         let t=text.trim();
@@ -25,12 +25,13 @@ impl Number {
     fn edit(self,v:&AppSettings,n:u32)->Section {match self {
         Self::ChatFont=>Section::InterfaceFontSize(n as u16),
         Self::BubbleWidth=>{let mut p=v.interface.chat_presentation;p.max_bubble_width=n as u16;Section::ChatPresentation(p)},
-        Self::Interval|Self::Quality|Self::ScreenWidth|Self::ScreenHeight|Self::CameraInterval|Self::CameraQuality|Self::CameraWidth|Self::CameraHeight=>{
+        Self::Interval|Self::Quality|Self::ScreenWidth|Self::ScreenHeight|Self::CameraInterval|Self::CameraQuality|Self::CameraWidth|Self::CameraHeight|Self::GameCameraFrames=>{
             let mut p=v.capture.clone();match self {
                 Self::Interval=>p.interval_ms=n,Self::Quality=>p.jpeg_quality=n as u8,
                 Self::ScreenWidth=>p.screen_size.width=n as u16,Self::ScreenHeight=>p.screen_size.height=n as u16,
                 Self::CameraInterval=>p.camera.interval_ms=n,Self::CameraQuality=>p.camera.jpeg_quality=n as u8,
                 Self::CameraWidth=>p.camera.size.width=n as u16,Self::CameraHeight=>p.camera.size.height=n as u16,
+                Self::GameCameraFrames=>p.game_camera.frames_to_send=n as u8,
                 _=>unreachable!(),
             }Section::Capture(p)
         },

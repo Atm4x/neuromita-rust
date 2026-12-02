@@ -24,7 +24,7 @@ pub fn game(s:&State,v:&AppSettings)->El{
         .child(section(s,"game-mod",local(s,"Настройки мода","Mod settings"),local(s,"Внутриигровые меню мода и обработка запросов из игры.","In-game menus and game request handling."),'\u{f0b0}',true,col().gap(8.0).child(sk::toggle_row(s,"game-voice",s.t(strings::settings_game_voice()),None,v.voice.in_game,Edit::VoiceInGame(!v.voice.in_game),s.standard_editable())).child(note(s,"Дерево мира и блокировка запросов не имеют подключённой настройки в нативном Core.","World tree and request blocking have no connected native Core setting."))))
         .child(section(s,"game-dialogues",local(s,"Диалоги","Dialogues"),local(s,"Автоматические разговоры персонажей и продолжения.","Automatic character dialogue and continuations."),'\u{f086}',false,note(s,"Ограничения цепочек из Python ещё не перенесены в нативную политику диалогов.","Python chain limits are not yet native dialogue policy settings.")))
         .child(section(s,"game-minigames",local(s,"Игры","Games"),local(s,"Ручной запуск мини-игр с Митой.","Launch minigames with Mita."),'\u{f11b}',true,row().w_full().gap(10.0).child(button(s,"game-chess-open",local(s,"Шахматы","Chess"),s.engine_live()&&s.selection.is_some(),|s|s.open_game(super::super::game_windows::Kind::Chess))).child(button(s,"sea-open",local(s,"Морской бой","Sea Battle"),s.engine_live()&&s.selection.is_some(),|s|s.open_game(super::super::game_windows::Kind::SeaBattle)))))
-        .child(section(s,"game-beat",local(s,"Бит-синхронизация (Beat This)","Beat synchronization (Beat This)"),local(s,"Синхронизация покачивания головы Миты с битами музыки.","Synchronize Mita's head movement with music beats."),'\u{f001}',false,col().gap(8.0).child(note(s,"Модели и зависимости управляются через AI Hub. Настройки кеша и FrameRecorder не подключены.","Models and dependencies are managed through AI Hub. Cache and FrameRecorder settings are not connected.")).child(button(s,"game-open-hub","AI Hub".into(),true,|s|s.navigate(Page::AiHub)))))
+        .child(section(s,"game-beat",local(s,"Бит-синхронизация (Beat This)","Beat synchronization (Beat This)"),local(s,"Синхронизация покачивания головы Миты с битами музыки.","Synchronize Mita's head movement with music beats."),'\u{f001}',false,col().gap(8.0).child(note(s,"Модели и зависимости управляются через AI Hub. Настройки кеша Beat This пока не подключены.","Models and dependencies are managed through AI Hub. Beat This cache settings are not connected.")).child(button(s,"game-open-hub","AI Hub".into(),true,|s|s.navigate(Page::AiHub)))))
 }
 fn tools(s:&State,v:&AppSettings)->El{
     let p=&v.tools;let mut body=col().gap(8.0);
@@ -109,7 +109,7 @@ pub fn images(s:&State,v:&AppSettings,layer:&mut Vec<El>)->El{
         .child(number(s,Number::Quality,local(s,"Качество JPEG (%)","JPEG quality (%)"),true))
         .child(number(s,Number::ScreenWidth,local(s,"Макс. ширина кадра","Max frame width"),true))
         .child(number(s,Number::ScreenHeight,local(s,"Макс. высота кадра","Max frame height"),true))
-        .child(note(s,"Буфер кадров запускается отдельно в Песочнице и останавливается при выходе. Периодические запросы пока не подключены.","The frame buffer is started separately in Sandbox and stops when leaving. Periodic requests are not connected."))
+        .child(note(s,"Буфер кадров и периодический анализ запускаются отдельно в Песочнице и останавливаются при выходе.","The frame buffer and periodic analysis are started separately in Sandbox and stop when leaving."))
         .child(button(s,"images-open-sandbox",local(s,"Открыть песочницу","Open sandbox"),true,|s|s.navigate(Page::Sandbox)));
     let camera=col().gap(8.0)
         .child(sk::field_row(local(s,"Камера","Camera"),camera_selector(s,v,ready,layer)))
@@ -119,13 +119,25 @@ pub fn images(s:&State,v:&AppSettings,layer:&mut Vec<El>)->El{
         .child(number(s,Number::CameraWidth,local(s,"Макс. ширина кадра","Max frame width"),true))
         .child(number(s,Number::CameraHeight,local(s,"Макс. высота кадра","Max frame height"),true))
         .children(cap.filter(|v|!v.status.is_empty()).map(|v|sk::hint(&v.status)));
+    let mut game_camera = col().gap(8.0);
+    for (field,key,ru,en,on) in [
+        (0,"game-camera-enable","Разрешить приём кадров камеры Миты","Accept Mita camera frames",v.capture.game_camera.enabled),
+        (1,"game-camera-continuous","Разрешить кадры непрерывной записи","Accept continuous capture frames",v.capture.game_camera.continuous),
+        (2,"game-camera-on-demand","Разрешить кадры по запросу","Accept on-demand frames",v.capture.game_camera.on_demand),
+    ] {
+        let mut next = v.capture.clone();
+        match field {0=>next.game_camera.enabled=!on,1=>next.game_camera.continuous=!on,_=>next.game_camera.on_demand=!on}
+        game_camera=game_camera.child(toggle(s,key,local(s,ru,en),on,field==0||v.capture.game_camera.enabled,Section::Capture(next)));
+    }
+    game_camera=game_camera.child(number(s,Number::GameCameraFrames,local(s,"Макс. кадров на передачу","Max frames per transfer"),v.capture.game_camera.enabled))
+        .child(note(s,"Настройки разрешают приём кадров через GameLink. Требуется игровой клиент с новым протоколом камеры; подключение Unity пока не проверено. Сам приём не запускает модель.","These settings permit frame reception through GameLink. A game client supporting the new camera protocol is required; Unity integration is unverified. Receiving frames does not trigger generation."));
     col().w_full().gap(12.0)
         .child(section(s,"images-screen",local(s,"Настройки анализа экрана","Screen analysis settings"),local(s,"Параметры явного захвата и передачи кадров модели.","Parameters for explicit capture and frame submission."),'\u{f108}',true,screen))
         .child(section(s,"images-camera",local(s,"Настройки захвата с камеры","Camera capture settings"),local(s,"Настройки захвата изображения с веб-камеры для отправки модели.","Configure webcam capture for sending frames to the model."),'\u{f030}',true,camera))
         .child(section(s,"images-fade",local(s,"Настройки угасания кадров","Frame fading settings"),local(s,"Снижение качества старых кадров.","Reduce quality of older frames."),'\u{f252}',false,note(s,"Нет подключённой нативной политики угасания.","No connected native fading policy.")))
         .child(section(s,"images-describe",local(s,"Описание изображений","Image description"),local(s,"Изображения передаются через активный API-пресет.","Images are sent using the active API preset."),'\u{f075}',false,note(s,"Отдельная модель описания и настройки non-native vision ещё не подключены.","Separate description model and non-native vision settings are not connected.")))
         .child(section(s,"images-cleanup",local(s,"Хранение и очистка изображений","Image storage and cleanup"),local(s,"Вложения принадлежат Timeline Assets.","Attachments belong to Timeline Assets."),'\u{f1b2}',false,asset_inventory(s)))
-        .child(section(s,"images-mita",local(s,"Камера Миты (FrameRecorder)","Mita camera (FrameRecorder)"),local(s,"Виртуальная камера в игре.","In-game virtual camera."),'\u{f03d}',false,note(s,"Управление FrameRecorder пока не подключено.","FrameRecorder controls are not connected yet.")))
+        .child(section(s,"images-mita",local(s,"Камера Миты (FrameRecorder)","Mita camera (FrameRecorder)"),local(s,"Виртуальная камера в игре.","In-game virtual camera."),'\u{f03d}',false,game_camera))
 }
 fn update_status(s:&State,r:&Result<U,String>)->String{match r{Ok(U::NotPublished)=>local(s,"Нативный релиз пока не опубликован.","Native release is not published."),Ok(U::UnsupportedPlatform)=>local(s,"Платформа не поддерживается.","Unsupported platform."),Ok(U::NoCompatibleArtifact{tag})=>format!("{tag}: {}",local(s,"нет подходящего файла с SHA-256","no compatible artifact with SHA-256")),Ok(U::UncomparableVersion{tag})=>format!("{tag}: {}",local(s,"версия несопоставима","version cannot be compared")),Ok(U::Current{tag})=>format!("{tag}: {}",local(s,"версия актуальна","up to date")),Ok(U::OlderPublished{tag})=>format!("{tag}: {}",local(s,"релиз старее установленного","published release is older")),Ok(U::Available{tag,asset_name})=>format!("{tag} · {asset_name}"),Err(e)=>e.clone()}}
 pub fn updates(s:&State)->El{

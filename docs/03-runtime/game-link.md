@@ -25,6 +25,18 @@ The client applies structured result segments locally and filters repeated snaps
 
 The producer supplies canonical event identities and observers. Core validates event semantics at Timeline ingress; the Unity-to-actor observer authorization policy remains a separate integration boundary.
 
+## In-game camera observations (FrameRecorder receiver)
+
+The `game_camera` policy is `{enabled, continuous, on_demand, frames_to_send}`. It defaults to disabled, continuous denied, on-demand allowed when enabled, and at most four frames per transfer. These are receiver permissions, not camera activation acknowledgments. The producer must use the current `game_settings.revision`, also pushed in `game_settings_updated`.
+
+1. `begin_camera_observation` takes a `descriptor` object: `event_id` (UUID), `character`, `mode` (`continuous` or `on_demand`), `occurred_at_unix_ms`, `settings_revision`, and `frames` (ordered array of `{captured_at_unix_ms,size_bytes,sha256}`). Frame timestamps must not decrease or exceed the observation timestamp. SHA-256 is lowercase hex of the raw JPEG bytes. The response `camera_observation_ready` contains a connection-owned `upload_id` and `max_chunk_bytes`.
+2. `camera_observation_chunk` takes `upload_id`, zero-based `frame_index`, `offset` (decoded byte offset), and `data_base64`. `camera_chunk_accepted` returns `next_offset`. Each frame must advance contiguously; an exact already received range may be replayed. A different payload at an old offset is rejected. Chunks are at most 32 KiB decoded and must fit the configured JSON line limit.
+3. `commit_camera_observation` takes `upload_id`. All frames must be complete, hash-valid and decodable JPEGs. Limits: four frames or the smaller configured limit, 2 MiB per JPEG, 4096 pixels per dimension, 8,388,608 pixels per frame, and 64 JPEG scans. Two concurrent validations are permitted globally. A busy validator rejects commit without consuming the upload; retry before its 30-second absolute deadline. Other validation failures after consuming the upload require a fresh begin.
+4. `camera_observation_published` contains `event_id` and `replayed`. Commit publishes one private `CharacterObservation` with actor and observer equal to the selected character, typed image references owned by Timeline Assets, and `provenance.source=mita_camera`, mode, game session and frame timestamps. This is not a player message. Receiving frames never starts generation. Use the existing explicit `react` command if a response is required.
+5. `abort_camera_observation` discards a pending `upload_id` and returns `camera_observation_aborted`. One upload per connection; an identical begin can return the same pending ID. Timeout produces `camera_upload_expired`; disconnect or ownership transfer discards unfinished uploads. Resume cannot resume binary transfer. A successful commit receipt remains session-scoped, and replaying the same event with identical observation content in the same game session is idempotent on the selected Timeline branch. Reusing an event ID with changed content is rejected.
+
+Every upload captures the Timeline selection and character knowledge epoch. Commit rechecks these and the settings revision after validation. The settings check is a snapshot, not an atomic transaction spanning SettingsOwner and Timeline. A rejected publication can leave unreferenced assets for future archive-aware cleanup. No client file paths are accepted. Actual Unity capture, ring buffering, quality/interval settings, on-demand request integration and producer reconnect behavior require the active Unity implementation; the Rust receiver alone does not implement these.
+
 ## Transient runtime context
 
 `update_context` accepts a complete `GameRuntimeContext` object with `revision`, `scene?`, `world` (JSON object) and `capabilities` (string list). Revisions must increase, and all fields have size limits. `context_applied` acknowledges acceptance. Retrying an identical command ID replays its receipt. Replaying an older revision with a different command ID is rejected.
@@ -33,7 +45,7 @@ GameLink copies the most recent immutable snapshot at **request admission**. It 
 
 ## Voice, playback and ASR feedback
 
-`get_game_settings` returns a scoped voice projection (`game_settings`) with revision and game voice enablement, volume and profile. Every SettingsOwner change pushes `game_settings_updated` to connected game sessions.
+`get_game_settings` returns a scoped projection (`game_settings`) with revision, game voice enablement, volume, profile and `game_camera` receiver policy. Every SettingsOwner change pushes `game_settings_updated` to connected game sessions.
 
 For a successful TTS response, `request_completed.audio_asset` contains the generating `request_id`, `format: wave`, `size_bytes` and a SHA-256 checksum. `read_audio_chunk(request_id,offset,length)` returns an `audio_chunk` with Base64 audio data, a byte offset and `next_offset`. Length is bounded to 16 KiB. The audio remains owned by the accepted request; bytes are read from the existing response, with no second asset store. A session can access only its own request's audio. Assets remain available while the request is retained by the game session.
 

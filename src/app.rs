@@ -1227,6 +1227,7 @@ impl ApplicationLifecycle {
             core_instance_id: id,
             chat: api,
             timeline: Arc::clone(&timeline),
+            timeline_assets: timeline_assets.clone(),
             characters,
             knowledge: Arc::clone(&knowledge),
             graph_extractor,

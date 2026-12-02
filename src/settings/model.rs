@@ -75,6 +75,21 @@ impl Default for CameraCaptureSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GameCameraSettings {
+    pub enabled: bool,
+    pub continuous: bool,
+    pub on_demand: bool,
+    pub frames_to_send: u8,
+}
+
+impl Default for GameCameraSettings {
+    fn default() -> Self {
+        Self { enabled: false, continuous: false, on_demand: true, frames_to_send: 4 }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CaptureSettings {
@@ -87,6 +102,8 @@ pub struct CaptureSettings {
     pub screen_size: CaptureSize,
     #[serde(default)]
     pub camera: CameraCaptureSettings,
+    #[serde(default)]
+    pub game_camera: GameCameraSettings,
 }
 impl CaptureSettings {
     pub fn validate(&self) -> Result<(), SettingsError> {
@@ -96,6 +113,9 @@ impl CaptureSettings {
             || self.camera.device_id.as_ref().is_some_and(|id| id.trim().is_empty() || id.len() > 4096 || id.chars().any(char::is_control))
         {
             return Err(SettingsError::Validation("invalid capture interval, JPEG quality, dimensions or camera device".into()));
+        }
+        if !(1..=4).contains(&self.game_camera.frames_to_send) {
+            return Err(SettingsError::Validation("invalid in-game camera transfer frame limit".into()));
         }
         Ok(())
     }
@@ -584,6 +604,7 @@ impl AppSettings {
                 jpeg_quality: 80,
                 screen_size: CaptureSize::default(),
                 camera: CameraCaptureSettings::default(),
+                game_camera: GameCameraSettings::default(),
             },
             interface: InterfaceSettings {
                 language: Language::Russian,
@@ -711,13 +732,19 @@ mod structured_display_tests {
         let initial=AppSettings::initial_profile();
         let mut serialized=serde_json::to_value(&initial).unwrap();
         let capture=serialized["capture"].as_object_mut().unwrap();
-        capture.remove("screen_size"); capture.remove("camera");
+        capture.remove("screen_size"); capture.remove("camera"); capture.remove("game_camera");
         let mut restored:AppSettings=serde_json::from_value(serialized).unwrap();
         assert_eq!(restored.capture,initial.capture);
         restored.capture.camera.device_id=Some("@device_pnp_second".into());
         restored.capture.camera.interval_ms=5500;
         restored.capture.camera.size=CaptureSize{width:320,height:240};
+        restored.capture.game_camera.enabled=true;
+        restored.capture.game_camera.continuous=true;
+        restored.capture.game_camera.frames_to_send=2;
         restored.capture.validate().unwrap();
+        for invalid in [0,5] {
+            let mut value=restored.capture.clone();value.game_camera.frames_to_send=invalid;assert!(value.validate().is_err());
+        }
         assert_eq!(serde_json::from_value::<AppSettings>(serde_json::to_value(&restored).unwrap()).unwrap(),restored);
         for invalid in [0,1,4097] {
             let mut value=restored.capture.clone();value.camera.size.width=invalid;assert!(value.validate().is_err());

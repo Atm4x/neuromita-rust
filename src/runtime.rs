@@ -20,6 +20,7 @@ pub(crate) struct ApiBindings {
     pub(crate) core_instance_id: Uuid,
     pub(crate) chat: Arc<ChatApiState>,
     pub(crate) timeline: Arc<Mutex<crate::timeline::SessionTimeline>>,
+    pub(crate) timeline_assets: Option<Arc<crate::timeline::storage::assets::TimelineAssetStore>>,
     pub(crate) characters: CharacterRegistry,
     pub(crate) knowledge: Arc<crate::knowledge::runtime::KnowledgeRuntime>,
     pub(crate) graph_extractor: Option<Arc<dyn crate::knowledge::graph::GraphExtractor>>,
