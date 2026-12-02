@@ -1099,7 +1099,7 @@ mod api_acceptance {
         rt.frame(0.016);
         let viewport = rt.presented("settings-tab-viewport").unwrap().0;
         let first = rt.presented("settings-tab-general").unwrap().0;
-        let last = rt.presented("settings-tab-data").unwrap().0;
+        let last = rt.presented("settings-tab-mcp").unwrap().0;
         assert!((first[0] + last[0] + last[2] - 2.0 * viewport[0] - viewport[2]).abs() < 2.0);
 
         rt.set_viewport((920.0, 680.0), 1.0);
@@ -1112,6 +1112,9 @@ mod api_acceptance {
         rt.frame(0.016);
         rt.frame(0.016);
         assert!(rt.state.settings_ui.tab_scroll.get().offset[0] > 0.0);
+        let mut values=neuromita::settings::AppSettings::initial_profile();
+        values.interface.visibility.set_visible(neuromita::settings::SettingsArea::Datasets,false);
+        assert!(super::super::settings_state::Tab::Mcp.visible(Some(&values)));
     }
 
     fn open(profile: &Profile) -> (Runtime<State>, mpsc::Receiver<Update>) {
@@ -2300,6 +2303,14 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         assert!(rt.state.standard_ui.dataset.as_ref().is_some_and(|v|v.as_ref().is_ok_and(|d|d.config.is_some())),"dataset save: {:?}",rt.state.standard_ui.dataset.as_ref().and_then(|v|v.as_ref().err()));
         assert!(!neuromita::finetune::FineTuneSettings::load(&profile.0.join("finetune.json")).unwrap().enabled);
         screenshots.capture_at(&mut rt,"data-config",Some("dataset-config-save"));
+        assert!(rt.find("mcp-enable").is_none());
+        rt.update_if(|s,tx|{tx.scroll_to_x("settings-tab-viewport",s.settings_ui.tab_scroll.get().max[0]);true});
+        rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        tap(&mut rt,"settings-tab-mcp");
+        rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        assert_eq!(rt.state.settings_ui.tab,super::super::settings_state::Tab::Mcp);
+        assert!(rt.find("dataset-config-save").is_none());
+        assert!(rt.find("mcp-enable").is_some());
         let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();let address=listener.local_addr().unwrap();drop(listener);
         rt.update_if(|s,_|{s.standard_ui.mcp.endpoint.replace_text(format!("http://{address}/mcp"));s.standard_ui.mcp.enabled=true;s.standard_ui.mcp.write=false;s.standard_ui.mcp.content=false;true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         click(&mut rt,"mcp-apply");
@@ -2324,10 +2335,24 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         click(&mut rt,"mcp-enable");click(&mut rt,"mcp-apply");
         wait_for(&mut rt,&rx,|s|s.standard_ui.mcp_status.as_ref().is_some_and(|v|!v.active));
         assert!(std::net::TcpStream::connect_timeout(&address,Duration::from_secs(1)).is_err());
+        wait_for(&mut rt,&rx,|s|s.standard_editable()&&!s.settings.as_ref().unwrap().values.mcp.enabled);
+        rt.update_if(|s,_|{s.select_settings_tab(super::super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Games));true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        assert!(!rt.state.settings.as_ref().unwrap().values.game_link.ignore_requests);
+        click(&mut rt,"game-ignore-requests");
+        wait_for(&mut rt,&rx,|s|s.standard_editable()&&s.settings.as_ref().unwrap().values.game_link.ignore_requests);
         drop(rt);drop(rx);
         let (mut rt,rx)=open(&profile);rt.update_if(|s,_|{s.select_settings_tab(super::super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Datasets));true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         wait_for(&mut rt,&rx,|s|s.standard_ui.dataset.as_ref().is_some_and(|v|v.as_ref().is_ok_and(|d|d.active.is_some())));
         screenshots.capture_at(&mut rt,"data-active",Some("dataset-clear"));
+        assert!(rt.state.settings.as_ref().unwrap().values.game_link.ignore_requests);
+        tap(&mut rt,"nav-sandbox");
+        wait_for(&mut rt,&rx,|s|s.sandbox_live()&&s.standard_editable());
+        tap(&mut rt,"sandbox-inspector-toggle");
+        let connections=rt.state.game_sessions;
+        click(&mut rt,"sandbox-game-requests-toggle");
+        wait_for(&mut rt,&rx,|s|s.standard_editable()&&!s.settings.as_ref().unwrap().values.game_link.ignore_requests);
+        assert_eq!(rt.state.game_sessions,connections);
+        screenshots.capture_at(&mut rt,"sandbox-game-requests",Some("sandbox-game-requests-toggle"));
     }
 
     #[test]

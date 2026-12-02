@@ -274,6 +274,10 @@ impl ChatApiState {
             .settings
             .snapshot_all()
             .map_err(|_| SubmitError::Stopped)?;
+        let from_game = matches!(request.source(), super::RequestSource::Game(_));
+        if from_game && settings.values.game_link.ignore_requests {
+            return Err(SubmitError::GameRequestsDisabled);
+        }
         let preset_id = settings
             .values
             .selected_preset(request.character_id(), request.intent());
@@ -313,6 +317,11 @@ impl ChatApiState {
         let accepting = self.accepting.lock().expect("admission mutex poisoned");
         if !*accepting {
             return Err(SubmitError::Stopped);
+        }
+        if from_game
+            && self.settings.snapshot_all().map_err(|_| SubmitError::Stopped)?.values.game_link.ignore_requests
+        {
+            return Err(SubmitError::GameRequestsDisabled);
         }
         let id = RequestId::new();
         let configuration = RegenerateConfigurationReference {

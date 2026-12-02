@@ -121,6 +121,34 @@ fn unchanged(fixture: &Fixture, child: BranchId) {
 }
 
 #[tokio::test]
+async fn game_request_policy_blocks_only_new_game_generation() {
+    use crate::request::{InitiateRequest, ReactRequest, ReplyRequest, RequestSource};
+    use crate::settings::GameLinkSettings;
+
+    let mut f = fixture(TimelineConfig::Transient, 8, true).await;
+    let character = f.source.character;
+    let event = f.source.original_input;
+    let game = RequestSource::Game(uuid::Uuid::new_v4());
+    assert!(!f.settings_owner.snapshot_all().unwrap().values.game_link.ignore_requests);
+    let before = f.api.send(ReplyRequest::new(character, event, game)).unwrap();
+    assert_eq!(f.queue.try_recv().unwrap(), before.id());
+    f.settings_owner.edit::<GameLinkSettings>(|v| v.ignore_requests = true).unwrap();
+    assert!(matches!(f.api.send(ReplyRequest::new(character, event, game)), Err(SubmitError::GameRequestsDisabled)));
+    assert!(matches!(f.api.send(ReactRequest::new(character, event, "", game)), Err(SubmitError::GameRequestsDisabled)));
+    assert!(matches!(f.api.send(InitiateRequest::new(character, "", game)), Err(SubmitError::GameRequestsDisabled)));
+    assert!(f.queue.try_recv().is_err());
+    assert_eq!(f.timeline.lock().unwrap().anchor(), f.fence.at);
+    let manual = f.api.send(ReplyRequest::new(character, event, RequestSource::Presenter)).unwrap();
+    assert_eq!(f.queue.try_recv().unwrap(), manual.id());
+    assert_eq!(before.cancel(), crate::request::CancelResult::Cancelled);
+    assert_eq!(manual.cancel(), crate::request::CancelResult::Cancelled);
+    f.settings_owner.edit::<GameLinkSettings>(|v| v.ignore_requests = false).unwrap();
+    let resumed = f.api.send(ReplyRequest::new(character, event, game)).unwrap();
+    assert_eq!(f.queue.try_recv().unwrap(), resumed.id());
+    assert_eq!(resumed.cancel(), crate::request::CancelResult::Cancelled);
+}
+
+#[tokio::test]
 async fn periodic_capture_admission_rejects_busy_and_stale_settings_before_publication() {
     use crate::request::{ReplyRequest, RequestSource};
     use crate::settings::CaptureSettings;

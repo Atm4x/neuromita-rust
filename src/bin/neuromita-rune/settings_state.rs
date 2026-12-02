@@ -17,6 +17,7 @@ pub enum Tab {
     #[default]
     General,
     Section(SettingsArea),
+    Mcp,
 }
 impl Tab {
     pub fn all() -> impl Iterator<Item = Self> {
@@ -37,10 +38,12 @@ impl Tab {
             .into_iter()
             .map(Self::Section),
         )
+        .chain(std::iter::once(Self::Mcp))
     }
     pub fn key(self) -> &'static str {
         match self {
             Self::General => "general",
+            Self::Mcp => "mcp",
             Self::Section(area) => match area {
                 SettingsArea::Language => "language",
                 SettingsArea::Api => "runtime",
@@ -59,6 +62,7 @@ impl Tab {
     pub fn title(self) -> LocalizedText {
         match self {
             Self::General => tr::settings_tab_general(),
+            Self::Mcp => tr::settings_tab_mcp(),
             Self::Section(area) => match area {
                 SettingsArea::Language => tr::settings_tab_language(),
                 SettingsArea::Api => tr::settings_tab_api(),
@@ -76,7 +80,7 @@ impl Tab {
     }
     pub fn visible(self, values: Option<&AppSettings>) -> bool {
         match self {
-            Self::General => true,
+            Self::General | Self::Mcp => true,
             Self::Section(area) => values.is_none_or(|v| v.interface.visibility.is_visible(area)),
         }
     }

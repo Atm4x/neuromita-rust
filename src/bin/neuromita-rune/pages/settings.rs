@@ -20,6 +20,7 @@ fn toggle(s: &State, key: &str, title: String, on: bool, edit: Edit, enabled: bo
 fn tab_icon(tab: Tab) -> char {
     match tab {
         Tab::General => '\u{f013}',
+        Tab::Mcp => '\u{f1e6}',
         Tab::Section(area) => match area {
             SettingsArea::Language => '\u{f0ac}',
             SettingsArea::Api => '\u{f1e6}',
@@ -845,6 +846,7 @@ fn voice(s: &State, v: &AppSettings, layer: &mut Vec<El>) -> El {
 }
 fn section_header(s: &State, active: Tab) -> El {
     let (title, description) = match active {
+        Tab::Mcp => (active.title(), tr::standard_mcp_desc()),
         Tab::General => (
             tr::ref_settings_general_title(),
             tr::ref_settings_general_pyqt_description(),
@@ -900,6 +902,7 @@ pub fn view(s: &State) -> El {
         (Tab::Section(SettingsArea::AiEngine), _) => super::engine::view(s),
         (_, None) => sk::hint(s.t(tr::settings_waiting())),
         (Tab::General, Some(v)) => general(s, v),
+        (Tab::Mcp, Some(_)) => super::standard::mcp(s),
         (Tab::Section(SettingsArea::Voice), Some(v)) => voice(s, v, &mut layer),
         (Tab::Section(SettingsArea::Asr), Some(v)) => super::asr::view(s, v, &mut layer),
         (Tab::Section(SettingsArea::Api), Some(_)) => super::api::view(s, &mut layer),

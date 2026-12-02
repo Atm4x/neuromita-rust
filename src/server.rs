@@ -419,6 +419,7 @@ fn submit_code(error: &SubmitError) -> ErrorCode {
             ErrorCode::CoreUnavailable
         }
         SubmitError::QueueFull | SubmitError::CharacterBusy => ErrorCode::QueueFull,
+        SubmitError::GameRequestsDisabled => ErrorCode::OwnershipDenied,
         SubmitError::Uninitialized
         | SubmitError::Stopped
         | SubmitError::QueueClosed

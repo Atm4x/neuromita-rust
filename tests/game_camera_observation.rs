@@ -144,6 +144,18 @@ async fn game_camera_transfers_private_verified_observations_and_reacts_only_exp
     assert_eq!(a.command(json!({"command":"commit_camera_observation","upload_id":retry})).await["replayed"],true);
     assert_eq!(app.at().through,1);
     assert_eq!(b.command(json!({"command":"react","character":"Kind","event_id":event})).await["code"],"request_rejected");
+    SettingsApi::edit::<neuromita::settings::GameLinkSettings>(|v| v.ignore_requests = true).unwrap();
+    let blocked_settings = a.command(json!({"command":"get_game_settings"})).await;
+    assert_eq!(blocked_settings["requests"]["ignore_requests"], true);
+    for request in [json!({"command":"react","character":"Crazy","event_id":event}), json!({"command":"initiate","character":"Crazy"}), json!({"command":"reply","character":"Crazy","message_id":event})] {
+        let rejected = a.command(request).await;
+        assert_eq!(rejected["code"], "request_rejected", "{rejected}");
+        assert_eq!(rejected["error"], "generation requests from the game are disabled");
+    }
+    assert_eq!(a.command(json!({"command":"ping"})).await["type"], "pong");
+    assert_eq!(app.at().through, 1);
+    assert!(timeout(Duration::from_millis(50), calls.recv()).await.is_err());
+    SettingsApi::edit::<neuromita::settings::GameLinkSettings>(|v| v.ignore_requests = false).unwrap();
     let accepted = a.command(json!({"command":"react","character":"Crazy","event_id":event})).await;
     assert_eq!(accepted["type"],"request_accepted","{accepted}");
     let input = timeout(Duration::from_secs(5),calls.recv()).await.unwrap().unwrap();
@@ -180,6 +192,14 @@ async fn game_camera_transfers_private_verified_observations_and_reacts_only_exp
     assert_eq!(resumed.command(json!({"command":"commit_camera_observation","upload_id":upload})).await["code"],"camera_rejected");
     assert_eq!(resumed.command(commit).await["replayed"],true);
     assert_eq!(app.at().through,reset_head);
+    SettingsApi::edit::<neuromita::settings::GameLinkSettings>(|v| v.ignore_requests = true).unwrap();
+    let player_event = Uuid::new_v4();
+    let published = resumed.command(json!({"command":"publish_message","event_id":player_event,"occurred_at_unix_ms":200,"character":"Crazy","content":"hello while blocked"})).await;
+    assert_eq!(published["type"], "published", "{published}");
+    assert_eq!(app.at().through, reset_head + 1);
+    let rejected = resumed.command(json!({"command":"reply","character":"Crazy","message_id":player_event})).await;
+    assert_eq!(rejected["error"], "generation requests from the game are disabled");
+    assert!(timeout(Duration::from_millis(50), calls.recv()).await.is_err());
     drop(resumed); drop(b);
     app.shutdown().await.unwrap();
 }

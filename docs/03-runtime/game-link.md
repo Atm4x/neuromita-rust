@@ -23,6 +23,8 @@ The client applies structured result segments locally and filters repeated snaps
 - `publish_events` takes an ordered array with `event_id`, `kind`, `occurred_at_unix_ms`, `actor?`, `observers` and `payload`. Allowed kinds: `unity_event`, `game_started`, `game_action`, `game_ended`, `character_joined`, `character_left`, `player_inactive`, `proactive_opportunity`. The batch enters Timeline atomically through `SemanticBatch`.
 - `reply(character,message_id)`, `react(character,event_id,instruction?)` and `initiate(character,instruction?)` start generation through ChatApi. They use `RequestSource::Game(session_id)` and choose `VoiceSettings.in_game`. `cancel(request_id)` is restricted to the current game session.
 
+The persistent `game_link.ignore_requests` setting (default false) rejects new Game-origin generation at ChatApi admission with `request_rejected`. It covers Reply, React and Initiate, not message/event publication, camera ingress, context, cancellation, connection or already admitted requests. Admission samples the current setting before acquiring the preset and again before Timeline admission; changing it is not cancellation or an atomic transaction spanning settings and Timeline. A replay of an already accepted command ID still returns its receipt. Idle-only filtering requires an explicit request classification contract from Unity and is not inferred from free-form instructions.
+
 The producer supplies canonical event identities and observers. Core validates event semantics at Timeline ingress; the Unity-to-actor observer authorization policy remains a separate integration boundary.
 
 ## In-game camera observations (FrameRecorder receiver)
@@ -45,7 +47,7 @@ GameLink copies the most recent immutable snapshot at **request admission**. It 
 
 ## Voice, playback and ASR feedback
 
-`get_game_settings` returns a scoped projection (`game_settings`) with revision, game voice enablement, volume, profile and `game_camera` receiver policy. Every SettingsOwner change pushes `game_settings_updated` to connected game sessions.
+`get_game_settings` returns a scoped projection (`game_settings`) with revision, game voice enablement, volume, profile, `game_camera` receiver policy and `requests.ignore_requests`. Every SettingsOwner change pushes `game_settings_updated` to connected game sessions.
 
 For a successful TTS response, `request_completed.audio_asset` contains the generating `request_id`, `format: wave`, `size_bytes` and a SHA-256 checksum. `read_audio_chunk(request_id,offset,length)` returns an `audio_chunk` with Base64 audio data, a byte offset and `next_offset`. Length is bounded to 16 KiB. The audio remains owned by the accepted request; bytes are read from the existing response, with no second asset store. A session can access only its own request's audio. Assets remain available while the request is retained by the game session.
 

@@ -2556,7 +2556,9 @@ pub fn engine_stale() -> LocalizedText {
 }
 
 pub fn standard_updates_desc() -> LocalizedText { i18n("rune.settings.updates-desc", "Проверка нативных релизов и скачивание обновлений.") }
-pub fn standard_data_desc() -> LocalizedText { i18n("rune.settings.data-desc", "Сбор данных для дообучения и локальный MCP-сервер.") }
+pub fn standard_data_desc() -> LocalizedText { i18n("rune.settings.data-desc", "Сбор данных для дообучения.") }
+pub fn settings_tab_mcp() -> LocalizedText { i18n("rune.settings.tab-mcp", "MCP") }
+pub fn standard_mcp_desc() -> LocalizedText { i18n("rune.settings.mcp-desc", "Model Context Protocol") }
 
 pub fn hub_recipe_package_only() -> LocalizedText {
     i18n("rune.hub.recipe-package-only", "Только пакет")

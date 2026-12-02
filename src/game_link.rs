@@ -601,7 +601,7 @@ fn game_settings_frame(
     kind: &str,
 ) -> Value {
     let voice = &snapshot.values.voice;
-    json!({"type":kind,"command_id":command_id,"revision":snapshot.revision,"voice":{"enabled":voice.in_game,"volume":voice.volume,"profile":voice.voice},"game_camera":snapshot.values.capture.game_camera})
+    json!({"type":kind,"command_id":command_id,"revision":snapshot.revision,"voice":{"enabled":voice.in_game,"volume":voice.volume,"profile":voice.voice},"game_camera":snapshot.values.capture.game_camera,"requests":snapshot.values.game_link})
 }
 
 fn error(command_id: Option<Uuid>, code: &str, reason: impl std::fmt::Display) -> Value {

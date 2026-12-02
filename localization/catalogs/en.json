@@ -46,7 +46,7 @@
   "rune.hub.recipe-recommended": {"source":"Рекомендуется","translation":"Recommended"},
   "rune.hub.recipe-required": {"source":"Обязательно","translation":"Required"},
   "rune.settings.updates-desc": {"source":"Проверка нативных релизов и скачивание обновлений.","translation":"Check native releases and download updates."},
-  "rune.settings.data-desc": {"source":"Сбор данных для дообучения и локальный MCP-сервер.","translation":"Fine-tuning data collection and local MCP server."},
+  "rune.settings.data-desc": {"source":"Сбор данных для дообучения.","translation":"Fine-tuning data collection."},
   "settings.game.launch-chess": {"source":"Запустить шахматы","translation":"Launch chess"},
   "settings.mcp.enable": {"source":"Включить MCP","translation":"Enable MCP"},
   "settings.mcp.write": {"source":"Разрешить изменение данных","translation":"Allow data changes"},
