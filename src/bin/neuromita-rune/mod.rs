@@ -60,7 +60,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         Page::AiHub => pages::hub::view(s),
         other => pages::placeholder(s, other),
     };
-    shell(s, page)
+    rune_kit::root(shell(s, page), std::iter::empty())
 }
 
 fn shell(s: &State, page: El) -> El {
@@ -77,8 +77,18 @@ fn shell(s: &State, page: El) -> El {
                 .min_w(0.0)
                 .h_full()
                 .clip_rounded(0.0)
-                .child(page),
+                .dissolve()
+                .child(navigation_content(format!("active-page-{}", s.page.key()), page)
+                    .h_full().fill(c(BACKGROUND))),
         )
+}
+
+fn navigation_content(key: String, content: El) -> El {
+    let fade = rune::Curve::tween(0.22, rune::Easing::EASE_IN_OUT);
+    el().key(key).w_full().min_w(0.0).min_h(0.0)
+        .transition(rune::Transition::opacity())
+        .transition_motion(fade, fade)
+        .child(content)
 }
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let options = options::Options::parse(std::env::args().skip(1).collect())?;
@@ -127,7 +137,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         ];
     }
     let fonts=spec.fonts;
-    let mut app = App::new(spec).wheel_line(36.0).wheel_glide(false);
+    let mut app = App::new(spec).wheel_line(36.0);
     let handle = app.handle();
     let windows=game_windows::Windows::register(&mut app,handle.clone(),fonts);
     let args = options.rune_args.clone();

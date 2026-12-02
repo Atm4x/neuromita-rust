@@ -998,6 +998,50 @@ mod api_acceptance {
     }
 
     #[test]
+    fn navigation_dissolves_while_the_settings_header_stays_opaque() {
+        let mut rt = Runtime::new(State::fixture(), super::super::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.016);
+        rt.settle_all();
+        rt.frame(0.016);
+        let (x, y) = rt.find("nav-settings").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.016);
+        rt.frame(0.080);
+        let incoming = rt.presented("active-page-settings").unwrap().1;
+        let outgoing = rt.presented("active-page-home").unwrap().1;
+        assert!(incoming > 0.0 && incoming < 1.0);
+        assert!((incoming + outgoing - 1.0).abs() < 0.01);
+        for _ in 0..15 {
+            rt.frame(0.016);
+        }
+        let (x, y) = rt.find("settings-tab-language").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.016);
+        rt.frame(0.080);
+        let incoming = rt.presented("settings-section-language").unwrap().1;
+        let outgoing = rt.presented("settings-section-general").unwrap().1;
+        assert!(incoming > 0.0 && incoming < 1.0);
+        assert!((incoming + outgoing - 1.0).abs() < 0.01);
+        assert_eq!(rt.presented("settings-section-heading").unwrap().1, 1.0);
+        for _ in 0..15 {
+            rt.frame(0.016);
+        }
+
+        let (x, y) = rt.find("nav-sandbox").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.016);
+        rt.frame(0.080);
+        let incoming = rt.presented("active-page-sandbox").unwrap().1;
+        let outgoing = rt.presented("active-page-settings").unwrap().1;
+        assert!(incoming > 0.0 && incoming < 1.0);
+        assert!((incoming + outgoing - 1.0).abs() < 0.01);
+        assert_eq!(rt.presented("nav-home").unwrap().1, 1.0);
+    }
+
+    #[test]
     fn settings_tabs_center_when_they_fit_and_scroll_with_a_mouse_wheel() {
         let mut state = State::fixture();
         state.navigate(Page::Settings);

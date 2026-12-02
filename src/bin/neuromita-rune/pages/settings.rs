@@ -59,7 +59,7 @@ fn tabs(s: &State, active: Tab, values: Option<&AppSettings>) -> El {
                 .items_center()
                 .gap(6.0)
                 .hover_fill(c(SETTINGS_BUTTON_HOVER))
-                .child(el().w(20.0).center().child(sk::glyph(
+                .child(el().w(20.0).center().child(sk::static_glyph(
                     tab_icon(tab),
                     14.0,
                     if selected { TEXT } else { MUTED },
@@ -75,10 +75,7 @@ fn tabs(s: &State, active: Tab, values: Option<&AppSettings>) -> El {
                         .h(2.0)
                         .fill(c(if selected { ACCENT } else { TRANSPARENT })),
                 )
-                .on_press_tx(move |s: &mut State, tx| {
-                    s.select_settings_tab(tab);
-                    tx.instant();
-                });
+                .on_press(move |s: &mut State| s.select_settings_tab(tab));
             if selected {
                 item.current(Current::Page)
             } else {
@@ -889,7 +886,6 @@ fn section_header(s: &State, active: Tab) -> El {
     };
     sk::heading(s.t(title), s.t(description), tab_icon(active), true)
         .key("settings-section-heading")
-        .instant_changes()
 }
 pub fn view(s: &State) -> El {
     let values = s.settings.as_ref().map(|s| &s.values);
@@ -987,9 +983,9 @@ pub fn view(s: &State) -> El {
     if s.settings_ui.pending.is_some() || s.pending_language.is_some() {
         workspace = workspace.child(sk::hint(s.t(tr::ref_settings_saving())));
     }
-    workspace = if matches!(active, Tab::Section(SettingsArea::Api | SettingsArea::Characters)) {
-        workspace.child(content)
-    } else { workspace.child(
+    let section = if matches!(active, Tab::Section(SettingsArea::Api | SettingsArea::Characters)) {
+        content
+    } else {
         col()
             .key(format!("settings-scroll-{}", active.key()))
             .grow(1.0)
@@ -1003,8 +999,12 @@ pub fn view(s: &State) -> El {
                     tx.live_only();
                 }
             })
-            .child(content),
-    ) };
+            .child(content)
+    };
+    workspace = workspace.child(
+        col().key("settings-section-content").w_full().grow(1.0).min_h(0.0).dissolve()
+            .child(super::super::navigation_content(format!("settings-section-{}", active.key()), section).grow(1.0)),
+    );
     let page = col()
         .key("page-settings")
         .w_full()

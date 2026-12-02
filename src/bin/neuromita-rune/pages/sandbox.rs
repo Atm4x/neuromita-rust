@@ -22,8 +22,7 @@ pub(super) fn icon_button(key: &str, title: String, icon: char, size: f32, enabl
     el().key(key).role("button").label(&title).help(title).focusable(enabled).disabled(!enabled)
         .size(size,size).center().radius(10.0).fill(c(if selected {ACCENT_SOFT}else{TRANSPARENT}))
         .hover_fill(c(SETTINGS_BUTTON_HOVER)).focus_ring(2.0,1.0,c(ACCENT))
-        .instant_changes().transition(rune::Transition::none())
-        .child(sk::glyph(icon, if size >= 40.0 {18.0}else{14.0}, if enabled {ICON}else{SUBTLE}))
+        .child(sk::static_glyph(icon, if size >= 40.0 {18.0}else{14.0}, if enabled {ICON}else{SUBTLE}))
 }
 
 pub(super) fn letter_avatar(name: &str, size: f32, background: &str, ink: &str) -> El {
@@ -77,7 +76,6 @@ fn composer(s: &State) -> El {
             if ev.key==rune::Key::Enter && !ev.mods.shift && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt {
                 if !tx.key_repeat() {
                     request_progress::submit(s);
-                    tx.instant();
                 }
                 true
             }else{false}

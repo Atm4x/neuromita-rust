@@ -8,6 +8,12 @@ pub fn glyph(code: char, size: f32, color: &str) -> El {
         .color(c(color))
         .a11y_hidden()
 }
+pub fn static_glyph(code: char, size: f32, color: &str) -> El {
+    glyph(code, size, color)
+        .key(format!("glyph-{code}-{color}"))
+        .instant_changes()
+        .transition(rune::Transition::none())
+}
 pub fn ink(value: impl Into<String>) -> El {
     label(value, 12.0, 400.0, TEXT)
 }
@@ -35,7 +41,7 @@ pub fn heading(title: String, description: String, icon: char, large: bool) -> E
                 .radius(12.0)
                 .fill(c(SETTINGS_HEADING_BG))
                 .center()
-                .child(glyph(icon, glyph_size, ACCENT)),
+                .child(static_glyph(icon, glyph_size, ACCENT)),
         )
         .child(
             col()
