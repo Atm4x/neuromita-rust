@@ -21,6 +21,7 @@ use super::{
     },
     native_package_install::NativePackageInstallResult,
     native_registry::{NativeFileRef, check_path, parse_sha256, safe_relative, verify_file},
+    native_vendor_release::{WORKER_RELEASE_TAG, asset_url},
     native_worker_runtime::TensorRtRuntime,
 };
 
@@ -217,7 +218,7 @@ impl WorkerWeightsPlan {
             if let Some(url) = &item.url {
                 let url = Url::parse(url)
                     .map_err(|_| NativeHttpsError::Invalid("invalid model artifact URL"))?;
-                if !allowed_url(&url, false) {
+                if !allowed_url(&url, None) {
                     return Err(NativeHttpsError::Invalid("invalid model artifact URL"));
                 }
             }
@@ -293,7 +294,9 @@ impl WorkerWeightsPlan {
         }
         let stage = DownloadStage::new(root, "weights")?;
         let redirect = Policy::custom(|attempt| {
-            if attempt.previous().len() < 5 && allowed_url(attempt.url(), true) {
+            if attempt.previous().len() < 5
+                && allowed_url(attempt.url(), attempt.previous().first())
+            {
                 attempt.follow()
             } else {
                 attempt.error("unexpected model artifact redirect")
@@ -396,7 +399,19 @@ pub(super) async fn copy_local(
     Ok(())
 }
 
-fn allowed_url(url: &Url, redirect: bool) -> bool {
+fn is_worker_model_release_asset(url: &Url) -> bool {
+    url.as_str()
+        .strip_prefix(&asset_url(WORKER_RELEASE_TAG, ""))
+        .is_some_and(|name| {
+            name.contains("-model-")
+                && (name.ends_with(".safetensors") || name.ends_with(".json"))
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+        })
+}
+
+fn allowed_url(url: &Url, redirect_from: Option<&Url>) -> bool {
     url.scheme() == "https"
         && url.port().is_none()
         && url.username().is_empty()
@@ -407,6 +422,10 @@ fn allowed_url(url: &Url, redirect: bool) -> bool {
             Some("cdn.chatwm.opensmodel.sberdevices.ru") => {
                 url.path().starts_with("/GigaAM/") && url.query().is_none()
             }
+            Some("github.com") => is_worker_model_release_asset(url),
+            Some("release-assets.githubusercontent.com" | "objects.githubusercontent.com") => {
+                redirect_from.is_some_and(is_worker_model_release_asset)
+            }
             Some(
                 "cas-bridge.xethub.hf.co"
                 | "cdn-lfs.huggingface.co"
@@ -414,7 +433,28 @@ fn allowed_url(url: &Url, redirect: bool) -> bool {
                 | "cdn-lfs-us-1.hf.co"
                 | "cdn-lfs-eu-1.hf.co"
                 | "us.aws.cdn.hf.co",
-            ) => redirect,
+            ) => redirect_from.is_some(),
             _ => false,
         }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_model_assets_can_redirect_only_from_the_pinned_release() {
+        let asset = Url::parse("https://github.com/Atm4x/Vendor-for-burn/releases/download/native-workers-v1.0.0/fish-speech-1.5-model-0123456789abcdef-semantic-weights.safetensors").unwrap();
+        let cdn = Url::parse("https://release-assets.githubusercontent.com/asset?signature=test")
+            .unwrap();
+        let other = Url::parse("https://huggingface.co/example/model").unwrap();
+        assert!(allowed_url(&asset, None));
+        assert!(allowed_url(&cdn, Some(&asset)));
+        assert!(!allowed_url(&cdn, None));
+        assert!(!allowed_url(&cdn, Some(&other)));
+        assert!(!allowed_url(
+            &asset.join("subdir/example.json").unwrap(),
+            None
+        ));
+    }
 }

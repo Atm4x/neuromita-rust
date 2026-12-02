@@ -26,8 +26,8 @@ use super::{
     },
     native_registry::{NativeFileRef, check_path, parse_sha256, safe_relative, verify_file},
     native_vendor_release::{
-        archive_member, asset_url, bounded_archive_member, get_document, redirects, supported,
-        version_key,
+        WORKER_RELEASE_TAG as TAG, archive_member, asset_url, bounded_archive_member, get_document,
+        redirects, supported, version_key,
     },
     native_worker_runtime,
     native_worker_weights::{
@@ -36,7 +36,6 @@ use super::{
     system_hardware::{PciAddress, SystemHardware},
 };
 
-const TAG: &str = "native-workers-v1.0.0";
 const MAX_PACKAGE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_METADATA_BYTES: u64 = 512 * 1024;
 const INSTALLED_ARCHIVE: &str = "worker-package.zip";

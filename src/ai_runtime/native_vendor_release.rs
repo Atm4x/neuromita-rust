@@ -27,6 +27,7 @@ use super::{
 const REPOSITORY: &str = "/Atm4x/Vendor-for-burn/releases/";
 const GITHUB: &str = "https://github.com";
 pub(super) const PUBLISHER: &str = "Atm4x/Vendor-for-burn";
+pub(super) const WORKER_RELEASE_TAG: &str = "native-workers-v1.0.0";
 const MODEL: &str = "beat_this_small1";
 const PREFIX: &str = "beat-this-small1-v";
 const SUFFIX: &str = "-windows-x64-flex.install-plan.json";
