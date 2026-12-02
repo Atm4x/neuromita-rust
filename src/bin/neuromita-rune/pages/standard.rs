@@ -99,13 +99,17 @@ fn asset_inventory(s:&State)->El {
 }
 pub fn images(s:&State,v:&AppSettings,layer:&mut Vec<El>)->El{
     let cap=s.sandbox_ui.capture.as_ref();let available=cap.is_some_and(|v|v.available);let ready=s.sandbox_live()&&available&&s.sandbox_ui.media_idle()&&s.sandbox_ui.file.is_none();
+    let mut next = v.capture.clone();
+    next.auto_attach_screen = !next.auto_attach_screen;
     let screen=col().gap(8.0)
         .child(sk::status_pill("images-capture-status",local(s,if available{"Источник захвата доступен"}else{"Источник захвата недоступен"},if available{"Capture source available"}else{"Capture source unavailable"}),if available{SUCCESS}else{MUTED}))
+        .child(toggle(s,"images-auto-attach",local(s,"Прикладывать скриншот к каждому сообщению","Attach a screenshot to every message"),v.capture.auto_attach_screen,available||v.capture.auto_attach_screen,Section::Capture(next)))
+        .child(note(s,"При отправке текста в Песочнице свежий кадр передаётся выбранной модели. Требуется модель с поддержкой изображений. При ошибке захвата сообщение не отправляется.","On explicit text send in Sandbox, a fresh screenshot is sent to the selected model. An image-capable model is required. Capture failure prevents submission."))
         .child(number(s,Number::Interval,local(s,"Интервал захвата (сек)","Capture interval (sec)"),true))
         .child(number(s,Number::Quality,local(s,"Качество JPEG (%)","JPEG quality (%)"),true))
         .child(number(s,Number::ScreenWidth,local(s,"Макс. ширина кадра","Max frame width"),true))
         .child(number(s,Number::ScreenHeight,local(s,"Макс. высота кадра","Max frame height"),true))
-        .child(note(s,"Захват выполняется только по явной команде. Фоновая отправка кадров не подключена.","Capture requires an explicit command. Background frame submission is not connected."))
+        .child(note(s,"Фоновая запись и периодические запросы пока не подключены.","Background recording and periodic requests are not connected."))
         .child(button(s,"images-open-sandbox",local(s,"Открыть песочницу","Open sandbox"),true,|s|s.navigate(Page::Sandbox)));
     let camera=col().gap(8.0)
         .child(sk::field_row(local(s,"Камера","Camera"),camera_selector(s,v,ready,layer)))

@@ -1002,6 +1002,8 @@ fn apply_with_catalog(
             }
             pager_status(window, &state);
         }
+        #[cfg(feature = "rune-ui")]
+        Update::ScreenSendCancelled(..) => {},
         Update::Sent(origin, text) => {
             if matches_origin(window, origin, revision) {
                 window.set_chat_sending(false);

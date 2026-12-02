@@ -190,6 +190,7 @@ pub enum UiUpdate {
     Draft(SpeechDraftSnapshot),
     DraftEdited(ChatOrigin, u64, Result<SpeechDraftSnapshot, String>),
     Sent(ChatOrigin, String),
+    ScreenSendCancelled(ChatOrigin, uuid::Uuid),
     FileAttached(ChatOrigin, String, String),
     ConversationError(ChatOrigin, String),
     ConversationConfirmation(ChatOrigin, Option<(neuromita::presentation::ConversationChange, usize)>),
@@ -259,6 +260,7 @@ impl UiUpdate {
             Update::SpeechDraft(v) => Self::Draft(v),
             Update::DraftEdited(o, ticket, v) => Self::DraftEdited(o, ticket, v),
             Update::Sent(o, v) => Self::Sent(o, v),
+            Update::ScreenSendCancelled(o, ticket) => Self::ScreenSendCancelled(o, ticket),
             Update::FileAttached(o, text, path) => Self::FileAttached(o, text, path),
             Update::VideoCapture(v) => Self::Capture(v),
             Update::MessageImage(o,ticket,result) => Self::MessageImage(o,ticket,result),
@@ -903,6 +905,9 @@ impl State {
                 }
                 if self.draft.text == v { self.draft.replace_text(""); }
             }
+            UiUpdate::ScreenSendCancelled(o, ticket) => {
+                if !self.accepts(o) || !self.sandbox_ui.ack_auto_cancel(o, ticket) { return false; }
+            }
             UiUpdate::FileAttached(o, text, path) => {
                 if !self.accepts(o) || !self.sandbox_ui.ack_file(o, &text, &path) {
                     return false;
@@ -986,11 +991,13 @@ mod api_acceptance {
     struct Profile(std::path::PathBuf);
     impl Drop for Profile { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
 
+    #[track_caller]
     fn wait_for(rt: &mut Runtime<State>, rx: &mpsc::Receiver<Update>, ready: impl Fn(&State) -> bool) {
+        let caller=std::panic::Location::caller();
         let deadline = Instant::now() + Duration::from_secs(30);
         while !ready(&rt.state) {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            let update = rx.recv_timeout(remaining).unwrap_or_else(|e| panic!("desktop acceptance: {e}; state error {:?}", rt.state.error));
+            let update = rx.recv_timeout(remaining).unwrap_or_else(|e| panic!("desktop acceptance at {caller}: {e}; state error {:?}", rt.state.error));
             if let Some(update) = UiUpdate::project(update) { rt.update_if(|s, tx| s.apply_rendered(update,tx)); }
             if let Connection::Failed(e) = &rt.state.connection { panic!("desktop startup failed: {e}"); }
         }
@@ -1632,7 +1639,10 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
     #[ignore = "requires FFmpeg in PATH; synthetic screen input"]
     fn sandbox_capture_uses_real_native_owner_from_preview_through_persistent_history() {
         use std::os::unix::fs::PermissionsExt;
-        use neuromita::{api::ChatApi, character::CharacterId, request::UserInput, timeline::domain::parse_message_content, video_capture::VideoCapture};
+        use neuromita::{api::ChatApi, character::CharacterId, request::{RequestOutcome,RequestState,UserInput}, timeline::domain::{MessageRole,parse_message_content}, video_capture::VideoCapture};
+        use super::super::{api_state::Field,settings_state::Tab};
+        use std::io::{BufRead,BufReader};
+        use base64::Engine;
         let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
         let profile=Profile(std::env::temp_dir().join(format!("rune-capture-{}",uuid::Uuid::new_v4())));
         std::fs::create_dir(&profile.0).unwrap();
@@ -1640,13 +1650,49 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         std::fs::write(&executable,r#"#!/bin/sh
 [ "$1" = -hide_banner ] && [ "$2" = -nostdin ] && [ "$3" = -f ] && [ "$4" = gdigrab ] && [ "$5" = -draw_mouse ] && [ "$6" = 0 ] && [ "$7" = -i ] && [ "$8" = desktop ] || exit 91
 shift 8
+[ ! -f "$0.fail" ] || exit 92
+while [ -f "$0.hold" ]; do sleep 0.05; done
 exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
 "#).unwrap();
         std::fs::set_permissions(&executable,std::fs::Permissions::from_mode(0o700)).unwrap();
-        let capture=VideoCapture::from_binary(executable).unwrap();
+        let capture=VideoCapture::from_binary(executable.clone()).unwrap();
+        let hold=executable.with_extension("sh.hold");
+        let fail=executable.with_extension("sh.fail");
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let address=listener.local_addr().unwrap().to_string();
+        listener.set_nonblocking(true).unwrap();
+        let (wire,requests)=mpsc::channel();
+        let server=std::thread::spawn(move||{
+            for _ in 0..2 {
+                let deadline=Instant::now()+Duration::from_secs(60);
+                let mut socket=loop{match listener.accept(){Ok((socket,_))=>break socket,Err(e) if e.kind()==std::io::ErrorKind::WouldBlock&&Instant::now()<deadline=>std::thread::sleep(Duration::from_millis(10)),Err(e)=>panic!("capture provider: {e}")}};
+                socket.set_nonblocking(false).unwrap();socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                let body={let mut reader=BufReader::new(&mut socket);let mut len=0;loop{let mut line=String::new();assert!(reader.read_line(&mut line).unwrap()>0);if line=="\r\n"{break;}if let Some(value)=line.to_ascii_lowercase().strip_prefix("content-length:"){len=value.trim().parse::<usize>().unwrap();}}let mut bytes=vec![0;len];reader.read_exact(&mut bytes).unwrap();serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()};
+                wire.send(body).unwrap();
+                let frames=format!("data: {}\r\n\r\ndata: {}\r\n\r\ndata: [DONE]\r\n\r\n",serde_json::json!({"choices":[{"index":0,"delta":{"content":"{\"segments\":[{\"text\":\"Кадр получен\"}]}"},"finish_reason":null}]}),serde_json::json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}));
+                write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",frames.len(),frames).unwrap();socket.flush().unwrap();
+            }
+        });
+        fn assert_wire(body:serde_json::Value,text:&str,parts:&[neuromita::timeline::domain::TimelineMessagePart]){
+            assert_eq!(body["model"],"capture-fixture");
+            let message=body["messages"].as_array().unwrap().iter().find(|m|m["role"]=="user"&&m["content"].as_array().is_some_and(|p|p.iter().any(|v|v["text"].as_str().is_some_and(|t|t.contains(text))))).expect("capture input reached provider");
+            let actual:Vec<_>=message["content"].as_array().unwrap().iter().filter_map(|p|p["image_url"]["url"].as_str()).map(|url|{
+                let bytes=base64::engine::general_purpose::STANDARD.decode(url.strip_prefix("data:image/jpeg;base64,").unwrap()).unwrap();
+                let mut hash=ring::digest::Context::new(&ring::digest::SHA256);hash.update(b"image/jpeg\0");hash.update(&bytes);hash.finish().as_ref().iter().map(|b|format!("{b:02x}")).collect::<String>()
+            }).collect();
+            let expected:Vec<_>=parts.iter().filter_map(|p|p.asset()).map(|a|a.digest.clone()).collect();
+            assert!(!expected.is_empty());assert_eq!(actual,expected);
+        }
         let (mut rt,rx)=open_with_capture(&profile,Some(capture.clone()));
         let mut screenshots=Screenshots::new();
         wait_for(&mut rt,&rx,|s|s.selection.is_some() && s.conversation.is_some() && s.sandbox_ui.capture.as_ref().is_some_and(|v|v.available));
+        assert!(!rt.state.settings.as_ref().unwrap().values.capture.auto_attach_screen);
+        tap(&mut rt,"api-add");wait_for(&mut rt,&rx,|s|s.api_ui.selected.is_some()&&!s.api_ui.busy());
+        let preset=rt.state.api_ui.selected.unwrap();let who=rt.state.selection.unwrap().character;
+        rt.update_if(|s,_|{s.api_ui.choose_template("ollama");s.api_ui.field_mut(Field::Endpoint).replace_text(&address);s.api_ui.field_mut(Field::Model).replace_text("capture-fixture");s.api_ui.model_changed();s.api_ui.field_mut(Field::Timeout).replace_text("30000");s.api_ui.field_mut(Field::Retries).replace_text("0");s.api_ui.stream=true;s.api_save();true});
+        wait_for(&mut rt,&rx,|s|!s.api_ui.busy());assert!(rt.state.api_ui.record().is_some_and(|r|r.configured&&r.stream),"{:?}",rt.state.api_ui.error);
+        rt.update_if(|s,_|{s.dispatch(Command::ActivePreset(preset));s.dispatch(Command::AssignAllPresets(who,neuromita::settings::PresetSelection::Specific(preset)));s.dispatch(Command::VoiceInLauncher(false));true});
+        wait_for(&mut rt,&rx,|s|s.conversation.as_ref().is_some_and(|v|v.model.as_ref().is_ok_and(|m|m=="capture-fixture"))&&s.settings.as_ref().is_some_and(|v|!v.values.voice.in_launcher));
         rt.update_if(|s,_|{s.navigate(Page::Sandbox);true});
         rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         let origin=rt.state.origin().unwrap();
@@ -1688,17 +1734,49 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         wait_for(&mut rt,&rx,|s|s.sandbox_ui.has_preview() && s.sandbox_ui.decoded());
         rt.update_if(|s,_|{s.draft.replace_text("Кадры для проверки");s.draft_changed();true});
         tap(&mut rt,"chat-send");
-        wait_for(&mut rt,&rx,|s|!s.sandbox_ui.has_preview() && !s.sandbox_ui.message_pending() && s.conversation.as_ref().is_some_and(|v|v.messages.len()==count+2));
-        let message=rt.state.conversation.as_ref().unwrap().messages.last().unwrap();
-        let id=message.event_id;
-        let parts=parse_message_content(&message.fields["content"]).unwrap();
+        wait_for(&mut rt,&rx,|s|!s.sandbox_ui.has_preview()&&!s.sandbox_ui.message_pending()&&s.conversation.as_ref().is_some_and(|v|v.requests.requests.iter().any(|r|matches!(r.snapshot.state,RequestState::Finished(RequestOutcome::Success(_))))));
+        let message=rt.state.conversation.as_ref().unwrap().messages.iter().find(|m|m.role==MessageRole::User&&m.content=="Кадры для проверки").unwrap();
+        let id=message.event_id;let parts=parse_message_content(&message.fields["content"]).unwrap();
         assert_eq!(parts.iter().filter(|part|part.asset().is_some()).count(),3);
-        assert_eq!(message.content,"Кадры для проверки");
+        assert_wire(requests.recv_timeout(Duration::from_secs(3)).unwrap(),"Кадры для проверки",&parts);
         assert!(rt.state.draft.text.is_empty());
+        let before=rt.state.conversation.as_ref().unwrap().messages.iter().filter(|m|m.role==MessageRole::User).count();
+        rt.update_if(|s,_|{s.navigate(Page::Settings);s.select_settings_tab(Tab::Section(neuromita::settings::SettingsArea::Images));true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        tap(&mut rt,"images-auto-attach");
+        wait_for(&mut rt,&rx,|s|!s.settings_locked()&&s.settings.as_ref().is_some_and(|v|v.values.capture.auto_attach_screen&&v.persisted_revision==Some(v.revision)));
+        screenshots.capture_at(&mut rt,"capture-auto-attach-settings",Some("images-auto-attach"));
+        rt.update_if(|s,_|{s.navigate(Page::Sandbox);true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        assert!(rt.find("sandbox-auto-attach-indicator").is_some());
+        std::fs::write(&hold,b"").unwrap();
+        rt.update_if(|s,_|{s.draft.replace_text("Не отправлять");s.draft_changed();true});tap(&mut rt,"chat-send");
+        wait_for(&mut rt,&rx,|s|s.sandbox_ui.auto_send_ticket().is_some()&&s.sandbox_ui.capture_busy());
+        screenshots.capture(&mut rt,"capture-auto-attach-pending");
+        tap(&mut rt,"sandbox-auto-attach-cancel");wait_for(&mut rt,&rx,|s|!s.sandbox_ui.message_pending()&&!s.sandbox_ui.capture_busy());std::fs::remove_file(&hold).unwrap();
+        assert_eq!(rt.state.draft.text,"Не отправлять");
+        assert_eq!(rt.state.conversation.as_ref().unwrap().messages.iter().filter(|m|m.role==MessageRole::User).count(),before);
+        assert!(requests.try_recv().is_err());
+        std::fs::write(&fail,b"").unwrap();tap(&mut rt,"chat-send");wait_for(&mut rt,&rx,|s|!s.sandbox_ui.message_pending()&&s.sandbox_ui.capture.as_ref().is_some_and(|v|!v.status.is_empty()));std::fs::remove_file(&fail).unwrap();
+        assert_eq!(rt.state.draft.text,"Не отправлять");assert!(requests.try_recv().is_err());
+        std::fs::write(&hold,b"").unwrap();tap(&mut rt,"chat-send");wait_for(&mut rt,&rx,|s|s.sandbox_ui.capture_busy());
+        rt.update_if(|s,_|{let mut next=s.settings.as_ref().unwrap().values.capture.clone();next.auto_attach_screen=false;s.save_standard(neuromita::presentation::StandardSettingsEdit::Capture(next));true});
+        wait_for(&mut rt,&rx,|s|!s.settings_locked()&&s.settings.as_ref().is_some_and(|v|!v.values.capture.auto_attach_screen));std::fs::remove_file(&hold).unwrap();
+        wait_for(&mut rt,&rx,|s|!s.sandbox_ui.message_pending()&&s.sandbox_ui.capture.as_ref().is_some_and(|v|!v.status.is_empty()));
+        assert!(rt.state.sandbox_ui.capture.as_ref().unwrap().status.contains("Capture settings changed"));
+        assert_eq!(rt.state.draft.text,"Не отправлять");assert!(requests.try_recv().is_err());
+        rt.update_if(|s,_|{let mut next=s.settings.as_ref().unwrap().values.capture.clone();next.auto_attach_screen=true;s.save_standard(neuromita::presentation::StandardSettingsEdit::Capture(next));true});
+        wait_for(&mut rt,&rx,|s|!s.settings_locked()&&s.settings.as_ref().is_some_and(|v|v.values.capture.auto_attach_screen));
+        rt.update_if(|s,_|{s.draft.replace_text("Автокадр");s.draft_changed();true});tap(&mut rt,"chat-send");
+        wait_for(&mut rt,&rx,|s|!s.sandbox_ui.message_pending()&&!s.sandbox_ui.capture_busy()&&s.conversation.as_ref().is_some_and(|v|v.messages.iter().any(|m|m.role==MessageRole::User&&m.content=="Автокадр")&&v.requests.requests.iter().filter(|r|matches!(r.snapshot.state,RequestState::Finished(RequestOutcome::Success(_)))).count()==2));
+        let snapshot=rt.state.conversation.as_ref().unwrap();let auto=snapshot.messages.iter().find(|m|m.role==MessageRole::User&&m.content=="Автокадр").unwrap();
+        let auto_parts=parse_message_content(&auto.fields["content"]).unwrap();assert_eq!(auto_parts.iter().filter(|p|p.asset().is_some()).count(),1);
+        assert_eq!(snapshot.messages.iter().filter(|m|m.role==MessageRole::User).count(),before+1);
+        assert_wire(requests.recv_timeout(Duration::from_secs(3)).unwrap(),"Автокадр",&auto_parts);server.join().unwrap();
+        screenshots.capture(&mut rt,"capture-auto-attach-complete");
         drop(rt);drop(rx);
         let (mut rt,rx)=open_with_capture(&profile,Some(capture));
         wait_for(&mut rt,&rx,|s|s.conversation.as_ref().is_some_and(|v|v.messages.iter().any(|m|m.event_id==id)));
         rt.update_if(|s,_|{s.navigate(Page::Sandbox);true});
+        assert!(rt.state.settings.as_ref().unwrap().values.capture.auto_attach_screen);
         let snapshot=rt.state.conversation.as_ref().unwrap();
         let message=snapshot.messages.iter().find(|m|m.event_id==id).unwrap();
         assert_eq!(parse_message_content(&message.fields["content"]).unwrap(),parts);

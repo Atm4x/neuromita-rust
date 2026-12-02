@@ -79,6 +79,8 @@ impl Default for CameraCaptureSettings {
 #[serde(deny_unknown_fields)]
 pub struct CaptureSettings {
     pub enabled: bool,
+    #[serde(default)]
+    pub auto_attach_screen: bool,
     pub interval_ms: u32,
     pub jpeg_quality: u8,
     #[serde(default)]
@@ -577,6 +579,7 @@ impl AppSettings {
             },
             capture: CaptureSettings {
                 enabled: false,
+                auto_attach_screen: false,
                 interval_ms: 1000,
                 jpeg_quality: 80,
                 screen_size: CaptureSize::default(),

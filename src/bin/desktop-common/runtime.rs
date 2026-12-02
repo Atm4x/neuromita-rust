@@ -260,6 +260,10 @@ pub enum Command {
     #[cfg(feature = "rune-ui")]
     RetryGroup(ChatOrigin),
     Send(ChatOrigin, String),
+    #[cfg(feature = "rune-ui")]
+    SendWithScreen(ChatOrigin, uuid::Uuid, String),
+    #[cfg(feature = "rune-ui")]
+    CancelScreenSend(ChatOrigin, uuid::Uuid),
     DraftChanged(ChatOrigin, String),
     #[cfg(feature = "rune-ui")]
     EditDraft(ChatOrigin, u64, String),
@@ -682,6 +686,8 @@ pub enum Update {
         Result<neuromita::presentation::ConversationHistoryPage, String>,
     ),
     Sent(ChatOrigin, String),
+    #[cfg(feature = "rune-ui")]
+    ScreenSendCancelled(ChatOrigin, uuid::Uuid),
     FileAttached(ChatOrigin, String, String),
     VideoCapture(super::capture::View),
     #[cfg(feature = "rune-ui")]
@@ -1151,7 +1157,9 @@ async fn observe(
                 character = value.character;
                 selection_revision = value.revision;
                 pending = None;
-                media.clear();
+                let _cancelled = media.clear();
+                #[cfg(feature = "rune-ui")]
+                if let Some((origin,ticket)) = _cancelled { publish(Update::ScreenSendCancelled(origin,ticket)); }
                 publish(Update::VideoCapture(media.view()));
                 publish(Update::Selection(value));
                 let draft = administration.speech_chat.snapshot();
@@ -1165,9 +1173,15 @@ async fn observe(
                 group_turns.borrow_and_update();
             },
             completed = media.next() => {
-                media.complete(completed);
+                let sent = media.complete(completed, &administration.speech_chat).await;
+                refresh_views = sent.is_some();
+                if let Some((origin, text, result)) = sent {
+                    match result {
+                        Ok(()) => publish(Update::Sent(origin, text)),
+                        Err(error) => publish(Update::ChatError(origin, error)),
+                    }
+                }
                 publish(Update::VideoCapture(media.view()));
-                refresh_views = false;
             }
             checked = preset_checks.join_next(), if !preset_checks.is_empty() => {
                 if let Some(Ok((ticket, result))) = checked { publish(Update::PresetChecked(ticket, result)); }
@@ -1850,6 +1864,25 @@ async fn observe(
                     publish(Update::DraftEdited(origin, ticket, result));
                     refresh_views = false;
                 },
+                #[cfg(feature = "rune-ui")]
+                Some(Command::SendWithScreen(origin, ticket, text)) => {
+                    let expected = ChatSelection { character: origin.character, revision: origin.selection_revision };
+                    if administration.selection.snapshot() != expected {
+                        publish(Update::ChatError(origin, "Chat selection changed before capture".into()));
+                    } else if let Err(error) = media.start_auto_send(origin, ticket, text) {
+                        publish(Update::ChatError(origin, error));
+                    }
+                    publish(Update::VideoCapture(media.view()));
+                    refresh_views = false;
+                },
+                #[cfg(feature = "rune-ui")]
+                Some(Command::CancelScreenSend(origin, ticket)) => {
+                    if media.cancel_auto_send(origin, ticket) {
+                        publish(Update::ScreenSendCancelled(origin, ticket));
+                        publish(Update::VideoCapture(media.view()));
+                    }
+                    refresh_views = false;
+                },
                 Some(Command::Send(origin, text)) => {
                     if !chat_fence::accepts(
                         origin.character.index() as i32,
@@ -1896,7 +1929,9 @@ async fn observe(
                     ) {
                         if administration.selection.snapshot() != (ChatSelection { character: origin.character, revision: origin.selection_revision }) {
                             publish(Update::ChatError(origin, "Chat selection changed before capture".into()));
-                            media.clear();
+                            let _cancelled = media.clear();
+                            #[cfg(feature = "rune-ui")]
+                            if let Some((origin,ticket)) = _cancelled { publish(Update::ScreenSendCancelled(origin,ticket)); }
                             publish(Update::VideoCapture(media.view()));
                             continue;
                         }
@@ -2007,7 +2042,9 @@ async fn observe(
             result = presets.changed() => { result.map_err(|_| "Preset observation closed")?; },
             result = selection.changed() => {
                 result.map_err(|_| "Timeline observation closed")?;
-                media.clear();
+                let _cancelled = media.clear();
+                #[cfg(feature = "rune-ui")]
+                if let Some((origin,ticket)) = _cancelled { publish(Update::ScreenSendCancelled(origin,ticket)); }
                 publish(Update::VideoCapture(media.view()));
             },
             result = async {

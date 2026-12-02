@@ -190,10 +190,12 @@ impl AsRef<[ProjectedMessage]> for ImageProjection {
 pub struct CapturePreview {
     character: CharacterId,
     fence: TimelineFence,
+    pub(crate) settings_revision: u64,
     frames: Arc<[CapturedJpeg]>,
 }
 
 impl CapturePreview {
+    pub fn character(&self) -> CharacterId { self.character }
     pub fn frames(&self) -> Arc<[CapturedJpeg]> {
         Arc::clone(&self.frames)
     }
@@ -392,6 +394,17 @@ impl ConversationPresenter {
         count: u8,
         cancelled: &CancellationToken,
     ) -> Result<CapturePreview, String> {
+        self.prepare_capture_inner(character, source, count, cancelled, false).await
+    }
+
+    pub async fn prepare_auto_capture(&self, character: CharacterId, cancelled: &CancellationToken) -> Result<CapturePreview, String> {
+        self.prepare_capture_inner(character, VideoSource::Screen, 1, cancelled, true).await
+    }
+
+    async fn prepare_capture_inner(
+        &self, character: CharacterId, source: VideoSource, count: u8,
+        cancelled: &CancellationToken, require_auto: bool,
+    ) -> Result<CapturePreview, String> {
         let capture = self
             .video_capture
             .as_ref()
@@ -401,6 +414,9 @@ impl ConversationPresenter {
             .settings
             .snapshot::<crate::settings::CaptureSettings>()
             .map_err(|error| error.to_string())?;
+        if require_auto && !settings.value.auto_attach_screen {
+            return Err("Automatic screenshot attachment is disabled".into());
+        }
         let fence = self.current_fence()?;
         let frames = capture
             .capture(&source, count, &settings.value, cancelled)
@@ -410,6 +426,7 @@ impl ConversationPresenter {
         Ok(CapturePreview {
             character,
             fence,
+            settings_revision: settings.revision,
             frames: frames.into(),
         })
     }
@@ -425,6 +442,19 @@ impl ConversationPresenter {
     pub(crate) fn commit_capture_for(
         &self, roster: super::ChatRoster, preview: &CapturePreview, text: String,
     ) -> Result<(crate::identity::EventId, TimelineFence), String> {
+        let message = self.capture_message(roster, preview, text)?;
+        self.commit_attachment(message, preview.fence)
+    }
+
+    pub(crate) fn reply_capture(&self, preview: &CapturePreview, text: String) -> Result<(crate::identity::EventId, RequestHandle), String> {
+        let message = self.capture_message(super::ChatRoster::single(preview.character), preview, text)?;
+        self.verify_attachment(&message)?;
+        let event = message.id;
+        let handle = self.chat.reply_with_message(preview.character, message, preview.fence).map_err(|error| error.to_string())?;
+        Ok((event, handle))
+    }
+
+    fn capture_message(&self, roster: super::ChatRoster, preview: &CapturePreview, text: String) -> Result<crate::timeline::conversation::ConversationMessage, String> {
         if !roster.contains(preview.character) { return Err("Capture belongs to another audience".into()); }
         self.check_attachment_fence(preview.fence)?;
         if text.len() > 64 * 1024 {
@@ -451,7 +481,7 @@ impl ConversationPresenter {
         )
         .map_err(|error| error.to_string())?;
         message.audience = roster.audience(crate::timeline::conversation::ConversationSpeaker::Player);
-        self.commit_attachment(message, preview.fence)
+        Ok(message)
     }
 
     fn check_attachment_fence(&self, fence: TimelineFence) -> Result<(), String> {
@@ -504,11 +534,7 @@ impl ConversationPresenter {
         self.commit_attachment(message, fence)
     }
 
-    fn commit_attachment(
-        &self,
-        message: crate::timeline::conversation::ConversationMessage,
-        fence: TimelineFence,
-    ) -> Result<(crate::identity::EventId, TimelineFence), String> {
+    fn verify_attachment(&self, message: &crate::timeline::conversation::ConversationMessage) -> Result<(), String> {
         let assets = self
             .assets
             .as_ref()
@@ -523,6 +549,13 @@ impl ConversationPresenter {
                 assets.verify(reference).map_err(|e| e.to_string())?;
             }
         }
+        Ok(())
+    }
+
+    fn commit_attachment(
+        &self, message: crate::timeline::conversation::ConversationMessage, fence: TimelineFence,
+    ) -> Result<(crate::identity::EventId, TimelineFence), String> {
+        self.verify_attachment(&message)?;
         let mut timeline = self
             .timeline
             .lock()

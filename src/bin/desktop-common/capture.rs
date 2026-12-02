@@ -44,6 +44,8 @@ impl View {
 enum ResultKind {
     Cameras(Result<Vec<CameraDevice>, String>),
     Capture(Result<CapturePreview, String>),
+    #[cfg(feature = "rune-ui")]
+    AutoSend(String, Result<CapturePreview, String>),
 }
 
 pub struct Completion {
@@ -53,6 +55,7 @@ pub struct Completion {
 
 struct Job {
     id: Uuid,
+    auto_send: bool,
     origin: ChatOrigin,
     cancellation: CancellationToken,
     future: Pin<Box<dyn Future<Output = ResultKind> + Send>>,
@@ -106,10 +109,11 @@ impl State {
         }
     }
 
-    pub fn clear(&mut self) {
-        self.job = None;
+    pub fn clear(&mut self) -> Option<(ChatOrigin, Uuid)> {
+        let cancelled = self.job.take().filter(|job| job.auto_send).map(|job| (job.origin, job.id));
         self.preview = None;
         self.status.clear();
+        cancelled
     }
 
     pub fn view(&self) -> View {
@@ -141,7 +145,7 @@ impl State {
         speech: &SpeechChatPresenter,
     ) -> Option<String> {
         match action {
-            Action::Discard => self.clear(),
+            Action::Discard => { let _ = self.clear(); },
             Action::Commit(id, text) => return self.commit(origin, id, text, speech).await,
             #[cfg(feature = "gui")]
             Action::Save(text) => {
@@ -226,6 +230,7 @@ impl State {
         let cancellation = CancellationToken::new();
         self.job = Some(Job {
             id: Uuid::new_v4(),
+            auto_send: false,
             origin,
             future: Box::pin(run(cancellation.clone())),
             cancellation,
@@ -243,6 +248,34 @@ impl State {
         });
     }
 
+    #[cfg(feature = "rune-ui")]
+    pub fn start_auto_send(&mut self, origin: ChatOrigin, ticket: Uuid, text: String) -> Result<(), String> {
+        if self.job.is_some() || self.preview.is_some() {
+            return Err("Finish or discard the current capture first".into());
+        }
+        if !self.presenter.can_capture_video() {
+            return Err("Screen capture is unavailable; message was not sent".into());
+        }
+        neuromita::request::UserInput::new(text.clone()).map_err(|error| error.to_string())?;
+        let presenter = self.presenter.clone();
+        self.status.clear();
+        self.start(origin, move |stop| async move {
+            ResultKind::AutoSend(text, presenter.prepare_auto_capture(origin.character, &stop).await)
+        });
+        let job = self.job.as_mut().expect("capture just started");
+        job.id = ticket;
+        job.auto_send = true;
+        Ok(())
+    }
+
+    #[cfg(feature = "rune-ui")]
+    pub fn cancel_auto_send(&mut self, origin: ChatOrigin, ticket: Uuid) -> bool {
+        if self.job.as_ref().is_some_and(|job| job.auto_send && job.id == ticket && job.origin == origin) {
+            self.job = None;
+            true
+        } else { false }
+    }
+
     pub async fn next(&mut self) -> Completion {
         match self.job.as_mut() {
             Some(job) => Completion {
@@ -253,9 +286,9 @@ impl State {
         }
     }
 
-    pub fn complete(&mut self, completion: Completion) {
+    pub async fn complete(&mut self, completion: Completion, _speech: &SpeechChatPresenter) -> Option<(ChatOrigin, String, Result<(), String>)> {
         if !self.job.as_ref().is_some_and(|job| job.id == completion.id) {
-            return;
+            return None;
         }
         let job = self.job.take().expect("matching capture job");
         match completion.result {
@@ -270,7 +303,17 @@ impl State {
             ResultKind::Cameras(Err(error)) | ResultKind::Capture(Err(error)) => {
                 self.status = error
             }
+            #[cfg(feature = "rune-ui")]
+            ResultKind::AutoSend(text, result) => {
+                let result = match result {
+                    Ok(preview) => _speech.commit_auto_capture(ChatSelection { character: job.origin.character, revision: job.origin.selection_revision }, &preview, text.clone()).await.map(|_| ()),
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = &result { self.status = error.clone(); }
+                return Some((job.origin, text, result));
+            }
         }
+        None
     }
 }
 
@@ -335,6 +378,7 @@ mod tests {
         let cancellation = CancellationToken::new();
         let job = Job {
             id: Uuid::new_v4(),
+            auto_send: false,
             origin: origin(1),
             cancellation: cancellation.clone(),
             future: Box::pin(pending()),

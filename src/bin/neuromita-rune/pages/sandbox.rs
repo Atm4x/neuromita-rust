@@ -95,6 +95,8 @@ fn composer(s: &State) -> El {
         .children(s.sandbox_ui.draft_sync.rejected().then(|| icon_button("sandbox-draft-retry",local(s,"Повторить синхронизацию черновика","Retry draft sync"),'\u{f021}',32.0,live,false)
             .on_press(|s: &mut State|s.draft_changed())))
         .child(spacer())
+        .children((s.settings.as_ref().is_some_and(|v|v.values.capture.auto_attach_screen) && s.sandbox_ui.file.is_none() && !s.sandbox_ui.has_preview()).then(|| label(local(s,if s.sandbox_ui.auto_send_ticket().is_some(){"Получение снимка…"}else{"Снимок при отправке"},if s.sandbox_ui.auto_send_ticket().is_some(){"Capturing screenshot…"}else{"Screenshot on send"}),10.0,500.0,ACCENT_HOVER).key("sandbox-auto-attach-indicator").truncate()))
+        .children(s.sandbox_ui.auto_send_ticket().map(|ticket|icon_button("sandbox-auto-attach-cancel",local(s,"Отменить отправку снимка","Cancel screenshot send"),'\u{f00d}',28.0,live,false).on_press(move|s:&mut State|{if s.sandbox_ui.auto_send_ticket()==Some(ticket) && let Some(origin)=s.origin(){s.dispatch(Command::CancelScreenSend(origin,ticket));}})))
         .child(label("Shift + Enter",10.0,450.0,SUBTLE).truncate())
         .child(request_progress::send_button(s));
     let input_box=col().key("chat-composer").w_full().gap(3.0).padding(8.0).radius(11.0)
@@ -220,7 +222,9 @@ fn local(s: &State, ru: &str, en: &str) -> String {
 
 fn media_controls(s: &State) -> Option<El> {
     let ui=&s.sandbox_ui;
-    if ui.file.is_none() && !ui.capture_open && !ui.capture_busy() && !ui.has_preview() { return None; }
+    if ui.auto_send_ticket().is_some() { return None; }
+    let has_status=ui.capture.as_ref().is_some_and(|v|!v.status.is_empty());
+    if ui.file.is_none() && !ui.capture_open && !ui.capture_busy() && !ui.has_preview() && !has_status { return None; }
     let idle=ui.media_idle();
     let mut group=col().key("sandbox-media").w_full().gap(6.0);
     if let Some(file) = &ui.file {
@@ -251,7 +255,7 @@ fn media_controls(s: &State) -> Option<El> {
                 ),
         );
     }
-    if ui.capture_open || ui.capture_busy() || ui.has_preview() {
+    if ui.capture_open || ui.capture_busy() || ui.has_preview() || has_status {
         group = group.child(capture_panel(s));
     }
     Some(col().key("sandbox-media-scroll").w_full().max_h(180.0).min_h(0.0)

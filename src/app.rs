@@ -745,6 +745,33 @@ impl RequestIngress for TimelineRequestIngress {
             .map_err(|_| SubmitError::TimelineUnavailable)
     }
 
+    fn publish_and_admit_reply(
+        &self,
+        character: CharacterId,
+        message: ConversationMessage,
+        fence: crate::request::TimelineFence,
+    ) -> Result<TimelineAdmission, SubmitError> {
+        use crate::timeline::conversation::{ConversationAudience, ConversationSpeaker};
+        if message.speaker != ConversationSpeaker::Player
+            || message.audience != ConversationAudience::player_to(character)
+            || message.request_id.is_some() || message.reply_to.is_some()
+        {
+            return Err(SubmitError::InvalidTargetEvent);
+        }
+        let mut timeline = self.timeline.lock().map_err(|_| SubmitError::TimelineUnavailable)?;
+        if timeline.selection() != fence.selection || timeline.anchor() != fence.at {
+            return Err(SubmitError::StaleTimeline);
+        }
+        let admission = timeline.admission(character, fence.selection)
+            .map_err(|_| SubmitError::TimelineUnavailable)?;
+        timeline.publish_conversation_message(fence.selection, message)
+            .map_err(|error| match error {
+                TimelineError::ConcurrentWrite => SubmitError::StaleTimeline,
+                _ => SubmitError::TimelineUnavailable,
+            })?;
+        Ok(admission)
+    }
+
     fn admit_regenerate(
         &self,
         source: RegenerateSource,

@@ -214,7 +214,36 @@ impl SpeechChatPresenter {
     }
 
     pub async fn commit_capture(&self, expected: ChatSelection, preview: &super::CapturePreview, text: String) -> Result<crate::identity::EventId, String> {
-        self.commit_attachment(expected, &text, |roster| self.conversation.commit_capture_for(roster, preview, text.clone())).await
+        self.send_capture(expected, preview, text, false).await
+    }
+
+    pub async fn commit_auto_capture(&self, expected: ChatSelection, preview: &super::CapturePreview, text: String) -> Result<crate::identity::EventId, String> {
+        self.send_capture(expected, preview, text, true).await
+    }
+
+    async fn send_capture(&self, expected: ChatSelection, preview: &super::CapturePreview, text: String, automatic: bool) -> Result<crate::identity::EventId, String> {
+        self.selection.run_fenced(expected, || {
+            let scope = self.selection.scope();
+            if preview.character() != expected.character {
+                return Err("Capture belongs to another selected character".into());
+            }
+            if automatic {
+                let settings = self.settings.snapshot().map_err(|error| error.to_string())?;
+                if !settings.values.capture.auto_attach_screen || settings.revision != preview.settings_revision {
+                    return Err("Capture settings changed before send; review and send again".into());
+                }
+            }
+            let event = if scope.roster.is_group() {
+                self.start_group(scope, || self.conversation.commit_capture_for(scope.roster, preview, text.clone()))?
+            } else {
+                let (event, handle) = self.conversation.reply_capture(preview, text.clone())?;
+                self.play_admitted_reply(scope.selection, &handle);
+                event
+            };
+            let mut state = self.state.lock().expect("speech draft mutex poisoned");
+            self.clear_sent_draft(&mut state, scope, &text);
+            Ok(event)
+        }).await
     }
 
     async fn commit_attachment(&self, expected: ChatSelection, text: &str,

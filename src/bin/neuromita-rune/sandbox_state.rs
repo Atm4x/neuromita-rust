@@ -11,6 +11,7 @@ use uuid::Uuid;
 #[derive(Debug, PartialEq, Eq)]
 enum Pending {
     Send(ChatOrigin, String),
+    AutoSend(ChatOrigin, String, Uuid),
     File(ChatOrigin, String, String),
     Capture(ChatOrigin, String, Uuid),
 }
@@ -18,7 +19,7 @@ enum Pending {
 impl Pending {
     fn origin(&self) -> ChatOrigin {
         match self {
-            Self::Send(o, _) | Self::File(o, ..) | Self::Capture(o, ..) => *o,
+            Self::Send(o, _) | Self::AutoSend(o, ..) | Self::File(o, ..) | Self::Capture(o, ..) => *o,
         }
     }
 }
@@ -197,6 +198,15 @@ impl SandboxUi {
     pub fn message_pending(&self) -> bool {
         self.pending.is_some()
     }
+    pub fn auto_send_ticket(&self) -> Option<Uuid> {
+        match self.pending { Some(Pending::AutoSend(_, _, ticket)) => Some(ticket), _ => None }
+    }
+    pub fn ack_auto_cancel(&mut self, origin: ChatOrigin, ticket: Uuid) -> bool {
+        if matches!(self.pending, Some(Pending::AutoSend(o, _, id)) if o == origin && id == ticket) {
+            self.pending = None;
+            true
+        } else { false }
+    }
     pub fn capture_busy(&self) -> bool {
         self.capture_pending || self.capture.as_ref().is_some_and(|v| v.busy)
     }
@@ -238,7 +248,7 @@ impl SandboxUi {
     }
 
     pub fn ack_sent(&mut self, origin: ChatOrigin, text: &str) -> bool {
-        if !matches!(&self.pending, Some(Pending::Send(o, t) | Pending::Capture(o, t, _)) if *o == origin && t == text)
+        if !matches!(&self.pending, Some(Pending::Send(o, t) | Pending::AutoSend(o, t, _) | Pending::Capture(o, t, _)) if *o == origin && t == text)
         {
             return false;
         }
@@ -427,9 +437,14 @@ impl State {
         }
         let origin = self.origin().expect("live sandbox");
         let text = self.draft.text.clone();
-        if self.dispatch(Command::Send(origin, text.clone())) {
-            self.sandbox_ui.pending = Some(Pending::Send(origin, text));
-        }
+        let auto = self.settings.as_ref().is_some_and(|v| v.values.capture.auto_attach_screen);
+        let (command, pending) = if auto {
+            let ticket = Uuid::new_v4();
+            (Command::SendWithScreen(origin, ticket, text.clone()), Pending::AutoSend(origin, text, ticket))
+        } else {
+            (Command::Send(origin, text.clone()), Pending::Send(origin, text))
+        };
+        if self.dispatch(command) { self.sandbox_ui.pending = Some(pending); }
     }
 
     pub fn stage_file(&mut self, origin: ChatOrigin, path: PathBuf) {
@@ -541,6 +556,19 @@ mod tests {
         ui.pending = Some(Pending::File(origin(7), "draft".into(), "one.jpg".into()));
         assert!(ui.ack_file(origin(7), "draft", "one.jpg"));
         assert!(ui.file.is_none());
+    }
+
+    #[test]
+    fn automatic_capture_cancellation_requires_exact_origin_and_ticket() {
+        let mut ui = SandboxUi::default();
+        let ticket = Uuid::new_v4();
+        ui.pending = Some(Pending::AutoSend(origin(7), "draft".into(), ticket));
+        assert!(!ui.ack_auto_cancel(origin(8), ticket));
+        assert!(!ui.ack_auto_cancel(origin(7), Uuid::new_v4()));
+        assert_eq!(ui.auto_send_ticket(), Some(ticket));
+        assert!(ui.ack_auto_cancel(origin(7), ticket));
+        assert!(!ui.message_pending());
+        assert!(!ui.ack_auto_cancel(origin(7), ticket));
     }
 
     #[test]
