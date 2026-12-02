@@ -22,7 +22,7 @@ pub(super) fn icon_button(key: &str, title: String, icon: char, size: f32, enabl
     el().key(key).role("button").label(&title).help(title).focusable(enabled).disabled(!enabled)
         .size(size,size).center().radius(10.0).fill(c(if selected {ACCENT_SOFT}else{TRANSPARENT}))
         .hover_fill(c(SETTINGS_BUTTON_HOVER)).focus_ring(2.0,1.0,c(ACCENT))
-        .child(sk::glyph(icon, if size >= 40.0 {18.0}else{14.0}, if enabled {ICON}else{SUBTLE}))
+        .child(sk::static_glyph(icon, if size >= 40.0 {18.0}else{14.0}, if enabled {ICON}else{SUBTLE}))
 }
 
 pub(super) fn letter_avatar(name: &str, size: f32, background: &str, ink: &str) -> El {
@@ -72,9 +72,12 @@ fn composer(s: &State) -> El {
         .key("chat-input").label(local(s,"Сообщение","Message")).w_full().min_w(0.0).min_h(36.0).padding(5.0).color(c(TEXT))
         .placeholder(local(s,"Напиши что-нибудь Мите…","Write something to Mita…"),c(MUTED))
         .disabled(!live || s.sandbox_ui.message_pending()).on_edit(|s: &mut State|&mut s.draft).on_input_change(|s: &mut State,_|s.draft_changed())
-        .on_key(|s: &mut State, ev,_| {
+        .on_input_key(|s: &mut State, ev,tx| {
             if ev.key==rune::Key::Enter && !ev.mods.shift && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt {
-                request_progress::submit(s);true
+                if !tx.key_repeat() {
+                    request_progress::submit(s);
+                }
+                true
             }else{false}
         });
     let controls = row().w_full().min_h(36.0).items_center().gap(4.0)

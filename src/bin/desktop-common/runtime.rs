@@ -398,12 +398,22 @@ impl WorkerBrowserSelection {
                 if cancel.is_cancelled() { return Err("Installation cancelled".into()); }
                 let package = owner.worker_package_plan(&id, &digest).await?;
                 let initial = match model {
-                    Some(id) => Some(package.models.iter().find(|m| m.model_id == id).ok_or("Selected model is not declared by this worker")?),
+                    Some(id) => {
+                        let model = package
+                            .models
+                            .iter()
+                            .find(|model| model.model_id == id)
+                            .ok_or("Selected model is not declared by this worker")?;
+                        if package.uses_local_artifacts(model) {
+                            return Err("This worker release does not provide an automatic download for the selected model".into());
+                        }
+                        Some(model)
+                    }
                     None => package.default_download_model(),
                 };
                 let selection = neuromita::ai_runtime::native_worker_recipe::WorkerRecipeSelection {
-                    model_ids: initial.filter(|model| !package.uses_local_artifacts(model)).map(|model| vec![model.model_id.clone()]).unwrap_or_default(),
-                    include_rvc: id == "silero-tts", package_id: id, archive_sha256: digest,
+                    model_ids: initial.filter(|model| !package.uses_local_artifacts(model) && !package.readiness(model).weights_ready).map(|model| vec![model.model_id.clone()]).unwrap_or_default(),
+                    include_rvc: id == "silero-tts" && !package.rvc_available, package_id: id, archive_sha256: digest,
                 };
                 let review = owner.preview_worker_recipe(selection.clone()).await.map(Box::new);
                 Ok(WorkerBrowserUpdate::RecipePrepared { package: Box::new(package), selection, review })
@@ -706,14 +716,28 @@ impl DesktopRuntime {
         model: Option<String>,
         publish: impl Fn(Update) + Send + Sync + 'static,
     ) -> std::io::Result<Self> {
-        let capture = neuromita::video_capture::VideoCapture::for_desktop(&directory);
-        Self::spawn_with_capture(directory, model, capture, publish)
+        Self::spawn_with_capture_source(
+            directory,
+            model,
+            neuromita::video_capture::VideoCapture::for_desktop,
+            publish,
+        )
     }
 
+    #[cfg(test)]
     pub(crate) fn spawn_with_capture(
         directory: PathBuf,
         model: Option<String>,
         capture: Option<neuromita::video_capture::VideoCapture>,
+        publish: impl Fn(Update) + Send + Sync + 'static,
+    ) -> std::io::Result<Self> {
+        Self::spawn_with_capture_source(directory, model, move |_| capture, publish)
+    }
+
+    fn spawn_with_capture_source(
+        directory: PathBuf,
+        model: Option<String>,
+        capture: impl FnOnce(&std::path::Path) -> Option<neuromita::video_capture::VideoCapture> + Send + 'static,
         publish: impl Fn(Update) + Send + Sync + 'static,
     ) -> std::io::Result<Self> {
         let (commands, receive) = mpsc::channel(32);
@@ -722,6 +746,7 @@ impl DesktopRuntime {
         let thread = thread::Builder::new()
             .name("neuromita-desktop".into())
             .spawn(move || {
+                let capture = capture(&directory);
                 match tokio::runtime::Builder::new_multi_thread()
                     .enable_all()
                     .build()

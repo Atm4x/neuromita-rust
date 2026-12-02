@@ -60,7 +60,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         Page::AiHub => pages::hub::view(s),
         other => pages::placeholder(s, other),
     };
-    shell(s, page)
+    rune_kit::root(shell(s, page), std::iter::empty())
 }
 
 fn shell(s: &State, page: El) -> El {
@@ -77,13 +77,35 @@ fn shell(s: &State, page: El) -> El {
                 .min_w(0.0)
                 .h_full()
                 .clip_rounded(0.0)
-                .child(page),
+                .dissolve()
+                .child(navigation_content(format!("active-page-{}", s.page.key()), page)
+                    .h_full().fill(c(BACKGROUND))),
         )
+}
+
+fn navigation_content(key: String, content: El) -> El {
+    let fade = rune::Curve::tween(0.22, rune::Easing::EASE_IN_OUT);
+    el().key(key).w_full().min_w(0.0).min_h(0.0)
+        .transition(rune::Transition::opacity())
+        .transition_motion(fade, fade)
+        .child(content)
 }
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let options = options::Options::parse(std::env::args().skip(1).collect())?;
     let logging = neuromita::diagnostics::init().map_err(std::io::Error::other)?;
     let log_file=options.data.as_ref().map(|root|logging.attach(root)).transpose()?;
+    let previous_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        if let Some(location) = panic.location() {
+            tracing::error!(
+                target: "neuromita::diagnostics",
+                file = location.file(),
+                line = location.line(),
+                "panic in the desktop process"
+            );
+        }
+        previous_hook(panic);
+    }));
     neuromita::diagnostics::boundary(Boundary::GuiStart, Outcome::Started);
     let onboarding = match &options.data {
         Some(root) => onboarding::startup_state(root.path())?,
@@ -127,13 +149,23 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         ];
     }
     let fonts=spec.fonts;
-    let mut app = App::new(spec);
+    let mut app = App::new(spec).wheel_line(36.0);
     let handle = app.handle();
     let windows=game_windows::Windows::register(&mut app,handle.clone(),fonts);
     let args = options.rune_args.clone();
+    let ready = handle.clone();
     let result = app
         .args(args)
-        .init(move || { let mut s=State::from_options(options, onboarding, handle);s.game_windows=Some(windows);s.sync_game_windows();if let Some(log)=log_file{s.bind_resources(log);}s })
+        .init(move || {
+            let mut state = State::from_options(options, onboarding, handle);
+            state.game_windows = Some(windows);
+            state.sync_game_windows();
+            if let Some(log) = log_file {
+                state.bind_resources(log);
+            }
+            state
+        })
+        .on_ready(move |_| ready.update(|state, _| state.start_services()))
         .try_run();
     neuromita::diagnostics::boundary(
         Boundary::GuiFinish,

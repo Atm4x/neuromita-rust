@@ -159,6 +159,7 @@ pub fn fixture() -> Hub {
                     execution: ready.then_some((backend, matches!(backend, NativeBackend::Cuda | NativeBackend::Wgpu).then(|| "fixture-gpu".into()), true)),
                     inference: WorkerInferenceOptions::default(),
                     artifacts: vec![],
+                    automatic_download: true,
                 }
             })
             .collect();

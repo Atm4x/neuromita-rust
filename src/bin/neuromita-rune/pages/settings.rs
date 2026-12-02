@@ -36,11 +36,15 @@ fn tab_icon(tab: Tab) -> char {
     }
 }
 fn tabs(s: &State, active: Tab, values: Option<&AppSettings>) -> El {
+    let offset = s.settings_ui.tab_scroll.clone();
+    let wheel = offset.clone();
     let strip = row()
         .key("settings-tabs")
+        .w_full()
         .h(42.0)
         .gap(3.0)
         .px(10.0)
+        .justify_center()
         .children(Tab::all().filter(|t| t.visible(values)).map(|tab| {
             let title = s.t(tab.title());
             let selected = active == tab;
@@ -55,7 +59,7 @@ fn tabs(s: &State, active: Tab, values: Option<&AppSettings>) -> El {
                 .items_center()
                 .gap(6.0)
                 .hover_fill(c(SETTINGS_BUTTON_HOVER))
-                .child(el().w(20.0).center().child(sk::glyph(
+                .child(el().w(20.0).center().child(sk::static_glyph(
                     tab_icon(tab),
                     14.0,
                     if selected { TEXT } else { MUTED },
@@ -88,6 +92,19 @@ fn tabs(s: &State, active: Tab, values: Option<&AppSettings>) -> El {
                 .min_w(0.0)
                 .scroll_x()
                 .scroll_edge_fade(22.0)
+                .on_scroll_offset(move |position| offset.set(position))
+                .on_wheel_any(move |event, tx| {
+                    if event.precise || event.dx != 0.0 || event.dy == 0.0 || event.mods.ctrl {
+                        return false;
+                    }
+                    let position = wheel.get();
+                    if position.max[0] <= 0.0 {
+                        return false;
+                    }
+                    tx.scroll_to_x("settings-tab-viewport", position.offset[0] + event.dy);
+                    tx.live_only();
+                    true
+                })
                 .child(strip),
         )
         .child(el().w_full().h(1.0).fill(c(SETTINGS_BUTTON_BORDER)))
@@ -966,9 +983,9 @@ pub fn view(s: &State) -> El {
     if s.settings_ui.pending.is_some() || s.pending_language.is_some() {
         workspace = workspace.child(sk::hint(s.t(tr::ref_settings_saving())));
     }
-    workspace = if matches!(active, Tab::Section(SettingsArea::Api | SettingsArea::Characters)) {
-        workspace.child(content)
-    } else { workspace.child(
+    let section = if matches!(active, Tab::Section(SettingsArea::Api | SettingsArea::Characters)) {
+        content
+    } else {
         col()
             .key(format!("settings-scroll-{}", active.key()))
             .grow(1.0)
@@ -982,8 +999,12 @@ pub fn view(s: &State) -> El {
                     tx.live_only();
                 }
             })
-            .child(content),
-    ) };
+            .child(content)
+    };
+    workspace = workspace.child(
+        col().key("settings-section-content").w_full().grow(1.0).min_h(0.0).dissolve()
+            .child(super::super::navigation_content(format!("settings-section-{}", active.key()), section).grow(1.0)),
+    );
     let page = col()
         .key("page-settings")
         .w_full()

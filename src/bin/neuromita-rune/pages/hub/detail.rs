@@ -6,10 +6,9 @@ use super::{
     mb, primary, primary_enabled, row, tr,
 };
 use crate::desktop::{
-    hub_state::{Confirm, DetailMenu, DetailTab, Model, Package, Pending, Receipt},
+    hub_state::{Confirm, DetailMenu, DetailTab, Model, Package, Receipt},
     settings_kit as sk,
 };
-use crate::desktop_common::runtime::WorkerBrowserCommand;
 use neuromita::{
     ai_runtime::AiService,
     character::{CharacterId, character_definition},
@@ -235,7 +234,7 @@ fn model_selector(s: &State, p: &Package, m: &Model, layer: &mut Vec<El>) -> El 
             option
         })
         .collect();
-    let install_target = if !m.readiness.weights_ready { Some(m) } else { p.models.iter().find(|other| !other.readiness.weights_ready && other.artifacts.iter().all(|(_, required)| !required)) };
+    let install_target = m.recipe_installable().then_some(m);
     let select = selector(
         s,
         DetailMenu::Model,
@@ -256,8 +255,12 @@ fn model_selector(s: &State, p: &Package, m: &Model, layer: &mut Vec<El>) -> El 
         .child(select)
         .children(install_target.map(|target| {
             let key = p.key.clone(); let model = target.id.clone();
-            primary_enabled("hub-model-install", s.t(if m.readiness.weights_ready { tr::hub_install_more() } else { tr::hub_install() }), !s.hub.locked() && p.supported)
+            primary_enabled("hub-model-install", s.t(tr::hub_install()), !s.hub.locked() && p.supported)
                 .h(34.0).on_press(move |s: &mut State| s.hub_install_selected_model(key.clone(), model.clone()))
+        }))
+        .children((!m.readiness.weights_ready && !m.automatic_download).then(|| {
+            let reason = if s.locale.as_str() == "ru" { "Релиз не содержит ссылок для загрузки" } else { "Release has no download sources" };
+            label(reason,11.0,500.0,MUTED).wrap().max_w(160.0)
         }))
 
 }
@@ -592,55 +595,6 @@ fn weights(s: &State, p: &Package, m: &Model) -> El {
     )
 }
 
-fn session(s: &State, p: &Package, m: &Model) -> Option<El> {
-    if p.key.package_id == "rvc-v2" && s.hub.session.is_none() {
-        return None;
-    }
-    let action = if let Some(info) = &s.hub.session {
-        let id = info.session_id;
-        sk::button_enabled(
-            "hub-stop-worker",
-            s.t(tr::hub_stop()),
-            None,
-            false,
-            !s.hub.locked(),
-        )
-        .h(34.0)
-        .on_press(move |s: &mut State| s.hub_browse(Pending::Stop, WorkerBrowserCommand::Stop(id)))
-    } else {
-        sk::button_enabled(
-            "hub-start-worker",
-            s.t(tr::hub_start()),
-            None,
-            false,
-            !s.hub.locked()
-                && s.hub.reviewed()
-                && m.readiness.weights_ready
-                && s.hub
-                    .backend()
-                    .is_some_and(|b| b.available && b.missing.is_none()),
-        )
-        .h(34.0)
-        .on_press(|s: &mut State| s.hub_start_worker())
-    };
-    let title = s
-        .hub
-        .session
-        .as_ref()
-        .map(|i| format!("{} · {:?}", i.model_id, i.phase))
-        .unwrap_or_else(|| s.t(tr::hub_stopped()));
-    Some(
-        group("hub-session", s.t(tr::hub_diagnostic_worker())).child(line(
-            title,
-            Some(s.t(if s.hub.session.is_none() && !s.hub.reviewed() {
-                tr::hub_diagnostic_review_hint()
-            } else {
-                tr::hub_manual_start_hint()
-            })),
-            action,
-        )),
-    )
-}
 fn tab(s: &State, value: DetailTab, key: &str, title: String) -> El {
     let active = s.hub.detail_tab == value;
     row()
@@ -719,9 +673,6 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>) -> El {
                 content = content.child(divider()).child(apply_settings(s));
             } else {
                 content = content.child(weights(s, p, m));
-                if let Some(v) = session(s, p, m) {
-                    content = content.child(divider()).child(v);
-                }
                 for message in &m.readiness.diagnostics {
                     content = content.child(label(message, 12.0, 450.0, MUTED).wrap());
                 }
@@ -785,7 +736,7 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>) -> El {
                         .map(|p| status(s, p.verified, tr::hub_worker(), tr::hub_available())),
                 ),
         )
-        .child(
+        .children(s.hub.model().filter(|m| m.artifacts.iter().any(|(_, required)| *required)).map(|_|
             row()
                 .key("hub-detail-tabs")
                 .w_full()
@@ -804,7 +755,7 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>) -> El {
                     "hub-detail-resources",
                     s.t(tr::hub_resources_tab()),
                 )),
-        )
+        ))
         .child(
             col()
                 .key("hub-detail-scroll")

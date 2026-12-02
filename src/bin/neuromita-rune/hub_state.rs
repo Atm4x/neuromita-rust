@@ -120,6 +120,12 @@ pub struct Model {
     pub execution: Option<(NativeBackend, Option<String>, bool)>,
     pub inference: WorkerInferenceOptions,
     pub artifacts: Vec<(String, bool)>,
+    pub automatic_download: bool,
+}
+impl Model {
+    pub fn recipe_installable(&self) -> bool {
+        self.automatic_download && !self.readiness.weights_ready
+    }
 }
 #[derive(Clone)]
 pub struct Package {
@@ -196,6 +202,7 @@ impl Package {
                         .cloned()
                         .unwrap_or_default(),
                     artifacts,
+                    automatic_download: !local,
                 }
             })
             .collect();
@@ -255,8 +262,6 @@ pub enum Pending {
     Inference,
     Selection,
     Runtime,
-    Start,
-    Stop,
     Refresh,
     RvcSelection,
 }
@@ -295,6 +300,8 @@ impl RecipeStage {
 /// runtime owns the work and cancellation; this state only projects its results.
 pub struct RecipeSession {
     pub key: Key,
+    pub requested_model: Option<String>,
+    pub review_auto_open: bool,
     pub stage: RecipeStage,
     pub selection: Option<WorkerRecipeSelection>,
     pub plan: Option<Box<WorkerRecipePlan>>,
@@ -303,7 +310,7 @@ pub struct RecipeSession {
 }
 impl RecipeSession {
     pub fn new(key: Key) -> Self {
-        Self { key, stage: RecipeStage::Preparing, selection: None, plan: None,
+        Self { key, requested_model: None, review_auto_open: false, stage: RecipeStage::Preparing, selection: None, plan: None,
             error: None, model_menu: false }
     }
     pub fn transition(&mut self, stage: RecipeStage) {
@@ -535,6 +542,7 @@ impl Hub {
             self.gpu = None;
             return;
         };
+        let has_local_artifacts = m.artifacts.iter().any(|(_, required)| *required);
         let backend = m.execution.as_ref().map(|e| e.0).or(p.preferred_backend);
         let gpu = m
             .execution
@@ -548,6 +556,9 @@ impl Hub {
             .collect();
         let v = m.inference.voice(&m.id, self.voice_character);
         self.backend = backend;
+        if !has_local_artifacts {
+            self.detail_tab = DetailTab::Parameters;
+        }
         self.gpu = gpu;
         self.parameters = parameters;
         if !self.backend().is_some_and(|b| b.gpu) {
@@ -906,6 +917,7 @@ impl State {
         if self.hub.busy() { return; }
         let Some(recipe) = &mut self.hub.recipe else { return; };
         if recipe.stage != RecipeStage::Review || recipe.key.package_id == "rvc-v2" { return; }
+        if !self.hub.packages.iter().find(|p| p.key == recipe.key).is_some_and(|p| p.models.iter().any(|m| m.id == id && m.recipe_installable())) { return; }
         let Some(selection) = &mut recipe.selection else { return; };
         if selection.model_ids.iter().any(|m| m == id) { selection.model_ids.retain(|m| m != id); }
         else { selection.model_ids.push(id.into()); selection.model_ids.sort(); }
@@ -922,7 +934,7 @@ impl State {
     pub fn hub_toggle_recipe_rvc(&mut self) {
         if self.hub.busy() { return; }
         if let Some(recipe) = &mut self.hub.recipe {
-            if recipe.stage != RecipeStage::Review { return; }
+            if recipe.stage != RecipeStage::Review || self.hub.packages.iter().find(|p| p.key == recipe.key).is_some_and(|p| p.rvc_available) { return; }
             if let Some(selection) = &mut recipe.selection { selection.include_rvc = !selection.include_rvc; }
         }
         self.hub_review_recipe();
@@ -940,21 +952,116 @@ impl State {
         self.hub_start_recipe_with_model(key, None);
     }
     pub fn hub_install_selected_model(&mut self, key: Key, model: String) {
-        if self.hub.locked() { return; }
-        if self.hub.package().and_then(|p| p.models.iter().find(|m| m.id == model)).is_some_and(|m| m.artifacts.iter().any(|(_, required)| *required)) {
-            self.hub.detail_tab = DetailTab::Resources;
-            return;
-        }
-        self.hub_show_recipe(key.clone());
+        if self.hub.locked() || !self.hub.packages.iter().find(|p| p.key == key).is_some_and(|p| p.models.iter().any(|m| m.id == model && m.recipe_installable())) { return; }
         self.hub_start_recipe_with_model(key, Some(model));
     }
     fn hub_start_recipe_with_model(&mut self, key: Key, model: Option<String>) {
         if self.hub.busy() || self.hub.recipe_reserved() { return; }
         if self.preview { self.hub.notice = Some(strings::preview_no_action()); return; }
-        self.hub.recipe = Some(RecipeSession::new(key.clone()));
+        let mut recipe = RecipeSession::new(key.clone());
+        recipe.review_auto_open = model.is_some();
+        recipe.requested_model.clone_from(&model);
+        self.hub.recipe = Some(recipe);
         self.hub_browse(Pending::RecipePrepare, WorkerBrowserCommand::PrepareRecipe { id: key.package_id, digest: key.archive_sha256, model });
         if self.hub.pending != Some(Pending::RecipePrepare) {
             if let Some(recipe) = &mut self.hub.recipe { recipe.fail(self.hub.error.take().unwrap_or_else(|| "Could not start installation".into())); }
+        }
+    }
+    pub fn hub_worker_result(&mut self, result: Result<WorkerBrowserUpdate, String>) {
+        let prepared = match &result {
+            Ok(WorkerBrowserUpdate::RecipePrepared { selection, .. }) => Some(Key {
+                package_id: selection.package_id.clone(),
+                archive_sha256: selection.archive_sha256.clone(),
+            }),
+            _ => None,
+        };
+        self.hub.result(result);
+        let Some(key) = prepared else {
+            return;
+        };
+        let Some(recipe) = self
+            .hub
+            .recipe_for(&key)
+            .filter(|r| r.stage == RecipeStage::Review)
+        else {
+            return;
+        };
+        let Some(model) = recipe.requested_model.as_ref() else {
+            return;
+        };
+        if let Some(plan) = recipe.plan.as_ref()
+            && plan.selection.model_ids.len() == 1
+            && plan.selection.model_ids.first() == Some(model)
+            && !plan.selection.include_rvc
+            && plan.pending_rvc.is_none()
+            && !plan.requires_license()
+        {
+            self.hub_apply_recipe_plan();
+        } else if recipe.plan.is_some()
+            && recipe.review_auto_open
+            && self.page == crate::desktop::state::Page::AiHub
+            && self.hub.selected.as_ref() == Some(&recipe.key)
+        {
+            self.hub_show_recipe(key);
+        }
+    }
+
+    fn hub_apply_recipe_plan(&mut self) {
+        let Some(recipe) = self.hub.recipe.as_mut() else {
+            return;
+        };
+        let Some(plan) = recipe.plan.as_ref() else {
+            self.hub_review_recipe();
+            return;
+        };
+        if recipe.selection.as_ref() != Some(&plan.selection) {
+            self.hub_review_recipe();
+            return;
+        }
+        if !plan.selection.has_resources() {
+            return;
+        }
+        let revision = match plan.revision() {
+            Ok(revision) => revision,
+            Err(error) => {
+                recipe.error = Some(error);
+                return;
+            }
+        };
+        let selection = plan.selection.clone();
+        let license_accepted = plan.requires_license();
+        let (stage, pending, command) = if plan.pending_rvc.is_some() {
+            (
+                RecipeStage::Discovering,
+                Pending::RecipeDiscover,
+                WorkerBrowserCommand::DiscoverRecipeRvc {
+                    selection,
+                    revision,
+                },
+            )
+        } else {
+            (
+                RecipeStage::Installing,
+                Pending::RecipeInstall,
+                WorkerBrowserCommand::ConfirmRecipe {
+                    selection,
+                    revision,
+                    license_accepted,
+                },
+            )
+        };
+        recipe.transition(stage);
+        recipe.error = None;
+        self.hub_browse(pending, command);
+        if self.hub.pending != Some(pending)
+            && let Some(recipe) = &mut self.hub.recipe
+        {
+            recipe.fail(
+                self.hub
+                    .error
+                    .take()
+                    .unwrap_or_else(|| "Could not start installation".into()),
+            );
         }
     }
     pub fn hub_request_cancel_recipe(&mut self) {
@@ -982,6 +1089,9 @@ impl State {
     }
     pub fn hub_cancel_confirmation(&mut self) {
         let previous = self.hub.confirmation.take();
+        if let Some(Confirm::Package(key)) = &previous {
+            if let Some(recipe) = self.hub.recipe.as_mut().filter(|r| &r.key == key) { recipe.review_auto_open = false; }
+        }
         self.hub_finish_recipe_models();
         if let Some(Confirm::CancelRecipe { key, return_to_recipe: true }) = previous {
             self.hub.confirmation = Some(Confirm::Package(key));
@@ -1000,32 +1110,14 @@ impl State {
                 let Some(recipe) = self.hub.recipe_for(&key) else { self.hub_start_recipe(key); return; };
                 match recipe.stage {
                     RecipeStage::Complete => { self.hub_cancel_confirmation(); return; }
-                    RecipeStage::Failed | RecipeStage::Cancelled => { self.hub_start_recipe(key); return; }
+                    RecipeStage::Failed | RecipeStage::Cancelled => {
+                        self.hub_start_recipe_with_model(key, recipe.requested_model.clone());
+                        return;
+                    }
                     RecipeStage::Review => {}
                     _ => return,
                 }
-                let recipe = self.hub.recipe.as_mut().unwrap();
-                let Some(plan) = recipe.plan.as_ref() else { self.hub_review_recipe(); return; };
-                if recipe.selection.as_ref() != Some(&plan.selection) { self.hub_review_recipe(); return; }
-                if plan.selection.model_ids.is_empty() { return; }
-                match plan.revision() {
-                    Ok(revision) => {
-                        let selection = plan.selection.clone();
-                        let license_accepted = plan.requires_license();
-                        let (stage, pending, command) = if plan.pending_rvc.is_some() {
-                            (RecipeStage::Discovering, Pending::RecipeDiscover, WorkerBrowserCommand::DiscoverRecipeRvc { selection, revision })
-                        } else {
-                            (RecipeStage::Installing, Pending::RecipeInstall, WorkerBrowserCommand::ConfirmRecipe { selection, revision, license_accepted })
-                        };
-                        recipe.transition(stage);
-                        recipe.error = None;
-                        self.hub_browse(pending, command);
-                        if self.hub.pending != Some(pending) {
-                            if let Some(recipe) = &mut self.hub.recipe { recipe.fail(self.hub.error.take().unwrap_or_else(|| "Could not start installation".into())); }
-                        }
-                    }
-                    Err(error) => recipe.error = Some(error),
-                }
+                self.hub_apply_recipe_plan();
             }
             Confirm::VoiceSet(plan) => {
                 let confirmation = plan.confirmation();
@@ -1078,26 +1170,6 @@ impl State {
             self.hub_browse(
                 Pending::Weights,
                 WorkerBrowserCommand::InstallWeights(request),
-            );
-        }
-    }
-    pub fn hub_start_worker(&mut self) {
-        if !self.hub.reviewed()
-            || self
-                .hub
-                .package()
-                .is_some_and(|p| p.key.package_id == "rvc-v2")
-        {
-            return;
-        }
-        if let (Some(request), Some(backend)) = (self.hub.request(), self.hub.backend) {
-            self.hub_browse(
-                Pending::Start,
-                WorkerBrowserCommand::Start {
-                    request,
-                    backend,
-                    gpu_luid: self.hub.gpu.clone(),
-                },
             );
         }
     }

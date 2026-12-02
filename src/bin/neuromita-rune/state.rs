@@ -344,8 +344,14 @@ impl State {
         onboarding: StartupState,
         handle: AppHandle<Self>,
     ) -> Self {
+        let assets = if options.preview {
+            Assets::load()
+        } else {
+            let handle = handle.clone();
+            Assets::queue(Arc::new(move || handle.wake()))
+        };
         let mut state = Self::base(
-            Assets::load(),
+            assets,
             options.catalog,
             options.locale,
             options.initial_page,
@@ -427,12 +433,9 @@ impl State {
                     .into(),
             });
         }
-        if !state.onboarding.requires_consent && !state.preview {
-            state.start_services();
-        }
         state
     }
-    fn start_services(&mut self) {
+    pub(super) fn start_services(&mut self) {
         if self.runtime.is_some() || self.preview || self.onboarding.requires_consent {
             return;
         }
@@ -494,6 +497,7 @@ impl State {
         if self.page == Page::AiHub && page != Page::AiHub {
             self.hub.detail_menu = None;
             self.hub.confirmation = None;
+            if let Some(recipe) = &mut self.hub.recipe { recipe.review_auto_open = false; }
             self.hub_finish_recipe_models();
         }
         if self.page == Page::Sandbox && page != Page::Sandbox {
@@ -652,8 +656,12 @@ impl State {
             UiUpdate::Conversation(o,next) if self.page==Page::Sandbox && self.accepts(*o) => self.conversation.as_ref().is_some_and(|old| {
                 let before = super::pages::sandbox::streaming_content(old);
                 let after = super::pages::sandbox::streaming_content(next);
-                old.selection==next.selection && ((after.is_some() && before != after) || old.messages.last().map(|m|m.event_id)!=next.messages.last().map(|m|m.event_id) ||
-                    old.requests.requests.iter().rev().find(|r|r.metadata.character_id==old.character).map(|r|(r.metadata.id,r.snapshot.is_resolved()))!=next.requests.requests.iter().rev().find(|r|r.metadata.character_id==next.character).map(|r|(r.metadata.id,r.snapshot.is_resolved())))
+                let roster_changed = old.character != next.character
+                    || old.group.as_ref().map(|group| group.roster) != next.group.as_ref().map(|group| group.roster);
+                let same_history = old.selection.branch_id == next.selection.branch_id
+                    && old.selection.generation == next.selection.generation;
+                (roster_changed && same_history && !old.messages.is_empty()) || (old.selection==next.selection && ((after.is_some() && before != after) || old.messages.last().map(|m|m.event_id)!=next.messages.last().map(|m|m.event_id) ||
+                    old.requests.requests.iter().rev().find(|r|r.metadata.character_id==old.character).map(|r|(r.metadata.id,r.snapshot.is_resolved()))!=next.requests.requests.iter().rev().find(|r|r.metadata.character_id==next.character).map(|r|(r.metadata.id,r.snapshot.is_resolved()))))
             }),
             _=>false,
         };
@@ -773,7 +781,7 @@ impl State {
                 self.hub.replace_catalog(&v);
                 self.inventory = Some(v);
             }
-            UiUpdate::HubWorker(v) => self.hub.result(v),
+            UiUpdate::HubWorker(v) => self.hub_worker_result(v),
             UiUpdate::VoiceSet(v) => self.hub.voice_set_result(v),
             UiUpdate::HubDownload(summary, percent, active) => {
                 self.hub.download = Some((summary, percent, active))
@@ -997,6 +1005,107 @@ mod api_acceptance {
         rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
     }
 
+    #[test]
+    fn navigation_dissolves_while_the_settings_header_stays_opaque() {
+        let mut rt = Runtime::new(State::fixture(), super::super::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.016);
+        rt.settle_all();
+        rt.frame(0.016);
+        let (x, y) = rt.find("nav-settings").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.016);
+        rt.frame(0.080);
+        let incoming = rt.presented("active-page-settings").unwrap().1;
+        let outgoing = rt.presented("active-page-home").unwrap().1;
+        assert!(incoming > 0.0 && incoming < 1.0);
+        assert!((incoming + outgoing - 1.0).abs() < 0.01);
+        for _ in 0..15 {
+            rt.frame(0.016);
+        }
+        let (x, y) = rt.find("settings-tab-language").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.016);
+        rt.frame(0.080);
+        let incoming = rt.presented("settings-section-language").unwrap().1;
+        let outgoing = rt.presented("settings-section-general").unwrap().1;
+        assert!(incoming > 0.0 && incoming < 1.0);
+        assert!((incoming + outgoing - 1.0).abs() < 0.01);
+        assert_eq!(rt.presented("settings-section-heading").unwrap().1, 1.0);
+        for _ in 0..15 {
+            rt.frame(0.016);
+        }
+
+        let (x, y) = rt.find("nav-sandbox").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.016);
+        rt.frame(0.080);
+        let incoming = rt.presented("active-page-sandbox").unwrap().1;
+        let outgoing = rt.presented("active-page-settings").unwrap().1;
+        assert!(incoming > 0.0 && incoming < 1.0);
+        assert!((incoming + outgoing - 1.0).abs() < 0.01);
+        assert_eq!(rt.presented("nav-home").unwrap().1, 1.0);
+    }
+
+    #[test]
+    fn scrolling_cloud_voice_reuses_the_view_until_capacity_changes() {
+        use std::cell::Cell;
+        thread_local! { static VIEWS: Cell<usize> = const { Cell::new(0) }; }
+        let mut state = State::fixture();
+        let mut settings = super::super::settings_state::fixture();
+        Arc::make_mut(&mut settings).values.speech.tts.backend = neuromita::settings::TtsBackend::Api;
+        state.settings = Some(settings);
+        state.navigate(Page::Settings);
+        state.select_settings_tab(super::super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Voice));
+        let mut rt = Runtime::new(state, |state, cx| {
+            VIEWS.set(VIEWS.get() + 1);
+            super::super::view(state, cx)
+        }, (1120.0, 680.0), Env::new(true, 1.0));
+        rt.check_live_only(false);
+        for _ in 0..10 { rt.frame(1.0 / 120.0); }
+        let viewport = rt.presented("settings-scroll-voice").unwrap().0;
+        let initial_y = rt.presented("settings-cloud-characters").unwrap().0[1];
+        let views = VIEWS.get();
+        for _ in 0..16 {
+            rt.wheel(viewport[0] + 30.0, viewport[1] + 20.0, -5.0);
+            rt.frame(1.0 / 120.0);
+        }
+        assert!(rt.presented("settings-cloud-characters").unwrap().0[1] < initial_y);
+        assert_eq!(VIEWS.get(), views, "scrolling vertically must reuse the view");
+        let previous_slots = rt.state.voice_ui.character_slots;
+        rt.set_viewport((1920.0, 680.0), 1.0);
+        for _ in 0..10 { rt.frame(1.0 / 120.0); }
+        assert_ne!(rt.state.voice_ui.character_slots, previous_slots);
+    }
+
+    #[test]
+    fn settings_tabs_center_when_they_fit_and_scroll_with_a_mouse_wheel() {
+        let mut state = State::fixture();
+        state.navigate(Page::Settings);
+        let mut rt = Runtime::new(state, super::super::view, (1800.0, 900.0), Env::new(true, 1.0));
+        rt.add_font(include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
+        rt.frame(0.016);
+        rt.settle_all();
+        rt.frame(0.016);
+        let viewport = rt.presented("settings-tab-viewport").unwrap().0;
+        let first = rt.presented("settings-tab-general").unwrap().0;
+        let last = rt.presented("settings-tab-data").unwrap().0;
+        assert!((first[0] + last[0] + last[2] - 2.0 * viewport[0] - viewport[2]).abs() < 2.0);
+
+        rt.set_viewport((920.0, 680.0), 1.0);
+        rt.frame(0.016);
+        rt.settle_all();
+        rt.frame(0.016);
+        let (x, y) = rt.find("settings-tab-viewport").unwrap();
+        assert!(rt.state.settings_ui.tab_scroll.get().max[0] > 0.0);
+        rt.wheel_event(rune::WheelEvent::new(0.0, 120.0).at(x, y));
+        rt.frame(0.016);
+        rt.frame(0.016);
+        assert!(rt.state.settings_ui.tab_scroll.get().offset[0] > 0.0);
+    }
+
     fn open(profile: &Profile) -> (Runtime<State>, mpsc::Receiver<Update>) {
         open_with_capture(profile, neuromita::video_capture::VideoCapture::for_desktop(&profile.0))
     }
@@ -1075,6 +1184,7 @@ mod api_acceptance {
             for step in 0..if fail_first || media_retry {3}else if group{2}else{1} {
             let deadline=Instant::now()+Duration::from_secs(180);
             let mut socket=loop {match listener.accept(){Ok((socket,_))=>break socket,Err(e) if e.kind()==std::io::ErrorKind::WouldBlock&&Instant::now()<deadline=>std::thread::sleep(Duration::from_millis(10)),Err(e)=>panic!("stream fixture accept: {e}")}};
+            socket.set_nonblocking(false).unwrap();
             socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
             let request={let mut reader=BufReader::new(&mut socket);let mut len=0;loop{let mut line=String::new();assert!(reader.read_line(&mut line).unwrap()>0);if line=="\r\n"{break;}if let Some(value)=line.to_ascii_lowercase().strip_prefix("content-length:"){len=value.trim().parse::<usize>().unwrap();}}let mut bytes=vec![0;len];reader.read_exact(&mut bytes).unwrap();serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()};
             assert_eq!(request["model"],"stream-fixture");assert_eq!(request["stream"],true);
@@ -1156,7 +1266,7 @@ mod api_acceptance {
             assert!(rt.presented("sandbox-participants-current").is_some());
             Some((event,other))
         }else{None};
-        // Use the ordinary text input and send button; request updates come from the loopback SSE provider.
+        // Request updates come from the loopback SSE provider.
         for _ in 0..10 {frame(&mut rt,&mut video);}
         let (x,y)=rt.find("chat-input").unwrap();rt.pointer_down(x,y);rt.pointer_up(x,y);
         rt.paste("Привет, Мита! Как ты сегодня?".to_owned());
@@ -1171,7 +1281,11 @@ mod api_acceptance {
             screenshots.capture(&mut rt,"sandbox-group-image-staged");
         }
         for _ in 0..14 {frame(&mut rt,&mut video);}
-        let (x,y)=rt.find("chat-send").unwrap();rt.pointer_down(x,y);rt.pointer_up(x,y);
+        if group {
+            let (x,y)=rt.find("chat-send").unwrap();rt.pointer_down(x,y);rt.pointer_up(x,y);
+        } else {
+            rt.key(rune::KeyEvent { key: rune::Key::Enter, mods: Default::default() });
+        }
         let pump=|rt:&mut Runtime<State>,video:&mut Option<Video>,ready:&dyn Fn(&State)->bool|{
             let deadline=Instant::now()+Duration::from_secs(90);
             while !ready(&rt.state){
@@ -2487,7 +2601,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         shots.capture(&mut rt,"hub-parameters-f5");
         assert!(rt.find("hub-weights-section").is_none());
         assert_eq!(rt.state.hub.gpu.as_deref(),Some("fixture-gpu"));
-        assert!(rt.find("hub-model-install").is_some());
+        assert!(rt.find("hub-model-install").is_none());
         assert!(rt.find("hub-save-steps").is_none());
         tap(&mut rt,"hub-gpu");
         shots.capture(&mut rt,"hub-parameters-gpu-choice");
@@ -2526,12 +2640,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         assert!(commands.try_recv().is_err());
         rt.update_if(|s,_|{s.hub.pending=None;let key=s.hub.selected.clone().unwrap();s.hub.select_package(key);true});
         rt.frame(0.016);rt.settle_all();rt.frame(0.016);
-        tap(&mut rt,"hub-detail-resources");
-        assert_eq!(rt.state.hub.detail_tab,DetailTab::Resources);
-        assert!(rt.find("hub-inference").is_none());
-        shots.capture(&mut rt,"hub-parameters-resources");
-        tap(&mut rt,"hub-review-weights");
-        assert!(matches!(commands.try_recv().unwrap(),Command::BrowseWorkers(WorkerBrowserCommand::PreviewWeights{..})));
+        assert!(rt.find("hub-detail-resources").is_none());
         rt.update_if(|s,_|{s.hub.pending=None;s.hub.select_package(key(&s.hub,"silero-tts"));true});
         rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         assert_eq!(rt.state.hub.detail_tab,DetailTab::Parameters);
@@ -2582,6 +2691,8 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         let pos = state.hub.packages.iter().position(|p| p.key.package_id == "silero-tts").unwrap();
         let mut package = state.hub.packages.remove(pos);
         package.verified = false;
+        package.rvc_available = false;
+        for model in &mut package.models { model.readiness.weights_ready = false; }
         let key = package.key.clone();
         let card = state.hub.cards.iter_mut().find(|c| c.key.as_ref() == Some(&key)).unwrap();
         card.status = SpeechHubResourceState::Discovered;
@@ -2712,7 +2823,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
     }
 
     #[test]
-    fn hub_install_more_opens_review_for_a_missing_model() {
+    fn hub_installs_only_the_selected_missing_model() {
         use super::super::hub_state::{Confirm, Pending, RecipeStage};
         use crate::desktop_common::runtime::WorkerBrowserCommand;
         let mut state = State::fixture();
@@ -2728,17 +2839,56 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         let mut rt = Runtime::new(state, super::super::view, (1440.0,900.0), Env::new(true,1.0));
         rt.add_font(include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
         rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+        assert!(rt.find("hub-model-install").is_none());
+        tap(&mut rt,"hub-model");
+        tap(&mut rt,"hub-model-option-v3_en");
+        assert_eq!(rt.state.hub.model.as_deref(), Some("v3_en"));
+        assert!(rt.find("hub-detail-resources").is_none());
+        let model_row = rt.presented("hub-model-section").unwrap().0;
         tap(&mut rt,"hub-model-install");
-        assert!(matches!(rt.state.hub.confirmation,Some(Confirm::Package(ref k)) if k == &key));
-        assert!(rt.find("hub-confirm-layer").is_some());
+        assert!(rt.state.hub.confirmation.is_none());
+        assert!(rt.find("hub-operation-status").is_some());
+        assert_eq!(rt.presented("hub-model-section").unwrap().0, model_row);
         assert_eq!(rt.state.hub.pending,Some(Pending::RecipePrepare));
         assert_eq!(rt.state.hub.recipe.as_ref().unwrap().stage,RecipeStage::Preparing);
         assert!(matches!(commands.try_recv().unwrap(),Command::BrowseWorkers(WorkerBrowserCommand::PrepareRecipe { model:Some(id), .. }) if id == "v3_en"));
         assert!(commands.try_recv().is_err());
+        tap(&mut rt,"hub-session-open");
+        assert!(matches!(rt.state.hub.confirmation,Some(Confirm::Package(ref k)) if k == &key));
         tap(&mut rt,"hub-confirm-cancel");
         assert!(rt.state.hub.confirmation.is_none());
+        assert!(!rt.state.hub.recipe.as_ref().unwrap().review_auto_open);
         assert_eq!(rt.state.hub.pending,Some(Pending::RecipePrepare));
         assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn hub_review_excludes_installed_models_and_rvc() {
+        use super::super::hub_state::{RecipeSession, RecipeStage};
+        use neuromita::ai_runtime::native_worker_recipe::WorkerRecipeSelection;
+        let mut state = State::fixture();
+        state.hub = super::super::hub_fixture::fixture();
+        state.preview = false;
+        state.navigate(Page::AiHub);
+        let key = state.hub.packages.iter().find(|p|p.key.package_id=="silero-tts").unwrap().key.clone();
+        state.hub.select_package(key.clone());
+        let mut recipe = RecipeSession::new(key.clone());
+        recipe.transition(RecipeStage::Review);
+        recipe.selection = Some(WorkerRecipeSelection {package_id:key.package_id.clone(),archive_sha256:key.archive_sha256.clone(),model_ids:vec!["v3_en".into()],include_rvc:false});
+        state.hub.recipe = Some(recipe);
+        state.hub_show_recipe(key);
+        let mut rt = Runtime::new(state, super::super::view, (1440.0,900.0), Env::new(true,1.0));
+        rt.add_font(include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
+        rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+        assert!(rt.find("hub-recipe-rvc-installed").is_some());
+        assert!(rt.find("hub-recipe-rvc").is_none());
+        tap(&mut rt,"hub-recipe-model-trigger");
+        assert!(rt.find("hub-recipe-models-option-v5_ru").is_some());
+        rt.update_if(|s,_| { s.hub_toggle_recipe_model("v5_ru"); s.hub_toggle_recipe_rvc(); true });
+        let selection = rt.state.hub.recipe.as_ref().unwrap().selection.as_ref().unwrap();
+        assert_eq!(selection.model_ids,vec!["v3_en"]);
+        assert!(!selection.include_rvc);
+        let mut video=RecipeVideo::new(); video.capture(&mut rt,"install-review-missing-only");
     }
 
     #[test]

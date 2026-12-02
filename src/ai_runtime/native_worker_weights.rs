@@ -396,6 +396,19 @@ pub(super) async fn copy_local(
     Ok(())
 }
 
+#[cfg(test)]
+#[test]
+fn gigaam_download_origin_is_restricted_to_official_https_path() {
+    let good = Url::parse("https://cdn.chatwm.opensmodel.sberdevices.ru/GigaAM/v3_ctc.ckpt").unwrap();
+    assert!(allowed_url(&good, false));
+    assert!(allowed_url(&good, true));
+    for invalid in ["http://cdn.chatwm.opensmodel.sberdevices.ru/GigaAM/v3_ctc.ckpt", "https://cdn.chatwm.opensmodel.sberdevices.ru/Other/file", "https://cdn.chatwm.opensmodel.sberdevices.ru/GigaAM/file?token=1", "https://cdn.chatwm.opensmodel.sberdevices.ru.evil.example/GigaAM/file"] {
+        let url = Url::parse(invalid).unwrap();
+        assert!(!allowed_url(&url, false));
+        assert!(!allowed_url(&url, true));
+    }
+}
+
 fn allowed_url(url: &Url, redirect: bool) -> bool {
     url.scheme() == "https"
         && url.port().is_none()
@@ -404,6 +417,9 @@ fn allowed_url(url: &Url, redirect: bool) -> bool {
         && url.fragment().is_none()
         && match url.host_str() {
             Some("huggingface.co" | "models.silero.ai" | "cloud.cp.jku.at") => true,
+            Some("cdn.chatwm.opensmodel.sberdevices.ru") => {
+                url.path().starts_with("/GigaAM/") && url.query().is_none()
+            }
             Some(
                 "cas-bridge.xethub.hf.co"
                 | "cdn-lfs.huggingface.co"

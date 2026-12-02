@@ -16,6 +16,12 @@ pub struct WorkerRecipeSelection {
     pub include_rvc: bool,
 }
 
+impl WorkerRecipeSelection {
+    pub fn has_resources(&self) -> bool {
+        !self.model_ids.is_empty() || self.include_rvc
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct WorkerRecipeModel {
     pub id: String,

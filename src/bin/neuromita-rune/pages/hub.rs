@@ -432,7 +432,7 @@ fn recipe_review(s: &State, recipe: &RecipeSession, layer: &mut Vec<El>) -> El {
     let Some(selection) = &recipe.selection else { return body(s.t(tr::hub_issue())); };
     let Some(package) = s.hub.packages.iter().find(|p| p.key.package_id == selection.package_id && p.key.archive_sha256 == selection.archive_sha256) else { return body(s.t(tr::hub_issue())); };
     let busy = s.hub.busy();
-    let enabled = !busy && selection.package_id != "rvc-v2";
+    let enabled = !busy && selection.package_id != "rvc-v2" && package.models.iter().any(|m| m.recipe_installable());
     let count = selection.model_ids.len();
     let caption = match count {
         0 => s.t(tr::hub_recipe_no_models()),
@@ -452,13 +452,13 @@ fn recipe_review(s: &State, recipe: &RecipeSession, layer: &mut Vec<El>) -> El {
     if recipe.model_menu {
         let list = col().w_full().gap(2.0).children(package.models.iter().map(|model| {
             let checked = selection.model_ids.contains(&model.id);
-            let enabled = !model.artifacts.iter().any(|(_, required)| *required);
+            let enabled = !busy && model.recipe_installable();
             let id = model.id.clone();
             row().key(format!("hub-recipe-models-option-{id}")).role("checkbox").label(&model.title).checked(checked).focusable(enabled).disabled(!enabled)
                 .w_full().h(34.0).gap(8.0).px(8.0).items_center().radius(6.0)
                 .fill(c(if checked { ACCENT_SOFT } else { TRANSPARENT })).hover_fill(c(SETTINGS_BUTTON_HOVER))
                 .child(label(&model.title,12.0,if checked {650.0} else {500.0},if checked {TEXT} else {MUTED}).grow(1.0).min_w(0.0).truncate())
-                .child(recipe_check(checked))
+                .child(if model.readiness.weights_ready { label(s.t(tr::hub_installed()),11.0,500.0,SUCCESS) } else if !model.automatic_download { label(s.t(tr::hub_recipe_manual()),11.0,500.0,MUTED) } else { recipe_check(checked) })
                 .on_press(move |s: &mut State| s.hub_toggle_recipe_model(&id))
         }));
         layer.push(col().key("hub-recipe-model-menu").role("dialog").label(s.t(tr::hub_models()))
@@ -471,8 +471,12 @@ fn recipe_review(s: &State, recipe: &RecipeSession, layer: &mut Vec<El>) -> El {
         .child(col().gap(5.0).child(label(s.t(tr::hub_models()),12.0,550.0,MUTED)).child(trigger));
     if matches!(selection.package_id.as_str(), "silero-tts" | "f5-tts" | "fish-speech-1.5" | "omnivoice") {
         let title = s.t(if selection.package_id == "silero-tts" { tr::hub_recipe_rvc() } else { tr::hub_recipe_rvc_optional() });
-        result = result.child(row().key("hub-recipe-rvc").role("checkbox").label(&title).checked(selection.include_rvc).focusable(!busy).disabled(busy).items_center().gap(8.0).h(30.0).radius(6.0).hover_fill(c(SETTINGS_BUTTON_HOVER))
-            .child(recipe_check(selection.include_rvc)).child(label(title,13.0,500.0,TEXT).wrap()).on_press(|s: &mut State| s.hub_toggle_recipe_rvc()));
+        result = if package.rvc_available {
+            result.child(row().key("hub-recipe-rvc-installed").items_center().gap(8.0).h(30.0).child(label("RVC v2",13.0,500.0,TEXT).grow(1.0)).child(label(s.t(tr::hub_installed()),11.0,500.0,SUCCESS)))
+        } else {
+            result.child(row().key("hub-recipe-rvc").role("checkbox").label(&title).checked(selection.include_rvc).focusable(!busy).disabled(busy).items_center().gap(8.0).h(30.0).radius(6.0).hover_fill(c(SETTINGS_BUTTON_HOVER))
+                .child(recipe_check(selection.include_rvc)).child(label(title,13.0,500.0,TEXT).wrap()).on_press(|s: &mut State| s.hub_toggle_recipe_rvc()))
+        };
     }
     if let Some(plan) = &recipe.plan {
         let line = |title: String, size: String, installed: bool| {
@@ -538,7 +542,7 @@ fn recipe_dialog(s: &State, key: &Key, layer: &mut Vec<El>) -> El {
     if stage.is_some_and(RecipeStage::transferring) {
         footer = footer.child(danger_button("hub-recipe-cancel-operation", s.t(tr::hub_recipe_cancel_action()),false).disabled(stage == Some(RecipeStage::Cancelling)).on_press(|s: &mut State| s.hub_request_cancel_recipe()));
     } else if stage == Some(RecipeStage::Review) {
-        let can_confirm = !s.hub.busy() && recipe.is_some_and(|r| !r.model_menu && r.selection.as_ref().is_some_and(|selection| !selection.model_ids.is_empty()));
+        let can_confirm = !s.hub.busy() && recipe.is_some_and(|r| !r.model_menu && r.selection.as_ref().is_some_and(|selection| selection.has_resources()));
         if s.hub.packages.iter().find(|p| &p.key == key).is_some_and(|p| p.models.iter().any(|m| m.artifacts.iter().any(|(_, required)| *required))) {
             let key = key.clone();
             footer = footer.child(button("hub-recipe-manual", s.t(tr::hub_recipe_manual())).disabled(s.hub.busy()).on_press(move |s: &mut State| {
@@ -630,8 +634,119 @@ fn confirm(s: &State, confirm: &Confirm, layer: &mut Vec<El>) -> El {
             ),
     )
 }
+fn operation_status(s: &State) -> Option<El> {
+    let active_recipe = s.hub.recipe.as_ref().filter(|recipe| {
+        let in_catalog = s.hub.selected.is_none()
+            && s.hub.cards.iter().any(|card| {
+                card.key.as_ref() == Some(&recipe.key) && s.hub.filter(card)
+            });
+        let selected_install = recipe.requested_model.is_some()
+            && s.hub.selected.as_ref() == Some(&recipe.key)
+            && s.hub.model == recipe.requested_model;
+        !in_catalog && (!recipe.stage.terminal() || selected_install)
+    });
+    let working = s.hub.pending.is_some() && !s.hub.recipe_reserved();
+    let download = s
+        .hub
+        .download
+        .as_ref()
+        .filter(|(_, _, active)| *active && !s.hub.recipe_reserved());
+    if s.hub.error.is_none()
+        && s.hub.notice.is_none()
+        && !working
+        && download.is_none()
+        && active_recipe.is_none()
+    {
+        return None;
+    }
+    let mut status = col().key("hub-operation-status").w_full().gap(6.0);
+    if let Some(error) = &s.hub.error {
+        status = status.child(
+            panel()
+                .padding(10.0)
+                .border(1.0, c(DANGER))
+                .child(label(error, 12.0, 500.0, DANGER).wrap()),
+        );
+    }
+    if let Some(notice) = &s.hub.notice {
+        status = status.child(label(s.t(notice.clone()), 12.0, 550.0, SUCCESS).wrap());
+    }
+    if working {
+        status = status.child(label(s.t(tr::hub_working()), 12.0, 500.0, MUTED));
+    }
+    if let Some((summary, percent, _)) = download {
+        status = status.child(
+            panel()
+                .padding(11.0)
+                .gap(6.0)
+                .child(
+                    row()
+                        .items_center()
+                        .gap(9.0)
+                        .child(label(summary, 12.0, 550.0, TEXT).grow(1.0).wrap())
+                        .child(label(format!("{percent}%"), 12.0, 650.0, TEXT))
+                        .child(
+                            button("hub-cancel-download", s.t(tr::hub_cancel_download())).on_press(
+                                |s: &mut State| {
+                                    s.dispatch(Command::CancelNativePackageInstall);
+                                },
+                            ),
+                        ),
+                )
+                .child(
+                    el().w_full().h(5.0).radius(3.0).fill(c(CONTROL)).child(
+                        el().h(5.0)
+                            .w_frac(*percent as f32 / 100.0)
+                            .radius(3.0)
+                            .fill(c(ACCENT)),
+                    ),
+                ),
+        );
+    }
+    if let Some(recipe) = active_recipe {
+        let key = recipe.key.clone();
+        let transferring = recipe.stage.transferring();
+        let progress = s.hub.download.as_ref().filter(|(_, _, active)| *active && transferring);
+        let caption = format!(
+            "{} — {}",
+            worker_label(&key.package_id).0,
+            recipe_caption(s, recipe.stage)
+        );
+        status = status.child(
+            panel()
+                .padding(9.0)
+                .gap(6.0)
+                .child(
+                    row()
+                        .items_center()
+                        .gap(9.0)
+                        .children(transferring.then(|| {
+                            rune_kit::Loader::new().size(16.0).build(&super::super::theme::kit())
+                        }))
+                        .child(label(caption, 13.0, 600.0, TEXT).grow(1.0).truncate())
+                        .children(progress.map(|(_, percent, _)| {
+                            label(format!("{percent}%"), 12.0, 650.0, TEXT)
+                        }))
+                        .child(
+                            button("hub-session-open", s.t(tr::hub_recipe_info()))
+                                .on_press(move |s: &mut State| s.hub_show_recipe(key.clone())),
+                        )
+                        .children(transferring.then(|| {
+                            danger_button("hub-session-cancel", s.t(tr::hub_recipe_cancel_action()), false)
+                                .disabled(recipe.stage == RecipeStage::Cancelling)
+                                .on_press(|s: &mut State| s.hub_request_cancel_recipe())
+                        })),
+                )
+                .children(recipe.error.as_ref().map(|message| {
+                    label(message, 12.0, 500.0, DANGER).wrap()
+                })),
+        );
+    }
+    Some(status)
+}
+
 pub fn view(s: &State) -> El {
-    let mut page = col()
+    let page = col()
         .key("page-hub")
         .w_full()
         .h_full()
@@ -667,66 +782,18 @@ pub fn view(s: &State) -> El {
                 })
         ))
         .children(s.hub.selected.is_none().then(divider));
-    if let Some(error) = &s.hub.error {
-        page = page.child(
-            panel()
-                .padding(10.0)
-                .border(1.0, c(DANGER))
-                .child(label(error, 12.0, 500.0, DANGER).wrap()),
-        );
-    }
-    if let Some(notice) = &s.hub.notice {
-        page = page.child(label(s.t(notice.clone()), 12.0, 550.0, SUCCESS).wrap());
-    }
-    if s.hub.pending.is_some() && !s.hub.recipe_reserved() {
-        page = page.child(label(s.t(tr::hub_working()), 12.0, 500.0, MUTED));
-    }
-    if let Some((summary, percent, true)) = &s.hub.download && !s.hub.recipe_reserved() {
-        page = page.child(
-            panel()
-                .padding(11.0)
-                .gap(6.0)
-                .child(
-                    row()
-                        .items_center()
-                        .gap(9.0)
-                        .child(label(summary, 12.0, 550.0, TEXT).grow(1.0).wrap())
-                        .child(label(format!("{percent}%"), 12.0, 650.0, TEXT))
-                        .child(
-                            button("hub-cancel-download", s.t(tr::hub_cancel_download())).on_press(
-                                |s: &mut State| {
-                                    s.dispatch(Command::CancelNativePackageInstall);
-                                },
-                            ),
-                        ),
-                )
-                .child(
-                    el().w_full().h(5.0).radius(3.0).fill(c(CONTROL)).child(
-                        el().h(5.0)
-                            .w_frac(*percent as f32 / 100.0)
-                            .radius(3.0)
-                            .fill(c(ACCENT)),
-                    ),
-                ),
-        );
-    }
-    if let Some(recipe) = s.hub.recipe.as_ref().filter(|r| !r.stage.terminal()) {
-        let visible = s.hub.selected.is_none() && s.hub.cards.iter().any(|card| card.key.as_ref() == Some(&recipe.key) && s.hub.filter(card));
-        if !visible {
-            let key = recipe.key.clone();
-            page = page.child(panel().padding(9.0).child(row().items_center().gap(9.0)
-                .children(recipe.stage.transferring().then(|| rune_kit::Loader::new().size(16.0).build(&super::super::theme::kit())))
-                .child(label(format!("{} · {}", worker_label(&key.package_id).0, recipe_caption(s, recipe.stage)), 13.0, 600.0, TEXT).grow(1.0).truncate())
-                .child(button("hub-session-open", s.t(tr::hub_recipe_info())).on_press(move |s: &mut State| s.hub_show_recipe(key.clone())))
-                .children(recipe.stage.transferring().then(|| danger_button("hub-session-cancel", s.t(tr::hub_recipe_cancel_action()),false).disabled(recipe.stage == RecipeStage::Cancelling).on_press(|s: &mut State| s.hub_request_cancel_recipe())))));
-        }
-    }
     let mut layer = Vec::new();
     let content = page.child(if s.hub.selected.is_some() {
         detail::view(s, &mut layer)
     } else {
         catalog(s)
-    });
+    }).children(operation_status(s).map(|status| {
+        if s.hub.selected.is_some() {
+            row().w_full().justify_center().child(status.max_w(820.0))
+        } else {
+            status
+        }
+    }));
     if let Some(confirmation) = &s.hub.confirmation {
         let mut popups = Vec::new();
         let panel = confirm(s, confirmation, &mut popups).role("dialog").label(s.t(tr::hub_confirm_install())).max_w(if matches!(confirmation, Confirm::Package(_) | Confirm::CancelRecipe { .. }) { 510.0 } else { 720.0 }).min_h(0.0).shrink().modal(false, |s: &mut State| s.hub_cancel_confirmation());

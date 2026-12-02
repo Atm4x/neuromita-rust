@@ -1437,7 +1437,7 @@ impl AiHubNativeService {
         if plan.revision()? != revision {
             return Err("Installation plan changed; review it again".into());
         }
-        if plan.selection.model_ids.is_empty() { return Err("Select at least one model; the verified worker package can be retained without installing resources".into()); }
+        if !plan.selection.has_resources() { return Err("Select at least one model or RVC; the verified worker package can be retained without installing resources".into()); }
         if plan.pending_rvc.is_some() { return Err("Discover RVC dependencies and confirm the complete plan first".into()); }
         if plan.requires_license() && !license_accepted {
             return Err("Confirm the NVIDIA license before installing TensorRT-RTX".into());

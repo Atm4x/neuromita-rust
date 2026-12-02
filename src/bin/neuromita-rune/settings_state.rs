@@ -221,6 +221,7 @@ pub struct SettingsUi {
     pub pending: Option<Edit>,
     pub volume_draft: Option<u8>,
     pub viewport_width: f32,
+    pub tab_scroll: std::rc::Rc<std::cell::Cell<rune::ScrollPos>>,
     pub expanded: std::collections::BTreeMap<&'static str, bool>,
     pub language_combo: ComboboxState,
 }

@@ -11,7 +11,17 @@ pub struct Assets {
 
 impl Assets {
     pub fn load() -> Self {
-        let cache = ImageCache::new(Arc::new(|| {}));
+        let assets = Self::queue(Arc::new(|| {}));
+        for image in assets.icons.values().chain(assets.portraits.values()) {
+            image.wait().expect("embedded desktop asset");
+        }
+        assets.background.wait().expect("embedded Home artwork");
+        assets.logo.wait().expect("embedded NeuroMita logo");
+        assets
+    }
+
+    pub fn queue(wake: rune_core::Waker) -> Self {
+        let cache = ImageCache::new(wake);
         let background = cache.load(&include_bytes!("../../../assets/launcher_ui/bg.jpg")[..]);
         let logo = cache.load(&include_bytes!("../../../assets/launcher_ui/NM_Logo.png")[..]);
         let sources: &[(&str, &[u8])] = &[
@@ -131,11 +141,7 @@ impl Assets {
         ];
         let icons = sources
             .iter()
-            .map(|(key, bytes)| {
-                let image = cache.svg(*bytes, 64.0, 1.0);
-                image.wait().expect("embedded SVG");
-                (*key, image)
-            })
+            .map(|(key, bytes)| (*key, cache.svg(*bytes, 64.0, 1.0)))
             .collect();
         use neuromita::character::CharacterId;
         let portraits = [
@@ -169,14 +175,8 @@ impl Assets {
             ),
         ]
         .into_iter()
-        .map(|(id, bytes)| {
-            let image = cache.load(bytes);
-            image.wait().expect("embedded portrait");
-            (id, image)
-        })
+        .map(|(id, bytes)| (id, cache.load(bytes)))
         .collect();
-        background.wait().expect("embedded Home artwork");
-        logo.wait().expect("embedded NeuroMita logo");
         Self {
             background,
             logo,
