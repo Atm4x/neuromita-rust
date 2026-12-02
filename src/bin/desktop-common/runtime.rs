@@ -129,6 +129,8 @@ pub enum Command {
     CancelBeatIndex(uuid::Uuid),
     CheckNativeUpdate,
     DownloadNativeUpdate,
+    #[cfg(feature = "rune-ui")]
+    PrepareNativeUpdate(uuid::Uuid, neuromita::updater::check::NativeDownloadResult),
     Dataset(super::dataset::Action, super::dataset::Query),
     ExportDataset(neuromita::finetune::ExportFormat, PathBuf, PathBuf, neuromita::finetune::SampleFilters),
     SelectSpeechModel(
@@ -596,6 +598,8 @@ pub enum Update {
     BeatFinished(uuid::Uuid, Option<Result<neuromita::music::batch::BatchSummary,String>>, Result<neuromita::game_link::BeatCacheView,String>),
     NativeUpdateChecked(Result<neuromita::updater::check::NativeUpdateResult, String>),
     NativeUpdateDownloaded(Result<neuromita::updater::check::NativeDownloadResult, String>),
+    #[cfg(feature = "rune-ui")]
+    NativeUpdatePrepared(uuid::Uuid, Result<neuromita::updater::install::PreparedNativeUpdate, String>),
     Dataset(Result<Box<super::dataset::DatasetView>, String>),
     DatasetExported(Result<neuromita::finetune::ExportReport, String>),
     Mcp(neuromita::mcp::McpStatus),
@@ -1265,6 +1269,23 @@ async fn observe(
                             };
                             Update::NativeUpdateDownloaded(result)
                         });
+                    }
+                    refresh_views = false;
+                },
+                #[cfg(feature = "rune-ui")]
+                Some(Command::PrepareNativeUpdate(ticket, review)) => {
+                    if update_tasks.is_empty() {
+                        let directory = directory.to_owned();
+                        let cancel = stop.child_token();
+                        update_tasks.spawn(async move {
+                            let result = match neuromita::portable::PortableDataRoot::resolve(Some(&directory)) {
+                                Ok(root) => tokio::time::timeout(Duration::from_secs(180),neuromita::updater::install::prepare_reviewed_native_update(&root,&review,&cancel)).await.map_err(|e|e.to_string()).and_then(|r|r.map_err(|e|e.to_string())),
+                                Err(e) => Err(e.to_string()),
+                            };
+                            Update::NativeUpdatePrepared(ticket, result)
+                        });
+                    } else {
+                        publish(Update::NativeUpdatePrepared(ticket,Err("Update operation already in progress".into())));
                     }
                     refresh_views = false;
                 },

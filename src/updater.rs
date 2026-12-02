@@ -286,6 +286,25 @@ impl UpdateStager {
         })
     }
 
+    pub(crate) async fn reuse_verified(
+        &self,
+        asset: &UpdateAsset,
+        cancel: &CancellationToken,
+    ) -> Result<StagedArtifact, UpdateError> {
+        if cancel.is_cancelled() {
+            return Err(UpdateError::Cancelled);
+        }
+        self.prepare_directory().await?;
+        let digest = asset.sha256();
+        let path = self.stage_directory.join(format!("sha256-{digest}.artifact"));
+        tokio::select! {
+            _ = cancel.cancelled() => return Err(UpdateError::Cancelled),
+            result = self.verify_file(&path, asset) => result
+                .map_err(|_| UpdateError::CorruptStage(path.clone()))?,
+        }
+        Ok(StagedArtifact { path, size: asset.size(), sha256: digest, reused: true })
+    }
+
     pub async fn stage(
         &self,
         asset: &UpdateAsset,
@@ -300,17 +319,7 @@ impl UpdateStager {
             .stage_directory
             .join(format!("sha256-{digest}.artifact"));
         if fs::try_exists(&final_path).await? {
-            tokio::select! {
-                _ = cancel.cancelled() => return Err(UpdateError::Cancelled),
-                result = self.verify_file(&final_path, asset) => result
-                    .map_err(|_| UpdateError::CorruptStage(final_path.clone()))?,
-            }
-            return Ok(StagedArtifact {
-                path: final_path,
-                size: asset.size,
-                sha256: digest,
-                reused: true,
-            });
+            return self.reuse_verified(asset, cancel).await;
         }
         let response = tokio::select! {
             _ = cancel.cancelled() => return Err(UpdateError::Cancelled),

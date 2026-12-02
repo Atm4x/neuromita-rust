@@ -160,6 +160,7 @@ pub enum UiUpdate {
     BeatFinished(uuid::Uuid,Option<Result<neuromita::music::batch::BatchSummary,String>>,Result<neuromita::game_link::BeatCacheView,String>),
     NativeUpdateChecked(Result<neuromita::updater::check::NativeUpdateResult,String>),
     NativeUpdateDownloaded(Result<neuromita::updater::check::NativeDownloadResult,String>),
+    NativeUpdatePrepared(uuid::Uuid,Result<neuromita::updater::install::PreparedNativeUpdate,String>),
     Dataset(Result<Box<crate::desktop_common::dataset::DatasetView>,String>),
     DatasetExported(Result<neuromita::finetune::ExportReport,String>),
     Language(Language),
@@ -211,6 +212,7 @@ impl UiUpdate {
             Update::SeaBattle(id, explicit, result) => Self::SeaBattle(id, explicit, result),
             Update::NativeUpdateChecked(v) => Self::NativeUpdateChecked(v),
             Update::NativeUpdateDownloaded(v) => Self::NativeUpdateDownloaded(v),
+            Update::NativeUpdatePrepared(ticket,v) => Self::NativeUpdatePrepared(ticket,v),
             Update::Dataset(v) => Self::Dataset(v),
             Update::DatasetExported(v) => Self::DatasetExported(v),
             Update::Connecting => Self::Connecting,
@@ -481,6 +483,7 @@ impl State {
             })
     }
     fn close_settings_popups(&mut self) {
+        self.standard_ui.update_review=None;
         self.standard_ui.dataset_clear=false;
         self.standard_ui.dataset_browser=None;
         self.standard_ui.camera_combo.close();
@@ -661,6 +664,22 @@ impl State {
         }
     }
     fn apply_rendered(&mut self, event: UiUpdate, tx: &mut rune::Tx) -> bool {
+        let event=match event {
+            UiUpdate::NativeUpdatePrepared(ticket,result) => {
+                if self.standard_ui.update_ticket!=Some(ticket){return false;}
+                self.standard_ui.update_ticket=None;
+                match result {
+                    Ok(prepared) if self.engine_live() => match prepared.schedule(){
+                        Ok(_) => tx.quit(),
+                        Err(error) => self.standard_ui.update_error=Some(error.to_string()),
+                    },
+                    Ok(_) => self.standard_ui.update_error=Some("Core is no longer available".into()),
+                    Err(error) => self.standard_ui.update_error=Some(error),
+                }
+                return true;
+            },
+            event=>event,
+        };
         let animate=match &event {
             UiUpdate::Conversation(o,next) if self.page==Page::Sandbox && self.accepts(*o) => self.conversation.as_ref().is_some_and(|old| {
                 let before = super::pages::sandbox::streaming_content(old);
@@ -788,7 +807,8 @@ impl State {
             },
             UiUpdate::Chess(v)=>{let ui=&mut self.standard_ui.chess;ui.pending=false;ui.selected=None;match v{Ok(game)=>{ui.game=game;ui.error=None;},Err(e)=>ui.error=Some(e)}},
             UiUpdate::NativeUpdateChecked(v)=>{self.standard_ui.checking_update=false;self.standard_ui.update=Some(v);},
-            UiUpdate::NativeUpdateDownloaded(v)=>{self.standard_ui.downloading_update=false;self.standard_ui.download=Some(v);},
+            UiUpdate::NativeUpdateDownloaded(v)=>{self.standard_ui.downloading_update=false;self.standard_ui.update_review=None;self.standard_ui.download=Some(v);},
+            UiUpdate::NativeUpdatePrepared(..)=>return false,
             UiUpdate::Dataset(v)=>{self.standard_ui.dataset_busy=false;self.standard_ui.dataset_clear=false;if let Ok(view)=&v{self.standard_ui.dataset_draft.observe(view);}self.standard_ui.dataset=Some(v);},
             UiUpdate::DatasetExported(v)=>{self.standard_ui.dataset_busy=false;self.standard_ui.dataset_export=Some(v);},
             UiUpdate::Releases(v) => {
@@ -2140,6 +2160,46 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
             true
         });
         rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+    }
+
+    #[test]
+    fn native_update_review_fences_receipt_and_reports_preflight_failure() {
+        use neuromita::updater::check::{NativeDownloadResult as D, NativeUpdateResult as U};
+        let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
+        let profile=Profile(std::env::temp_dir().join(format!("rune-update-{}",uuid::Uuid::new_v4())));
+        std::fs::create_dir_all(&profile.0).unwrap();
+        let (mut rt,rx)=open(&profile);
+        wait_for(&mut rt,&rx,|s|s.standard_editable());
+        rt.update_if(|s,_|{s.select_settings_tab(super::super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Updates));true});
+        rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        fn click(rt:&mut Runtime<State>,key:&str){let target=key.to_owned();rt.update_if(move|_,tx|{tx.scroll_into_view(&target);true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);tap(rt,key);}
+        assert!(!rt.state.can_install_update());
+        click(&mut rt,"updates-install");assert!(rt.state.standard_ui.update_review.is_none());
+        let name=neuromita::updater::check::native_asset_name(std::env::consts::OS,std::env::consts::ARCH).unwrap().to_owned();
+        let receipt=D::Verified{tag:"v9.0.0".into(),asset_name:name.clone(),size:1234,sha256:"a".repeat(64),reused:true};
+        rt.update_if(|s,_|{s.apply(UiUpdate::NativeUpdateChecked(Ok(U::Available{tag:"v9.0.0".into(),asset_name:name})));s.apply(UiUpdate::NativeUpdateDownloaded(Ok(receipt.clone())))});
+        rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        assert!(rt.state.can_install_update());
+        click(&mut rt,"updates-install");assert_eq!(rt.state.standard_ui.update_review.as_ref(),Some(&receipt));
+        let mut screenshots=Screenshots::new();screenshots.capture_at(&mut rt,"native-update-review",Some("updates-install-confirm"));
+        click(&mut rt,"updates-install-cancel");assert!(rt.state.standard_ui.update_review.is_none());assert!(!rt.state.update_busy());
+        click(&mut rt,"updates-install");rt.update_if(|s,_|{s.select_settings_tab(super::super::settings_state::Tab::General);true});
+        assert!(rt.state.standard_ui.update_review.is_none());
+        rt.update_if(|s,_|{s.select_settings_tab(super::super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Updates));true});
+        rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        click(&mut rt,"updates-install");
+        rt.update_if(|s,tx|{assert!(!s.apply_rendered(UiUpdate::NativeUpdatePrepared(uuid::Uuid::new_v4(),Err("stale".into())),tx));false});
+        assert!(rt.state.standard_ui.update_error.is_none());
+        rt.update_if(|s,_|{s.apply(UiUpdate::NativeUpdateDownloaded(Ok(D::NotEligible(U::NotPublished))));true});
+        assert!(rt.state.standard_ui.update_review.is_none());assert!(!rt.state.can_install_update());
+        rt.update_if(|s,_|s.apply(UiUpdate::NativeUpdateDownloaded(Ok(receipt))));
+        rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        click(&mut rt,"updates-install");click(&mut rt,"updates-install-confirm");
+        assert!(rt.state.standard_ui.update_ticket.is_some());assert!(rt.state.update_busy());
+        wait_for(&mut rt,&rx,|s|s.standard_ui.update_ticket.is_none());
+        assert!(rt.state.standard_ui.update_error.as_ref().is_some_and(|e|e.contains("installed GUI executable")));
+        assert!(rt.state.engine_live());
+        assert!(!profile.0.join("updates/staged").exists());
     }
 
     #[test]

@@ -175,6 +175,9 @@ pub(super) struct StandardUi {
     pub reminder_zone: TextEdit,
     last_reminder_zone: Option<TimeZoneId>,
     pub checking_update:bool,pub downloading_update:bool,pub update:Option<Result<NativeUpdateResult,String>>,pub download:Option<Result<NativeDownloadResult,String>>,
+    pub update_review:Option<NativeDownloadResult>,
+    pub update_ticket:Option<uuid::Uuid>,
+    pub update_error:Option<String>,
     pub dataset_browser:Option<DatasetBrowser>,
     pub dataset_busy:bool,pub dataset:Option<Result<Box<DatasetView>,String>>,pub dataset_draft:DatasetDraft,pub dataset_clear:bool,pub dataset_export:Option<Result<neuromita::finetune::ExportReport,String>>,
 }
@@ -199,6 +202,8 @@ impl StandardUi {
         self.sea_battle = SeaBattleUi::default();
         if self.checking_update {self.update=Some(Err(error.into()));}self.checking_update=false;
         if self.downloading_update {self.download=Some(Err(error.into()));}self.downloading_update=false;
+        self.update_review=None;
+        if self.update_ticket.take().is_some(){self.update_error=Some(error.into());}
         if self.dataset_busy {self.dataset=Some(Err(error.into()));}self.dataset_busy=false;self.dataset_clear=false;self.dataset_browser=None;
     }
 }
@@ -308,8 +313,23 @@ impl State {
         let Some(active)=self.dataset_active()else{return;};
         if self.dispatch(Command::ExportDataset(format,path,active.directory.clone(),active.query.filters.clone())){self.standard_ui.dataset_busy=true;self.standard_ui.dataset_export=None;}
     }
-    pub fn check_update(&mut self){if self.engine_live()&&!self.standard_ui.checking_update&&!self.standard_ui.downloading_update&&self.dispatch(Command::CheckNativeUpdate){self.standard_ui.checking_update=true;self.standard_ui.download=None;}}
-    pub fn download_update(&mut self){if self.engine_live()&&!self.standard_ui.checking_update&&!self.standard_ui.downloading_update&&matches!(self.standard_ui.update,Some(Ok(NativeUpdateResult::Available{..})))&&self.dispatch(Command::DownloadNativeUpdate){self.standard_ui.downloading_update=true;self.standard_ui.download=None;}}
+    pub fn update_busy(&self)->bool { let u=&self.standard_ui;u.checking_update||u.downloading_update||u.update_ticket.is_some() }
+    pub fn can_install_update(&self)->bool {
+        self.engine_live()&&!self.update_busy()&&matches!(self.standard_ui.download,Some(Ok(NativeDownloadResult::Verified{..})))
+    }
+    pub fn check_update(&mut self){if self.engine_live()&&!self.update_busy()&&self.dispatch(Command::CheckNativeUpdate){self.standard_ui.checking_update=true;self.standard_ui.download=None;self.standard_ui.update_review=None;self.standard_ui.update_error=None;}}
+    pub fn download_update(&mut self){if self.engine_live()&&!self.update_busy()&&matches!(self.standard_ui.update,Some(Ok(NativeUpdateResult::Available{..})))&&self.dispatch(Command::DownloadNativeUpdate){self.standard_ui.downloading_update=true;self.standard_ui.download=None;self.standard_ui.update_review=None;self.standard_ui.update_error=None;}}
+    pub fn review_update(&mut self){if self.can_install_update(){self.standard_ui.update_review=self.standard_ui.download.as_ref().and_then(|r|r.as_ref().ok()).cloned();self.standard_ui.update_error=None;}}
+    pub fn prepare_update(&mut self){
+        if !self.can_install_update(){return;}
+        let Some(review)=self.standard_ui.update_review.clone() else{return;};
+        if self.standard_ui.download.as_ref().and_then(|r|r.as_ref().ok())!=Some(&review){self.standard_ui.update_review=None;return;}
+        let ticket=uuid::Uuid::new_v4();
+        if self.dispatch(Command::PrepareNativeUpdate(ticket,review)){
+            self.standard_ui.update_ticket=Some(ticket);self.standard_ui.update_review=None;self.standard_ui.update_error=None;
+        }
+    }
+
 }
 
 #[cfg(test)]

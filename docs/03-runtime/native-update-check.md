@@ -389,3 +389,33 @@ error preservation without needing a live Slint window. A successful
 `quit_event_loop` request means the shutdown was requested; it does not prove
 that every GUI process has already exited. The helper's bounded parent-exit
 wait and fail-closed recovery rules still apply.
+
+## Rune reviewed installation (current unified executable)
+
+Rune Settings → Updates exposes check, verified download, and a distinct
+**Install and restart** review. The latter is enabled only for a downloaded
+receipt; confirmation identifies the exact tag, platform asset, byte length
+and SHA-256. Preparation fetches that tag from the canonical publisher and
+rechecks all four fields and the newer-version rule. The existing stager
+rehashes the cached package without implicitly downloading a missing file or
+substituting another release. A missing, changed or corrupt candidate requires
+an explicit download/check again. The same `SingleFileActivator` prepares a
+transaction; a dropped unconsumed completion discards its unapplied candidate.
+
+Only the matching GUI operation completion may schedule the existing helper.
+The ordinary Rune quit path drops desktop and launcher owners; the helper
+waits for the exact parent exit, replaces the fixed unified `neuromita[.exe]`
+file and restarts the default portable profile. A scheduling failure is
+reported without quitting. Rune's native first-frame/visible-window readiness
+callback acknowledges the existing nonce-bound journal once per process; an
+isolated preview or offscreen test cannot acknowledge readiness. This proves
+GUI event-loop startup, not readiness of every Core service or Unity game.
+
+The Linux updater E2E includes an opt-in real Rune restart scenario with
+`NEUROMITA_TEST_RUNE_RESTART=1` under a native display (e.g. isolated Xvfb).
+It uses a copied test launcher and real application binary, never downloads
+production updates, and terminates only its isolated test process group after
+checking the report and preserved profile. Real Windows and a publisher release
+remain separate acceptance items. The earlier helper filenames in this document
+are historical: the current unified executable copies itself to
+`.neuromita-updater/neuromita[.exe]`.

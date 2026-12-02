@@ -154,6 +154,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let windows=game_windows::Windows::register(&mut app,handle.clone(),fonts);
     let args = options.rune_args.clone();
     let ready = handle.clone();
+    let mut readiness_attempted = false;
     let result = app
         .args(args)
         .init(move || {
@@ -165,7 +166,18 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             state
         })
-        .on_ready(move |_| ready.update(|state, _| state.start_services()))
+        .on_ready(move |_| {
+            let acknowledge = ready.is_visible() && !readiness_attempted;
+            readiness_attempted |= acknowledge;
+            ready.update(move |state, _| {
+                state.start_services();
+                if acknowledge && !state.preview {
+                    if let Err(error) = neuromita::updater::handoff::acknowledge_gui_ready() {
+                        state.error = Some(format!("Update startup confirmation failed: {error}"));
+                    }
+                }
+            });
+        })
         .try_run();
     neuromita::diagnostics::boundary(
         Boundary::GuiFinish,

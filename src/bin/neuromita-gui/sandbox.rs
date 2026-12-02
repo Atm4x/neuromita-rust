@@ -919,6 +919,8 @@ fn apply_with_catalog(
             }
         }
         Update::PresetSaved(id) => super::settings::saved(window, Some(id)),
+        #[cfg(feature = "rune-ui")]
+        Update::NativeUpdatePrepared(..) => {},
         Update::NativeUpdateChecked(..) | Update::NativeUpdateDownloaded(..) | Update::Dataset(..) | Update::DatasetExported(..) | Update::AssetInventory(..) | Update::BeatProgress(..) | Update::BeatFinished(..) => {},
         #[cfg(feature = "rune-ui")]
         Update::CharacterInspector(..) => {},
