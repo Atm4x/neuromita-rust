@@ -4,7 +4,7 @@ use super::super::{
     state::{Page, State},
     theme::*,
 };
-use crate::desktop_common::{capture::Action, runtime::Command};
+use crate::desktop_common::{capture::{Action, BufferSource}, runtime::Command};
 use neuromita::character::{CharacterId, character_definition};
 use rune::{El, FileDialogOptions, ScrollFade, ScrollSpec, SurfaceFit, TextStyle, col, el, row, text_input};
 mod inspector;
@@ -95,6 +95,7 @@ fn composer(s: &State) -> El {
         .children(s.sandbox_ui.draft_sync.rejected().then(|| icon_button("sandbox-draft-retry",local(s,"Повторить синхронизацию черновика","Retry draft sync"),'\u{f021}',32.0,live,false)
             .on_press(|s: &mut State|s.draft_changed())))
         .child(spacer())
+        .children(s.sandbox_ui.buffering().then(|| button("sandbox-stop-buffers",local(s,"Стоп захват","Stop capture")).h(28.0).on_press(|s: &mut State| s.capture_action(Action::StopBuffers))))
         .children((s.settings.as_ref().is_some_and(|v|v.values.capture.auto_attach_screen) && s.sandbox_ui.file.is_none() && !s.sandbox_ui.has_preview()).then(|| label(local(s,if s.sandbox_ui.auto_send_ticket().is_some(){"Получение снимка…"}else{"Снимок при отправке"},if s.sandbox_ui.auto_send_ticket().is_some(){"Capturing screenshot…"}else{"Screenshot on send"}),10.0,500.0,ACCENT_HOVER).key("sandbox-auto-attach-indicator").truncate()))
         .children(s.sandbox_ui.auto_send_ticket().map(|ticket|icon_button("sandbox-auto-attach-cancel",local(s,"Отменить отправку снимка","Cancel screenshot send"),'\u{f00d}',28.0,live,false).on_press(move|s:&mut State|{if s.sandbox_ui.auto_send_ticket()==Some(ticket) && let Some(origin)=s.origin(){s.dispatch(Command::CancelScreenSend(origin,ticket));}})))
         .child(label("Shift + Enter",10.0,450.0,SUBTLE).truncate())
@@ -131,7 +132,7 @@ fn confirmation(s: &State) -> Option<El> {
 pub fn view(s: &State) -> El {
     let mut layer=Vec::new();
     let empty = is_empty_conversation(s);
-    let centered = empty && s.sandbox_ui.media_idle() && !s.sandbox_ui.capture_open && s.sandbox_ui.file.is_none() && s.error.is_none();
+    let centered = empty && s.sandbox_ui.media_idle() && !s.sandbox_ui.capture_open && !s.sandbox_ui.buffering() && s.sandbox_ui.file.is_none() && s.error.is_none();
     let header=header_bar(s,&mut layer);
     let chat=col().key("sandbox-chat-host").w_full().max_w(980.0).grow(1.0).min_w(0.0).min_h(0.0).gap(10.0).items_center()
         .child(chat_history(s,&mut layer,empty,centered))
@@ -224,7 +225,7 @@ fn media_controls(s: &State) -> Option<El> {
     let ui=&s.sandbox_ui;
     if ui.auto_send_ticket().is_some() { return None; }
     let has_status=ui.capture.as_ref().is_some_and(|v|!v.status.is_empty());
-    if ui.file.is_none() && !ui.capture_open && !ui.capture_busy() && !ui.has_preview() && !has_status { return None; }
+    if ui.file.is_none() && !ui.capture_open && !ui.capture_busy() && !ui.has_preview() && !ui.buffering() && !has_status { return None; }
     let idle=ui.media_idle();
     let mut group=col().key("sandbox-media").w_full().gap(6.0);
     if let Some(file) = &ui.file {
@@ -255,7 +256,7 @@ fn media_controls(s: &State) -> Option<El> {
                 ),
         );
     }
-    if ui.capture_open || ui.capture_busy() || ui.has_preview() || has_status {
+    if ui.capture_open || ui.capture_busy() || ui.has_preview() || ui.buffering() || has_status {
         group = group.child(capture_panel(s));
     }
     Some(col().key("sandbox-media-scroll").w_full().max_h(180.0).min_h(0.0)
@@ -383,6 +384,30 @@ fn capture_panel(s: &State) -> El {
             }));
             panel=panel.child(row().w_full().scroll_x().child(thumbnails));
         }
+    }
+    let buffer_controls = |source: BufferSource, start: Option<Action>, key: &str, title: String| {
+        let active = view.buffers.iter().find(|buffer| buffer.source == source);
+        let mut controls = row().w_full().gap(6.0).items_center();
+        if let Some(buffer) = active {
+            controls = controls.child(label(format!("{title} · {}/{}", buffer.frames, neuromita::video_capture::MAX_CAPTURE_FRAMES), 12.0, 550.0, TEXT).grow(1.0).wrap())
+                .child(button(&format!("sandbox-buffer-{key}-stage"), local(s,"Прикрепить кадры","Attach frames")).h(30.0)
+                    .disabled(!ready || buffer.frames < usize::from(ui.count))
+                    .on_press(move |s: &mut State| s.capture_action(Action::StageBuffer(source,s.sandbox_ui.count))))
+                .child(button(&format!("sandbox-buffer-{key}-stop"), local(s,"Стоп","Stop")).h(30.0)
+                    .on_press(move |s: &mut State| s.capture_action(Action::StopBuffer(source))));
+        } else if let Some(start) = start {
+            controls = controls.child(button(&format!("sandbox-buffer-{key}-start"), title).h(30.0).disabled(!ready)
+                .on_press(move |s: &mut State| s.capture_action(start.clone())));
+        }
+        controls
+    };
+    if ui.buffering() || (ui.capture_open && view.preview_id.is_none() && !ui.capture_busy()) {
+        let screen_start = Some(Action::StartScreenBuffer);
+        panel = panel.child(buffer_controls(BufferSource::Screen, screen_start, "screen", local(s,"Буфер экрана","Screen buffer")));
+        let selected = s.settings.as_ref().and_then(|v| v.values.capture.camera.device_id.as_deref());
+        let camera_start = selected.and_then(|id| view.camera_index(id)).map(|index| Action::StartCameraBuffer(view.camera_inventory,index));
+        panel = panel.child(buffer_controls(BufferSource::Camera, camera_start, "camera", local(s,"Буфер камеры","Camera buffer")))
+            .child(label(local(s,"Кадры остаются в памяти до остановки или выхода из Песочницы. Передача только после предпросмотра и отправки.","Frames stay in memory until stopped or Sandbox is closed. Review and send explicitly to transmit."),11.0,400.0,MUTED).wrap());
     }
     if !view.status.is_empty() {
         panel = panel.child(label(&view.status, 12.0, 500.0, DANGER).wrap());

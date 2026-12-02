@@ -2,6 +2,7 @@ use std::{
     ffi::OsString,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::Arc,
     time::Duration,
 };
 
@@ -31,7 +32,7 @@ pub enum VideoSource {
 }
 
 #[derive(Clone, Debug)]
-pub struct CapturedJpeg(Vec<u8>);
+pub struct CapturedJpeg(Arc<[u8]>);
 
 impl CapturedJpeg {
     pub fn bytes(&self) -> &[u8] {
@@ -42,7 +43,7 @@ impl CapturedJpeg {
         if bytes.len() < 4 || !bytes.starts_with(&[255, 216]) || !bytes.ends_with(&[255, 217]) {
             return Err(CaptureError::InvalidFrame);
         }
-        Ok(Self(bytes))
+        Ok(Self(bytes.into()))
     }
 }
 

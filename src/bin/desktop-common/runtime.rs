@@ -2038,7 +2038,10 @@ async fn observe(
                 }
                 refresh_views = false;
             },
-            result = settings.changed() => { result.map_err(|_| "Settings observation closed")?; },
+            result = settings.changed() => {
+                result.map_err(|_| "Settings observation closed")?;
+                if media.invalidate_buffers(settings.borrow().revision) { publish(Update::VideoCapture(media.view())); }
+            },
             result = presets.changed() => { result.map_err(|_| "Preset observation closed")?; },
             result = selection.changed() => {
                 result.map_err(|_| "Timeline observation closed")?;

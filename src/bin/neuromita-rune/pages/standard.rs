@@ -109,7 +109,7 @@ pub fn images(s:&State,v:&AppSettings,layer:&mut Vec<El>)->El{
         .child(number(s,Number::Quality,local(s,"Качество JPEG (%)","JPEG quality (%)"),true))
         .child(number(s,Number::ScreenWidth,local(s,"Макс. ширина кадра","Max frame width"),true))
         .child(number(s,Number::ScreenHeight,local(s,"Макс. высота кадра","Max frame height"),true))
-        .child(note(s,"Фоновая запись и периодические запросы пока не подключены.","Background recording and periodic requests are not connected."))
+        .child(note(s,"Буфер кадров запускается отдельно в Песочнице и останавливается при выходе. Периодические запросы пока не подключены.","The frame buffer is started separately in Sandbox and stops when leaving. Periodic requests are not connected."))
         .child(button(s,"images-open-sandbox",local(s,"Открыть песочницу","Open sandbox"),true,|s|s.navigate(Page::Sandbox)));
     let camera=col().gap(8.0)
         .child(sk::field_row(local(s,"Камера","Camera"),camera_selector(s,v,ready,layer)))

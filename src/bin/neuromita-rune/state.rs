@@ -503,6 +503,7 @@ impl State {
             self.hub_finish_recipe_models();
         }
         if self.page == Page::Sandbox && page != Page::Sandbox {
+            if !self.stop_capture_buffers_on_leave() { return; }
             self.sandbox_ui.character_menu = false;
             self.sandbox_ui.inspector_open = false;
             self.sandbox_ui.messages.menu = None;
@@ -1620,6 +1621,31 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         tap(&mut rt,"sandbox-screen-grab");wait_for(&mut rt,&rx,|s|s.sandbox_ui.has_preview()&&s.sandbox_ui.decoded());
         assert_eq!(rt.state.sandbox_ui.images[0].intrinsic_size(),Some([48.0,36.0]));
         tap(&mut rt,"sandbox-capture-discard");wait_for(&mut rt,&rx,|s|s.sandbox_ui.media_idle());
+        use crate::desktop_common::capture::BufferSource;
+        let before = rt.state.conversation.as_ref().unwrap().messages.len();
+        fn frames(s: &State, source: BufferSource) -> Option<usize> {
+            s.sandbox_ui.capture.as_ref()?.buffers.iter().find(|buffer| buffer.source == source).map(|buffer| buffer.frames)
+        }
+        click(&mut rt,"sandbox-buffer-screen-start");
+        wait_for(&mut rt,&rx,|s|frames(s,BufferSource::Screen).is_some_and(|n|n>0));
+        click(&mut rt,"sandbox-buffer-camera-start");
+        wait_for(&mut rt,&rx,|s|frames(s,BufferSource::Camera)==Some(4));
+        assert_eq!(rt.state.conversation.as_ref().unwrap().messages.len(),before);
+        click(&mut rt,"sandbox-capture-count-3");
+        click(&mut rt,"sandbox-buffer-camera-stage");
+        wait_for(&mut rt,&rx,|s|s.sandbox_ui.has_preview()&&s.sandbox_ui.decoded());
+        assert_eq!(rt.state.sandbox_ui.images.len(),3);
+        assert!(rt.state.sandbox_ui.images.iter().all(|image|image.intrinsic_size()==Some([32.0,24.0])));
+        assert_eq!(rt.state.conversation.as_ref().unwrap().messages.len(),before);
+        click(&mut rt,"sandbox-capture-discard");
+        wait_for(&mut rt,&rx,|s|s.sandbox_ui.media_idle());
+        click(&mut rt,"sandbox-buffer-camera-stop");
+        wait_for(&mut rt,&rx,|s|frames(s,BufferSource::Camera).is_none()&&frames(s,BufferSource::Screen).is_some());
+        rt.update_if(|s,_|{s.navigate(Page::Home);true});
+        wait_for(&mut rt,&rx,|s|!s.sandbox_ui.buffering());
+        rt.update_if(|s,_|{s.navigate(Page::Sandbox);true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        assert!(!rt.state.sandbox_ui.buffering());
+        rt.update_if(|s,_|{s.sandbox_ui.count=1;true});rt.frame(0.016);
         std::fs::write(executable.with_extension("sh.reversed"),b"").unwrap();
         tap(&mut rt,"sandbox-list-cameras");wait_for(&mut rt,&rx,|s|!s.sandbox_ui.capture_busy()&&s.sandbox_ui.capture.as_ref().is_some_and(|v|v.camera_index("@device_pnp_second")==Some(0)));
         assert!(rt.find("sandbox-camera-0").is_some());assert!(rt.find("sandbox-camera-1").is_none());

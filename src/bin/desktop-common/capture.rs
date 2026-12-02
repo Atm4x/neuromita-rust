@@ -1,23 +1,40 @@
 use std::{
+    collections::{BTreeMap, VecDeque},
     future::{Future, pending},
     pin::Pin,
     sync::Arc,
 };
 
 use neuromita::{
-    presentation::{CapturePreview, ChatSelection, ConversationPresenter, SpeechChatPresenter},
+    presentation::{CaptureBufferScope, CapturePreview, ChatSelection, ConversationPresenter, SpeechChatPresenter},
     video_capture::{CameraDevice, CapturedJpeg, VideoSource},
 };
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::runtime::ChatOrigin;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BufferSource { Screen, Camera }
+
+pub struct BufferView {
+    pub source: BufferSource,
+    pub frames: usize,
+    pub origin: ChatOrigin,
+}
+
+#[derive(Clone)]
 pub enum Action {
     ListCameras,
     Screen(u8),
     Camera(Uuid, usize, u8),
     Discard,
+    StartScreenBuffer,
+    StartCameraBuffer(Uuid, usize),
+    StopBuffer(BufferSource),
+    StopBuffers,
+    StageBuffer(BufferSource, u8),
     Commit(Uuid, String),
     #[cfg(feature = "gui")]
     Save(String),
@@ -33,6 +50,7 @@ pub struct View {
     pub preview_id: Option<Uuid>,
     pub preview_origin: Option<ChatOrigin>,
     pub status: String,
+    pub buffers: Vec<BufferView>,
 }
 
 impl View {
@@ -44,6 +62,7 @@ impl View {
 enum ResultKind {
     Cameras(Result<Vec<CameraDevice>, String>),
     Capture(Result<CapturePreview, String>),
+    Buffer(Result<CapturedJpeg, String>),
     #[cfg(feature = "rune-ui")]
     AutoSend(String, Result<CapturePreview, String>),
 }
@@ -56,6 +75,7 @@ pub struct Completion {
 struct Job {
     id: Uuid,
     auto_send: bool,
+    buffer: Option<BufferSource>,
     origin: ChatOrigin,
     cancellation: CancellationToken,
     future: Pin<Box<dyn Future<Output = ResultKind> + Send>>,
@@ -88,12 +108,29 @@ async fn commit_staged<T, R>(
     Ok(result)
 }
 
+struct BufferSession {
+    origin: ChatOrigin,
+    scope: CaptureBufferScope,
+    frames: VecDeque<CapturedJpeg>,
+    due: Instant,
+}
+
+impl BufferSession {
+    fn push(&mut self, frame: CapturedJpeg) {
+        if self.frames.len() == usize::from(neuromita::video_capture::MAX_CAPTURE_FRAMES) {
+            self.frames.pop_front();
+        }
+        self.frames.push_back(frame);
+    }
+}
+
 pub struct State {
     presenter: ConversationPresenter,
     cameras: Vec<CameraDevice>,
     camera_inventory: Uuid,
     preview: Option<Staged<CapturePreview>>,
     job: Option<Job>,
+    buffers: BTreeMap<BufferSource, BufferSession>,
     status: String,
 }
 
@@ -105,11 +142,18 @@ impl State {
             camera_inventory: Uuid::new_v4(),
             preview: None,
             job: None,
+            buffers: BTreeMap::new(),
             status: String::new(),
         }
     }
 
     pub fn clear(&mut self) -> Option<(ChatOrigin, Uuid)> {
+        self.buffers.clear();
+        self.clear_foreground()
+    }
+
+    fn clear_foreground(&mut self) -> Option<(ChatOrigin, Uuid)> {
+        self.interrupt_buffer();
         let cancelled = self.job.take().filter(|job| job.auto_send).map(|job| (job.origin, job.id));
         self.preview = None;
         self.status.clear();
@@ -126,7 +170,7 @@ impl State {
                 .collect(),
             camera_ids: self.cameras.iter().map(|camera| camera.id().to_owned()).collect(),
             camera_inventory: self.camera_inventory,
-            busy: self.job.is_some(),
+            busy: self.foreground_busy(),
             frames: self
                 .preview
                 .as_ref()
@@ -135,6 +179,7 @@ impl State {
             preview_id: self.preview.as_ref().map(|p| p.id),
             preview_origin: self.preview.as_ref().map(|p| p.origin),
             status: self.status.clone(),
+            buffers: self.buffers.iter().map(|(&source, session)| BufferView { source, frames: session.frames.len(), origin: session.origin }).collect(),
         }
     }
 
@@ -145,7 +190,16 @@ impl State {
         speech: &SpeechChatPresenter,
     ) -> Option<String> {
         match action {
-            Action::Discard => { let _ = self.clear(); },
+            Action::Discard => { let _ = self.clear_foreground(); },
+            Action::StopBuffers => self.stop_buffers(),
+            Action::StopBuffer(source) => self.stop_buffer(source),
+            Action::StartScreenBuffer => self.start_buffer(origin, BufferSource::Screen, VideoSource::Screen),
+            Action::StartCameraBuffer(inventory, index) => {
+                if inventory == self.camera_inventory && let Some(camera) = self.cameras.get(index).cloned() {
+                    self.start_buffer(origin, BufferSource::Camera, VideoSource::Camera(camera));
+                } else { self.status = "Camera inventory changed; choose the source again".into(); }
+            }
+            Action::StageBuffer(source, count) => self.stage_buffer(origin, source, count),
             Action::Commit(id, text) => return self.commit(origin, id, text, speech).await,
             #[cfg(feature = "gui")]
             Action::Save(text) => {
@@ -154,10 +208,11 @@ impl State {
                 }
             }
             action => {
-                if self.job.is_some() || self.preview.is_some() {
+                if self.foreground_busy() || self.preview.is_some() {
                     self.status = "Завершите или отмените текущий захват".into();
                     return None;
                 }
+                self.interrupt_buffer();
                 self.status.clear();
                 match action {
                     Action::ListCameras => {
@@ -188,6 +243,63 @@ impl State {
             }
         }
         None
+    }
+
+    fn foreground_busy(&self) -> bool {
+        self.job.as_ref().is_some_and(|job| job.buffer.is_none())
+    }
+
+    fn interrupt_buffer(&mut self) {
+        if let Some(source) = self.job.as_ref().and_then(|job| job.buffer) {
+            self.job = None;
+            if let Some(session) = self.buffers.get_mut(&source) {
+                session.due = Instant::now() + session.scope.interval();
+            }
+        }
+    }
+
+    fn stop_buffer(&mut self, source: BufferSource) {
+        if self.job.as_ref().and_then(|job| job.buffer) == Some(source) { self.job = None; }
+        self.buffers.remove(&source);
+    }
+
+    pub fn invalidate_buffers(&mut self, revision: u64) -> bool {
+        let stale: Vec<_> = self.buffers.iter().filter(|(_, session)| session.scope.settings_revision() != revision).map(|(&source, _)| source).collect();
+        for &source in &stale { self.stop_buffer(source); }
+        if !stale.is_empty() { self.status = "Capture settings changed; start a new buffer".into(); }
+        !stale.is_empty()
+    }
+
+    fn stop_buffers(&mut self) {
+        self.interrupt_buffer();
+        self.buffers.clear();
+    }
+
+    fn start_buffer(&mut self, origin: ChatOrigin, key: BufferSource, source: VideoSource) {
+        if self.foreground_busy() || self.preview.is_some() { return; }
+        if self.buffers.contains_key(&key) { return; }
+        match self.presenter.capture_buffer_scope(origin.character, source) {
+            Ok(scope) => {
+                self.status.clear();
+                self.buffers.insert(key, BufferSession { origin, scope, frames: VecDeque::new(), due: Instant::now() });
+            }
+            Err(error) => self.status = error,
+        }
+    }
+
+    fn stage_buffer(&mut self, origin: ChatOrigin, source: BufferSource, count: u8) {
+        if self.foreground_busy() || self.preview.is_some() { return; }
+        self.interrupt_buffer();
+        let result = (|| {
+            let session = self.buffers.get(&source).filter(|session| session.origin == origin).ok_or("Buffer is no longer active")?;
+            if count == 0 || usize::from(count) > session.frames.len() { return Err("Requested buffered frames are not ready".into()); }
+            let frames = session.frames.iter().skip(session.frames.len() - usize::from(count)).cloned().collect();
+            self.presenter.stage_capture_buffer(&session.scope, frames)
+        })();
+        match result {
+            Ok(value) => { self.status.clear(); self.preview = Some(Staged { id: Uuid::new_v4(), origin, value }); }
+            Err(error) => self.status = error,
+        }
     }
 
     async fn commit(
@@ -231,6 +343,7 @@ impl State {
         self.job = Some(Job {
             id: Uuid::new_v4(),
             auto_send: false,
+            buffer: None,
             origin,
             future: Box::pin(run(cancellation.clone())),
             cancellation,
@@ -250,13 +363,14 @@ impl State {
 
     #[cfg(feature = "rune-ui")]
     pub fn start_auto_send(&mut self, origin: ChatOrigin, ticket: Uuid, text: String) -> Result<(), String> {
-        if self.job.is_some() || self.preview.is_some() {
+        if self.foreground_busy() || self.preview.is_some() {
             return Err("Finish or discard the current capture first".into());
         }
         if !self.presenter.can_capture_video() {
             return Err("Screen capture is unavailable; message was not sent".into());
         }
         neuromita::request::UserInput::new(text.clone()).map_err(|error| error.to_string())?;
+        self.interrupt_buffer();
         let presenter = self.presenter.clone();
         self.status.clear();
         self.start(origin, move |stop| async move {
@@ -277,6 +391,18 @@ impl State {
     }
 
     pub async fn next(&mut self) -> Completion {
+        if self.job.is_none() && self.preview.is_none() {
+            if let Some((&source, session)) = self.buffers.iter().min_by_key(|(_, session)| session.due) {
+                tokio::time::sleep_until(session.due).await;
+                let origin = session.origin;
+                let scope = session.scope.clone();
+                let presenter = self.presenter.clone();
+                self.start(origin, move |stop| async move {
+                    ResultKind::Buffer(presenter.capture_buffer_frame(&scope, &stop).await)
+                });
+                self.job.as_mut().expect("buffer job just started").buffer = Some(source);
+            }
+        }
         match self.job.as_mut() {
             Some(job) => Completion {
                 id: job.id,
@@ -299,6 +425,16 @@ impl State {
                     origin: job.origin,
                     value: preview,
                 })
+            }
+            ResultKind::Buffer(result) => {
+                let source = job.buffer.expect("buffer result belongs to a buffer job");
+                match result {
+                    Ok(frame) => if let Some(session) = self.buffers.get_mut(&source) {
+                        session.push(frame);
+                        session.due = Instant::now() + session.scope.interval();
+                    },
+                    Err(error) => { self.stop_buffer(source); self.status = error; }
+                }
             }
             ResultKind::Cameras(Err(error)) | ResultKind::Capture(Err(error)) => {
                 self.status = error
@@ -379,6 +515,7 @@ mod tests {
         let job = Job {
             id: Uuid::new_v4(),
             auto_send: false,
+            buffer: None,
             origin: origin(1),
             cancellation: cancellation.clone(),
             future: Box::pin(pending()),

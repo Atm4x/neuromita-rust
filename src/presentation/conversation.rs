@@ -187,10 +187,31 @@ impl AsRef<[ProjectedMessage]> for ImageProjection {
     }
 }
 
+#[derive(Clone)]
+pub struct CaptureBufferScope {
+    character: CharacterId,
+    selection: TimelineSelection,
+    source: VideoSource,
+    settings_revision: u64,
+    settings: crate::settings::CaptureSettings,
+}
+
+impl CaptureBufferScope {
+    pub fn settings_revision(&self) -> u64 { self.settings_revision }
+    pub fn interval(&self) -> std::time::Duration {
+        let millis = match &self.source {
+            VideoSource::Camera(_) => self.settings.camera.interval_ms,
+            _ => self.settings.interval_ms,
+        };
+        std::time::Duration::from_millis(u64::from(millis))
+    }
+}
+
 pub struct CapturePreview {
     character: CharacterId,
     fence: TimelineFence,
     pub(crate) settings_revision: u64,
+    buffered: bool,
     frames: Arc<[CapturedJpeg]>,
 }
 
@@ -387,6 +408,42 @@ impl ConversationPresenter {
             .await
     }
 
+    pub fn capture_buffer_scope(&self, character: CharacterId, source: VideoSource) -> Result<CaptureBufferScope, String> {
+        if !self.can_capture_video() { return Err(CaptureError::Unavailable.to_string()); }
+        let settings = self.settings.snapshot::<crate::settings::CaptureSettings>().map_err(|error| error.to_string())?;
+        if let VideoSource::Camera(camera) = &source {
+            if settings.value.camera.device_id.as_deref() != Some(camera.id()) {
+                return Err("Select the camera in settings before buffering".into());
+            }
+        }
+        Ok(CaptureBufferScope { character, selection: self.current_fence()?.selection, source, settings_revision: settings.revision, settings: settings.value })
+    }
+
+    fn check_buffer_scope(&self, scope: &CaptureBufferScope) -> Result<(TimelineFence, u64), String> {
+        let settings = self.settings.snapshot::<crate::settings::CaptureSettings>().map_err(|error| error.to_string())?;
+        let fence = self.current_fence()?;
+        if fence.selection != scope.selection || settings.revision != scope.settings_revision {
+            return Err("Capture selection or settings changed; start a new buffer".into());
+        }
+        Ok((fence, settings.revision))
+    }
+
+    pub async fn capture_buffer_frame(&self, scope: &CaptureBufferScope, cancelled: &CancellationToken) -> Result<CapturedJpeg, String> {
+        self.check_buffer_scope(scope)?;
+        let capture = self.video_capture.as_ref().ok_or_else(|| CaptureError::Unavailable.to_string())?;
+        let mut frames = capture.capture(&scope.source, 1, &scope.settings, cancelled).await.map_err(|error| error.to_string())?;
+        self.check_buffer_scope(scope)?;
+        frames.pop().ok_or_else(|| CaptureError::InvalidFrame.to_string())
+    }
+
+    pub fn stage_capture_buffer(&self, scope: &CaptureBufferScope, frames: Vec<CapturedJpeg>) -> Result<CapturePreview, String> {
+        if frames.is_empty() || frames.len() > usize::from(crate::video_capture::MAX_CAPTURE_FRAMES) {
+            return Err(CaptureError::InvalidCount.to_string());
+        }
+        let (fence, settings_revision) = self.check_buffer_scope(scope)?;
+        Ok(CapturePreview { character: scope.character, fence, settings_revision, buffered: true, frames: frames.into() })
+    }
+
     pub async fn prepare_capture(
         &self,
         character: CharacterId,
@@ -427,6 +484,7 @@ impl ConversationPresenter {
             character,
             fence,
             settings_revision: settings.revision,
+            buffered: false,
             frames: frames.into(),
         })
     }
@@ -457,6 +515,9 @@ impl ConversationPresenter {
     fn capture_message(&self, roster: super::ChatRoster, preview: &CapturePreview, text: String) -> Result<crate::timeline::conversation::ConversationMessage, String> {
         if !roster.contains(preview.character) { return Err("Capture belongs to another audience".into()); }
         self.check_attachment_fence(preview.fence)?;
+        if preview.buffered && self.settings.snapshot::<crate::settings::CaptureSettings>().map_err(|error| error.to_string())?.revision != preview.settings_revision {
+            return Err("Capture settings changed; discard the buffered preview".into());
+        }
         if text.len() > 64 * 1024 {
             return Err("attachment text exceeds 64 KiB".into());
         }

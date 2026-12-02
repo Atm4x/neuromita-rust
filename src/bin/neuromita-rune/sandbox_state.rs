@@ -101,6 +101,7 @@ pub(super) struct SandboxUi {
     cache: ImageCache,
     decoded_id: Option<Uuid>,
     capture_pending: bool,
+    buffer_requested: bool,
     pending: Option<Pending>,
     pub draft_sync: DraftSync,
 }
@@ -129,6 +130,7 @@ impl Default for SandboxUi {
             cache: ImageCache::new(Arc::new(|| {})),
             decoded_id: None,
             capture_pending: false,
+            buffer_requested: false,
             pending: None,
             draft_sync: DraftSync::default(),
         }
@@ -144,7 +146,7 @@ impl SandboxUi {
     }
 
     pub fn observe_capture(&mut self, view: View, origin: Option<ChatOrigin>) {
-        if view.preview_origin.is_some() && view.preview_origin != origin {
+        if (view.preview_origin.is_some() && view.preview_origin != origin) || view.buffers.iter().any(|buffer| Some(buffer.origin) != origin) {
             return;
         }
         if self.decoded_id != view.preview_id {
@@ -178,13 +180,14 @@ impl SandboxUi {
         self.draft_sync.reset_selection();
         self.file = None;
         self.capture_pending = false;
+        self.buffer_requested = false;
         self.decoded_id = None;
         self.capture_preview_open = false;
         self.images.clear();
         if self
             .capture
             .as_ref()
-            .is_some_and(|v| v.busy || v.preview_id.is_some())
+            .is_some_and(|v| v.busy || v.preview_id.is_some() || !v.buffers.is_empty())
         {
             self.capture = None;
         }
@@ -207,6 +210,10 @@ impl SandboxUi {
             true
         } else { false }
     }
+    pub fn buffering(&self) -> bool {
+        self.capture.as_ref().is_some_and(|v| !v.buffers.is_empty())
+    }
+
     pub fn capture_busy(&self) -> bool {
         self.capture_pending || self.capture.as_ref().is_some_and(|v| v.busy)
     }
@@ -479,7 +486,23 @@ impl State {
         }
     }
 
+    pub(super) fn stop_capture_buffers_on_leave(&mut self) -> bool {
+        if !self.sandbox_ui.buffer_requested && !self.sandbox_ui.buffering() { return true; }
+        if let Some(origin) = self.origin() {
+            if !self.dispatch(Command::Capture(origin, Action::StopBuffers)) { return false; }
+        }
+        self.sandbox_ui.buffer_requested = false;
+        true
+    }
+
     pub fn capture_action(&mut self, action: Action) {
+        if matches!(&action, Action::StopBuffer(_) | Action::StopBuffers) {
+            if let Some(origin) = self.origin() {
+                let all = matches!(&action, Action::StopBuffers);
+                if self.dispatch(Command::Capture(origin, action)) && all { self.sandbox_ui.buffer_requested = false; }
+            }
+            return;
+        }
         if self.group_busy() || !self.sandbox_live() || self.sandbox_ui.message_pending() || self.sandbox_ui.change.is_some() {
             return;
         }
@@ -494,7 +517,9 @@ impl State {
             Action::Save(_) => false,
             _ => view.available && self.sandbox_ui.media_idle() && self.sandbox_ui.file.is_none(),
         };
+        let starting = matches!(&action, Action::StartScreenBuffer | Action::StartCameraBuffer(..));
         if allowed && self.dispatch(Command::Capture(origin, action)) {
+            if starting { self.sandbox_ui.buffer_requested = true; }
             self.sandbox_ui.capture_pending = true;
         }
     }
