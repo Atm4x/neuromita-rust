@@ -323,3 +323,13 @@ Verified on local earlier bundle + changes: Rust 1.100.0 offline, 10/10 hub_ bin
 ## NEXT_AGENT — worker releases and use
 
 - Exercise F5 update from the retained Russian installation with no resource dialog and no weight download. Exercise Fish Speech initialization and a reference-audio inference on actual Windows hardware after installing the original publisher files.
+
+## Latest checkpoint — automatic AI Hub release checks and update continuation
+
+- The desktop runtime fetches the publisher index in the background on startup. Entering AI Hub requests a check through the same single-flight task. Automatic requests reuse a successful check for five minutes. An explicit check joins a running request or checks immediately. The local catalog loads independently of the fetch, and release checks use a separate task from the worker installation queue.
+- A prepared update with zero missing resources now dispatches confirmation even when the previous archive's progress notification is still visible. The runtime still owns install admission and reports its own errors. A Rune regression reproduces the stale progress notification and verifies that the exact update advances without opening the installation plan.
+- All 13 focused Rune AI Hub tests passed. The Windows debug executable was rebuilt. The user's installed F5 was not changed during verification.
+
+## NEXT_AGENT — physical worker acceptance
+
+- Verify on the installed profile that F5-TTS Russian updates to 1.0.4 with only the worker archive transfer. Preserve the earlier Fish Speech, GigaAM and update-cancellation acceptance items.

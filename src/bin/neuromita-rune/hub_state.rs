@@ -885,6 +885,10 @@ impl State {
         if self.hub.busy() {
             return;
         }
+        self.hub_dispatch(pending, command);
+    }
+
+    fn hub_dispatch(&mut self, pending: Pending, command: Command) {
         self.hub.error = None;
         self.hub.notice = None;
         if self.preview {
@@ -907,7 +911,7 @@ impl State {
         self.hub.select_package(key);
     }
     pub fn hub_check_updates(&mut self) {
-        self.hub_browse(Pending::Refresh, WorkerBrowserCommand::CheckUpdates);
+        self.hub_submit(Pending::Refresh, Command::CheckWorkerUpdates { explicit: true });
     }
 
     pub fn hub_stop_worker(&mut self, service: AiService, model: InstalledWorkerReference) {
@@ -1007,6 +1011,10 @@ impl State {
         let Some(key) = prepared else {
             return;
         };
+        self.hub_resume_prepared_recipe(key);
+    }
+
+    fn hub_resume_prepared_recipe(&mut self, key: Key) {
         let Some(recipe) = self
             .hub
             .recipe_for(&key)
@@ -1045,6 +1053,9 @@ impl State {
     }
 
     fn hub_apply_recipe_plan(&mut self) {
+        if self.hub.pending.is_some() {
+            return;
+        }
         let Some(recipe) = self.hub.recipe.as_mut() else {
             return;
         };
@@ -1090,7 +1101,7 @@ impl State {
         };
         recipe.transition(stage);
         recipe.error = None;
-        self.hub_browse(pending, command);
+        self.hub_dispatch(pending, Command::BrowseWorkers(command));
         if self.hub.pending != Some(pending)
             && let Some(recipe) = &mut self.hub.recipe
         {
@@ -1288,6 +1299,45 @@ mod tests {
         hub.select_package(key);
         hub
     }
+    #[test]
+    fn hub_resumes_a_prepared_update_while_previous_progress_is_still_visible() {
+        use crate::desktop::state::Page;
+
+        let (mut state, mut commands) = State::fixture_with_command_channel();
+        state.page = Page::AiHub;
+        let old = Key { package_id: "f5-tts".into(), archive_sha256: "a".repeat(64) };
+        let next = Key { archive_sha256: "b".repeat(64), ..old.clone() };
+        let selection = WorkerRecipeSelection {
+            package_id: next.package_id.clone(),
+            archive_sha256: next.archive_sha256.clone(),
+            model_ids: vec!["f5_tts_ru".into()],
+            include_rvc: false,
+            replace_archive: Some(old.archive_sha256.clone()),
+        };
+        let plan = WorkerRecipePlan {
+            selection: selection.clone(),
+            entries: Vec::new(),
+            runtimes: Vec::new(),
+            pending_rvc: None,
+            settings_revision: None,
+            inventory_revision: 0,
+        };
+        let mut recipe = RecipeSession::new(next.clone());
+        recipe.replaces = Some(old);
+        recipe.review_auto_open = true;
+        recipe.prepared(selection.clone(), Ok(Box::new(plan)));
+        state.hub.recipe = Some(recipe);
+        state.hub.download = Some(("Previous archive is publishing".into(), 100, true));
+
+        state.hub_resume_prepared_recipe(next);
+
+        assert!(state.hub.confirmation.is_none());
+        assert_eq!(state.hub.pending, Some(Pending::RecipeInstall));
+        assert!(matches!(commands.try_recv().unwrap(),
+            Command::BrowseWorkers(WorkerBrowserCommand::ConfirmRecipe { selection: sent, .. })
+            if sent == selection));
+    }
+
     #[test]
     fn hub_groups_releases_and_never_offers_a_downgrade() {
         use neuromita::ai_runtime::{native_registry::NativeFileRef, native_worker_package::WorkerPackage};

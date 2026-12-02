@@ -208,6 +208,7 @@ pub enum Command {
     SaveAsr(AsrPreferences, Option<String>),
     RefreshSpeechInventory,
     RefreshNativeModels,
+    CheckWorkerUpdates { explicit: bool },
     BrowseWorkers(WorkerBrowserCommand),
     CleanupNativeRuntime,
     SelectNativeRevision {
@@ -300,7 +301,6 @@ pub enum WorkerBrowserCommand {
         digest: String,
         backend: Option<NativeBackend>,
     },
-    CheckUpdates,
     PrepareRecipe { id: String, digest: String, model: Option<String>, replace_archive: Option<String> },
     DiscoverRecipeRvc { selection: neuromita::ai_runtime::native_worker_recipe::WorkerRecipeSelection, revision: String },
     PreviewRecipe(neuromita::ai_runtime::native_worker_recipe::WorkerRecipeSelection),
@@ -393,7 +393,6 @@ impl WorkerBrowserSelection {
         cancel: CancellationToken,
     ) -> Result<WorkerBrowserUpdate, String> {
         match action {
-            WorkerBrowserCommand::CheckUpdates => owner.refresh_worker_index().await.map(|()| WorkerBrowserUpdate::UpdatesChecked),
             WorkerBrowserCommand::Plan { id, digest } => owner
                 .worker_package_plan(&id, &digest)
                 .await
@@ -1072,6 +1071,14 @@ async fn observe(
         .ok_or("desktop has no NativeHub Presenter")?;
     let mut installed_inventory = native_owner.observe_inventory();
     let mut native_download_updates = native_owner.observe_download();
+    let mut worker_index_checks = tokio::task::JoinSet::new();
+    let mut worker_index_explicit = false;
+    let mut last_worker_index_check = None::<tokio::time::Instant>;
+    let worker_index_freshness = Duration::from_secs(300);
+    {
+        let owner = native_owner.clone();
+        worker_index_checks.spawn(async move { owner.refresh_worker_index().await });
+    }
     publish_native_download(&native_download_updates.borrow().clone(), publish);
     let initial_native = native_owner.refresh().await;
     if initial_native.is_err() {
@@ -1642,6 +1649,16 @@ async fn observe(
                     publish_indexed_catalog(native_owner, publish).await;
                     refresh_views = false;
                 },
+                Some(Command::CheckWorkerUpdates { explicit }) => {
+                    worker_index_explicit |= explicit;
+                    if worker_index_checks.is_empty()
+                        && (explicit || last_worker_index_check.is_none_or(|last| last.elapsed() >= worker_index_freshness))
+                    {
+                        let owner = native_owner.clone();
+                        worker_index_checks.spawn(async move { owner.refresh_worker_index().await });
+                    }
+                    refresh_views = false;
+                },
                 Some(Command::BrowseWorkers(action)) => {
                     if worker_browser.is_empty() {
                         let cancel = CancellationToken::new();
@@ -2176,6 +2193,19 @@ async fn observe(
                 let refreshed = matches!(&result, Ok(VoiceSetUpdate::Refreshed));
                 publish(Update::VoiceSet(result));
                 if refreshed { publish_indexed_catalog(native_owner, publish).await; }
+                refresh_views = false;
+            },
+            Some(result) = worker_index_checks.join_next(), if !worker_index_checks.is_empty() => {
+                let result = result.map_err(|error| error.to_string()).and_then(|result| result);
+                if result.is_ok() {
+                    last_worker_index_check = Some(tokio::time::Instant::now());
+                    publish_indexed_catalog(native_owner, publish).await;
+                } else if let Err(error) = &result {
+                    tracing::warn!(%error, "worker release check failed");
+                }
+                if std::mem::take(&mut worker_index_explicit) {
+                    publish(Update::WorkerBrowser(result.map(|()| WorkerBrowserUpdate::UpdatesChecked)));
+                }
                 refresh_views = false;
             },
             Some(result) = worker_browser.join_next(), if !worker_browser.is_empty() => {

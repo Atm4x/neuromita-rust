@@ -288,6 +288,15 @@ impl UiUpdate {
     }
 }
 impl State {
+    #[cfg(test)]
+    pub(super) fn fixture_with_command_channel() -> (Self, tokio::sync::mpsc::Receiver<Command>) {
+        let mut state = Self::fixture();
+        let (runtime, commands) = DesktopRuntime::test_channel();
+        state.preview = false;
+        state.runtime = Some(runtime);
+        (state, commands)
+    }
+
     /// Placeholder initializer is never used by the host; App::init injects the actual profile.
     pub fn fixture() -> Self {
         Self::base(
@@ -560,6 +569,12 @@ impl State {
         if self.page == Page::Settings && page != Page::Settings {
             self.close_settings_popups();
             self.settings_ui.navigate(self.settings_ui.tab);
+        }
+        if self.page != Page::AiHub && page == Page::AiHub && !self.preview
+            && let Some(runtime) = &self.runtime
+            && let Err(error) = runtime.commands.try_send(Command::CheckWorkerUpdates { explicit: false })
+        {
+            tracing::warn!(%error, "could not queue worker release check");
         }
         let enter = self.page != Page::Settings && page == Page::Settings;
         self.page = page;
@@ -945,9 +960,6 @@ impl State {
                 self.hub.speech_result(&selector, result);
             }
             UiUpdate::HubError(e) => {
-                if self.hub.pending == Some(super::hub_state::Pending::Refresh) {
-                    self.hub.pending = None;
-                }
                 self.hub.error = Some(e);
             }
             UiUpdate::AdminSaved => {
@@ -3188,6 +3200,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         let (owner, mut commands) = DesktopRuntime::test_channel();
         state.runtime = Some(owner);
         state.navigate(Page::AiHub);
+        assert!(matches!(commands.try_recv().unwrap(), Command::CheckWorkerUpdates { explicit: false }));
         let pos = state.hub.packages.iter().position(|p| p.key.package_id == "silero-tts").unwrap();
         let mut package = state.hub.packages.remove(pos);
         package.verified = false;
@@ -3331,6 +3344,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         let (owner, mut commands) = DesktopRuntime::test_channel();
         state.runtime = Some(owner);
         state.navigate(Page::AiHub);
+        assert!(matches!(commands.try_recv().unwrap(), Command::CheckWorkerUpdates { explicit: false }));
         let card = state.hub.cards.iter_mut().find(|card| card.id == "f5-tts").unwrap();
         let old = card.key.clone().unwrap();
         let mut next = old.clone();
@@ -3345,12 +3359,13 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
 
     #[test]
     fn hub_opens_a_cached_package_and_checks_updates_on_request() {
-        use crate::desktop_common::runtime::WorkerBrowserCommand;
         let mut state = State::fixture();
         state.hub = super::super::hub_fixture::fixture();
         state.preview = false;
         let (owner, mut commands) = DesktopRuntime::test_channel();
         state.runtime = Some(owner);
+        state.navigate(Page::AiHub);
+        assert!(matches!(commands.try_recv().unwrap(), Command::CheckWorkerUpdates { explicit: false }));
         state.navigate(Page::AiHub);
         let key = state.hub.packages[0].key.clone();
         state.hub_open(key);
@@ -3360,7 +3375,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         let mut ui = Runtime::new(state, super::super::view, (1440.0, 900.0), Env::new(true, 1.0));
         ui.frame(0.016); ui.settle_all(); ui.frame(0.016);
         tap(&mut ui, "hub-detail-check-updates");
-        assert!(matches!(commands.try_recv().unwrap(), Command::BrowseWorkers(WorkerBrowserCommand::CheckUpdates)));
+        assert!(matches!(commands.try_recv().unwrap(), Command::CheckWorkerUpdates { explicit: true }));
     }
 
     #[test]
@@ -3373,6 +3388,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         let (owner, mut commands) = DesktopRuntime::test_channel();
         state.runtime = Some(owner);
         state.navigate(Page::AiHub);
+        assert!(matches!(commands.try_recv().unwrap(), Command::CheckWorkerUpdates { explicit: false }));
         let key = state.hub.packages.iter().find(|p| p.key.package_id == "silero-tts").unwrap().key.clone();
         state.hub.select_package(key.clone());
         assert_eq!(state.hub.model.as_deref(),Some("v5_ru"));
