@@ -1,15 +1,12 @@
 {
-  "rune.hub.install-more": {"source":"Установить ещё","translation":"Install more"},
   "rune.hub.gpu-unavailable": {"source":"Нет доступного устройства","translation":"No compatible device available"},
   "rune.hub.apply": {"source":"Применить","translation":"Apply"},
   "rune.hub.not-installed": {"source":"Не установлен","translation":"Not installed"},
   "rune.hub.gpu-unselectable": {"source":"Воркер не поддерживает выбор устройства","translation":"Worker does not expose device selection"},
   "rune.hub.weights-missing": {"source":"Веса не установлены","translation":"Weights not installed"},
-  "rune.hub.diagnostic-review-hint": {"source":"Перед проверочным запуском проверьте план весов.","translation":"Review the weights plan before a diagnostic run."},
   "rune.hub.resources-tab": {"source":"Ресурсы","translation":"Resources"},
   "rune.hub.model-resources": {"source":"Веса модели","translation":"Model weights"},
   "rune.hub.service-selection": {"source":"Использование модели","translation":"Model usage"},
-  "rune.hub.diagnostic-worker": {"source":"Проверочный запуск","translation":"Diagnostic run"},
   "rune.hub.recipe-no-models": {"source":"Выбрать модели","translation":"Select models"},
   "rune.hub.recipe-cancel-question": {"source":"Отменить установку?","translation":"Cancel installation?"},
   "rune.hub.recipe-cancel-warning": {"source":"Текущая загрузка остановится. Проверенные файлы сохранятся, установку можно будет продолжить позже.","translation":"The current download will stop. Verified files are retained so installation can be resumed later."},
@@ -2649,17 +2646,9 @@
     "source": "Выполняется операция…",
     "translation": "Operation in progress…"
   },
-  "rune.hub.stop": {
-    "source": "Остановить",
-    "translation": "Stop"
-  },
   "rune.hub.stopped": {
     "source": "Воркер остановлен.",
     "translation": "Worker stopped."
-  },
-  "rune.hub.start": {
-    "source": "Запустить проверку",
-    "translation": "Start test worker"
   },
   "rune.hub.cancel": {
     "source": "Отмена",
@@ -2828,10 +2817,6 @@
   "rune.hub.cancel-download": {
     "source": "Отменить загрузку",
     "translation": "Cancel download"
-  },
-  "rune.hub.manual-start-hint": {
-    "source": "Проверочный воркер не заменяет выбранный рабочий сервис.",
-    "translation": "A test worker does not replace the selected service."
   },
   "rune.hub.file-required": {
     "source": "Укажите обязательные файлы.",

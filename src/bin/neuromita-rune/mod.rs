@@ -127,7 +127,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         ];
     }
     let fonts=spec.fonts;
-    let mut app = App::new(spec);
+    let mut app = App::new(spec).wheel_line(36.0).wheel_glide(false);
     let handle = app.handle();
     let windows=game_windows::Windows::register(&mut app,handle.clone(),fonts);
     let args = options.rune_args.clone();

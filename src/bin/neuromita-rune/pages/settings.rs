@@ -36,11 +36,15 @@ fn tab_icon(tab: Tab) -> char {
     }
 }
 fn tabs(s: &State, active: Tab, values: Option<&AppSettings>) -> El {
+    let offset = s.settings_ui.tab_scroll.clone();
+    let wheel = offset.clone();
     let strip = row()
         .key("settings-tabs")
+        .w_full()
         .h(42.0)
         .gap(3.0)
         .px(10.0)
+        .justify_center()
         .children(Tab::all().filter(|t| t.visible(values)).map(|tab| {
             let title = s.t(tab.title());
             let selected = active == tab;
@@ -71,7 +75,10 @@ fn tabs(s: &State, active: Tab, values: Option<&AppSettings>) -> El {
                         .h(2.0)
                         .fill(c(if selected { ACCENT } else { TRANSPARENT })),
                 )
-                .on_press(move |s: &mut State| s.select_settings_tab(tab));
+                .on_press_tx(move |s: &mut State, tx| {
+                    s.select_settings_tab(tab);
+                    tx.instant();
+                });
             if selected {
                 item.current(Current::Page)
             } else {
@@ -88,6 +95,19 @@ fn tabs(s: &State, active: Tab, values: Option<&AppSettings>) -> El {
                 .min_w(0.0)
                 .scroll_x()
                 .scroll_edge_fade(22.0)
+                .on_scroll_offset(move |position| offset.set(position))
+                .on_wheel_any(move |event, tx| {
+                    if event.precise || event.dx != 0.0 || event.dy == 0.0 || event.mods.ctrl {
+                        return false;
+                    }
+                    let position = wheel.get();
+                    if position.max[0] <= 0.0 {
+                        return false;
+                    }
+                    tx.scroll_to_x("settings-tab-viewport", position.offset[0] + event.dy);
+                    tx.live_only();
+                    true
+                })
                 .child(strip),
         )
         .child(el().w_full().h(1.0).fill(c(SETTINGS_BUTTON_BORDER)))
@@ -869,6 +889,7 @@ fn section_header(s: &State, active: Tab) -> El {
     };
     sk::heading(s.t(title), s.t(description), tab_icon(active), true)
         .key("settings-section-heading")
+        .instant_changes()
 }
 pub fn view(s: &State) -> El {
     let values = s.settings.as_ref().map(|s| &s.values);

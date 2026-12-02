@@ -397,7 +397,17 @@ impl WorkerBrowserSelection {
                 if cancel.is_cancelled() { return Err("Installation cancelled".into()); }
                 let package = owner.worker_package_plan(&id, &digest).await?;
                 let initial = match model {
-                    Some(id) => Some(package.models.iter().find(|m| m.model_id == id).ok_or("Selected model is not declared by this worker")?),
+                    Some(id) => {
+                        let model = package
+                            .models
+                            .iter()
+                            .find(|model| model.model_id == id)
+                            .ok_or("Selected model is not declared by this worker")?;
+                        if package.uses_local_artifacts(model) {
+                            return Err("This worker release does not provide an automatic download for the selected model".into());
+                        }
+                        Some(model)
+                    }
                     None => package.default_download_model(),
                 };
                 let selection = neuromita::ai_runtime::native_worker_recipe::WorkerRecipeSelection {

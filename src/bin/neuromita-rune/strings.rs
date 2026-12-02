@@ -517,16 +517,8 @@ pub fn hub_working() -> LocalizedText {
     i18n("rune.hub.working", "Выполняется операция…")
 }
 
-pub fn hub_stop() -> LocalizedText {
-    i18n("rune.hub.stop", "Остановить")
-}
-
 pub fn hub_stopped() -> LocalizedText {
     i18n("rune.hub.stopped", "Воркер остановлен.")
-}
-
-pub fn hub_start() -> LocalizedText {
-    i18n("rune.hub.start", "Запустить проверку")
 }
 
 pub fn hub_cancel() -> LocalizedText {
@@ -716,13 +708,6 @@ pub fn hub_reviewed() -> LocalizedText {
 
 pub fn hub_cancel_download() -> LocalizedText {
     i18n("rune.hub.cancel-download", "Отменить загрузку")
-}
-
-pub fn hub_manual_start_hint() -> LocalizedText {
-    i18n(
-        "rune.hub.manual-start-hint",
-        "Проверочный воркер не заменяет выбранный рабочий сервис.",
-    )
 }
 
 pub fn hub_file_required() -> LocalizedText {
@@ -2664,13 +2649,9 @@ pub fn hub_recipe_cancel_action() -> LocalizedText { i18n("rune.hub.recipe-cance
 pub fn hub_resources_tab() -> LocalizedText { i18n("rune.hub.resources-tab", "Ресурсы") }
 pub fn hub_model_resources() -> LocalizedText { i18n("rune.hub.model-resources", "Веса модели") }
 pub fn hub_service_selection() -> LocalizedText { i18n("rune.hub.service-selection", "Использование модели") }
-pub fn hub_diagnostic_worker() -> LocalizedText { i18n("rune.hub.diagnostic-worker", "Проверочный запуск") }
 pub fn hub_weights_missing() -> LocalizedText { i18n("rune.hub.weights-missing", "Веса не установлены") }
-pub fn hub_diagnostic_review_hint() -> LocalizedText { i18n("rune.hub.diagnostic-review-hint", "Перед проверочным запуском проверьте план весов.") }
-
 pub fn hub_apply() -> LocalizedText { i18n("rune.hub.apply", "Применить") }
 pub fn hub_not_installed() -> LocalizedText { i18n("rune.hub.not-installed", "Не установлен") }
 pub fn hub_gpu_unselectable() -> LocalizedText { i18n("rune.hub.gpu-unselectable", "Воркер не поддерживает выбор устройства") }
 
-pub fn hub_install_more() -> LocalizedText { i18n("rune.hub.install-more", "Установить ещё") }
 pub fn hub_gpu_unavailable() -> LocalizedText { i18n("rune.hub.gpu-unavailable", "Нет доступного устройства") }

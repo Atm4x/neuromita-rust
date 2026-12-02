@@ -404,6 +404,9 @@ fn allowed_url(url: &Url, redirect: bool) -> bool {
         && url.fragment().is_none()
         && match url.host_str() {
             Some("huggingface.co" | "models.silero.ai" | "cloud.cp.jku.at") => true,
+            Some("cdn.chatwm.opensmodel.sberdevices.ru") => {
+                url.path().starts_with("/GigaAM/") && url.query().is_none()
+            }
             Some(
                 "cas-bridge.xethub.hf.co"
                 | "cdn-lfs.huggingface.co"

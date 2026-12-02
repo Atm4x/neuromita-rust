@@ -78,7 +78,10 @@ fn nav_item(s: &State, page: Page) -> El {
             )
             .truncate(),
         )
-        .on_press(move |s: &mut State| s.navigate(page));
+        .on_press_tx(move |s: &mut State, tx| {
+            s.navigate(page);
+            tx.instant();
+        });
     if selected {
         item.current(Current::Page)
     } else {

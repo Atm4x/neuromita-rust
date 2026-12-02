@@ -34,7 +34,10 @@ pub(super) fn overlay(s: &State, layer: &mut Vec<El>) {
                 .grow(1.0).min_w(0.0).h(30.0).radius(7.0).center()
                 .fill(c(if active {ACCENT_SOFT} else {TRANSPARENT})).hover_fill(c(SETTINGS_BUTTON_HOVER))
                 .child(label(title, 12.0, 600.0, if active {TEXT} else {MUTED}).truncate())
-                .on_press(move |s: &mut State| s.sandbox_ui.inspector = tab)
+                .on_press_tx(move |s: &mut State, tx| {
+                    s.sandbox_ui.inspector = tab;
+                    tx.instant();
+                })
         }));
     let content = match s.sandbox_ui.inspector {
         InspectorTab::Session => session(s,layer),
