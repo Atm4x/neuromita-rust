@@ -105,6 +105,11 @@ impl WorkerRecipePlan {
                 .sum::<u64>()
     }
 
+    pub fn cached_rvc(&self) -> Option<WorkerPackage> {
+        self.entries.iter().find(|entry| entry.recommended && entry.archive_cached && entry.package.package_id == "rvc-v2")
+            .map(|entry| entry.package.clone())
+    }
+
     pub fn requires_license(&self) -> bool {
         self.runtimes.iter().any(|runtime| {
             !runtime.installed && runtime.dependency == WorkerBackendDependency::TensorRtRtx

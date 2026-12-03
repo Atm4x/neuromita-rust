@@ -1,7 +1,7 @@
 //! One current directory per publisher worker. Candidate and rollback are transient.
 use std::{fs, io::{Read, Write}, path::{Path, PathBuf}};
 
-use super::{native_https::NativeHttpsError, native_registry::{check_path, safe_relative}, native_worker_package::WorkerPackage};
+use super::{native_https::NativeHttpsError, native_registry::{NativeFileRef, check_path, parse_sha256, safe_relative, verify_file}, native_worker_package::WorkerPackage};
 
 const DESCRIPTOR: &str = "package.json";
 const MAX_DESCRIPTOR: u64 = 16 * 1024;
@@ -135,13 +135,52 @@ pub(super) fn finish(root: &Path, id: &str) -> Result<(), NativeHttpsError> {
     Ok(())
 }
 
-pub(super) struct StageCleanup { root: PathBuf, id: String }
+pub(super) fn discard_candidate(root: &Path, id: &str, digest: &str) -> Result<bool, NativeHttpsError> {
+    parse_sha256(digest)?;
+    let stage = staging(root, id)?;
+    let candidate = stage.join("candidate");
+    let Some(package) = descriptor(&candidate)? else { return Ok(false); };
+    if package.package_id != id { return Err(NativeHttpsError::Integrity); }
+    if package.archive.sha256 != digest { return Ok(false); }
+    if stage.join("previous").try_exists()? { return Err(NativeHttpsError::Invalid("worker replacement requires recovery")); }
+    fs::remove_dir_all(candidate)?;
+    prune_empty_stage(root, id);
+    Ok(true)
+}
+
+pub(super) fn discard_discovery(root: &Path, package: &WorkerPackage) -> Result<bool, NativeHttpsError> {
+    package.validate()?;
+    if !package.is_official() { return Err(NativeHttpsError::Invalid("unsupported worker family")); }
+    let stage = staging(root, &package.package_id)?;
+    let path = stage.join("discovery.zip");
+    if !path.try_exists()? { return Ok(false); }
+    let expected = NativeFileRef { path: "discovery.zip".into(), ..package.archive.clone() };
+    if verify_file(&stage, &expected).is_err() { return Ok(false); }
+    fs::remove_file(path)?;
+    prune_empty_stage(root, &package.package_id);
+    Ok(true)
+}
+
+pub(super) struct StageCleanup {
+    root: PathBuf,
+    package: WorkerPackage,
+    candidate: bool,
+    discovery: bool,
+}
 impl StageCleanup {
-    pub(super) fn new(root: PathBuf, id: String) -> Self { Self { root, id } }
+    pub(super) fn new(root: PathBuf, package: WorkerPackage, candidate: bool, discovery: bool) -> Self {
+        Self { root, package, candidate, discovery }
+    }
 }
 impl Drop for StageCleanup {
     fn drop(&mut self) {
-        if let Err(error) = finish(&self.root, &self.id) { tracing::warn!(%error, worker = %self.id, "worker stage cleanup failed"); }
+        let result = (|| {
+            if self.candidate { discard_candidate(&self.root, &self.package.package_id, &self.package.archive.sha256)?; }
+            if self.discovery { discard_discovery(&self.root, &self.package)?; }
+            prune_empty_stage(&self.root, &self.package.package_id);
+            Ok::<_, NativeHttpsError>(())
+        })();
+        if let Err(error) = result { tracing::warn!(%error, worker = %self.package.package_id, "worker stage cleanup failed"); }
     }
 }
 
@@ -233,8 +272,37 @@ mod tests {
         assert_eq!(active_packages(root).unwrap(), vec![current.clone()]);
         let cancelled = super::candidate(root, &current.package_id).unwrap();
         fs::create_dir_all(&cancelled).unwrap();
-        { let _cleanup = StageCleanup::new(root.clone(), current.package_id.clone()); }
+        let mut next = current.clone();
+        next.package_version = "1003.0.0".into();
+        next.archive.sha256 = "c".repeat(64);
+        next.archive.path = format!("{}_v{}_win_x86_64.zip", next.package_id, next.package_version);
+        write_descriptor(&cancelled, &next).unwrap();
+        { let _cleanup = StageCleanup::new(root.clone(), current.clone(), true, false); }
+        assert!(cancelled.exists(), "a stale review cannot discard another candidate");
+        { let _cleanup = StageCleanup::new(root.clone(), next, true, false); }
         assert!(!cancelled.exists());
         assert_eq!(active_packages(root).unwrap(), vec![current]);
     }
+
+    #[test]
+    fn discard_discovery_checks_exact_archive_and_leaves_other_stage_data() {
+        let temp = super::super::native_https::DownloadStage::new(&std::env::temp_dir(), "worker-discovery").unwrap();
+        let root = &temp.package;
+        let mut package = super::super::native_worker_package::bundled_index().unwrap().into_iter().find(|p| p.package_id == "rvc-v2").unwrap();
+        let bytes = b"verified discovery fixture";
+        package.archive.size_bytes = bytes.len() as u64;
+        package.archive.sha256 = ring::digest::digest(&ring::digest::SHA256, bytes).as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        package.archive.path = format!("{}_v{}_win_x86_64.zip", package.package_id, package.package_version);
+        let stage = transfer_root(root, &package.package_id).unwrap();
+        fs::write(stage.join("discovery.zip"), bytes).unwrap();
+        fs::create_dir(stage.join("candidate")).unwrap();
+        let mut wrong = package.clone();
+        wrong.archive.sha256 = "a".repeat(64);
+        assert!(!discard_discovery(root, &wrong).unwrap());
+        assert!(stage.join("discovery.zip").exists());
+        assert!(discard_discovery(root, &package).unwrap());
+        assert!(!stage.join("discovery.zip").exists());
+        assert!(stage.join("candidate").exists());
+    }
+
 }

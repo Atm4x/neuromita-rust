@@ -2,16 +2,18 @@
 use std::{collections::BTreeMap, fs, io::Read, path::Path};
 
 use serde::{Deserialize, Serialize};
+use tokio::{io::AsyncWriteExt, sync::mpsc};
 use tokio_util::sync::CancellationToken;
 
 use super::{
     AiService,
-    native_https::{DownloadStage, NativeHttpsError, ensure_not_cancelled},
+    native_https::{DownloadStage, NativeHttpsError, NativeTransferPhase, NativeTransferProgress, ensure_not_cancelled},
+    native_package_install::NativePackageInstallResult,
     native_registry::{NativeFileRef, check_path},
     native_worker_store as store,
     native_speech::NativeSpeechKind,
     native_worker_package::WorkerPackage,
-    native_worker_weights::{LocalWorkerArtifact, WorkerModelRequest},
+    native_worker_weights::{LocalWorkerArtifact, WorkerModelRequest, WorkerWeightsPlan},
 };
 
 const MAX_RECORD_BYTES: usize = 32 * 1024;
@@ -97,7 +99,7 @@ impl InstalledWorkerResource {
             let entry = entry?;
             if !entry.file_type()?.is_dir() { continue; }
             let path = entry.path().join("resource.json");
-            if !path.try_exists()? { continue; }
+            if !path.try_exists()? { return Err(NativeHttpsError::Integrity); }
             let record = Self::read_path(package, &path)?;
             if store::model_directory(&worker, &record.request.model_id)? != entry.path() { return Err(NativeHttpsError::Integrity); }
             records.push(record);
@@ -123,30 +125,78 @@ impl InstalledWorkerResource {
         Self { package, request, service }
     }
 
-    pub async fn publish(&self, root: &Path, stop: &CancellationToken) -> Result<(), NativeHttpsError> {
-        if !store::installed(root, &self.package)? { return Err(NativeHttpsError::Invalid("worker is not prepared")); }
-        let record = self.record();
-        let bytes = serde_json::to_vec(&record)?;
-        if bytes.len() > MAX_RECORD_BYTES { return Err(NativeHttpsError::TooLarge); }
-        let worker = self.package.worker_dir(root)?;
-        let directory = store::model_directory(&worker, &self.request.model_id)?;
-        fs::create_dir_all(&directory)?;
-        check_path(&directory, true)?;
-        let target = directory.join("resource.json");
-        if target.try_exists()? {
-            if Self::read_path(&self.package, &target)?.record() != record { return Err(NativeHttpsError::Invalid("model already has different resource pins")); }
-            return Ok(());
+    pub(super) async fn install(
+        &self,
+        root: &Path,
+        plan: WorkerWeightsPlan,
+        sources: &BTreeMap<String, LocalWorkerArtifact>,
+        stop: &CancellationToken,
+        progress: &mpsc::UnboundedSender<NativeTransferProgress>,
+    ) -> Result<NativePackageInstallResult, NativeHttpsError> {
+        ensure_not_cancelled(stop)?;
+        if plan.model_id != self.request.model_id || !store::installed(root, &self.package)? {
+            return Err(NativeHttpsError::Invalid("worker resource is not prepared"));
         }
-        let staging = store::transfer_root(root, &self.package.package_id)?;
-        let stage = DownloadStage::new(&staging, "resource")?;
-        let path = stage.root.join("resource.json");
-        use tokio::io::AsyncWriteExt as _;
-        let mut file = tokio::fs::OpenOptions::new().write(true).create_new(true).open(&path).await?;
+        let digest = plan.digest()?;
+        let worker = self.package.worker_dir(root)?;
+        let destination = store::model_directory(&worker, &self.request.model_id)?;
+        let reused = destination.try_exists()?;
+        if reused {
+            let record = Self::read_path(&self.package, &destination.join("resource.json"))?;
+            if record.record() != self.record() {
+                return Err(NativeHttpsError::Invalid("model already has different resource pins"));
+            }
+            tokio::task::spawn_blocking(move || plan.verify_installed(&destination.join("weights")))
+                .await.map_err(|_| NativeHttpsError::InstallerTask)??;
+            ensure_not_cancelled(stop)?;
+        } else {
+            let staging = store::transfer_root(root, &self.package.package_id)?;
+            let stage = DownloadStage::new(&staging, "resource")?;
+            plan.materialize(&stage.package.join("weights"), sources, stop, progress).await?;
+            self.write_record(&stage.package).await?;
+            let total = plan.download_size_bytes(sources);
+            let _ = progress.send(NativeTransferProgress {
+                phase: NativeTransferPhase::Publishing,
+                transferred_bytes: total,
+                planned_bytes: Some(total),
+            });
+            self.publish_staged(root, &worker, &destination, &stage, stop)?;
+        }
+        Ok(NativePackageInstallResult {
+            model_id: self.request.model_id.clone(),
+            manifest_sha256: digest,
+            reused_package: reused,
+            new_runtime_files: 0,
+        })
+    }
+
+    async fn write_record(&self, directory: &Path) -> Result<(), NativeHttpsError> {
+        let bytes = serde_json::to_vec(&self.record())?;
+        if bytes.len() > MAX_RECORD_BYTES { return Err(NativeHttpsError::TooLarge); }
+        let mut file = tokio::fs::OpenOptions::new().write(true).create_new(true)
+            .open(directory.join("resource.json")).await?;
         file.write_all(&bytes).await?;
         file.sync_all().await?;
-        drop(file);
+        Ok(())
+    }
+
+    fn publish_staged(
+        &self,
+        root: &Path,
+        worker: &Path,
+        destination: &Path,
+        stage: &DownloadStage,
+        stop: &CancellationToken,
+    ) -> Result<(), NativeHttpsError> {
+        if !store::installed(root, &self.package)? || self.package.worker_dir(root)? != worker {
+            return Err(NativeHttpsError::Invalid("worker changed during resource installation"));
+        }
+        let parent = destination.parent().expect("resource directory parent");
+        if !parent.try_exists()? { fs::create_dir(parent)?; }
+        check_path(parent, true)?;
+        if destination.try_exists()? { return Err(NativeHttpsError::Invalid("model resource already exists")); }
         ensure_not_cancelled(stop)?;
-        fs::hard_link(path, target)?;
+        fs::rename(&stage.package, destination)?;
         Ok(())
     }
 
@@ -156,7 +206,7 @@ impl InstalledWorkerResource {
         if !dir.try_exists()? { return Ok(None); }
         check_path(&dir, true)?;
         let path = dir.join("resource.json");
-        if !path.try_exists()? { return Ok(None); }
+        if !path.try_exists()? { return Err(NativeHttpsError::Integrity); }
         let record = Self::read_path(package, &path)?;
         if record.request.model_id != model_id { return Err(NativeHttpsError::Integrity); }
         Ok(Some(record))
@@ -185,6 +235,7 @@ impl InstalledWorkerResource {
 mod tests {
     use super::*;
     use crate::settings::{AppSettings, SpeechModelReference};
+    use super::super::native_worker_weights::ModelArtifact;
 
     #[test]
     fn selection_is_scoped_to_worker_and_model() {
@@ -196,23 +247,92 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn two_models_share_one_worker_and_have_independent_resource_records() {
-        let temp = DownloadStage::new(&std::env::temp_dir(), "worker-resource").unwrap();
-        let root = &temp.package;
+    async fn fixture_resource(package: &WorkerPackage, id: &str, source: &Path) -> (InstalledWorkerResource, WorkerWeightsPlan, BTreeMap<String, LocalWorkerArtifact>) {
+        let artifact = LocalWorkerArtifact::fingerprint(source.to_owned(), None, 1024, &CancellationToken::new()).await.unwrap();
+        let sources = BTreeMap::from([("--weights".into(), artifact.clone())]);
+        let plan = WorkerWeightsPlan {
+            model_id: id.into(), source_revision: "a".repeat(40), launch_arguments: Vec::new(),
+            downloads: vec![ModelArtifact { role: "weights".into(), argument: "--weights".into(), url: None, file: artifact.file.clone() }],
+        };
+        let resource = InstalledWorkerResource::new(package.clone(), WorkerModelRequest {
+            package_id: package.package_id.clone(), archive_sha256: package.archive.sha256.clone(),
+            model_id: id.into(), local_artifacts: sources.clone(), tensorrt: None,
+        }, Some("tts"));
+        (resource, plan, sources)
+    }
+
+    fn worker_fixture(root: &Path) -> (WorkerPackage, std::path::PathBuf) {
         let package = super::super::native_worker_package::bundled_index().unwrap().into_iter().find(|p| p.package_id == "silero-tts").unwrap();
         let dir = package.worker_dir(root).unwrap();
         fs::create_dir_all(&dir).unwrap();
         store::write_descriptor(&dir, &package).unwrap();
+        (package, dir)
+    }
+
+    #[tokio::test]
+    async fn two_models_share_one_worker_and_have_independent_resource_records() {
+        let temp = DownloadStage::new(&std::env::temp_dir(), "worker-resource").unwrap();
+        let root = &temp.package;
+        let (package, dir) = worker_fixture(root);
+        let source = temp.root.join("checkpoint.pt");
+        fs::write(&source, b"verified checkpoint").unwrap();
+        let stop = CancellationToken::new();
+        let (progress, _) = mpsc::unbounded_channel();
         for id in ["v3_en", "v5_ru"] {
-            let resource = InstalledWorkerResource::new(package.clone(), WorkerModelRequest { package_id: package.package_id.clone(), archive_sha256: package.archive.sha256.clone(), model_id: id.into(), local_artifacts: Default::default(), tensorrt: None }, Some("tts"));
-            resource.publish(root, &CancellationToken::new()).await.unwrap();
+            let (resource, plan, sources) = fixture_resource(&package, id, &source).await;
+            assert!(!resource.install(root, plan, &sources, &stop, &progress).await.unwrap().reused_package);
             let record = InstalledWorkerResource::read(root, &package.package_id, id).unwrap().unwrap();
             assert_eq!(record.request.model_id, id);
-            let json = fs::read_to_string(store::model_directory(&dir, id).unwrap().join("resource.json")).unwrap();
+            let directory = store::model_directory(&dir, id).unwrap();
+            let json = fs::read_to_string(directory.join("resource.json")).unwrap();
             assert!(!json.contains("archive_sha256") && !json.contains("package_id"));
+            assert_eq!(fs::read(directory.join("weights/checkpoint.pt")).unwrap(), b"verified checkpoint");
+            let (_, plan, _) = fixture_resource(&package, id, &source).await;
+            assert!(resource.install(root, plan, &sources, &stop, &progress).await.unwrap().reused_package);
         }
         assert_eq!(InstalledWorkerResource::recorded_packages(root).unwrap(), vec![package.clone()]);
         assert_eq!(InstalledWorkerResource::services_for_package(root, &package).unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn resource_publication_is_atomic_across_cancellation_failure_and_recovery() {
+        let temp = DownloadStage::new(&std::env::temp_dir(), "worker-resource").unwrap();
+        let root = &temp.package;
+        let (package, dir) = worker_fixture(root);
+        let source = temp.root.join("checkpoint.pt");
+        fs::write(&source, b"verified checkpoint").unwrap();
+        let (resource, plan, sources) = fixture_resource(&package, "v5_ru", &source).await;
+        let (progress, _) = mpsc::unbounded_channel();
+        let stop = CancellationToken::new();
+        let staging = store::transfer_root(root, &package.package_id).unwrap();
+        let destination = store::model_directory(&dir, "v5_ru").unwrap();
+        let stage = DownloadStage::new(&staging, "resource").unwrap();
+        plan.materialize(&stage.package.join("weights"), &sources, &stop, &progress).await.unwrap();
+        resource.write_record(&stage.package).await.unwrap();
+        assert!(!destination.exists());
+        assert!(InstalledWorkerResource::read(root, &package.package_id, "v5_ru").unwrap().is_none());
+        stop.cancel();
+        assert!(matches!(resource.publish_staged(root, &dir, &destination, &stage, &stop), Err(NativeHttpsError::Canceled)));
+        assert!(!destination.exists());
+        let orphan = stage.root.clone();
+        std::mem::forget(stage);
+        store::recover(root).unwrap();
+        assert!(!orphan.exists());
+        assert!(!destination.exists());
+        assert!(InstalledWorkerResource::models_for_package(root, &package).unwrap().is_empty());
+        let stop = CancellationToken::new();
+        fs::write(&source, b"tampered checkpoint").unwrap();
+        assert!(resource.install(root, plan, &sources, &stop, &progress).await.is_err());
+        assert!(!destination.exists());
+        assert!(fs::read_dir(&staging).unwrap().next().is_none());
+        fs::write(&source, b"verified checkpoint").unwrap();
+        let (_, plan, _) = fixture_resource(&package, "v5_ru", &source).await;
+        assert!(!resource.install(root, plan, &sources, &stop, &progress).await.unwrap().reused_package);
+        assert!(destination.join("resource.json").is_file());
+        assert_eq!(fs::read(destination.join("weights/checkpoint.pt")).unwrap(), b"verified checkpoint");
+        stop.cancel();
+        let (_, plan, _) = fixture_resource(&package, "v5_ru", &source).await;
+        assert!(matches!(resource.install(root, plan, &sources, &stop, &progress).await, Err(NativeHttpsError::Canceled)));
+        assert!(InstalledWorkerResource::read(root, &package.package_id, "v5_ru").unwrap().is_some());
     }
 }

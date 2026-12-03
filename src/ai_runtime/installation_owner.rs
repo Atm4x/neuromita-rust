@@ -242,14 +242,22 @@ impl InstallationPermit {
 
     /// The admission lock linearizes success against cancellation and shutdown.
     /// Only an authoritative executor receipt may call this method.
-    pub fn complete(mut self) -> Result<(), InstallationError> {
+    pub fn complete(self) -> Result<(), InstallationError> {
+        self.complete_inner(false)
+    }
+
+    /// The executor crossed an irreversible publication boundary before reporting success.
+    pub(super) fn complete_published(self) -> Result<(), InstallationError> {
+        self.complete_inner(true)
+    }
+
+    fn complete_inner(mut self, published: bool) -> Result<(), InstallationError> {
         let mut state = self
             .owner
             .state
             .lock()
             .expect("installation owner lock poisoned");
-        if state.stopped
-            || self.cancellation.is_cancelled()
+        if (!published && (state.stopped || self.cancellation.is_cancelled()))
             || state
                 .active
                 .as_ref()
@@ -429,6 +437,17 @@ mod tests {
             owner.begin(target(InstallComponentKind::Bundle)),
             Err(InstallationError::Stopping)
         ));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn late_cancellation_cannot_erase_authoritative_publication() {
+        let (root, owner) = fixture();
+        let permit = owner.begin(target(InstallComponentKind::Resource)).unwrap();
+        assert!(owner.cancel(permit.operation()));
+        permit.complete_published().unwrap();
+        assert_eq!(owner.current().unwrap().phase, InstallationPhase::Completed);
+        assert_eq!(*owner.observe_inventory().borrow(), 1);
         std::fs::remove_dir_all(root).unwrap();
     }
 

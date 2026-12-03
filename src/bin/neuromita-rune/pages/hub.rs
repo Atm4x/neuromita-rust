@@ -548,11 +548,10 @@ fn recipe_dialog(s: &State, key: &Key, layer: &mut Vec<El>) -> El {
         if s.hub.packages.iter().find(|p| &p.key == key).is_some_and(|p| p.models.iter().any(|m| m.artifacts.iter().any(|(_, required)| *required))) {
             let key = key.clone();
             footer = footer.child(button("hub-recipe-manual", s.t(tr::hub_recipe_manual())).disabled(s.hub.busy()).on_press(move |s: &mut State| {
-                s.hub_defer_recipe();
-                s.hub_open(key.clone());
+                if s.hub_defer_recipe() { s.hub.select_package(key.clone()); }
             }));
         }
-        footer = footer.child(super::super::settings_kit::button("hub-recipe-defer", s.t(tr::hub_recipe_later()),None,false).disabled(s.hub.busy()).on_press(|s: &mut State| s.hub_defer_recipe()));
+        footer = footer.child(super::super::settings_kit::button("hub-recipe-defer", s.t(tr::hub_recipe_later()),None,false).disabled(s.hub.busy()).on_press(|s: &mut State| { s.hub_defer_recipe(); }));
         let text = if recipe.and_then(|r| r.plan.as_ref()).is_some_and(|p| p.pending_rvc.is_some()) { tr::hub_recipe_discover() }
             else if recipe.is_some_and(|r| r.plan.is_none()) { tr::hub_recipe_retry() }
             else if trt { tr::hub_accept_install() } else { tr::hub_recipe_install_selected() };

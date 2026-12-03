@@ -1,4 +1,4 @@
-//! Artifact plans from verified worker archives and atomic publication of model weights.
+//! Verified worker resource input plans and staging transfers.
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -16,10 +16,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     native_https::{
-        DownloadSize, DownloadStage, NativeHttpsError, NativeHttpsPackageTransfer,
+        DownloadSize, NativeHttpsError, NativeHttpsPackageTransfer,
         NativeTransferPhase, NativeTransferProgress, ensure_not_cancelled,
     },
-    native_package_install::NativePackageInstallResult,
     native_registry::{NativeFileRef, check_path, parse_sha256, safe_relative, verify_file},
     native_vendor_release::{WORKER_RELEASE_TAG, asset_url},
     native_worker_runtime::TensorRtRuntime,
@@ -284,32 +283,16 @@ impl WorkerWeightsPlan {
         Ok(())
     }
 
-    pub(super) async fn install(
-        self,
-        root: &Path,
-        staging: &Path,
+    pub(super) async fn materialize(
+        &self,
+        destination: &Path,
         sources: &BTreeMap<String, LocalWorkerArtifact>,
         stop: &CancellationToken,
         progress: &mpsc::UnboundedSender<NativeTransferProgress>,
-    ) -> Result<NativePackageInstallResult, NativeHttpsError> {
-        let digest = self.digest()?;
-        let destination = self.directory(root)?;
-        let reused = destination.try_exists()?;
-        if reused {
-            let plan = self;
-            return tokio::task::spawn_blocking(move || {
-                plan.verify_installed(&destination)?;
-                Ok(NativePackageInstallResult {
-                    model_id: plan.model_id,
-                    manifest_sha256: digest,
-                    reused_package: true,
-                    new_runtime_files: 0,
-                })
-            })
-            .await
-            .map_err(|_| NativeHttpsError::InstallerTask)?;
-        }
-        let stage = DownloadStage::new(staging, "weights")?;
+    ) -> Result<(), NativeHttpsError> {
+        ensure_not_cancelled(stop)?;
+        self.validate_sources(sources)?;
+        std::fs::create_dir(destination)?;
         let redirect = Policy::custom(|attempt| {
             if attempt.previous().len() < 5
                 && allowed_url(attempt.url(), attempt.previous().first())
@@ -324,14 +307,14 @@ impl WorkerWeightsPlan {
         let mut transferred = 0;
         let total = self.download_size_bytes(sources);
         for item in &self.downloads {
-            let dest = stage.package.join(&item.file.path);
+            let dest = destination.join(&item.file.path);
             tokio::fs::create_dir_all(dest.parent().expect("verified model artifact path")).await?;
             if let Some(input) = sources.get(&item.argument) {
                 let source = input.source.as_deref().ok_or(NativeHttpsError::Invalid(
                     "missing local model artifact source",
                 ))?;
                 if input.retained {
-                    if !link_retained(source, &stage.package, &item.file, stop).await? { return Err(NativeHttpsError::Invalid("cannot retain unchanged resource without copying")); }
+                    if !link_retained(source, destination, &item.file, stop).await? { return Err(NativeHttpsError::Invalid("cannot retain unchanged resource without copying")); }
                 } else { copy_local(source, &dest, &item.file, stop).await?; }
             } else if let Some(url) = &item.url {
                 let url = Url::parse(url)
@@ -359,21 +342,7 @@ impl WorkerWeightsPlan {
             }
         }
         ensure_not_cancelled(stop)?;
-        let _ = progress.send(NativeTransferProgress {
-            phase: NativeTransferPhase::Publishing,
-            transferred_bytes: total,
-            planned_bytes: Some(total),
-        });
-        let parent = destination.parent().expect("model directory");
-        std::fs::create_dir_all(parent)?;
-        check_path(parent, true)?;
-        std::fs::rename(&stage.package, destination)?;
-        Ok(NativePackageInstallResult {
-            model_id: self.model_id,
-            manifest_sha256: digest,
-            reused_package: false,
-            new_runtime_files: 0,
-        })
+        Ok(())
     }
 }
 
@@ -482,9 +451,10 @@ fn allowed_url(url: &Url, redirect_from: Option<&Url>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ai_runtime::native_https::DownloadStage;
 
     #[tokio::test]
-    async fn retained_weights_publish_without_a_download() {
+    async fn retained_weights_stage_without_a_download() {
         let stage = DownloadStage::new(&std::env::temp_dir(), "fixture").unwrap();
         let root = &stage.package;
         let source = root.join("old.safetensors");
@@ -507,13 +477,10 @@ mod tests {
             }],
         };
         let sources = BTreeMap::from([(argument, artifact)]);
-        let destination = plan.directory(root).unwrap();
+        let destination = stage.root.join("weights");
         assert_eq!(plan.download_size_bytes(&sources), 0);
         let (progress, mut events) = mpsc::unbounded_channel();
-        plan.install(root, &stage.root, &sources, &stop, &progress).await.unwrap();
-        let event = events.try_recv().unwrap();
-        assert!(matches!(event.phase, NativeTransferPhase::Publishing));
-        assert_eq!(event.planned_bytes, Some(0));
+        plan.materialize(&destination, &sources, &stop, &progress).await.unwrap();
         assert!(events.try_recv().is_err());
         assert_eq!(std::fs::read(destination.join("new/model.safetensors")).unwrap(), b"verified weights");
     }

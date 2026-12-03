@@ -46,11 +46,32 @@ async fn receipt(root: &Path, family: &str, model: &str, service: &str) -> Strin
         fs::create_dir_all(&slot).unwrap();
         worker_store::write_descriptor(&slot, &package).unwrap();
     }
-    record
-        .publish(root, &CancellationToken::new())
-        .await
-        .unwrap();
+    let fixture = super::super::native_worker_weights::WorkerWeightsPlan {
+        model_id: model.into(), source_revision: "a".repeat(40), launch_arguments: Vec::new(), downloads: Vec::new(),
+    };
+    let (progress, _) = mpsc::unbounded_channel();
+    record.install(root, fixture, &BTreeMap::new(), &CancellationToken::new(), &progress).await.unwrap();
     family.to_owned()
+}
+
+#[tokio::test]
+async fn generic_worker_launch_requires_canonical_resource() {
+    let root = FixtureRoot(std::env::temp_dir().join(format!("worker-uninstalled-{}", Uuid::new_v4())));
+    fs::create_dir_all(&root.0).unwrap();
+    let owner = AiHubNativeService::new(root.0.clone());
+    let package = native_worker_package::bundled_index().unwrap().into_iter().find(|p| p.package_id == "silero-tts").unwrap();
+    let request = WorkerModelRequest {
+        package_id: package.package_id.clone(), archive_sha256: package.archive.sha256.clone(),
+        model_id: "v5_ru".into(), local_artifacts: Default::default(), tensorrt: None,
+    };
+    let error = owner.start_indexed_worker(&request, NativeBackend::Cpu, None).await.unwrap_err();
+    assert!(error.contains("resource is not installed"));
+    let packages = owner.worker_package_root();
+    receipt(&packages, "silero-tts", "v5_ru", "tts").await;
+    let mut stale = request;
+    stale.archive_sha256 = "a".repeat(64);
+    let error = owner.start_indexed_worker(&stale, NativeBackend::Cpu, None).await.unwrap_err();
+    assert!(error.contains("resource changed"));
 }
 
 fn create_voice_set(root: &Path) -> VoiceSetReference {

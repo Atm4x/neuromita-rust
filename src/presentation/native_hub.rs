@@ -328,6 +328,10 @@ impl NativeHubApi {
             .await
     }
 
+    pub async fn discard_worker_recipe_stage(&self, package_id: &str, digest: &str, discovery: Option<crate::ai_runtime::native_worker_package::WorkerPackage>) -> Result<(), String> {
+        self.owner.discard_worker_recipe_stage(package_id, digest, discovery).await
+    }
+
     pub async fn prepare_worker_package(&self, package_id: &str, archive_sha256: &str, cancel: &tokio_util::sync::CancellationToken) -> Result<bool, String> {
         self.owner.install_worker_package_cancellable(package_id, archive_sha256, None, cancel).await
     }

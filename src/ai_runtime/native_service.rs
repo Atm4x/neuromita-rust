@@ -297,7 +297,6 @@ impl AiHubNativeService {
         if gate.is_some() && !model.package.is_active(&self.worker_package_root()) {
             return Err("A staged worker requires an explicit update review".into());
         }
-        let weights = model.storage.clone();
         let installations = self.worker_package_root();
         let receipt = InstalledWorkerResource::new(
             model.package.clone(),
@@ -335,15 +334,10 @@ impl AiHubNativeService {
         let operation =
             NativeDownloadOperation::spawn(control, move |cancel, progress| async move {
                 let _gate = gate;
-                let staging = worker_store::transfer_root(&installations, &package_id)?;
-                let result = async {
-                    let result = model.weights.install(&weights, &staging, &sources, &cancel, &progress).await?;
-                    receipt.publish(&installations, &cancel).await?;
-                    Ok(result)
-                }.await;
+                let result = receipt.install(&installations, model.weights, &sources, &cancel, &progress).await;
                 worker_store::prune_empty_stage(&installations, &package_id);
                 result
-            });
+            }).with_publication_boundary();
         Ok(self.track_download(&mut state, permit, operation, receiver))
     }
 
@@ -379,10 +373,19 @@ impl AiHubNativeService {
                 "RVC starts through the voice conversion service with a selected VoiceSet".into(),
             );
         }
-        let model = self.indexed_model(request).await?;
-        if !model.package.is_active(&self.worker_package_root()) { return Err("Worker update is not active".into()); }
+        let root = self.worker_package_root();
+        let record = InstalledWorkerResource::read(&root, &request.package_id, &request.model_id)
+            .map_err(|error| error.to_string())?.ok_or("Worker resource is not installed")?;
+        if record.package.archive.sha256 != request.archive_sha256 || request.local_artifacts.iter().any(|(argument, input)| {
+            record.request.local_artifacts.get(argument).is_none_or(|stored| stored.file != input.file)
+        }) {
+            return Err("Installed worker resource changed; review the model again".into());
+        }
+        let mut canonical = record.request;
+        canonical.tensorrt = request.tensorrt.clone();
+        let model = self.indexed_model(&canonical).await?;
         let (session, snapshot) = self
-            .launch_prepared_worker(model, request, backend, gpu_luid, None)
+            .launch_prepared_worker(model, &canonical, backend, gpu_luid, None)
             .await?;
         *active = Some(session);
         Ok(snapshot)
@@ -1536,7 +1539,11 @@ impl AiHubNativeService {
         if plan.requires_license() && !license_accepted {
             return Err("Confirm the NVIDIA license before installing TensorRT-RTX".into());
         }
-        let _cleanup = plan.entries.iter().map(|entry| worker_store::StageCleanup::new(self.worker_package_root(), entry.package.package_id.clone())).collect::<Vec<_>>();
+        let _cleanup = plan.entries.iter().map(|entry| worker_store::StageCleanup::new(
+            self.worker_package_root(), entry.package.clone(),
+            plan.selection.replace_archive.is_some() && entry.package.package_id == plan.selection.package_id,
+            entry.recommended && entry.archive_cached,
+        )).collect::<Vec<_>>();
         let mut reused = true;
         for runtime in &plan.runtimes {
             Self::check_recipe_cancel(cancel)?;
@@ -1796,7 +1803,7 @@ impl AiHubNativeService {
             }
             if let Some(status) = self.download_operation(id).await {
                 match status.succeeded {
-                    Some(true) => return Self::check_recipe_cancel(cancel),
+                    Some(true) => return Ok(()),
                     Some(false) => {
                         return Err(format!(
                             "Installation failed: {}",
@@ -1823,8 +1830,16 @@ impl AiHubNativeService {
         Self::check_recipe_cancel(cancel)?;
         if plan.revision()? != revision { return Err("Installation plan changed; review it again".into()); }
         let package = plan.pending_rvc.ok_or("RVC discovery is not required")?;
-        self.run_worker_package_transfer(package, None, true, cancel).await?;
-        self.preview_worker_recipe(plan.selection).await
+        let result = async {
+            self.run_worker_package_transfer(package.clone(), None, true, cancel).await?;
+            Self::check_recipe_cancel(cancel)?;
+            self.preview_worker_recipe(plan.selection).await
+        }.await;
+        if result.is_err() {
+            worker_store::discard_discovery(&self.worker_package_root(), &package).map_err(|e| e.to_string())?;
+            worker_store::prune_empty_stage(&self.worker_package_root(), &package.package_id);
+        }
+        result
     }
 
     pub async fn install_worker_recipe(
@@ -1845,11 +1860,31 @@ impl AiHubNativeService {
         let _transaction = self.worker_transaction.try_lock().map_err(|_| "Worker installation is busy")?;
         Self::check_recipe_cancel(cancel)?;
         let package = self.resolve_worker_package(package_id, archive_sha256).await?;
-        let id = package.package_id.clone();
-        let result = self.run_worker_package_transfer(package, backend, false, cancel).await;
-        if result.is_err() { worker_store::finish(&self.worker_package_root(), &id).map_err(|e| e.to_string())?; }
-        else { worker_store::prune_empty_stage(&self.worker_package_root(), &id); }
+        let result = self.run_worker_package_transfer(package.clone(), backend, false, cancel).await;
+        if result.is_err() {
+            worker_store::discard_candidate(&self.worker_package_root(), &package.package_id, &package.archive.sha256).map_err(|e| e.to_string())?;
+        }
+        worker_store::prune_empty_stage(&self.worker_package_root(), &package.package_id);
         result
+    }
+
+    pub async fn discard_worker_recipe_stage(&self, package_id: &str, digest: &str, discovery: Option<WorkerPackage>) -> Result<(), String> {
+        let _transaction = self.worker_transaction.try_lock().map_err(|_| "Worker installation is busy")?;
+        let root = self.worker_package_root();
+        let package_id = package_id.to_owned();
+        let digest = digest.to_owned();
+        let changed = tokio::task::spawn_blocking(move || {
+            if discovery.as_ref().is_some_and(|package| package.package_id != "rvc-v2") {
+                return Err(NativeHttpsError::Invalid("invalid recipe discovery"));
+            }
+            let mut changed = worker_store::discard_candidate(&root, &package_id, &digest)?;
+            if let Some(package) = discovery {
+                changed |= worker_store::discard_discovery(&root, &package)?;
+            }
+            Ok::<_, NativeHttpsError>(changed)
+        }).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+        if changed { self.installation.inventory_changed(); }
+        Ok(())
     }
 
     async fn run_worker_package_transfer(
@@ -1882,7 +1917,7 @@ impl AiHubNativeService {
                     model_id: package.package_id, manifest_sha256: super::native_registry::parse_sha256(&package.archive.sha256)?,
                     reused_package, new_runtime_files: 0,
                 })
-            });
+            }).with_publication_boundary();
             self.track_download(&mut state, permit, operation, receiver)
         };
         self.wait_recipe_download(id, updates, cancel).await?;
@@ -3621,14 +3656,16 @@ impl AiHubNativeService {
         {
             return Ok(false);
         }
-        let succeeded = if let Some(mut operation) = state.download.take() {
-            operation.join().await
+        let (succeeded, committed) = if let Some(mut operation) = state.download.take() {
+            let committed = operation.committed_on_success();
+            (operation.join().await, committed)
         } else {
-            false
+            (false, false)
         };
         let finalized = if let Some(permit) = state.installation.take() {
             if succeeded {
-                permit.complete().map_err(|error| error.to_string())
+                if committed { permit.complete_published() } else { permit.complete() }
+                    .map_err(|error| error.to_string())
             } else {
                 permit.fail().map_err(|error| error.to_string())
             }

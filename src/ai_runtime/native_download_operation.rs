@@ -51,6 +51,7 @@ pub struct NativeDownloadOperation {
     id: Uuid,
     cancellation: CancellationToken,
     task: Option<JoinHandle<bool>>,
+    committed_on_success: bool,
 }
 
 pub struct NativeDownloadControl {
@@ -173,7 +174,17 @@ impl NativeDownloadOperation {
             id,
             cancellation,
             task: Some(task),
+            committed_on_success: false,
         }
+    }
+
+    pub(super) fn with_publication_boundary(mut self) -> Self {
+        self.committed_on_success = true;
+        self
+    }
+
+    pub(super) fn committed_on_success(&self) -> bool {
+        self.committed_on_success
     }
 
     pub fn id(&self) -> Uuid {
