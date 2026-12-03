@@ -9,7 +9,7 @@ use crate::{
     generation::PreparedPrompt,
     identity::RequestId,
     interaction::TurnIntent,
-    prompts::{PostDslProgram, PromptError, PromptSetSnapshot, RenderedPrompt},
+    prompts::{PostDslProgram, PromptError, PromptSetSnapshot},
     timeline::{ContextPosition, selection::TimelineAdmission},
 };
 
@@ -78,6 +78,7 @@ impl PromptPreparation {
             "main_template.txt"
         };
         let post_dsl = captured.post_dsl();
+        let skills = captured.skills.clone();
         let rendered = tokio::task::spawn_blocking(move || captured.render(variables, template))
             .await
             .map_err(|error| PromptPreparationError::FileTask(error.to_string()))??;
@@ -100,15 +101,14 @@ impl PromptPreparation {
         context.variables.extend(variable_updates.clone());
         Ok(PreparedCharacterTurn {
             context,
-            prompt: Some(convert(rendered)),
+            prompt: Some(
+                PreparedPrompt::new(rendered.set_name, rendered.stable, rendered.context)
+                    .with_skills(skills),
+            ),
             post_dsl,
             variable_updates,
         })
     }
-}
-
-fn convert(rendered: RenderedPrompt) -> PreparedPrompt {
-    PreparedPrompt::new(rendered.set_name, rendered.stable, rendered.context)
 }
 
 #[cfg(test)]

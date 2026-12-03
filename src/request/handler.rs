@@ -147,7 +147,16 @@ impl MessageHandler {
                 return;
             }
         };
+        if let Some(runtime) = message.game_context()
+            && let Err(error) = runtime.validate()
+        {
+            record.finish(RequestOutcome::InternalError(
+                record.failure(error.to_owned()),
+            ));
+            return;
+        }
         let voice_settings = settings.values.voice.clone();
+        let roleplay = settings.values.roleplay;
         let voice_enabled = match message.source() {
             RequestSource::Presenter | RequestSource::Scheduler => voice_settings.in_launcher,
             RequestSource::Client(_) => voice_settings.in_launcher,
@@ -193,6 +202,11 @@ impl MessageHandler {
             }
         };
         context.runtime_context = message.game_context().cloned().map(Arc::new);
+        context.roleplay = roleplay;
+        context.runtime_skills = context.runtime_context.as_ref()
+            .and_then(|runtime| runtime.skills_catalog.as_ref())
+            .and_then(crate::prompts::skills::SkillCatalog::from_runtime)
+            .map(Arc::new);
         let voice_options = voice_enabled.then_some(VoiceOptions {
             voice: voice_settings.voice,
             character: Some(record.snapshot().metadata.character_id),
@@ -487,10 +501,16 @@ impl MessageHandler {
             record.finish_cancelled();
             return;
         }
+        let spoken = if voice_options.is_none() || roleplay == crate::settings::RoleplayMode::Off {
+            text
+        } else {
+            roleplay.spoken_text(&text)
+        };
+        let voice_options = voice_options.filter(|_| !spoken.is_empty());
         let voice_attempted = voice_options.is_some();
         let voice_result = match voice_options {
             None => {
-                tracing::debug!("voice synthesis skipped: disabled for request source");
+                tracing::debug!("voice synthesis skipped: disabled for request source or no spoken text");
                 Ok(None)
             }
             Some(options) => {
@@ -508,7 +528,7 @@ impl MessageHandler {
                 let voice = Arc::clone(&self.voice);
                 let mut voice_task =
                     tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
-                        voice.synthesize(text, options).await
+                        voice.synthesize(spoken, options).await
                     }));
                 let result = tokio::select! {
                     biased;

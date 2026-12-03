@@ -88,6 +88,26 @@ impl PythonSettingsMigration {
                 "REMINDERS_ENABLED" => {
                     proposed.settings.reminders.enabled = python_bool(key, value)?;
                 }
+                "TOOL_ENABLED_load_skill" => {
+                    proposed.settings.tools.skills_enabled = python_bool(key, value)?;
+                }
+                "SKILL_LOADING_MODE" => {
+                    let mode = value
+                        .as_str()
+                        .ok_or_else(|| invalid_python(key, "expected a skill loading mode"))?;
+                    proposed.settings.tools.skill_loading =
+                        serde_json::from_value(serde_json::Value::String(mode.into()))
+                            .unwrap_or_default();
+                }
+                "ROLEPLAY_MODE" => {
+                    let mode = value
+                        .as_str()
+                        .ok_or_else(|| invalid_python(key, "expected a roleplay mode"))?
+                        .trim()
+                        .to_ascii_lowercase();
+                    proposed.settings.roleplay =
+                        serde_json::from_value(serde_json::Value::String(mode)).unwrap_or_default();
+                }
                 "VOICE_LANGUAGE" => {
                     let language = value
                         .as_str()

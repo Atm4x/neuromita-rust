@@ -2,6 +2,7 @@ mod dsl;
 mod expression;
 mod portable_bundle;
 mod post_dsl;
+pub(crate) mod skills;
 pub use post_dsl::{PostDslProgram, PostDslResult};
 
 use std::{
@@ -94,6 +95,7 @@ pub struct PromptSetSnapshot {
     defaults: BTreeMap<String, Value>,
     files: Arc<BTreeMap<PathBuf, Arc<str>>>,
     post_dsl: Option<PostDslProgram>,
+    pub(crate) skills: Option<Arc<skills::SkillCatalog>>,
 }
 
 impl PromptSetSnapshot {
@@ -335,6 +337,8 @@ impl PromptCatalog {
         } else {
             None
         };
+        let skills =
+            skills::SkillCatalog::from_snapshot(&base.join("Skills"), &files).map(Arc::new);
         let snapshot = Arc::new(PromptSetSnapshot {
             root,
             base,
@@ -342,6 +346,7 @@ impl PromptCatalog {
             defaults,
             files: Arc::new(files),
             post_dsl,
+            skills,
         });
         self.admitted
             .lock()
@@ -485,10 +490,20 @@ fn capture_directory(
         if !kind.is_file() {
             continue;
         }
+        let path = entry.path();
+        let extension = path.extension().and_then(|s| s.to_str());
+        let skill_markdown = extension == Some("md")
+            && directory.strip_prefix(root).is_ok_and(|relative| {
+                relative
+                    .components()
+                    .nth(2)
+                    .is_some_and(|part| part.as_os_str() == "Skills")
+            });
         if !matches!(
-            entry.path().extension().and_then(|s| s.to_str()),
+            extension,
             Some("txt" | "script" | "system" | "postscript" | "json")
-        ) {
+        ) && !skill_markdown
+        {
             continue;
         }
         if files.len() >= MAX_SNAPSHOT_FILES {

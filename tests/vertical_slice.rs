@@ -358,6 +358,7 @@ struct Call {
 enum Reply {
     Text(&'static str),
     Structured(&'static str),
+    Native(Value),
     Status(u16),
 }
 
@@ -464,6 +465,7 @@ async fn serve(mut stream: TcpStream, calls: mpsc::UnboundedSender<Call>) {
     let (status, body) = match response {
         Reply::Text(text) => (200, json!({"candidates":[{"content":{"role":"model","parts":[{"text":"private reasoning","thought":true},{"text":json!({"segments":[{"text":text}]}).to_string()}]},"finishReason":"STOP"}]}).to_string()),
         Reply::Structured(text) => (200, json!({"candidates":[{"content":{"role":"model","parts":[{"text":text}]},"finishReason":"STOP"}]}).to_string()),
+        Reply::Native(call) => (200, json!({"candidates":[{"content":{"role":"model","parts":[{"functionCall":call}]},"finishReason":"STOP"}]}).to_string()),
         Reply::Status(status) => (status, "{}".to_owned()),
     };
     let response = format!(
@@ -552,6 +554,266 @@ fn user_texts(body: &Value) -> Vec<&str> {
         .filter(|item| item["role"] == "user")
         .map(|item| item["parts"][0]["text"].as_str().unwrap())
         .collect()
+}
+
+#[tokio::test]
+async fn local_skills_are_loaded_from_the_admitted_prompt_set_only() {
+    use neuromita::{generation::ToolSettings, prompts::PromptCatalog, settings::SettingsApi};
+    use std::fs;
+
+    let _serial = CORE_TEST_MUTEX.lock().await;
+    let mut server = GeminiServer::start().await;
+    let root = std::env::temp_dir().join(format!("neuromita-skills-{}", Uuid::new_v4()));
+    let set = root.join("Crazy/Default");
+    fs::create_dir_all(set.join("Skills/wardrobe")).unwrap();
+    fs::write(set.join("main_template.txt"), "Character prompt").unwrap();
+    fs::write(set.join("outside.txt"), "Outside path private text").unwrap();
+    fs::write(set.join("Skills/music.md"), "Admitted music instructions").unwrap();
+    fs::write(
+        set.join("Skills/wardrobe/guide.txt"),
+        "Wardrobe instructions",
+    )
+    .unwrap();
+    fs::write(
+        set.join("Skills/catalog.json"),
+        r#"{"version":1,"skills":[
+            {"id":"music","title":"Music","description":"Choose a track","file":"music.md"},
+            {"id":"wardrobe","file":"wardrobe/guide.txt"},
+            {"id":"escape","file":"../outside.txt"},
+            {"id":"music","file":"wardrobe/guide.txt"}
+        ]}"#,
+    )
+    .unwrap();
+
+    let config = ApplicationConfig::minimal(
+        preset(&server.endpoint),
+        ResponseGenerator::new([
+            Arc::new(GeminiProvider::new().unwrap()) as Arc<dyn GenerationProvider>
+        ])
+        .unwrap(),
+        limits(),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .with_prompt_catalog(PromptCatalog::new(&root));
+    let app = ApplicationLifecycle::start(config).await.unwrap();
+    let conversation = &app.presenter().conversation;
+
+    let disabled = conversation
+        .reply(CharacterId::Crazy, "Hello".into())
+        .unwrap();
+    let wire = server.next().await;
+    assert!(!wire.body.to_string().contains("[SKILLS]"));
+    assert!(!wire.body.to_string().contains("load_skill"));
+    wire.respond.send(Reply::Text("Hello")).unwrap();
+    assert!(matches!(
+        finished(&disabled).await.state,
+        RequestState::Finished(RequestOutcome::Success(_))
+    ));
+
+    SettingsApi::edit::<ToolSettings>(|settings| {
+        settings.enabled = true;
+        settings.skills_enabled = true;
+    }).unwrap();
+    let request = conversation
+        .reply(CharacterId::Crazy, "Help with music and clothes".into())
+        .unwrap();
+    let wire = server.next().await;
+    let declaration = wire.body["tools"][0]["functionDeclarations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "load_skill")
+        .unwrap();
+    assert_eq!(
+        declaration["parametersJsonSchema"]["properties"]["ids"]["items"]["enum"],
+        json!(["music", "wardrobe"])
+    );
+    let initial = wire.body.to_string();
+    assert!(initial.contains("[SKILLS]"));
+    assert!(initial.contains("Choose a track"));
+    assert!(!initial.contains("Admitted music instructions"));
+    assert!(!initial.contains("Outside path private text"));
+
+    fs::write(set.join("Skills/music.md"), "Updated music instructions").unwrap();
+    wire.respond.send(Reply::Structured(
+        r#"{"segments":[{"text":"I will check."}],"tool_call":{"name":"load_skill","args":{"ids":["music","wardrobe"]}}}"#,
+    )).unwrap();
+    let followup = server.next().await;
+    let body = followup.body.to_string();
+    assert!(body.contains("[LOADED SKILLS]"));
+    assert!(body.contains("Admitted music instructions"));
+    assert!(body.contains("Wardrobe instructions"));
+    assert!(!body.contains("Updated music instructions"));
+    followup.respond.send(Reply::Text("I can help.")).unwrap();
+    assert!(matches!(
+        finished(&request).await.state,
+        RequestState::Finished(RequestOutcome::Success(_))
+    ));
+
+    let next = conversation
+        .reply(CharacterId::Crazy, "And now?".into())
+        .unwrap();
+    let wire = server.next().await;
+    assert!(
+        !wire
+            .body
+            .to_string()
+            .contains("Admitted music instructions")
+    );
+    wire.respond
+        .send(Reply::Native(json!({
+            "name": "load_skill", "id": "skill-call", "args": {"ids": ["music"]}
+        })))
+        .unwrap();
+    let followup = server.next().await;
+    let native_reply = &followup.body["contents"].as_array().unwrap().last().unwrap()["parts"]
+        [0]["functionResponse"];
+    assert_eq!(native_reply["id"], "skill-call");
+    assert!(
+        native_reply["response"]["result"]
+            .as_str()
+            .unwrap()
+            .contains("Updated music instructions")
+    );
+    followup.respond.send(Reply::Text("I can help.")).unwrap();
+    assert!(matches!(
+        finished(&next).await.state,
+        RequestState::Finished(RequestOutcome::Success(_))
+    ));
+
+    let invalid = conversation
+        .reply(CharacterId::Crazy, "Load too many skills".into())
+        .unwrap();
+    let wire = server.next().await;
+    wire.respond.send(Reply::Structured(
+        r#"{"segments":[{"text":"I will check."}],"tool_call":{"name":"load_skill","args":{"ids":["music","wardrobe","escape"]}}}"#,
+    )).unwrap();
+    assert!(matches!(
+        finished(&invalid).await.state,
+        RequestState::Finished(RequestOutcome::TextGenerationFailed(_))
+    ));
+
+    let other = conversation
+        .reply(CharacterId::Kind, "Hello".into())
+        .unwrap();
+    let wire = server.next().await;
+    assert!(!wire.body.to_string().contains("[SKILLS]"));
+    assert!(!wire.body.to_string().contains("load_skill"));
+    wire.respond.send(Reply::Text("Hello")).unwrap();
+    assert!(matches!(
+        finished(&other).await.state,
+        RequestState::Finished(RequestOutcome::Success(_))
+    ));
+
+    app.shutdown().await.unwrap();
+    server.shutdown().await;
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn game_snapshot_skills_follow_the_versioned_scene_contract() {
+    use neuromita::{
+        game_context::GameRuntimeContext,
+        generation::{SkillLoadingMode, ToolSettings},
+        settings::SettingsApi,
+    };
+
+    let _serial = CORE_TEST_MUTEX.lock().await;
+    let mut server = GeminiServer::start().await;
+    let app = ApplicationLifecycle::start(ApplicationConfig::minimal(
+        preset(&server.endpoint),
+        ResponseGenerator::new([
+            Arc::new(GeminiProvider::new().unwrap()) as Arc<dyn GenerationProvider>
+        ])
+        .unwrap(),
+        limits(),
+        "127.0.0.1:0".parse().unwrap(),
+    ))
+    .await
+    .unwrap();
+
+    let runtime: Arc<GameRuntimeContext> = Arc::new(serde_json::from_value(json!({
+        "revision": 1,
+        "scene": "Room",
+        "world": {},
+        "capabilities": [],
+        "skills_scope": "world|Room|rev1",
+        "skills_catalog_revision": "rev1",
+        "skills_catalog": {"version":1,"skills":[
+            {"id":"music","body":"Real music payload"},
+            {"id":"tv","body":"Restricted television payload"}
+        ]},
+        "prompt_contract_version": 2,
+        "scene_mechanics": [
+            {"mechanic":"Music","skill":"music","state":"available"},
+            {"mechanic":"TV","skill":"tv","state":"unavailable"},
+            {"mechanic":"Wardrobe","skill":"clothes","state":"available"}
+        ]
+    })).unwrap());
+    let request = |context| {
+        let target = ChatApi::publish_message(
+            CharacterId::Crazy,
+            UserInput::new("Play music".into()).unwrap(),
+        ).unwrap();
+        ChatApi::reply(
+            ReplyRequest::new(CharacterId::Crazy, target, RequestSource::Game(Uuid::nil()))
+                .with_game_context(context),
+        ).unwrap()
+    };
+
+    let fallback = request(Arc::clone(&runtime));
+    let wire = server.next().await;
+    let body = wire.body.to_string();
+    assert!(body.contains("[Unity Scene Mechanics]"));
+    assert!(body.contains("Music (music): use the matching instructions below"));
+    assert!(body.contains("TV (tv): unavailable"));
+    assert!(body.contains("Wardrobe (clothes): instructions unavailable"));
+    assert!(body.contains("Real music payload"));
+    assert!(!body.contains("Restricted television payload"));
+    assert!(!body.contains("load_skill"));
+    wire.respond.send(Reply::Text("I can play music.")).unwrap();
+    assert!(matches!(finished(&fallback).await.state, RequestState::Finished(RequestOutcome::Success(_))));
+
+    SettingsApi::edit::<ToolSettings>(|settings| {
+        settings.enabled = true;
+        settings.skills_enabled = true;
+    }).unwrap();
+    let on_demand = request(Arc::clone(&runtime));
+    let wire = server.next().await;
+    let body = wire.body.to_string();
+    assert!(body.contains("Music (music): load the matching skill"));
+    assert!(!body.contains("Real music payload"));
+    assert!(!body.contains("Restricted television payload"));
+    wire.respond.send(Reply::Native(json!({
+        "name":"load_skill","id":"music-call","args":{"ids":["music"]}
+    }))).unwrap();
+    let followup = server.next().await;
+    assert!(followup.body.to_string().contains("Real music payload"));
+    followup.respond.send(Reply::Text("I can play music.")).unwrap();
+    assert!(matches!(finished(&on_demand).await.state, RequestState::Finished(RequestOutcome::Success(_))));
+
+    SettingsApi::edit::<ToolSettings>(|settings| settings.skill_loading = SkillLoadingMode::Eager).unwrap();
+    let eager = request(Arc::clone(&runtime));
+    let wire = server.next().await;
+    let body = wire.body.to_string();
+    assert_eq!(body.matches("Real music payload").count(), 1);
+    assert!(!body.contains("Restricted television payload"));
+    assert!(!body.contains("load_skill"));
+    wire.respond.send(Reply::Text("I can play music.")).unwrap();
+    assert!(matches!(finished(&eager).await.state, RequestState::Finished(RequestOutcome::Success(_))));
+
+    let mut legacy = runtime.as_ref().clone();
+    legacy.prompt_contract_version = None;
+    legacy.skills_catalog = None;
+    let legacy = request(Arc::new(legacy));
+    let wire = server.next().await;
+    assert!(!wire.body.to_string().contains("[Unity Scene Mechanics]"));
+    assert!(!wire.body.to_string().contains("Real music payload"));
+    wire.respond.send(Reply::Text("Hello.")).unwrap();
+    assert!(matches!(finished(&legacy).await.state, RequestState::Finished(RequestOutcome::Success(_))));
+
+    app.shutdown().await.unwrap();
+    server.shutdown().await;
 }
 
 #[tokio::test]
@@ -2403,6 +2665,67 @@ async fn stale_reset_is_rejected_without_cancelling_current_request() {
         finished(&reply).await.state,
         RequestState::Finished(RequestOutcome::Success(_))
     ));
+    app.shutdown().await.unwrap();
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn roleplay_keeps_actions_in_chat_and_sends_only_speech_to_voice() {
+    use neuromita::{
+        settings::{RoleplayMode, SettingsApi},
+        voice::{AudioArtifact, AudioFormat, VoiceFuture, VoiceOptions, VoiceProvider},
+    };
+
+    struct VoiceCapture(mpsc::UnboundedSender<Arc<str>>);
+    impl VoiceProvider for VoiceCapture {
+        fn synthesize(&self, text: Arc<str>, _: VoiceOptions) -> VoiceFuture<'_> {
+            Box::pin(async move {
+                self.0.send(text).unwrap();
+                Ok(AudioArtifact {
+                    format: AudioFormat::Wave,
+                    bytes: Arc::from([0u8; 4]),
+                })
+            })
+        }
+    }
+
+    let _serial = CORE_TEST_MUTEX.lock().await;
+    let mut server = GeminiServer::start().await;
+    let (voice, mut voiced) = mpsc::unbounded_channel();
+    let mut config = ApplicationConfig::minimal(
+        preset(&server.endpoint),
+        ResponseGenerator::new([
+            Arc::new(GeminiProvider::new().unwrap()) as Arc<dyn GenerationProvider>
+        ])
+        .unwrap(),
+        limits(),
+        "127.0.0.1:0".parse().unwrap(),
+    );
+    config.voice = Arc::new(VoiceCapture(voice));
+    let app = ApplicationLifecycle::start(config).await.unwrap();
+    app.presenter().settings.voice.in_launcher.set(true).unwrap();
+    SettingsApi::edit::<RoleplayMode>(|mode| *mode = RoleplayMode::Full).unwrap();
+
+    for (reply, expected_voice) in [
+        ("Hi. *She waves.*", Some("Hi.")),
+        ("*She nods.*", None),
+    ] {
+        let request = app.presenter().conversation.reply(CharacterId::Crazy, "Hello".into()).unwrap();
+        let wire = server.next().await;
+        assert!(wire.body.to_string().contains("[Roleplay Actions]"));
+        wire.respond.send(Reply::Text(reply)).unwrap();
+        let snapshot = finished(&request).await;
+        let RequestState::Finished(RequestOutcome::Success(response)) = &snapshot.state else {
+            panic!("unexpected roleplay response: {:?}", snapshot.state);
+        };
+        assert_eq!(response.text.as_ref(), reply);
+        if let Some(expected) = expected_voice {
+            assert_eq!(voiced.try_recv().unwrap().as_ref(), expected);
+        } else {
+            assert!(voiced.try_recv().is_err());
+        }
+    }
+
     app.shutdown().await.unwrap();
     server.shutdown().await;
 }

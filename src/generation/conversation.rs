@@ -254,8 +254,11 @@ impl LlmConversation {
         context: &CharacterContext,
         prepared: Option<&PreparedPrompt>,
     ) -> Vec<String> {
+        let roleplay = context.roleplay.instruction();
         let Some(prepared) = prepared else {
-            return vec![self.system_instruction.clone()];
+            return std::iter::once(self.system_instruction.clone())
+                .chain(roleplay)
+                .collect();
         };
         let mut segments = Vec::with_capacity(prepared.stable.len() + prepared.dynamic.len() + 2);
         segments.push(context.description.to_string());
@@ -265,6 +268,7 @@ impl LlmConversation {
             "Принятых ответов: {}.",
             context.state.accepted_replies
         ));
+        segments.extend(roleplay);
         segments
             .into_iter()
             .filter(|s| !s.trim().is_empty())

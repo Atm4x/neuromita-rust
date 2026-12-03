@@ -32,7 +32,7 @@ pub use structured::{
     ModelMemoryAddPolicy, RESPONSE_PROTOCOL_VERSION, ResponseSegment, SegmentIntent,
     StructuredResponse, ToolCall, WorkingState,
 };
-pub use tools::ToolSettings;
+pub use tools::{SkillLoadingMode, ToolSettings};
 pub use transforms::{MessageTransform, MessageTransformKind, apply_message_transforms};
 pub use web_tools::WebToolSettings;
 

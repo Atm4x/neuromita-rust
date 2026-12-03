@@ -369,6 +369,12 @@ impl PythonPresetImport {
             "aiio_default" => OpenAiProtocol::Aiio,
             "lmstudio_default" => OpenAiProtocol::LmStudio,
             "openai_responses_default" => OpenAiProtocol::Responses,
+            "opencode_zen_chat" | "opencode_zen_responses" | "opencode_zen_gemini" => {
+                OpenAiProtocol::OpenCodeZen
+            }
+            "opencode_go_chat" | "opencode_go_responses" | "opencode_go_gemini" => {
+                OpenAiProtocol::OpenCodeGo
+            }
             _ => return Err(invalid(&format!("unsupported import protocol: {protocol}"))),
         };
         for field in [
@@ -447,7 +453,7 @@ impl PythonPresetImport {
         {
             options.output = JsonOutput::Prompt;
         }
-        let endpoint = preset
+        let source_endpoint = preset
             .get("url")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
@@ -456,14 +462,28 @@ impl PythonPresetImport {
                     .and_then(|t| t.get("url"))
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
-            })
-            .ok_or_else(|| invalid("explicit provider endpoint required"))?;
+            });
+        let model = text(preset, "default_model")?;
+        let endpoint = if let Some(base) = protocol.opencode_base() {
+            if source_endpoint.is_some_and(|endpoint| {
+                endpoint != format!("{base}/openai/v1/chat/completions")
+                    && endpoint != format!("{base}/openai/v1/responses")
+                    && endpoint != format!("{base}/google/v1beta/models/{model}:generateContent")
+            }) {
+                return Err(invalid("Python OpenCode endpoint does not match the selected plan"));
+            }
+            format!("{base}/openai/v1/chat/completions")
+        } else {
+            source_endpoint
+                .ok_or_else(|| invalid("explicit provider endpoint required"))?
+                .into()
+        };
         let key = text(preset, "key")?;
         let credential_name = format!("python_preset_{id}");
         let config = OpenAiPresetDefinition {
             protocol,
-            endpoint: endpoint.into(),
-            model: text(preset, "default_model")?.into(),
+            endpoint,
+            model: model.into(),
             credential: (!key.is_empty())
                 .then(|| CredentialReference::Local(credential_name.clone())),
             temperature: python_number(values, "temperature")?,
@@ -537,6 +557,41 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn imports_python_opencode_presets_to_the_matching_console_plan() {
+        let endpoint = "https://opencode.ai/inference/go/openai/v1/responses";
+        let valid = json!({
+            "name": "OpenCode Go", "protocol_id": "opencode_go_responses",
+            "url": endpoint, "default_model": "gpt-6-luna",
+            "key": "fixture-key", "protocol_overrides": {},
+            "model_settings": {
+                "values": {"temperature": "0.5", "max_tokens": 1024},
+                "enabled": ["max_tokens"]
+            }
+        });
+        let mut foreign_origin = valid.clone();
+        foreign_origin["url"] = json!("https://example.invalid/openai/v1/responses");
+        let mut incompatible_settings = valid.clone();
+        incompatible_settings["model_settings"]["enabled"] = json!(["reasoning_effort"]);
+        let plan = PythonPresetImport::parse(
+            &serde_json::to_vec(&json!({
+                "presets": {"1": valid, "2": foreign_origin, "3": incompatible_settings}
+            }))
+            .unwrap(),
+            br#"{"templates":{}}"#,
+        )
+        .unwrap();
+        assert_eq!(plan.records.len(), 1);
+        assert_eq!(plan.blockers.len(), 2);
+        let PresetDefinition::OpenAi(config) = &plan.records[&PresetId(1)].definition else {
+            panic!("expected an OpenCode preset");
+        };
+        assert_eq!(config.protocol, super::super::openai::OpenAiProtocol::OpenCodeGo);
+        assert_eq!(config.endpoint, "https://opencode.ai/inference/go/openai/v1/chat/completions");
+        assert_eq!(config.model, "gpt-6-luna");
+        assert!(!String::from_utf8(plan.catalog_bytes().unwrap()).unwrap().contains("fixture-key"));
     }
 
     #[test]
