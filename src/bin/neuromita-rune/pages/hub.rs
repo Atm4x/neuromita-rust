@@ -298,6 +298,7 @@ fn recipe_caption(s: &State, stage: RecipeStage) -> String {
         RecipeStage::Installing => tr::hub_recipe_installing(),
         RecipeStage::Cancelling => tr::hub_recipe_cancelling(),
         RecipeStage::Complete => tr::hub_installed(),
+        RecipeStage::Partial => tr::hub_recipe_partial(),
         RecipeStage::Failed => tr::hub_recipe_failed(),
         RecipeStage::Cancelled => tr::hub_recipe_cancelled(),
     })
@@ -528,8 +529,14 @@ fn recipe_dialog(s: &State, key: &Key, layer: &mut Vec<El>) -> El {
                 content = content.child(body(warning).wrap());
             }
         }
-        (Some(RecipeStage::Failed | RecipeStage::Cancelled), Some(recipe)) => {
+        (Some(RecipeStage::Partial | RecipeStage::Failed | RecipeStage::Cancelled), Some(recipe)) => {
             content = content.child(label(heading_text.clone(), 18.0, 650.0, if stage == Some(RecipeStage::Failed) { DANGER } else { MUTED }));
+            if !recipe.published.is_empty() {
+                content = content.child(label(s.t(tr::hub_recipe_published()), 13.0, 600.0, SUCCESS));
+                for item in &recipe.published {
+                    content = content.child(body(item.to_string()).wrap());
+                }
+            }
             if let Some(error) = &recipe.error { content = content.child(body(error).wrap()); }
             content = content.child(body(s.t(tr::hub_recipe_resume_hint())).wrap());
         }

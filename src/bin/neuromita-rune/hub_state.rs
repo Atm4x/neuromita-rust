@@ -11,7 +11,7 @@ use neuromita::{
             IndexedCatalog, IndexedModelReadiness, WorkerBackendDependency, WorkerPackage, WorkerPackagePlan,
         },
         native_worker_weights::WorkerModelRequest,
-        native_worker_recipe::{WorkerRecipePlan, WorkerRecipeSelection},
+        native_worker_recipe::{WorkerRecipePlan, WorkerRecipeSelection, WorkerRecipePublication},
         voice_set::VoiceRequirements,
     },
     character::CharacterId,
@@ -285,6 +285,7 @@ pub enum RecipeStage {
     Installing,
     Cancelling,
     Complete,
+    Partial,
     Failed,
     Cancelled,
 }
@@ -293,7 +294,7 @@ impl RecipeStage {
         matches!(self, Self::Preparing | Self::Discovering | Self::Installing | Self::Cancelling)
     }
     pub fn terminal(self) -> bool {
-        matches!(self, Self::Complete | Self::Failed | Self::Cancelled)
+        matches!(self, Self::Complete | Self::Partial | Self::Failed | Self::Cancelled)
     }
 }
 
@@ -310,11 +311,12 @@ pub struct RecipeSession {
     pub error: Option<String>,
     pub model_menu: bool,
     pub discovery: Option<WorkerPackage>,
+    pub published: Vec<WorkerRecipePublication>,
 }
 impl RecipeSession {
     pub fn new(key: Key) -> Self {
         Self { key, requested_model: None, replaces: None, review_auto_open: false, stage: RecipeStage::Preparing, selection: None, plan: None,
-            error: None, model_menu: false, discovery: None }
+            error: None, model_menu: false, discovery: None, published: Vec::new() }
     }
     pub fn transition(&mut self, stage: RecipeStage) {
         self.model_menu = false;
@@ -335,6 +337,7 @@ impl RecipeSession {
         if let Some(discovery) = plan.cached_rvc() { self.discovery = Some(discovery); }
         self.plan = Some(plan);
         self.error = None;
+        self.published.clear();
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -825,6 +828,24 @@ impl Hub {
                         }
                         None
                     }
+                    WorkerBrowserUpdate::RecipeInterrupted { interruption, warning } => {
+                        let partial = !interruption.published.is_empty();
+                        let message = match warning {
+                            Some(warning) => format!("{}; {warning}", interruption.error),
+                            None => interruption.error,
+                        };
+                        if pending == Some(Pending::RecipeInstall) && let Some(recipe) = &mut self.recipe {
+                            recipe.transition(if partial { RecipeStage::Partial } else if interruption.cancelled { RecipeStage::Cancelled } else { RecipeStage::Failed });
+                            recipe.published = interruption.published;
+                            recipe.error = Some(message.clone());
+                            recipe.discovery = None;
+                            if let Some(Confirm::CancelRecipe { key, return_to_recipe }) = &self.confirmation && key == &recipe.key {
+                                self.confirmation = return_to_recipe.then(|| Confirm::Package(key.clone()));
+                            }
+                        }
+                        self.error = Some(message);
+                        partial.then(strings::hub_recipe_partial)
+                    }
                     WorkerBrowserUpdate::WeightsPlan(plan, request) => {
                         self.review = Some((*request, plan.size_bytes()));
                         None
@@ -1183,8 +1204,18 @@ impl State {
                 let Some(recipe) = self.hub.recipe_for(&key) else { self.hub_start_recipe(key); return; };
                 match recipe.stage {
                     RecipeStage::Complete => { self.hub_cancel_confirmation(); return; }
-                    RecipeStage::Failed | RecipeStage::Cancelled => {
-                        self.hub_prepare_recipe(key, recipe.requested_model.clone(), recipe.replaces.clone());
+                    RecipeStage::Partial | RecipeStage::Failed | RecipeStage::Cancelled => {
+                        // A fresh worker is already canonical after preparation.
+                        // Re-review the entire original intent, including models
+                        // now installed, instead of selecting the default model.
+                        if recipe.selection.as_ref().is_some_and(|s| s.replace_archive.is_none()) {
+                            let recipe = self.hub.recipe.as_mut().expect("recipe exists");
+                            recipe.transition(RecipeStage::Review);
+                            recipe.discovery = None;
+                            self.hub_review_recipe();
+                        } else {
+                            self.hub_prepare_recipe(key, recipe.requested_model.clone(), recipe.replaces.clone());
+                        }
                         return;
                     }
                     RecipeStage::Review => {}
@@ -1360,6 +1391,36 @@ mod tests {
         assert!(matches!(commands.try_recv().unwrap(),
             Command::BrowseWorkers(WorkerBrowserCommand::ConfirmRecipe { selection: sent, .. })
             if sent == selection));
+    }
+
+    #[test]
+    fn hub_partial_recipe_retains_exact_selection_and_never_reopens_closed_modal() {
+        use neuromita::ai_runtime::native_worker_recipe::WorkerRecipeInterruption;
+        let (mut state, mut commands) = State::fixture_with_command_channel();
+        let key = Key { package_id: "silero-tts".into(), archive_sha256: "b".repeat(64) };
+        let selection = WorkerRecipeSelection { package_id: key.package_id.clone(), archive_sha256: key.archive_sha256.clone(),
+            model_ids: vec!["v3_en".into(), "v5_ru".into()], include_rvc: false, replace_archive: None };
+        let publication = WorkerRecipePublication::Model { package_id: key.package_id.clone(), model_id: "v3_en".into() };
+        let mut recipe = RecipeSession::new(key.clone());
+        recipe.selection = Some(selection.clone());
+        recipe.transition(RecipeStage::Cancelling);
+        state.hub.recipe = Some(recipe);
+        state.hub.pending = Some(Pending::RecipeInstall);
+        state.hub.confirmation = None;
+        state.hub_worker_result(Ok(WorkerBrowserUpdate::RecipeInterrupted {
+            interruption: WorkerRecipeInterruption { cancelled: true, error: "Installation cancelled".into(), published: vec![publication.clone()] },
+            warning: None,
+        }));
+        let recipe = state.hub.recipe.as_ref().unwrap();
+        assert_eq!(recipe.stage, RecipeStage::Partial);
+        assert_eq!(recipe.published, vec![publication]);
+        assert!(!state.hub.recipe_reserved());
+        assert!(state.hub.confirmation.is_none());
+        state.hub_show_recipe(key);
+        state.hub_confirm();
+        assert_eq!(state.hub.pending, Some(Pending::RecipeReview));
+        assert_eq!(state.hub.recipe.as_ref().unwrap().stage, RecipeStage::Review);
+        assert!(matches!(commands.try_recv().unwrap(), Command::BrowseWorkers(WorkerBrowserCommand::PreviewRecipe(sent)) if sent == selection));
     }
 
     #[test]

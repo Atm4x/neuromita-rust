@@ -51,7 +51,7 @@ use super::{
         WorkerPackage, WorkerPackagePlan, WorkerPurpose,
     },
     native_worker_runtime::{self, CudaRuntimePlan, TensorRtRuntime},
-    native_worker_recipe::{WorkerRecipeSelection, WorkerRecipePlan, WorkerRecipeEntry, WorkerRecipeModel, WorkerRecipeRuntime, WorkerRecipeInstallOutcome},
+    native_worker_recipe::{WorkerRecipeSelection, WorkerRecipePlan, WorkerRecipeEntry, WorkerRecipeModel, WorkerRecipeRuntime, WorkerRecipeInstallOutcome, WorkerRecipePublication, RecipeProgress},
     native_worker_semantic::{
         IndexedEmbeddingProvider, IndexedRerankProvider, IndexedSemanticWorker,
     },
@@ -141,6 +141,7 @@ pub struct NativeDownloadStatus {
     pub succeeded: Option<bool>,
     pub reused: Option<bool>,
     pub failure_code: Option<&'static str>,
+    pub warning: Option<String>,
 }
 
 impl Default for NativeDownloadStatus {
@@ -154,6 +155,7 @@ impl Default for NativeDownloadStatus {
             succeeded: None,
             reused: None,
             failure_code: None,
+            warning: None,
         }
     }
 }
@@ -582,7 +584,7 @@ impl AiHubNativeService {
                 } else {
                     native_worker_runtime::install(&root, &cancel, &progress).await
                 }
-            });
+            }).with_publication_boundary();
         Ok(self.track_download(&mut state, permit, operation, receiver))
     }
 
@@ -1278,7 +1280,7 @@ impl AiHubNativeService {
     async fn review_worker_recipe(
         &self,
         selection: WorkerRecipeSelection,
-    ) -> Result<(WorkerRecipePlan, BTreeMap<String, WorkerModelRequest>), String> {
+    ) -> Result<(WorkerRecipePlan, BTreeMap<(String, String), WorkerModelRequest>), String> {
         let settings_revision = self.settings_revision()?;
         let inventory_revision = *self.observe_inventory().borrow();
         let observed = self.observe_catalog().await?;
@@ -1325,15 +1327,20 @@ impl AiHubNativeService {
                 } else {
                     self.reuse_worker_inputs(&mut request, &source, &source_metadata, &plan.package, &metadata).await?;
                 }
-                requests.insert(id.clone(), request);
+                requests.insert((selection.package_id.clone(), id.clone()), request);
             }
         }
-        let mut entries = vec![self.recipe_entry(&plan, &metadata, &selection.model_ids, &requests, updating, false, false, &mut runtimes)?];
+        let mut entries = vec![self.recipe_entry(&plan, &metadata, &selection.model_ids, &mut requests, updating, false, false, &mut runtimes)?];
         let mut pending_rvc = None;
         if selection.include_rvc {
-            let package = self.known_worker_packages()?.into_iter().find(|p| p.package_id == "rvc-v2")
-                .ok_or("RVC v2 is absent from the official worker index")?;
             let root = self.worker_package_root();
+            // Installing another consumer must not implicitly replace an
+            // already installed shared worker with a newer published release.
+            let package = match worker_store::active_package(&root, "rvc-v2").map_err(|e| e.to_string())? {
+                Some(package) => package,
+                None => self.known_worker_packages()?.into_iter().find(|p| p.package_id == "rvc-v2")
+                    .ok_or("RVC v2 is absent from the official worker index")?,
+            };
             let cached = package.discovery_archive(&root).try_exists().map_err(|e| e.to_string())?;
             let available = if package.has_retained_archive(&root) {
                 Some(self.observed_package(package.clone(), &observed).await?)
@@ -1344,7 +1351,7 @@ impl AiHubNativeService {
             } else { None };
             if let Some((plan, metadata)) = available {
                 let model = plan.default_download_model().ok_or("RVC engine model is absent")?;
-                entries.push(self.recipe_entry(&plan, &metadata, &[model.model_id.clone()], &BTreeMap::new(), false, true, cached, &mut runtimes)?);
+                entries.push(self.recipe_entry(&plan, &metadata, &[model.model_id.clone()], &mut requests, false, true, cached, &mut runtimes)?);
             } else { pending_rvc = Some(package); }
         }
         if self.settings_revision()? != settings_revision
@@ -1421,7 +1428,7 @@ impl AiHubNativeService {
         plan: &WorkerPackagePlan,
         metadata: &PackageMetadata,
         model_ids: &[String],
-        retained: &BTreeMap<String, WorkerModelRequest>,
+        requests: &mut BTreeMap<(String, String), WorkerModelRequest>,
         preserve_execution: bool,
         recommended: bool,
         archive_cached: bool,
@@ -1482,8 +1489,12 @@ impl AiHubNativeService {
                     .iter()
                     .find(|model| model.model_id == *id)
                     .ok_or("Model absent from package")?;
-                let request = match retained.get(id) {
+                let key = (plan.package.package_id.clone(), id.clone());
+                let installed = plan.service_installations.iter().any(|item| item.model_id == *id && item.weights_ready);
+                let request = match requests.get(&key) {
                     Some(request) => request.clone(),
+                    None if installed => InstalledWorkerResource::read_for_package(&self.worker_package_root(), &plan.package, id)
+                        .map_err(|error| error.to_string())?.ok_or("Installed resource disappeared during review")?.request,
                     None if plan.uses_local_artifacts(declared) => return Err("This model needs local artifacts; install the worker package first".to_owned()),
                     None => WorkerModelRequest {
                         package_id: plan.package.package_id.clone(),
@@ -1495,8 +1506,8 @@ impl AiHubNativeService {
                     .map_err(|error| error.to_string())?;
                 let revision = model.weights.digest().map_err(|error| error.to_string())?;
                 let destination = model.weights.directory(&model.storage).map_err(|error| error.to_string())?;
-                let installed = plan.service_installations.iter().any(|item| item.model_id == *id && item.weights_ready);
                 let bytes = if installed { 0 } else { model.weights.download_size_bytes(&request.local_artifacts) };
+                requests.insert(key, request);
                 Ok(WorkerRecipeModel {
                     id: id.clone(),
                     title: declared.catalog_title(),
@@ -1526,7 +1537,6 @@ impl AiHubNativeService {
         cancel: &CancellationToken,
         knowledge: Option<&KnowledgeRuntime>,
     ) -> Result<WorkerRecipeInstallOutcome, String> {
-        use super::native_worker_package::WorkerBackendDependency;
         let _transaction = self.worker_transaction.try_lock().map_err(|_| "Worker installation is busy")?;
         Self::check_recipe_cancel(cancel)?;
         let (plan, requests) = self.review_worker_recipe(selection).await?;
@@ -1544,7 +1554,21 @@ impl AiHubNativeService {
             plan.selection.replace_archive.is_some() && entry.package.package_id == plan.selection.package_id,
             entry.recommended && entry.archive_cached,
         )).collect::<Vec<_>>();
-        let mut reused = true;
+        let mut progress = RecipeProgress::default();
+        let execution = self.execute_worker_recipe(&plan, &requests, license_accepted, cancel, knowledge, &mut progress).await;
+        Ok(progress.finish(execution))
+    }
+
+    async fn execute_worker_recipe(
+        self: &Arc<Self>,
+        plan: &WorkerRecipePlan,
+        requests: &BTreeMap<(String, String), WorkerModelRequest>,
+        license_accepted: bool,
+        cancel: &CancellationToken,
+        knowledge: Option<&KnowledgeRuntime>,
+        progress: &mut RecipeProgress,
+    ) -> Result<(), String> {
+        use super::native_worker_package::WorkerBackendDependency;
         for runtime in &plan.runtimes {
             Self::check_recipe_cancel(cancel)?;
             if runtime.installed {
@@ -1560,42 +1584,53 @@ impl AiHubNativeService {
                         .await?
                 }
             };
-            self.wait_recipe_download(id, updates, cancel).await?;
-            reused = false;
+            let status = self.wait_recipe_download(id, updates, cancel).await?;
+            if !status.reused.unwrap_or(false) {
+                progress.published.push(WorkerRecipePublication::Runtime(runtime.dependency));
+            }
+            progress.warnings.extend(status.warning);
         }
         for entry in &plan.entries {
             Self::check_recipe_cancel(cancel)?;
             let package = &entry.package;
             if !entry.installed {
-                reused &= self.run_worker_package_transfer(package.clone(), Some(entry.execution.backend), false, cancel).await?;
+                let status = self.run_worker_package_transfer(package.clone(), Some(entry.execution.backend), false, cancel).await?;
+                if package.is_active(&self.worker_package_root()) && !status.reused.unwrap_or(false) {
+                    progress.published.push(WorkerRecipePublication::Package(package.package_id.clone()));
+                }
+                progress.warnings.extend(status.warning);
             }
             for model in &entry.models {
                 Self::check_recipe_cancel(cancel)?;
-                let request = requests.get(&model.id).cloned().unwrap_or_else(|| WorkerModelRequest {
-                    package_id: package.package_id.clone(),
-                    archive_sha256: package.archive.sha256.clone(),
-                    model_id: model.id.clone(),
-                    local_artifacts: Default::default(),
-                    tensorrt: None,
-                });
-                let actual = self.worker_weights_plan(&request).await?;
+                let request = requests.get(&(package.package_id.clone(), model.id.clone())).ok_or("Missing reviewed model request")?;
+                let actual = self.worker_weights_plan(request).await?;
                 if actual.digest().map_err(|error| error.to_string())? != model.revision {
                     return Err("Verified archive model plan changed; review it again".into());
                 }
                 Self::check_recipe_cancel(cancel)?;
                 if !model.installed {
                     let updates = self.observe_download();
-                    let id = self.start_worker_weights_inner(&request, None).await?;
-                    self.wait_recipe_download(id, updates, cancel).await?;
-                    reused = false;
+                    let id = self.start_worker_weights_inner(request, None).await?;
+                    let status = self.wait_recipe_download(id, updates, cancel).await?;
+                    if package.is_active(&self.worker_package_root()) && !status.reused.unwrap_or(false) {
+                        progress.published.push(WorkerRecipePublication::Model {
+                            package_id: package.package_id.clone(), model_id: model.id.clone(),
+                        });
+                    }
+                    progress.warnings.extend(status.warning);
                 }
             }
         }
-        Self::check_recipe_cancel(cancel)?;
-        let warning = if plan.selection.replace_archive.is_some() {
-            self.apply_worker_update(&plan, &requests, knowledge, cancel).await?
-        } else {
-            if let Some(settings) = &self.settings {
+        if plan.selection.replace_archive.is_some() {
+            Self::check_recipe_cancel(cancel)?;
+            let warning = self.apply_worker_update(plan, requests, knowledge, cancel).await?;
+            progress.published.push(WorkerRecipePublication::Update(plan.selection.package_id.clone()));
+            progress.warnings.extend(warning);
+        } else if let Some(settings) = &self.settings {
+            // Every requested resource is now canonical. Preferences are a
+            // separate transaction; a stale revision must not undo publication.
+            let configured = async {
+                Self::check_recipe_cancel(cancel)?;
                 let expected = plan.settings_revision.ok_or("Profile changed during installation")?;
                 settings.edit_at_revision::<NativeWorkerSettings>(expected, |settings| {
                     for entry in &plan.entries {
@@ -1606,14 +1641,16 @@ impl AiHubNativeService {
                         }
                     }
                 }).map_err(|error| error.to_string())?;
-                settings.flush().await.map_err(|error| error.to_string())?;
+                settings.flush().await.map_err(|error| error.to_string())
+            }.await;
+            if let Err(error) = configured {
+                progress.warnings.push(format!("Resources installed; execution preferences could not be saved: {error}"));
             }
-            None
-        };
-        Ok(WorkerRecipeInstallOutcome { reused, warning })
+        }
+        Ok(())
     }
 
-    async fn apply_worker_update(&self, plan: &WorkerRecipePlan, requests: &BTreeMap<String, WorkerModelRequest>, knowledge: Option<&KnowledgeRuntime>, cancel: &CancellationToken) -> Result<Option<String>, String> {
+    async fn apply_worker_update(&self, plan: &WorkerRecipePlan, requests: &BTreeMap<(String, String), WorkerModelRequest>, knowledge: Option<&KnowledgeRuntime>, cancel: &CancellationToken) -> Result<Option<String>, String> {
         let previous = self.update_source(&plan.selection).await?;
         let entry = plan.entries.first().ok_or("Missing updated worker")?;
         let root = self.worker_package_root();
@@ -1627,7 +1664,7 @@ impl AiHubNativeService {
         let (candidate_plan, metadata) = native_worker_package::catalog_plan(&root, entry.package.clone(), &observed.hardware, &self.stop).await.map_err(|e| e.to_string())?;
         if !candidate_plan.package_verified { return Err("Updated worker archive is not verified".into()); }
         for record in &next {
-            let request = requests.get(&record.request.model_id).ok_or("Missing updated model request")?;
+            let request = requests.get(&(entry.package.package_id.clone(), record.request.model_id.clone())).ok_or("Missing updated model request")?;
             if !record.request.local_artifacts.iter().map(|(key, artifact)| (key, &artifact.file)).eq(request.local_artifacts.iter().map(|(key, artifact)| (key, &artifact.file))) {
                 return Err("Updated model inputs changed after review".into());
             }
@@ -1794,7 +1831,7 @@ impl AiHubNativeService {
         id: Uuid,
         mut updates: watch::Receiver<NativeDownloadStatus>,
         cancel: &CancellationToken,
-    ) -> Result<(), String> {
+    ) -> Result<NativeDownloadStatus, String> {
         let mut cancellation_sent = false;
         loop {
             if cancel.is_cancelled() && !cancellation_sent {
@@ -1803,7 +1840,8 @@ impl AiHubNativeService {
             }
             if let Some(status) = self.download_operation(id).await {
                 match status.succeeded {
-                    Some(true) => return Ok(()),
+                    Some(true) => return Ok(status),
+                    Some(false) if status.failure_code == Some("cancelled") => return Err("Installation cancelled".into()),
                     Some(false) => {
                         return Err(format!(
                             "Installation failed: {}",
@@ -1865,7 +1903,10 @@ impl AiHubNativeService {
             worker_store::discard_candidate(&self.worker_package_root(), &package.package_id, &package.archive.sha256).map_err(|e| e.to_string())?;
         }
         worker_store::prune_empty_stage(&self.worker_package_root(), &package.package_id);
-        result
+        result.map(|status| {
+            if let Some(warning) = status.warning { tracing::warn!(%warning, "worker installation finalization warning"); }
+            status.reused.unwrap_or(false)
+        })
     }
 
     pub async fn discard_worker_recipe_stage(&self, package_id: &str, digest: &str, discovery: Option<WorkerPackage>) -> Result<(), String> {
@@ -1889,7 +1930,7 @@ impl AiHubNativeService {
 
     async fn run_worker_package_transfer(
         self: &Arc<Self>, package: WorkerPackage, backend: Option<NativeBackend>, discovery: bool, cancel: &CancellationToken,
-    ) -> Result<bool, String> {
+    ) -> Result<NativeDownloadStatus, String> {
         Self::check_recipe_cancel(cancel)?;
         let root = self.worker_package_root();
         ensure_storage(&root)?;
@@ -1920,8 +1961,7 @@ impl AiHubNativeService {
             }).with_publication_boundary();
             self.track_download(&mut state, permit, operation, receiver)
         };
-        self.wait_recipe_download(id, updates, cancel).await?;
-        Ok(self.download_operation(id).await.and_then(|status| status.reused).unwrap_or(false))
+        self.wait_recipe_download(id, updates, cancel).await
     }
 
     pub fn new(root: PathBuf) -> Arc<Self> {
@@ -3557,6 +3597,7 @@ impl AiHubNativeService {
             succeeded: None,
             reused: None,
             failure_code: None,
+            warning: None,
         });
         let updates = self.download_status.clone();
         let owner = Arc::downgrade(self);
@@ -3583,6 +3624,7 @@ impl AiHubNativeService {
                         succeeded: None,
                         reused: None,
                         failure_code: None,
+                        warning: None,
                     },
                     NativeDownloadEvent::Finished { id, result } => NativeDownloadStatus {
                         revision: updates.borrow().revision.saturating_add(1),
@@ -3610,6 +3652,7 @@ impl AiHubNativeService {
                             }
                             _ => "install_failed",
                         }),
+                        warning: None,
                     },
                 };
                 updates.send_replace(snapshot);
@@ -3679,8 +3722,12 @@ impl AiHubNativeService {
         } else {
             Ok(())
         };
-        let installed = succeeded && finalized.is_ok() && ready_inventory.is_ok();
+        let installed = succeeded && (committed || (finalized.is_ok() && ready_inventory.is_ok()));
         let mut status = self.download_status.borrow().clone();
+        if succeeded && committed {
+            let warnings = finalized.as_ref().err().into_iter().chain(ready_inventory.as_ref().err()).cloned().collect::<Vec<_>>();
+            status.warning = (!warnings.is_empty()).then(|| warnings.join("; "));
+        }
         status.phase = if installed { "installed" } else { "failed" };
         status.succeeded = Some(installed);
         if !installed {

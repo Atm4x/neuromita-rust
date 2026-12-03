@@ -54,6 +54,152 @@ async fn receipt(root: &Path, family: &str, model: &str, service: &str) -> Strin
     family.to_owned()
 }
 
+#[cfg(unix)]
+#[test]
+fn recipe_partial_publication_retries_exact_resources_without_overwriting_settings() {
+    // The production archive extractor invokes Windows tar.exe. Use the same
+    // extraction command against an isolated tar fixture in a child test
+    // process rather than mutating the parent process's environment.
+    const CHILD: &str = "NEUROMITA_RECIPE_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let system = FixtureRoot(std::env::temp_dir().join(format!("recipe-test-system-{}", Uuid::new_v4())));
+        fs::create_dir_all(system.0.join("System32")).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/tar", system.0.join("System32/tar.exe")).unwrap();
+        let name = format!("{}::recipe_partial_publication_retries_exact_resources_without_overwriting_settings", module_path!().split_once("::").unwrap().1);
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture"])
+            .env(CHILD, "1").env("SystemRoot", &system.0).output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async { tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        use super::super::native_worker_weights::LocalWorkerArtifact;
+        use crate::ai_runtime::native_registry::NativeFileRef;
+        use crate::lifecycle::Lifecycle;
+        use std::os::unix::fs::MetadataExt;
+        let root = FixtureRoot(std::env::temp_dir().join(format!("recipe-partial-{}", Uuid::new_v4())));
+        fs::create_dir_all(&root.0).unwrap();
+        let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
+            source: SettingsSource::initial(AppSettings::initial_profile()),
+            repository: Arc::new(MemorySettingsRepository::new()),
+        }).await.unwrap();
+        let settings = lifecycle.owner();
+        let stop = CancellationToken::new();
+        let persistence = tokio::spawn(lifecycle.run(stop.clone()));
+        let owner = AiHubNativeService::with_profile_settings(root.0.clone(), ServiceWorkerRegistry::new(), InstallationOwner::new(root.0.join("AIData")), Some(settings.clone()));
+        let packages = owner.worker_package_root();
+        let family = "silero-tts";
+        let ids = ["v3_en", "v5_ru"];
+        let content = [b"fixture English".as_slice(), b"fixture Russian".as_slice()];
+        let pin = |path: &str, bytes: &[u8]| NativeFileRef {
+            path: path.into(), size_bytes: bytes.len() as u64, sha256: voice_set::digest(bytes),
+        };
+        let executable = b"not an executable; archive fixture only";
+        let manifest = serde_json::to_vec(&json!({
+            "schema_version":1,"worker_protocol":1,"package_id":family,"package_version":"1.0.0","source_revision":"a".repeat(40),
+            "os":"windows","arch":"x86_64","executable":pin("fixture.exe",executable),"backends":["cpu"],
+            "install_plan":"models.json", "models":ids.map(|id| json!({"model_id":id,"service":"tts","artifact_arguments":["--checkpoint"]}))
+        })).unwrap();
+        let plans = serde_json::to_vec(&json!({"schema_version":1,"models":ids.iter().zip(content).map(|(id,bytes)| json!({
+            "model_id":id,"service":"tts","source_revision":"a".repeat(40),"launch_arguments":[],
+            "downloads":[{"role":"checkpoint","argument":"--checkpoint","path":"checkpoint.pt","size_bytes":bytes.len(),"sha256":voice_set::digest(bytes)}]
+        })).collect::<Vec<_>>()})).unwrap();
+        let mut archive = tar::Builder::new(Vec::new());
+        for (name, bytes) in [("worker-package.json",manifest.as_slice()),("models.json",plans.as_slice()),("fixture.exe",executable.as_slice())] {
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(0o644); header.set_size(bytes.len() as u64); header.set_cksum();
+            archive.append_data(&mut header,name,bytes).unwrap();
+        }
+        let archive = archive.into_inner().unwrap();
+        let package = WorkerPackage { package_id:family.into(), package_version:"1.0.0".into(),source_revision:"a".repeat(40),archive:pin("silero-tts_v1.0.0_win_x86_64.zip",&archive) };
+        let worker = packages.join(family);
+        fs::create_dir_all(worker.join("runtime")).unwrap();
+        worker_store::write_descriptor(&worker,&package).unwrap();
+        fs::write(worker.join("runtime/worker-package.zip"),archive).unwrap();
+        fs::write(worker.join("runtime/fixture.exe"),executable).unwrap();
+        let selection = WorkerRecipeSelection { package_id:family.into(),archive_sha256:package.archive.sha256.clone(),model_ids:ids.map(str::to_owned).to_vec(),include_rvc:false,replace_archive:None };
+        let cancel = CancellationToken::new();
+        let mut requests = BTreeMap::new();
+        for (id, bytes) in ids.iter().zip(content) {
+            let source = root.0.join(format!("{id}.pt"));
+            fs::write(&source,bytes).unwrap();
+            let request = WorkerModelRequest { package_id:family.into(),archive_sha256:package.archive.sha256.clone(),model_id:(*id).into(),tensorrt:None,local_artifacts:BTreeMap::from([
+                ("--checkpoint".into(),LocalWorkerArtifact {file:pin("checkpoint.pt",bytes),source:Some(source),retained:false})]) };
+            requests.insert((family.into(),(*id).into()),request);
+        }
+        let reviewed = settings.snapshot_all().unwrap().revision;
+        let observed = owner.observe_catalog().await.unwrap();
+        let (mut projection,metadata) = owner.observed_package(package.clone(),&observed).await.unwrap();
+        assert!(projection.package_verified);
+        // Only host-admission is overridden for this Linux fixture. Transfers,
+        // pin verification, publication, operation owner and settings are real.
+        projection.host_supported = true;
+        let entry = owner.recipe_entry(&projection,&metadata,&selection.model_ids,&mut requests,false,false,false,&mut Vec::new()).unwrap();
+        let mut plan = WorkerRecipePlan {selection:selection.clone(),entries:vec![entry],runtimes:vec![],pending_rvc:None,settings_revision:Some(reviewed),inventory_revision:0};
+        fs::remove_file(root.0.join("v5_ru.pt")).unwrap();
+        let mut progress = RecipeProgress::default();
+        let result = owner.execute_worker_recipe(&plan,&requests,false,&cancel,None,&mut progress).await;
+        let outcome = progress.finish(result);
+        let interruption = outcome.interruption.unwrap();
+        assert!(!interruption.cancelled);
+        assert_eq!(interruption.published,vec![WorkerRecipePublication::Model { package_id:family.into(),model_id:"v3_en".into() }]);
+        assert!(InstalledWorkerResource::read(&packages,family,"v3_en").unwrap().is_some());
+        assert!(InstalledWorkerResource::read(&packages,family,"v5_ru").unwrap().is_none());
+        assert_eq!(settings.snapshot_all().unwrap().revision,reviewed);
+        let first = worker.join("resources/v3_en/weights/checkpoint.pt");
+        let inode = fs::metadata(&first).unwrap().ino();
+        assert_eq!(fs::read(&first).unwrap(),content[0]);
+        // Re-review obtains the first model's actual installed input pins, even
+        // though its original external source has disappeared.
+        fs::remove_file(root.0.join("v3_en.pt")).unwrap();
+        fs::write(root.0.join("v5_ru.pt"),content[1]).unwrap();
+        requests.remove(&(family.into(),"v3_en".into()));
+        let (mut projection,metadata) = owner.observed_package(package.clone(),&owner.observe_catalog().await.unwrap()).await.unwrap();
+        projection.host_supported = true;
+        plan.entries = vec![owner.recipe_entry(&projection,&metadata,&selection.model_ids,&mut requests,false,false,false,&mut Vec::new()).unwrap()];
+        assert!(plan.entries[0].models[0].installed);
+        assert_eq!(plan.entries[0].models[0].bytes,0);
+        assert!(requests[&(family.into(),"v3_en".into())].local_artifacts["--checkpoint"].source.is_none());
+        let user_choice = WorkerExecutionPreference {backend:NativeBackend::Flex,gpu:None};
+        settings.edit::<NativeWorkerSettings>(|s| s.set(family.into(),"v3_en".into(),user_choice)).unwrap();
+        let user_revision = settings.snapshot_all().unwrap().revision;
+        let mut progress = RecipeProgress::default();
+        let result = owner.execute_worker_recipe(&plan,&requests,false,&cancel,None,&mut progress).await;
+        let outcome = progress.finish(result);
+        assert!(outcome.interruption.is_none());
+        assert!(!outcome.reused);
+        assert!(outcome.warning.unwrap().contains("execution preferences could not be saved"));
+        assert_eq!(fs::metadata(&first).unwrap().ino(),inode);
+        assert!(InstalledWorkerResource::read(&packages,family,"v5_ru").unwrap().is_some());
+        let snapshot = settings.snapshot_all().unwrap();
+        assert_eq!(snapshot.revision,user_revision);
+        let saved = snapshot.values.native_workers.for_package(family).unwrap();
+        assert_eq!(saved.get("v3_en"),Some(&user_choice));
+        assert!(saved.get("v5_ru").is_none());
+        // A final review consumes only canonical records, with no transfer or
+        // duplicate weight files, and fills only the missing default.
+        fs::remove_file(root.0.join("v5_ru.pt")).unwrap();
+        requests.clear();
+        let (mut projection,metadata) = owner.observed_package(package.clone(),&owner.observe_catalog().await.unwrap()).await.unwrap();
+        projection.host_supported = true;
+        plan.entries = vec![owner.recipe_entry(&projection,&metadata,&selection.model_ids,&mut requests,false,false,false,&mut Vec::new()).unwrap()];
+        plan.settings_revision = Some(user_revision);
+        assert_eq!(plan.download_bytes(),0);
+        let mut progress = RecipeProgress::default();
+        let result = owner.execute_worker_recipe(&plan,&requests,false,&cancel,None,&mut progress).await;
+        let outcome = progress.finish(result);
+        assert!(outcome.interruption.is_none() && outcome.reused && outcome.warning.is_none());
+        assert_eq!(fs::metadata(&first).unwrap().ino(),inode);
+        let snapshot = settings.snapshot_all().unwrap();
+        assert_eq!(snapshot.values.native_workers.for_package(family).unwrap().get("v3_en"),Some(&user_choice));
+        assert!(snapshot.values.native_workers.for_package(family).unwrap().contains_key("v5_ru"));
+        owner.shutdown().await;
+        stop.cancel();
+        persistence.await.unwrap().unwrap();
+    }).await.expect("recipe fixture exceeded its time budget"); });
+}
+
 #[tokio::test]
 async fn generic_worker_launch_requires_canonical_resource() {
     let root = FixtureRoot(std::env::temp_dir().join(format!("worker-uninstalled-{}", Uuid::new_v4())));

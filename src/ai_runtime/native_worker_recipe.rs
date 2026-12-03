@@ -24,10 +24,58 @@ impl WorkerRecipeSelection {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkerRecipePublication {
+    Runtime(WorkerBackendDependency),
+    Package(String),
+    Model { package_id: String, model_id: String },
+    Update(String),
+}
+
+impl std::fmt::Display for WorkerRecipePublication {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Runtime(WorkerBackendDependency::CudaRuntime) => f.write_str("CUDA Runtime"),
+            Self::Runtime(WorkerBackendDependency::TensorRtRtx) => f.write_str("TensorRT-RTX"),
+            Self::Package(id) | Self::Update(id) => f.write_str(id),
+            Self::Model { package_id, model_id } => write!(f, "{package_id}/{model_id}"),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct WorkerRecipeInterruption {
+    pub cancelled: bool,
+    pub error: String,
+    pub published: Vec<WorkerRecipePublication>,
+}
+
 #[derive(Debug)]
 pub struct WorkerRecipeInstallOutcome {
     pub reused: bool,
     pub warning: Option<String>,
+    pub interruption: Option<WorkerRecipeInterruption>,
+}
+
+/// Invocation-local accounting only. The canonical inventory remains the source
+/// of truth; prepared update candidates are never counted as publications.
+#[derive(Default)]
+pub(super) struct RecipeProgress {
+    pub published: Vec<WorkerRecipePublication>,
+    pub warnings: Vec<String>,
+}
+
+impl RecipeProgress {
+    pub fn finish(self, result: Result<(), String>) -> WorkerRecipeInstallOutcome {
+        let reused = self.published.is_empty();
+        let warning = (!self.warnings.is_empty()).then(|| self.warnings.join("; "));
+        let interruption = result.err().map(|error| WorkerRecipeInterruption {
+            cancelled: error == "Installation cancelled",
+            error,
+            published: self.published,
+        });
+        WorkerRecipeInstallOutcome { reused, warning, interruption }
+    }
 }
 
 #[derive(Debug, Serialize)]

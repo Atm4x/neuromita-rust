@@ -2644,6 +2644,10 @@ pub fn hub_recipe_installing() -> LocalizedText { i18n("rune.hub.recipe-installi
 
 pub fn hub_recipe_cancelling() -> LocalizedText { i18n("rune.hub.recipe-cancelling", "Отмена…") }
 
+pub fn hub_recipe_partial() -> LocalizedText { i18n("rune.hub.recipe-partial", "Частичная установка") }
+
+pub fn hub_recipe_published() -> LocalizedText { i18n("rune.hub.recipe-published", "Уже установлено в этой операции:") }
+
 pub fn hub_recipe_failed() -> LocalizedText { i18n("rune.hub.recipe-failed", "Ошибка установки") }
 
 pub fn hub_recipe_cancelled() -> LocalizedText { i18n("rune.hub.recipe-cancelled", "Отменено") }
@@ -2656,7 +2660,7 @@ pub fn hub_recipe_model_select_hint() -> LocalizedText { i18n("rune.hub.recipe-m
 
 pub fn hub_recipe_info_hint() -> LocalizedText { i18n("rune.hub.recipe-info-hint", "Сначала загружается воркер. Доступные модели и точный план установки будут определены после проверки пакета.") }
 
-pub fn hub_recipe_resume_hint() -> LocalizedText { i18n("rune.hub.recipe-resume-hint", "Проверенные файлы сохраняются и могут быть использованы повторно.") }
+pub fn hub_recipe_resume_hint() -> LocalizedText { i18n("rune.hub.recipe-resume-hint", "Уже установленные ресурсы сохраняются и используются повторно.") }
 
 pub fn hub_recipe_background_hint() -> LocalizedText { i18n("rune.hub.recipe-background-hint", "Можно закрыть окно. Установка продолжится в фоне; отмена доступна на карточке.") }
 
@@ -2682,7 +2686,7 @@ pub fn hub_recipe_no_models() -> LocalizedText { i18n("rune.hub.recipe-no-models
 
 pub fn hub_recipe_cancel_question() -> LocalizedText { i18n("rune.hub.recipe-cancel-question", "Отменить установку?") }
 
-pub fn hub_recipe_cancel_warning() -> LocalizedText { i18n("rune.hub.recipe-cancel-warning", "Текущая загрузка остановится. Проверенные файлы сохранятся, установку можно будет продолжить позже.") }
+pub fn hub_recipe_cancel_warning() -> LocalizedText { i18n("rune.hub.recipe-cancel-warning", "Текущая загрузка остановится. Уже установленные ресурсы сохранятся; незавершённое обновление будет удалено.") }
 
 pub fn hub_recipe_keep() -> LocalizedText { i18n("rune.hub.recipe-keep", "Продолжить") }
 

@@ -266,8 +266,11 @@ impl InstallationPermit {
             return Err(InstallationError::Stopping);
         }
         let journal = self.journal.as_mut().expect("installation journal present");
-        journal.verified(0)?;
-        journal.finish()?;
+        let result = journal.verified(0).and_then(|()| journal.finish());
+        let result = match result {
+            Err(error) if !published => return Err(error.into()),
+            other => other,
+        };
         self.journal.take();
         state.active = None;
         self.owner.updates.send_replace(Some(InstallationStatus {
@@ -278,7 +281,7 @@ impl InstallationPermit {
         self.owner
             .inventory_revision
             .send_modify(|revision| *revision = revision.wrapping_add(1));
-        Ok(())
+        result.map_err(Into::into)
     }
 
     pub fn fail(mut self) -> Result<(), InstallationError> {
@@ -448,6 +451,23 @@ mod tests {
         permit.complete_published().unwrap();
         assert_eq!(owner.current().unwrap().phase, InstallationPhase::Completed);
         assert_eq!(*owner.observe_inventory().borrow(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn published_inventory_survives_failed_journal_finalization() {
+        let (root, owner) = fixture();
+        let permit = owner.begin(target(InstallComponentKind::Resource)).unwrap();
+        let journal = std::fs::read_dir(root.join("AIData/operations/production")).unwrap()
+            .filter_map(Result::ok).map(|e| e.path()).find(|p| p.extension().is_some_and(|ext| ext == "jsonl")).unwrap();
+        // Force the bounded journal append to fail after the executor's
+        // authoritative publication receipt. No new journal is created.
+        std::fs::OpenOptions::new().write(true).open(journal).unwrap().set_len(2 * 1024 * 1024).unwrap();
+        assert!(permit.complete_published().is_err());
+        assert_eq!(owner.current().unwrap().phase, InstallationPhase::Completed);
+        assert_eq!(*owner.observe_inventory().borrow(), 1);
+        let next = owner.begin(target(InstallComponentKind::Resource)).unwrap();
+        next.fail().unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 

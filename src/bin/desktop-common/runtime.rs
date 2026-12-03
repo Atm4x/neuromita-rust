@@ -355,6 +355,10 @@ pub enum WorkerBrowserUpdate {
     },
     RecipePlan(Box<neuromita::ai_runtime::native_worker_recipe::WorkerRecipePlan>),
     RecipeDiscarded,
+    RecipeInterrupted {
+        interruption: neuromita::ai_runtime::native_worker_recipe::WorkerRecipeInterruption,
+        warning: Option<String>,
+    },
     Installed {
         reused: bool,
         warning: Option<String>,
@@ -467,7 +471,10 @@ impl WorkerBrowserSelection {
                         Err(error) => error.push_str(&format!("; staging cleanup failed: {cleanup}")),
                     }
                 }
-                result.map(|outcome| WorkerBrowserUpdate::Installed { reused: outcome.reused, warning: outcome.warning })
+                result.map(|outcome| match outcome.interruption {
+                    Some(interruption) => WorkerBrowserUpdate::RecipeInterrupted { interruption, warning: outcome.warning },
+                    None => WorkerBrowserUpdate::Installed { reused: outcome.reused, warning: outcome.warning },
+                })
             }
             WorkerBrowserCommand::DiscardRecipe { id, digest, discovery } => owner.discard_worker_recipe_stage(&id, &digest, discovery).await.map(|()| WorkerBrowserUpdate::RecipeDiscarded),
             WorkerBrowserCommand::InstallRecipe { id, digest } => owner
@@ -533,7 +540,7 @@ impl WorkerBrowserSelection {
                             Some(true) => {
                                 return Ok(WorkerBrowserUpdate::Installed {
                                     reused: status.reused.unwrap_or(false),
-                                    warning: None,
+                                    warning: status.warning,
                                 });
                             }
                             Some(false) => {

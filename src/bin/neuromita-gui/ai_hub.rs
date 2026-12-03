@@ -887,6 +887,17 @@ pub fn worker_browser(window: &AppWindow, result: Result<WorkerBrowserUpdate, St
             ""
         }
         WorkerBrowserUpdate::RecipeDiscarded | WorkerBrowserUpdate::RecipePlan(_) | WorkerBrowserUpdate::RecipePrepared { .. } | WorkerBrowserUpdate::UpdatesChecked => "",
+        WorkerBrowserUpdate::RecipeInterrupted { interruption, warning } => {
+            let mut message = interruption.error;
+            if !interruption.published.is_empty() {
+                let installed = interruption.published.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
+                message = format!("Частичная установка. Установлено: {installed}; {message}");
+            }
+            if let Some(warning) = warning { message.push_str(&format!("; {warning}")); }
+            window.set_worker_package_error(!interruption.cancelled);
+            window.set_worker_package_status(message.into());
+            return;
+        }
         WorkerBrowserUpdate::Installed { reused, warning } => {
             if let Some(warning) = warning {
                 window.set_worker_package_error(false);
