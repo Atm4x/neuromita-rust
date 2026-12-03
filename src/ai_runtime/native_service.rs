@@ -297,7 +297,6 @@ impl AiHubNativeService {
         if gate.is_some() && !model.package.is_active(&self.worker_package_root()) {
             return Err("A staged worker requires an explicit update review".into());
         }
-        let weights = model.storage.clone();
         let installations = self.worker_package_root();
         let receipt = InstalledWorkerResource::new(
             model.package.clone(),
@@ -335,12 +334,7 @@ impl AiHubNativeService {
         let operation =
             NativeDownloadOperation::spawn(control, move |cancel, progress| async move {
                 let _gate = gate;
-                let staging = worker_store::transfer_root(&installations, &package_id)?;
-                let result = async {
-                    let result = model.weights.install(&weights, &staging, &sources, &cancel, &progress).await?;
-                    receipt.publish(&installations, &cancel).await?;
-                    Ok(result)
-                }.await;
+                let result = receipt.install(&installations, model.weights, &sources, &cancel, &progress).await;
                 worker_store::prune_empty_stage(&installations, &package_id);
                 result
             });
