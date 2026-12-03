@@ -380,3 +380,14 @@ Final verification of the code tree: Rust 1.100.0 `cargo test --locked --offline
 ## NEXT_AGENT — Fish Speech long-profile acceptance
 
 - Compare cold and reused TensorRT engine caches for the same real reference and decode budget. Profile live context, model and autoregressive buffer reservations separately before changing allocation limits further. Retain the application's detailed worker errors.
+
+## Latest checkpoint — Fish Speech TensorRT profile precompilation
+
+- [Vendor-for-burn PR #12](https://github.com/Atm4x/Vendor-for-burn/pull/12) published Windows worker 1.0.6 through [run 47096534764](https://github.com/Atm4x/Vendor-for-burn/actions/runs/47096534764). The verified worker accepts a `precompile` operation after load with the real v1 inference payload. It encodes the reference and compiles the corresponding AR graphs without allocating their resident inference contexts or generating audio. The output decoder still specializes to the generated code shape. The worker caps the on-disk engine files at 2 GiB and locks cache publication across processes.
+- Core keeps the TensorRT cache under the canonical Fish Speech worker directory so it survives session shutdown and is retired when that worker is replaced. The typed MCP probe `fish_tensor_rt_precompile` uses worker capability negotiation, bounded input snapshots and its own deadline. Ordinary launch and inference reuse the same files.
+- Windows RTX 4060 acceptance with published 1.0.6, `MitaKind_default.wav/.txt`, the supplied Russian phrase, seed 42 and 256 tokens. Precompile produced 114 AR engine profiles for 392 prompt tokens in 19.42 s, with 1446 MiB peak whole-card VRAM. Warmup after precompile took 81.95 s, followed by 59.92 s to synthesize. A clean process using the same cache warmed in 39.83 s and synthesized in 60.47 s. Each run returned 165888 WAV samples at 44.1 kHz. TensorRT logged 166 build completions initially and three on restart. The cache stayed at 163 engine files and 201 MiB. Peak VRAM at inference was 4436 MiB initially and 4428 MiB after restart.
+- The separate 1.0.5 Crazy-reference A/B still exhausted the CUDA allocation budget at 1024 tokens after restarting with the already built cache. Windows EXE rebuilt. Passed 22 native worker tests, 13 MCP handler tests, six vendor cache tests and the all-target compile check. Known duplicate localization loading and workspace formatting block strict Clippy and fmt. The 1.0.6 hardware test ran directly through worker IPC. The local user installation was left at its existing version.
+
+## NEXT_AGENT — Fish Speech inference limits
+
+- Measure resident AR memory on the 1024-token real reference independently from the persisted cache. Keep the precompile operation separate from readiness and generation. Confirm the new MCP probe through a live loaded GUI/IPC session when deploying the worker locally.

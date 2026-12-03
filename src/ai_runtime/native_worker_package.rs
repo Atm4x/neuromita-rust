@@ -1147,6 +1147,12 @@ impl IndexedWorkerModel {
 pub(crate) enum WorkerProbe {
     Beats { wav_path: PathBuf },
     Silero { text: String, speaker: String },
+    FishTensorRtPrecompile {
+        text: String,
+        wav_path: PathBuf,
+        reference_text: String,
+        max_new_tokens: u32,
+    },
 }
 
 pub(super) struct IndexedWorkerSession {
@@ -1275,6 +1281,28 @@ impl IndexedWorkerSession {
                     json!({"kind":"silero","sample_rate_hz":8000,"sample_count":samples.len(),"peak_pcm16":peak}),
                 )
             }
+            (Some(VendorWorkerContract::FishSpeech), WorkerProbe::FishTensorRtPrecompile {
+                text, wav_path, reference_text, max_new_tokens,
+            }) => {
+                if !(1..=2048).contains(&max_new_tokens)
+                    || [&text, &reference_text].iter().any(|value| {
+                        value.trim().is_empty() || value.len() > 4096 || value.contains('\0')
+                    })
+                {
+                    return Err("Invalid prompt, reference transcript or token limit for Fish Speech".into());
+                }
+                check_path(&wav_path, false).map_err(|error| error.to_string())?;
+                let mut wav = Vec::new();
+                let reference_limit = super::voice_set::MAX_REFERENCE;
+                tokio::fs::File::open(wav_path).await.map_err(|error| error.to_string())?
+                    .take(reference_limit + 1).read_to_end(&mut wav).await.map_err(|error| error.to_string())?;
+                if wav.len() as u64 > reference_limit {
+                    return Err("Fish Speech reference WAV exceeds 8 MiB".into());
+                }
+                self.request_wav(json!({
+                    "tts_version":1,"text":text,"reference_text":reference_text,"max_new_tokens":max_new_tokens
+                }), "reference", &wav, true).await
+            }
             _ => Err("Probe does not match the active indexed worker contract".into()),
         }
     }
@@ -1307,13 +1335,27 @@ impl IndexedWorkerSession {
 
     pub(super) async fn infer_wav(
         &mut self,
-        mut payload: serde_json::Value,
+        payload: serde_json::Value,
         field: &str,
         wav: &[u8],
     ) -> Result<serde_json::Value, String> {
+        self.request_wav(payload, field, wav, false).await
+    }
+
+    async fn request_wav(
+        &mut self,
+        mut payload: serde_json::Value,
+        field: &str,
+        wav: &[u8],
+        precompile: bool,
+    ) -> Result<serde_json::Value, String> {
         let file = self.write_input(wav)?;
         payload[field] = serde_json::json!({"file_name":file.path,"size_bytes":file.size_bytes,"sha256":file.sha256});
-        let result = self.infer(payload).await;
+        let result = if precompile {
+            self.process.precompile(payload).await.map_err(|error| error.to_string())
+        } else {
+            self.infer(payload).await
+        };
         let path = self.directories.package.join(file.path);
         if let Err(error) = std::fs::remove_file(path) {
             tracing::debug!(%error, "cannot remove native worker input snapshot");
@@ -1346,6 +1388,18 @@ impl IndexedWorkerSession {
     pub(super) async fn stop(self) -> Result<(), super::native_model::NativeModelError> {
         self.process.shutdown().await
     }
+}
+
+fn fish_tensorrt_cache(worker_directory: &Path) -> Result<PathBuf, String> {
+    check_path(worker_directory, true).map_err(|error| error.to_string())?;
+    let cache = worker_directory.join("tensorrt-cache");
+    if let Err(error) = crate::portable::create_private_directory(&cache)
+        && error.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        return Err(error.to_string());
+    }
+    check_path(&cache, true).map_err(|error| error.to_string())?;
+    Ok(cache)
 }
 
 pub(super) async fn launch_model(
@@ -1432,8 +1486,7 @@ pub(super) async fn launch_model(
         ]);
     }
     if package == "fish-speech-1.5" && backend == NativeBackend::Trt {
-        let cache = dirs.root.join("tensorrt-cache");
-        crate::portable::create_private_directory(&cache).map_err(|e| e.to_string())?;
+        let cache = fish_tensorrt_cache(&model.storage)?;
         args.extend([OsString::from("--trt-cache-dir"), cache.into_os_string()]);
     }
     let gpu_luid = gpu_luid.map(str::to_owned);
@@ -2689,5 +2742,18 @@ mod tests {
                     .is_none()
             );
         }
+    }
+    #[test]
+    fn fish_tensorrt_cache_survives_worker_session_cleanup() {
+        let worker = DownloadStage::new(&std::env::temp_dir(), "fish-cache-test").unwrap();
+        let cache = fish_tensorrt_cache(&worker.package).unwrap();
+        let plan = cache.join("engine.rtxplan");
+        {
+            let session = DownloadStage::new(&worker.runtime, "ipc").unwrap();
+            std::fs::write(session.package.join("reference.wav"), b"session input").unwrap();
+            std::fs::write(&plan, b"compiled engine").unwrap();
+        }
+        assert_eq!(fish_tensorrt_cache(&worker.package).unwrap(), cache);
+        assert_eq!(std::fs::read(plan).unwrap(), b"compiled engine");
     }
 }

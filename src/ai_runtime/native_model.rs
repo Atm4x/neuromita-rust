@@ -24,6 +24,7 @@ const PROTOCOL_VERSION: u32 = 1;
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
 const MAX_SPEECH_FRAME_BYTES: usize = 24 * 1024 * 1024;
 const MAX_WORKER_ERROR_CHARS: usize = 2048;
+pub(crate) const WORKER_PRECOMPILE_DEADLINE: Duration = Duration::from_secs(180);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -279,6 +280,7 @@ pub struct NativeModelProcess {
     last_failure: Option<NativeFailure>,
     vendor_contract: Option<VendorWorkerContract>,
     asr_capabilities: Option<super::speech::AsrCapabilities>,
+    precompile_profiles: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -492,9 +494,23 @@ impl NativeModelProcess {
             last_failure: None,
             vendor_contract,
             asr_capabilities: None,
+            precompile_profiles: false,
         };
         let capabilities = process.request("capabilities", json!({})).await?;
+        process.precompile_profiles = capabilities["precompile_profiles"] == true;
         Ok((process, capabilities))
+    }
+
+    pub(super) async fn precompile(&mut self, payload: Value) -> Result<Value, NativeModelError> {
+        if self.phase != NativePhase::Ready {
+            return Err(NativeModelError::Phase);
+        }
+        if !matches!(self.vendor_contract, Some(VendorWorkerContract::FishSpeech))
+            || self.launch.backend != NativeBackend::Trt || !self.precompile_profiles
+        {
+            return Err(NativeModelError::Invalid("worker does not support TensorRT profile precompilation"));
+        }
+        self.request("precompile", payload).await
     }
 
     pub fn speech_capabilities(&self) -> &[NativeSpeechCapability] {
@@ -577,7 +593,9 @@ impl NativeModelProcess {
         } else {
             MAX_FRAME_BYTES
         };
-        let deadline = if matches!(command, "stream_start" | "stream_push" | "stream_finish" | "stream_cancel") {
+        let deadline = if command == "precompile" {
+            WORKER_PRECOMPILE_DEADLINE
+        } else if matches!(command, "stream_start" | "stream_push" | "stream_finish" | "stream_cancel") {
             self.launch.request_timeout.min(Duration::from_secs(10))
         } else if matches!(command, "warmup" | "infer")
             && (matches!(self.vendor_contract, Some(VendorWorkerContract::F5))

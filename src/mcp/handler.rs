@@ -404,7 +404,7 @@ impl ServerHandler for NeuroMita {
                 "Stop the matching indexed model session.",
                 &["session_id"], json!({"session_id":{"type":"string","format":"uuid"}})),
             admin_write_tool("presenter_worker_probe",
-                "Run a diagnostic inference in the active Beat This! or Silero session. Requires write and content access.",
+                "Run a diagnostic inference in a Beat This! or Silero session, or precompile an exact Fish Speech TensorRT profile. Requires write and content access.",
                 &["session_id","probe"], json!({
                     "session_id":{"type":"string","format":"uuid"},
                     "probe":{"oneOf":[
@@ -413,7 +413,13 @@ impl ServerHandler for NeuroMita {
                             "description":"Absolute local path to a mono PCM16 WAV at 16 kHz, up to 1 MiB"}}},
                         {"type":"object","additionalProperties":false,"required":["kind","text","speaker"],
                          "properties":{"kind":{"const":"silero"},"text":{"type":"string","maxLength":4096},
-                           "speaker":{"type":"string","maxLength":128}}}
+                           "speaker":{"type":"string","maxLength":128}}},
+                        {"type":"object","additionalProperties":false,
+                         "required":["kind","text","wav_path","reference_text","max_new_tokens"],
+                         "properties":{"kind":{"const":"fish_tensor_rt_precompile"},"text":{"type":"string","maxLength":4096},
+                           "wav_path":{"type":"string","description":"Absolute local WAV path, up to 8 MiB"},
+                           "reference_text":{"type":"string","maxLength":4096},
+                           "max_new_tokens":{"type":"integer","minimum":1,"maximum":2048}}}
                     ]}
                 })),
             inspection_tool("presenter_worker_cuda_runtime",
@@ -977,11 +983,13 @@ impl ServerHandler for NeuroMita {
             }
             command["query"]["authorization"] = json!(token);
         }
-        use crate::ai_runtime::native_service::INDEXED_WORKER_START_DEADLINE;
+        use crate::ai_runtime::{native_model::WORKER_PRECOMPILE_DEADLINE, native_service::INDEXED_WORKER_START_DEADLINE};
         let timeout = match request.name.as_ref() {
             "presenter_worker_model_start" => self
                 .timeout
                 .max(INDEXED_WORKER_START_DEADLINE + Duration::from_secs(5)),
+            "presenter_worker_probe" if command["action"]["probe"]["kind"] == "fish_tensor_rt_precompile" => self
+                .timeout.max(WORKER_PRECOMPILE_DEADLINE + Duration::from_secs(5)),
             _ => self.timeout,
         };
         let response = match call_local_control(self.core, timeout, command).await {
