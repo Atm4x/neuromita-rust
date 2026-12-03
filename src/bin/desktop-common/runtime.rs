@@ -6,7 +6,7 @@ use neuromita::{
         native_model::{NativeBackend, NativeModelSnapshot},
         native_revisions::NativeRevisionOverview,
         native_trust::NativeAuthorizedRelease,
-        native_worker_package::{SavedWorkerExecution, WorkerPackage, WorkerPackagePlan},
+        native_worker_package::{SavedWorkerExecution, WorkerPackagePlan},
         native_worker_weights::{WorkerModelRequest, WorkerWeightsPlan},
         native_workflow::NativeWorkflowSnapshot,
         runtime_status::RuntimeSnapshot,
@@ -308,9 +308,8 @@ pub enum WorkerBrowserCommand {
         selection: neuromita::ai_runtime::native_worker_recipe::WorkerRecipeSelection,
         revision: String,
         license_accepted: bool,
-        discovery: Option<WorkerPackage>,
     },
-    DiscardRecipe { id: String, digest: String, discovery: Option<WorkerPackage> },
+    DiscardRecipe { review_id: Option<uuid::Uuid> },
     InstallRecipe {
         id: String,
         digest: String,
@@ -350,8 +349,7 @@ pub enum WorkerBrowserUpdate {
     Plan(Box<WorkerPackagePlan>),
     RecipePrepared {
         package: Box<WorkerPackagePlan>,
-        selection: neuromita::ai_runtime::native_worker_recipe::WorkerRecipeSelection,
-        review: Result<Box<neuromita::ai_runtime::native_worker_recipe::WorkerRecipePlan>, String>,
+        review: Box<neuromita::ai_runtime::native_worker_recipe::WorkerRecipePlan>,
     },
     RecipePlan(Box<neuromita::ai_runtime::native_worker_recipe::WorkerRecipePlan>),
     RecipeDiscarded,
@@ -414,69 +412,26 @@ impl WorkerBrowserSelection {
                 .await
                 .map(|reused| WorkerBrowserUpdate::Installed { reused, warning: None }),
             WorkerBrowserCommand::PrepareRecipe { id, digest, model, replace_archive } => {
-                let mut selection = neuromita::ai_runtime::native_worker_recipe::WorkerRecipeSelection {
+                let selection = neuromita::ai_runtime::native_worker_recipe::WorkerRecipeSelection {
                     model_ids: Vec::new(),
                     include_rvc: false,
                     replace_archive, package_id: id, archive_sha256: digest,
                 };
-                if selection.replace_archive.is_some() {
-                    selection.model_ids = owner.worker_update_models(&selection).await?;
-                }
-                owner.prepare_worker_package(&selection.package_id, &selection.archive_sha256, &cancel).await?;
-                let mut result: Result<WorkerBrowserUpdate, String> = async {
-                    if cancel.is_cancelled() { return Err("Installation cancelled".into()); }
-                    let package = owner.worker_package_plan(&selection.package_id, &selection.archive_sha256).await?;
-                    selection.include_rvc = selection.replace_archive.is_none()
-                        && selection.package_id == "silero-tts" && !package.rvc_available;
-                    let initial = match model {
-                        _ if selection.replace_archive.is_some() => None,
-                        Some(id) => {
-                            let model = package.models.iter().find(|model| model.model_id == id)
-                                .ok_or("Selected model is not declared by this worker")?;
-                            if package.uses_local_artifacts(model) {
-                                return Err("This worker release does not provide an automatic download for the selected model".into());
-                            }
-                            Some(model)
-                        }
-                        None if selection.model_ids.is_empty() => package.default_download_model(),
-                        None => None,
-                    };
-                    if let Some(model) = initial.filter(|model| !package.uses_local_artifacts(model) && !package.readiness(model).weights_ready)
-                        && !selection.model_ids.contains(&model.model_id)
-                    {
-                        selection.model_ids.push(model.model_id.clone());
-                        selection.model_ids.sort();
-                    }
-                    let review = owner.preview_worker_recipe(selection.clone()).await.map(Box::new);
-                    Ok(WorkerBrowserUpdate::RecipePrepared { package: Box::new(package), selection: selection.clone(), review })
-                }.await;
-                if let Err(error) = &mut result {
-                    if let Err(cleanup) = owner.discard_worker_recipe_stage(&selection.package_id, &selection.archive_sha256, None).await {
-                        error.push_str(&format!("; staging cleanup failed: {cleanup}"));
-                    }
-                }
-                result
+                let (package, plan) = owner.prepare_worker_recipe(selection, model, &cancel).await?;
+                Ok(WorkerBrowserUpdate::RecipePrepared { package: Box::new(package), review: Box::new(plan) })
             }
             WorkerBrowserCommand::DiscoverRecipeRvc { selection, revision } => owner.discover_recipe_rvc(selection, &revision, &cancel).await.map(|plan| WorkerBrowserUpdate::RecipePlan(Box::new(plan))),
             WorkerBrowserCommand::PreviewRecipe(selection) => owner.preview_worker_recipe(selection).await.map(|plan| WorkerBrowserUpdate::RecipePlan(Box::new(plan))),
-            WorkerBrowserCommand::ConfirmRecipe { selection, revision, license_accepted, discovery } => {
-                let mut result = settings.install_reviewed_worker_recipe(&owner, selection.clone(), &revision, license_accepted, &cancel).await;
-                if let Err(cleanup) = owner.discard_worker_recipe_stage(&selection.package_id, &selection.archive_sha256, discovery).await {
-                    match &mut result {
-                        Ok(outcome) => {
-                            let warning = outcome.warning.get_or_insert_with(String::new);
-                            if !warning.is_empty() { warning.push_str("; "); }
-                            warning.push_str(&format!("Staging cleanup failed: {cleanup}"));
-                        }
-                        Err(error) => error.push_str(&format!("; staging cleanup failed: {cleanup}")),
-                    }
-                }
-                result.map(|outcome| match outcome.interruption {
+            WorkerBrowserCommand::ConfirmRecipe { selection, revision, license_accepted } => {
+                settings.install_reviewed_worker_recipe(&owner, selection, &revision, license_accepted, &cancel).await.map(|outcome| match outcome.interruption {
                     Some(interruption) => WorkerBrowserUpdate::RecipeInterrupted { interruption, warning: outcome.warning },
                     None => WorkerBrowserUpdate::Installed { reused: outcome.reused, warning: outcome.warning },
                 })
             }
-            WorkerBrowserCommand::DiscardRecipe { id, digest, discovery } => owner.discard_worker_recipe_stage(&id, &digest, discovery).await.map(|()| WorkerBrowserUpdate::RecipeDiscarded),
+            WorkerBrowserCommand::DiscardRecipe { review_id } => {
+                if let Some(id) = review_id { owner.discard_worker_recipe_stage(id).await?; }
+                Ok(WorkerBrowserUpdate::RecipeDiscarded)
+            }
             WorkerBrowserCommand::InstallRecipe { id, digest } => owner
                 .install_worker_recipe(&id, &digest)
                 .await
@@ -2244,12 +2199,12 @@ async fn observe(
                 let mut result = result.map_err(|error| error.to_string()).and_then(|result| result);
                 if cancelled {
                     let prepared = match &result {
-                        Ok(WorkerBrowserUpdate::RecipePrepared { selection, review, .. }) => Some((selection.clone(), review.as_ref().ok().and_then(|plan| plan.cached_rvc()))),
-                        Ok(WorkerBrowserUpdate::RecipePlan(plan)) => Some((plan.selection.clone(), plan.cached_rvc())),
+                        Ok(WorkerBrowserUpdate::RecipePrepared { review, .. }) => Some(review.review_id),
+                        Ok(WorkerBrowserUpdate::RecipePlan(plan)) => Some(plan.review_id),
                         _ => None,
                     };
-                    if let Some((selection, discovery)) = prepared {
-                        result = match native_owner.discard_worker_recipe_stage(&selection.package_id, &selection.archive_sha256, discovery).await {
+                    if let Some(review_id) = prepared {
+                        result = match native_owner.discard_worker_recipe_stage(review_id).await {
                             Ok(()) => Err("Installation cancelled".into()),
                             Err(error) => Err(format!("Installation cancelled; staging cleanup failed: {error}")),
                         };

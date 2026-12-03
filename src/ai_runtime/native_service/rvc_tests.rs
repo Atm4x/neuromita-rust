@@ -136,7 +136,7 @@ fn recipe_partial_publication_retries_exact_resources_without_overwriting_settin
         // pin verification, publication, operation owner and settings are real.
         projection.host_supported = true;
         let entry = owner.recipe_entry(&projection,&metadata,&selection.model_ids,&mut requests,false,false,false,&mut Vec::new()).unwrap();
-        let mut plan = WorkerRecipePlan {selection:selection.clone(),entries:vec![entry],runtimes:vec![],pending_rvc:None,settings_revision:Some(reviewed),inventory_revision:0};
+        let mut plan = WorkerRecipePlan {review_id:Uuid::nil(),selection:selection.clone(),entries:vec![entry],runtimes:vec![],pending_rvc:None,settings_revision:Some(reviewed),inventory_revision:0};
         fs::remove_file(root.0.join("v5_ru.pt")).unwrap();
         let mut progress = RecipeProgress::default();
         let result = owner.execute_worker_recipe(&plan,&requests,false,&cancel,None,&mut progress).await;
@@ -194,6 +194,7 @@ fn recipe_partial_publication_retries_exact_resources_without_overwriting_settin
         let snapshot = settings.snapshot_all().unwrap();
         assert_eq!(snapshot.values.native_workers.for_package(family).unwrap().get("v3_en"),Some(&user_choice));
         assert!(snapshot.values.native_workers.for_package(family).unwrap().contains_key("v5_ru"));
+        assert!(!root.0.join("AIData/operations").exists(), "Vendor resource operations must not write journals");
         owner.shutdown().await;
         stop.cancel();
         persistence.await.unwrap().unwrap();

@@ -160,13 +160,108 @@ impl Default for NativeDownloadStatus {
     }
 }
 
+/// At most one outstanding recipe owns unpublished worker files. This is a
+/// session capability, not a package revision, and never reaches the disk.
+struct WorkerRecipeReview {
+    id: Uuid,
+    revision: String,
+    selection: WorkerRecipeSelection,
+    candidate: Option<WorkerPackage>,
+    discovery: Option<WorkerPackage>,
+}
+
+impl WorkerRecipeReview {
+    fn same_pin(left: &WorkerPackage, right: &WorkerPackage) -> bool {
+        left.package_id == right.package_id && left.archive.sha256 == right.archive.sha256
+    }
+
+    fn from_plan(plan: &WorkerRecipePlan) -> Result<Self, String> {
+        let candidate = if plan.selection.replace_archive.is_some() {
+            Some(plan.entries.first().ok_or("Missing update candidate")?.package.clone())
+        } else { None };
+        Ok(Self {
+            id: plan.review_id,
+            revision: plan.revision()?,
+            selection: plan.selection.clone(),
+            candidate,
+            discovery: plan.cached_rvc(),
+        })
+    }
+
+    fn cleanup(&self, root: &Path, retain: Option<&Self>) -> Result<(), NativeHttpsError> {
+        if let Some(package) = &self.candidate
+            && !retain.is_some_and(|next| next.candidate.as_ref().is_some_and(|retained| Self::same_pin(retained, package)))
+        {
+            worker_store::discard_candidate(root, &package.package_id, &package.archive.sha256)?;
+        }
+        if let Some(package) = &self.discovery
+            && !retain.is_some_and(|next| next.discovery.as_ref().is_some_and(|retained| Self::same_pin(retained, package)))
+        {
+            worker_store::discard_discovery(root, package)?;
+        }
+        Ok(())
+    }
+
+    fn cleanup_guards(&self, root: &Path) -> Vec<worker_store::StageCleanup> {
+        self.candidate.iter().map(|package| worker_store::StageCleanup::new(root.to_owned(), package.clone(), true, false))
+            .chain(self.discovery.iter().map(|package| worker_store::StageCleanup::new(root.to_owned(), package.clone(), false, true)))
+            .collect()
+    }
+}
+
+/// The same gate that serializes worker mutations also owns the sole review.
+#[derive(Default)]
+struct WorkerTransaction {
+    review: Option<WorkerRecipeReview>,
+}
+
+impl WorkerTransaction {
+    fn issue_review(&mut self, root: &Path, mut plan: WorkerRecipePlan) -> Result<WorkerRecipePlan, String> {
+        plan.review_id = Uuid::new_v4();
+        let next = WorkerRecipeReview::from_plan(&plan)?;
+        if let Some(previous) = self.review.as_ref() {
+            previous.cleanup(root, Some(&next)).map_err(|e| e.to_string())?;
+        }
+        self.review = Some(next);
+        Ok(plan)
+    }
+
+    fn reviewed_id(&self, selection: &WorkerRecipeSelection, revision: &str) -> Result<Uuid, String> {
+        self.review.as_ref()
+            .filter(|review| &review.selection == selection && review.revision == revision)
+            .map(|review| review.id).ok_or_else(|| "Installation review is no longer current; review it again".into())
+    }
+
+    fn claim_review(&mut self, selection: &WorkerRecipeSelection, revision: &str) -> Result<WorkerRecipeReview, String> {
+        self.reviewed_id(selection, revision)?;
+        self.review.take().ok_or_else(|| "Installation review is no longer current; review it again".into())
+    }
+
+    fn discard_review(&mut self, root: &Path, id: Uuid) -> Result<(), String> {
+        if let Some(review) = self.review.as_ref().filter(|review| review.id == id) {
+            review.cleanup(root, None).map_err(|e| e.to_string())?;
+            self.review.take();
+        }
+        Ok(())
+    }
+
+    fn discard_unowned_candidate(&self, root: &Path, package: &WorkerPackage) -> Result<(), String> {
+        if !self.review.as_ref().is_some_and(|review| review.candidate.as_ref().is_some_and(|retained| WorkerRecipeReview::same_pin(retained, package))) {
+            worker_store::discard_candidate(root, &package.package_id, &package.archive.sha256).map_err(|e| e.to_string())?;
+        }
+        worker_store::prune_empty_stage(root, &package.package_id);
+        Ok(())
+    }
+
+}
+
 pub struct AiHubNativeService {
     root: PathBuf,
     state: Mutex<NativeState>,
     indexed_worker: Mutex<Option<IndexedWorkerSession>>,
     rvc: Mutex<Option<super::native_worker_rvc::RvcSession>>,
     knowledge_transition: Mutex<()>,
-    worker_transaction: Arc<Mutex<()>>,
+    worker_transaction: Arc<Mutex<WorkerTransaction>>,
     stop: CancellationToken,
     registry: Arc<ServiceWorkerRegistry>,
     installation: Arc<InstallationOwner>,
@@ -293,7 +388,7 @@ impl AiHubNativeService {
     }
 
     async fn start_worker_weights_inner(
-        self: &Arc<Self>, request: &WorkerModelRequest, gate: Option<tokio::sync::OwnedMutexGuard<()>>,
+        self: &Arc<Self>, request: &WorkerModelRequest, gate: Option<tokio::sync::OwnedMutexGuard<WorkerTransaction>>,
     ) -> Result<Uuid, String> {
         let model = self.indexed_model(request).await?;
         if gate.is_some() && !model.package.is_active(&self.worker_package_root()) {
@@ -311,7 +406,7 @@ impl AiHubNativeService {
         }
         let permit = self
             .installation
-            .begin(InstallationTarget {
+            .begin_vendor(InstallationTarget {
                 kind: InstallComponentKind::Resource,
                 service: None,
                 module_id: request.package_id.replace('.', "_"),
@@ -563,7 +658,7 @@ impl AiHubNativeService {
         }
         let permit = self
             .installation
-            .begin(InstallationTarget {
+            .begin_vendor(InstallationTarget {
                 kind: InstallComponentKind::RuntimeLibrary,
                 service: None,
                 module_id: if tensorrt { "tensorrt-rtx" } else { "cuda" }.into(),
@@ -1274,7 +1369,65 @@ impl AiHubNativeService {
         &self,
         selection: WorkerRecipeSelection,
     ) -> Result<WorkerRecipePlan, String> {
-        self.review_worker_recipe(selection).await.map(|(plan, _)| plan)
+        let mut transaction = self.worker_transaction.try_lock().map_err(|_| "Worker installation is busy")?;
+        self.preview_worker_recipe_locked(&mut transaction, selection).await
+    }
+
+    async fn preview_worker_recipe_locked(&self, transaction: &mut WorkerTransaction, selection: WorkerRecipeSelection) -> Result<WorkerRecipePlan, String> {
+        let (plan, _) = self.review_worker_recipe(selection).await?;
+        if self.stop.is_cancelled() { return Err("Application is shutting down".into()); }
+        transaction.issue_review(&self.worker_package_root(), plan)
+    }
+
+    pub async fn prepare_worker_recipe(
+        self: &Arc<Self>, mut selection: WorkerRecipeSelection, model: Option<String>, cancel: &CancellationToken,
+    ) -> Result<(WorkerPackagePlan, WorkerRecipePlan), String> {
+        let mut transaction = self.worker_transaction.try_lock().map_err(|_| "Worker installation is busy")?;
+        Self::check_recipe_cancel(cancel)?;
+        let package = self.resolve_worker_package(&selection.package_id, &selection.archive_sha256).await?;
+        if selection.replace_archive.is_some() {
+            selection.model_ids = self.worker_update_models(&selection).await?;
+        } else if worker_store::active_package(&self.worker_package_root(), &package.package_id).map_err(|e| e.to_string())?.is_some_and(|active| active != package) {
+            return Err("A worker update requires an explicit replacement review".into());
+        }
+        let mut package_published = false;
+        let result = async {
+            let status = self.run_worker_package_transfer(package.clone(), None, false, cancel).await?;
+            package_published = selection.replace_archive.is_none();
+            if let Some(warning) = status.warning { tracing::warn!(%warning, "worker preparation warning"); }
+            Self::check_recipe_cancel(cancel)?;
+            let projection = self.worker_package_plan(&selection.package_id, &selection.archive_sha256).await?;
+            selection.include_rvc = selection.replace_archive.is_none() && selection.package_id == "silero-tts" && !projection.rvc_available;
+            let initial = match model {
+                _ if selection.replace_archive.is_some() => None,
+                Some(id) => {
+                    let model = projection.models.iter().find(|model| model.model_id == id).ok_or("Selected model is not declared by this worker")?;
+                    if projection.uses_local_artifacts(model) {
+                        return Err("This worker release does not provide an automatic download for the selected model".into());
+                    }
+                    Some(model)
+                }
+                None if selection.model_ids.is_empty() => projection.default_download_model(),
+                None => None,
+            };
+            if let Some(model) = initial.filter(|model| !projection.uses_local_artifacts(model) && !projection.readiness(model).weights_ready)
+                && !selection.model_ids.contains(&model.model_id)
+            {
+                selection.model_ids.push(model.model_id.clone());
+                selection.model_ids.sort();
+            }
+            let (plan, _) = self.review_worker_recipe(selection).await?;
+            Self::check_recipe_cancel(cancel)?;
+            Ok((projection, transaction.issue_review(&self.worker_package_root(), plan)?))
+        }.await;
+        if let Err(error) = result {
+            let mut error = if package_published { format!("Worker package is installed; resource review failed: {error}") } else { error };
+            if let Err(cleanup) = transaction.discard_unowned_candidate(&self.worker_package_root(), &package) {
+                error.push_str(&format!("; staging cleanup failed: {cleanup}"));
+            }
+            return Err(error);
+        }
+        result
     }
 
     async fn review_worker_recipe(
@@ -1360,6 +1513,7 @@ impl AiHubNativeService {
             return Err("Settings changed during installation review; refresh the plan".into());
         }
         Ok((WorkerRecipePlan {
+            review_id: Uuid::nil(),
             selection,
             entries,
             runtimes,
@@ -1416,7 +1570,7 @@ impl AiHubNativeService {
         Ok(previous)
     }
 
-    pub async fn worker_update_models(&self, selection: &WorkerRecipeSelection) -> Result<Vec<String>, String> {
+    async fn worker_update_models(&self, selection: &WorkerRecipeSelection) -> Result<Vec<String>, String> {
         let source = self.update_source(selection).await?;
         let records = InstalledWorkerResource::models_for_package(&self.worker_package_root(), &source)
             .map_err(|e| e.to_string())?;
@@ -1537,26 +1691,44 @@ impl AiHubNativeService {
         cancel: &CancellationToken,
         knowledge: Option<&KnowledgeRuntime>,
     ) -> Result<WorkerRecipeInstallOutcome, String> {
-        let _transaction = self.worker_transaction.try_lock().map_err(|_| "Worker installation is busy")?;
-        Self::check_recipe_cancel(cancel)?;
-        let (plan, requests) = self.review_worker_recipe(selection).await?;
-        Self::check_recipe_cancel(cancel)?;
-        if plan.revision()? != revision {
-            return Err("Installation plan changed; review it again".into());
+        let mut transaction = self.worker_transaction.try_lock().map_err(|_| "Worker installation is busy")?;
+        // Claim the exact reviewed capability once. The cleanup guard is
+        // installed before revalidation, so failures and cancellation cannot
+        // strand this review's files or discard a newer review's files.
+        let lease = match transaction.claim_review(&selection, revision) {
+            Ok(lease) => lease,
+            Err(error) => { Self::check_recipe_cancel(cancel)?; return Err(error); }
+        };
+        let root = self.worker_package_root();
+        let _cleanup = lease.cleanup_guards(&root);
+        let mut result: Result<WorkerRecipeInstallOutcome, String> = async {
+            Self::check_recipe_cancel(cancel)?;
+            let (mut plan, requests) = self.review_worker_recipe(selection).await?;
+            plan.review_id = lease.id;
+            Self::check_recipe_cancel(cancel)?;
+            if plan.revision()? != revision {
+                return Err("Installation plan changed; review it again".into());
+            }
+            if !plan.selection.has_resources() { return Err("Select at least one model or RVC; the verified worker package can be retained without installing resources".into()); }
+            if plan.pending_rvc.is_some() { return Err("Discover RVC dependencies and confirm the complete plan first".into()); }
+            if plan.requires_license() && !license_accepted {
+                return Err("Confirm the NVIDIA license before installing TensorRT-RTX".into());
+            }
+            let mut progress = RecipeProgress::default();
+            let execution = self.execute_worker_recipe(&plan, &requests, license_accepted, cancel, knowledge, &mut progress).await;
+            Ok(progress.finish(execution))
+        }.await;
+        if let Err(cleanup) = lease.cleanup(&root, None) {
+            match &mut result {
+                Ok(outcome) => {
+                    let warning = outcome.warning.get_or_insert_with(String::new);
+                    if !warning.is_empty() { warning.push_str("; "); }
+                    warning.push_str(&format!("Staging cleanup failed: {cleanup}"));
+                }
+                Err(error) => error.push_str(&format!("; staging cleanup failed: {cleanup}")),
+            }
         }
-        if !plan.selection.has_resources() { return Err("Select at least one model or RVC; the verified worker package can be retained without installing resources".into()); }
-        if plan.pending_rvc.is_some() { return Err("Discover RVC dependencies and confirm the complete plan first".into()); }
-        if plan.requires_license() && !license_accepted {
-            return Err("Confirm the NVIDIA license before installing TensorRT-RTX".into());
-        }
-        let _cleanup = plan.entries.iter().map(|entry| worker_store::StageCleanup::new(
-            self.worker_package_root(), entry.package.clone(),
-            plan.selection.replace_archive.is_some() && entry.package.package_id == plan.selection.package_id,
-            entry.recommended && entry.archive_cached,
-        )).collect::<Vec<_>>();
-        let mut progress = RecipeProgress::default();
-        let execution = self.execute_worker_recipe(&plan, &requests, license_accepted, cancel, knowledge, &mut progress).await;
-        Ok(progress.finish(execution))
+        result
     }
 
     async fn execute_worker_recipe(
@@ -1862,16 +2034,18 @@ impl AiHubNativeService {
     pub async fn discover_recipe_rvc(
         self: &Arc<Self>, selection: WorkerRecipeSelection, revision: &str, cancel: &CancellationToken,
     ) -> Result<WorkerRecipePlan, String> {
-        let _transaction = self.worker_transaction.try_lock().map_err(|_| "Worker installation is busy")?;
+        let mut transaction = self.worker_transaction.try_lock().map_err(|_| "Worker installation is busy")?;
         Self::check_recipe_cancel(cancel)?;
-        let plan = self.preview_worker_recipe(selection).await?;
+        let review_id = transaction.reviewed_id(&selection, revision)?;
+        let (mut plan, _) = self.review_worker_recipe(selection).await?;
+        plan.review_id = review_id;
         Self::check_recipe_cancel(cancel)?;
         if plan.revision()? != revision { return Err("Installation plan changed; review it again".into()); }
         let package = plan.pending_rvc.ok_or("RVC discovery is not required")?;
         let result = async {
             self.run_worker_package_transfer(package.clone(), None, true, cancel).await?;
             Self::check_recipe_cancel(cancel)?;
-            self.preview_worker_recipe(plan.selection).await
+            self.preview_worker_recipe_locked(&mut transaction, plan.selection).await
         }.await;
         if result.is_err() {
             worker_store::discard_discovery(&self.worker_package_root(), &package).map_err(|e| e.to_string())?;
@@ -1898,10 +2072,10 @@ impl AiHubNativeService {
         let _transaction = self.worker_transaction.try_lock().map_err(|_| "Worker installation is busy")?;
         Self::check_recipe_cancel(cancel)?;
         let package = self.resolve_worker_package(package_id, archive_sha256).await?;
-        let result = self.run_worker_package_transfer(package.clone(), backend, false, cancel).await;
-        if result.is_err() {
-            worker_store::discard_candidate(&self.worker_package_root(), &package.package_id, &package.archive.sha256).map_err(|e| e.to_string())?;
+        if worker_store::active_package(&self.worker_package_root(), &package.package_id).map_err(|e| e.to_string())?.is_some_and(|active| active != package) {
+            return Err("A worker update requires an explicit replacement review".into());
         }
+        let result = self.run_worker_package_transfer(package.clone(), backend, false, cancel).await;
         worker_store::prune_empty_stage(&self.worker_package_root(), &package.package_id);
         result.map(|status| {
             if let Some(warning) = status.warning { tracing::warn!(%warning, "worker installation finalization warning"); }
@@ -1909,23 +2083,9 @@ impl AiHubNativeService {
         })
     }
 
-    pub async fn discard_worker_recipe_stage(&self, package_id: &str, digest: &str, discovery: Option<WorkerPackage>) -> Result<(), String> {
-        let _transaction = self.worker_transaction.try_lock().map_err(|_| "Worker installation is busy")?;
-        let root = self.worker_package_root();
-        let package_id = package_id.to_owned();
-        let digest = digest.to_owned();
-        let changed = tokio::task::spawn_blocking(move || {
-            if discovery.as_ref().is_some_and(|package| package.package_id != "rvc-v2") {
-                return Err(NativeHttpsError::Invalid("invalid recipe discovery"));
-            }
-            let mut changed = worker_store::discard_candidate(&root, &package_id, &digest)?;
-            if let Some(package) = discovery {
-                changed |= worker_store::discard_discovery(&root, &package)?;
-            }
-            Ok::<_, NativeHttpsError>(changed)
-        }).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
-        if changed { self.installation.inventory_changed(); }
-        Ok(())
+    pub async fn discard_worker_recipe_stage(&self, review_id: Uuid) -> Result<(), String> {
+        let mut transaction = self.worker_transaction.try_lock().map_err(|_| "Worker installation is busy")?;
+        transaction.discard_review(&self.worker_package_root(), review_id)
     }
 
     async fn run_worker_package_transfer(
@@ -1941,7 +2101,7 @@ impl AiHubNativeService {
             if self.stop.is_cancelled() || state.download.is_some() {
                 return Err("Native download is busy or the application is shutting down".into());
             }
-            let permit = self.installation.begin(InstallationTarget {
+            let permit = self.installation.begin_vendor(InstallationTarget {
                 kind: InstallComponentKind::Package, service: None,
                 module_id: package.package_id.replace('.', "_"), revision: package.archive.sha256.clone(),
                 component: if discovery { "worker-discovery" } else { "native-worker" }.into(),
@@ -2003,7 +2163,7 @@ impl AiHubNativeService {
             indexed_worker: Mutex::new(None),
             rvc: Mutex::new(None),
             knowledge_transition: Mutex::new(()),
-            worker_transaction: Arc::new(Mutex::new(())),
+            worker_transaction: Arc::new(Mutex::new(WorkerTransaction::default())),
             stop: CancellationToken::new(),
             registry,
             installation,
@@ -3791,6 +3951,13 @@ impl AiHubNativeService {
             tracing::warn!(%error, "native worker shutdown failed");
         }
         state.claims.clear();
+        drop(state);
+        if let Ok(mut transaction) = self.worker_transaction.try_lock() {
+            let id = transaction.review.as_ref().map(|review| review.id);
+            if let Some(id) = id && let Err(error) = transaction.discard_review(&self.worker_package_root(), id) {
+                tracing::warn!(%error, "worker review shutdown cleanup failed");
+            }
+        }
     }
 }
 
@@ -3800,6 +3967,105 @@ mod rvc_tests;
 
 #[cfg(test)]
 mod tests {
+    fn review_fixture_plan(package: WorkerPackage, previous: Option<String>) -> WorkerRecipePlan {
+        WorkerRecipePlan {
+            review_id: Uuid::nil(),
+            selection: WorkerRecipeSelection {
+                package_id: package.package_id.clone(), archive_sha256: package.archive.sha256.clone(),
+                model_ids: Vec::new(), include_rvc: false, replace_archive: previous,
+            },
+            entries: vec![WorkerRecipeEntry {
+                package, execution: WorkerExecutionPreference { backend: NativeBackend::Flex, gpu: None },
+                recommended: false, installed: true, destination: PathBuf::from("fixture"),
+                models: vec![], archive_cached: false,
+            }],
+            runtimes: vec![], pending_rvc: None, settings_revision: None, inventory_revision: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn review_owner_rejects_stale_same_pin_confirm_and_discard() {
+        let root = std::env::temp_dir().join(format!("worker-review-owner-{}", Uuid::new_v4()));
+        let owner = AiHubNativeService::new(root.clone());
+        let packages = owner.worker_package_root();
+        let old = native_worker_package::bundled_index().unwrap().remove(0);
+        let mut next = old.clone();
+        next.package_version = "999.0.0".into();
+        next.archive.sha256 = "a".repeat(64);
+        next.archive.path = format!("{}_v{}_win_x86_64.zip", next.package_id, next.package_version);
+        let active = worker_store::directory(&packages, &old).unwrap();
+        std::fs::create_dir_all(&active).unwrap();
+        worker_store::write_descriptor(&active, &old).unwrap();
+        let candidate = worker_store::directory(&packages, &next).unwrap();
+        std::fs::create_dir_all(&candidate).unwrap();
+        worker_store::write_descriptor(&candidate, &next).unwrap();
+        std::fs::write(candidate.join("fixture-retained"), b"same candidate").unwrap();
+        let previous = Some(old.archive.sha256.clone());
+        let (first, second) = {
+            let mut gate = owner.worker_transaction.lock().await;
+            let first = gate.issue_review(&packages, review_fixture_plan(next.clone(), previous.clone())).unwrap();
+            let second = gate.issue_review(&packages, review_fixture_plan(next.clone(), previous.clone())).unwrap();
+            (first, second)
+        };
+        assert_ne!(first.review_id, second.review_id);
+        assert_ne!(first.revision().unwrap(), second.revision().unwrap());
+        *owner.worker_index.write().unwrap() = Ok(vec![next.clone()]);
+        let direct = owner.install_worker_package(&next.package_id, &next.archive.sha256, None).await.unwrap_err();
+        assert!(direct.contains("explicit replacement review"));
+        owner.discard_worker_recipe_stage(first.review_id).await.unwrap();
+        assert!(candidate.join("fixture-retained").exists());
+        let cancel = CancellationToken::new();
+        let error = owner.install_reviewed_worker_recipe(first.selection.clone(), &first.revision().unwrap(), false, &cancel, None).await.unwrap_err();
+        assert!(error.contains("no longer current"));
+        assert!(candidate.join("fixture-retained").exists());
+        // A cancelled *current* confirmation must release its exact stage
+        // without ever stopping the old worker or starting a transfer.
+        cancel.cancel();
+        assert_eq!(owner.install_reviewed_worker_recipe(second.selection.clone(), &second.revision().unwrap(), false, &cancel, None).await.unwrap_err(), "Installation cancelled");
+        assert!(!candidate.exists());
+        assert_eq!(worker_store::active_package(&packages, &old.package_id).unwrap(), Some(old));
+        assert!(owner.worker_transaction.lock().await.review.is_none());
+        assert!(owner.download_snapshot().operation_id.is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn review_owner_transfers_discovery_and_releases_it_on_opt_out() {
+        let root = std::env::temp_dir().join(format!("worker-review-discovery-{}", Uuid::new_v4()));
+        let owner = AiHubNativeService::new(root.clone());
+        let packages = owner.worker_package_root();
+        let catalog = native_worker_package::bundled_index().unwrap();
+        let tts = catalog.iter().find(|p| p.package_id == "silero-tts").unwrap().clone();
+        let mut rvc = catalog.into_iter().find(|p| p.package_id == "rvc-v2").unwrap();
+        let bytes = b"verified discovery fixture";
+        rvc.archive.size_bytes = bytes.len() as u64;
+        rvc.archive.sha256 = super::super::voice_set::digest(bytes);
+        rvc.archive.path = format!("{}_v{}_win_x86_64.zip", rvc.package_id, rvc.package_version);
+        let archive = worker_store::transfer_root(&packages, &rvc.package_id).unwrap().join("discovery.zip");
+        std::fs::write(&archive, bytes).unwrap();
+        let with_rvc = || {
+            let mut plan = review_fixture_plan(tts.clone(), None);
+            plan.selection.include_rvc = true;
+            let mut entry = review_fixture_plan(rvc.clone(), None).entries.remove(0);
+            entry.recommended = true;
+            entry.archive_cached = true;
+            entry.installed = false;
+            plan.entries.push(entry);
+            plan
+        };
+        let first = owner.worker_transaction.lock().await.issue_review(&packages, with_rvc()).unwrap();
+        let second = owner.worker_transaction.lock().await.issue_review(&packages, with_rvc()).unwrap();
+        owner.discard_worker_recipe_stage(first.review_id).await.unwrap();
+        assert_eq!(std::fs::read(&archive).unwrap(), bytes);
+        let third = owner.worker_transaction.lock().await.issue_review(&packages, review_fixture_plan(tts, None)).unwrap();
+        assert!(!archive.exists());
+        owner.discard_worker_recipe_stage(second.review_id).await.unwrap();
+        assert_eq!(owner.worker_transaction.lock().await.review.as_ref().unwrap().id, third.review_id);
+        owner.discard_worker_recipe_stage(third.review_id).await.unwrap();
+        assert!(owner.worker_transaction.lock().await.review.is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test]
     async fn cancelled_recipe_cannot_create_storage_or_start_another_component() {
         use super::*;
@@ -3809,6 +4075,7 @@ mod tests {
         cancel.cancel();
         let selection = WorkerRecipeSelection { package_id: "silero-tts".into(), archive_sha256: "a".repeat(64), model_ids: vec!["v5_ru".into()], include_rvc: true, replace_archive: None };
         assert_eq!(owner.install_worker_package_cancellable(&selection.package_id, &selection.archive_sha256, None, &cancel).await.unwrap_err(), "Installation cancelled");
+        assert_eq!(owner.prepare_worker_recipe(selection.clone(), None, &cancel).await.unwrap_err(), "Installation cancelled");
         assert_eq!(owner.discover_recipe_rvc(selection.clone(), "stale", &cancel).await.unwrap_err(), "Installation cancelled");
         assert_eq!(owner.install_reviewed_worker_recipe(selection, "stale", false, &cancel, None).await.unwrap_err(), "Installation cancelled");
         assert!(!root.exists());

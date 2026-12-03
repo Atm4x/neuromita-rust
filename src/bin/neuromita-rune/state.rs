@@ -3219,7 +3219,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         let selection = WorkerRecipeSelection { package_id: key.package_id.clone(), archive_sha256: key.archive_sha256.clone(), model_ids: vec!["v5_ru".into()], include_rvc: true, replace_archive: None };
         let review = |selection: WorkerRecipeSelection| {
             let models = selection.model_ids.iter().map(|id| WorkerRecipeModel { id: id.clone(), title: if id == "v5_ru" { "Silero v5 Russian".into() } else { "Silero v3 English".into() }, bytes: if id == "v5_ru" { 145_380_000 } else { 57_194_546 }, installed: false, destination: "fixture/weights".into(), revision: [0;32] }).collect();
-            Box::new(WorkerRecipePlan { entries: vec![WorkerRecipeEntry { package: descriptor.clone(), execution: WorkerExecutionPreference { backend: NativeBackend::Flex, gpu: None }, recommended: false, installed: true, destination: "fixture/worker".into(), models, archive_cached: false }], pending_rvc: selection.include_rvc.then(|| packages.iter().find(|p| p.package_id == "rvc-v2").unwrap().clone()), selection, runtimes: vec![], settings_revision: None, inventory_revision: 0 })
+            Box::new(WorkerRecipePlan { review_id: uuid::Uuid::new_v4(), entries: vec![WorkerRecipeEntry { package: descriptor.clone(), execution: WorkerExecutionPreference { backend: NativeBackend::Flex, gpu: None }, recommended: false, installed: true, destination: "fixture/worker".into(), models, archive_cached: false }], pending_rvc: selection.include_rvc.then(|| packages.iter().find(|p| p.package_id == "rvc-v2").unwrap().clone()), selection, runtimes: vec![], settings_revision: None, inventory_revision: 0 })
         };
         let mut rt = Runtime::new(state, super::super::view, (1440.0,900.0), Env::new(true,1.0));
         rt.add_font(include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
@@ -3272,7 +3272,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         video.tap(&mut rt,"hub-confirm-cancel");
         // Project a verified archive result while the modal is closed.
         package.verified = true;
-        rt.update_if(|s,_| { s.hub.packages.push(package); s.hub.cards.iter_mut().find(|c|c.key.as_ref()==Some(&key)).unwrap().status=SpeechHubResourceState::PackageOnly; s.hub.pending=None; s.hub.download=None; s.hub.recipe.as_mut().unwrap().prepared(selection.clone(),Ok(review(selection.clone()))); true });
+        rt.update_if(|s,_| { s.hub.packages.push(package); s.hub.cards.iter_mut().find(|c|c.key.as_ref()==Some(&key)).unwrap().status=SpeechHubResourceState::PackageOnly; s.hub.pending=None; s.hub.download=None; s.hub.recipe.as_mut().unwrap().prepared(review(selection.clone())); true });
         assert!(rt.state.hub.confirmation.is_none());
         assert_eq!(rt.state.hub.recipe.as_ref().unwrap().stage, RecipeStage::Review);
         assert!(commands.try_recv().is_err(), "model weights require confirmation");

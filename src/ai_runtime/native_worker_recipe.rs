@@ -1,7 +1,8 @@
-//! Read-only installation review. Execution is owned by the native service.
+//! Installation review projection and session-scoped ownership. Execution is owned by the native service.
 use std::path::PathBuf;
 
 use serde::Serialize;
+use uuid::Uuid;
 
 use super::{
     native_worker_package::{WorkerBackendDependency, WorkerPackage},
@@ -111,6 +112,7 @@ pub struct WorkerRecipeRuntime {
 
 #[derive(Debug, Serialize)]
 pub struct WorkerRecipePlan {
+    pub review_id: Uuid,
     pub selection: WorkerRecipeSelection,
     pub entries: Vec<WorkerRecipeEntry>,
     pub runtimes: Vec<WorkerRecipeRuntime>,
@@ -153,7 +155,7 @@ impl WorkerRecipePlan {
                 .sum::<u64>()
     }
 
-    pub fn cached_rvc(&self) -> Option<WorkerPackage> {
+    pub(super) fn cached_rvc(&self) -> Option<WorkerPackage> {
         self.entries.iter().find(|entry| entry.recommended && entry.archive_cached && entry.package.package_id == "rvc-v2")
             .map(|entry| entry.package.clone())
     }

@@ -1,5 +1,6 @@
-//! Shared application-owned admission, cancellation, and durable operation journal
-//! for installers. Component executors retain their implementation-specific work.
+//! Shared application-owned admission and cancellation for installers.
+//! Vendor workers recover from their canonical filesystem transaction; only independent
+//! installers that require the durable journal opt into that journal.
 
 use std::{
     fs,
@@ -107,6 +108,7 @@ pub struct InstallationPermit {
     operation: Uuid,
     cancellation: CancellationToken,
     journal: Option<InstallOperation>,
+    armed: bool,
 }
 
 impl InstallationOwner {
@@ -141,6 +143,21 @@ impl InstallationOwner {
         self: &Arc<Self>,
         target: InstallationTarget,
     ) -> Result<InstallationPermit, InstallationError> {
+        self.begin_inner(target, true)
+    }
+
+    pub(super) fn begin_vendor(
+        self: &Arc<Self>,
+        target: InstallationTarget,
+    ) -> Result<InstallationPermit, InstallationError> {
+        self.begin_inner(target, false)
+    }
+
+    fn begin_inner(
+        self: &Arc<Self>,
+        target: InstallationTarget,
+        durable: bool,
+    ) -> Result<InstallationPermit, InstallationError> {
         target.validate()?;
         let mut state = self.state.lock().expect("installation owner lock poisoned");
         if state.stopped {
@@ -162,26 +179,30 @@ impl InstallationOwner {
             Err(error) => return Err(error.into()),
             _ => {}
         }
-        let nonce = Uuid::new_v4();
-        let fingerprint = format!(
-            "{:?}|{:?}|{}|{}|{}|{}",
-            target.kind, target.service, target.module_id, target.revision, target.component, nonce
-        );
-        let key = digest(&SHA256, fingerprint.as_bytes())
-            .as_ref()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
-        let mut journal = InstallOperation::open(
-            &self.ai_data,
-            &key,
-            vec![OperationStage {
-                id: format!("component:{}", target.component),
-                repeatable: false,
-            }],
-        )?;
-        journal.start(0)?;
-        let operation = journal.operation_id();
+        let (operation, journal) = if durable {
+            let nonce = Uuid::new_v4();
+            let fingerprint = format!(
+                "{:?}|{:?}|{}|{}|{}|{}",
+                target.kind, target.service, target.module_id, target.revision, target.component, nonce
+            );
+            let key = digest(&SHA256, fingerprint.as_bytes())
+                .as_ref()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            let mut journal = InstallOperation::open(
+                &self.ai_data,
+                &key,
+                vec![OperationStage {
+                    id: format!("component:{}", target.component),
+                    repeatable: false,
+                }],
+            )?;
+            journal.start(0)?;
+            (journal.operation_id(), Some(journal))
+        } else {
+            (Uuid::new_v4(), None)
+        };
         let cancellation = CancellationToken::new();
         state.active = Some(Active {
             operation,
@@ -197,7 +218,8 @@ impl InstallationOwner {
             target,
             operation,
             cancellation,
-            journal: Some(journal),
+            journal,
+            armed: true,
         })
     }
 
@@ -265,13 +287,15 @@ impl InstallationPermit {
         {
             return Err(InstallationError::Stopping);
         }
-        let journal = self.journal.as_mut().expect("installation journal present");
-        let result = journal.verified(0).and_then(|()| journal.finish());
+        let result = self.journal.as_mut().map_or(Ok(()), |journal| {
+            journal.verified(0).and_then(|()| journal.finish())
+        });
         let result = match result {
             Err(error) if !published => return Err(error.into()),
             other => other,
         };
         self.journal.take();
+        self.armed = false;
         state.active = None;
         self.owner.updates.send_replace(Some(InstallationStatus {
             operation: self.operation,
@@ -291,11 +315,11 @@ impl InstallationPermit {
                 .state
                 .lock()
                 .expect("installation owner lock poisoned");
-            self.journal
-                .as_mut()
-                .expect("installation journal present")
-                .record_failure(OperationFailure::Other)?;
+            if let Some(journal) = self.journal.as_mut() {
+                journal.record_failure(OperationFailure::Other)?;
+            }
             self.journal.take();
+            self.armed = false;
             if state
                 .active
                 .as_ref()
@@ -317,9 +341,10 @@ impl InstallationPermit {
     }
 
     fn release(&mut self, phase: InstallationPhase) {
-        if self.journal.take().is_none() {
+        if !std::mem::take(&mut self.armed) {
             return;
         }
+        self.journal.take();
         let mut state = self
             .owner
             .state
@@ -342,7 +367,7 @@ impl InstallationPermit {
 
 impl Drop for InstallationPermit {
     fn drop(&mut self) {
-        if self.journal.is_some() {
+        if self.armed {
             let phase = if self.cancellation.is_cancelled() {
                 InstallationPhase::Cancelled
             } else {
@@ -498,6 +523,43 @@ mod tests {
             .unwrap()
             .complete()
             .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn vendor_operations_are_session_only_and_share_admission() {
+        let (root, owner) = fixture();
+        let durable = owner.begin(target(InstallComponentKind::Bundle)).unwrap();
+        assert!(matches!(owner.begin_vendor(target(InstallComponentKind::Package)), Err(InstallationError::Busy)));
+        durable.complete().unwrap();
+        let journal_dir = root.join("AIData/operations/production");
+        let files = || std::fs::read_dir(&journal_dir).unwrap().count();
+        let before = files();
+        for _ in 0..64 {
+            let permit = owner.begin_vendor(target(InstallComponentKind::Package)).unwrap();
+            assert!(matches!(owner.begin(target(InstallComponentKind::Bundle)), Err(InstallationError::Busy)));
+            permit.complete_published().unwrap();
+            let permit = owner.begin_vendor(target(InstallComponentKind::Resource)).unwrap();
+            assert!(owner.cancel(permit.operation()));
+            permit.fail().unwrap();
+            assert_eq!(owner.current().unwrap().phase, InstallationPhase::Cancelled);
+            drop(owner.begin_vendor(target(InstallComponentKind::Resource)).unwrap());
+            assert_eq!(owner.current().unwrap().phase, InstallationPhase::Interrupted);
+        }
+        let permit = owner.begin_vendor(target(InstallComponentKind::Resource)).unwrap();
+        assert!(owner.cancel(permit.operation()));
+        permit.complete_published().unwrap();
+        assert_eq!(owner.current().unwrap().phase, InstallationPhase::Completed);
+        assert_eq!(*owner.observe_inventory().borrow(), 66);
+        assert_eq!(files(), before);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn vendor_only_profile_never_creates_production_journal() {
+        let (root, owner) = fixture();
+        owner.begin_vendor(target(InstallComponentKind::Package)).unwrap().complete().unwrap();
+        assert!(!root.join("AIData/operations").exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 

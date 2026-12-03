@@ -8,7 +8,7 @@ use neuromita::{
         AiService,
         native_model::{NativeBackend, NativeModelSnapshot},
         native_worker_package::{
-            IndexedCatalog, IndexedModelReadiness, WorkerBackendDependency, WorkerPackage, WorkerPackagePlan,
+            IndexedCatalog, IndexedModelReadiness, WorkerBackendDependency, WorkerPackagePlan,
         },
         native_worker_weights::WorkerModelRequest,
         native_worker_recipe::{WorkerRecipePlan, WorkerRecipeSelection, WorkerRecipePublication},
@@ -310,13 +310,13 @@ pub struct RecipeSession {
     pub plan: Option<Box<WorkerRecipePlan>>,
     pub error: Option<String>,
     pub model_menu: bool,
-    pub discovery: Option<WorkerPackage>,
+    pub review_id: Option<uuid::Uuid>,
     pub published: Vec<WorkerRecipePublication>,
 }
 impl RecipeSession {
     pub fn new(key: Key) -> Self {
         Self { key, requested_model: None, replaces: None, review_auto_open: false, stage: RecipeStage::Preparing, selection: None, plan: None,
-            error: None, model_menu: false, discovery: None, published: Vec::new() }
+            error: None, model_menu: false, review_id: None, published: Vec::new() }
     }
     pub fn transition(&mut self, stage: RecipeStage) {
         self.model_menu = false;
@@ -326,15 +326,15 @@ impl RecipeSession {
         self.transition(if self.stage == RecipeStage::Cancelling { RecipeStage::Cancelled } else { RecipeStage::Failed });
         self.error = Some(error);
     }
-    pub fn prepared(&mut self, selection: WorkerRecipeSelection, review: Result<Box<WorkerRecipePlan>, String>) {
-        if self.key.package_id != selection.package_id || self.key.archive_sha256 != selection.archive_sha256 { return; }
+    pub fn prepared(&mut self, plan: Box<WorkerRecipePlan>) {
+        if self.key.package_id != plan.selection.package_id || self.key.archive_sha256 != plan.selection.archive_sha256 { return; }
         if self.stage == RecipeStage::Cancelling { self.transition(RecipeStage::Cancelled); return; }
         self.transition(RecipeStage::Review);
-        self.selection = Some(selection);
-        match review { Ok(plan) => self.accept_plan(plan), Err(error) => { self.plan = None; self.error = Some(error); } }
+        self.selection = Some(plan.selection.clone());
+        self.accept_plan(plan);
     }
     fn accept_plan(&mut self, plan: Box<WorkerRecipePlan>) {
-        if let Some(discovery) = plan.cached_rvc() { self.discovery = Some(discovery); }
+        self.review_id = Some(plan.review_id);
         self.plan = Some(plan);
         self.error = None;
         self.published.clear();
@@ -806,9 +806,9 @@ impl Hub {
                             None
                         }
                     }
-                    WorkerBrowserUpdate::RecipePrepared { package, selection, review } => {
+                    WorkerBrowserUpdate::RecipePrepared { package, review } => {
                         self.replace_plan(&package);
-                        if let Some(recipe) = &mut self.recipe { recipe.prepared(selection, review); }
+                        if let Some(recipe) = &mut self.recipe { recipe.prepared(review); }
                         None
                     }
                     WorkerBrowserUpdate::RecipePlan(plan) => {
@@ -838,7 +838,7 @@ impl Hub {
                             recipe.transition(if partial { RecipeStage::Partial } else if interruption.cancelled { RecipeStage::Cancelled } else { RecipeStage::Failed });
                             recipe.published = interruption.published;
                             recipe.error = Some(message.clone());
-                            recipe.discovery = None;
+                            recipe.review_id = None;
                             if let Some(Confirm::CancelRecipe { key, return_to_recipe }) = &self.confirmation && key == &recipe.key {
                                 self.confirmation = return_to_recipe.then(|| Confirm::Package(key.clone()));
                             }
@@ -1040,9 +1040,9 @@ impl State {
     }
     pub fn hub_worker_result(&mut self, result: Result<WorkerBrowserUpdate, String>) {
         let prepared = match &result {
-            Ok(WorkerBrowserUpdate::RecipePrepared { selection, .. }) => Some(Key {
-                package_id: selection.package_id.clone(),
-                archive_sha256: selection.archive_sha256.clone(),
+            Ok(WorkerBrowserUpdate::RecipePrepared { review, .. }) => Some(Key {
+                package_id: review.selection.package_id.clone(),
+                archive_sha256: review.selection.archive_sha256.clone(),
             }),
             _ => None,
         };
@@ -1135,7 +1135,6 @@ impl State {
                     selection,
                     revision,
                     license_accepted,
-                    discovery: recipe.discovery.clone(),
                 },
             )
         };
@@ -1173,9 +1172,7 @@ impl State {
     pub fn hub_defer_recipe(&mut self) -> bool {
         if self.hub.busy() { return false; }
         let Some(recipe) = self.hub.recipe.as_ref().filter(|r| r.stage == RecipeStage::Review) else { return false; };
-        let command = WorkerBrowserCommand::DiscardRecipe {
-            id: recipe.key.package_id.clone(), digest: recipe.key.archive_sha256.clone(), discovery: recipe.discovery.clone(),
-        };
+        let command = WorkerBrowserCommand::DiscardRecipe { review_id: recipe.review_id };
         self.hub_browse(Pending::RecipeDiscard, command);
         if self.hub.pending != Some(Pending::RecipeDiscard) { return false; }
         self.hub_cancel_confirmation();
@@ -1211,7 +1208,7 @@ impl State {
                         if recipe.selection.as_ref().is_some_and(|s| s.replace_archive.is_none()) {
                             let recipe = self.hub.recipe.as_mut().expect("recipe exists");
                             recipe.transition(RecipeStage::Review);
-                            recipe.discovery = None;
+                            recipe.review_id = None;
                             self.hub_review_recipe();
                         } else {
                             self.hub_prepare_recipe(key, recipe.requested_model.clone(), recipe.replaces.clone());
@@ -1370,6 +1367,7 @@ mod tests {
             replace_archive: Some(old.archive_sha256.clone()),
         };
         let plan = WorkerRecipePlan {
+            review_id: uuid::Uuid::new_v4(),
             selection: selection.clone(),
             entries: Vec::new(),
             runtimes: Vec::new(),
@@ -1380,7 +1378,7 @@ mod tests {
         let mut recipe = RecipeSession::new(next.clone());
         recipe.replaces = Some(old);
         recipe.review_auto_open = true;
-        recipe.prepared(selection.clone(), Ok(Box::new(plan)));
+        recipe.prepared(Box::new(plan));
         state.hub.recipe = Some(recipe);
         state.hub.download = Some(("Previous archive is publishing".into(), 100, true));
 
@@ -1427,13 +1425,10 @@ mod tests {
     fn hub_defers_exact_staging_only_after_owner_acknowledgement() {
         let (mut state, mut commands) = State::fixture_with_command_channel();
         let key = Key { package_id: "silero-tts".into(), archive_sha256: "b".repeat(64) };
-        let discovery = Some(WorkerPackage {
-            package_id: "rvc-v2".into(), package_version: "1.0.2".into(), source_revision: "a".repeat(40),
-            archive: neuromita::ai_runtime::native_registry::NativeFileRef { path: "rvc-v2_v1.0.2_win_x86_64.zip".into(), size_bytes: 1, sha256: "c".repeat(64) },
-        });
+        let review_id = uuid::Uuid::new_v4();
         let mut recipe = RecipeSession::new(key.clone());
         recipe.transition(RecipeStage::Review);
-        recipe.discovery = discovery.clone();
+        recipe.review_id = Some(review_id);
         state.hub.recipe = Some(recipe);
         state.hub.confirmation = Some(Confirm::Package(key.clone()));
         state.hub_cancel_confirmation();
@@ -1443,8 +1438,8 @@ mod tests {
         assert!(state.hub_defer_recipe());
         assert!(state.hub.recipe.is_some());
         assert_eq!(state.hub.pending, Some(Pending::RecipeDiscard));
-        assert!(matches!(commands.try_recv().unwrap(), Command::BrowseWorkers(WorkerBrowserCommand::DiscardRecipe { id, digest, discovery: sent })
-            if id == key.package_id && digest == key.archive_sha256 && sent == discovery));
+        assert!(matches!(commands.try_recv().unwrap(), Command::BrowseWorkers(WorkerBrowserCommand::DiscardRecipe { review_id: Some(sent) })
+            if sent == review_id));
         state.hub.result(Err("fixture busy".into()));
         assert_eq!(state.hub.recipe.as_ref().unwrap().stage, RecipeStage::Review);
         assert!(state.hub_defer_recipe());
