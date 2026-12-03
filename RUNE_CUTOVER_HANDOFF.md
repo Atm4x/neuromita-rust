@@ -370,3 +370,13 @@ Final verification of the code tree: Rust 1.100.0 `cargo test --locked --offline
 ## NEXT_AGENT — native Windows acceptance
 
 - Verify actual F5 synthesis and GigaAM capture on Windows, followed by a live worker replacement during speech, review dismissal cleanup, RVC and semantic reactivation. Keep the stable worker/model selections and single canonical storage.
+
+## Latest checkpoint — Fish Speech TensorRT memory and Core diagnostics
+
+- [Vendor-for-burn PR #11](https://github.com/Atm4x/Vendor-for-burn/pull/11) raises Fish Speech's tracked GPU allocation ceiling from 5 GiB to 7 GiB while retaining 256 MiB of headroom below the free memory at load. TensorRT context reservation failures include requested, allocated and allowed MiB. [Windows CI](https://github.com/Atm4x/Vendor-for-burn/actions/runs/47014576363) published 1.0.5. Verified the public ZIP against the index.
+- On the RTX 4060, the released 1.0.5 worker completed cold warmup and synthesized the reported Sandbox line with the real Crazy long VoiceSet reference at a 256-token limit. The validated WAV had 176128 samples at 44.1 kHz. At 1024 tokens, it passed context preparation and returned `CUDA device memory budget exhausted` from the resident autoregressive session. Prior acceptance from the referenced GPU-selection chat used a short `Привет.` probe with 12 tokens and an existing engine-cache path. The current launcher keeps TensorRT engines in the temporary worker session directory. A persistently warm 1024-token comparison was not run.
+- Core keeps the correlated worker reply reason and command, bounds the text passed to clients, and reports the command and deadline on timeouts. Rebuilt the Windows GUI executable. Passed 901 library tests, nine native IPC process tests and the all-target compile check. Existing duplicate localization loading and workspace formatting still block strict Clippy and fmt. The published worker was exercised directly and was not installed into the profile.
+
+## NEXT_AGENT — Fish Speech long-profile acceptance
+
+- Compare cold and reused TensorRT engine caches for the same real reference and decode budget. Profile live context, model and autoregressive buffer reservations separately before changing allocation limits further. Retain the application's detailed worker errors.

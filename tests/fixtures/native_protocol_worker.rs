@@ -14,6 +14,7 @@ fn main() {
     assert!(args.contains(&"--runtime-dir".to_owned()));
     let wrong_id = model.join("wrong-id").exists();
     let hang = model.join("hang-infer").exists();
+    let reject = model.join("reject-infer").exists();
     let crash = model.join("crash-infer").exists();
     let oversized = model.join("oversized-frame").exists();
     let mut loaded = false;
@@ -29,6 +30,10 @@ fn main() {
             continue;
         }
         if crash && command == "infer" { std::process::exit(71); }
+        if reject && command == "infer" {
+            println!(r#"{{"version":1,"id":"{id}","ok":false,"result":null,"error":"TensorRT context memory budget exhausted"}}"#);
+            continue;
+        }
         if command == "shutdown" && model.join("hang-shutdown").exists() {
             std::thread::sleep(Duration::from_secs(30));
         }

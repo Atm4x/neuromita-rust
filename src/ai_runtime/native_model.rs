@@ -23,6 +23,7 @@ use uuid::Uuid;
 const PROTOCOL_VERSION: u32 = 1;
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
 const MAX_SPEECH_FRAME_BYTES: usize = 24 * 1024 * 1024;
+const MAX_WORKER_ERROR_CHARS: usize = 2048;
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,9 +71,9 @@ pub enum NativeFailure {
 impl NativeFailure {
     fn from_error(error: &NativeModelError) -> Self {
         match error {
-            NativeModelError::Timeout => Self::Timeout,
+            NativeModelError::Timeout { .. } => Self::Timeout,
             NativeModelError::Protocol => Self::Protocol,
-            NativeModelError::Remote => Self::Worker,
+            NativeModelError::Remote { .. } => Self::Worker,
             _ => Self::Process,
         }
     }
@@ -108,14 +109,20 @@ pub enum NativeModelError {
     Io(#[from] std::io::Error),
     #[error("native model executable does not match its pinned SHA-256")]
     Integrity,
-    #[error("native model did not respond before the deadline")]
-    Timeout,
+    #[error("native worker timed out during {operation} after {deadline:?}")]
+    Timeout {
+        operation: &'static str,
+        deadline: Duration,
+    },
     #[error("native model process exited unexpectedly")]
     Exited,
     #[error("native model IPC protocol mismatch")]
     Protocol,
-    #[error("native model operation rejected by worker")]
-    Remote,
+    #[error("native worker rejected {operation}: {detail}")]
+    Remote {
+        operation: &'static str,
+        detail: String,
+    },
     #[error("native model operation is invalid in the current lifecycle phase")]
     Phase,
 }
@@ -227,7 +234,7 @@ async fn read_frame(
 async fn exchange(
     stdin: &mut BufWriter<ChildStdin>,
     stdout: &mut BufReader<ChildStdout>,
-    command: &str,
+    command: &'static str,
     payload: Value,
     max_bytes: usize,
 ) -> Result<Value, NativeModelError> {
@@ -252,7 +259,12 @@ async fn exchange(
         return Err(NativeModelError::Protocol);
     }
     if !response.ok || response.error.is_some() {
-        return Err(NativeModelError::Remote);
+        let detail = response.error.as_deref().map(str::trim).filter(|error| !error.is_empty())
+            .unwrap_or("worker returned no error details")
+            .chars().take(MAX_WORKER_ERROR_CHARS)
+            .map(|character| if character.is_control() { ' ' } else { character })
+            .collect();
+        return Err(NativeModelError::Remote { operation: command, detail });
     }
     Ok(response.result)
 }
@@ -520,9 +532,10 @@ impl NativeModelProcess {
     pub(super) async fn terminate(mut self) -> Result<(), NativeModelError> {
         if self.child.try_wait()?.is_none() {
             self.child.start_kill()?;
-            timeout(Duration::from_secs(2), self.child.wait())
+            let deadline = Duration::from_secs(2);
+            timeout(deadline, self.child.wait())
                 .await
-                .map_err(|_| NativeModelError::Timeout)??;
+                .map_err(|_| NativeModelError::Timeout { operation: "terminate", deadline })??;
         }
         Ok(())
     }
@@ -538,7 +551,7 @@ impl NativeModelProcess {
         let _ = timeout(Duration::from_secs(2), self.child.wait()).await;
     }
 
-    async fn request(&mut self, command: &str, payload: Value) -> Result<Value, NativeModelError> {
+    async fn request(&mut self, command: &'static str, payload: Value) -> Result<Value, NativeModelError> {
         if self.phase == NativePhase::Failed || self.phase == NativePhase::Stopped {
             return Err(NativeModelError::Phase);
         }
@@ -588,7 +601,7 @@ impl NativeModelProcess {
             }
             Err(_) => {
                 self.invalidate(NativeFailure::Timeout).await;
-                Err(NativeModelError::Timeout)
+                Err(NativeModelError::Timeout { operation: command, deadline })
             }
         }
     }
@@ -770,7 +783,7 @@ impl NativeModelProcess {
             }
         })
         .await
-        .unwrap_or(Err(NativeModelError::Timeout));
+        .unwrap_or(Err(NativeModelError::Timeout { operation: "shutdown", deadline: grace }));
         match result {
             Ok(()) => {
                 self.phase = NativePhase::Stopped;

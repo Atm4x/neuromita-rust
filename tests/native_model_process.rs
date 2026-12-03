@@ -154,7 +154,8 @@ async fn timed_out_infer_invalidates_session_and_never_returns_ready() {
     process.refresh().await.unwrap();
     assert!(matches!(
         process.infer(json!({})).await,
-        Err(NativeModelError::Timeout)
+        Err(NativeModelError::Timeout { operation: "infer", deadline })
+            if deadline == Duration::from_millis(80)
     ));
     assert_eq!(process.snapshot().phase, NativePhase::Failed);
     assert_eq!(
@@ -181,6 +182,24 @@ fn symlinked_model_directory_is_rejected_before_launch() {
         launch.validate(),
         Err(NativeModelError::Invalid(_))
     ));
+}
+
+#[tokio::test]
+async fn worker_rejection_preserves_the_operation_and_worker_error() {
+    let fixture = Fixture::new();
+    fs::write(fixture.launch.model_directory.join("reject-infer"), "").unwrap();
+    let mut process = NativeModelProcess::start(fixture.launch.clone()).await.unwrap();
+    process.load().await.unwrap();
+    process.warmup().await.unwrap();
+    process.refresh().await.unwrap();
+
+    let error = process.infer(json!({})).await.unwrap_err();
+
+    assert_eq!(
+        error.to_string(),
+        "native worker rejected infer: TensorRT context memory budget exhausted"
+    );
+    assert_eq!(process.snapshot().last_failure, Some(NativeFailure::Worker));
 }
 
 #[tokio::test]
