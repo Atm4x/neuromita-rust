@@ -400,3 +400,7 @@ Final verification of the code tree: Rust 1.100.0 `cargo test --locked --offline
 ## NEXT_AGENT — Rune rendering acceptance
 
 - Measure Windows frame pacing and scrolling under GPU load with the updated executable. Evaluate the new chat, virtualization and window APIs at their current call sites before migrating. Keep the existing UI Kit and ASR owner until the corresponding integration is tested.
+
+## Release checkpoint — NeuroMita 1.0.0
+
+- The `v1.0.0` release tag uses the Rune update branch. Cargo is the version authority. The Windows tag workflow uses the default Rune and MCP features, runs the updater tests, builds the optimized EXE, packages the portable ZIP with the shipped prompts and licenses, and checks both GitHub assets against their local SHA-256 digests.
