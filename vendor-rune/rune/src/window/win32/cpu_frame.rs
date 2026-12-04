@@ -14,7 +14,7 @@ use winit::event_loop::ActiveEventLoop;
 use winit::window::Window;
 
 use super::covered_draw::{CoveredDraw, CoveredDrawEvent};
-use super::handover::{GpuJob, NeedsGpuFrameAction, SurfaceMode, needs_gpu_frame_action, warm_instances};
+use super::handover::{CpuLastFrame, GpuJob, NeedsGpuFrameAction, SurfaceMode, needs_gpu_frame_action, warm_instances};
 use crate::frame::clock::FrameClock;
 use crate::window::DriverBridge;
 use crate::frame::host_step::{self, Acquire, FrameHost, Gate, RenderPrep, StepInfo};
@@ -42,9 +42,9 @@ pub(in crate::window) struct Cpu {
     pub(super) shown: Shown,
     /// Until the first frame is painted: the window shows with it, then, activating when `true`.
     show: Option<bool>,
-    /// Whether the most recently painted CPU frame used degraded fallback mode (so `count_drift`
-    /// is skipped when the GPU takes over).
-    pub(super) degraded: bool,
+    /// Outcome of the most recent CPU `prepare_render` attempt (so `count_drift` only compares
+    /// exact same-scene CPU and GPU frames when the GPU takes over).
+    pub(super) last_frame: CpuLastFrame,
 }
 
 /// What a CPU window has of its buffer. GDI draws nothing into a hidden window, so the first
@@ -185,10 +185,11 @@ impl Host {
         self.life.show();
         self.idle = true;
         self.app.set_live_visible(true);
-        *self.native_handle.native.window.lock().unwrap() = Arc::downgrade(&window);
+        *crate::sync::lock_unpoisoned(&self.native_handle.native.window) = Arc::downgrade(&window);
         self.native_handle.native.number.store(native_window_number(&window).unwrap_or(0), Ordering::Release);
+        self.native_handle.native.concealed.store(false, Ordering::Release);
         let native = {
-            let mode = SurfaceMode::Cpu { cpu: Cpu { buffer, painter, shown: Shown::Nothing, show: Some(focus), degraded: false }, job: GpuJob::Waiting { tries: 0, retry_at: None } };
+            let mode = SurfaceMode::Cpu { cpu: Cpu { buffer, painter, shown: Shown::Nothing, show: Some(focus), last_frame: CpuLastFrame::None }, job: GpuJob::Waiting { tries: 0, retry_at: None } };
             let aspect_ratio = self.aspect_ratio.and_then(|r| crate::platform::win32::AspectRatio::install(&window, r));
             Native { cloak, frame, aspect_ratio, mode, a11y_start, ..Default::default() }
         };
@@ -214,6 +215,7 @@ impl Host {
             covered_draw: CoveredDraw::Current,
             redraw: std::cell::Cell::new(Redraw::Idle),
         });
+        self.sync_keep_awake();
         self.apply_placement(event_loop);
         if !self.announce_created(false) { return Ok(()); }
         if let Some(w) = self.win.as_mut() {
@@ -401,7 +403,13 @@ impl FrameHost for CpuWindowFrame<'_> {
         let Cpu { buffer, painter, .. } = &mut *cpu;
         let Some(dib) = ready(buffer, painter, (width, height)) else {
             if exceeds_dib_limit((width, height)) {
+                cpu.last_frame = CpuLastFrame::Held;
                 if handing_over {
+                    if let SurfaceMode::HandingOver { paused, since, .. } = &mut l.native.mode
+                        && *paused
+                    {
+                        (*paused, *since) = (false, crate::time::now());
+                    }
                     return RenderPrep::Ready(None);
                 }
                 if !gpu_failed {
@@ -432,25 +440,48 @@ impl FrameHost for CpuWindowFrame<'_> {
         };
         match paint_result {
             Ok(painted) => {
-                cpu.degraded = false;
+                let captures = rt.take_frame_captures();
+                if !captures.is_empty() {
+                    crate::frame::capture::capture_cpu_buffer(
+                        dib.bytes(),
+                        (width, height),
+                        stride,
+                        rt.env.scale,
+                        captures,
+                        &mut |id, res| self.host.frame_capture.send(id, res),
+                    );
+                }
+                cpu.last_frame = CpuLastFrame::Exact;
                 crate::marks::mark_once(&FIRST_PAINT, "frame.first.painted");
                 RenderPrep::Ready(Some(painted.rects))
             }
             Err(why) => {
                 let first_frame_ready = l.first_frame.ready();
-                let action = needs_gpu_frame_action(first_frame_ready, why);
+                let action = needs_gpu_frame_action(first_frame_ready, handing_over, why);
                 // Mid-session degradable NeedsGpu frames paint live without their GPU-only
                 // modifier while the GPU builds off the UI thread, avoiding a full-window freeze.
-                // Frame 1 stays cloaked; SlugText/OutlineGlyph/UnknownKind/Target hold the last frame.
+                // Frame 1 stays cloaked; non-degradable features and any NeedsGpu frame during
+                // SurfaceMode::HandingOver keep the previous CPU frame until the GPU commits.
                 let degraded_rects = if action == NeedsGpuFrameAction::PaintDegraded {
                     let degraded_scene = scene.degraded(true);
-                    let Cpu { buffer, painter, degraded, .. } = &mut *cpu;
+                    let Cpu { buffer, painter, last_frame, .. } = &mut *cpu;
                     match buffer {
                         Buffer::Ready(dib) => {
                             let stride = dib.stride();
                             match painter.paint(&degraded_scene, &mut Target::with_stride(dib.bytes(), width, height, stride)) {
                                 Ok(painted) => {
-                                    *degraded = true;
+                                    *last_frame = CpuLastFrame::Degraded;
+                                    let captures = rt.take_frame_captures();
+                                    if !captures.is_empty() {
+                                        crate::frame::capture::capture_cpu_buffer(
+                                            dib.bytes(),
+                                            (width, height),
+                                            stride,
+                                            rt.env.scale,
+                                            captures,
+                                            &mut |id, res| self.host.frame_capture.send(id, res),
+                                        );
+                                    }
                                     crate::marks::mark("cpu_first.degraded_paint");
                                     Some(painted.rects)
                                 }
@@ -462,6 +493,9 @@ impl FrameHost for CpuWindowFrame<'_> {
                 } else {
                     None
                 };
+                if degraded_rects.is_none() {
+                    cpu.last_frame = CpuLastFrame::Held;
+                }
                 if !handing_over {
                     crate::marks::mark("cpu_first.needs_gpu");
                     self.host.start_gpu_for_needs_gpu();
@@ -473,6 +507,14 @@ impl FrameHost for CpuWindowFrame<'_> {
                     self.host.idle = false;
                     if let Some(l) = self.host.win.as_mut() { l.backoff_step(BackoffEvent::At(crate::time::now() + TIMER_FRAME)); }
                     return RenderPrep::Abort;
+                }
+                // The CPU held its previous frame for this handover turn, so do not leave
+                // handover paused waiting for CPU input draws: let gpu_draws_same_frame run now.
+                if let Some(l) = self.host.win.as_mut()
+                    && let SurfaceMode::HandingOver { paused, since, .. } = &mut l.native.mode
+                    && *paused
+                {
+                    (*paused, *since) = (false, crate::time::now());
                 }
                 RenderPrep::Ready(None)
             }
@@ -508,7 +550,7 @@ impl FrameHost for CpuWindowFrame<'_> {
                 crate::marks::mark("window.visible");
             }
             copy_first(cpu, &l.window, (width, height));
-            l.native.cloak.lift(&l.window);
+            l.native.cloak.lift(&l.window, self.host.native_handle.is_concealed());
             crate::marks::mark("window.shown");
         } else if l.window.is_visible() == Some(true) {
             // A frame after the show that came before the first copy.
@@ -516,7 +558,7 @@ impl FrameHost for CpuWindowFrame<'_> {
             if l.native.cloak.held() {
                 let inner = l.window.inner_size();
                 if crate::platform::win32::Cloak::size_matches((width, height), (inner.width, inner.height), crate::window::surface::max_surface_dim(None)) {
-                    l.native.cloak.lift(&l.window);
+                    l.native.cloak.lift(&l.window, self.host.native_handle.is_concealed());
                 }
             }
         }
@@ -529,6 +571,22 @@ impl FrameHost for CpuWindowFrame<'_> {
         if prepared.is_some() && let Some(l) = self.host.win.as_mut() {
             crate::marks::mark_once(&FIRST_CPU, "frame.first.cpu");
             if !l.first_frame.ready() { l.first_frame.gpu_done(); }
+            if self.host.app.rt().has_pending_subtree_captures() {
+                let rt = self.host.app.rt_mut();
+                let requests = rt.take_subtree_captures();
+                if let SurfaceMode::Cpu { cpu, .. } | SurfaceMode::HandingOver { cpu, .. } = &mut l.native.mode {
+                    for (id, key) in requests {
+                        let res = cpu.painter.capture_subtree_core(rt, &key);
+                        rt.resolve_subtree_capture(id, res);
+                    }
+                } else {
+                    for (id, key) in requests {
+                        let res = rt.capture_subtree_pixels_core(&key);
+                        rt.resolve_subtree_capture(id, res);
+                    }
+                }
+                l.request_redraw();
+            }
         }
         self.host.gpu_draws_same_frame();
         // The input the hand-over paused for is drawn: the next frame at rest hands over.

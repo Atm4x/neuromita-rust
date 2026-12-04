@@ -29,11 +29,7 @@ impl<'a> TextFlow<'a> {
                 let Some(last) = p.paragraphs.last() else { return 0.0 };
                 let Some(line) = last.layout.lines().next_back() else { return 0.0 };
                 let multi = p.paragraphs.len() > 1 || last.layout.len() > 1;
-                let cap = if multi { 0.82 } else { 0.52 };
-                let m = line.metrics();
-                let fill = ((m.advance - m.hanging_advance) / width.max(1.0)).clamp(0.0, 1.0);
-                let lag = m.line_height / scale * cap * (1.0 - fill);
-                (lag * 64.0).round() / 64.0
+                crate::layout::line_metrics::line_height_lag(line.metrics(), width, scale, multi)
             }
         }
     }
@@ -83,7 +79,13 @@ impl<'a> TextFlow<'a> {
         match self {
             TextFlow::Single(l) => Piece::whole(l),
             TextFlow::Paragraphs(p) => {
-                let k = p.paragraphs.partition_point(|q| q.y + q.height <= y).min(p.paragraphs.len() - 1);
+                let mut k = p.paragraphs.partition_point(|q| q.y + q.height <= y).min(p.paragraphs.len() - 1);
+                if k > 0 && y < p.paragraphs[k].y {
+                    let prev_bot = p.paragraphs[k - 1].y + p.paragraphs[k - 1].height;
+                    if y - prev_bot < p.paragraphs[k].y - y {
+                        k -= 1;
+                    }
+                }
                 Piece::of_paragraph(k, &p.paragraphs[k], p.disjoint_spans)
             }
         }

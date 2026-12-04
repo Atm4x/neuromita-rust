@@ -20,6 +20,9 @@ struct PreparedOverlayFrame {
     encoder: wgpu::CommandEncoder,
     target_format: wgpu::TextureFormat,
     size: (u32, u32),
+    #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+    present_input: Option<crate::window::damage::PresentInput>,
+    capture: Option<crate::frame::capture::GpuCaptureBatch>,
 }
 
 struct OverlayFrame<'a> {
@@ -38,6 +41,8 @@ struct OverlayFrame<'a> {
     /// This frame draws presuming the panel on screen (`OverlayCore::prime`).
     #[cfg(target_os = "macos")]
     presume: bool,
+    only_loops: bool,
+    looped: Option<Vec<u32>>,
     now: Option<Instant>,
     more: bool,
 }
@@ -62,6 +67,7 @@ impl OverlayCore {
         {
             let closed = match self.surface.live_mut().map(|l| &mut l.backing) {
                 Some(Backing::Layer(layer)) => layer.drain().map(|kind| (kind, layer.close_reason().map(str::to_owned))),
+                #[cfg(x11)]
                 Some(Backing::Xwayland(surface)) => {
                     surface.drain();
                     None
@@ -78,12 +84,12 @@ impl OverlayCore {
                     }
                 }
             }
+            self.poll_wayland_backdrop(app.rt_mut());
         }
         crate::haptics::flush_live(app.rt_mut(), false);
     }
 
     /// One input event a layer or XWayland surface read on its own connection.
-
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     pub(in crate::overlay) fn surface_input(&mut self, app: &mut dyn OverlayApp, input: crate::platform::layer_shell::Input) {
         use crate::platform::layer_shell::Input;
@@ -97,6 +103,10 @@ impl OverlayCore {
             }
             Input::Leave => {
                 self.native_pointer_leave(app);
+                return;
+            }
+            Input::Cancel => {
+                self.dispatch_pointer(app, pointer_inject::InputSource::Native, crate::PointerInput::Cancel);
                 return;
             }
             Input::Button(down) => {
@@ -116,6 +126,22 @@ impl OverlayCore {
             }
             Input::Wheel(wheel) => {
                 if !self.native_surface_wheel(app, wheel) { return; }
+            }
+            Input::Pinch { delta, phase } => {
+                if self.pointer_owner.is_injected() { return; }
+                if crate::input::host_events::magnify(app.rt_mut(), delta, phase) {
+                    self.dirty = true;
+                    self.release_frame_hold();
+                }
+                return;
+            }
+            Input::Rotate { degrees, phase } => {
+                if self.pointer_owner.is_injected() { return; }
+                if crate::input::host_events::rotate(app.rt_mut(), degrees, phase) {
+                    self.dirty = true;
+                    self.release_frame_hold();
+                }
+                return;
             }
             Input::Focus(focused) => {
                 app.window_focus(focused);
@@ -159,12 +185,17 @@ impl OverlayCore {
                 }
                 return;
             }
-            Input::Physical(event, fallback) => {
+            Input::KeyModifierState(state) => {
+                app.rt_mut().set_key_modifier_state(state);
+                return;
+            }
+            Input::Physical(event, fallback, logical_modifier) => {
                 let keep = matches!(event, crate::PhysicalInput::Key { pressed: true, .. }) || app.rt().wants_key_up();
                 let media_keys = app.rt().media_keys();
-                if app.physical_with_fallback(
+                if app.physical_with_modifier(
                     event,
                     fallback.filter(|ev| keep && (media_keys || !matches!(ev.key, crate::Key::Media(_)))),
+                    logical_modifier,
                 ) {
                     self.dirty = true;
                     if !self.dispatch_immediate_keyboard(app) { self.release_frame_hold(); }
@@ -181,6 +212,17 @@ impl OverlayCore {
                 return;
             }
             Input::Ime(_) => return,
+            Input::OutsidePress(button) => {
+                self.deliver_outside_press(app, button);
+                return;
+            }
+            Input::FileDrop(step) => {
+                if self.files.dispatch_steps(app.rt_mut(), vec![step], |_| None, |_| None) {
+                    self.dirty = true;
+                    self.release_frame_hold();
+                }
+                return;
+            }
         }
         self.dirty = true;
         self.release_frame_hold();
@@ -213,7 +255,7 @@ impl OverlayCore {
                 let focused = layer.has_keyboard_focus();
                 sync_layer_ime(app.rt_mut(), &mut self.ime, focused, |step| layer.sync_ime(step))
             }
-            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            #[cfg(x11)]
             Backing::Xwayland(_) => false,
         }
     }
@@ -235,6 +277,8 @@ impl OverlayCore {
             materials_checked: false,
             #[cfg(target_os = "macos")]
             presume: false,
+            only_loops: false,
+            looped: None,
             now: None,
             more: false,
         };
@@ -280,6 +324,28 @@ impl OverlayCore {
         ime_queued
     }
 
+    /// Host conditions governing whether this overlay frame may take `RuntimeCore::loop_step`
+    /// and `Renderer::arm_loop` instead of an ordinary full frame.
+    pub(in crate::overlay) fn loop_gate(
+        &self,
+        app: &dyn OverlayApp,
+        prewarm: bool,
+        first_surface_frame: bool,
+        native_blocking: bool,
+    ) -> frame::LoopGate {
+        frame::LoopGate {
+            dirty: self.dirty,
+            input_waiting: app.rt().has_input_waiting(),
+            hidden: !self.presence.shown() || self.presence.occluded(),
+            prewarm,
+            first_surface_frame,
+            awaiting_frame: self.awaiting_layer_frame() || self.wayland_resize.is_pending(),
+            has_compositor: app.has_compositor(),
+            app_wake_pending: self.app_woken.as_ref().is_some_and(crate::window::WakeGate::is_pending),
+            native_blocking,
+        }
+    }
+
     /// Records whether the shown panel is on screen. Occluded, it stops its display link,
     /// ambient loops and live values; uncovered, it redraws once and resumes them. A
     /// fading-out panel never becomes occluded (`Presence::set_occluded`).
@@ -291,7 +357,11 @@ impl OverlayCore {
         self.quiet.step(frame::QuietEvent::Forget);
         if occluded {
             self.reset_frame_hold();
-            if let Some(live) = self.surface.live_mut() && let Some(pacing) = &mut live.pacing { pacing.stop(); }
+            if let Some(live) = self.surface.live_mut() {
+                live.presented_once = false;
+                live.reset_damage();
+                if let Some(pacing) = &mut live.pacing { pacing.stop(); }
+            }
             app.set_live_visible(false);
             self.rest_step(app, crate::window::RestEvent::Unseen, crate::time::now());
         } else if self.presence.drawing() {

@@ -33,7 +33,7 @@ pub(in crate::window) mod win;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use backoff::{Backoff, BackoffEffect, BackoffEvent};
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use configure::{ConfigureError, configure, configure_checked};
+pub(crate) use configure::{ConfigureError, configure, configure_checked, generation as surface_generation};
 #[cfg(test)]
 pub(crate) use configure::{ConfigureErrorKind, classify_scope_error};
 #[cfg(target_arch = "wasm32")]
@@ -43,7 +43,7 @@ pub(crate) use hidden_drawable::{HiddenDrawable, HiddenDrawableEffect, HiddenDra
 #[cfg(target_os = "macos")]
 pub(crate) use launch_drawables::LaunchDrawables;
 #[cfg(not(target_arch = "wasm32"))]
-pub(in crate::window) use loop_frame::LoopFrame;
+pub(in crate::window) use loop_frame::{LoopFrame, LoopGate};
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::window) use native::Native;
 #[cfg(not(target_arch = "wasm32"))]

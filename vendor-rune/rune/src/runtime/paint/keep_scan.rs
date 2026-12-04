@@ -87,7 +87,7 @@ pub(super) fn cached_inh_keys(
     } else {
         raw_base
     };
-    let full = shift::inh_key_from_base(inh_base, [p.dx, p.dy, p.rigid[0], p.rigid[1]]);
+    let full = shift::inh_key_from_base(inh_base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], pcold.group_rect);
     #[cfg(test)]
     debug_assert_eq!((full, inh_base), inh_keys_for(nodes, has_sticky, sticky_frame, i, p, pcold, is_default));
     (full, inh_base)
@@ -153,13 +153,22 @@ pub(super) fn fill_fits(rt: &mut RuntimeCore) {
 }
 
 #[inline]
-pub(super) fn own_and_dynamic(rt: &RuntimeCore, ctx: &ScanCtx, i: usize) -> (u64, bool) {
+fn own_key_with(rt: &RuntimeCore, has_dissolve: bool, has_modal: bool, i: usize) -> u64 {
     let mut h = rune_motion::Fx::default();
     bits(&mut h, &[rt.paint.row_dy[i], rt.paint.row_h[i], rt.paint.row_mask[i]]);
-    let dissolve = ctx.has_dissolve && rt.paint.dissolve_scratch.get(i).copied().unwrap_or(false);
-    let modal = !ctx.has_modal || rt.modal_member(i);
-    h.write_u8((dissolve as u8) | ((modal as u8) << 1));
-    let own = h.finish();
+    let dissolve = has_dissolve && rt.paint.dissolve_scratch.get(i).copied().unwrap_or(false);
+    let additive_parent = has_dissolve
+        && rt.tree.nodes[i]
+            .parent
+            .is_some_and(|p| rt.paint.dissolve_scratch.get(p).copied().unwrap_or(false));
+    let modal = !has_modal || rt.modal_member(i);
+    h.write_u8((dissolve as u8) | ((modal as u8) << 1) | ((additive_parent as u8) << 2));
+    h.finish()
+}
+
+#[inline]
+pub(super) fn own_and_dynamic(rt: &RuntimeCore, ctx: &ScanCtx, i: usize) -> (u64, bool) {
+    let own = own_key_with(rt, ctx.has_dissolve, ctx.has_modal, i);
     let k = &rt.paint.keep;
     let fit = k.fits[i] && dynamic_ok_with(rt, ctx, i, &k.ranged);
     (own, fit)
@@ -204,11 +213,18 @@ pub(super) fn own_and_keep(rt: &RuntimeCore, i: usize) -> (u64, bool) {
 /// A layer opened by node `owner` at instance `start` folded into its one primitive and took its
 /// marker out: what its subtree recorded after the marker moves down one. Only nodes recorded
 /// after `owner` this paint can have, all below `hi`.
+///
+/// Any descendant whose recorded range contains that folded primitive now points at an instance
+/// mutated by `owner`'s clip, fade or opacity, so it cannot be copied independently of `owner`
+/// on a later paint (including scroll-shifted reuse when `owner` itself cannot shift).
 pub(super) fn unmark_after(k: &mut PaintKeep, owner: usize, start: usize) {
     let hi = k.hi.max(owner + 1);
     for rec in &mut k.recs[owner + 1..hi] {
         for v in rec.inst.iter_mut() {
             if *v as usize > start { *v -= 1; }
+        }
+        if rec.inst[0] as usize <= start && start < rec.inst[1] as usize {
+            rec.keep = false;
         }
     }
     #[cfg(test)]
@@ -217,14 +233,9 @@ pub(super) fn unmark_after(k: &mut PaintKeep, owner: usize, start: usize) {
     assert!(k.recs[hi..].iter().all(|r| r.inst.iter().all(|&v| v as usize <= start)), "paint keep: a record past {hi} follows layer {owner}'s marker");
 }
 
-/// The per-node rows and modal membership paint reads besides the node.
+/// The per-node rows, dissolve flags and modal membership paint reads besides the node.
 pub(super) fn own_key(rt: &RuntimeCore, i: usize) -> u64 {
-    let mut h = rune_motion::Fx::default();
-    bits(&mut h, &[rt.paint.row_dy[i], rt.paint.row_h[i], rt.paint.row_mask[i]]);
-    let dissolve = rt.tree.has_dissolve && rt.paint.dissolve_scratch.get(i).copied().unwrap_or(false);
-    let modal = rt.active_modal().is_none() || rt.modal_member(i);
-    h.write_u8((dissolve as u8) | ((modal as u8) << 1));
-    h.finish()
+    own_key_with(rt, rt.tree.has_dissolve, rt.active_modal().is_some(), i)
 }
 
 /// What a node's own fields say: paint reads nothing for it that changes without a new epoch
@@ -242,6 +253,7 @@ pub(super) fn static_ok(n: &Node) -> bool {
     let vis_cold_ok = n.vis.cold.get().is_none_or(|vc| {
         vc.backdrop_blur <= 0.0
             && vc.effect.is_none()
+            && vc.shader.is_none()
             && vc.pixels.is_none()
             && vc.web_image.is_none()
     });

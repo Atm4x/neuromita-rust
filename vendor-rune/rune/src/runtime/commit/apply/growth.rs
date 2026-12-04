@@ -51,6 +51,10 @@ impl RuntimeCore {
         exit_parents: &mut HashSet<NodeId>,
     ) {
         let cid = nodes[c].id;
+        if self.commit.virtuals.get(&nodes[c].path).is_some_and(|v| !v.uses_growth_rows()) {
+            self.motion.stacks.remove(&cid);
+            return;
+        }
         let instant = instant || nodes[c].instant_changes;
         let cut = cut || nodes[c].instant_changes;
         // A reader away from the tail is anchored using measured row heights. Land those
@@ -79,8 +83,18 @@ impl RuntimeCore {
             .and_then(|v| self.tree.path_ids.get(&v.scroll_path))
             .and_then(|id| self.scroll.scrolls.get(id)).is_some_and(|s| !s.pinned());
         let reading = reader && !revealed_now;
+        let list = self.commit.virtuals.get(&nodes[c].path);
+        let is_virtual = list.is_some();
+        let mut pinned_id = None;
         scratch.rows.clear();
-        scratch.rows.extend((c + 1..nodes.len()).filter(|&j| nodes[j].parent == Some(c)));
+        for (j, node) in nodes.iter().enumerate().skip(c + 1) {
+            if node.parent != Some(c) { continue; }
+            if is_virtual && !node.in_flow {
+                pinned_id = Some(node.id);
+                continue;
+            }
+            scratch.rows.push(j);
+        }
         let rows = &scratch.rows;
         let existed = self.motion.stacks.contains_key(&cid) && !tx.commit.lands();
         let mut stack = self.motion.stacks.remove(&cid).unwrap_or_default();
@@ -120,8 +134,6 @@ impl RuntimeCore {
         // and the space would only push the rows the change brings in down, out of view. A
         // live tail (`live_rows`) closes the rows it loses even when no input caused the
         // commit, as it grows the ones it gains: a Retry row clearing glides shut.
-        let list = self.commit.virtuals.get(&nodes[c].path);
-        let is_virtual = list.is_some();
         let replaced = list.is_some_and(crate::el::virtual_list::VirtualList::replaced_view);
         let (mut opened, mut shut) = (Vec::new(), Vec::new());
         let ink = live_rows.is_some() && tx.growth_asked().iter().any(|(k, i)| *i && nodes[c].named(k));
@@ -141,7 +153,7 @@ impl RuntimeCore {
                     order.push(old);
                 }
                 ni += 1;
-            } else if let Some(g) = self.motion.grows.get(&old).filter(|g| g.h > 0.01) && existed && (!cut || live_rows.is_some()) && !replaced && !(is_virtual && unseen_ids.contains(&old)) {
+            } else if let Some(g) = self.motion.grows.get(&old).filter(|g| g.h > 0.01) && existed && (!cut || live_rows.is_some()) && !replaced && pinned_id != Some(old) && !(is_virtual && unseen_ids.contains(&old)) {
                 // A row fades in place before its space closes, except a fold, which shuts
                 // at once on its own spring under its feather, as it would fold shut in place.
                 // An inked live tail keeps the faded row's visual on its parent so the hold has
@@ -184,14 +196,26 @@ impl RuntimeCore {
             let live = !row_reading && live_rows.as_ref().is_some_and(|range| {
                 nodes[j].key.as_deref().and_then(|key| list?.index_of(key)).is_some_and(|index| range.contains(&index))
             });
-            if streaming && existed && !tx.commit.lands() && !first && !self.reduced_motion && !row_reading {
+            let line_lag = nodes[c].growth.as_deref().is_none_or(|g| g.edge.line_lag);
+            if streaming && line_lag && existed && !tx.commit.lands() && !first && !self.reduced_motion && !row_reading {
                 // Measure the final wrapped text before mutating the growth track. Targets
                 // retain full layout height; only the presented stack extent lags the fill.
                 let mut end = j + 1;
                 while end < nodes.len() && nodes[end].parent.is_some_and(|p| p >= j) { end += 1; }
-                if let Some(n) = nodes[j..end].iter().rev().find(|n| n.text.as_ref().is_some_and(|t| t.wrap && t.reveal >= 0.0))
-                    && let Some(laid) = &n.text_layout
+                // The lag holds back the trailing line of the text that *ends* the row. An
+                // earlier paragraph's lag must not shorten a row that ends in an image, rule,
+                // diagram, table or code card: only the row's last visible layout element can
+                // lend its unfilled last line.
+                let last_visible = (j..end).rev().find(|&k| {
+                    let n = &nodes[k];
+                    n.in_flow && !n.is_moved_stub() && n.target[3] - n.target[1] > 0.25
+                });
+                if let Some(k) = last_visible
+                    && (nodes[j].target[3] - nodes[k].target[3]).abs() <= 8.0
+                    && nodes[k].text.as_ref().is_some_and(|t| t.wrap && !t.wrap_anywhere && t.reveal >= 0.0)
+                    && let Some(laid) = &nodes[k].text_layout
                 {
+                    let n = &nodes[k];
                     let width = (n.target[2] - n.target[0] - n.inset[0] - n.inset[2]) * scale;
                     h = (h - laid.view().stream_height_lag(width, scale)).max(0.0);
                 }
@@ -216,17 +240,24 @@ impl RuntimeCore {
                     stack.pending_heights.insert(id, t);
                 } else {
                     stack.pending_heights.remove(&id);
-                    if (t - g.target).abs() > 1e-4 { g.duration = duration; g.linear_edge = live; }
+                    if (t - g.target).abs() > 1e-4 { g.duration = duration; g.linear_edge = live && !streaming; }
                     let shutting = t < g.target - 1e-4;
                     // A fold opening again while its contents draw lifted, or opening from
                     // rest (not one mounting): `ride_from_end` grows it from its bottom where
                     // its viewport follows its end, and leaves the rest alone.
-                    if t > g.target + 1e-4 && (g.lift() > 0.0 || (g.glide().is_some() && g.target > 1e-4)) { reopened.push((j, g.give.is_some())); }
+                    let lifted = g.lift() > 0.0;
+                    if rides_from_end(g) && t > g.target + 1e-4 { reopened.push((j, g.give.is_some(), lifted)); }
                     let before = g.h;
                     g.retarget(t);
-                    if let Some((above, header)) = hidden.filter(|_| shutting && g.shutting_fold()) {
+                    let fold_hdr = if let Some((above, header)) = hidden.filter(|_| shutting && g.shutting_fold()) {
                         held_folds.push((id, before - g.h));
                         hidden_cut += g.hide_above(above);
+                        Some(header)
+                    } else {
+                        None
+                    };
+                    g.was_moving |= g.moving();
+                    if let Some(header) = fold_hdr {
                         self.motion.insert_fold_header(id, header);
                     }
                 }
@@ -240,7 +271,14 @@ impl RuntimeCore {
         if !tx.commit.lands() && !first && !self.reduced_motion { self.motion.link_growth_runs(&mut stack, &order, &opened, &shut); } else { stack.runs.clear(); }
         if hidden_cut > 0.0 { self.scroll_by_cut(nodes, c, hidden_cut); }
         if !held_folds.is_empty() { self.give_way(nodes, c, &std::mem::take(&mut held_folds)); }
-        for (j, giving) in reopened.drain(..) { self.ride_from_end(nodes, c, j, giving); }
+        if !reopened.is_empty() {
+            let stack_h = tracks::MotionState::stack_presented_h(&stack, &order, &self.motion.grows) as f32;
+            let mut remaining_spare = self.viewport_spare(nodes, c, stack_h);
+            for (j, giving, lifted) in reopened.drain(..) {
+                let consumed = self.ride_from_end(nodes, c, j, giving, lifted, remaining_spare);
+                remaining_spare = (remaining_spare - consumed).max(0.0);
+            }
+        }
         if let Some(&last) = rows.last()
             && !self.scene.contains(nodes[last].id)
             && let Some(s) = std::iter::successors(nodes[c].parent, |&p| nodes[p].parent)
@@ -282,5 +320,33 @@ impl RuntimeCore {
         }
         scratch.order = std::mem::replace(&mut stack.order, order);
         self.motion.stacks.insert(cid, stack);
+    }
+}
+
+/// Whether a row growing at a pinned end rides up from its bottom (`ride_from_end`): a fold
+/// opening from rest or again while lifted. A streaming row, or one still climbing off its
+/// stream, follows its fill from the top instead; riding it would fight the pace.
+fn rides_from_end(g: &GrowTrack) -> bool {
+    !g.streaming && !g.paced() && (g.lift() > 0.0 || (g.glide().is_some() && g.target > 1e-4))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::growth::{FoldGlide, GrowTrack};
+    use rune_motion::Spring;
+
+    #[test]
+    fn a_streaming_or_paced_row_never_rides_the_end() {
+        let fold = Some((FoldGlide { spring: Spring::new(0.18, 0.0), feather: None }, 900.0));
+        let mut g = GrowTrack::settled(640.0);
+        g.set_kind(false, true, fold);
+        g.retarget(120.0);
+        g.hide_above(12.0);
+        assert!(g.lift() > 0.0 && rides_from_end(&g), "a lifted fold does ride the end");
+        g.set_kind(true, false, fold);
+        assert!(g.lift() > 0.0 && !rides_from_end(&g), "a streaming row keeps its lift but never rides the end: {g:?}");
+        g.set_kind(false, true, fold);
+        assert!(g.paced() && !rides_from_end(&g), "a row still climbing off its stream never rides the end");
     }
 }

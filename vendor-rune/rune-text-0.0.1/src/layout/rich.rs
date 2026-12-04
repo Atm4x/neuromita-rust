@@ -10,14 +10,23 @@ pub struct TextInput<'a> {
     pub content: &'a str,
     pub spans: &'a [Span],
     pub blocks: &'a [Block],
+    pub code_block: CodeBlockLayout,
     pub pills: &'a [PillChip],
     pub span_boxes: &'a [SpanBoxRun],
     pub inline_boxes: &'a [InlineBoxRun],
+    pub line_widgets: &'a [LineWidgetRun],
+    pub no_wrap_ranges: &'a [(u32, u32)],
+    pub span_styles: &'a [SpanStyle],
+    pub element_features: &'a [([u8; 4], u16)],
     pub text_indent: f32,
+    pub hanging_indent: HangingIndent,
     pub style: TextStyle,
     pub shape_key: Option<u64>,
     pub wrap_anywhere: bool,
     pub pretty: bool,
+    /// Break and space justified lines total-fit (see `justify`), when the text is aligned
+    /// [`Alignment::Justify`] and can be.
+    pub total_fit: bool,
     pub redacted: bool,
     pub by_line: bool,
     pub by_paragraph: bool,
@@ -32,10 +41,20 @@ fn keep_cache(cache: bool) -> Keep { if cache { Keep::Cached } else { Keep::Secr
 
 impl<'a> TextInput<'a> {
     pub(crate) fn plain(content: &'a str, spans: &'a [Span], style: TextStyle) -> Self {
-        Self { content, spans, blocks: &[], pills: &[], span_boxes: &[], inline_boxes: &[], text_indent: 0.0, style, shape_key: None, wrap_anywhere: false, pretty: false, redacted: false, by_line: false, by_paragraph: false, dir: TextDir::Auto }
+        Self { content, spans, blocks: &[], code_block: CodeBlockLayout::DEFAULT, pills: &[], span_boxes: &[], inline_boxes: &[], line_widgets: &[], no_wrap_ranges: &[], span_styles: &[], element_features: &[], text_indent: 0.0, hanging_indent: HangingIndent::None, style, shape_key: None, wrap_anywhere: false, pretty: false, total_fit: false, redacted: false, by_line: false, by_paragraph: false, dir: TextDir::Auto }
     }
-    pub(crate) fn cut(spec: &TextInput<'a>, content: &'a str, spans: &'a [Span], inline_boxes: &'a [InlineBoxRun]) -> Self {
-        Self { content, spans, pills: &[], span_boxes: &[], inline_boxes, shape_key: None, pretty: false, dir: text_dir_of(spec.base()), ..*spec }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn cut(
+        spec: &TextInput<'a>,
+        content: &'a str,
+        spans: &'a [Span],
+        pills: &'a [PillChip],
+        span_boxes: &'a [SpanBoxRun],
+        inline_boxes: &'a [InlineBoxRun],
+        no_wrap_ranges: &'a [(u32, u32)],
+        span_styles: &'a [SpanStyle],
+    ) -> Self {
+        Self { content, spans, pills, span_boxes, inline_boxes, no_wrap_ranges, span_styles, shape_key: None, pretty: false, dir: if spec.is_byte_order() { TextDir::ByteOrder } else { text_dir_of(spec.base()) }, ..*spec }
     }
 }
 
@@ -49,10 +68,18 @@ impl TextInput<'_> {
         }
     }
 
+    /// Whether UAX #9 bidi reordering is bypassed so every run lays out in strict logical
+    /// left-to-right byte order.
+    #[inline]
+    pub(crate) fn is_byte_order(&self) -> bool {
+        self.dir == TextDir::ByteOrder
+    }
+
     /// The paragraph direction it lays out in as one layout.
     pub(crate) fn base(&self) -> parley::BaseDirection {
         match self.dir {
             TextDir::Fixed(flow) => flow.base(),
+            TextDir::ByteOrder => parley::BaseDirection::Ltr,
             TextDir::Auto => parley::BaseDirection::Auto,
             TextDir::Plaintext(flow) => match Direction::of(self.content) {
                 Some(Direction::Rtl) => parley::BaseDirection::Rtl,
@@ -67,6 +94,7 @@ impl TextInput<'_> {
     pub(crate) fn paragraphs_flow(&self) -> Option<Flow> {
         match self.dir {
             TextDir::Fixed(flow) => Some(flow),
+            TextDir::ByteOrder => Some(Flow::Ltr),
             TextDir::Auto => Some(if Direction::of(self.content) == Some(Direction::Rtl) { Flow::Rtl } else { Flow::Ltr }),
             TextDir::Plaintext(_) => None,
         }
@@ -77,7 +105,11 @@ impl TextInput<'_> {
         let key = crate::shape_key(self.content, self.spans, self.style, scale, self.wrap_anywhere, self.pills);
         let key = crate::mix_span_boxes(key, self.span_boxes);
         let key = crate::mix_inline_boxes(key, self.inline_boxes);
-        crate::directed(key, self.base())
+        let key = crate::mix_line_widgets(key, self.line_widgets);
+        let key = crate::mix_no_wrap_ranges(key, self.no_wrap_ranges);
+        let key = crate::mix_span_styles(key, self.span_styles);
+        let key = crate::mix_element_features(key, self.element_features);
+        crate::byte_ordered(crate::directed(key, self.base()), self.is_byte_order())
     }
 }
 
@@ -88,11 +120,12 @@ pub struct RichLayoutOptions {
     align: Alignment,
     wrap_anywhere: bool,
     direction: parley::BaseDirection,
+    byte_order: bool,
 }
 
 impl Default for RichLayoutOptions {
     fn default() -> Self {
-        RichLayoutOptions { align: Alignment::Start, wrap_anywhere: false, direction: parley::BaseDirection::Auto }
+        RichLayoutOptions { align: Alignment::Start, wrap_anywhere: false, direction: parley::BaseDirection::Auto, byte_order: false }
     }
 }
 
@@ -133,6 +166,18 @@ impl RichLayoutOptions {
     pub fn flow(mut self, flow: Option<crate::Flow>) -> Self {
         self.direction = flow.map_or(parley::BaseDirection::Auto, crate::Flow::base);
         self
+    }
+
+    /// Lays out text strictly left-to-right in logical byte order, bypassing UAX #9
+    /// bidirectional reordering and ignoring RTL scripts and explicit bidi controls such as
+    /// U+202E. Off by default.
+    pub fn byte_order(mut self, enabled: bool) -> Self {
+        self.byte_order = enabled;
+        self
+    }
+
+    fn text_dir(self) -> TextDir {
+        if self.byte_order { TextDir::ByteOrder } else { text_dir_of(self.direction) }
     }
 }
 
@@ -177,6 +222,33 @@ impl TextSystem {
         self.layout_inline_with(text, spans, &[], style, scale, max_width, options)
     }
 
+    /// [`layout_rich_with`](Self::layout_rich_with) with per-range [`SpanStyle`] font family
+    /// and OpenType feature overrides.
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout_rich_styled(
+        &mut self,
+        text: &str,
+        spans: &[Span],
+        span_styles: &[SpanStyle],
+        style: TextStyle,
+        scale: f32,
+        max_width: Option<f32>,
+        options: RichLayoutOptions,
+    ) -> Rc<Layout<Ink>> {
+        self.layout_input(
+            &TextInput {
+                span_styles,
+                wrap_anywhere: options.wrap_anywhere,
+                dir: options.text_dir(),
+                ..TextInput::plain(text, spans, style)
+            },
+            scale,
+            max_width,
+            options.align,
+            Keep::Cached,
+        )
+    }
+
     /// CSS min-content and max-content widths of `text` (with `spans`) in `style` at scale 1.0,
     /// shaped once into an uncached `Keep::Owned` layout and broken at `Some(0.0)` and `None` so
     /// zero throwaway layouts enter `self.layouts`.
@@ -203,7 +275,7 @@ impl TextSystem {
         max_width: Option<f32>,
         options: RichLayoutOptions,
     ) -> Rc<Layout<Ink>> {
-        self.layout_input(&TextInput { inline_boxes, wrap_anywhere: options.wrap_anywhere, dir: text_dir_of(options.direction), ..TextInput::plain(text, spans, style) }, scale, max_width, options.align, Keep::Cached)
+        self.layout_input(&TextInput { inline_boxes, wrap_anywhere: options.wrap_anywhere, dir: options.text_dir(), ..TextInput::plain(text, spans, style) }, scale, max_width, options.align, Keep::Cached)
     }
 
     /// [`layout_aligned`](Self::layout_aligned) with per-paragraph [`Block`](crate::Block)
@@ -285,7 +357,7 @@ impl TextSystem {
         align: Alignment,
         cache: bool,
     ) -> Rc<Layout<Ink>> {
-        self.layout_input(&TextInput::cut(spec, text, spans, &[]), scale, max_width, align, keep_cache(cache))
+        self.layout_input(&TextInput::cut(spec, text, spans, &[], &[], &[], &[], &[]), scale, max_width, align, keep_cache(cache))
     }
 
     /// [`Self::layout_cut`] carrying kept [`InlineBoxRun`]s across truncation or line clamping.
@@ -302,7 +374,7 @@ impl TextSystem {
         align: Alignment,
         cache: bool,
     ) -> Rc<Layout<Ink>> {
-        self.layout_input(&TextInput::cut(spec, text, spans, inline_boxes), scale, max_width, align, keep_cache(cache))
+        self.layout_input(&TextInput::cut(spec, text, spans, &[], &[], inline_boxes, &[], &[]), scale, max_width, align, keep_cache(cache))
     }
 
     /// Live text, reusing the shaping context without inserting into the shared layout cache,
@@ -319,7 +391,51 @@ impl TextSystem {
         max_width: Option<f32>,
         align: Alignment,
     ) -> Rc<Layout<Ink>> {
-        self.layout_input(&TextInput::cut(spec, text, spans, inline_boxes), scale, max_width, align, Keep::Owned)
+        self.layout_input(&TextInput::cut(spec, text, spans, &[], &[], inline_boxes, &[], &[]), scale, max_width, align, Keep::Owned)
+    }
+
+    /// [`Self::layout_cut`] carrying kept [`PillChip`]s, [`SpanBoxRun`]s, [`InlineBoxRun`]s
+    /// and no-wrap ranges across truncation or line clamping.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn layout_cut_rich(
+        &mut self,
+        spec: &TextInput<'_>,
+        text: &str,
+        spans: &[Span],
+        pills: &[PillChip],
+        span_boxes: &[SpanBoxRun],
+        inline_boxes: &[InlineBoxRun],
+        no_wrap_ranges: &[(u32, u32)],
+        span_styles: &[SpanStyle],
+        scale: f32,
+        max_width: Option<f32>,
+        align: Alignment,
+        cache: bool,
+    ) -> Rc<Layout<Ink>> {
+        self.layout_input(&TextInput::cut(spec, text, spans, pills, span_boxes, inline_boxes, no_wrap_ranges, span_styles), scale, max_width, align, keep_cache(cache))
+    }
+
+    /// Live text, reusing the shaping context without inserting into the shared layout cache,
+    /// carrying kept [`PillChip`]s, [`SpanBoxRun`]s, [`InlineBoxRun`]s and no-wrap ranges across
+    /// truncation or line clamping.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn layout_cut_live_rich(
+        &mut self,
+        spec: &TextInput<'_>,
+        text: &str,
+        spans: &[Span],
+        pills: &[PillChip],
+        span_boxes: &[SpanBoxRun],
+        inline_boxes: &[InlineBoxRun],
+        no_wrap_ranges: &[(u32, u32)],
+        span_styles: &[SpanStyle],
+        scale: f32,
+        max_width: Option<f32>,
+        align: Alignment,
+    ) -> Rc<Layout<Ink>> {
+        self.layout_input(&TextInput::cut(spec, text, spans, pills, span_boxes, inline_boxes, no_wrap_ranges, span_styles), scale, max_width, align, Keep::Owned)
     }
 }
 

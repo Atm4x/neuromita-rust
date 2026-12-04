@@ -1,0 +1,625 @@
+use crate::machine::Attempt;
+use crate::{Color, SystemAccent, TouchPhase};
+
+use super::machine::{self, Effect, Event, LinkState, State, Surface};
+use super::touch::{
+    UI_TOUCH_PHASE_BEGAN, UI_TOUCH_PHASE_ENDED, UI_TOUCH_PHASE_MOVED, UI_TOUCH_PHASE_STATIONARY,
+};
+
+fn collect(state: &mut State, event: Event) -> Vec<Effect> {
+    machine::step(state, event).into_iter().collect()
+}
+
+#[test]
+fn attach_starts_display_link_and_idle_frame_stops_it_for_zero_cpu_rest() {
+    let mut s = State::default();
+
+    let fx = collect(
+        &mut s,
+        Event::WindowAttached {
+            viewport: (393.0, 852.0),
+            scale: 3.0,
+            dark: true,
+            safe_area: [59.0, 0.0, 34.0, 0.0],
+        },
+    );
+    assert_eq!(
+        fx,
+        vec![
+            Effect::AttachSurface { viewport: (393.0, 852.0), scale: 3.0 },
+            Effect::SetDark(true),
+            Effect::SetAccent(SystemAccent::DEFAULT),
+            Effect::SetReduceMotion(false),
+            Effect::SetTextScale(1.0),
+            Effect::SetSafeArea([59.0, 0.0, 34.0, 0.0]),
+            Effect::SetKeyboardInset(0.0),
+            Effect::SetVisible(true),
+            Effect::SetActive(true),
+            Effect::StartDisplayLink,
+        ]
+    );
+    assert_eq!(s.link, LinkState::Running);
+
+    assert_eq!(
+        collect(&mut s, Event::DisplayLinkTick { target_timestamp: Some(12.008) }),
+        vec![Effect::DrawFrame { target_timestamp: Some(12.008) }]
+    );
+    assert_eq!(
+        collect(&mut s, Event::DisplayLinkTick { target_timestamp: None }),
+        vec![Effect::DrawFrame { target_timestamp: None }]
+    );
+
+    // While animating, display link stays running with no redundant StartDisplayLink.
+    assert!(
+        collect(&mut s, Event::FrameDone { animating: true, wake_after_secs: None }).is_empty()
+    );
+    assert_eq!(s.link, LinkState::Running);
+
+    // Once settled, display link pauses immediately for 0% CPU at rest.
+    assert_eq!(
+        collect(&mut s, Event::FrameDone { animating: false, wake_after_secs: None }),
+        vec![Effect::StopDisplayLink]
+    );
+    assert_eq!(s.link, LinkState::Stopped);
+}
+
+#[test]
+fn background_stops_display_link_cancels_touches_trims_memory_and_foreground_resumes() {
+    let mut s = State::default();
+    let _ = collect(
+        &mut s,
+        Event::WindowAttached {
+            viewport: (390.0, 844.0),
+            scale: 3.0,
+            dark: false,
+            safe_area: [47.0, 0.0, 34.0, 0.0],
+        },
+    );
+    let _ = collect(
+        &mut s,
+        Event::Touch {
+            id: 7,
+            raw_phase: UI_TOUCH_PHASE_BEGAN,
+            x: 100.0,
+            y: 200.0,
+            time_secs: 1.5,
+        },
+    );
+
+    // Entering background MUST cancel active touches, stop CADisplayLink, notify hooks, and trim caches.
+    let bg = collect(&mut s, Event::Backgrounded);
+    assert_eq!(
+        bg,
+        vec![
+            Effect::Touch {
+                id: 7,
+                phase: TouchPhase::Cancelled,
+                x: 0.0,
+                y: 0.0,
+                time_secs: 0.0,
+            },
+            Effect::StopDisplayLink,
+            Effect::SetActive(false),
+            Effect::SetVisible(false),
+            Effect::TrimMemory {
+                all: true,
+                memory_warning: false,
+            },
+        ]
+    );
+    assert!(!s.can_draw());
+    assert_eq!(s.link, LinkState::Stopped);
+
+    // A stray display-link tick, wake, or scroll-to-top while backgrounded must never draw or start the link.
+    assert!(collect(&mut s, Event::DisplayLinkTick { target_timestamp: Some(1.516) }).is_empty());
+    assert!(collect(&mut s, Event::Wake).is_empty());
+    assert!(collect(&mut s, Event::ScrollToTop).is_empty());
+    assert_eq!(s.link, LinkState::Stopped);
+
+    // Returning to foreground restores visibility and starts the display link again.
+    assert_eq!(
+        collect(&mut s, Event::Foregrounded),
+        vec![Effect::SetVisible(true), Effect::StartDisplayLink]
+    );
+    assert_eq!(s.link, LinkState::Running);
+
+    // Becoming active restores focus without restarting an already running link.
+    assert_eq!(collect(&mut s, Event::BecomeActive), vec![Effect::SetActive(true)]);
+}
+
+#[test]
+fn resign_active_and_become_active_toggle_focus_without_stopping_foreground_link() {
+    let mut s = State::default();
+    let _ = collect(
+        &mut s,
+        Event::WindowAttached {
+            viewport: (390.0, 844.0),
+            scale: 3.0,
+            dark: true,
+            safe_area: [0.0; 4],
+        },
+    );
+    assert!(s.active);
+
+    assert_eq!(collect(&mut s, Event::ResignActive), vec![Effect::SetActive(false)]);
+    assert!(!s.active);
+    assert!(s.can_draw());
+    assert!(collect(&mut s, Event::ResignActive).is_empty());
+
+    assert_eq!(collect(&mut s, Event::BecomeActive), vec![Effect::SetActive(true)]);
+    assert!(s.active);
+    assert!(collect(&mut s, Event::BecomeActive).is_empty());
+}
+
+#[test]
+fn memory_warning_trims_caches_in_foreground_and_background_without_starting_background_link() {
+    let mut s = State::default();
+    let _ = collect(
+        &mut s,
+        Event::WindowAttached {
+            viewport: (390.0, 844.0),
+            scale: 3.0,
+            dark: true,
+            safe_area: [0.0; 4],
+        },
+    );
+    let _ = collect(&mut s, Event::FrameDone { animating: false, wake_after_secs: None });
+
+    assert_eq!(
+        collect(&mut s, Event::MemoryWarning),
+        vec![Effect::TrimMemory {
+            all: true,
+            memory_warning: true,
+        }]
+    );
+
+    let _ = collect(&mut s, Event::Backgrounded);
+    assert_eq!(
+        collect(&mut s, Event::MemoryWarning),
+        vec![Effect::TrimMemory {
+            all: true,
+            memory_warning: true,
+        }]
+    );
+    assert_eq!(s.link, LinkState::Stopped);
+}
+
+#[test]
+fn tint_reduce_motion_and_dynamic_type_persist_before_attach_and_deduplicate_after() {
+    let mut s = State::default();
+    let purple = SystemAccent::new(
+        Color { r: 0.6, g: 0.2, b: 0.9, a: 1.0 },
+        Color { r: 0.7, g: 0.3, b: 1.0, a: 1.0 },
+    );
+
+    // Events arriving before WindowAttached update state without emitting premature effects.
+    assert!(collect(&mut s, Event::TintChanged(purple)).is_empty());
+    assert!(collect(&mut s, Event::ReduceMotionChanged(true)).is_empty());
+    assert!(collect(&mut s, Event::TextScaleChanged(1.5)).is_empty());
+
+    let fx = collect(
+        &mut s,
+        Event::WindowAttached {
+            viewport: (393.0, 852.0),
+            scale: 3.0,
+            dark: true,
+            safe_area: [0.0; 4],
+        },
+    );
+    assert!(fx.contains(&Effect::SetAccent(purple)));
+    assert!(fx.contains(&Effect::SetReduceMotion(true)));
+    assert!(fx.contains(&Effect::SetTextScale(1.5)));
+
+    let _ = collect(&mut s, Event::FrameDone { animating: false, wake_after_secs: None });
+    assert_eq!(s.link, LinkState::Stopped);
+
+    // Repeating identical values is a no-op.
+    assert!(collect(&mut s, Event::TintChanged(purple)).is_empty());
+    assert!(collect(&mut s, Event::ReduceMotionChanged(true)).is_empty());
+    assert!(collect(&mut s, Event::TextScaleChanged(1.5)).is_empty());
+
+    // Changing any preference updates and wakes the display link.
+    assert_eq!(
+        collect(&mut s, Event::ReduceMotionChanged(false)),
+        vec![Effect::SetReduceMotion(false), Effect::StartDisplayLink]
+    );
+    let _ = collect(&mut s, Event::FrameDone { animating: false, wake_after_secs: None });
+
+    assert_eq!(
+        collect(&mut s, Event::TextScaleChanged(2.0)),
+        vec![Effect::SetTextScale(2.0), Effect::StartDisplayLink]
+    );
+    let _ = collect(&mut s, Event::FrameDone { animating: false, wake_after_secs: None });
+
+    assert_eq!(
+        collect(&mut s, Event::TintChanged(SystemAccent::DEFAULT)),
+        vec![Effect::SetAccent(SystemAccent::DEFAULT), Effect::StartDisplayLink]
+    );
+}
+
+#[test]
+fn scroll_to_top_emits_only_when_attached_and_foreground() {
+    let mut s = State::default();
+    assert!(collect(&mut s, Event::ScrollToTop).is_empty());
+
+    let _ = collect(
+        &mut s,
+        Event::WindowAttached {
+            viewport: (393.0, 852.0),
+            scale: 3.0,
+            dark: true,
+            safe_area: [0.0; 4],
+        },
+    );
+    assert_eq!(collect(&mut s, Event::ScrollToTop), vec![Effect::ScrollToTop]);
+
+    let _ = collect(&mut s, Event::Backgrounded);
+    assert!(collect(&mut s, Event::ScrollToTop).is_empty());
+}
+
+#[test]
+fn timed_wake_uses_attempt_token_and_ignores_stale_timers() {
+    let mut s = State::default();
+    let _ = collect(
+        &mut s,
+        Event::WindowAttached {
+            viewport: (390.0, 844.0),
+            scale: 2.0,
+            dark: true,
+            safe_area: [0.0; 4],
+        },
+    );
+
+    let fx = collect(
+        &mut s,
+        Event::FrameDone {
+            animating: false,
+            wake_after_secs: Some(0.5),
+        },
+    );
+    assert_eq!(s.link, LinkState::Stopped);
+    let attempt1 = match fx.as_slice() {
+        [Effect::StopDisplayLink, Effect::ScheduleWakeAfter { attempt, secs }] => {
+            assert_eq!(*secs, 0.5);
+            *attempt
+        }
+        other => panic!("unexpected effects: {other:?}"),
+    };
+
+    // An immediate wake supersedes the timer.
+    assert_eq!(collect(&mut s, Event::Wake), vec![Effect::StartDisplayLink]);
+    assert_eq!(
+        collect(&mut s, Event::FrameDone { animating: false, wake_after_secs: None }),
+        vec![Effect::StopDisplayLink]
+    );
+
+    // The old timer firing later must be ignored.
+    assert!(collect(&mut s, Event::WakeTimer(attempt1)).is_empty());
+    assert_eq!(s.link, LinkState::Stopped);
+
+    // A fresh timer fires when its matching attempt arrives.
+    let fx2 = collect(
+        &mut s,
+        Event::FrameDone {
+            animating: false,
+            wake_after_secs: Some(0.25),
+        },
+    );
+    let attempt2 = match fx2.as_slice() {
+        [Effect::ScheduleWakeAfter { attempt, .. }] => *attempt,
+        other => panic!("unexpected effects: {other:?}"),
+    };
+    assert_ne!(attempt1, attempt2);
+    assert!(collect(&mut s, Event::WakeTimer(Attempt(9999))).is_empty());
+    assert_eq!(collect(&mut s, Event::WakeTimer(attempt2)), vec![Effect::StartDisplayLink]);
+}
+
+#[test]
+fn zero_bounds_on_attach_defers_surface_until_layout_subviews() {
+    let mut s = State::default();
+    let fx = collect(
+        &mut s,
+        Event::WindowAttached {
+            viewport: (0.0, 0.0),
+            scale: 3.0,
+            dark: false,
+            safe_area: [59.0, 0.0, 34.0, 0.0],
+        },
+    );
+    assert!(fx.is_empty(), "must not attach a 0x0 Metal layer");
+    assert_eq!(s.surface, Surface::Detached);
+    assert!(!s.can_draw());
+
+    // First real layoutSubviews attaches the Metal layer with stored dark/safe-area state.
+    let fx = collect(
+        &mut s,
+        Event::LayoutChanged {
+            viewport: (393.0, 852.0),
+            scale: 3.0,
+        },
+    );
+    assert_eq!(
+        fx,
+        vec![
+            Effect::AttachSurface { viewport: (393.0, 852.0), scale: 3.0 },
+            Effect::SetDark(false),
+            Effect::SetAccent(SystemAccent::DEFAULT),
+            Effect::SetReduceMotion(false),
+            Effect::SetTextScale(1.0),
+            Effect::SetSafeArea([59.0, 0.0, 34.0, 0.0]),
+            Effect::SetKeyboardInset(0.0),
+            Effect::SetVisible(true),
+            Effect::SetActive(true),
+            Effect::StartDisplayLink,
+        ]
+    );
+    assert!(s.can_draw());
+
+    // Rotation changes viewport and triggers ResizeSurface.
+    let _ = collect(&mut s, Event::FrameDone { animating: false, wake_after_secs: None });
+    let rot = collect(
+        &mut s,
+        Event::LayoutChanged {
+            viewport: (852.0, 393.0),
+            scale: 3.0,
+        },
+    );
+    assert_eq!(
+        rot,
+        vec![
+            Effect::ResizeSurface { viewport: (852.0, 393.0), scale: 3.0 },
+            Effect::StartDisplayLink,
+        ]
+    );
+
+    // Identical layout does not emit a redundant resize or wake when settled.
+    let _ = collect(&mut s, Event::FrameDone { animating: false, wake_after_secs: None });
+    assert!(
+        collect(
+            &mut s,
+            Event::LayoutChanged {
+                viewport: (852.0, 393.0),
+                scale: 3.0,
+            }
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn safe_area_keyboard_and_dark_mode_deduplicate_and_wake_on_change() {
+    let mut s = State::default();
+    let _ = collect(
+        &mut s,
+        Event::WindowAttached {
+            viewport: (390.0, 844.0),
+            scale: 3.0,
+            dark: true,
+            safe_area: [47.0, 0.0, 34.0, 0.0],
+        },
+    );
+    let _ = collect(&mut s, Event::FrameDone { animating: false, wake_after_secs: None });
+
+    // Unchanged values are no-ops.
+    assert!(collect(&mut s, Event::SafeAreaChanged([47.0, 0.0, 34.0, 0.0])).is_empty());
+    assert!(collect(&mut s, Event::KeyboardInsetChanged(0.0)).is_empty());
+    assert!(collect(&mut s, Event::TraitDarkChanged(true)).is_empty());
+
+    // Changing safe area updates and wakes.
+    assert_eq!(
+        collect(&mut s, Event::SafeAreaChanged([0.0, 47.0, 21.0, 47.0])),
+        vec![
+            Effect::SetSafeArea([0.0, 47.0, 21.0, 47.0]),
+            Effect::StartDisplayLink,
+        ]
+    );
+    let _ = collect(&mut s, Event::FrameDone { animating: false, wake_after_secs: None });
+
+    // Changing keyboard inset updates and wakes.
+    assert_eq!(
+        collect(&mut s, Event::KeyboardInsetChanged(310.0)),
+        vec![Effect::SetKeyboardInset(310.0), Effect::StartDisplayLink]
+    );
+    let _ = collect(&mut s, Event::FrameDone { animating: false, wake_after_secs: None });
+
+    // Trait collection flip to light updates dark mode and wakes.
+    assert_eq!(
+        collect(&mut s, Event::TraitDarkChanged(false)),
+        vec![Effect::SetDark(false), Effect::StartDisplayLink]
+    );
+}
+
+#[test]
+fn touch_forwarding_skips_stationary_and_wakes_idle_link() {
+    let mut s = State::default();
+    let _ = collect(
+        &mut s,
+        Event::WindowAttached {
+            viewport: (390.0, 844.0),
+            scale: 3.0,
+            dark: true,
+            safe_area: [0.0; 4],
+        },
+    );
+    let _ = collect(&mut s, Event::FrameDone { animating: false, wake_after_secs: None });
+    assert_eq!(s.link, LinkState::Stopped);
+
+    // Stationary phase is ignored and keeps the display link asleep.
+    assert!(
+        collect(
+            &mut s,
+            Event::Touch {
+                id: 42,
+                raw_phase: UI_TOUCH_PHASE_STATIONARY,
+                x: 50.0,
+                y: 60.0,
+                time_secs: 1.0,
+            }
+        )
+        .is_empty()
+    );
+    assert_eq!(s.link, LinkState::Stopped);
+
+    // Began -> Moved -> Ended flow.
+    assert_eq!(
+        collect(
+            &mut s,
+            Event::Touch {
+                id: 42,
+                raw_phase: UI_TOUCH_PHASE_BEGAN,
+                x: 50.0,
+                y: 60.0,
+                time_secs: 1.0,
+            }
+        ),
+        vec![
+            Effect::Touch {
+                id: 42,
+                phase: TouchPhase::Started,
+                x: 50.0,
+                y: 60.0,
+                time_secs: 1.0,
+            },
+            Effect::StartDisplayLink,
+        ]
+    );
+    assert_eq!(
+        collect(
+            &mut s,
+            Event::Touch {
+                id: 42,
+                raw_phase: UI_TOUCH_PHASE_MOVED,
+                x: 55.0,
+                y: 80.0,
+                time_secs: 1.016,
+            }
+        ),
+        vec![Effect::Touch {
+            id: 42,
+            phase: TouchPhase::Moved,
+            x: 55.0,
+            y: 80.0,
+            time_secs: 1.016,
+        }]
+    );
+    assert_eq!(
+        collect(
+            &mut s,
+            Event::Touch {
+                id: 42,
+                raw_phase: UI_TOUCH_PHASE_ENDED,
+                x: 55.0,
+                y: 80.0,
+                time_secs: 1.032,
+            }
+        ),
+        vec![Effect::Touch {
+            id: 42,
+            phase: TouchPhase::Ended,
+            x: 55.0,
+            y: 80.0,
+            time_secs: 1.032,
+        }]
+    );
+}
+
+#[test]
+fn window_detach_terminate_and_destroy_tear_down_cleanly_and_become_terminal() {
+    let mut s = State::default();
+    let _ = collect(
+        &mut s,
+        Event::WindowAttached {
+            viewport: (390.0, 844.0),
+            scale: 3.0,
+            dark: true,
+            safe_area: [0.0; 4],
+        },
+    );
+
+    assert_eq!(
+        collect(&mut s, Event::WindowDetached),
+        vec![Effect::StopDisplayLink, Effect::SetVisible(false), Effect::DetachSurface]
+    );
+    assert_eq!(s.surface, Surface::Detached);
+    assert!(!s.window_attached);
+
+    // Reattaching to a window attaches a fresh surface cleanly.
+    let reattach = collect(
+        &mut s,
+        Event::WindowAttached {
+            viewport: (390.0, 844.0),
+            scale: 3.0,
+            dark: true,
+            safe_area: [0.0; 4],
+        },
+    );
+    assert!(matches!(reattach.first(), Some(Effect::AttachSurface { .. })));
+
+    // WillTerminate fires once; Destroy afterwards does not duplicate WillTerminate.
+    assert_eq!(collect(&mut s, Event::WillTerminate), vec![Effect::WillTerminate]);
+    assert!(collect(&mut s, Event::WillTerminate).is_empty());
+
+    // Destroy stops link, detaches surface, emits Shutdown, and ignores all later events.
+    assert_eq!(
+        collect(&mut s, Event::Destroy),
+        vec![Effect::StopDisplayLink, Effect::DetachSurface, Effect::Shutdown]
+    );
+    assert!(s.destroyed);
+    assert!(collect(&mut s, Event::Wake).is_empty());
+    assert!(collect(&mut s, Event::Foregrounded).is_empty());
+    assert!(collect(&mut s, Event::MemoryWarning).is_empty());
+    assert!(collect(&mut s, Event::DisplayLinkTick { target_timestamp: Some(9.0) }).is_empty());
+}
+
+#[test]
+fn wake_timer_attempts_use_seq_and_ignore_superseded_timers() {
+    let mut s = State::default();
+    let _ = collect(
+        &mut s,
+        Event::WindowAttached {
+            viewport: (390.0, 844.0),
+            scale: 3.0,
+            dark: true,
+            safe_area: [0.0; 4],
+        },
+    );
+    assert_eq!(
+        collect(
+            &mut s,
+            Event::FrameDone {
+                animating: false,
+                wake_after_secs: Some(0.25),
+            }
+        ),
+        vec![
+            Effect::StopDisplayLink,
+            Effect::ScheduleWakeAfter {
+                attempt: Attempt(1),
+                secs: 0.25,
+            },
+        ]
+    );
+    assert_eq!(collect(&mut s, Event::Wake), vec![Effect::StartDisplayLink]);
+    assert_eq!(
+        collect(
+            &mut s,
+            Event::FrameDone {
+                animating: false,
+                wake_after_secs: Some(0.5),
+            }
+        ),
+        vec![
+            Effect::StopDisplayLink,
+            Effect::ScheduleWakeAfter {
+                attempt: Attempt(2),
+                secs: 0.5,
+            },
+        ]
+    );
+    // Superseded `Attempt(1)` is ignored; current `Attempt(2)` restarts the display link.
+    assert!(collect(&mut s, Event::WakeTimer(Attempt(1))).is_empty());
+    assert_eq!(
+        collect(&mut s, Event::WakeTimer(Attempt(2))),
+        vec![Effect::StartDisplayLink]
+    );
+}

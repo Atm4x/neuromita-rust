@@ -97,6 +97,39 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// Registers a per-script fallback font family (or comma-separated CSS family list) for ISO
+    /// 15924 `script` (such as `*b"Hebr"`, `*b"Arab"`, `*b"Deva"`, `*b"Hani"`, `*b"Grek"`, or
+    /// `*b"Zmth"`).
+    ///
+    /// Registered script fallback families are tried **after** a run's own families and **before**
+    /// monospace-script, symbol, math, and OS system fallbacks, so Latin/body text stays on the
+    /// primary font. Repeated calls for the same script append deduplicated families in order.
+    pub fn script_fallback(mut self, script: impl Into<crate::ScriptTag>, family: impl AsRef<str>) -> Self {
+        let key = script.into().as_bytes();
+        let names = crate::text::parse_script_families(family.as_ref());
+        if !names.is_empty() {
+            let slot = self.runtime.script_fallbacks.entry(key).or_default();
+            for name in names {
+                if !slot.contains(&name) {
+                    slot.push(name);
+                }
+            }
+        }
+        self
+    }
+
+    /// Registers multiple `(script, family)` fallback entries (see [`Self::script_fallback`]).
+    pub fn script_fallbacks<T, F>(mut self, entries: impl IntoIterator<Item = (T, F)>) -> Self
+    where
+        T: Into<crate::ScriptTag>,
+        F: AsRef<str>,
+    {
+        for (script, family) in entries {
+            self = self.script_fallback(script, family);
+        }
+        self
+    }
+
     /// Configure this window's frame. Overlays retain their own native behaviour.
     pub fn chrome(mut self, chrome: crate::Chrome) -> Self {
         self.chrome = chrome;
@@ -112,8 +145,11 @@ impl<S: 'static> App<S> {
         self
     }
 
-    /// Native options for this app's window (size limits, resizability, ...). `WindowSpec::from_app`
-    /// starts from them, and `WindowSpec::options` replaces them.
+    /// Options for this app's window (transparency, size limits, resizability, ...).
+    /// `WindowSpec::from_app` starts from them, and `WindowSpec::options` replaces them. On web
+    /// and Android, [`WindowOptions::transparent`](crate::WindowOptions::transparent) makes the
+    /// canvas or `RuneView` surface transparent so content behind it shows through; desktop-only
+    /// fields (size limits, resizability, placement) are ignored.
     pub fn window_options(mut self, options: crate::WindowOptions) -> Self {
         self.window_options = options; self.placement.override_from_options(&self.window_options);
         self
@@ -134,10 +170,14 @@ impl<S: 'static> App<S> {
     /// clear at runtime with [`Tx::set_window_aspect_ratio`](crate::Tx::set_window_aspect_ratio)
     /// or [`WindowHandle::set_aspect_ratio`](crate::WindowHandle::set_aspect_ratio).
     ///
-    /// Enforced on macOS (`NSWindow.contentAspectRatio`), Windows (`WM_SIZING` content-area
-    /// adjustment), and X11 (`WM_NORMAL_HINTS` `PAspect`). Ignored on Wayland (which exposes no
-    /// toplevel aspect-ratio protocol), iOS, Android, and the web. Non-positive or non-finite
-    /// values clear the constraint.
+    /// Enforced during user resizes on macOS (`NSWindow.contentAspectRatio`), Windows
+    /// (`WM_SIZING` content-area adjustment), and X11 (`WM_NORMAL_HINTS` `PAspect`); Wayland
+    /// exposes no toplevel aspect-ratio protocol for user drags. Programmatic resizes
+    /// ([`Tx::resize_window`](crate::Tx::resize_window),
+    /// [`WindowHandle::resize`](crate::WindowHandle::resize)) that overflow the screen's usable
+    /// area (or `max_size`) also scale their content area down proportionally at this ratio
+    /// without shrinking below `min_size`. Ignored on iOS, Android, and the web. Non-positive
+    /// or non-finite values clear the constraint.
     ///
     /// ```no_run
     /// use rune::{App, AppSpec, el};
@@ -208,7 +248,10 @@ impl<S: 'static> App<S> {
 
     /// Send modifier keys pressed and released on their own (`Key::Modifier`, with the side)
     /// to `on_key` and the focused input's key handler, for hold-to-talk on Fn or Right Option,
-    /// or a Shift tap. Off by default, since handlers written without it may act on any key.
+    /// or a Shift or Alt tap. [`Tx::key_inferred`](crate::Tx::key_inferred) marks releases
+    /// inferred from a modifier-state change or focus loss rather than a physical key-up, so
+    /// tap handlers can ignore them. Off by default, since handlers written without it may act
+    /// on any key.
     pub fn modifier_keys(mut self) -> Self {
         self.runtime.modifier_keys = true;
         self
@@ -245,9 +288,39 @@ impl<S: 'static> App<S> {
 
     /// Tab and Shift-Tab visit every focusable control, buttons included, whatever the system's
     /// keyboard navigation setting. Off (the default), Tab follows macOS: with Keyboard
-    /// navigation off it visits only text fields and lists.
+    /// navigation off it visits only text fields and lists (and Option-Tab every control, with
+    /// [`Cx::option_tab`](crate::Cx::option_tab)).
     pub fn tab_visits_controls(mut self, on: bool) -> Self {
         self.runtime.tab_visits_controls = on;
+        self
+    }
+
+    /// A window-wide keymap: hears every key going down before anything that has focus does (a
+    /// field, a control's `El::on_key`, focus navigation, a modal's Escape), as a web page's
+    /// capture-phase `keydown` on `window` or AppKit's key equivalents. Return true to take
+    /// the key; a key it leaves goes on as it would without it (the "Key routing" order in the
+    /// README). Keys mid-composition stay the input method's; repeats arrive as they do for
+    /// `on_key` (`Tx::key_repeat`). [`Tx::text_focused`] says when a text
+    /// field has focus, so its typing and editing keys stay its own, and [`Tx::focused`] and
+    /// [`Tx::focus_within`] where focus is, for bindings that belong to one region.
+    ///
+    /// ```
+    /// # use rune::{AppSpec, Key, KeyEvent, Tx, el};
+    /// # struct App { palette: bool }
+    /// # let spec = AppSpec::new("App", (640.0, 480.0), || App { palette: false }, |_, _| el());
+    /// # let app = rune::App::new(spec);
+    /// # let _ =
+    /// app.on_key_capture(|s: &mut App, ev: &KeyEvent, _: &mut Tx| {
+    ///     if ev.key == Key::Escape && s.palette {
+    ///         s.palette = false;
+    ///         return true;
+    ///     }
+    ///     false
+    /// })
+    /// # ;
+    /// ```
+    pub fn on_key_capture(mut self, f: fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool) -> Self {
+        self.runtime.on_key_capture = Some(f);
         self
     }
 
@@ -256,6 +329,8 @@ impl<S: 'static> App<S> {
         self.window_options = options.options; self.placement.override_from_options(&self.window_options);
         self.macos_window = options.native;
         self.windows_window = options.windows;
+        if let Some(edges) = options.resize_edges { self.resize_edges = edges; }
+        self.transient.merge_from(options.transient);
         self
     }
 
@@ -297,6 +372,29 @@ impl<S: 'static> App<S> {
     /// ```
     pub fn exclude_from_capture(mut self, exclude: bool) -> Self {
         self.exclude_from_capture = Some(exclude);
+        self
+    }
+
+    /// Requests that the platform keep the display awake while this window is shown (default
+    /// `false`). Toggle at runtime with [`Tx::set_keep_awake`](crate::Tx::set_keep_awake) or
+    /// [`WindowHandle::set_keep_awake`](crate::WindowHandle::set_keep_awake).
+    ///
+    /// Held while the window is shown and released cleanly on disable, hide, close, or drop:
+    /// macOS uses `IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep)`,
+    /// Windows uses refcounted `SetThreadExecutionState`, Linux Wayland binds
+    /// `zwp_idle_inhibit_manager_v1` on the window's `wl_surface`, Linux X11 uses D-Bus
+    /// `org.freedesktop.ScreenSaver` when `dbus` is enabled, and web uses the Screen Wake Lock
+    /// API (`navigator.wakeLock`). Fails soft if the platform manager is unavailable.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// App::new(AppSpec::new("Wall", (1280.0, 720.0), || (), |_, _| el()))
+    ///     .keep_awake(true)
+    ///     .run();
+    /// ```
+    pub fn keep_awake(mut self, keep_awake: bool) -> Self {
+        self.keep_awake = keep_awake;
         self
     }
 
@@ -472,6 +570,26 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// Sets how many idle worker threads Rune's shared native task pool keeps alive indefinitely
+    /// (default `2`).
+    ///
+    /// Applies process-wide from here on, including to idle workers already waiting in the pool.
+    /// Passing `0` lets every worker retire ten seconds after its last task (running
+    /// [`crate::task::on_idle`] on its way out whenever it ran work since its last tidy); the next
+    /// [`crate::task::spawn`] starts a worker on demand. Ignored on the web.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// App::new(AppSpec::new("Launcher", (640.0, 480.0), || (), |_, _| el()))
+    ///     .task_pool_keep_threads(0)
+    ///     .run();
+    /// ```
+    pub fn task_pool_keep_threads(self, keep: usize) -> Self {
+        crate::task::set_keep_threads(keep);
+        self
+    }
+
     /// macOS: run as an accessory (menu-bar) app: no Dock icon, no default menu bar, and
     /// launching doesn't activate the app or take focus. The app installs its own menu if it
     /// wants one (`standard_menus` gives it Close, Minimize and Edit), and may change the
@@ -607,6 +725,19 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// Render on an app-owned [`Gpu`](crate::Gpu) (built via [`Gpu::try_from_wgpu`](crate::Gpu::try_from_wgpu))
+    /// instead of opening a new wgpu device, so textures rendered by the app can be drawn live in
+    /// a [`Compositor`](crate::Compositor) without CPU copies.
+    ///
+    /// Skips CPU-first startup and prewarmed-device takeover for this window. When opening a
+    /// native or web surface, Rune verifies `adapter.is_surface_supported(&surface)` and returns a
+    /// clear startup error if the provided adapter cannot present to that surface. Also applies to
+    /// headless runs (`--snap`, `--tree`, `--script`, `--desktop`).
+    pub fn with_gpu(mut self, gpu: crate::render::Gpu) -> Self {
+        self.gpu = Some(gpu);
+        self
+    }
+
     /// Draw every frame of the app's window (and headless renders) through `compositor`
     /// instead of Rune's default pass (see `compose`).
     pub fn compositor(mut self, compositor: impl crate::compose::Compositor<S>) -> Self {
@@ -636,6 +767,26 @@ impl<S: 'static> App<S> {
         }
         self.playground = Some(playground);
         self.attach_playground = Some(crate::playground::attach::<S>);
+        self
+    }
+
+    /// Controls whether [`crate::single_instance`] claims the app's id on the Linux session D-Bus
+    /// and serves `org.freedesktop.Application` (default `true`).
+    ///
+    /// Set this to `false` when the app registers its own session-bus name or additional D-Bus
+    /// interfaces (such as `org.freedesktop.FileManager1` or `org.gtk.Application`) so Rune does
+    /// not claim the bus name first. Socket-based single-instance locking and argument handoff
+    /// ([`App::on_open_args`], [`App::on_open_url`], [`App::on_open_files`], [`App::on_reopen`])
+    /// remain active either way. No-op outside Linux with the `dbus` feature enabled.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// let spec = AppSpec::new("Files", (720.0, 480.0), || (), |_, _| el());
+    /// let _app = App::new(spec).single_instance_dbus(false);
+    /// ```
+    pub fn single_instance_dbus(mut self, enabled: bool) -> Self {
+        self.single_instance_dbus = enabled;
         self
     }
 }

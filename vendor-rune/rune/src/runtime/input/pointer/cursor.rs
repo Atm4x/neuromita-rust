@@ -35,6 +35,10 @@ impl RuntimeCore {
         self.refresh_hover(x, y);
         if drag_move {
             self.host.titlebar.move_pointer(x, y);
+            if crate::app_drag::is_globally_active() {
+                self.app_drag_pointer_move(x, y);
+                self.drag_edge_scroll_moved(x, y);
+            }
         }
         let Some(held) = self.pointer.press.held() else {
             if self.edit.selectable.phase.drag_active() {
@@ -43,10 +47,19 @@ impl RuntimeCore {
             }
             return;
         };
-        let (path, d, at, button, is_drag, is_touch) = (held.path.clone(), held.drag, held.at, held.button, held.drag_handler.is_some(), held.touch);
-        if held.drag_out.is_some_and(|threshold| crate::drag_out::past_threshold(at, (x, y), threshold)) && self.start_drag_out(app, path.clone()) {
+        let (path, at) = (held.path.clone(), held.at);
+        if held.drag_out.is_some_and(|threshold| crate::drag_out::past_threshold(at, (x, y), threshold)) && self.start_drag_out(app, path) {
             return;
         }
+        if self.step_pending_app_drag(app, (x, y)) {
+            return;
+        }
+        let claimed = drag_move && self.try_claim_mouse_drag(x, y);
+        if claimed {
+            self.refresh_hover(x, y);
+        }
+        let Some(held) = self.pointer.press.held() else { return };
+        let (path, d, at, button, is_drag, is_touch) = (held.path.clone(), held.drag, held.at, held.button, held.drag_handler.is_some(), held.touch);
         let past_slop = if is_touch {
             (x - at.0).hypot(y - at.1) > touch_machine::TOUCH_SLOP
         } else {
@@ -57,6 +70,9 @@ impl RuntimeCore {
         }
         self.selection_drag(x, y);
         self.edge_scroll_moved(x, y);
+        if drag_move {
+            self.drag_edge_scroll_moved(x, y);
+        }
         if self.edit.input_click.captured() {
             self.input_drag(x, y, drag_move);
             return;
@@ -67,7 +83,7 @@ impl RuntimeCore {
         // unscrolled layout rect, kept only for elements that were never drawn. Only the
         // pointer moving decides whether it's still inside: a button that springs out from
         // under a still pointer stays pressed, as AppKit only re-tracks on a drag.
-        if (moved || was_left) && self.pointer.press.held().is_some_and(|h| h.hit != capture::Hit::Cancelled) {
+        if (moved || was_left || claimed) && self.pointer.press.held().is_some_and(|h| h.hit != capture::Hit::Cancelled) {
             let inside = match self.hit.has_node_hit(id, |id, r| self.hit_contains(id, r, x, y)) {
                 Some(hit) => hit,
                 None if self.host.native_overlay => false,
@@ -100,6 +116,7 @@ impl RuntimeCore {
         let prev_link_pressed = self.pointer.press_held().is_some_and(|h| h.link.is_some() && !h.moved && h.inside());
         let prev_sel = self.selection_drag_snapshot();
         let prev_edge = self.edit.selectable.edge.running();
+        let prev_drag_edge = self.scroll.drag_edge.running();
         let prev_autoscroll = self.pointer.autoscroll_armed();
         self.pointer_move(app, x, y);
         (!was_dirty && self.commit.dirty)
@@ -111,7 +128,9 @@ impl RuntimeCore {
             || self.pointer.press_held().is_some_and(|h| h.link.is_some() && !h.moved && h.inside()) != prev_link_pressed
             || self.selection_drag_snapshot() != prev_sel
             || (!prev_edge && self.edit.selectable.edge.running())
+            || (!prev_drag_edge && self.scroll.drag_edge.running())
             || (!prev_autoscroll && self.pointer.autoscroll_armed())
+            || crate::app_drag::is_globally_active()
             || self.interaction_changes()
             || self.help_changes()
     }
@@ -149,10 +168,14 @@ impl RuntimeCore {
             || self.pointer.autoscroll_armed()
             || self.pointer.touch_hold_deadline().is_some()
             || self.dragging_files()
+            || !self.pointer.app_drag.is_idle()
+            || self.pointer.app_drag.has_hover()
+            || self.scroll.drag_edge.running()
     }
 
     pub fn pointer_leave(&mut self) {
         if self.pointer_position_locked() { return; }
+        self.stop_drag_edge_scroll();
         self.wheel_lost();
         self.host.titlebar.leave();
         self.pointer.hovered = None;
@@ -162,6 +185,9 @@ impl RuntimeCore {
             self.pointer.pos = None;
         } else {
             self.pointer.set_left(true);
+        }
+        if self.pointer.app_drag.has_hover() || crate::app_drag::is_globally_active() {
+            self.app_drag_pointer_leave();
         }
         self.refresh_hover_within();
         self.refresh_link_hover(false);

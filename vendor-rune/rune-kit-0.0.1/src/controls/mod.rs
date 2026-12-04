@@ -81,6 +81,8 @@ pub(crate) fn label_block(root: El, key: &'static str, gap: f32, spec: LabelSpec
 pub(crate) mod actions;
 pub(crate) mod checkbox;
 pub(crate) mod color_picker;
+pub(crate) mod date_picker;
+pub(crate) mod erased;
 pub(crate) mod field;
 pub(crate) mod number_field;
 pub(crate) mod radio;
@@ -89,3 +91,4 @@ pub(crate) mod shortcut_recorder;
 pub(crate) mod slider;
 pub(crate) mod switch;
 pub(crate) mod text_input;
+pub(crate) mod time_field;

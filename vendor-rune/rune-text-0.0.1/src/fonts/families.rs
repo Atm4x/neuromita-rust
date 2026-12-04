@@ -4,7 +4,8 @@ use std::cell::RefCell;
 
 use parley::{FontFamilyName, Layout, PositionedLayoutItem};
 use rune_core::tok::Family;
-use swash::FontRef;
+use skrifa::string::StringId;
+use skrifa::{FontRef, MetadataProvider};
 
 use crate::{Ink, TextLayout, TextSystem, family_list, is_hidden_size, measure, named_list, names_system_mono};
 
@@ -73,7 +74,8 @@ impl TextSystem {
         CHOSEN.with_borrow(|chosen| {
             let families = chosen.families.as_ref().map_or(families, |(sans, mono)| (sans.as_str(), mono.as_str()));
             let emoji = chosen.emoji.as_ref().and_then(|e| e.as_deref());
-            measure::note_fonts_with_emoji(fonts, families, emoji);
+            let (_, scripts) = super::script_fonts::chosen_snapshot();
+            measure::note_fonts_with_emoji(fonts, families, emoji, &scripts);
             let mut text = TextSystem::new_local(fonts, families);
             text.apply_emoji_family(emoji);
             text.chosen = chosen.epoch;
@@ -187,6 +189,15 @@ impl TextSystem {
             || (self.slot_system_mono[0] && matches!(family, rune_core::tok::Family::Sans | rune_core::tok::Family::Named(_)))
     }
 
+    /// Generation counter incremented whenever [`Self::drop_shaped`] clears shaped caches (font
+    /// families, runtime faces, async fallbacks, script fallbacks, emoji family, or language
+    /// changes). Retained text layouts from an older epoch must be re-shaped.
+    #[doc(hidden)]
+    #[inline]
+    pub fn text_epoch(&self) -> u64 {
+        self.shaped_epoch
+    }
+
     /// Drops every layout, run and measurement shaped so far, for new families or a new
     /// language. Glyphs stay in the atlas under their own font's key until they age out.
     pub(crate) fn drop_shaped(&mut self) {
@@ -210,6 +221,7 @@ impl TextSystem {
     #[doc(hidden)]
     pub fn families_behind(&self) -> bool {
         CHOSEN.with_borrow(|chosen| chosen.epoch != self.chosen)
+            || self.script_fonts_behind()
             || self.full_faces_behind()
             || self.async_fallbacks_ready()
     }
@@ -218,20 +230,22 @@ impl TextSystem {
     /// changed.
     #[doc(hidden)]
     pub fn follow_chosen(&mut self) -> bool {
-        CHOSEN.with_borrow(|chosen| {
+        let mut changed = CHOSEN.with_borrow(|chosen| {
             if chosen.epoch == self.chosen {
                 return false;
             }
             self.chosen = chosen.epoch;
-            let mut changed = false;
+            let mut c = false;
             if let Some((sans, mono)) = chosen.families.as_ref() {
-                changed |= self.set_families(sans, mono);
+                c |= self.set_families(sans, mono);
             }
             if let Some(emoji) = chosen.emoji.as_ref() {
-                changed |= self.set_emoji_family(emoji.as_deref());
+                c |= self.set_emoji_family(emoji.as_deref());
             }
-            changed
-        })
+            c
+        });
+        changed |= self.follow_script_fonts();
+        changed
     }
 
     /// The first available family name in the collection that `family` resolves to, following the
@@ -284,7 +298,7 @@ fn layout_resolved_family(layout: &Layout<Ink>) -> Option<String> {
                 continue;
             }
             let font = gr.run().font();
-            if let Some(name) = FontRef::from_index(font.data.as_ref(), font.index as usize).and_then(font_family_name) {
+            if let Some(name) = FontRef::from_index(font.data.as_ref(), font.index).ok().and_then(|f| font_family_name(&f)) {
                 return Some(name);
             }
         }
@@ -292,14 +306,12 @@ fn layout_resolved_family(layout: &Layout<Ink>) -> Option<String> {
     None
 }
 
-fn font_family_name(font: FontRef<'_>) -> Option<String> {
-    let strings = font.localized_strings();
+fn font_family_name(font: &FontRef<'_>) -> Option<String> {
     let pick = |id| {
-        strings
-            .find_by_id(id, Some("en"))
-            .or_else(|| strings.find_by_id(id, None))
+        font.localized_strings(id)
+            .english_or_first()
             .map(|s| s.to_string())
             .filter(|s| !s.is_empty())
     };
-    pick(swash::StringId::TypographicFamily).or_else(|| pick(swash::StringId::Family))
+    pick(StringId::TYPOGRAPHIC_FAMILY_NAME).or_else(|| pick(StringId::FAMILY_NAME))
 }

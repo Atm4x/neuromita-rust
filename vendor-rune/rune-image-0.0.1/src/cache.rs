@@ -24,17 +24,9 @@ use crate::from_url;
 /// threads, which every cache shares. The waker should be the one supplied by `AppSpec::setup`.
 pub struct ImageCache {
     pub(crate) entries: Mutex<HashMap<ImageId, Weak<State>>>,
-    #[cfg(not(target_arch = "wasm32"))]
     waker: rune_core::Waker,
-    #[cfg(target_arch = "wasm32")]
-    wake: rune_core::Waker,
 }
 impl ImageCache {
-    #[cfg(target_arch = "wasm32")]
-    pub fn new(wake: rune_core::Waker) -> Self {
-        Self { entries: Mutex::new(HashMap::new()), wake }
-    }
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn new(waker: rune_core::Waker) -> Self {
         Self { entries: Mutex::new(HashMap::new()), waker }
     }
@@ -49,9 +41,13 @@ impl ImageCache {
     /// [`ImageCache::svg`] to rasterize it at the size it draws at. Legacy ICNS codecs return an
     /// explicit error; callers can provide platform-decoded RGBA instead. An animation decodes
     /// every frame on the worker, and plays only while an element draws it in a shown window.
-    /// On web the browser decodes everything but PNG, SVG and ICNS, matching the raster formats
-    /// Chrome decodes (including animated AVIF and JPEG XL), so GIF, WebP, animated AVIF and
-    /// animated JPEG XL show their first frame there.
+    /// On web the browser decodes everything but PNG, SVG and ICNS (and PNG/ICNS too when the
+    /// `png` feature is disabled), matching the raster formats Chrome decodes (including animated
+    /// AVIF and JPEG XL). Animated GIF, animated WebP and browser-decoded APNG decode every frame
+    /// through WebCodecs `ImageDecoder` where available (Chrome, Edge and Firefox), feeding the
+    /// same timing, loop count and memory-budget rules as native; where `ImageDecoder` is absent
+    /// (such as Safari), they fall back to their first frame through `createImageBitmap`, as do
+    /// animated AVIF and animated JPEG XL.
     pub fn load(&self, bytes: impl Into<Arc<[u8]>>) -> Image {
         let bytes = bytes.into();
         let mut hash = blake3::Hasher::new();
@@ -252,7 +248,7 @@ impl ImageCache {
         #[cfg(target_arch = "wasm32")]
         {
             let weak = target.downgrade();
-            let wake = self.wake.clone();
+            let wake = self.waker.clone();
             wasm_bindgen_futures::spawn_local(async move {
                 let Some(Ok(decoded)) = from_url::mip_chain_in_slices(width, height, &bytes, || weak.is_current(ticket)).await else {
                     return;
@@ -290,8 +286,33 @@ impl ImageCache {
     }
 
     pub(crate) fn request_set(&self, id: ImageId, input: Input, srcset: Option<Arc<str>>) -> Image {
-        let mut entries = self.entries.lock().unwrap();
-        if let Some(state) = entries.get(&id).and_then(Weak::upgrade) { return Image::new(state); }
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = entries.get(&id).and_then(Weak::upgrade) {
+            return Image::new(state);
+        }
+        // A small straight RGBA image (a 16 pt tile at 2x) is ready at once: its mips take
+        // microseconds, less than handing it to a decoder, and the view that asked for it draws it
+        // in the same frame rather than a placeholder first. Decode and finish outside `entries`
+        // so the cache lock is never held during mip generation, `Image::finish`, or waking.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Input::Rgba(w, h, _) = &input
+            && u64::from(*w) * u64::from(*h) <= INLINE_RGBA_PIXELS
+        {
+            drop(entries);
+            let image = Image::new(Arc::new(State { id, pixels: Pixels::from_url(None, srcset), decoded: OnceLock::new() }));
+            if let Some(decoded) = input.decode_caught(&|| true) {
+                image.finish(decoded);
+            }
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(state) = entries.get(&id).and_then(Weak::upgrade) {
+                return Image::new(state);
+            }
+            entries.retain(|_, value| value.strong_count() > 0);
+            entries.insert(id, Arc::downgrade(image.state()));
+            drop(entries);
+            (self.waker)();
+            return image;
+        }
         entries.retain(|_, value| value.strong_count() > 0);
         let url: Option<Arc<str>> = match &input {
             Input::Url(url, _) => Some(url.as_str().into()),
@@ -301,20 +322,7 @@ impl ImageCache {
         };
         let image = Image::new(Arc::new(State { id, pixels: Pixels::from_url(url, srcset), decoded: OnceLock::new() }));
         entries.insert(id, Arc::downgrade(image.state()));
-        // A small straight RGBA image (a 16 pt tile at 2x) is ready at once: its mips take
-        // microseconds, less than handing it to a decoder, and the view that asked for it draws it
-        // in the same frame rather than a placeholder first. It still wakes the app once, as a
-        // decoded one does: a caller outside a view's build (an overlay's state, a poll) is
-        // redrawn by that wake alone.
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Input::Rgba(w, h, _) = &input && u64::from(*w) * u64::from(*h) <= INLINE_RGBA_PIXELS {
-            if let Some(decoded) = input.decode_caught(&|| true) {
-                image.finish(decoded);
-            }
-            drop(entries);
-            (self.waker)();
-            return image;
-        }
+        drop(entries);
         #[cfg(not(target_arch = "wasm32"))]
         if !decode_later(Job { target: JobTarget::Image(Arc::downgrade(image.state())), input, waker: self.waker.clone() }) {
             image.state().decoded.set(Err(DecodeFailure::from(ImageError("image worker stopped".into())))).ok();
@@ -325,65 +333,39 @@ impl ImageCache {
             // guess, replaced in the same frame once layout knows the size) fetches nothing,
             // and one dropped while its bytes download or decode never finishes or wakes.
             let weak = Arc::downgrade(image.state());
-            let wake = self.wake.clone();
+            let wake = self.waker.clone();
             wasm_bindgen_futures::spawn_local(async move {
                 let alive = || wanted(&weak);
                 if !alive() { return; }
                 let decoded = match input {
-                    Input::Url(url, px) => {
-                        let fetched = from_url::fetch(&url).await;
-                        if !alive() { return; }
-                        match fetched {
-                            Ok(fetched) => match from_url::land_in_slices(&url, fetched, px, None, alive).await {
-                                Some(res) => res,
-                                None => return,
-                            },
-                            Err(e) => Err(e),
-                        }.map_err(DecodeFailure::from)
-                    }
+                    Input::Url(url, px) => match from_url::fetch_and_land_in_slices(&url, px, &alive).await {
+                        Some(res) => res.map_err(DecodeFailure::from),
+                        None => return,
+                    },
                     Input::Encoded(bytes) if browser_decodes(&bytes) => {
-                        let decoded = decode_encoded_in_browser(&bytes, ImageLimits::new()).await;
-                        if !alive() { return; }
-                        match decoded {
-                            Ok(fetched) => match from_url::land_in_slices("image", fetched, 0, None, alive).await {
-                                Some(res) => res,
-                                None => return,
-                            },
-                            Err(e) => Err(e),
-                        }.map_err(DecodeFailure::from)
+                        match decode_encoded_in_browser(&bytes, ImageLimits::new(), None, true, &alive).await {
+                            Some(res) => res.map_err(DecodeFailure::from),
+                            None => return,
+                        }
                     }
                     Input::EncodedLimited(bytes, limits) if browser_decodes(&bytes) => {
-                        let decoded = decode_encoded_in_browser(&bytes, limits).await;
-                        if !alive() { return; }
-                        match decoded {
-                            Ok(fetched) => match from_url::land_in_slices("image", fetched, 0, None, alive).await {
-                                Some(res) => res,
-                                None => return,
-                            },
-                            Err(e) => Err(e),
-                        }.map_err(DecodeFailure::from)
+                        match decode_encoded_in_browser(&bytes, limits, None, true, &alive).await {
+                            Some(res) => res.map_err(DecodeFailure::from),
+                            None => return,
+                        }
                     }
                     Input::EncodedScaled(bytes, max_px) if browser_decodes(&bytes) => {
-                        let decoded = decode_encoded_in_browser(&bytes, ImageLimits::new()).await;
-                        if !alive() { return; }
-                        match decoded {
-                            Ok(fetched) => match from_url::land_in_slices("image", fetched, max_px, Some(max_px), alive).await {
-                                Some(res) => res,
-                                None => return,
-                            },
-                            Err(e) => Err(e),
-                        }.map_err(DecodeFailure::from)
+                        match decode_encoded_in_browser(&bytes, ImageLimits::new(), Some(max_px), false, &alive).await {
+                            Some(res) => res.map_err(DecodeFailure::from),
+                            None => return,
+                        }
                     }
                     Input::EncodedScaledLimited(bytes, max_px, limits) if browser_decodes(&bytes) => {
-                        let decoded = decode_encoded_in_browser(&bytes, limits).await;
-                        if !alive() { return; }
-                        match decoded {
-                            Ok(fetched) => match from_url::land_in_slices("image", fetched, max_px, Some(max_px), alive).await {
-                                Some(res) => res,
-                                None => return,
-                            },
-                            Err(e) => Err(e),
-                        }.map_err(DecodeFailure::from)
+                        let allow_anim = limits.stream_animations_over().is_some();
+                        match decode_encoded_in_browser(&bytes, limits, Some(max_px), allow_anim, &alive).await {
+                            Some(res) => res.map_err(DecodeFailure::from),
+                            None => return,
+                        }
                     }
                     input => match input.decode(&alive) {
                         Some(res) => res,
@@ -396,5 +378,55 @@ impl ImageCache {
             });
         }
         image
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[test]
+    fn request_set_recovers_from_poisoned_entries_and_runs_waker_unlocked() {
+        let slot: Arc<OnceLock<Arc<ImageCache>>> = Arc::new(OnceLock::new());
+        let slot_for_waker = slot.clone();
+        let unlocked_in_waker = Arc::new(AtomicBool::new(false));
+        let unlocked_flag = unlocked_in_waker.clone();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_for_waker = wakes.clone();
+
+        let cache = Arc::new(ImageCache::new(Arc::new(move || {
+            let count = wakes_for_waker.fetch_add(1, Ordering::SeqCst) + 1;
+            if count == 1
+                && let Some(cache) = slot_for_waker.get()
+            {
+                if !matches!(cache.entries.try_lock(), Err(std::sync::TryLockError::WouldBlock)) {
+                    unlocked_flag.store(true, Ordering::SeqCst);
+                }
+                let nested = cache.rgba(1, 1, vec![1, 2, 3, 255]);
+                assert_eq!(nested.size(), Some([1, 1]));
+            }
+        })));
+        assert!(slot.set(cache.clone()).is_ok());
+
+        let cache_to_poison = cache.clone();
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = cache_to_poison.entries.lock().unwrap();
+            panic!("poison ImageCache::entries");
+        }));
+        assert!(poisoned.is_err());
+        assert!(cache.entries.lock().is_err(), "entries mutex should be poisoned");
+
+        let inline = cache.rgba(2, 2, [10, 20, 30, 255].repeat(4));
+        assert_eq!(inline.size(), Some([2, 2]));
+        assert!(unlocked_in_waker.load(Ordering::SeqCst), "waker must run with entries unlocked");
+        assert_eq!(wakes.load(Ordering::SeqCst), 2);
+
+        let hit = cache.rgba(2, 2, [10, 20, 30, 255].repeat(4));
+        assert!(Arc::ptr_eq(inline.state(), hit.state()));
+        assert_eq!(wakes.load(Ordering::SeqCst), 2, "cache hit must not re-wake");
+
+        let srcset = cache.url_set(&[("https://example.com/pic-320.avif", 320)], 100.0, 1.0);
+        assert_eq!(srcset.pixels().source_set(), Some("https://example.com/pic-320.avif 320w"));
     }
 }

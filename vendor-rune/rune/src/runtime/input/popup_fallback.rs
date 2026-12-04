@@ -379,9 +379,27 @@ impl RuntimeCore {
                 );
                 for effect in effects {
                     if matches!(effect, PopupFallbackEffect::Deliver) {
-                        post_tx.cold_mut().popup_menu_opened = true;
-                        app.on_popup_menu(request.clone(), post_tx);
-                        self.latch_requests(app, post_tx);
+                        let mut one = self.transaction(app);
+                        one.cold_mut().popup_menu_opened = true;
+                        if self.panic_recovery_enabled() {
+                            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| app.on_popup_menu(request.clone(), &mut one))) {
+                                Ok(()) => {
+                                    if !one.stays_local() { app.notify_state_changed(); }
+                                    merge(post_tx, one);
+                                    self.latch_requests(app, post_tx);
+                                }
+                                Err(payload) => {
+                                    drop(one);
+                                    self.handle_caught_panic(app, panic_recovery::PanicPhase::Handler, payload);
+                                    app.notify_state_changed();
+                                }
+                            }
+                        } else {
+                            app.on_popup_menu(request.clone(), &mut one);
+                            if !one.stays_local() { app.notify_state_changed(); }
+                            merge(post_tx, one);
+                            self.latch_requests(app, post_tx);
+                        }
                     }
                 }
                 self.commit.dirty = true;
@@ -392,8 +410,8 @@ impl RuntimeCore {
 
     /// Flushes a post-commit popup resolution or delivery transaction: drains any memory-clipboard
     /// paste queued by a field menu, carries `EndOfFrameRequests` and wakes, and commits dirty
-    /// state changes in the same frame (matching `finish_deferred_field_menu`).
-    fn flush_popup_post_tx(
+    /// state changes in the same frame. `finish_deferred_field_menu` uses it too.
+    pub(in crate::runtime) fn flush_popup_post_tx(
         &mut self,
         app: &mut dyn AppDriver,
         mut post_tx: Tx,
@@ -409,8 +427,12 @@ impl RuntimeCore {
                     self.frame.queue.push_queued(queued);
                     continue;
                 }
-                if self.run_action(app, queued.action, &mut post_tx) {
+                let res = self.run_action(app, queued.action, &mut post_tx);
+                if res.ran {
                     self.commit.dirty = true;
+                }
+                if res.shared {
+                    app.notify_state_changed();
                 }
             }
             deferred.extend_from(&mut post_tx);

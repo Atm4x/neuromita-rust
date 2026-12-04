@@ -27,12 +27,19 @@ license = "MIT"
 default = [
     "metal-backend",
     "ogg-audio",
+    "web-video",
     "rune-gpu/default",
 ]
 metal-backend = ["rune-gpu/metal-backend"]
 ogg-audio = [
     "dep:symphonia",
     "dep:opuscule",
+]
+web-video = [
+    "dep:js-sys",
+    "dep:wasm-bindgen",
+    "dep:wasm-bindgen-futures",
+    "dep:web-sys",
 ]
 
 [lib]
@@ -90,6 +97,33 @@ default-features = false
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies.pollster]
 version = "1"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies.js-sys]
+version = "0.3"
+optional = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies.wasm-bindgen]
+version = "0.2"
+optional = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies.wasm-bindgen-futures]
+version = "0.4"
+optional = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies.web-sys]
+version = "0.3"
+features = [
+    "Document",
+    "Element",
+    "Event",
+    "EventTarget",
+    "HtmlElement",
+    "HtmlMediaElement",
+    "HtmlVideoElement",
+    "MediaError",
+    "Window",
+]
+optional = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies.wgpu]
 version = "~30.0.1"

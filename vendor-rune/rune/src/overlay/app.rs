@@ -36,6 +36,9 @@ pub(super) trait OverlayApp {
     fn run_setup(&mut self, waker: Waker);
     /// Runs the configured `on_availability` callback, returning whether one was installed.
     fn notify_availability(&mut self, availability: super::Availability) -> bool;
+    /// Runs the configured `ConfiguredOverlay::outside` callback, returning whether one was installed.
+    #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    fn notify_outside_press(&mut self, button: crate::PointerButton) -> bool;
     /// Drains queued typed updates into `rt`, returning `(queued, updated)`.
     fn drain_updates(&mut self) -> (bool, bool);
     /// Closes the typed `updates` queue and drops all pending updates unrun outside the mutex.
@@ -163,6 +166,7 @@ pub(super) struct TypedOverlayApp<T: 'static> {
     pub(super) compositor: Option<Box<dyn Compositor<T>>>,
     pub(super) setup: Option<fn(&mut T, Waker)>,
     pub(super) on_availability: Option<fn(&mut T, super::Availability, &mut Tx)>,
+    pub(super) on_outside_press: Option<fn(&mut T, crate::PointerButton, &mut Tx)>,
     pub(super) shared: Arc<Shared<T>>,
     pub(super) after_hidden_slot: AfterHiddenSlot<T>,
 }
@@ -181,7 +185,18 @@ impl<T: 'static> OverlayApp for TypedOverlayApp<T> {
 
     fn run_setup(&mut self, waker: Waker) {
         if let Some(setup) = self.setup.take() {
-            crate::text::lend(&mut self.rt.text, || setup(&mut self.rt.state, waker));
+            #[cfg(feature = "hot")]
+            {
+                self.rt.hooks.setup = Some((setup, waker.clone()));
+            }
+            crate::text::lend(&mut self.rt.text, || {
+                #[cfg(feature = "hot")]
+                if crate::hot::enabled() {
+                    crate::hot::patched_or_original!("setup", setup, &mut self.rt.state, waker);
+                    return;
+                }
+                setup(&mut self.rt.state, waker);
+            });
         }
     }
 
@@ -192,6 +207,17 @@ impl<T: 'static> OverlayApp for TypedOverlayApp<T> {
             crate::hot::patched_or_original!("callback", f, state, availability, tx);
             #[cfg(not(feature = "hot"))]
             f(state, availability, tx);
+        });
+        true
+    }
+
+    fn notify_outside_press(&mut self, button: crate::PointerButton) -> bool {
+        let Some(f) = self.on_outside_press else { return false };
+        self.rt.update(|state, tx| {
+            #[cfg(feature = "hot")]
+            crate::hot::patched_or_original!("callback", f, state, button, tx);
+            #[cfg(not(feature = "hot"))]
+            f(state, button, tx);
         });
         true
     }
@@ -226,7 +252,7 @@ impl<T: 'static> OverlayApp for TypedOverlayApp<T> {
     }
 
     fn compositor_animating(&self) -> bool {
-        self.compositor.as_ref().is_some_and(|c| c.animating())
+        self.compositor.as_ref().is_some_and(|c| c.animating()) || self.rt.frame.compositor_redraw_requested()
     }
 
     fn render_compositor(&mut self, args: OverlayRenderArgs<'_>) -> bool {
@@ -245,7 +271,9 @@ impl<T: 'static> OverlayApp for TypedOverlayApp<T> {
 pub(crate) struct AppOverlayDefaults {
     pub(crate) font_smoothing: crate::FontSmoothing,
     pub(crate) wheel_glide: bool,
+    pub(crate) wheel_curve: crate::WheelCurve,
     pub(crate) wheel_line: Option<f32>,
+    pub(crate) trackpad_momentum: Option<bool>,
 }
 
 impl Default for AppOverlayDefaults {
@@ -253,7 +281,9 @@ impl Default for AppOverlayDefaults {
         Self {
             font_smoothing: crate::FontSmoothing::default(),
             wheel_glide: true,
+            wheel_curve: crate::WheelCurve::Chromium,
             wheel_line: None,
+            trackpad_momentum: None,
         }
     }
 }
@@ -317,7 +347,9 @@ pub(crate) fn make_pending_overlay<T: 'static, C: Into<ConfiguredOverlay<T>>>(
 struct InheritedOverlaySettings {
     font_smoothing: bool,
     wheel_glide: bool,
+    wheel_curve: bool,
     wheel_line: bool,
+    trackpad_momentum: bool,
 }
 
 /// Non-generic overlay host stored in `App::overlays` and `Windows::hosts`.
@@ -344,17 +376,26 @@ fn build_parts<T: 'static>(
     }
     let ConfiguredOverlay {
         spec, options, on_key, on_created, on_availability, poll, compositor, setup, mut runtime, font_smoothing,
-        wheel_glide, wheel_line, macos_level, macos_color_space, window_backdrop, frame_latency, wide_color, vsync, keyboard_dispatch, pointer_dispatch,
+        wheel_glide, wheel_curve, wheel_line, trackpad_momentum, macos_level, macos_color_space, window_backdrop, frame_latency, wide_color, vsync, keyboard_dispatch, pointer_dispatch,
         on_materials, animate_reveal, release_after, renderer, sizing, min_size, max_size,
+        outside_namespace, on_outside_press, wayland_layer, wayland_surface,
     } = configured;
     let inherited = InheritedOverlaySettings {
         font_smoothing: font_smoothing.is_none(),
         wheel_glide: wheel_glide.is_none(),
+        wheel_curve: wheel_curve.is_none(),
         wheel_line: wheel_line.is_none(),
+        trackpad_momentum: trackpad_momentum.is_none(),
     };
     runtime.font_smoothing = font_smoothing.unwrap_or(defaults.app.font_smoothing);
     runtime.wheel_glide = wheel_glide.unwrap_or(defaults.app.wheel_glide);
+    runtime.wheel_curve = wheel_curve.unwrap_or(defaults.app.wheel_curve);
     runtime.wheel_line = wheel_line.unwrap_or(defaults.app.wheel_line);
+    runtime.trackpad_momentum = Some(
+        trackpad_momentum
+            .or(defaults.app.trackpad_momentum)
+            .unwrap_or(crate::runtime::NATIVE_TRACKPAD_MOMENTUM),
+    );
     let shared_core = shared.core.clone();
     let text = TextSystem::for_window(defaults.fonts, defaults.families);
     let mut rt = Runtime::with_text(state, spec.view, spec.size, Env::default(), text);
@@ -396,10 +437,14 @@ fn build_parts<T: 'static>(
     core.on_materials = on_materials;
     core.requested_renderer = renderer;
     core.sizing = super::sizing::SizingConfig { mode: sizing, min_size, max_size };
+    core.wayland_layer = wayland_layer;
+    core.sync_runtime_sizing(rt.core_mut());
     core.prewarm_effects = defaults.prewarm_effects;
     core.terminal_loss.set_latch(defaults.gpu_loss_latch.clone());
+    core.outside_namespace = outside_namespace;
+    core.wayland_surface = wayland_surface;
     let after_hidden_slot = AfterHiddenSlot::new(shared.clone());
-    let typed = TypedOverlayApp { rt, compositor, setup, on_availability, shared, after_hidden_slot };
+    let typed = TypedOverlayApp { rt, compositor, setup, on_availability, on_outside_press, shared, after_hidden_slot };
     (core, typed, inherited)
 }
 
@@ -438,9 +483,21 @@ impl OverlayHost {
         }
     }
 
+    pub(super) fn inherit_wheel_curve(&mut self, curve: crate::WheelCurve) {
+        if self.inherited.wheel_curve {
+            self.app.rt_mut().set_wheel_curve(curve);
+        }
+    }
+
     pub(super) fn inherit_wheel_line(&mut self, points: Option<f32>) {
         if self.inherited.wheel_line {
             self.app.rt_mut().set_wheel_line(points);
+        }
+    }
+
+    pub(super) fn inherit_trackpad_momentum(&mut self, on: bool) {
+        if self.inherited.trackpad_momentum {
+            self.app.rt_mut().set_trackpad_momentum(on);
         }
     }
 
@@ -462,6 +519,7 @@ pub(super) struct Overlay<T: 'static> {
     pub(super) compositor: Option<Box<dyn Compositor<T>>>,
     pub(super) setup: Option<fn(&mut T, Waker)>,
     pub(super) on_availability: Option<fn(&mut T, super::Availability, &mut Tx)>,
+    pub(super) on_outside_press: Option<fn(&mut T, crate::PointerButton, &mut Tx)>,
     pub(super) shared: Arc<Shared<T>>,
     pub(super) after_hidden_slot: AfterHiddenSlot<T>,
 }
@@ -483,6 +541,7 @@ struct BorrowOverlayApp<'a, T: 'static> {
     compositor: &'a mut Option<Box<dyn Compositor<T>>>,
     setup: &'a mut Option<fn(&mut T, Waker)>,
     on_availability: Option<fn(&mut T, super::Availability, &mut Tx)>,
+    on_outside_press: Option<fn(&mut T, crate::PointerButton, &mut Tx)>,
     shared: &'a Arc<Shared<T>>,
     after_hidden_slot: &'a mut AfterHiddenSlot<T>,
 }
@@ -498,7 +557,18 @@ impl<T: 'static> OverlayApp for BorrowOverlayApp<'_, T> {
     fn has_poll(&self) -> bool { self.rt.poll.is_some() }
     fn run_setup(&mut self, waker: Waker) {
         if let Some(setup) = self.setup.take() {
-            crate::text::lend(&mut self.rt.text, || setup(&mut self.rt.state, waker));
+            #[cfg(feature = "hot")]
+            {
+                self.rt.hooks.setup = Some((setup, waker.clone()));
+            }
+            crate::text::lend(&mut self.rt.text, || {
+                #[cfg(feature = "hot")]
+                if crate::hot::enabled() {
+                    crate::hot::patched_or_original!("setup", setup, &mut self.rt.state, waker);
+                    return;
+                }
+                setup(&mut self.rt.state, waker);
+            });
         }
     }
     fn notify_availability(&mut self, availability: super::Availability) -> bool {
@@ -508,6 +578,16 @@ impl<T: 'static> OverlayApp for BorrowOverlayApp<'_, T> {
             crate::hot::patched_or_original!("callback", f, state, availability, tx);
             #[cfg(not(feature = "hot"))]
             f(state, availability, tx);
+        });
+        true
+    }
+    fn notify_outside_press(&mut self, button: crate::PointerButton) -> bool {
+        let Some(f) = self.on_outside_press else { return false };
+        self.rt.update(|state, tx| {
+            #[cfg(feature = "hot")]
+            crate::hot::patched_or_original!("callback", f, state, button, tx);
+            #[cfg(not(feature = "hot"))]
+            f(state, button, tx);
         });
         true
     }
@@ -531,7 +611,7 @@ impl<T: 'static> OverlayApp for BorrowOverlayApp<'_, T> {
         self.compositor.as_ref().map_or(wgpu::Features::empty(), |c| c.features())
     }
     fn compositor_animating(&self) -> bool {
-        self.compositor.as_ref().is_some_and(|c| c.animating())
+        self.compositor.as_ref().is_some_and(|c| c.animating()) || self.rt.frame.compositor_redraw_requested()
     }
     fn render_compositor(&mut self, args: OverlayRenderArgs<'_>) -> bool {
         crate::frame::compositor::render(self.compositor.as_deref_mut(), &mut *self.rt, args)
@@ -554,6 +634,7 @@ macro_rules! with_app {
             compositor: &mut $self.compositor,
             setup: &mut $self.setup,
             on_availability: $self.on_availability,
+            on_outside_press: $self.on_outside_press,
             shared: &$self.shared,
             after_hidden_slot: &mut $self.after_hidden_slot,
         };
@@ -567,8 +648,12 @@ impl<T: 'static> Overlay<T> {
         let defaults = OverlayDefaults::from_spec(app, AppOverlayDefaults::default(), None, crate::PrewarmEffects::NONE, None);
         let (shared, handle) = OverlayHandle::<T>::pending();
         let (core, typed, _) = build_parts(configured.into(), state, &defaults, shared);
-        let TypedOverlayApp { rt, compositor, setup, on_availability, shared, after_hidden_slot } = typed;
-        (Overlay { core, rt, compositor, setup, on_availability, shared, after_hidden_slot }, handle)
+        let TypedOverlayApp { rt, compositor, setup, on_availability, on_outside_press, shared, after_hidden_slot } = typed;
+        (Overlay { core, rt, compositor, setup, on_availability, on_outside_press, shared, after_hidden_slot }, handle)
+    }
+
+    pub(super) fn deliver_outside_press(&mut self, button: crate::PointerButton) {
+        with_app!(self, |core, app| core.deliver_outside_press(&mut app, button))
     }
 
     pub(super) fn wake_deadline(&self) -> Option<Instant> { self.core.wake_deadline(self.rt.core()) }
@@ -649,6 +734,10 @@ impl<T: 'static> Overlay<T> {
     pub(super) fn dispatch_pointer(&mut self, source: super::pointer_inject::InputSource, event: crate::PointerInput) {
         with_app!(self, |core, app| core.dispatch_pointer(&mut app, source, event))
     }
+    #[cfg(all(test, unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    pub(super) fn surface_input(&mut self, input: crate::platform::layer_shell::Input) {
+        with_app!(self, |core, app| core.surface_input(&mut app, input))
+    }
 
     pub(super) fn touch_event(&mut self, touch: &winit::event::Touch) {
         with_app!(self, |core, app| {
@@ -676,6 +765,33 @@ impl<T: 'static> Overlay<T> {
     }
     pub(super) fn step_frame(&mut self, at: Instant, prewarm: bool) -> (bool, f64) {
         with_app!(self, |core, app| super::frame::step(&mut app, &mut core.clock, at, prewarm))
+    }
+    pub(super) fn loop_gate(&mut self, prewarm: bool, first_surface_frame: bool, native_blocking: bool) -> super::frame::LoopGate {
+        with_app!(self, |core, app| core.loop_gate(&app, prewarm, first_surface_frame, native_blocking))
+    }
+    pub(super) fn step_runtime_frame(
+        &mut self,
+        at: Instant,
+        prewarm: bool,
+        first_surface_frame: bool,
+        native_blocking: bool,
+    ) -> super::frame::FrameStep {
+        with_app!(self, |core, app| {
+            let only_loops = core.loop_gate(&app, prewarm, first_surface_frame, native_blocking).allowed();
+            let stepped = super::frame::step_runtime_core(
+                &mut app,
+                &mut core.clock,
+                at,
+                prewarm,
+                core.runtime_idle,
+                core.dirty,
+                only_loops,
+            );
+            core.dirty = false;
+            core.idle = super::frame::idle_after(app.rt(), stepped.animating, None);
+            core.runtime_idle = !prewarm && core.idle;
+            stepped
+        })
     }
     pub(super) fn quiet_step_frame(&mut self, presented: &crate::window::Presented, config: &wgpu::SurfaceConfiguration, now: Instant, next_tick: Option<Instant>) -> Option<(bool, f64)> {
         with_app!(self, |core, app| super::frame::quiet_step(&mut app, &mut core.clock, presented, config, now, next_tick))
@@ -725,3 +841,6 @@ impl<T: 'static> Overlay<T> {
 #[cfg(test)]
 #[path = "app_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "primary_selection_tests.rs"]
+mod primary_selection_tests;

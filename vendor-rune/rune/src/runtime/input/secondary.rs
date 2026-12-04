@@ -137,7 +137,7 @@ impl RuntimeCore {
 
     /// Whether active modal `i` is a menu modal (`role == "menu"` on itself or a direct child),
     /// excluding dialogs (`"dialog"`) and select listboxes (`"listbox"`).
-    fn is_menu_modal(&self, i: usize) -> bool {
+    pub(in crate::runtime) fn is_menu_modal(&self, i: usize) -> bool {
         let menu = |j: usize| self.tree.nodes[j].role == "menu";
         menu(i) || (i + 1..self.tree.nodes.len())
             .take_while(|&j| self.tree.nodes[j].parent.is_some_and(|p| p >= i))
@@ -156,7 +156,7 @@ impl RuntimeCore {
     /// `ModalScope` in effect.
     pub(super) fn repost_allowed(&self, modal: &str, outer: Option<&str>) -> bool {
         let current = self.active_modal().map(|i| self.tree.nodes[i].path.as_str());
-        current != Some(modal) && (current.is_none() || current == outer)
+        !self.has_active_modal_path(modal) && (current.is_none() || current == outer)
     }
 
     /// Under `Cx::web_focus` a right-click focuses the control it's on, as Chromium's mousedown
@@ -181,6 +181,7 @@ impl RuntimeCore {
             return;
         }
         let (x, y) = self.locked_point(x, y);
+        self.interrupt_scroll_coast(None);
         let starts_gesture = !self.pointer.any_button_down() && !self.pointer.captured();
         self.pointer.note_button_down(crate::PointerButton::Secondary);
         self.pointer.pos = Some((x, y));
@@ -189,9 +190,7 @@ impl RuntimeCore {
         self.release_hover_hold();
         self.kbd.focus.step(focus_machine::FocusEvent::Pointed);
         self.dismiss_help();
-        if let Some(i) = self.active_modal()
-            && !self.point_in_modal(i, x, y)
-        {
+        if let Some(i) = self.modal_blocking_point(x, y) {
             self.pointer.clear_tint();
             let modal = self.tree.nodes[i].handlers.modal.as_ref();
             let can_dismiss_outside = modal.is_some_and(|m| m.outside && m.dismiss.is_some());
@@ -241,26 +240,7 @@ impl RuntimeCore {
             return false;
         };
         let n = &self.tree.nodes[di];
-        let r = n.target;
-        let [lx, ly] = self.to_local(di, x, y);
-        let d = Drag {
-            phase: Phase::Down,
-            x: lx,
-            y: ly,
-            w: r[2] - r[0],
-            h: r[3] - r[1],
-            start_x: lx,
-            start_y: ly,
-            dx: 0.0,
-            dy: 0.0,
-            data: 0.0,
-            clicks: 1,
-            cancelled: false,
-            rtl: n.flow == crate::el::Flow::Rtl,
-            window: [x, y],
-            screen: self.screen_at(x, y),
-            edge: None,
-        };
+        let d = self.down_drag(di, x, y, 1);
         let path = n.path.clone();
         let drag_handler = n.handlers.on_drag.clone();
         if drag_handler.is_some() {

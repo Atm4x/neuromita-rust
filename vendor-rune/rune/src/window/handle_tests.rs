@@ -270,3 +270,263 @@ fn display_returns_none_when_unbound_or_headless_even_with_remembered_displays()
     assert_eq!(handle.display(), None);
     crate::window::displays::reset();
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn bound_route_drains_pre_bind_requests_outside_lock_and_allows_reentrant_send() {
+    let handle = WindowHandle::new("reentrant");
+    handle.activate("tok-startup");
+    let reentrant_in_queued = handle.clone();
+    handle.send(move |slot| {
+        reentrant_in_queued.focus();
+        WakeEvent::Position(slot, (1, 2))
+    });
+    handle.set_position((3, 4));
+
+    let received: Arc<Mutex<Vec<(usize, &'static str)>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&received);
+    let sent_close = Arc::new(AtomicBool::new(false));
+    let sent_close_flag = Arc::clone(&sent_close);
+    let reentrant_in_sink = handle.clone();
+    handle.bind_sink(
+        BoundSink::Test(Arc::new(move |ev| {
+            let tag = match ev {
+                WakeEvent::Focus(slot) => (slot, "focus"),
+                WakeEvent::Position(slot, (1, 2)) => (slot, "pos_1_2"),
+                WakeEvent::Position(slot, (3, 4)) => (slot, "pos_3_4"),
+                WakeEvent::Window(slot, WindowRequest::Close) => (slot, "close"),
+                WakeEvent::Window(slot, WindowRequest::Hide) => (slot, "hide"),
+                _ => (usize::MAX, "other"),
+            };
+            sink.lock().unwrap().push(tag);
+            if !sent_close_flag.swap(true, Ordering::AcqRel) {
+                reentrant_in_sink.close();
+            }
+        })),
+        5,
+        true,
+    );
+
+    assert_eq!(handle.take_startup_token().as_deref(), Some("tok-startup"));
+    assert_eq!(handle.take_startup_token(), None);
+
+    let reentrant_in_live_send = handle.clone();
+    handle.send(move |slot| {
+        reentrant_in_live_send.hide();
+        WakeEvent::Position(slot, (1, 2))
+    });
+
+    assert_eq!(
+        *received.lock().unwrap(),
+        vec![
+            (5, "focus"),
+            (5, "close"),
+            (5, "pos_1_2"),
+            (5, "pos_3_4"),
+            (5, "hide"),
+            (5, "pos_1_2"),
+        ]
+    );
+}
+
+#[test]
+fn window_handle_tolerates_poisoned_route_and_window_mutexes() {
+    let handle = WindowHandle::new("poisoned");
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = handle.native.route.lock().unwrap();
+        panic!("poison route");
+    })).is_err());
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = handle.native.window.lock().unwrap();
+        panic!("poison window");
+    })).is_err());
+    assert!(handle.native.route.is_poisoned());
+    assert!(handle.native.window.is_poisoned());
+
+    assert!(!handle.headless_pending());
+    handle.focus();
+    assert!(handle.headless_pending());
+    let taken = handle.take_headless();
+    assert!(matches!(taken[..], [WakeEvent::Focus(0)]));
+    assert_eq!(handle.window().err().as_deref(), Some("window is closed"));
+    assert!(!handle.is_ready());
+    assert_eq!(handle.window_number(), None);
+    assert_eq!(handle.scale(), None);
+    assert_eq!(handle.restorable_state(), None);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        handle.activate("poison-token");
+        let events: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
+        let sink = Arc::clone(&events);
+        handle.bind_sink(
+            BoundSink::Test(Arc::new(move |_| *sink.lock().unwrap() += 1)),
+            3,
+            true,
+        );
+        assert_eq!(handle.take_startup_token().as_deref(), Some("poison-token"));
+        handle.close();
+        assert_eq!(*events.lock().unwrap(), 1);
+    }
+}
+
+#[test]
+fn transient_outcome_is_none_without_live_window_and_stores_raw_state() {
+    let handle = WindowHandle::new("chooser");
+    assert_eq!(handle.transient_outcome(), None);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        handle.set_transient_outcome(Some(crate::TransientOutcome::Applied));
+        assert_eq!(
+            crate::TransientOutcome::from_raw(handle.native.transient_outcome.load(Ordering::Acquire)),
+            Some(crate::TransientOutcome::Applied),
+        );
+        // Still None externally while no native window backs the handle.
+        assert_eq!(handle.transient_outcome(), None);
+        handle.set_transient_outcome(None);
+        assert_eq!(
+            crate::TransientOutcome::from_raw(handle.native.transient_outcome.load(Ordering::Acquire)),
+            None,
+        );
+    }
+}
+
+#[test]
+fn accepts_pointer_hittest_matrix_covers_click_through_and_concealed() {
+    assert!(accepts_pointer_hittest(false, false));
+    assert!(!accepts_pointer_hittest(true, false));
+    assert!(!accepts_pointer_hittest(false, true));
+    assert!(!accepts_pointer_hittest(true, true));
+}
+
+#[test]
+fn closed_window_neither_conceals_nor_raises_and_queues_no_wake_events() {
+    let handle = WindowHandle::new("tab-strip");
+    assert!(!handle.is_concealed());
+    assert!(!handle.set_concealed(true));
+    assert!(!handle.is_concealed());
+    assert!(!handle.set_concealed(false));
+    assert!(!handle.raise());
+    assert!(!handle.headless_pending(), "conceal and raise must act directly without queuing hide/focus wake events");
+
+    // Even if the raw atomic flag were set without a live native window, `is_concealed` stays false.
+    handle.native.concealed.store(true, Ordering::Release);
+    assert!(!handle.is_concealed());
+    handle.native.concealed.store(false, Ordering::Release);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConcealCall {
+    Visual(bool),
+    Hittest(bool),
+}
+
+struct FakeConcealSeam {
+    visible: bool,
+    allow_visual: bool,
+    allow_hittest: bool,
+    calls: Vec<ConcealCall>,
+}
+
+impl FakeConcealSeam {
+    fn visible() -> Self {
+        Self { visible: true, allow_visual: true, allow_hittest: true, calls: Vec::new() }
+    }
+}
+
+impl ConcealSeam for FakeConcealSeam {
+    fn is_visible(&self) -> bool { self.visible }
+    fn set_visually_concealed(&mut self, concealed: bool) -> bool {
+        self.calls.push(ConcealCall::Visual(concealed));
+        self.allow_visual
+    }
+    fn set_cursor_hittest(&mut self, hittest: bool) -> bool {
+        self.calls.push(ConcealCall::Hittest(hittest));
+        self.allow_hittest
+    }
+}
+
+#[test]
+fn conceal_seam_round_trip_preserves_and_composes_click_through() {
+    let handle = WindowHandle::new("source");
+    let mut seam = FakeConcealSeam::visible();
+
+    // Conceal an interactive window: visually concealed + hit-testing disabled.
+    assert!(apply_conceal_with(&handle.native, true, true, &mut seam));
+    assert!(handle.native.concealed.load(Ordering::Acquire));
+    assert_eq!(seam.calls, vec![ConcealCall::Visual(true), ConcealCall::Hittest(false)]);
+
+    // Repeating conceal is an idempotent no-op.
+    seam.calls.clear();
+    assert!(apply_conceal_with(&handle.native, true, true, &mut seam));
+    assert!(seam.calls.is_empty());
+
+    // Revealing restores full opacity and hit-testing when click_through is false.
+    assert!(apply_conceal_with(&handle.native, false, true, &mut seam));
+    assert!(!handle.native.concealed.load(Ordering::Acquire));
+    assert_eq!(seam.calls, vec![ConcealCall::Visual(false), ConcealCall::Hittest(true)]);
+
+    // A click-through window stays non-hit-testable after conceal -> reveal.
+    handle.native.click_through.store(true, Ordering::Release);
+    seam.calls.clear();
+    assert!(apply_conceal_with(&handle.native, true, true, &mut seam));
+    assert!(apply_conceal_with(&handle.native, false, true, &mut seam));
+    assert_eq!(
+        seam.calls,
+        vec![
+            ConcealCall::Visual(true),
+            ConcealCall::Hittest(false),
+            ConcealCall::Visual(false),
+            ConcealCall::Hittest(false),
+        ],
+    );
+
+    // Changing click_through while concealed takes effect on reveal.
+    seam.calls.clear();
+    assert!(apply_conceal_with(&handle.native, true, true, &mut seam));
+    handle.native.click_through.store(false, Ordering::Release);
+    assert!(apply_conceal_with(&handle.native, false, true, &mut seam));
+    assert_eq!(
+        seam.calls,
+        vec![
+            ConcealCall::Visual(true),
+            ConcealCall::Hittest(false),
+            ConcealCall::Visual(false),
+            ConcealCall::Hittest(true),
+        ],
+    );
+}
+
+#[test]
+fn conceal_seam_rejects_hidden_window_rolls_back_on_error_and_cleans_up_on_hide() {
+    let handle = WindowHandle::new("hidden");
+    let mut hidden = FakeConcealSeam { visible: false, allow_visual: true, allow_hittest: true, calls: Vec::new() };
+    assert!(!apply_conceal_with(&handle.native, true, true, &mut hidden));
+    assert!(!apply_conceal_with(&handle.native, false, true, &mut hidden));
+    assert!(hidden.calls.is_empty());
+    assert!(!handle.native.concealed.load(Ordering::Acquire));
+
+    // Visual conceal failure aborts before touching hit-testing.
+    let mut deny_visual = FakeConcealSeam { visible: true, allow_visual: false, allow_hittest: true, calls: Vec::new() };
+    assert!(!apply_conceal_with(&handle.native, true, true, &mut deny_visual));
+    assert_eq!(deny_visual.calls, vec![ConcealCall::Visual(true)]);
+    assert!(!handle.native.concealed.load(Ordering::Acquire));
+
+    // Hit-test failure rolls back visual conceal so the window is not left invisible.
+    let mut deny_hit = FakeConcealSeam { visible: true, allow_visual: true, allow_hittest: false, calls: Vec::new() };
+    assert!(!apply_conceal_with(&handle.native, true, true, &mut deny_hit));
+    assert_eq!(
+        deny_hit.calls,
+        vec![ConcealCall::Visual(true), ConcealCall::Hittest(false), ConcealCall::Visual(false)],
+    );
+    assert!(!handle.native.concealed.load(Ordering::Acquire));
+
+    // Hide cleanup (`require_visible = false`) restores opacity and hit-testing even after the OS window hides.
+    let mut seam = FakeConcealSeam::visible();
+    assert!(apply_conceal_with(&handle.native, true, true, &mut seam));
+    seam.visible = false;
+    seam.calls.clear();
+    assert!(apply_conceal_with(&handle.native, false, false, &mut seam));
+    assert!(!handle.native.concealed.load(Ordering::Acquire));
+    assert_eq!(seam.calls, vec![ConcealCall::Visual(false), ConcealCall::Hittest(true)]);
+}

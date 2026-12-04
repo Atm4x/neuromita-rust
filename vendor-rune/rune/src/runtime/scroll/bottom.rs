@@ -145,7 +145,7 @@ impl ScrollState {
 /// Steps a glide toward the current bottom, or the offset `Tx::scroll_to` asked for while the
 /// content reaches it. Returns whether it is still moving.
 pub(in crate::runtime) fn glide(st: &mut ScrollState, dt: f32) -> bool {
-    let ScrollMode::Glide { v, to: aim, .. } = st.mode else { return false };
+    let ScrollMode::Glide { v, to: aim, direct, .. } = st.mode else { return false };
     let to = aim.offset().map_or(st.max, |to| to.min(st.max));
     // Content shrinking past the glide's end lands it there, rather than its speed carrying
     // it past and springing back.
@@ -157,7 +157,7 @@ pub(in crate::runtime) fn glide(st: &mut ScrollState, dt: f32) -> bool {
     let mut glide = Some(v);
     let moving = scroll_offset::glide_axis(st.glide_spring(), &mut st.offset, &mut glide, to, dt);
     st.mode = match glide {
-        Some(v) => st.mode.to_glide(v, aim),
+        Some(v) => st.mode.to_glide_with(v, aim, direct),
         None => st.mode.to_rest(),
     };
     moving
@@ -306,6 +306,19 @@ impl RuntimeCore {
     /// Scroll viewport `i`'s growth-stack child, if any.
     pub(in crate::runtime) fn scroll_stack(&self, i: usize) -> Option<usize> {
         self.scroll_children(i).find(|&c| self.tree.nodes[c].growth.is_some())
+    }
+
+    /// Whether any growth stack inside vertical scroll viewport `s` (without crossing a nested
+    /// vertical scroll viewport) currently has rows growing toward taller targets.
+    pub(in crate::runtime) fn viewport_growing(&self, s: usize) -> bool {
+        if self.motion.stacks.is_empty() { return false; }
+        if self.scroll_stack(s).and_then(|c| self.motion.stacks.get(&self.tree.nodes[c].id)).is_some_and(|st| st.growing) {
+            return true;
+        }
+        self.motion.stacks.iter().any(|(id, st)| {
+            st.growing
+                && self.tree.node_index.get(id).copied().is_some_and(|c| self.viewport_of(c) == Some(s))
+        })
     }
 
     /// How much further content `c` of viewport `i` has to travel to its layout than the

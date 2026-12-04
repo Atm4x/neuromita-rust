@@ -26,10 +26,12 @@ license = "MIT"
 [features]
 default = [
     "embedded-fonts",
+    "png",
     "svg",
     "rune-image/default",
 ]
 embedded-fonts = []
+png = ["rune-image/png"]
 segmenter-dictionaries = ["parley/complex-scripts"]
 svg = ["rune-image/svg"]
 
@@ -49,8 +51,9 @@ path = "tests/measure_worker.rs"
 name = "no_system_fonts"
 path = "tests/no_system_fonts.rs"
 
-[dependencies]
-skrifa = "0.44"
+[[test]]
+name = "no_user_font_smoothing_probe"
+path = "tests/no_user_font_smoothing_probe.rs"
 
 [dependencies.bytemuck]
 version = "1.25"
@@ -71,6 +74,10 @@ version = "0.12"
 features = ["std"]
 default-features = false
 
+[dependencies.parley_engine]
+version = "0.12"
+default-features = false
+
 [dependencies.rune-core]
 path = '..\rune-core'
 
@@ -78,14 +85,17 @@ path = '..\rune-core'
 path = '..\rune-image'
 default-features = false
 
+[dependencies.rune-justify]
+path = '..\rune-justify'
+
 [dependencies.rune-motion]
 path = '..\rune-motion'
 
 [dependencies.rustc-hash]
 version = "2"
 
-[dependencies.swash]
-version = "0.2.10"
+[dependencies.skrifa]
+version = "0.44"
 
 [dependencies.tiny-skia-path]
 path = "../../vendor/tiny-skia-path"
@@ -93,6 +103,9 @@ package = "rune-tiny-skia-path"
 
 [dependencies.unicode-segmentation]
 version = "1.13"
+
+[dependencies.zeno]
+version = "0.3.3"
 
 [dependencies.zeroize]
 version = "1.8"
@@ -123,6 +136,17 @@ default-features = false
 
 [target.'cfg(target_arch = "wasm32")'.dependencies.wasm-bindgen]
 version = "0.2"
+
+[target.'cfg(target_os = "ios")'.dependencies.objc2-core-graphics]
+version = "0.3"
+features = [
+    "std",
+    "CGBitmapContext",
+    "CGColorSpace",
+    "CGContext",
+    "CGImage",
+]
+default-features = false
 
 [target.'cfg(target_os = "macos")'.dev-dependencies.objc2]
 version = "0.6"
@@ -156,6 +180,9 @@ version = "0.3"
 features = [
     "std",
     "CFArray",
+    "CFBase",
+    "CFCGTypes",
+    "CFData",
     "CFDictionary",
     "CFLocale",
     "CFNumber",
@@ -174,6 +201,7 @@ features = [
     "CTFontDescriptor",
     "CTFontManager",
     "CTFontTraits",
+    "objc2-core-graphics",
 ]
 default-features = false
 

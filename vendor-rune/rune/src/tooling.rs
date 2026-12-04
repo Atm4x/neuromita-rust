@@ -30,7 +30,9 @@ pub struct AppSpec<S: 'static> {
     /// mono use, and `("Inter", "IBM Plex Mono")` on web when `fonts` is empty).
     pub fonts: &'static [&'static [u8]],
     pub families: (&'static str, &'static str),
-    /// Called once with a waker other threads use when new data arrives.
+    /// Called once at startup with a waker other threads use when new data arrives.
+    /// With `rune/hot` enabled, also re-runs through the patch table after each live edit
+    /// before the view recommits so theme and font edits take effect without a restart.
     pub setup: Option<fn(&mut S, Waker)>,
     /// Called at the start of every frame with seconds since start (virtual when headless;
     /// skipped when a resting timer's poll already stood for it) so background data and timers
@@ -237,8 +239,22 @@ pub(crate) fn runtime_for_configured<S: 'static>(
         rt.configure(config);
     }
     if let Some(f) = spec.setup {
+        #[cfg(feature = "hot")]
+        {
+            rt.hooks.setup = Some((f, waker.clone()));
+        }
         crate::marks::mark("app.setup");
-        crate::text::lend(&mut rt.text, || f(&mut rt.state, waker));
+        let ((), setup) = crate::with_scene_setup(|| {
+            crate::text::lend(&mut rt.text, || {
+                #[cfg(feature = "hot")]
+                if crate::hot::enabled() {
+                    crate::hot::patched_or_original!("setup", f, &mut rt.state, waker);
+                    return;
+                }
+                f(&mut rt.state, waker);
+            })
+        });
+        rt.core_mut().frame.merge_scene_setup(setup);
         crate::marks::mark("app.setup.done");
     }
     rt
@@ -251,6 +267,8 @@ mod crop;
 #[path = "tooling/eased_input.rs"]
 mod eased_input;
 pub(crate) use eased_input::step_resize;
+#[path = "tooling/events.rs"]
+mod events;
 #[path = "tooling/flags.rs"]
 mod flags;
 #[path = "tooling/headless.rs"]
@@ -272,8 +290,8 @@ pub use args::{Args, is_headless};
 pub use args::{RELAUNCH_DROPS, without_relaunch_drops};
 pub use flags::{FlagSpec, FlagValue, flags};
 pub(crate) use args::*;
+pub(crate) use events::*;
 pub use headless::headless;
-#[cfg(not(target_arch = "wasm32"))]
 pub use perf_warn::launch::process_age;
 pub(crate) use headless::*;
 pub(crate) use key_names::{key_named, script_key_base, script_mods};
@@ -388,6 +406,7 @@ fn run_window_factory(options: crate::RunOptions, args: Args, factory: Factory) 
         #[cfg(any(feature = "tooling", debug_assertions))]
         {
             crate::render::discard_prewarm();
+            let _opened = OpenedGuard::new();
             let displays = desktop(&args, read_script(&args).as_ref()).displays();
             crate::window::displays::reset();
             crate::window::displays::remember(&displays);
@@ -401,30 +420,47 @@ fn run_window_factory(options: crate::RunOptions, args: Args, factory: Factory) 
 }
 
 /// Lists the windows, or renders the one `--window KEY` selects (the first by default) with its
-/// own state. Windows that apps added with `App::window` are selectable too.
+/// own state. Windows that apps added with `App::window` or opened with `open_window` are
+/// selectable too.
 fn headless_window(windows: Vec<crate::AnyWindowSpec>, displays: &[crate::Display], args: Args, options: crate::RunOptions) -> Result<(), StartError> {
     let mut windows = crate::windows::flatten(windows);
-    crate::windows::validate(&windows).unwrap_or_else(|e| die(&e));
+    windows.extend(crate::windows::flatten(crate::windows::take_opened()));
+    crate::windows::validate(&windows).map_err(StartError::Headless)?;
+    let scale = displays.iter().find(|d| d.primary).unwrap_or(&displays[0]).scale as f32;
     if args.list_windows {
+        if args.scene.is_some() && !windows.is_empty() {
+            return list_windows_with_scene(windows, &args, scale);
+        }
         for window in windows { println!("{}", window.key()); }
         return Ok(());
     }
-    let index = match args.window.as_deref() {
-        Some(key) => windows.iter().position(|w| w.key() == key).unwrap_or_else(|| die(&format!("no window {key:?}; use --list-windows"))),
-        None if !windows.is_empty() => 0,
-        None => die("the app created no windows"),
+    if windows.is_empty() {
+        return Err(StartError::Headless("the app created no windows".into()));
+    }
+    let static_index = match args.window.as_deref() {
+        Some(key) => windows.iter().position(|w| w.key() == key),
+        None => Some(0),
     };
     if args.desktop.is_some() {
         crate::tooling::interaction::gate::headless();
-        return crate::desktop::run(windows, index, args, options.accessory).map_err(StartError::Headless);
+        return crate::desktop::run(windows, static_index, args, options.accessory).map_err(StartError::Headless);
+    }
+    let Some(index) = static_index else {
+        return run_headless_windows(windows, args, scale);
+    };
+    if windows.len() > 1
+        && windows.iter().any(crate::AnyWindowSpec::is_shared)
+        && args.html.is_none()
+        && !args.list_scenes
+    {
+        return run_headless_windows_selected(windows, index, args, scale);
     }
     let mut window = windows.remove(index);
     let args = window.resolve_args(args);
     if !args.headless() {
         return crate::window::run_windows(Box::new(move |_| vec![window]), args, options).map_err(StartError::Window);
     }
-    let scale = displays.iter().find(|d| d.primary).unwrap_or(&displays[0]).scale;
-    window.headless(args, scale as f32)
+    window.headless(args, scale)
 }
 
 /// `run` with a compositor drawing every frame (see `compose`); `App::compositor` for other lifetimes.
@@ -448,307 +484,6 @@ pub(crate) fn with_scene<S: 'static>(spec: &AppSpec<S>, mut s: S, scene: Option<
     s
 }
 
-// -------------------------------------------------------------------------------------------
-// Scripts
-
-#[derive(Clone, Debug)]
-pub(crate) enum Pos {
-    Xy(f32, f32),
-    Key(String),
-    /// Relative to the last pointer-down position.
-    Rel(f32, f32),
-    /// Eased fraction `0.0..=1.0` from the last pointer-down position toward the centre of
-    /// `key`'s shown part, measured when the drag starts and cached in `drag_target`.
-    Toward(String, f32),
-}
-
-#[derive(Clone, Debug)]
-pub(crate) enum Kind {
-    /// A named time with no input effect.
-    Mark(String),
-    /// Waits in headless `--script` up to `wait_s` seconds until an element with `key` exists,
-    /// pumping zero-dt frames with the clock stopped.
-    AwaitKey { key: String, wait_s: f64 },
-    Focus(bool),
-    /// The app reopened (macOS: its Dock icon clicked).
-    Reopen,
-    /// A system power or session-lock transition (`App::on_power`).
-    Power(crate::PowerEvent),
-    /// A user-initiated close request (`App::on_close_request`).
-    CloseRequest,
-    /// An OS-initiated application quit request (`App::on_quit_request` /
-    /// `App::on_quit_request_with_reason`); `None` defaults to `QuitReason::User` and maps to
-    /// `ScriptEvent::QuitRequest`.
-    QuitRequest(Option<crate::QuitReason>),
-    /// A link the system opened with the app (`App::on_open_url`).
-    OpenUrl(String),
-    /// Files the system opened with the app (`App::on_open_files`).
-    OpenFiles(Vec<PathBuf>),
-    Menu(String),
-    /// Answers the open pop-up menu: an item's id, or `None` to dismiss it.
-    PopupMenu(Option<String>),
-    /// Answers the open file dialog: the chosen path, or `None` to cancel it.
-    FileDialog(Option<PathBuf>),
-    /// Answers the open file dialog with multiple chosen paths (`{"type": "file-dialog", "paths": [...]}`).
-    FileDialogFiles(Vec<PathBuf>),
-    Physical(crate::PhysicalInput),
-    /// A registered global shortcut, delivered only to its handler.
-    Shortcut(crate::Shortcut),
-    Move,
-    /// Relative mouse motion while pointer lock is held (`{"type": "pointer-motion", "dx": …, "dy": …}`).
-    PointerMotion(f32, f32),
-    Down,
-    Up,
-    SecondaryDown,
-    SecondaryUp,
-    /// The key and whether it is an auto-repeat.
-    Key(KeyEvent, bool),
-    /// A key press with its physical code (`{"type": "key", "code": …}`), as a native host sends it.
-    PhysicalKey(crate::PhysicalInput, KeyEvent, Option<char>),
-    Paste(crate::ClipboardContent),
-    /// An input method's composition or commit.
-    Ime(crate::Ime),
-    /// A wheel delta (dx, dy) in points.
-    Wheel(f32, f32),
-    /// A release velocity (vx, vy) in points per second.
-    Fling(f32, f32),
-    /// A file drag from another app (`drag_files`, `drop_files`).
-    Files(FileStep),
-    /// `{"type": "wheel"}`: one delta with modifiers and a phase, at the pointer.
-    WheelEvent(crate::WheelEvent),
-    Magnify(crate::MagnifyEvent),
-    Rotate(crate::RotateEvent),
-    SmartMagnify,
-    /// A button besides the primary and secondary (`"button": "middle"`).
-    ButtonDown(crate::PointerButton),
-    ButtonUp(crate::PointerButton),
-    KeyUp(KeyEvent),
-    /// A person dragging the window's corner, (dw, dh) from the size where (0, 0) started.
-    Resize(f32, f32),
-}
-
-impl Kind {
-    /// A press that later `Rel` positions are relative to.
-    pub(crate) fn is_down(&self) -> bool { matches!(self, Kind::Down | Kind::SecondaryDown | Kind::ButtonDown(_)) }
-    pub(crate) fn is_up(&self) -> bool { matches!(self, Kind::Up | Kind::SecondaryUp | Kind::ButtonUp(_)) }
-    /// Without a position it lands where the pointer is, not at the last press.
-    pub(crate) fn at_pointer(&self) -> bool {
-        matches!(self, Kind::Wheel(..) | Kind::Fling(..) | Kind::WheelEvent(_) | Kind::Magnify(_) | Kind::Rotate(_) | Kind::SmartMagnify)
-    }
-}
-
-/// Shared script input translation for both headless (`headless.rs`) and virtual-desktop
-/// (`virtual_desktop`) hosts. `(x, y)` is in view points; scroll/wheel/fling deltas are in
-/// window points and divided by `core.zoom()`, matching the desktop window host. Returns false
-/// for orchestration-only kinds (`Mark`, `Reopen`, `OpenUrl`, `Shortcut`, `Menu`, `PopupMenu`,
-/// `FileDialog`, `Resize`).
-pub(crate) fn script_input(
-    core: &mut crate::runtime::RuntimeCore,
-    app: &mut dyn crate::runtime::AppDriver,
-    kind: &Kind,
-    (x, y): (f32, f32),
-) -> bool {
-    match kind {
-        Kind::Focus(focused) => { core.window_focus(app, *focused); }
-        Kind::Move => core.pointer_move(app, x, y),
-        Kind::PointerMotion(dx, dy) => core.pointer_motion(*dx, *dy),
-        Kind::Down => core.pointer_down(app, x, y),
-        Kind::Up => core.pointer_up(app, x, y),
-        Kind::SecondaryDown => core.secondary_down(x, y),
-        Kind::SecondaryUp => core.secondary_up(app, x, y),
-        Kind::Key(k, false) => core.key(k.clone()),
-        Kind::Key(k, true) => core.repeat_key(k.clone()),
-        Kind::Physical(event) => core.physical_input(event.clone()),
-        Kind::Paste(content) => core.paste_content(content.clone()),
-        Kind::Ime(ime) => core.ime(ime.clone()),
-        Kind::Wheel(dx, dy) => { let z = core.zoom(); wheel(core, (x, y), *dx / z, *dy / z); }
-        Kind::Fling(vx, vy) => { let z = core.zoom(); fling(core, (x, y), *vx / z, *vy / z); }
-        Kind::Files(step) => file_input(core, step, (x, y)),
-        Kind::WheelEvent(ev) => {
-            let z = core.zoom();
-            let mut ev = ev.at(x, y);
-            ev.dx /= z;
-            ev.dy /= z;
-            core.wheel_event(ev);
-        }
-        Kind::Magnify(ev) => core.magnify_event(ev.at(x, y)),
-        Kind::Rotate(ev) => core.rotate_event(ev.at(x, y)),
-        Kind::SmartMagnify => core.smart_magnify(x, y),
-        Kind::ButtonDown(b) => core.button_down(app, x, y, *b),
-        Kind::ButtonUp(b) => core.button_up(app, x, y, *b),
-        Kind::KeyUp(k) => { core.key_up(app, k.clone()); }
-        Kind::PhysicalKey(event, k, base) => core.physical_key_input(app, event.clone(), k.clone(), *base),
-        Kind::Mark(_) | Kind::AwaitKey { .. } | Kind::Reopen | Kind::Power(_) | Kind::CloseRequest | Kind::QuitRequest(_) | Kind::OpenUrl(_) | Kind::OpenFiles(_) | Kind::Menu(_) | Kind::PopupMenu(_)
-        | Kind::FileDialog(_) | Kind::FileDialogFiles(_) | Kind::Shortcut(_) | Kind::Resize(..) => return false,
-    }
-    true
-}
-
-/// Where a script event lands, in view points: a point over the view's zoom, the centre of the
-/// shown part of an element found when the event runs (`RuntimeCore::find_shown`: an element no
-/// part of which is shown is an error, not an event sent to a point nothing is drawn at), the
-/// pointer for a wheel-like event without a point of its own, or an offset from the last press.
-/// The headless host and `--window-script` both land events here.
-pub(crate) fn script_point(
-    rt: &RuntimeCore,
-    e: &Ev,
-    last_down: (f32, f32),
-    drag_target: &mut Option<(f32, f32)>,
-) -> Result<(f32, f32), String> {
-    Ok(match &e.pos {
-        // A script's points are the window's; the view's are over its zoom.
-        Pos::Xy(x, y) => (*x / rt.zoom(), *y / rt.zoom()),
-        Pos::Key(key) => rt.find_shown(key)?,
-        Pos::Rel(_, _) if e.kind.at_pointer() => rt.pointer().unwrap_or((0.0, 0.0)),
-        Pos::Rel(dx, dy) => (last_down.0 + dx, last_down.1 + dy),
-        Pos::Toward(key, f) => {
-            let target = match *drag_target {
-                Some(target) => target,
-                None => {
-                    let measured = rt.find_shown(key)?;
-                    *drag_target = Some(measured);
-                    measured
-                }
-            };
-            (last_down.0 + (target.0 - last_down.0) * *f, last_down.1 + (target.1 - last_down.1) * *f)
-        }
-    })
-}
-
-/// The `--window-script` file's events, parsed as `--script` parses its own. An unreadable or
-/// unparsable file ends the process before any window opens.
-pub(crate) fn read_window_script(args: &Args) -> Option<Vec<Ev>> {
-    args.window_script.as_ref().map(|path| {
-        let text = std::fs::read_to_string(path).unwrap_or_else(|e| die(&format!("{}: {e}", path.display())));
-        let value: Value = serde_json::from_str(&text).unwrap_or_else(|e| die(&format!("{}: {e}", path.display())));
-        load_script(&value)
-    })
-}
-
-/// The canvas input of a script (`canvas_input.rs`) at window point (x, y); false for any
-/// other kind.
-#[cfg(test)]
-pub(crate) fn canvas_input(
-    core: &mut crate::runtime::RuntimeCore,
-    app: &mut dyn crate::runtime::AppDriver,
-    kind: &Kind,
-    (x, y): (f32, f32),
-) -> bool {
-    match kind {
-        Kind::WheelEvent(_) | Kind::Magnify(_) | Kind::Rotate(_) | Kind::SmartMagnify
-        | Kind::ButtonDown(_) | Kind::ButtonUp(_) | Kind::KeyUp(_) | Kind::PhysicalKey(..) => {
-            script_input(core, app, kind, (x, y))
-        }
-        _ => false,
-    }
-}
-
-#[derive(Clone, Debug)]
-pub(crate) enum FileStep {
-    Hover(Vec<PathBuf>),
-    Drop(Vec<PathBuf>),
-    Leave,
-}
-
-/// A scripted wheel delta: vertical-only ones take the plain vertical path, unless an
-/// `on_wheel` handler may take them.
-pub(crate) fn wheel(rt: &mut RuntimeCore, (x, y): (f32, f32), dx: f32, dy: f32) {
-    if dx == 0.0 && !rt.hears_wheel() { rt.wheel(x, y, dy) } else { rt.wheel_xy(x, y, dx, dy) }
-}
-
-fn script_phase(e: &Value) -> crate::GesturePhase {
-    match e["phase"].as_str().unwrap_or("moved") {
-        "began" => crate::GesturePhase::Began,
-        "moved" => crate::GesturePhase::Moved,
-        "ended" => crate::GesturePhase::Ended,
-        other => die(&format!("unknown gesture phase {other}; use began, moved or ended")),
-    }
-}
-
-/// A scripted release velocity: vertical-only ones take the plain vertical path.
-pub(crate) fn fling(rt: &mut RuntimeCore, (x, y): (f32, f32), vx: f32, vy: f32) {
-    if vx == 0.0 { rt.fling(x, y, vy) } else { rt.fling_xy(x, y, vx, vy) }
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct Ev {
-    pub t: f64,
-    pub kind: Kind,
-    pub pos: Pos,
-}
-
-impl Ev {
-    /// The event as apps read it through `headless_run`.
-    pub(crate) fn public(&self) -> TimedEvent {
-        let at = || match &self.pos {
-            Pos::Xy(x, y) => ScriptPoint::At(*x, *y),
-            Pos::Key(key) => ScriptPoint::Element(key.clone()),
-            Pos::Rel(dx, dy) => ScriptPoint::FromDown(*dx, *dy),
-            Pos::Toward(key, _) => ScriptPoint::Toward(key.clone()),
-        };
-        let pointer = |action| ScriptEvent::Pointer { action, at: at() };
-        let event = match &self.kind {
-            Kind::Mark(name) => ScriptEvent::Mark(name.clone()),
-            Kind::AwaitKey { key, wait_s } => ScriptEvent::AwaitKey { key: key.clone(), wait_s: *wait_s },
-            Kind::Focus(focused) => ScriptEvent::Focus(*focused),
-            Kind::Reopen => ScriptEvent::Reopen,
-            Kind::Power(event) => ScriptEvent::Power(*event),
-            Kind::CloseRequest => ScriptEvent::CloseRequest,
-            Kind::QuitRequest(None) => ScriptEvent::QuitRequest,
-            Kind::QuitRequest(Some(reason)) => ScriptEvent::QuitRequestWithReason(*reason),
-            Kind::OpenUrl(url) => ScriptEvent::OpenUrl(url.clone()),
-            Kind::OpenFiles(paths) => ScriptEvent::OpenFiles(paths.clone()),
-            Kind::Menu(item) => ScriptEvent::Menu(item.clone()),
-            Kind::PopupMenu(picked) => ScriptEvent::PopupMenu(picked.clone()),
-            Kind::FileDialog(path) => ScriptEvent::FileDialog(path.clone()),
-            Kind::FileDialogFiles(paths) => ScriptEvent::FileDialogFiles(paths.clone()),
-            Kind::Physical(input) => ScriptEvent::Physical(input.clone()),
-            Kind::Shortcut(chord) => ScriptEvent::Shortcut(chord.clone()),
-            Kind::Move => pointer(PointerAction::Move),
-            Kind::PointerMotion(dx, dy) => ScriptEvent::PointerMotion { dx: *dx, dy: *dy },
-            Kind::Down => pointer(PointerAction::Down),
-            Kind::Up => pointer(PointerAction::Up),
-            Kind::SecondaryDown => pointer(PointerAction::SecondaryDown),
-            Kind::SecondaryUp => pointer(PointerAction::SecondaryUp),
-            Kind::Key(key, repeat) => ScriptEvent::Key { key: key.clone(), repeat: *repeat },
-            Kind::PhysicalKey(event, key, _) => ScriptEvent::Key {
-                key: key.clone(), repeat: matches!(event, crate::PhysicalInput::Key { repeat: true, .. }),
-            },
-            Kind::Paste(content) if content.is_rich() => ScriptEvent::PasteContent(content.clone()),
-            Kind::Paste(content) => ScriptEvent::Paste(content.text().to_owned()),
-            Kind::Ime(ime) => ScriptEvent::Ime(ime.clone()),
-            Kind::Wheel(0.0, dy) => pointer(PointerAction::Scroll(*dy)),
-            Kind::Wheel(dx, dy) => pointer(PointerAction::ScrollXy(*dx, *dy)),
-            Kind::Fling(0.0, v) => pointer(PointerAction::Fling(*v)),
-            Kind::Fling(vx, vy) => pointer(PointerAction::FlingXy(*vx, *vy)),
-            Kind::Files(FileStep::Hover(paths)) => ScriptEvent::DragFiles { paths: paths.clone(), at: at() },
-            Kind::Files(FileStep::Drop(paths)) => ScriptEvent::DropFiles { paths: paths.clone(), at: at() },
-            Kind::Files(FileStep::Leave) => ScriptEvent::DragFilesLeave,
-            Kind::WheelEvent(ev) => pointer(PointerAction::Wheel(*ev)),
-            Kind::Magnify(ev) => pointer(PointerAction::Magnify(*ev)),
-            Kind::Rotate(ev) => pointer(PointerAction::Rotate(*ev)),
-            Kind::SmartMagnify => pointer(PointerAction::SmartMagnify),
-            Kind::ButtonDown(b) => pointer(PointerAction::ButtonDown(*b)),
-            Kind::ButtonUp(b) => pointer(PointerAction::ButtonUp(*b)),
-            Kind::KeyUp(key) => ScriptEvent::KeyUp(key.clone()),
-            Kind::Resize(dw, dh) => ScriptEvent::Resize { dw: *dw, dh: *dh },
-        };
-        TimedEvent { t: self.t, event }
-    }
-}
-
-pub(crate) fn read_script(args: &Args) -> Option<Value> {
-    args.script.as_ref().map(|path| {
-        let text = std::fs::read_to_string(path).unwrap_or_else(|e| die(&format!("{}: {e}", path.display())));
-        serde_json::from_str(&text).unwrap_or_else(|e| die(&format!("{}: {e}", path.display())))
-    })
-}
-
-pub(crate) fn load_script(script: &Value) -> Vec<Ev> {
-    let list = match script { Value::Object(o) => o.get("events").cloned().unwrap_or_else(|| json!([])), v => v.clone() };
-    parse_script(list)
-}
-
 /// The script's displays and pointer, which headless `place()` resolves against. Without
 /// scripted displays, a `--desktop` run has one display the size of its output: `--size`, else
 /// the backdrop's pixels at `--scale`.
@@ -770,15 +505,6 @@ pub(crate) fn desktop(args: &Args, script: Option<&Value>) -> crate::desktop::di
         }
     });
     crate::desktop::displays::VirtualDesktop::from_script_sized(script, scale, size).unwrap_or_else(|e| die(&e))
-}
-
-/// Feeds a script's file drag step to `rt`, at `at` in window points.
-pub(crate) fn file_input(core: &mut crate::runtime::RuntimeCore, step: &FileStep, at: (f32, f32)) {
-    match step {
-        FileStep::Hover(paths) => core.drag_files(paths.clone(), Some(at)),
-        FileStep::Drop(paths) => core.drop_files(paths.clone(), Some(at)),
-        FileStep::Leave => core.drag_files_leave(),
-    }
 }
 
 #[cfg(test)]
@@ -809,3 +535,6 @@ mod tree_at_drag_tests;
 #[cfg(test)]
 #[path = "tooling/strip_tests.rs"]
 mod strip_tests;
+#[cfg(test)]
+#[path = "tooling/scene_setup_tests.rs"]
+mod scene_setup_tests;

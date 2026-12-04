@@ -237,7 +237,7 @@ pub(super) fn inh_keys_for(nodes: &[Node], has_sticky: bool, sticky_frame: &[[f3
     h.write_u64(inh_base);
     bits(&mut h, &band);
     let base = h.finish();
-    let full = shift::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]]);
+    let full = shift::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], c.group_rect);
     (full, base)
 }
 
@@ -475,7 +475,7 @@ impl RuntimeCore {
             return Some(end - i);
         }
         let pcold = pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh));
-        let plan = shift::plan(self, o, pinh, pcold, inh, inh_base)?;
+        let plan = shift::plan(self, i, o, pinh, pcold, inh, inh_base)?;
         if cfg!(debug_assertions) && !force_copy {
             let (a, b) = self.paint.keep.verify_span;
             if !(a..b).contains(&i) {
@@ -575,6 +575,13 @@ impl RuntimeCore {
                 ..p
             };
         }
+        // `keep_copy` popped `i` from `k.open` and skipped `keep_close`, so fold its shift
+        // metadata (INNER_CLIP, bounds, cull, hits, visibility) into its freshly painted parent.
+        if let Some(p) = self.tree.nodes[i].parent {
+            let closed = k.recs[i];
+            k.recs[p].keep &= closed.keep;
+            shift::fold_into_parent(&self.tree.nodes, &mut k.shift, closed, i, p);
+        }
         k.kept += len;
     }
 
@@ -616,16 +623,24 @@ impl RuntimeCore {
                 if owner < r { break; }
                 layers.pop();
                 let before = self.instances.len();
+                let mut folded_opacity = None;
                 if active_cache.is_some_and(|ac| ac.instance_start == start) {
                     let ac = active_cache.take().unwrap();
                     self.paint.close_cached_layer(&self.tree.nodes, &mut self.instances, &mut self.surfaces, &mut self.marks, self.track_marks, &mut self.text, self.commit.commit_gen(), ac, start, surface_start, glyph_count);
                 } else {
+                    let opacity = self.instances[start].fill[3];
                     crate::render::end_layer(&mut self.instances, &mut self.surfaces, &mut self.marks, start, surface_start);
+                    if self.instances.len() < before {
+                        folded_opacity = Some(opacity);
+                    }
                 }
                 // A scope folded into its one primitive took its marker out: what its subtree
                 // recorded after the marker moved down one.
                 if self.instances.len() < before {
                     scan::unmark_after(&mut self.paint.keep, owner, start);
+                    if let Some(opacity) = folded_opacity {
+                        self.paint.keep.cycles.layer_folded(start, opacity);
+                    }
                 } else if self.instances.len() != before + 1 {
                     // A cached scope elided or replaced what it drew.
                     self.paint.keep.recs[owner].keep = false;
@@ -738,51 +753,44 @@ impl PaintKeep {
     /// Releases excess capacity in `PaintKeep`'s stale swap buffers and live record arrays at rest
     /// while keeping the last paint's `recs`/`shift`/`pages` intact for the next paint.
     pub(in crate::runtime) fn rest(&mut self, live_nodes: usize, live_inst: usize) {
-        fn clear_shrink<T>(v: &mut Vec<T>, floor: usize) {
-            v.clear();
-            if v.capacity() > floor { v.shrink_to(floor); }
-        }
-        fn shrink<T>(v: &mut Vec<T>, floor: usize) {
-            let cap = (v.len().saturating_mul(2)).max(floor);
-            if v.capacity() > cap { v.shrink_to(cap); }
-        }
+        use crate::runtime::rest::{shrink_clear, shrink_map, shrink_vec};
         let nf = (live_nodes.saturating_mul(2)).max(64);
         let inf = (live_inst.saturating_mul(2)).max(128);
-        shrink(&mut self.recs, nf);
-        shrink(&mut self.shift, nf);
-        shrink(&mut self.pages, 64);
-        shrink(&mut self.moved, 64);
-        clear_shrink(&mut self.prev, nf);
-        clear_shrink(&mut self.prev_shift, nf);
-        clear_shrink(&mut self.prev_pages, 64);
-        clear_shrink(&mut self.instances, inf);
-        clear_shrink(&mut self.marks, inf);
-        clear_shrink(&mut self.hits, nf);
-        clear_shrink(&mut self.wheel, nf);
-        clear_shrink(&mut self.overlay, 32);
-        clear_shrink(&mut self.help, 32);
-        clear_shrink(&mut self.drop, 32);
-        clear_shrink(&mut self.drawn, nf);
-        clear_shrink(&mut self.drawn_scale, nf);
-        clear_shrink(&mut self.seen, nf);
-        clear_shrink(&mut self.inh, nf);
-        clear_shrink(&mut self.inh_cold, 32);
-        clear_shrink(&mut self.sticky_frame, 32);
-        clear_shrink(&mut self.moved_at, nf);
-        clear_shrink(&mut self.old, nf);
+        shrink_vec(&mut self.recs, nf);
+        shrink_vec(&mut self.shift, nf);
+        shrink_vec(&mut self.pages, 64);
+        shrink_vec(&mut self.moved, 64);
+        shrink_clear(&mut self.prev, nf);
+        shrink_clear(&mut self.prev_shift, nf);
+        shrink_clear(&mut self.prev_pages, 64);
+        shrink_clear(&mut self.instances, inf);
+        shrink_clear(&mut self.marks, inf);
+        shrink_clear(&mut self.hits, nf);
+        shrink_clear(&mut self.wheel, nf);
+        shrink_clear(&mut self.overlay, 32);
+        shrink_clear(&mut self.help, 32);
+        shrink_clear(&mut self.drop, 32);
+        shrink_clear(&mut self.drawn, nf);
+        shrink_clear(&mut self.drawn_scale, nf);
+        shrink_clear(&mut self.seen, nf);
+        shrink_clear(&mut self.inh, nf);
+        shrink_clear(&mut self.inh_cold, 32);
+        shrink_clear(&mut self.sticky_frame, 32);
+        shrink_clear(&mut self.moved_at, nf);
+        shrink_clear(&mut self.old, nf);
         self.fits_stamp = None;
         self.base_cache = None;
-        clear_shrink(&mut self.end, nf);
-        clear_shrink(&mut self.clean, nf);
-        clear_shrink(&mut self.fits, nf);
-        clear_shrink(&mut self.ranged, nf);
-        clear_shrink(&mut self.own_at, nf);
-        clear_shrink(&mut self.keep_at, nf);
-        clear_shrink(&mut self.open, 64);
+        shrink_clear(&mut self.end, nf);
+        shrink_clear(&mut self.clean, nf);
+        shrink_clear(&mut self.fits, nf);
+        shrink_clear(&mut self.ranged, nf);
+        shrink_clear(&mut self.own_at, nf);
+        shrink_clear(&mut self.keep_at, nf);
+        shrink_clear(&mut self.open, 64);
         self.by_id.clear();
-        if self.by_id.capacity() > nf { self.by_id.shrink_to(nf); }
-        clear_shrink(&mut self.verify, nf);
-        clear_shrink(&mut self.verify_shift, nf);
+        shrink_map(&mut self.by_id, nf);
+        shrink_clear(&mut self.verify, nf);
+        shrink_clear(&mut self.verify_shift, nf);
     }
 }
 
@@ -796,3 +804,6 @@ fn twin<T>(now: &mut Vec<T>, was: &Vec<T>) {
 #[cfg(test)]
 #[path = "keep_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "keep_modal_tests.rs"]
+mod modal_tests;

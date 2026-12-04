@@ -24,15 +24,46 @@ impl ApplicationHandler<WakeEvent> for Windows {
             let specs = crate::windows::flatten(factory(&displays));
             crate::windows::validate(&specs).expect("window keys");
             let trace_window = this.args.window.clone().or_else(|| specs.first().map(|s| s.key().to_owned()));
+            #[cfg(all(debug_assertions, not(target_os = "android")))]
+            let dev_state_path = specs
+                .iter()
+                .any(AnyWindowSpec::has_dev_state)
+                .then(dev_state::snapshot_path_from_env)
+                .flatten();
+            #[cfg(all(debug_assertions, not(target_os = "android")))]
+            let mut pending_dev_states = dev_state_path
+                .as_deref()
+                .map(dev_state::take_snapshot_file)
+                .unwrap_or_default();
             let mut overlays = Vec::new();
             let mut on_display_close = Vec::new();
             let mut on_displays = Vec::new();
             this.hosts = start_all(specs, |slot, spec| {
                 let traced = trace_window.as_deref() == Some(spec.key());
-                spec.start(this.args.clone(), Start { proxy: this.proxy.clone(), slot, gpu: this.gpu.clone(), wayland, traced, overlays: &mut overlays, on_display_close: &mut on_display_close, on_displays: &mut on_displays })
+                spec.start(this.args.clone(), Start { proxy: this.proxy.clone(), slot, gpu: this.gpu.clone(), wayland, traced, overlays: &mut overlays, on_display_close: &mut on_display_close, on_displays: &mut on_displays, #[cfg(all(debug_assertions, not(target_os = "android")))] dev_states: &mut pending_dev_states })
             }, |host| host.resumed(event_loop));
+            for (slot, host) in this.hosts.iter().enumerate() {
+                if host.is_some() {
+                    this.focus_order.promote(slot);
+                }
+            }
+            #[cfg(all(debug_assertions, not(target_os = "android")))]
+            if let Some(path) = dev_state_path
+                && this.hosts.iter().flatten().any(|h| h.has_dev_state())
+            {
+                let wake_proxy = this.proxy.clone();
+                let wake: Arc<dyn Fn(dev_state::SaveTrigger) -> bool + Send + Sync> = Arc::new(move |trigger| match trigger {
+                    dev_state::SaveTrigger::Save(ack) => wake_proxy.send_event(WakeEvent::SaveDevState(ack)).is_ok(),
+                    dev_state::SaveTrigger::SaveAndExit => wake_proxy.send_event(WakeEvent::SaveDevStateAndExit).is_ok(),
+                });
+                let bridge = dev_state::DevStateBridge::start(path, dev_state::control_addr_from_env(), Arc::clone(&wake));
+                #[cfg(unix)]
+                bridge.install_unix_sigterm(wake);
+                this.dev_state = Some(bridge);
+            }
             this.on_display_close.extend(on_display_close);
             this.display_watch.add_hooks(on_displays, event_loop, Some(&displays), &this.proxy);
+            this.session_lock.resumed(event_loop, &this.proxy);
             this.connect_overlays(overlays, event_loop);
             // A launch with no window makes its menu bar now; a window's first frame made it.
             #[cfg(target_os = "macos")]
@@ -70,9 +101,19 @@ impl ApplicationHandler<WakeEvent> for Windows {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: WakeEvent) {
         self.guard(event_loop, |this| {
             let _handling = crate::quit::handling();
+            #[cfg(all(debug_assertions, not(target_os = "android")))]
+            if let WakeEvent::SaveDevState(ack) = event {
+                let entries = this.collect_dev_states();
+                if let Some(bridge) = this.dev_state.as_mut() {
+                    bridge.enqueue_save(entries, ack);
+                } else if let Some(ack) = ack {
+                    ack.send(false).ok();
+                }
+                return;
+            }
             let slot = match &event {
                 WakeEvent::DisplayTick(i) | WakeEvent::App(i) | WakeEvent::Live(i) | WakeEvent::Window(i, _) | WakeEvent::Focus(i)
-                    | WakeEvent::Position(i, _) | WakeEvent::LogicalPosition(i, _) | WakeEvent::Level(i, _) | WakeEvent::ExcludeFromCapture(i, _) | WakeEvent::ColorScheme(i, _) | WakeEvent::WindowBackdrop(i, _) | WakeEvent::ResizeAnchor(i, _) | WakeEvent::SizeLimits(i, _) | WakeEvent::AspectRatio(i, _) | WakeEvent::Place(i, _) | WakeEvent::Frame(i, _)
+                    | WakeEvent::Position(i, _) | WakeEvent::LogicalPosition(i, _) | WakeEvent::Level(i, _) | WakeEvent::ExcludeFromCapture(i, _) | WakeEvent::ColorScheme(i, _) | WakeEvent::WindowBackdrop(i, _) | WakeEvent::ResizeAnchor(i, _) | WakeEvent::SizeLimits(i, _) | WakeEvent::AspectRatio(i, _) | WakeEvent::KeepAwake(i, _) | WakeEvent::Place(i, _) | WakeEvent::Frame(i, _)
                     | WakeEvent::A11y(i) | WakeEvent::FrameSlot(i) | WakeEvent::GpuReady(i) | WakeEvent::ResizeSync(i) => *i,
                 WakeEvent::Reopen => {
                     this.reopen(event_loop);
@@ -98,6 +139,11 @@ impl ApplicationHandler<WakeEvent> for Windows {
                     let _ = wayland_wake::step(&mut this.wayland_wake, wayland_wake::Event::WakeReceived);
                     return;
                 }
+                WakeEvent::SessionLock => {
+                    this.session_lock.poll(event_loop);
+                    this.cleanup(event_loop);
+                    return;
+                }
                 WakeEvent::DisplaysChanged => {
                     this.display_watch.refresh(event_loop);
                     this.cleanup(event_loop);
@@ -115,10 +161,27 @@ impl ApplicationHandler<WakeEvent> for Windows {
                     }
                     return;
                 }
+                #[cfg(all(debug_assertions, not(target_os = "android")))]
+                WakeEvent::SaveDevState(_) => return,
+                #[cfg(all(debug_assertions, not(target_os = "android")))]
+                WakeEvent::SaveDevStateAndExit => {
+                    let needs_save = this.dev_state.as_ref().is_some_and(|b| !b.saved_for_restart());
+                    if needs_save {
+                        let entries = this.collect_dev_states();
+                        if let Some(bridge) = this.dev_state.as_mut() {
+                            let _ = bridge.save_sync(entries, dev_state::SAVE_TIMEOUT);
+                        }
+                    }
+                    event_loop.exit();
+                    return;
+                }
             };
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
             if matches!(event, WakeEvent::App(_)) {
                 crate::platform::wayland::primary_selection::wire::drain_completed_reads(false);
+            }
+            if matches!(event, WakeEvent::Focus(_)) {
+                this.focus_order.promote(slot);
             }
             if let Some(Some(host)) = this.hosts.get_mut(slot) {
                 host.user_event(event_loop, event);
@@ -137,9 +200,47 @@ impl ApplicationHandler<WakeEvent> for Windows {
             {
                 host.closing_ends_app();
             }
-            if let Some(host) = this.hosts.iter_mut().flatten().find(|h| h.owns(id)) {
+            let owner_slot = this.hosts.iter().position(|h| h.as_ref().is_some_and(|h| h.owns(id)));
+            if matches!(event, WindowEvent::Focused(true))
+                && let Some(slot) = owner_slot
+            {
+                this.focus_order.promote(slot);
+            }
+            let drag_route = if crate::app_drag::is_globally_active()
+                && let Some(slot) = owner_slot
+            {
+                match &event {
+                    WindowEvent::CursorMoved { position, .. } => app_drag::route_cross_window_app_drag(
+                        &mut this.hosts,
+                        &this.focus_order,
+                        slot,
+                        app_drag::DragRouteEvent::Move(*position),
+                    ),
+                    WindowEvent::MouseInput {
+                        state: winit::event::ElementState::Released,
+                        button: winit::event::MouseButton::Left,
+                        ..
+                    } => app_drag::route_cross_window_app_drag(
+                        &mut this.hosts,
+                        &this.focus_order,
+                        slot,
+                        app_drag::DragRouteEvent::Release,
+                    ),
+                    _ => app_drag::DragRouteOutcome { skip_source_event: false, wake_pending: false },
+                }
+            } else {
+                app_drag::DragRouteOutcome { skip_source_event: false, wake_pending: false }
+            };
+            if !drag_route.skip_source_event
+                && let Some(host) = owner_slot.and_then(|s| this.hosts.get_mut(s)).and_then(Option::as_mut)
+            {
                 let _input = crate::input::time::arrived(&event);
                 host.window_event(event_loop, id, event);
+            }
+            if crate::app_drag::has_pending_ends() || drag_route.wake_pending {
+                for host in this.hosts.iter_mut().flatten() {
+                    host.wake_if_app_drag_pending();
+                }
             }
             this.cleanup(event_loop);
         });
@@ -176,9 +277,12 @@ impl ApplicationHandler<WakeEvent> for Windows {
             crate::native_menu::settle_standard_menus();
             #[cfg(target_os = "macos")]
             crate::platform::macos::launch::settle();
+            #[cfg(target_os = "macos")]
+            crate::platform::app_icon::settle();
             crate::cursor::os::make_pending(event_loop);
             if !event_loop.exiting() {
                 this.display_watch.poll(event_loop);
+                this.session_lock.poll(event_loop);
             }
             let mut animating = false;
             for host in this.hosts.iter_mut().flatten() {
@@ -192,6 +296,10 @@ impl ApplicationHandler<WakeEvent> for Windows {
             // is reconciled before the loop sleeps.
             if this.hosts.iter().flatten().any(|host| host.finished() || host.has_pending_overlays()) {
                 this.cleanup(event_loop);
+            }
+            #[cfg(not(target_os = "macos"))]
+            if !event_loop.exiting() {
+                this.reconcile_parked_gpus();
             }
             // The frames windows want next (`redraw`), and on Windows the paints the system keeps
             // putting off behind another window's.
@@ -210,9 +318,15 @@ impl ApplicationHandler<WakeEvent> for Windows {
             let primary_pending = false;
             let has_display_watch = wayland
                 && !event_loop.exiting()
-                && (display_queue::has_watches() || this.display_watch.needs_wayland_wake() || primary_watch);
+                && (display_queue::has_watches()
+                    || this.display_watch.needs_wayland_wake()
+                    || this.session_lock.needs_wayland_wake()
+                    || primary_watch);
             let has_pending_display = has_display_watch
-                && (display_queue::has_pending() || this.display_watch.has_pending_wayland_events() || primary_pending);
+                && (display_queue::has_pending()
+                    || this.display_watch.has_pending_wayland_events()
+                    || this.session_lock.has_pending_wayland_events()
+                    || primary_pending);
             let effects = wayland_wake::about_to_wait(&mut this.wayland_wake, &this.hosts, has_display_watch, has_pending_display);
             this.apply_wayland_wake(event_loop, effects);
             // Layer surfaces have no redraw events: keep turning while one animates (its vsync
@@ -249,6 +363,25 @@ impl ApplicationHandler<WakeEvent> for Windows {
         let fast_hook = crate::quit::fast_exit_hook();
         #[cfg(target_arch = "wasm32")]
         let fast_hook: Option<fn()> = None;
+        #[cfg(all(debug_assertions, not(target_os = "android")))]
+        {
+            let error_exit = app_events::is_error_exit(
+                self.startup_error.is_some(),
+                has_display_error,
+                event_loop.exiting(),
+                crate::quit::quitting(),
+            );
+            if !error_exit && self.dev_state.as_ref().is_some_and(|b| !b.saved_for_restart()) {
+                let entries = self.collect_dev_states();
+                if let Some(bridge) = self.dev_state.as_mut() {
+                    let _ = bridge.save_sync(entries, dev_state::SAVE_TIMEOUT);
+                }
+            }
+            if let Some(bridge) = self.dev_state.as_mut() {
+                bridge.shutdown();
+            }
+        }
+        self.session_lock.exiting();
         self.display_watch.shutdown();
         self.power_watch.shutdown();
         let step = app_events::exiting_hosts(

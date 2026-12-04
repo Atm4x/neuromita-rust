@@ -15,12 +15,23 @@ pub(in crate::overlay) fn post_step_check(overlay: &mut OverlayFrame<'_>, _info:
     }
     if !overlay.content_resized && let Some(next) = overlay.core.take_live_fit_resize(overlay.app.rt_mut()) {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        if overlay.core.wayland_request_content_resize(next) {
-            return PostStepCheck::Hold;
+        match overlay.core.wayland_request_content_resize(next) {
+            super::sizing::WaylandContentResize::Hold => return PostStepCheck::Hold,
+            super::sizing::WaylandContentResize::Unchanged => {
+                overlay.content_resized = true;
+            }
+            super::sizing::WaylandContentResize::NotLayer => {
+                overlay.content_resized = true;
+                overlay.pending_content_size = Some(next);
+                return PostStepCheck::Reacquire(ReacquireReason::ContentResize);
+            }
         }
-        overlay.content_resized = true;
-        overlay.pending_content_size = Some(next);
-        return PostStepCheck::Reacquire(ReacquireReason::ContentResize);
+        #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        {
+            overlay.content_resized = true;
+            overlay.pending_content_size = Some(next);
+            return PostStepCheck::Reacquire(ReacquireReason::ContentResize);
+        }
     }
     #[cfg(target_os = "macos")]
     if !overlay.materials_checked {
@@ -92,6 +103,7 @@ pub(in crate::overlay) fn prepare_reacquire(overlay: &mut OverlayFrame<'_>, reas
             }
             #[cfg(not(any(target_os = "macos", all(target_os = "windows", feature = "windows-system-material"))))]
             overlay.app.rt_mut().paint.set_native_materials(true);
+            overlay.looped = None;
             let more = overlay.app.frame(0.0);
             info.runtime_animating |= more;
             info.animating |= more;
@@ -111,6 +123,7 @@ pub(in crate::overlay) fn prepare_reacquire(overlay: &mut OverlayFrame<'_>, reas
         }
         ReacquireReason::ContentResize => {
             let _ = info;
+            overlay.looped = None;
             overlay.pending_content_size
                 .take()
                 .is_none_or(|next| overlay.core.apply_content_resize_gpu(overlay.app, overlay.event_loop, next))
@@ -151,7 +164,7 @@ pub(in crate::overlay) fn sync_after_step(overlay: &mut OverlayFrame<'_>, info: 
 #[inline]
 pub(in crate::overlay) fn prepare_render(overlay: &mut OverlayFrame<'_>, drawable: wgpu::SurfaceTexture, _info: &mut StepInfo) -> RenderPrep<PreparedOverlayFrame> {
     let (Some(live), Some(renderer), Some(gpu)) = (
-        overlay.core.surface.live(),
+        overlay.core.surface.live_mut(),
         overlay.core.renderer.as_mut(),
         overlay.core.gpu.as_ref(),
     ) else {
@@ -163,9 +176,58 @@ pub(in crate::overlay) fn prepare_render(overlay: &mut OverlayFrame<'_>, drawabl
         ..Default::default()
     });
     let size = (live.config.width, live.config.height);
-    prepare_gpu_resources(renderer, gpu, overlay.app.rt_mut(), size, true);
+    let images_changed = overlay.app.rt().images.pages.iter().any(|p| p.dirty.is_some());
+    {
+        let rt = overlay.app.rt_mut();
+        prepare_gpu_resources(renderer, gpu, rt, size, true);
+        renderer.next_instances(rt.paint_count(), overlay.looped.clone());
+    }
     let encoder = create_frame_encoder(gpu);
-    RenderPrep::Ready(PreparedOverlayFrame { frame: drawable, view, encoder, target_format, size })
+    // On a loop-only frame, redraw only where the loop drew into the renderer's kept frame and
+    // copy or blit it into the drawable; otherwise record this frame's baseline for the next.
+    #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+    let present_input;
+    {
+        let rt = overlay.app.rt();
+        let clear = [0.0; 4];
+        let copy_dst = live.config.usage.contains(wgpu::TextureUsages::COPY_DST);
+        let whole = live.alpha.is_some() || images_changed || overlay.app.has_compositor();
+        let swap = crate::window::surface_generation(&live.surface);
+        let atlas = crate::window::damage::GlyphAtlas::of(&rt.text.atlas);
+        #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+        {
+            present_input = live.present_damage.as_ref().map(|_| crate::window::damage::PresentInput {
+                size,
+                swap,
+                fade_stops: rt.fade_stops(),
+                atlas,
+                instances_only: !overlay.prewarm && !whole,
+            });
+        }
+        let armed = if !whole
+            && let Some(p) = overlay.looped.as_deref()
+            && live.damage.can_patch_loop(&rt.instances, p, size, clear, swap, atlas).is_ok()
+            && renderer.arm_loop(&gpu.device, &gpu.queue, rt.paint_count(), &rt.instances, p, clear, size, live.config.format, copy_dst).is_ok()
+        {
+            live.damage.patched(&rt.instances, p);
+            true
+        } else {
+            false
+        };
+        if !armed {
+            let _ = live.damage.plan(&rt.instances, size, clear, swap, atlas, !whole);
+        }
+    }
+    RenderPrep::Ready(PreparedOverlayFrame {
+        frame: drawable,
+        view,
+        encoder,
+        target_format,
+        size,
+        #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+        present_input,
+        capture: None,
+    })
 }
 
 
@@ -195,6 +257,34 @@ pub(in crate::overlay) fn render(overlay: &mut OverlayFrame<'_>, prepared: &mut 
         draw_ui(renderer, gpu, &mut prepared.encoder, target, overlay.app.rt_mut(), prepared.size, [0.0; 4]);
         false
     };
+    // Check after `prepare_ui` so effects, backdrop blurs, GPU springs, non-in-place layers,
+    // and active native surfaces force this (and the following) Wayland present to be whole.
+    #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+    if let Some(input) = prepared.present_input.as_mut() {
+        input.instances_only &= renderer.redraws_in_place(false).is_ok();
+    }
+    // Every frame, so a frame drawn whole leaves the renderer's kept frame behind.
+    renderer.damage_drawn().ok();
+    let captures = overlay.app.rt_mut().take_frame_captures();
+    if !captures.is_empty() {
+        let (src_texture, can_copy) = match &live.alpha {
+            Some(alpha) => (alpha.texture(), true),
+            None => (&prepared.frame.texture, live.config.usage.contains(wgpu::TextureUsages::COPY_SRC)),
+        };
+        let scale = overlay.app.rt().env.scale;
+        prepared.capture = crate::frame::capture::encode_gpu_captures(
+            &gpu.device,
+            &mut prepared.encoder,
+            src_texture,
+            can_copy,
+            prepared.target_format,
+            prepared.size,
+            scale,
+            captures,
+            &mut |id, res| overlay.core.frame_capture.send(id, res),
+        );
+    }
+
     if let Some(alpha) = &live.alpha {
         alpha.draw(&mut prepared.encoder, &prepared.view);
     }
@@ -207,10 +297,21 @@ pub(in crate::overlay) fn render(overlay: &mut OverlayFrame<'_>, prepared: &mut 
 
 #[inline]
 pub(in crate::overlay) fn submit_and_present(overlay: &mut OverlayFrame<'_>, prepared: PreparedOverlayFrame, _info: &StepInfo) -> Instant {
-    let PreparedOverlayFrame { frame, view, encoder, .. } = prepared;
+    let PreparedOverlayFrame {
+        frame,
+        view,
+        encoder,
+        #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+        present_input,
+        mut capture,
+        ..
+    } = prepared;
     if overlay.core.poll_device_for_terminal_loss(overlay.app)
         || overlay.core.gpu.as_ref().is_none_or(|gpu| gpu.is_lost())
     {
+        if let Some(batch) = capture.take() {
+            batch.fail(crate::CaptureError::DeviceLost, &mut |id, res| overlay.core.frame_capture.send(id, res));
+        }
         drop((encoder, view, frame));
         overlay.core.note_frame_texture_released(overlay.app);
         return crate::time::now();
@@ -220,7 +321,7 @@ pub(in crate::overlay) fn submit_and_present(overlay: &mut OverlayFrame<'_>, pre
     // Submit synchronously first so any submit-time device loss is detected BEFORE
     // `pre_present_notify()`, `layer.request_frame()`, or `queue.present()`, and so `frame`
     // is dropped strictly before any surface teardown.
-    let submitted_on_worker = {
+    let submitted_on_worker = if capture.is_none() {
         let (Some(live), Some(renderer), Some(gpu)) = (
             overlay.core.surface.live_mut(),
             overlay.core.renderer.as_mut(),
@@ -231,6 +332,8 @@ pub(in crate::overlay) fn submit_and_present(overlay: &mut OverlayFrame<'_>, pre
             return crate::time::now();
         };
         frame::try_submit_on_macos_worker(live, renderer, gpu, overlay.app.rt(), encoder, frame, overlay.prewarm, terminal, &mut overlay.core.on_materials)
+    } else {
+        Err((encoder, frame))
     };
     let (encoder, frame) = match submitted_on_worker {
         Ok(()) => {
@@ -243,6 +346,9 @@ pub(in crate::overlay) fn submit_and_present(overlay: &mut OverlayFrame<'_>, pre
     };
     {
         let (Some(renderer), Some(gpu)) = (overlay.core.renderer.as_mut(), overlay.core.gpu.as_ref()) else {
+            if let Some(batch) = capture.take() {
+                batch.fail(crate::CaptureError::DeviceLost, &mut |id, res| overlay.core.frame_capture.send(id, res));
+            }
             drop((encoder, frame));
             overlay.core.note_frame_texture_released(overlay.app);
             return crate::time::now();
@@ -252,6 +358,9 @@ pub(in crate::overlay) fn submit_and_present(overlay: &mut OverlayFrame<'_>, pre
     let terminal_lost = overlay.core.poll_device_for_terminal_loss(overlay.app);
     let gpu_lost = overlay.core.gpu.as_ref().is_none_or(|gpu| gpu.is_lost());
     if !crate::render::loss_latch::should_present_after_submit(gpu_lost, terminal_lost) {
+        if let Some(batch) = capture.take() {
+            batch.fail(crate::CaptureError::DeviceLost, &mut |id, res| overlay.core.frame_capture.send(id, res));
+        }
         drop(frame);
         overlay.core.note_frame_texture_released(overlay.app);
         return crate::time::now();
@@ -261,11 +370,39 @@ pub(in crate::overlay) fn submit_and_present(overlay: &mut OverlayFrame<'_>, pre
         overlay.core.renderer.as_mut(),
         overlay.core.gpu.as_ref(),
     ) else {
+        if let Some(batch) = capture.take() {
+            batch.fail(crate::CaptureError::DeviceLost, &mut |id, res| overlay.core.frame_capture.send(id, res));
+        }
         drop(frame);
         overlay.core.note_frame_texture_released(overlay.app);
         return crate::time::now();
     };
-    let materials_ok = frame::present_submitted(live, gpu, overlay.app.rt(), overlay.core.window_backdrop, frame, overlay.prewarm, &mut overlay.core.on_materials);
+    if let Some(batch) = capture.take() {
+        batch.spawn_native(gpu.clone(), overlay.core.frame_capture.sink());
+    }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    if let Backing::Layer(layer) = &live.backing
+        && !layer.can_present()
+    {
+        drop(frame);
+        overlay.core.note_frame_texture_released(overlay.app);
+        return crate::time::now();
+    }
+    let materials_ok = frame::present_submitted(
+        live,
+        gpu,
+        overlay.app.rt(),
+        overlay.core.window_backdrop,
+        frame,
+        overlay.prewarm,
+        #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+        present_input,
+        &mut overlay.core.on_materials,
+    );
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    if let Backing::Layer(layer) = &mut live.backing {
+        layer.note_presented();
+    }
     #[cfg(target_os = "windows")]
     live.slot.presented();
     frame::record_presented(overlay.prewarm);
@@ -307,10 +444,25 @@ pub(in crate::overlay) fn settle(overlay: &mut OverlayFrame<'_>, submitted: Inst
     if !overlay.prewarm { overlay.core.meter.presented(); overlay.core.note_presented(submitted); }
     overlay.core.dirty = false;
 
+    let gpu_live = overlay.core.gpu.as_ref().is_some_and(|g| !g.is_lost());
     let Some(live) = overlay.core.surface.live_mut() else {
         overlay.more = false;
         return;
     };
+    if !overlay.prewarm && gpu_live {
+        live.presented_once = true;
+    }
+    if gpu_live && overlay.app.rt().has_pending_subtree_captures()
+        && let (Some(gpu), Some(renderer)) = (overlay.core.gpu.as_deref(), overlay.core.renderer.as_mut())
+    {
+        let shared = overlay.core.shared.clone();
+        let resolved = overlay.core.subtree_readbacks.submit(gpu, renderer, overlay.app.rt_mut(), move || {
+            shared.wake();
+        });
+        if resolved { overlay.core.dirty = true; }
+    } else if !gpu_live {
+        overlay.core.subtree_readbacks.fail_all(overlay.app.rt_mut(), "GPU device lost");
+    }
     #[cfg(target_os = "macos")]
     let next_tick = live.pacing.as_ref().filter(|p| !overlay.prewarm && p.paced()).map(|p| submitted + Duration::from_secs_f64(1.0 / p.refresh_hz()));
     #[cfg(not(target_os = "macos"))]

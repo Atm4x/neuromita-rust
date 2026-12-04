@@ -62,7 +62,8 @@ pub enum Placement {
 }
 
 impl Placement {
-    pub(crate) fn split(self) -> (Side, Align) {
+    /// Splits this placement into its primary [`Side`] and cross-axis [`Align`].
+    pub const fn split(self) -> (Side, Align) {
         match self {
             Placement::Top => (Side::Top, Align::Center),
             Placement::TopStart => (Side::Top, Align::Start),
@@ -77,6 +78,36 @@ impl Placement {
             Placement::RightStart => (Side::Right, Align::Start),
             Placement::RightEnd => (Side::Right, Align::End),
         }
+    }
+
+    /// Reconstructs a [`Placement`] from its [`Side`] and [`Align`].
+    pub const fn from_parts(side: Side, align: Align) -> Self {
+        match (side, align) {
+            (Side::Top, Align::Center) => Placement::Top,
+            (Side::Top, Align::Start) => Placement::TopStart,
+            (Side::Top, Align::End) => Placement::TopEnd,
+            (Side::Bottom, Align::Center) => Placement::Bottom,
+            (Side::Bottom, Align::Start) => Placement::BottomStart,
+            (Side::Bottom, Align::End) => Placement::BottomEnd,
+            (Side::Left, Align::Center) => Placement::Left,
+            (Side::Left, Align::Start) => Placement::LeftStart,
+            (Side::Left, Align::End) => Placement::LeftEnd,
+            (Side::Right, Align::Center) => Placement::Right,
+            (Side::Right, Align::Start) => Placement::RightStart,
+            (Side::Right, Align::End) => Placement::RightEnd,
+        }
+    }
+
+    /// Returns this placement flipped to the opposite side while preserving alignment.
+    pub const fn opposite_side(self) -> Self {
+        let (side, align) = self.split();
+        let opp = match side {
+            Side::Top => Side::Bottom,
+            Side::Bottom => Side::Top,
+            Side::Left => Side::Right,
+            Side::Right => Side::Left,
+        };
+        Self::from_parts(opp, align)
     }
 }
 
@@ -244,6 +275,8 @@ pub struct Popover {
     modal_wheel_outside: bool,
     close: Acts,
     dismiss: Option<El>,
+    /// Escape's close (`El::on_escape`), from `on_close`.
+    escape: Option<Box<dyn FnOnce(El) -> El>>,
 }
 
 impl Popover {
@@ -265,6 +298,7 @@ impl Popover {
             modal_wheel_outside: false,
             close: Acts::default(),
             dismiss: None,
+            escape: None,
         }
     }
     pub fn trigger(mut self, t: El) -> Self {
@@ -324,9 +358,12 @@ impl Popover {
         self.width = Some(w);
         self
     }
-    /// Close requests: the close button and presses outside.
+    /// Close requests: the close button and presses outside, and Escape when the kit asks
+    /// ([`Kit::popover_escape`]).
     pub fn on_close<S: 'static>(mut self, f: impl Fn(&mut S) + Clone + 'static) -> Self {
         self.dismiss = Some(scrim(scrim_key(&self.key), f.clone()));
+        let escape = f.clone();
+        self.escape = Some(Box::new(move |e: El| e.on_escape(move |s: &mut S, _: &mut Tx| escape(s))));
         self.close.press(f);
         self
     }
@@ -345,8 +382,9 @@ impl Popover {
     /// ```
     pub fn on_close_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
         let f = Rc::new(f);
-        let outside = f.clone();
+        let (outside, escape) = (f.clone(), f.clone());
         self.dismiss = Some(scrim_tx(scrim_key(&self.key), move |s: &mut S, tx: &mut Tx| outside(s, tx)));
+        self.escape = Some(Box::new(move |e: El| e.on_escape(move |s: &mut S, tx: &mut Tx| escape(s, tx))));
         self.close.press_tx(move |s: &mut S, tx: &mut Tx| f(s, tx));
         self
     }
@@ -413,6 +451,9 @@ impl Popover {
             );
         }
         content = content.child(col().key("body").padding(self.padding).shrink().min_h(0.0).children(self.body));
+        if let Some(escape) = self.escape.filter(|_| k.popover_escape) {
+            content = escape(content);
+        }
         let (side, align) = self.placement.split();
         let dismiss = self.dismiss.map(|s| if self.modal_wheel_outside { s.wheel_dismiss_below(true) } else { s });
         push_raised_anchored(

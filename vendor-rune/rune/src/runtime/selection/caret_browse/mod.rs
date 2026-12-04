@@ -164,6 +164,7 @@ impl RuntimeCore {
         }
         self.select_step(phase::Event::Select(sel));
         self.edit.caret_follow = true;
+        self.edit.caret_blink.activity();
         true
     }
 
@@ -295,7 +296,7 @@ impl RuntimeCore {
     ) -> Option<[f32; 4]> {
         let n = &nodes[i];
         let spec = n.text.as_ref()?;
-        let t = sticky::anchored_target(nodes, &self.scroll.scrolls, i, self.viewport);
+        let t = sticky::anchored_target(nodes, &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport);
         let y = t[1] + self.stack_row_dy(nodes, i);
         if let Some(pt) = spec.positioned() {
             let rect = [t[0], y, t[2], y + (t[3] - t[1])];
@@ -409,7 +410,7 @@ impl RuntimeCore {
             one.live_only();
             return true;
         }
-        let Some((mov, shift)) = crate::edit::classify_caret_key(ev, cfg!(target_os = "macos"), false) else {
+        let Some((mov, shift)) = crate::edit::classify_caret_key(ev, cfg!(any(target_os = "macos", target_os = "ios")), false) else {
             return false;
         };
         self.move_selection_in_host(app, host, mov, shift, pending::Scope::FocusedCaretHost, one)
@@ -424,7 +425,7 @@ impl RuntimeCore {
         if self.focused_input().is_some() {
             return false;
         }
-        let Some((mov, true)) = crate::edit::classify_caret_key(ev, cfg!(target_os = "macos"), false) else {
+        let Some((mov, true)) = crate::edit::classify_caret_key(ev, cfg!(any(target_os = "macos", target_os = "ios")), false) else {
             return false;
         };
         if !self.has_nonempty_selection() && !self.edit.selectable.phase.keyboard_extended() {
@@ -629,10 +630,19 @@ impl RuntimeCore {
             }
         };
 
+        self.land_caret(dest_node, dest_byte, dest_aff, next_goal_x, shift.then_some(anchor_end));
+        one.live_only();
+        true
+    }
+
+    /// Puts the caret at `dest_byte` of text `dest_node` (clamped to the text it has now) with
+    /// affinity `dest_aff` and goal `goal_x`, extending from `extend_from` when given (Shift) and
+    /// replacing the selection otherwise; then it follows the caret.
+    pub(super) fn land_caret(&mut self, dest_node: usize, dest_byte: usize, dest_aff: parley::Affinity, goal_x: Option<f32>, extend_from: Option<EndRef>) {
         let dest_path = self.tree.nodes[dest_node].path.clone();
         let dest_content = self.content_of(dest_node).to_owned();
         let dest_byte = dest_content.floor_char_boundary(dest_byte.min(dest_content.len()));
-        if shift {
+        if let Some(anchor_end) = extend_from {
             let far = (EndRef::Mounted(dest_node) != anchor_end).then(|| phase::Far::new(dest_path, dest_content));
             self.select_step(phase::Event::SetFocus { focus: dest_byte, far });
             #[cfg(any(target_os = "linux", test))]
@@ -647,13 +657,10 @@ impl RuntimeCore {
                 (dest_byte, dest_byte),
             )));
         }
-        self.edit.selectable.goal_x = next_goal_x;
+        self.edit.selectable.goal_x = goal_x;
         self.edit.selectable.affinity = dest_aff;
         self.edit.caret_follow = true;
-        one.live_only();
-        true
     }
-
 }
 
 #[cfg(test)]

@@ -8,6 +8,7 @@ fn test_inherited() -> InheritedFlatten {
         in_row: RowLayout::Free,
         parent_is_stack: false,
         instant_changes: false,
+        instant_entrances: false,
         inert: false,
         selection_off: false,
         flow: crate::el::Flow::Ltr,
@@ -46,6 +47,7 @@ fn stub_node(id: u64) -> Node {
         width_leads: false,
         instant_changes: false,
         animated_changes: false,
+        instant_entrances: false,
         streaming: false,
         whole: false,
         inert: false,
@@ -66,6 +68,7 @@ fn stub_node(id: u64) -> Node {
         in_flow: true,
         collapsing: false,
         moved_stub: true,
+        text_epoch: 0,
         epoch: 0,
     }
 }

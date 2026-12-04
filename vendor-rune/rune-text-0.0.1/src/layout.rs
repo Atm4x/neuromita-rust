@@ -7,9 +7,13 @@ pub(crate) mod cursor;
 pub(crate) mod decorations;
 pub(crate) mod hash;
 pub(crate) mod id;
+pub(crate) mod indent;
 #[cfg(test)]
 mod inline_box_tests;
 pub(crate) mod inline_fit;
+pub(crate) mod justify;
+#[cfg(test)]
+mod justify_tests;
 pub(crate) mod line_break;
 pub(crate) mod line_metrics;
 pub(crate) mod ltr_units;
@@ -18,7 +22,10 @@ pub(crate) mod pretty;
 pub(crate) mod rich;
 pub(crate) mod run;
 mod shape;
+mod shape_styles;
 pub(crate) mod span;
+#[cfg(test)]
+mod span_style_tests;
 pub(crate) mod span_map;
 pub(crate) mod tabular;
 pub(crate) mod underline;

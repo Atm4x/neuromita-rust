@@ -13,8 +13,36 @@ pub(in crate::window::host) struct WindowPlan {
     pub(in crate::window::host) effective_theme: Option<winit::window::Theme>,
     pub(in crate::window::host) chrome: crate::tooling::Chrome,
     pub(in crate::window::host) focus: bool,
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos", x11))]
     pub(in crate::window::host) open_as: crate::windows::OpenAs,
+    #[cfg(target_os = "macos")]
+    pub(in crate::window::host) defer_show: bool,
+    #[cfg(x11)]
+    pub(in crate::window::host) x11_defer_show: bool,
+    pub(in crate::window::host) center_on_create: bool,
+}
+
+/// Whether macOS defers ordering a newly created ordinary window front (and its initial
+/// maximized/full-screen transition) until after `MacWindowOptions::restorable_state` is restored
+/// and Rune's explicit bounds are re-applied. Non-activating panels already create winit's backing
+/// window hidden and order their `NSPanel` front separately.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) const fn macos_defers_initial_show(
+    nonactivating_panel: bool,
+    has_restorable_state: bool,
+) -> bool {
+    !nonactivating_panel && has_restorable_state
+}
+
+/// Whether X11 defers mapping a newly created window until `WM_TRANSIENT_FOR` (and
+/// `_NET_WM_STATE_MODAL` when modal) has been committed and synced on the X server. Applies on
+/// every creation (including recreations after hide, close, or GPU release).
+#[cfg_attr(not(any(x11, test)), allow(dead_code))]
+pub(crate) const fn x11_defers_initial_show(
+    wayland: bool,
+    has_transient_parent: bool,
+) -> bool {
+    !wayland && has_transient_parent
 }
 
 impl Host {
@@ -33,7 +61,24 @@ impl Host {
             effective_theme,
         ).with_active(focus);
         #[cfg(target_os = "macos")]
-        if self.macos_window.nonactivating_panel { attrs = attrs.with_visible(false).with_active(false); }
+        let defer_show = macos_defers_initial_show(
+            self.macos_window.nonactivating_panel,
+            self.macos_window.has_restorable_state(),
+        );
+        #[cfg(not(target_os = "macos"))]
+        let defer_show = false;
+        #[cfg(x11)]
+        let x11_defer_show = x11_defers_initial_show(self.wayland, self.transient.has_parent());
+        #[cfg(not(x11))]
+        let x11_defer_show = false;
+        #[cfg(x11)]
+        if x11_defer_show {
+            attrs = attrs.with_visible(false);
+        }
+        #[cfg(target_os = "macos")]
+        if self.macos_window.nonactivating_panel || defer_show {
+            attrs = attrs.with_visible(false).with_active(false);
+        }
         #[cfg(target_os = "macos")]
         let mac_screens = (self.logical_position.is_none() && self.options.position.is_some())
             .then(crate::platform::macos::screen_bounds);
@@ -49,14 +94,42 @@ impl Host {
         );
         let panel = cfg!(target_os = "macos") && self.macos_window.nonactivating_panel;
         let plan = self.reopen.create_plan(self.options.resizable, panel);
-        #[cfg(target_os = "windows")]
+        let center_on_create = crate::window::placement::should_center_on_create(
+            self.centered,
+            self.options.position,
+            self.logical_position,
+            self.placement.is_some(),
+            plan.position,
+        );
+        #[cfg(any(target_os = "windows", target_os = "macos", x11))]
         let open_as = plan.open_as;
-        attrs = apply_create_plan(attrs, plan, cfg!(target_os = "windows"));
+        attrs = apply_create_plan(attrs, plan, cfg!(target_os = "windows") || defer_show || x11_defer_show);
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
             attrs = crate::windows::apply_unix_app_id(attrs, self.app_id.as_deref(), crate::tooling::app_id());
             attrs = crate::platform::app_icon::with_icon(attrs);
             if self.float_on_open { attrs = float_on_open::fixed(attrs, &self.options, size); }
+            // `monitor_at(UnderPointer)` selects the monitor under the pointer and falls back to
+            // the primary monitor (then `monitors[0]`), whereas winit's X11 scale guess falls back
+            // directly to `monitors[0]`. Centring here uses `attrs.inner_size` because X11 WM
+            // frame extents are unavailable before `map_window`: exact for borderless windows,
+            // approximate by the WM border size for server-decorated windows without a post-map jump.
+            #[cfg(x11)]
+            if !self.wayland && center_on_create
+                && let Some(monitor) = crate::overlay::monitor_at(event_loop, &crate::DisplayTarget::UnderPointer, None)
+            {
+                let fallback = ((monitor.position().x, monitor.position().y), (monitor.size().width, monitor.size().height));
+                let (work_origin, work_size) = crate::platform::x11::wm_state::work_area(fallback.0, fallback.1).unwrap_or(fallback);
+                let (x, y) = crate::window::placement::centered_physical_position(
+                    attrs.inner_size,
+                    attrs.min_inner_size,
+                    attrs.max_inner_size,
+                    work_origin,
+                    work_size,
+                    monitor.scale_factor(),
+                );
+                attrs = attrs.with_position(winit::dpi::PhysicalPosition::new(x, y));
+            }
             if let Some(token) = token {
                 let token = winit::window::ActivationToken::from_raw(token);
                 attrs = winit::platform::startup_notify::WindowAttributesExtStartupNotify::with_activation_token(attrs, token);
@@ -77,6 +150,21 @@ impl Host {
         let focus = focus && !self.no_activate();
         #[cfg(target_os = "windows")]
         let attrs = self.windows_window.apply_attributes(crate::platform::app_icon::with_icon(winit::platform::windows::WindowAttributesExtWindows::with_drag_and_drop(attrs.with_visible(false).with_active(false), false)));
-        WindowPlan { attrs, size, launcher, visible, effective_theme, chrome, focus, #[cfg(target_os = "windows")] open_as }
+        WindowPlan {
+            attrs,
+            size,
+            launcher,
+            visible,
+            effective_theme,
+            chrome,
+            focus,
+            #[cfg(any(target_os = "windows", target_os = "macos", x11))]
+            open_as,
+            #[cfg(target_os = "macos")]
+            defer_show,
+            #[cfg(x11)]
+            x11_defer_show,
+            center_on_create,
+        }
     }
 }

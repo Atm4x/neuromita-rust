@@ -79,6 +79,7 @@ impl Host {
             { w.native.prime.stop(); }
         }
         self.secure_input.set(false);
+        self.idle_inhibit.release();
         if !self.closes() { return; }
         #[cfg(target_os = "windows")]
         self.on_resize_sync_event(crate::window::win32::resize_sync::Event::Destroy);
@@ -107,6 +108,7 @@ impl Host {
                     native.materials.teardown(native.mode.handover_mut());
                 }
                 w.native.drop_target = None;
+                self.menus.detach_window();
                 crate::platform::win32::destroy_window_now(&w.window);
                 crate::marks::mark("window.destroyed");
             }
@@ -120,22 +122,22 @@ impl Host {
             self.reset_frame_presented();
         }
         if let Some(after) = self.app.rt_mut().shell_request.take().and_then(Shell::after) {
-            let suppress = crate::quit::start_programmatic_quit(after);
-            self.app.popup_cancel(&mut self.popup);
-            self.app.file_dialog_cancel(&mut self.file_dialog);
-            if !suppress {
-                event_loop.exit();
-            }
+            self.quit_from(event_loop, after);
             return;
         }
         if !self.keep_running {
             self.app.popup_cancel(&mut self.popup);
             self.app.file_dialog_cancel(&mut self.file_dialog);
+            self.app.frame_capture_cancel(crate::CaptureError::WindowClosed);
             self.app.rt_mut().cancel_pointer();
             self.files = FileDrop::default();
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
             {
+                if let Some(w) = &self.win {
+                    crate::platform::wayland::pointer::clear_window_focus(&w.window);
+                }
                 self.cancel_wayland_activation();
+                self.flush_wayland_external_links(None);
                 self.wayland_drop_closed();
             }
             if !ends && let Some(w) = &mut self.win { w.apply_pointer_lock_core(self.app.rt_mut(), false); w.apply_cursor_core(self.app.rt(), false); w.hide(); }
@@ -153,6 +155,8 @@ impl Host {
         self.app.run_on_close();
         // Before the window hides or the app exits: a lock or clear must reach the worker.
         self.clipboard.flush_core(self.app.rt_mut());
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        self.flush_wayland_external_links(None);
     }
 
     pub(in crate::window) fn hide(&mut self, event_loop: &ActiveEventLoop) {
@@ -179,6 +183,8 @@ impl Host {
             self.win = None;
             self.native_handle.native.ready.store(false, Ordering::Release);
             self.native_handle.native.number.store(0, Ordering::Release);
+            self.native_handle.native.concealed.store(false, Ordering::Release);
+            self.native_handle.set_transient_outcome(None);
             let rt = self.app.rt_mut();
             rt.set_window_backdrop(crate::WindowBackdrop::None);
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -209,6 +215,7 @@ impl Host {
     /// whose surface can't be replaced does the same before `wind_down`
     /// (`Host::replace_lost_surface`).
     pub(in crate::window) fn stop_showing(&mut self) {
+        self.idle_inhibit.release();
         self.life.hide(crate::platform::reopen::stamp);
         self.app.rt_mut().minimize_step(MinimizeEvent::Lost);
         self.land_frame();
@@ -227,7 +234,13 @@ impl Host {
     /// that loses its surface does the same from `draw` (`Host::replace_lost_surface`).
     pub(in crate::window) fn wind_down(&mut self) {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        self.cancel_wayland_activation();
+        {
+            if let Some(w) = &self.win {
+                crate::platform::wayland::pointer::clear_window_focus(&w.window);
+            }
+            self.cancel_wayland_activation();
+            self.flush_wayland_external_links(None);
+        }
         self.reset_frame_hold();
         #[cfg(target_os = "windows")]
         self.on_resize_sync_event(crate::window::win32::resize_sync::Event::Hide);
@@ -246,19 +259,44 @@ impl Host {
         self.app.rt_mut().cancel_timer_frame();
         self.app.popup_cancel(&mut self.popup);
         self.app.file_dialog_cancel(&mut self.file_dialog);
+        self.app.frame_capture_cancel(crate::CaptureError::WindowClosed);
         self.app.rt_mut().cancel_pointer();
         self.files = FileDrop::default();
         if let Some(w) = &mut self.win { w.apply_pointer_lock_core(self.app.rt_mut(), false); w.apply_cursor_core(self.app.rt(), false); }
         self.mods = ModifiersState::empty();
-        if let Some(w) = &self.win { w.hide(); }
+        if let Some(w) = &self.win {
+            w.hide();
+            #[cfg(target_os = "macos")]
+            let restore_native = !w.is_panel();
+            #[cfg(not(target_os = "macos"))]
+            let restore_native = true;
+            self.native_handle.clear_concealed_on_hide(restore_native);
+        }
     }
 
-    /// Gives up the window and the device and surface it drew with, as `hide` does for an app
-    /// that releases its GPU when closed. The next `open` makes a window, a device and a surface
-    /// (an app that sees `AppHandle::window_error` and the window gone can ask for one).
+    /// Gives up the window and surface, and releases or parks the GPU and renderer when closed
+    /// (`release_gpu_when_closed`). Outside macOS/wasm, if a healthy shared `Gpu` is kept alive
+    /// by sibling windows/overlays, clears surface-specific textures/buffers and parks
+    /// `(gpu, renderer)` for instant reopen without recompiling pipelines.
     pub(in crate::window) fn release(&mut self) {
+        self.release_inner(true);
+    }
+
+    /// Unconditionally drops the window, GPU, and any parked renderer (used when giving up a
+    /// repeatedly lost surface).
+    pub(in crate::window) fn release_dropping_gpu(&mut self) {
+        self.release_inner(false);
+    }
+
+    fn release_inner(&mut self, allow_park: bool) {
+        self.idle_inhibit.release();
         self.reset_frame_hold();
         self.assert_no_live_frame_texture();
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        {
+            self.cancel_wayland_activation();
+            self.flush_wayland_external_links(None);
+        }
         self.notify_window_released();
         #[cfg(target_os = "windows")]
         self.on_resize_sync_event(crate::window::win32::resize_sync::Event::Destroy);
@@ -268,24 +306,59 @@ impl Host {
             native.materials.teardown(native.mode.handover_mut());
         }
         self.reset_frame_presented();
+        #[cfg(target_os = "windows")]
+        self.menus.detach_window();
         self.win = None;
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         self.app.rt_mut().paint.set_windows_acrylic_materials(false);
         self.native_handle.native.ready.store(false, Ordering::Release);
         self.native_handle.native.number.store(0, Ordering::Release);
+        self.native_handle.native.concealed.store(false, Ordering::Release);
+        self.native_handle.set_transient_outcome(None);
+        // Release compositor holds before inspecting `self.gpu` so `Arc::strong_count(&gpu)`
+        // reflects sibling live windows/overlays rather than this window's own compositor.
+        self.app.release_compositor_gpu();
+        #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+        {
+            self.parked_gpu = None;
+        }
         match self.gpu.take() {
-            Some((gpu, renderer)) => {
-                drop(renderer);
-                self.app.release_compositor_gpu();
+            Some((gpu, mut renderer)) => {
+                #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+                let can_park = should_park_released_gpu(
+                    allow_park,
+                    true,
+                    gpu.is_lost(),
+                    self.gpu_loss_failed(),
+                    std::sync::Arc::strong_count(&gpu),
+                    self.gpu_pool_matches(&gpu),
+                );
                 self.terminal_loss.prepare_clean_gpu_drop(Some(&gpu));
-                if std::sync::Arc::strong_count(&gpu) > 1 {
+                #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+                if can_park {
+                    renderer.clear_for_park();
                     self.retire.retire_now(&gpu, crate::time::now());
+                    self.parked_gpu = Some((gpu, renderer));
                 } else {
-                    self.retire.clear();
+                    drop(renderer);
+                    if std::sync::Arc::strong_count(&gpu) > 1 {
+                        self.retire.retire_now(&gpu, crate::time::now());
+                    } else {
+                        self.retire.clear();
+                    }
+                }
+                #[cfg(any(target_os = "macos", target_arch = "wasm32"))]
+                {
+                    let _ = (allow_park, &mut renderer);
+                    drop(renderer);
+                    if std::sync::Arc::strong_count(&gpu) > 1 {
+                        self.retire.retire_now(&gpu, crate::time::now());
+                    } else {
+                        self.retire.clear();
+                    }
                 }
             }
             None => {
-                self.app.release_compositor_gpu();
                 self.terminal_loss.prepare_clean_gpu_drop(None);
                 self.retire.clear();
             }
@@ -305,4 +378,23 @@ impl Host {
         rt.text.atlas.invalidate();
         rt.drop_images();
     }
+}
+
+/// Pure policy deciding whether `Host::release` parks `(gpu, renderer)` for instant reopen
+/// instead of dropping the compiled `Renderer`.
+#[cfg_attr(any(target_os = "macos", target_arch = "wasm32"), allow(dead_code))]
+pub(in crate::window) const fn should_park_released_gpu(
+    allow_park: bool,
+    platform_supports_park: bool,
+    gpu_lost: bool,
+    gpu_loss_failed: bool,
+    strong_count: usize,
+    pool_matches: bool,
+) -> bool {
+    allow_park
+        && platform_supports_park
+        && !gpu_lost
+        && !gpu_loss_failed
+        && strong_count > 1
+        && pool_matches
 }

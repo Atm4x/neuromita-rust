@@ -87,6 +87,8 @@ pub(crate) struct Held {
     /// The `on_drag` handler that began this drag, kept so a cancel still reaches it if the
     /// element leaves the tree or stops dragging.
     pub(crate) drag_handler: Option<crate::el::DragFn>,
+    /// Ancestor `El::claims_drag_axis` decision state for this press.
+    pub(crate) claim: super::pointer::claim::DragClaim,
 }
 
 impl std::fmt::Debug for Held {
@@ -105,6 +107,7 @@ impl std::fmt::Debug for Held {
             .field("pressed_on_down", &self.pressed_on_down)
             .field("touch", &self.touch)
             .field("drag_handler", &self.drag_handler.is_some())
+            .field("claim", &self.claim)
             .finish()
     }
 }
@@ -112,7 +115,7 @@ impl std::fmt::Debug for Held {
 impl Held {
     /// A press that just went down at `at`, inside its element and still.
     pub(crate) fn new(path: String, drag: Drag, button: PointerButton, at: (f32, f32), down_at: f64, second: bool, drag_out: Option<f32>) -> Self {
-        Self { path, drag, button, at, down_at, hit: Hit::down(second), moved: false, drag_out, left: false, link: None, pressed_on_down: false, touch: false, drag_handler: None }
+        Self { path, drag, button, at, down_at, hit: Hit::down(second), moved: false, drag_out, left: false, link: None, pressed_on_down: false, touch: false, drag_handler: None, claim: Default::default() }
     }
 
     pub(crate) fn inside(&self) -> bool { self.hit.inside() && !self.left }
@@ -398,6 +401,8 @@ pub(in crate::runtime) struct PointerState {
     pub(super) help: crate::runtime::help::HelpState,
     /// Files dragged over the window from another app (`drop_dispatch`).
     pub(super) file_drag: crate::runtime::drop_dispatch::FileDrag,
+    /// In-app typed payload drag and drop state (`runtime/input/app_drag.rs`).
+    pub(in crate::runtime) app_drag: crate::runtime::app_drag::AppDragState,
     pub(in crate::runtime) drag_out_request: Option<crate::drag_out::DragOutStart>,
     /// How OS drags ended, filled by the host's session callbacks between frames.
     pub(in crate::runtime) drag_ends: crate::drag_out::DragEnds,
@@ -445,6 +450,7 @@ impl PointerState {
             hover_hold: Default::default(),
             help: Default::default(),
             file_drag: Default::default(),
+            app_drag: crate::runtime::app_drag::AppDragState::new(),
             os_drag: true,
             buttons_down: 0,
             drag_out_request: None,
@@ -532,7 +538,7 @@ impl PointerState {
     /// waits for the release.
     #[inline]
     pub(in crate::runtime) fn captured(&self) -> bool {
-        self.press.is_held() || self.secondary.is_captured() || self.tint.path().is_some()
+        self.press.is_held() || self.secondary.is_captured() || self.tint.path().is_some() || self.app_drag.owns_active()
     }
 
     #[inline]
@@ -661,6 +667,7 @@ impl PointerState {
         let Some(held) = self.press.held_mut() else { return };
         let old = std::mem::replace(&mut held.path, next.to_owned());
         self.press_repeat.rebind(&old, next);
+        self.app_drag.rebind_path(&old, next);
         self.hover_dirty = true;
     }
 
@@ -692,6 +699,7 @@ impl PointerState {
         self.hover_within.clear();
         self.hover_delays.clear();
         self.forget_drop_targets();
+        self.app_drag.clear_for_stage();
         self.press_clicks.clear();
         self.pointer_lock.step(super::pointer_lock::LockEvent::Released);
         self.gesture_owners.clear();

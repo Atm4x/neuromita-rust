@@ -139,6 +139,18 @@ impl window_requests::HostState {
     }
 
     #[inline]
+    pub(super) fn set_system_caret_blink(&mut self, timing: Option<crate::platform::caret_blink::CaretBlinkTiming>) -> bool {
+        if self.system_caret_blink == timing { return false; }
+        self.system_caret_blink = timing;
+        true
+    }
+
+    #[inline]
+    pub(crate) fn system_caret_blink(&self) -> Option<crate::platform::caret_blink::CaretBlinkTiming> {
+        self.system_caret_blink
+    }
+
+    #[inline]
     pub(super) fn set_system_text_scale(&mut self, scale: f32) -> bool {
         let clean = crate::platform::text_scale::sanitize(scale)
             .unwrap_or(crate::platform::text_scale::DEFAULT);
@@ -277,6 +289,18 @@ impl window_requests::HostState {
     }
 
     #[inline]
+    pub(crate) fn window_key(&self) -> Option<&str> {
+        self.window_key.as_deref()
+    }
+
+    pub(super) fn set_window_key(&mut self, key: Option<&str>) -> bool {
+        if self.window_key.as_deref() == key { return false; }
+        self.window_key = key.map(Rc::from);
+        self.languages_gen = self.languages_gen.wrapping_add(1);
+        true
+    }
+
+    #[inline]
     pub(super) fn set_window_manager_state(&mut self, state: crate::WindowManagerState) -> bool {
         if state == self.wm_state { return false; }
         self.wm_state = state;
@@ -293,6 +317,30 @@ impl window_requests::HostState {
 }
 
 impl RuntimeCore {
+    /// The key of the window hosting this runtime, reported by [`Cx::window_key`] and
+    /// [`Tx::window_key`].
+    #[inline]
+    pub fn window_key(&self) -> Option<&str> {
+        self.host.window_key()
+    }
+
+    /// Sets what [`Cx::window_key`] and [`Tx::window_key`] report; a change re-runs the view
+    /// and its memos.
+    #[inline]
+    pub fn set_window_key(&mut self, key: Option<&str>) {
+        if self.host.set_window_key(key) { self.commit.dirty = true; }
+    }
+
+    /// Updates [`Cx::keep_awake`] and marks the view dirty when it changes; returns `true`
+    /// when the state changed.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn set_keep_awake(&mut self, keep_awake: bool) -> bool {
+        if self.host.keep_awake == keep_awake { return false; }
+        self.host.keep_awake = keep_awake;
+        self.commit.dirty = true;
+        true
+    }
+
     pub fn set_system_dark(&mut self, dark: bool) {
         if dark != self.env.system_dark {
             self.env.system_dark = dark;
@@ -453,6 +501,21 @@ impl RuntimeCore {
     pub fn set_system_reduced_motion(&mut self, reduced: bool) -> bool {
         let changed = self.host.set_system_reduced_motion(reduced);
         if changed { self.commit.dirty = true; }
+        changed
+    }
+
+    /// Platform caret blink timing (on/off seconds), or `None` when OS disables blinking.
+    #[inline]
+    pub(crate) fn set_system_caret_blink(&mut self, timing: Option<crate::platform::caret_blink::CaretBlinkTiming>) -> bool {
+        let changed = self.host.set_system_caret_blink(timing);
+        if changed {
+            if timing.is_none() {
+                self.edit.caret_blink.deactivate();
+            }
+            if self.focused_input().is_some() || self.caret_browsing_focused_host().is_some() {
+                self.commit.dirty = true;
+            }
+        }
         changed
     }
 

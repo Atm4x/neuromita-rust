@@ -8,6 +8,7 @@ use std::sync::{Arc, OnceLock};
 
 pub(crate) mod animated;
 mod app_icon;
+mod atlas;
 mod avif;
 mod cache;
 mod decode;
@@ -44,6 +45,9 @@ mod tests;
 pub use app_icon::app_icon_rgba;
 pub use cache::ImageCache;
 #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[doc(hidden)]
+pub use decode::png_rgba_bytes;
+#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
 pub use decode::png_rgba8;
 pub use freedesktop::themed_icon_rgba;
 #[cfg(not(target_arch = "wasm32"))]
@@ -75,10 +79,8 @@ pub(crate) use decode::{DECODERS, browser_decodes, decode, decode_scaled, wanted
 pub(crate) use image::Input;
 #[cfg(test)]
 use mips::byte;
-use mips::maybe_downsample_rgba;
+#[cfg(test)]
 use mips::mip_chain;
-use mips::mip_chain_with_intrinsic;
-use svg::svg_rgba_with_size;
 
 /// Largest image side Rune decodes or accepts on native and web: 8192 pixels, so 8-bit RGBA
 /// stays within [`MAX_ALLOC`] before mips.

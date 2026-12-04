@@ -152,8 +152,10 @@ features = [
     "NSArray",
     "NSError",
     "NSObject",
+    "NSProcessInfo",
     "NSRange",
     "NSString",
+    "NSURL",
 ]
 optional = true
 default-features = false
@@ -164,6 +166,7 @@ features = [
     "std",
     "MTLAllocation",
     "MTLArgument",
+    "MTLBinaryArchive",
     "MTLBlitCommandEncoder",
     "MTLBuffer",
     "MTLCommandBuffer",

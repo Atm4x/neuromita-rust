@@ -1,14 +1,21 @@
-//! Native application and Dock menus. One App owns the process-wide custom menu at a time:
-//! the one whose window last took focus, so with a window per App (`run_windows`) the menu bar
-//! holds the key window's items and they act in it. Default AppKit/winit items are preserved.
-//! Other native platforms return Unsupported; headless scripts use the same item lookup and
-//! action dispatch on every platform.
-use std::sync::{Arc, Mutex, Weak};
+//! Native application, window, and Dock menus.
+//!
+//! - **macOS:** one App owns the process-wide menu bar at a time (the one whose window last took
+//!   focus), preserving default AppKit/winit items.
+//! - **Windows:** each standard OS-decorated window (`!borderless && App::titlebar` unset) gets
+//!   its own Win32 menu bar holding the App's named top-level menus (`MenuItem::menu`) with
+//!   submenus, separators, checked/enabled states, `WM_COMMAND` dispatch, and keyboard
+//!   accelerators. Custom-titlebar (`App::titlebar`) and borderless windows keep the Win32 menu
+//!   bar unattached so Rune's custom chrome is not clobbered.
+//! - **Other native platforms** return `MenuError::Unsupported`; headless scripts use the same
+//!   item lookup and action dispatch on every platform.
+use std::sync::{Arc, Mutex};
 use crate::machine::{Attempt, Seq};
 use crate::{App, AppHandle, Shortcut, Tx, app::Shared};
 
 #[cfg(any(test, target_os = "macos"))]
 mod bar_wait;
+mod guard;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
@@ -23,6 +30,17 @@ mod tests;
 mod standard;
 #[cfg(target_os = "macos")]
 mod standard_macos;
+#[cfg(any(test, target_os = "windows"))]
+mod win32;
+
+const NATIVE_SUPPORTED: bool = cfg!(any(target_os = "macos", target_os = "windows"));
+pub(crate) use guard::MenuGuard;
+#[cfg(target_os = "macos")]
+pub(crate) use guard::{
+    bar_ready, bar_waits, ensure_default_menu, list_window, promote_default_menu,
+};
+#[cfg(target_os = "macos")]
+use guard::bar_state;
 #[cfg(target_os = "macos")]
 pub(crate) use default_macos::set_layout_direction;
 #[cfg(target_os = "macos")]
@@ -316,7 +334,7 @@ impl CoreState {
     }
 
     fn check_set(&self, descriptions: &[Description]) -> Result<(), MenuError> {
-        if !cfg!(target_os = "macos") && !self.presence.headless() { return Err(MenuError::Unsupported); }
+        if !NATIVE_SUPPORTED && !self.presence.headless() { return Err(MenuError::Unsupported); }
         if !self.presence.running() { return Err(MenuError::NotRunning); }
         validate(descriptions)
     }
@@ -342,7 +360,7 @@ impl Default for HubCore {
 
 impl HubCore {
     fn take_errors(&self) -> Vec<MenuError> {
-        std::mem::take(&mut self.state.lock().unwrap().errors)
+        std::mem::take(&mut crate::sync::lock_unpoisoned(&self.state).errors)
     }
 }
 
@@ -361,8 +379,8 @@ impl<S> Hub<S> {
     fn push(&self, item: MenuItem<S>) {
         let mut new_actions = Vec::new();
         let description = item.split(&mut new_actions);
-        let mut state = self.core.state.lock().unwrap();
-        let mut actions = self.actions.lock().unwrap();
+        let mut state = crate::sync::lock_unpoisoned(&self.core.state);
+        let mut actions = crate::sync::lock_unpoisoned(&self.actions);
         if actions.0 != state.clear_gen {
             actions.1.clear();
             actions.0 = state.clear_gen;
@@ -373,9 +391,9 @@ impl<S> Hub<S> {
     }
 
     fn set(&self, descriptions: Vec<Description>, new_actions: Vec<MenuAction<S>>) -> Result<(), MenuError> {
-        let mut state = self.core.state.lock().unwrap();
+        let mut state = crate::sync::lock_unpoisoned(&self.core.state);
         state.check_set(&descriptions)?;
-        let mut actions = self.actions.lock().unwrap();
+        let mut actions = crate::sync::lock_unpoisoned(&self.actions);
         state.descriptions = descriptions;
         *actions = (state.clear_gen, new_actions);
         state.revision.next();
@@ -383,10 +401,10 @@ impl<S> Hub<S> {
     }
 
     fn resolve_action(&self, revision: Attempt, id: &str) -> Option<MenuAction<S>> {
-        let state = self.core.state.lock().unwrap();
+        let state = crate::sync::lock_unpoisoned(&self.core.state);
         if !state.presence.running() || state.revision.current() != revision { return None; }
         let (index, _) = lookup(&state, id).ok()?;
-        let actions = self.actions.lock().unwrap();
+        let actions = crate::sync::lock_unpoisoned(&self.actions);
         (actions.0 == state.clear_gen).then(|| actions.1.get(index).cloned()).flatten()
     }
 }
@@ -446,18 +464,22 @@ fn validate_entries<'a>(
 
 impl<S: 'static> App<S> {
     /// Add a custom native item at startup. Deferred failures (including Unsupported on
-    /// Windows/Linux) are available through AppHandle::take_menu_errors().
+    /// unsupported platforms such as Linux/web) are available through AppHandle::take_menu_errors().
+    /// On Windows, named menus (`MenuItem::menu`) attach as a Win32 menu bar on standard
+    /// OS-decorated windows; custom-titlebar (`App::titlebar`) and borderless windows keep the
+    /// Win32 menu bar unattached so Rune's custom chrome is not clobbered.
     pub fn menu_item(self, item: MenuItem<S>) -> Self {
         self.shared.menus.push(item);
         self
     }
 }
 impl<S: 'static> AppHandle<S> {
-    /// Replace all this App's custom items, preserving native defaults. Validates and queues
-    /// the new snapshot; enabled/checked changes reach AppKit on the next event-loop drain.
-    /// Native installation failures are retained by take_menu_errors(). On Windows/Linux this
-    /// returns Unsupported without changing anything (except inside a headless run). On macOS
-    /// the menus and standard items Rune made also take the app's current labels
+    /// Replace all this App's custom items, preserving native defaults on macOS and rebuilding
+    /// the attached Win32 menu bar on standard OS-decorated Windows windows. Validates and queues
+    /// the new snapshot; enabled/checked changes reach the native menu bar on the next event-loop
+    /// drain. Native installation failures are retained by take_menu_errors(). On unsupported
+    /// platforms (Linux, web, mobile) this returns Unsupported without changing anything (except
+    /// inside a headless run). Named top-level menus also take the app's current labels
     /// (`rune::set_labels`), so an app calls this again after its language changes.
     pub fn set_menu(&self, items: impl IntoIterator<Item = MenuItem<S>>) -> Result<(), MenuError> {
         let mut actions = Vec::new();
@@ -547,7 +569,7 @@ pub(crate) fn take_unhandled(key: Option<&crate::KeyEvent>) -> Option<crate::run
 type Dispatch = Arc<dyn Fn(Attempt, String) + Send + Sync>;
 
 fn enqueue_core(core: &HubCore, dispatch: &dyn Fn(Attempt, String), selector: &str, expected: Option<Attempt>) -> Result<(), MenuError> {
-    let state = core.state.lock().unwrap();
+    let state = crate::sync::lock_unpoisoned(&core.state);
     let revision = state.revision.current();
     if expected.is_some_and(|r| r != revision) { return Ok(()); }
     let (_, id) = lookup(&state, selector)?;
@@ -569,237 +591,6 @@ fn dispatch_typed<S: 'static>(shared: &Arc<Shared<S>>, revision: Attempt, id: St
 #[cfg(test)]
 pub(crate) fn fire<S: 'static>(shared: &Arc<Shared<S>>, selector: &str) -> Result<(), MenuError> {
     enqueue_core(&shared.menus.core, &|revision, id| dispatch_typed(shared, revision, id), selector, None)
-}
-
-/// Who holds the macOS menu bar's custom items: nobody, or the guard of the App whose window
-/// last took focus (`MenuGuard::claim`), with the items it put there.
-#[cfg(target_os = "macos")]
-enum Bar {
-    Free,
-    Owned { guard: u64, native: macos::Native },
-}
-
-#[cfg(target_os = "macos")]
-thread_local! {
-    static BAR: std::cell::RefCell<Bar> = const { std::cell::RefCell::new(Bar::Free) };
-    static NEXT_GUARD: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
-    /// The launch's menu bar while it waits for the first window's first frame.
-    static BAR_WAIT: std::cell::Cell<bar_wait::BarWait> = const { std::cell::Cell::new(bar_wait::BarWait::new()) };
-}
-
-#[cfg(target_os = "macos")]
-fn bar_state<R>(f: impl FnOnce(&mut bar_wait::BarWait) -> R) -> R {
-    BAR_WAIT.with(|cell| {
-        let mut wait = cell.get();
-        let out = f(&mut wait);
-        cell.set(wait);
-        out
-    })
-}
-
-/// `default_macos::ensure`, once a launch's waiting menu bar is made: winit's default menu is
-/// the root it keeps.
-#[cfg(target_os = "macos")]
-pub(crate) fn ensure_default_menu(app: &objc2_app_kit::NSApplication) -> objc2::rc::Retained<objc2_app_kit::NSMenu> {
-    bar_ready();
-    default_macos::ensure(app)
-}
-
-/// `default_macos::promote`, once a launch's waiting menu bar is made.
-#[cfg(target_os = "macos")]
-pub(crate) fn promote_default_menu(app: &objc2_app_kit::NSApplication) {
-    bar_ready();
-    default_macos::promote(app);
-}
-
-/// The event loop starts a regular app with winit's default menu turned off: the menu bar is
-/// made once the first window's first frame is on its way (`bar_ready`).
-#[cfg(target_os = "macos")]
-pub(crate) fn bar_waits() {
-    bar_state(bar_wait::BarWait::begin);
-}
-
-/// The menu bar a launch left waiting, now: winit's default menu, then the standard items its
-/// window starts asked for. A window's own items follow as its guard drains. Called once the
-/// first window's first frame is on its way, at the end of a launch that drew none, and by
-/// whatever needs the menu bar before that (`ensure_default_menu`). True when this call made it.
-#[cfg(target_os = "macos")]
-pub(crate) fn bar_ready() -> bool {
-    let Some(owed) = bar_state(bar_wait::BarWait::end) else { return false };
-    winit::platform::macos::install_default_menu();
-    if let Some(opt_in) = owed.standard { standard_macos::install(opt_in); }
-    true
-}
-
-/// Lists `window` in the Window menu now, as AppKit does when a window is ordered in. The
-/// launch's first window was ordered in before its menu bar was made (`bar_ready`): AppKit
-/// would list it once the app is active, after the launch's later windows, where it was the
-/// first of the list.
-#[cfg(target_os = "macos")]
-#[allow(unsafe_code)]
-pub(crate) fn list_window(window: &winit::window::Window) {
-    let (Some(mtm), Some(window)) = (objc2::MainThreadMarker::new(), crate::platform::macos::ns_window(window)) else { return };
-    let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
-    // SAFETY: main thread; the window and its title are retained across AppKit's own call for
-    // a window's item (it adds the item when the window has none).
-    unsafe {
-        if window.isExcludedFromWindowsMenu() { return; }
-        let _: () = objc2::msg_send![&*app, changeWindowsItem: &*window, title: &*window.title(), filename: false];
-    }
-}
-
-pub(crate) struct MenuGuard {
-    core: Weak<HubCore>,
-    dispatch: Dispatch,
-    /// Whether the bar holds this guard's items.
-    placed: Placed,
-    /// This guard's name in `BAR`.
-    #[cfg(target_os = "macos")]
-    id: u64,
-}
-
-/// Where this guard's items stand: not in the bar yet, or the set it last put there.
-#[derive(Clone, Copy)]
-enum Placed {
-    /// Its first drain, or another App's window took the bar since.
-    Fresh,
-    /// The bar holds the items of this revision.
-    Synced(Attempt),
-}
-
-impl MenuGuard {
-    pub(crate) fn attach<S: 'static>(shared: &Arc<Shared<S>>, headless: bool) -> Self {
-        let weak = Arc::downgrade(shared);
-        let dispatch: Dispatch = Arc::new(move |revision, id| {
-            if let Some(shared) = weak.upgrade() {
-                dispatch_typed(&shared, revision, id);
-            }
-        });
-        Self::attach_core(&shared.menus.core, dispatch, headless)
-    }
-
-    fn attach_core(core: &Arc<HubCore>, dispatch: Dispatch, headless: bool) -> Self {
-        let mut state = core.state.lock().unwrap();
-        state.presence = Presence::Running { headless };
-        if let Err(error) = validate(&state.descriptions) {
-            state.clear();
-            state.errors.push(error);
-        }
-        drop(state);
-        let mut guard = Self {
-            core: Arc::downgrade(core),
-            dispatch,
-            placed: Placed::Fresh,
-            #[cfg(target_os = "macos")]
-            id: NEXT_GUARD.with(|n| n.replace(n.get() + 1)),
-        };
-        guard.drain();
-        guard
-    }
-
-    pub(crate) fn fire(&self, selector: &str) -> Result<(), MenuError> {
-        let Some(core) = self.core.upgrade() else { return Err(MenuError::NotRunning) };
-        enqueue_core(&core, &*self.dispatch, selector, None)
-    }
-
-    /// This App's window took focus: its items take the menu bar, so they act in it. An App
-    /// without items of its own leaves the bar to the one that has it.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn claim(&mut self) {
-        #[cfg(target_os = "macos")]
-        {
-            let Some(core) = self.core.upgrade() else { return };
-            let state = core.state.lock().unwrap();
-            if state.presence.headless() || state.descriptions.is_empty() { return; }
-            drop(state);
-            let taken = BAR.with(|bar| match &*bar.borrow() {
-                Bar::Owned { guard, .. } => *guard != self.id,
-                Bar::Free => true,
-            });
-            if taken {
-                // The previous holder's items leave with its `Native`, before this one's go in.
-                BAR.with(|bar| *bar.borrow_mut() = Bar::Free);
-                self.placed = Placed::Fresh;
-                self.drain();
-            }
-        }
-    }
-
-    pub(crate) fn drain(&mut self) {
-        // A launch's menu bar waits for the first frame; this guard's items go in after it.
-        #[cfg(target_os = "macos")]
-        if bar_state(|wait| wait.waits()) { return; }
-        let Some(core) = self.core.upgrade() else { return };
-        let state = core.state.lock().unwrap();
-        if matches!(self.placed, Placed::Synced(at) if at == state.revision.current()) { return; }
-        let (descriptions, revision, headless) = (state.descriptions.clone(), state.revision.current(), state.presence.headless());
-        drop(state);
-        let result = validate(&descriptions).and_then(|()| {
-            if headless { return Ok(()); }
-            #[cfg(target_os = "macos")]
-            {
-                let weak = self.core.clone();
-                let dispatch = self.dispatch.clone();
-                let sink = Arc::new(move |id: &str| {
-                    if let Some(core) = weak.upgrade()
-                        && let Err(error) = enqueue_core(&core, &*dispatch, id, Some(revision))
-                    {
-                        eprintln!("rune: {error}");
-                    }
-                });
-                BAR.with(|bar| {
-                    let mut bar = bar.borrow_mut();
-                    let (next, result) = match std::mem::replace(&mut *bar, Bar::Free) {
-                        // Another window's App has the bar until this one's window takes focus.
-                        Bar::Owned { guard, native } if guard != self.id => (Bar::Owned { guard, native }, Ok(())),
-                        // Dropping the `Native` takes its items out.
-                        Bar::Owned { .. } | Bar::Free if descriptions.is_empty() => (Bar::Free, Ok(())),
-                        Bar::Owned { mut native, .. } => {
-                            let result = native.set(&descriptions, sink);
-                            (Bar::Owned { guard: self.id, native }, result)
-                        }
-                        Bar::Free => match macos::Native::new() {
-                            Ok(mut native) => {
-                                let result = native.set(&descriptions, sink);
-                                (Bar::Owned { guard: self.id, native }, result)
-                            }
-                            Err(error) => (Bar::Free, Err(error)),
-                        },
-                    };
-                    *bar = next;
-                    result
-                })
-            }
-            #[cfg(not(target_os = "macos"))]
-            { if descriptions.is_empty() { Ok(()) } else { Err(MenuError::Unsupported) } }
-        });
-        // The app's labels may have changed with its language since the menus were made.
-        #[cfg(target_os = "macos")]
-        if !headless && let Some(mtm) = objc2::MainThreadMarker::new() {
-            default_macos::relabel(&objc2_app_kit::NSApplication::sharedApplication(mtm));
-        }
-        self.placed = Placed::Synced(revision);
-        if let Err(error) = result {
-            eprintln!("rune: {error}");
-            core.state.lock().unwrap().errors.push(error);
-        }
-    }
-}
-
-impl Drop for MenuGuard {
-    fn drop(&mut self) {
-        if let Some(core) = self.core.upgrade() {
-            let mut state = core.state.lock().unwrap();
-            state.presence = Presence::Absent;
-            state.clear();
-        }
-        // The bar waits for the next window to take focus (`claim`).
-        #[cfg(target_os = "macos")]
-        BAR.try_with(|bar| {
-            let mut bar = bar.borrow_mut();
-            if matches!(&*bar, Bar::Owned { guard, .. } if *guard == self.id) { *bar = Bar::Free; }
-        }).ok();
-    }
 }
 
 

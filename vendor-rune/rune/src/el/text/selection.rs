@@ -93,6 +93,28 @@ impl El {
         }
         self
     }
+    /// Whether right-clicking (or pressing the context-menu key on) an inline [`Link`] span with
+    /// a real address opens Rune's default Open Link / Copy Link context menu (`true` by default).
+    ///
+    /// The default menu appears only for non-redacted `role("link")` spans that carry an explicit
+    /// [`Link::href`] or an `id` passing `open_url::check` (`http:`, `https:`, `mailto:`), and
+    /// yields to [`El::on_link_secondary`](crate::El::on_link_secondary) and any element or
+    /// ancestor [`El::on_secondary_press`](crate::El::on_secondary_press). Pass `false` to opt out
+    /// while keeping plain selectable-text Copy.
+    ///
+    /// ```
+    /// use rune::{Link, text};
+    ///
+    /// let _plain = text("See https://example.com")
+    ///     .link(Link::new(4..23, "https://example.com"))
+    ///     .link_menu(false);
+    /// ```
+    pub fn link_menu(mut self, on: bool) -> Self {
+        if let Some(t) = &mut self.text {
+            t.flags.set(crate::el::text_spec::TextFlags::NO_LINK_MENU, !on);
+        }
+        self
+    }
     /// Mark this text field's misspelled words, as a browser's `spellcheck` does: the platform's
     /// checker (Windows' spell checking API, AppKit's `NSSpellChecker` on macOS, installed system
     /// Hunspell dictionaries on Linux or fetched Hunspell dictionaries on the web when the
@@ -126,6 +148,7 @@ impl El {
     /// [`El::caret_browsing`] selectable text. Without it, the caret follows the text colour
     /// ([`El::color`], else [`Cx::foreground`](crate::Cx::foreground), else white), matching CSS
     /// `caret-color: auto`, and a text field's selection uses that colour at 20%.
+    /// Use [`El::caret_color`] or [`El::selection_color`] to set one without changing the other.
     pub fn caret(mut self, caret: Color, selection: Color) -> Self {
         if let Some(i) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
             i.caret = caret;
@@ -136,6 +159,33 @@ impl El {
         if let Some(t) = &mut self.text {
             t.cold.caret = Some(caret);
             t.cold.selection = selection;
+        }
+        self
+    }
+    /// The insertion caret colour for a text field or [`El::caret_browsing`] selectable text,
+    /// without changing the selection highlight (matching CSS `caret-color`). Without it (or
+    /// [`El::caret`]), the caret follows the text colour ([`El::color`], else
+    /// [`Cx::foreground`](crate::Cx::foreground), else white).
+    pub fn caret_color(mut self, color: Color) -> Self {
+        if let Some(i) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            i.caret = color;
+            i.caret_inked = true;
+        }
+        if let Some(t) = &mut self.text {
+            t.cold.caret = Some(color);
+        }
+        self
+    }
+    /// Whether the insertion caret blinks while this text field (or [`El::caret_browsing`]
+    /// selectable text) is focused in an active window. On by default, following the system's
+    /// blink rate (or 0.5 s on / 0.5 s off where the platform exposes none) and staying solid
+    /// while typing, under reduced motion, or after 60 s idle. Pass `false` to keep a steady caret.
+    pub fn caret_blink(mut self, on: bool) -> Self {
+        if let Some(i) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            i.caret_blink = on;
+        }
+        if let Some(t) = &mut self.text {
+            t.flags.set(crate::el::text_spec::TextFlags::NO_CARET_BLINK, !on);
         }
         self
     }
@@ -232,6 +282,24 @@ impl El {
     /// [`TextSelection::truncated`]: crate::TextSelection::truncated
     pub fn selection_copy(mut self, f: impl Fn(&crate::TextSelection) -> Option<String> + 'static) -> Self {
         self.handlers.selection_copy = Some(Rc::new(f));
+        self
+    }
+    /// The HTML copying puts on the clipboard beside [`El::selection_copy`]'s text, for the same
+    /// selection: a document drawn from source copies its tables, lists and headings as rich text
+    /// for a word processor or a spreadsheet. Only read when this element's `selection_copy`
+    /// answers; returning `None` copies its text alone. Unset, the clipboard gets the HTML of the
+    /// text as drawn beside it, as without this.
+    ///
+    /// ```
+    /// # use rune::col;
+    /// # let _ =
+    /// col().selection_group(true)
+    ///     .selection_copy(|sel| Some(sel.text().to_uppercase()))
+    ///     .selection_copy_html(|sel| Some(format!("<p>{}</p>", sel.text().to_uppercase())))
+    /// # ;
+    /// ```
+    pub fn selection_copy_html(mut self, f: impl Fn(&crate::TextSelection) -> Option<String> + 'static) -> Self {
+        self.handlers.selection_copy_html = Some(Rc::new(f));
         self
     }
     /// Hears the [`El::selectable`] text selection change inside this element: when one starts

@@ -38,7 +38,7 @@ fn collapse_container(
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
 ) -> Option<FlexCollapse> {
     let parent = &nodes[parent_idx];
-    if parent.growth.is_some() || parent.text.is_some() {
+    if parent.growth.is_some() || parent.virtual_list || parent.text.is_some() {
         return None;
     }
     let style = taffy.style(parent.taffy);
@@ -262,6 +262,9 @@ pub(super) fn carry_live_bindings(
                         crate::live::Property::Offset => scene.set(old.id, prop::OFFSET, rune_motion::Vec2::ZERO),
                         crate::live::Property::Scale => scene.set(old.id, prop::SCALE, 1.0),
                         crate::live::Property::Trim => { scene.store_mut().remove(old.id, P_TRIM); }
+                        crate::live::Property::IconProgress => { scene.store_mut().remove(old.id, P_ICON_PROGRESS); }
+                        crate::live::Property::WidthFrac => { scene.store_mut().remove(old.id, P_W_FRAC); }
+                        crate::live::Property::HeightFrac => { scene.store_mut().remove(old.id, P_H_FRAC); }
                         _ => {}
                     }
                 }
@@ -364,6 +367,7 @@ pub(super) fn retire_removed_nodes(
                 let wrap = spec.wrap.then_some(w * scale);
                 old.text_layout = Some(TextLayout::Single(text.layout_for_spec(&spec.as_text_input(scale, false), scale, wrap, line_alignment(spec))));
                 old.elided = None;
+                old.text_epoch = text.text_epoch();
             }
         } else if let Some(spec) = &mut old.text
             && spec.redacted
@@ -381,6 +385,7 @@ pub(super) fn retire_removed_nodes(
             }
             old.text_layout = Some(TextLayout::Single(layout));
             old.elided = elided;
+            old.text_epoch = text.text_epoch();
         }
         // A resize that laid the tree out again took the text layouts before the view ran.
         if old.text_layout.is_none() { relayout::lay_out_text_in_place(text, &mut old, scale); }

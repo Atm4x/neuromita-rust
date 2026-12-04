@@ -28,6 +28,10 @@ pub(crate) struct GpuCallbacks {
     lost: Arc<AtomicBool>,
     uncaptured_logged: Arc<AtomicBool>,
     #[cfg(not(target_arch = "wasm32"))]
+    pipelines: super::pipelines::cache::WeakCache,
+    #[cfg(target_arch = "wasm32")]
+    pipeline_id: Option<super::pipelines::cache::DeviceId>,
+    #[cfg(not(target_arch = "wasm32"))]
     printed: Arc<Mutex<Printed>>,
     #[cfg(not(target_arch = "wasm32"))]
     terminal: TerminalLatches,
@@ -39,13 +43,15 @@ pub(crate) struct GpuCallbacks {
 
 /// Host GPU handles and callback state attached to a [`Renderer`] for [`crate::compose::Frame`].
 ///
-/// Intentionally holds only `wgpu::Instance`, `wgpu::Adapter`, and [`GpuCallbacks`] — never a
-/// `wgpu::Device` or `Arc<Gpu>` — so dropping `Gpu` and `Renderer` on Windows D3D12 never pins
+/// Intentionally holds only `wgpu::Instance`, `wgpu::Adapter`, [`GpuCallbacks`] and a `Weak` lease
+/// — never a `wgpu::Device` or `Arc<Gpu>` — so dropping `Gpu` and `Renderer` on Windows D3D12 never pins
 /// a removed `ID3D12Device`.
 pub(crate) struct GpuHost {
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
     callbacks: GpuCallbacks,
+    /// The `Gpu`'s device and queue, weakly: `Frame::gpu_handle` lends them to workers.
+    lease: std::sync::Weak<crate::compose::Lease>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -56,19 +62,31 @@ impl GpuHost {
 }
 
 impl GpuCallbacks {
-    pub(crate) fn new(device: &wgpu::Device, draws_surfaces: bool) -> Self {
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        draws_surfaces: bool,
+        pipelines: &super::pipelines::cache::DevicePipelineGuard,
+    ) -> Self {
         let lost = Arc::new(AtomicBool::new(false));
+        #[cfg(not(target_arch = "wasm32"))]
+        let pipelines = pipelines.downgrade();
+        #[cfg(target_arch = "wasm32")]
+        let pipeline_id = pipelines.id();
         #[cfg(not(target_arch = "wasm32"))]
         let terminal: TerminalLatches = Arc::default();
         #[cfg(not(target_arch = "wasm32"))]
         let clean_drop = Arc::new(AtomicBool::new(false));
         #[cfg(not(target_arch = "wasm32"))]
-        install_lost_callback(device, &lost, Arc::clone(&terminal), Arc::clone(&clean_drop));
+        install_lost_callback(device, &lost, pipelines.clone(), Arc::clone(&terminal), Arc::clone(&clean_drop));
         #[cfg(target_arch = "wasm32")]
-        install_lost_callback_web(device, &lost);
+        install_lost_callback_web(device, &lost, pipeline_id);
         let callbacks = Self {
             lost,
             uncaptured_logged: Arc::new(AtomicBool::new(false)),
+            #[cfg(not(target_arch = "wasm32"))]
+            pipelines,
+            #[cfg(target_arch = "wasm32")]
+            pipeline_id,
             #[cfg(not(target_arch = "wasm32"))]
             printed: Arc::default(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -100,7 +118,7 @@ impl GpuCallbacks {
             list.push(latch);
         }
         self.uncaptured_logged.store(true, Ordering::Release);
-        install_lost_callback(device, &self.lost, Arc::clone(&self.terminal), Arc::clone(&self.clean_drop));
+        install_lost_callback(device, &self.lost, self.pipelines.clone(), Arc::clone(&self.terminal), Arc::clone(&self.clean_drop));
         install_uncaptured_terminal(
             device,
             Arc::clone(&self.printed),
@@ -132,6 +150,9 @@ impl GpuCallbacks {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn mark_lost(&self) {
         self.lost.store(true, Ordering::Release);
+        if let Some(cache) = self.pipelines.upgrade() {
+            cache.evict();
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -142,6 +163,9 @@ impl GpuCallbacks {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn notify_removed(&self) {
         self.lost.store(true, Ordering::Release);
+        if let Some(cache) = self.pipelines.upgrade() {
+            cache.evict();
+        }
         let latches = self.terminal.lock().unwrap_or_else(|e| e.into_inner()).clone();
         for latch in latches {
             let _ = latch.record_failure(
@@ -175,7 +199,6 @@ impl GpuCallbacks {
         self.lost.load(Ordering::Acquire)
     }
 
-    #[cfg(target_arch = "wasm32")]
     pub(crate) fn lost_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.lost)
     }
@@ -189,7 +212,7 @@ impl GpuCallbacks {
     pub(crate) fn restore(&self, device: &wgpu::Device) {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            install_lost_callback(device, &self.lost, Arc::clone(&self.terminal), Arc::clone(&self.clean_drop));
+            install_lost_callback(device, &self.lost, self.pipelines.clone(), Arc::clone(&self.terminal), Arc::clone(&self.clean_drop));
             let has_terminal = !self.terminal.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
             if has_terminal {
                 install_uncaptured_terminal(
@@ -209,7 +232,7 @@ impl GpuCallbacks {
             } else if device.as_webgpu().is_some() {
                 crate::platform::web::health::restore_webgpu(device);
             } else {
-                install_lost_callback_web(device, &self.lost);
+                install_lost_callback_web(device, &self.lost, self.pipeline_id);
             }
         }
     }
@@ -219,6 +242,7 @@ impl GpuCallbacks {
 fn install_lost_callback(
     device: &wgpu::Device,
     lost: &Arc<AtomicBool>,
+    pipelines: super::pipelines::cache::WeakCache,
     terminal: TerminalLatches,
     clean_drop: Arc<AtomicBool>,
 ) {
@@ -227,6 +251,9 @@ fn install_lost_callback(
         // Before anything reads it: a lost device's surface can't be configured, and wgpu
         // reports that failure nowhere (`is_lost`).
         lost_by_callback.store(true, Ordering::Release);
+        if let Some(cache) = pipelines.upgrade() {
+            cache.evict();
+        }
         let destroyed = matches!(reason, wgpu::DeviceLostReason::Destroyed);
         let intentional_drop = destroyed && clean_drop.load(Ordering::Acquire);
         if !intentional_drop {
@@ -250,11 +277,82 @@ fn install_lost_callback(
 }
 
 #[cfg(target_arch = "wasm32")]
-fn install_lost_callback_web(device: &wgpu::Device, lost: &Arc<AtomicBool>) {
+fn install_lost_callback_web(
+    device: &wgpu::Device,
+    lost: &Arc<AtomicBool>,
+    pipeline_id: Option<super::pipelines::cache::DeviceId>,
+) {
     let lost_by_callback = Arc::clone(lost);
     device.set_device_lost_callback(move |_reason, _message| {
         lost_by_callback.store(true, Ordering::Release);
+        super::pipelines::cache::evict_by_id(pipeline_id);
     });
+}
+
+/// Minimum uniform buffer binding size Rune's blur passes bind (`layer_blur::Uniforms` is 2080 bytes).
+const MIN_UNIFORM_BINDING_BYTES: u64 = 2080;
+/// Minimum buffer size needed for globals, blur uniforms, and the initial instance buffer.
+const MIN_BUFFER_BYTES: u64 = 4096;
+/// Number of inter-stage shader variables `shader.wgsl` `struct Out` passes (`@location(0..=8)`).
+const MIN_INTER_STAGE_VARIABLES: u32 = 9;
+
+/// Checks that `limits` satisfies the minimum hardware limits Rune's renderer depends on.
+pub(super) fn validate_wgpu_limits(limits: &wgpu::Limits) -> Result<(), String> {
+    let min_tex = crate::text::ATLAS_SIZE;
+    let min_attrs = super::metallib::UBER_VERTEX_ATTRS.len() as u32;
+    let min_stride = std::mem::size_of::<super::Instance>() as u32;
+    let checks_u32: [(&str, u32, u32); 12] = [
+        ("max_texture_dimension_2d", limits.max_texture_dimension_2d, min_tex),
+        ("max_bind_groups", limits.max_bind_groups, 1),
+        ("max_bindings_per_bind_group", limits.max_bindings_per_bind_group, 5),
+        ("max_uniform_buffers_per_shader_stage", limits.max_uniform_buffers_per_shader_stage, 2),
+        ("max_sampled_textures_per_shader_stage", limits.max_sampled_textures_per_shader_stage, 3),
+        ("max_samplers_per_shader_stage", limits.max_samplers_per_shader_stage, 1),
+        ("max_dynamic_uniform_buffers_per_pipeline_layout", limits.max_dynamic_uniform_buffers_per_pipeline_layout, 1),
+        ("max_vertex_buffers", limits.max_vertex_buffers, 1),
+        ("max_vertex_attributes", limits.max_vertex_attributes, min_attrs),
+        ("max_vertex_buffer_array_stride", limits.max_vertex_buffer_array_stride, min_stride),
+        ("max_inter_stage_shader_variables", limits.max_inter_stage_shader_variables, MIN_INTER_STAGE_VARIABLES),
+        ("max_color_attachments", limits.max_color_attachments, 1),
+    ];
+    for (name, actual, min) in checks_u32 {
+        if actual < min {
+            return Err(format!("wgpu device limit {name} is {actual}, but Rune requires at least {min}"));
+        }
+    }
+    let checks_u64: [(&str, u64, u64); 2] = [
+        ("max_uniform_buffer_binding_size", limits.max_uniform_buffer_binding_size, MIN_UNIFORM_BINDING_BYTES),
+        ("max_buffer_size", limits.max_buffer_size, MIN_BUFFER_BYTES),
+    ];
+    for (name, actual, min) in checks_u64 {
+        if actual < min {
+            return Err(format!("wgpu device limit {name} is {actual}, but Rune requires at least {min}"));
+        }
+    }
+    if limits.min_uniform_buffer_offset_alignment == 0 || limits.min_uniform_buffer_offset_alignment > 256 {
+        return Err(format!(
+            "wgpu device limit min_uniform_buffer_offset_alignment is {}, but Rune requires 1..=256",
+            limits.min_uniform_buffer_offset_alignment,
+        ));
+    }
+    Ok(())
+}
+
+/// Validates that an externally supplied `adapter` and `device` match and meet Rune's minimum
+/// renderer limits and feature requirements.
+pub(super) fn validate_wgpu_device(adapter: &wgpu::Adapter, device: &wgpu::Device) -> Result<(), String> {
+    let adapter_info = adapter.get_info();
+    let device_info = device.adapter_info();
+    if adapter_info != device_info {
+        return Err(format!(
+            "wgpu device adapter ({}, {:?}) does not match the provided adapter ({}, {:?})",
+            device_info.name, device_info.backend, adapter_info.name, adapter_info.backend,
+        ));
+    }
+    if !adapter.features().contains(device.features()) {
+        return Err("wgpu device enables features not supported by the provided adapter".into());
+    }
+    validate_wgpu_limits(&device.limits())
 }
 
 impl Gpu {
@@ -274,17 +372,21 @@ impl Gpu {
         draws_surfaces: bool) -> Gpu {
         #[cfg(not(target_arch = "wasm32"))]
         let backend = adapter.get_info().backend;
-        let callbacks = GpuCallbacks::new(&device, draws_surfaces);
+        let pipelines = super::pipelines::cache::DevicePipelineGuard::register(&device);
+        let callbacks = GpuCallbacks::new(&device, draws_surfaces, &pipelines);
         let removal = rune_gpu::health::Removal::watch(&device);
+        let lease = crate::compose::Lease::new(&device, &queue);
         Gpu {
             instance,
             adapter,
+            pipelines,
             device,
             queue,
             #[cfg(not(target_arch = "wasm32"))]
             backend,
             callbacks,
             removal,
+            lease,
         }
     }
 
@@ -315,7 +417,16 @@ impl Gpu {
     /// Nothing can be drawn with it, and its surfaces can't be configured, so its owner makes a
     /// new GPU and surface instead (`Host::reattach`).
     /// On D3D12 the device is asked too: wgpu hears of a removal only at the next submission.
-    pub fn is_lost(&self) -> bool { self.callbacks.is_lost() || self.removal.removed() }
+    pub fn is_lost(&self) -> bool {
+        if self.callbacks.is_lost() {
+            return true;
+        }
+        if self.removal.removed() {
+            self.pipelines.evict();
+            return true;
+        }
+        false
+    }
 
     /// Attaches a `GpuLossPolicy::Terminal` latch onto this GPU's shared `GpuCallbacks`.
     #[cfg(not(target_arch = "wasm32"))]
@@ -363,12 +474,20 @@ impl Gpu {
         }
     }
 
+    /// A handle to this GPU's device for worker threads, for the frames whose key is `key` (the
+    /// renderer drawing them).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn handle(&self, key: crate::compose::DeviceKey) -> crate::compose::GpuHandle {
+        crate::compose::GpuHandle::new(Arc::downgrade(&self.lease), self.callbacks.lost_flag(), key)
+    }
+
     /// Captures the owning instance, adapter, and shared callback state for a [`Renderer`].
     pub(crate) fn host(&self) -> GpuHost {
         GpuHost {
             instance: self.instance.clone(),
             adapter: self.adapter.clone(),
             callbacks: self.callbacks.clone(),
+            lease: Arc::downgrade(&self.lease),
         }
     }
 
@@ -396,6 +515,11 @@ impl Renderer {
 
     pub(crate) fn gpu_adapter(&self) -> Option<&wgpu::Adapter> {
         self.gpu_host.as_ref().map(|host| &host.adapter)
+    }
+
+    pub(crate) fn gpu_handle(&self) -> Option<crate::compose::GpuHandle> {
+        let host = self.gpu_host.as_ref()?;
+        Some(crate::compose::GpuHandle::new(host.lease.clone(), host.callbacks.lost_flag(), self.device_key()))
     }
 
     pub(crate) fn restore_device_callbacks(&self, device: &wgpu::Device) {

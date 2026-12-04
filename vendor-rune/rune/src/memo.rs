@@ -25,7 +25,7 @@
 //!   again. App state the closure reads (a theme, a locale, a selection) must be part of
 //!   `version`. For a text field that's the
 //!   `TextEdit` itself, which hashes its text, selection, composition and focus.
-//! - **`Cx` reads.** `Cx::layout`, `Cx::layout_with`, `Cx::layout_size`, `Cx::window_layout`,
+//! - **`Cx` reads.** `Cx::window_size`, `Cx::layout`, `Cx::layout_with`, `Cx::layout_size`, `Cx::window_layout`,
 //!   `Cx::window_layout_with`, their subtree-scoped `*_in` forms, `Cx::anchor_placement`, `Cx::caret`, `Cx::selection_rects` and `Cx::field_selection_rects` called inside the closure are recorded with
 //!   what they returned. A reuse counts them as read
 //!   again, so the view still re-runs when they move, and builds again when one returns
@@ -76,6 +76,7 @@ pub(crate) use reads::read_field_selection;
 pub(crate) use reads::read_layout;
 pub(crate) use reads::read_layout_with;
 pub(crate) use reads::read_selection;
+pub(crate) use reads::read_window_size;
 pub(crate) use reads::recording;
 use reads::{Read, Seen, dedup_states, note_reads, replay_cx};
 
@@ -120,6 +121,8 @@ pub(crate) struct MemoCache {
     pub(crate) reused_scratch: Vec<crate::runtime::memo_reuse::ReusedSpan>,
     pub(crate) skip_scratch: Vec<crate::runtime::memo_reuse::CleanApplySpan>,
     pub(crate) split_scratch: Vec<bool>,
+    pub(crate) remount_spine: Vec<bool>,
+    pub(crate) remount_old_to_new: Vec<u32>,
     pub(crate) taken_paths_scratch: Vec<(u32, u32)>,
     pub(crate) path_scratch: String,
     id_scratch: String,
@@ -159,6 +162,8 @@ impl MemoCache {
         self.reused_scratch.clear();
         self.skip_scratch.clear();
         self.split_scratch.clear();
+        self.remount_spine.clear();
+        self.remount_old_to_new.clear();
         self.taken_paths_scratch.clear();
         self.path_scratch.clear();
         self.id_scratch.clear();
@@ -168,6 +173,8 @@ impl MemoCache {
         shrink_vec(&mut self.reused_scratch, 32);
         shrink_vec(&mut self.skip_scratch, 32);
         shrink_vec(&mut self.split_scratch, 64);
+        shrink_vec(&mut self.remount_spine, 64);
+        shrink_vec(&mut self.remount_old_to_new, 64);
         shrink_vec(&mut self.taken_paths_scratch, 32);
         if self.path_scratch.capacity() > 256 { self.path_scratch.shrink_to(256); }
         if self.id_scratch.capacity() > 256 { self.id_scratch.shrink_to(256); }
@@ -176,7 +183,6 @@ impl MemoCache {
     }
 
     /// No memos, counting passes on from this cache's, for a build that must start from scratch.
-    #[cfg(feature = "hot")]
     pub(crate) fn emptied(&self) -> MemoCache {
         MemoCache { pass: self.pass, ..MemoCache::default() }
     }
@@ -255,6 +261,7 @@ pub(crate) fn enter(
     languages_gen: u64,
     srgb_blend: bool,
     chrome: [u32; 6],
+    window_size: (f32, f32),
     caret: Option<(String, [f32; 4])>,
     layout: LayoutRects,
 ) -> Guard {
@@ -275,7 +282,7 @@ pub(crate) fn enter(
         path: Vec::new(),
         nested: Vec::new(),
         reads: Vec::new(),
-        seen: Seen { caret, layout },
+        seen: Seen { caret, layout, window_size },
         replayed: Replayed::default(),
     };
     SCOPES.with_borrow_mut(|s| s.push(scope));
@@ -325,6 +332,7 @@ pub(crate) fn enter_partial(
     languages_gen: u64,
     srgb_blend: bool,
     chrome: [u32; 6],
+    window_size: (f32, f32),
     caret: Option<(String, [f32; 4])>,
     layout: LayoutRects,
 ) -> Guard {
@@ -341,7 +349,7 @@ pub(crate) fn enter_partial(
         keep_nested_rows(&mut cache, &mut nested, next);
     }
     cache.nested_scratch = nested;
-    enter(cache, env, accent, reduced_motion, reduced_transparency, languages_gen, srgb_blend, chrome, caret, layout)
+    enter(cache, env, accent, reduced_motion, reduced_transparency, languages_gen, srgb_blend, chrome, window_size, caret, layout)
 }
 
 /// Ends the view build [`enter`] began; dropped without [`Guard::finish`] (a panicking view),
@@ -425,8 +433,8 @@ pub fn as_next_build<R>(f: impl FnOnce() -> R) -> R {
 /// # }
 /// ```
 ///
-/// Anything the closure reads that can change belongs in `version`, apart from `Cx::layout`,
-/// `Cx::layout_with`, `Cx::layout_size` and `Cx::caret`, which are tracked; see the
+/// Anything the closure reads that can change belongs in `version`, apart from `Cx::window_size`,
+/// `Cx::layout`, `Cx::layout_with`, `Cx::layout_size` and `Cx::caret`, which are tracked; see the
 /// [module docs](mod@crate::memo) for handlers, live values and what else invalidates. Outside a view (a test calling a view function directly)
 /// it just builds.
 #[inline]
@@ -572,6 +580,7 @@ fn report_miss(key: &str, same_version: bool, reads: &Reads, seen: &Seen) {
             Read::AnchorPlacement(k, _) => format!("anchor_placement {k}"),
             Read::Selection(_) => "selection".into(),
             Read::FieldSelection(k, _) => format!("field_selection {k}"),
+            Read::WindowSize(_) => "window_size".into(),
         };
         return eprintln!("rune-miss {key} {why}");
     }

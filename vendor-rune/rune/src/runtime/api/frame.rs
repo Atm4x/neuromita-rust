@@ -10,13 +10,17 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn frame(&mut self, dt: f64) -> bool {
         let (core, mut app) = self.split_mut();
-        core.frame(&mut app, dt)
+        let out = core.frame(&mut app, dt);
+        self.drain_headless_shared_windows();
+        out
     }
 
     #[inline(always)]
     pub(crate) fn frame_split(&mut self, catch_up: f64, dt: f64) -> bool {
         let (core, mut app) = self.split_mut();
-        core.frame_split(&mut app, catch_up, dt)
+        let out = core.frame_split(&mut app, catch_up, dt);
+        self.drain_headless_shared_windows();
+        out
     }
 
     #[inline(always)]
@@ -48,6 +52,7 @@ impl<S: 'static> Runtime<S> {
     pub fn window_focus(&mut self, focused: bool) {
         let (core, mut app) = self.split_mut();
         core.window_focus(&mut app, focused);
+        self.drain_headless_shared_windows();
     }
 
     #[inline(always)]
@@ -65,9 +70,28 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub(crate) fn patch_pending(&self) -> bool { self.core().patch_pending() }
 
+    /// Details of the active panic when this window is currently rendering its panic-recovery
+    /// fallback UI (`None` while healthy or when panic recovery is disabled).
+    #[inline(always)]
+    pub fn panic_report(&self) -> Option<&crate::PanicReport> { self.core().panic_report() }
+
+    /// Clears this window's panicked state so the next frame rebuilds its normal view from a
+    /// fresh memo cache (same as [`Tx::recover_panic`]).
+    #[inline(always)]
+    pub fn recover_panic(&mut self) { self.core_mut().recover_panic(); }
+
+    /// Custom element shaders emitted for the current frame's `instances`.
+    #[inline(always)]
+    pub(crate) fn element_shaders(&self) -> &[crate::render::ElementShaderDraw] { self.core().element_shaders() }
+
     /// Marks app state changed outside a handler (the next frame re-runs the view).
     #[inline(always)]
-    pub fn invalidate(&mut self) { self.core_mut().invalidate(); }
+    pub fn invalidate(&mut self) {
+        self.core_mut().invalidate();
+        if let Some(shared) = self.hooks.shared_windows.as_deref_mut() {
+            shared.note_mutated();
+        }
+    }
 
     /// Lands every track before the next frame: growth, reveals and follow-the-end.
     #[inline(always)]

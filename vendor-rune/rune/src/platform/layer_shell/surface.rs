@@ -2,20 +2,65 @@
 
 use super::*;
 
+pub(super) fn wayland_input_rect(r: &[f32; 4]) -> Option<[i32; 4]> {
+    if r.iter().any(|v| v.is_nan()) { return None; }
+    let x0 = (r[0].floor() as i64).clamp(i64::from(i32::MIN), i64::from(i32::MAX));
+    let y0 = (r[1].floor() as i64).clamp(i64::from(i32::MIN), i64::from(i32::MAX));
+    let x1 = (r[2].ceil() as i64).clamp(x0, i64::from(i32::MAX));
+    let y1 = (r[3].ceil() as i64).clamp(y0, i64::from(i32::MAX));
+    let (w, h) = ((x1 - x0).min(i64::from(i32::MAX)) as i32, (y1 - y0).min(i64::from(i32::MAX)) as i32);
+    (w > 0 && h > 0).then_some([x0 as i32, y0 as i32, w, h])
+}
+
 impl LayerSurface {
     /// Creates and commits a Wayland layer-shell surface without waiting for the compositor's
     /// initial `configure`. The caller holds it without a GPU surface until `dispatch()`
     /// delivers the first `configure` (`is_configured()`), a compositor `closed` / output
-    /// removal, or a fatal display error. When `hold_keys` is true and `options.keys` is supported
-    /// by the bound `zwlr_layer_shell_v1` version, the surface requests keyboard interactivity in
-    /// its initial commit so a recreated surface never maps without the keyboard. Returns `None`
-    /// when the display isn't Wayland, the compositor lacks layer-shell, or the display connection
-    /// fails.
+    /// removal, or a fatal display error. `KeyPolicy::OnDemand` on layer-shell v4+ commits
+    /// `OnDemand` interactivity immediately so clicks can focus the surface without stealing focus
+    /// on map; `KeyPolicy::Exclusive` commits `Exclusive` only when `hold_keys` is true so a
+    /// recreated surface never maps without the keyboard. Returns `Err` when the display isn't
+    /// Wayland, the compositor lacks layer-shell, or the display connection fails.
+    #[cfg(test)]
     pub fn new(display: RawDisplayHandle, namespace: &str, at: Placement, interactive: bool, options: &OverlayOptions, output_id: Option<u32>, hold_keys: bool) -> Result<LayerSurface, NewError> {
+        Self::new_anchored(display, namespace, at, interactive, options, Default::default(), output_id, hold_keys, None, None)
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_layer_config(
+        display: RawDisplayHandle,
+        namespace: &str,
+        at: Placement,
+        interactive: bool,
+        options: &OverlayOptions,
+        layer_config: crate::overlay::wayland_layer::WaylandLayerConfig,
+        output_id: Option<u32>,
+        hold_keys: bool,
+    ) -> Result<LayerSurface, NewError> {
+        Self::new_anchored(display, namespace, at, interactive, options, layer_config, output_id, hold_keys, None, None)
+    }
+
+    /// Like [`LayerSurface::new`], carrying the Wayland layer-shell configuration, target output's
+    /// logical area, and tracked display-local pointer coordinates so `OverlayPlacement::AtPointer`
+    /// and bar/dock options commit before the compositor's initial `configure`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_anchored(
+        display: RawDisplayHandle,
+        namespace: &str,
+        at: Placement,
+        interactive: bool,
+        options: &OverlayOptions,
+        layer_config: crate::overlay::wayland_layer::WaylandLayerConfig,
+        output_id: Option<u32>,
+        hold_keys: bool,
+        output_area: Option<(f32, f32)>,
+        pointer_anchor: Option<(f32, f32)>,
+    ) -> Result<LayerSurface, NewError> {
         let RawDisplayHandle::Wayland(display) = display else { return Err(NewError::Unavailable) };
         let want_keys = options.keys.takes_keys();
         if want_keys { compose::warm(); }
-        let globals = globals::SharedGlobals::acquire(display, namespace).ok_or(NewError::Unavailable)?;
+        let (globals, shell) = globals::SharedGlobals::acquire(display, namespace).ok_or(NewError::Unavailable)?;
         let queue = globals.conn().new_event_queue::<State>();
         let qh = queue.handle();
         let output = match output_id {
@@ -25,30 +70,86 @@ impl LayerSurface {
                 None
             }
         };
-        let want_pointer = options.input.resolved(interactive) != OverlayInput::None;
-        let seat = if want_pointer || want_keys { globals.bind_seat(&qh) } else { None };
+        let want_overlay_pointer = options.input.resolved(interactive) != OverlayInput::None;
+        let seat = if want_overlay_pointer || want_keys { globals.bind_seat(&qh) } else { None };
         let surface = globals.compositor().create_surface(&qh, ());
         let region = globals.compositor().create_region(&qh, ());
         surface.set_input_region(Some(&region));
         region.destroy();
-        // Preserve existing overlay-layer semantics. There is no layer above Overlay;
-        // relative ordering of peers is compositor policy, unlike AppKit's numeric levels.
-        let layer = globals.shell().get_layer_surface(&surface, output.as_ref(), Layer::Overlay, namespace.to_owned(), &qh, ());
+        let layer = shell.get_layer_surface(
+            &surface,
+            output.as_ref(),
+            wayland_layer(layer_config.layer),
+            namespace.to_owned(),
+            &qh,
+            (),
+        );
         layer.set_keyboard_interactivity(wayland_interactivity(keyboard::interactivity(options.keys, layer.version(), hold_keys)));
-        let shapes = globals.cursor_shape_manager();
+        let shapes = want_overlay_pointer.then(|| globals.cursor_shape_manager()).flatten();
+        let pointer_gestures = want_overlay_pointer.then(|| globals.pointer_gestures()).flatten();
         let text_input = want_keys
             .then(|| globals.text_input_manager())
             .flatten()
             .zip(seat.as_ref())
             .map(|(manager, seat)| manager.get_text_input(seat, &qh, ()));
+        let mut idle_inhibit = idle_inhibit_machine::State::Idle;
+        let mut idle_inhibitor = None;
+        if options.inhibit_idle
+            && let Some(manager) = globals.idle_inhibit_manager()
+        {
+            for effect in idle_inhibit_machine::step(
+                &mut idle_inhibit,
+                idle_inhibit_machine::Event::Set { inhibit: true, manager_available: true },
+            ) {
+                if effect == idle_inhibit_machine::Effect::Create {
+                    idle_inhibitor = Some(manager.create_inhibitor(&surface, &qh, ()));
+                }
+            }
+        }
+        let shortcuts_inhibit = Arc::new(std::sync::Mutex::new(
+            shortcuts_inhibit::ShortcutsInhibitorSlot::default(),
+        ));
+        if options.inhibit_shortcuts
+            && keyboard::supports_keys(options.keys, layer.version(), seat.is_some())
+            && let Some(seat_ref) = seat.as_ref()
+            && let Some(manager) = globals.shortcuts_inhibit_manager()
+        {
+            crate::sync::lock_unpoisoned(&shortcuts_inhibit)
+                .create_if_requested(&manager, &surface, seat_ref, &qh);
+        }
+        let (scale, current_scale, fractional_scale, viewport) =
+            if let Some((frac_mgr, viewporter)) = globals.fractional_scale_globals() {
+                (
+                    scale_machine::State::fractional(),
+                    scale_machine::SurfaceScale::Fractional(scale_machine::FRACTIONAL_DENOMINATOR),
+                    Some(frac_mgr.get_fractional_scale(&surface, &qh, ())),
+                    Some(viewporter.get_viewport(&surface, &qh, ())),
+                )
+            } else {
+                (
+                    scale_machine::State::integer(),
+                    scale_machine::SurfaceScale::Integer(1),
+                    None,
+                    None,
+                )
+            };
         let state = State {
             output: output_machine::SurfaceOutput::new(output_id),
             released_outputs: Some(globals.released_outputs()),
             surface: Some(surface.clone()),
-            want_pointer,
+            want_overlay_pointer,
+            want_catcher_pointer: false,
             want_keys,
             shapes,
+            pointer_gestures,
             text_input,
+            idle_inhibit,
+            idle_inhibitor,
+            shortcuts_inhibit,
+            scale,
+            fractional_scale,
+            viewport,
+            display_key: display.display.as_ptr() as usize,
             ..State::default()
         };
         let seen_drain_gen = globals.inner_drain_gen();
@@ -57,20 +158,83 @@ impl LayerSurface {
             regions: std::cell::RefCell::new(Some(Vec::new())),
             seat,
             options: options.clone(),
+            layer_config,
+            output_area,
+            pointer_anchor,
             queue,
             state,
-            layer,
+            role: role::SurfaceRole::Layer(layer),
             surface,
+            current_scale,
             display: display.display,
             seen_drain_gen,
             close_reason: None,
+            wake: None,
+            key_watchdog: None,
+            #[cfg(test)]
+            key_watchdog_stall: key_watchdog::STALL_TIMEOUT,
             globals,
         };
+        this.sync_data_device();
         this.place(at);
         this.surface.commit();
         this.flush_checked();
         if this.state.readiness.closed() { return Err(NewError::Unavailable); }
         Ok(this)
+    }
+
+    /// Attaches the overlay event loop's waker so an exclusive keyboard hold is monitored by the
+    /// stall watchdog (`layer_shell_machine::key_watchdog`). Pass the same `hold_keys` given to
+    /// [`LayerSurface::new`]: a recreated surface already holding exclusive keys is armed at once.
+    pub(crate) fn watch_exclusive_keys(&mut self, wake: Waker, hold_keys: bool) {
+        self.state.dnd.set_wake(wake.clone());
+        self.wake = Some(wake);
+        let Some(layer) = self.role.layer() else { return };
+        if keyboard::interactivity(self.options.keys, layer.version(), hold_keys)
+            == keyboard::Interactivity::Exclusive
+        {
+            self.arm_key_watchdog(|| {});
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn watch_exclusive_keys_with_stall(&mut self, wake: Waker, hold_keys: bool, stall: Duration) {
+        self.key_watchdog_stall = stall;
+        self.watch_exclusive_keys(wake, hold_keys);
+    }
+
+    /// Runs `send` and arms the exclusive-keyboard watchdog under its lock, lazily spawning the
+    /// watchdog thread on the first exclusive hold when a loop waker is attached.
+    fn arm_key_watchdog(&mut self, send: impl FnOnce()) {
+        if self.key_watchdog.is_none()
+            && !self.state.readiness.closed()
+            && let Some(wake) = &self.wake
+        {
+            #[cfg(test)]
+            let stall = self.key_watchdog_stall;
+            #[cfg(not(test))]
+            let stall = key_watchdog::STALL_TIMEOUT;
+            let Some(layer) = self.role.layer().cloned() else {
+                send();
+                return;
+            };
+            let conn = self.globals.conn().clone();
+            let surface = self.surface.clone();
+            let shortcuts_inhibit = Arc::clone(&self.state.shortcuts_inhibit);
+            self.key_watchdog = key_watchdog::KeyWatchdog::spawn(stall, wake.clone(), move || {
+                crate::sync::lock_unpoisoned(&shortcuts_inhibit).watchdog_release();
+                layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+                surface.commit();
+                conn.flush().ok();
+                eprintln!(
+                    "rune: overlay event loop stalled for {stall:?} while holding exclusive keyboard; released keys"
+                );
+            });
+        }
+        match &self.key_watchdog {
+            Some(watchdog) => watchdog.arm_with(send),
+            None => send(),
+        }
     }
 
     /// Returns a lightweight handle that keeps this display's shared layer-shell globals alive
@@ -83,40 +247,61 @@ impl LayerSurface {
         self.options.placement = placement;
     }
 
-    pub fn place(&mut self, at: Placement) {
-        self.layer.set_exclusive_zone(exclusive_zone(self.options.placement));
-        match self.options.placement {
-            Some(OverlayPlacement::FullScreen) => {
-                self.layer.set_size(0, 0);
-                self.layer.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
-                self.layer.set_margin(0, 0, 0, 0);
-                return;
-            }
-            Some(OverlayPlacement::Rect { x, y, .. }) => {
-                self.layer.set_size(at.size.0.ceil().max(1.0) as u32, at.size.1.ceil().max(1.0) as u32);
-                self.layer.set_anchor(Anchor::Top | Anchor::Left);
-                self.layer.set_margin(y.round() as i32, 0, 0, x.round() as i32);
-                return;
-            }
-            _ => {}
+    /// True when the bound `zwlr_layer_surface_v1` supports live `set_layer` (protocol v2+).
+    pub fn supports_set_layer(&self) -> bool {
+        self.role.layer().is_some_and(|layer| placement_machine::supports_live_layer_change(layer.version()))
+    }
+
+    /// Updates layer choice, exclusive zone, and edge-spanning policy; sends `set_layer` on v2+
+    /// when the layer changed (caller commits with `place` + `commit`).
+    pub fn set_layer_config(&mut self, config: crate::overlay::wayland_layer::WaylandLayerConfig) {
+        if config.layer != self.layer_config.layer
+            && let Some(layer) = self.role.layer()
+            && placement_machine::supports_live_layer_change(layer.version())
+        {
+            let wl_layer = wayland_layer(config.layer);
+            layer.set_layer(wl_layer);
+            self.set_catcher_layer(wl_layer);
         }
-        let at = match self.options.placement {
-            Some(OverlayPlacement::Edge { edge, margin, align, inset }) => Placement { size: at.size, edge, margin, align, inset },
-            _ => at,
-        };
-        let (margin, inset) = (at.margin.round() as i32, at.inset.round() as i32);
-        let (vertical, top, bottom) = match at.edge {
-            ScreenEdge::Top => (Anchor::Top, margin, 0),
-            ScreenEdge::Bottom => (Anchor::Bottom, 0, margin),
-        };
-        let (horizontal, left, right) = match at.align {
-            Align::Start => (Anchor::Left, inset, 0),
-            Align::Center => (Anchor::empty(), 0, 0),
-            Align::End => (Anchor::Right, 0, inset),
-        };
-        self.layer.set_size(at.size.0.ceil() as u32, at.size.1.ceil() as u32);
-        self.layer.set_anchor(vertical | horizontal);
-        self.layer.set_margin(top, right, bottom, left);
+        self.layer_config = config;
+    }
+
+    /// Updates the output logical area and display-local pointer anchor used by
+    /// `OverlayPlacement::AtPointer` and origin tracking on live placement updates.
+    pub fn set_pointer_context(&mut self, output_area: Option<(f32, f32)>, pointer_anchor: Option<(f32, f32)>) {
+        self.output_area = output_area;
+        self.pointer_anchor = pointer_anchor;
+    }
+
+    /// Registry-global `wl_output` name this surface is currently on, if known.
+    pub fn output_id(&self) -> Option<u32> {
+        self.state.output.current()
+    }
+
+    #[cfg(test)]
+    pub(super) fn layer(&self) -> &ZwlrLayerSurfaceV1 {
+        self.role.layer().expect("layer-shell surface role")
+    }
+
+    /// True when this surface holds an `ext_session_lock_surface_v1` role.
+    pub fn is_session_lock(&self) -> bool {
+        self.role.is_session_lock()
+    }
+
+    pub fn place(&mut self, at: Placement) {
+        let Some(layer) = self.role.layer() else { return };
+        let geom = placement_machine::compute_with(
+            at,
+            self.options.placement,
+            self.layer_config,
+            self.output_area,
+            self.pointer_anchor,
+        );
+        self.state.surface_origin = geom.origin;
+        layer.set_exclusive_zone(geom.exclusive_zone);
+        layer.set_size(geom.size.0, geom.size.1);
+        layer.set_anchor(wayland_anchor(geom.anchor));
+        layer.set_margin(geom.margins.0, geom.margins.1, geom.margins.2, geom.margins.3);
     }
 
     /// True once the compositor has sent the initial `configure` and the surface is still open.
@@ -124,25 +309,29 @@ impl LayerSurface {
 
     /// Sets the surface's pending input region; true when it changed, so it waits for a commit.
     pub fn input_regions(&self, regions: &[[f32; 4]], interactive: bool) -> bool {
-        let next = match self.options.input.resolved(interactive) {
-            OverlayInput::All => None,
-            OverlayInput::Regions => Some(regions.iter().filter_map(|r| {
-                let (x, y) = (r[0].floor() as i32, r[1].floor() as i32);
-                let (w, h) = (r[2].ceil() as i32 - x, r[3].ceil() as i32 - y);
-                (w > 0 && h > 0).then_some([x, y, w, h])
-            }).collect()),
-            _ => Some(Vec::new()),
-        };
-        if *self.regions.borrow() == next { return false; }
-        if let Some(rects) = &next {
-            let region = self.globals.compositor().create_region(&self.queue.handle(), ());
-            for &[x, y, w, h] in rects { region.add(x, y, w, h); }
-            self.surface.set_input_region(Some(&region));
-            region.destroy();
-        } else {
-            self.surface.set_input_region(None);
+        match self.options.input.resolved(interactive) {
+            OverlayInput::All => {
+                let mut cur = self.regions.borrow_mut();
+                if cur.is_none() { return false; }
+                *cur = None;
+                drop(cur);
+                self.surface.set_input_region(None);
+            }
+            mode => {
+                let src = if mode == OverlayInput::Regions { regions } else { &[] };
+                let mapped = || src.iter().filter_map(wayland_input_rect);
+                let mut cur = self.regions.borrow_mut();
+                if cur.as_ref().is_some_and(|prev| mapped().eq(prev.iter().copied())) { return false; }
+                let buf = cur.get_or_insert_with(Vec::new);
+                buf.clear();
+                buf.extend(mapped());
+                let region = self.globals.compositor().create_region(&self.queue.handle(), ());
+                for &[x, y, w, h] in buf.iter() { region.add(x, y, w, h); }
+                drop(cur);
+                self.surface.set_input_region(Some(&region));
+                region.destroy();
+            }
         }
-        *self.regions.borrow_mut() = next;
         // No commit here: a drawn frame's presentation commits input and pixels together, and a
         // frame that draws nothing commits it alone (`Overlay::unchanged_frame`).
         true
@@ -150,14 +339,20 @@ impl LayerSurface {
 
     pub fn set_input(&mut self, input: OverlayInput) {
         self.options.input = input;
-        self.state.want_pointer = input != OverlayInput::None;
-        if self.state.want_pointer && self.state.shapes.is_none() {
-            self.state.shapes = self.globals.cursor_shape_manager();
+        self.state.want_overlay_pointer = input != OverlayInput::None;
+        if self.state.want_overlay_pointer {
+            if self.state.shapes.is_none() {
+                self.state.shapes = self.globals.cursor_shape_manager();
+            }
+            if self.state.pointer_gestures.is_none() {
+                self.state.pointer_gestures = self.globals.pointer_gestures();
+            }
         }
-        if self.seat.is_none() && self.state.want_pointer {
+        if self.seat.is_none() && self.state.need_pointer() {
             self.seat = self.globals.bind_seat(&self.queue.handle());
         }
         if let Some(seat) = &self.seat { self.state.update_seat(seat, &self.queue.handle()); }
+        self.sync_data_device();
     }
 
     /// Asks for keyboard interactivity: exclusive for `KeyPolicy::Exclusive`, else on demand.
@@ -165,10 +360,25 @@ impl LayerSurface {
     /// `wl_keyboard.leave` came), so the overlay is focused again at once, for the caller to
     /// deliver; otherwise focus follows the compositor's `enter`.
     pub fn request_keys(&mut self) -> bool {
-        let mode = keyboard::interactivity(self.options.keys, self.layer.version(), true);
+        let Some(layer) = self.role.layer().cloned() else { return false };
+        let mode = keyboard::interactivity(self.options.keys, layer.version(), true);
         if mode == keyboard::Interactivity::None { return false; }
-        self.layer.set_keyboard_interactivity(wayland_interactivity(mode));
-        self.surface.commit();
+        let surface = self.surface.clone();
+        let send = move || {
+            layer.set_keyboard_interactivity(wayland_interactivity(mode));
+            surface.commit();
+        };
+        // Synchronize against the watchdog mutex so an in-progress stall release completes before
+        // this request is queued and never overwrites it.
+        if mode == keyboard::Interactivity::Exclusive {
+            self.arm_key_watchdog(send);
+        } else {
+            match &self.key_watchdog {
+                Some(watchdog) => watchdog.disarm_with(send),
+                None => send(),
+            }
+        }
+        self.restore_shortcuts_inhibit_on_key_request();
         self.queue.flush().ok();
         let effects = keyboard::step(&mut self.state.keyboard_focus, keyboard::FocusEvent::Requested);
         effects.into_iter().any(|keyboard::FocusEffect::Focus(focused)| focused)
@@ -180,9 +390,17 @@ impl LayerSurface {
     /// and a later `request_keys` refocuses if none came. True when it held the keys, for the
     /// caller to deliver the blur at once.
     pub fn release_keys(&mut self) -> bool {
-        if !self.options.keys.takes_keys() { return false; }
-        self.layer.set_keyboard_interactivity(KeyboardInteractivity::None);
-        self.surface.commit();
+        let Some(layer) = self.role.layer().cloned() else { return false };
+        if !keyboard::can_request_keys(self.options.keys, layer.version()) { return false; }
+        let surface = self.surface.clone();
+        let send = move || {
+            layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+            surface.commit();
+        };
+        match &self.key_watchdog {
+            Some(watchdog) => watchdog.disarm_with(send),
+            None => send(),
+        }
         self.queue.flush().ok();
         self.state.step_repeat(repeat::Event::Stop);
         self.state.reset_compose();
@@ -203,7 +421,62 @@ impl LayerSurface {
     }
 
     pub fn supports_keys(&self) -> bool {
-        keyboard::supports_keys(self.options.keys, self.layer.version(), self.seat.is_some())
+        match &self.role {
+            role::SurfaceRole::Layer(layer) => {
+                keyboard::supports_keys(self.options.keys, layer.version(), self.seat.is_some())
+            }
+            role::SurfaceRole::SessionLock(_) => self.seat.is_some(),
+        }
+    }
+
+    /// Whether the compositor currently advertises `zwp_idle_inhibit_manager_v1`. Reads the shared
+    /// registry without binding the manager.
+    pub fn supports_idle_inhibit(&self) -> bool {
+        self.globals.has_idle_inhibit_manager()
+    }
+
+    /// Applies `inhibit` to this surface immediately without committing or waiting for a frame,
+    /// and returns whether the compositor currently advertises `zwp_idle_inhibit_manager_v1`.
+    pub fn set_inhibit_idle(&mut self, inhibit: bool) -> bool {
+        self.options.inhibit_idle = inhibit;
+        if self.state.readiness.closed() || self.state.readiness.closing() {
+            if self.state.end_idle_inhibit() {
+                self.flush_checked();
+            }
+            return self.globals.has_idle_inhibit_manager();
+        }
+        let need_create = inhibit && self.state.idle_inhibit == idle_inhibit_machine::State::Idle;
+        let manager = if need_create { self.globals.idle_inhibit_manager() } else { None };
+        let manager_available = if need_create {
+            manager.is_some()
+        } else {
+            self.globals.has_idle_inhibit_manager()
+        };
+        let mut sent = false;
+        for effect in idle_inhibit_machine::step(
+            &mut self.state.idle_inhibit,
+            idle_inhibit_machine::Event::Set { inhibit, manager_available },
+        ) {
+            match effect {
+                idle_inhibit_machine::Effect::Create => {
+                    if let Some(mgr) = &manager {
+                        let qh = self.queue.handle();
+                        self.state.idle_inhibitor = Some(mgr.create_inhibitor(&self.surface, &qh, ()));
+                        sent = true;
+                    }
+                }
+                idle_inhibit_machine::Effect::Destroy => {
+                    if let Some(inhibitor) = self.state.idle_inhibitor.take() {
+                        inhibitor.destroy();
+                        sent = true;
+                    }
+                }
+            }
+        }
+        if sent {
+            self.flush_checked();
+        }
+        manager_available
     }
 
     pub fn has_keyboard_focus(&self) -> bool {
@@ -222,14 +495,14 @@ impl LayerSurface {
     /// cursor-shape-v1 only `Cursor::Hidden` applies; others keep the cursor the pointer
     /// arrived with, such as a terminal's I-beam.
     pub fn set_cursor(&mut self, want: crate::el::Cursor) {
-        let (Over::Inside { serial, cursor }, Some(pointer)) = (self.state.over, &self.state.pointer) else { return };
+        let (Over::Overlay { serial, cursor }, Some(pointer)) = (self.state.over, &self.state.pointer) else { return };
         if cursor == Some(want) { return; }
         match (want, &self.state.shape) {
             (crate::el::Cursor::Hidden, _) => pointer.set_cursor(serial, None, 0, 0),
             (want, Some(device)) => device.set_shape(serial, shape(want)),
             (_, None) => return,
         }
-        self.state.over = Over::Inside { serial, cursor: Some(want) };
+        self.state.over = Over::Overlay { serial, cursor: Some(want) };
         self.flush_checked();
     }
 
@@ -247,10 +520,25 @@ impl LayerSurface {
         }
     }
 
+    /// True when acquiring and presenting a buffer is still permitted on this surface.
+    ///
+    /// Returns `false` immediately once a session lock ends (`unlock_and_destroy` or `finished`),
+    /// so presenting stops right away without blocking in the graphics driver on unmapped surfaces.
+    pub fn can_present(&self) -> bool {
+        !self.state.readiness.closed()
+            && !self.state.readiness.closing()
+            && self.role.lock_is_alive()
+    }
+
+    /// Records that a rendered buffer was presented on this surface.
+    pub fn note_presented(&mut self) {
+        self.role.note_presented();
+    }
+
     /// True when no `wl_surface.frame` callback is outstanding and the surface is not closing, so
     /// acquiring and presenting will not block in Mesa's FIFO wait or draw to a closing surface.
     pub fn frame_ready(&self) -> bool {
-        !self.state.readiness.closing() && self.state.frame.ready()
+        self.can_present() && self.state.frame.ready()
     }
 
     /// Refresh rate in millihertz of the `wl_output` this surface is currently on, if known.
@@ -260,13 +548,53 @@ impl LayerSurface {
 
     /// Commit role state (placement) without a new buffer; wgpu's present commits buffers.
     pub fn commit(&mut self) {
+        if !self.role.can_commit_bufferless(self.is_configured()) {
+            return;
+        }
         self.surface.commit();
         self.flush_checked();
     }
 
-    pub fn set_buffer_scale(&mut self, scale: i32) {
-        if self.surface.version() >= 3 {
-            self.surface.set_buffer_scale(scale);
+    /// True when both `wp_fractional_scale_v1` and `wp_viewport` are attached to this surface.
+    pub fn uses_fractional_scale(&self) -> bool {
+        self.state.scale.is_fractional()
+    }
+
+    /// Last backing scale applied to this surface (exact fractional 120ths or whole integer).
+    pub fn current_scale(&self) -> scale_machine::SurfaceScale {
+        self.current_scale
+    }
+
+    /// Synchronizes Wayland buffer scaling and viewport destination for `logical` at `scale`
+    /// without committing (the caller's subsequent buffer presentation commits them atomically).
+    ///
+    /// When `wp_fractional_scale_v1` + `wp_viewport` are attached, keeps
+    /// `wl_surface.set_buffer_scale(1)` and updates `wp_viewport.set_destination(logical_w, logical_h)`.
+    /// Otherwise falls back to integer `wl_surface.set_buffer_scale`.
+    pub fn apply_scale_and_size(
+        &mut self,
+        logical: (f32, f32),
+        scale: scale_machine::SurfaceScale,
+    ) {
+        let resolved = scale.coerce_mode(self.state.scale.is_fractional());
+        self.current_scale = resolved;
+        for effect in scale_machine::step(
+            &mut self.state.scale,
+            scale_machine::Event::Apply { logical, scale: resolved },
+        ) {
+            match effect {
+                scale_machine::Effect::SetBufferScale(factor) => {
+                    if self.surface.version() >= 3 {
+                        self.surface.set_buffer_scale(factor);
+                    }
+                }
+                scale_machine::Effect::SetDestination(w, h) => {
+                    if let Some(viewport) = &self.state.viewport {
+                        viewport.set_destination(w, h);
+                    }
+                }
+                scale_machine::Effect::ReportScale(_) => {}
+            }
         }
     }
 
@@ -287,7 +615,8 @@ impl LayerSurface {
     /// dropping any prepared-read guard.
     pub fn has_pending_events(&self) -> bool {
         !self.state.readiness.closed()
-            && self.globals.has_pending_events(self.seen_drain_gen, self.queue.prepare_read().is_none())
+            && (self.state.dnd.has_pending_replies()
+                || self.globals.has_pending_events(self.seen_drain_gen, self.queue.prepare_read().is_none()))
     }
 
     /// Next held-key repeat deadline for the overlay's wake timer, or `None` when idle.
@@ -320,6 +649,7 @@ impl LayerSurface {
         self.state.step_repeat(repeat::Event::Stop);
         self.state.reset_compose();
         self.state.step_pointer(pointer::Event::Reset);
+        self.state.step_pinch(pinch::Event::Reset);
         if !self.state.readiness.closed() && !self.state.readiness.closing() && self.state.drain_text_input() {
             self.flush_checked();
         }
@@ -330,7 +660,16 @@ impl LayerSurface {
     fn turn(&mut self) {
         let was_closed = self.state.readiness.closed();
         if was_closed {
+            self.key_watchdog = None;
             return;
+        }
+        if !self.role.lock_is_alive() {
+            let qh = self.queue.handle();
+            self.state.step_readiness(readiness::Event::OutputRemoved, self.globals.conn(), &qh);
+            return;
+        }
+        if let Some(watchdog) = &self.key_watchdog {
+            watchdog.record_turn();
         }
         let qh = self.queue.handle();
         let inner_err = self.globals.move_inner_queue().err().map(DispatchError::Backend);
@@ -346,19 +685,34 @@ impl LayerSurface {
             self.state.close_sync = CloseSyncState::Idle;
             self.state.step_readiness(readiness::Event::CloseSyncDone, self.globals.conn(), &qh);
         }
+        self.reconcile_catcher();
+        self.pump_dnd();
+        if self.state.readiness.closed() {
+            self.teardown_dnd(true);
+        }
+        if !self.state.readiness.closed()
+            && self.key_watchdog.as_ref().is_some_and(key_watchdog::KeyWatchdog::take_released)
+        {
+            // Reconcile keyboard focus after a stall release so compositors that emit no
+            // `wl_keyboard.leave` still deliver blur to the overlay when the loop resumes.
+            self.state.step_repeat(repeat::Event::Stop);
+            self.state.reset_compose();
+            self.state.step_keyboard_focus(keyboard::FocusEvent::Released);
+        }
         self.seen_drain_gen = self.globals.inner_drain_gen();
         let flush_err = self.queue.flush().err();
         let last_err = self.globals.conn().backend().last_error();
         let (kind, reason) = classify_turn_error(dispatch_err, flush_err, last_err);
         match connection::turn_action(was_closed, kind, self.state.readiness.closed()) {
-            connection::TurnAction::Continue
-            | connection::TurnAction::StopClosed
-            | connection::TurnAction::AlreadyClosed => {}
+            connection::TurnAction::Continue | connection::TurnAction::AlreadyClosed => {}
+            connection::TurnAction::StopClosed => {
+                self.key_watchdog = None;
+            }
             connection::TurnAction::FailAndClose => self.fail_connection(reason),
         }
     }
 
-    fn flush_checked(&mut self) {
+    pub(super) fn flush_checked(&mut self) {
         if self.state.readiness.closed() { return; }
         let flush_err = self.queue.flush().err();
         let (kind, reason) = classify_turn_error(None, flush_err, self.globals.conn().backend().last_error());
@@ -368,6 +722,7 @@ impl LayerSurface {
     }
 
     pub(super) fn fail_connection(&mut self, reason: Option<String>) {
+        self.key_watchdog = None;
         let was_closed = self.state.readiness.closed();
         let _ = readiness::step(&mut self.state.readiness, readiness::Event::ConnectionFailed);
         frame_callback::step(&mut self.state.frame, frame_callback::Event::Reset);
@@ -379,6 +734,10 @@ impl LayerSurface {
         } else {
             self.state.close_sync = CloseSyncState::Idle;
         }
+        self.teardown_dnd(false);
+        self.end_catcher();
+        self.state.end_idle_inhibit();
+        self.state.end_shortcuts_inhibit();
         self.state.step_repeat(repeat::Event::Stop);
         self.state.reset_text_input_gone();
         self.state.input.clear();
@@ -404,9 +763,14 @@ impl LayerSurface {
 
 impl Drop for LayerSurface {
     fn drop(&mut self) {
-        self.state.want_pointer = false;
+        // Stop and join the exclusive-key watchdog first so it cannot send on proxies we are
+        // about to destroy and releases its cloned proxy handles beforehand.
+        self.key_watchdog = None;
+        self.state.want_overlay_pointer = false;
+        self.state.want_catcher_pointer = false;
         self.state.want_keys = false;
         self.state.surface = None;
+        self.state.catcher.surface = None;
         // Mark ended before draining so a queued `closed` does not send a new sync during teardown.
         let _ = readiness::step(&mut self.state.readiness, readiness::Event::ConnectionFailed);
         self.state.input_serial.step(activation_machine::InputEvent::Reset);
@@ -418,7 +782,17 @@ impl Drop for LayerSurface {
         let backend = self.globals.conn().backend();
         if let Some((_, cb)) = self.state.frame_callback.take() { backend.destroy_object(&cb.id()).ok(); }
         if let CloseSyncState::Pending(cb) = std::mem::take(&mut self.state.close_sync) { backend.destroy_object(&cb.id()).ok(); }
+        self.teardown_dnd(true);
+        self.end_catcher();
+        self.state.end_idle_inhibit();
+        self.state.end_shortcuts_inhibit();
+        if let Some(fs) = self.state.fractional_scale.take() { fs.destroy(); }
+        if let Some(vp) = self.state.viewport.take() { vp.destroy(); }
         if let Some(ti) = self.state.text_input.take() { ti.destroy(); }
+        if let Some(pg) = self.state.pinch_gesture.take() { pg.destroy(); }
+        // `pointer_gestures` (`zwp_pointer_gestures_v1`) is owned by `SharedGlobals`: drop the
+        // handle without destroying the shared global.
+        self.state.pointer_gestures = None;
         if let Some(shape) = self.state.shape.take() { shape.destroy(); }
         // `shapes` (`wp_cursor_shape_manager_v1`) is owned by `SharedGlobals`: drop the handle
         // without destroying the shared global.
@@ -435,7 +809,7 @@ impl Drop for LayerSurface {
         if let Some(seat) = self.seat.take() {
             if seat.version() >= 5 { seat.release(); } else { backend.destroy_object(&seat.id()).ok(); }
         }
-        self.layer.destroy();
+        self.role.destroy(&self.globals, self.state.lock_configured);
         self.surface.destroy();
         // Drain again after destroying every per-surface proxy so `EventQueueInner` holds no
         // queued events (each retains `QueueHandle` in a cycle) and no proxy can enqueue more.
@@ -444,3 +818,8 @@ impl Drop for LayerSurface {
         self.queue.flush().ok();
     }
 }
+
+#[cfg(test)]
+#[path = "surface_tests.rs"]
+mod tests;
+

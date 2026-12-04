@@ -154,22 +154,38 @@ pub(crate) fn browser_decodes(bytes: &[u8]) -> bool {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) async fn decode_encoded_in_browser(bytes: &[u8], limits: ImageLimits) -> Result<from_url::Fetched, ImageError> {
-    let bytes = if bytes.starts_with(b"icns") { icns_png_with_limits(bytes, limits)? } else { bytes };
-    from_url::decode_in_browser_with_limits(bytes, limits).await
+pub(crate) async fn decode_encoded_in_browser(
+    bytes: &[u8],
+    limits: ImageLimits,
+    max_raster_px: Option<u32>,
+    allow_animation: bool,
+    keep_going: &dyn Fn() -> bool,
+) -> Option<Result<Decoded, ImageError>> {
+    let bytes = if bytes.starts_with(b"icns") {
+        match icns_png_with_limits(bytes, limits) {
+            Ok(b) => b,
+            Err(e) => return Some(Err(e)),
+        }
+    } else {
+        bytes
+    };
+    from_url::decode_and_land_in_browser("image", bytes, "", limits, max_raster_px, allow_animation, keep_going).await
 }
 
 /// Whether anything still holds the image (a handle or its drawn `Pixels`).
 pub(crate) fn wanted(state: &std::sync::Weak<State>) -> bool { state.strong_count() > 0 }
 
-pub(crate) fn icon_pixels(size_pt: f32, scale: f32) -> u32 {
+fn px_capped(size_pt: f32, scale: f32, max: f32) -> u32 {
     let px = (size_pt * scale).ceil();
-    if px.is_finite() { px.clamp(1.0, 1024.0) as u32 } else { 1 }
+    if px.is_finite() { px.clamp(1.0, max) as u32 } else { 1 }
+}
+
+pub(crate) fn icon_pixels(size_pt: f32, scale: f32) -> u32 {
+    px_capped(size_pt, scale, 1024.0)
 }
 
 pub(crate) fn scaled_pixels(size_pt: f32, scale: f32) -> u32 {
-    let px = (size_pt * scale).ceil();
-    if px.is_finite() { px.clamp(1.0, MAX_SIDE as f32) as u32 } else { 1 }
+    px_capped(size_pt, scale, MAX_SIDE as f32)
 }
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -378,6 +394,15 @@ pub fn png_rgba8(bytes: &[u8]) -> image::ImageResult<image::RgbaImage> {
     let mut rgba = image::DynamicImage::from_decoder(decoder)?.into_rgba8();
     icc::convert_rgba_to_srgb(icc.as_deref(), &mut rgba);
     Ok(rgba)
+}
+
+/// Decodes PNG bytes into straight-alpha sRGB RGBA8 `(width, height, bytes)` without exposing
+/// `image::RgbaImage` to downstream crates (used by `rune-text` for `sbix`/`CBDT` emoji strikes).
+#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[doc(hidden)]
+pub fn png_rgba_bytes(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let img = png_rgba8(bytes).ok()?;
+    Some((img.width(), img.height(), img.into_raw()))
 }
 
 fn icns_png_with_limits(bytes: &[u8], limits: ImageLimits) -> Result<&[u8], ImageError> {

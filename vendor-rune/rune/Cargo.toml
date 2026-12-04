@@ -55,6 +55,8 @@ default = [
     "png",
     "svg",
     "wayland-csd-title",
+    "web-video",
+    "x11",
     "rune-gpu/default",
     "rune-image/default",
     "rune-media/default",
@@ -83,6 +85,7 @@ native-file-dialog = [
 ogg-audio = ["rune-media/ogg-audio"]
 png = [
     "rune-image/png",
+    "rune-text/png",
     "dep:image",
     "dep:png",
 ]
@@ -95,6 +98,7 @@ test-gpu-counters = ["wgpu/counters"]
 test-gpu-noop = ["wgpu/noop"]
 tooling = []
 wayland-csd-title = ["winit/wayland-csd-adwaita"]
+web-video = ["rune-media/web-video"]
 webgl = ["wgpu/webgl"]
 windows-system-material = [
     "windows/Foundation",
@@ -108,6 +112,11 @@ windows-system-material = [
     "windows/Win32_Graphics_Direct2D_Common",
     "windows/Win32_System_WinRT_Composition",
     "windows/Win32_System_WinRT_Graphics_Direct2D",
+]
+x11 = [
+    "winit/x11",
+    "dep:x11rb",
+    "dep:arboard",
 ]
 
 [lib]
@@ -129,7 +138,7 @@ path = "examples/coretext_compare.rs"
 
 [[example]]
 name = "cpu_vs_software_gpu_bench"
-path = "examples/cpu_vs_software_gpu_bench.rs"
+path = "examples/cpu_vs_software_gpu_bench/main.rs"
 
 [[example]]
 name = "custom_titlebar"
@@ -138,6 +147,10 @@ path = "examples/custom_titlebar.rs"
 [[example]]
 name = "dock_menu_probe"
 path = "examples/dock_menu_probe.rs"
+
+[[example]]
+name = "effect_damage_cost"
+path = "examples/effect_damage_cost.rs"
 
 [[example]]
 name = "effect_warm_bench"
@@ -435,7 +448,6 @@ default-features = false
 version = "0.30.13"
 features = [
     "rwh_06",
-    "x11",
     "wayland",
     "wayland-dlopen",
     "wayland-csd-adwaita-notitle",
@@ -456,20 +468,30 @@ features = [
 ]
 default-features = false
 
-[dev-dependencies.swash]
-version = "0.2.10"
+[dev-dependencies.skrifa]
+version = "0.44"
+
+[dev-dependencies.zeno]
+version = "0.3.3"
 
 [build-dependencies.blake3]
 version = "1"
 
-[target.'cfg(all(not(target_arch = "wasm32"), not(target_os = "ios"), not(target_os = "android")))'.dependencies.arboard]
-version = "3.6"
-features = ["wayland-data-control"]
-default-features = false
-
 [target.'cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32"), not(target_os = "windows")))'.dependencies.wgpu]
 version = "~30.0.1"
 features = ["vulkan"]
+default-features = false
+
+[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))'.dependencies]
+wl-clipboard-rs = "0.9"
+
+[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))'.dependencies.arboard]
+version = "3.6"
+features = [
+    "wayland-data-control",
+    "image-data",
+]
+optional = true
 default-features = false
 
 [target.'cfg(all(unix, not(target_os = "linux")))'.dependencies.libc]
@@ -509,19 +531,7 @@ features = [
     "allow-unsafe-code",
     "dl-libxcb",
 ]
-
-[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies.rfd]
-version = "0.17"
 optional = true
-default-features = false
-
-[target.'cfg(any(target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))))'.dependencies.arboard]
-version = "3.6"
-features = [
-    "wayland-data-control",
-    "image-data",
-]
-default-features = false
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies.image]
 version = "0.25"
@@ -595,6 +605,23 @@ version = "0.30.13"
 features = ["android-native-activity"]
 default-features = false
 
+[target.'cfg(target_os = "ios")'.dependencies.objc2-foundation]
+version = "0.3"
+features = [
+    "std",
+    "NSArray",
+    "NSData",
+    "NSDictionary",
+    "NSEnumerator",
+    "NSError",
+    "NSObject",
+    "NSRange",
+    "NSString",
+    "NSURL",
+    "NSValue",
+]
+default-features = false
+
 [target.'cfg(target_os = "linux")'.dependencies]
 libloading = "0.8"
 
@@ -640,12 +667,17 @@ rustc-demangle = "0.1"
 version = "0.27.2"
 optional = true
 
+[target.'cfg(target_os = "macos")'.dependencies.arboard]
+version = "3.6"
+default-features = false
+
 [target.'cfg(target_os = "macos")'.dependencies.objc2-app-kit]
 version = "0.3"
 features = [
     "std",
     "bitflags",
     "objc2-core-foundation",
+    "NSAlert",
     "NSApplication",
     "NSButton",
     "NSCell",
@@ -664,6 +696,7 @@ features = [
     "NSStatusItem",
     "NSView",
     "NSWindow",
+    "NSWindowRestoration",
     "NSColor",
     "NSGraphics",
     "NSPanel",
@@ -707,11 +740,13 @@ features = [
     "std",
     "NSArray",
     "NSAttributedString",
+    "NSCoder",
     "NSData",
     "NSDictionary",
     "NSEnumerator",
     "NSError",
     "NSGeometry",
+    "NSKeyedArchiver",
     "NSObject",
     "NSRange",
     "NSValue",
@@ -724,12 +759,22 @@ features = [
 ]
 default-features = false
 
+[target.'cfg(target_os = "macos")'.dependencies.rfd]
+version = "0.17"
+optional = true
+default-features = false
+
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-registry = "0.6"
 
 [target.'cfg(target_os = "windows")'.dependencies.accesskit_windows]
 version = "0.35.2"
 optional = true
+
+[target.'cfg(target_os = "windows")'.dependencies.arboard]
+version = "3.6"
+features = ["image-data"]
+default-features = false
 
 [target.'cfg(target_os = "windows")'.dependencies.wgpu]
 version = "~30.0.1"
@@ -766,6 +811,7 @@ version = "0.61"
 features = [
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Controls",
     "Win32_UI_Accessibility",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_Ime",
@@ -781,6 +827,7 @@ features = [
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Performance",
     "Win32_System_Pipes",
+    "Win32_System_Power",
     "Win32_System_RemoteDesktop",
     "Win32_System_StationsAndDesktops",
     "Win32_System_Threading",

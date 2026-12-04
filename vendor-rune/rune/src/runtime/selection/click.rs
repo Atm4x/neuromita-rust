@@ -22,6 +22,7 @@ pub(in crate::runtime) struct Hit {
     /// The side of `caret` the press was on, where two runs of different direction meet.
     pub(in crate::runtime) side: parley::Affinity,
     cluster: usize,
+    display_cluster: usize,
 }
 
 /// Whether the runtime's held press belongs to a text field.
@@ -102,9 +103,10 @@ pub(in crate::runtime) fn hit(e: &crate::edit::TextEdit, l: TextFlow<'_>, x: f32
     let h = (l.height() - 1e-3).max(0.0);
     let ys = if single || x < 0.0 { (y * s).clamp(0.0, h) } else { (y * s).max(0.0) };
     let at = l.hit(x * s, ys);
-    let caret = e.model_index(at.index);
-    let cluster = at.before.map_or(caret, |b| e.model_index(b));
-    Hit { caret, side: at.side, cluster }
+    let caret = e.model_index_nearest(at.index);
+    let display_cluster = at.before.unwrap_or(at.index);
+    let cluster = at.before.map_or(caret, |b| e.model_index_nearest(b));
+    Hit { caret, side: at.side, cluster, display_cluster }
 }
 
 pub(in crate::runtime) fn unit_at(e: &crate::edit::TextEdit, h: Hit, unit: Unit) -> (usize, usize) {
@@ -124,7 +126,19 @@ pub(in crate::runtime) fn unit_at(e: &crate::edit::TextEdit, h: Hit, unit: Unit)
     {
         return p;
     }
-    let (mut a, mut b) = super::selectable::unit_at(&e.text, h.cluster, unit);
+    if unit == Unit::Word
+        && let Some(rep) = e.replacement_at_display(h.display_cluster)
+    {
+        return (rep.start, rep.end);
+    }
+    let (mut a, mut b) = if e.has_display_transforms() {
+        let disp = e.display_plain();
+        let (da, db) = super::selectable::unit_at(&disp, h.display_cluster.min(disp.len()), unit);
+        let (ma, mb) = (e.model_index_start(da), e.model_index(db));
+        if ma < mb { (ma, mb) } else { (e.model_index(da), e.model_index_start(db)) }
+    } else {
+        super::selectable::unit_at(&e.text, h.cluster, unit)
+    };
     if let Some((ps, pe)) = pill {
         (a, b) = (a.min(ps), b.max(pe));
     }
@@ -137,6 +151,131 @@ pub(in crate::runtime) fn unit_at(e: &crate::edit::TextEdit, h: Hit, unit: Unit)
         }
     }
     (a, b)
+}
+
+#[derive(Clone, Default)]
+pub(in crate::runtime) struct ViewEditOverrides {
+    pub(in crate::runtime) concealed: Option<Vec<std::ops::Range<usize>>>,
+    pub(in crate::runtime) replacements: Option<Vec<(std::ops::Range<usize>, String)>>,
+    pub(in crate::runtime) byte_order: Option<bool>,
+}
+
+impl ViewEditOverrides {
+    pub(in crate::runtime) fn from_input(inp: &crate::el::InputSpec) -> Self {
+        Self {
+            concealed: inp.concealed_override.clone(),
+            replacements: inp.replacements_override.clone(),
+            byte_order: inp.byte_order_override,
+        }
+    }
+}
+
+pub(in crate::runtime) struct SavedEditOverrides {
+    concealed: Option<Vec<std::ops::Range<usize>>>,
+    replacements: Option<Vec<(std::ops::Range<usize>, String)>>,
+    byte_order: Option<bool>,
+}
+
+impl SavedEditOverrides {
+    pub(in crate::runtime) fn apply(edit: &mut crate::edit::TextEdit, overrides: ViewEditOverrides) -> Self {
+        let concealed = overrides.concealed.map(|ranges| {
+            let prev = edit.concealed().to_vec();
+            edit.set_concealed(ranges);
+            prev
+        });
+        let replacements = overrides.replacements.map(|reps| {
+            let prev = edit.replacements().to_vec();
+            edit.set_replacements(reps);
+            prev
+        });
+        let byte_order = overrides.byte_order.map(|bo| {
+            let prev = edit.is_byte_order();
+            edit.set_byte_order(bo);
+            prev
+        });
+        Self { concealed, replacements, byte_order }
+    }
+
+    pub(in crate::runtime) fn is_empty(&self) -> bool {
+        self.concealed.is_none() && self.replacements.is_none() && self.byte_order.is_none()
+    }
+
+    pub(in crate::runtime) fn restore(&mut self, edit: &mut crate::edit::TextEdit) {
+        if let Some(prev) = self.concealed.take() {
+            edit.set_concealed(prev);
+        }
+        if let Some(prev) = self.replacements.take() {
+            edit.set_replacements(prev);
+        }
+        if let Some(prev) = self.byte_order.take() {
+            edit.set_byte_order(prev);
+        }
+    }
+}
+
+/// Installs view-derived `(concealed, replacements, byte_order)` overrides on a borrowed
+/// [`crate::edit::TextEdit`] and restores the saved values unconditionally on drop.
+pub(in crate::runtime) struct EditOverrideGuard<'a> {
+    edit: &'a mut crate::edit::TextEdit,
+    saved: SavedEditOverrides,
+}
+
+impl<'a> EditOverrideGuard<'a> {
+    pub(in crate::runtime) fn new(edit: &'a mut crate::edit::TextEdit, overrides: ViewEditOverrides) -> Self {
+        let saved = SavedEditOverrides::apply(edit, overrides);
+        Self { edit, saved }
+    }
+}
+
+impl std::ops::Deref for EditOverrideGuard<'_> {
+    type Target = crate::edit::TextEdit;
+    fn deref(&self) -> &Self::Target {
+        self.edit
+    }
+}
+
+impl std::ops::DerefMut for EditOverrideGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.edit
+    }
+}
+
+impl Drop for EditOverrideGuard<'_> {
+    fn drop(&mut self) {
+        self.saved.restore(self.edit);
+    }
+}
+
+/// Restores [`SavedEditOverrides`] through `access(app.states())` on normal completion or unwind.
+pub(in crate::runtime) struct StateOverrideGuard<'a> {
+    pub(in crate::runtime) app: &'a mut dyn AppDriver,
+    pub(in crate::runtime) access: &'a crate::el::EditFn,
+    saved: SavedEditOverrides,
+}
+
+impl<'a> StateOverrideGuard<'a> {
+    pub(in crate::runtime) fn new(
+        app: &'a mut dyn AppDriver,
+        access: &'a crate::el::EditFn,
+        saved: SavedEditOverrides,
+    ) -> Self {
+        Self { app, access, saved }
+    }
+}
+
+impl Drop for StateOverrideGuard<'_> {
+    fn drop(&mut self) {
+        if self.saved.is_empty() {
+            return;
+        }
+        if std::thread::panicking() {
+            drop(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.saved.restore((self.access)(self.app.states()));
+            })));
+        } else {
+            self.saved.restore((self.access)(self.app.states()));
+        }
+    }
 }
 
 impl RuntimeCore {
@@ -229,6 +368,7 @@ impl RuntimeCore {
         };
         let check_pill = direct && !shift;
         self.edit.input_click.capture = Capture::Held { dragging: Some(path.clone()) };
+        self.edit.caret_blink.activity();
         self.edit.input_click.steps.push_back((path.clone(), Step::Down { clicks, shift, check_pill, touch }));
         self.frame.queue.push(Action::Focus(path, x, y));
         clicks
@@ -236,29 +376,11 @@ impl RuntimeCore {
 
     #[allow(clippy::too_many_arguments)]
     fn hold_input_press(&mut self, ji: usize, (x, y): (f32, f32), down_at: f64, second: bool, link: Option<usize>, clicks: u32, touch: bool) {
-        // Its text drew scaled or rotated with its box: map the press back to the rest layout.
-        let [lx, ly] = self.to_local(ji, x, y);
+        // Its text drew scaled or rotated with its box: `down_drag` maps the press back to the
+        // rest layout.
         let jn = &self.tree.nodes[ji];
         let path = jn.path.clone();
-        let r = jn.target;
-        let d = Drag {
-            phase: Phase::Down,
-            x: lx,
-            y: ly,
-            w: r[2] - r[0],
-            h: r[3] - r[1],
-            start_x: lx,
-            start_y: ly,
-            dx: 0.0,
-            dy: 0.0,
-            data: 0.0,
-            clicks,
-            cancelled: false,
-            rtl: jn.flow == crate::el::Flow::Rtl,
-            window: [x, y],
-            screen: self.screen_at(x, y),
-            edge: None,
-        };
+        let d = self.down_drag(ji, x, y, clicks);
         let mut held = capture::Held::new(path, d, crate::PointerButton::Primary, (x, y), down_at, second, None).on_link(link);
         held.touch = touch;
         self.pointer.hold_press(held);
@@ -308,6 +430,7 @@ impl RuntimeCore {
             if matches!(step, Step::Down { .. }) && self.can_focus(i) {
                 self.set_focus(app, Some(path), false);
                 one.commit = one.commit.instant();
+                one.local_only = true;
                 return true;
             }
             return false;
@@ -329,6 +452,7 @@ impl RuntimeCore {
             return false;
         };
         let single = self.tree.nodes[i].input.as_ref().is_some_and(|inp| inp.single_line);
+        let overrides = self.tree.nodes[i].input.as_deref().map(ViewEditOverrides::from_input).unwrap_or_default();
         let layout = self.tree.nodes[i].text_layout.clone();
         let point = self.input_text_point(i, x, y);
         let s = self.env.scale;
@@ -356,27 +480,32 @@ impl RuntimeCore {
                         return true;
                     }
                     let before = e.carets();
-                    if let (Some(l), Some([tx, ty])) = (layout, point) {
-                        let h = hit(e, l.view(), tx, ty, s, single);
-                        if shift {
-                            let anchor = e.anchor;
-                            self.edit.input_click.unit = Unit::Char;
-                            self.edit.input_click.origin = (anchor, anchor);
-                            e.set_selection(anchor, h.caret);
-                        } else {
-                            let unit = match clicks {
-                                1 => Unit::Char,
-                                2 => Unit::Word,
-                                _ => Unit::Paragraph,
-                            };
-                            let origin = unit_at(e, h, unit);
-                            // Not after a pill: it is a word of its own.
-                            let origin = if unit == Unit::Word && e.pills().all(|(r, _)| (r.start, r.end) != origin) { super::selectable::with_trailing_space(&e.text, origin) } else { origin };
-                            self.edit.input_click.unit = unit;
-                            self.edit.input_click.origin = origin;
-                            e.set_selection(origin.0, origin.1);
-                            // A caret put down where two runs meet stays on the side pressed.
-                            if origin == (h.caret, h.caret) { e.affinity = h.side; }
+                    {
+                        let mut e = EditOverrideGuard::new(e, overrides);
+                        if let (Some(l), Some([tx, ty])) = (layout, point) {
+                            let h = hit(&e, l.view(), tx, ty, s, single);
+                            if shift {
+                                let anchor = e.anchor;
+                                self.edit.input_click.unit = Unit::Char;
+                                self.edit.input_click.origin = (anchor, anchor);
+                                e.set_selection(anchor, h.caret);
+                            } else {
+                                let unit = match clicks {
+                                    1 => Unit::Char,
+                                    2 => Unit::Word,
+                                    _ => Unit::Paragraph,
+                                };
+                                let origin = unit_at(&e, h, unit);
+                                // Not after a pill or replacement span: each is an atomic unit of its own.
+                                let is_atomic = e.pills().any(|(r, _)| (r.start, r.end) == origin)
+                                    || e.replacements().iter().any(|(r, _)| (r.start, r.end) == origin);
+                                let origin = if unit == Unit::Word && !is_atomic { super::selectable::with_trailing_space(&e.text, origin) } else { origin };
+                                self.edit.input_click.unit = unit;
+                                self.edit.input_click.origin = origin;
+                                e.set_selection(origin.0, origin.1);
+                                // A caret put down where two runs meet stays on the side pressed.
+                                if origin == (h.caret, h.caret) { e.affinity = h.side; }
+                            }
                         }
                     }
                     e.carets() != before
@@ -400,11 +529,14 @@ impl RuntimeCore {
                         return false;
                     }
                     let (Some(l), Some([tx, ty])) = (layout, point) else { return false };
-                    let h = hit(e, l.view(), tx, ty, s, single);
-                    let at = unit_at(e, h, self.edit.input_click.unit);
-                    let (anchor, focus) = extend(self.edit.input_click.origin, at);
                     let before = e.carets();
-                    e.set_selection(anchor, focus);
+                    {
+                        let mut e = EditOverrideGuard::new(e, overrides);
+                        let h = hit(&e, l.view(), tx, ty, s, single);
+                        let at = unit_at(&e, h, self.edit.input_click.unit);
+                        let (anchor, focus) = extend(self.edit.input_click.origin, at);
+                        e.set_selection(anchor, focus);
+                    }
                     if e.carets() == before {
                         return false;
                     }

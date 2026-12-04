@@ -19,11 +19,13 @@ pub(crate) mod haptics;
 mod hold;
 pub(crate) mod help;
 pub(crate) mod launch;
+pub(crate) mod launch_policy;
 #[doc(hidden)]
 pub mod panel_bridge;
 mod pointer;
 pub(crate) mod presence;
 mod presentation;
+pub(crate) mod restorable_state;
 mod surface;
 pub(crate) mod traffic_lights;
 pub(crate) mod window_shape;
@@ -121,6 +123,33 @@ pub(crate) fn content_view(window: &winit::window::Window) -> Option<Retained<ob
 
 pub(crate) fn ns_window(window: &winit::window::Window) -> Option<Retained<NSWindow>> {
     content_view(window)?.window()
+}
+
+/// Positive AppKit `NSWindow.windowNumber` for `window` (or its adopting `NSPanel`).
+pub(crate) fn window_number(window: &winit::window::Window) -> Option<u64> {
+    u64::try_from(ns_window(window)?.windowNumber()).ok().filter(|&n| n > 0)
+}
+
+/// Frontmost macOS `NSWindow.windowNumber` that would receive a mouse-down at `local_pt`
+/// (top-down points relative to `source`'s content view), via
+/// `+[NSWindow windowNumberAtPoint:belowWindowWithWindowNumber:0]`.
+pub(crate) fn top_window_at_local_point(
+    source: &winit::window::Window,
+    local_pt: (f64, f64),
+) -> crate::window::app_drag::OsTopWindow {
+    let (Some(mtm), Some(ns)) = (MainThreadMarker::new(), ns_window(source)) else {
+        return crate::window::app_drag::OsTopWindow::Unsupported;
+    };
+    let content = ns.contentRectForFrameRect(ns.frame());
+    let point = NSPoint::new(
+        content.origin.x + local_pt.0,
+        content.origin.y + content.size.height - local_pt.1,
+    );
+    let number = NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(point, 0, mtm);
+    match u64::try_from(number).ok().filter(|&n| n > 0) {
+        Some(n) => crate::window::app_drag::OsTopWindow::Window(n),
+        None => crate::window::app_drag::OsTopWindow::None,
+    }
 }
 
 /// Whether `window` is an `NSPanel` instance (an overlay or an ordinary window adopted by
@@ -234,6 +263,41 @@ pub(crate) fn show_without_focus(window: &winit::window::Window) {
     w.orderFrontRegardless();
 }
 
+/// Orders an initially hidden window front after deferred setup (such as
+/// `MacWindowOptions::restorable_state`), matching winit's `create_window` ordering.
+pub(crate) fn order_front(window: &winit::window::Window, focus: bool) {
+    let Some(w) = ns_window(window) else { return };
+    if focus {
+        w.makeKeyAndOrderFront(None);
+    } else {
+        w.orderFront(None);
+    }
+}
+
+/// Whether `window`'s native `NSWindow` (or adopting `NSPanel`) is currently ordered on screen.
+pub(crate) fn is_visible(window: &winit::window::Window) -> bool {
+    ns_window(window).is_some_and(|w| w.isVisible())
+}
+
+/// Sets `NSWindow.alphaValue` on `window` (or its adopting `NSPanel`). Returns `false` when
+/// `window` has no native `NSWindow`.
+pub(crate) fn set_alpha(window: &winit::window::Window, alpha: f64) -> bool {
+    let Some(w) = ns_window(window) else { return false };
+    w.setAlphaValue(alpha);
+    true
+}
+
+/// Brings a visible `window` in front of this app's other windows without activating it or
+/// stealing keyboard focus (`-[NSWindow orderFront:]`).
+pub(crate) fn raise_without_focus(window: &winit::window::Window) -> bool {
+    let Some(w) = ns_window(window) else { return false };
+    if !w.isVisible() {
+        return false;
+    }
+    w.orderFront(None);
+    true
+}
+
 /// An overlay's non-activating panel. winit's content view (with the Metal layer wgpu draws
 /// into) moves into it, so clicks reach Rune through winit while the app never activates and
 /// the panel only becomes key on request. winit's own window stays hidden and gets its view back on drop.
@@ -273,6 +337,9 @@ impl Panel {
         let mut native = native.clone();
         native.collection_behavior = None;
         if let Some(exclude) = native.exclude_from_capture.take() { panel.set_capture_exclusion(exclude); }
+        if let Some(bytes) = native.restorable_state.take() {
+            restorable_state::restore_ns_window(&panel.panel, &bytes);
+        }
         configure_native(&panel.panel, &native, wide_color);
         Some(panel)
     }

@@ -87,7 +87,7 @@ impl RuntimeCore {
             return false;
         }
         let (id, sub) = split_id(request.target_node);
-        let Some(i) = self.tree.nodes.iter().position(|n| n.id == id) else { return false };
+        let Some(i) = self.tree.index_of_id(id) else { return false };
         if !self.allowed(i) || self.subtree_exiting(i) { return false; }
         let n = &self.tree.nodes[i];
         let path = n.path.clone();
@@ -183,15 +183,21 @@ impl RuntimeCore {
                 let Some(ActionData::SetTextSelection(sel)) = &request.data else { return false };
                 // A field past its runs: bytes of its value, on the field itself (`a11y_text_nodes`).
                 if let Some(input) = n.input.as_deref() && split_id(sel.anchor.node) == (id, 0) && split_id(sel.focus.node) == (id, 0) {
-                    let at = |b: usize| input.edit.display_index(input.edit.text.floor_char_boundary(b.min(input.edit.text.len())));
-                    let (a, b) = (at(sel.anchor.character_index), at(sel.focus.character_index));
+                    let (a, b) = if input.edit.has_display_transforms() {
+                        let disp = input.edit.display_plain();
+                        let at = |b: usize| disp.floor_char_boundary(b.min(disp.len()));
+                        (at(sel.anchor.character_index), at(sel.focus.character_index))
+                    } else {
+                        let at = |b: usize| input.edit.display_index(input.edit.text.floor_char_boundary(b.min(input.edit.text.len())));
+                        (at(sel.anchor.character_index), at(sel.focus.character_index))
+                    };
                     self.queue_a11y(path, A11yAct::Select(a, b));
                     return true;
                 }
                 let Some((_, lines)) = self.a11y_lines(i) else { return false };
                 let byte = |p: accesskit::TextPosition| {
                     let (pid, line) = split_id(p.node);
-                    if pid != id || line == 0 { return None; }
+                    if pid != id || line == 0 || line >= super::tree::LINK_BASE { return None; }
                     text::byte_at(&lines, line as usize - 1, p.character_index)
                 };
                 let (Some(a), Some(b)) = (byte(sel.anchor), byte(sel.focus)) else { return false };
@@ -202,7 +208,7 @@ impl RuntimeCore {
                 let resolve = |p: accesskit::TextPosition| -> Option<(String, usize)> {
                     let (pid, line) = split_id(p.node);
                     if line == 0 || line >= super::tree::LINK_BASE { return None; }
-                    let ti = self.tree.nodes.iter().position(|m| m.id == pid)?;
+                    let ti = self.tree.index_of_id(pid)?;
                     if !self.caret_browsing_contains(i, ti) { return None; }
                     let (_, lines) = self.a11y_lines(ti)?;
                     let byte = text::byte_at(&lines, line as usize - 1, p.character_index)?;
@@ -313,7 +319,7 @@ impl RuntimeCore {
                 true
             }
             A11yAct::Scroll { x, y, pages } => {
-                let Some(i) = self.tree.nodes.iter().position(|n| n.path == path) else { return false };
+                let Some(i) = self.node_index(&path) else { return false };
                 let Some(st) = self.scroll.scrolls.get(&self.tree.nodes[i].id) else { return false };
                 if pages && x == 0 {
                     tx.scroll_page(path, y);

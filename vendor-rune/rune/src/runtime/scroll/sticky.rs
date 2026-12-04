@@ -36,6 +36,9 @@ pub(in crate::runtime) struct Keep {
     pub hold: Option<Hold>,
     /// Ordered fallback candidates from `El::scroll_anchor` when `path` is removed by the commit.
     pub fallbacks: Vec<KeepCandidate>,
+    /// An app's explicit `Tx::keep_on_screen`, rather than `El::scroll_anchor`'s automatic
+    /// capture or a fold's own anchor (`Request::FoldAnchor`).
+    pub explicit: bool,
 }
 
 /// A header stuck to the top when a `Tx::keep_on_screen` commit started. Until the motion
@@ -87,11 +90,24 @@ pub(in crate::runtime) fn shift(edge: StickyEdge, inset: f32, [top, bottom, left
 
 /// Target rect of node `j` after its scroll viewports' offsets and any sticky shift on `j` or
 /// its ancestors, for `El::anchored`.
-pub(in crate::runtime) fn anchored_target(nodes: &[Node], scrolls: &HashMap<NodeId, ScrollState>, j: usize, viewport: (f32, f32)) -> [f32; 4] {
-    anchored_target_inner(nodes, scrolls, j, viewport, 0)
+pub(in crate::runtime) fn anchored_target(
+    nodes: &[Node],
+    scrolls: &HashMap<NodeId, ScrollState>,
+    virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
+    j: usize,
+    viewport: (f32, f32),
+) -> [f32; 4] {
+    anchored_target_inner(nodes, scrolls, virtuals, j, viewport, 0)
 }
 
-pub(in crate::runtime) fn anchored_target_inner(nodes: &[Node], scrolls: &HashMap<NodeId, ScrollState>, j: usize, viewport: (f32, f32), depth: usize) -> [f32; 4] {
+pub(in crate::runtime) fn anchored_target_inner(
+    nodes: &[Node],
+    scrolls: &HashMap<NodeId, ScrollState>,
+    virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
+    j: usize,
+    viewport: (f32, f32),
+    depth: usize,
+) -> [f32; 4] {
     let mut t = nodes[j].target;
     for [ox, oy] in scroll_offsets(scrolls, nodes, j) {
         t[0] -= ox;
@@ -99,15 +115,15 @@ pub(in crate::runtime) fn anchored_target_inner(nodes: &[Node], scrolls: &HashMa
         t[1] -= oy;
         t[3] -= oy;
     }
-    let [mut dx, mut dy] = target_shift(nodes, scrolls, j);
+    let [mut dx, mut dy] = target_shift(nodes, scrolls, virtuals, j);
     if depth < crate::runtime::anchor::MAX_ANCHOR_CHAIN
         && let Some(anc) = std::iter::successors(Some(j), |&p| nodes[p].parent).find(|&p| nodes[p].above.is_some())
         && let Some(a) = &nodes[anc].above
         && let Some(k) = super::anchor_index(nodes, anc, a)
     {
-        let at = anchored_target_inner(nodes, scrolls, k, viewport, depth + 1);
+        let at = anchored_target_inner(nodes, scrolls, virtuals, k, viewport, depth + 1);
         let b = crate::runtime::anchor::boundary_index(nodes, anc);
-        let bounds = crate::runtime::anchor::anchor_bounds_depth(nodes, scrolls, b, viewport, depth + 1);
+        let bounds = crate::runtime::anchor::anchor_bounds_depth(nodes, scrolls, virtuals, b, viewport, depth + 1);
         let (w, h) = (nodes[anc].target[2] - nodes[anc].target[0], nodes[anc].target[3] - nodes[anc].target[1]);
         let (ax, ay, _, _) = super::anchor_position(a, at, (w, h), bounds);
         dx += ax - nodes[anc].target[0];
@@ -122,7 +138,12 @@ pub(in crate::runtime) fn anchored_target_inner(nodes: &[Node], scrolls: &HashMa
 
 /// Total sticky shift `[dx, dy]` on node `j` and its ancestors from `nodes`'s laid-out rects and
 /// `scrolls`.
-fn target_shift(nodes: &[Node], scrolls: &HashMap<NodeId, ScrollState>, j: usize) -> [f32; 2] {
+fn target_shift(
+    nodes: &[Node],
+    scrolls: &HashMap<NodeId, ScrollState>,
+    virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
+    j: usize,
+) -> [f32; 2] {
     let mut total = [0.0; 2];
     for a in std::iter::successors(Some(j), |&p| nodes[p].parent.filter(|_| nodes[p].above.is_none())) {
         let Some((edge, inset, tail)) = nodes[a].sticky.as_ref().and_then(|s| Some((s.edge?, s.inset, s.tail))) else { continue };
@@ -158,6 +179,15 @@ fn target_shift(nodes: &[Node], scrolls: &HashMap<NodeId, ScrollState>, j: usize
             let band_h = nodes[s].target[3] - st_y;
             let (box_top, box_bottom) = if p == s {
                 (f32::NEG_INFINITY, f32::INFINITY)
+            } else if edge == StickyEdge::Top
+                && nodes[p].virtual_list
+                && let Some(key) = nodes[a].key.as_deref()
+                && let Some(v) = virtuals.get(&nodes[p].path)
+                && let Some(row_idx) = v.index_of(key)
+                && let Some(sec_end) = v.section_end(row_idx)
+            {
+                let list_origin = nodes[p].target[1] - st_y - oy + (nodes[p].inset[1] - v.before);
+                (list_origin + v.prefix(row_idx), list_origin + sec_end)
             } else {
                 (nodes[p].target[1] - st_y - oy + nodes[p].inset[1], nodes[p].target[3] - st_y - oy - nodes[p].inset[3])
             };
@@ -228,7 +258,7 @@ impl RuntimeCore {
             .take_while(|&p| p != s)
             .find_map(|r| {
                 let c = self.tree.nodes[r].parent?;
-                self.commit.virtuals.contains_key(&self.tree.nodes[c].path).then(|| (
+                self.commit.virtuals.get(&self.tree.nodes[c].path).is_some_and(|v| !v.horizontal).then(|| (
                     self.tree.nodes[c].path.clone(),
                     self.tree.nodes[r].key.clone().unwrap_or_default(),
                     self.tree.nodes[i].target[1] - self.tree.nodes[r].target[1],
@@ -256,6 +286,7 @@ impl RuntimeCore {
             virtual_row: self.keep_virtual_row(i, s),
             hold,
             fallbacks,
+            explicit: false,
         }
     }
 
@@ -274,7 +305,8 @@ impl RuntimeCore {
         for key in keys {
             let Some(i) = self.live_named(None, &key) else { continue };
             let Some(s) = self.viewport_of(i) else { continue };
-            let keep = self.build_keep(i, s, Vec::new());
+            let mut keep = self.build_keep(i, s, Vec::new());
+            keep.explicit = true;
             self.scroll.requests.step(requests::Event::Arrive(requests::Request::Capture(keep)));
         }
     }
@@ -314,6 +346,20 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         let mut frame = n.parent.map_or(UNBOUNDED, |pr| self.scroll.sticky_frame[pr]);
         let horizontal = edge == StickyEdge::Left;
+        // A sticky section header in a virtual list sticks across its section (up to the next
+        // header or the list's end) rather than the list's currently mounted window box.
+        if edge == StickyEdge::Top
+            && let Some(p) = n.parent
+            && self.tree.nodes[p].virtual_list
+            && let Some(key) = n.key.as_deref()
+            && let Some(v) = self.commit.virtuals.get(&self.tree.nodes[p].path)
+            && let Some(row_idx) = v.index_of(key)
+            && let Some(sec_end) = v.section_end(row_idx)
+        {
+            let list_origin = self.scroll.sticky_frame[p][2] - 2.0 * v.before;
+            frame[2] = list_origin + v.prefix(row_idx);
+            frame[3] = list_origin + sec_end;
+        }
         let mut ancestor = n.parent;
         let mut viewport = None;
         while let Some(a) = ancestor {
@@ -353,6 +399,24 @@ impl RuntimeCore {
         if !self.scroll.requests.has_keeps() { return; }
         let mut keeps = self.scroll.requests.take_keeps();
         for pass in 0..4 {
+            // Unpin growing viewports owned by mounted keeps before `step_scroll(0.0)` so a
+            // pinned `stick_bottom` viewport doesn't jump to the new end before unpinning.
+            for k in &keeps {
+                let Some(s) = self.tree.find_path(&k.viewport, |s| self.tree.nodes[s].scroll.is_some() && self.tree.nodes[s].scroll_axes.y()) else { continue };
+                if self.live_in_viewport(&k.path, s).is_none()
+                    && !k.fallbacks.iter().any(|fb| self.live_in_viewport(&fb.path, s).is_some())
+                {
+                    continue;
+                }
+                let growing = self.viewport_growing(s);
+                let grew = !growing && self.scroll.scrolls.get(&self.tree.nodes[s].id)
+                    .is_some_and(|st| st.pinned() && self.scroll_overflow(s) > st.offset + 0.5);
+                if (growing || grew)
+                    && let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[s].id)
+                {
+                    st.unpin();
+                }
+            }
             // Step with the keeps in place: they own their viewports (`ease_to_shrunk_end`).
             self.scroll.requests.restore_keeps(keeps);
             self.step_scroll(0.0);
@@ -369,8 +433,9 @@ impl RuntimeCore {
                     k.fallbacks.clear();
                     self.live_in_viewport(&k.path, s)
                 });
+                let growing = self.viewport_growing(s);
                 let laid = if mounted.is_some() {
-                    if self.scroll_stack(s).and_then(|c| self.motion.stacks.get(&self.tree.nodes[c].id)).is_some_and(|st| st.growing)
+                    if growing
                         && let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[s].id)
                     {
                         st.unpin();
@@ -386,12 +451,21 @@ impl RuntimeCore {
                 let id = self.tree.nodes[s].id;
                 let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
                 st.moved();
-                let to = (laid - f64::from(k.was)).clamp(0.0, st.max);
-                if pass > 0 && (to - st.offset).abs() < 0.5 { continue; }
+                let want = laid - f64::from(k.was);
+                let end_clamped = stick && want > st.max + 0.5;
+                let to = want.clamp(0.0, st.max);
+                if pass > 0 && (to - st.offset).abs() < 0.5 {
+                    if end_clamped { st.keep_land(true); }
+                    continue;
+                }
                 let before = st.offset;
                 st.offset = to;
-                if (st.offset - before).abs() > 1e-6 { st.note_source(crate::ScrollSource::Programmatic); }
-                st.keep_land(stick);
+                let actual = st.offset - before;
+                if actual.abs() > 1e-6 {
+                    st.note_anchor_shift(actual);
+                    st.note_source(crate::ScrollSource::Programmatic);
+                }
+                st.keep_land(stick && (!growing || end_clamped));
                 moved = true;
             }
             if !moved || !self.virtual_window_changed() { break; }
@@ -408,8 +482,9 @@ impl RuntimeCore {
         let lookup = |vr: &Option<(String, String, f32)>| {
             let (v_path, row_key, in_row) = vr.as_ref()?;
             let v = self.commit.virtuals.get(v_path)?;
+            if v.horizontal { return None; }
             let idx = v.index_of(row_key)?;
-            Some(f64::from(v.top + v.pad_top + v.prefix(idx) + *in_row))
+            Some(f64::from(v.top + v.pad_top + v.item_offset(idx) + *in_row))
         };
         if let Some(laid) = lookup(&k.virtual_row) {
             return Some(laid);
@@ -437,11 +512,19 @@ impl RuntimeCore {
             let delta = (self.paint.drawn[i][1] - self.paint.drawn[s][1]) / scale - k.was;
             if delta.abs() < 1.0 / 64.0 { continue; }
             let stick = self.tree.nodes[s].scroll.is_some_and(|s| s.stick_bottom);
+            let growing = self.viewport_growing(s);
             let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[s].id) else { continue };
-            let to = (st.offset + f64::from(delta)).clamp(0.0, st.max);
-            if (to - st.offset).abs() < 1e-5 { continue; }
+            let want = st.offset + f64::from(delta);
+            let to = want.clamp(0.0, st.max);
+            let end_clamped = stick && want > st.max + 0.5;
+            let actual = to - st.offset;
+            if actual.abs() < 1e-5 {
+                if end_clamped { st.keep_land(true); }
+                continue;
+            }
             st.offset = to;
-            st.keep_land(stick && delta >= 0.0);
+            st.note_anchor_shift(actual);
+            st.keep_land(stick && delta >= 0.0 && (!growing || end_clamped));
             st.moved();
             st.note_source(crate::ScrollSource::Programmatic);
             moved = true;
@@ -467,15 +550,15 @@ impl RuntimeCore {
             let viewport = f64::from(self.paint.drawn[s][3] / scale);
             let margin = f64::from(self.tree.nodes[s].scroll_edges.margin);
             let stick = self.tree.nodes[s].scroll.is_some_and(|s| s.stick_bottom);
-            let growing = self.scroll_stack(s).and_then(|c| self.motion.stacks.get(&self.tree.nodes[c].id)).is_some_and(|st| st.growing);
+            let growing = self.viewport_growing(s);
             let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[s].id) else { continue };
             let top = st.offset + rel_top;
             let to = reveal::place(r.center, st.offset, top, height, viewport, margin).clamp(0.0, st.max);
             // A `Tx::scroll_center` glide follows its target once the target moves.
-            if let ScrollMode::Glide { v, to: aim, .. } = st.mode {
+            if let ScrollMode::Glide { v, to: aim, direct, .. } = st.mode {
                 if aim.offset().is_none_or(|g| (to - g).abs() >= 1.0 / 64.0) {
                     let aim = if let GlideTo::ShrunkEnd(_) = aim { GlideTo::ShrunkEnd(to) } else { GlideTo::Offset(to) };
-                    st.mode = st.mode.to_glide(scroll_offset::retarget_v(st.glide_spring(), st.offset, v, to), aim);
+                    st.mode = st.mode.to_glide_with(scroll_offset::retarget_v(st.glide_spring(), st.offset, v, to), aim, direct);
                 }
                 continue;
             }
@@ -567,3 +650,7 @@ impl RuntimeCore {
 #[cfg(test)]
 #[path = "sticky_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "sticky_virtual_tests.rs"]
+mod virtual_tests;

@@ -391,3 +391,12 @@ Final verification of the code tree: Rust 1.100.0 `cargo test --locked --offline
 ## NEXT_AGENT — Fish Speech inference limits
 
 - Measure resident AR memory on the 1024-token real reference independently from the persisted cache. Keep the precompile operation separate from readiness and generation. Confirm the new MCP probe through a live loaded GUI/IPC session when deploying the worker locally.
+
+## Latest checkpoint — Rune upstream update, 2026-12-04
+
+- Branch `codex/rune-upstream-20261204` pins upstream Rune `dev` at [`697ef46d`](https://github.com/anomalyco/rune/commit/697ef46d07bc18c6c37454c41f905c663e28e73c). Verified that it includes upstream PRs #3393, #3338, #3315, #3317, #3208, #3247, #3230 and #3213. Regenerated the 24 Git packages in `vendor-rune`, verified 3915 files against Cargo checksums, and adopted the upstream `accesskit_unix` patch. The registry vendor directory and NeuroMita application sources were unchanged.
+- Windows `cargo build --locked --offline -j 2 --bin neuromita` passed on Rust 1.100.0. The rebuilt `target/debug/neuromita.exe` returned `NeuroMita 0.2.0` from `--version`. The application test harness passed 119 of 122 tests. Three character export tests returned Windows error 5 when syncing the destination directory. The previous Rune build reproduced all three failures. The library test binary could not build because drive C ran out of space. Strict Clippy stops at the existing duplicate `localization/id.rs` inclusion. Workspace fmt reports pre-existing differences in application sources and `third_party/cozy-chess`.
+
+## NEXT_AGENT — Rune rendering acceptance
+
+- Measure Windows frame pacing and scrolling under GPU load with the updated executable. Evaluate the new chat, virtualization and window APIs at their current call sites before migrating. Keep the existing UI Kit and ASR owner until the corresponding integration is tested.

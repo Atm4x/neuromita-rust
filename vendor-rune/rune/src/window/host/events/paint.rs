@@ -6,7 +6,9 @@ impl Host {
     #[cfg(target_os = "macos")]
     pub(super) fn sync_macos_full_screen_if_changed(&mut self) {
         if self.win.as_ref().is_some_and(|l| l.native.full_screen.take()) {
-            if let Some(l) = self.win.as_ref() {
+            if let Some(l) = self.win.as_mut() {
+                l.timer_frame.no_longer_quiet();
+                l.loop_frame.touched();
                 sync_chrome_core(self.app.rt_mut(), l, self.chrome, self.titlebar);
             }
             self.record_live_window_state();
@@ -59,6 +61,7 @@ impl Host {
                 let has_contrast = rt.system_contrast().is_some();
                 rt.set_system_increased_contrast(crate::platform::preferences::increased_contrast_with(has_contrast));
                 rt.double_click_interval = crate::platform::preferences::double_click_interval();
+                rt.set_system_caret_blink(crate::platform::caret_blink::current());
             }
             if self.args.theme.is_none() && let Some(dark) = self.win.as_ref().and_then(|l| crate::platform::preferences::desktop_dark(&l.window)) {
                 rt.set_system_dark(dark);
@@ -74,7 +77,7 @@ impl Host {
         #[cfg(target_os = "macos")]
         if satisfied && self.win.as_ref().is_some_and(|l| l.presented.is_some() && !l.has_urgent_admission()) {
             let rt = self.app.rt();
-            if !rt.stale() && !rt.live_pending() && !rt.has_pending_input() && rt.host.window_frame.is_none() {
+            if !rt.stale() && !rt.live_pending() && !rt.text.async_fallbacks_ready() && !rt.has_pending_input() && !rt.has_pending_frame_captures() && rt.host.window_frame.is_none() {
                 return;
             }
         }
@@ -83,12 +86,14 @@ impl Host {
         #[cfg(target_os = "windows")]
         if let Some(l) = &self.win { sync_chrome_core(self.app.rt_mut(), l, self.chrome, self.titlebar); }
         // A Linux frame of Rune's own takes the desktop's button layout, which the settings
-        // portal asks for this paint to show, and whether the window is maximized.
+        // portal asks for this paint to show, and whether the window is maximized. Wayland
+        // windows also refresh server-decoration state (decoration mode, full screen, maximize)
+        // from winit's cached configure state with no IPC.
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        if crate::titlebar::linux::chosen() && let Some(l) = &self.win { sync_chrome_core(self.app.rt_mut(), l, self.chrome, self.titlebar); }
+        if (crate::titlebar::linux::chosen() || self.wayland) && let Some(l) = &self.win { sync_chrome_core(self.app.rt_mut(), l, self.chrome, self.titlebar); }
         // X11 `PropertyNotify` on EWMH/GTK WM-state atoms sets a per-window flag and asks for
         // `RedrawRequested`; sync chrome only when that flag fired (zero IPC on ordinary redraws).
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        #[cfg(x11)]
         if !self.wayland && let Some(l) = &self.win
             && winit::platform::x11::WindowExtX11::take_wm_state_changed(&*l.window)
         {

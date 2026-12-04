@@ -4,7 +4,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::io::Write;
-use std::sync::Arc;
 
 use serde_json::{Value, json};
 
@@ -44,11 +43,15 @@ pub(super) struct SettleReadyOutcome {
 pub(super) struct FrameShot {
     pub(super) shot: Shot,
     pub(super) chrome: Option<Chrome>,
+    pub(super) size: (f32, f32),
+    pub(super) wp: u32,
+    pub(super) hp: u32,
 }
 
 pub(super) struct PreparedHeadlessFrame {
     encoder: wgpu::CommandEncoder,
     shot: FrameShot,
+    capture: Option<crate::frame::capture::GpuCaptureBatch>,
 }
 
 /// Persistent offscreen rendering resources and frame-to-frame state owned by `run_headless`.
@@ -71,7 +74,6 @@ pub(super) struct HeadlessLoop<'a> {
     pub(super) snap_frame: usize,
     pub(super) tree_frames: Vec<(usize, usize)>,
     pub(super) dt: f64,
-    pub(super) shared_core: &'a Arc<SharedCore>,
     pub(super) desktop: &'a crate::desktop::displays::VirtualDesktop,
     pub(super) gpu: &'a Gpu,
     pub(super) target_format: wgpu::TextureFormat,
@@ -121,10 +123,12 @@ impl HeadlessLoop<'_> {
 pub(super) struct HeadlessFrame<'a, 'b, F> {
     pub(super) state: &'a mut HeadlessLoop<'b>,
     pub(super) app: &'a mut dyn HeadlessApp,
+    pub(super) shared_core: &'a SharedCore,
     pub(super) shortcuts: &'a crate::shortcuts::Guard,
     pub(super) menus: &'a mut crate::native_menu::MenuGuard,
     pub(super) deliver: &'a mut F,
     pub(super) k: usize,
+    pub(super) first_frame: bool,
     pub(super) real_t: f64,
     pub(super) frame_start: Instant,
     pub(super) script_had_events: bool,
@@ -182,7 +186,7 @@ impl<F: FnMut(FrameShot, Vec<u8>)> FrameHost for HeadlessFrame<'_, '_, F> {
     fn step_runtime(&mut self) -> StepInfo {
         let _runtime = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Runtime);
         let s = &mut *self.state;
-        let step = if self.k == 0 { 0.0 } else { s.dt };
+        let step = if self.first_frame { 0.0 } else { s.dt };
         // `RUNE_LOOP_CHECK=1`: every frame asks for a loop-only step first, and the step is
         // compared with the ordinary frame that runs instead, or says why it wouldn't run. A
         // window never asks after a script's kind of event (`LoopFrame::touched`); here the
@@ -311,7 +315,7 @@ impl<F: FnMut(FrameShot, Vec<u8>)> FrameHost for HeadlessFrame<'_, '_, F> {
         }
         s.idle = !info.runtime_animating && s.frame_anim.is_none();
         // Updates, poll and input handlers place too; the latest request this frame wins.
-        if let Some(place) = s.shared_core.take_place().or(self.requested_place.take()).or(s.early_place.take()) {
+        if let Some(place) = self.shared_core.take_place().or(self.requested_place.take()).or(s.early_place.take()) {
             let (display, frame) = s.desktop.place(&place, s.size);
             self.app.rt_mut().set_window_origin((frame[0], frame[1]));
             let record = json!({ "t": self.real_t, "display": display, "frame": frame });
@@ -342,7 +346,11 @@ impl<F: FnMut(FrameShot, Vec<u8>)> FrameHost for HeadlessFrame<'_, '_, F> {
         let chrome = (want_pixels && s.args.chrome_overlay).then(|| self.app.rt().headless_chrome_current());
         self.want_pixels = want_pixels;
         self.first_pixels = first_pixels;
-        RenderPrep::Ready(PreparedHeadlessFrame { encoder, shot: FrameShot { shot, chrome } })
+        RenderPrep::Ready(PreparedHeadlessFrame {
+            encoder,
+            shot: FrameShot { shot, chrome, size: s.size, wp: s.wp, hp: s.hp },
+            capture: None,
+        })
     }
 
     #[inline]
@@ -372,9 +380,25 @@ impl<F: FnMut(FrameShot, Vec<u8>)> FrameHost for HeadlessFrame<'_, '_, F> {
             let ort = ov.frame(self.real_t, info.dt, self.app.rt().backdrop_dark().unwrap_or(s.dark));
             if !ort.instances.is_empty() {
                 ui.set_fade_stops(ort.fade_stops());
+                ui.set_element_shaders(ort.element_shaders());
                 ui.prepare_ui(&s.gpu.device, &s.gpu.queue, &mut ort.text.atlas, &ort.instances, (s.wp, s.hp));
                 ui.draw_over(&mut prepared.encoder, view);
             }
+        }
+        let captures = self.app.rt_mut().take_frame_captures();
+        if !captures.is_empty() {
+            let src_texture = s.alpha.as_ref().map_or(s.target.texture(), |a| a.texture());
+            prepared.capture = crate::frame::capture::encode_gpu_captures(
+                &s.gpu.device,
+                &mut prepared.encoder,
+                src_texture,
+                true,
+                s.target_format,
+                (s.wp, s.hp),
+                s.scale,
+                captures,
+                &mut |id, res| self.app.rt_mut().answer_frame_capture(id, res),
+            );
         }
         if let Some(alpha) = &s.alpha {
             alpha.draw(&mut prepared.encoder, &s.target.view);
@@ -399,6 +423,11 @@ impl<F: FnMut(FrameShot, Vec<u8>)> FrameHost for HeadlessFrame<'_, '_, F> {
         s.in_flight.push(submission);
         self.encoded_stamp = s.reports.stamp();
         if self.want_pixels { s.readback.submitted(); }
+        if let Some(batch) = prepared.capture {
+            for (id, res) in batch.finish_blocking(&s.gpu.device) {
+                self.app.rt_mut().answer_frame_capture(id, res);
+            }
+        }
         crate::time::now()
     }
 
@@ -500,7 +529,7 @@ impl<F: FnMut(FrameShot, Vec<u8>)> FrameHost for HeadlessFrame<'_, '_, F> {
 
 /// Takes the size handlers asked for a headless window, inside the limits the app set; its
 /// viewport moves there on the virtual clock from `start`. Centring has nothing to centre on.
-fn take_window_frame(
+pub(super) fn take_window_frame(
     rt: &mut RuntimeCore,
     anim: &mut Option<crate::window::frame::FrameAnim>,
     start: f64,
@@ -527,7 +556,7 @@ fn frame_cpu_ms(
 }
 
 /// Moves a headless window's viewport one frame along, before the frame lays out.
-fn step_window_frame(
+pub(super) fn step_window_frame(
     rt: &mut RuntimeCore,
     anim: &mut Option<crate::window::frame::FrameAnim>,
     now: f64,

@@ -287,11 +287,27 @@ impl TextSystem {
     /// a script's fallback (`fallback::SCRIPT_FONTS`), CJK fonts, math fonts, the colour emoji
     /// family, and (Windows) the font Windows falls back to for any other character; elsewhere
     /// the symbol families. Text the active resolved fonts already cover loads nothing.
+    /// Active non-emoji `FamilyId`s for an inline [`crate::SpanFamily`].
+    fn span_family_ids(&mut self, family: &crate::SpanFamily) -> Vec<FamilyId> {
+        match family {
+            crate::SpanFamily::Sans => self.active_family_ids(rune_core::tok::Family::Sans, false),
+            crate::SpanFamily::Mono => self.active_family_ids(rune_core::tok::Family::Mono, false),
+            crate::SpanFamily::SystemMono => self.active_family_ids(rune_core::tok::Family::SystemMono, false),
+            crate::SpanFamily::Named(list) => {
+                let mut ids = Vec::new();
+                push_family_ids(&mut self.font_cx.collection, &self.family_aliases, named_list(list), &mut ids);
+                ids.extend(self.active_family_ids(rune_core::tok::Family::Sans, false));
+                ids
+            }
+        }
+    }
+
     pub(crate) fn load_fallbacks(
         &mut self,
         text: &str,
         style: rune_core::tok::TextStyle,
         mono_spans: &crate::layout::span_map::SpanMap<()>,
+        span_styles: &[crate::SpanStyle],
         routes: &[(std::ops::Range<usize>, fallback::Route)],
         language: Option<parley::fontique::Language>,
     ) {
@@ -306,13 +322,23 @@ impl TextSystem {
             parley::FontWeight::new(style.weight),
         );
         let primary_ids = self.active_family_ids(style.family, false);
-        let mut primary_cov = FamilyCoverage::from_ids(primary_ids.clone(), attributes);
-        let mut mono_cov = (!mono_spans.is_empty() && !matches!(style.family, rune_core::tok::Family::Mono | rune_core::tok::Family::SystemMono))
+        let mut primary_cov = FamilyCoverage::from_ids(primary_ids, attributes);
+        let mut mono_cov = (!mono_spans.is_empty() && style.family != rune_core::tok::Family::Mono)
             .then(|| FamilyCoverage::from_ids(self.active_family_ids(style.family, true), attributes));
-        let mut cjk_own_cov: Option<FamilyCoverage> = None;
+        let mut cjk_app_cov: Option<FamilyCoverage> = None;
+        let mut cjk_loaded_cov: Option<FamilyCoverage> = None;
         let mut preferred_emoji_cov: Option<FamilyCoverage> = None;
         let mut selected_color_primary: Option<FamilyCoverage> = None;
         let mut selected_color_mono: Option<FamilyCoverage> = None;
+        let mut span_covs: Vec<(std::ops::Range<usize>, FamilyCoverage)> = span_styles
+            .iter()
+            .filter_map(|s| {
+                let fam = s.span_family()?;
+                let ids = self.span_family_ids(fam);
+                Some((s.range(), FamilyCoverage::from_ids(ids, attributes)))
+            })
+            .collect();
+        let mut script_covs: rune_core::HashMap<[u8; 4], FamilyCoverage> = rune_core::HashMap::default();
 
         let (mut math, mut emoji, mut scripts) = (false, false, Vec::new());
         let (mut cjk, mut cjk_more, mut missing): (Vec<char>, Vec<char>, Vec<char>) = (Vec::new(), Vec::new(), Vec::new());
@@ -323,6 +349,33 @@ impl TextSystem {
             if ch.is_ascii() {
                 continue;
             }
+            while route_cursor < routes.len() && routes[route_cursor].0.end <= idx {
+                route_cursor += 1;
+            }
+            let route = routes.get(route_cursor).filter(|(r, _)| r.start <= idx).map(|(_, r)| *r);
+            let mut has_span_family = false;
+            if route != Some(fallback::Route::Emoji) {
+                if let Some((_, cov)) = span_covs.iter_mut().find(|(r, _)| r.start <= idx && idx < r.end) {
+                    has_span_family = true;
+                    if cov.covers(&mut self.font_cx, ch) {
+                        continue;
+                    }
+                }
+                if let Some(tag) = crate::fonts::script_fonts::char_script_tag(ch, &self.script_fallbacks) {
+                    let cov = script_covs.entry(tag).or_insert_with(|| {
+                        let names = self.script_fallbacks.get(&tag).map_or(&[][..], Vec::as_slice);
+                        FamilyCoverage::from_names(
+                            &mut self.font_cx.collection,
+                            &self.family_aliases,
+                            names.iter().map(String::as_str),
+                            attributes,
+                        )
+                    });
+                    if cov.covers(&mut self.font_cx, ch) {
+                        continue;
+                    }
+                }
+            }
             if let Some(i) = fallback::SCRIPT_FONTS.iter().position(|fonts| fonts.covers(ch)) {
                 if self.scripts & (1 << i) == 0 {
                     self.scripts |= 1 << i;
@@ -331,16 +384,31 @@ impl TextSystem {
                 continue;
             }
             if is_cjk(ch) {
-                let cov = cjk_own_cov.get_or_insert_with(|| {
-                    let mut ids = primary_ids.clone();
-                    for &id in &self.fallbacks.own_families {
-                        if !ids.contains(&id) {
-                            ids.push(id);
-                        }
+                let run_covered = if has_span_family {
+                    false
+                } else {
+                    let in_mono = !mono_spans.is_empty() && mono_spans.get(idx).is_some();
+                    match (in_mono, mono_cov.as_mut()) {
+                        (true, Some(cov)) => cov.covers(&mut self.font_cx, ch),
+                        _ => primary_cov.covers(&mut self.font_cx, ch),
                     }
+                };
+                if run_covered {
+                    continue;
+                }
+                // Check non-system CJK fallbacks actually registered in `cjk_families` (bundled
+                // fallback families and CJK-capable sans families shared with mono).
+                let app_cov = cjk_app_cov.get_or_insert_with(|| {
+                    let ids: Vec<FamilyId> = self
+                        .fallbacks
+                        .cjk_families
+                        .iter()
+                        .copied()
+                        .filter(|id| !self.fallbacks.system_cjk.contains(id))
+                        .collect();
                     FamilyCoverage::from_ids(ids, attributes)
                 });
-                if cov.covers(&mut self.font_cx, ch) {
+                if app_cov.covers(&mut self.font_cx, ch) {
                     continue;
                 }
                 // The language's own CJK font, the first time a text in it has CJK.
@@ -349,14 +417,15 @@ impl TextSystem {
                 } else if !self.fallbacks.asked.contains(&ch) && !cjk_more.contains(&ch) {
                     // A character the CJK fonts loaded so far may lack (Simplified Chinese in a
                     // Japanese font): the platform names a font that has it, once per character.
-                    cjk_more.push(ch);
+                    // One they have is drawn in them, without asking: each lookup costs the UI
+                    // thread a platform call, and a page of new kanji made dozens in one frame.
+                    let loaded = cjk_loaded_cov.get_or_insert_with(|| FamilyCoverage::from_ids(self.fallbacks.system_cjk.clone(), attributes));
+                    if !loaded.covers(&mut self.font_cx, ch) {
+                        cjk_more.push(ch);
+                    }
                 }
                 continue;
             }
-            while route_cursor < routes.len() && routes[route_cursor].0.end <= idx {
-                route_cursor += 1;
-            }
-            let route = routes.get(route_cursor).filter(|(r, _)| r.start <= idx).map(|(_, r)| *r);
             if route == Some(fallback::Route::Emoji) {
                 if needs_no_font(ch) {
                     continue;
@@ -403,10 +472,14 @@ impl TextSystem {
             if needs_no_font(ch) {
                 continue;
             }
-            let in_mono = !mono_spans.is_empty() && mono_spans.get(idx).is_some();
-            let covered = match (in_mono, mono_cov.as_mut()) {
-                (true, Some(cov)) => cov.covers(&mut self.font_cx, ch),
-                _ => primary_cov.covers(&mut self.font_cx, ch),
+            let covered = if has_span_family {
+                false
+            } else {
+                let in_mono = !mono_spans.is_empty() && mono_spans.get(idx).is_some();
+                match (in_mono, mono_cov.as_mut()) {
+                    (true, Some(cov)) => cov.covers(&mut self.font_cx, ch),
+                    _ => primary_cov.covers(&mut self.font_cx, ch),
+                }
             };
             if covered {
                 continue;
@@ -498,4 +571,52 @@ impl TextSystem {
         }
         rune_core::marks::mark("text.fallback.loaded");
     }
+}
+
+/// Extracts the distinct non-Common/Inherited/Unknown ISO 15924 script tags of `chars`.
+#[cfg(any(
+    target_os = "android",
+    all(unix, not(target_vendor = "apple"), not(target_os = "android")),
+    all(test, not(target_arch = "wasm32")),
+))]
+pub(super) fn script_tags(chars: &[char]) -> Vec<[u8; 4]> {
+    use icu_properties::{CodePointMapData, PropertyNamesShort, props::Script as UScript};
+    let names = PropertyNamesShort::<UScript>::new();
+    let mut scripts: Vec<[u8; 4]> = Vec::new();
+    for &ch in chars {
+        let script = CodePointMapData::<UScript>::new().get(ch);
+        if matches!(script, UScript::Common | UScript::Inherited | UScript::Unknown) {
+            continue;
+        }
+        let Some(tag) = names.get_locale_script(script) else {
+            continue;
+        };
+        let Ok(bytes) = <[u8; 4]>::try_from(tag.as_str().as_bytes()) else {
+            continue;
+        };
+        if !scripts.contains(&bytes) {
+            scripts.push(bytes);
+        }
+    }
+    scripts
+}
+
+/// Canonical `(script, locale)` cache key for fontconfig fallback queries, using fontique's own
+/// [`parley::fontique::FallbackKey`] locale canonicalization so equivalent tags such as `"zh"`,
+/// `"zh-CN"`, `"zh-Hans"`, and `"zh-Hans-CN"` share one entry without collapsing distinct CJK
+/// locales (`"zh-TW"`/`"zh-Hant"`, `"zh-HK"`, `"zh-MO"`, `"zh-SG"`, `"ja"`, `"ko"`).
+#[cfg(any(
+    all(unix, not(target_vendor = "apple"), not(target_os = "android")),
+    all(test, not(target_arch = "wasm32")),
+))]
+pub(super) fn canonical_script_cache_key(
+    script: [u8; 4],
+    locale: Option<&str>,
+) -> ([u8; 4], Option<parley::fontique::Language>) {
+    let language = locale.and_then(|tag| parley::fontique::Language::parse(tag).ok());
+    let key = parley::fontique::FallbackKey::new(
+        parley::fontique::Script::from_bytes(script),
+        language.as_ref(),
+    );
+    (script, key.locale())
 }

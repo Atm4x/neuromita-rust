@@ -35,6 +35,34 @@ pub(crate) enum FullScreenRequest {
 }
 
 impl Tx {
+    /// Clears this window's panicked state after [`App::recover_panics`](crate::App::recover_panics),
+    /// [`App::recover_panics_with`](crate::App::recover_panics_with), or
+    /// [`App::on_panic`](crate::App::on_panic) caught a panic, so the next commit rebuilds the
+    /// app's normal view from a fresh memo cache.
+    ///
+    /// Has no effect when the window is not currently in panic recovery.
+    pub fn recover_panic(&mut self) {
+        self.cold_mut().recover_panic = true;
+    }
+
+    /// Opens a secondary native window sharing this window's app state `S`, with its own
+    /// view function, retained tree, focus, clocks, and accessibility tree.
+    ///
+    /// The window starts at the end of the turn. Mutating `S` in either window automatically
+    /// marks the other dirty and wakes it for the next frame. Closing the secondary window drops
+    /// only that window without dropping `S` or closing the primary window, so the same key can
+    /// be opened again later. Its key must differ from every currently open window's key.
+    ///
+    /// On `wasm32` (single-canvas web), returns a handle without opening a window.
+    pub fn open_shared_window<S: 'static>(&mut self, spec: crate::SharedWindowSpec<S>) -> crate::WindowHandle {
+        let handle = crate::WindowHandle::new(&spec.key);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.cold_mut().shared_windows.push(crate::el::SharedWindowRequest::new(spec, handle.clone()));
+        #[cfg(target_arch = "wasm32")]
+        let _ = spec;
+        handle
+    }
+
     /// Close the window after this handler (`App::on_close` runs; bypasses
     /// `App::on_close_request` so an approved close completes without re-asking).
     pub fn close_window(&mut self) {
@@ -279,14 +307,19 @@ impl Tx {
         self.cold_mut().window_size_limits = Some(crate::window::spec::WindowSizeLimits::new(min, max));
     }
 
-    /// Constrains this window's content area to `ratio = Some((width, height))` during user
-    /// edge/corner resizes, or clears the constraint with `None` (or any non-positive /
-    /// non-finite ratio). Retained across native window recreation; last call in a turn wins.
+    /// Constrains this window's content area to `ratio = Some((width, height))`, or clears the
+    /// constraint with `None` (or any non-positive / non-finite ratio). Retained across native
+    /// window recreation; last call in a turn wins, and applies before any
+    /// [`Self::resize_window`] or [`Self::resize_window_instant`] queued in the same turn.
     ///
-    /// Enforced on macOS (`NSWindow.contentAspectRatio`), Windows (`WM_SIZING` content-area
-    /// adjustment, composing with `min_size`/`max_size`), and X11 (`WM_NORMAL_HINTS` `PAspect`).
-    /// Ignored on Wayland (which exposes no toplevel aspect-ratio protocol), iOS, Android, web,
-    /// overlays, and headless runs.
+    /// During user edge/corner resizes, enforced on macOS (`NSWindow.contentAspectRatio`),
+    /// Windows (`WM_SIZING` content-area adjustment, composing with `min_size`/`max_size`), and
+    /// X11 (`WM_NORMAL_HINTS` `PAspect`); Wayland exposes no toplevel aspect-ratio protocol for
+    /// user drags. During programmatic resizes ([`Self::resize_window`],
+    /// [`Self::resize_window_instant`], [`WindowHandle::resize`](crate::WindowHandle::resize)),
+    /// any request larger than the screen's usable area (or `max_size`) scales its content area
+    /// down proportionally to preserve `ratio` without shrinking below `min_size`. Ignored on
+    /// iOS, Android, web, overlays, and headless runs without a desktop.
     ///
     /// ```no_run
     /// use rune::{El, el};
@@ -300,12 +333,34 @@ impl Tx {
         self.cold_mut().window_aspect_ratio = Some(crate::window::spec::sanitize_aspect_ratio(ratio));
     }
 
+    /// Requests (`true`) or releases (`false`) display idle inhibition while this window is
+    /// shown (last call in a turn wins; retained across native window recreation).
+    ///
+    /// See [`App::keep_awake`](crate::App::keep_awake) for platform backends; read the current
+    /// requested state with [`crate::Cx::keep_awake`] or
+    /// [`WindowHandle::keeps_awake`](crate::WindowHandle::keeps_awake).
+    ///
+    /// ```no_run
+    /// use rune::{El, el};
+    ///
+    /// let button: El = el().on_press_tx(|_: &mut (), tx| tx.set_keep_awake(true));
+    /// let _ = button;
+    /// ```
+    pub fn set_keep_awake(&mut self, keep_awake: bool) {
+        self.cold_mut().keep_awake = Some(keep_awake);
+    }
+
     /// Resize this window's content to `size` points, as an onboarding window changes height
     /// per step. The edge selected by [`App::resize_anchor`](crate::App::resize_anchor)
     /// (default [`ResizeAnchor::TopLeft`](crate::ResizeAnchor::TopLeft)) stays put, and both
     /// the resulting frame size and position are clamped to the usable area of the window's
     /// screen (below the menu bar and above the Dock on macOS, inside the work area on Windows
-    /// and X11) without shrinking below the window's minimum size. The frame moves
+    /// and X11) without shrinking below the window's minimum size. When an aspect ratio is
+    /// active ([`App::aspect_ratio`](crate::App::aspect_ratio), [`Self::set_window_aspect_ratio`],
+    /// or [`WindowHandle::set_aspect_ratio`](crate::WindowHandle::set_aspect_ratio)) and the
+    /// requested frame overflows the usable area (or `max_size`), the content area scales down
+    /// proportionally to fit inside the available content space at that ratio (still never below
+    /// the minimum size) rather than clamping each axis independently. The frame moves
     /// on this change's spring (`Tx::motion`, else `tok::motion::DEFAULT`), so content laid
     /// out against the window's edges follows it frame by frame; `Tx::instant` or reduced
     /// motion jumps. On macOS it animates; Windows and Linux resize at once, and on Wayland
@@ -374,6 +429,30 @@ impl Tx {
     /// [`App::on_visibility`]: crate::App::on_visibility
     pub fn window_visible(&self) -> bool {
         !self.window_hidden
+    }
+
+    /// The key of the window this handler or hook is running in: the key passed to
+    /// [`SharedWindowSpec::new`](crate::SharedWindowSpec::new) or
+    /// [`WindowSpec::new`](crate::WindowSpec::new), `"main"` for [`App::run`](crate::App::run)
+    /// (matching [`Cx::window_key`](crate::Cx::window_key) and
+    /// [`WindowHandle::key`](crate::WindowHandle::key)), or the `canvas_id` of a shared
+    /// [`WebIsland`](crate::WebIsland).
+    ///
+    /// Returns `None` for native overlays, standalone headless [`Runtime`](crate::Runtime)s
+    /// unless set with [`Runtime::set_window_key`](crate::Runtime::set_window_key), and a
+    /// standalone [`Tx::default`].
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, Runtime, el};
+    /// # fn view(_: &Option<String>, _: &mut Cx<Option<String>>) -> El { el() }
+    /// let mut rt = Runtime::new(None, view, (200.0, 100.0), Env::default());
+    /// rt.set_window_key(Some("inspector"));
+    /// rt.update(|seen, tx| *seen = tx.window_key().map(str::to_owned));
+    /// assert_eq!(rt.state.as_deref(), Some("inspector"));
+    /// ```
+    #[inline]
+    pub fn window_key(&self) -> Option<&str> {
+        self.window_key.as_deref()
     }
 
     /// Whether the host window is currently maximized (zoomed on macOS), as confirmed by the

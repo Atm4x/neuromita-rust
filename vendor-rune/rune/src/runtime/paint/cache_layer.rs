@@ -175,7 +175,7 @@ impl RuntimeCore {
                 .hash(&mut h);
             // A selection's colours follow the window's focus (`El::selection_style`).
             if !sel_ranges.is_empty() {
-                self.host.window_focused.hash(&mut h);
+                self.caret_window_focused().hash(&mut h);
             }
             mark_ranges.hash(&mut h);
             let mut scroll_mix = 0u64;
@@ -214,20 +214,32 @@ impl RuntimeCore {
                     // Sticky and anchored descendants move within a raster without motion tracks.
                     || self.sticky_of(i).is_some()
                     || n.above.is_some()
+                    || n.vis.cold.get().and_then(|vc| vc.shader.as_ref()).is_some_and(|s| s.uses_clock() || s.has_live())
                     || (!self.reduced_motion && self.motion.loop_active(n.id, store.node_time(n.id)))
                     || (!self.reduced_motion
                         && self.text.has_animated_icons()
-                        && (n.vis.icon.is_some_and(|(ic, _)| {
-                            let mount_t = self.paint.icon_mount_time(n.id, ic as *const crate::text::Icon as usize, self.t);
-                            self.text.icon_anim_live(ic, self.t, mount_t)
-                        }) || n.text.as_ref().is_some_and(|t| {
-                            t.cold.pills.iter().any(|p| {
-                                p.icon.is_some_and(|ic| {
-                                    let mount_t = self.paint.icon_mount_time(n.id, ic as *const crate::text::Icon as usize, self.t);
-                                    self.text.icon_anim_live(ic, self.t, mount_t)
+                        && {
+                            let el_pb = self
+                                .scene
+                                .get(n.id, P_ICON_PROGRESS)
+                                .map(crate::AnimPlayback::progress)
+                                .unwrap_or(n.vis.icon_playback);
+                            n.vis.icon.is_some_and(|(ic, _)| {
+                                let clock = self.paint.icon_playback_clock(n.id, n.id.0, ic as *const crate::text::Icon as usize);
+                                let input = crate::text::PlaybackInput { playback: el_pb, clock, reduced_motion: false };
+                                self.text.icon_anim_live_with_playback(ic, self.t, input)
+                            }) || n.text.as_ref().is_some_and(|t| {
+                                t.cold.pills.iter().any(|p| {
+                                    p.icon.is_some_and(|ic| {
+                                        let scope = super::content::icon::pill_icon_scope(n.id, p.start);
+                                        let pb = p.icon_playback.unwrap_or(el_pb);
+                                        let clock = self.paint.icon_playback_clock(n.id, scope, ic as *const crate::text::Icon as usize);
+                                        let input = crate::text::PlaybackInput { playback: pb, clock, reduced_motion: false };
+                                        self.text.icon_anim_live_with_playback(ic, self.t, input)
+                                    })
                                 })
                             })
-                        })))
+                        })
                     || self.motion.grows.get(&n.id).is_some_and(|g| g.moving())
                     || self.scroll.scrolls.get(&n.id).is_some_and(|st| st.slack.height() != 0.0)
                     || self.motion.reveal_fading(n.id)
@@ -249,6 +261,7 @@ impl RuntimeCore {
                     // Never retain a raster of a secret, even when the field is unfocused.
                     || n.text.as_ref().is_some_and(|t| t.redacted)
                     || n.input.as_ref().is_some_and(|inp| inp.edit.focused || inp.edit.is_secure())
+                    || self.edit.caret_blink.is_target_node(n.id)
                     || n.text.as_ref().is_some_and(|t| t.cold.advance_in.is_some());
                 let check = n.text.as_ref().is_some_and(|t| t.cold.live.is_some())
                     || n.live.iter().any(|b| !n.vis_flags.cache() || !matches!(b.property, crate::live::Property::Offset | crate::live::Property::Scale));
@@ -257,10 +270,10 @@ impl RuntimeCore {
                 // Hover, press and link paint land without a commit (an instant track or a
                 // pointer move inside one text), so hash what this frame samples.
                 let links = n.text.as_ref().is_some_and(|t| !t.cold.links.is_empty());
-                if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() || n.vis.tracks_press() || n.handlers.get().is_some_and(|h| h.press_scale.is_some() || h.press_offset.is_some()) || links {
+                if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() || n.vis.tracks_press() || n.vis.brightness != 1.0 || self.scene.store().has(n.id, P_BRIGHTNESS) || n.handlers.get().is_some_and(|h| h.press_scale.is_some() || h.press_offset.is_some()) || links {
                     let mut ph = rune_motion::Fx::default();
                     ph.write_u64(n.id.0);
-                    for prop in [P_HOVER, P_PRESS, P_PRESS_SCALE, P_PRESS_OX, P_PRESS_OY] {
+                    for prop in [P_HOVER, P_PRESS, P_PRESS_SCALE, P_PRESS_OX, P_PRESS_OY, P_BRIGHTNESS] {
                         ph.write_u32(self.scene.get(n.id, prop).unwrap_or(0.0).to_bits());
                     }
                     if links { self.link_states(i).hash(&mut ph); }
@@ -437,7 +450,12 @@ impl state::PaintState {
         let bh = (b3 - b1).max(0.0);
         if bw > crate::render::MAX_CACHE_DIM as f32 || bh > crate::render::MAX_CACHE_DIM as f32 {
             self.evict_cache(text, ac.node_id);
+            let before = instances.len();
+            let opacity = instances[start].fill[3];
             crate::render::end_layer(instances, surfaces, marks, start, surface_start);
+            if instances.len() < before {
+                self.keep.cycles.layer_folded(start, opacity);
+            }
             return;
         }
         let mut sig = h.finish();

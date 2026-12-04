@@ -28,8 +28,45 @@ pub(crate) fn parse_script(list: Value) -> Vec<Ev> {
         if !(t.is_finite() && (0.0..=MAX_SCRIPT_SECS).contains(&t)) {
             die(&format!("a script event's \"t\" must be between 0 and {MAX_SCRIPT_SECS} seconds: {t}"));
         }
+        if let Some(raw_window) = e.get("window") && !raw_window.is_null() {
+            let key = raw_window
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| die("a script event's \"window\" must be a non-empty window key string"));
+            out.push(Ev { t, kind: Kind::SelectWindow(key.to_owned()), pos: Pos::Rel(0.0, 0.0) });
+            let is_switch_only = e.as_object().is_some_and(|obj| {
+                obj.keys().all(|k| k == "t" || k == "window" || (k == "type" && obj[k] == "window"))
+            });
+            if is_switch_only {
+                continue;
+            }
+        }
+        if e["type"] == "window" {
+            let key = e["window"]
+                .as_str()
+                .or_else(|| e["key"].as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| die("a \"window\" event needs a non-empty \"window\" or \"key\""));
+            out.push(Ev { t, kind: Kind::SelectWindow(key.to_owned()), pos: Pos::Rel(0.0, 0.0) });
+            continue;
+        }
         if let Some(focused) = e["focus"].as_bool() {
             out.push(Ev { t, kind: Kind::Focus(focused), pos: Pos::Rel(0.0, 0.0) });
+            continue;
+        }
+        if let Some(raw_key) = e.get("focus_key") && !raw_key.is_null() {
+            let key = raw_key
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| die("a script event's \"focus_key\" must be a non-empty element key string"));
+            let ring = match e.get("ring") {
+                None | Some(Value::Null) => true,
+                Some(v) => v.as_bool().unwrap_or_else(|| die("a script event's \"ring\" must be a boolean")),
+            };
+            if let Some(wait_s) = parse_wait_s(e.get("wait_s")) {
+                out.push(Ev { t, kind: Kind::AwaitKey { key: key.to_owned(), wait_s }, pos: Pos::Rel(0.0, 0.0) });
+            }
+            out.push(Ev { t, kind: Kind::FocusKey { key: key.to_owned(), ring }, pos: Pos::Rel(0.0, 0.0) });
             continue;
         }
         if let Some(item) = e["menu"].as_str() {

@@ -1,6 +1,8 @@
 //! View environment (`Env`), background wake handle (`Waker`) and view context (`Cx`).
 use super::*;
 
+mod window;
+
 #[derive(Clone, Copy, Debug)]
 pub struct Env {
     pub system_dark: bool,
@@ -30,6 +32,12 @@ pub(crate) struct ViewDefaults {
     pub(crate) web_focus: bool,
     /// [`Cx::press_on_return`].
     pub(crate) press_on_return: bool,
+    /// [`Cx::tab_into_view`].
+    pub(crate) tab_into_view: bool,
+    /// [`Cx::focus_into_popovers`].
+    pub(crate) focus_into_popovers: bool,
+    /// [`Cx::option_tab`].
+    pub(crate) option_tab: bool,
     /// [`Cx::force_focus_rings`].
     pub(crate) force_focus_rings: bool,
     /// [`Cx::mark_texts`].
@@ -48,6 +56,10 @@ thread_local! {
 pub fn commit_generation() -> u64 {
     COMMITS.get()
 }
+
+/// Bitmask recorded by `CxCore::app_drag_read`: bit 0 = drag active state, bit 1 = pointer.
+pub(in crate::runtime) const APP_DRAG_READ_STATE: u8 = 1;
+pub(in crate::runtime) const APP_DRAG_READ_POINTER: u8 = 2;
 
 /// Primary pointer capability and hover mode (`Cx::hover_none`, `Cx::touch_controls`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -76,10 +88,12 @@ impl PrimaryPointer {
 #[derive(Clone)]
 pub(crate) struct CxCore {
     pub(super) env: Env,
+    pub(super) window_key: Option<Rc<str>>,
     pub(super) titlebar_inset: f32,
     pub(super) chrome: crate::ChromeInsets,
     pub(super) maximized: bool,
     pub(super) full_screen: bool,
+    pub(super) keep_awake: bool,
     pub(super) window_backdrop: crate::WindowBackdrop,
     pub(super) window_backdrop_supported: u8,
     pub(super) renderer_kind: crate::RendererKind,
@@ -103,6 +117,8 @@ pub(crate) struct CxCore {
     pub(super) time_scale: f32,
     /// [`Cx::zoom`], read once the view returns.
     pub(super) zoom: f32,
+    pub(super) window_size: (f32, f32),
+    pub(super) window_size_read: std::cell::Cell<bool>,
     pub(super) caret: Option<(String, [f32; 4])>,
     pub(super) caret_read: std::cell::Cell<bool>,
     pub(super) wm_state: crate::WindowManagerState,
@@ -110,6 +126,8 @@ pub(crate) struct CxCore {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(super) primary_pointer: PrimaryPointer,
     pub(super) primary_pointer_read: std::cell::Cell<bool>,
+    pub(super) app_drag_pointer: Option<[f32; 2]>,
+    pub(super) app_drag_read: std::cell::Cell<u8>,
     pub(super) safe_area: [f32; 4],
     pub(super) keyboard_inset: f32,
     pub(super) layout: layout_read::LayoutRects,
@@ -131,9 +149,11 @@ impl CxCore {
         self.time_scale = other.time_scale;
         self.zoom = other.zoom;
         self.defaults = other.defaults;
+        self.window_size_read.set(self.window_size_read.get() || other.window_size_read.get());
         self.caret_read.set(self.caret_read.get() || other.caret_read.get());
         self.wm_state_read.set(self.wm_state_read.get() || other.wm_state_read.get());
         self.primary_pointer_read.set(self.primary_pointer_read.get() || other.primary_pointer_read.get());
+        self.app_drag_read.set(self.app_drag_read.get() | other.app_drag_read.get());
         let mut reads = self.layout_reads.borrow_mut();
         for read in other.layout_reads.into_inner() {
             layout_read::note_read_at(&mut reads, &read.key, read.same, read.at);
@@ -144,7 +164,18 @@ impl CxCore {
         self.env = env;
     }
 
+    pub(crate) fn set_window_size(&mut self, size: (f32, f32)) {
+        self.window_size = size;
+    }
+
+    pub(crate) fn window_size(&self) -> (f32, f32) {
+        self.window_size_read.set(true);
+        crate::memo::read_window_size(self.window_size);
+        self.window_size
+    }
+
     pub(crate) fn clear_chrome(&mut self) {
+        self.window_key = None;
         self.wm_state = crate::WindowManagerState::default();
         self.titlebar_inset = 0.0;
         self.chrome = crate::ChromeInsets::default();
@@ -155,6 +186,7 @@ impl CxCore {
         self.renderer_kind = crate::RendererKind::Gpu;
     }
 
+    pub(crate) fn window_key(&self) -> Option<&str> { self.window_key.as_deref() }
     pub(crate) fn env(&self) -> Env { self.env }
     pub(crate) fn system_dark(&self) -> bool { self.env.system_dark }
     pub(crate) fn titlebar_inset(&self) -> f32 { self.titlebar_inset }
@@ -162,6 +194,7 @@ impl CxCore {
     pub(crate) fn full_screen_top_inset(&self) -> f32 { self.chrome.top }
     pub(crate) fn is_maximized(&self) -> bool { self.maximized }
     pub(crate) fn is_full_screen(&self) -> bool { self.full_screen }
+    pub(crate) fn keep_awake(&self) -> bool { self.keep_awake }
     pub(crate) fn window_backdrop(&self) -> crate::WindowBackdrop { self.window_backdrop }
     pub(crate) fn window_backdrop_supported(&self, backdrop: crate::WindowBackdrop) -> bool {
         backdrop.is_supported_in(self.window_backdrop_supported)
@@ -177,6 +210,9 @@ impl CxCore {
     pub(crate) fn force_focus_rings(&mut self) { self.defaults.force_focus_rings = true; }
     pub(crate) fn web_focus(&mut self) { self.defaults.web_focus = true; }
     pub(crate) fn press_on_return(&mut self) { self.defaults.press_on_return = true; }
+    pub(crate) fn tab_into_view(&mut self) { self.defaults.tab_into_view = true; }
+    pub(crate) fn focus_into_popovers(&mut self) { self.defaults.focus_into_popovers = true; }
+    pub(crate) fn option_tab(&mut self) { self.defaults.option_tab = true; }
     pub(crate) fn titlebar_height(&mut self, points: f32) { self.titlebar.height = Some(points.max(1.0)); }
     pub(crate) fn set_titlebar(&mut self, titlebar: crate::Titlebar) { self.titlebar.titlebar = Some(titlebar); }
     pub(crate) fn accent(&self) -> Color { self.system_accent.accent(self.env.system_dark) }
@@ -272,6 +308,11 @@ impl<S> Cx<S> {
         self.core.set_env(env);
     }
 
+    #[inline(always)]
+    pub(crate) fn set_window_size(&mut self, size: (f32, f32)) {
+        self.core.set_window_size(size);
+    }
+
     /// A nested view on a stage, which no window controls cover.
     #[inline(always)]
     pub(crate) fn clear_chrome(&mut self) {
@@ -282,273 +323,6 @@ impl<S> Cx<S> {
     pub fn env(&self) -> Env { self.core.env() }
     #[inline(always)]
     pub fn system_dark(&self) -> bool { self.core.system_dark() }
-    /// Points from the window's leading edge to the trailing edge of the macOS traffic lights
-    /// drawn over the content, for a top bar's leading inset: 0 when nothing is drawn there (full
-    /// screen, a titled window whose content starts below its titlebar, other platforms). On
-    /// macOS it drops to 0 as soon as entering full screen begins
-    /// (`NSWindowWillEnterFullScreenNotification`), and stays 0 while exiting until AppKit
-    /// clears full screen and reattaches the traffic lights to the window. The view re-runs when
-    /// it changes. Headless runs report [`Chrome::titlebar_inset`](crate::Chrome::titlebar_inset).
-    /// A `memo` closure that reads it needs it in its version.
-    #[inline(always)]
-    pub fn titlebar_inset(&self) -> f32 { self.core.titlebar_inset() }
-    /// What the window's own controls take of a titlebar the app draws (`App::titlebar`):
-    /// the macOS traffic lights at the leading edge, the Windows caption buttons at the
-    /// trailing edge, the band's height, and the revealed macOS full-screen menu bar and
-    /// titlebar height at the top ([`Self::full_screen_top_inset`]). Zero where the native frame
-    /// stays. Keep the titlebar's own controls clear of both ends. Headless runs report what
-    /// this platform's window would (with `top: 0.0` unless set via
-    /// [`Runtime::set_full_screen_top_inset`](crate::Runtime::set_full_screen_top_inset) or
-    /// [`Runtime::set_chrome_insets`](crate::Runtime::set_chrome_insets)).
-    #[inline(always)]
-    pub fn chrome_insets(&self) -> crate::ChromeInsets { self.core.chrome_insets() }
-    /// Height in view points (divided by [`Self::zoom`]) that the revealed macOS full-screen
-    /// menu bar and titlebar currently cover at the top of the window's content.
-    ///
-    /// Matches `cx.chrome_insets().top`. Reports `0.0` while the menu bar is hidden, outside
-    /// full screen, on non-macOS platforms, in overlays, adopted panels, staged playground
-    /// subviews, and headless runs unless set via
-    /// [`Runtime::set_full_screen_top_inset`](crate::Runtime::set_full_screen_top_inset) or
-    /// [`Runtime::set_chrome_insets`](crate::Runtime::set_chrome_insets).
-    ///
-    /// The view and any `memo` closures rebuild automatically when this changes.
-    #[inline(always)]
-    pub fn full_screen_top_inset(&self) -> f32 { self.core.full_screen_top_inset() }
-    /// Confirmed decoration mode reported by the window manager or compositor.
-    ///
-    /// - **Linux Wayland**: read directly from `xdg-decoration` / `xdg_toplevel` configure state
-    ///   (`Unknown` before the initial configure, `Server` or `Client` afterwards; never inferred
-    ///   from capabilities). Layer-shell overlays are not toplevels and stay `Unknown`.
-    /// - **Linux X11**: read from `_NET_FRAME_EXTENTS` (any non-zero extent ->
-    ///   [`DecorationMode::Server`], all zeroes -> [`DecorationMode::Client`]), preserving the
-    ///   non-fullscreen mode during full screen and across the asynchronous frame-restore
-    ///   transition after leaving full screen. When absent, reports [`DecorationMode::Client`] only
-    ///   if the app requested no native frame (`WindowOptions { borderless: true, .. }`), an EWMH
-    ///   WM is managing the window, and the WM did not reparent it into a frame (Mutter omits
-    ///   `_NET_FRAME_EXTENTS` on frameless windows); otherwise [`DecorationMode::Unknown`]. Never
-    ///   infers `Server` from `is_decorated()` or missing actions.
-    /// - **macOS, Windows, web, overlays, adopted macOS panels, staged playground subviews, and
-    ///   headless runs**: [`DecorationMode::Unknown`] unless set in headless runs with
-    ///   [`Runtime::set_window_manager_state`].
-    ///
-    /// Views that read this accessor (and their `memo` closures) rebuild automatically when it
-    /// changes.
-    ///
-    /// ```
-    /// # use rune::{Cx, DecorationMode, El, text};
-    /// fn header(_: &(), cx: &mut Cx<()>) -> El {
-    ///     text(match cx.decoration_mode() {
-    ///         DecorationMode::Client => "CSD",
-    ///         DecorationMode::Server => "SSD",
-    ///         _ => "Unknown",
-    ///     })
-    /// }
-    /// ```
-    #[inline(always)]
-    pub fn decoration_mode(&self) -> crate::DecorationMode { self.core.decoration_mode() }
-    /// Confirmed per-edge tiled state reported by the window manager or compositor.
-    ///
-    /// Returns `None` when unknown and `Some(TiledEdges::NONE)` when known untiled.
-    ///
-    /// - **Linux Wayland**: reports the exact `xdg_toplevel` `TILED_*` states sent by the
-    ///   compositor when `xdg_toplevel.version() >= 2` (a desktop extension that half-tiles via
-    ///   vertical maximize without horizontal constraints reports only top and bottom), and `None`
-    ///   before initial configure, on v1 compositors, or for layer-shell overlays.
-    /// - **Linux X11**: read from `_GTK_EDGE_CONSTRAINTS` (preferring the reparented parent frame
-    ///   for server-decorated windows under Mutter; bits 0=top, 2=right, 4=bottom, 6=left), with
-    ///   maximized windows reporting `Some(TiledEdges::ALL)` (matching GTK4 and Wayland) and
-    ///   `_NET_WM_STATE_MAXIMIZED_VERT`/`HORZ` half-tiles refined against `_NET_WORKAREA`. Returns
-    ///   `Some(TiledEdges::NONE)` when absent while advertised in `_NET_SUPPORTED`, and `None`
-    ///   otherwise.
-    /// - **macOS, Windows, web, overlays, adopted macOS panels, staged playground subviews, and
-    ///   headless runs**: `None` unless set in headless runs with
-    ///   [`Runtime::set_window_manager_state`].
-    ///
-    /// Views that read this accessor (and their `memo` closures) rebuild automatically when it
-    /// changes.
-    ///
-    /// ```
-    /// # use rune::{Cx, El, el};
-    /// fn frame(_: &(), cx: &mut Cx<()>) -> El {
-    ///     let tiled = cx.tiled_edges().is_some_and(|e| e.any());
-    ///     el().radius(if tiled { 0.0 } else { 10.0 })
-    /// }
-    /// ```
-    #[inline(always)]
-    pub fn tiled_edges(&self) -> Option<crate::TiledEdges> { self.core.tiled_edges() }
-    /// Window actions the window manager allows for this window, with `None` for any action the
-    /// platform or window manager did not report.
-    ///
-    /// - **Linux Wayland**: `window_menu`, `minimize`, and `fullscreen` from
-    ///   `xdg_toplevel::wm_capabilities` when `xdg_toplevel.version() >= 5` (`None` below v5 or
-    ///   before initial configure); `maximize` combines `wm_capabilities` with window resizability
-    ///   (reporting `Some(false)` for non-resizable windows, matching GTK4, while `fullscreen`
-    ///   remains `Some(true)` where the compositor allows it); `close` reports `Some(true)` once
-    ///   configured when the close button is enabled (matching GTK4's `deletable` property). All
-    ///   `None` before initial configure or for layer-shell overlays.
-    /// - **Linux X11**: `minimize`, `maximize` (`_NET_WM_ACTION_MAXIMIZE_HORZ` and
-    ///   `_NET_WM_ACTION_MAXIMIZE_VERT`, including `Some(false)` in full screen or on non-resizable
-    ///   windows when Mutter omits them), `fullscreen`, and `close` from per-window
-    ///   `_NET_WM_ALLOWED_ACTIONS`; `window_menu` from `_GTK_SHOW_WINDOW_MENU` in root
-    ///   `_NET_SUPPORTED`.
-    /// - **macOS, Windows, web, overlays, adopted macOS panels, staged playground subviews, and
-    ///   headless runs**: all `None` unless set in headless runs with
-    ///   [`Runtime::set_window_manager_state`].
-    ///
-    /// Views that read this accessor (and their `memo` closures) rebuild automatically when it
-    /// changes.
-    ///
-    /// ```
-    /// # use rune::{Cx, El, text};
-    /// fn buttons(_: &(), cx: &mut Cx<()>) -> El {
-    ///     let can_max = cx.window_actions().maximize != Some(false);
-    ///     text(if can_max { "Maximize" } else { "No maximize" })
-    /// }
-    /// ```
-    #[inline(always)]
-    pub fn window_actions(&self) -> crate::WindowActions { self.core.window_actions() }
-    /// Whether the host window is currently maximized (zoomed on macOS), as confirmed by the
-    /// window system. The view and any `memo` closures rebuild automatically when this changes;
-    /// `Tx::toggle_maximized` never flips it optimistically before the OS confirms the change.
-    /// Returns `false` in headless runs unless set with [`Runtime::set_maximized`], and for
-    /// overlays, adopted macOS panels, and staged playground subviews. State code (`on_close`,
-    /// `on_quit_request`, `poll`, handlers) reads the same state with
-    /// [`Tx::window_maximized`](crate::Tx::window_maximized).
-    ///
-    /// ```
-    /// # use rune::{Cx, El, text};
-    /// fn titlebar(_: &(), cx: &mut Cx<()>) -> El {
-    ///     text(if cx.is_maximized() { "Restore" } else { "Maximize" })
-    /// }
-    /// ```
-    #[inline(always)]
-    pub fn is_maximized(&self) -> bool { self.core.is_maximized() }
-    /// Whether the host window is currently in full screen (a native full-screen Space on
-    /// macOS, borderless full screen over its display on Windows and Linux).
-    ///
-    /// When the value changes by platform:
-    /// - **macOS**: flips at the start of the native Space transition on AppKit's
-    ///   `NSWindowWillEnterFullScreenNotification` and
-    ///   `NSWindowWillExitFullScreenNotification` (matching Chrome's full-screen state), and
-    ///   reconciles on `NSWindowDidEnterFullScreenNotification`,
-    ///   `NSWindowDidExitFullScreenNotification`, or a failed transition.
-    /// - **Windows and Linux**: updates when the window system confirms the borderless
-    ///   full-screen state (on create, resize, scale change, or focus).
-    /// - **Web, overlays, adopted macOS panels, and staged playground subviews**: always
-    ///   `false`.
-    /// - **Headless runs**: `false` unless set with [`Runtime::set_full_screen`].
-    ///
-    /// The view and any `memo` closures rebuild automatically when this changes, including
-    /// when the user enters or leaves full screen via the green button, Esc, keyboard
-    /// shortcuts, the window manager, or [`Tx::set_full_screen`] / [`Tx::toggle_full_screen`].
-    ///
-    /// ```
-    /// # use rune::{Cx, El, row, text};
-    /// fn titlebar(_: &(), cx: &mut Cx<()>) -> El {
-    ///     let full = cx.is_full_screen();
-    ///     row()
-    ///         .pl(cx.titlebar_inset())
-    ///         .child(text(if full { "Exit full screen" } else { "Full screen" }))
-    ///         .on_press_tx(move |_: &mut (), tx| tx.set_full_screen(!full))
-    /// }
-    /// ```
-    #[inline(always)]
-    pub fn is_full_screen(&self) -> bool { self.core.is_full_screen() }
-    /// The whole-window system backdrop material currently active behind this window or overlay,
-    /// as confirmed by the operating system.
-    ///
-    /// On Windows 11, this reports that `DWMWA_SYSTEMBACKDROP_TYPE` was accepted by DWM, not that
-    /// the dynamic material is visibly rendered in the current frame: by Microsoft design, Windows
-    /// draws Mica, Mica Alt, and Desktop Acrylic only while the window is the foreground window
-    /// and shows its own solid neutral fallback when unfocused. Consequently, a window or
-    /// non-activating overlay (`KeyPolicy::None`) that never takes focus never displays the live
-    /// material even while `cx.window_backdrop().is_active()` is `true`. Pair with
-    /// [`App::on_focus`](crate::App::on_focus),
-    /// [`ConfiguredOverlay::on_focus`](crate::ConfiguredOverlay::on_focus), or
-    /// [`El::on_window_focus`](crate::El::on_window_focus) if the view needs to tell "active and
-    /// focused" from "active". On Linux Wayland, [`WindowBackdrop::Blur`](crate::WindowBackdrop::Blur)
-    /// reports that a blur region is attached to the surface (`ext_background_effect_v1` with
-    /// `Capability::Blur` or `org_kde_kwin_blur_manager`); neither Wayland protocol ties blur to
-    /// focus, though visual appearance remains subject to compositor policy.
-    ///
-    /// Returns [`WindowBackdrop::None`](crate::WindowBackdrop::None) whenever no backdrop was
-    /// requested or the platform cannot activate one (Windows builds before 22621, opaque
-    /// windows, plain HWND swap chains, the CPU painter, software/WARP adapters, DWM error,
-    /// X11/XWayland, unsupported Wayland compositors, macOS, web, staged playground subviews, and
-    /// headless runs unless set via [`Runtime::set_window_backdrop`]). The view and any `memo`
-    /// closures rebuild automatically when this changes.
-    ///
-    /// ```
-    /// # use rune::{Color, Cx, El, WindowBackdrop, el};
-    /// struct State { focused: bool }
-    /// fn root(s: &State, cx: &mut Cx<State>) -> El {
-    ///     let base = rune::tok::theme(cx.system_dark()).bg;
-    ///     let bg = match cx.window_backdrop() {
-    ///         WindowBackdrop::Blur => base.alpha(0.75),
-    ///         b if b.is_active() && s.focused => Color::TRANSPARENT,
-    ///         _ => base,
-    ///     };
-    ///     el().w_full().h_full().fill(bg)
-    /// }
-    /// ```
-    #[inline(always)]
-    pub fn window_backdrop(&self) -> crate::WindowBackdrop { self.core.window_backdrop() }
-    /// Whether the active surface and OS/compositor can currently activate `backdrop`, even while
-    /// [`WindowBackdrop::None`](crate::WindowBackdrop::None) is selected.
-    ///
-    /// [`WindowBackdrop::None`](crate::WindowBackdrop::None) always returns `true`. On Linux
-    /// Wayland, [`WindowBackdrop::Blur`](crate::WindowBackdrop::Blur) returns `true` when the
-    /// surface is transparent on a GPU swap chain and the compositor advertises
-    /// `ext_background_effect_v1` with `Capability::Blur` or `org_kde_kwin_blur_manager`; on
-    /// Windows 11 Build 22621+, `Mica`, `MicaAlt`, and `Acrylic` return `true` on eligible
-    /// transparent DirectComposition hardware-GPU surfaces. Memo-tracked: views and `memo`
-    /// closures rebuild automatically when compositor capabilities change at runtime.
-    ///
-    /// ```
-    /// # use rune::{Cx, El, Env, Runtime, WindowBackdrop, el, text};
-    /// fn view(_: &(), cx: &mut Cx<()>) -> El {
-    ///     let label = if cx.window_backdrop_supported(WindowBackdrop::Blur) {
-    ///         "Blur available"
-    ///     } else {
-    ///         "Blur unavailable"
-    ///     };
-    ///     el().child(text(label))
-    /// }
-    /// let mut rt = Runtime::new((), view, (200.0, 80.0), Env::default());
-    /// rt.set_window_backdrop_supported(WindowBackdrop::Blur, true);
-    /// rt.frame(0.0);
-    /// ```
-    #[inline(always)]
-    pub fn window_backdrop_supported(&self, backdrop: crate::WindowBackdrop) -> bool {
-        self.core.window_backdrop_supported(backdrop)
-    }
-    /// Which rendering backend is actively presenting this window or overlay
-    /// ([`RendererKind::Gpu`] or [`RendererKind::Cpu`]).
-    ///
-    /// Reports [`RendererKind::Cpu`] for a Windows overlay running on the opt-in CPU layered path
-    /// ([`ConfiguredOverlay::renderer`](crate::ConfiguredOverlay::renderer)) and for ordinary
-    /// desktop windows while drawing on the CPU during [`CpuFirst`](crate::CpuFirst) startup.
-    /// Defaults to [`RendererKind::Gpu`] elsewhere and in headless runs unless set via
-    /// [`Runtime::set_renderer_kind`](crate::Runtime::set_renderer_kind). Changes invalidate the
-    /// view and any `memo` scope that reads it.
-    ///
-    /// ```
-    /// # use rune::{Cx, El, Env, RendererKind, Runtime, el};
-    /// fn view(_: &(), cx: &mut Cx<()>) -> El {
-    ///     if cx.renderer_kind().is_cpu() { el() } else { el().blur(8.0) }
-    /// }
-    /// let mut rt = Runtime::new((), view, (200.0, 100.0), Env::default());
-    /// rt.set_renderer_kind(RendererKind::Cpu);
-    /// rt.frame(0.0);
-    /// ```
-    #[inline(always)]
-    pub fn renderer_kind(&self) -> crate::RendererKind { self.core.renderer_kind() }
-    /// The colour of the Windows caption buttons' symbols (Electron's `titleBarOverlay`
-    /// `symbolColor`), for a titlebar whose colours follow the app's theme rather than the
-    /// system's light or dark setting: by default black in light mode, white in dark. Their
-    /// hover and press washes are this colour at 10% and 20%; close turns red either way.
-    #[inline(always)]
-    pub fn caption_color(&mut self, color: Color) { self.core.caption_color(color); }
     /// The theme's text colour, as CSS `color` on the page: text, icons and text fields that
     /// aren't given a colour (`El::color`, `El::placeholder`, `El::caret`) draw in it, the
     /// placeholder at 40% and the selection at 20%, so a field left uncoloured stays readable in
@@ -640,36 +414,23 @@ impl<S> Cx<S> {
     /// ```
     #[inline(always)]
     pub fn press_on_return(&mut self) { self.core.press_on_return(); }
-    /// The height of the titlebar the app draws (`App::titlebar`), in window points, in place of
-    /// `Titlebar::new`'s while the view keeps setting it: a band that scales with the app's UI
-    /// zoom, as Electron's `setTitleBarOverlay({ height })` does. The Windows caption buttons
-    /// take it (their width stays), macOS centres the traffic lights in it unless
-    /// `Titlebar::traffic_lights` or `Chrome::traffic_lights` places them, and
-    /// [`Self::chrome_insets`] reports it from the next frame on, so the buttons line up with
-    /// the app's row at every zoom: for a 44 point row, `cx.titlebar_height(44.0 * zoom.max(1.0))`
-    /// keeps the row 44 points tall zoomed out, as Electron apps size their `titleBarOverlay`.
-    /// The height is in window points; [`Self::chrome_insets`] reports it in the view's, over
-    /// [`Self::zoom`]. Over [`Self::set_titlebar`], it sets that titlebar's height.
+    /// Tab into a scrolled view from outside it starts at its first stop in view (Shift+Tab: its
+    /// last), not its first stop above the visible rows, which Tab would scroll back up to. Off,
+    /// Tab follows the order alone. Set it on every run of the view.
     #[inline(always)]
-    pub fn titlebar_height(&mut self, points: f32) { self.core.titlebar_height(points); }
-    /// The titlebar the app draws (`App::titlebar`), in place of the app's while the view keeps
-    /// setting it: its height and, on macOS, where the traffic lights sit
-    /// (`Titlebar::traffic_lights`), for a switch between layouts whose titlebars differ. The
-    /// window moves the traffic lights and resizes the Windows caption buttons to it, and
-    /// [`Self::chrome_insets`] and [`Self::titlebar_inset`] report the new controls from the
-    /// next frame on. A window without `App::titlebar` keeps its native frame.
+    pub fn tab_into_view(&mut self) { self.core.tab_into_view(); }
+    /// A non-modal dialog with [`El::focus_return`](crate::El::focus_return) (a popover) that
+    /// mounts while the keyboard has focus on its trigger takes focus: its
+    /// [`El::autofocus`](crate::El::autofocus) control, else its first focusable one. Off, focus
+    /// stays on the trigger. Set it on every run of the view.
     #[inline(always)]
-    pub fn set_titlebar(&mut self, titlebar: crate::Titlebar) { self.core.set_titlebar(titlebar); }
-    /// The user's accent colour (System Settings › Appearance on macOS) for this window's
-    /// appearance, [`SystemAccent::DEFAULT`](crate::SystemAccent::DEFAULT)'s blue elsewhere and
-    /// headless. The view re-runs, memos included, when the user picks another accent.
+    pub fn focus_into_popovers(&mut self) { self.core.focus_into_popovers(); }
+    /// On macOS, Option-Tab and Shift-Option-Tab move focus as Tab and Shift-Tab do, through every
+    /// focusable control whatever the system's Keyboard navigation setting, as Safari's Option-Tab
+    /// does. Off, a key with Option held doesn't move focus. Elsewhere Alt+Tab is the system's
+    /// window switcher either way. Set it on every run of the view.
     #[inline(always)]
-    pub fn accent(&self) -> Color { self.core.accent() }
-    /// The keyboard focus ring colour for this window's appearance: AppKit's
-    /// `keyboardFocusIndicatorColor`, the accent at 50% elsewhere. Elements with no ring of
-    /// their own draw their default focus ring in it.
-    #[inline(always)]
-    pub fn focus_color(&self) -> Color { self.core.focus_color() }
+    pub fn option_tab(&mut self) { self.core.option_tab(); }
     /// Safe-area insets in logical points, in `[top, right, bottom, left]` order: the host
     /// override from [`Runtime::set_safe_area`](crate::Runtime::set_safe_area), else browser
     /// insets on the web, else `[0.0; 4]`. Apply these inside a full-canvas root so backgrounds
@@ -864,9 +625,32 @@ impl<S> Cx<S> {
     /// grid at every zoom as Chromium's do, and motion runs in the space the layout is in. Set it
     /// on every run of the view; a run that doesn't is unzoomed. A change lands at once, in the
     /// commit that makes it. [`Self::env`]'s scale, layout reads and pointer positions are in
-    /// the zoomed view's points; [`Self::chrome_insets`] and [`Self::titlebar_inset`] too.
+    /// the zoomed view's points; [`Self::chrome_insets`], [`Self::titlebar_inset`] and
+    /// [`Self::window_size`] too.
     #[inline(always)]
     pub fn zoom(&mut self, k: f32) { self.core.zoom(k); }
+    /// Whether an in-app payload drag session is currently active in this process.
+    ///
+    /// A view that reads this re-runs when a drag starts or ends without rebuilding on every
+    /// pointer move.
+    #[inline]
+    pub fn is_app_dragging(&self) -> bool {
+        self.core.app_drag_read.set(self.core.app_drag_read.get() | APP_DRAG_READ_STATE);
+        crate::app_drag::is_globally_active()
+    }
+
+    /// Read-only snapshot of the currently active in-app payload drag session (including
+    /// [`ActiveAppDragInfo::pointer`](crate::ActiveAppDragInfo::pointer) in this window's logical
+    /// points).
+    ///
+    /// A view that reads this re-runs when a drag starts, ends, or moves in this window so apps
+    /// can react to drag state or render custom overlays alongside Rune's built-in drag preview.
+    #[inline]
+    pub fn active_app_drag(&self) -> Option<crate::ActiveAppDragInfo> {
+        self.core.app_drag_read.set(self.core.app_drag_read.get() | APP_DRAG_READ_STATE | APP_DRAG_READ_POINTER);
+        crate::app_drag::active_info_at(self.core.app_drag_pointer)
+    }
+
     /// The focused text field's caret line in window points `[x, y, w, h]`, as last drawn (after
     /// scrolling, at the cursor inside an IME composition), when that field is keyed `key` or sits
     /// inside an element keyed `key`. A view that reads it re-runs when the caret moves, so a

@@ -70,7 +70,7 @@ impl Renderer {
                 names: rendered_keys(blocks.len(), keys),
                 top_level,
                 in_item: false,
-                open_tail: self.streaming,
+                open_tail: self.streaming || self.reveal_lines.is_some(),
                 allow_memo: true,
                 idx: 0,
                 prev_mb: 0.0,
@@ -99,7 +99,7 @@ impl Renderer {
                 let q = self.s.quote;
                 let saved = self.flow.get();
                 let first_task = self.next_task.get();
-                self.flow.set(Flow { ink: q.text.or(saved.ink), inset: saved.inset + q.width + q.pad, ..saved });
+                self.flow.set(Flow { ink: q.text.or(saved.ink), inset: saved.inset + q.width + q.pad, quoted: true, ..saved });
                 self.run_frames(
                     vec![
                         RenderFrame::Quote { quote_block: b, inner, inner_maps, saved_flow: saved, first_task },
@@ -213,7 +213,15 @@ impl Renderer {
                         let pb = pre_slice.and_then(|ps| ps.get(i)).map(Rc::as_ref);
                         let child_open_tail = *open_tail && i + 1 == blocks_slice.len();
                         let is_deep_tail = matches!((b, map), (Block::Para(_), BlockMap::DeepTail { .. }));
-                        let can_memo_here = *allow_memo && !child_open_tail && !(self.streaming && is_deep_tail);
+                        let attach_trailing = *top_level
+                            && i + 1 == blocks_slice.len()
+                            && matches!(b, Block::Para(_))
+                            && !is_deep_tail
+                            && self.trailing_last_line.borrow().is_some();
+                        let can_memo_here = *allow_memo
+                            && !child_open_tail
+                            && !(self.streaming && is_deep_tail)
+                            && !attach_trailing;
                         if can_memo_here {
                             let (src_at, src_n) = (self.next_source.get(), pb.map_or_else(|| memo::source_count(b), |p| p.src_n as usize));
                             let (task_at, task_n) = (self.next_task.get(), pb.map_or_else(|| memo::task_count(b), |p| p.task_n as usize));
@@ -245,7 +253,7 @@ impl Renderer {
                                 let q = self.s.quote;
                                 let saved = self.flow.get();
                                 let first_task = self.next_task.get();
-                                self.flow.set(Flow { ink: q.text.or(saved.ink), inset: saved.inset + q.width + q.pad, ..saved });
+                                self.flow.set(Flow { ink: q.text.or(saved.ink), inset: saved.inset + q.width + q.pad, quoted: true, ..saved });
                                 stack.push(RenderFrame::Quote { quote_block: b, inner, inner_maps, saved_flow: saved, first_task });
                                 stack.push(RenderFrame::Blocks { blocks: inner, pre: pb.map(|p| &*p.inner), maps: inner_maps, names: rendered_keys(inner.len(), &[]), top_level: false, in_item: false, open_tail: child_open_tail, allow_memo: am, idx: 0, prev_mb: 0.0, after_heading: false, last_dir: None, col: col().w_full(), pending: None });
                                 descended = true;
@@ -264,7 +272,15 @@ impl Renderer {
                                 break;
                             }
                             _ => {
-                                let child_el = self.leaf_block(b, pb, map, *top_level);
+                                let mut child_el = self.leaf_block(b, pb, map, *top_level);
+                                if let (true, Block::Para(_), Some(lines)) = (child_open_tail, b, self.reveal_lines) {
+                                    child_el = self.revealing(child_el, lines);
+                                }
+                                if attach_trailing
+                                    && let Some((gap, trailing_child)) = self.trailing_last_line.borrow_mut().take()
+                                {
+                                    child_el = child_el.trailing_on_last_line(gap, trailing_child);
+                                }
                                 let drawn = if prose { bidi::directed(child_el, dir) } else { child_el };
                                 let drawn = cap_prose_width(drawn, self.s.prose_width.filter(|_| cap_prose), self.s.prose_center);
                                 if own.is_some() { *last_dir = own; }
@@ -273,7 +289,22 @@ impl Renderer {
                         }
                     }
                     if !descended {
-                        let Some(RenderFrame::Blocks { col: done, .. }) = stack.pop() else { unreachable!() };
+                        let Some(RenderFrame::Blocks { col: mut done, blocks: done_blocks, top_level: is_top, .. }) = stack.pop() else { unreachable!() };
+                        if is_top
+                            && let Some((_, trailing_child)) = self.trailing_last_line.borrow_mut().take()
+                        {
+                            let mt = if done_blocks.is_empty() { 0.0 } else { 4.0 };
+                            let cap = done_blocks.last().is_some_and(|b| {
+                                is_prose_block(b) || (self.s.prose_center && !matches!(b, Block::Table(_)))
+                            });
+                            let trailing_row = cap_prose_width(
+                                row().w_full().justify_end().child(trailing_child),
+                                self.s.prose_width.filter(|_| cap),
+                                self.s.prose_center,
+                            )
+                            .mt(mt);
+                            done = done.child(trailing_row);
+                        }
                         ret = Some(done);
                     }
                 }
@@ -493,13 +524,14 @@ impl Renderer {
             _ => None,
         };
         match b {
-            Block::Para(inl) => self.para(inl, inl_map, s.body, self.flow.get().ink.unwrap_or(s.text)),
+            Block::Para(inl) => self.para(inl, inl_map, s.body, self.flow.get().ink.unwrap_or(s.text), self.justify),
             Block::Heading(l, inl) => self
                 .para(
                     inl,
                     inl_map,
                     s.headings[(*l as usize).clamp(1, 4) - 1],
                     s.heading_color.unwrap_or(if *l >= 4 { s.muted } else { s.text }),
+                    false,
                 )
                 .role("heading")
                 .level(u32::from(*l)),
