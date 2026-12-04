@@ -1702,6 +1702,11 @@ mod api_acceptance {
         let messages=&rt.state.conversation.as_ref().unwrap().messages;
         assert_eq!(messages.iter().filter(|m|m.role==MessageRole::Assistant).count(),if group{2}else{1});
         assert_eq!(messages.iter().filter(|m|m.role==MessageRole::User).count(),if group{3}else if fail_first{2}else{1});
+        if image {
+            let visual:Vec<_>=messages.iter().filter(|m|m.fields.get("provenance").is_some()).collect();
+            assert_eq!(visual.len(),1);
+            assert_eq!(visual[0].fields["provenance"],serde_json::json!({"source":"file","perspective":"player","representation":"frame","trigger":"explicit_send"}));
+        }
         let opened_image = if image && !group {
             let item = messages.iter().find(|m| m.role == MessageRole::User).unwrap();
             let parts = neuromita::timeline::domain::parse_message_content(&item.fields["content"]).unwrap();
@@ -1966,6 +1971,18 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
     #[test]
     #[ignore = "requires FFmpeg in PATH; synthetic screen input"]
     fn sandbox_capture_uses_real_native_owner_from_preview_through_persistent_history() {
+        run_sandbox_capture_scenario(false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires FFmpeg in PATH; synthetic DirectShow input"]
+    fn sandbox_webcam_uses_real_native_owner_from_preview_through_persistent_history() {
+        run_sandbox_capture_scenario(true);
+    }
+
+    #[cfg(unix)]
+    fn run_sandbox_capture_scenario(webcam: bool) {
         use std::os::unix::fs::PermissionsExt;
         use neuromita::{api::ChatApi, character::CharacterId, request::{RequestOutcome,RequestState,UserInput}, timeline::domain::{MessageRole,parse_message_content}, video_capture::VideoCapture};
         use super::super::api_state::Field;
@@ -1976,8 +1993,18 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         std::fs::create_dir(&profile.0).unwrap();
         let executable=profile.0.join("capture-fixture.sh");
         std::fs::write(&executable,r#"#!/bin/sh
-[ "$1" = -hide_banner ] && [ "$2" = -nostdin ] && [ "$3" = -f ] && [ "$4" = gdigrab ] && [ "$5" = -draw_mouse ] && [ "$6" = 0 ] && [ "$7" = -i ] && [ "$8" = desktop ] || exit 91
-shift 8
+[ "$1" = -hide_banner ] && [ "$2" = -nostdin ] || exit 91
+shift 2
+if [ "$1" = -f ] && [ "$2" = dshow ] && [ "$3" = -list_devices ]; then
+  printf '[dshow @ 00] "Fixture webcam" (video)\n[dshow @ 00]   Alternative name "@device_pnp_fixture"\n' >&2
+  exit 1
+elif [ "$1" = -f ] && [ "$2" = dshow ] && [ "$3" = -i ] && [ "$4" = video=@device_pnp_fixture ]; then
+  shift 4
+elif [ "$1" = -f ] && [ "$2" = gdigrab ] && [ "$3" = -draw_mouse ] && [ "$4" = 0 ] && [ "$5" = -i ] && [ "$6" = desktop ]; then
+  shift 6
+else
+  exit 91
+fi
 [ ! -f "$0.fail" ] || exit 92
 exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
 "#).unwrap();
@@ -2010,13 +2037,23 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         }
         let (mut rt,rx)=open_with_capture(&profile,Some(capture.clone()));
         let mut screenshots=Screenshots::new();
-        wait_for(&mut rt,&rx,|s|s.selection.is_some() && s.conversation.is_some() && s.sandbox_ui.capture.as_ref().is_some_and(|v|v.available));
+        wait_for(&mut rt,&rx,|s|s.selection.is_some() && s.settings.is_some() && s.conversation.is_some() && s.sandbox_ui.capture.as_ref().is_some_and(|v|v.available));
+        if webcam {
+            rt.update_if(|s,_|{
+                let mut cfg=s.settings.as_ref().unwrap().values.capture.clone();
+                cfg.camera.device_id=Some("@device_pnp_fixture".into());
+                s.save_standard(neuromita::presentation::StandardSettingsEdit::Capture(cfg));true
+            });
+            wait_for(&mut rt,&rx,|s|!s.settings_locked()&&s.settings.as_ref().is_some_and(|v|v.values.capture.camera.device_id.as_deref()==Some("@device_pnp_fixture")&&v.persisted_revision==Some(v.revision)));
+        }
         tap(&mut rt,"api-add");wait_for(&mut rt,&rx,|s|s.api_ui.selected.is_some()&&!s.api_ui.busy());
         let preset=rt.state.api_ui.selected.unwrap();let who=rt.state.selection.unwrap().character;
         rt.update_if(|s,_|{s.api_ui.choose_template("ollama");s.api_ui.field_mut(Field::Endpoint).replace_text(&address);s.api_ui.field_mut(Field::Model).replace_text("capture-fixture");s.api_ui.model_changed();s.api_ui.field_mut(Field::Timeout).replace_text("30000");s.api_ui.field_mut(Field::Retries).replace_text("0");s.api_ui.stream=true;s.api_save();true});
         wait_for(&mut rt,&rx,|s|!s.api_ui.busy());assert!(rt.state.api_ui.record().is_some_and(|r|r.configured&&r.stream),"{:?}",rt.state.api_ui.error);
         rt.update_if(|s,_|{s.dispatch(Command::ActivePreset(preset));s.dispatch(Command::AssignAllPresets(who,neuromita::settings::PresetSelection::Specific(preset)));s.dispatch(Command::VoiceInLauncher(false));true});
         wait_for(&mut rt,&rx,|s|s.conversation.as_ref().is_some_and(|v|v.model.as_ref().is_ok_and(|m|m=="capture-fixture"))&&s.settings.as_ref().is_some_and(|v|!v.values.voice.in_launcher));
+        let grab=if webcam{"sandbox-camera-grab"}else{"sandbox-screen-grab"};
+        let expected_source=if webcam{"webcam"}else{"screen"};
         rt.update_if(|s,_|{s.navigate(Page::Sandbox);true});
         rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         let origin=rt.state.origin().unwrap();
@@ -2041,7 +2078,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         assert!(!rt.state.sandbox_ui.attach_menu_open);
         tap(&mut rt,"sandbox-toggle-capture");
-        tap(&mut rt,"sandbox-screen-grab");
+        tap(&mut rt,grab);
         assert!(!rt.state.sandbox_ui.attach_menu_open);
         wait_for(&mut rt,&rx,|s|s.sandbox_ui.has_preview() && s.sandbox_ui.decoded());
         assert_eq!(rt.state.sandbox_ui.images.len(),1);
@@ -2055,7 +2092,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         wait_for(&mut rt,&rx,|s|!s.sandbox_ui.has_preview() && !s.sandbox_ui.capture_busy());
         assert_eq!(rt.state.conversation.as_ref().unwrap().messages.len(),count);
         tap(&mut rt,"sandbox-toggle-capture");
-        tap(&mut rt,"sandbox-screen-grab");
+        tap(&mut rt,grab);
         wait_for(&mut rt,&rx,|s|s.sandbox_ui.has_preview() && s.sandbox_ui.decoded());
         let stale=rt.state.sandbox_ui.capture.as_ref().unwrap().preview_id.unwrap();
         let other=ChatApi::publish_message(origin.character,UserInput::new("Concurrent fixture".into()).unwrap()).unwrap();
@@ -2068,19 +2105,20 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         tap(&mut rt,"sandbox-capture-discard");
         wait_for(&mut rt,&rx,|s|!s.sandbox_ui.has_preview() && !s.sandbox_ui.capture_busy());
         tap(&mut rt,"sandbox-toggle-capture");
-        tap(&mut rt,"sandbox-screen-grab");
+        tap(&mut rt,grab);
         wait_for(&mut rt,&rx,|s|s.sandbox_ui.has_preview() && s.sandbox_ui.decoded());
         rt.update_if(|s,_|{s.dispatch(Command::Select(origin,CharacterId::Kind));true});
         wait_for(&mut rt,&rx,|s|s.selection.is_some_and(|v|v.character==CharacterId::Kind) && s.conversation.as_ref().is_some_and(|v|v.character==CharacterId::Kind) && !s.sandbox_ui.has_preview());
         rt.update_if(|s,_|{let o=s.origin().unwrap();s.dispatch(Command::Select(o,origin.character));true});
         wait_for(&mut rt,&rx,|s|s.selection.is_some_and(|v|v.character==origin.character) && s.conversation.as_ref().is_some_and(|v|v.character==origin.character));
         if !rt.state.sandbox_ui.attach_menu_open { tap(&mut rt,"sandbox-toggle-capture"); }
-        tap(&mut rt,"sandbox-screen-grab");
+        tap(&mut rt,grab);
         wait_for(&mut rt,&rx,|s|s.sandbox_ui.has_preview() && s.sandbox_ui.decoded());
         rt.update_if(|s,_|{s.draft.replace_text("Кадры для проверки");s.draft_changed();true});
         tap(&mut rt,"chat-send");
         wait_for(&mut rt,&rx,|s|!s.sandbox_ui.has_preview()&&!s.sandbox_ui.message_pending()&&s.conversation.as_ref().is_some_and(|v|v.requests.requests.iter().any(|r|matches!(r.snapshot.state,RequestState::Finished(RequestOutcome::Success(_))))));
         let message=rt.state.conversation.as_ref().unwrap().messages.iter().find(|m|m.role==MessageRole::User&&m.content=="Кадры для проверки").unwrap();
+        assert_eq!(message.fields["provenance"],serde_json::json!({"source":expected_source,"perspective":"player","representation":"frame","trigger":"explicit_send"}));
         let id=message.event_id;let parts=parse_message_content(&message.fields["content"]).unwrap();
         assert_eq!(parts.iter().filter(|part|part.asset().is_some()).count(),1);
         assert_wire(requests.recv_timeout(Duration::from_secs(3)).unwrap(),"Кадры для проверки",&parts);
@@ -2103,6 +2141,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         let snapshot=rt.state.conversation.as_ref().unwrap();
         let message=snapshot.messages.iter().find(|m|m.event_id==id).unwrap();
         assert_eq!(parse_message_content(&message.fields["content"]).unwrap(),parts);
+        assert_eq!(message.fields["provenance"]["source"],expected_source);
         assert!(!rt.state.sandbox_ui.has_preview());
         rt.update_if(|s,_|{s.sandbox_open_image(id,1);true});
         wait_for(&mut rt,&rx,|s|s.sandbox_ui.messages.image.as_ref().is_some_and(|v|v.result.as_ref().is_some_and(|r|r.as_ref().is_ok_and(|i|i.is_ready()&&i.error().is_none()))));

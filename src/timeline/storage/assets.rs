@@ -159,6 +159,10 @@ fn digest_hex(digest: ring::digest::Digest) -> String {
 }
 
 impl TimelineAssetStore {
+    pub(crate) fn max_bytes(&self) -> u64 {
+        self.max_bytes
+    }
+
     pub fn new(directory: impl AsRef<Path>, max_bytes: u64) -> Result<Self, TimelineAssetError> {
         if max_bytes == 0 {
             return Err(TimelineAssetError::TooLarge);

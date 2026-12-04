@@ -30,6 +30,7 @@ pub(crate) struct CameraObservation {
     pub game_session: Uuid,
     pub mode: CameraMode,
     pub frames: Vec<CameraFrame>,
+    pub provenance: crate::vision::VisualProvenance,
 }
 
 impl SessionTimeline {
@@ -51,14 +52,13 @@ impl SessionTimeline {
         draft.actor = Some(observation.character.to_string());
         draft.observers.insert(observation.character);
         draft.occurred_at_unix_ms = observation.occurred_at_unix_ms;
+        let mut provenance = json!(observation.provenance);
+        provenance["mode"] = json!(observation.mode);
+        provenance["game_session"] = json!(observation.game_session);
+        provenance["captured_at_unix_ms"] = json!(times);
         draft.payload.insert("message".into(), json!({
             "content": parts,
-            "provenance": {
-                "source": "mita_camera",
-                "mode": observation.mode,
-                "game_session": observation.game_session,
-                "captured_at_unix_ms": times,
-            }
+            "provenance": provenance
         }));
         let head = self.anchor().through;
         let facts = self.store.append_guarded(

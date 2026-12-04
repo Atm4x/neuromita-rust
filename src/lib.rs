@@ -54,3 +54,5 @@ pub mod releases;
 pub mod remote_voice;
 pub mod version;
 pub mod video_capture;
+
+mod vision;

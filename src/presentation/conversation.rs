@@ -191,6 +191,7 @@ pub struct CapturePreview {
     character: CharacterId,
     fence: TimelineFence,
     frames: Arc<[CapturedJpeg]>,
+    source: crate::vision::VisualSource,
 }
 
 impl CapturePreview {
@@ -411,6 +412,12 @@ impl ConversationPresenter {
             character,
             fence,
             frames: frames.into(),
+            source: match source {
+                VideoSource::Screen => crate::vision::VisualSource::Screen,
+                VideoSource::Camera(_) => crate::vision::VisualSource::Webcam,
+                #[cfg(test)]
+                VideoSource::Fixture => crate::vision::VisualSource::Screen,
+            },
         })
     }
 
@@ -430,32 +437,33 @@ impl ConversationPresenter {
     ) -> Result<PreparedAttachment, String> {
         use crate::timeline::{
             conversation::ConversationSpeaker, domain::TimelineMessagePart,
-            file_attachments::{compose_attachment_message, import_local_file},
+            file_attachments::{compose_attachment_message, prepare_local_file},
         };
         if text.len() > 64 * 1024 {
             return Err("attachment text exceeds 64 KiB".into());
         }
         let assets = self.assets.as_ref().ok_or("Timeline asset owner is unavailable")?;
         self.check_attachment_fence(fence)?;
-        let (character, parts) = match source {
-            AttachmentSource::File(path) => (
-                roster.members().next().expect("nonempty roster"),
-                vec![import_local_file(assets, path).map_err(|error| error.to_string())?],
-            ),
+        let (character, parts, provenance) = match source {
+            AttachmentSource::File(path) => {
+                let (part, provenance) = prepare_local_file(assets, path).map_err(|error| error.to_string())?;
+                (roster.members().next().expect("nonempty roster"), vec![part], provenance)
+            },
             AttachmentSource::Capture(preview) => {
                 if !roster.contains(preview.character) || preview.fence != fence {
                     return Err("Capture belongs to another audience or is stale".into());
                 }
-                let parts = preview.frames.iter().map(|frame| {
-                    assets.import("image/jpeg", frame.bytes()).map(|asset| TimelineMessagePart::Image { asset })
-                }).collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())?;
-                (preview.character, parts)
+                use crate::vision::{self, ImageInput, Perspective, Trigger};
+                let frames = preview.frames.iter().map(|frame| ImageInput { media_type: "image/jpeg", bytes: frame.bytes() }).collect::<Vec<_>>();
+                let prepared = vision::prepare(assets, preview.source, Perspective::Player, Trigger::ExplicitSend, &frames)
+                    .map_err(|error| error.to_string())?;
+                let parts = prepared.assets.into_iter().map(|asset| TimelineMessagePart::Image { asset }).collect();
+                (preview.character, parts, Some(prepared.provenance))
             }
         };
         let visual = parts.iter().any(|part| matches!(part, TimelineMessagePart::Image { .. }));
-        let mut message = compose_attachment_message(character, text, parts).map_err(|error| error.to_string())?;
+        let mut message = compose_attachment_message(character, text, parts, provenance).map_err(|error| error.to_string())?;
         message.audience = roster.audience(ConversationSpeaker::Player);
-        self.verify_attachment(&message)?;
         Ok(PreparedAttachment { message, fence, visual })
     }
 
@@ -491,24 +499,6 @@ impl ConversationPresenter {
             super::ChatRoster::single(character), text, AttachmentSource::File(source), fence,
         )?;
         self.commit_attachment(prepared).map(|(id, _)| id)
-    }
-
-    fn verify_attachment(&self, message: &crate::timeline::conversation::ConversationMessage) -> Result<(), String> {
-        let assets = self
-            .assets
-            .as_ref()
-            .ok_or("Timeline asset owner is unavailable")?;
-        let parts = crate::timeline::domain::parse_message_content(&message.content)
-            .map_err(|e| e.to_string())?;
-        if !parts.iter().any(|part| part.asset().is_some()) {
-            return Err("attachment reference missing".into());
-        }
-        for part in parts {
-            if let Some(reference) = part.asset() {
-                assets.verify(reference).map_err(|e| e.to_string())?;
-            }
-        }
-        Ok(())
     }
 
     pub(crate) fn submit_single_attachment(

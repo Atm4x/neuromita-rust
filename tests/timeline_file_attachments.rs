@@ -36,8 +36,9 @@ impl Drop for TempDir {
 fn local_file_creates_one_private_canonical_event_without_source_path() {
     let temp = TempDir::new();
     let path = temp.path().join("private-document.PNG");
-    fs::write(&path, b"sample binary image").unwrap();
-    let assets = TimelineAssetStore::new(temp.path().join("assets"), 1024).unwrap();
+    let png = include_bytes!("../assets/avatars/crazy.png");
+    fs::write(&path, png).unwrap();
+    let assets = TimelineAssetStore::new(temp.path().join("assets"), 8 * 1024 * 1024).unwrap();
     let part = import_local_file(&assets, &path).unwrap();
     let reference = part.asset().unwrap().clone();
     assert!(matches!(part, TimelineMessagePart::Image { .. }));
@@ -71,9 +72,14 @@ fn local_file_creates_one_private_canonical_event_without_source_path() {
     let hidden = TimelineMessageQueries::capture(&repo, branch, CharacterId::Kind, None).unwrap();
     assert_eq!(visible.count(), 1);
     assert_eq!(hidden.count(), 0);
+    let fields = &visible.messages()[0].fields;
+    assert_eq!(
+        fields["provenance"],
+        serde_json::json!({"source":"file","perspective":"player","representation":"frame","trigger":"explicit_send"})
+    );
     assert_eq!(
         assets.read_visible(&visible, event, &reference).unwrap(),
-        b"sample binary image"
+        png
     );
     assert!(matches!(
         assets.read_visible(&hidden, event, &reference),
@@ -119,4 +125,67 @@ fn generic_file_and_attachment_only_message_remain_structured() {
     assert_eq!(msg.content[0]["type"], "file");
     assert_eq!(msg.audience.seen_by.len(), 1);
     assert!(msg.audience.seen_by.contains(&CharacterId::Kind));
+}
+
+#[test]
+fn visual_files_validate_content_and_size_before_asset_import() {
+    let temp = TempDir::new();
+    let root = temp.path().join("assets");
+    let assets = TimelineAssetStore::new(&root, 32 * 1024 * 1024).unwrap();
+    let path = temp.path().join("wrong.jpg");
+    fs::write(&path, include_bytes!("../assets/avatars/crazy.png")).unwrap();
+    assert!(matches!(
+        import_local_file(&assets, &path),
+        Err(LocalAttachmentError::InvalidImage(_))
+    ));
+    fs::write(&path, [255, 216, 1, 2, 255, 217]).unwrap();
+    assert!(matches!(
+        import_local_file(&assets, &path),
+        Err(LocalAttachmentError::InvalidImage(_))
+    ));
+    fs::write(&path, vec![0; 8 * 1024 * 1024 + 1]).unwrap();
+    assert!(matches!(
+        import_local_file(&assets, &path),
+        Err(LocalAttachmentError::Asset(TimelineAssetError::TooLarge))
+    ));
+    let mut encoded = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgba8(8193, 1)
+        .write_to(&mut encoded, image::ImageFormat::Png)
+        .unwrap();
+    let path = temp.path().join("oversized.png");
+    fs::write(&path, encoded.into_inner()).unwrap();
+    assert!(matches!(
+        import_local_file(&assets, &path),
+        Err(LocalAttachmentError::InvalidImage(_))
+    ));
+    assert!(!root.join("objects").exists());
+}
+
+#[test]
+fn supported_visual_formats_import_original_bytes_and_deduplicate() {
+    let temp = TempDir::new();
+    let assets = TimelineAssetStore::new(temp.path().join("assets"), 8 * 1024 * 1024).unwrap();
+    for (extension, format) in [
+        ("png", image::ImageFormat::Png),
+        ("gif", image::ImageFormat::Gif),
+        ("webp", image::ImageFormat::WebP),
+    ] {
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(2, 2)
+            .write_to(&mut encoded, format)
+            .unwrap();
+        let path = temp.path().join(format!("image.{extension}"));
+        fs::write(&path, encoded.into_inner()).unwrap();
+        let a = import_local_file(&assets, &path).unwrap();
+        let b = import_local_file(&assets, &path).unwrap();
+        assert_eq!(a.asset(), b.asset());
+        assets.verify(a.asset().unwrap()).unwrap();
+    }
+    let path = temp.path().join("image.jpg");
+    fs::write(&path, include_bytes!("../assets/launcher_ui/bg.jpg")).unwrap();
+    let a = import_local_file(&assets, &path).unwrap();
+    assert_eq!(
+        a.asset(),
+        import_local_file(&assets, &path).unwrap().asset()
+    );
 }

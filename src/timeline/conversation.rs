@@ -82,6 +82,7 @@ pub struct ConversationMessage {
     pub request_id: Option<RequestId>,
     pub reply_to: Option<EventId>,
     pub context: Option<ContextAnchor>,
+    pub(crate) visual_provenance: Option<crate::vision::VisualProvenance>,
 }
 
 impl Event for ConversationMessage {
@@ -168,6 +169,7 @@ impl ConversationMessage {
             request_id: None,
             reply_to: None,
             context: None,
+            visual_provenance: None,
         }
     }
 
@@ -211,6 +213,9 @@ impl ConversationMessage {
             "targets": self.audience.targets.into_iter().map(ConversationSpeaker::identity).collect::<Vec<_>>(),
             "participants": self.audience.participants.into_iter().map(ConversationSpeaker::identity).collect::<Vec<_>>(),
         }));
+        if let Some(provenance) = self.visual_provenance {
+            draft.payload.get_mut("message").expect("message payload")["provenance"] = json!(provenance);
+        }
         if let Some(request_id) = self.request_id {
             draft
                 .payload

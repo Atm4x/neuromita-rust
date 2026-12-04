@@ -9,8 +9,8 @@ use std::{
 use tokio::{io::AsyncReadExt, process::Command};
 use tokio_util::sync::CancellationToken;
 
-const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
-pub const MAX_CAPTURE_FRAMES: u8 = 4;
+use crate::vision::MAX_CAPTURE_BYTES;
+pub const MAX_CAPTURE_FRAMES: u8 = crate::vision::MAX_CAPTURE_FRAMES as u8;
 const MAX_DIAGNOSTIC_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,7 +40,7 @@ impl CapturedJpeg {
     }
 
     fn new(bytes: Vec<u8>) -> Result<Self, CaptureError> {
-        if bytes.len() < 4 || !bytes.starts_with(&[255, 216]) || !bytes.ends_with(&[255, 217]) {
+        if bytes.is_empty() {
             return Err(CaptureError::InvalidFrame);
         }
         Ok(Self(bytes.into()))
@@ -215,7 +215,7 @@ impl VideoCapture {
             "image2pipe".into(),
             "pipe:1".into(),
         ]);
-        let (success, bytes, _) = self.run(&args, MAX_FRAME_BYTES, cancelled).await?;
+        let (success, bytes, _) = self.run(&args, MAX_CAPTURE_BYTES, cancelled).await?;
         if !success {
             return Err(CaptureError::SourceUnavailable);
         }

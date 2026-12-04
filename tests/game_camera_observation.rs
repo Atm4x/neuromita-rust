@@ -89,6 +89,9 @@ async fn game_camera_transfers_private_verified_observations_and_reacts_only_exp
     let app = ApplicationLifecycle::start(config).await.unwrap();
     let address = app.game_link().unwrap().address();
     let jpeg = include_bytes!("../assets/launcher_ui/bg.jpg").as_slice();
+    let file = temp.0.join("same-image.jpg");
+    std::fs::write(&file, jpeg).unwrap();
+    let file_part = neuromita::timeline::file_attachments::import_local_file(&assets, &file).unwrap();
     let mut a = Client::connect(address).await;
     let hello = a.command(json!({"command":"hello"})).await;
     assert_eq!(hello["type"], "hello_ack");
@@ -104,6 +107,9 @@ async fn game_camera_transfers_private_verified_observations_and_reacts_only_exp
     let mut bad = desc.clone(); bad["mode"] = json!("continuous");
     assert_eq!(a.begin(bad).await["code"], "camera_rejected");
     assert_eq!(a.begin(descriptor(event,revision(),jpeg,5)).await["code"], "camera_rejected");
+    let mut oversized = desc.clone();
+    oversized["frames"][0]["size_bytes"] = json!(2 * 1024 * 1024 + 1);
+    assert_eq!(a.begin(oversized).await["code"], "camera_rejected");
     let ready = a.begin(desc.clone()).await;
     assert_eq!(ready["type"], "camera_observation_ready", "{ready}");
     let upload = ready["upload_id"].clone();
@@ -131,11 +137,15 @@ async fn game_camera_transfers_private_verified_observations_and_reacts_only_exp
     assert_eq!(message.kind,EventKind::CharacterObservation);
     assert_eq!(message.speaker.as_deref(),Some("World"));
     assert_eq!(message.fields["provenance"]["source"],"mita_camera");
+    assert_eq!(message.fields["provenance"]["perspective"],"character");
+    assert_eq!(message.fields["provenance"]["trigger"],"on_demand");
+    assert_eq!(message.fields["provenance"]["representation"],"sequence");
     assert_eq!(message.fields["provenance"]["game_session"],hello["session_id"]);
     assert_eq!(message.fields["provenance"]["captured_at_unix_ms"],json!([90,91]));
     let parts = parse_message_content(&message.fields["content"]).unwrap();
     assert_eq!(parts.len(),3);
     assert!(matches!((&parts[1],&parts[2]),(TimelineMessagePart::Image{asset:a},TimelineMessagePart::Image{asset:b}) if a==b));
+    assert_eq!(parts[1].asset(), file_part.asset(), "manual file and game frame must share canonical asset identity");
     let other = app.presenter().conversation.snapshot(CharacterId::Kind).await.unwrap();
     assert!(other.messages.iter().all(|m|m.event_id!=EventId(event)));
     assert!(timeout(Duration::from_millis(50),calls.recv()).await.is_err());

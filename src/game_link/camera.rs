@@ -1,16 +1,15 @@
 //! One bounded, connection-scoped upload. Large binary payloads never enter receipts.
-use std::{io::Cursor, time::Duration};
+use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 use uuid::Uuid;
-use zune_core::options::DecoderOptions;
-use zune_jpeg::JpegDecoder;
 
 use crate::{
     identity::{CharacterId, EventId},
+    vision::{self, ImageInput, Perspective, Trigger, VisualSource, MAX_CAPTURE_BYTES, MAX_CAPTURE_FRAMES},
     settings::GameCameraSettings,
     timeline::{
         camera_observation::{CameraFrame, CameraMode, CameraObservation},
@@ -19,10 +18,7 @@ use crate::{
     },
 };
 
-const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
-const MAX_FRAME_COUNT: usize = 4;
 pub(super) const MAX_CHUNK_BYTES: usize = 32 * 1024;
-const MAX_PIXELS: usize = 4096 * 2048;
 const UPLOAD_TTL: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,11 +51,11 @@ impl CameraDescriptor {
         } {
             return Err("in-game camera mode is disabled");
         }
-        if self.frames.is_empty() || self.frames.len() > MAX_FRAME_COUNT.min(settings.frames_to_send.into()) {
+        if self.frames.is_empty() || self.frames.len() > MAX_CAPTURE_FRAMES.min(settings.frames_to_send.into()) {
             return Err("camera frame count exceeds the configured limit");
         }
         if self.frames.iter().any(|frame| {
-            !(4..=MAX_FRAME_BYTES).contains(&frame.size_bytes)
+            !(4..=MAX_CAPTURE_BYTES).contains(&frame.size_bytes)
                 || frame.captured_at_unix_ms > self.occurred_at_unix_ms
                 || frame.sha256.len() != 64
                 || !frame.sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -119,12 +115,13 @@ impl Upload {
             if sha256 != descriptor.sha256 {
                 return Err("camera frame SHA-256 mismatch".into());
             }
-            validate_jpeg(frame)?;
         }
-        let frames = self.bytes.into_iter().zip(self.descriptor.frames).map(|(bytes, descriptor)| {
-            let asset = assets.import("image/jpeg", bytes.as_slice()).map_err(|e| e.to_string())?;
-            Ok(CameraFrame { captured_at_unix_ms: descriptor.captured_at_unix_ms, asset })
-        }).collect::<Result<Vec<_>, String>>()?;
+        let inputs = self.bytes.iter().map(|bytes| ImageInput { media_type: "image/jpeg", bytes }).collect::<Vec<_>>();
+        let prepared = vision::prepare(assets, VisualSource::MitaCamera, Perspective::Character, Trigger::OnDemand, &inputs)
+            .map_err(|error| error.to_string())?;
+        let frames = prepared.assets.into_iter().zip(self.descriptor.frames).map(|(asset, descriptor)| {
+            CameraFrame { captured_at_unix_ms: descriptor.captured_at_unix_ms, asset }
+        }).collect();
         Ok(CameraObservation {
             event_id: EventId(self.descriptor.event_id),
             character: self.descriptor.character,
@@ -132,26 +129,7 @@ impl Upload {
             mode: self.descriptor.mode,
             game_session: session,
             frames,
+            provenance: prepared.provenance,
         })
     }
-}
-
-fn validate_jpeg(bytes: &[u8]) -> Result<(), String> {
-    if !bytes.starts_with(&[255, 216]) || !bytes.ends_with(&[255, 217]) {
-        return Err("camera frame must be a complete JPEG".into());
-    }
-    let options = DecoderOptions::default()
-        .set_max_width(4096)
-        .set_max_height(4096)
-        .set_strict_mode(true)
-        .set_use_unsafe(false)
-        .jpeg_set_max_scans(64);
-    let mut decoder = JpegDecoder::new_with_options(Cursor::new(bytes), options);
-    decoder.decode_headers().map_err(|e| format!("invalid camera JPEG: {e:?}"))?;
-    let (width, height) = decoder.dimensions().ok_or("camera JPEG has no dimensions")?;
-    if width == 0 || height == 0 || width.saturating_mul(height) > MAX_PIXELS {
-        return Err("camera JPEG exceeds decoded pixel limit".into());
-    }
-    decoder.decode().map_err(|e| format!("invalid camera JPEG: {e:?}"))?;
-    Ok(())
 }

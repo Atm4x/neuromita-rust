@@ -6,7 +6,10 @@ use std::{fs::File, io, path::Path};
 use serde_json::to_value;
 use thiserror::Error;
 
-use crate::identity::CharacterId;
+use crate::{
+    identity::CharacterId,
+    vision::{self, ImageInput, Perspective, Trigger, VisualProvenance, VisualSource},
+};
 
 use super::{
     conversation::{ConversationAudience, ConversationMessage, ConversationSpeaker},
@@ -20,6 +23,8 @@ pub enum LocalAttachmentError {
     Io(#[from] io::Error),
     #[error(transparent)]
     Asset(#[from] TimelineAssetError),
+    #[error("invalid visual attachment: {0}")]
+    InvalidImage(String),
     #[error("attachment message text exceeds 64 KiB")]
     TextTooLarge,
 }
@@ -53,16 +58,49 @@ pub fn import_local_file(
     store: &TimelineAssetStore,
     path: &Path,
 ) -> Result<TimelineMessagePart, LocalAttachmentError> {
+    prepare_local_file(store, path).map(|(part, _)| part)
+}
+
+pub(crate) fn prepare_local_file(
+    store: &TimelineAssetStore,
+    path: &Path,
+) -> Result<(TimelineMessagePart, Option<VisualProvenance>), LocalAttachmentError> {
     let media_type = file_media_type(path);
-    let reference = store.import(media_type, File::open(path)?)?;
-    let part = if media_type.starts_with("image/") {
-        TimelineMessagePart::Image { asset: reference }
-    } else if media_type.starts_with("audio/") {
+    let file = File::open(path)?;
+    if media_type.starts_with("image/") {
+        let bytes = vision::read_visual_file(store, file).map_err(visual_error)?;
+        let mut prepared = vision::prepare(
+            store,
+            VisualSource::File,
+            Perspective::Player,
+            Trigger::ExplicitSend,
+            &[ImageInput {
+                media_type,
+                bytes: &bytes,
+            }],
+        )
+        .map_err(visual_error)?;
+        let asset = prepared.assets.pop().expect("one input frame");
+        return Ok((
+            TimelineMessagePart::Image { asset },
+            Some(prepared.provenance),
+        ));
+    }
+    let reference = store.import(media_type, file)?;
+    let part = if media_type.starts_with("audio/") {
         TimelineMessagePart::Audio { asset: reference }
     } else {
         TimelineMessagePart::File { asset: reference }
     };
-    Ok(part)
+    Ok((part, None))
+}
+
+fn visual_error(error: vision::VisualError) -> LocalAttachmentError {
+    match error {
+        vision::VisualError::Asset(error) => LocalAttachmentError::Asset(error),
+        vision::VisualError::Io(error) => LocalAttachmentError::Io(error),
+        vision::VisualError::Invalid(reason) => LocalAttachmentError::InvalidImage(reason),
+    }
 }
 
 /// Creates one addressed player event, not a second text-only message.
@@ -73,13 +111,22 @@ pub fn compose_local_file_message(
     text: String,
     part: TimelineMessagePart,
 ) -> Result<ConversationMessage, LocalAttachmentError> {
-    compose_attachment_message(character, text, vec![part])
+    let provenance = matches!(part, TimelineMessagePart::Image { .. }).then(|| {
+        VisualProvenance::new(
+            VisualSource::File,
+            Perspective::Player,
+            Trigger::ExplicitSend,
+            1,
+        )
+    });
+    compose_attachment_message(character, text, vec![part], provenance)
 }
 
 pub(crate) fn compose_attachment_message(
     character: CharacterId,
     text: String,
     mut parts: Vec<TimelineMessagePart>,
+    provenance: Option<VisualProvenance>,
 ) -> Result<ConversationMessage, LocalAttachmentError> {
     if text.len() > 64 * 1024 {
         return Err(LocalAttachmentError::TextTooLarge);
@@ -95,5 +142,6 @@ pub(crate) fn compose_attachment_message(
     );
     message.message_id = format!("local-attachment:{}", message.id.0);
     message.audience = ConversationAudience::player_to(character);
+    message.visual_provenance = provenance;
     Ok(message)
 }
