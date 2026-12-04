@@ -354,7 +354,8 @@ pub(super) fn model_selector(
     service: AiService,
     layer: &mut Vec<El>,
 ) -> El {
-    let selected = v.speech.model_for(service);
+    let pending = s.settings_ui.pending_speech_model(service);
+    let selected = pending.cloned().or_else(|| v.speech.model_for(service));
     let current = selected.as_ref().map(|m| m.variant_key());
     let mut models = Vec::new();
     for p in &s.hub.packages {

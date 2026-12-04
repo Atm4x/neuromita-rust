@@ -487,6 +487,9 @@ impl SettingsPresenter {
         service: crate::ai_runtime::AiService,
         model: Option<SpeechModelReference>,
     ) -> Result<(), String> {
+        let previous = self.snapshot()
+            .map_err(|error| error.to_string())?
+            .values.speech.model_for(service);
         let suggestion = if let Some(model) = &model {
             if model.implementation != crate::settings::WorkerImplementation::Rust {
                 return Err("Local speech selection requires an official native model".into());
@@ -501,7 +504,7 @@ impl SettingsPresenter {
             None
         };
         self.owner
-            .commit_speech_selection(service, model, suggestion)
+            .commit_speech_selection(service, previous, model, suggestion)
             .map_err(|error| error.to_string())?;
         self.owner.flush().await.map_err(|error| error.to_string())
     }

@@ -96,6 +96,10 @@ impl RuntimeStatePresenter {
         self.updates.clone()
     }
 
+    pub fn observe_live_speech(&self) -> Option<watch::Receiver<RuntimeSnapshot>> {
+        self.live_speech.upgrade().map(|runtime| runtime.observe())
+    }
+
     pub fn start_local_tts(&self, settings: &super::SettingsPresenter) -> Result<(), String> {
         let runtime = self
             .live_speech

@@ -209,7 +209,13 @@ fn messages(s: &State, layer: &mut Vec<El>) -> El {
                 }));
         }
         list = participants::append(s,snapshot,start,list,layer);
-        if s.sandbox_live() { list = list.children(request_progress::view(s,snapshot)); }
+        if s.sandbox_live() && let Some(progress) = request_progress::view(s, snapshot) {
+            let mut host = col().key("sandbox-request-growth").w_full();
+            if request_progress::streaming_content(snapshot).is_some() {
+                host = host.growth(rune::GrowthSpec::default());
+            }
+            list = list.child(host.child(progress));
+        }
     } else {
         list = list.child(body(s.t(strings::chat_wait())));
     }

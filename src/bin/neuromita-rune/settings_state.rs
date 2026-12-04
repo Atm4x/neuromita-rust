@@ -233,6 +233,26 @@ pub struct SettingsUi {
     pub language_combo: ComboboxState,
 }
 impl SettingsUi {
+    pub fn pending_speech_model(&self, service: AiService) -> Option<&SpeechModelReference> {
+        match self.pending.as_ref() {
+            Some(Edit::Model(pending, model)) if *pending == service => Some(model),
+            _ => None,
+        }
+    }
+
+    pub fn finish_speech_selection(&mut self, selector: &crate::desktop_common::runtime::SpeechSelector) {
+        use crate::desktop_common::runtime::SpeechSelector;
+        let matches = match (self.pending.as_ref(), selector) {
+            (Some(Edit::Model(service, model)), SpeechSelector::Model(selected_service, selected_model)) => {
+                service == selected_service && model == selected_model
+            }
+            (Some(Edit::VoiceSet(set)), SpeechSelector::VoiceSet(selected)) => set == selected,
+            _ => false,
+        };
+        if matches {
+            self.pending = None;
+        }
+    }
     pub fn navigate(&mut self, tab: Tab) {
         self.tab = tab;
         self.tts_combo.close();

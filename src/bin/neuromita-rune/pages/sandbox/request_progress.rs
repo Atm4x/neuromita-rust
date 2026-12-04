@@ -123,6 +123,7 @@ pub(super) fn view(s: &State, snapshot: &ConversationSnapshot) -> Option<El> {
         body=body.child(label(error,11.0,400.0,MUTED).key("sandbox-request-error-detail").wrap_anywhere().selectable(true));
     }
     Some(row().key(format!("chat-progress-{}",id.0)).w_full().gap(9.0).items_start().py(5.0)
+        .streaming(partial.is_some())
         .transition(Transition::offset(0.0,5.0).combined(Transition::opacity()))
         .child(el().key("chat-progress").size(30.0,30.0).child(character_avatar(s,request.metadata.character_id,30.0)))
         .child(super::messages::bubble_limit(s,body,0.0)).child(spacer()))

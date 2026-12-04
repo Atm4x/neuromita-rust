@@ -164,6 +164,18 @@ impl Scanner<'_> {
         let txt = self.present(&format!("{stem}.txt"))?;
         match (wav, txt) {
             (Some(audio), Some(transcript)) => {
+                for (path, limit) in [(&audio, MAX_REFERENCE), (&transcript, MAX_TRANSCRIPT)] {
+                    let size = fs::metadata(path).map_err(invalid)?.len();
+                    if size > limit {
+                        self.diagnostics.push(format!(
+                            "Reference {stem} skipped: {} bytes exceeds the {} byte limit for {}",
+                            size,
+                            limit,
+                            path.extension().unwrap_or_default().to_string_lossy(),
+                        ));
+                        return Ok(None);
+                    }
+                }
                 self.record(&audio, MAX_REFERENCE)?;
                 self.record(&transcript, MAX_TRANSCRIPT)?;
                 Ok(Some(AudioReferenceDraft { audio, transcript }))
@@ -298,6 +310,8 @@ mod tests {
         fs::write(root.join("GhostMita.pth"), b"weights").unwrap();
         fs::write(root.join("GhostMita.onnx"), b"unsupported").unwrap();
         fs::write(root.join("Mila.txt"), "incomplete").unwrap();
+        File::create(root.join("GhostMita.wav")).unwrap().set_len(MAX_REFERENCE + 1).unwrap();
+        fs::write(root.join("GhostMita.txt"), "oversized reference").unwrap();
         let mut wav = [0; 44];
         wav[..4].copy_from_slice(b"RIFF");
         wav[8..12].copy_from_slice(b"WAVE");
@@ -320,7 +334,9 @@ mod tests {
             plan.total_bytes,
             plan.files.values().map(|file| file.size_bytes).sum::<u64>() + 7
         );
-        assert_eq!(plan.diagnostics.len(), 2);
+        assert_eq!(plan.diagnostics.len(), 3);
+        assert!(plan.diagnostics.iter().any(|message| message.starts_with("Reference GhostMita skipped")));
+        assert!(!plan.files.contains_key(&root.join("GhostMita.txt")));
         assert_eq!(plan.missing_characters.len(), 6);
         assert_eq!(
             plan.confirmation().unwrap(),

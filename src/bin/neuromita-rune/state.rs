@@ -953,8 +953,8 @@ impl State {
                 self.hub.download = Some((summary, percent, active))
             }
             UiUpdate::HubSpeech(selector, result) => {
+                self.settings_ui.finish_speech_selection(&selector);
                 if let Err(e) = &result {
-                    self.settings_ui.failed();
                     self.error = Some(e.clone());
                 }
                 self.hub.speech_result(&selector, result);
@@ -1503,7 +1503,7 @@ mod api_acceptance {
             assert!(!rt.state.sandbox_ui.character_menu);
             wait_for(&mut rt,&rx,|s|s.conversation.as_ref().and_then(|v|v.group.as_ref()).is_some_and(|g|g.roster.len()==2));
             assert_eq!(rt.state.conversation.as_ref().unwrap().messages.iter().map(|m|m.event_id).collect::<Vec<_>>(),vec![event,other]);
-            assert!(rt.presented("sandbox-participants-current").is_some());
+            assert!(rt.presented("sandbox-participants-current").is_none());
             Some((event,other))
         }else{None};
         // Request updates come from the loopback SSE provider.
@@ -1618,6 +1618,10 @@ mod api_acceptance {
             let ids=messages.iter().map(|m|m.event_id).collect::<Vec<_>>();
             assert!(rt.presented(&format!("sandbox-participants-{}",first.0)).is_some());
             assert!(rt.presented("sandbox-participants-current").is_some());
+            assert!(rt.presented(&format!("sandbox-participants-{}",messages[2].event_id.0)).is_some());
+            for message in messages.iter().skip(3) {
+                assert!(rt.presented(&format!("sandbox-participants-{}",message.event_id.0)).is_none());
+            }
             screenshots.capture(&mut rt,"sandbox-unified-history");
             tap(&mut rt,"sandbox-character-trigger");tap(&mut rt,"sandbox-group-toggle");tap(&mut rt,"sandbox-character-Kind");
             wait_for(&mut rt,&rx,|s|s.conversation.as_ref().is_some_and(|v|v.group.is_none()&&v.character==neuromita::character::CharacterId::Kind));

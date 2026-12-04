@@ -1233,6 +1233,8 @@ impl State {
         }
         let r = receipt.reference;
         match receipt.service {
+            AiService::Tts | AiService::Asr
+                if self.settings_ui.pending_speech_model(receipt.service).is_some() => {}
             AiService::Tts | AiService::Asr => self.hub_submit(
                 Pending::Selection,
                 Command::SelectSpeechModel(

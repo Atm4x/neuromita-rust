@@ -36,21 +36,16 @@ pub(super) fn append(s:&State,snapshot:&ConversationSnapshot,start:usize,mut lis
         }
     }
     let last=boundaries.last().map(|(index,participants)|(*index,*participants));
-    let current_is_historical=last.is_some_and(|(_,set)|Some(set)==current.as_ref());
-    let mut boundaries=boundaries.into_iter().peekable();
+    let active_boundary=last.filter(|(_,set)|Some(*set)==current.as_ref()).map(|(index,_)|index);
+    let mut boundaries=boundaries.into_iter().skip_while(|(index,_)|*index<start).peekable();
     for (index,message) in snapshot.messages.iter().enumerate().skip(start) {
-        while boundaries.peek().is_some_and(|(i,_)|*i<index) {boundaries.next();}
         if let Some((i,set))=boundaries.peek().copied() && i==index {
-            let active=current_is_historical && last.is_some_and(|(last_index,_)|last_index==i);
-            list=list.child(marker(s,format!("sandbox-participants-{}",message.event_id.0),set,active));
+            list=list.child(marker(s,format!("sandbox-participants-{}",message.event_id.0),set,active_boundary==Some(i)));
             boundaries.next();
         }
         if message.role!=neuromita::timeline::domain::MessageRole::System || s.settings.as_ref().is_none_or(|v|v.values.interface.chat_presentation.show_system_messages) {
             list=list.child(messages::view(s,snapshot,message,layer));
         }
-    }
-    if !snapshot.messages.is_empty() && (!current_is_historical || last.is_some_and(|(i,_)|i<start)) && let Some(set)=current.as_ref() {
-        list=list.child(marker(s,format!("sandbox-participants-pending-{set:?}"),set,true));
     }
     list
 }

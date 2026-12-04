@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc, thread, time::Duration};
+use std::{collections::{BTreeMap, HashMap}, path::PathBuf, sync::Arc, thread, time::Duration};
 
 use neuromita::{
     ai_runtime::{
@@ -1055,6 +1055,7 @@ async fn observe(
     let mut selection = presenter.observe_selection().map_err(|e| e.to_string())?;
     let mut observed_timeline_selection = *selection.borrow();
     let mut runtime_status = administration.ai_runtime.observe();
+    let mut live_speech_status = administration.ai_runtime.observe_live_speech();
     let mut speech_status = administration.speech.observe();
     let mut microphone_test = administration.audio_input.observe_test();
     let mut draft_updates = administration.speech_chat.observe();
@@ -1093,6 +1094,8 @@ async fn observe(
     let mut worker_browser = tokio::task::JoinSet::new();
     let mut worker_recipe_cancel: Option<CancellationToken> = None;
     let mut voice_set_tasks = tokio::task::JoinSet::new();
+    let mut speech_model_tasks = tokio::task::JoinSet::new();
+    let mut speech_model_requests = HashMap::new();
     let mut worker_selection = WorkerBrowserSelection::default();
     let mut refresh_views = true;
     let publish_speech_selection = |selector, result: Result<(), String>| {
@@ -1459,9 +1462,18 @@ async fn observe(
                     }
                 },
                 Some(Command::SelectSpeechModel(service, model)) => {
-                    let result = administration.settings.select_speech_model(Some(native_owner), service, Some(model.clone())).await;
-                    publish_speech_selection(SpeechSelector::Model(service, model), result);
-                    publish_indexed_catalog(native_owner, publish).await;
+                    let selector = SpeechSelector::Model(service, model.clone());
+                    if speech_model_requests.values().any(|pending| matches!(pending, SpeechSelector::Model(active, _) if *active == service)) {
+                        publish_speech_selection(selector, Err("A model selection is already in progress for this service".into()));
+                    } else {
+                        let presenter = administration.settings.clone();
+                        let native = native_owner.clone();
+                        let task = speech_model_tasks.spawn(async move {
+                            presenter.select_speech_model(Some(&native), service, Some(model)).await
+                        });
+                        speech_model_requests.insert(task.id(), selector);
+                    }
+                    refresh_views = false;
                 },
                 Some(Command::SelectRvcModel(model)) => {
                     match administration.settings.select_rvc_model(native_owner, Some(model)).await { Ok(()) => publish(Update::AdminSaved), Err(error) => publish(Update::AdminError(error)) }
@@ -2189,6 +2201,32 @@ async fn observe(
                 }
             } => {
                 if result.is_err() { runtime_status = None; }
+            },
+            result = async {
+                match live_speech_status.as_mut() {
+                    Some(receiver) => receiver.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if result.is_err() { live_speech_status = None; }
+                publish(Update::RuntimeStatus(administration.ai_runtime.snapshot()));
+                refresh_views = false;
+            },
+            Some(result) = speech_model_tasks.join_next_with_id(), if !speech_model_tasks.is_empty() => {
+                let (id, result) = match result {
+                    Ok((id, result)) => (id, result),
+                    Err(error) => (error.id(), Err(error.to_string())),
+                };
+                if let Some(selector) = speech_model_requests.remove(&id) {
+                    if let Ok(settings) = administration.settings.snapshot() {
+                        publish(Update::Administration(Box::new(super::administration::AdministrationSnapshot {
+                            settings,
+                            presets: administration.presets.snapshot(),
+                            prompt_sets: administration.prompt_folder.inventory().sets,
+                        })));
+                    }
+                    publish_speech_selection(selector, result);
+                }
             },
             Some(result) = voice_set_tasks.join_next(), if !voice_set_tasks.is_empty() => {
                 let result = result.map_err(|error| error.to_string()).and_then(|result| result);

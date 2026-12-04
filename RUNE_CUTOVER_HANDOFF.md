@@ -404,3 +404,15 @@ Final verification of the code tree: Rust 1.100.0 `cargo test --locked --offline
 ## Release checkpoint — NeuroMita 1.0.0
 
 - The `v1.0.0` release tag uses the Rune update branch. Cargo is the version authority. The Windows tag workflow uses the default Rune and MCP features, runs the updater tests, builds the optimized EXE, packages the portable ZIP with the shipped prompts and licenses, and checks both GitHub assets against their local SHA-256 digests.
+- [Windows release run](https://github.com/Atm4x/neuromita-rust/actions/runs/47244655156) succeeded. Both assets are available on [GitHub Releases](https://github.com/Atm4x/neuromita-rust/releases/tag/v1.0.0).
+
+## Latest checkpoint — speech switching and Sandbox after 1.0.0
+
+- `codex/rune-speech-sandbox-fixes-20261204` carries the follow-up to 1.0.0. The desktop checks model resources asynchronously and correlates selection completion. Core compares the expected saved selection before publishing a change. TTS and ASR reconcile independently and a replaced in-progress publisher launch is cancelled. Live worker snapshots reach the GUI on their own observation stream.
+- Windows MCP acceptance used a disposable profile with the installed GigaAM, Silero and F5-TTS packages. GigaAM v3 E2E RNNT to v4 RNNT retained the Silero v5 session. Silero v5 Russian to F5-TTS Russian and back retained the v4 RNNT session. Each selected worker reached `Ready` with the expected model and session identity. These tests cover selection and startup.
+- Participant dividers are anchored to the first saved message of the new roster. Sandbox uses Rune streaming growth only while the current response contains streaming text. The focused seven-test Sandbox suite passed, including group retry with a shared image and divider assertions. The library suite passed 903 tests with 18 ignored. Known Windows directory-sync export failures still reproduce, and strict Clippy and workspace fmt retain the previous blockers.
+- [Issue #455](https://github.com/Atm4x/neuromita-rust/issues/455) acceptance used the real PythonBuild Models layout through MCP. The migration reported two long WAVs over the VoiceSet limit and seven unsupported ONNX files, leaving eight short references, five long references and eight RVC mappings. Incorrect confirmation was rejected. Migration, TAR export and repeated import of the exact revision passed. The source inventory and active VoiceSet setting were unchanged.
+
+## NEXT_AGENT — speech and GUI acceptance
+
+- Continue #25 with physical capture and device changes, and #26 with synthesis and playback across worker replacements. The worker readiness checks above cover only model lifecycle. Continue the wider #95 acceptance and keep live Unity checks scoped to #442. Measure Windows frame pacing under GPU load before claiming a renderer performance gain.

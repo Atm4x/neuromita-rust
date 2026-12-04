@@ -86,8 +86,10 @@ pub struct LiveSpeechRuntime {
     tts: Mutex<Option<Selection>>,
     asr: Mutex<Option<Selection>>,
     status: watch::Sender<RuntimeSnapshot>,
-    commands: mpsc::Sender<SpeechCommand>,
-    incoming: Mutex<mpsc::Receiver<SpeechCommand>>,
+    tts_commands: mpsc::Sender<SpeechCommand>,
+    asr_commands: mpsc::Sender<SpeechCommand>,
+    tts_incoming: Mutex<mpsc::Receiver<SpeechCommand>>,
+    asr_incoming: Mutex<mpsc::Receiver<SpeechCommand>>,
 }
 
 impl LiveSpeechRuntime {
@@ -95,15 +97,18 @@ impl LiveSpeechRuntime {
         native: Arc<AiHubNativeService>,
         registry: Arc<ServiceWorkerRegistry>,
     ) -> Self {
-        let (commands, incoming) = mpsc::channel(16);
+        let (tts_commands, tts_incoming) = mpsc::channel(16);
+        let (asr_commands, asr_incoming) = mpsc::channel(16);
         Self {
             native,
             registry,
             tts: Mutex::new(None),
             asr: Mutex::new(None),
             status: watch::channel(RuntimeSnapshot::default()).0,
-            commands,
-            incoming: Mutex::new(incoming),
+            tts_commands,
+            asr_commands,
+            tts_incoming: Mutex::new(tts_incoming),
+            asr_incoming: Mutex::new(asr_incoming),
         }
     }
 
@@ -115,13 +120,13 @@ impl LiveSpeechRuntime {
     }
 
     pub(crate) fn start_local_tts(&self, model: SpeechModelReference) -> Result<(), String> {
-        self.commands
+        self.tts_commands
             .try_send(SpeechCommand::StartTts(model))
             .map_err(|error| error.to_string())
     }
 
     pub(crate) fn restart_asr(&self) -> Result<(), String> {
-        self.commands
+        self.asr_commands
             .try_send(SpeechCommand::RestartAsr)
             .map_err(|error| error.to_string())
     }
@@ -170,11 +175,12 @@ impl LiveSpeechRuntime {
         &self,
         service: AiService,
         model: &SpeechModelReference,
+        desired: &Selection,
+        owner: &SettingsOwner,
     ) -> Result<NativeModelSnapshot, String> {
-        self.native.refresh().await?;
-        self.native
-            .validate_speech_selection(service, model)
-            .await?;
+        if model.worker_id().is_none() {
+            self.native.refresh().await?;
+        }
         let revision = model.source_key()
             .ok_or("Native model revision missing")?;
         let expected = ServiceModel {
@@ -200,9 +206,29 @@ impl LiveSpeechRuntime {
             }
         }
         self.retire(service).await?;
-        self.native
-            .activate_exact_for_service(Self::kind(service), &model.model_id, revision)
-            .await
+        let launch = self.native.activate_exact_for_service(Self::kind(service), &model.model_id, revision);
+        if model.worker_id().is_none() {
+            return launch.await;
+        }
+        let selection_changed = async {
+            let mut updates = owner.subscribe();
+            let mut expected = desired.clone();
+            expected.content = None;
+            loop {
+                let snapshot = updates.borrow_and_update().clone();
+                if snapshot.closed || Selection::from_profile(&snapshot.values, service) != expected {
+                    return;
+                }
+                if updates.changed().await.is_err() {
+                    return;
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = selection_changed => Err("Speech selection changed during worker startup".into()),
+            result = launch => result,
+        }
     }
 
     async fn reconcile_service(
@@ -253,7 +279,7 @@ impl LiveSpeechRuntime {
                         })
                     }
                     Ok(Some(active)) if active == expected => match self.retire(service).await {
-                        Ok(()) => self.activate(service, model).await.map(Some),
+                        Ok(()) => self.activate(service, model, &desired, owner).await.map(Some),
                         Err(error) => Err(error),
                     },
                     Ok(Some(_)) => self.retire(service).await.map(|_| None),
@@ -275,11 +301,11 @@ impl LiveSpeechRuntime {
                 });
                 if execution_changed || (explicit && service == AiService::Asr) {
                     match self.retire(service).await {
-                        Ok(()) => self.activate(service, model).await.map(Some),
+                        Ok(()) => self.activate(service, model, &desired, owner).await.map(Some),
                         Err(error) => Err(error),
                     }
                 } else {
-                    self.activate(service, model).await.map(Some)
+                    self.activate(service, model, &desired, owner).await.map(Some)
                 }
             }
             Ok(None) => self.retire(service).await.map(|_| None),
@@ -390,10 +416,44 @@ pub(crate) async fn watch_speech_settings(
     runtime: Arc<LiveSpeechRuntime>,
     owner: Arc<SettingsOwner>,
     capture: Arc<Mutex<SpeechSessionController>>,
-    mut updates: watch::Receiver<Arc<crate::settings::SettingsSnapshot>>,
+    updates: watch::Receiver<Arc<crate::settings::SettingsSnapshot>>,
     stop: CancellationToken,
 ) {
-    let mut incoming = runtime.incoming.lock().await;
+    tokio::join!(
+        watch_service(&runtime, AiService::Tts, &owner, &capture, updates.clone(), &stop),
+        watch_service(&runtime, AiService::Asr, &owner, &capture, updates.clone(), &stop),
+        async {
+            let mut rvc_updates = updates;
+            let mut poll = tokio::time::interval(Duration::from_secs(3));
+            poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                if stop.is_cancelled() || rvc_updates.borrow_and_update().closed {
+                    break;
+                }
+                runtime.native.reconcile_rvc().await;
+                tokio::select! {
+                    _ = stop.cancelled() => break,
+                    result = rvc_updates.changed() => if result.is_err() { break; },
+                    _ = poll.tick() => { runtime.refresh().await; }
+                }
+            }
+        },
+    );
+}
+
+async fn watch_service(
+    runtime: &LiveSpeechRuntime,
+    service: AiService,
+    owner: &SettingsOwner,
+    capture: &Mutex<SpeechSessionController>,
+    mut updates: watch::Receiver<Arc<crate::settings::SettingsSnapshot>>,
+    stop: &CancellationToken,
+) {
+    let mut incoming = match service {
+        AiService::Tts => runtime.tts_incoming.lock().await,
+        AiService::Asr => runtime.asr_incoming.lock().await,
+        _ => unreachable!("not a speech service"),
+    };
     let mut poll = tokio::time::interval(Duration::from_secs(3));
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut previous_asr = None;
@@ -402,30 +462,15 @@ pub(crate) async fn watch_speech_settings(
         if stop.is_cancelled() || settings.closed {
             break;
         }
-        let current_asr = (&settings.values.speech.asr, &settings.values.speech.asr_model_options);
-        if previous_asr.as_ref().is_some_and(|(asr, options)| asr != current_asr.0 || options != current_asr.1) {
-            capture.lock().await.stop().await;
+        if service == AiService::Asr {
+            let current_asr = (&settings.values.speech.asr, &settings.values.speech.asr_model_options);
+            if previous_asr.as_ref().is_some_and(|(asr, options)| asr != current_asr.0 || options != current_asr.1) {
+                capture.lock().await.stop().await;
+            }
+            previous_asr = Some((current_asr.0.clone(), current_asr.1.clone()));
         }
-        previous_asr = Some((current_asr.0.clone(), current_asr.1.clone()));
-        tokio::join!(
-            runtime.reconcile_service(
-                AiService::Tts,
-                Selection::from_profile(&settings.values, AiService::Tts),
-                &owner,
-                &capture,
-                &stop,
-                false,
-            ),
-            runtime.reconcile_service(
-                AiService::Asr,
-                Selection::from_profile(&settings.values, AiService::Asr),
-                &owner,
-                &capture,
-                &stop,
-                false,
-            ),
-        );
-        runtime.native.reconcile_rvc().await;
+        let desired = Selection::from_profile(&settings.values, service);
+        runtime.reconcile_service(service, desired, owner, capture, stop, false).await;
         tokio::select! {
             biased;
             _ = stop.cancelled() => break,
@@ -433,16 +478,16 @@ pub(crate) async fn watch_speech_settings(
             command = incoming.recv() => {
                 let Some(command) = command else { break; };
                 let Ok(snapshot) = owner.snapshot_all() else { continue; };
-                let (service, expected) = match command {
-                    SpeechCommand::StartTts(model) => (AiService::Tts, Some(model)),
-                    SpeechCommand::RestartAsr => (AiService::Asr, None),
+                let expected = match command {
+                    SpeechCommand::StartTts(model) => Some(model),
+                    SpeechCommand::RestartAsr => None,
                 };
                 let desired = Selection::from_profile(&snapshot.values, service);
                 if desired.requested && expected.as_ref().is_none_or(|model| desired.model.as_ref() == Some(model)) {
-                    runtime.reconcile_service(service, desired, &owner, &capture, &stop, true).await;
+                    runtime.reconcile_service(service, desired, owner, capture, stop, true).await;
                 }
             },
-            _ = poll.tick() => { runtime.refresh().await; }
+            _ = poll.tick() => {}
         }
     }
 }
@@ -450,6 +495,29 @@ pub(crate) async fn watch_speech_settings(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stale_model_selection_cannot_restore_an_old_worker() {
+        use crate::settings::{AppSettings, MemorySettingsRepository, SettingsConfig, SettingsLifecycle, SettingsSource};
+
+        let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
+            source: SettingsSource::initial(AppSettings::initial_profile()),
+            repository: Arc::new(MemorySettingsRepository::new()),
+        }).await.unwrap();
+        let owner = lifecycle.owner();
+        let old_tts = SpeechModelReference::rust("old", "f5-tts");
+        let new_tts = SpeechModelReference::rust("new", "silero-tts");
+        let asr = SpeechModelReference::rust("fixture", "gigaam-v3");
+
+        owner.commit_speech_selection(AiService::Tts, None, Some(old_tts.clone()), None).unwrap();
+        owner.commit_speech_selection(AiService::Tts, Some(old_tts.clone()), Some(new_tts.clone()), None).unwrap();
+        owner.commit_speech_selection(AiService::Asr, None, Some(asr.clone()), None).unwrap();
+        assert!(owner.commit_speech_selection(AiService::Tts, None, Some(old_tts), None).is_err());
+
+        let snapshot = owner.snapshot_all().unwrap();
+        assert_eq!(snapshot.values.speech.model_for(AiService::Tts), Some(new_tts));
+        assert_eq!(snapshot.values.speech.model_for(AiService::Asr), Some(asr));
+    }
 
     #[test]
     fn manual_tts_is_distinct_from_disabled_tts() {

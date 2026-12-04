@@ -307,10 +307,17 @@ impl SettingsOwner {
     pub(crate) fn commit_speech_selection(
         &self,
         service: crate::ai_runtime::AiService,
+        expected: Option<SpeechModelReference>,
         model: Option<SpeechModelReference>,
         suggestion: Option<(String, WorkerExecutionPreference)>,
     ) -> Result<(), SettingsError> {
         self.try_change(None, |values| {
+            let current = values.speech.model_for(service);
+            if current != expected && current != model {
+                return Err(SettingsError::Validation(
+                    "Speech selection changed during verification. Select the model again".into(),
+                ));
+            }
             if let (Some(model), Some((package, preference))) = (&model, suggestion) {
                 if values
                     .native_workers
