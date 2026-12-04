@@ -66,8 +66,8 @@ pub fn import_local_file(
 }
 
 /// Creates one addressed player event, not a second text-only message.
-/// No inference request is started: the live provider integration must first
-/// support typed parts without violating the MitaView boundary.
+/// This only constructs a message; the caller explicitly chooses whether to
+/// publish it without generation or admit a reply through the Core.
 pub fn compose_local_file_message(
     character: CharacterId,
     text: String,

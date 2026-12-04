@@ -19,6 +19,7 @@ pub struct RoutedTranscript {
     pub character: CharacterId,
     pub selection_revision: u64,
     pub transcript: Transcript,
+    pub streamed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,12 +79,13 @@ impl SpeechTranscriptHub {
         })
     }
 
-    fn publish(&self, character: CharacterId, selection_revision: u64, transcript: Transcript) {
+    fn publish(&self, character: CharacterId, selection_revision: u64, transcript: Transcript, streamed: bool) {
         let event = RoutedTranscript {
             revision: self.revision.fetch_add(1, Ordering::Relaxed) + 1,
             character,
             selection_revision,
             transcript,
+            streamed,
         };
         self.latest.send_replace(Some(event.clone()));
         let _ = self.stream.send(event);
@@ -115,10 +117,23 @@ impl SpeechConversation for RoutedDestination {
         ticket: &'a SpeechTicket,
         transcript: &'a Transcript,
     ) -> SpeechFuture<'a, Option<AudioArtifact>> {
+        self.route(ticket, transcript, false)
+    }
+
+    fn reply_streamed<'a>(
+        &'a self,
+        ticket: &'a SpeechTicket,
+        transcript: &'a Transcript,
+    ) -> SpeechFuture<'a, Option<AudioArtifact>> {
+        self.route(ticket, transcript, true)
+    }
+}
+
+impl RoutedDestination {
+    fn route<'a>(&'a self, ticket: &'a SpeechTicket, transcript: &'a Transcript, streamed: bool) -> SpeechFuture<'a, Option<AudioArtifact>> {
         Box::pin(async move {
             let _ = ticket.admit(|| {
-                self.hub
-                    .publish(self.character, self.selection_revision, transcript.clone())
+                self.hub.publish(self.character, self.selection_revision, transcript.clone(), streamed)
             });
             Ok(None)
         })
@@ -148,6 +163,7 @@ mod tests {
         assert_eq!(received.character, CharacterId::Kind);
         assert_eq!(received.selection_revision, 7);
         assert_eq!(received.revision, 1);
+        assert!(!received.streamed);
         assert_eq!(received.transcript, words);
         assert_eq!(observer.borrow_and_update().as_ref().unwrap().revision, 1);
         destination.reply(&ticket, &words).await.unwrap();

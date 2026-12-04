@@ -79,23 +79,26 @@ impl Default for CameraCaptureSettings {
 #[serde(default, deny_unknown_fields)]
 pub struct GameCameraSettings {
     pub enabled: bool,
-    pub continuous: bool,
+    #[serde(default, rename = "continuous", skip_serializing, deserialize_with = "discard_retired_capture_flag")]
+    retired_continuous: (),
     pub on_demand: bool,
     pub frames_to_send: u8,
 }
 
 impl Default for GameCameraSettings {
     fn default() -> Self {
-        Self { enabled: false, continuous: false, on_demand: true, frames_to_send: 4 }
+        Self { enabled: false, retired_continuous: (), on_demand: true, frames_to_send: 4 }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CaptureSettings {
-    pub enabled: bool,
-    #[serde(default)]
-    pub auto_attach_screen: bool,
+    // Legacy values are readable without retaining any automatic behavior.
+    #[serde(default, rename = "enabled", skip_serializing, deserialize_with = "discard_retired_capture_flag")]
+    retired_enabled: (),
+    #[serde(default, rename = "auto_attach_screen", skip_serializing, deserialize_with = "discard_retired_capture_flag")]
+    retired_auto_attach: (),
     pub interval_ms: u32,
     pub jpeg_quality: u8,
     #[serde(default)]
@@ -105,6 +108,10 @@ pub struct CaptureSettings {
     #[serde(default)]
     pub game_camera: GameCameraSettings,
 }
+fn discard_retired_capture_flag<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
+    serde::de::IgnoredAny::deserialize(deserializer).map(|_| ())
+}
+
 impl CaptureSettings {
     pub fn validate(&self) -> Result<(), SettingsError> {
         if !(100..=60_000).contains(&self.interval_ms) || !(100..=60_000).contains(&self.camera.interval_ms)
@@ -655,8 +662,8 @@ impl AppSettings {
                 voice: "default".into(),
             },
             capture: CaptureSettings {
-                enabled: false,
-                auto_attach_screen: false,
+                retired_enabled: (),
+                retired_auto_attach: (),
                 interval_ms: 1000,
                 jpeg_quality: 80,
                 screen_size: CaptureSize::default(),
@@ -793,6 +800,15 @@ mod structured_display_tests {
         let initial=AppSettings::initial_profile();
         let mut serialized=serde_json::to_value(&initial).unwrap();
         let capture=serialized["capture"].as_object_mut().unwrap();
+        capture.insert("enabled".into(), serde_json::json!(true));
+        capture.insert("auto_attach_screen".into(), serde_json::json!(true));
+        capture.get_mut("game_camera").unwrap()["continuous"] = serde_json::json!(true);
+        let compat: AppSettings = serde_json::from_value(serialized.clone()).unwrap();
+        let rewritten = serde_json::to_value(&compat).unwrap();
+        assert!(rewritten["capture"].get("enabled").is_none());
+        assert!(rewritten["capture"].get("auto_attach_screen").is_none());
+        assert!(rewritten["capture"]["game_camera"].get("continuous").is_none());
+        let capture=serialized["capture"].as_object_mut().unwrap();
         capture.remove("screen_size"); capture.remove("camera"); capture.remove("game_camera");
         let mut restored:AppSettings=serde_json::from_value(serialized).unwrap();
         assert_eq!(restored.capture,initial.capture);
@@ -800,7 +816,6 @@ mod structured_display_tests {
         restored.capture.camera.interval_ms=5500;
         restored.capture.camera.size=CaptureSize{width:320,height:240};
         restored.capture.game_camera.enabled=true;
-        restored.capture.game_camera.continuous=true;
         restored.capture.game_camera.frames_to_send=2;
         restored.capture.validate().unwrap();
         for invalid in [0,5] {

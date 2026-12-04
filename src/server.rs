@@ -414,11 +414,11 @@ fn submit_code(error: &SubmitError) -> ErrorCode {
     match error {
         SubmitError::InvalidTargetEvent
         | SubmitError::PromptUnavailable(_)
-        | SubmitError::StaleTimeline | SubmitError::StaleSettings => ErrorCode::InvalidValue,
+        | SubmitError::StaleTimeline => ErrorCode::InvalidValue,
         SubmitError::TimelineUnavailable | SubmitError::PresetUnavailable => {
             ErrorCode::CoreUnavailable
         }
-        SubmitError::QueueFull | SubmitError::CharacterBusy => ErrorCode::QueueFull,
+        SubmitError::QueueFull => ErrorCode::QueueFull,
         SubmitError::GameRequestsDisabled => ErrorCode::OwnershipDenied,
         SubmitError::Uninitialized
         | SubmitError::Stopped

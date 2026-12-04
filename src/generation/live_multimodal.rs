@@ -8,7 +8,8 @@ use serde_json::{Value, json};
 
 use super::{
     GenerationError, PromptRole,
-    conversation::{LlmConversation, LlmRole},
+    conversation::{LlmConversation, LlmMessage, LlmRole},
+    multimodal::{MAX_PART_BYTES, MAX_TOTAL_BYTES},
 };
 use crate::{
     identity::EventId,
@@ -30,6 +31,38 @@ struct MediaEntry {
     role: PromptRole,
     projected_text: String,
     parts: Vec<Value>,
+}
+
+const HISTORY_IMAGE_LIMIT: usize = 4;
+
+struct MediaCandidate<'a> {
+    id: EventId,
+    prefix: String,
+    projected: &'a LlmMessage,
+    required: bool,
+    image_count: usize,
+    bytes: u64,
+    valid_sizes: bool,
+}
+
+fn select_media(candidates: &[MediaCandidate<'_>]) -> HashSet<EventId> {
+    let mut selected = HashSet::new();
+    let mut bytes = 0u64;
+    let mut history_images = 0usize;
+    for item in candidates.iter().filter(|item| item.required) {
+        bytes = bytes.saturating_add(item.bytes);
+        selected.insert(item.id);
+    }
+    for item in candidates.iter().rev().filter(|item| !item.required) {
+        let new_bytes = bytes.saturating_add(item.bytes);
+        let new_images = history_images.saturating_add(item.image_count);
+        if item.valid_sizes && new_bytes <= MAX_TOTAL_BYTES && new_images <= HISTORY_IMAGE_LIMIT {
+            bytes = new_bytes;
+            history_images = new_images;
+            selected.insert(item.id);
+        }
+    }
+    selected
 }
 
 impl LiveMedia {
@@ -94,67 +127,91 @@ impl LiveMedia {
                         "multimodal history prefix does not match canonical content".into(),
                     )
                 })?;
-                affected.push((id, prefix.to_owned(), projected));
+                let mut image_count = 0;
+                let mut bytes = 0u64;
+                let mut valid_sizes = true;
+                let mut required = conversation.target == Some(id);
+                for part in &parts {
+                    if let Some(asset) = part.asset() {
+                        bytes = bytes.saturating_add(asset.size);
+                        valid_sizes &= (1..=MAX_PART_BYTES).contains(&asset.size);
+                        if matches!(part, TimelineMessagePart::Image { .. }) {
+                            image_count += 1;
+                        } else {
+                            // This policy must not change the existing audio/file contract.
+                            required = true;
+                        }
+                    }
+                }
+                affected.push(MediaCandidate { id, prefix: prefix.to_owned(), projected, required, image_count, bytes, valid_sizes });
             }
         }
         if affected.is_empty() {
             return Ok(None);
         }
-        let assets = assets.ok_or_else(|| {
-            GenerationError::Response(
-                "Timeline assets are not configured for multimodal generation".into(),
-            )
-        })?;
-        let selected = affected
-            .iter()
-            .map(|(id, _, _)| *id)
-            .collect::<HashSet<_>>();
-        if selected.len() != affected.len() {
+        let mut seen = HashSet::new();
+        if affected.iter().any(|item| !seen.insert(item.id)) {
             return Err(GenerationError::Response(
                 "duplicate Timeline media event in prompt".into(),
             ));
         }
-        let encoded = match dialect {
-            LiveDialect::Gemini => {
-                super::multimodal::gemini_selected_contents(view, assets, &selected)
+        let selected = select_media(&affected);
+        let encoded = if selected.is_empty() {
+            HashMap::new()
+        } else {
+            let assets = assets.ok_or_else(|| {
+                GenerationError::Response(
+                    "Timeline assets are not configured for multimodal generation".into(),
+                )
+            })?;
+            match dialect {
+                LiveDialect::Gemini => {
+                    super::multimodal::gemini_selected_contents(view, assets, &selected)
+                }
+                LiveDialect::OpenAiChat => super::multimodal::openai_selected_contents(
+                    view,
+                    assets,
+                    super::multimodal::OpenAiImageDialect::ChatCompletions,
+                    &selected,
+                ),
+                LiveDialect::OpenAiResponses => super::multimodal::openai_selected_contents(
+                    view,
+                    assets,
+                    super::multimodal::OpenAiImageDialect::Responses,
+                    &selected,
+                ),
             }
-            LiveDialect::OpenAiChat => super::multimodal::openai_selected_contents(
-                view,
-                assets,
-                super::multimodal::OpenAiImageDialect::ChatCompletions,
-                &selected,
-            ),
-            LiveDialect::OpenAiResponses => super::multimodal::openai_selected_contents(
-                view,
-                assets,
-                super::multimodal::OpenAiImageDialect::Responses,
-                &selected,
-            ),
-        }
-        .map_err(|error| {
-            GenerationError::Response(format!("multimodal provider input rejected: {error}"))
-        })?;
+            .map_err(|error| {
+                GenerationError::Response(format!("multimodal provider input rejected: {error}"))
+            })?
+        };
         let mut entries = HashMap::new();
-        for (id, prefix, projected) in affected {
-            let mut parts = encoded[&id][if matches!(dialect, LiveDialect::Gemini) {
-                "parts"
-            } else {
-                "content"
-            }]
-            .as_array()
-            .cloned()
-            .ok_or_else(|| GenerationError::Response("invalid multimodal codec output".into()))?;
-            if !prefix.is_empty() {
-                let initial = match dialect {
-                    LiveDialect::Gemini => json!({"text":prefix}),
-                    LiveDialect::OpenAiChat => json!({"type":"text","text":prefix}),
-                    LiveDialect::OpenAiResponses => json!({"type":"input_text","text":prefix}),
-                };
-                parts.insert(0, initial);
-            }
+        for MediaCandidate { id, prefix, projected, .. } in affected {
             let role = match projected.role {
                 LlmRole::User => PromptRole::User,
                 LlmRole::Assistant => PromptRole::Assistant,
+            };
+            let text_part = |text: String| match dialect {
+                LiveDialect::Gemini => json!({"text":text}),
+                LiveDialect::OpenAiChat => json!({"type":"text","text":text}),
+                LiveDialect::OpenAiResponses => json!({"type":if role == PromptRole::Assistant {"output_text"} else {"input_text"},"text":text}),
+            };
+            let parts = if let Some(encoded) = encoded.get(&id) {
+                let mut parts = encoded[if matches!(dialect, LiveDialect::Gemini) {
+                    "parts"
+                } else {
+                    "content"
+                }]
+                .as_array()
+                .cloned()
+                .ok_or_else(|| GenerationError::Response("invalid multimodal codec output".into()))?;
+                if !prefix.is_empty() { parts.insert(0, text_part(prefix)); }
+                parts
+            } else {
+                let mut parts = Vec::new();
+                if !projected.text.is_empty() { parts.push(text_part(projected.text.clone())); }
+                parts.push(text_part("[Earlier image not included]".into()));
+                parts
             };
             if entries
                 .insert(
@@ -311,11 +368,39 @@ mod tests {
         (path, assets, view, id)
     }
 
+    #[test]
+    fn media_selection_prioritizes_target_and_bounds_recent_history() {
+        let message = LlmMessage { role: LlmRole::User, text: "frame".into(), source: None };
+        let candidate = |required, image_count, bytes| MediaCandidate {
+            id: EventId(uuid::Uuid::new_v4()),
+            prefix: String::new(),
+            projected: &message,
+            required,
+            image_count,
+            bytes,
+            valid_sizes: true,
+        };
+        let candidates = [
+            candidate(false, 1, 1),
+            candidate(true, 1, MAX_PART_BYTES),
+            candidate(false, 4, MAX_PART_BYTES),
+            candidate(false, 1, 1),
+        ];
+        let chosen = select_media(&candidates);
+        assert!(chosen.contains(&candidates[1].id));
+        assert!(chosen.contains(&candidates[3].id));
+        assert!(chosen.contains(&candidates[0].id));
+        assert!(!chosen.contains(&candidates[2].id));
+        let by_count = [candidate(false, 2, 1), candidate(false, 3, 1)];
+        assert_eq!(select_media(&by_count), HashSet::from([by_count[1].id]));
+    }
+
     fn conversation(view: &MitaView) -> LlmConversation {
         let (messages, _) =
             super::super::conversation::project_history(view, view.observer(), None);
         LlmConversation {
             source_observer: view.observer(),
+            target: messages.last().and_then(|message| message.source),
             source_anchor: crate::timeline::ContextAnchor {
                 branch_id: view.branch.0,
                 through: view.through,

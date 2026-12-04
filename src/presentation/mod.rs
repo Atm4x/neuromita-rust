@@ -43,7 +43,7 @@ mod runtime;
 mod settings;
 mod speech;
 mod speech_chat;
-pub use speech_chat::{SpeechChatPresenter, SpeechDraftSnapshot};
+pub use speech_chat::{SpeechChatPresenter, SpeechDraftSnapshot, SpeechReview};
 
 pub use characters::{
     CharacterDebugField, CharactersPresenter, MemoryCapacityPreview, MemoryListPage,
@@ -54,7 +54,7 @@ pub use chat::{ChatModel, ChatPresenter, PresenterError, RequestView};
 pub use chess::ChessAction;
 pub use connections::ConnectionsPresenter;
 pub use conversation::{
-    AssetInventorySummary, CaptureBufferScope, CapturePreview, ConversationChange, ConversationChangePreview, ConversationError,
+    CapturePreview, ConversationChange, ConversationChangePreview, ConversationError,
     ConversationHistoryPage, ConversationPresenter, ConversationSnapshot, RegeneratePreview,
 };
 pub(crate) use ipc::{PresenterAction, PresenterActionResult, PresenterProbe, PresenterSurface};

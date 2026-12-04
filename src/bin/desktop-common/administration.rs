@@ -242,7 +242,10 @@ pub fn execute(api: &GuiPresenter, command: Command) -> Result<(), String> {
         Command::SaveAsr(mut value, language) => {
             let current = api.settings.asr.preferences.get();
             #[cfg(not(feature = "rune-ui"))]
-            { value.recognition_mode = current.recognition_mode; }
+            {
+                value.recognition_mode = current.recognition_mode;
+                value.confirm_streamed_text = current.confirm_streamed_text;
+            }
             value.enabled = current.enabled;
             value.recognizer_id = current.recognizer_id;
             value.model_languages = current.model_languages;

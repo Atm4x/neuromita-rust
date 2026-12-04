@@ -610,6 +610,11 @@ fn recognition(s: &State, p: &AsrPreferences, available: bool, layer: &mut Vec<E
             "settings-asr-recognition-mode-row", mode_title.clone(), note, '\u{f130}',
             col().w(180.0).child(select(s, Select::Recognition, mode_title, vec![ComboboxOption::new("batch", batch), stream_option], Some(selected.into()), shown, true, layer)),
         ))
+        .child(check(
+            s, "settings-asr-confirm-streamed", tr::asr_confirm_streamed_text(),
+            tr::asr_confirm_streamed_text_note(), '\u{f00c}', p.confirm_streamed_text,
+            Edit::ConfirmStreamedText(!p.confirm_streamed_text),
+        ))
         .child(top(
             title.clone(),
             select(

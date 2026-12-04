@@ -73,6 +73,7 @@ fn read(window: &AppWindow) -> Result<(AsrPreferences, Option<String>), String> 
     let model = ui.get_selected_model_id().into();
     let options = AsrPreferences {
         recognition_mode: Default::default(),
+        confirm_streamed_text: false,
         enabled: ui.get_worker_enabled(),
         recognizer_id: model,
         device_id: ui.get_device().into(),

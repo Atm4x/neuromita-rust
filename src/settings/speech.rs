@@ -61,6 +61,8 @@ pub struct AsrPreferences {
     #[serde(default)]
     pub recognition_mode: AsrRecognitionMode,
     #[serde(default)]
+    pub confirm_streamed_text: bool,
+    #[serde(default)]
     pub enabled: bool,
     pub recognizer_id: String,
     pub device_id: String,
@@ -93,6 +95,7 @@ impl Default for AsrPreferences {
         Self {
             enabled: false,
             recognition_mode: AsrRecognitionMode::Batch,
+            confirm_streamed_text: false,
             recognizer_id: String::new(),
             device_id: String::new(),
             audio_backend: String::new(),

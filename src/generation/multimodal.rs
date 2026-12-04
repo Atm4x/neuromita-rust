@@ -17,8 +17,8 @@ use crate::{
     },
 };
 
-const MAX_PART_BYTES: u64 = 8 * 1024 * 1024;
-const MAX_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
+pub(super) const MAX_PART_BYTES: u64 = 8 * 1024 * 1024;
+pub(super) const MAX_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VisibleMultimodalMessage {

@@ -107,6 +107,7 @@ pub enum Edit {
     AsrEnabled(bool),
     InputMode(String),
     RecognitionMode(AsrRecognitionMode),
+    ConfirmStreamedText(bool),
     InstantSend(bool),
     DelayedSend(bool),
     MergeChat(bool),
@@ -144,6 +145,7 @@ impl Edit {
             Self::AsrEnabled(on) => v.speech.asr.enabled = *on,
             Self::InputMode(mode) => v.speech.asr.input_mode = mode.clone(),
             Self::RecognitionMode(mode) => v.speech.asr.recognition_mode = *mode,
+            Self::ConfirmStreamedText(on) => v.speech.asr.confirm_streamed_text = *on,
             Self::InstantSend(on) => v.speech.asr.instant_send = *on,
             Self::DelayedSend(on) => v.speech.asr.delayed_send = *on,
             Self::MergeChat(on) => v.speech.asr.merge_chat = *on,
@@ -202,6 +204,7 @@ impl Edit {
             Self::AsrEnabled(on) => Command::AsrWorkerEnabled(*on),
             Self::InputMode(_)
             | Self::RecognitionMode(_)
+            | Self::ConfirmStreamedText(_)
             | Self::InstantSend(_)
             | Self::DelayedSend(_)
             | Self::MergeChat(_)
