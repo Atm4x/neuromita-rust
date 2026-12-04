@@ -5,6 +5,7 @@ on:
       - codex/native-ai-hub-cutover-20261129
       - codex/rune-gui-cutover-20261130
       - codex/rune-install-navigation-fixes-20261202
+      - codex/rune-speech-sandbox-fixes-20261204
     paths:
       - .github/workflows/git-bridge-export.yml
   workflow_dispatch:
