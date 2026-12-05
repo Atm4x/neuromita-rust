@@ -519,3 +519,9 @@ Linux x86_64, Rust `1.100.0 (0ef1bc386 2026-11-09)`. Offline vendored build. Cor
 
 - Connect the existing Unity music consumer to the Rust beat request lifecycle and verify a track in Play Mode. Librosa remains unavailable in the native GameLink catalog.
 - Continue the existing TTS on-demand startup follow-up under #442. Keep it separate from the verified warm Silero playback.
+
+## Latest checkpoint — Unity Beat This acceptance
+
+- Rust `a1c88044` and Unity [`2592ee7b6`](https://github.com/Atm4x/NeuroMita-Unity/commit/2592ee7b6) were verified together. Unity's current WAV track requests Beat Sync through GameLink. The match is scoped by request and source. Pending analysis is cancelled on track change or stop. The existing music animation layer consumes the timeline and Rust owns the reusable cache.
+- Unity 6000.3.12f1 Play Mode, MilaHouse, verified official Beat This 1.0.1. Rust cached 13 beats at 120 BPM for a fresh 6.5-second WAV. Unity sampled a 0.5-second period during playback. Mila's standard music animation layer used that period and updated its pose over six measured changes. Unity recompiled with no errors and the test left Play Mode. #29 acceptance covers playable WAV in the configured music folder.
+- #25 and #50 have been closed after the microphone-loss regression and the combined archive process test respectively.
