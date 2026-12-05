@@ -674,6 +674,7 @@ enum BeatScope {
 struct GameBeatService {
     scope: BeatScope,
     runtime: BeatRuntime,
+    native: Option<Arc<crate::ai_runtime::native_service::AiHubNativeService>>,
     permits: Arc<Semaphore>,
     indexing: Mutex<()>,
 }
@@ -687,7 +688,7 @@ impl GameBeatService {
     }
 
     fn with_scope(scope: BeatScope, cache_root: PathBuf) -> Self {
-        Self { scope, runtime: BeatRuntime::new(BeatCache::new(cache_root)), permits: Arc::new(Semaphore::new(2)), indexing: Mutex::new(()) }
+        Self { scope, runtime: BeatRuntime::new(BeatCache::new(cache_root)), native: None, permits: Arc::new(Semaphore::new(2)), indexing: Mutex::new(()) }
     }
 
     fn settings(&self) -> io::Result<crate::settings::BeatSettings> {
@@ -709,7 +710,33 @@ impl GameBeatService {
     }
 
     fn backend(&self, requested: BeatBackend) -> BeatBackend {
-        if matches!(&self.scope, BeatScope::Profile(_)) && requested == BeatBackend::Auto { BeatBackend::Dsp } else { requested }
+        if matches!(&self.scope, BeatScope::Profile(_)) && requested == BeatBackend::Auto {
+            if self.beat_this_installed() { BeatBackend::BeatThis } else { BeatBackend::Dsp }
+        } else {
+            requested
+        }
+    }
+
+    fn beat_this_installed(&self) -> bool {
+        self.native.as_ref().is_some_and(|native| native.beat_worker_installed())
+    }
+
+    async fn analyze_beat_this(
+        &self,
+        media: Vec<u8>,
+        confidence: f32,
+        stop: &CancellationToken,
+        settings: &crate::settings::BeatSettings,
+    ) -> Result<crate::music::BeatTimeline, String> {
+        let native = self.native.as_ref().ok_or("Beat This backend is unavailable")?;
+        if self.changed(settings) {
+            return Err("Beat analysis cancelled".into());
+        }
+        let result = self.runtime.analyze_beat_this(native, media, confidence, stop).await;
+        if self.changed(settings) {
+            return Err("Beat analysis cancelled".into());
+        }
+        result
     }
 
     fn changed(&self, expected: &crate::settings::BeatSettings) -> bool {
@@ -762,8 +789,15 @@ impl GameLinkLifecycle {
         Self::bind_service(config, beats).await
     }
 
-    pub(crate) async fn bind_profile_beats(config: GameLinkConfig, cache: PathBuf, owner: Arc<crate::settings::SettingsOwner>) -> io::Result<(Self, GameLinkHandle)> {
-        Self::bind_service(config, Some(Arc::new(GameBeatService::with_scope(BeatScope::Profile(owner), cache)))).await
+    pub(crate) async fn bind_profile_beats(
+        config: GameLinkConfig,
+        cache: PathBuf,
+        owner: Arc<crate::settings::SettingsOwner>,
+        native: Option<Arc<crate::ai_runtime::native_service::AiHubNativeService>>,
+    ) -> io::Result<(Self, GameLinkHandle)> {
+        let mut service = GameBeatService::with_scope(BeatScope::Profile(owner), cache);
+        service.native = native;
+        Self::bind_service(config, Some(Arc::new(service))).await
     }
 
     async fn bind_service(config: GameLinkConfig, beats: Option<Arc<GameBeatService>>) -> io::Result<(Self, GameLinkHandle)> {
@@ -1109,12 +1143,15 @@ async fn client(
                             let root = settings.as_ref().and_then(|v| GameBeatService::root(v).ok());
                             let enabled = root.is_some();
                             let root = root.map(|p| p.to_string_lossy().to_string());
+                            let beat_this = beats.as_ref().is_some_and(|service| service.beat_this_installed());
+                            let available = if beat_this { vec!["dsp", "beat_this"] } else { vec!["dsp"] };
+                            let unavailable = if beat_this { vec!["librosa"] } else { vec!["beat_this", "librosa"] };
                             tx.send(json!({
                                 "type":"music_beats_status",
                                 "command_id":id,
                                 "enabled":enabled,
-                                "available_backends":["dsp"],
-                                "unavailable_backends":["beat_this","librosa"],
+                                "available_backends":available,
+                                "unavailable_backends":unavailable,
                                 "model_loaded":false,
                                 "max_source_bytes":crate::music::runtime::MAX_SOURCE_BYTES,
                                 "media_root":root,
@@ -1171,6 +1208,42 @@ async fn client(
                             let jobs = Arc::clone(&beat_jobs);
                             let runtime = Arc::clone(service);
                             let output = tx.clone();
+                            if backend == BeatBackend::BeatThis {
+                                tokio::spawn(async move {
+                                    let _permit = permit;
+                                    let request_id_string = request_id.to_string();
+                                    let job = MusicJob {
+                                        request_id: &request_id_string, track_name: &track_name,
+                                        audio_path: &audio_path, stream, min_confidence, backend, enabled: true,
+                                    };
+                                    let identity = json!({"request_id":request_id,"track_name":track_name,"audio_path":audio_path});
+                                    let mut started = identity.clone();
+                                    started["stream"] = json!(stream);
+                                    let _ = output.send(json!({"type":"music_beats_job_started","body":started})).await;
+                                    let media = tokio::task::spawn_blocking(move || BeatRuntime::read_source(&path)).await;
+                                    let result = match media {
+                                        Ok(Ok(bytes)) => runtime.analyze_beat_this(bytes, min_confidence, &token, &settings).await,
+                                        Ok(Err(error)) => Err(error.to_string()),
+                                        Err(error) => Err(error.to_string()),
+                                    };
+                                    match result {
+                                        Ok(timeline) => {
+                                            let mut frames = Vec::new();
+                                            BeatRuntime::emit_timeline(&job, timeline, |frame| frames.push(frame));
+                                            for frame in frames {
+                                                if output.send(frame).await.is_err() { break; }
+                                            }
+                                        }
+                                        Err(error) => {
+                                            let mut body = identity;
+                                            body["error"] = json!(error);
+                                            let _ = output.send(json!({"type":"music_beats_error","body":body})).await;
+                                        }
+                                    }
+                                    jobs.lock().expect("beat jobs poisoned").remove(&request_id);
+                                });
+                                continue;
+                            }
                             tokio::task::spawn_blocking(move || {
                                 let _permit = permit;
                                 let media = BeatRuntime::read_source(&path);

@@ -1,7 +1,7 @@
 //! Native device identities and bounded PCM16 capture. OS streams own their callbacks.
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use super::{
     device::{AudioCapture, DeviceError, DeviceFuture},
@@ -54,9 +54,37 @@ fn selected(backend: &str, identity: &str) -> Result<cpal::Device, DeviceError> 
         .ok_or_else(|| error("selected microphone is no longer available"))
 }
 
+struct CaptureFrames<T> {
+    samples: mpsc::Receiver<T>,
+    failure: watch::Receiver<Option<String>>,
+}
+
+impl<T> CaptureFrames<T> {
+    async fn next(&mut self) -> Result<Option<T>, DeviceError> {
+        tokio::select! {
+            biased;
+            error = self.failure.wait_for(Option::is_some) => match error {
+                Ok(error) => Err(DeviceError::Stopped(error.as_ref().expect("waited for an error").clone())),
+                Err(_) => Err(DeviceError::Stopped("microphone stream closed".into())),
+            },
+            frame = self.samples.recv() => frame.map(Some).ok_or_else(|| DeviceError::Stopped("microphone stream closed".into())),
+        }
+    }
+}
+
+fn fail_input(failure: &watch::Sender<Option<String>>, error: String) {
+    failure.send_if_modified(|previous| {
+        if previous.is_some() {
+            return false;
+        }
+        *previous = Some(error);
+        true
+    });
+}
+
 pub struct NativeCapture {
     _stream: cpal::Stream,
-    receive: mpsc::Receiver<Result<MonoPcm16Frame, String>>,
+    receive: CaptureFrames<MonoPcm16Frame>,
 }
 
 impl NativeCapture {
@@ -66,20 +94,22 @@ impl NativeCapture {
         if config.channels() == 0 || config.sample_rate() == 0 {
             return Err(error("invalid microphone stream format"));
         }
-        let (send, receive) = mpsc::channel(64);
+        let (send, samples) = mpsc::channel(64);
+        let (fail, failure) = watch::channel(None);
+        let receive = CaptureFrames { samples, failure };
         let stream = match config.sample_format() {
-            cpal::SampleFormat::F32 => input::<f32>(&device, &config.into(), send),
-            cpal::SampleFormat::I16 => input::<i16>(&device, &config.into(), send),
-            cpal::SampleFormat::I32 => input::<i32>(&device, &config.into(), send),
-            cpal::SampleFormat::U16 => input::<u16>(&device, &config.into(), send),
-            cpal::SampleFormat::I8 => input::<i8>(&device, &config.into(), send),
-            cpal::SampleFormat::I24 => input::<cpal::I24>(&device, &config.into(), send),
-            cpal::SampleFormat::I64 => input::<i64>(&device, &config.into(), send),
-            cpal::SampleFormat::U8 => input::<u8>(&device, &config.into(), send),
-            cpal::SampleFormat::U24 => input::<cpal::U24>(&device, &config.into(), send),
-            cpal::SampleFormat::U32 => input::<u32>(&device, &config.into(), send),
-            cpal::SampleFormat::U64 => input::<u64>(&device, &config.into(), send),
-            cpal::SampleFormat::F64 => input::<f64>(&device, &config.into(), send),
+            cpal::SampleFormat::F32 => input::<f32>(&device, &config.into(), send, fail),
+            cpal::SampleFormat::I16 => input::<i16>(&device, &config.into(), send, fail),
+            cpal::SampleFormat::I32 => input::<i32>(&device, &config.into(), send, fail),
+            cpal::SampleFormat::U16 => input::<u16>(&device, &config.into(), send, fail),
+            cpal::SampleFormat::I8 => input::<i8>(&device, &config.into(), send, fail),
+            cpal::SampleFormat::I24 => input::<cpal::I24>(&device, &config.into(), send, fail),
+            cpal::SampleFormat::I64 => input::<i64>(&device, &config.into(), send, fail),
+            cpal::SampleFormat::U8 => input::<u8>(&device, &config.into(), send, fail),
+            cpal::SampleFormat::U24 => input::<cpal::U24>(&device, &config.into(), send, fail),
+            cpal::SampleFormat::U32 => input::<u32>(&device, &config.into(), send, fail),
+            cpal::SampleFormat::U64 => input::<u64>(&device, &config.into(), send, fail),
+            cpal::SampleFormat::F64 => input::<f64>(&device, &config.into(), send, fail),
             format => {
                 return Err(error(format!(
                     "unsupported capture sample format: {format}"
@@ -96,13 +126,7 @@ impl NativeCapture {
 
 impl AudioCapture for NativeCapture {
     fn next_frame(&mut self) -> DeviceFuture<'_, Option<MonoPcm16Frame>> {
-        Box::pin(async move {
-            self.receive
-                .recv()
-                .await
-                .transpose()
-                .map_err(DeviceError::Stopped)
-        })
+        Box::pin(self.receive.next())
     }
 }
 
@@ -111,7 +135,7 @@ impl AudioCapture for NativeCapture {
 pub struct NativeMonitorCapture {
     _stream: cpal::Stream,
     sample_rate: u32,
-    receive: mpsc::Receiver<Result<Vec<i16>, String>>,
+    receive: CaptureFrames<Vec<i16>>,
 }
 
 impl NativeMonitorCapture {
@@ -122,20 +146,22 @@ impl NativeMonitorCapture {
             return Err(error("invalid microphone stream format"));
         }
         let sample_rate = config.sample_rate();
-        let (send, receive) = mpsc::channel(32);
+        let (send, samples) = mpsc::channel(32);
+        let (fail, failure) = watch::channel(None);
+        let receive = CaptureFrames { samples, failure };
         let stream = match config.sample_format() {
-            cpal::SampleFormat::F32 => monitor_input::<f32>(&device, &config.into(), send),
-            cpal::SampleFormat::I16 => monitor_input::<i16>(&device, &config.into(), send),
-            cpal::SampleFormat::I32 => monitor_input::<i32>(&device, &config.into(), send),
-            cpal::SampleFormat::U16 => monitor_input::<u16>(&device, &config.into(), send),
-            cpal::SampleFormat::I8 => monitor_input::<i8>(&device, &config.into(), send),
-            cpal::SampleFormat::I24 => monitor_input::<cpal::I24>(&device, &config.into(), send),
-            cpal::SampleFormat::I64 => monitor_input::<i64>(&device, &config.into(), send),
-            cpal::SampleFormat::U8 => monitor_input::<u8>(&device, &config.into(), send),
-            cpal::SampleFormat::U24 => monitor_input::<cpal::U24>(&device, &config.into(), send),
-            cpal::SampleFormat::U32 => monitor_input::<u32>(&device, &config.into(), send),
-            cpal::SampleFormat::U64 => monitor_input::<u64>(&device, &config.into(), send),
-            cpal::SampleFormat::F64 => monitor_input::<f64>(&device, &config.into(), send),
+            cpal::SampleFormat::F32 => monitor_input::<f32>(&device, &config.into(), send, fail),
+            cpal::SampleFormat::I16 => monitor_input::<i16>(&device, &config.into(), send, fail),
+            cpal::SampleFormat::I32 => monitor_input::<i32>(&device, &config.into(), send, fail),
+            cpal::SampleFormat::U16 => monitor_input::<u16>(&device, &config.into(), send, fail),
+            cpal::SampleFormat::I8 => monitor_input::<i8>(&device, &config.into(), send, fail),
+            cpal::SampleFormat::I24 => monitor_input::<cpal::I24>(&device, &config.into(), send, fail),
+            cpal::SampleFormat::I64 => monitor_input::<i64>(&device, &config.into(), send, fail),
+            cpal::SampleFormat::U8 => monitor_input::<u8>(&device, &config.into(), send, fail),
+            cpal::SampleFormat::U24 => monitor_input::<cpal::U24>(&device, &config.into(), send, fail),
+            cpal::SampleFormat::U32 => monitor_input::<u32>(&device, &config.into(), send, fail),
+            cpal::SampleFormat::U64 => monitor_input::<u64>(&device, &config.into(), send, fail),
+            cpal::SampleFormat::F64 => monitor_input::<f64>(&device, &config.into(), send, fail),
             format => {
                 return Err(error(format!(
                     "unsupported capture sample format: {format}"
@@ -155,18 +181,15 @@ impl NativeMonitorCapture {
     }
 
     pub async fn next_samples(&mut self) -> Result<Option<Vec<i16>>, DeviceError> {
-        self.receive
-            .recv()
-            .await
-            .transpose()
-            .map_err(DeviceError::Stopped)
+        self.receive.next().await
     }
 }
 
 fn monitor_input<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
-    send: mpsc::Sender<Result<Vec<i16>, String>>,
+    send: mpsc::Sender<Vec<i16>>,
+    failure: watch::Sender<Option<String>>,
 ) -> Result<cpal::Stream, DeviceError>
 where
     T: cpal::SizedSample,
@@ -174,24 +197,24 @@ where
 {
     let channels = usize::from(config.channels);
     let mut mixer = MicrophoneMixer::new(channels);
-    let failure = send.clone();
+    let stream_failure = failure.clone();
     let mut overloaded = false;
     device
         .build_input_stream(
             config,
             move |data: &[T], _| {
                 if overloaded {
-                    let _ = send.try_send(Err("microphone monitor consumer is too slow".into()));
                     return;
                 }
                 let mut samples = Vec::with_capacity(data.len() / channels);
                 mixer.mix(data, |mono| samples.push(pcm16(mono)));
-                if !samples.is_empty() && send.try_send(Ok(samples)).is_err() {
+                if !samples.is_empty() && send.try_send(samples).is_err() {
                     overloaded = true;
+                    fail_input(&failure, "microphone monitor consumer is too slow".into());
                 }
             },
             move |problem| {
-                let _ = failure.try_send(Err(problem.to_string()));
+                fail_input(&stream_failure, problem.to_string());
             },
             None,
         )
@@ -243,7 +266,8 @@ impl Converter {
 fn input<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
-    send: mpsc::Sender<Result<MonoPcm16Frame, String>>,
+    send: mpsc::Sender<MonoPcm16Frame>,
+    failure: watch::Sender<Option<String>>,
 ) -> Result<cpal::Stream, DeviceError>
 where
     T: cpal::SizedSample,
@@ -252,7 +276,7 @@ where
     let channels = usize::from(config.channels);
     let mut mixer = MicrophoneMixer::new(channels);
     let mut converter = Converter::new(config.sample_rate);
-    let failure = send.clone();
+    let stream_failure = failure.clone();
     let mut overloaded = false;
     device
         .build_input_stream(
@@ -260,18 +284,15 @@ where
             move |data: &[T], _| {
                 mixer.mix(data, |mono| {
                     converter.push(mono, |frame| {
-                        if !overloaded && send.try_send(Ok(frame)).is_err() {
+                        if !overloaded && send.try_send(frame).is_err() {
                             overloaded = true;
+                            fail_input(&failure, "microphone consumer is too slow; audio was lost".into());
                         }
                     });
                 });
-                if overloaded {
-                    let _ = send
-                        .try_send(Err("microphone consumer is too slow; audio was lost".into()));
-                }
             },
             move |problem| {
-                let _ = failure.try_send(Err(problem.to_string()));
+                fail_input(&stream_failure, problem.to_string());
             },
             None,
         )
@@ -302,5 +323,23 @@ mod tests {
     #[test]
     fn missing_backend_is_an_error() {
         assert!(NativeCapture::start("nonexistent backend", "missing").is_err());
+    }
+}
+
+#[cfg(test)]
+mod capture_failure_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn disconnect_takes_precedence_over_a_full_pcm_queue() {
+        let (send, samples) = mpsc::channel(1);
+        let (failure, receive) = watch::channel(None);
+        let mut capture = CaptureFrames { samples, failure: receive };
+        send.try_send([0; FRAME_SAMPLES]).unwrap();
+        fail_input(&failure, "device disconnected".into());
+        fail_input(&failure, "later error".into());
+
+        let result = capture.next().await;
+        assert!(matches!(result, Err(DeviceError::Stopped(error)) if error == "device disconnected"));
     }
 }

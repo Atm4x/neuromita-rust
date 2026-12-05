@@ -998,7 +998,7 @@ impl ApplicationLifecycle {
         let (server_lifecycle, server) = ServerLifecycle::bind(server).await?;
         let game_link = match game_link {
             Some(config) => Some(match profile_beat_cache {
-                Some(cache) if game_beats.is_none() => GameLinkLifecycle::bind_profile_beats(config, cache, Arc::clone(&settings_owner)).await?,
+                Some(cache) if game_beats.is_none() => GameLinkLifecycle::bind_profile_beats(config, cache, Arc::clone(&settings_owner), ai_hub_native.clone()).await?,
                 Some(_) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "conflicting Beat Sync scopes").into()),
                 None => GameLinkLifecycle::bind_with_beats(config, game_beats).await?,
             }),

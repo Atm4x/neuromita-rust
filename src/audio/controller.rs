@@ -248,6 +248,10 @@ impl SpeechSessionController {
                 .try_send(SpeechControl::PushToTalk(true))
                 .map_err(|error| SpeechCaptureError::Invalid(error.to_string()))?;
         }
+        self.sender.send_replace(SpeechSessionSnapshot {
+            phase: SpeechSessionPhase::Listening,
+            last_error: None,
+        });
         let sender = self.sender.clone();
         let run_stop = stop.child_token();
         let session_stop = run_stop.clone();
@@ -269,10 +273,6 @@ impl SpeechSessionController {
             stop: session_stop,
             control,
             task,
-        });
-        self.sender.send_replace(SpeechSessionSnapshot {
-            phase: SpeechSessionPhase::Listening,
-            last_error: None,
         });
         Ok(())
     }

@@ -158,6 +158,11 @@ impl Default for NativeDownloadStatus {
     }
 }
 
+pub(crate) struct BeatWorkerPlan {
+    request: WorkerModelRequest,
+    pub(crate) revision: String,
+}
+
 pub struct AiHubNativeService {
     root: PathBuf,
     state: Mutex<NativeState>,
@@ -259,6 +264,71 @@ impl AiHubNativeService {
         native_worker_package::installed_model(&packages, &package, request, &self.stop)
             .await
             .map_err(|error| error.to_string())
+    }
+
+    fn installed_beats(&self) -> Result<Option<InstalledWorkerResource>, String> {
+        let root = self.worker_package_root();
+        let Some(package) = worker_store::active_package(&root, "beat-this").map_err(|error| error.to_string())? else {
+            return Ok(None);
+        };
+        let mut models = InstalledWorkerResource::models_for_package(&root, &package)
+            .map_err(|error| error.to_string())?
+            .into_iter().filter(|model| model.service == Some(AiService::Beats));
+        let model = models.next();
+        if models.next().is_some() {
+            return Err("More than one Beat This model is installed".into());
+        }
+        Ok(model)
+    }
+
+    pub(crate) fn beat_worker_installed(&self) -> bool {
+        self.installed_beats().is_ok_and(|model| model.is_some())
+    }
+
+    pub(crate) async fn beat_worker_plan(&self) -> Result<BeatWorkerPlan, String> {
+        let installed = self.installed_beats()?.ok_or("Beat This worker and weights are not installed")?;
+        let model = self.indexed_model(&installed.request).await?;
+        let revision = model.content_digest().map_err(|error| error.to_string())?
+            .iter().map(|byte| format!("{byte:02x}")).collect();
+        Ok(BeatWorkerPlan { request: installed.request, revision })
+    }
+
+    pub(crate) async fn analyze_beats(
+        &self,
+        plan: BeatWorkerPlan,
+        wav: &[u8],
+        stop: &CancellationToken,
+    ) -> Result<serde_json::Value, String> {
+        let _transition = tokio::select! {
+            _ = stop.cancelled() => return Err("Beat analysis cancelled".into()),
+            gate = self.registry.transition_gate(AiService::Beats) => gate,
+        };
+        let model = self.indexed_model(&plan.request).await?;
+        let revision: String = model.content_digest().map_err(|error| error.to_string())?
+            .iter().map(|byte| format!("{byte:02x}")).collect();
+        if revision != plan.revision {
+            return Err("Beat This installation changed during analysis".into());
+        }
+        let backend = [NativeBackend::Flex, NativeBackend::Cpu].into_iter()
+            .find(|backend| model.backends.contains(backend)).ok_or("Beat This CPU backend is unavailable")?;
+        let launch = self.launch_prepared_worker(model, &plan.request, backend, None, None);
+        let (mut worker, _) = tokio::select! {
+            _ = stop.cancelled() => return Err("Beat analysis cancelled".into()),
+            worker = tokio::time::timeout(INDEXED_WORKER_START_DEADLINE, launch) =>
+                worker.map_err(|_| "Beat This worker startup timed out")??,
+        };
+        let inference = tokio::select! {
+            biased;
+            _ = stop.cancelled() => None,
+            result = worker.infer_wav(serde_json::json!({"beats_version":1,"kind":"beats"}), "input", wav) => Some(result),
+        };
+        if let Some(result) = inference {
+            worker.stop().await.map_err(|error| error.to_string())?;
+            result
+        } else {
+            worker.abort().await?;
+            Err("Beat analysis cancelled".into())
+        }
     }
 
     pub async fn worker_weights_plan(
@@ -1648,7 +1718,7 @@ impl AiHubNativeService {
                     return Err("Knowledge selection changed; review again".into());
                 }
                 let mut transitions = Vec::new();
-                for service in [AiService::Tts, AiService::Asr, AiService::VoiceConversion] {
+                for service in [AiService::Tts, AiService::Asr, AiService::VoiceConversion, AiService::Beats] {
                     if old.iter().any(|entry| entry.service == Some(service)) {
                         transitions.push(self.registry.transition_gate(service).await);
                     }
@@ -1793,7 +1863,7 @@ impl AiHubNativeService {
 
         let _knowledge_transition = self.knowledge_transition.lock().await;
         let mut transitions = Vec::new();
-        for service in [AiService::Tts, AiService::Asr, AiService::VoiceConversion] {
+        for service in [AiService::Tts, AiService::Asr, AiService::VoiceConversion, AiService::Beats] {
             if records.iter().any(|record| record.service == Some(service)) {
                 transitions.push(self.registry.transition_gate(service).await);
             }

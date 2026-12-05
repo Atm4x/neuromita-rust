@@ -122,6 +122,44 @@ impl BeatRuntime {
         Ok(outcome)
     }
 
+    pub(crate) async fn analyze_beat_this(
+        &self,
+        native: &crate::ai_runtime::native_service::AiHubNativeService,
+        media: Vec<u8>,
+        confidence: f32,
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> Result<crate::music::BeatTimeline, String> {
+        use crate::music::{BeatCacheKey, CacheLookup};
+        let plan = native.beat_worker_plan().await?;
+        let key = BeatCacheKey::for_audio_bytes(&media, BeatBackend::BeatThis, &plan.revision,
+            "publisher-wav-soxr-v1", "beat-this-default-v1");
+        if stop.is_cancelled() {
+            return Err("Beat analysis cancelled".into());
+        }
+        let cache = self.cache.clone();
+        let cache_key = key.clone();
+        let lookup = tokio::task::spawn_blocking(move || cache.lookup(&cache_key))
+            .await.map_err(|error| error.to_string())?;
+        if stop.is_cancelled() {
+            return Err("Beat analysis cancelled".into());
+        }
+        if let Ok(CacheLookup::Hit(timeline)) = lookup {
+            return timeline.with_min_confidence(confidence).map_err(|error| error.to_string());
+        }
+        let response = native.analyze_beats(plan, &media, stop).await?;
+        if stop.is_cancelled() {
+            return Err("Beat analysis cancelled".into());
+        }
+        let result = serde_json::from_value::<BeatWorkerResult>(response).map_err(|error| error.to_string())?;
+        let timeline = result.into_timeline()?;
+        let filtered = timeline.with_min_confidence(confidence).map_err(|error| error.to_string())?;
+        let cache = self.cache.clone();
+        if let Err(error) = tokio::task::spawn_blocking(move || cache.store(&key, &timeline)).await.map_err(|error| error.to_string())? {
+            tracing::warn!(%error, "could not save Beat This result");
+        }
+        Ok(filtered)
+    }
+
     /// Emits Python-compatible started/chunk/ready/error frames. Like the
     /// current Python implementation, streaming is a single *completed*
     /// chunk, not progressive inference. Caller transports these frames.
@@ -166,7 +204,13 @@ impl BeatRuntime {
                 return Err(error);
             }
         };
-        let timeline = outcome.timeline;
+        Self::emit_timeline(job, outcome.timeline, emit);
+        Ok(())
+    }
+
+    pub(crate) fn emit_timeline(job: &MusicJob<'_>, timeline: super::BeatTimeline, mut emit: impl FnMut(Value)) {
+        let identity = json!({"track_name":job.track_name,"audio_path":job.audio_path,
+            "request_id":job.request_id});
         let beats: Vec<Value> = timeline
             .beats
             .iter()
@@ -190,6 +234,54 @@ impl BeatRuntime {
             ready["beats"] = json!(beats);
         }
         emit(json!({"type":"music_beats_ready","body":ready}));
-        Ok(())
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct BeatWorkerResult {
+    beats_version: u32,
+    kind: String,
+    duration_seconds: f64,
+    sample_rate_hz: u32,
+    beats_seconds: Vec<f64>,
+}
+
+impl BeatWorkerResult {
+    fn into_timeline(self) -> Result<super::BeatTimeline, String> {
+        if self.beats_version != 1 || self.kind != "beats" {
+            return Err("Beat This returned an unsupported result".into());
+        }
+        let mut intervals: Vec<f64> = self.beats_seconds.windows(2)
+            .map(|pair| pair[1] - pair[0]).collect();
+        intervals.sort_by(f64::total_cmp);
+        let bpm = intervals.get(intervals.len() / 2)
+            .filter(|interval| **interval > 0.0).map(|interval| 60.0 / interval);
+        let timeline = super::BeatTimeline {
+            beats: self.beats_seconds.into_iter()
+                .map(|time_seconds| super::BeatPoint { time_seconds, confidence: 1.0 }).collect(),
+            duration_seconds: self.duration_seconds,
+            sample_rate_hz: self.sample_rate_hz,
+            method: "beat_this".into(),
+            bpm,
+        };
+        timeline.validate().map_err(|error| error.to_string())?;
+        Ok(timeline)
+    }
+}
+
+#[cfg(test)]
+mod beat_worker_tests {
+    use super::*;
+
+    #[test]
+    fn publisher_response_preserves_timestamps_and_rejects_out_of_range_beats() {
+        let reply = |beats: Value| serde_json::from_value::<BeatWorkerResult>(json!({
+            "kind":"beats", "beats_version":1, "duration_seconds":3.0,
+            "sample_rate_hz":44100, "beats_seconds":beats, "downbeats_seconds":[0.5]
+        })).unwrap().into_timeline();
+        let timeline = reply(json!([0.5, 1.0, 1.5])).unwrap();
+        assert_eq!(timeline.sample_rate_hz, 44_100);
+        assert_eq!(timeline.bpm, Some(120.0));
+        assert!(reply(json!([0.5, 7.0])).is_err());
     }
 }

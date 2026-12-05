@@ -381,7 +381,23 @@ fn sqlite_restore_reopen_and_reexport_match_byte_for_byte() {
     {
         let mut origin = SqliteTimelineRepository::open(temp.path().join("origin.sqlite")).unwrap();
         (session, root, branch, _, _, _) = build_session(&mut origin, &asset1);
+        use neuromita::memory::{MemoryChange, MemoryId, MemoryPriority, MemoryRecord};
+        let fact = MemoryRecord::fact(MemoryId::new(), MemoryPriority::High, "The player reads a novel");
+        let character = CharacterId::Crazy;
+        let mut memory = EventDraft::new(EventKind::CharacterMemoryChanged);
+        memory.actor = Some(character.to_string());
+        memory.observers.insert(character);
+        memory.payload.insert("change".into(), json!(MemoryChange::Upsert(fact)));
+        let mut variables = EventDraft::new(EventKind::CharacterVariablesChanged);
+        variables.actor = Some(character.to_string());
+        variables.observers.insert(character);
+        variables.payload.insert("variables".into(), json!({"page_number": 12}));
+        origin.append(branch, 4, "restore-roundtrip-state", json!({}), vec![memory, variables]).unwrap();
         archive = export_sqlite(&origin, session, &asset1).unwrap();
+        let exported = String::from_utf8_lossy(&archive);
+        for value in ["branch only", "The player reads a novel", "page_number"] {
+            assert!(exported.contains(value), "archive is missing {value}");
+        }
     }
     let asset2 = TimelineAssetStore::new(temp.path().join("assets2"), 1024).unwrap();
     {
@@ -392,10 +408,27 @@ fn sqlite_restore_reopen_and_reexport_match_byte_for_byte() {
             session
         );
         assert_eq!(restored.branch(root).unwrap().head_sequence, 2);
-        assert_eq!(restored.branch(branch).unwrap().head_sequence, 4);
+        assert_eq!(restored.branch(branch).unwrap().head_sequence, 6);
     }
     let reopened = SqliteTimelineRepository::open(temp.path().join("restored.sqlite")).unwrap();
     assert_eq!(export_sqlite(&reopened, session, &asset2).unwrap(), archive);
+
+    let input = temp.path().join("combined.json");
+    fs::write(&input, &archive).unwrap();
+    let profile = temp.path().join("profile");
+    fs::create_dir(&profile).unwrap();
+    let binary = env!("CARGO_BIN_EXE_neuromita");
+    let imported = std::process::Command::new(binary)
+        .arg("timeline-archive").arg("import").arg(&profile).arg(&input).output().unwrap();
+    assert!(imported.status.success(), "{}", String::from_utf8_lossy(&imported.stderr));
+    let output = temp.path().join("reexported.json");
+    let exported = std::process::Command::new(binary)
+        .arg("timeline-archive").arg("export").arg(&profile).arg(&output).output().unwrap();
+    assert!(exported.status.success(), "{}", String::from_utf8_lossy(&exported.stderr));
+    assert_eq!(fs::read(output).unwrap(), archive);
+    let replay = std::process::Command::new(binary)
+        .arg("timeline-archive").arg("import").arg(&profile).arg(&input).output().unwrap();
+    assert!(!replay.status.success());
 }
 
 #[cfg(feature = "sqlite-system")]

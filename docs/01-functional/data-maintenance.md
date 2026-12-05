@@ -49,3 +49,14 @@ Apply вызывает предметный MemoryManager.merge_memories для 
 Прочитаны основные action paths character_settings_logic (DB viewer/export/import/reindex/dedup), rag_memory_controller extraction/TTL/GC/delete, database_manager export/import, RAGManager index_all_missing/index_all, memory_dedup, EntityGC analyze/apply/merge/delete/rename, entity_typing reclassify, db_viewer filter/search/cell/batch/delete/images/connection lifecycle и graph_view_widget loading/interactions/manual type/backfill. Часть начальных rule tables EntityGC и canvas painter/layout, полная dialog/rendering реализация и все export schema edge cases остаются непокрытыми. Функциональные выводы не основаны на исполнении этих destructive operations.
 
 Требования для проекта с нуля: явные scopes и identities; typed import format/version и outcomes; разделение source и rebuildable derivations; source/index revision; retryable derivation failures; preview/apply policy; отмена и partial completion; portable data вместе с необходимыми referenced artifacts. Конкретный DB/UI/algorithm stack пока не выбран.
+
+## Перенос целой сессии из Rust
+
+Закройте приложение, чтобы освободить профиль, и укажите абсолютные пути. Второй профиль может быть пустой существующей папкой.
+
+```powershell
+neuromita.exe timeline-archive export "C:\NeuroMita\UserData" "D:\Backups\session.json"
+neuromita.exe timeline-archive import "D:\Restore\UserData" "D:\Backups\session.json"
+```
+
+Команда сохраняет всю выбранную сессию одним файлом. В архив входят сообщения, ветки, память персонажей, пользовательские переменные, канонические события графа и связанные файлы. Чтобы экспортировать другую сессию, передайте её UUID последним аргументом. В пустом профиле корневая ветка импортированной сессии становится активной. В существующем профиле сохраняется текущий выбор ветки. Совпадающий ID сессии отклоняется. Для переноса настроек и API-пресетов используются отдельные команды.

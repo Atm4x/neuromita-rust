@@ -507,3 +507,15 @@ Linux x86_64, Rust `1.100.0 (0ef1bc386 2026-11-09)`. Offline vendored build. Cor
 - Reproduce TTS on-demand activation with autoload off and explicit lazy initialization on. Keep startup and retirement owned by the runtime. Re-run the same Unity scenario with a cold worker and later from a Windows Player build for #442.
 - GameLink music analysis still routes to DSP. Bridge the published Beat This worker into the actual music-analysis route and validate its cache identity and real Unity consumer before closing #29.
 - #25 still needs live GigaAM push-to-talk and active input hotplug. #50 needs a unified restore decision for history, memory and variables, plus Data editor acceptance.
+
+## Latest checkpoint — combined Timeline transfer, microphone loss and Beat This
+
+- The offline `timeline-archive export/import` commands transfer one canonical session with history, memory, variables, branches and linked assets. A fresh profile selects the imported root in the same SQLite transaction. Existing selections are preserved and duplicate session IDs are rejected. The Windows process test creates a combined archive, restores it into a fresh profile and confirms a byte-for-byte re-export.
+- Native microphone capture and loopback publish terminal errors separately from PCM. The controller publishes Listening before starting its task, so an immediate capture failure stays visible. Desktop refreshes the device inventory every five seconds off the command loop, publishing only changes. The regression test delivers a disconnect despite a full PCM queue. The earlier GigaAM v4 live PTT over VB-CABLE still supplies the inference acceptance.
+- Rust GameLink can start the official Beat This worker and send a bounded WAV snapshot. The publisher worker owns decoding and resampling. Cache identity covers the archive, weights, audio bytes and decoder contract. A Windows scratch profile installed Beat This 1.0.1 and its verified weights. Explicit `beat_this` and `auto` each delivered 14 beats near 120 BPM through real GameLink for a seven-second input and shared one cache entry. Explicit DSP and the fixed-scope profile tests passed.
+- Validation: 17 Timeline archive tests including the CLI round-trip, 11 Beat Runtime/GameLink tests, and both focused library regressions passed on Windows. The Unity branch still has the old inbound beat message handler and no normal Rust GameLink beat request call site. Live animation acceptance of #29 remains open.
+
+## NEXT_AGENT — follow-ups from acceptance
+
+- Connect the existing Unity music consumer to the Rust beat request lifecycle and verify a track in Play Mode. Librosa remains unavailable in the native GameLink catalog.
+- Continue the existing TTS on-demand startup follow-up under #442. Keep it separate from the verified warm Silero playback.

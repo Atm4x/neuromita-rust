@@ -807,6 +807,16 @@ pub fn import_sqlite(
     bytes: &[u8],
     assets: &TimelineAssetStore,
 ) -> Result<SessionId, SessionArchiveError> {
+    import_sqlite_with_selection(store, bytes, assets, false)
+}
+
+#[cfg(feature = "sqlite-system")]
+fn import_sqlite_with_selection(
+    store: &mut SqliteTimelineRepository,
+    bytes: &[u8],
+    assets: &TimelineAssetStore,
+    select_if_empty: bool,
+) -> Result<SessionId, SessionArchiveError> {
     let (session, branches, binaries, provenance) = prepare_import(bytes)?;
     if store
         .archive_snapshot()?
@@ -817,6 +827,66 @@ pub fn import_sqlite(
         return Err(SessionArchiveError::Conflict);
     }
     import_assets(binaries, assets)?;
-    store.archive_install_with_provenance(branches, provenance)?;
+    store.archive_install(branches, provenance, select_if_empty)?;
     Ok(session)
+}
+
+#[cfg(feature = "sqlite-system")]
+fn offline_profile(
+    profile: &Path,
+) -> Result<(crate::settings::SettingsInstanceLease, PathBuf, TimelineAssetStore), SessionArchiveError> {
+    if !profile.is_absolute() || !profile.is_dir() {
+        return Err(SessionArchiveError::Invalid("expected an existing absolute profile directory"));
+    }
+    let profile = profile.canonicalize()?;
+    let lease = crate::settings::SettingsInstanceLease::acquire(&profile)?;
+    let database = profile.join("timeline.sqlite3");
+    match fs::symlink_metadata(&database) {
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(SessionArchiveError::Invalid("unsafe Timeline database path"));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let assets = TimelineAssetStore::new(profile.join("TimelineAssets"), 8 * 1024 * 1024)?;
+    Ok((lease, database, assets))
+}
+
+/// Export one session, including history, retained memory, variables and assets.
+#[cfg(feature = "sqlite-system")]
+pub fn export_profile_session(
+    profile: &Path,
+    session: Option<SessionId>,
+) -> Result<Vec<u8>, SessionArchiveError> {
+    use crate::timeline::{domain::TimelineRepository, selection::TimelineSelectionRepository};
+    let (_lease, database, assets) = offline_profile(profile)?;
+    if !database.is_file() {
+        return Err(SessionArchiveError::Invalid("Timeline database is missing"));
+    }
+    let store = SqliteTimelineRepository::open(database)?;
+    let session = match session {
+        Some(id) => id,
+        None => store.branch(store.selection()?.ok_or(SessionArchiveError::Invalid("no selected Timeline session"))?.branch_id)?.session_id,
+    };
+    export_sqlite(&store, session, &assets)
+}
+
+/// Add a session without replacing existing history. On a new profile, select
+/// its root in the transaction that installs the session.
+#[cfg(feature = "sqlite-system")]
+pub fn import_profile_session(
+    profile: &Path,
+    archive: &Path,
+) -> Result<SessionId, SessionArchiveError> {
+    if !archive.is_absolute() || !fs::symlink_metadata(archive)?.file_type().is_file() {
+        return Err(SessionArchiveError::Invalid("expected a regular absolute archive file"));
+    }
+    let mut bytes = Vec::new();
+    File::open(archive)?.take(MAX_ARCHIVE_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_ARCHIVE_BYTES {
+        return Err(SessionArchiveError::Invalid("archive too large"));
+    }
+    let (_lease, database, assets) = offline_profile(profile)?;
+    import_sqlite_with_selection(&mut SqliteTimelineRepository::open(database)?, &bytes, &assets, true)
 }

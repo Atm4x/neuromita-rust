@@ -223,6 +223,15 @@ async fn run_main() -> ExitCode {
         #[cfg(not(feature = "sqlite-system"))]
         return fail("timeline-assets requires the sqlite-system feature");
     }
+    if command.as_deref() == Some(std::ffi::OsStr::new("timeline-archive")) {
+        #[cfg(feature = "sqlite-system")]
+        return match timeline_archive_command(arguments.collect()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => fail(error),
+        };
+        #[cfg(not(feature = "sqlite-system"))]
+        return fail("timeline-archive requires the sqlite-system feature");
+    }
     if command.as_deref() == Some(std::ffi::OsStr::new("timeline-backup")) {
         #[cfg(feature = "sqlite-system")]
         return match timeline_backup_cli::run(arguments.collect()) {
@@ -414,5 +423,34 @@ async fn run(logging: &neuromita::diagnostics::DiagnosticBootstrap) -> Result<()
     result?;
     stopped?;
     tracing::info!("application stopped");
+    Ok(())
+}
+
+#[cfg(feature = "sqlite-system")]
+fn timeline_archive_command(arguments: Vec<std::ffi::OsString>) -> Result<(), Box<dyn Error>> {
+    use neuromita::timeline::{domain::SessionId, storage::archive};
+    use std::path::Path;
+    let [action, root, path, rest @ ..] = arguments.as_slice() else {
+        return Err("Usage: neuromita timeline-archive export PROFILE ARCHIVE [SESSION_UUID] | import PROFILE ARCHIVE".into());
+    };
+    let root = Path::new(root);
+    let path = Path::new(path);
+    if action == "export" && rest.len() <= 1 {
+        let session = rest.first().map(|id| {
+            uuid::Uuid::parse_str(id.to_str().unwrap_or_default()).map(SessionId)
+        }).transpose()?;
+        let bytes = archive::export_profile_session(root, session)?;
+        if let neuromita::export_publication::ExportPublication::PublishedDurabilityUnconfirmed(warning) =
+            neuromita::export_publication::publish(path, &bytes, 96 * 1024 * 1024)?
+        {
+            eprintln!("{warning}");
+        }
+        println!("Timeline archive exported to {}", path.display());
+    } else if action == "import" && rest.is_empty() {
+        let session = archive::import_profile_session(root, path)?;
+        println!("Timeline session imported: {}", session.0);
+    } else {
+        return Err("Invalid timeline-archive arguments".into());
+    }
     Ok(())
 }

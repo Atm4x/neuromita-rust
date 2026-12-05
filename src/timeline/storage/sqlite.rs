@@ -299,7 +299,17 @@ impl SqliteTimelineRepository {
         branches: Vec<Branch>,
         provenance: Option<SessionProvenance>,
     ) -> Result<(), TimelineError> {
+        self.archive_install(branches, provenance, false)
+    }
+
+    pub(crate) fn archive_install(
+        &mut self,
+        branches: Vec<Branch>,
+        provenance: Option<SessionProvenance>,
+        select_if_empty: bool,
+    ) -> Result<(), TimelineError> {
         let session = branches.first().map(|branch| branch.info.session_id);
+        let root = branches.iter().find(|branch| branch.info.parent.is_none()).map(|branch| branch.info.id);
         let ids = branches
             .iter()
             .map(|branch| branch.info.id)
@@ -316,6 +326,10 @@ impl SqliteTimelineRepository {
                     "INSERT INTO timeline_session_provenance(session_id,metadata_json) VALUES(?,?)",
                     &[&session.0.to_string(), &encode(provenance)?],
                 )?;
+            }
+            if select_if_empty && read_selection(connection)?.is_none() {
+                let root = root.ok_or(TimelineError::Invalid("archive has no root branch"))?;
+                select_branch_in_transaction(connection, root, None)?;
             }
             Ok(())
         })

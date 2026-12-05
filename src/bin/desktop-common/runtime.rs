@@ -1072,6 +1072,8 @@ async fn observe(
         draft_updates.borrow_and_update().clone(),
     ));
     let mut liveness = tokio::time::interval(Duration::from_secs(5));
+    let mut device_scan = tokio::task::JoinSet::new();
+    let mut last_devices = None::<Vec<AudioInputDevice>>;
     let mut mcp_status = app.mcp_status();
     publish(Update::Mcp(mcp_status.borrow_and_update().clone()));
     liveness.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1776,6 +1778,7 @@ async fn observe(
                             Vec::new()
                         }
                     };
+                    last_devices = Some(devices.clone());
                     publish(Update::SpeechDevices(devices));
                     publish_indexed_catalog(native_owner, publish).await;
                 },
@@ -2251,7 +2254,18 @@ async fn observe(
                 publish_indexed_catalog(native_owner, publish).await;
                 refresh_views = false;
             },
+            Some(result) = device_scan.join_next(), if !device_scan.is_empty() => {
+                if let Ok(Ok(devices)) = result && last_devices.as_ref() != Some(&devices) {
+                    last_devices = Some(devices.clone());
+                    publish(Update::SpeechDevices(devices));
+                }
+                refresh_views = false;
+            },
             _ = liveness.tick() => {
+                if device_scan.is_empty() {
+                    let audio_input = administration.audio_input.clone();
+                    device_scan.spawn(async move { audio_input.devices().await });
+                }
                 let status = administration.ai_runtime.refresh_status().await;
                 publish(Update::RuntimeStatus(status));
                 let lost = native_owner.refresh_worker().await.is_err();
