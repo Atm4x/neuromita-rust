@@ -275,6 +275,10 @@ impl NativeHubApi {
         self.owner.worker_update_models(selection).await
     }
 
+    pub async fn remove_worker(&self, id: &str, digest: &str, model: Option<&str>) -> Result<Option<String>, String> {
+        self.owner.remove_worker(id, digest, model).await
+    }
+
     pub async fn stop_service_worker(&self, service: crate::ai_runtime::AiService, model: &crate::settings::InstalledWorkerReference) -> Result<(), String> {
         self.owner.stop_service_worker(service, model).await
     }

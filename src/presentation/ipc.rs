@@ -252,6 +252,11 @@ pub(crate) enum PresenterAction {
         revision: String,
         license_accepted: bool,
     },
+    NativeWorkerRemove {
+        package_id: String,
+        archive_sha256: String,
+        model_id: Option<String>,
+    },
     NativeWorkerPackageInstall {
         package_id: String,
         archive_sha256: String,
@@ -1215,6 +1220,12 @@ impl PresenterProbe {
                     .start_tensorrt_runtime_install(&revision, license_accepted)
                     .await?;
                 json!({"action":"native_tensor_rt_runtime_install","revision":revision,"operation_id":operation_id})
+            }
+            NativeWorkerRemove { package_id, archive_sha256, model_id } => {
+                let native = self.native.as_ref().ok_or("native AI Hub is not configured")?;
+                let warning = native.remove_worker(&package_id, &archive_sha256, model_id.as_deref()).await?;
+                json!({"action":"native_worker_remove","package_id":package_id,
+                    "model_id":model_id,"warning":warning})
             }
             NativeWorkerPackageInstall {
                 package_id,

@@ -338,6 +338,7 @@ pub enum WorkerBrowserCommand {
     },
     Stop(uuid::Uuid),
     StopService(neuromita::ai_runtime::AiService, neuromita::settings::InstalledWorkerReference),
+    RemoveWorker { id: String, digest: String, model: Option<String> },
 }
 
 pub enum WorkerBrowserUpdate {
@@ -364,6 +365,7 @@ pub enum WorkerBrowserUpdate {
     VoiceConversionSaved,
     Started(NativeModelSnapshot),
     Stopped,
+    Removed(Option<String>),
 }
 
 #[derive(Clone, Default)]
@@ -567,6 +569,10 @@ impl WorkerBrowserSelection {
                 .await
                 .map(|()| WorkerBrowserUpdate::Stopped),
             WorkerBrowserCommand::StopService(service, model) => owner.stop_service_worker(service, &model).await.map(|()| WorkerBrowserUpdate::Stopped),
+            WorkerBrowserCommand::RemoveWorker { id, digest, model } => owner
+                .remove_worker(&id, &digest, model.as_deref())
+                .await
+                .map(WorkerBrowserUpdate::Removed),
         }
     }
 }

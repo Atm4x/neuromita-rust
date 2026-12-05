@@ -1772,6 +1772,65 @@ impl AiHubNativeService {
         self.stop_matching_worker(service, model).await
     }
 
+    pub async fn remove_worker(
+        &self,
+        id: &str,
+        archive_sha256: &str,
+        model_id: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        let _transaction = self.worker_transaction.try_lock().map_err(|_| "Worker installation is busy")?;
+        let root = self.worker_package_root();
+        let package = worker_store::active_package(&root, id).map_err(|error| error.to_string())?
+            .filter(|package| package.archive.sha256 == archive_sha256)
+            .ok_or("Installed worker revision changed. Refresh AI Hub and try again.")?;
+        let records = InstalledWorkerResource::models_for_package(&root, &package)
+            .map_err(|error| error.to_string())?
+            .into_iter().filter(|record| model_id.is_none_or(|model| record.request.model_id == model))
+            .collect::<Vec<_>>();
+        if model_id.is_some() && records.is_empty() {
+            return Err("Model resources are not installed".into());
+        }
+
+        let _knowledge_transition = self.knowledge_transition.lock().await;
+        let mut transitions = Vec::new();
+        for service in [AiService::Tts, AiService::Asr, AiService::VoiceConversion] {
+            if records.iter().any(|record| record.service == Some(service)) {
+                transitions.push(self.registry.transition_gate(service).await);
+            }
+        }
+        let mut indexed = self.indexed_worker.lock().await;
+        if let Some(settings) = &self.settings {
+            let settings = settings.snapshot_all().map_err(|error| error.to_string())?;
+            if records.iter().any(|record| matches!(record.service, Some(AiService::Embedding | AiService::Reranker))
+                && settings.values.native_knowledge.0.as_ref().is_some_and(|selection| {
+                    let is_target = |model: &InstalledWorkerReference| {
+                        model.package_id == id && model.model_id == record.request.model_id
+                    };
+                    is_target(&selection.embedding)
+                        || selection.reranker.as_ref().is_some_and(|reranker| is_target(&reranker.model))
+                }))
+            {
+                return Err("Select another knowledge model before removing this installation.".into());
+            }
+        }
+        if indexed.as_ref().is_some_and(|session| session.belongs_to(id))
+            && let Some(session) = indexed.take()
+        {
+            session.stop().await.map_err(|error| error.to_string())?;
+        }
+        for record in records {
+            if let Some(service) = record.service {
+                self.stop_matching_worker(service, &InstalledWorkerReference {
+                    package_id: id.to_owned(),
+                    model_id: record.request.model_id,
+                }).await?;
+            }
+        }
+        let warning = worker_store::remove(&root, &package, model_id).map_err(|error| error.to_string())?;
+        self.installation.inventory_changed();
+        Ok(warning)
+    }
+
     fn check_recipe_cancel(cancel: &CancellationToken) -> Result<(), String> {
         if cancel.is_cancelled() { Err("Installation cancelled".into()) } else { Ok(()) }
     }

@@ -753,6 +753,21 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>) -> El {
                         .on_press(move |s: &mut State| s.hub_update_worker(key.clone(), model.clone())));
                 }
             }
+            if s.hub.package().is_some_and(|package| package.verified) {
+                let key = key.clone();
+                if let Some(model) = s.hub.model().filter(|model| !model.receipts.is_empty()) {
+                    let model = model.id.clone();
+                    let key = key.clone();
+                    actions = actions.child(button("hub-remove-resources", s.t(tr::hub_remove_resources()))
+                        .disabled(s.hub.locked()).on_press(move |s: &mut State| {
+                            s.hub.confirmation = Some(super::Confirm::Remove { key: key.clone(), model: Some(model.clone()) });
+                        }));
+                }
+                actions = actions.child(button("hub-remove-worker", s.t(tr::hub_remove_worker()))
+                    .disabled(s.hub.locked()).on_press(move |s: &mut State| {
+                        s.hub.confirmation = Some(super::Confirm::Remove { key: key.clone(), model: None });
+                    }));
+            }
             let active = s.hub.package().into_iter().flat_map(|package| &package.models)
                 .flat_map(|model| &model.receipts).filter(|receipt| {
                     matches!(receipt.service, AiService::Tts | AiService::Asr | AiService::VoiceConversion)

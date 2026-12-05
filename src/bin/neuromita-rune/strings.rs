@@ -2678,6 +2678,21 @@ pub fn hub_recipe_new_release() -> LocalizedText { i18n("rune.hub.recipe-new-rel
 pub fn hub_recipe_update() -> LocalizedText { i18n("rune.hub.recipe-update", "Обновить") }
 pub fn hub_check_updates() -> LocalizedText { i18n("rune.hub.check-updates", "Проверить обновления") }
 pub fn hub_updates_checked() -> LocalizedText { i18n("rune.hub.updates-checked", "Проверка обновлений завершена") }
+pub fn hub_remove_worker() -> LocalizedText {
+    i18n("rune.hub.remove-worker", "Удалить воркер")
+}
+pub fn hub_remove_resources() -> LocalizedText {
+    i18n("rune.hub.remove-resources", "Удалить ресурсы модели")
+}
+pub fn hub_remove_worker_warning() -> LocalizedText {
+    i18n("rune.hub.remove-worker-warning", "Воркер будет остановлен. Его файлы и ресурсы всех его моделей будут удалены. Общие библиотеки и наборы голосов сохранятся.")
+}
+pub fn hub_remove_resources_warning() -> LocalizedText {
+    i18n("rune.hub.remove-resources-warning", "Ресурсы выбранной модели будут удалены. Файлы воркера и ресурсы других моделей сохранятся.")
+}
+pub fn hub_removed() -> LocalizedText {
+    i18n("rune.hub.removed", "Удалено.")
+}
 pub fn hub_stop_worker() -> LocalizedText { i18n("rune.hub.stop-worker", "Остановить воркер") }
 pub fn hub_update_stops_worker() -> LocalizedText { i18n("rune.hub.update-stops-worker", "После проверки обновления работающий воркер будет остановлен перед переключением версии.") }
 

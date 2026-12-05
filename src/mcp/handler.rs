@@ -443,6 +443,14 @@ impl ServerHandler for NeuroMita {
                     "package_id":{"type":"string","maxLength":128},
                     "archive_sha256":{"type":"string","minLength":64,"maxLength":64}
                 })),
+            admin_write_tool("presenter_worker_remove",
+                "Remove the exact installed worker and all of its resources, or only the model resources when model_id is supplied. Stops affected processes and keeps shared runtime libraries. Requires --allow-write and confirmed=true.",
+                &["package_id", "archive_sha256", "confirmed"], json!({
+                    "package_id":{"type":"string","maxLength":128},
+                    "archive_sha256":{"type":"string","minLength":64,"maxLength":64},
+                    "model_id":{"type":"string","maxLength":192},
+                    "confirmed":{"const":true}
+                })),
             admin_write_tool("presenter_worker_package_install",
                 "Install an exact shared worker ZIP and bundled runtime; backend is an optional validation constraint. Model weights and external GPU libraries are separate.",
                 &["package_id", "archive_sha256"], json!({
@@ -720,6 +728,7 @@ impl ServerHandler for NeuroMita {
                 | "presenter_retry_failed"
                 | "presenter_native"
                 | "presenter_worker_package_install"
+                | "presenter_worker_remove"
                 | "presenter_worker_cuda_runtime_install"
                 | "presenter_worker_tensorrt_runtime_install"
                 | "presenter_worker_model_install"
@@ -1972,6 +1981,20 @@ fn command_for_tool(name: &str, mut args: Map<String, Value>) -> Result<Value, E
                 ));
             }
             json!({"command":"presenter_action","action":{"action":"native_tensor_rt_runtime_install","revision":revision,"license_accepted":license_accepted}})
+        }
+        "presenter_worker_remove" => {
+            let package_id = string(&mut args, "package_id")?;
+            let archive_sha256 = string(&mut args, "archive_sha256")?;
+            let model_id = if args.contains_key("model_id") {
+                Some(string(&mut args, "model_id")?)
+            } else {
+                None
+            };
+            if args.remove("confirmed") != Some(json!(true)) {
+                return Err(ErrorData::invalid_params("worker removal requires explicit confirmation", None));
+            }
+            json!({"command":"presenter_action","action":{"action":"native_worker_remove",
+                "package_id":package_id,"archive_sha256":archive_sha256,"model_id":model_id}})
         }
         "presenter_worker_package_plan" | "presenter_worker_package_install" => {
             let package_id = string(&mut args, "package_id")?;

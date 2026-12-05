@@ -569,6 +569,20 @@ fn recipe_dialog(s: &State, key: &Key, layer: &mut Vec<El>) -> El {
 fn confirm(s: &State, confirm: &Confirm, layer: &mut Vec<El>) -> El {
     let (title, details) = match confirm {
         Confirm::Package(key) => return recipe_dialog(s, key, layer),
+        Confirm::Remove { model, .. } => {
+            let (title, warning) = if model.is_some() {
+                (tr::hub_remove_resources(), tr::hub_remove_resources_warning())
+            } else {
+                (tr::hub_remove_worker(), tr::hub_remove_worker_warning())
+            };
+            let title = s.t(title);
+            return panel().key("hub-confirmation").w_full().padding(20.0).gap(12.0)
+                .child(label(title.clone(), 19.0, 650.0, TEXT))
+                .child(body(s.t(warning)).wrap())
+                .child(row().justify_end().gap(8.0)
+                    .child(button("hub-remove-cancel", s.t(tr::hub_cancel())).on_press(State::hub_cancel_confirmation))
+                    .child(danger_button("hub-remove-confirm", title, true).on_press(State::hub_confirm)));
+        }
         Confirm::CancelRecipe { key, .. } => {
             let active = s.hub.recipe_for(key).is_some_and(|r| r.stage.transferring() && r.stage != RecipeStage::Cancelling);
             return panel().key("hub-confirmation").w_full().padding(20.0).gap(12.0)

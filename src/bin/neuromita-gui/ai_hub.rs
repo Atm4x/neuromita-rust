@@ -950,6 +950,7 @@ pub fn worker_browser(window: &AppWindow, result: Result<WorkerBrowserUpdate, St
             );
             return;
         }
+        WorkerBrowserUpdate::Removed(_) => "Удалено",
         WorkerBrowserUpdate::Stopped => {
             window.set_worker_session("".into());
             "Воркер остановлен"

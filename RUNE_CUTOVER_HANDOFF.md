@@ -494,3 +494,16 @@ Linux x86_64, Rust `1.100.0 (0ef1bc386 2026-11-09)`. Offline vendored build. Cor
 
 - Fast-forwarded to the remote base `2581d894` and applied the supplied patch. The Windows offline build passed, and the executable returned `NeuroMita 1.0.0`. All 904 library tests passed with 18 ignored. GameLink and file-attachment integration tests passed (6 total). The Rune suite passed 118 of 121 tests. The three failures are the existing Windows export directory-sync failures. Strict Clippy and workspace fmt reproduce the known localization and formatting blockers.
 - **NEXT_AGENT:** Verify the four visual sources on their physical Windows/Unity paths and check old GameLink receipt replay before changing compatibility behavior. Keep the existing shared preparation boundary and the two event effects.
+
+## Latest checkpoint — installed worker removal and December acceptance
+
+- Rune AI Hub worker details offer confirmed removal of the worker and all its models, or removal of the selected model resources only. GUI and MCP use the same NativeHubApi. The owner fences the installed archive digest, serializes with installation, waits for service transitions and stops affected processes before publishing a directory rename. Shared runtimes and VoiceSets stay installed. Selected knowledge models require changing the selection before removal. A cleanup warning means removal is already published and file reclamation will retry at startup.
+- Windows offline binary build passed. Two worker store tests passed. Through MCP on an isolated profile, rejected an unconfirmed and a stale-digest removal, removed GigaAM v3 E2E RNNT while retaining v4 RNNT, and removed a running Silero worker, including its resources. Verified that the actual debug profile, shared runtime files and VoiceSets were preserved.
+- Unity 6000.3.12f1 Play Mode in MilaHouse with Unity 6478724da and Rust e13de8a7: native Silero v5 Russian produced 3.125 s of speech for a deterministic local Gemini response. Unity played the clip on Mila's Head AudioSource, and GameLink recorded completed playback. The same game path returned text-only with TTS autoload off and lazy initialization on. Issue #442 records the exact request and Timeline IDs.
+- The 93 Windows settings, archive, graph and knowledge transfer tests passed. #50 still tracks a unified World DB data workflow above the separate verified import/export paths. #60 is closed after the user's VAD/Silero comparison and Core segmentation tests.
+
+## NEXT_AGENT — follow-ups from acceptance
+
+- Reproduce TTS on-demand activation with autoload off and explicit lazy initialization on. Keep startup and retirement owned by the runtime. Re-run the same Unity scenario with a cold worker and later from a Windows Player build for #442.
+- GameLink music analysis still routes to DSP. Bridge the published Beat This worker into the actual music-analysis route and validate its cache identity and real Unity consumer before closing #29.
+- #25 still needs live GigaAM push-to-talk and active input hotplug. #50 needs a unified restore decision for history, memory and variables, plus Data editor acceptance.

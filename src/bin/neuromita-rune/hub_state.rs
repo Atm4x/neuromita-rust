@@ -250,6 +250,7 @@ impl Package {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Pending {
     Stop,
+    Remove,
     RecipePrepare,
     RecipeReview,
     RecipeDiscover,
@@ -268,6 +269,7 @@ pub enum Pending {
 #[derive(Clone)]
 pub enum Confirm {
     Package(Key),
+    Remove { key: Key, model: Option<String> },
     CancelRecipe { key: Key, return_to_recipe: bool },
     VoiceSet(neuromita::ai_runtime::voice_set_distribution::VoiceSetInstallPlan),
     Runtime(WorkerBackendDependency),
@@ -866,6 +868,12 @@ impl Hub {
                         self.session = Some(s);
                         Some(strings::hub_ready())
                     }
+                    WorkerBrowserUpdate::Removed(warning) => {
+                        self.session = None;
+                        self.clear_selection();
+                        self.error = warning;
+                        Some(strings::hub_removed())
+                    }
                     WorkerBrowserUpdate::Stopped => {
                         self.session = None;
                         Some(strings::hub_stopped())
@@ -1180,6 +1188,10 @@ impl State {
             Confirm::Runtime(dep) => {
                 self.hub_browse(Pending::Runtime, WorkerBrowserCommand::InstallRuntime(dep))
             }
+            Confirm::Remove { key, model } => self.hub_browse(
+                Pending::Remove,
+                WorkerBrowserCommand::RemoveWorker { id: key.package_id, digest: key.archive_sha256, model },
+            ),
             Confirm::Execution => self.hub_save_execution(),
             Confirm::Discard => self.hub.clear_selection(),
             Confirm::Model(id) => self.hub.reset_draft(Some(id)),

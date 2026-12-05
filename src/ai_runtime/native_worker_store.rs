@@ -126,6 +126,36 @@ pub(super) fn replace(root: &Path, expected: &WorkerPackage, next: &WorkerPackag
     Ok(())
 }
 
+pub(super) fn remove(
+    root: &Path,
+    expected: &WorkerPackage,
+    model_id: Option<&str>,
+) -> Result<Option<String>, NativeHttpsError> {
+    if !is_active(root, expected)? {
+        return Err(NativeHttpsError::Invalid("installed worker revision changed"));
+    }
+    let worker = family(root, &expected.package_id)?;
+    let source = if let Some(model_id) = model_id {
+        let path = model_directory(&worker, model_id)?;
+        check_path(path.parent().expect("resources parent"), true)?;
+        check_path(&path, true)?;
+        path
+    } else {
+        worker
+    };
+    let stage = transfer_root(root, &expected.package_id)?;
+    if stage.join("previous").try_exists()? || stage.join("candidate").try_exists()? {
+        return Err(NativeHttpsError::Invalid("worker update must finish before removal"));
+    }
+    let removed = stage.join(format!("removed-{}", uuid::Uuid::new_v4()));
+    fs::rename(&source, &removed)?;
+    let warning = fs::remove_dir_all(removed).err().map(|error| {
+        format!("Removal published, but reclaiming files failed. Cleanup will retry on startup: {error}")
+    });
+    prune_empty_stage(root, &expected.package_id);
+    Ok(warning)
+}
+
 pub(super) fn finish(root: &Path, id: &str) -> Result<(), NativeHttpsError> {
     let stage = staging(root, id)?;
     if stage.try_exists()? {
@@ -171,6 +201,34 @@ pub(super) fn recover(root: &Path) -> Result<(), NativeHttpsError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removal_fences_revision_and_keeps_unrelated_resources() {
+        let temp = super::super::native_https::DownloadStage::new(&std::env::temp_dir(), "worker-removal").unwrap();
+        let root = temp.package.join("WorkerPackages");
+        let shared = temp.package.join("WorkerRuntimes");
+        fs::create_dir_all(&shared).unwrap();
+        fs::write(shared.join("cuda.dll"), b"shared runtime").unwrap();
+        let package = super::super::native_worker_package::bundled_index().unwrap().remove(0);
+        let active = family(&root, &package.package_id).unwrap();
+        let model_a = model_directory(&active, "first").unwrap();
+        let model_b = model_directory(&active, "second").unwrap();
+        fs::create_dir_all(&model_a).unwrap();
+        fs::create_dir_all(&model_b).unwrap();
+        write_descriptor(&active, &package).unwrap();
+        let mut stale = package.clone();
+        stale.archive.sha256 = "b".repeat(64);
+        assert!(remove(&root, &stale, None).is_err());
+        assert!(model_a.exists());
+        assert_eq!(remove(&root, &package, Some("first")).unwrap(), None);
+        assert!(!model_a.exists());
+        assert!(model_b.exists());
+        assert_eq!(active_package(&root, &package.package_id).unwrap(), Some(package.clone()));
+        assert_eq!(remove(&root, &package, None).unwrap(), None);
+        recover(&root).unwrap();
+        assert!(!active.exists());
+        assert_eq!(fs::read(shared.join("cuda.dll")).unwrap(), b"shared runtime");
+    }
 
     #[test]
     fn replacement_keeps_one_current_worker_and_recovers_interrupted_rename() {
