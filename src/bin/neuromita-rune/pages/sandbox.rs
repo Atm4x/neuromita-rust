@@ -4,7 +4,7 @@ use super::super::{
     state::{Page, State},
     theme::*,
 };
-use crate::desktop_common::{capture::Action, runtime::{ChatOrigin, Command}};
+use crate::desktop_common::{capture::Action, runtime::Command};
 use neuromita::character::{CharacterId, character_definition};
 use rune::{El, FileDialogOptions, ScrollFade, ScrollSpec, SurfaceFit, TextStyle, col, el, row, text_input};
 mod inspector;
@@ -102,7 +102,7 @@ fn attachments(s: &State, layer: &mut Vec<El>) {
         .anchored_fit(ATTACH_TRIGGER,rune::Side::Top,rune::Align::Start,6.0));
 }
 
-fn speech_strip(s: &State, listening: bool, border: &str) -> Option<El> {
+fn speech_strip(s: &State, border: &str) -> Option<El> {
     let frame = col().key("sandbox-asr-strip").w_full().gap(2.0).px(10.0).py(7.0)
         .radius(11.0).fill(c(PANEL)).border(1.0, c(border));
     if let Some(review) = &s.asr_ui.review {
@@ -124,15 +124,15 @@ fn speech_strip(s: &State, listening: bool, border: &str) -> Option<El> {
             .child(col().grow(1.0).min_w(0.0).gap(1.0)
                 .child(label(local(s,"Распознанный текст","Recognized text"),10.0,600.0,MUTED))
                 .child(rune::auto_grow(input,1,3).max_h(64.0).min_h(27.0)))
-            .child(icon_button("sandbox-asr-confirm",local(s,"Подтвердить и отправить","Confirm and send"),'\u{f00c}',32.0,confirm,confirm)
+            .child(icon_button("sandbox-asr-confirm",local(s,"Добавить в поле ввода","Add to message input"),'\u{f00c}',32.0,confirm,confirm)
                 .on_press(|s: &mut State| s.resolve_speech_review(true)))));
     }
-    let partial = s.asr_ui.partial.as_ref().filter(|p| listening && !p.text.is_empty()
-        && s.origin() == Some(ChatOrigin { character: p.character, selection_revision: p.selection_revision }))?;
+    if !s.settings.as_ref()?.values.speech.asr.confirm_streamed_text { return None; }
+    let partial = s.live_speech_partial()?;
     Some(frame.key("sandbox-asr-partial")
         .child(row().gap(6.0).items_center().child(sk::glyph('\u{f130}',11.0,ACCENT))
             .child(label(local(s,"Распознавание · предварительный текст","Recognizing · partial transcript"),10.0,600.0,ACCENT)))
-        .child(label(&partial.text,13.0,450.0,MUTED).wrap().max_h(64.0).clip_rounded(0.0)))
+        .child(label(partial,13.0,450.0,MUTED).wrap().max_h(64.0).clip_rounded(0.0)))
 }
 
 fn composer(s: &State) -> El {
@@ -141,18 +141,32 @@ fn composer(s: &State) -> El {
     let mic_active=*mic==SpeechSessionPhase::Listening;
     let mic_enabled=live && !matches!(mic,SpeechSessionPhase::Starting|SpeechSessionPhase::Stopping)
         && (mic_active || s.settings.as_ref().is_some_and(|v|v.values.speech.asr.enabled));
-    let input=text_input(&s.draft,TextStyle::new(14.0,450.0))
+    let preview = s.inline_speech_partial().zip(s.settings.as_ref()).map(|(partial, settings)| {
+        rune::TextEdit::new(neuromita::presentation::SpeechChatPresenter::compose_transcript(
+            &s.draft.text, partial, settings.values.speech.asr.merge_chat,
+        ))
+    });
+    let input=text_input(preview.as_ref().unwrap_or(&s.draft),TextStyle::new(14.0,450.0))
         .key("chat-input").label(local(s,"Сообщение","Message")).w_full().min_w(0.0).min_h(36.0).padding(5.0).color(c(TEXT))
         .placeholder(local(s,"Напиши что-нибудь Мите…","Write something to Mita…"),c(MUTED))
-        .disabled(!live || s.sandbox_ui.message_pending()).on_edit(|s: &mut State|&mut s.draft).on_input_change(|s: &mut State,_|s.draft_changed())
-        .on_input_key(|s: &mut State, ev,tx| {
-            if ev.key==rune::Key::Enter && !ev.mods.shift && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt {
-                if !tx.key_repeat() {
-                    request_progress::submit(s);
+        .disabled(!live || s.sandbox_ui.message_pending());
+    let input = if preview.is_some() {
+        input.read_only(true).label(local(s,"Распознавание речи","Recognizing speech"))
+    } else {
+        input
+            .on_edit(|s: &mut State| &mut s.draft)
+            .on_input_change(|s: &mut State, _| s.draft_changed())
+            .on_input_key(|s: &mut State, ev, tx| {
+                if ev.key == rune::Key::Enter && !ev.mods.shift && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt {
+                    if !tx.key_repeat() {
+                        request_progress::submit(s);
+                    }
+                    true
+                } else {
+                    false
                 }
-                true
-            }else{false}
-        });
+            })
+    };
     let controls = row().w_full().min_h(36.0).items_center().gap(4.0)
         .child(icon_button(ATTACH_TRIGGER,local(s,"Прикрепить","Attach"),'\u{f0c6}',32.0,can_attach(s),s.sandbox_ui.attach_menu_open)
             .expanded(s.sandbox_ui.attach_menu_open)
@@ -192,7 +206,7 @@ fn composer(s: &State) -> El {
         input_box
     };
     col().key("sandbox-composer-stack").w_full().max_w(780.0).min_w(0.0).gap(6.0)
-        .children(speech_strip(s, mic_active, border)).child(composer)
+        .children(speech_strip(s, border)).child(composer)
 }
 
 fn confirmation(s: &State) -> Option<El> {

@@ -559,3 +559,9 @@ Linux x86_64, Rust `1.100.0 (0ef1bc386 2026-11-09)`. Offline vendored build. Cor
 - VoiceSet discovery has its own typed Core snapshot. It validates manifests, file presence and sizes separately from worker archive and weight verification. The local VoiceSet picker and AI Hub Voices share this projection. MCP retains the combined inventory response.
 - ASR, TTS and VoiceSet selections track their own pending acknowledgements. VoiceSet validation runs off the desktop command loop. Worker catalog activity does not hold the general settings form lock.
 - Eight focused desktop tests passed, including independent loader transitions, concurrent picker selection and ordinary settings persistence.
+
+## Sandbox speech into the composer
+
+- Confirming a streamed review appends the edited phrase to the Core-owned draft for the current conversation. It follows the existing ASR merge setting and leaves manual message admission to the composer. The acknowledgement consumes only the matching review and works without a configured model provider.
+- With review disabled, the composer shows the streaming partial while recognition runs. Partials stay transient, and the final transcript follows the ordinary draft route. The separate instant-send preference still governs automatic sending of unreviewed ASR results.
+- Five Core speech tests and both Rune review/composer tests passed on Windows. The tests cover editing a review, preserving the existing draft, preventing partial submission, and explicitly sending the final draft.

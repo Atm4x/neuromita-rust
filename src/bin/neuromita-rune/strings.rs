@@ -1739,7 +1739,7 @@ pub fn asr_confirm_streamed_text() -> LocalizedText {
     i18n("rune.asr.confirm-streamed-text", "Подтверждать распознанный текст")
 }
 pub fn asr_confirm_streamed_text_note() -> LocalizedText {
-    i18n("rune.asr.confirm-streamed-text-note", "Только в потоковом режиме. После паузы текст можно исправить и отправить вручную.")
+    i18n("rune.asr.confirm-streamed-text-note", "В потоковом режиме подтверждённый текст добавляется в поле сообщения.")
 }
 
 pub fn asr_recognition_streaming_note() -> LocalizedText {

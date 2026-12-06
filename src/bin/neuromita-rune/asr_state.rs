@@ -177,8 +177,25 @@ impl AsrUi {
     }
 }
 impl State {
+    pub(super) fn live_speech_partial(&self) -> Option<&str> {
+        let selection = self.selection?;
+        if self.asr_ui.session.phase != neuromita::audio::controller::SpeechSessionPhase::Listening {
+            return None;
+        }
+        let partial = self.asr_ui.partial.as_ref()?;
+        (partial.character == selection.character && partial.selection_revision == selection.revision)
+            .then_some(partial.text.trim()).filter(|text| !text.is_empty())
+    }
+
+    pub(super) fn inline_speech_partial(&self) -> Option<&str> {
+        if self.settings.as_ref()?.values.speech.asr.confirm_streamed_text {
+            return None;
+        }
+        self.live_speech_partial()
+    }
+
     pub fn can_confirm_speech_review(&self) -> bool {
-        self.sandbox_live() && self.sandbox_ui.media_idle() && !self.group_busy()
+        self.sandbox_live()
             && self.asr_ui.review.as_ref().is_some_and(|r| !r.pending && !r.text.text.trim().is_empty())
     }
 

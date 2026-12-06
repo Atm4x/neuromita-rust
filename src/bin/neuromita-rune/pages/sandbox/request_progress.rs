@@ -154,14 +154,15 @@ pub(super) fn send_button(s: &State) -> El {
             });
     }
     let ui=&s.sandbox_ui;
-    let ready=s.can_send_draft() || (s.sandbox_live() && !ui.draft_sync.rejected() && ((ui.file.is_some() && ui.media_idle()) || (ui.has_preview() && ui.decoded() && !ui.capture_busy() && !ui.message_pending() && ui.change.is_none())));
+    let ready=s.inline_speech_partial().is_none()
+        && (s.can_send_draft() || (s.sandbox_live() && !ui.draft_sync.rejected() && ((ui.file.is_some() && ui.media_idle()) || (ui.has_preview() && ui.decoded() && !ui.capture_busy() && !ui.message_pending() && ui.change.is_none()))));
     icon_button("chat-send",s.t(strings::chat_send()),'\u{f1d8}',36.0,ready,false)
         .radius(9.0).fill(c(if ready{ACCENT}else{CONTROL})).hover_fill(c(ACCENT_HOVER))
         .on_press(|s:&mut State|submit(s))
 }
 
 pub(super) fn submit(s: &mut State) {
-    if s.group_busy() || active(s).is_some() { return; }
+    if s.group_busy() || active(s).is_some() || s.inline_speech_partial().is_some() { return; }
     if let Some(id)=s.sandbox_ui.capture.as_ref().and_then(|v|v.preview_id) { s.commit_capture(id); }
     else if s.sandbox_ui.file.is_some() { s.commit_file(); }
     else { s.send_draft(); }

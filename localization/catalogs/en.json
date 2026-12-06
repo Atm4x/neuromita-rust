@@ -6,7 +6,7 @@
   "rune.asr.recognition-batch": {"source":"Обычный","translation":"Batch"},
   "rune.asr.recognition-streaming": {"source":"Потоковый","translation":"Streaming"},
   "rune.asr.confirm-streamed-text": {"source":"Подтверждать распознанный текст","translation":"Review recognized text"},
-  "rune.asr.confirm-streamed-text-note": {"source":"Только в потоковом режиме. После паузы текст можно исправить и отправить вручную.","translation":"Streaming only. Edit the text after you stop speaking, then send it manually."},
+  "rune.asr.confirm-streamed-text-note": {"source":"В потоковом режиме подтверждённый текст добавляется в поле сообщения.","translation":"In streaming mode, confirmed text is added to the message input."},
   "rune.asr.recognition-streaming-note": {"source":"Потоковый режим показывает текст до завершения фразы.","translation":"Streaming displays text before the utterance ends."},
   "rune.asr.recognition-unsupported": {"source":"Модель не поддерживает потоковое распознавание.","translation":"This model does not support streaming recognition."},
   "rune.asr.recognition-unknown": {"source":"Включите модель, чтобы проверить поддержку потокового режима.","translation":"Initialize the model to check streaming support."},

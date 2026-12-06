@@ -1579,6 +1579,52 @@ mod api_acceptance {
     }
 
     #[test]
+    fn sandbox_shows_live_transcript_in_message_input_without_review() {
+        use neuromita::audio::{controller::{SpeechSessionPhase, SpeechSessionSnapshot}, transcript_bridge::RoutedPartial};
+
+        let (mut state, mut commands) = State::fixture_with_command_channel();
+        let selection = ChatSelection { character: neuromita::character::CharacterId::Crazy, revision: 1 };
+        state.settings = Some(super::super::settings_state::fixture());
+        state.connection = Connection::Connected("fixture".into());
+        state.selection = Some(selection);
+        state.navigate(Page::Sandbox);
+        state.draft.replace_text("Черновик");
+        state.apply(UiUpdate::SpeechSession(SpeechSessionSnapshot { phase: SpeechSessionPhase::Listening, ..Default::default() }));
+        let ticket = uuid::Uuid::new_v4();
+        let partial = |text: &str| RoutedPartial {
+            ticket, character: selection.character, selection_revision: selection.revision, text: text.into(),
+        };
+        state.apply(UiUpdate::SpeechPartial(Some(partial("привет"))));
+        let mut rt = Runtime::new(state, super::super::view, (1440.0, 900.0), Env::new(true, 1.0));
+        let input = |rt: &Runtime<State>| {
+            rt.elements().into_iter()
+                .find(|e| !e.exiting && e.key.as_deref() == Some("chat-input"))
+                .and_then(|e| e.text).unwrap()
+        };
+        rt.frame(0.016);
+        assert_eq!(input(&rt), "Черновик привет");
+        assert!(rt.find("sandbox-asr-strip").is_none());
+        rt.update_if(|s, _| s.apply(UiUpdate::SpeechPartial(Some(partial("привет, Мита")))));
+        rt.frame(0.016);
+        assert_eq!(input(&rt), "Черновик привет, Мита");
+        assert_eq!(rt.state.draft.text, "Черновик");
+        rt.update_if(|s, _| { s.send_draft(); false });
+        assert!(commands.try_recv().is_err());
+
+        rt.update_if(|s, _| {
+            s.apply(UiUpdate::SpeechPartial(None));
+            s.apply(UiUpdate::Draft(SpeechDraftSnapshot {
+                selection, revision: 1, draft: "Черновик Привет, Мита!".into(),
+            }))
+        });
+        rt.frame(0.016);
+        assert_eq!(input(&rt), "Черновик Привет, Мита!");
+        assert!(commands.try_recv().is_err());
+        tap(&mut rt, "chat-send");
+        assert!(matches!(commands.try_recv().unwrap(), Command::Send(_, text) if text == "Черновик Привет, Мита!"));
+    }
+
+    #[test]
     fn sandbox_live_streaming_uses_native_provider_and_timeline() { run_stream_scenario(false,false,false); }
 
     #[test]

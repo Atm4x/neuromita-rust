@@ -160,8 +160,7 @@ impl SpeechChatPresenter {
         });
     }
 
-    /// The visible transcript is consumed only after Core accepts the edited text.
-    /// A duplicate button press can never submit the next queued utterance.
+    /// Resolve exactly the visible review and append confirmed text to the draft.
     pub async fn resolve_review(
         &self, expected: ChatSelection, revision: u64, edited: Option<String>,
     ) -> Result<(), String> {
@@ -175,22 +174,8 @@ impl SpeechChatPresenter {
                 if text.is_empty() || text.len() > 65_536 {
                     return Err("Invalid speech review text".into());
                 }
-                let scope = self.selection.scope();
-                if scope.roster.is_group() {
-                    self.admit_text(scope, text)?;
-                } else {
-                    use crate::{request::UserInput, timeline::conversation::{ConversationMessage, ConversationSpeaker}};
-                    let input = UserInput::new(text).map_err(|e| e.to_string())?;
-                    let mut message = ConversationMessage::new(
-                        input.event_id().0.to_string(), ConversationSpeaker::Player,
-                        serde_json::json!(input.text().as_ref()), scope.roster.members(),
-                    );
-                    message.id = input.event_id();
-                    message.audience = scope.roster.audience(ConversationSpeaker::Player);
-                    let handle = self.chat.reply_with_message(expected.character, message, self.conversation.current_fence()?)
-                        .map_err(|e| e.to_string())?;
-                    self.play_admitted_reply(expected, &handle);
-                }
+                let merge = self.settings.asr.preferences.get().merge_chat;
+                self.append_transcript(&mut state, self.selection.scope(), &text, merge)?;
             }
             state.reviews.pop_front();
             self.publish_review_locked(&state);
@@ -227,6 +212,28 @@ impl SpeechChatPresenter {
                 Ok(self.snapshot())
             })
             .await
+    }
+
+    pub fn compose_transcript(draft: &str, recognized: &str, merge: bool) -> String {
+        if draft.trim().is_empty() {
+            recognized.to_owned()
+        } else {
+            format!("{draft}{}{recognized}", if merge { " " } else { "\n" })
+        }
+    }
+
+    fn append_transcript(
+        &self, state: &mut DraftState, scope: ChatScope, text: &str, merge: bool,
+    ) -> Result<(String, u64), String> {
+        let previous = state.per_roster.get(&scope.roster).map(String::as_str).unwrap_or("");
+        let combined = Self::compose_transcript(previous, text, merge);
+        if combined.len() > 65_536 {
+            return Err("speech draft length exceeded".into());
+        }
+        state.revision = state.revision.checked_add(1).ok_or("speech draft revision exhausted")?;
+        state.per_roster.insert(scope.roster, combined.clone());
+        self.publish_locked(state, scope.selection);
+        Ok((combined, state.revision))
     }
 
     /// One submission contract for typed and ASR-composed text. The caller holds
@@ -362,24 +369,7 @@ impl SpeechChatPresenter {
             .selection
             .run_fenced(expected, || {
                 let mut state = self.state.lock().expect("speech draft mutex poisoned");
-                let previous = state
-                    .per_roster
-                    .get(&self.selection.scope().roster)
-                    .map(String::as_str)
-                    .unwrap_or("");
-                let combined = compose(previous, text, preferences.merge_chat);
-                if combined.len() > 65_536 {
-                    return Err("speech draft length exceeded".to_owned());
-                }
-                state.revision = state
-                    .revision
-                    .checked_add(1)
-                    .ok_or("speech draft revision exhausted")?;
-                state
-                    .per_roster
-                    .insert(self.selection.scope().roster, combined.clone());
-                self.publish_locked(&state, expected);
-                Ok((combined, state.revision))
+                self.append_transcript(&mut state, self.selection.scope(), text, preferences.merge_chat)
             })
             .await;
         let Ok((combined, revision)) = outcome else {
@@ -518,14 +508,6 @@ async fn play_chat_result(
     }
 }
 
-fn compose(previous: &str, recognized: &str, merge: bool) -> String {
-    if previous.trim().is_empty() {
-        recognized.to_owned()
-    } else {
-        format!("{previous}{}{recognized}", if merge { " " } else { "\n" })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -629,7 +611,7 @@ mod tests {
 
     #[cfg(all(feature = "sqlite-system", feature = "rune-ui"))]
     #[tokio::test]
-    async fn streamed_review_waits_for_explicit_edited_admission() {
+    async fn streamed_review_adds_edited_text_to_the_draft_without_sending() {
         use crate::{
             ai_runtime::speech::Transcript,
             app::{ApplicationConfig, ApplicationLifecycle, RuntimeLimits},
@@ -683,11 +665,9 @@ mod tests {
         gui.speech_chat.resolve_review(group, 4, Some("edited first".into())).await.unwrap();
         assert!(gui.speech_chat.resolve_review(group, 4, Some("duplicate".into())).await.is_err());
         assert_eq!(review.borrow().as_ref().unwrap().text, "recognized second");
-        assert_eq!(gui.speech_chat.snapshot().draft, "typed draft");
+        assert_eq!(gui.speech_chat.snapshot().draft, "typed draft edited first");
         for member in roster.members() {
-            let messages = gui.conversation.snapshot(member).await.unwrap().messages;
-            assert_eq!(messages.iter().filter(|m| m.content == "edited first").count(), 1);
-            assert!(!messages.iter().any(|m| m.content.starts_with("recognized")));
+            assert!(gui.conversation.snapshot(member).await.unwrap().messages.is_empty());
         }
         gui.speech_chat.resolve_review(group, 5, None).await.unwrap();
         assert!(review.borrow().is_none());
@@ -696,11 +676,12 @@ mod tests {
         assert!(gui.speech_chat.resolve_review(group, 6, None).await.is_err());
         tokio::time::timeout(Duration::from_secs(3), review.wait_for(|r| r.is_none())).await.unwrap().unwrap();
         gui.speech_chat.ingest(event(next, 7, "solo no configured provider", true)).await;
-        assert!(gui.speech_chat.resolve_review(next, 7, Some("should not publish on rejection".into())).await.is_err());
-        assert_eq!(review.borrow().as_ref().unwrap().revision, 7);
-        assert!(!gui.conversation.snapshot(next.character).await.unwrap().messages.iter().any(|m| m.content == "should not publish on rejection"));
-        drop(gui);
-        drop(app);
+        gui.speech_chat.resolve_review(next, 7, Some("ready to edit".into())).await.unwrap();
+        assert!(review.borrow().is_none());
+        assert_eq!(gui.speech_chat.snapshot().draft, "ready to edit");
+        assert!(gui.conversation.snapshot(next.character).await.unwrap().messages.is_empty());
+        assert!(gui.chat.snapshot().requests.is_empty());
+        app.shutdown().await.unwrap();
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -745,8 +726,8 @@ mod tests {
 
     #[test]
     fn transcript_composition_is_not_a_gui_decision() {
-        assert_eq!(compose("draft", "voice", true), "draft voice");
-        assert_eq!(compose("draft", "voice", false), "draft\nvoice");
-        assert_eq!(compose(" ", "voice", true), "voice");
+        assert_eq!(SpeechChatPresenter::compose_transcript("draft", "voice", true), "draft voice");
+        assert_eq!(SpeechChatPresenter::compose_transcript("draft", "voice", false), "draft\nvoice");
+        assert_eq!(SpeechChatPresenter::compose_transcript(" ", "voice", true), "voice");
     }
 }

@@ -413,6 +413,7 @@ impl State {
 
     pub fn can_send_draft(&self) -> bool {
         self.sandbox_live()
+            && self.inline_speech_partial().is_none()
             && !self.group_busy()
             && self.sandbox_ui.media_idle()
             && self.sandbox_ui.file.is_none()
