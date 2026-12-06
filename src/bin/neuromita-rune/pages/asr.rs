@@ -195,18 +195,21 @@ fn toolbar(s: &State, v: &AppSettings, available: bool, wide: bool, layer: &mut 
     } else {
         ACCENT
     };
-    let message = if idle && !failed {
+    let session_error = session.last_error.as_deref().unwrap_or_default();
+    let timeout = neuromita::audio::controller::asr_timeout_details(session_error);
+    let asr_failed = session_error.starts_with("ASR failed:");
+    let message = if session_error == "ASR recovering; recording remains open" {
+        s.t(tr::ref_asr_capture_recovering())
+    } else if session_error == "ASR unavailable; reinitialize before another recording" {
+        s.t(tr::ref_asr_capture_rearm())
+    } else if timeout.is_some() {
+        s.t(tr::ref_asr_worker_timeout())
+    } else if asr_failed || phase.phase == RuntimePhase::Failed {
+        s.t(tr::ref_asr_worker_failed())
+    } else if idle && !failed {
         s.t(tr::ref_asr_status_unavailable())
     } else {
-        let mut text = format!("{capture}, {worker}");
-        for error in [session.last_error.as_ref(), phase.last_error.as_ref()]
-            .into_iter()
-            .flatten()
-        {
-            text.push_str(": ");
-            text.push_str(error);
-        }
-        text
+        format!("{capture}, {worker}")
     };
     let title = s.t(tr::ref_asr_active());
     let enabled = row()
@@ -289,24 +292,46 @@ fn toolbar(s: &State, v: &AppSettings, available: bool, wide: bool, layer: &mut 
     } else {
         col().gap(10.0).child(enabled).child(status)
     });
+    if failed {
+        let detail = timeout.map_or_else(
+            || s.t(tr::ref_asr_diagnostic_log()),
+            |(operation, seconds)| format!("{operation}: {seconds} s. {}", s.t(tr::ref_asr_diagnostic_log())),
+        );
+        card = card.child(label(detail, 12.0, 400.0, SETTINGS_ASR_DANGER).wrap());
+    }
     if p.input_mode == "push_to_talk" {
+        let ptt_available = !s.preview && p.enabled
+            && (session.phase == SpeechSessionPhase::Listening
+                || (phase.phase == RuntimePhase::ModelReady
+                    && matches!(session.phase, SpeechSessionPhase::Stopped | SpeechSessionPhase::Failed)));
         card = card.child(
             sk::button_enabled(
                 "settings-asr-ptt",
                 s.t(tr::ref_asr_ptt()),
                 None,
                 false,
-                !s.preview && session.phase == SpeechSessionPhase::Listening,
+                ptt_available,
             )
             .w_full()
+            .focusable(ptt_available)
+            .on_physical_input(|s: &mut State, event, _| match event {
+                rune::PhysicalInput::Key { key: rune::PhysicalKeyCode::Space, pressed, repeat, .. } => {
+                    if !*repeat { dispatch_ptt(s, *pressed); }
+                    true
+                }
+                rune::PhysicalInput::FocusLost => {
+                    s.dispatch(Command::SpeechPushToTalk(false));
+                    false
+                }
+                _ => false,
+            })
+            .on_focus_change(|s: &mut State, focused, _| {
+                if !focused { s.dispatch(Command::SpeechPushToTalk(false)); }
+            })
             .drag_threshold(0.0)
             .on_drag(|s: &mut State, d, _| match d.phase {
-                Phase::Down => {
-                    s.dispatch(Command::SpeechPushToTalk(true));
-                }
-                Phase::Up => {
-                    s.dispatch(Command::SpeechPushToTalk(false));
-                }
+                Phase::Down => dispatch_ptt(s, true),
+                Phase::Up => dispatch_ptt(s, false),
                 _ => {}
             }),
         );
@@ -835,4 +860,14 @@ pub fn view(s: &State, v: &AppSettings, layer: &mut Vec<El>) -> El {
             col().gap(14.0).child(behavior).child(recognition)
         })
         .child(monitor(s, p))
+}
+
+
+// The desktop command queue preserves start -> arm -> release ordering,
+// even when opening the physical device takes longer than the first key press.
+fn dispatch_ptt(s: &mut State, pressed: bool) {
+    if pressed && matches!(s.asr_ui.session.phase, SpeechSessionPhase::Stopped | SpeechSessionPhase::Failed) {
+        s.dispatch(Command::SpeechSessionEnabled(true));
+    }
+    s.dispatch(Command::SpeechPushToTalk(pressed));
 }

@@ -1346,10 +1346,7 @@ impl ApplicationLifecycle {
             Arc::clone(&settings_presenter),
         );
         let selection_presenter =
-            std::sync::Arc::new(crate::presentation::ChatSelectionPresenter::new(
-                speech_capture.clone(),
-                Arc::clone(&settings_presenter),
-            ));
+            std::sync::Arc::new(crate::presentation::ChatSelectionPresenter::new(speech_capture.clone()));
         let speech_chat_presenter = crate::presentation::SpeechChatPresenter::new(
             chat.clone(),
             conversation_presenter.clone(),

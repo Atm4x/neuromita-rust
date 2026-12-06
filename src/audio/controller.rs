@@ -15,11 +15,45 @@ use crate::settings::AsrPreferences;
 use super::{
     device::{CaptureBackend, FfmpegCapture, FfplayOutput},
     segment::{SegmentConfig, SpeechMode, SpeechSegmenter},
-    session::{SpeechControl, SpeechInputHandler, SpeechSessionError},
+    session::{AsrCaptureHealth, SpeechControl, SpeechInputHandler, SpeechSessionError},
     vad::{EarshotVad, VoiceThreshold},
 };
 
 const FRAME_MS: usize = 16;
+const CAPTURE_LOG_TARGET: &str = "neuromita::diagnostics::capture";
+
+fn failure_kind(error: &SpeechSessionError) -> &'static str {
+    match error {
+        SpeechSessionError::Audio(_) => "audio_device",
+        SpeechSessionError::Segment(_) => "segment",
+        SpeechSessionError::Asr(_) => "asr",
+        SpeechSessionError::AsrTransport(_) => "asr_transport",
+        SpeechSessionError::Conversation(_) => "conversation",
+        SpeechSessionError::DispatchClosed => "dispatch_closed",
+        SpeechSessionError::QueueFull => "queue_full",
+        SpeechSessionError::Task(_) => "task",
+    }
+}
+
+/// Display only trusted operation names and a normalized integer deadline, never
+/// a freeform worker response or arbitrary text after a recognized prefix.
+pub fn asr_timeout_details(error: &str) -> Option<(&'static str, u32)> {
+    let (operation, deadline) = error.strip_prefix("ASR failed: native worker timed out during ")?
+        .split_once(" after ")?;
+    let operation = match operation {
+        "infer" => "infer",
+        "stream_start" => "stream_start",
+        "stream_push" => "stream_push",
+        "stream_finish" => "stream_finish",
+        "stream_cancel" => "stream_cancel",
+        _ => return None,
+    };
+    let deadline = deadline.strip_suffix('s')?;
+    if deadline.is_empty() || deadline.len() > 5 || !deadline.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((operation, deadline.parse().ok()?))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpeechSessionPhase {
@@ -209,6 +243,10 @@ impl SpeechSessionController {
             phase: SpeechSessionPhase::Starting,
             last_error: None,
         });
+        let capture_session_id = uuid::Uuid::new_v4();
+        let mode = config.segment.mode;
+        let native_capture = config.native_host.is_some();
+        let started = std::time::Instant::now();
         let restart = SuspendedCapture {
             epoch: self.epoch,
             handler: handler.clone(),
@@ -235,6 +273,8 @@ impl SpeechSessionController {
         let (capture, segmenter) = match setup {
             Ok(value) => value,
             Err(error) => {
+                tracing::warn!(target: CAPTURE_LOG_TARGET, %capture_session_id,
+                    ?mode, native_capture, kind = failure_kind(&error), "capture setup failed");
                 self.sender.send_replace(SpeechSessionSnapshot {
                     phase: SpeechSessionPhase::Failed,
                     last_error: Some(error.to_string()),
@@ -255,10 +295,30 @@ impl SpeechSessionController {
         let sender = self.sender.clone();
         let run_stop = stop.child_token();
         let session_stop = run_stop.clone();
+        tracing::info!(target: CAPTURE_LOG_TARGET, %capture_session_id, ?mode, native_capture, "capture listening");
+        let span = tracing::info_span!(target: CAPTURE_LOG_TARGET, "capture_session", %capture_session_id);
+        use tracing::Instrument as _;
         let task = tokio::spawn(async move {
             let result = handler
-                .run(capture, segmenter, receive, run_stop.child_token())
+                .run_with_health(capture, segmenter, receive, run_stop.child_token(),
+                    std::time::Duration::from_secs(30), |health| {
+                        if run_stop.is_cancelled() { return; }
+                        tracing::info!(target: CAPTURE_LOG_TARGET, %capture_session_id, ?health, "ASR stream health changed");
+                        let last_error = match health {
+                            AsrCaptureHealth::Recovering => Some("ASR recovering; recording remains open".to_owned()),
+                            AsrCaptureHealth::Healthy => None,
+                            AsrCaptureHealth::Unavailable => Some("ASR unavailable; reinitialize before another recording".to_owned()),
+                        };
+                        sender.send_replace(SpeechSessionSnapshot { phase: SpeechSessionPhase::Listening, last_error });
+                    })
                 .await;
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            match &result {
+                Err(error) if !run_stop.is_cancelled() => tracing::warn!(target: CAPTURE_LOG_TARGET,
+                    %capture_session_id, elapsed_ms, kind = failure_kind(error), "capture session failed"),
+                _ => tracing::info!(target: CAPTURE_LOG_TARGET, %capture_session_id,
+                    elapsed_ms, cancelled = run_stop.is_cancelled(), "capture session finished"),
+            }
             sender.send_replace(match result {
                 Ok(()) => SpeechSessionSnapshot::default(),
                 Err(_error) if run_stop.is_cancelled() => SpeechSessionSnapshot::default(),
@@ -267,7 +327,7 @@ impl SpeechSessionController {
                     last_error: Some(error.to_string()),
                 },
             });
-        });
+        }.instrument(span));
         self.active = Some(ActiveSession {
             restart,
             stop: session_stop,
@@ -311,7 +371,10 @@ impl SpeechSessionController {
                 last_error: None,
             });
             active.stop.cancel();
-            let _ = active.task.await;
+            if let Err(error) = active.task.await {
+                tracing::warn!(target: CAPTURE_LOG_TARGET, panicked = error.is_panic(),
+                    cancelled = error.is_cancelled(), "capture task join failed while stopping");
+            }
             self.sender.send_replace(SpeechSessionSnapshot::default());
         }
     }
@@ -323,7 +386,14 @@ impl SpeechSessionController {
             .is_some_and(|active| active.task.is_finished())
             && let Some(active) = self.active.take()
         {
-            let _ = active.task.await;
+            if let Err(error) = active.task.await {
+                tracing::warn!(target: CAPTURE_LOG_TARGET, panicked = error.is_panic(),
+                    cancelled = error.is_cancelled(), "capture task join failed while reaping");
+                self.sender.send_replace(SpeechSessionSnapshot {
+                    phase: SpeechSessionPhase::Failed,
+                    last_error: Some("speech task failed".to_owned()),
+                });
+            }
         }
     }
 }
@@ -411,5 +481,20 @@ mod tests {
         let result =
             SpeechCaptureConfig::from_preferences(&settings, PathBuf::new(), PathBuf::new());
         assert!(matches!(result, Err(SpeechCaptureError::Invalid(_))));
+    }
+}
+
+#[cfg(test)]
+mod asr_diagnostic_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_native_timeout_is_shown_with_safe_details() {
+        assert_eq!(asr_timeout_details("ASR failed: native worker timed out during stream_finish after 10s"), Some(("stream_finish", 10)));
+        assert_eq!(asr_timeout_details("ASR failed: native worker timed out during infer after 45s"), Some(("infer", 45)));
+        assert_eq!(asr_timeout_details("ASR failed: native worker timed out during stream_push after 10s token=private"), None);
+        assert_eq!(asr_timeout_details("ASR failed: native worker timed out during private after 10s"), None);
+        assert_eq!(asr_timeout_details("ASR failed: worker returned raw error"), None);
+        assert_eq!(asr_timeout_details("speech dispatch drain exceeded 30 seconds"), None);
     }
 }

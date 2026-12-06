@@ -6,7 +6,8 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     process::Stdio,
-    time::Duration,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use super::native_speech::NativeSpeechCapability;
@@ -14,8 +15,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter},
-    process::{Child, ChildStdin, ChildStdout, Command},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter},
+    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
     time::timeout,
 };
 use uuid::Uuid;
@@ -114,6 +115,7 @@ pub enum NativeModelError {
     Timeout {
         operation: &'static str,
         deadline: Duration,
+        stage: &'static str,
     },
     #[error("native model process exited unexpectedly")]
     Exited,
@@ -232,14 +234,105 @@ async fn read_frame(
     }
 }
 
+// Only exact known markers enter diagnostics. Arbitrary child stderr (including panic
+// payloads, sample data, credentials and file names) is drained but never recorded.
+const WORKER_LOG_TARGET: &str = "neuromita::diagnostics::worker";
+const STDERR_MARKER_LIMIT: usize = 96;
+
+struct WorkerStderr {
+    line: [u8; STDERR_MARKER_LIMIT],
+    len: usize,
+    discarded: bool,
+    matched: u64,
+    unknown: u64,
+    latest: Option<&'static str>,
+    last_failure: Option<&'static str>,
+}
+
+impl Default for WorkerStderr {
+    fn default() -> Self {
+        Self { line: [0; STDERR_MARKER_LIMIT], len: 0, discarded: false, matched: 0, unknown: 0, latest: None, last_failure: None }
+    }
+}
+
+impl WorkerStderr {
+    fn append(&mut self, input: &[u8]) {
+        for &byte in input {
+            if byte == b'\n' {
+                self.finish_line();
+            } else if self.len < self.line.len() {
+                self.line[self.len] = byte;
+                self.len += 1;
+            } else {
+                self.discarded = true;
+            }
+        }
+    }
+
+    fn finish_line(&mut self) {
+        let line = &self.line[..self.len];
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let marker = if self.discarded { None } else {
+            match line {
+                b"NEUROMITA_WORKER_DIAG_V1 ready" => Some("ready"),
+                b"NEUROMITA_WORKER_DIAG_V1 load_started" => Some("load_started"),
+                b"NEUROMITA_WORKER_DIAG_V1 infer_started" => Some("infer_started"),
+                b"NEUROMITA_WORKER_DIAG_V1 stream_push_started" => Some("stream_push_started"),
+                b"NEUROMITA_WORKER_DIAG_V1 stream_finish_started" => Some("stream_finish_started"),
+                b"NEUROMITA_WORKER_DIAG_V1 stream_decode_started" => Some("stream_decode_started"),
+                b"NEUROMITA_WORKER_DIAG_V1 stream_input_failed" => Some("stream_input_failed"),
+                b"NEUROMITA_WORKER_DIAG_V1 stream_decode_failed" => Some("stream_decode_failed"),
+                b"NEUROMITA_WORKER_DIAG_V1 response_started" => Some("response_started"),
+                b"NEUROMITA_WORKER_DIAG_V1 request_rejected" => Some("request_rejected"),
+                b"NEUROMITA_WORKER_DIAG_V1 input_failed" => Some("input_failed"),
+                b"NEUROMITA_WORKER_DIAG_V1 output_failed" => Some("output_failed"),
+                _ => None,
+            }
+        };
+        if let Some(marker) = marker {
+            self.matched = self.matched.saturating_add(1);
+            self.latest = Some(marker);
+            if marker.ends_with("_failed") || marker == "request_rejected" {
+                self.last_failure = Some(marker);
+            }
+        } else if self.len > 0 {
+            self.unknown = self.unknown.saturating_add(1);
+        }
+        self.len = 0;
+        self.discarded = false;
+    }
+}
+
+async fn drain_worker_stderr(mut stderr: ChildStderr, summary: Arc<Mutex<WorkerStderr>>) {
+    let mut buffer = [0; 4096];
+    loop {
+        match stderr.read(&mut buffer).await {
+            Ok(0) | Err(_) => {
+                if let Ok(mut summary) = summary.lock() {
+                    if summary.len > 0 { summary.finish_line(); }
+                }
+                break;
+            }
+            Ok(read) => {
+                if let Ok(mut summary) = summary.lock() {
+                    summary.append(&buffer[..read]);
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+}
+
 async fn exchange(
     stdin: &mut BufWriter<ChildStdin>,
     stdout: &mut BufReader<ChildStdout>,
     command: &'static str,
     payload: Value,
     max_bytes: usize,
+    id: Uuid,
+    stage: &mut &'static str,
 ) -> Result<Value, NativeModelError> {
-    let id = Uuid::new_v4();
+    *stage = "encode";
     let request = serde_json::to_vec(&WorkerRequest {
         version: PROTOCOL_VERSION,
         id,
@@ -250,10 +343,13 @@ async fn exchange(
     if request.len() + 1 > max_bytes {
         return Err(NativeModelError::Protocol);
     }
+    *stage = "send";
     stdin.write_all(&request).await?;
     stdin.write_all(b"\n").await?;
     stdin.flush().await?;
+    *stage = "receive";
     let bytes = read_frame(stdout, max_bytes).await?;
+    *stage = "decode";
     let response: WorkerResponse =
         serde_json::from_slice(&bytes).map_err(|_| NativeModelError::Protocol)?;
     if response.version != PROTOCOL_VERSION || response.id != id {
@@ -281,6 +377,7 @@ pub struct NativeModelProcess {
     vendor_contract: Option<VendorWorkerContract>,
     asr_capabilities: Option<super::speech::AsrCapabilities>,
     precompile_profiles: bool,
+    stderr: Arc<Mutex<WorkerStderr>>,
 }
 
 #[derive(Clone, Copy)]
@@ -479,9 +576,23 @@ impl NativeModelProcess {
             .current_dir(&launch.model_directory)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let mut child = command.spawn()?;
+        let session_id = Uuid::new_v4();
+        let mut child = command.spawn().inspect_err(|error| {
+            tracing::warn!(target: WORKER_LOG_TARGET, %session_id,
+                model = %launch.model_id, backend = launch.backend.as_str(),
+                io_kind = ?error.kind(), os_code = ?error.raw_os_error(), "worker spawn failed");
+        })?;
+        let stderr = Arc::new(Mutex::new(WorkerStderr::default()));
+        if let Some(pipe) = child.stderr.take() {
+            tokio::spawn(drain_worker_stderr(pipe, Arc::clone(&stderr)));
+        }
+        tracing::info!(target: WORKER_LOG_TARGET, %session_id, pid = ?child.id(),
+            model = %launch.model_id, backend = launch.backend.as_str(),
+            speech_contract = ?launch.speech_contract_version, ipc_version = PROTOCOL_VERSION,
+            executable_hash_prefix = ?&launch.executable_sha256[..8],
+            "worker spawned");
         let stdin = child.stdin.take().ok_or(NativeModelError::Protocol)?;
         let stdout = child.stdout.take().ok_or(NativeModelError::Protocol)?;
         let mut process = Self {
@@ -489,12 +600,13 @@ impl NativeModelProcess {
             stdin: BufWriter::new(stdin),
             stdout: BufReader::new(stdout),
             launch,
-            session_id: Uuid::new_v4(),
+            session_id,
             phase: NativePhase::Started,
             last_failure: None,
             vendor_contract,
             asr_capabilities: None,
             precompile_profiles: false,
+            stderr,
         };
         let capabilities = process.request("capabilities", json!({})).await?;
         process.precompile_profiles = capabilities["precompile_profiles"] == true;
@@ -535,7 +647,14 @@ impl NativeModelProcess {
         if !matches!(self.phase, NativePhase::Failed | NativePhase::Stopped) {
             match self.child.try_wait() {
                 Ok(None) => (),
-                Ok(Some(_)) | Err(_) => {
+                exit => {
+                    let (code, io_kind) = match &exit {
+                        Ok(Some(status)) => (status.code(), None),
+                        Err(error) => (None, Some(error.kind())),
+                        _ => (None, None),
+                    };
+                    tracing::warn!(target: WORKER_LOG_TARGET, session_id = %self.session_id,
+                        model = %self.launch.model_id, ?code, ?io_kind, "worker unavailable during liveness poll");
                     self.phase = NativePhase::Failed;
                     self.last_failure = Some(NativeFailure::Process);
                     let _ = self.child.start_kill();
@@ -551,7 +670,7 @@ impl NativeModelProcess {
             let deadline = Duration::from_secs(2);
             timeout(deadline, self.child.wait())
                 .await
-                .map_err(|_| NativeModelError::Timeout { operation: "terminate", deadline })??;
+                .map_err(|_| NativeModelError::Timeout { operation: "terminate", deadline, stage: "exit" })??;
         }
         Ok(())
     }
@@ -573,11 +692,16 @@ impl NativeModelProcess {
         }
         match self.child.try_wait() {
             Ok(None) => (),
-            Ok(Some(_)) => {
+            Ok(Some(status)) => {
+                tracing::warn!(target: WORKER_LOG_TARGET, session_id = %self.session_id,
+                    model = %self.launch.model_id, command, exit_code = ?status.code(), "worker exited before request");
                 self.invalidate(NativeFailure::Process).await;
                 return Err(NativeModelError::Exited);
             }
             Err(error) => {
+                tracing::warn!(target: WORKER_LOG_TARGET, session_id = %self.session_id,
+                    model = %self.launch.model_id, command, io_kind = ?error.kind(), os_code = ?error.raw_os_error(),
+                    "worker liveness check failed before request");
                 self.invalidate(NativeFailure::Process).await;
                 return Err(NativeModelError::Io(error));
             }
@@ -606,20 +730,49 @@ impl NativeModelProcess {
         } else {
             self.launch.request_timeout
         };
-        match timeout(
-            deadline,
-            exchange(&mut self.stdin, &mut self.stdout, command, payload, limit),
-        )
-        .await
-        {
-            Ok(Ok(value)) => Ok(value),
-            Ok(Err(error)) => {
-                self.invalidate(NativeFailure::from_error(&error)).await;
-                Err(error)
+        let request_id = Uuid::new_v4();
+        let started = Instant::now();
+        let mut stage = "start";
+        let packet_index = command.starts_with("stream_").then(|| payload["packet_index"].as_u64()).flatten();
+        let stream_id = command.starts_with("stream_").then(|| {
+            payload["stream_id"].as_str().and_then(|id| Uuid::parse_str(id).ok())
+        }).flatten();
+        let markers_before = self.stderr.lock().map(|s| s.matched).unwrap_or_default();
+        let span = tracing::debug_span!(target: WORKER_LOG_TARGET, "worker_request",
+            session_id = %self.session_id, %request_id, model = %self.launch.model_id,
+            backend = self.launch.backend.as_str(), command, ?stream_id, ?packet_index, deadline_ms = deadline.as_millis() as u64);
+        use tracing::Instrument as _;
+        let result = timeout(deadline,
+            exchange(&mut self.stdin, &mut self.stdout, command, payload, limit, request_id, &mut stage))
+            .instrument(span)
+            .await
+            .unwrap_or(Err(NativeModelError::Timeout { operation: command, deadline, stage }));
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        match result {
+            Ok(value) => {
+                tracing::debug!(target: WORKER_LOG_TARGET, session_id = %self.session_id, %request_id,
+                    command, elapsed_ms, "worker request completed");
+                Ok(value)
             }
-            Err(_) => {
-                self.invalidate(NativeFailure::Timeout).await;
-                Err(NativeModelError::Timeout { operation: command, deadline })
+            Err(error) => {
+                let cause = NativeFailure::from_error(&error);
+                let pre_termination_exit_code = self.child.try_wait().ok().flatten().and_then(|status| status.code());
+                self.invalidate(cause).await;
+                let termination_exit_code = self.child.try_wait().ok().flatten().and_then(|status| status.code());
+                let (stderr_latest, stderr_failure, stderr_markers, stderr_unknown) = self.stderr.lock()
+                    .map(|s| (s.latest, s.last_failure, s.matched, s.unknown)).unwrap_or_default();
+                let (io_kind, os_code) = match &error {
+                    NativeModelError::Io(io) => (Some(io.kind()), io.raw_os_error()),
+                    _ => (None, None),
+                };
+                tracing::warn!(target: WORKER_LOG_TARGET, session_id = %self.session_id, %request_id,
+                    model = %self.launch.model_id, backend = self.launch.backend.as_str(), command, stage, ?stream_id, ?packet_index,
+                    deadline_ms = deadline.as_millis() as u64, elapsed_ms, ?cause, ?io_kind, ?os_code,
+                    ?pre_termination_exit_code, ?termination_exit_code,
+                    recent_worker_marker = ?stderr_latest, recent_worker_failure_marker = ?stderr_failure,
+                    stderr_markers, stderr_markers_since_request = stderr_markers.saturating_sub(markers_before),
+                    stderr_unknown, "worker request failed");
+                Err(error)
             }
         }
     }
@@ -694,7 +847,11 @@ impl NativeModelProcess {
                 self.invalidate(NativeFailure::Protocol).await;
                 return Err(NativeModelError::Protocol);
             }
-            self.phase = NativePhase::Ready;
+            if self.phase != NativePhase::Ready {
+                self.phase = NativePhase::Ready;
+                tracing::info!(target: WORKER_LOG_TARGET, session_id = %self.session_id,
+                    model = %self.launch.model_id, backend = self.launch.backend.as_str(), "worker ready");
+            }
         }
         Ok(self.snapshot())
     }
@@ -785,6 +942,8 @@ impl NativeModelProcess {
             return self.terminate().await;
         }
         let grace = self.launch.request_timeout.min(SHUTDOWN_GRACE);
+        let request_id = Uuid::new_v4();
+        let mut stage = "start";
         let result = timeout(grace, async {
             exchange(
                 &mut self.stdin,
@@ -792,8 +951,11 @@ impl NativeModelProcess {
                 "shutdown",
                 json!({}),
                 MAX_FRAME_BYTES,
+                request_id,
+                &mut stage,
             )
             .await?;
+            stage = "exit";
             if self.child.wait().await?.success() {
                 Ok(())
             } else {
@@ -801,17 +963,39 @@ impl NativeModelProcess {
             }
         })
         .await
-        .unwrap_or(Err(NativeModelError::Timeout { operation: "shutdown", deadline: grace }));
+        .unwrap_or(Err(NativeModelError::Timeout { operation: "shutdown", deadline: grace, stage: "shutdown" }));
         match result {
             Ok(()) => {
                 self.phase = NativePhase::Stopped;
+                tracing::info!(target: WORKER_LOG_TARGET, session_id = %self.session_id,
+                    model = %self.launch.model_id, "worker stopped");
                 Ok(())
             }
             Err(error) => {
-                tracing::warn!(model = %self.launch.model_id, pid = ?self.child.id(), %error,
+                tracing::warn!(target: WORKER_LOG_TARGET, session_id = %self.session_id,
+                    model = %self.launch.model_id, %request_id, stage, deadline_ms = grace.as_millis() as u64,
+                    cause = ?NativeFailure::from_error(&error),
                     "graceful worker shutdown failed; terminating process");
                 self.terminate().await
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod stderr_diagnostics_tests {
+    use super::*;
+
+    #[test]
+    fn only_complete_exact_stderr_markers_survive_fragmentation_and_oversize() {
+        let mut state = WorkerStderr::default();
+        state.append(b"secret\nNEUROMITA_WORKER_DIAG_V1 stream_de");
+        state.append(b"code_failed\r\nNEUROMITA_WORKER_DIAG_V1 ready attacker-data\n");
+        state.append(&[b'x'; 200]);
+        state.append(b"\nNEUROMITA_WORKER_DIAG_V1 response_started\n");
+        assert_eq!(state.latest, Some("response_started"));
+        assert_eq!(state.last_failure, Some("stream_decode_failed"));
+        assert_eq!((state.matched, state.unknown), (2, 3));
+        assert_eq!(state.len, 0);
     }
 }

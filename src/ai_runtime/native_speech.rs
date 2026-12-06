@@ -299,6 +299,10 @@ trait TtsWorker: Send + Sync {
 }
 
 trait AsrWorker: Send + Sync {
+    fn recover<'a>(&'a self, _model: &'a SpeechModelReference) -> SpeechFuture<'a, ()> {
+        Box::pin(async { Err(SpeechSessionError::Asr("Worker does not support ASR recovery".into())) })
+    }
+
     fn capabilities<'a>(&'a self, _model: &'a SpeechModelReference) -> SpeechFuture<'a, super::speech::AsrCapabilities> {
         Box::pin(async { Ok(Default::default()) })
     }
@@ -368,6 +372,10 @@ impl TtsWorker for RustTtsWorker {
 }
 
 impl AsrWorker for RustAsrWorker {
+    fn recover<'a>(&'a self, model: &'a SpeechModelReference) -> SpeechFuture<'a, ()> {
+        Box::pin(async move { self.0.recover_indexed_asr(model).await.map_err(SpeechSessionError::Asr) })
+    }
+
     fn capabilities<'a>(&'a self, model: &'a SpeechModelReference) -> SpeechFuture<'a, super::speech::AsrCapabilities> {
         Box::pin(async move { self.0.asr_capabilities(model).await.map_err(SpeechSessionError::Asr) })
     }
@@ -375,7 +383,7 @@ impl AsrWorker for RustAsrWorker {
     fn stream<'a>(&'a self, model: &'a SpeechModelReference, permit: &'a ServiceInferencePermit<'_>,
         input: tokio::sync::mpsc::Receiver<super::speech::AsrStreamInput>, partial: &'a tokio::sync::watch::Sender<String>, stop: &'a tokio_util::sync::CancellationToken,
     ) -> SpeechFuture<'a, Transcript> {
-        Box::pin(async move { self.0.transcribe_speech_stream(permit, model, input, partial, stop).await.map_err(SpeechSessionError::Asr) })
+        Box::pin(async move { self.0.transcribe_speech_stream(permit, model, input, partial, stop).await })
     }
 
     fn transcribe<'a>(
@@ -513,6 +521,19 @@ impl RoutedSpeechTranscriber {
 }
 
 impl SpeechTranscriber for RoutedSpeechTranscriber {
+    fn recover_stream(&self) -> SpeechFuture<'_, ()> {
+        Box::pin(async move {
+            let saved = self.settings.snapshot_all().map_err(|e| SpeechSessionError::Asr(e.to_string()))?;
+            let speech = &saved.values.speech;
+            if !speech.asr.enabled || speech.asr.recognition_mode != crate::settings::AsrRecognitionMode::Streaming {
+                return Err(SpeechSessionError::Asr("ASR selection changed during recovery".into()));
+            }
+            let model = speech.model_for(super::AiService::Asr).ok_or_else(|| SpeechSessionError::Asr("No exact ASR model selected".into()))?;
+            let worker = self.worker.as_ref().ok_or_else(|| SpeechSessionError::Asr("ASR worker unavailable".into()))?;
+            worker.recover(&model).await
+        })
+    }
+
     fn streaming_capability(&self) -> SpeechFuture<'_, Option<super::speech::AsrStreamingCapability>> {
         Box::pin(async move {
             let saved = self.settings.snapshot_all().map_err(|e| SpeechSessionError::Asr(e.to_string()))?;

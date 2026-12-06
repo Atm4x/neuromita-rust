@@ -1226,15 +1226,15 @@ impl IndexedWorkerSession {
         self.process.invalidate(super::native_model::NativeFailure::Protocol).await;
     }
 
-    pub(super) async fn asr_stream_command(&mut self, command: &'static str, payload: serde_json::Value) -> Result<serde_json::Value, String> {
-        self.process.asr_stream_command(command, payload).await.map_err(|e| e.to_string())
+    pub(super) async fn asr_stream_command(&mut self, command: &'static str, payload: serde_json::Value) -> Result<serde_json::Value, super::native_model::NativeModelError> {
+        self.process.asr_stream_command(command, payload).await
     }
 
-    pub(super) async fn asr_stream_packet(&mut self, mut payload: serde_json::Value, pcm: &[i16]) -> Result<serde_json::Value, String> {
+    pub(super) async fn asr_stream_packet(&mut self, mut payload: serde_json::Value, pcm: &[i16]) -> Result<serde_json::Value, super::native_model::NativeModelError> {
         let bytes = pcm.iter().flat_map(|sample| (f32::from(*sample) / 32768.0).to_le_bytes()).collect::<Vec<_>>();
         let name = format!("{}.f32", uuid::Uuid::new_v4());
         let path = self.directories.package.join(&name);
-        std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+        std::fs::write(&path, &bytes)?;
         let sha256 = ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref().iter().map(|b| format!("{b:02x}")).collect::<String>();
         payload["input"] = serde_json::json!({"file_name":name,"size_bytes":bytes.len(),"sha256":sha256});
         let result = self.asr_stream_command("stream_push", payload).await;

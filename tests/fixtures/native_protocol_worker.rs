@@ -29,6 +29,12 @@ fn main() {
             io::stdout().flush().unwrap();
             continue;
         }
+        if command == "infer" && model.join("stderr-diagnostic").exists() {
+            let mut diagnostic = io::stderr().lock();
+            writeln!(diagnostic, "SECRET_TEST_CREDENTIAL_DO_NOT_LOG").unwrap();
+            writeln!(diagnostic, "{}", "x".repeat(256 * 1024)).unwrap();
+            writeln!(diagnostic, "NEUROMITA_WORKER_DIAG_V1 infer_started").unwrap();
+        }
         if crash && command == "infer" { std::process::exit(71); }
         if reject && command == "infer" {
             println!(r#"{{"version":1,"id":"{id}","ok":false,"result":null,"error":"TensorRT context memory budget exhausted"}}"#);

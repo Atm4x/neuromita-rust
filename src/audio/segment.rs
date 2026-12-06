@@ -100,12 +100,16 @@ pub struct SpeechSegmenter<G: VoiceGate> {
     voice_run: usize,
     silence_run: usize,
     pressed: bool,
+    utterance: bool,
+    continues: bool,
+    discard_until_silence: bool,
 }
 
 impl<G: VoiceGate> SpeechSegmenter<G> {
     pub fn new(gate: G, config: SegmentConfig) -> Result<Self, SegmentError> {
         if config.pre_roll_frames > config.max_segment_frames
             || config.start_voice_frames == 0
+            || config.start_voice_frames > config.max_segment_frames
             || config.end_silence_frames == 0
             || config.min_segment_frames == 0
             || config.max_segment_frames < config.min_segment_frames
@@ -121,50 +125,73 @@ impl<G: VoiceGate> SpeechSegmenter<G> {
             voice_run: 0,
             silence_run: 0,
             pressed: false,
+            utterance: false,
+            continues: false,
+            discard_until_silence: false,
         })
     }
 
     pub fn process(&mut self, frame: MonoPcm16Frame) -> Option<SpeechSegment> {
-        match self.config.mode {
-            SpeechMode::PushToTalk => {
-                if !self.pressed {
-                    return None;
-                }
-                self.active.extend_from_slice(&frame);
+        if self.config.mode == SpeechMode::PushToTalk && !self.pressed {
+            return None;
+        }
+        let voice = self.gate.inspect(&frame).speech;
+        self.silence_run = if voice { 0 } else { self.silence_run + 1 };
+        if self.discard_until_silence {
+            if self.silence_run >= self.config.end_silence_frames {
+                self.reset_audio();
             }
-            SpeechMode::Automatic => {
-                let voice = self.gate.inspect(&frame).speech;
-                if self.active.is_empty() {
-                    if self.config.pre_roll_frames > 0 {
-                        if self.pre_roll.len() == self.config.pre_roll_frames {
-                            self.pre_roll.pop_front();
-                        }
-                        self.pre_roll.push_back(frame);
-                    }
-                    self.voice_run = if voice { self.voice_run + 1 } else { 0 };
-                    if self.voice_run < self.config.start_voice_frames {
-                        return None;
-                    }
-                    for buffered in self.pre_roll.drain(..) {
-                        self.active.extend_from_slice(&buffered);
-                    }
-                    if self.active.is_empty() {
-                        self.active.extend_from_slice(&frame);
-                    }
-                    self.silence_run = 0;
-                } else {
-                    self.active.extend_from_slice(&frame);
-                    self.silence_run = if voice { 0 } else { self.silence_run + 1 };
-                    if self.silence_run >= self.config.end_silence_frames {
-                        return self.finish();
-                    }
-                }
+            return None;
+        }
+        if !self.utterance {
+            // Retain the confirming frames even if the configured pre-roll is
+            // zero. The same admission applies to automatic and armed capture.
+            let keep = self.config.pre_roll_frames.max(self.config.start_voice_frames);
+            if self.pre_roll.len() == keep {
+                self.pre_roll.pop_front();
+            }
+            self.pre_roll.push_back(frame);
+            self.voice_run = if voice { self.voice_run + 1 } else { 0 };
+            if self.voice_run < self.config.start_voice_frames {
+                return None;
+            }
+            for buffered in self.pre_roll.drain(..) {
+                self.active.extend_from_slice(&buffered);
+            }
+            self.utterance = true;
+        } else {
+            self.active.extend_from_slice(&frame);
+            if self.silence_run >= self.config.end_silence_frames {
+                return self.finish();
             }
         }
         if self.active.len() >= self.config.max_segment_frames * FRAME_SAMPLES {
-            return self.finish();
+            // A transport boundary is not the end of the user turn.
+            self.continues = true;
+            return Some(SpeechSegment { samples: std::mem::take(&mut self.active) });
         }
         None
+    }
+
+    pub(super) fn continues(&self) -> bool { self.continues }
+
+    pub(super) fn discard_failed_utterance(&mut self) {
+        let discard = self.utterance;
+        self.reset_audio();
+        self.discard_until_silence = discard;
+    }
+
+    pub(super) fn observe_discarded(&mut self, frame: &MonoPcm16Frame) {
+        if self.config.mode == SpeechMode::PushToTalk && !self.pressed { return; }
+        if self.gate.inspect(frame).speech {
+            self.discard_until_silence = true;
+            self.silence_run = 0;
+        } else if self.discard_until_silence {
+            self.silence_run += 1;
+            if self.silence_run >= self.config.end_silence_frames {
+                self.reset_audio();
+            }
+        }
     }
 
     pub(super) fn is_pressed(&self) -> bool { self.pressed }
@@ -177,15 +204,22 @@ impl<G: VoiceGate> SpeechSegmenter<G> {
         (self.config.min_segment_frames * FRAME_SAMPLES, self.config.max_segment_frames * FRAME_SAMPLES)
     }
 
+    pub(super) fn pre_roll_samples(&self) -> usize {
+        self.config.pre_roll_frames * FRAME_SAMPLES
+    }
+
     pub fn set_pressed(&mut self, pressed: bool) -> Option<SpeechSegment> {
         if self.config.mode != SpeechMode::PushToTalk || pressed == self.pressed {
             return None;
         }
         self.pressed = pressed;
         if !pressed {
-            self.finish()
+            let segment = self.finish();
+            self.gate.reset();
+            segment
         } else {
             self.reset_audio();
+            self.gate.reset();
             None
         }
     }
@@ -206,12 +240,12 @@ impl<G: VoiceGate> SpeechSegmenter<G> {
     }
 
     fn finish(&mut self) -> Option<SpeechSegment> {
-        let enough = self.active.len() >= self.config.min_segment_frames * FRAME_SAMPLES;
+        let utterance = self.utterance;
         let samples = std::mem::take(&mut self.active);
-        self.pre_roll.clear();
-        self.voice_run = 0;
-        self.silence_run = 0;
-        enough.then_some(SpeechSegment { samples })
+        self.reset_audio();
+        // Confirmed short speech is valid, including explicit key release.
+        // An empty final chunk closes a turn cut at an exact transport boundary.
+        utterance.then_some(SpeechSegment { samples })
     }
 
     fn reset_audio(&mut self) {
@@ -219,6 +253,9 @@ impl<G: VoiceGate> SpeechSegmenter<G> {
         self.pre_roll.clear();
         self.voice_run = 0;
         self.silence_run = 0;
+        self.utterance = false;
+        self.continues = false;
+        self.discard_until_silence = false;
     }
 }
 
@@ -270,6 +307,7 @@ mod tests {
         let config = SegmentConfig {
             mode: SpeechMode::PushToTalk,
             min_segment_frames: 2,
+            start_voice_frames: 2,
             ..SegmentConfig::default()
         };
         let mut segmenter = SpeechSegmenter::new(DeterministicGate, config).unwrap();
@@ -311,6 +349,29 @@ mod tests {
         }
         let result = segmenter.set_pressed(false).unwrap();
         assert_eq!(result.samples.len(), 3 * FRAME_SAMPLES);
+        assert!(segmenter.set_pressed(false).is_none());
+    }
+
+    #[test]
+    fn held_capture_waits_for_confirmed_voice_and_keeps_short_onset() {
+        let mut cfg = config(SpeechMode::PushToTalk);
+        cfg.min_segment_frames = 10;
+        let mut segmenter = SpeechSegmenter::new(DeterministicGate, cfg).unwrap();
+        segmenter.set_pressed(true);
+        for _ in 0..60 {
+            assert!(segmenter.process([0; FRAME_SAMPLES]).is_none());
+            assert!(segmenter.pending_samples().is_empty());
+        }
+        assert!(segmenter.process([1; FRAME_SAMPLES]).is_none());
+        assert!(segmenter.pending_samples().is_empty());
+        assert!(segmenter.process([-1; FRAME_SAMPLES]).is_none());
+        let final_clip = segmenter.set_pressed(false).unwrap();
+        assert_eq!(final_clip.samples.len(), 3 * FRAME_SAMPLES);
+        assert!(final_clip.samples[FRAME_SAMPLES..2 * FRAME_SAMPLES].iter().all(|&x| x == 1));
+        assert!(final_clip.samples[2 * FRAME_SAMPLES..].iter().all(|&x| x == -1));
+        assert!(segmenter.process([2; FRAME_SAMPLES]).is_none());
+        segmenter.set_pressed(true);
+        assert!(segmenter.process([0; FRAME_SAMPLES]).is_none());
         assert!(segmenter.set_pressed(false).is_none());
     }
 

@@ -1888,6 +1888,22 @@ pub fn ref_asr_session_stopping() -> LocalizedText {
     i18n("rune.asr.session-stopping", "Остановка микрофона")
 }
 
+pub fn ref_asr_capture_recovering() -> LocalizedText {
+    i18n("rune.asr.capture-recovering", "Распознавание восстанавливается. Микрофон не отключён.")
+}
+pub fn ref_asr_capture_rearm() -> LocalizedText {
+    i18n("rune.asr.capture-rearm", "Распознавание недоступно. Переинициализируйте ASR перед новой записью.")
+}
+pub fn ref_asr_worker_timeout() -> LocalizedText {
+    i18n("rune.asr.worker-timeout", "Воркер распознавания речи не ответил вовремя")
+}
+pub fn ref_asr_worker_failed() -> LocalizedText {
+    i18n("rune.asr.worker-failed", "Ошибка воркера распознавания речи")
+}
+pub fn ref_asr_diagnostic_log() -> LocalizedText {
+    i18n("rune.asr.diagnostic-log", "Подробности в журнале приложения (UserData/logs по умолчанию).")
+}
+
 pub fn ref_asr_session_failed() -> LocalizedText {
     i18n("rune.asr.session-failed", "Ошибка микрофона")
 }

@@ -3188,6 +3188,11 @@
     "source": "Остановка микрофона",
     "translation": "Stopping microphone"
   },
+  "rune.asr.capture-recovering": "Recognition is recovering. The microphone is still open.",
+  "rune.asr.capture-rearm": "Recognition is unavailable. Reinitialize ASR before another recording.",
+  "rune.asr.worker-timeout": {"source": "Воркер распознавания речи не ответил вовремя", "translation": "The speech recognition worker did not respond in time"},
+  "rune.asr.worker-failed": {"source": "Ошибка воркера распознавания речи", "translation": "Speech recognition worker failed"},
+  "rune.asr.diagnostic-log": {"source": "Подробности в журнале приложения (UserData/logs по умолчанию).", "translation": "See the application log for details (UserData/logs by default)."},
   "rune.asr.session-failed": {
     "source": "Ошибка микрофона",
     "translation": "Microphone error"

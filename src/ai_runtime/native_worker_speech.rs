@@ -68,6 +68,22 @@ impl IndexedSpeechSession {
         Ok(())
     }
 
+    pub async fn replace_asr_worker(&self, replacement: IndexedWorkerSession) -> Result<(), String> {
+        if replacement.asr_capabilities() != self.asr_capabilities {
+            replacement.stop().await.map_err(|error| error.to_string())?;
+            return Err("ASR worker capabilities changed during recovery".into());
+        }
+        let mut guard = self.worker.lock().await;
+        if let Some(old) = guard.take() {
+            // The bad process was already invalidated by the transport path.
+            // A shutdown error must not prevent installing a healthy replacement.
+            let _ = old.stop().await;
+        }
+        self.observed.send_replace(replacement.snapshot());
+        *guard = Some(replacement);
+        Ok(())
+    }
+
     pub fn family(&self) -> &str {
         &self.family
     }
@@ -159,22 +175,30 @@ impl IndexedSpeechSession {
         &self, model_id: &str, revision: &str,
         mut input: tokio::sync::mpsc::Receiver<super::speech::AsrStreamInput>,
         partial: &watch::Sender<String>, stop: &tokio_util::sync::CancellationToken,
-    ) -> Result<Transcript, String> {
+    ) -> Result<Transcript, crate::audio::session::SpeechSessionError> {
         use super::speech::AsrStreamInput;
-        self.check(model_id, revision)?;
-        let capability = self.asr_capabilities.and_then(|caps| caps.streaming).ok_or("Selected ASR worker does not advertise streaming")?;
+        use crate::audio::session::SpeechSessionError as Error;
+        fn transport(error: super::native_model::NativeModelError) -> Error {
+            use super::native_model::NativeModelError as Native;
+            match error {
+                Native::Timeout { .. } | Native::Io(_) | Native::Exited | Native::Protocol | Native::Phase => Error::AsrTransport(error),
+                other => Error::Asr(other.to_string()),
+            }
+        }
+        self.check(model_id, revision).map_err(Error::Asr)?;
+        let capability = self.asr_capabilities.and_then(|caps| caps.streaming).ok_or_else(|| Error::Asr("Selected ASR worker does not advertise streaming".into()))?;
         let mut guard = self.worker.lock().await;
-        let worker = guard.as_mut().ok_or("Indexed ASR worker stopped")?;
-        if stop.is_cancelled() { return Err("ASR streaming cancelled".into()); }
+        let worker = guard.as_mut().ok_or_else(|| Error::AsrTransport(super::native_model::NativeModelError::Phase))?;
+        if stop.is_cancelled() { return Err(Error::Asr("ASR streaming cancelled".into())); }
         let start = match worker.asr_stream_command("stream_start", json!({"gigaam_version":1,"word_timestamps":false})).await {
             Ok(start) => start,
-            Err(error) => { self.observed.send_replace(worker.snapshot()); return Err(error); }
+            Err(error) => { self.observed.send_replace(worker.snapshot()); return Err(transport(error)); }
         };
         let id = start["stream_id"].as_str().and_then(|id| uuid::Uuid::parse_str(id).ok());
         let Some(id) = id.filter(|_| start["next_packet_index"] == 0) else {
             worker.invalidate_asr_stream().await;
             self.observed.send_replace(worker.snapshot());
-            return Err("Invalid initial stream identity or packet index".into());
+            return Err(Error::AsrTransport(super::native_model::NativeModelError::Protocol));
         };
         let mut sequence = 0u64;
         let mut samples = 0usize;
@@ -184,25 +208,34 @@ impl IndexedSpeechSession {
                 let event = tokio::select! { biased; _ = stop.cancelled() => Some(AsrStreamInput::Cancel), event = input.recv() => event };
                 match event {
                     Some(AsrStreamInput::Samples(pcm)) => {
-                        if pcm.is_empty() || pcm.len() > capability.max_packet_samples || samples.saturating_add(pcm.len()) > capability.max_utterance_samples { return Err("Invalid ASR PCM packet length".into()); }
+                        if pcm.is_empty() || pcm.len() > capability.max_packet_samples || samples.saturating_add(pcm.len()) > capability.max_utterance_samples { return Err(Error::Asr("Invalid ASR PCM packet length".into())); }
                         samples += pcm.len();
-                        let reply = worker.asr_stream_packet(json!({"stream_id":id,"packet_index":sequence}), &pcm).await?;
-                        append_stream_reply(&reply, id, sequence, samples, false, &mut text)?;
+                        let reply = worker.asr_stream_packet(json!({"stream_id":id,"packet_index":sequence}), &pcm).await.map_err(transport)?;
+                        append_stream_reply(&reply, id, sequence, samples, false, &mut text).map_err(|_| Error::AsrTransport(super::native_model::NativeModelError::Protocol))?;
                         sequence += 1;
                         partial.send_replace(text.clone());
                     }
                     Some(AsrStreamInput::Finish) => {
-                        let reply = worker.asr_stream_command("stream_finish", json!({"stream_id":id,"packet_index":sequence})).await?;
-                        append_stream_reply(&reply, id, sequence, samples, true, &mut text)?;
+                        let reply = worker.asr_stream_command("stream_finish", json!({"stream_id":id,"packet_index":sequence})).await.map_err(transport)?;
+                        append_stream_reply(&reply, id, sequence, samples, true, &mut text).map_err(|_| Error::AsrTransport(super::native_model::NativeModelError::Protocol))?;
                         partial.send_replace(text.clone());
                         return Ok(Transcript { text, language: None });
                     }
-                    Some(AsrStreamInput::Cancel) | None => return Err("ASR streaming cancelled".into()),
+                    Some(AsrStreamInput::Cancel) | None => return Err(Error::Asr("ASR streaming cancelled".into())),
                 }
             }
         }.await;
-        if result.is_err() && worker.asr_stream_command("stream_cancel", json!({"stream_id":id})).await.is_err() {
-            worker.invalidate_asr_stream().await;
+        if matches!(result, Err(Error::AsrTransport(_))) {
+            if worker.snapshot().phase != super::native_model::NativePhase::Failed {
+                worker.invalidate_asr_stream().await;
+            }
+        } else if result.is_err() {
+            if tokio::time::timeout(std::time::Duration::from_secs(2),
+                worker.asr_stream_command("stream_cancel", json!({"stream_id":id}))).await
+                 .map_or(true, |result| result.is_err())
+            {
+                worker.invalidate_asr_stream().await;
+            }
         }
         self.observed.send_replace(worker.snapshot());
         result

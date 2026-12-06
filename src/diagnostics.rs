@@ -5,9 +5,10 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
+        mpsc::{self, SyncSender},
         atomic::{AtomicU64, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use tracing_subscriber::{
@@ -16,8 +17,29 @@ use tracing_subscriber::{
 
 use crate::portable::PortableDataRoot;
 
+const DEFAULT_FILE_FILTER: &str = "off,neuromita::diagnostics=info";
 const MAX_LOG_SIZE: u64 = 4 * 1024 * 1024;
 const MAX_SESSION_LOGS: usize = 5;
+const MAX_PENDING_EVENTS: usize = 128;
+const MAX_EVENT_BYTES: usize = 16 * 1024;
+type LogSlot = Arc<Mutex<Option<SyncSender<Vec<u8>>>>>;
+
+struct FileOwner {
+    sink: LogSlot,
+    complete: Mutex<Option<mpsc::Receiver<()>>>,
+    dropped: Arc<AtomicU64>,
+}
+
+impl Drop for FileOwner {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.sink.lock() { guard.take(); }
+        if let Ok(mut guard) = self.complete.lock()
+            && let Some(done) = guard.take()
+        {
+            let _ = done.recv_timeout(Duration::from_millis(350));
+        }
+    }
+}
 static SESSION_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug)]
@@ -62,7 +84,7 @@ pub fn boundary(stage: Boundary, outcome: Outcome) {
 
 #[derive(Clone)]
 pub struct DiagnosticBootstrap {
-    sink: Arc<Mutex<Option<SessionLog>>>,
+    owner: Arc<FileOwner>,
 }
 
 pub fn init() -> Result<DiagnosticBootstrap, Box<dyn Error + Send + Sync>> {
@@ -74,7 +96,7 @@ pub fn init() -> Result<DiagnosticBootstrap, Box<dyn Error + Send + Sync>> {
     let filter = EnvFilter::builder().with_regex(false).parse(directives)?;
     let file_directives = match std::env::var("NEUROMITA_FILE_LOG") {
         Ok(value) => value,
-        Err(std::env::VarError::NotPresent) => "off,neuromita::diagnostics=info".to_owned(),
+        Err(std::env::VarError::NotPresent) => DEFAULT_FILE_FILTER.to_owned(),
         Err(error) => return Err(error.into()),
     };
     let file_filter = EnvFilter::builder().with_regex(false).parse(file_directives)?;
@@ -83,7 +105,8 @@ pub fn init() -> Result<DiagnosticBootstrap, Box<dyn Error + Send + Sync>> {
         && std::env::var("TERM").as_deref() != Ok("dumb");
 
     let sink = Arc::new(Mutex::new(None));
-    let file_writer = FileWriter { sink: sink.clone() };
+    let dropped = Arc::new(AtomicU64::new(0));
+    let owner = Arc::new(FileOwner { sink: sink.clone(), complete: Mutex::new(None), dropped: dropped.clone() });
     let console = tracing_subscriber::fmt::layer()
         .with_writer(std::io::stderr)
         .with_ansi(ansi)
@@ -92,7 +115,12 @@ pub fn init() -> Result<DiagnosticBootstrap, Box<dyn Error + Send + Sync>> {
         .with_line_number(true)
         .with_filter(filter);
     let local_file = tracing_subscriber::fmt::layer()
-        .with_writer(move || file_writer.clone())
+        .with_writer(move || FileWriter {
+            sink: sink.clone(),
+            dropped: dropped.clone(),
+            event: Vec::new(),
+            overflow: false,
+        })
         .with_ansi(false)
         .with_target(true)
         .with_file(true)
@@ -102,14 +130,23 @@ pub fn init() -> Result<DiagnosticBootstrap, Box<dyn Error + Send + Sync>> {
         .with(console)
         .with(local_file)
         .try_init()?;
-    Ok(DiagnosticBootstrap { sink })
+    let previous_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        if let Some(location) = panic.location() {
+            tracing::error!(target: "neuromita::diagnostics", file = location.file(),
+                line = location.line(), column = location.column(), "process panic");
+        }
+        // Keep the host's normal behavior; this file never gets the payload.
+        previous_hook(panic);
+    }));
+    Ok(DiagnosticBootstrap { owner })
 }
 
 impl DiagnosticBootstrap {
     pub fn attach(&self, root: &PortableDataRoot) -> io::Result<PathBuf> {
         root.ensure_writable()?;
         let mut guard = self
-            .sink
+            .owner.sink
             .lock()
             .map_err(|_| io::Error::other("log writer poisoned"))?;
         if guard.is_some() {
@@ -118,39 +155,58 @@ impl DiagnosticBootstrap {
                 "diagnostic log already attached",
             ));
         }
-        let session = SessionLog::open(root.path())?;
+        let mut session = SessionLog::open(root.path())?;
         let path = session.path.clone();
-        *guard = Some(session);
+        let (sender, receiver) = mpsc::sync_channel::<Vec<u8>>(MAX_PENDING_EVENTS);
+        let (finished, complete) = mpsc::channel();
+        let dropped = self.owner.dropped.clone();
+        std::thread::Builder::new().name("neuromita-diagnostic-file".to_owned()).spawn(move || {
+            for event in receiver {
+                let lost = dropped.swap(0, Ordering::Relaxed);
+                if lost != 0 {
+                    let _ = session.append(format!("WARN neuromita::diagnostics: file queue dropped {lost} events\n").as_bytes());
+                }
+                if session.append(&event).is_err() { break; }
+            }
+            let _ = session.file.flush();
+            let _ = finished.send(());
+        })?;
+        *self.owner.complete.lock().map_err(|_| io::Error::other("log owner poisoned"))? = Some(complete);
+        *guard = Some(sender);
         Ok(path)
     }
 }
 
-#[derive(Clone)]
 struct FileWriter {
-    sink: Arc<Mutex<Option<SessionLog>>>,
+    sink: LogSlot,
+    dropped: Arc<AtomicU64>,
+    event: Vec<u8>,
+    overflow: bool,
 }
 
 impl Write for FileWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let mut guard = self
-            .sink
-            .lock()
-            .map_err(|_| io::Error::other("log writer poisoned"))?;
-        if let Some(writer) = guard.as_mut() {
-            writer.append(bytes)?;
+        if !self.overflow && bytes.len() <= MAX_EVENT_BYTES - self.event.len() {
+            self.event.extend_from_slice(bytes);
+        } else {
+            self.event.clear();
+            self.overflow = true;
         }
         Ok(bytes.len())
     }
 
-    fn flush(&mut self) -> io::Result<()> {
-        let mut guard = self
-            .sink
-            .lock()
-            .map_err(|_| io::Error::other("log writer poisoned"))?;
-        if let Some(writer) = guard.as_mut() {
-            writer.file.flush()?;
+    fn flush(&mut self) -> io::Result<()> { Ok(()) }
+}
+
+impl Drop for FileWriter {
+    fn drop(&mut self) {
+        if self.event.is_empty() && !self.overflow { return; }
+        // The disk thread never takes this mutex, not even during a disk stall.
+        if let Ok(guard) = self.sink.try_lock() {
+            let Some(sender) = guard.as_ref() else { return; };
+            if !self.overflow && sender.try_send(std::mem::take(&mut self.event)).is_ok() { return; }
         }
-        Ok(())
+        self.dropped.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -270,6 +326,27 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn file_event_writer_queues_complete_events_without_overflow_or_waiting() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let sink = Arc::new(Mutex::new(Some(sender)));
+        let dropped = Arc::new(AtomicU64::new(0));
+        let writer = || FileWriter { sink: sink.clone(), dropped: dropped.clone(), event: Vec::new(), overflow: false };
+        let mut first = writer();
+        first.write_all(b"event").unwrap();
+        first.write_all(b" details\n").unwrap();
+        drop(first);
+        let mut busy = writer();
+        busy.write_all(b"do not wait").unwrap();
+        drop(busy);
+        let mut huge = writer();
+        huge.write_all(&vec![b'x'; MAX_EVENT_BYTES + 1]).unwrap();
+        drop(huge);
+        assert_eq!(receiver.try_recv().unwrap(), b"event details\n");
+        assert!(receiver.try_recv().is_err());
+        assert_eq!(dropped.load(Ordering::Relaxed), 2);
     }
 
     #[test]

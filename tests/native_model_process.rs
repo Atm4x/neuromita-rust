@@ -154,7 +154,7 @@ async fn timed_out_infer_invalidates_session_and_never_returns_ready() {
     process.refresh().await.unwrap();
     assert!(matches!(
         process.infer(json!({})).await,
-        Err(NativeModelError::Timeout { operation: "infer", deadline })
+        Err(NativeModelError::Timeout { operation: "infer", deadline, stage: "receive" })
             if deadline == Duration::from_millis(80)
     ));
     assert_eq!(process.snapshot().phase, NativePhase::Failed);
@@ -167,6 +167,35 @@ async fn timed_out_infer_invalidates_session_and_never_returns_ready() {
         process.infer(json!({})).await,
         Err(NativeModelError::Phase)
     ));
+}
+
+#[tokio::test]
+async fn timed_out_worker_has_bounded_safe_correlated_file_diagnostics() {
+    let mut fixture = Fixture::new();
+    for flag in ["hang-infer", "stderr-diagnostic"] {
+        fs::write(fixture.launch.model_directory.join(flag), "").unwrap();
+    }
+    fixture.launch.request_timeout = Duration::from_millis(350);
+    let diagnostics = neuromita::diagnostics::init().unwrap();
+    let data = neuromita::portable::PortableDataRoot::resolve(Some(&fixture.root)).unwrap();
+    let log_file = diagnostics.attach(&data).unwrap();
+    let mut process = NativeModelProcess::start(fixture.launch.clone()).await.unwrap();
+    process.load().await.unwrap();
+    process.warmup().await.unwrap();
+    process.refresh().await.unwrap();
+    let session_id = process.snapshot().session_id;
+    assert!(matches!(process.infer(json!({"private":"SECRET_TEST_REQUEST_DO_NOT_LOG"})).await,
+        Err(NativeModelError::Timeout { operation: "infer", .. })));
+    assert_eq!(process.snapshot().phase, NativePhase::Failed);
+    drop(diagnostics);
+    let log = fs::read_to_string(log_file).unwrap();
+    let session_id = session_id.to_string();
+    let failure = log.lines().find(|line| line.contains("worker request failed") && line.contains(&session_id)).unwrap();
+    for field in [session_id.as_str(), "request_id=", "command=\"infer\"", "stage=\"receive\"", "deadline_ms=350", "infer_started"] {
+        assert!(failure.contains(field), "{field}: {failure}");
+    }
+    assert!(log.contains("worker spawned") && log.contains("worker ready"));
+    assert!(!log.contains("SECRET_TEST_") && log.len() < 16 * 1024);
 }
 
 #[cfg(unix)]

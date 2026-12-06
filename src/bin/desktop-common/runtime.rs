@@ -785,13 +785,46 @@ impl DesktopRuntime {
         let thread = thread::Builder::new()
             .name("neuromita-desktop".into())
             .spawn(move || {
+                tracing::info!(target: "neuromita::diagnostics::desktop", "desktop runtime thread started");
+                let failure_reports: [std::sync::Mutex<(Option<std::time::Instant>, u64)>; 10] =
+                    std::array::from_fn(|_| std::sync::Mutex::new((None, 0)));
+                let publish = |update| {
+                    let failure = match &update {
+                        Update::Error(_) => Some((0, "core")),
+                        Update::AdminError(_) => Some((1, "administration")),
+                        Update::WorkerCatalogError(_) => Some((2, "worker_catalog")),
+                        Update::NativeError(_) => Some((3, "native_model")),
+                        Update::ReleaseError(_) => Some((4, "release")),
+                        Update::MemoryError(_) | Update::MemoryEditError(..) => Some((5, "memory")),
+                        Update::ConversationError(..) | Update::ChatError(..) => Some((6, "conversation")),
+                        Update::InterfaceLanguageError(_) => Some((7, "localization")),
+                        Update::CharacterProfileError(..) => Some((8, "character")),
+                        Update::GuideRejected { .. } => Some((9, "guide")),
+                        _ => None,
+                    };
+                    if let Some((index, category)) = failure
+                        && let Ok(mut state) = failure_reports[index].try_lock()
+                    {
+                        let now = std::time::Instant::now();
+                        if state.0.is_none_or(|last| now.duration_since(last).as_secs() >= 5) {
+                            let suppressed = state.1;
+                            *state = (Some(now), 0);
+                            tracing::warn!(target: "neuromita::diagnostics::desktop", category, suppressed,
+                                "desktop operation reported a failure");
+                        } else {
+                            state.1 = state.1.saturating_add(1);
+                        }
+                    }
+                    publish(update);
+                };
                 let capture = capture(&directory);
                 match tokio::runtime::Builder::new_multi_thread()
                     .enable_all()
                     .build()
                 {
                     Ok(runtime) => {
-                        runtime.block_on(run(directory, model, capture, receive, stopped, publish))
+                        runtime.block_on(run(directory, model, capture, receive, stopped, publish));
+                        tracing::info!(target: "neuromita::diagnostics::desktop", "desktop runtime thread finished");
                     }
                     Err(error) => publish(Update::Error(error.to_string())),
                 }
@@ -1544,7 +1577,9 @@ async fn observe(
                     }
                 },
                 Some(Command::RestartAsrWorker) => {
+                    tracing::info!(target: "neuromita::diagnostics::capture", "ASR restart requested");
                     if let Err(error) = administration.ai_runtime.restart_asr() {
+                        tracing::warn!(target: "neuromita::diagnostics::capture", "ASR restart could not be scheduled");
                         publish(Update::AdminError(error));
                     }
                 },

@@ -39,6 +39,8 @@ pub enum SpeechSessionError {
     Segment(#[from] SegmentError),
     #[error("ASR failed: {0}")]
     Asr(String),
+    #[error("ASR failed: {0}")]
+    AsrTransport(crate::ai_runtime::native_model::NativeModelError),
     #[error("conversation failed: {0}")]
     Conversation(String),
     #[error("speech dispatch channel was closed")]
@@ -54,6 +56,10 @@ pub type SpeechFuture<'a, T> =
 
 pub trait SpeechTranscriber: Send + Sync {
     fn transcribe<'a>(&'a self, wav: &'a [u8]) -> SpeechFuture<'a, Transcript>;
+
+    fn recover_stream(&self) -> SpeechFuture<'_, ()> {
+        Box::pin(async { Err(SpeechSessionError::Asr("ASR recovery is unavailable".into())) })
+    }
 
     fn streaming_capability(&self) -> SpeechFuture<'_, Option<AsrStreamingCapability>> {
         Box::pin(async { Ok(None) })
@@ -191,67 +197,124 @@ impl Drop for PlaybackState {
 enum RecognitionInput {
     Batch(SpeechSegment),
     Streaming(mpsc::Receiver<AsrStreamInput>),
+    EndTurn,
 }
 
 struct QueuedSegment {
     input: RecognitionInput,
-    ticket: SpeechTicket,
+    ticket: Arc<SpeechTicket>,
+    rollover: Arc<AtomicBool>,
 }
+
+const STREAM_PACKET_QUEUE: usize = 128;
 
 struct StreamFeed {
     send: mpsc::Sender<AsrStreamInput>,
     sent: usize,
     cancel: CancellationToken,
+    rollover: Arc<AtomicBool>,
 }
 
 struct CaptureDispatch {
     capability: Option<AsrStreamingCapability>,
     minimum: usize,
     active: Option<StreamFeed>,
+    silent_prefix: usize,
+    pre_roll: usize,
+    turn: Option<Arc<SpeechTicket>>,
 }
 
 impl CaptureDispatch {
-    fn new(capability: Option<AsrStreamingCapability>, bounds: (usize, usize)) -> Result<Self, SpeechSessionError> {
+    fn new(capability: Option<AsrStreamingCapability>, bounds: (usize, usize), pre_roll: usize) -> Result<Self, SpeechSessionError> {
         if let Some(cap) = capability && (cap.sample_rate_hz != super::vad::SAMPLE_RATE_HZ || cap.max_packet_samples == 0 || bounds.1 > cap.max_utterance_samples) {
             return Err(SpeechSessionError::Asr("Capture limits exceed negotiated ASR streaming capability".into()));
         }
-        Ok(Self { capability, minimum: bounds.0, active: None })
+        Ok(Self { capability, minimum: bounds.0, active: None, silent_prefix: 0, pre_roll, turn: None })
     }
 
     fn reset(&mut self) {
+        self.silent_prefix = 0;
+        if let Some(ticket) = self.turn.take() { ticket.cancellation().cancel(); }
         if let Some(feed) = self.active.take() { feed.cancel.cancel(); }
     }
 
+    #[cfg(test)]
     fn step(&mut self, completed: Option<SpeechSegment>, pending: &[i16], queue: &mpsc::Sender<QueuedSegment>, stream: &Arc<SpeechStream>) -> Result<(), SpeechSessionError> {
-        let Some(cap) = self.capability else {
-            if let Some(segment) = completed { queue_segment(queue, segment, stream)?; }
-            return Ok(());
-        };
+        self.step_chunk(completed, pending, false, queue, stream)
+    }
+
+    fn step_chunk(&mut self, completed: Option<SpeechSegment>, pending: &[i16], continues: bool, queue: &mpsc::Sender<QueuedSegment>, stream: &Arc<SpeechStream>) -> Result<(), SpeechSessionError> {
         let finished = completed.is_some();
         let samples = completed.as_ref().map_or(pending, |s| s.samples.as_slice());
+        if finished && !continues && self.active.is_none()
+            && samples.iter().all(|&s| s == 0) && self.turn.is_some()
+        {
+            // The final remainder may contain only hangover, including a key
+            // release on the exact transport boundary. Close the logical turn
+            // without sending a second silence-only request to the model.
+            let ticket = self.turn.take().unwrap();
+            self.silent_prefix = 0;
+            return queue.try_send(QueuedSegment {
+                input: RecognitionInput::EndTurn, ticket, rollover: Arc::new(AtomicBool::new(false)),
+            }).map_err(queue_error);
+        }
+        let Some(cap) = self.capability else {
+            if let Some(segment) = completed && segment.samples.iter().any(|&s| s != 0) {
+                let ticket = Arc::clone(self.turn.get_or_insert_with(|| Arc::new(stream.ticket())));
+                if !continues { self.turn = None; }
+                queue.try_send(QueuedSegment {
+                    input: RecognitionInput::Batch(segment), ticket,
+                    rollover: Arc::new(AtomicBool::new(continues)),
+                }).map_err(queue_error)?;
+            }
+            return Ok(());
+        };
         if samples.is_empty() {
-            self.reset();
+            if !continues { self.reset(); }
             return Ok(());
         }
+        let packet = cap.max_packet_samples.min(1024);
         if self.active.is_none() {
-            if samples.len() < self.minimum { return Ok(()); }
-            let (send, receive) = mpsc::channel(128);
-            let ticket = stream.ticket();
+            if !finished && samples.len() < self.minimum { return Ok(()); }
+            // Digital zero is provably empty input, not a VAD or amplitude
+            // threshold. Inspect only newly appended samples. On opening a
+            // stream, retain the configured pre-roll and all nonzero samples.
+            let uninspected = samples.get(self.silent_prefix..).ok_or_else(||
+                SpeechSessionError::Asr("ASR silence scan cursor regressed".into()))?;
+            let Some(first_signal) = uninspected.iter().position(|&sample| sample != 0) else {
+                self.silent_prefix = if finished { 0 } else { samples.len() };
+                return Ok(());
+            };
+            // Do not enqueue an arbitrarily long backlog of proven zeros on
+            // late onset. Leave room in the queue for new samples and Finish.
+            let keep_zeros = self.pre_roll.min((STREAM_PACKET_QUEUE / 2) * packet);
+            let start = (self.silent_prefix + first_signal).saturating_sub(keep_zeros);
+            self.silent_prefix = 0;
+            let (send, receive) = mpsc::channel(STREAM_PACKET_QUEUE);
+            let ticket = Arc::clone(self.turn.get_or_insert_with(|| Arc::new(stream.ticket())));
             let cancel = ticket.cancellation();
-            queue.try_send(QueuedSegment { input: RecognitionInput::Streaming(receive), ticket }).map_err(queue_error)?;
-            self.active = Some(StreamFeed { send, sent: 0, cancel });
+            let rollover = Arc::new(AtomicBool::new(false));
+            queue.try_send(QueuedSegment { input: RecognitionInput::Streaming(receive), ticket, rollover: Arc::clone(&rollover) }).map_err(queue_error)?;
+            self.active = Some(StreamFeed { send, sent: start, cancel, rollover });
         }
         let feed = self.active.as_mut().expect("stream feed admitted");
-        let packet = cap.max_packet_samples.min(1024);
         if feed.sent > samples.len() { return Err(SpeechSessionError::Asr("ASR capture packet cursor regressed".into())); }
         while samples.len() - feed.sent >= packet || (finished && feed.sent < samples.len()) {
             let end = (feed.sent + packet).min(samples.len());
-            feed.send.try_send(AsrStreamInput::Samples(samples[feed.sent..end].to_vec())).map_err(queue_error)?;
+            match feed.send.try_send(AsrStreamInput::Samples(samples[feed.sent..end].to_vec())) {
+                Ok(()) => {}
+                // Keep the unsent cursor while capture owns the bounded PCM
+                // segment; let the worker acknowledge or reach its deadline.
+                Err(mpsc::error::TrySendError::Full(_)) if !finished => return Ok(()),
+                Err(error) => return Err(queue_error(error)),
+            }
             feed.sent = end;
         }
         if finished {
+            feed.rollover.store(continues, Ordering::Release);
             feed.send.try_send(AsrStreamInput::Finish).map_err(queue_error)?;
             self.active = None;
+            if !continues { self.turn = None; }
         }
         Ok(())
     }
@@ -289,17 +352,20 @@ async fn recognize_stream(transcriber: &dyn SpeechTranscriber, conversation: &dy
     }
 }
 
-fn queue_segment(
-    send: &mpsc::Sender<QueuedSegment>,
-    segment: SpeechSegment,
-    stream: &Arc<SpeechStream>,
-) -> Result<(), SpeechSessionError> {
-    send.try_send(QueuedSegment {
-        input: RecognitionInput::Batch(segment),
-        ticket: stream.ticket(),
-    })
-    .map_err(queue_error)
+fn append_turn_text(prefix: &mut Transcript, next: Transcript) {
+    // Match the presenter's maximum transcript size and bound indefinitely
+    // held input. Never split UTF-8 while retaining a bounded text prefix.
+    const MAX_TEXT: usize = 65_536;
+    let suffix = next.text.trim();
+    if suffix.is_empty() { return; }
+    if prefix.language.is_none() { prefix.language = next.language; }
+    if !prefix.text.is_empty() && prefix.text.len() < MAX_TEXT { prefix.text.push(' '); }
+    let take = suffix.floor_char_boundary((MAX_TEXT - prefix.text.len()).min(suffix.len()));
+    prefix.text.push_str(&suffix[..take]);
 }
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(crate) enum AsrCaptureHealth { Recovering, Healthy, Unavailable }
 
 #[derive(Clone)]
 pub struct SpeechInputHandler {
@@ -334,18 +400,32 @@ impl SpeechInputHandler {
 
     async fn run_with_drain_timeout<G: VoiceGate + 'static>(
         self,
+        capture: impl AudioCapture,
+        segmenter: SpeechSegmenter<G>,
+        controls: mpsc::Receiver<SpeechControl>,
+        stop: CancellationToken,
+        drain_timeout: Duration,
+    ) -> Result<(), SpeechSessionError> {
+        self.run_with_health(capture, segmenter, controls, stop, drain_timeout, |_| {}).await
+    }
+
+    pub(crate) async fn run_with_health<G: VoiceGate + 'static>(
+        self,
         mut capture: impl AudioCapture,
         mut segmenter: SpeechSegmenter<G>,
         mut controls: mpsc::Receiver<SpeechControl>,
         stop: CancellationToken,
         drain_timeout: Duration,
+        report_health: impl Fn(AsrCaptureHealth) + Send,
     ) -> Result<(), SpeechSessionError> {
         let capability = self.transcriber.streaming_capability().await?;
-        let mut dispatch = CaptureDispatch::new(capability, segmenter.streaming_bounds())?;
+        let mut dispatch = CaptureDispatch::new(capability, segmenter.streaming_bounds(), segmenter.pre_roll_samples())?;
         let stream = SpeechStream::new(stop.clone());
         let (send, mut receive) = mpsc::channel::<QueuedSegment>(2);
         let worker_stop = stop.clone();
         let capture_stream = Arc::clone(&stream);
+        let worker_stream = Arc::clone(&stream);
+        let (health_tx, mut health_rx) = mpsc::channel(4);
         let playing = Arc::new(AtomicBool::new(false));
         let worker_playing = Arc::clone(&playing);
         let playback_token = Arc::new(Mutex::new(None::<CancellationToken>));
@@ -353,7 +433,9 @@ impl SpeechInputHandler {
         let active_turn = Arc::new(Mutex::new(None::<CancellationToken>));
         let worker_active_turn = Arc::clone(&active_turn);
         let worker = tokio::spawn(async move {
-            while let Some(QueuedSegment { input, ticket }) = receive.recv().await {
+            let mut restart_used = false;
+            let mut pending_turn: Option<(uuid::Uuid, Transcript)> = None;
+            while let Some(QueuedSegment { input, ticket, rollover }) = receive.recv().await {
                 if worker_stop.is_cancelled() {
                     return Ok(());
                 }
@@ -364,8 +446,10 @@ impl SpeechInputHandler {
                 if let Ok(mut active) = worker_active_turn.lock() {
                     *active = Some(turn_stop.clone());
                 }
-                let streamed = matches!(&input, RecognitionInput::Streaming(_));
+                if pending_turn.as_ref().is_some_and(|(id, _)| *id != ticket.id()) { pending_turn = None; }
+                let streamed = capability.is_some();
                 let transcript = match input {
+                    RecognitionInput::EndTurn => Transcript { text: String::new(), language: None },
                     RecognitionInput::Batch(segment) => {
                         let wav = segment.as_wav()?;
                         tokio::select! {
@@ -377,10 +461,43 @@ impl SpeechInputHandler {
                     }
                     RecognitionInput::Streaming(input) => {
                         let result = recognize_stream(self.transcriber.as_ref(), self.conversation.as_ref(), &ticket, input, &turn_stop).await;
+                        if let Err(SpeechSessionError::AsrTransport(_)) = &result {
+                            // Drop the damaged turn, not the capture task. The
+                            // failed process has already been invalidated.
+                            pending_turn = None;
+                            worker_stream.invalidate();
+                            if worker_stop.is_cancelled() { return Ok(()); }
+                            if restart_used {
+                                let _ = health_tx.try_send(AsrCaptureHealth::Unavailable);
+                                continue;
+                            }
+                            restart_used = true;
+                            let _ = health_tx.try_send(AsrCaptureHealth::Recovering);
+                            let recovery = tokio::select! {
+                                biased;
+                                _ = worker_stop.cancelled() => return Ok(()),
+                                result = timeout(Duration::from_secs(45), self.transcriber.recover_stream()) => result,
+                            };
+                            let event = if matches!(recovery, Ok(Ok(()))) {
+                                AsrCaptureHealth::Healthy
+                            } else {
+                                AsrCaptureHealth::Unavailable
+                            };
+                            let _ = health_tx.try_send(event);
+                            continue;
+                        }
                         if turn_stop.is_cancelled() || !ticket.is_current() { continue; }
                         result?
                     }
                 };
+                let transcript = if let Some((_, mut prefix)) = pending_turn.take() {
+                    append_turn_text(&mut prefix, transcript);
+                    prefix
+                } else { transcript };
+                if rollover.load(Ordering::Acquire) {
+                    pending_turn = Some((ticket.id(), transcript));
+                    continue;
+                }
                 if transcript.text.trim().is_empty() {
                     continue;
                 }
@@ -414,6 +531,8 @@ impl SpeechInputHandler {
         let mut worker = tokio_util::task::AbortOnDropHandle::new(worker);
         let mut worker_finished = None;
         let mut controls_open = true;
+        let mut asr_ready = true;
+        let mut health_open = true;
         let capture_result = loop {
             tokio::select! {
                 biased;
@@ -421,6 +540,16 @@ impl SpeechInputHandler {
                 result = &mut worker => {
                     worker_finished = Some(result);
                     break Ok(());
+                }
+                health = health_rx.recv(), if health_open => {
+                    if let Some(health) = health {
+                        asr_ready = health == AsrCaptureHealth::Healthy;
+                        if !asr_ready {
+                            dispatch.reset();
+                            segmenter.discard_failed_utterance();
+                        }
+                        report_health(health);
+                    } else { health_open = false; }
                 }
                 control = controls.recv(), if controls_open => {
                     match control {
@@ -437,7 +566,24 @@ impl SpeechInputHandler {
                                     token.cancel();
                             }
                             let completed = segmenter.set_pressed(pressed);
-                            if let Err(error) = dispatch.step(completed, segmenter.pending_samples(), &send, &capture_stream) { break Err(error); }
+                            if !asr_ready { continue; }
+                            if let Err(error) = dispatch.step_chunk(completed, segmenter.pending_samples(), segmenter.continues(), &send, &capture_stream) {
+                                match error {
+                                    SpeechSessionError::QueueFull => {
+                                        dispatch.reset();
+                                        segmenter.discard_failed_utterance();
+                                    }
+                                    SpeechSessionError::DispatchClosed => {
+                                        // Let the worker classify the failure before
+                                        // cancelling its generation in the status arm.
+                                        dispatch.active = None;
+                                        dispatch.turn = None;
+                                        dispatch.silent_prefix = 0;
+                                        segmenter.discard_failed_utterance();
+                                    }
+                                    other => break Err(other),
+                                }
+                            }
                         }
                         Some(SpeechControl::Reset | SpeechControl::CancelPlayback) => {
                             capture_stream.invalidate();
@@ -456,17 +602,51 @@ impl SpeechInputHandler {
                 frame = capture.next_frame() => {
                     match frame {
                         Ok(Some(frame)) => {
+                            if !asr_ready { segmenter.observe_discarded(&frame); continue; }
                             if playing.load(Ordering::Acquire) {
                                 segmenter.suppress_playback_echo();
                                 dispatch.reset();
                                 continue;
                             }
                             let completed = segmenter.process(frame);
-                            if let Err(error) = dispatch.step(completed, segmenter.pending_samples(), &send, &capture_stream) { break Err(error); }
+                            if let Err(error) = dispatch.step_chunk(completed, segmenter.pending_samples(), segmenter.continues(), &send, &capture_stream) {
+                                match error {
+                                    SpeechSessionError::QueueFull => {
+                                        dispatch.reset();
+                                        segmenter.discard_failed_utterance();
+                                    }
+                                    SpeechSessionError::DispatchClosed => {
+                                        // Let the worker classify the failure before
+                                        // cancelling its generation in the status arm.
+                                        dispatch.active = None;
+                                        dispatch.turn = None;
+                                        dispatch.silent_prefix = 0;
+                                        segmenter.discard_failed_utterance();
+                                    }
+                                    other => break Err(other),
+                                }
+                            }
                         }
                         Ok(None) => {
+                            if !asr_ready { break Ok(()); }
                             let completed = segmenter.flush();
-                            if let Err(error) = dispatch.step(completed, segmenter.pending_samples(), &send, &capture_stream) { break Err(error); }
+                            if let Err(error) = dispatch.step_chunk(completed, segmenter.pending_samples(), segmenter.continues(), &send, &capture_stream) {
+                                match error {
+                                    SpeechSessionError::QueueFull => {
+                                        dispatch.reset();
+                                        segmenter.discard_failed_utterance();
+                                    }
+                                    SpeechSessionError::DispatchClosed => {
+                                        // Let the worker classify the failure before
+                                        // cancelling its generation in the status arm.
+                                        dispatch.active = None;
+                                        dispatch.turn = None;
+                                        dispatch.silent_prefix = 0;
+                                        segmenter.discard_failed_utterance();
+                                    }
+                                    other => break Err(other),
+                                }
+                            }
                             break Ok(());
                         }
                         Err(error) => break Err(error.into()),
@@ -511,6 +691,81 @@ mod tests {
         vad::{FRAME_SAMPLES, MonoPcm16Frame, VoiceDecision},
     };
     use std::sync::Mutex;
+
+    #[test]
+    fn streaming_silence_gate_preserves_quiet_onset_and_tail_after_empty_rollover() {
+        let cap = AsrStreamingCapability {
+            sample_rate_hz: super::super::vad::SAMPLE_RATE_HZ,
+            max_packet_samples: 4,
+            max_utterance_samples: 16,
+        };
+        let mut dispatch = CaptureDispatch::new(Some(cap), (4, 16), 4).unwrap();
+        let stream = SpeechStream::new(CancellationToken::new());
+        let (send, mut receive) = mpsc::channel(8);
+
+        let zero = [0; 16];
+        for count in 1..16 {
+            dispatch.step(None, &zero[..count], &send, &stream).unwrap();
+        }
+        assert_eq!(dispatch.silent_prefix, 15);
+        dispatch.step(Some(SpeechSegment { samples: zero.to_vec() }), &[], &send, &stream).unwrap();
+        assert_eq!(dispatch.silent_prefix, 0);
+        assert!(receive.try_recv().is_err());
+
+        let quiet = [0, 0, 0, 0, 1, -1, 0];
+        dispatch.step(None, &quiet[..4], &send, &stream).unwrap();
+        dispatch.step(None, &quiet[..5], &send, &stream).unwrap();
+        let RecognitionInput::Streaming(mut pcm) = receive.try_recv().unwrap().input else {
+            panic!("expected streaming input");
+        };
+        assert!(matches!(pcm.try_recv().unwrap(), AsrStreamInput::Samples(v) if v == quiet[..4]));
+        dispatch.step(Some(SpeechSegment { samples: quiet.to_vec() }), &[], &send, &stream).unwrap();
+        assert!(matches!(pcm.try_recv().unwrap(), AsrStreamInput::Samples(v) if v == quiet[4..]));
+        assert!(matches!(pcm.try_recv().unwrap(), AsrStreamInput::Finish));
+        dispatch.step(Some(SpeechSegment { samples: vec![0; 4] }), &[], &send, &stream).unwrap();
+        assert!(receive.try_recv().is_err());
+
+        dispatch.step(None, &zero[..8], &send, &stream).unwrap();
+        dispatch.reset();
+        dispatch.step(Some(SpeechSegment { samples: vec![1, 0, 0, 0] }), &[], &send, &stream).unwrap();
+        assert!(matches!(receive.try_recv().unwrap().input, RecognitionInput::Streaming(_)));
+    }
+
+    #[test]
+    fn streaming_silence_gate_opens_late_onset_without_queueing_far_zeros() {
+        let cap = AsrStreamingCapability {
+            sample_rate_hz: super::super::vad::SAMPLE_RATE_HZ,
+            max_packet_samples: 4,
+            max_utterance_samples: 1024,
+        };
+        let mut dispatch = CaptureDispatch::new(Some(cap), (4, 1024), 4).unwrap();
+        let stream = SpeechStream::new(CancellationToken::new());
+        let (send, mut receive) = mpsc::channel(8);
+        let mut samples = vec![0; 1000];
+        dispatch.step(None, &samples, &send, &stream).unwrap();
+        assert!(receive.try_recv().is_err());
+        let signal = [1, -1, 0, 0];
+        samples.extend_from_slice(&signal);
+        dispatch.step(Some(SpeechSegment { samples }), &[], &send, &stream).unwrap();
+        let RecognitionInput::Streaming(mut pcm) = receive.try_recv().unwrap().input else {
+            panic!("expected streaming input");
+        };
+        assert!(matches!(pcm.try_recv().unwrap(), AsrStreamInput::Samples(v) if v == [0; 4]));
+        assert!(matches!(pcm.try_recv().unwrap(), AsrStreamInput::Samples(v) if v == signal));
+        assert!(matches!(pcm.try_recv().unwrap(), AsrStreamInput::Finish));
+    }
+
+    #[test]
+    fn batch_silence_gate_rejects_only_exact_zero() {
+        let mut dispatch = CaptureDispatch::new(None, (4, 16), 4).unwrap();
+        let stream = SpeechStream::new(CancellationToken::new());
+        let (send, mut receive) = mpsc::channel(8);
+        dispatch.step(Some(SpeechSegment { samples: vec![0; 8] }), &[], &send, &stream).unwrap();
+        assert!(receive.try_recv().is_err());
+        let quiet = vec![0, -1, 0, 0];
+        dispatch.step(Some(SpeechSegment { samples: quiet.clone() }), &[], &send, &stream).unwrap();
+        assert!(matches!(receive.try_recv().unwrap().input, RecognitionInput::Batch(v) if v.samples == quiet));
+    }
 
     struct Gate;
     impl VoiceGate for Gate {
@@ -609,6 +864,110 @@ mod tests {
                 Ok(frame)
             })
         }
+    }
+
+    async fn feed_frames(
+        frames: &mpsc::Sender<MonoPcm16Frame>, observed: &mut mpsc::UnboundedReceiver<()>, values: &[i16],
+    ) {
+        for &value in values {
+            frames.send([value; FRAME_SAMPLES]).await.unwrap();
+            timeout(Duration::from_secs(2), observed.recv()).await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn long_voice_rolls_transport_but_does_not_send_two_replies() {
+        let pcm = Arc::new(Mutex::new(Vec::new()));
+        let hub = Arc::new(crate::audio::transcript_bridge::SpeechTranscriptHub::default());
+        let mut final_events = hub.subscribe();
+        let handler = SpeechInputHandler::new(
+            Arc::new(StreamingFixture(pcm.clone())), hub.destination(CharacterId::Crazy, 7), Arc::new(SilentPlayback),
+        );
+        let config = SegmentConfig { mode: SpeechMode::Automatic, pre_roll_frames: 0,
+            start_voice_frames: 2, end_silence_frames: 2, min_segment_frames: 2, max_segment_frames: 4 };
+        let (frames, receive) = mpsc::channel(16);
+        let (consumed, mut observed) = mpsc::unbounded_channel();
+        let (_control, controls) = mpsc::channel(2);
+        let task = tokio::spawn(handler.run(SignalledCapture { frames: receive, consumed },
+            SpeechSegmenter::new(Gate, config).unwrap(), controls, CancellationToken::new()));
+        feed_frames(&frames, &mut observed, &[1,2,3,4,5,6,7,8]).await;
+        assert!(final_events.try_recv().is_err(), "transport rollover dispatched an early reply");
+        feed_frames(&frames, &mut observed, &[0,0]).await;
+        let done = timeout(Duration::from_secs(2), final_events.recv()).await.unwrap().unwrap();
+        assert_eq!(done.transcript.text, "hello world hello world");
+        drop(frames);
+        task.await.unwrap().unwrap();
+        assert!(final_events.try_recv().is_err());
+        let pcm = pcm.lock().unwrap();
+        assert_eq!(pcm.len(), 8 * FRAME_SAMPLES);
+        for (i, chunk) in pcm.chunks_exact(FRAME_SAMPLES).enumerate() {
+            assert!(chunk.iter().all(|&v| v == i as i16 + 1));
+        }
+    }
+
+    struct FaultOnce {
+        calls: std::sync::atomic::AtomicUsize,
+        restarts: std::sync::atomic::AtomicUsize,
+    }
+
+    impl SpeechTranscriber for FaultOnce {
+        fn transcribe<'a>(&'a self, _: &'a [u8]) -> SpeechFuture<'a, Transcript> {
+            panic!("batch inference in streaming mode")
+        }
+        fn streaming_capability(&self) -> SpeechFuture<'_, Option<AsrStreamingCapability>> {
+            Box::pin(async { Ok(Some(AsrStreamingCapability { sample_rate_hz: 16000, max_packet_samples: 512, max_utterance_samples: 16000 })) })
+        }
+        fn recover_stream(&self) -> SpeechFuture<'_, ()> {
+            Box::pin(async move { self.restarts.fetch_add(1, Ordering::SeqCst); Ok(()) })
+        }
+        fn transcribe_stream<'a>(&'a self, mut input: mpsc::Receiver<AsrStreamInput>, _: &'a watch::Sender<String>, _: &'a CancellationToken) -> SpeechFuture<'a, Transcript> {
+            Box::pin(async move {
+                let first = self.calls.fetch_add(1, Ordering::SeqCst) == 0;
+                loop {
+                    match input.recv().await {
+                        Some(AsrStreamInput::Samples(_)) if first => return Err(
+                            SpeechSessionError::AsrTransport(crate::ai_runtime::native_model::NativeModelError::Timeout {
+                                operation: "stream_push", deadline: Duration::from_secs(10), stage: "receive",
+                            })),
+                        Some(AsrStreamInput::Samples(_)) => {}
+                        Some(AsrStreamInput::Finish) => return Ok(Transcript { text: "fresh utterance".into(), language: None }),
+                        _ => return Err(SpeechSessionError::DispatchClosed),
+                    }
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn typed_push_timeout_recovers_once_without_ending_armed_capture() {
+        let worker = Arc::new(FaultOnce { calls: 0.into(), restarts: 0.into() });
+        let hub = Arc::new(crate::audio::transcript_bridge::SpeechTranscriptHub::default());
+        let mut final_events = hub.subscribe();
+        let handler = SpeechInputHandler::new(
+            worker.clone(), hub.destination(CharacterId::Crazy, 7), Arc::new(SilentPlayback),
+        );
+        let config = SegmentConfig { mode: SpeechMode::PushToTalk, pre_roll_frames: 2,
+            start_voice_frames: 2, end_silence_frames: 2, min_segment_frames: 2, max_segment_frames: 25 };
+        let (frames, receive) = mpsc::channel(16);
+        let (consumed, mut observed) = mpsc::unbounded_channel();
+        let (control, controls) = mpsc::channel(2);
+        let (health, mut updates) = mpsc::unbounded_channel();
+        control.send(SpeechControl::PushToTalk(true)).await.unwrap();
+        let task = tokio::spawn(handler.run_with_health(SignalledCapture { frames: receive, consumed },
+            SpeechSegmenter::new(Gate, config).unwrap(), controls, CancellationToken::new(), Duration::from_secs(2),
+            move |value| { health.send(value).unwrap(); }));
+        feed_frames(&frames, &mut observed, &[1,2,3]).await;
+        assert_eq!(timeout(Duration::from_secs(2), updates.recv()).await.unwrap(), Some(AsrCaptureHealth::Recovering));
+        assert_eq!(timeout(Duration::from_secs(2), updates.recv()).await.unwrap(), Some(AsrCaptureHealth::Healthy));
+        assert!(final_events.try_recv().is_err());
+        feed_frames(&frames, &mut observed, &[4,5,6,0,0,11,12,13,0,0]).await;
+        let result = timeout(Duration::from_secs(2), final_events.recv()).await.unwrap().unwrap();
+        assert_eq!(result.transcript.text, "fresh utterance");
+        assert_eq!(worker.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(worker.restarts.load(Ordering::SeqCst), 1);
+        drop(frames);
+        task.await.unwrap().unwrap();
+        assert!(final_events.try_recv().is_err());
     }
 
     struct StreamingFixture(Arc<Mutex<Vec<i16>>>);

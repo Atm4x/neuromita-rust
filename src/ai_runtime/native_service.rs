@@ -3472,13 +3472,31 @@ impl AiHubNativeService {
         Ok(Default::default())
     }
 
+    pub(crate) async fn recover_indexed_asr(
+        &self, model: &crate::settings::SpeechModelReference,
+    ) -> Result<(), String> {
+        let _transition = self.registry.transition_gate(AiService::Asr).await;
+        let revision = model.source_key().ok_or("Exact ASR revision required for recovery")?;
+        let session = self.state.lock().await.indexed_speech.get(&NativeSpeechKind::Asr)
+            .cloned().ok_or("There is no indexed ASR session to recover")?;
+        session.check(&model.model_id, revision)?;
+        let prepared = self.prepare_indexed_speech(NativeSpeechKind::Asr, &model.model_id, revision)
+            .await?.ok_or("Selected ASR worker is unavailable for recovery")?;
+        let (worker, _) = self.launch_prepared_worker(
+            prepared.model, &prepared.request, prepared.execution.backend,
+            prepared.execution.gpu_luid.as_deref(), None,
+        ).await?;
+        session.replace_asr_worker(worker).await
+    }
+
     pub(crate) async fn transcribe_speech_stream(
         &self, permit: &ServiceInferencePermit<'_>, model: &crate::settings::SpeechModelReference,
         input: mpsc::Receiver<super::speech::AsrStreamInput>, partial: &watch::Sender<String>, stop: &CancellationToken,
-    ) -> Result<super::speech::Transcript, String> {
-        if !permit.authorizes(self.registry.as_ref(), AiService::Asr) { return Err("Inference permit does not belong to ASR owner".into()); }
-        let revision = model.source_key().ok_or("Exact ASR revision required")?;
-        let session = self.state.lock().await.indexed_speech.get(&NativeSpeechKind::Asr).cloned().ok_or("No active indexed ASR session")?;
+    ) -> Result<super::speech::Transcript, crate::audio::session::SpeechSessionError> {
+        use crate::audio::session::SpeechSessionError as Error;
+        if !permit.authorizes(self.registry.as_ref(), AiService::Asr) { return Err(Error::Asr("Inference permit does not belong to ASR owner".into())); }
+        let revision = model.source_key().ok_or_else(|| Error::Asr("Exact ASR revision required".into()))?;
+        let session = self.state.lock().await.indexed_speech.get(&NativeSpeechKind::Asr).cloned().ok_or_else(|| Error::Asr("No active indexed ASR session".into()))?;
         session.transcribe_stream(&model.model_id, revision, input, partial, stop).await
     }
 

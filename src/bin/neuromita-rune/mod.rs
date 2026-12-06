@@ -95,18 +95,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let options = options::Options::parse(std::env::args().skip(1).collect())?;
     let logging = neuromita::diagnostics::init().map_err(std::io::Error::other)?;
     let log_file=options.data.as_ref().map(|root|logging.attach(root)).transpose()?;
-    let previous_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |panic| {
-        if let Some(location) = panic.location() {
-            tracing::error!(
-                target: "neuromita::diagnostics",
-                file = location.file(),
-                line = location.line(),
-                "panic in the desktop process"
-            );
-        }
-        previous_hook(panic);
-    }));
     neuromita::diagnostics::boundary(Boundary::GuiStart, Outcome::Started);
     let onboarding = match &options.data {
         Some(root) => onboarding::startup_state(root.path())?,
