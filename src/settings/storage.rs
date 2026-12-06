@@ -399,7 +399,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), SettingsError> {
 }
 
 /// Explicitly releases the OS lock independently of inherited file handles.
-pub(super) struct SettingsWriterLease {
+pub(crate) struct SettingsWriterLease {
     file: std::fs::File,
 }
 
@@ -409,7 +409,7 @@ impl Drop for SettingsWriterLease {
     }
 }
 
-pub(super) fn writer_lock(path: &Path) -> Result<SettingsWriterLease, SettingsError> {
+pub(crate) fn writer_lock(path: &Path) -> Result<SettingsWriterLease, SettingsError> {
     let name = path
         .file_name()
         .ok_or_else(|| SettingsError::Storage("settings path has no file name".into()))?;
@@ -427,7 +427,7 @@ pub(super) fn writer_lock(path: &Path) -> Result<SettingsWriterLease, SettingsEr
     Ok(SettingsWriterLease { file })
 }
 
-fn atomic_replace(path: &Path, bytes: &[u8]) -> Result<(), SettingsError> {
+pub(crate) fn atomic_replace(path: &Path, bytes: &[u8]) -> Result<(), SettingsError> {
     let name = path
         .file_name()
         .ok_or_else(|| SettingsError::Storage("settings path has no file name".into()))?;

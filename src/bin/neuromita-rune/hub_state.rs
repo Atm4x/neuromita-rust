@@ -136,6 +136,7 @@ pub struct Package {
     pub supported: bool,
     pub bytes: u64,
     pub rvc_available: bool,
+    pub allows_recipe_model_selection: bool,
     pub preferred_model: Option<String>,
     pub preferred_backend: Option<NativeBackend>,
     pub models: Vec<Model>,
@@ -224,6 +225,7 @@ impl Package {
             supported: plan.host_supported,
             bytes: plan.package.archive.size_bytes,
             rvc_available: plan.rvc_available,
+            allows_recipe_model_selection: plan.allows_recipe_model_selection(),
             preferred_model,
             preferred_backend: plan.preferred_backend(),
             models,
@@ -798,8 +800,22 @@ impl Hub {
                             None
                         }
                     }
-                    WorkerBrowserUpdate::RecipePrepared { package, selection, review } => {
+                    WorkerBrowserUpdate::RecipePrepared { package, selection, review, already_installed } => {
                         self.replace_plan(&package);
+                        if already_installed && self.recipe.as_ref().is_some_and(|recipe| {
+                            recipe.stage == RecipeStage::Preparing
+                                && recipe.key.package_id == selection.package_id
+                                && recipe.key.archive_sha256 == selection.archive_sha256
+                        }) {
+                            self.recipe = None;
+                            if matches!(&self.confirmation, Some(Confirm::Package(key))
+                                if key.package_id == selection.package_id && key.archive_sha256 == selection.archive_sha256)
+                            {
+                                self.confirmation = None;
+                            }
+                            self.notice = Some(strings::hub_installed());
+                            return;
+                        }
                         if let Some(recipe) = &mut self.recipe { recipe.prepared(selection, review); }
                         None
                     }
@@ -949,8 +965,10 @@ impl State {
     pub fn hub_toggle_recipe_model(&mut self, id: &str) {
         if self.hub.busy() { return; }
         let Some(recipe) = &mut self.hub.recipe else { return; };
-        if recipe.stage != RecipeStage::Review || recipe.key.package_id == "rvc-v2" || recipe.selection.as_ref().is_some_and(|s| s.replace_archive.is_some()) { return; }
-        if !self.hub.packages.iter().find(|p| p.key == recipe.key).is_some_and(|p| p.models.iter().any(|m| m.id == id && m.recipe_installable())) { return; }
+        if recipe.stage != RecipeStage::Review || recipe.selection.as_ref().is_some_and(|s| s.replace_archive.is_some()) { return; }
+        if !self.hub.packages.iter().find(|p| p.key == recipe.key).is_some_and(|p| {
+            p.allows_recipe_model_selection && p.models.iter().any(|m| m.id == id && m.recipe_installable())
+        }) { return; }
         let Some(selection) = &mut recipe.selection else { return; };
         if selection.model_ids.iter().any(|m| m == id) { selection.model_ids.retain(|m| m != id); }
         else { selection.model_ids.push(id.into()); selection.model_ids.sort(); }
@@ -1080,7 +1098,7 @@ impl State {
             self.hub_review_recipe();
             return;
         }
-        if !plan.selection.has_resources() {
+        if !plan.has_installation_targets() {
             return;
         }
         let revision = match plan.revision() {

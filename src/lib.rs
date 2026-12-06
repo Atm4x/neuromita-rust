@@ -52,6 +52,7 @@ pub mod updater;
 
 pub mod releases;
 pub mod remote_voice;
+pub mod download_sources;
 pub mod version;
 pub mod video_capture;
 

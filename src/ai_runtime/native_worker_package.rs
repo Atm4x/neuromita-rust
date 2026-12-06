@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
-use crate::settings::{WorkerExecutionPreference, WorkerGpuIdentity};
+use crate::{download_sources::GithubReleaseSource, settings::{WorkerExecutionPreference, WorkerGpuIdentity}};
 
 use super::{
     native_https::{
@@ -26,7 +26,7 @@ use super::{
     },
     native_registry::{NativeFileRef, check_path, parse_sha256, safe_relative, verify_file},
     native_vendor_release::{
-        WORKER_RELEASE_TAG as TAG, archive_member, asset_url, bounded_archive_member, get_document,
+        archive_member, bounded_archive_member, get_document,
         redirects, supported, version_key,
     },
     native_worker_runtime,
@@ -542,6 +542,51 @@ impl WorkerPackagePlan {
         }
     }
 
+    pub fn initial_recipe_models(&self, requested: Option<&str>) -> Result<Vec<String>, String> {
+        let model = match requested {
+            Some(id) => {
+                let model = self.models.iter().find(|model| model.model_id == id)
+                    .ok_or("Selected model is not declared by this worker")?;
+                if self.uses_local_artifacts(model) {
+                    return Err("This worker release does not provide an automatic download for the selected model".into());
+                }
+                Some(model)
+            }
+            None if self.allows_recipe_model_selection() => self.default_download_model(),
+            None => None,
+        };
+        Ok(model
+            .filter(|model| !self.uses_local_artifacts(model) && !self.readiness(model).weights_ready)
+            .map(|model| model.model_id.clone())
+            .into_iter()
+            .collect())
+    }
+
+    pub fn allows_recipe_model_selection(&self) -> bool {
+        self.package.package_id != "rvc-v2"
+    }
+
+    pub(super) fn required_recipe_model(&self) -> Result<Option<&WorkerModel>, String> {
+        if self.allows_recipe_model_selection() {
+            return Ok(None);
+        }
+        self.models.iter().find(|model| {
+            model.model_id == "rvc_v2"
+                && WorkerPurpose::from_declaration(&self.package.package_id, model.service.as_deref())
+                    == Some(WorkerPurpose::VoiceConversion)
+        }).map(Some).ok_or_else(|| "RVC engine model is absent from the worker package".into())
+    }
+
+    pub(super) fn resolved_recipe_models(&self, selected: &[String]) -> Result<Vec<String>, String> {
+        let mut models = selected.to_vec();
+        if let Some(required) = self.required_recipe_model()?
+            && !models.contains(&required.model_id)
+        {
+            models.push(required.model_id.clone());
+        }
+        Ok(models)
+    }
+
     fn backend_candidates(&self) -> &'static [NativeBackend] {
         match self.package.package_id.as_str() {
             "silero-tts" => &[NativeBackend::Flex, NativeBackend::Cpu],
@@ -798,15 +843,15 @@ fn optional_artifacts(package: &str) -> &'static [&'static str] {
 }
 
 #[allow(dead_code)]
-pub(super) async fn list(stop: &CancellationToken) -> Result<Vec<WorkerPackage>, NativeHttpsError> {
+pub(super) async fn list(source: &GithubReleaseSource, stop: &CancellationToken) -> Result<Vec<WorkerPackage>, NativeHttpsError> {
     if !supported() {
         return Ok(Vec::new());
     }
     let client = Client::builder()
-        .redirect(redirects(true))
+        .redirect(redirects(&source.repository, true))
         .timeout(Duration::from_secs(15))
         .build()?;
-    let url = asset_url(TAG, "staged-release-index.json");
+    let url = source.asset_url("staged-release-index.json");
     let (_, bytes) = tokio::select! {
         _ = stop.cancelled() => return Err(NativeHttpsError::Canceled),
         result = get_document(&client, &url, MAX_METADATA_BYTES as usize) => result?,
@@ -1882,6 +1927,7 @@ fn rvc_model(manifest: &WorkerManifest) -> Option<WorkerModel> {
 }
 
 async fn prepare(
+    source: &GithubReleaseSource,
     root: &Path,
     package: &WorkerPackage,
     stop: &CancellationToken,
@@ -1910,11 +1956,11 @@ async fn prepare(
         archive
     } else {
         let archive = stage.root.join("package.zip");
-        let url = Url::parse(&asset_url(TAG, &package.archive.path))
+        let url = Url::parse(&source.asset_url(&package.archive.path))
             .map_err(|_| NativeHttpsError::Invalid("invalid worker archive URL"))?;
         let transport = NativeHttpsPackageTransfer::with_redirect_policy(
             Duration::from_secs(40),
-            redirects(true),
+            redirects(&source.repository, true),
         )?;
         transport
             .fetch_verified(
@@ -1940,12 +1986,13 @@ async fn prepare(
 }
 
 pub(super) async fn cache_archive(
+    source: &GithubReleaseSource,
     root: &Path, package: &WorkerPackage, stop: &CancellationToken,
     progress: &tokio::sync::mpsc::UnboundedSender<NativeTransferProgress>,
 ) -> Result<bool, NativeHttpsError> {
     if package.has_retained_archive(root) { return Ok(true); }
     let cached = package.discovery_archive(root);
-    let staged = prepare(root, package, stop, progress).await?;
+    let staged = prepare(source, root, package, stop, progress).await?;
     if cached.try_exists()? {
         let expected = NativeFileRef { path: "discovery.zip".into(), ..package.archive.clone() };
         if verify_file(cached.parent().unwrap(), &expected).is_ok() { return Ok(true); }
@@ -1960,6 +2007,7 @@ pub(super) async fn cache_archive(
 }
 
 pub(super) async fn cached_recipe_plan(
+    source: &GithubReleaseSource,
     root: &Path, package: WorkerPackage, hardware: &SystemHardware, stop: &CancellationToken,
 ) -> Result<(WorkerPackagePlan, PackageMetadata), NativeHttpsError> {
     let archive = package.discovery_archive(root);
@@ -1967,11 +2015,12 @@ pub(super) async fn cached_recipe_plan(
     let expected = NativeFileRef { path: archive.file_name().unwrap().to_string_lossy().into_owned(), ..package.archive.clone() };
     tokio::task::spawn_blocking(move || verify_file(&parent, &expected)).await.map_err(|_| NativeHttpsError::InstallerTask)??;
     let metadata = read_archive_metadata(&archive, &package, stop).await?;
-    let plan = project_plan(package, &metadata.manifest, metadata.model_plan.as_deref(), metadata.origin, hardware)?;
+    let plan = project_plan(source, package, &metadata.manifest, metadata.model_plan.as_deref(), metadata.origin, hardware)?;
     Ok((plan, metadata))
 }
 
 pub(super) async fn catalog_plan(
+    source: &GithubReleaseSource,
     root: &Path,
     package: WorkerPackage,
     hardware: &SystemHardware,
@@ -1979,6 +2028,7 @@ pub(super) async fn catalog_plan(
 ) -> Result<(WorkerPackagePlan, PackageMetadata), NativeHttpsError> {
     let metadata = read_catalog_metadata(root, &package, stop).await?;
     let mut plan = project_plan(
+        source,
         package,
         &metadata.manifest,
         metadata.model_plan.as_deref(),
@@ -2007,6 +2057,7 @@ fn supported_model_variant(package: &str, model: &str) -> bool {
 }
 
 fn project_plan(
+    source: &GithubReleaseSource,
     package: WorkerPackage,
     manifest: &WorkerManifest,
     model_plan: Option<&[u8]>,
@@ -2069,7 +2120,7 @@ fn project_plan(
         .filter(|model| supported_model_variant(&package.package_id, &model.model_id))
         .collect();
     Ok(WorkerPackagePlan {
-        url: asset_url(TAG, &package.archive.path),
+        url: source.asset_url(&package.archive.path),
         package,
         executable: m.executable.clone(),
         bundled_runtime: m.runtime_files.clone(),
@@ -2095,13 +2146,14 @@ fn project_plan(
 }
 
 pub(super) async fn install(
+    source: &GithubReleaseSource,
     root: &Path,
     package: &WorkerPackage,
     backend: Option<NativeBackend>,
     stop: &CancellationToken,
     progress: &tokio::sync::mpsc::UnboundedSender<NativeTransferProgress>,
 ) -> Result<bool, NativeHttpsError> {
-    let staged = prepare(root, package, stop, progress).await?;
+    let staged = prepare(source, root, package, stop, progress).await?;
     let _ = progress.send(NativeTransferProgress { phase: NativeTransferPhase::Publishing, transferred_bytes: package.archive.size_bytes, planned_bytes: Some(package.archive.size_bytes) });
     let backends = package_backends(&staged.manifest)?;
     if backend.is_some_and(|backend| !backends.contains(&backend)) {
@@ -2202,6 +2254,7 @@ mod tests {
             errors: vec![],
         };
         let mut plan = project_plan(
+            &crate::download_sources::ChannelSources::default().workers,
             package,
             &manifest,
             None,
@@ -2237,6 +2290,64 @@ mod tests {
             worker_ready: false,
             verification_error: (!weights_ready).then(|| "fixture weights missing".into()),
         }
+    }
+
+    #[test]
+    fn rvc_recipe_resolves_required_resources_independently_of_the_picker() {
+        use super::super::native_worker_recipe::{
+            WorkerRecipeEntry, WorkerRecipeModel, WorkerRecipePlan, WorkerRecipeSelection,
+        };
+
+        let mut package = synthetic_plan("rvc-v2", "rvc_v2", NativeBackend::Cpu, "voice_conversion");
+        package.service_installations.push(receipt(
+            "rvc_v2", "rvc-v2", super::super::AiService::VoiceConversion, true,
+        ));
+        let selected = package.initial_recipe_models(None).unwrap();
+        assert!(selected.is_empty());
+        let resolved = package.resolved_recipe_models(&selected).unwrap();
+        assert_eq!(resolved, ["rvc_v2"]);
+        assert_eq!(package.resolved_recipe_models(&resolved).unwrap(), resolved);
+        let mut plan = WorkerRecipePlan {
+            selection: WorkerRecipeSelection {
+                package_id: package.package.package_id.clone(),
+                archive_sha256: package.package.archive.sha256.clone(),
+                model_ids: selected,
+                include_rvc: false,
+                replace_archive: None,
+            },
+            entries: vec![WorkerRecipeEntry {
+                package: package.package.clone(),
+                execution: WorkerExecutionPreference { backend: NativeBackend::Cpu, gpu: None },
+                recommended: false,
+                installed: true,
+                destination: Default::default(),
+                models: vec![WorkerRecipeModel {
+                    id: resolved[0].clone(),
+                    title: "RVC v2".into(),
+                    bytes: 42,
+                    installed: true,
+                    destination: Default::default(),
+                    revision: [0; 32],
+                }],
+                archive_cached: false,
+            }],
+            runtimes: Vec::new(),
+            pending_rvc: None,
+            settings_revision: None,
+            inventory_revision: 0,
+        };
+        assert!(plan.has_installation_targets());
+        assert_eq!(plan.download_bytes(), 0);
+        assert!(plan.already_installed(&package));
+
+        plan.selection.replace_archive = Some("a".repeat(64));
+        assert!(!plan.already_installed(&package));
+        plan.selection.replace_archive = None;
+        package.service_installations[0].weights_ready = false;
+        plan.entries[0].models[0].installed = false;
+        assert_eq!(plan.download_bytes(), 42);
+        assert!(!plan.already_installed(&package));
+        assert_eq!(package.resolved_recipe_models(&[]).unwrap(), ["rvc_v2"]);
     }
 
     #[test]
@@ -2567,6 +2678,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing metadata for {}", package.package_id));
             let id = package.package_id.clone();
             let plan = project_plan(
+                &crate::download_sources::ChannelSources::default().workers,
                 package,
                 &metadata.manifest,
                 metadata.model_plan.as_deref(),

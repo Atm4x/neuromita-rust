@@ -62,6 +62,7 @@ pub async fn start(
         )
     })?;
     let mut config = config.with_prompt_catalog(prompts);
+    config.download_sources_root = Some(directory.to_owned());
     config.video_capture = video_capture;
     config.game_link = Some(crate::game_link::GameLinkConfig::new(
         "127.0.0.1:12345"

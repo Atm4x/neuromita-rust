@@ -24,9 +24,21 @@ pub trait ReleaseFeed: Send + Sync {
     fn fetch(&self) -> ReleaseFuture<'_>;
 }
 
-#[derive(Default)]
 pub struct GithubReleaseFeed {
+    repository: String,
     catalog: OnceCell<GithubUpdateCatalog>,
+}
+
+impl Default for GithubReleaseFeed {
+    fn default() -> Self {
+        Self::new(RELEASE_REPOSITORY.into())
+    }
+}
+
+impl GithubReleaseFeed {
+    pub(crate) fn new(repository: String) -> Self {
+        Self { repository, catalog: OnceCell::new() }
+    }
 }
 
 impl ReleaseFeed for GithubReleaseFeed {
@@ -34,19 +46,19 @@ impl ReleaseFeed for GithubReleaseFeed {
         Box::pin(async move {
             let catalog = self
                 .catalog
-                .get_or_try_init(|| async { GithubUpdateCatalog::new(RELEASE_REPOSITORY) })
+                .get_or_try_init(|| async { GithubUpdateCatalog::new(&self.repository) })
                 .await
                 .map_err(|error| error.to_string())?;
             catalog
                 .releases()
                 .await
-                .map(project_releases)
+                .map(|releases| project_releases(&self.repository, releases))
                 .map_err(|error| error.to_string())
         })
     }
 }
 
-fn project_releases(releases: Vec<GithubRelease>) -> Vec<ReleaseRecord> {
+fn project_releases(repository: &str, releases: Vec<GithubRelease>) -> Vec<ReleaseRecord> {
     let mut seen = HashSet::new();
     let mut cards = Vec::new();
     for release in releases {
@@ -62,7 +74,7 @@ fn project_releases(releases: Vec<GithubRelease>) -> Vec<ReleaseRecord> {
             continue;
         }
         let details = normalize_body(release.body.as_deref().unwrap_or_default());
-        let url = format!("https://github.com/{RELEASE_REPOSITORY}/releases/tag/{tag}");
+        let url = format!("https://github.com/{repository}/releases/tag/{tag}");
         let summary = summarize_body(&details);
         cards.push(ReleaseRecord {
             id: tag.clone(),
@@ -155,12 +167,12 @@ mod tests {
             {"tag_name":"v0.3.0","draft":true,"assets":[asset("neuromita-gui-windows-x86_64.exe")]}
         ]))
         .unwrap();
-        let result = project_releases(releases);
+        let result = project_releases("test-owner/test-repo", releases);
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].id, "v0.2.0");
         assert_eq!(
             result[0].url,
-            format!("https://github.com/{RELEASE_REPOSITORY}/releases/tag/v0.2.0")
+            "https://github.com/test-owner/test-repo/releases/tag/v0.2.0"
         );
     }
 

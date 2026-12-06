@@ -562,7 +562,11 @@ fn run_inner() -> Result<(), Box<dyn Error>> {
         let notice = launcher_for_play.borrow_mut().toggle_play();
         handler(ShellCommand::LauncherFeedback(notice));
     });
-    let update_checker = Rc::new(NativeUpdateChecker::new(&window));
+    let sources = neuromita::download_sources::DownloadSources::open(root.path())?;
+    let update_checker = Rc::new(NativeUpdateChecker::new(
+        &window,
+        sources.active().application_repository.clone(),
+    ));
     let finished_checker = update_checker.clone();
     let update_handler = dispatch.clone();
     let install_directory = root.path().to_path_buf();

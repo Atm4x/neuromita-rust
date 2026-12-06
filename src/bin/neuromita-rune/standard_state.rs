@@ -149,6 +149,8 @@ impl DatasetBrowser {
 pub(super) struct StandardUi {
     pub numbers:BTreeMap<Number,TextEdit>, last:BTreeMap<Number,u32>,
     pub camera_combo:rune_kit::ComboboxState,
+    pub embedding_combo:rune_kit::ComboboxState,
+    pub reranker_combo:rune_kit::ComboboxState,
     pub beat_ticket:Option<uuid::Uuid>,
     pub beat_indexing:bool,
     pub beat_cancelling:bool,

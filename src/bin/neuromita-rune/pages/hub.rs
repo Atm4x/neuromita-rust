@@ -99,7 +99,8 @@ fn category_bar(s: &State) -> El {
         .children(Category::ALL.into_iter().map(|category| {
             let selected = s.hub.category == category;
             let count = if category == Category::Voices {
-                s.inventory.as_ref().map_or(0, |c| c.voice_sets.len() + c.available_voice_sets.iter().filter(|v| !c.voice_sets.iter().any(|i| i.identity == v.identity)).count())
+                s.voice_inventory.as_ref().and_then(|result| result.as_ref().ok())
+                    .map_or(0, |c| c.installed.len() + c.available.iter().filter(|v| !c.installed.iter().any(|i| i.identity == v.identity)).count())
             } else { s.hub.cards.iter().filter(|c| category.accepts(&c.category)).count() };
             let name = match category {
                 Category::Tts => "TTS",
@@ -305,17 +306,23 @@ fn recipe_caption(s: &State, stage: RecipeStage) -> String {
 
 fn voice_set_catalog(s: &State) -> El {
     let mut list = col().w_full().gap(10.0);
-    if let Some(inventory) = &s.inventory {
-        let installed = &inventory.voice_sets;
-        for set in installed.iter().chain(inventory.available_voice_sets.iter().filter(|v| !installed.iter().any(|i| i.identity == v.identity))) {
+    if let Some(Ok(inventory)) = &s.voice_inventory {
+        let installed = &inventory.installed;
+        for set in installed.iter().chain(inventory.available.iter().filter(|v| !installed.iter().any(|i| i.identity == v.identity))) {
             let ready = installed.iter().any(|i| i.identity == set.identity);
             let identity = set.identity.clone();
             list = list.child(panel().w_full().padding(14.0).child(row().items_center().gap(10.0)
-                .child(col().grow(1.0).gap(4.0).child(label(&set.name, 16.0, 650.0, TEXT)).child(body(format!("{} · {}", set.locale, set.version))))
+                .child(col().grow(1.0).gap(4.0).child(label(&set.name, 16.0, 650.0, TEXT)).child(body(format!("{}, {}", set.locale, set.version))))
                 .child(if ready { badge(s.t(tr::hub_installed()), SUCCESS) } else { primary_enabled(&format!("hub-voice-set-{}-{}", identity.id, identity.revision), s.t(tr::hub_install()), !s.hub.locked()).on_press(move |s: &mut State| s.hub_submit(Pending::VoiceSet, Command::PreviewVoiceSet(identity.clone()))) })));
         }
-        if installed.is_empty() && inventory.available_voice_sets.is_empty() { list = list.child(body(s.t(tr::hub_empty_filter()))); }
-        for error in &inventory.voice_set_issues { list = list.child(label(error, 12.0, 500.0, MUTED).wrap()); }
+        if installed.is_empty() && inventory.available.is_empty() { list = list.child(body(s.t(tr::hub_empty_filter()))); }
+        for error in &inventory.issues { list = list.child(label(error, 12.0, 500.0, MUTED).wrap()); }
+    } else if let Some(Err(error)) = &s.voice_inventory {
+        list = list.child(body(error.clone()).wrap());
+    } else if !s.preview {
+        list = list.child(row().gap(8.0).items_center()
+            .child(rune_kit::Loader::new().size(14.0).build(&super::super::theme::kit()))
+            .child(body(s.t(tr::settings_choices_loading()))));
     }
     col().grow(1.0).min_h(0.0).gap(12.0).child(category_bar(s))
         .child(row().items_center().gap(9.0).child(heading(s.t(tr::hub_voice_sets())).grow(1.0))
@@ -429,7 +436,7 @@ fn recipe_review(s: &State, recipe: &RecipeSession, layer: &mut Vec<El>) -> El {
     let Some(package) = s.hub.packages.iter().find(|p| p.key.package_id == selection.package_id && p.key.archive_sha256 == selection.archive_sha256) else { return body(s.t(tr::hub_issue())); };
     let busy = s.hub.busy();
     let updating = selection.replace_archive.is_some();
-    let enabled = !updating && !busy && selection.package_id != "rvc-v2" && package.models.iter().any(|m| m.recipe_installable());
+    let enabled = !updating && !busy && package.allows_recipe_model_selection && package.models.iter().any(|m| m.recipe_installable());
     let count = selection.model_ids.len();
     let caption = match count {
         0 => s.t(tr::hub_recipe_no_models()),
@@ -464,8 +471,10 @@ fn recipe_review(s: &State, recipe: &RecipeSession, layer: &mut Vec<El>) -> El {
             .focus_return("hub-recipe-model-trigger").modal(true,State::hub_finish_recipe_models)
             .anchored_fit("hub-recipe-model-trigger",Side::Bottom,Align::Center,5.0));
     }
-    let mut result = col().w_full().gap(12.0)
-        .child(col().gap(5.0).child(label(s.t(tr::hub_models()),12.0,550.0,MUTED)).child(trigger));
+    let mut result = col().w_full().gap(12.0);
+    if package.allows_recipe_model_selection {
+        result = result.child(col().gap(5.0).child(label(s.t(tr::hub_models()),12.0,550.0,MUTED)).child(trigger));
+    }
     if selection.replace_archive.is_some() {
         result = result.child(body(s.t(tr::hub_update_stops_worker())).wrap());
     } else if matches!(selection.package_id.as_str(), "silero-tts" | "f5-tts" | "fish-speech-1.5" | "omnivoice") {
@@ -544,7 +553,8 @@ fn recipe_dialog(s: &State, key: &Key, layer: &mut Vec<El>) -> El {
     if stage.is_some_and(RecipeStage::transferring) {
         footer = footer.child(danger_button("hub-recipe-cancel-operation", s.t(tr::hub_recipe_cancel_action()),false).disabled(stage == Some(RecipeStage::Cancelling)).on_press(|s: &mut State| s.hub_request_cancel_recipe()));
     } else if stage == Some(RecipeStage::Review) {
-        let can_confirm = !s.hub.busy() && recipe.is_some_and(|r| !r.model_menu && r.selection.as_ref().is_some_and(|selection| selection.has_resources()));
+        let can_confirm = !s.hub.busy() && recipe.is_some_and(|r| !r.model_menu
+            && r.plan.as_ref().is_none_or(|plan| plan.has_installation_targets()));
         if s.hub.packages.iter().find(|p| &p.key == key).is_some_and(|p| p.models.iter().any(|m| m.artifacts.iter().any(|(_, required)| *required))) {
             let key = key.clone();
             footer = footer.child(button("hub-recipe-manual", s.t(tr::hub_recipe_manual())).disabled(s.hub.busy()).on_press(move |s: &mut State| {

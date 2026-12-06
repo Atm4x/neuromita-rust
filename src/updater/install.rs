@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 use super::{
     CheckedRelease, GithubUpdateCatalog, UpdateAsset, UpdateError, UpdateStager,
     activation::{ActivationError, SingleFileActivator},
-    check::{NATIVE_REPOSITORY, NativeDownloadResult, NativeUpdateResult, assess_native_release, latest_native_release, native_asset_name},
+    check::{NativeDownloadResult, NativeUpdateResult, assess_native_release, latest_native_release, native_asset_name},
     handoff::{self, HandoffError},
 };
 use crate::portable::PortableDataRoot;
@@ -66,6 +66,7 @@ fn running_gui_activator(
 /// Explicit installation request; stages the latest release and prepares a fully verified
 /// transaction. Only the GUI event-loop owner may perform the later helper handoff.
 pub async fn prepare_latest_native_update(
+    repository: &str,
     data_root: &PortableDataRoot,
     cancel: &CancellationToken,
 ) -> Result<NativeInstallOutcome, NativeInstallError> {
@@ -80,7 +81,7 @@ pub async fn prepare_latest_native_update(
     if cancel.is_cancelled() {
         return Err(UpdateError::Cancelled.into());
     }
-    let Some(release) = latest_native_release().await? else {
+    let Some(release) = latest_native_release(repository).await? else {
         return Ok(NativeInstallOutcome::NotEligible(
             NativeUpdateResult::NotPublished,
         ));
@@ -147,6 +148,7 @@ fn reviewed_asset<'a>(
 /// Revalidate the exact previously downloaded release, never substitute latest or
 /// download a missing candidate implicitly. Activation is still a separate GUI decision.
 pub async fn prepare_reviewed_native_update(
+    repository: &str,
     data_root: &PortableDataRoot,
     review: &NativeDownloadResult,
     cancel: &CancellationToken,
@@ -158,7 +160,7 @@ pub async fn prepare_reviewed_native_update(
         .ok_or(NativeInstallError::ReviewChanged)?;
     let activator = running_gui_activator(data_root)?;
     handoff::validate_handoff_environment(&activator)?;
-    let catalog = GithubUpdateCatalog::new(NATIVE_REPOSITORY)?;
+    let catalog = GithubUpdateCatalog::new(repository)?;
     let release = tokio::select! {
         _ = cancel.cancelled() => return Err(UpdateError::Cancelled.into()),
         result = catalog.release_assets(tag) => result?,

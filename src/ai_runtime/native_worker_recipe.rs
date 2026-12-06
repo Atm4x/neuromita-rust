@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use serde::Serialize;
 
 use super::{
-    native_worker_package::{WorkerBackendDependency, WorkerPackage},
+    native_worker_package::{WorkerBackendDependency, WorkerPackage, WorkerPackagePlan},
 };
 use crate::settings::WorkerExecutionPreference;
 
@@ -16,12 +16,6 @@ pub struct WorkerRecipeSelection {
     pub include_rvc: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replace_archive: Option<String>,
-}
-
-impl WorkerRecipeSelection {
-    pub fn has_resources(&self) -> bool {
-        !self.model_ids.is_empty() || self.include_rvc || self.replace_archive.is_some()
-    }
 }
 
 #[derive(Debug)]
@@ -72,6 +66,31 @@ pub struct WorkerRecipePlan {
 }
 
 impl WorkerRecipePlan {
+    pub fn has_installation_targets(&self) -> bool {
+        self.selection.replace_archive.is_some()
+            || self.pending_rvc.is_some()
+            || self.entries.iter().any(|entry| !entry.models.is_empty())
+    }
+
+    pub fn already_installed(&self, package: &WorkerPackagePlan) -> bool {
+        self.selection.replace_archive.is_none()
+            && !self.selection.include_rvc
+            && self.has_installation_targets()
+            && self.download_bytes() == 0
+            && self.runtimes.iter().all(|runtime| runtime.installed)
+            && self.entries.iter().all(|entry| {
+                entry.installed && entry.models.iter().all(|installed| {
+                    installed.installed && package.models.iter().any(|model| {
+                        if model.model_id != installed.id {
+                            return false;
+                        }
+                        let readiness = package.readiness(model);
+                        readiness.selectable && readiness.execution_configured
+                    })
+                })
+            })
+    }
+
     pub fn revision(&self) -> Result<String, String> {
         let bytes = serde_json::to_vec(self).map_err(|error| error.to_string())?;
         Ok(ring::digest::digest(&ring::digest::SHA256, &bytes)

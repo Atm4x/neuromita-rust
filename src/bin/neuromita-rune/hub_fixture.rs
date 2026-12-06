@@ -205,6 +205,7 @@ pub fn fixture() -> Hub {
             supported: true,
             bytes: 1024 * 1024 * 24,
             rvc_available: true,
+            allows_recipe_model_selection: id != "rvc-v2",
             preferred_model: Some(preferred.into()),
             preferred_backend: Some(backend),
             models,

@@ -17,6 +17,25 @@ impl Drop for TestRoot {
     }
 }
 
+#[cfg(all(windows, feature = "rune-ui", debug_assertions))]
+#[test]
+fn rune_starts_on_the_windows_main_thread() {
+    let root = TestRoot::new();
+    let tree = root.0.join("desktop.tree");
+    let output = Command::new(env!("CARGO_BIN_EXE_neuromita"))
+        .args(["--ui-preview", "--tree"])
+        .arg(&tree)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(fs::read_to_string(tree).unwrap().contains("app-shell"));
+}
+
 #[test]
 fn cli_file_records_only_owned_lifecycle_events() {
     let root = TestRoot::new();

@@ -975,6 +975,14 @@ pub fn settings_waiting() -> LocalizedText {
     i18n("rune.settings.waiting", "Ожидание настроек Core…")
 }
 
+pub fn settings_choices_loading() -> LocalizedText {
+    i18n("rune.settings.choices-loading", "Загрузка списка…")
+}
+
+pub fn settings_choices_unavailable() -> LocalizedText {
+    i18n("rune.settings.choices-unavailable", "Не удалось загрузить список")
+}
+
 pub fn settings_not_migrated() -> LocalizedText {
     i18n(
         "rune.settings.not-migrated",

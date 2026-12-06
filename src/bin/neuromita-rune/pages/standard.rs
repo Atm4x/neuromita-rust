@@ -52,15 +52,84 @@ fn tools(s:&State,v:&AppSettings)->El{
     for (i,key,ru,en,on,available) in [(0,"models-tools-enable","Вызов инструментов","Tool calls",p.enabled,true),(1,"models-calculator","Калькулятор","Calculator",p.calculator,p.enabled),(2,"models-memory-search","Поиск воспоминаний","Memory search",p.memory_search,p.enabled),(3,"models-web-search","Поиск в интернете","Web search",p.web.search_enabled,p.enabled&&p.web.search_endpoint.is_some()),(4,"models-web-reader","Чтение страниц","Web reader",p.web.reader_enabled,p.enabled&&!p.web.reader_allowed_hosts.is_empty())]{let mut next=p.clone();match i{0=>next.enabled=!on,1=>next.calculator=!on,2=>next.memory_search=!on,3=>next.web.search_enabled=!on,_=>next.web.reader_enabled=!on};next.web.enabled=next.web.search_enabled||next.web.reader_enabled;body=body.child(toggle(s,key,local(s,ru,en),on,available,Section::Tools(next)));}
     body.child(number(s,Number::ToolDepth,local(s,"Макс. глубина цепочки тулов","Maximum tool chain depth"),p.enabled)).child(sk::value_row(local(s,"Напоминания","Reminders"),local(s,if v.reminders.enabled{"Включено"}else{"Выключено"},if v.reminders.enabled{"Enabled"}else{"Disabled"}))).child(note(s,"Поиск и чтение требуют настроенного HTTPS endpoint и списка разрешённых хостов.","Search and reading require a configured HTTPS endpoint and explicit host allowlist."))
 }
-pub fn models(s:&State,v:&AppSettings)->El{
+fn knowledge_model(
+    s: &State,
+    v: &AppSettings,
+    service: neuromita::ai_runtime::AiService,
+    layer: &mut Vec<El>,
+) -> El {
+    use neuromita::ai_runtime::AiService;
+    use rune_kit::{Combobox, ComboboxOption};
+
+    let reranker = service == AiService::Reranker;
+    let (key, title) = if reranker {
+        ("settings-rag-reranker", "Reranker")
+    } else {
+        ("settings-rag-embedding", "Embedding")
+    };
+    let selected = v.native_knowledge.0.as_ref().and_then(|knowledge| {
+        if reranker { knowledge.reranker.as_ref().map(|rank| &rank.model) } else { Some(&knowledge.embedding) }
+    });
+    let mut models = Vec::new();
+    for package in &s.hub.packages {
+        for model in &package.models {
+            for receipt in model.receipts.iter().filter(|receipt| receipt.service == service && receipt.selectable) {
+                let id = format!("{}:{}", receipt.reference.package_id, receipt.reference.model_id);
+                if !models.iter().any(|(key, _, _)| key == &id) {
+                    models.push((id, model.title.clone(), receipt.clone()));
+                }
+            }
+        }
+    }
+    let current = models.iter().find(|(_, _, receipt)| Some(&receipt.reference) == selected);
+    let options = models.iter().map(|(id, title, _)| ComboboxOption::new(id, title)).collect::<Vec<_>>();
+    let loading = sk::worker_choices_loading(s);
+    let trigger_key = format!("{key}-value-trigger");
+    let trigger = if loading {
+        sk::loading_field_trigger(s, &trigger_key)
+    } else {
+        let value = current.map(|(_, title, _)| title.clone()).unwrap_or_else(|| {
+            if models.is_empty() && s.worker_catalog_error.is_some() {
+                s.t(strings::settings_choices_unavailable())
+            } else if let Some(selected) = selected {
+                selected.model_id.clone()
+            } else if models.is_empty() {
+                local(s, "Нет установленных моделей", "No installed models")
+            } else {
+                s.t(strings::ref_voice_local_choose())
+            }
+        });
+        sk::field_trigger(s, &trigger_key, value, None)
+    };
+    let combo = if reranker {
+        Combobox::new(key, &s.standard_ui.reranker_combo, &options, |s: &mut State| &mut s.standard_ui.reranker_combo)
+    } else {
+        Combobox::new(key, &s.standard_ui.embedding_combo, &options, |s: &mut State| &mut s.standard_ui.embedding_combo)
+    };
+    sk::field_row(title.into(), combo
+        .label(title)
+        .current(current.map(|(id, _, _)| id.as_str()))
+        .trigger(trigger)
+        .disabled(loading || models.is_empty() || !s.standard_editable() || s.hub.busy()
+            || (reranker && v.native_knowledge.0.is_none()))
+        .max_height(280.0)
+        .on_choose(move |s: &mut State, id, _| {
+            if let Some((_, _, receipt)) = models.iter().find(|(key, _, _)| key == id) {
+                s.hub_select(receipt.clone());
+            }
+        })
+        .build(&super::super::theme::kit(), layer))
+}
+
+pub fn models(s:&State,v:&AppSettings,layer:&mut Vec<El>)->El{
     let mut dedup=v.memory;dedup.model_add_dedup_enabled=!dedup.model_add_dedup_enabled;
     let history=v.history_generation;let modes=[(HistoryGenerationMode::Off,"Off"),(HistoryGenerationMode::Keyword,"Keyword"),(HistoryGenerationMode::Fts,"FTS"),(HistoryGenerationMode::Vector,"Vector"),(HistoryGenerationMode::Fusion,"Fusion")];
     let rag=col().gap(8.0).child(sk::ink(local(s,"Режим поиска по истории","History retrieval mode"))).child(row().gap(6.0).children(modes.into_iter().map(|(mode,title)|{let mut next=history;next.mode=mode;let available=s.standard_editable()&&(!matches!(mode,HistoryGenerationMode::Vector|HistoryGenerationMode::Fusion)||v.native_knowledge.0.is_some()||mode==history.mode);sk::button_enabled(&format!("models-rag-{title}"),title.into(),None,mode==history.mode,available).on_press(move|s:&mut State|if available{s.save_standard(Section::History(next));})})))
         .child(number(s,Number::Results,local(s,"Макс. результатов RAG","Maximum RAG results"),history.mode!=HistoryGenerationMode::Off))
         .child(number(s,Number::Content,local(s,"Символов на результат","Characters per result"),history.mode!=HistoryGenerationMode::Off))
         .child(number(s,Number::Window,local(s,"Активные сообщения","Active messages"),history.mode!=HistoryGenerationMode::Off))
-        .child(sk::value_row("Embedding".into(),v.native_knowledge.0.as_ref().map(|n|n.embedding.model_id.clone()).unwrap_or_else(||"—".into())))
-        .child(sk::value_row("Reranker".into(),v.native_knowledge.0.as_ref().and_then(|n|n.reranker.as_ref()).map(|n|n.model.model_id.clone()).unwrap_or_else(||"—".into())))
+        .child(knowledge_model(s, v, neuromita::ai_runtime::AiService::Embedding, layer))
+        .child(knowledge_model(s, v, neuromita::ai_runtime::AiService::Reranker, layer))
         .child(button(s,"models-open-hub","AI Hub".into(),true,|s|s.navigate(Page::AiHub)));
     col().w_full().gap(12.0)
         .child(section(s,"models-request",local(s,"Поведение запросов","Request behavior"),local(s,"Поведение запросов и работа инструментов. Параметры генерации — в API-пресете.","Request behavior and tools. Generation parameters belong to API presets."),'\u{f085}',true,tools(s,v)))

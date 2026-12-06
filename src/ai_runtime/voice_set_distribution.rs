@@ -24,7 +24,7 @@ use super::{
         VoiceSet, VoiceSetManifest, VoiceSetReference, VoiceSetSummary, digest,
     },
 };
-use crate::character::CharacterId;
+use crate::{character::CharacterId, download_sources::GithubReleaseSource};
 
 const MAX_INDEX: usize = 2 * 1024 * 1024;
 const SIGNING_DOMAIN: &str = "neuromita.voice-set-index.v1\n";
@@ -118,12 +118,13 @@ impl Catalog {
     }
 }
 
-pub(super) fn origin() -> Result<NativeHttpsOrigin, String> {
-    NativeHttpsOrigin::parse(
-        option_env!("NEUROMITA_VOICE_SET_ORIGIN")
-            .ok_or("VoiceSet publisher origin is not configured")?,
-    )
-    .map_err(|e| e.to_string())
+pub(super) fn origin(source: &GithubReleaseSource) -> Result<NativeHttpsOrigin, String> {
+    NativeHttpsOrigin::parse(&source.asset_url("")).map_err(|e| e.to_string())
+}
+
+pub(super) fn catalog_root(root: &Path, origin: &NativeHttpsOrigin, publisher: &str) -> PathBuf {
+    let identity = format!("{}\n{publisher}", origin.url());
+    root.join(".catalogs").join(digest(identity.as_bytes()))
 }
 
 pub(super) fn publisher() -> Result<&'static str, String> {
@@ -193,8 +194,8 @@ pub(super) async fn refresh(
     let bytes = tokio::select! {
         _ = stop.cancelled() => return Err("VoiceSet refresh cancelled".into()),
         result = async {
-            let mut response = client.get(endpoint(origin, "index/voice-set-index.json").map_err(|e| e.to_string())?).send().await.map_err(|e| e.to_string())?;
-            if response.status() != reqwest::StatusCode::OK { return Err("VoiceSet index HTTP error".into()); }
+            let mut response = client.get(endpoint(origin, "voice-set-index.json").map_err(|e| e.to_string())?).send().await.map_err(|e| e.to_string())?;
+            if response.status() != reqwest::StatusCode::OK { return Err(format!("VoiceSet index HTTP {}", response.status())); }
             let mut bytes = Vec::new();
             while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
                 if bytes.len() + chunk.len() > MAX_INDEX { return Err("VoiceSet index exceeds size limit".into()); }
@@ -405,11 +406,7 @@ impl Release {
             if let Some(prior) = downloaded.get(&file.sha256) {
                 fs::hard_link(prior, &target)?;
             } else {
-                // Assets are flat and content-addressed under a release tag equal to the manifest digest.
-                let url = endpoint(
-                    &origin,
-                    &format!("{}/{}", release.identity.revision, file.sha256),
-                )?;
+                let url = endpoint(&origin, &file.sha256)?;
                 transfer
                     .fetch_verified(
                         url,

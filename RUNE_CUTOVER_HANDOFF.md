@@ -525,3 +525,37 @@ Linux x86_64, Rust `1.100.0 (0ef1bc386 2026-11-09)`. Offline vendored build. Cor
 - Rust `a1c88044` and Unity [`2592ee7b6`](https://github.com/Atm4x/NeuroMita-Unity/commit/2592ee7b6) were verified together. Unity's current WAV track requests Beat Sync through GameLink. The match is scoped by request and source. Pending analysis is cancelled on track change or stop. The existing music animation layer consumes the timeline and Rust owns the reusable cache.
 - Unity 6000.3.12f1 Play Mode, MilaHouse, verified official Beat This 1.0.1. Rust cached 13 beats at 120 BPM for a fresh 6.5-second WAV. Unity sampled a 0.5-second period during playback. Mila's standard music animation layer used that period and updated its pose over six measured changes. Unity recompiled with no errors and the test left Play Mode. #29 acceptance covers playable WAV in the configured music folder.
 - #25 and #50 have been closed after the microphone-loss regression and the combined archive process test respectively.
+
+## Latest checkpoint — portable download channels
+
+- The standalone app creates `UserData/download-sources.json` beside the executable by default. The Test channel starts active, and Test and Release initially point to the same repositories. The active channel supplies the app release feed and updater, the AI Hub worker index and archives, and the separate VoiceSet catalog. Worker model plans continue to supply the original sources of third-party resources referenced by the workers.
+- Startup compares each value with the SHA-256 of the previous built-in default. It advances unchanged defaults and preserves user edits. GitHub repositories and tags are validated before the file is replaced. Local VoiceSets remain available across channels. The verified online index is cached per release endpoint and publisher.
+- The default VoiceSet source is the single `voicesets` release in `Atm4x/neuromita-rust`. The catalog is `voice-set-index.json` and resources are assets named by SHA-256, shared across sets. The portable offline TAR path is still available from AI Hub.
+- Windows offline build passed. A headless smoke test verified first-run creation and a second startup with an edited channel and tag. The serial library run passed 909 tests with 18 ignored. Strict Clippy stops at the existing duplicate localization module. Workspace formatting reports existing formatting diffs.
+
+## NEXT_AGENT — VoiceSet publication
+
+- Provision the approved VoiceSet publisher and policy for the target build. Publish the signed index and resource assets to the configured release, then verify refresh, preview and download through the existing AI Hub presenter. See [VoiceSet distribution](docs/03-runtime/voice-set-distribution.md).
+
+## Windows GUI startup regression
+
+- Both desktop startup and Rune preview failed with Windows exception `0xc00000fd`. The captured stacks led through Rune's by-value state initialization into `State::base`. In the Windows debug build, the app state occupied 32,304 bytes and startup exhausted the main thread's 1 MiB stack reserve.
+- Heap-own the settings page states, bringing `State` to 6,936 bytes in the debug executable. A subprocess regression renders the top-level UI using the executable's main thread. All three diagnostics integration tests passed. A native Windows window opened and closed normally with an isolated profile, and Settings, AI Hub and Sandbox previews rendered. The Windows offline build passed.
+
+## RVC installation review
+
+- The live MCP inventory showed the RVC v2 1.0.1 package and engine weights verified, Ru VoiceSet installed, and 1.0.2 available as a worker update. The old review sent only models with missing weights, so the RVC validation rejected an empty selection even though the required files were on disk.
+- Core now resolves the engine model separately from the picker for both standalone RVC and RVC added to a TTS recipe. Review, confirmation and transfer use the resolved entries and the configured RVC backend. A fully installed recipe closes without a transfer, while a worker update retains its own review and activation path.
+- Windows offline build and AI Hub render smoke passed. All 17 worker-package tests passed, including empty-picker resolution, zero-byte reuse and the missing-resource case. The live profile was left on RVC v2 1.0.1.
+
+## Settings startup and worker catalog
+
+- The desktop runtime publishes the first Core settings snapshot before waiting for worker discovery. Hardware and native catalog discovery run as separate tasks. Indexed catalog requests are coalesced, and settings changes no longer await the catalog scan. A manual update check reports completion after the refreshed catalog result is published.
+- Windows offline build passed. Three desktop tests passed, covering initial settings delivery ahead of the catalog, settings persistence, and opening a cached worker with an explicit update check. Strict Clippy and workspace formatting still report the existing localization-module and formatting problems.
+
+## Settings picker loading and VoiceSet inventory
+
+- Rune shows an animated loader in the ASR, TTS, embedding, reranker and VoiceSet fields until their inventory arrives. Empty and unavailable inventories have distinct terminal states. The semantic pickers use the existing knowledge-model selection command.
+- VoiceSet discovery has its own typed Core snapshot. It validates manifests, file presence and sizes separately from worker archive and weight verification. The local VoiceSet picker and AI Hub Voices share this projection. MCP retains the combined inventory response.
+- ASR, TTS and VoiceSet selections track their own pending acknowledgements. VoiceSet validation runs off the desktop command loop. Worker catalog activity does not hold the general settings form lock.
+- Eight focused desktop tests passed, including independent loader transitions, concurrent picker selection and ordinary settings persistence.

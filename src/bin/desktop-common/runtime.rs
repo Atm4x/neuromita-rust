@@ -345,6 +345,7 @@ pub enum WorkerBrowserUpdate {
     UpdatesChecked,
     Plan(Box<WorkerPackagePlan>),
     RecipePrepared {
+        already_installed: bool,
         package: Box<WorkerPackagePlan>,
         selection: neuromita::ai_runtime::native_worker_recipe::WorkerRecipeSelection,
         review: Result<Box<neuromita::ai_runtime::native_worker_recipe::WorkerRecipePlan>, String>,
@@ -419,30 +420,14 @@ impl WorkerBrowserSelection {
                 let package = owner.worker_package_plan(&selection.package_id, &selection.archive_sha256).await?;
                 selection.include_rvc = selection.replace_archive.is_none()
                     && selection.package_id == "silero-tts" && !package.rvc_available;
-                let initial = match model {
-                    _ if selection.replace_archive.is_some() => None,
-                    Some(id) => {
-                        let model = package
-                            .models
-                            .iter()
-                            .find(|model| model.model_id == id)
-                            .ok_or("Selected model is not declared by this worker")?;
-                        if package.uses_local_artifacts(model) {
-                            return Err("This worker release does not provide an automatic download for the selected model".into());
-                        }
-                        Some(model)
-                    }
-                    None if selection.model_ids.is_empty() => package.default_download_model(),
-                    None => None,
-                };
-                if let Some(model) = initial.filter(|model| !package.uses_local_artifacts(model) && !package.readiness(model).weights_ready)
-                    && !selection.model_ids.contains(&model.model_id)
-                {
-                    selection.model_ids.push(model.model_id.clone());
-                    selection.model_ids.sort();
+                if selection.replace_archive.is_none() {
+                    selection.model_ids = package.initial_recipe_models(model.as_deref())?;
                 }
                 let review = owner.preview_worker_recipe(selection.clone()).await.map(Box::new);
-                Ok(WorkerBrowserUpdate::RecipePrepared { package: Box::new(package), selection, review })
+                let already_installed = review.as_ref().is_ok_and(|plan| plan.already_installed(&package));
+                Ok(WorkerBrowserUpdate::RecipePrepared {
+                    package: Box::new(package), selection, review, already_installed,
+                })
             }
             WorkerBrowserCommand::DiscoverRecipeRvc { selection, revision } => owner.discover_recipe_rvc(selection, &revision, &cancel).await.map(|plan| WorkerBrowserUpdate::RecipePlan(Box::new(plan))),
             WorkerBrowserCommand::PreviewRecipe(selection) => owner.preview_worker_recipe(selection).await.map(|plan| WorkerBrowserUpdate::RecipePlan(Box::new(plan))),
@@ -649,6 +634,9 @@ pub enum Update {
     VoiceSet(Result<VoiceSetUpdate, String>),
     NativeReleaseCatalog(Vec<NativeAuthorizedRelease>, NativeRevisionOverview),
     IndexedCatalog(Box<neuromita::ai_runtime::native_worker_package::IndexedCatalog>),
+    WorkerCatalogError(String),
+    #[cfg(feature = "rune-ui")]
+    VoiceSetInventory(Result<Box<neuromita::ai_runtime::voice_set::VoiceSetInventory>, String>),
     NativeError(String),
     NativeRuntimeCleaned(Result<usize, String>),
     NativeInstallPlan(Result<neuromita::ai_runtime::native_https::NativeInstallPlan, String>),
@@ -730,12 +718,23 @@ pub enum Update {
     ChatError(ChatOrigin, String),
 }
 
+#[derive(Clone, PartialEq, Eq)]
 pub enum SpeechSelector {
     Model(
         neuromita::ai_runtime::AiService,
         neuromita::settings::SpeechModelReference,
     ),
     VoiceSet(neuromita::ai_runtime::voice_set::VoiceSetReference),
+}
+
+impl SpeechSelector {
+    pub fn same_picker(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Model(left, _), Self::Model(right, _)) => left == right,
+            (Self::VoiceSet(_), Self::VoiceSet(_)) => true,
+            _ => false,
+        }
+    }
 }
 
 pub struct DesktopRuntime {
@@ -870,15 +869,6 @@ async fn run(
     publish(Update::GraphCapability(
         app.presenter().graph.reindex_available().unwrap_or(false),
     ));
-    let devices = match app.presenter().audio_input.devices().await {
-        Ok(devices) => devices,
-        Err(error) => {
-            publish(Update::AdminError(error.to_string()));
-            Vec::new()
-        }
-    };
-    publish(Update::SpeechDevices(devices));
-    publish(hardware_snapshot().await);
     publish(Update::CharacterCatalog(
         app.presenter().characters.catalog(),
     ));
@@ -924,8 +914,11 @@ pub fn native_download_configured() -> bool {
     neuromita::ai_runtime::native_service::native_download_configured()
 }
 
-async fn publish_indexed_catalog(native: &NativeHubApi, publish: &impl Fn(Update)) {
-    match native.indexed_catalog().await {
+fn publish_indexed_catalog(
+    result: Result<neuromita::ai_runtime::native_worker_package::IndexedCatalog, String>,
+    publish: &impl Fn(Update),
+) {
+    match result {
         Ok(catalog) => {
             tracing::debug!(
                 packages = catalog.packages.len(),
@@ -945,7 +938,7 @@ async fn publish_indexed_catalog(native: &NativeHubApi, publish: &impl Fn(Update
         }
         Err(error) => {
             tracing::warn!(%error, "worker catalog refresh failed");
-            publish(Update::NativeError(error));
+            publish(Update::WorkerCatalogError(error));
         }
     }
 }
@@ -1073,6 +1066,8 @@ async fn observe(
     ));
     let mut liveness = tokio::time::interval(Duration::from_secs(5));
     let mut device_scan = tokio::task::JoinSet::new();
+    let mut hardware_scan = tokio::task::JoinSet::new();
+    hardware_scan.spawn(hardware_snapshot());
     let mut last_devices = None::<Vec<AudioInputDevice>>;
     let mut mcp_status = app.mcp_status();
     publish(Update::Mcp(mcp_status.borrow_and_update().clone()));
@@ -1085,6 +1080,13 @@ async fn observe(
     let mut native_download_updates = native_owner.observe_download();
     let mut worker_index_checks = tokio::task::JoinSet::new();
     let mut worker_index_explicit = false;
+    let mut report_worker_index = false;
+    let mut indexed_catalog = tokio::task::JoinSet::new();
+    let mut catalog_dirty = true;
+    #[cfg(feature = "rune-ui")]
+    let mut voice_inventory = tokio::task::JoinSet::new();
+    #[cfg(feature = "rune-ui")]
+    let mut voice_inventory_dirty = true;
     let mut last_worker_index_check = None::<tokio::time::Instant>;
     let worker_index_freshness = Duration::from_secs(300);
     {
@@ -1092,14 +1094,9 @@ async fn observe(
         worker_index_checks.spawn(async move { owner.refresh_worker_index().await });
     }
     publish_native_download(&native_download_updates.borrow().clone(), publish);
-    let initial_native = native_owner.refresh().await;
-    if initial_native.is_err() {
-        publish(Update::NativeError(
-            "Ошибка при обнаружении нативных моделей".into(),
-        ));
-    }
-    publish_native(native_owner, publish).await;
-    publish_indexed_catalog(native_owner, publish).await;
+    let mut native_discovery = tokio::task::JoinSet::new();
+    let native = native_owner.clone();
+    native_discovery.spawn(async move { native.refresh().await });
     let mut worker_browser = tokio::task::JoinSet::new();
     let mut worker_recipe_cancel: Option<CancellationToken> = None;
     let mut voice_set_tasks = tokio::task::JoinSet::new();
@@ -1137,7 +1134,7 @@ async fn observe(
                     let preferences = catalog_preferences(&settings.values);
                     if preferences != observed_catalog_preferences {
                         observed_catalog_preferences = preferences;
-                        publish_indexed_catalog(native_owner, publish).await;
+                        catalog_dirty = true;
                     }
                     let mcp = &settings.values.mcp;
                     if &mcp_configuration != mcp {
@@ -1190,6 +1187,22 @@ async fn observe(
             publish(Update::SpeechSessionStatus(
                 administration.speech.snapshot(),
             ));
+        }
+        if catalog_dirty && indexed_catalog.is_empty() {
+            catalog_dirty = false;
+            let native = native_owner.clone();
+            indexed_catalog.spawn(async move {
+                #[cfg(feature = "rune-ui")]
+                { native.worker_catalog().await }
+                #[cfg(not(feature = "rune-ui"))]
+                { native.indexed_catalog().await }
+            });
+        }
+        #[cfg(feature = "rune-ui")]
+        if voice_inventory_dirty && voice_inventory.is_empty() {
+            voice_inventory_dirty = false;
+            let native = native_owner.clone();
+            voice_inventory.spawn(async move { native.voice_set_inventory().await });
         }
         refresh_views = true;
         tokio::select! {
@@ -1281,8 +1294,9 @@ async fn observe(
                 },
                 Some(Command::CheckNativeUpdate) => {
                     if update_tasks.is_empty() {
-                        update_tasks.spawn(async {
-                            let result = tokio::time::timeout(Duration::from_secs(18), neuromita::updater::check::check_native_update()).await
+                        let repository = app.download_sources().active().application_repository.clone();
+                        update_tasks.spawn(async move {
+                            let result = tokio::time::timeout(Duration::from_secs(18), neuromita::updater::check::check_native_update(&repository)).await
                                 .map_err(|e|e.to_string()).and_then(|r|r.map_err(|e|e.to_string()));
                             Update::NativeUpdateChecked(result)
                         });
@@ -1292,10 +1306,11 @@ async fn observe(
                 Some(Command::DownloadNativeUpdate) => {
                     if update_tasks.is_empty() {
                         let directory = directory.to_owned();
+                        let repository = app.download_sources().active().application_repository.clone();
                         let cancel = stop.child_token();
                         update_tasks.spawn(async move {
                             let result = match neuromita::portable::PortableDataRoot::resolve(Some(&directory)) {
-                                Ok(root) => tokio::time::timeout(Duration::from_secs(180),neuromita::updater::check::download_native_update(&root,&cancel)).await.map_err(|e|e.to_string()).and_then(|r|r.map_err(|e|e.to_string())),
+                                Ok(root) => tokio::time::timeout(Duration::from_secs(180),neuromita::updater::check::download_native_update(&repository,&root,&cancel)).await.map_err(|e|e.to_string()).and_then(|r|r.map_err(|e|e.to_string())),
                                 Err(e) => Err(e.to_string()),
                             };
                             Update::NativeUpdateDownloaded(result)
@@ -1307,10 +1322,11 @@ async fn observe(
                 Some(Command::PrepareNativeUpdate(ticket, review)) => {
                     if update_tasks.is_empty() {
                         let directory = directory.to_owned();
+                        let repository = app.download_sources().active().application_repository.clone();
                         let cancel = stop.child_token();
                         update_tasks.spawn(async move {
                             let result = match neuromita::portable::PortableDataRoot::resolve(Some(&directory)) {
-                                Ok(root) => tokio::time::timeout(Duration::from_secs(180),neuromita::updater::install::prepare_reviewed_native_update(&root,&review,&cancel)).await.map_err(|e|e.to_string()).and_then(|r|r.map_err(|e|e.to_string())),
+                                Ok(root) => tokio::time::timeout(Duration::from_secs(180),neuromita::updater::install::prepare_reviewed_native_update(&repository,&root,&review,&cancel)).await.map_err(|e|e.to_string()).and_then(|r|r.map_err(|e|e.to_string())),
                                 Err(e) => Err(e.to_string()),
                             };
                             Update::NativeUpdatePrepared(ticket, result)
@@ -1449,7 +1465,7 @@ async fn observe(
                 },
                 Some(Command::SelectSpeechModel(service, model)) => {
                     let selector = SpeechSelector::Model(service, model.clone());
-                    if speech_model_requests.values().any(|pending| matches!(pending, SpeechSelector::Model(active, _) if *active == service)) {
+                    if speech_model_requests.values().any(|pending| selector.same_picker(pending)) {
                         publish_speech_selection(selector, Err("A model selection is already in progress for this service".into()));
                     } else {
                         let presenter = administration.settings.clone();
@@ -1463,11 +1479,21 @@ async fn observe(
                 },
                 Some(Command::SelectRvcModel(model)) => {
                     match administration.settings.select_rvc_model(native_owner, Some(model)).await { Ok(()) => publish(Update::AdminSaved), Err(error) => publish(Update::AdminError(error)) }
-                    publish_indexed_catalog(native_owner, publish).await;
+                    catalog_dirty = true;
                 },
                 Some(Command::SelectVoiceSet(selection)) => {
-                    let result = administration.settings.select_voice_set(native_owner, Some(selection.clone())).await;
-                    publish_speech_selection(SpeechSelector::VoiceSet(selection), result);
+                    let selector = SpeechSelector::VoiceSet(selection.clone());
+                    if speech_model_requests.values().any(|pending| selector.same_picker(pending)) {
+                        publish_speech_selection(selector, Err("A VoiceSet selection is already in progress".into()));
+                    } else {
+                        let presenter = administration.settings.clone();
+                        let native = native_owner.clone();
+                        let task = speech_model_tasks.spawn(async move {
+                            presenter.select_voice_set(&native, Some(selection)).await
+                        });
+                        speech_model_requests.insert(task.id(), selector);
+                    }
+                    refresh_views = false;
                 },
                 Some(command @ (Command::RefreshVoiceSets | Command::PreviewVoiceSet(_) | Command::InstallVoiceSet(..) | Command::ImportVoiceSet(_) | Command::ExportVoiceSet(..))) => {
                     if voice_set_tasks.is_empty() {
@@ -1490,7 +1516,7 @@ async fn observe(
                 Some(Command::SetVoiceConversion(model, enabled)) => {
                     let result = administration.settings.set_tts_voice_conversion(native_owner, &model, enabled).await.map(|_| WorkerBrowserUpdate::VoiceConversionSaved);
                     publish(Update::WorkerBrowser(result));
-                    publish_indexed_catalog(native_owner, publish).await;
+                    catalog_dirty = true;
                 },
                 Some(Command::SelectKnowledgeModel(service, model)) => {
                     if worker_browser.is_empty() {
@@ -1641,12 +1667,15 @@ async fn observe(
                     if let Err(error) = result { publish(Update::AdminError(error.to_string())); }
                 },
                 Some(Command::RefreshNativeModels) => {
-                    if let Err(error) = native_owner.refresh_worker_index().await { publish(Update::NativeError(error)); }
-                    if let Err(error) = native_owner.refresh().await {
-                        publish(Update::NativeError(format!("Ошибка при обнаружении нативных моделей: {error}")));
+                    if worker_index_checks.is_empty() {
+                        let native = native_owner.clone();
+                        worker_index_checks.spawn(async move { native.refresh_worker_index().await });
                     }
-                    publish_native(native_owner, publish).await;
-                    publish_indexed_catalog(native_owner, publish).await;
+                    if native_discovery.is_empty() {
+                        let native = native_owner.clone();
+                        native_discovery.spawn(async move { native.refresh().await });
+                    }
+                    catalog_dirty = true;
                     refresh_views = false;
                 },
                 Some(Command::CheckWorkerUpdates { explicit }) => {
@@ -1769,7 +1798,12 @@ async fn observe(
                         publish(Update::AdminError(error));
                     }
                 },
-                Some(Command::RefreshHardware) => publish(hardware_snapshot().await),
+                Some(Command::RefreshHardware) => {
+                    if hardware_scan.is_empty() {
+                        hardware_scan.spawn(hardware_snapshot());
+                    }
+                    refresh_views = false;
+                },
                 Some(Command::RefreshSpeechInventory) => {
                     let devices = match administration.audio_input.devices().await {
                         Ok(devices) => devices,
@@ -1780,7 +1814,7 @@ async fn observe(
                     };
                     last_devices = Some(devices.clone());
                     publish(Update::SpeechDevices(devices));
-                    publish_indexed_catalog(native_owner, publish).await;
+                    catalog_dirty = true;
                 },
                 Some(Command::RefreshReleases) => { if let Err(error) = administration.releases.refresh() { publish(Update::ReleaseError(error.to_string())); } },
                 None => {
@@ -2212,19 +2246,62 @@ async fn observe(
                 let result = result.map_err(|error| error.to_string()).and_then(|result| result);
                 let refreshed = matches!(&result, Ok(VoiceSetUpdate::Refreshed));
                 publish(Update::VoiceSet(result));
-                if refreshed { publish_indexed_catalog(native_owner, publish).await; }
+                #[cfg(feature = "rune-ui")]
+                { voice_inventory_dirty |= refreshed; }
+                #[cfg(not(feature = "rune-ui"))]
+                { catalog_dirty |= refreshed; }
+                refresh_views = false;
+            },
+            Some(result) = async {
+                #[cfg(feature = "rune-ui")]
+                { voice_inventory.join_next().await }
+                #[cfg(not(feature = "rune-ui"))]
+                { std::future::pending::<Option<()>>().await }
+            } => {
+                #[cfg(feature = "rune-ui")]
+                if !voice_inventory_dirty {
+                    publish(Update::VoiceSetInventory(result.map_err(|error| error.to_string())
+                        .and_then(|result| result).map(Box::new)));
+                }
+                #[cfg(not(feature = "rune-ui"))]
+                let _ = result;
                 refresh_views = false;
             },
             Some(result) = worker_index_checks.join_next(), if !worker_index_checks.is_empty() => {
                 let result = result.map_err(|error| error.to_string()).and_then(|result| result);
-                if result.is_ok() {
-                    last_worker_index_check = Some(tokio::time::Instant::now());
-                    publish_indexed_catalog(native_owner, publish).await;
-                } else if let Err(error) = &result {
-                    tracing::warn!(%error, "worker release check failed");
+                let explicit = std::mem::take(&mut worker_index_explicit);
+                match result {
+                    Ok(()) => {
+                        last_worker_index_check = Some(tokio::time::Instant::now());
+                        catalog_dirty = true;
+                        report_worker_index |= explicit;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "worker release check failed");
+                        if explicit { publish(Update::WorkerBrowser(Err(error))); }
+                    }
                 }
-                if std::mem::take(&mut worker_index_explicit) {
-                    publish(Update::WorkerBrowser(result.map(|()| WorkerBrowserUpdate::UpdatesChecked)));
+                refresh_views = false;
+            },
+            Some(result) = indexed_catalog.join_next(), if !indexed_catalog.is_empty() => {
+                if !catalog_dirty {
+                    publish_indexed_catalog(result.map_err(|error| error.to_string()).and_then(|result| result), publish);
+                    if std::mem::take(&mut report_worker_index) {
+                        publish(Update::WorkerBrowser(Ok(WorkerBrowserUpdate::UpdatesChecked)));
+                    }
+                }
+                refresh_views = false;
+            },
+            Some(result) = native_discovery.join_next(), if !native_discovery.is_empty() => {
+                match result.map_err(|error| error.to_string()).and_then(|result| result) {
+                    Ok(snapshot) => publish(Update::NativeModels(Box::new(snapshot))),
+                    Err(error) => publish(Update::NativeError(format!("Ошибка при обнаружении нативных моделей: {error}"))),
+                }
+                refresh_views = false;
+            },
+            Some(result) = hardware_scan.join_next(), if !hardware_scan.is_empty() => {
+                if let Ok(update) = result {
+                    publish(update);
                 }
                 refresh_views = false;
             },
@@ -2236,7 +2313,7 @@ async fn observe(
                     _ => {}
                 }
                 let changed = matches!(&result, Ok(update) if !matches!(update, WorkerBrowserUpdate::Plan(_) | WorkerBrowserUpdate::RecipePlan(_) | WorkerBrowserUpdate::WeightsPlan(..)));
-                if changed { publish_indexed_catalog(native_owner, publish).await; }
+                catalog_dirty |= changed;
                 publish(Update::WorkerBrowser(result));
                 refresh_views = false;
             },
@@ -2251,7 +2328,9 @@ async fn observe(
                 let revision = *installed_inventory.borrow_and_update();
                 tracing::debug!(revision, "refreshing catalog after verified installation");
                 publish_native(native_owner, publish).await;
-                publish_indexed_catalog(native_owner, publish).await;
+                catalog_dirty = true;
+                #[cfg(feature = "rune-ui")]
+                { voice_inventory_dirty = true; }
                 refresh_views = false;
             },
             Some(result) = device_scan.join_next(), if !device_scan.is_empty() => {

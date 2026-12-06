@@ -229,6 +229,7 @@ pub struct SettingsUi {
     pub asr_combo: ComboboxState,
     pub voice_set_combo: ComboboxState,
     pub pending: Option<Edit>,
+    pending_selectors: Vec<crate::desktop_common::runtime::SpeechSelector>,
     pub volume_draft: Option<u8>,
     pub viewport_width: f32,
     pub tab_scroll: std::rc::Rc<std::cell::Cell<rune::ScrollPos>>,
@@ -237,24 +238,23 @@ pub struct SettingsUi {
 }
 impl SettingsUi {
     pub fn pending_speech_model(&self, service: AiService) -> Option<&SpeechModelReference> {
-        match self.pending.as_ref() {
-            Some(Edit::Model(pending, model)) if *pending == service => Some(model),
+        use crate::desktop_common::runtime::SpeechSelector;
+        self.pending_selectors.iter().find_map(|selector| match selector {
+            SpeechSelector::Model(pending, model) if *pending == service => Some(model),
             _ => None,
-        }
+        })
+    }
+
+    pub fn pending_voice_set(&self) -> Option<&VoiceSetReference> {
+        use crate::desktop_common::runtime::SpeechSelector;
+        self.pending_selectors.iter().find_map(|selector| match selector {
+            SpeechSelector::VoiceSet(reference) => Some(reference),
+            _ => None,
+        })
     }
 
     pub fn finish_speech_selection(&mut self, selector: &crate::desktop_common::runtime::SpeechSelector) {
-        use crate::desktop_common::runtime::SpeechSelector;
-        let matches = match (self.pending.as_ref(), selector) {
-            (Some(Edit::Model(service, model)), SpeechSelector::Model(selected_service, selected_model)) => {
-                service == selected_service && model == selected_model
-            }
-            (Some(Edit::VoiceSet(set)), SpeechSelector::VoiceSet(selected)) => set == selected,
-            _ => false,
-        };
-        if matches {
-            self.pending = None;
-        }
+        self.pending_selectors.retain(|pending| pending != selector);
     }
     pub fn navigate(&mut self, tab: Tab) {
         self.tab = tab;
@@ -277,18 +277,29 @@ impl SettingsUi {
         self.pending = None;
         self.volume_draft = None;
     }
+
+    pub fn interrupted(&mut self) {
+        self.failed();
+        self.pending_selectors.clear();
+    }
 }
 impl State {
     pub fn settings_locked(&self) -> bool {
         self.settings_ui.pending.is_some()
             || self.pending_language.is_some()
             || self.settings.is_none()
-            || self.hub.busy()
     }
     pub fn edit_settings(&mut self, edit: Edit) {
+        use crate::desktop_common::runtime::SpeechSelector;
         if matches!(edit,Edit::Standard(_))&&!self.standard_editable(){return;}
-        if self.settings_ui.pending.is_some() || self.pending_language.is_some() || self.hub.busy()
-        {
+        let selector = match &edit {
+            Edit::Model(service, model) => Some(SpeechSelector::Model(*service, model.clone())),
+            Edit::VoiceSet(reference) => Some(SpeechSelector::VoiceSet(reference.clone())),
+            _ => None,
+        };
+        if self.settings_locked() || selector.as_ref().is_some_and(|selector| {
+            self.settings_ui.pending_selectors.iter().any(|pending| selector.same_picker(pending))
+        }) {
             return;
         }
         let Some(snapshot) = self.settings.as_ref() else {
@@ -323,7 +334,11 @@ impl State {
             return;
         }
         if self.dispatch(edit.command(values, snapshot.revision)) {
-            self.settings_ui.pending = Some(edit);
+            if let Some(selector) = selector {
+                self.settings_ui.pending_selectors.push(selector);
+            } else {
+                self.settings_ui.pending = Some(edit);
+            }
         } else {
             self.settings_ui.failed();
         }
@@ -369,6 +384,26 @@ pub fn fixture() -> Arc<SettingsSnapshot> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_and_voice_selections_do_not_lock_unrelated_settings() {
+        use crate::desktop_common::runtime::SpeechSelector;
+
+        let (mut state, mut commands) = State::fixture_with_command_channel();
+        state.settings = Some(fixture());
+        let speech = SpeechModelReference::rust("v5_ru", "silero-tts");
+        let voice = VoiceSetReference { id: "another-set".into(), revision: "a".repeat(64) };
+        state.edit_settings(Edit::Model(AiService::Tts, speech.clone()));
+        state.edit_settings(Edit::VoiceSet(voice.clone()));
+        assert!(matches!(commands.try_recv().unwrap(), Command::SelectSpeechModel(AiService::Tts, _)));
+        assert!(matches!(commands.try_recv().unwrap(), Command::SelectVoiceSet(_)));
+        assert!(!state.settings_locked());
+        assert_eq!(state.settings_ui.pending_speech_model(AiService::Tts), Some(&speech));
+        assert_eq!(state.settings_ui.pending_voice_set(), Some(&voice));
+        state.settings_ui.finish_speech_selection(&SpeechSelector::VoiceSet(voice));
+        assert!(state.settings_ui.pending_voice_set().is_none());
+        assert_eq!(state.settings_ui.pending_speech_model(AiService::Tts), Some(&speech));
+    }
     #[test]
     fn edits_preserve_other_settings_and_wait_for_observation() {
         let initial = fixture();

@@ -382,6 +382,7 @@ pub(super) fn model_selector(
         tr::ref_voice_local_model()
     });
     let empty = models.is_empty();
+    let loading = sk::worker_choices_loading(s);
     let choices = models
         .iter()
         .map(|(id, title, _, badge)| {
@@ -418,6 +419,19 @@ pub(super) fn model_selector(
     } else {
         "settings-asr-model"
     };
+    let trigger_key = format!("{key}-value-trigger");
+    let trigger = if loading {
+        sk::loading_field_trigger(s, &trigger_key)
+    } else if pending.is_some() {
+        sk::busy_field_trigger(&trigger_key, shown, badge)
+    } else {
+        let value = if empty && s.worker_catalog_error.is_some() {
+            s.t(tr::settings_choices_unavailable())
+        } else {
+            shown
+        };
+        sk::field_trigger(s, &trigger_key, value, badge)
+    };
     let combo = if service == AiService::Tts {
         Combobox::new(key, &s.settings_ui.tts_combo, &choices, |s: &mut State| {
             &mut s.settings_ui.tts_combo
@@ -435,18 +449,13 @@ pub(super) fn model_selector(
             combo
                 .label(title)
                 .current(current.as_deref())
-                .trigger(sk::field_trigger(
-                    s,
-                    &format!("{key}-value-trigger"),
-                    shown,
-                    badge,
-                ))
+                .trigger(trigger)
                 .width(360.0)
                 .max_height(280.0)
                 .search_label(s.t(tr::hub_search()))
                 .search_placeholder(s.t(tr::hub_search()))
                 .empty_message(s.t(tr::hub_empty_filter()))
-                .disabled(s.settings_locked() || empty)
+                .disabled(s.settings_locked() || empty || loading || pending.is_some())
                 .on_choose(move |s: &mut State, id, _| {
                     if let Some((_, _, m, _)) = models.iter().find(|(k, _, _, _)| k == id) {
                         s.edit_settings(Edit::Model(service, m.clone()));
@@ -459,12 +468,14 @@ fn voice_sets(s: &State, v: &AppSettings, layer: &mut Vec<El>) -> El {
     let id = |r: &neuromita::ai_runtime::voice_set::VoiceSetReference| {
         format!("{}@{}", r.id, r.revision)
     };
-    let current = v.speech.voice_set.as_ref().map(id);
+    let pending = s.settings_ui.pending_voice_set();
+    let current = pending.or(v.speech.voice_set.as_ref()).map(id);
     let mut sets = s
-        .inventory
+        .voice_inventory
         .as_ref()
+        .and_then(|result| result.as_ref().ok())
         .map(|c| {
-            c.voice_sets
+            c.installed
                 .iter()
                 .map(|r| {
                     (
@@ -491,6 +502,20 @@ fn voice_sets(s: &State, v: &AppSettings, layer: &mut Vec<El>) -> El {
         .find(|(id, _, _)| Some(id) == current.as_ref())
         .map(|(_, name, _)| name.clone())
         .unwrap_or_else(|| s.t(tr::settings_no_voice_set()));
+    let loading = !s.preview && s.voice_inventory.is_none()
+        && matches!(s.connection, super::super::state::Connection::Connecting | super::super::state::Connection::Connected(_));
+    let trigger = if loading {
+        sk::loading_field_trigger(s, "settings-voice-set-value-trigger")
+    } else if pending.is_some() {
+        sk::busy_field_trigger("settings-voice-set-value-trigger", shown, None)
+    } else {
+        let value = if s.voice_inventory.as_ref().is_some_and(Result::is_err) {
+            s.t(tr::settings_choices_unavailable())
+        } else {
+            shown
+        };
+        sk::field_trigger(s, "settings-voice-set-value-trigger", value, None)
+    };
     let opts = sets
         .iter()
         .map(|(id, name, _)| ComboboxOption::new(id, name))
@@ -508,15 +533,10 @@ fn voice_sets(s: &State, v: &AppSettings, layer: &mut Vec<El>) -> El {
             )
             .label(title)
             .current(current.as_deref())
-            .trigger(sk::field_trigger(
-                s,
-                "settings-voice-set-value-trigger",
-                shown,
-                None,
-            ))
+            .trigger(trigger)
             .width(360.0)
             .max_height(280.0)
-            .disabled(s.settings_locked() || sets.is_empty())
+            .disabled(s.settings_locked() || sets.is_empty() || loading || pending.is_some())
             .search_label(s.t(tr::asr_search_generic()))
             .search_placeholder(s.t(tr::asr_search_generic()))
             .empty_message(s.t(tr::hub_empty_filter()))
@@ -909,7 +929,7 @@ pub fn view(s: &State) -> El {
         (Tab::Section(SettingsArea::Api), Some(_)) => super::api::view(s, &mut layer),
         (Tab::Section(SettingsArea::Characters), Some(_)) => super::characters::view(s, &mut layer),
         (Tab::Section(SettingsArea::Games), Some(v)) => super::standard::game(s,v),
-        (Tab::Section(SettingsArea::Models), Some(v)) => super::standard::models(s,v),
+        (Tab::Section(SettingsArea::Models), Some(v)) => super::standard::models(s, v, &mut layer),
         (Tab::Section(SettingsArea::Images), Some(v)) => super::standard::images(s,v,&mut layer),
         (Tab::Section(SettingsArea::Updates), Some(_)) => super::standard::updates(s),
         (Tab::Section(SettingsArea::Datasets), Some(_)) => {super::standard::dataset::overlay(s,&mut layer);super::standard::data(s)},

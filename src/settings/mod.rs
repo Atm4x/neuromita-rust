@@ -7,7 +7,7 @@ mod preset_activation;
 mod python_presets;
 mod python_schemas;
 mod speech;
-mod storage;
+pub(crate) mod storage;
 mod transfer;
 mod worker_inference;
 mod workers;

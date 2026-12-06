@@ -186,6 +186,29 @@ pub fn status_pill(key: &str, message: String, color: &str) -> El {
         .child(label(message, 11.0, 400.0, color).truncate().grow(1.0))
 }
 pub fn field_trigger(s: &State, key: &str, value: String, badge: Option<String>) -> El {
+    field_trigger_with(key, value, badge, s.assets.icon("down", 11.0, ACCENT))
+}
+
+pub fn loading_field_trigger(s: &State, key: &str) -> El {
+    busy_field_trigger(key, s.t(super::strings::settings_choices_loading()), None)
+}
+
+pub fn busy_field_trigger(key: &str, value: String, badge: Option<String>) -> El {
+    field_trigger_with(
+        key,
+        value,
+        badge,
+        rune_kit::Loader::new().size(14.0).color(c(ACCENT)).build(&kit())
+            .key(format!("{key}-loader")),
+    )
+}
+
+pub fn worker_choices_loading(s: &State) -> bool {
+    !s.preview && s.inventory.is_none() && s.worker_catalog_error.is_none()
+        && matches!(s.connection, super::state::Connection::Connecting | super::state::Connection::Connected(_))
+}
+
+fn field_trigger_with(key: &str, value: String, badge: Option<String>, end: El) -> El {
     let mut r = row()
         .key(key)
         .w_full()
@@ -207,7 +230,7 @@ pub fn field_trigger(s: &State, key: &str, value: String, badge: Option<String>)
                 .child(label(b, 10.0, 400.0, TEXT)),
         );
     }
-    r.child(spacer()).child(s.assets.icon("down", 11.0, ACCENT))
+    r.child(spacer()).child(end)
 }
 pub fn collapsible(
     s: &State,

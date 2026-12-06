@@ -102,15 +102,18 @@ pub struct State {
     pub releases: Arc<ReleasesSnapshot>,
     pub(super) resources: super::resource_state::Resources,
     pub settings: Option<Arc<SettingsSnapshot>>,
-    pub settings_ui: super::settings_state::SettingsUi,
-    pub(super) standard_ui: super::standard_state::StandardUi,
+    // Rune's startup passes State by value through several frames on the main thread.
+    pub settings_ui: Box<super::settings_state::SettingsUi>,
+    pub(super) standard_ui: Box<super::standard_state::StandardUi>,
     pub(super) game_windows: Option<super::game_windows::Windows>,
-    pub voice_ui: super::voice_state::VoiceUi,
-    pub asr_ui: super::asr_state::AsrUi,
-    pub api_ui: super::api_state::ApiUi,
-    pub characters_ui: super::characters_state::CharactersUi,
+    pub voice_ui: Box<super::voice_state::VoiceUi>,
+    pub asr_ui: Box<super::asr_state::AsrUi>,
+    pub api_ui: Box<super::api_state::ApiUi>,
+    pub characters_ui: Box<super::characters_state::CharactersUi>,
     pub engine_ui: super::engine_state::EngineUi,
     pub inventory: Option<Box<IndexedCatalog>>,
+    pub worker_catalog_error: Option<String>,
+    pub voice_inventory: Option<Result<Box<neuromita::ai_runtime::voice_set::VoiceSetInventory>, String>>,
     pub hub: super::hub_state::Hub,
     pub runtime_status: RuntimeSnapshot,
     pub game_sessions: Option<usize>,
@@ -171,6 +174,8 @@ pub enum UiUpdate {
     Error(String),
     LanguageError(String),
     Inventory(Box<IndexedCatalog>),
+    WorkerCatalogError(String),
+    VoiceInventory(Result<Box<neuromita::ai_runtime::voice_set::VoiceSetInventory>, String>),
     HubWorker(Result<crate::desktop_common::runtime::WorkerBrowserUpdate, String>),
     VoiceSet(Result<crate::desktop_common::runtime::VoiceSetUpdate, String>),
     HubDownload(String, i32, bool),
@@ -255,6 +260,8 @@ impl UiUpdate {
                 Self::HubSpeech(selector, result.map(|_| ()))
             }
             Update::IndexedCatalog(v) => Self::Inventory(v),
+            Update::WorkerCatalogError(error) => Self::WorkerCatalogError(error),
+            Update::VoiceSetInventory(result) => Self::VoiceInventory(result),
             Update::RuntimeStatus(v) => Self::RuntimeStatus(v),
             Update::GameLinkSessions(v) => Self::GameLinkSessions(v),
             Update::Hardware(v) => Self::Hardware(v),
@@ -343,6 +350,8 @@ impl State {
             characters_ui: Default::default(),
             engine_ui: Default::default(),
             inventory: None,
+            worker_catalog_error: None,
+            voice_inventory: None,
             hub: super::hub_state::Hub::new(),
             runtime_status: RuntimeSnapshot::default(),
             game_sessions: None,
@@ -532,6 +541,8 @@ impl State {
         self.standard_ui.dataset_clear=false;
         self.standard_ui.dataset_browser=None;
         self.standard_ui.camera_combo.close();
+        self.standard_ui.embedding_combo.close();
+        self.standard_ui.reranker_combo.close();
         self.engine_ui.close_confirmation();
         self.api_cancel_check();
         self.asr_ui.close_popups();
@@ -834,7 +845,7 @@ impl State {
                 self.game_sessions=None;
                 let error = self.t(strings::core_stopped());
                 self.standard_ui.interrupted(&error);
-                self.settings_ui.failed();
+                self.settings_ui.interrupted();
                 self.engine_ui.interrupted(&error);
                 self.api_ui.interrupted();
                 self.characters_ui.interrupted();
@@ -850,7 +861,7 @@ impl State {
                 self.api_ui.interrupted();
                 self.characters_ui.interrupted();
                 self.sandbox_ui.interrupted();
-                self.settings_ui.failed();
+                self.settings_ui.interrupted();
                 self.connection = Connection::Failed(e);
             }
             UiUpdate::Error(e) => self.error = Some(e),
@@ -945,6 +956,14 @@ impl State {
             UiUpdate::Inventory(v) => {
                 self.hub.replace_catalog(&v);
                 self.inventory = Some(v);
+                self.worker_catalog_error = None;
+            }
+            UiUpdate::WorkerCatalogError(error) => {
+                self.worker_catalog_error = Some(error.clone());
+                self.hub.error = Some(error);
+            }
+            UiUpdate::VoiceInventory(result) => {
+                self.voice_inventory = Some(result);
             }
             UiUpdate::HubWorker(v) => self.hub_worker_result(v),
             UiUpdate::VoiceSet(v) => self.hub.voice_set_result(v),
@@ -1207,6 +1226,75 @@ mod api_acceptance {
         let (x,y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
         rt.pointer_down(x,y); rt.pointer_up(x,y);
         rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+    }
+
+    #[test]
+    fn desktop_publishes_settings_before_worker_catalog() {
+        let _exclusive = DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e| e.into_inner());
+        let profile = Profile(std::env::temp_dir().join(format!(
+            "neuromita-settings-before-catalog-{}", uuid::Uuid::new_v4()
+        )));
+        let (send, receive) = mpsc::channel();
+        let _runtime = DesktopRuntime::spawn(profile.0.clone(), None, move |update| {
+            let _ = send.send(update);
+        })
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut settings_received = false;
+        loop {
+            match receive.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap() {
+                Update::Administration(_) => settings_received = true,
+                Update::IndexedCatalog(_) => {
+                    assert!(settings_received, "worker verification delayed the first settings snapshot");
+                    break;
+                }
+                Update::Error(error) => panic!("desktop startup failed: {error}"),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn model_and_voice_pickers_load_independently() {
+        use super::super::settings_state::Tab;
+        use neuromita::settings::SettingsArea;
+
+        let mut state = State::fixture();
+        let settings = super::super::settings_state::fixture();
+        state.preview = false;
+        state.connection = Connection::Connected("fixture".into());
+        state.standard_ui.observe(&settings.values);
+        state.settings = Some(settings);
+        state.page = Page::Settings;
+        state.select_settings_tab(Tab::Section(SettingsArea::Voice));
+        let mut rt = Runtime::new(state, super::super::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.016);
+        assert!(rt.find("settings-tts-model-value-trigger-loader").is_some());
+        assert!(rt.find("settings-voice-set-value-trigger-loader").is_some());
+
+        rt.update_if(|state, _| state.apply(UiUpdate::VoiceInventory(Ok(Box::default()))));
+        rt.frame(0.016);
+        assert!(rt.find("settings-voice-set-value-trigger-loader").is_none());
+        assert!(rt.find("settings-tts-model-value-trigger-loader").is_some());
+
+        rt.update_if(|state, _| {
+            state.select_settings_tab(Tab::Section(SettingsArea::Asr));
+            true
+        });
+        rt.frame(0.016);
+        assert!(rt.find("settings-asr-model-value-trigger-loader").is_some());
+
+        rt.update_if(|state, _| {
+            state.select_settings_tab(Tab::Section(SettingsArea::Models));
+            true
+        });
+        rt.frame(0.016);
+        assert!(rt.find("settings-rag-embedding-value-trigger-loader").is_some());
+        assert!(rt.find("settings-rag-reranker-value-trigger-loader").is_some());
+        rt.update_if(|state, _| state.apply(UiUpdate::Inventory(Box::default())));
+        rt.frame(0.016);
+        assert!(rt.find("settings-rag-embedding-value-trigger-loader").is_none());
+        assert!(rt.find("settings-rag-reranker-value-trigger-loader").is_none());
     }
 
     #[test]

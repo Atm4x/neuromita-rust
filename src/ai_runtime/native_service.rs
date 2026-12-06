@@ -176,6 +176,7 @@ pub struct AiHubNativeService {
     download_status: watch::Sender<NativeDownloadStatus>,
     vendor: Arc<VendorReleaseCatalog>,
     settings: Option<Arc<SettingsOwner>>,
+    sources: crate::download_sources::ChannelSources,
     worker_index: std::sync::RwLock<Result<Vec<WorkerPackage>, String>>,
 }
 
@@ -792,23 +793,25 @@ impl AiHubNativeService {
 
     pub async fn refresh_voice_sets(&self) -> Result<(), String> {
         use super::voice_set_distribution as distribution;
-        let origin = distribution::origin()?;
+        let origin = distribution::origin(&self.sources.voice_sets)?;
         let publisher = distribution::publisher()?;
         let verifier = trust(&self.root)?
             .load_verifier()
             .map_err(|e| e.to_string())?;
-        let root = self.root.join("AIData/VoiceSets");
+        let root = distribution::catalog_root(&self.root.join("AIData/VoiceSets"), &origin, publisher);
         ensure_storage(&root)?;
         distribution::refresh(&root, &verifier, publisher, &origin, &self.stop).await
     }
 
     fn voice_set_catalog(&self) -> Result<super::voice_set_distribution::Catalog, String> {
         use super::voice_set_distribution as distribution;
+        let origin = distribution::origin(&self.sources.voice_sets)?;
         let publisher = distribution::publisher()?;
         let verifier = trust(&self.root)?
             .load_verifier()
             .map_err(|e| e.to_string())?;
-        distribution::cached(&self.root.join("AIData/VoiceSets"), &verifier, publisher)
+        let root = distribution::catalog_root(&self.root.join("AIData/VoiceSets"), &origin, publisher);
+        distribution::cached(&root, &verifier, publisher)
     }
 
     fn voice_requirements_for(
@@ -839,7 +842,7 @@ impl AiHubNativeService {
         selection: &super::voice_set::VoiceSetReference,
         confirmation: &str,
     ) -> Result<Uuid, String> {
-        let origin = super::voice_set_distribution::origin()?;
+        let origin = super::voice_set_distribution::origin(&self.sources.voice_sets)?;
         let release = self.voice_set_catalog()?.find(selection)?;
         let plan = self.voice_set_plan(selection).await?;
         if plan.confirmation() != confirmation
@@ -880,7 +883,7 @@ impl AiHubNativeService {
         if !native_vendor_release::supported() {
             return Ok(());
         }
-        let packages = native_worker_package::list(&self.stop)
+        let packages = native_worker_package::list(&self.sources.workers, &self.stop)
             .await
             .map_err(|error| error.to_string())?;
         *self
@@ -1014,6 +1017,41 @@ impl AiHubNativeService {
     pub async fn indexed_catalog(
         &self,
     ) -> Result<super::native_worker_package::IndexedCatalog, String> {
+        let (mut catalog, voice_sets) =
+            tokio::try_join!(self.worker_catalog(), self.voice_set_inventory())?;
+        catalog.voice_sets = voice_sets.installed;
+        catalog.available_voice_sets = voice_sets.available;
+        catalog.voice_set_issues = voice_sets.issues;
+        Ok(catalog)
+    }
+
+    pub async fn voice_set_inventory(&self) -> Result<super::voice_set::VoiceSetInventory, String> {
+        let root = self.root.join("AIData/VoiceSets");
+        let (installed, issues) =
+            tokio::task::spawn_blocking(move || super::voice_set::installed_sets(&root))
+                .await
+                .map_err(|error| error.to_string())?;
+        let mut inventory = super::voice_set::VoiceSetInventory {
+            installed, issues, ..Default::default()
+        };
+        if super::voice_set_distribution::publisher().is_ok() {
+            match self.voice_set_catalog() {
+                Ok(index) => {
+                    inventory.available = index.releases.iter().map(|release| release.summary()).collect();
+                    for installed in &mut inventory.installed {
+                        installed.catalog_verified = inventory.available.iter()
+                            .any(|available| available.identity == installed.identity);
+                    }
+                }
+                Err(error) => inventory.issues.push(error),
+            }
+        }
+        Ok(inventory)
+    }
+
+    pub async fn worker_catalog(
+        &self,
+    ) -> Result<super::native_worker_package::IndexedCatalog, String> {
         let observed = self.observe_catalog().await?;
         let published = self.worker_index.read().map_err(|_| "Worker index lock poisoned")?.clone()?;
         let mut catalog = super::native_worker_package::IndexedCatalog {
@@ -1022,29 +1060,6 @@ impl AiHubNativeService {
             tensorrt_ready: observed.tensorrt.is_some(),
             ..Default::default()
         };
-        let root = self.root.join("AIData/VoiceSets");
-        (catalog.voice_sets, catalog.voice_set_issues) =
-            tokio::task::spawn_blocking(move || super::voice_set::installed_sets(&root))
-                .await
-                .map_err(|error| error.to_string())?;
-        if super::voice_set_distribution::publisher().is_ok() {
-            match self.voice_set_catalog() {
-                Ok(index) => {
-                    catalog.available_voice_sets = index
-                        .releases
-                        .iter()
-                        .map(|release| release.summary())
-                        .collect();
-                    for installed in &mut catalog.voice_sets {
-                        installed.catalog_verified = catalog
-                            .available_voice_sets
-                            .iter()
-                            .any(|available| available.identity == installed.identity);
-                    }
-                }
-                Err(error) => catalog.voice_set_issues.push(error),
-            }
-        }
         for package in self.known_worker_packages()? {
             if !package.is_active(&self.worker_package_root()) || !package.has_retained_archive(&self.worker_package_root()) {
                 if worker_store::active_package(&self.worker_package_root(), &package.package_id).map_err(|e| e.to_string())?.is_none() {
@@ -1129,7 +1144,7 @@ impl AiHubNativeService {
     ) -> Result<(WorkerPackagePlan, PackageMetadata), String> {
         let root = self.worker_package_root();
         let (mut plan, metadata) =
-            native_worker_package::catalog_plan(&root, package, &observed.hardware, &self.stop)
+            native_worker_package::catalog_plan(&self.sources.workers, &root, package, &observed.hardware, &self.stop)
                 .await
                 .map_err(|error| error.to_string())?;
         observed.populate_execution(&mut plan);
@@ -1360,12 +1375,14 @@ impl AiHubNativeService {
         }
         let (plan, metadata) = self.observed_package(package, &observed).await?;
         if !plan.package_verified { return Err("Install and verify the worker first".into()); }
-        if selection.replace_archive.is_none() && plan.package.package_id == "rvc-v2" && plan.default_download_model().is_none_or(|model| !selection.model_ids.contains(&model.model_id)) {
-            return Err("RVC requires its engine model and all declared dependencies".into());
-        }
         let mut runtimes = Vec::new();
         let mut requests = BTreeMap::new();
         let updating = selection.replace_archive.is_some();
+        let model_ids = if updating {
+            selection.model_ids.clone()
+        } else {
+            plan.resolved_recipe_models(&selection.model_ids)?
+        };
         if updating {
             if plan.saved_execution.iter().any(|(id, execution)| selection.model_ids.contains(id) && !execution.available) {
                 return Err("The new release does not support the configured execution backend/device".into());
@@ -1373,7 +1390,7 @@ impl AiHubNativeService {
             let source = self.update_source(&selection).await?;
             let root = self.worker_package_root();
             let (_, source_metadata) = native_worker_package::catalog_plan(
-                &root, source.clone(), &observed.hardware, &self.stop,
+                &self.sources.workers, &root, source.clone(), &observed.hardware, &self.stop,
             ).await.map_err(|error| error.to_string())?;
             for id in &selection.model_ids {
                 let mut request = WorkerModelRequest {
@@ -1389,7 +1406,8 @@ impl AiHubNativeService {
                 requests.insert(id.clone(), request);
             }
         }
-        let mut entries = vec![self.recipe_entry(&plan, &metadata, &selection.model_ids, &requests, updating, false, false, &mut runtimes)?];
+        let preserve_execution = updating || !plan.allows_recipe_model_selection();
+        let mut entries = vec![self.recipe_entry(&plan, &metadata, &model_ids, &requests, preserve_execution, false, false, &mut runtimes)?];
         let mut pending_rvc = None;
         if selection.include_rvc {
             let package = self.known_worker_packages()?.into_iter().find(|p| p.package_id == "rvc-v2")
@@ -1399,13 +1417,13 @@ impl AiHubNativeService {
             let available = if package.has_retained_archive(&root) {
                 Some(self.observed_package(package.clone(), &observed).await?)
             } else if cached {
-                let (mut plan, metadata) = native_worker_package::cached_recipe_plan(&root, package.clone(), &observed.hardware, &self.stop).await.map_err(|e| e.to_string())?;
+                let (mut plan, metadata) = native_worker_package::cached_recipe_plan(&self.sources.workers, &root, package.clone(), &observed.hardware, &self.stop).await.map_err(|e| e.to_string())?;
                 observed.populate_execution(&mut plan);
                 Some((plan, metadata))
             } else { None };
             if let Some((plan, metadata)) = available {
-                let model = plan.default_download_model().ok_or("RVC engine model is absent")?;
-                entries.push(self.recipe_entry(&plan, &metadata, &[model.model_id.clone()], &BTreeMap::new(), false, true, cached, &mut runtimes)?);
+                let model_ids = plan.resolved_recipe_models(&[])?;
+                entries.push(self.recipe_entry(&plan, &metadata, &model_ids, &BTreeMap::new(), true, true, cached, &mut runtimes)?);
             } else { pending_rvc = Some(package); }
         }
         if self.settings_revision()? != settings_revision
@@ -1595,7 +1613,7 @@ impl AiHubNativeService {
         if plan.revision()? != revision {
             return Err("Installation plan changed; review it again".into());
         }
-        if !plan.selection.has_resources() { return Err("Select at least one model or RVC; the verified worker package can be retained without installing resources".into()); }
+        if !plan.has_installation_targets() { return Err("Select at least one model or RVC; the verified worker package can be retained without installing resources".into()); }
         if plan.pending_rvc.is_some() { return Err("Discover RVC dependencies and confirm the complete plan first".into()); }
         if plan.requires_license() && !license_accepted {
             return Err("Confirm the NVIDIA license before installing TensorRT-RTX".into());
@@ -1681,7 +1699,7 @@ impl AiHubNativeService {
         }
         if self.settings_revision()? != plan.settings_revision { return Err("Settings changed during update; review the update again".into()); }
         let observed = self.observe_catalog().await?;
-        let (candidate_plan, metadata) = native_worker_package::catalog_plan(&root, entry.package.clone(), &observed.hardware, &self.stop).await.map_err(|e| e.to_string())?;
+        let (candidate_plan, metadata) = native_worker_package::catalog_plan(&self.sources.workers, &root, entry.package.clone(), &observed.hardware, &self.stop).await.map_err(|e| e.to_string())?;
         if !candidate_plan.package_verified { return Err("Updated worker archive is not verified".into()); }
         for record in &next {
             let request = requests.get(&record.request.model_id).ok_or("Missing updated model request")?;
@@ -1995,11 +2013,12 @@ impl AiHubNativeService {
             }).map_err(|e| e.to_string())?;
             let (events, receiver) = mpsc::unbounded_channel();
             let control = NativeDownloadControl { id: permit.operation(), cancellation: permit.cancellation().clone(), events };
+            let source = self.sources.workers.clone();
             let operation = NativeDownloadOperation::spawn(control, move |cancel, progress| async move {
                 let reused_package = if discovery {
-                    native_worker_package::cache_archive(&root, &package, &cancel, &progress).await?
+                    native_worker_package::cache_archive(&source, &root, &package, &cancel, &progress).await?
                 } else {
-                    native_worker_package::install(&root, &package, backend, &cancel, &progress).await?
+                    native_worker_package::install(&source, &root, &package, backend, &cancel, &progress).await?
                 };
                 Ok(super::native_package_install::NativePackageInstallResult {
                     model_id: package.package_id, manifest_sha256: super::native_registry::parse_sha256(&package.archive.sha256)?,
@@ -2036,7 +2055,26 @@ impl AiHubNativeService {
         installation: Arc<InstallationOwner>,
         settings: Option<Arc<SettingsOwner>>,
     ) -> Arc<Self> {
+        Self::with_sources(root, registry, installation, settings, Default::default())
+    }
+
+    pub(crate) fn with_sources(
+        root: PathBuf,
+        registry: Arc<ServiceWorkerRegistry>,
+        installation: Arc<InstallationOwner>,
+        settings: Option<Arc<SettingsOwner>>,
+        sources: crate::download_sources::ChannelSources,
+    ) -> Arc<Self> {
         let (download_status, _) = watch::channel(NativeDownloadStatus::default());
+        let worker_index = worker_store::recover(&root.join("AIData/WorkerPackages"))
+            .and_then(|_| {
+                if sources.workers == crate::download_sources::ChannelSources::default().workers {
+                    native_worker_package::bundled_index()
+                } else {
+                    Ok(Vec::new())
+                }
+            })
+            .map_err(|error| error.to_string());
         Arc::new(Self {
             root: root.clone(),
             state: Mutex::new(NativeState {
@@ -2056,11 +2094,10 @@ impl AiHubNativeService {
             registry,
             installation,
             download_status,
-            vendor: Arc::new(VendorReleaseCatalog::default()),
-            worker_index: std::sync::RwLock::new(
-                worker_store::recover(&root.join("AIData/WorkerPackages")).and_then(|_| native_worker_package::bundled_index()).map_err(|error| error.to_string()),
-            ),
+            vendor: Arc::new(VendorReleaseCatalog::new(sources.workers.repository.clone())),
+            worker_index: std::sync::RwLock::new(worker_index),
             settings,
+            sources,
         })
     }
 
@@ -2132,7 +2169,7 @@ impl AiHubNativeService {
                 authorized.push(NativeAuthorizedRelease {
                     model_id: release.model_id().to_owned(),
                     manifest_sha256: release.digest(),
-                    publisher_id: native_vendor_release::PUBLISHER.into(),
+                    publisher_id: release.repository().into(),
                     vendor: Some(release.metadata()),
                 });
             }
@@ -2536,6 +2573,7 @@ impl AiHubNativeService {
         }
         let observed = self.observe_catalog().await?;
         let (mut plan, metadata) = native_worker_package::catalog_plan(
+            &self.sources.workers,
             &packages,
             record.package.clone(),
             &observed.hardware,

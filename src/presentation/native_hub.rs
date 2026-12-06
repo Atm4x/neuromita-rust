@@ -245,6 +245,16 @@ impl NativeHubApi {
         self.owner.indexed_catalog().await
     }
 
+    pub async fn worker_catalog(
+        &self,
+    ) -> Result<crate::ai_runtime::native_worker_package::IndexedCatalog, String> {
+        self.owner.worker_catalog().await
+    }
+
+    pub async fn voice_set_inventory(&self) -> Result<crate::ai_runtime::voice_set::VoiceSetInventory, String> {
+        self.owner.voice_set_inventory().await
+    }
+
     pub async fn worker_packages(
         &self,
     ) -> Result<

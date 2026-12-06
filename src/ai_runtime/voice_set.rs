@@ -351,6 +351,13 @@ pub struct VoiceSetSummary {
     pub catalog_verified: bool,
 }
 
+#[derive(Debug, Default)]
+pub struct VoiceSetInventory {
+    pub installed: Vec<VoiceSetSummary>,
+    pub available: Vec<VoiceSetSummary>,
+    pub issues: Vec<String>,
+}
+
 pub fn installed_sets(root: &Path) -> (Vec<VoiceSetSummary>, Vec<String>) {
     let mut sets = Vec::new();
     let mut issues = Vec::new();

@@ -2354,6 +2354,14 @@
     "source": "Ожидание каталога Core…",
     "translation": "Waiting for the Core catalog…"
   },
+  "rune.settings.choices-loading": {
+    "source": "Загрузка списка…",
+    "translation": "Loading choices…"
+  },
+  "rune.settings.choices-unavailable": {
+    "source": "Не удалось загрузить список",
+    "translation": "Could not load choices"
+  },
   "rune.hub.weights": {
     "source": "Веса проверены",
     "translation": "Weights verified"

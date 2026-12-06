@@ -8,8 +8,6 @@ use crate::portable::PortableDataRoot;
 
 use super::{CheckedRelease, GithubUpdateCatalog, UpdateError, UpdateStager};
 
-pub use crate::version::RELEASE_REPOSITORY as NATIVE_REPOSITORY;
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum NativeUpdateResult {
     NotPublished,
@@ -33,8 +31,8 @@ pub enum NativeDownloadResult {
     },
 }
 
-pub(crate) async fn latest_native_release() -> Result<Option<CheckedRelease>, UpdateError> {
-    let catalog = GithubUpdateCatalog::new(NATIVE_REPOSITORY)?;
+pub(crate) async fn latest_native_release(repository: &str) -> Result<Option<CheckedRelease>, UpdateError> {
+    let catalog = GithubUpdateCatalog::new(repository)?;
     match catalog.latest_release().await {
         Ok(release) => Ok(Some(release)),
         Err(UpdateError::Network(error)) if error.status() == Some(StatusCode::NOT_FOUND) => {
@@ -45,6 +43,7 @@ pub(crate) async fn latest_native_release() -> Result<Option<CheckedRelease>, Up
 }
 
 pub async fn download_native_update(
+    repository: &str,
     data_root: &PortableDataRoot,
     cancel: &CancellationToken,
 ) -> Result<NativeDownloadResult, UpdateError> {
@@ -57,7 +56,7 @@ pub async fn download_native_update(
     if cancel.is_cancelled() {
         return Err(UpdateError::Cancelled);
     }
-    let Some(release) = latest_native_release().await? else {
+    let Some(release) = latest_native_release(repository).await? else {
         return Ok(NativeDownloadResult::NotEligible(
             NativeUpdateResult::NotPublished,
         ));
@@ -98,12 +97,12 @@ async fn stage_assessed_release(
     })
 }
 
-pub async fn check_native_update() -> Result<NativeUpdateResult, UpdateError> {
+pub async fn check_native_update(repository: &str) -> Result<NativeUpdateResult, UpdateError> {
     let Some(expected_asset) = native_asset_name(std::env::consts::OS, std::env::consts::ARCH)
     else {
         return Ok(NativeUpdateResult::UnsupportedPlatform);
     };
-    Ok(match latest_native_release().await? {
+    Ok(match latest_native_release(repository).await? {
         Some(release) => assess_native_release(crate::version::VERSION, expected_asset, &release),
         None => NativeUpdateResult::NotPublished,
     })

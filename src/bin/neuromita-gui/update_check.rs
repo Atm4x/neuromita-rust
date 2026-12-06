@@ -27,6 +27,7 @@ use neuromita::{
 use super::view::AppWindow;
 
 pub struct NativeUpdateChecker {
+    repository: String,
     window: slint::Weak<AppWindow>,
     pending: Arc<AtomicBool>,
     completed: Arc<Mutex<Option<NativeUpdateCompletion>>>,
@@ -34,8 +35,9 @@ pub struct NativeUpdateChecker {
 }
 
 impl NativeUpdateChecker {
-    pub fn new(window: &AppWindow) -> Self {
+    pub fn new(window: &AppWindow, repository: String) -> Self {
         Self {
+            repository,
             window: window.as_weak(),
             pending: Arc::new(AtomicBool::new(false)),
             completed: Arc::new(Mutex::new(None)),
@@ -62,6 +64,7 @@ impl NativeUpdateChecker {
         let window = self.window.clone();
         let completed = Arc::clone(&self.completed);
         let cancel = self.cancellation.child_token();
+        let repository = self.repository.clone();
         let spawn = thread::Builder::new()
             .name("neuromita-native-release-check".into())
             .spawn(move || {
@@ -75,7 +78,7 @@ impl NativeUpdateChecker {
                                 NativeUpdateTask::Check => {
                                     match tokio::time::timeout(
                                         Duration::from_secs(18),
-                                        check_native_update(),
+                                        check_native_update(&repository),
                                     )
                                     .await
                                     {
@@ -90,7 +93,7 @@ impl NativeUpdateChecker {
                                         .map_err(|error| error.to_string())?;
                                     match tokio::time::timeout(
                                         Duration::from_secs(180),
-                                        download_native_update(&root, &cancel),
+                                        download_native_update(&repository, &root, &cancel),
                                     )
                                     .await
                                     {
@@ -105,7 +108,7 @@ impl NativeUpdateChecker {
                                         .map_err(|error| error.to_string())?;
                                     match tokio::time::timeout(
                                         Duration::from_secs(180),
-                                        prepare_latest_native_update(&root, &cancel),
+                                        prepare_latest_native_update(&repository, &root, &cancel),
                                     )
                                     .await
                                     {

@@ -24,10 +24,10 @@ use super::{
     native_revisions::NativeRevisionStore,
 };
 
-const REPOSITORY: &str = "/Atm4x/Vendor-for-burn/releases/";
+use crate::download_sources::{GithubReleaseSource, WORKER_REPOSITORY};
+
+pub(super) use crate::download_sources::WORKER_RELEASE_TAG;
 const GITHUB: &str = "https://github.com";
-pub(super) const PUBLISHER: &str = "Atm4x/Vendor-for-burn";
-pub(super) const WORKER_RELEASE_TAG: &str = "native-workers-v1.0.0";
 const MODEL: &str = "beat_this_small1";
 const PREFIX: &str = "beat-this-small1-v";
 const SUFFIX: &str = "-windows-x64-flex.install-plan.json";
@@ -63,7 +63,7 @@ struct ReleasePlan {
 #[derive(Clone, Debug)]
 pub(super) struct VendorRelease {
     plan: ReleasePlan,
-    tag: String,
+    source: GithubReleaseSource,
     digest: [u8; 32],
 }
 
@@ -75,13 +75,22 @@ pub struct VendorReleaseMetadata {
     pub download_url: String,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct VendorReleaseCatalog {
+    repository: String,
     releases: RwLock<Vec<VendorRelease>>,
     refresh: tokio::sync::Mutex<()>,
 }
 
 impl VendorReleaseCatalog {
+    pub(super) fn new(repository: String) -> Self {
+        Self {
+            repository,
+            releases: RwLock::default(),
+            refresh: tokio::sync::Mutex::default(),
+        }
+    }
+
     pub(super) fn releases(&self) -> Vec<VendorRelease> {
         self.releases.read().expect("vendor catalog lock").clone()
     }
@@ -98,7 +107,7 @@ impl VendorReleaseCatalog {
     pub(super) async fn refresh(&self, stop: &CancellationToken) -> Result<(), NativeHttpsError> {
         if supported() {
             let _refresh = self.refresh.lock().await;
-            let incoming = discover(stop).await?;
+            let incoming = discover(&self.repository, stop).await?;
             let mut previous = self.releases.write().expect("vendor catalog lock");
             if incoming.iter().any(|release| {
                 previous.iter().any(|old| {
@@ -121,16 +130,17 @@ pub(super) fn supported() -> bool {
     cfg!(all(windows, target_arch = "x86_64"))
 }
 
-fn github_page(url: &Url) -> bool {
+fn github_page(url: &Url, release_path: &str) -> bool {
     url.scheme() == "https"
         && url.host_str() == Some("github.com")
         && url.port().is_none()
         && url.username().is_empty()
         && url.password().is_none()
-        && url.path().starts_with(REPOSITORY)
+        && url.path().starts_with(release_path)
 }
 
-pub(super) fn redirects(allow_assets: bool) -> Policy {
+pub(super) fn redirects(repository: &str, allow_assets: bool) -> Policy {
+    let release_path = format!("/{repository}/releases/");
     Policy::custom(move |attempt| {
         let asset = allow_assets
             && attempt.url().scheme() == "https"
@@ -138,7 +148,7 @@ pub(super) fn redirects(allow_assets: bool) -> Policy {
             && attempt.url().port().is_none()
             && attempt.url().username().is_empty()
             && attempt.url().password().is_none();
-        if attempt.previous().len() < 4 && (github_page(attempt.url()) || asset) {
+        if attempt.previous().len() < 4 && (github_page(attempt.url(), &release_path) || asset) {
             attempt.follow()
         } else {
             attempt.error("unexpected Vendor-for-burn redirect")
@@ -185,12 +195,13 @@ pub(super) fn version_key(version: &str) -> Option<[u32; 3]> {
     parts.next().is_none().then_some(numbers)
 }
 
-fn asset_versions(assets: &str, tag: &str) -> Vec<([u32; 3], String)> {
-    let path = format!("{REPOSITORY}download/{tag}/{PREFIX}");
+fn asset_versions(assets: &str, source: &GithubReleaseSource) -> Vec<([u32; 3], String)> {
+    let url = source.asset_url(PREFIX);
+    let path = &url[GITHUB.len()..];
     let mut versions = assets
         .split('"')
         .filter_map(|url| {
-            let version = url.strip_prefix(&path)?.strip_suffix(SUFFIX)?;
+            let version = url.strip_prefix(path)?.strip_suffix(SUFFIX)?;
             Some((version_key(version)?, version.to_owned()))
         })
         .collect::<Vec<_>>();
@@ -199,19 +210,20 @@ fn asset_versions(assets: &str, tag: &str) -> Vec<([u32; 3], String)> {
     versions
 }
 
-async fn discover(stop: &CancellationToken) -> Result<Vec<VendorRelease>, NativeHttpsError> {
+async fn discover(repository: &str, stop: &CancellationToken) -> Result<Vec<VendorRelease>, NativeHttpsError> {
     let pull = async {
         let pages = Client::builder()
-            .redirect(redirects(false))
+            .redirect(redirects(repository, false))
             .timeout(Duration::from_secs(15))
             .build()?;
         let documents = Client::builder()
-            .redirect(redirects(true))
+            .redirect(redirects(repository, true))
             .timeout(Duration::from_secs(15))
             .build()?;
-        let latest = format!("{GITHUB}{REPOSITORY}latest");
+        let release_path = format!("/{repository}/releases/");
+        let latest = format!("{GITHUB}{release_path}latest");
         let (resolved, _) = get_document(&pages, &latest, 4 * 1024 * 1024).await?;
-        let tag_prefix = format!("{REPOSITORY}tag/");
+        let tag_prefix = format!("{release_path}tag/");
         let tag = resolved
             .path()
             .strip_prefix(&tag_prefix)
@@ -225,15 +237,16 @@ async fn discover(stop: &CancellationToken) -> Result<Vec<VendorRelease>, Native
                     && *tag != ".."
             })
             .ok_or(NativeHttpsError::Invalid("unexpected latest release URL"))?;
-        let expanded = format!("{GITHUB}{REPOSITORY}expanded_assets/{tag}");
+        let source = GithubReleaseSource { repository: repository.into(), tag: tag.into() };
+        let expanded = format!("{GITHUB}{release_path}expanded_assets/{tag}");
         let (_, assets) = get_document(&pages, &expanded, 1024 * 1024).await?;
         let assets = std::str::from_utf8(&assets)
             .map_err(|_| NativeHttpsError::Invalid("invalid GitHub release assets"))?;
         let mut releases = Vec::new();
-        for (_, version) in asset_versions(assets, tag).into_iter().take(12) {
-            let url = asset_url(tag, &format!("{PREFIX}{version}{SUFFIX}"));
+        for (_, version) in asset_versions(assets, &source).into_iter().take(12) {
+            let url = source.asset_url(&format!("{PREFIX}{version}{SUFFIX}"));
             let (_, bytes) = get_document(&documents, &url, 16 * 1024).await?;
-            releases.push(VendorRelease::parse(&bytes, tag, &version)?);
+            releases.push(VendorRelease::parse(&bytes, source.clone(), &version)?);
         }
         Ok(releases)
     };
@@ -246,11 +259,11 @@ async fn discover(stop: &CancellationToken) -> Result<Vec<VendorRelease>, Native
 }
 
 pub(super) fn asset_url(tag: &str, name: &str) -> String {
-    format!("{GITHUB}{REPOSITORY}download/{tag}/{name}")
+    format!("{GITHUB}/{WORKER_REPOSITORY}/releases/download/{tag}/{name}")
 }
 
 impl VendorRelease {
-    fn parse(bytes: &[u8], tag: &str, version: &str) -> Result<Self, NativeHttpsError> {
+    fn parse(bytes: &[u8], source: GithubReleaseSource, version: &str) -> Result<Self, NativeHttpsError> {
         let plan: ReleasePlan = serde_json::from_slice(bytes)?;
         let prefix = format!("{PREFIX}{version}-windows-x64-flex");
         let weights = Url::parse(&plan.weights.url)
@@ -313,7 +326,7 @@ impl VendorRelease {
         }
         Ok(Self {
             digest: parse_sha256(&plan.manifest.sha256)?,
-            tag: tag.to_owned(),
+            source,
             plan,
         })
     }
@@ -326,12 +339,16 @@ impl VendorRelease {
         self.digest
     }
 
+    pub(super) fn repository(&self) -> &str {
+        &self.source.repository
+    }
+
     pub(super) fn metadata(&self) -> VendorReleaseMetadata {
         VendorReleaseMetadata {
             display_name: self.plan.display_name.clone(),
             description: self.plan.description.clone(),
             package_version: self.plan.version.clone(),
-            download_url: asset_url(&self.tag, &self.plan.binary.path),
+            download_url: self.source.asset_url(&self.plan.binary.path),
         }
     }
 
@@ -344,7 +361,7 @@ impl VendorRelease {
                 "Beat This Flex requires the CPU backend",
             ));
         }
-        let package_url = asset_url(&self.tag, &self.plan.package.path);
+        let package_url = self.source.asset_url(&self.plan.package.path);
         Ok(NativeInstallPlan {
             model_id: self.plan.model_id.clone(),
             display_name: self.plan.display_name.clone(),
@@ -390,7 +407,7 @@ impl VendorRelease {
         let stage = DownloadStage::new(&staging_root, self.model_id())?;
         let fetcher = NativeHttpsPackageTransfer::with_redirect_policy(
             Duration::from_secs(180),
-            redirects(true),
+            redirects(&self.source.repository, true),
         )?;
         let archive = stage.root.join("release.zip");
         let package = &self.plan.package;
@@ -398,7 +415,7 @@ impl VendorRelease {
         let total = package.size_bytes + weights.size_bytes;
         fetcher
             .fetch_verified(
-                to_url(&asset_url(&self.tag, &package.path))?,
+                to_url(&self.source.asset_url(&package.path))?,
                 &archive,
                 &parse_sha256(&package.sha256)?,
                 DownloadSize::exact(package.size_bytes),
@@ -576,7 +593,10 @@ mod tests {
         .into_iter()
         .map(|url| format!(r#"<a href="{}">"#, &url[GITHUB.len()..]))
         .collect::<String>();
-        let versions = asset_versions(&assets, "latest")
+        let versions = asset_versions(&assets, &GithubReleaseSource {
+            repository: WORKER_REPOSITORY.into(),
+            tag: "latest".into(),
+        })
             .into_iter()
             .map(|(_, v)| v)
             .collect::<Vec<_>>();

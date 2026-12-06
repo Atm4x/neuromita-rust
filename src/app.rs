@@ -96,6 +96,7 @@ pub struct RuntimeLimits {
 
 pub struct ApplicationConfig {
     pub releases: Arc<dyn crate::releases::ReleaseFeed>,
+    download_sources_root: Option<std::path::PathBuf>,
     pub migrations: StartupMigrations,
     pub presets: PresetCatalog,
     pub prompts: Option<Arc<PromptCatalog>>,
@@ -143,6 +144,7 @@ impl ApplicationConfig {
     ) -> Self {
         Self {
             releases: Arc::new(crate::releases::GithubReleaseFeed::default()),
+            download_sources_root: None,
             migrations: StartupMigrations::new(),
             server: ServerConfig::local_control(bind),
             game_link: None,
@@ -419,6 +421,7 @@ pub struct ApplicationLifecycle {
     bindings: Arc<ApiBindings>,
     timeline: Arc<Mutex<SessionTimeline>>,
     presenter: GuiPresenter,
+    download_sources: crate::download_sources::DownloadSources,
     server: ServerHandle,
     game_link: Option<GameLinkHandle>,
     finetune: Option<FineTuneCollector>,
@@ -891,6 +894,7 @@ impl ApplicationLifecycle {
         let id = lease.id();
         let ApplicationConfig {
             releases: release_feed,
+            download_sources_root,
             migrations,
             presets,
             prompts,
@@ -985,14 +989,26 @@ impl ApplicationLifecycle {
         migrated?;
         let settings = SettingsLifecycle::prepare(settings).await?;
         let settings_owner = settings.owner();
+        let (download_sources, release_feed) = if let Some(root) = download_sources_root {
+            let sources = tokio::task::spawn_blocking(move || crate::download_sources::DownloadSources::open(&root))
+                .await
+                .map_err(|error| ApplicationError::Task(error.to_string()))??;
+            let feed: Arc<dyn crate::releases::ReleaseFeed> = Arc::new(
+                crate::releases::GithubReleaseFeed::new(sources.active().application_repository.clone()),
+            );
+            (sources, feed)
+        } else {
+            (crate::download_sources::DownloadSources::default(), release_feed)
+        };
         let ai_hub_native = ai_hub_install_root
             .zip(installation.as_ref())
             .map(|(root, owner)| {
-                AiHubNativeService::with_profile_settings(
+                AiHubNativeService::with_sources(
                     root,
                     Arc::clone(&service_workers),
                     Arc::clone(owner),
                     Some(Arc::clone(&settings_owner)),
+                    download_sources.active().clone(),
                 )
             });
         let (server_lifecycle, server) = ServerLifecycle::bind(server).await?;
@@ -1414,6 +1430,7 @@ impl ApplicationLifecycle {
             #[cfg(feature = "mcp")]
             mcp,
             presenter,
+            download_sources,
             bindings,
             timeline,
             server,
@@ -1543,6 +1560,10 @@ impl ApplicationLifecycle {
 
     pub fn presenter(&self) -> &GuiPresenter {
         &self.presenter
+    }
+
+    pub fn download_sources(&self) -> &crate::download_sources::DownloadSources {
+        &self.download_sources
     }
     pub fn game_link(&self) -> Option<&GameLinkHandle> {
         self.game_link.as_ref()

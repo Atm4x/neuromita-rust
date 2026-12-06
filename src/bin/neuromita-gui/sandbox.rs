@@ -700,7 +700,7 @@ fn apply_with_catalog(
         Update::NativeReleaseCatalog(releases, overview) => {
             super::ai_hub::native_release_catalog(window, hub, releases, overview)
         }
-        Update::NativeError(error) => super::ai_hub::native_error(window, error),
+        Update::NativeError(error) | Update::WorkerCatalogError(error) => super::ai_hub::native_error(window, error),
         Update::NativeInstallPlan(plan) => super::ai_hub::native_install_plan(window, plan),
         Update::NativeDownloadStatus {
             summary,
