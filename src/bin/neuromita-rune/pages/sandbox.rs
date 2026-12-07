@@ -1,6 +1,6 @@
 use super::super::strings;
 use super::super::{
-    components::error_panel,
+    components::error_message,
     state::{Page, State},
     theme::*,
 };
@@ -228,12 +228,12 @@ fn confirmation(s: &State) -> Option<El> {
 pub fn view(s: &State) -> El {
     let mut layer=Vec::new();
     let empty = is_empty_conversation(s);
-    let centered = empty && s.sandbox_ui.media_idle() && s.sandbox_ui.file.is_none() && s.error.is_none();
+    let centered = empty && s.sandbox_ui.media_idle() && s.sandbox_ui.file.is_none();
     let header=header_bar(s,&mut layer);
     let chat=col().key("sandbox-chat-host").w_full().max_w(980.0).grow(1.0).min_w(0.0).min_h(0.0).gap(10.0).items_center()
         .child(chat_history(s,&mut layer,empty,centered))
         .children(confirmation(s))
-        .children(error_panel(s))
+        .child(sk::operation_feedback("sandbox-operation-feedback", error_message(s).map(|error| (error.to_owned(), DANGER))))
         .child(composer(s))
         .children(centered.then(||el().key("sandbox-empty-bottom-space").grow(1.0).min_h(0.0)));
     attachments(s,&mut layer);

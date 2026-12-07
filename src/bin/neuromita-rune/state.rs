@@ -3738,7 +3738,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
     }
 
     #[test]
-    fn asr_toolbar_uses_space_for_model_and_centers_icon_buttons() {
+    fn asr_toolbar_adapts_picker_widths_and_centers_icon_buttons() {
         let mut state = State::fixture();
         state.hub = super::super::hub_fixture::fixture();
         state.settings = Some(super::super::settings_state::fixture());
@@ -3747,18 +3747,298 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         state.select_settings_tab(super::super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Asr));
         let mut rt = Runtime::new(state, super::super::view, (1440.0,900.0), Env::new(true,1.0));
         rt.add_font(include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
+        let mut previous = [0.0; 3];
+        for width in [1440.0, 1600.0] {
+            rt.set_viewport((width, 900.0), 1.0);
+            rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+            let rect = |key| rt.presented(key).unwrap_or_else(|| panic!("missing {key}")).0;
+            let fields = rect("settings-asr-pickers");
+            let model = rect("settings-asr-model-value-trigger");
+            let device = rect("settings-asr-device-value");
+            let backend = rect("settings-asr-backend-value");
+            let catalog = rect("settings-asr-catalog");
+            let device_refresh = rect("settings-asr-refresh-devices");
+            assert!((model[1] - backend[1]).abs() <= 1.0, "{model:?} vs {backend:?}");
+            assert!((device[1] - backend[1]).abs() <= 1.0, "{device:?} vs {backend:?}");
+            assert!(catalog[0] + catalog[2] < device[0]);
+            assert!(device_refresh[0] + device_refresh[2] < backend[0]);
+            assert!((backend[0] + backend[2] - fields[0] - fields[2]).abs() <= 1.0);
+            let widths = [model[2], device[2], backend[2]];
+            for (current, last) in widths.into_iter().zip(previous) {
+                assert!(current - last > 1.0, "{widths:?} vs {previous:?}");
+            }
+            if width == 1440.0 {
+                assert!((320.0..=345.0).contains(&model[2]), "{model:?}");
+                assert!((330.0..=350.0).contains(&device[2]), "{device:?}");
+                assert!((150.0..=165.0).contains(&backend[2]), "{backend:?}");
+            }
+            previous = widths;
+            let button = rect("settings-asr-refresh-models");
+            let glyph = rect("settings-asr-refresh-models-glyph");
+            assert!(((button[0]+button[2]/2.0)-(glyph[0]+glyph[2]/2.0)).abs() <= 1.0, "{button:?} vs {glyph:?}");
+            assert!(((button[1]+button[3]/2.0)-(glyph[1]+glyph[3]/2.0)).abs() <= 1.0, "{button:?} vs {glyph:?}");
+            println!("{width}px viewport picker widths: {widths:?}");
+        }
+
+        rt.set_viewport((1120.0, 680.0), 1.0);
         rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
         let rect = |key| rt.presented(key).unwrap_or_else(|| panic!("missing {key}")).0;
         let model = rect("settings-asr-model-value-trigger");
         let device = rect("settings-asr-device-value");
         let backend = rect("settings-asr-backend-value");
-        assert!(model[2] >= 220.0, "{model:?}");
-        assert!(device[2] < 360.0 && device[2] > 200.0, "{device:?}");
-        assert!(backend[2] >= 68.0 && backend[2] <= 85.0, "{backend:?}");
-        let button = rect("settings-asr-refresh-models");
-        let glyph = rect("settings-asr-refresh-models-glyph");
-        assert!(((button[0]+button[2]/2.0)-(glyph[0]+glyph[2]/2.0)).abs() <= 1.0, "{button:?} vs {glyph:?}");
-        assert!(((button[1]+button[3]/2.0)-(glyph[1]+glyph[3]/2.0)).abs() <= 1.0, "{button:?} vs {glyph:?}");
+        let fields = rect("settings-asr-pickers");
+        assert!(model[1] < device[1] && device[1] < backend[1], "{model:?} {device:?} {backend:?}");
+        for last in [rect("settings-asr-catalog"), rect("settings-asr-refresh-devices"), backend] {
+            assert!((last[0] + last[2] - fields[0] - fields[2]).abs() <= 1.0, "{last:?} vs {fields:?}");
+        }
+        println!("stacked picker widths: {} / {} / {}", model[2], device[2], backend[2]);
+        Screenshots::new().capture(&mut rt, "asr-toolbar-grid");
+    }
+
+    #[test]
+    fn asr_input_device_help_shows_only_full_clipped_names() {
+        use neuromita::audio::input_catalog::AudioInputDevice;
+        let long = "Microphone FIFINE (USB Audio Device) — very long device name to demonstrate overflow";
+        let short = "USB (FIFINE)";
+        let mut state = State::fixture();
+        state.settings = Some(super::super::settings_state::fixture());
+        let prefs = &mut std::sync::Arc::make_mut(state.settings.as_mut().unwrap()).values.speech.asr;
+        prefs.audio_backend = "Wasapi".into();
+        prefs.device_id = "long".into();
+        state.asr_ui.observe(prefs);
+        state.asr_ui.devices = [
+            ("long", long, "Wasapi"),
+            ("short", short, "Wasapi"),
+            ("other", short, "DirectShow"),
+        ].into_iter().map(|(id,name,backend)| AudioInputDevice {
+            id: id.into(), name: name.into(), backend: backend.into(),
+        }).collect();
+        state.navigate(Page::Settings);
+        state.select_settings_tab(super::super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Asr));
+        let mut rt = Runtime::new(state, super::super::view, (1440.0,900.0), Env::new(true,1.0));
+        rt.add_font(include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
+        rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+        let hover = |rt: &mut Runtime<State>, key| {
+            let (x,y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+            rt.pointer_move(x,y);
+            for _ in 0..24 { rt.frame(0.05); }
+        };
+        hover(&mut rt, "settings-asr-device-value/text");
+        assert_eq!(rt.help_tooltip().map(|(text,_)| text), Some(long));
+        tap(&mut rt, "settings-asr-device-value");
+        assert!(rt.state.asr_ui.device_combo.is_open());
+        assert!(rt.find("settings-asr-device-option-10:DirectShowother").is_none());
+        hover(&mut rt, "settings-asr-device-option-6:Wasapilong");
+        assert_eq!(rt.help_tooltip().map(|(text,_)| text), Some(long));
+        Screenshots::new().capture(&mut rt, "asr-input-device-tooltip");
+        hover(&mut rt, "settings-asr-device-option-6:Wasapishort");
+        assert!(rt.help_tooltip().is_none());
+        for (id, name) in [("long", long), ("short", short)] {
+            let key = format!("settings-asr-device-option-6:Wasapi{id}");
+            let entry = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key.as_str())).unwrap();
+            assert_eq!(entry.label.as_deref(), Some(name));
+        }
+        rt.key(rune::KeyEvent { key: rune::Key::Enter, mods: Default::default() });
+        rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+        assert!(!rt.state.asr_ui.device_combo.is_open());
+        assert_eq!(rt.state.settings.as_ref().unwrap().values.speech.asr.device_id, "short");
+        hover(&mut rt, "settings-asr-device-value/text");
+        assert!(rt.help_tooltip().is_none());
+
+        // With no backend selected, equally named cross-backend devices remain distinct.
+        rt.update(|s, _| s.edit_settings(super::super::settings_state::Edit::AsrBackend(String::new())));
+        rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+        tap(&mut rt, "settings-asr-device-value");
+        for (key, name) in [
+            ("settings-asr-device-option-6:Wasapishort", "USB (FIFINE) (Wasapi)"),
+            ("settings-asr-device-option-10:DirectShowother", "USB (FIFINE) (DirectShow)"),
+        ] {
+            let entry = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap();
+            assert_eq!(entry.label.as_deref(), Some(name));
+        }
+    }
+
+    fn feedback_rects(rt: &Runtime<State>, keys: &[&str]) -> Vec<[f32; 4]> {
+        keys.iter().map(|key| rt.presented(key).unwrap_or_else(|| panic!("missing {key}")).0).collect()
+    }
+
+    fn assert_feedback_geometry(rt: &mut Runtime<State>, keys: &[&str], baseline: &[[f32; 4]]) {
+        // Check the settling frames, not only the final position after animations.
+        for _ in 0..8 {
+            rt.frame(0.016);
+            let current = feedback_rects(rt, keys);
+            for ((key, before), after) in keys.iter().zip(baseline).zip(current) {
+                for (a, b) in before.iter().zip(after) {
+                    assert!((a - b).abs() <= 0.6, "{key}: {before:?} -> {after:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn asr_number_stepper_disables_focused_arrows_and_callbacks() {
+        struct Picker {
+            enabled: bool,
+            edit: rune::TextEdit,
+            steps: Vec<i32>,
+        }
+        let mut rt = Runtime::new(
+            Picker { enabled: true, edit: rune::TextEdit::new("0.800"), steps: Vec::new() },
+            |s: &Picker, _| rune::col()
+                .child(rune::el().key("before").focusable(true).size(20.0, 20.0))
+                .child(super::super::settings_kit::spinbox(&s.edit, "number", "Threshold", s.enabled,
+                    |s: &mut Picker| &mut s.edit, |s: &mut Picker, step| s.steps.push(step)))
+                .child(rune::el().key("after").focusable(true).size(20.0, 20.0)),
+            (280.0, 130.0),
+            Env::new(true, 1.0),
+        );
+        let keys = ["number-up", "number-down"];
+        let key = |key| rune::KeyEvent { key, mods: Default::default() };
+        for arrow in keys {
+            rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+            let (x, y) = rt.find(arrow).unwrap();
+            rt.pointer_down(x,y); rt.pointer_up(x,y);
+            rt.frame(0.016);
+        }
+        assert_eq!(rt.state.steps, [1,-1]);
+        rt.update(|_, tx| tx.focus("number-up", true));
+        rt.frame(0.016);
+        assert_eq!(rt.presented_focus_key(), Some("number-up"));
+        rt.key(key(rune::Key::Text(" ".into())));
+        rt.frame(0.016);
+        assert_eq!(rt.state.steps, [1,-1,1]);
+        rt.update(|s, _| s.enabled = false);
+        rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+        assert!(!keys.contains(&rt.presented_focus_key().unwrap_or_default()));
+        for arrow in keys {
+            assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some(arrow) && !e.focusable));
+            rt.update(|_, tx| tx.focus(arrow, true));
+            rt.frame(0.016);
+            assert_ne!(rt.presented_focus_key(), Some(arrow));
+            assert!(!rt.accessibility_action(arrow, rune::accesskit::Action::Click, None));
+            let (x, y) = rt.find(arrow).unwrap();
+            rt.pointer_move(x,y);
+            assert_eq!(rt.cursor(), rune::Cursor::Default);
+            rt.pointer_down(x,y); rt.pointer_up(x,y);
+            rt.frame(0.016);
+            rt.key(key(rune::Key::Text(" ".into())));
+        }
+        rt.update(|_, tx| tx.focus("before", true));
+        rt.frame(0.016);
+        rt.key(key(rune::Key::Tab));
+        rt.frame(0.016);
+        assert_eq!(rt.presented_focus_key(), Some("after"));
+        assert_eq!(rt.state.steps, [1,-1,1]);
+        rt.update(|s, _| s.enabled = true);
+        rt.frame(0.016);
+        let (x,y) = rt.find("number-down").unwrap();
+        rt.pointer_down(x,y); rt.pointer_up(x,y);
+        rt.frame(0.016);
+        assert_eq!(rt.state.steps, [1,-1,1,-1]);
+    }
+
+    #[test]
+    fn asr_number_stepper_in_settings_cannot_step_disabled_threshold() {
+        let mut state = State::fixture();
+        state.settings = Some(super::super::settings_state::fixture());
+        state.navigate(Page::Settings);
+        state.select_settings_tab(super::super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Asr));
+        let mut rt = Runtime::new(state, super::super::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+        rt.update(|_, tx| tx.scroll_into_view("settings-asr-threshold"));
+        rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+        let threshold = super::super::asr_state::Number::Threshold;
+        let before = rt.state.asr_ui.numbers[&threshold].text.clone();
+        for arrow in ["settings-asr-threshold-up", "settings-asr-threshold-down"] {
+            assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some(arrow) && !e.focusable));
+            tap(&mut rt, arrow);
+        }
+        assert_eq!(rt.state.asr_ui.numbers[&threshold].text, before);
+        assert!(rt.state.settings_ui.pending.is_none());
+    }
+
+    fn assert_trailing_feedback(rt: &Runtime<State>) {
+        let rects = feedback_rects(rt, &["settings-section-header", "settings-section-heading", "settings-operation-feedback"]);
+        let [header, heading, status] = [rects[0], rects[1], rects[2]];
+        assert!(status[2] > 45.0);
+        assert!(status[0] >= heading[0] + heading[2], "heading overlaps feedback: {rects:?}");
+        assert!((header[0] + header[2] - status[0] - status[2]).abs() <= 0.6, "feedback is not at the trailing edge: {rects:?}");
+        assert!((heading[1] + heading[3] * 0.5 - status[1] - status[3] * 0.5).abs() <= 0.6, "feedback is not on the heading row: {rects:?}");
+    }
+
+    #[test]
+    fn operation_feedback_keeps_asr_geometry_during_real_save_and_rapid_clicks() {
+        let _exclusive = DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e| e.into_inner());
+        let profile = Profile(std::env::temp_dir().join(format!("rune-asr-stable-status-{}", uuid::Uuid::new_v4())));
+        std::fs::create_dir(&profile.0).unwrap();
+        let (mut rt, rx) = open(&profile);
+        rt.update(|state, _| state.select_settings_tab(super::super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Asr)));
+        rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+        let button = "settings-asr-confirm-streamed";
+        rt.update(|_, tx| tx.scroll_into_view(button));
+        rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+        let keys = ["settings-section-header", "settings-section-heading", "settings-section-content", "settings-scroll-asr", "settings-asr-confirm-streamed-row", button, "settings-operation-feedback"];
+        let baseline = feedback_rects(&rt, &keys);
+        assert_trailing_feedback(&rt);
+        let spinner = "settings-save-spinner";
+        assert!(rt.presented(spinner).is_none());
+        let previous = rt.state.settings.as_ref().unwrap().values.speech.asr.confirm_streamed_text;
+        tap(&mut rt, button);
+        assert!(rt.state.settings_ui.pending.is_some());
+        // Hold the real Core reply in the channel while pointer clicks race it.
+        for _ in 0..5 { tap(&mut rt, button); }
+        assert!(rt.state.settings_ui.pending.is_some());
+        assert_feedback_geometry(&mut rt, &keys, &baseline);
+        let spinner_rect = rt.presented(spinner).unwrap().0;
+        assert!((spinner_rect[2] - 16.0).abs() <= 0.6 && (spinner_rect[3] - 16.0).abs() <= 0.6);
+        assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some(spinner) && !e.focusable));
+        wait_for(&mut rt, &rx, |s| s.settings_ui.pending.is_none()
+            && s.settings.as_ref().is_some_and(|v| v.values.speech.asr.confirm_streamed_text != previous
+                && matches!(v.persistence, neuromita::settings::PersistenceState::Saved(_))));
+        assert_feedback_geometry(&mut rt, &keys, &baseline);
+        assert!(rt.presented(spinner).is_none());
+        rt.update(|s, _| { s.apply(UiUpdate::Error("Fixture: the save failed without replacing controls.".repeat(7))); });
+        assert_feedback_geometry(&mut rt, &keys, &baseline);
+        let status = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("settings-operation-feedback")).unwrap();
+        assert!(!status.focusable);
+        assert!(rt.presented(spinner).is_none());
+    }
+
+    #[test]
+    fn operation_feedback_keeps_api_and_hub_geometry() {
+        let mut state = State::fixture();
+        state.settings = Some(super::super::settings_state::fixture());
+        state.api_ui.observe(super::super::api_state::fixture(), None);
+        state.api_ui.select(neuromita::generation::PresetId(1));
+        state.navigate(Page::Settings);
+        state.select_settings_tab(super::super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Api));
+        let mut rt = Runtime::new(state, super::super::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+        for width in [1120.0, 1440.0, 1600.0] {
+            rt.set_viewport((width, 900.0), 1.0);
+            rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+            let api = ["settings-section-header", "settings-section-heading", "api-editor-panel", "api-connection-scroll", "api-tab-connection", "settings-operation-feedback"];
+            let baseline = feedback_rects(&rt, &api);
+            assert_trailing_feedback(&rt);
+            rt.update(|s, _| s.api_ui.checking = Some(1));
+            assert_feedback_geometry(&mut rt, &api, &baseline);
+            assert!(rt.presented("settings-save-spinner").is_none());
+            rt.update(|s, _| { s.api_ui.checking = None; s.api_ui.error = Some("API fixture failure; no form movement.".repeat(6)); });
+            assert_feedback_geometry(&mut rt, &api, &baseline);
+            rt.update(|s, _| s.api_ui.error = None);
+            assert_feedback_geometry(&mut rt, &api, &baseline);
+        }
+
+        rt.update(|s, _| { s.hub = super::super::hub_fixture::fixture(); s.navigate(Page::AiHub); });
+        rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+        let hub = ["hub-header", "hub-search", "hub-catalog-scroll", "hub-operation-feedback"];
+        let baseline = feedback_rects(&rt, &hub);
+        rt.update(|s, _| s.hub.pending = Some(super::super::hub_state::Pending::Refresh));
+        assert_feedback_geometry(&mut rt, &hub, &baseline);
+        rt.update(|s, _| { s.hub.pending = None; s.hub.notice = Some(super::super::strings::hub_installed()); });
+        assert_feedback_geometry(&mut rt, &hub, &baseline);
+        rt.update(|s, _| { s.hub.notice = None; s.hub.error = Some("Hub fixture operation failed.".repeat(7)); });
+        assert_feedback_geometry(&mut rt, &hub, &baseline);
     }
 
     #[test]

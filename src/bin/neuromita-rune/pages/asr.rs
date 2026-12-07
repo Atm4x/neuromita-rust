@@ -98,7 +98,16 @@ fn select(
         Select::Language => tr::asr_search_languages(),
         _ => tr::asr_search_generic(),
     });
-    Combobox::new(
+    let key = format!("{}-value", kind.key());
+    let is_device = matches!(kind, Select::Device);
+    let trigger = if is_device && current.as_ref().is_some_and(|id| options.iter().any(|o| &o.id == id)) {
+        sk::field_trigger_with_overflow_help(s, &key, shown)
+    } else {
+        sk::field_trigger(s, &key, shown, None)
+    };
+    let kit = sk::form_kit();
+    let layer_start = layer.len();
+    let combo = Combobox::new(
         kind.key(),
         kind.state(&s.asr_ui),
         &options,
@@ -106,12 +115,7 @@ fn select(
     )
     .label(title)
     .current(current.as_deref())
-    .trigger(sk::field_trigger(
-        s,
-        &format!("{}-value", kind.key()),
-        shown,
-        None,
-    ))
+    .trigger(trigger)
     .width(320.0)
     .max_height(280.0)
     .search_label(search.clone())
@@ -119,7 +123,54 @@ fn select(
     .empty_message(s.t(tr::hub_empty_filter()))
     .disabled(!enabled || options.is_empty() || s.settings_locked())
     .on_choose(move |s: &mut State, id, _| kind.choose(s, id))
-    .build(&sk::form_kit(), layer)
+    .build(&kit, layer);
+    if is_device && layer.len() > layer_start
+        && let Some(id) = kind.state(&s.asr_ui).active()
+        && let Some(option) = options.iter().find(|o| o.id == id)
+        && let Some(help) = device_option_help(&kit, &option.id, &option.label)
+    {
+        let popup = layer.pop().expect("combobox contributed a popup");
+        layer.push(popup.child(help));
+    }
+    combo
+}
+
+// The pinned Combobox owns its virtual option rows and their focus. Mirror just the
+// active row's label, with the same insets and font, to let Rune detect real clipping
+// and show its passive help over that row without changing the combobox's input handlers.
+fn device_option_help(kit: &rune_kit::Kit, id: &str, name: &str) -> Option<El> {
+    let key = format!("settings-asr-device-option-{id}");
+    let [width, height] = rune::memo::layout_size(&key)?;
+    let [_, row_y, _, row_height] = rune::memo::window_layout(&key)?;
+    let [_, list_y, _, list_height] =
+        rune::memo::window_layout("settings-asr-device-content/body/results")?;
+    if row_y < list_y || row_y + row_height > list_y + list_height {
+        return None;
+    }
+    Some(
+        row()
+            .key("settings-asr-device-option-help")
+            .w(width)
+            .h(height)
+            .px(8.0)
+            .gap(8.0)
+            .items_center()
+            .a11y_hidden()
+            .child(
+                rune::text(name)
+                    .key("settings-asr-device-option-help-text")
+                    .font(kit.ty.ui_compact)
+                    .color(rune::Color::TRANSPARENT)
+                    .grow(1.0)
+                    .shrink()
+                    .truncate()
+                    .help_when_truncated(name)
+                    .help_anchor(&key)
+                    .help_above(),
+            )
+            .child(el().w(14.0))
+            .anchored(key, rune::Side::Right, rune::Align::Start, -width),
+    )
 }
 fn top(title: String, control: El) -> El {
     col()
@@ -337,7 +388,7 @@ fn toolbar(s: &State, v: &AppSettings, available: bool, wide: bool, layer: &mut 
         );
     }
     let model = row()
-        .grow(6.7)
+        .w_full()
         .min_w(0.0)
         .items_end()
         .gap(7.0)
@@ -372,7 +423,11 @@ fn toolbar(s: &State, v: &AppSettings, available: bool, wide: bool, layer: &mut 
         if !p.audio_backend.is_empty() && d.backend != p.audio_backend {
             continue;
         }
-        let base = format!("{} ({})", d.name, d.backend);
+        let base = if p.audio_backend.is_empty() {
+            format!("{} ({})", d.name, d.backend)
+        } else {
+            d.name.clone()
+        };
         let count = labels.entry(base.clone()).or_default();
         *count += 1;
         let name = if *count > 1 {
@@ -388,7 +443,7 @@ fn toolbar(s: &State, v: &AppSettings, available: bool, wide: bool, layer: &mut 
     }
     let device_title = s.t(tr::ref_asr_input_device());
     let device = row()
-        .grow(3.3)
+        .w_full()
         .min_w(0.0)
         .items_end()
         .gap(7.0)
@@ -447,19 +502,27 @@ fn toolbar(s: &State, v: &AppSettings, available: bool, wide: bool, layer: &mut 
             true,
             layer,
         ),
-    )
-    ;
-    let backend = if wide { backend.w(78.0).shrink() } else { backend.w_full() };
-    card.child(divider()).child(if wide {
-        row()
+    );
+    let fields = if wide {
+        col()
+            .grid_columns(&[
+                rune::GridTrack::new(0.0, 3.4),
+                rune::GridTrack::new(0.0, 2.5),
+                rune::GridTrack::new(0.0, 1.0),
+            ])
             .gap(14.0)
             .items_end()
+    } else {
+        col().gap(12.0)
+    };
+    card.child(divider()).child(
+        fields
+            .key("settings-asr-pickers")
+            .w_full()
             .child(model)
             .child(device)
-            .child(backend)
-    } else {
-        col().gap(12.0).child(model).child(device).child(backend)
-    })
+            .child(backend.w_full()),
+    )
 }
 fn check(
     s: &State,
@@ -842,7 +905,7 @@ pub fn view(s: &State, v: &AppSettings, layer: &mut Vec<El>) -> El {
     let wide = width >= 850.0;
     let available = ready(s, v);
     let p = &v.speech.asr;
-    let toolbar = toolbar(s, v, available, wide, layer);
+    let toolbar = toolbar(s, v, available, width >= 1000.0, layer);
     let behavior = behavior(s, p, layer);
     let recognition = recognition(s, p, available, layer);
     col()

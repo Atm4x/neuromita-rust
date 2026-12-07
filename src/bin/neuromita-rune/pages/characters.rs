@@ -554,12 +554,9 @@ fn history_dialog(s: &State, layer: &mut Vec<El>) {
     let busy = history.pending.is_some();
     let browse = !busy && history.actions.browse();
     let mut content = col().w_full().gap(10.0).padding(16.0).child(super::super::character_inspector::tabs(s, super::super::character_inspector::Tab::History, browse));
-    if let Some(error) = &history.error {
-        content = content.child(label(error, 12.0, 400.0, DANGER).wrap());
-    }
-    if busy {
-        content = content.child(sk::hint(s.t(strings::characters_history_loading())));
-    }
+    let feedback = history.error.as_ref().map(|error| (error.clone(), DANGER))
+        .or_else(|| busy.then(|| (s.t(strings::characters_history_loading()), MUTED)));
+    content = content.child(sk::operation_feedback("characters-history-feedback", feedback));
     if let Some(page) = &history.page {
         let messages = &page.messages;
         let start = page.total.saturating_sub(page.offset + messages.len());

@@ -229,15 +229,9 @@ pub fn language_options(s: &State) -> El {
             }),
     )
 }
-pub fn error_panel(s: &State) -> Option<El> {
-    let error = s.error.as_ref().or_else(|| match &s.connection {
-        Connection::Failed(e) => Some(e),
+pub fn error_message(s: &State) -> Option<&str> {
+    s.error.as_deref().or_else(|| match &s.connection {
+        Connection::Failed(error) => Some(error.as_str()),
         _ => None,
-    });
-    error.map(|e| {
-        panel()
-            .padding(12.0)
-            .border(1.0, c(DANGER))
-            .child(label(e, 12.0, 500.0, TEXT).wrap())
     })
 }

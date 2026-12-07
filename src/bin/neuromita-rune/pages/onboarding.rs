@@ -1,6 +1,6 @@
 use super::super::strings;
 use super::super::{
-    components::{button, error_panel, language_options, primary},
+    components::{button, error_message, language_options, primary},
     state::State,
     theme::*,
 };
@@ -15,7 +15,7 @@ pub fn consent(s: &State) -> El {
     } else {
         "en"
     };
-    let mut content = col()
+    let content = col()
         .w_full()
         .h_full()
         .padding(PAGE_PAD)
@@ -61,10 +61,8 @@ pub fn consent(s: &State) -> El {
                         .on_press(|s: &mut State| s.accept_consent()),
                 ),
         );
-    if let Some(e) = error_panel(s) {
-        content = content.child(e);
-    }
-    content
+    content.child(super::super::settings_kit::operation_feedback("onboarding-operation-feedback",
+        error_message(s).map(|error| (error.to_owned(), DANGER))))
 }
 mod guide_content;
 

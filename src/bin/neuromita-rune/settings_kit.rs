@@ -20,6 +20,49 @@ pub fn ink(value: impl Into<String>) -> El {
 pub fn hint(value: impl Into<String>) -> El {
     label(value, 11.0, 400.0, MUTED).wrap()
 }
+/// A single reserved status line. Busy, success and error text use the same geometry;
+/// wrapping details remain available through native help and the live announcement.
+pub fn operation_feedback(key: &str, message: Option<(String, &'static str)>) -> El {
+    feedback(key, message, rune::Align::Start)
+}
+pub enum HeaderFeedback {
+    Message(String, &'static str),
+    Saving(String),
+}
+pub fn trailing_operation_feedback(key: &str, status: Option<HeaderFeedback>) -> El {
+    match status {
+        Some(HeaderFeedback::Saving(text)) => feedback_slot(key)
+            .justify_end()
+            .child(rune_kit::Loader::new().size(16.0).color(c(MUTED)).build(&kit())
+                .key("settings-save-spinner")
+                .label(&text)
+                .help(text)
+                .transition(rune::Transition::none())),
+        Some(HeaderFeedback::Message(text, color)) => feedback(key, Some((text, color)), rune::Align::End),
+        None => feedback_slot(key),
+    }
+}
+fn feedback_slot(key: &str) -> El {
+    row()
+        .key(key)
+        .w_full()
+        .min_w(0.0)
+        .h(20.0)
+        .items_center()
+        .role("status")
+        .live_region(rune::LiveRegion::Polite)
+}
+fn feedback(key: &str, message: Option<(String, &'static str)>, align: rune::Align) -> El {
+    feedback_slot(key)
+        .children(message.map(|(message, color)| {
+            label(message.clone(), 12.0, 500.0, color)
+                .align(align)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate()
+                .help_when_truncated(message)
+        }))
+}
 pub fn heading(title: String, description: String, icon: char, large: bool) -> El {
     let (size, font, glyph_size, height) = if large {
         (48.0, 23.0, 27.0, 48.0)
@@ -186,7 +229,11 @@ pub fn status_pill(key: &str, message: String, color: &str) -> El {
         .child(label(message, 11.0, 400.0, color).truncate().grow(1.0))
 }
 pub fn field_trigger(s: &State, key: &str, value: String, badge: Option<String>) -> El {
-    field_trigger_with(key, value, badge, s.assets.icon("down", 11.0, ACCENT))
+    field_trigger_with(key, value, badge, s.assets.icon("down", 11.0, ACCENT), false)
+}
+
+pub fn field_trigger_with_overflow_help(s: &State, key: &str, value: String) -> El {
+    field_trigger_with(key, value, None, s.assets.icon("down", 11.0, ACCENT), true)
 }
 
 pub fn loading_field_trigger(s: &State, key: &str) -> El {
@@ -200,6 +247,7 @@ pub fn busy_field_trigger(key: &str, value: String, badge: Option<String>) -> El
         badge,
         rune_kit::Loader::new().size(14.0).color(c(ACCENT)).build(&kit())
             .key(format!("{key}-loader")),
+        false,
     )
 }
 
@@ -208,7 +256,12 @@ pub fn worker_choices_loading(s: &State) -> bool {
         && matches!(s.connection, super::state::Connection::Connecting | super::state::Connection::Connected(_))
 }
 
-fn field_trigger_with(key: &str, value: String, badge: Option<String>, end: El) -> El {
+fn field_trigger_with(key: &str, value: String, badge: Option<String>, end: El, overflow_help: bool) -> El {
+    let text = if overflow_help {
+        ink(value.clone()).key("text").truncate().help_when_truncated(value)
+    } else {
+        ink(value).truncate()
+    };
     let mut r = row()
         .key(key)
         .w_full()
@@ -219,7 +272,7 @@ fn field_trigger_with(key: &str, value: String, badge: Option<String>, end: El) 
         .px(10.0)
         .items_center()
         .gap(8.0)
-        .child(ink(value).truncate());
+        .child(text);
     if let Some(b) = badge {
         r = r.child(
             el().radius(5.0)
@@ -369,23 +422,37 @@ pub fn spinbox<S: 'static>(edit: &rune::TextEdit, key: &str, title: &str, enable
     kit.c.bg_base = c(TRANSPARENT);
     kit.c.surface_base = c(TRANSPARENT);
     kit.c.border_base = c(TRANSPARENT);
-    let submit = commit.clone();
-    let key_commit = commit.clone();
     let input = rune_kit::TextInput::new(edit).label(title).width(None).height(34.0)
-        .text_style(TextStyle::new(12.0,400.0).lh(18.0)).disabled(!enabled).on_edit(access)
-        .on_submit(move |s: &mut S, _| submit(s,0))
-        .on_key(move |s: &mut S, e, _| match e.key {
-            rune::Key::Up if enabled => { key_commit(s,1); true }
-            rune::Key::Down if enabled => { key_commit(s,-1); true }
-            _ => false,
-        }).build(&kit).key(format!("{key}-value"));
+        .text_style(TextStyle::new(12.0,400.0).lh(18.0)).disabled(!enabled);
+    let input = if enabled {
+        let submit = commit.clone();
+        let key_commit = commit.clone();
+        input.on_edit(access)
+            .on_submit(move |s: &mut S, _| submit(s, 0))
+            .on_key(move |s: &mut S, e, _| match e.key {
+                rune::Key::Up => { key_commit(s, 1); true }
+                rune::Key::Down => { key_commit(s, -1); true }
+                _ => false,
+            })
+    } else {
+        input
+    };
+    let input = input.build(&kit).key(format!("{key}-value"));
+    let surface = c(SETTINGS_SPIN_ARROWS);
     row().w(110.0).h(36.0).radius(8.0).clip_rounded(8.0).fill(c(SETTINGS_FIELD)).border(1.0,c(SETTINGS_BORDER)).items_center()
-        .child(col().grow(1.0).min_w(0.0).h(34.0).fill(c(SETTINGS_SPIN_VALUE)).child(input))
-        .child(col().w(18.0).gap(0.0).fill(c(SETTINGS_SPIN_ARROWS)).children([(1,"up",'\u{f077}'),(-1,"down",'\u{f078}')].into_iter().map(|(step,dir,icon)| {
-            let commit = commit.clone();
-            el().key(format!("{key}-{dir}")).role("button").label(if step > 0 { "+" } else { "−" }).focusable(enabled).disabled(!enabled)
-                .size(18.0,17.0).center().hover_fill(c(SETTINGS_BUTTON_HOVER)).child(glyph(icon,8.0,MUTED))
-                .on_press(move |s: &mut S| commit(s,step))
+        .child(col().grow(1.0).min_w(0.0).h(34.0).radius(7.0).fill(surface).child(input))
+        .child(col().w(18.0).gap(0.0).fill(surface).children([(1, "up", '\u{f077}'), (-1, "down", '\u{f078}')].into_iter().map(|(step, dir, icon)| {
+            let arrow = el().key(format!("{key}-{dir}")).role("button")
+                .label(if step > 0 { "+" } else { "\u{2212}" })
+                .focusable(enabled).disabled(!enabled)
+                .size(18.0, 17.0).center()
+                .child(glyph(icon, 8.0, MUTED).layer_opacity(if enabled { 1.0 } else { 0.5 }));
+            if enabled {
+                let commit = commit.clone();
+                arrow.hover_fill(c(SETTINGS_BUTTON_HOVER)).on_press(move |s: &mut S| commit(s, step))
+            } else {
+                arrow
+            }
         })))
 }
 

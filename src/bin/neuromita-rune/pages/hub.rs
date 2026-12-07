@@ -660,6 +660,18 @@ fn confirm(s: &State, confirm: &Confirm, layer: &mut Vec<El>) -> El {
             ),
     )
 }
+fn passive_feedback(s: &State) -> El {
+    let error = s.hub.error.clone();
+    let messages: Vec<_> = [
+        error.clone(),
+        s.hub.notice.as_ref().map(|notice| s.t(notice.clone())),
+        (s.hub.pending.is_some() && !s.hub.recipe_reserved()).then(|| s.t(tr::hub_working())),
+    ].into_iter().flatten().collect();
+    let color = if error.is_some() { DANGER } else if s.hub.notice.is_some() { SUCCESS } else { MUTED };
+    super::super::settings_kit::operation_feedback("hub-operation-feedback",
+        (!messages.is_empty()).then(|| (messages.join(" • "), color)))
+}
+
 fn operation_status(s: &State) -> Option<El> {
     let active_recipe = s.hub.recipe.as_ref().filter(|recipe| {
         let in_catalog = s.hub.selected.is_none()
@@ -671,35 +683,15 @@ fn operation_status(s: &State) -> Option<El> {
             && s.hub.model == recipe.requested_model;
         !in_catalog && (!recipe.stage.terminal() || selected_install)
     });
-    let working = s.hub.pending.is_some() && !s.hub.recipe_reserved();
     let download = s
         .hub
         .download
         .as_ref()
         .filter(|(_, _, active)| *active && !s.hub.recipe_reserved());
-    if s.hub.error.is_none()
-        && s.hub.notice.is_none()
-        && !working
-        && download.is_none()
-        && active_recipe.is_none()
-    {
+    if download.is_none() && active_recipe.is_none() {
         return None;
     }
     let mut status = col().key("hub-operation-status").w_full().gap(6.0);
-    if let Some(error) = &s.hub.error {
-        status = status.child(
-            panel()
-                .padding(10.0)
-                .border(1.0, c(DANGER))
-                .child(label(error, 12.0, 500.0, DANGER).wrap()),
-        );
-    }
-    if let Some(notice) = &s.hub.notice {
-        status = status.child(label(s.t(notice.clone()), 12.0, 550.0, SUCCESS).wrap());
-    }
-    if working {
-        status = status.child(label(s.t(tr::hub_working()), 12.0, 500.0, MUTED));
-    }
     if let Some((summary, percent, _)) = download {
         status = status.child(
             panel()
@@ -809,7 +801,8 @@ pub fn view(s: &State) -> El {
                 .child(button("hub-refresh", s.t(tr::hub_check_updates())).h(38.0)
                     .disabled(s.hub.locked()).on_press(State::hub_check_updates))
         ))
-        .children(s.hub.selected.is_none().then(divider));
+        .children(s.hub.selected.is_none().then(divider))
+        .child(passive_feedback(s));
     let mut layer = Vec::new();
     let content = page.child(if s.hub.selected.is_some() {
         detail::view(s, &mut layer)

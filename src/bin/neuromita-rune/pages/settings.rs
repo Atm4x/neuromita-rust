@@ -1,5 +1,5 @@
 use super::super::{
-    components::error_panel,
+    components::error_message,
     settings_kit as sk,
     settings_state::{Edit, Tab},
     state::{Page, State},
@@ -907,9 +907,47 @@ fn section_header(s: &State, active: Tab) -> El {
             SettingsArea::Datasets => (active.title(), tr::standard_data_desc()),
         },
     };
-    sk::heading(s.t(title), s.t(description), tab_icon(active), true)
-        .key("settings-section-heading")
+    el()
+        .key("settings-section-header")
+        .w_full()
+        .min_w(0.0)
+        .grid_columns(&[rune::GridTrack::new(0.0, 3.0), rune::GridTrack::new(0.0, 1.0)])
+        .gap(16.0)
+        .items_center()
+        .child(sk::heading(s.t(title), s.t(description), tab_icon(active), true)
+            .key("settings-section-heading"))
+        .child(sk::trailing_operation_feedback("settings-operation-feedback", operation_status(s, active)))
 }
+fn operation_status(s: &State, active: Tab) -> Option<sk::HeaderFeedback> {
+    let api = matches!(active, Tab::Section(SettingsArea::Api));
+    let api_error = api.then(|| s.api_ui.error.clone()).flatten()
+        .or_else(|| (api && s.api_ui.conflict()).then(|| s.t(tr::api_conflict())));
+    let persistence_error = s.settings.as_ref().and_then(|snapshot| {
+        match &snapshot.persistence {
+            PersistenceState::Failed { error, .. } => Some(error.to_string()),
+            _ => None,
+        }
+    });
+    let errors = [error_message(s).map(str::to_owned), api_error, persistence_error]
+        .into_iter().flatten().fold(Vec::new(), |mut errors, error| {
+            if !errors.contains(&error) { errors.push(error); }
+            errors
+        });
+    if !errors.is_empty() {
+        return Some(sk::HeaderFeedback::Message(errors.join(" • "), DANGER));
+    }
+    if api && s.api_ui.busy() {
+        return Some(sk::HeaderFeedback::Message(
+            s.t(if s.api_ui.checking.is_some() { tr::api_checking() } else { tr::api_saving() }), MUTED));
+    }
+    if s.settings_ui.pending.is_some() || s.pending_language.is_some()
+        || s.settings.as_ref().is_some_and(|snapshot| snapshot.persistence == PersistenceState::Pending)
+    {
+        return Some(sk::HeaderFeedback::Saving(s.t(tr::ref_settings_saving())));
+    }
+    None
+}
+
 pub fn view(s: &State) -> El {
     let values = s.settings.as_ref().map(|s| &s.values);
     let active = if s.settings_ui.tab.visible(values) {
@@ -1001,12 +1039,6 @@ pub fn view(s: &State) -> El {
         .gap(14.0)
         .child(tabs(s, active, values))
         .child(section_header(s, active));
-    if let Some(e) = error_panel(s) {
-        workspace = workspace.child(e);
-    }
-    if s.settings_ui.pending.is_some() || s.pending_language.is_some() {
-        workspace = workspace.child(sk::hint(s.t(tr::ref_settings_saving())));
-    }
     let section = if matches!(active, Tab::Section(SettingsArea::Api | SettingsArea::Characters)) {
         content
     } else {

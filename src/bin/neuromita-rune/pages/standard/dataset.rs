@@ -28,7 +28,8 @@ pub(super) fn view(s:&State)->El{
     let Some(v)=&view.active else{return body.child(note(s,"Сборщик ещё не запущен. Сохраните конфигурацию и перезапустите Core.","No collector is loaded. Save configuration and restart Core."));};
     body=body.child(sk::value_row(local(s,"Сбор данных","Collection"),local(s,if v.enabled{"Включён"}else{"Выключен"},if v.enabled{"Enabled"}else{"Disabled"})))
         .child(sk::value_row(local(s,"Папка","Folder"),v.directory.display().to_string())).child(sk::value_row(local(s,"Всего записей","Total records"),v.stats.total.to_string())).child(sk::value_row(local(s,"Оценено","Rated"),v.stats.rated.to_string())).child(sk::value_row(local(s,"В очереди","Queued"),v.delivery.pending.to_string()));
-    if let Some(error)=&v.delivery.last_error{body=body.child(label(error,12.0,400.0,DANGER).wrap());}
+    body = body.child(sk::operation_feedback("dataset-delivery-feedback",
+        v.delivery.last_error.as_ref().map(|error| (error.to_string(), DANGER))));
     body=body.child(row().gap(8.0).child(sk::button_enabled("dataset-browser-open",local(s,"Записи и экспорт…","Records and export…"),Some('\u{f56e}'),true,ready).on_press(|s:&mut State|s.open_dataset_browser())));
     if let Some(r)=&u.dataset_export{body=body.child(sk::hint(match r{Ok(r)=>format!("{}: {} · {}",local(s,"Экспортировано","Exported"),r.written,r.output.display()),Err(e)=>e.clone()}));}
     let clear=ready&&!v.enabled&&v.delivery.pending==0&&v.stats.total>0;

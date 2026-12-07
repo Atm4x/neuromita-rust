@@ -240,18 +240,18 @@ fn service(s: &State, name: &str, id: AiService) -> El {
                 .child(label(name, 13.0, 650.0, TEXT))
                 .child(chip(s.t(text), kind)),
         );
-    if let Some(status) = status {
-        if let Some(model) = &status.active_model {
-            result = result.child(subtitle(model.plugin_id.clone()));
-        }
-        if let Some(model) = &status.pending_model {
-            result = result.child(subtitle(model.clone()));
-        }
-        if let Some(error) = &status.last_error {
-            result = result.child(label(error, 12.0, 400.0, SETTINGS_WARNING).wrap());
-        }
+    if let Some(model) = status.and_then(|status| status.active_model.as_ref()) {
+        result = result.child(subtitle(model.plugin_id.clone()));
     }
-    result
+    let pending = status.and_then(|status| status.pending_model.as_ref());
+    let error = status.and_then(|status| status.last_error.as_ref());
+    let feedback = match (pending, error) {
+        (Some(model), Some(error)) => Some((format!("{model} • {error}"), SETTINGS_WARNING)),
+        (_, Some(error)) => Some((error.clone(), SETTINGS_WARNING)),
+        (Some(model), _) => Some((model.clone(), MUTED)),
+        _ => None,
+    };
+    result.child(sk::operation_feedback(&format!("engine-service-{name}-feedback"), feedback))
 }
 fn processes(s: &State) -> El {
     let status = if s.engine_ui.runtime_observed {
@@ -390,28 +390,18 @@ fn maintenance(s: &State) -> El {
                 }))
                 .on_press(|s: &mut State| s.engine_review_cleanup()),
             );
-            body = match other {
-                Maintenance::Running => body.child(subtitle(s.t(tr::engine_cleanup_running()))),
-                Maintenance::Finished(Ok(0)) => {
-                    body.child(label(s.t(tr::engine_cleanup_empty()), 12.0, 400.0, SUCCESS).wrap())
-                }
-                Maintenance::Finished(Ok(n)) => body.child(
-                    label(
-                        s.t(tr::engine_cleanup_done().arg("count", n.to_string())),
-                        12.0,
-                        400.0,
-                        SUCCESS,
-                    )
-                    .wrap(),
-                ),
-                Maintenance::Finished(Err(e)) => body.child(label(e, 12.0, 400.0, DANGER).wrap()),
-                _ => body,
+            let status = match other {
+                Maintenance::Running => Some((s.t(tr::engine_cleanup_running()), MUTED)),
+                Maintenance::Finished(Ok(0)) => Some((s.t(tr::engine_cleanup_empty()), SUCCESS)),
+                Maintenance::Finished(Ok(n)) => Some((s.t(tr::engine_cleanup_done().arg("count", n.to_string())), SUCCESS)),
+                Maintenance::Finished(Err(error)) => Some((error.clone(), DANGER)),
+                _ => None,
             };
+            body = body.child(sk::operation_feedback("engine-cleanup-feedback", status));
         }
     }
-    if s.hub.busy() {
-        body = body.child(sk::hint(s.t(tr::engine_cleanup_blocked())));
-    }
+    body = body.child(sk::operation_feedback("engine-cleanup-blocked-feedback",
+        s.hub.busy().then(|| (s.t(tr::engine_cleanup_blocked()), MUTED))));
     sk::collapsible(
         s,
         "engine-maintenance",

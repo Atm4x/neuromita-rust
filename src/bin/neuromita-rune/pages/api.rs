@@ -162,7 +162,7 @@ fn header(s: &State, right_width:f32) -> El {
             sk::button_enabled("api-check",s.t(tr::api_check()),Some('\u{f0c1}'),false,live(s)&&s.api_ui.can_check()).h(40.0).on_press(|s:&mut State|s.api_check())});
     if dirty {actions=actions.child(sk::button_enabled("api-cancel",s.t(tr::api_cancel_edit()),Some('\u{f2ea}'),false,editable(s)).h(40.0).on_press(|s:&mut State|s.api_ui.discard()));}
     actions=actions.child(sk::button_enabled("api-save",s.t(tr::api_save()),Some('\u{f0c7}'),dirty,live(s)&&dirty&&!s.api_ui.conflict()&&s.api_ui.edit().is_ok()).h(40.0).on_press(|s:&mut State|s.api_save()));
-    let compact=right_width<570.0 || (dirty && right_width<720.0);
+    let compact=right_width<720.0;
     let h=if compact {col().gap(8.0).py(10.0).child(identity.w_full()).child(row().w_full().justify_end().child(actions))}else{row().h(69.0).gap(12.0).items_center().child(identity).child(actions)};
     h.key("api-editor-header").w_full().radius(10.0).fill(c(SETTINGS_FIELD)).border(1.0,c(SETTINGS_BORDER)).px(18.0)
 }
@@ -326,9 +326,6 @@ fn editor(s: &State, right_width: f32, layer: &mut Vec<El>) -> El {
             .child(sk::glyph('\u{f1e6}',28.0,MUTED)).child(label(s.t(tr::api_choose()),14.0,400.0,MUTED)).child(sk::hint(s.t(tr::api_choose_hint()))));
     }
     editor = editor.child(header(s,right_width)).children(confirmation(s));
-    if s.api_ui.conflict() { editor = editor.child(sk::hint(s.t(tr::api_conflict()))); }
-    if let Some(error) = &s.api_ui.error { editor = editor.child(label(error,12.0,400.0,DANGER).wrap()); }
-    if s.api_ui.busy() { editor = editor.child(sk::hint(s.t(if s.api_ui.checking.is_some() { tr::api_checking() } else { tr::api_saving() }))); }
     editor.child(col().key("api-editor-panel").w_full().grow(1.0).min_h(0.0).radius(12.0).clip_rounded(12.0).fill(c(SETTINGS_PANEL)).border(1.0,c(SETTINGS_BORDER)).padding(1.0).gap(0.0)
         .child(tabs(s)).child(col().key(if s.api_ui.generation { "api-generation-scroll" } else { "api-connection-scroll" }).w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default())
             .child(if s.api_ui.generation { generation(s,right_width,layer) } else { connection(s,layer) })))

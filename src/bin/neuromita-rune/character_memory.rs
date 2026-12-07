@@ -973,15 +973,10 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>) {
     };
     let browse = d.browse() && s.characters_live();
     let mut content = col().w_full().padding(16.0).gap(10.0).child(super::character_inspector::tabs(s, super::character_inspector::Tab::Memory, browse));
-    if let Some(error) = &d.error {
-        content = content.child(label(error.clone(), 12.0, 400.0, DANGER).wrap());
-    }
-    if d.pending.is_some() {
-        content = content.child(sk::hint(s.t(super::strings::memory_pending())));
-    }
-    if d.exported {
-        content = content.child(sk::hint(s.t(super::strings::memory_exported())));
-    }
+    let feedback = d.error.as_ref().map(|error| (error.clone(), DANGER))
+        .or_else(|| d.pending.is_some().then(|| (s.t(super::strings::memory_pending()), MUTED)))
+        .or_else(|| d.exported.then(|| (s.t(super::strings::memory_exported()), SUCCESS)));
+    content = content.child(sk::operation_feedback("memory-operation-feedback", feedback));
     if let (Some(page), Some(graph)) = (&d.page, &d.graph) {
         content = content.child(super::character_memory_graph::view(s, graph, page.snapshot(), browse));
     } else if let Some(page) = &d.page {
