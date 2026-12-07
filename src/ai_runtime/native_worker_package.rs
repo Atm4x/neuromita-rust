@@ -7,6 +7,7 @@ use std::{
     time::Duration,
 };
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1231,6 +1232,16 @@ impl IndexedWorkerSession {
     }
 
     pub(super) async fn asr_stream_packet(&mut self, mut payload: serde_json::Value, pcm: &[i16]) -> Result<serde_json::Value, super::native_model::NativeModelError> {
+        let limit = self.process.asr_capabilities().and_then(|caps| caps.streaming)
+            .ok_or(super::native_model::NativeModelError::Phase)?.max_packet_samples;
+        if pcm.is_empty() || pcm.len() > limit {
+            return Err(super::native_model::NativeModelError::Protocol);
+        }
+        if self.process.uses_inline_asr_pcm() {
+            let bytes: Vec<u8> = pcm.iter().flat_map(|sample| sample.to_le_bytes()).collect();
+            payload["input"] = json!({"sample_count": pcm.len(), "pcm_i16le_base64": STANDARD.encode(bytes)});
+            return self.asr_stream_command("stream_push", payload).await;
+        }
         let bytes = pcm.iter().flat_map(|sample| (f32::from(*sample) / 32768.0).to_le_bytes()).collect::<Vec<_>>();
         let name = format!("{}.f32", uuid::Uuid::new_v4());
         let path = self.directories.package.join(&name);

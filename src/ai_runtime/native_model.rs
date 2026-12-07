@@ -23,6 +23,8 @@ use uuid::Uuid;
 
 const PROTOCOL_VERSION: u32 = 1;
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
+const INLINE_PCM_TRANSPORT: &str = "pcm_i16le_base64_v1";
+const MAX_INLINE_PCM_SAMPLES: u64 = 160_000;
 const MAX_SPEECH_FRAME_BYTES: usize = 24 * 1024 * 1024;
 const MAX_WORKER_ERROR_CHARS: usize = 2048;
 pub(crate) const WORKER_PRECOMPILE_DEADLINE: Duration = Duration::from_secs(180);
@@ -376,6 +378,7 @@ pub struct NativeModelProcess {
     last_failure: Option<NativeFailure>,
     vendor_contract: Option<VendorWorkerContract>,
     asr_capabilities: Option<super::speech::AsrCapabilities>,
+    inline_asr_pcm: bool,
     precompile_profiles: bool,
     stderr: Arc<Mutex<WorkerStderr>>,
 }
@@ -420,28 +423,43 @@ impl VendorWorkerContract {
     }
 }
 
-fn gigaam_asr_capabilities(caps: &Value) -> Result<super::speech::AsrCapabilities, NativeModelError> {
+fn gigaam_asr_capabilities(caps: &Value) -> Result<(super::speech::AsrCapabilities, bool), NativeModelError> {
     use super::speech::{AsrCapabilities, AsrStreamingCapability};
     let capability = caps.get("gigaam_capability").filter(|value| !value.is_null());
     if capability.is_some_and(|value| !value.is_object()) { return Err(NativeModelError::Protocol); }
     let Some(stream) = capability.and_then(|value| value.get("streaming")).filter(|value| !value.is_null()) else {
-        return Ok(AsrCapabilities::default());
+        return Ok((AsrCapabilities::default(), false));
     };
     if stream["pcm_format"] != "f32le" || stream["sample_rate_hz"] != 16_000 || stream["channels"] != 1 || stream["max_active_streams"] != 1 {
         return Err(NativeModelError::Protocol);
     }
     let bytes = stream["max_packet_bytes"].as_u64().filter(|n| *n >= 4 && *n <= 8 * 1024 * 1024 && n % 4 == 0).ok_or(NativeModelError::Protocol)?;
     let samples = stream["max_utterance_samples"].as_u64().filter(|n| *n >= bytes / 4 && *n <= 16_000 * 600).ok_or(NativeModelError::Protocol)?;
-    Ok(AsrCapabilities { streaming: Some(AsrStreamingCapability { sample_rate_hz: 16_000, max_packet_samples: (bytes / 4) as usize, max_utterance_samples: samples as usize }) })
+    let inline_pcm = match stream.get("packet_transport") {
+        None => false,
+        Some(value) if value.as_str() == Some(INLINE_PCM_TRANSPORT) && bytes / 4 <= MAX_INLINE_PCM_SAMPLES => true,
+        Some(_) => return Err(NativeModelError::Protocol),
+    };
+    Ok((AsrCapabilities { streaming: Some(AsrStreamingCapability { sample_rate_hz: 16_000, max_packet_samples: (bytes / 4) as usize, max_utterance_samples: samples as usize }) }, inline_pcm))
 }
 
 #[cfg(test)]
 #[test]
 fn gigaam_streaming_capability_is_attested_not_inferred_from_version() {
-    assert!(gigaam_asr_capabilities(&json!({"model_id":"gigaam_v4_rnnt"})).unwrap().streaming.is_none());
-    assert!(gigaam_asr_capabilities(&json!({"gigaam_capability":{"streaming":null}})).unwrap().streaming.is_none());
+    assert!(gigaam_asr_capabilities(&json!({"model_id":"gigaam_v4_rnnt"})).unwrap().0.streaming.is_none());
+    assert!(gigaam_asr_capabilities(&json!({"gigaam_capability":{"streaming":null}})).unwrap().0.streaming.is_none());
     let mut caps = json!({"model_id":"arbitrary","gigaam_capability":{"streaming":{"pcm_format":"f32le","sample_rate_hz":16000,"channels":1,"max_packet_bytes":640000,"max_utterance_samples":4800000,"max_active_streams":1}}});
-    assert_eq!(gigaam_asr_capabilities(&caps).unwrap().streaming.unwrap().max_packet_samples, 160000);
+    let (legacy, inline) = gigaam_asr_capabilities(&caps).unwrap();
+    assert_eq!(legacy.streaming.unwrap().max_packet_samples, 160000);
+    assert!(!inline);
+    caps["gigaam_capability"]["streaming"]["packet_transport"] = json!(INLINE_PCM_TRANSPORT);
+    assert!(gigaam_asr_capabilities(&caps).unwrap().1);
+    caps["gigaam_capability"]["streaming"]["max_packet_bytes"] = json!(640004);
+    assert!(gigaam_asr_capabilities(&caps).is_err());
+    caps["gigaam_capability"]["streaming"]["max_packet_bytes"] = json!(640000);
+    caps["gigaam_capability"]["streaming"]["packet_transport"] = json!("unknown");
+    assert!(gigaam_asr_capabilities(&caps).is_err());
+    caps["gigaam_capability"]["streaming"]["packet_transport"] = json!(INLINE_PCM_TRANSPORT);
     caps["gigaam_capability"]["streaming"]["max_packet_bytes"] = json!(3);
     assert!(gigaam_asr_capabilities(&caps).is_err());
 }
@@ -531,7 +549,10 @@ impl NativeModelProcess {
         process.asr_capabilities = match contract {
             VendorWorkerContract::Whisper => Some(Default::default()),
             VendorWorkerContract::GigaAm => match gigaam_asr_capabilities(&caps) {
-                Ok(capability) => Some(capability),
+                Ok((capability, inline_pcm)) => {
+                    process.inline_asr_pcm = inline_pcm;
+                    Some(capability)
+                },
                 Err(error) => { process.invalidate(NativeFailure::Protocol).await; return Err(error); }
             },
             _ => None,
@@ -541,6 +562,10 @@ impl NativeModelProcess {
 
     pub(super) fn asr_capabilities(&self) -> Option<super::speech::AsrCapabilities> {
         self.asr_capabilities
+    }
+
+    pub(super) fn uses_inline_asr_pcm(&self) -> bool {
+        self.inline_asr_pcm
     }
 
     pub(super) async fn asr_stream_command(&mut self, command: &'static str, payload: Value) -> Result<Value, NativeModelError> {
@@ -605,6 +630,7 @@ impl NativeModelProcess {
             last_failure: None,
             vendor_contract,
             asr_capabilities: None,
+            inline_asr_pcm: false,
             precompile_profiles: false,
             stderr,
         };
@@ -737,10 +763,13 @@ impl NativeModelProcess {
         let stream_id = command.starts_with("stream_").then(|| {
             payload["stream_id"].as_str().and_then(|id| Uuid::parse_str(id).ok())
         }).flatten();
+        let pcm_transport = (command == "stream_push").then_some(
+            if self.inline_asr_pcm { INLINE_PCM_TRANSPORT } else { "snapshot_f32le_v1" },
+        );
         let markers_before = self.stderr.lock().map(|s| s.matched).unwrap_or_default();
         let span = tracing::debug_span!(target: WORKER_LOG_TARGET, "worker_request",
             session_id = %self.session_id, %request_id, model = %self.launch.model_id,
-            backend = self.launch.backend.as_str(), command, ?stream_id, ?packet_index, deadline_ms = deadline.as_millis() as u64);
+            backend = self.launch.backend.as_str(), command, ?stream_id, ?packet_index, ?pcm_transport, deadline_ms = deadline.as_millis() as u64);
         use tracing::Instrument as _;
         let result = timeout(deadline,
             exchange(&mut self.stdin, &mut self.stdout, command, payload, limit, request_id, &mut stage))
@@ -751,7 +780,7 @@ impl NativeModelProcess {
         match result {
             Ok(value) => {
                 tracing::debug!(target: WORKER_LOG_TARGET, session_id = %self.session_id, %request_id,
-                    command, elapsed_ms, "worker request completed");
+                    command, elapsed_ms, ?pcm_transport, "worker request completed");
                 Ok(value)
             }
             Err(error) => {
@@ -766,7 +795,7 @@ impl NativeModelProcess {
                     _ => (None, None),
                 };
                 tracing::warn!(target: WORKER_LOG_TARGET, session_id = %self.session_id, %request_id,
-                    model = %self.launch.model_id, backend = self.launch.backend.as_str(), command, stage, ?stream_id, ?packet_index,
+                    model = %self.launch.model_id, backend = self.launch.backend.as_str(), command, stage, ?stream_id, ?packet_index, ?pcm_transport,
                     deadline_ms = deadline.as_millis() as u64, elapsed_ms, ?cause, ?io_kind, ?os_code,
                     ?pre_termination_exit_code, ?termination_exit_code,
                     recent_worker_marker = ?stderr_latest, recent_worker_failure_marker = ?stderr_failure,
