@@ -215,7 +215,7 @@ fn confirmation(s: &State) -> Option<El> {
     let detail=match flow.phase {
         ChangePhase::Preview=>local(s,"Подготовка операции…","Preparing operation…"),
         ChangePhase::Confirm(count)=>format!("{}: {count}",local(s,"Сообщений в предварительном просмотре","Messages in preview")),
-        ChangePhase::Finishing{..}=>local(s,"Ожидание результата Core…","Waiting for Core…"),
+        ChangePhase::Finishing{..}=>local(s,"Ожидание результата…","Waiting for the result…"),
     };
     Some(panel().key("sandbox-confirmation").w_full().padding(10.0).gap(6.0).border(1.0,c(DANGER))
         .child(label(title,13.0,700.0,TEXT)).child(sk::hint(detail))

@@ -2,7 +2,7 @@
 use neuromita::localization::{LocalizedText, i18n};
 
 pub fn about_client() -> LocalizedText {
-    i18n("rune.about.client", "Нативный Rust-клиент для мира MiSide")
+    i18n("rune.about.client", "Приложение для мира MiSide")
 }
 pub fn about_description() -> LocalizedText {
     i18n(
@@ -16,20 +16,11 @@ pub fn about_links() -> LocalizedText {
 pub fn about_main_source() -> LocalizedText {
     i18n("rune.about.main-source", "Исходники NeuroMita")
 }
-pub fn about_migration() -> LocalizedText {
-    i18n(
-        "rune.about.migration",
-        "Интерфейс работает на Rune. Перенос остальных страниц ещё продолжается.",
-    )
-}
 pub fn about_project() -> LocalizedText {
     i18n("rune.about.project", "О проекте")
 }
 pub fn about_rust_source() -> LocalizedText {
     i18n("rune.about.rust-source", "Rust-версия NeuroMita")
-}
-pub fn about_stack() -> LocalizedText {
-    i18n("rune.about.stack", "Технологии")
 }
 pub fn about_subtitle() -> LocalizedText {
     i18n(
@@ -55,26 +46,20 @@ pub fn chat_send() -> LocalizedText {
 pub fn chat_subtitle() -> LocalizedText {
     i18n(
         "rune.chat.subtitle",
-        "Разговор с персонажем через существующий Core.",
+        "Общайтесь с персонажем в чате.",
     )
 }
 pub fn chat_wait() -> LocalizedText {
-    i18n("rune.chat.wait", "Ожидание данных Core…")
+    i18n("rune.chat.wait", "Загрузка чата…")
 }
 pub fn chat_you() -> LocalizedText {
     i18n("rune.chat.you", "Вы")
 }
-pub fn core_connected() -> LocalizedText {
-    i18n("rune.core.connected", "Ядро подключено")
-}
-pub fn core_connecting() -> LocalizedText {
-    i18n("rune.core.connecting", "Подключение…")
-}
 pub fn core_stopped() -> LocalizedText {
-    i18n("rune.core.stopped", "Ядро отключено")
+    i18n("rune.core.stopped", "Подключение потеряно.")
 }
 pub fn core_unavailable() -> LocalizedText {
-    i18n("rune.core.unavailable", "Ядро не подключено.")
+    i18n("rune.core.unavailable", "Функция пока недоступна. Дождитесь подключения.")
 }
 pub fn guide_advanced() -> LocalizedText {
     i18n("rune.guide.advanced", "Расширенное")
@@ -100,6 +85,12 @@ pub fn guide_prev() -> LocalizedText {
 pub fn guide_title() -> LocalizedText {
     i18n("rune.guide.title", "Руководство")
 }
+pub fn home_app_status() -> LocalizedText {
+    i18n("rune.home.app-status", "ПРИЛОЖЕНИЕ")
+}
+pub fn home_game_status() -> LocalizedText {
+    i18n("rune.home.game-status", "ИГРА")
+}
 pub fn home_all() -> LocalizedText {
     i18n("rune.home.all", "Все")
 }
@@ -107,10 +98,10 @@ pub fn home_all_releases() -> LocalizedText {
     i18n("rune.home.all-releases", "Все релизы")
 }
 pub fn home_badge() -> LocalizedText {
-    i18n("rune.home.badge", "ЛАУНЧЕР · RUST")
+    i18n("rune.home.badge", "ЛАУНЧЕР")
 }
 pub fn home_busy() -> LocalizedText {
-    i18n("rune.home.busy", "Выполняется команда лаунчера…")
+    i18n("rune.home.busy", "Подождите…")
 }
 pub fn home_external() -> LocalizedText {
     i18n("rune.home.external", "Игра запущена вне лаунчера.")
@@ -121,7 +112,7 @@ pub fn home_launch_settings() -> LocalizedText {
 pub fn home_launcher_hint() -> LocalizedText {
     i18n(
         "rune.home.launcher-hint",
-        "Управление игровым клиентом и обновлениями",
+        "Запуск игры и проверка обновлений",
     )
 }
 pub fn home_more() -> LocalizedText {
@@ -163,11 +154,11 @@ pub fn hub_remaining() -> LocalizedText {
 pub fn hub_subtitle() -> LocalizedText {
     i18n(
         "rune.hub.subtitle",
-        "Текущий каталог моделей и готовность установленных компонентов.",
+        "Найдите и установите модели для голоса, распознавания речи и других задач.",
     )
 }
 pub fn hub_wait() -> LocalizedText {
-    i18n("rune.hub.wait", "Ожидание каталога Core…")
+    i18n("rune.hub.wait", "Загрузка каталога моделей…")
 }
 pub fn hub_weights() -> LocalizedText {
     i18n("rune.hub.weights", "Веса проверены")
@@ -205,7 +196,7 @@ pub fn onboarding_eula() -> LocalizedText {
 pub fn onboarding_required() -> LocalizedText {
     i18n(
         "rune.onboarding.required",
-        "Для запуска Core требуется принятие соглашения.",
+        "Примите соглашение, чтобы продолжить.",
     )
 }
 pub fn page_about_title() -> LocalizedText {
@@ -224,12 +215,12 @@ pub fn page_logs_title() -> LocalizedText {
     i18n("page.logs.title", "Системные логи")
 }
 pub fn page_pending() -> LocalizedText {
-    i18n("rune.page.pending", "Страница ещё не перенесена")
+    i18n("rune.page.pending", "Раздел пока недоступен")
 }
 pub fn page_pending_detail() -> LocalizedText {
     i18n(
         "rune.page.pending-detail",
-        "Перенос интерфейса выполняется поэтапно. Данные Core сохранены.",
+        "Выберите другой раздел в меню.",
     )
 }
 pub fn page_releases_title() -> LocalizedText {
@@ -243,9 +234,6 @@ pub fn page_settings_title() -> LocalizedText {
 }
 pub fn page_wiki_title() -> LocalizedText {
     i18n("page.wiki.title", "Вики")
-}
-pub fn preview_label() -> LocalizedText {
-    i18n("rune.preview.label", "Демо")
 }
 pub fn preview_no_action() -> LocalizedText {
     i18n(
@@ -274,7 +262,7 @@ pub fn releases_subtitle() -> LocalizedText {
 pub fn settings_auto_save() -> LocalizedText {
     i18n(
         "rune.settings.auto-save",
-        "Изменения сохраняются в Core автоматически.",
+        "Изменения сохраняются автоматически.",
     )
 }
 pub fn settings_chat_voice() -> LocalizedText {
@@ -640,7 +628,7 @@ pub fn hub_install_package() -> LocalizedText {
 pub fn hub_runtime_desc() -> LocalizedText {
     i18n(
         "rune.hub.runtime-desc",
-        "Общая зависимость нативных моделей.",
+        "Этот компонент нужен некоторым моделям.",
     )
 }
 
@@ -694,7 +682,7 @@ pub fn hub_preview_data() -> LocalizedText {
 pub fn hub_runtime_missing() -> LocalizedText {
     i18n(
         "rune.hub.runtime-missing",
-        "Требуется компонент среды исполнения",
+        "Установите необходимый компонент в AI Hub.",
     )
 }
 
@@ -972,7 +960,7 @@ pub fn settings_saved() -> LocalizedText {
 }
 
 pub fn settings_waiting() -> LocalizedText {
-    i18n("rune.settings.waiting", "Ожидание настроек Core…")
+    i18n("rune.settings.waiting", "Загрузка настроек…")
 }
 
 pub fn settings_choices_loading() -> LocalizedText {
@@ -2050,7 +2038,7 @@ pub fn api_invalid() -> LocalizedText {
     i18n("rune.api.invalid", "Проверьте название, адрес API, модель и числовые параметры.")
 }
 pub fn api_check_unavailable() -> LocalizedText {
-    i18n("rune.api.check-unavailable", "Проверка подключения и получение моделей пока не подключены к Rust Core.")
+    i18n("rune.api.check-unavailable", "Проверка подключения и получение списка моделей сейчас недоступны.")
 }
 pub fn api_advanced() -> LocalizedText {
     i18n("rune.api.advanced", "Расширенные настройки подключения")
@@ -2059,7 +2047,7 @@ pub fn api_advanced_note() -> LocalizedText {
     i18n("rune.api.advanced-note", "Формат API и обработка сообщений перед отправкой.")
 }
 pub fn api_pipeline_unavailable() -> LocalizedText {
-    i18n("rune.api.pipeline-unavailable", "Редактирование обработки сообщений пока недоступно. Текущий протокол и настройки Core сохраняются.")
+    i18n("rune.api.pipeline-unavailable", "Сейчас нельзя изменить обработку сообщений. Сохранённые настройки продолжат действовать.")
 }
 pub fn api_request_format() -> LocalizedText {
     i18n("rune.api.request-format", "Формат запроса")
@@ -2068,7 +2056,7 @@ pub fn api_pipeline() -> LocalizedText {
     i18n("rune.api.pipeline", "Обработка сообщений")
 }
 pub fn api_unavailable() -> LocalizedText {
-    i18n("rune.api.unavailable", "Недоступно в текущем Core.")
+    i18n("rune.api.unavailable", "Сейчас недоступно.")
 }
 pub fn api_routing() -> LocalizedText {
     i18n("rune.api.routing", "Маршрутизация OpenRouter")
@@ -2110,7 +2098,7 @@ pub fn api_credential_unavailable() -> LocalizedText {
     i18n("rune.api.credential-unavailable", "Ключ недоступен. Ссылка сохранится, пока вы не введёте новый ключ.")
 }
 pub fn api_conflict() -> LocalizedText {
-    i18n("rune.api.conflict", "Пресет изменился в Core. Отмените изменения, чтобы загрузить актуальную версию.")
+    i18n("rune.api.conflict", "Пресет изменился. Отмените свои правки, чтобы загрузить актуальную версию.")
 }
 
 pub fn api_check_cancel() -> LocalizedText {
@@ -2300,7 +2288,7 @@ pub fn routing_deny() -> LocalizedText {
     i18n("rune.api.routing-deny", "Запретить")
 }
 pub fn routing_fallbacks() -> LocalizedText {
-    i18n("rune.api.routing-fallbacks", "Разрешить fallback")
+    i18n("rune.api.routing-fallbacks", "Разрешить резервные провайдеры")
 }
 pub fn routing_require_parameters() -> LocalizedText {
     i18n("rune.api.routing-require-parameters", "Требовать параметры")
@@ -2394,7 +2382,7 @@ pub fn characters_history_newer() -> LocalizedText {
 }
 
 pub fn characters_conflict() -> LocalizedText {
-    i18n("rune.characters.conflict", "Профиль изменён в Core. Отмените изменения, чтобы обновить его.")
+    i18n("rune.characters.conflict", "Профиль изменился. Отмените свои правки, чтобы загрузить актуальную версию.")
 }
 
 pub fn characters_unsaved() -> LocalizedText {
@@ -2556,10 +2544,10 @@ pub fn engine_catalog_wait() -> LocalizedText {
     i18n("rune.engine.catalog-wait", "Ожидаем каталог AI Hub…")
 }
 pub fn engine_backends() -> LocalizedText {
-    i18n("rune.engine.backends", "Совместимые backend по последнему каталогу")
+    i18n("rune.engine.backends", "Совместимые способы запуска моделей")
 }
 pub fn engine_backend_none() -> LocalizedText {
-    i18n("rune.engine.backend-none", "Нет подтверждённых совместимых backend")
+    i18n("rune.engine.backend-none", "Совместимость ещё не подтверждена.")
 }
 pub fn engine_dependency_missing() -> LocalizedText {
     i18n("rune.engine.dependency-missing", "Требуются зависимости")
@@ -2568,19 +2556,19 @@ pub fn engine_process_mode() -> LocalizedText {
     i18n("rune.engine.process-mode", "Режим процессов")
 }
 pub fn engine_process_detail() -> LocalizedText {
-    i18n("rune.engine.process-detail", "Как AI-контуры распределяются между процессами приложения.")
+    i18n("rune.engine.process-detail", "Как запускаются локальные модели.")
 }
 pub fn engine_native_mode() -> LocalizedText {
-    i18n("rune.engine.native-mode", "Изолированные нативные воркеры")
+    i18n("rune.engine.native-mode", "Раздельный запуск моделей")
 }
 pub fn engine_native_detail() -> LocalizedText {
-    i18n("rune.engine.native-detail", "Модели запускаются отдельными нативными воркерами. Общий Python-процесс больше не используется; режим не настраивается.")
+    i18n("rune.engine.native-detail", "Модели запускаются отдельно. Этот режим не нужно настраивать.")
 }
 pub fn engine_unavailable() -> LocalizedText {
     i18n("rune.engine.unavailable", "Недоступно")
 }
 pub fn engine_runtime_wait() -> LocalizedText {
-    i18n("rune.engine.runtime-wait", "Ожидаем состояние воркеров…")
+    i18n("rune.engine.runtime-wait", "Загрузка состояния моделей…")
 }
 pub fn engine_ready_count() -> LocalizedText {
     i18n("rune.engine.ready-count", "Готовых сервисов: {count}")
@@ -2595,22 +2583,25 @@ pub fn engine_knowledge_workers() -> LocalizedText {
     i18n("rune.engine.knowledge-workers", "Поиск памяти и RAG")
 }
 pub fn engine_knowledge_detail() -> LocalizedText {
-    i18n("rune.engine.knowledge-detail", "Состояние нативных воркеров Embedding и Reranker.")
+    i18n("rune.engine.knowledge-detail", "Показывает, готов ли поиск по памяти и документам.")
 }
 pub fn engine_maintenance() -> LocalizedText {
     i18n("rune.engine.maintenance", "Обслуживание AI-пакетов")
 }
+pub fn engine_cleanup_detail() -> LocalizedText {
+    i18n("rune.engine.cleanup-detail", "Освобождает место после незавершённых установок и удаляет ненужные компоненты.")
+}
 pub fn engine_cleanup_scope() -> LocalizedText {
-    i18n("rune.engine.cleanup-scope", "Очистка относится к управляемому каталогу AIData/NativeRuntime; установленные модели и их используемые зависимости сохраняются.")
+    i18n("rune.engine.cleanup-scope", "Очистка не удаляет установленные модели и файлы, которые им нужны.")
 }
 pub fn engine_cleanup_review() -> LocalizedText {
-    i18n("rune.engine.cleanup-review", "Очистить неиспользуемые нативные зависимости и временные файлы?")
+    i18n("rune.engine.cleanup-review", "Удалить неиспользуемые компоненты и временные файлы?")
 }
 pub fn engine_cleanup_running() -> LocalizedText {
     i18n("rune.engine.cleanup-running", "Выполняется очистка…")
 }
 pub fn engine_cleanup_empty() -> LocalizedText {
-    i18n("rune.engine.cleanup-empty", "Неиспользуемые зависимости и временные каталоги не найдены.")
+    i18n("rune.engine.cleanup-empty", "Нет неиспользуемых компонентов или временных файлов.")
 }
 pub fn engine_cleanup_done() -> LocalizedText {
     i18n("rune.engine.cleanup-done", "Удалено файлов и временных каталогов: {count}")
@@ -2619,10 +2610,10 @@ pub fn engine_cleanup_blocked() -> LocalizedText {
     i18n("rune.engine.cleanup-blocked", "Очистка недоступна во время операций AI Hub.")
 }
 pub fn engine_stale() -> LocalizedText {
-    i18n("rune.engine.stale", "Последние полученные данные (Core отключён).")
+    i18n("rune.engine.stale", "Не удалось обновить сведения. Показаны последние доступные данные.")
 }
 
-pub fn standard_updates_desc() -> LocalizedText { i18n("rune.settings.updates-desc", "Проверка нативных релизов и скачивание обновлений.") }
+pub fn standard_updates_desc() -> LocalizedText { i18n("rune.settings.updates-desc", "Проверьте, есть ли новая версия, и скачайте её.") }
 pub fn standard_data_desc() -> LocalizedText { i18n("rune.settings.data-desc", "Сбор данных для дообучения.") }
 pub fn settings_tab_mcp() -> LocalizedText { i18n("rune.settings.tab-mcp", "MCP") }
 pub fn standard_mcp_desc() -> LocalizedText { i18n("rune.settings.mcp-desc", "Model Context Protocol") }
@@ -2653,7 +2644,7 @@ pub fn hub_recipe_discover() -> LocalizedText {
     i18n("rune.hub.recipe-discover", "Получить план RVC")
 }
 pub fn hub_recipe_discover_hint() -> LocalizedText {
-    i18n("rune.hub.recipe-discover-hint", "Зависимости станут известны после получения архива RVC. Веса пока не скачиваются.")
+    i18n("rune.hub.recipe-discover-hint", "Сначала проверим пакет RVC. Затем вы сможете выбрать модели для установки.")
 }
 pub fn hub_recipe_retry() -> LocalizedText {
     i18n("rune.hub.recipe-retry", "Пересчитать план")
@@ -2661,7 +2652,6 @@ pub fn hub_recipe_retry() -> LocalizedText {
 
 pub fn hub_voice_sets() -> LocalizedText { i18n("rune.hub.voice-sets", "Наборы голосов") }
 pub fn hub_voice_set_import() -> LocalizedText { i18n("rune.hub.voice-set-import", "Импорт TAR") }
-pub fn hub_voice_set_whole() -> LocalizedText { i18n("rune.hub.voice-set-whole", "Набор устанавливается целиком, независимо от TTS и RVC.") }
 
 pub fn hub_recipe_info() -> LocalizedText { i18n("rune.hub.recipe-info", "Информация") }
 
@@ -2685,7 +2675,7 @@ pub fn hub_recipe_add() -> LocalizedText { i18n("rune.hub.recipe-add", "Доба
 
 pub fn hub_recipe_model_select_hint() -> LocalizedText { i18n("rune.hub.recipe-model-select-hint", "Выберите модели из списка. Повторный выбор снимает отметку.") }
 
-pub fn hub_recipe_info_hint() -> LocalizedText { i18n("rune.hub.recipe-info-hint", "Сначала загружается воркер. Доступные модели и точный план установки будут определены после проверки пакета.") }
+pub fn hub_recipe_info_hint() -> LocalizedText { i18n("rune.hub.recipe-info-hint", "После проверки пакета появится список моделей и размер загрузки.") }
 
 pub fn hub_recipe_resume_hint() -> LocalizedText { i18n("rune.hub.recipe-resume-hint", "Проверенные файлы сохраняются и могут быть использованы повторно.") }
 
@@ -2718,7 +2708,7 @@ pub fn hub_removed() -> LocalizedText {
     i18n("rune.hub.removed", "Удалено.")
 }
 pub fn hub_stop_worker() -> LocalizedText { i18n("rune.hub.stop-worker", "Остановить воркер") }
-pub fn hub_update_stops_worker() -> LocalizedText { i18n("rune.hub.update-stops-worker", "После проверки обновления работающий воркер будет остановлен перед переключением версии.") }
+pub fn hub_update_stops_worker() -> LocalizedText { i18n("rune.hub.update-stops-worker", "Обновление остановит работающие модели этого пакета.") }
 
 pub fn hub_recipe_rvc_optional() -> LocalizedText { i18n("rune.hub.recipe-rvc-optional", "Добавить RVC v2") }
 
@@ -2740,6 +2730,6 @@ pub fn hub_service_selection() -> LocalizedText { i18n("rune.hub.service-selecti
 pub fn hub_weights_missing() -> LocalizedText { i18n("rune.hub.weights-missing", "Веса не установлены") }
 pub fn hub_apply() -> LocalizedText { i18n("rune.hub.apply", "Применить") }
 pub fn hub_not_installed() -> LocalizedText { i18n("rune.hub.not-installed", "Не установлен") }
-pub fn hub_gpu_unselectable() -> LocalizedText { i18n("rune.hub.gpu-unselectable", "Воркер не поддерживает выбор устройства") }
+pub fn hub_gpu_unselectable() -> LocalizedText { i18n("rune.hub.gpu-unselectable", "Для этой модели нельзя выбрать устройство.") }
 
 pub fn hub_gpu_unavailable() -> LocalizedText { i18n("rune.hub.gpu-unavailable", "Нет доступного устройства") }

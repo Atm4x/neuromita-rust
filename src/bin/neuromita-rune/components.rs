@@ -101,15 +101,6 @@ pub fn sidebar(s: &State) -> El {
         }
         nav = nav.child(nav_item(s, page));
     }
-    let (status, color) = if s.preview {
-        (s.t(strings::preview_label()), MUTED)
-    } else {
-        match &s.connection {
-            Connection::Connecting => (s.t(strings::core_connecting()), MUTED),
-            Connection::Connected(_) => (s.t(strings::core_connected()), SUCCESS),
-            Connection::Stopped | Connection::Failed(_) => (s.t(strings::core_stopped()), DANGER),
-        }
-    };
     col()
         .key("sidebar")
         .w(SIDEBAR_WIDTH)
@@ -144,62 +135,68 @@ pub fn sidebar(s: &State) -> El {
         )
         .child(
             col()
-                .gap(8.0)
-                .child(eyebrow(s.t(strings::sidebar_community())))
-                .child(
-                    row().key("community-links").w_full().gap(7.0).children(
-                        [
-                            ("discord", "Discord", "https://discord.gg/Tu5MPFxM4P"),
-                            ("github", "GitHub", "https://github.com/VinerX/NeuroMita"),
-                            ("youtube", "YouTube", "https://www.youtube.com/@NeuroMita"),
-                            ("boosty", "Boosty", "https://boosty.to/vinerx"),
-                        ]
-                        .into_iter()
-                        .map(|(key, title, url)| {
-                            action(&format!("community-{key}"), title)
-                                .size(40.0, 38.0)
-                                .px(0.0)
-                                .child(s.assets.icon(key, 17.0, ICON))
-                                .on_press_tx(move |_: &mut State, tx| {
-                                    let _ = tx.open_url(url);
-                                })
-                        }),
-                    ),
-                ),
-        )
-        .child(divider())
-        .child(
-            row()
-                .items_center()
-                .gap(7.0)
-                .child(el().size(6.0, 6.0).radius(3.0).fill(c(color)))
-                .child(label(status, 11.0, 550.0, color).truncate()),
-        )
-        .child(
-            row()
                 .key("sidebar-footer")
-                .items_center()
-                .gap(8.0)
-                .child(s.assets.icon("globe", 14.0, SUBTLE))
+                .w_full()
+                .gap(10.0)
                 .child(
-                    action("language-shortcut", s.locale.as_str())
-                        .h(25.0)
-                        .px(7.0)
-                        .child(label(s.locale.as_str().to_uppercase(), 11.0, 650.0, MUTED))
-                        .on_press(|s: &mut State| {
-                            s.navigate(Page::Settings);
-                            s.select_settings_tab(super::settings_state::Tab::Section(
-                                neuromita::settings::SettingsArea::Language,
-                            ));
-                        }),
+                    col()
+                        .key("sidebar-community")
+                        .w_full()
+                        .gap(8.0)
+                        .child(eyebrow(s.t(strings::sidebar_community())))
+                        .child(
+                            row().key("community-links").w_full().gap(7.0).children(
+                                [
+                                    ("discord", "Discord", "https://discord.gg/Tu5MPFxM4P"),
+                                    ("github", "GitHub", "https://github.com/VinerX/NeuroMita"),
+                                    ("youtube", "YouTube", "https://www.youtube.com/@NeuroMita"),
+                                    ("boosty", "Boosty", "https://boosty.to/vinerx"),
+                                ]
+                                .into_iter()
+                                .map(|(key, title, url)| {
+                                    action(&format!("community-{key}"), title)
+                                        .size(40.0, 38.0)
+                                        .px(0.0)
+                                        .child(s.assets.icon(key, 17.0, ICON))
+                                        .on_press_tx(move |_: &mut State, tx| {
+                                            let _ = tx.open_url(url);
+                                        })
+                                }),
+                            ),
+                        ),
                 )
-                .child(spacer())
-                .child(label(
-                    format!("v{}", neuromita::version::VERSION),
-                    11.0,
-                    500.0,
-                    SUBTLE,
-                )),
+                .child(divider().key("sidebar-footer-divider"))
+                .child(
+                    row()
+                        .key("sidebar-footer-bottom")
+                        .w_full()
+                        .h(26.0)
+                        .items_center()
+                        .gap(8.0)
+                        .child(
+                            row()
+                                .key("language-shortcut")
+                                .role("button")
+                                .label(format!("{}: {}", s.t(strings::settings_language()), s.locale.as_str().to_uppercase()))
+                                .focusable(true)
+                                .focus_ring(2.0, 2.0, c(ACCENT_HOVER))
+                                .cursor(rune::Cursor::Pointer)
+                                .items_center()
+                                .h(26.0)
+                                .gap(7.0)
+                                .child(s.assets.icon("globe", 14.0, SUBTLE))
+                                .child(label(s.locale.as_str().to_uppercase(), 11.0, 650.0, MUTED))
+                                .on_press(|s: &mut State| {
+                                    s.navigate(Page::Settings);
+                                    s.select_settings_tab(super::settings_state::Tab::Section(
+                                        neuromita::settings::SettingsArea::Language,
+                                    ));
+                                }),
+                        )
+                        .child(spacer())
+                        .child(label(format!("v{}", neuromita::version::VERSION), 11.0, 500.0, SUBTLE)
+                            .key("sidebar-version")),
+                ),
         )
 }
 pub fn language_options(s: &State) -> El {

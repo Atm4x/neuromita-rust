@@ -348,7 +348,7 @@ fn maintenance(s: &State) -> El {
         "settings.ai-engine.cleanup-runtime",
         "Очистить неиспользуемые зависимости",
     ));
-    let mut body=col().w_full().gap(10.0).child(subtitle(s.t(i18n("settings.ai-engine.cleanup-runtime-detail","Удаляет неиспользуемые нативные зависимости и временные файлы незавершённых установок.")))).child(sk::hint(s.t(tr::engine_cleanup_scope())));
+    let mut body=col().w_full().gap(10.0).child(subtitle(s.t(tr::engine_cleanup_detail()))).child(sk::hint(s.t(tr::engine_cleanup_scope())));
     match &s.engine_ui.maintenance {
         Maintenance::Confirm => {
             body = body

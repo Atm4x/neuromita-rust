@@ -169,7 +169,7 @@ fn launcher(s: &State) -> El {
                 .child(status(
                     s,
                     "rust",
-                    "RUST CORE",
+                    &s.t(strings::home_app_status()),
                     &format!("v{}", neuromita::version::VERSION),
                     true,
                     RUST,
@@ -177,7 +177,7 @@ fn launcher(s: &State) -> El {
                 .child(status(
                     s,
                     "unity",
-                    "UNITY CLIENT",
+                    &s.t(strings::home_game_status()),
                     unity,
                     s.launcher.as_ref().is_some_and(|l| l.installed),
                     TEXT,

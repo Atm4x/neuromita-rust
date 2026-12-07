@@ -327,13 +327,12 @@ fn voice_set_catalog(s: &State) -> El {
     col().grow(1.0).min_h(0.0).gap(12.0).child(category_bar(s))
         .child(row().items_center().gap(9.0).child(heading(s.t(tr::hub_voice_sets())).grow(1.0))
             .child(button("hub-voice-set-refresh", s.t(tr::refresh())).disabled(s.hub.locked()).on_press(|s: &mut State| s.hub_submit(Pending::VoiceSet, Command::RefreshVoiceSets)))
-            .child(button("hub-voice-set-import", s.t(tr::hub_voice_set_import())).disabled(s.hub.locked()).on_press_tx(|_: &mut State, tx| {
-                tx.open_file(FileDialogOptions { title: "VoiceSet (.tar)".into(), ..Default::default() }, |s: &mut State, result, _| match result {
+            .child(button("hub-voice-set-import", s.t(tr::hub_voice_set_import())).disabled(s.hub.locked()).on_press_tx(|s: &mut State, tx| {
+                tx.open_file(FileDialogOptions { title: s.t(tr::hub_voice_set_import()), ..Default::default() }, |s: &mut State, result, _| match result {
                     Ok(Some(path)) => s.hub_submit(Pending::VoiceSet, Command::ImportVoiceSet(path)),
                     Ok(None) => {}, Err(error) => s.hub.error = Some(error.to_string()),
                 });
             })))
-        .child(body(s.t(tr::hub_voice_set_whole())).wrap())
         .child(col().grow(1.0).min_h(0.0).w_full().scroll(ScrollSpec::default()).child(list))
 }
 fn catalog(s: &State) -> El {
@@ -602,10 +601,16 @@ fn confirm(s: &State, confirm: &Confirm, layer: &mut Vec<El>) -> El {
                     .child(button("hub-cancel-keep",s.t(tr::hub_recipe_keep())).on_press(|s: &mut State| s.hub_cancel_confirmation()))
                     .child(danger_button("hub-cancel-confirm",s.t(tr::hub_recipe_cancel_action()),true).disabled(!active).on_press(|s: &mut State| s.hub_confirm())));
         }
-        Confirm::VoiceSet(plan) => (
-            s.t(tr::hub_voice_sets()),
-            format!("{}\n{} · {}\n{}: {} / {}", s.t(tr::hub_voice_set_whole()), plan.identity.id, mb(plan.download_bytes), s.t(tr::hub_installed()), plan.installed_files.len(), plan.installed_files.len() + plan.missing_files.len()),
-        ),
+        Confirm::VoiceSet(plan) => {
+            let name = s.voice_inventory.as_ref().and_then(|inventory| inventory.as_ref().ok())
+                .and_then(|inventory| inventory.available.iter().chain(&inventory.installed)
+                    .find(|set| set.identity == plan.identity))
+                .map_or(plan.identity.id.as_str(), |set| set.name.as_str());
+            (
+                s.t(tr::hub_voice_sets()),
+                format!("{} · {}\n{}: {} / {}", name, mb(plan.download_bytes), s.t(tr::hub_installed()), plan.installed_files.len(), plan.installed_files.len() + plan.missing_files.len()),
+            )
+        }
         Confirm::Runtime(dep) => (
             s.t(tr::hub_confirm_runtime()),
             match dep {

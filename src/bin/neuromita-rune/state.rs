@@ -3876,6 +3876,76 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
     }
 
     #[test]
+    fn voice_set_copy_keeps_name_and_size_without_implementation_note() {
+        use neuromita::ai_runtime::{
+            voice_set::{VoiceSetInventory, VoiceSetSummary},
+            voice_set_distribution::VoiceSetInstallPlan,
+        };
+        let mut state = State::fixture();
+        state.locale = neuromita::localization::LocaleId::new("ru").unwrap();
+        state.hub = super::super::hub_fixture::fixture();
+        state.navigate(Page::AiHub);
+        state.hub.category = super::super::hub_state::Category::Voices;
+        let id = neuromita::ai_runtime::voice_set::VoiceSetReference { id: "fixture-voice-set".into(), revision: "a".repeat(64) };
+        state.voice_inventory = Some(Ok(Box::new(VoiceSetInventory {
+            available: vec![VoiceSetSummary { identity: id.clone(), name: "Набор для Миты".into(), locale: "ru".into(), version: "1.0".into(), catalog_verified: true }],
+            ..Default::default()
+        })));
+        let mut rt = Runtime::new(state, super::super::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+        assert!(rt.a11y_json().contains("Набор для Миты"));
+        assert!(!rt.a11y_json().contains("независимо от TTS"));
+        rt.update(move |s, _| { s.hub.confirmation = Some(super::super::hub_state::Confirm::VoiceSet(VoiceSetInstallPlan {
+            identity: id, missing_characters: Vec::new(), installed_files: Vec::new(), missing_files: Vec::new(), download_bytes: 2 * 1024 * 1024,
+        })); });
+        rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+        let a11y = rt.a11y_json();
+        assert!(a11y.contains("Набор для Миты") && a11y.contains("2.0 MiB"));
+        assert!(!a11y.contains("независимо от TTS"));
+        Screenshots::new().capture(&mut rt, "voice-set-copy");
+    }
+
+    #[test]
+    fn sidebar_footer_keeps_community_above_flat_language_and_actual_version() {
+        let mut state = State::fixture();
+        state.settings = Some(super::super::settings_state::fixture());
+        state.locale = neuromita::localization::LocaleId::new("ru").unwrap();
+        let mut rt = Runtime::new(state, super::super::view, (1440.0, 900.0), Env::new(true, 1.0));
+        for (width, height) in [(1440.0, 900.0), (1120.0, 620.0)] {
+            rt.set_viewport((width, height), 1.0);
+            rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+            let rect = |key| rt.presented(key).unwrap_or_else(|| panic!("missing {key}")).0;
+            let nav = rect("nav-scroll");
+            let community = rect("sidebar-community");
+            let links = rect("community-links");
+            let divider = rect("sidebar-footer-divider");
+            let bottom = rect("sidebar-footer-bottom");
+            let language = rect("language-shortcut");
+            let version = rect("sidebar-version");
+            assert!(nav[1] + nav[3] <= community[1] + 0.6);
+            assert!(links[1] + links[3] < divider[1] && divider[1] + divider[3] < bottom[1]);
+            assert!(language[0] + language[2] < version[0]);
+            assert!((language[0] - bottom[0]).abs() <= 0.6);
+            assert!((version[0] + version[2] - bottom[0] - bottom[2]).abs() <= 0.6);
+            assert!((bottom[1] + bottom[3] - height + 15.0).abs() <= 0.6);
+            for key in ["community-discord", "community-github", "community-youtube", "community-boosty", "language-shortcut"] {
+                assert!(rt.elements().iter().any(|element| element.key.as_deref() == Some(key) && element.focusable));
+            }
+        }
+        let a11y = rt.a11y_json();
+        assert!(!a11y.contains("Ядро подключено"));
+        assert!(a11y.contains(&format!("v{}", neuromita::version::VERSION)));
+        Screenshots::new().capture(&mut rt, "sidebar-footer");
+        rt.update(|_, tx| tx.focus("language-shortcut", true));
+        rt.frame(0.016);
+        assert_eq!(rt.presented_focus_key(), Some("language-shortcut"));
+        rt.key(rune::KeyEvent { key: rune::Key::Text(" ".into()), mods: Default::default() });
+        rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+        assert_eq!(rt.state.page, Page::Settings);
+        assert!(matches!(rt.state.settings_ui.tab, super::super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Language)));
+    }
+
+    #[test]
     fn asr_number_stepper_disables_focused_arrows_and_callbacks() {
         struct Picker {
             enabled: bool,

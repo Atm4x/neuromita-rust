@@ -14,7 +14,7 @@ pub(super) fn view(s:&State)->El{
     let draft=&u.dataset_draft;let edit=ready&&!draft.conflict;
     body=body.child(heading(local(s,"Конфигурация следующего запуска","Next-start configuration")))
         .child(note(s,"Запросы и ответы с метаданными сохраняются локально. Полный контекст может занимать значительное место.","Requests, responses and metadata are stored locally. Full context can occupy substantial disk space."))
-        .child(note(s,"Запись выключена по умолчанию. Изменения конфигурации применяются после перезапуска Core.","Collection is off by default. Configuration changes take effect after Core restart."))
+        .child(note(s,"Сбор данных выключен по умолчанию. Чтобы применить изменения, перезапустите приложение.","Data collection is off by default. Restart the app to apply changes."))
         .child(row().w_full().items_center().child(sk::ink(local(s,"Собирать запросы и ответы","Collect requests and responses")).grow(1.0).wrap()).child(sk::switch_control("dataset-enable",local(s,"Сбор данных","Collect data"),draft.enabled,edit,|s|s.standard_ui.dataset_draft.enabled=!s.standard_ui.dataset_draft.enabled)))
         .child(row().w_full().gap(8.0).items_center().child(sk::line_edit(&draft.directory,"dataset-directory","Dataset directory","".into(),edit,false,false,|s:&mut State|&mut s.standard_ui.dataset_draft.directory).grow(1.0).min_w(0.0))
             .child(sk::button_enabled("dataset-folder",local(s,"Выбрать папку","Choose folder"),None,false,edit).on_press_tx(|s:&mut State,tx|if !s.standard_ui.dataset_busy&&!s.standard_ui.dataset_draft.conflict{tx.open_folder(FileDialogOptions::default(),|s:&mut State,result,_|if let Ok(Some(path))=result{s.standard_ui.dataset_draft.directory.replace_text(path.to_string_lossy());});})))
@@ -25,7 +25,7 @@ pub(super) fn view(s:&State)->El{
         .children(draft.value().err().map(|e|label(e,12.0,400.0,DANGER).wrap()))
         .child(row().gap(8.0).child(button(s,"dataset-config-reset",local(s,"Сбросить","Reset"),ready&&(draft.dirty()||draft.conflict),|s|if let Some(Ok(v))=&s.standard_ui.dataset{s.standard_ui.dataset_draft.load(v);})).child(sk::button_enabled("dataset-config-save",local(s,"Сохранить для перезапуска","Save for restart"),None,true,edit&&draft.dirty()&&draft.value().is_ok()).on_press(|s:&mut State|s.save_dataset())));
     body=body.child(divider()).child(heading(local(s,"Текущий сборщик","Active collector")));
-    let Some(v)=&view.active else{return body.child(note(s,"Сборщик ещё не запущен. Сохраните конфигурацию и перезапустите Core.","No collector is loaded. Save configuration and restart Core."));};
+    let Some(v)=&view.active else{return body.child(note(s,"Сбор данных ещё не запущен. Сохраните настройки и перезапустите приложение.","Data collection has not started. Save your settings and restart the app."));};
     body=body.child(sk::value_row(local(s,"Сбор данных","Collection"),local(s,if v.enabled{"Включён"}else{"Выключен"},if v.enabled{"Enabled"}else{"Disabled"})))
         .child(sk::value_row(local(s,"Папка","Folder"),v.directory.display().to_string())).child(sk::value_row(local(s,"Всего записей","Total records"),v.stats.total.to_string())).child(sk::value_row(local(s,"Оценено","Rated"),v.stats.rated.to_string())).child(sk::value_row(local(s,"В очереди","Queued"),v.delivery.pending.to_string()));
     body = body.child(sk::operation_feedback("dataset-delivery-feedback",
@@ -34,7 +34,7 @@ pub(super) fn view(s:&State)->El{
     if let Some(r)=&u.dataset_export{body=body.child(sk::hint(match r{Ok(r)=>format!("{}: {} · {}",local(s,"Экспортировано","Exported"),r.written,r.output.display()),Err(e)=>e.clone()}));}
     let clear=ready&&!v.enabled&&v.delivery.pending==0&&v.stats.total>0;
     if u.dataset_clear{let directory=v.directory.clone();let total=v.stats.total;body=body.child(panel().padding(12.0).gap(8.0).child(label(format!("{}: {total}",local(s,"Удалить все записи и оценки","Delete all records and ratings")),13.0,650.0,DANGER)).child(row().gap(8.0).child(button(s,"dataset-clear-cancel",local(s,"Отмена","Cancel"),ready,|s|s.standard_ui.dataset_clear=false)).child(sk::button_enabled("dataset-clear-confirm",local(s,"Удалить","Delete"),None,true,clear).on_press(move|s:&mut State|s.dataset_action(Action::Clear{directory:directory.clone(),total})))));}else{body=body.child(button(s,"dataset-clear",local(s,"Очистить набор данных","Clear dataset"),clear,|s|s.standard_ui.dataset_clear=true));}
-    body.children((v.enabled||v.delivery.pending>0).then(||note(s,"Для очистки остановите сбор данных и перезапустите Core.","Disable collection and restart Core before clearing.")))
+    body.children((v.enabled||v.delivery.pending>0).then(||note(s,"Чтобы очистить данные, сначала выключите сбор и перезапустите приложение.","Before clearing data, turn off collection and restart the app.")))
 }
 
 fn change(s:&mut State, f:impl FnOnce(&mut super::super::super::standard_state::DatasetBrowser)){
@@ -86,7 +86,7 @@ pub(in crate::desktop) fn overlay(s:&State,layer:&mut Vec<El>){
     let mut right=col().w_full().gap(6.0).child(label(format!("{}: {count}",local(s,"Записей подходит","Records matched")),13.0,650.0,TEXT)).children((!applied).then(||note(s,"Примените изменённые фильтры.","Apply the modified filters.")))
         .child(col().key("dataset-records").h(218.0).w_full().gap(4.0).scroll(ScrollSpec::default()).child(records))
         .child(row().w_full().items_center().gap(6.0).child(sk::button_enabled("dataset-page-prev","‹".into(),None,false,usable&&offset>0).on_press(move|s:&mut State|s.dataset_query(Action::Refresh,Query{offset:prev.offset.saturating_sub(PAGE_SIZE),..prev.clone()}))).child(sk::hint(format!("{}–{end} / {count}",if end==0{0}else{offset+1}))).child(sk::button_enabled("dataset-page-next","›".into(),None,false,usable&&end<count).on_press(move|s:&mut State|s.dataset_query(Action::Refresh,Query{offset:next.offset+PAGE_SIZE,..next.clone()}))));
-    if v.enabled||v.delivery.pending>0{right=right.child(note(s,"Для удаления остановите сбор и перезапустите Core.","Disable collection and restart Core before deletion."));}
+    if v.enabled||v.delivery.pending>0{right=right.child(note(s,"Чтобы удалить данные, сначала выключите сбор и перезапустите приложение.","Before deleting data, turn off collection and restart the app."));}
     if v.samples.unreadable_lines+v.samples.unreadable_outcomes>0{right=right.child(sk::hint(format!("{}: {} / {}",local(s,"Нечитаемые записи / результаты","Unreadable records / outcomes"),v.samples.unreadable_lines,v.samples.unreadable_outcomes)));}
     if let Some(id)=b.preview {
         let mut content=col().w_full().gap(6.0).child(sk::button_enabled("dataset-preview-back",local(s,"К списку записей","Back to records"),None,false,ready).on_press(|s:&mut State|change(s,|_|{})));

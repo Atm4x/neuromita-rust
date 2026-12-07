@@ -58,7 +58,7 @@ pub fn view(s: &State) -> El {
                                         .child(label("NeuroMita", 30.0, 750.0, TEXT))
                                         .child(body(s.t(strings::about_client())))
                                         .child(label(
-                                            format!("v{} · Rune", neuromita::version::VERSION),
+                                            format!("v{}", neuromita::version::VERSION),
                                             13.0,
                                             650.0,
                                             TEXT,
@@ -72,33 +72,7 @@ pub fn view(s: &State) -> El {
                                 .padding(22.0)
                                 .gap(11.0)
                                 .child(heading(s.t(strings::about_project())))
-                                .child(body(s.t(strings::about_description())).w_full().wrap())
-                                .child(divider())
-                                .child(body(s.t(strings::about_migration())).w_full().wrap()),
-                        )
-                        .child(
-                            panel()
-                                .key("about-stack")
-                                .w_full()
-                                .padding(22.0)
-                                .gap(12.0)
-                                .child(heading(s.t(strings::about_stack())))
-                                .child(
-                                    row().gap(10.0).children(
-                                        ["Rust", "Rune · 45e23755", "Native UI"].into_iter().map(
-                                            |t| {
-                                                row()
-                                                    .h(31.0)
-                                                    .radius(8.0)
-                                                    .px(10.0)
-                                                    .center()
-                                                    .fill(c(CONTROL))
-                                                    .border(1.0, c(BORDER))
-                                                    .child(label(t, 12.0, 600.0, MUTED))
-                                            },
-                                        ),
-                                    ),
-                                ),
+                                .child(body(s.t(strings::about_description())).w_full().wrap()),
                         )
                         .child(
                             panel()
