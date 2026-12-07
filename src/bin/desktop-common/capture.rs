@@ -59,6 +59,7 @@ struct Job {
     id: Uuid,
     origin: ChatOrigin,
     cancellation: CancellationToken,
+    kind: Option<neuromita::video_capture::CaptureKind>,
     future: Pin<Box<dyn Future<Output = ResultKind> + Send>>,
 }
 
@@ -116,6 +117,15 @@ impl State {
         self.status.clear();
     }
 
+    pub fn revoke_disabled(&mut self, settings: &neuromita::settings::CaptureSettings) -> bool {
+        let cancel = self.job.as_ref().and_then(|job| job.kind).is_some_and(|kind| !kind.allowed(settings));
+        let discard = self.preview.as_ref().is_some_and(|preview| !preview.value.kind().allowed(settings));
+        if cancel { self.job = None; }
+        if discard { self.preview = None; }
+        if cancel || discard { self.status.clear(); }
+        cancel || discard
+    }
+
     pub fn view(&self) -> View {
         View {
             available: self.presenter.can_capture_video(),
@@ -164,7 +174,7 @@ impl State {
                         self.cameras.clear();
                         self.camera_inventory = Uuid::new_v4();
                         let presenter = self.presenter.clone();
-                        self.start(origin, move |stop| async move {
+                        self.start(origin, None, move |stop| async move {
                             ResultKind::Cameras(
                                 presenter
                                     .list_cameras(&stop)
@@ -177,7 +187,7 @@ impl State {
                     #[cfg(feature = "rune-ui")]
                     Action::SelectedCamera => {
                         let presenter = self.presenter.clone();
-                        self.start(origin, move |stop| async move {
+                        self.start(origin, Some(neuromita::video_capture::CaptureKind::Webcam), move |stop| async move {
                             ResultKind::Capture(presenter.prepare_selected_camera(origin.character, &stop).await)
                         });
                     }
@@ -233,12 +243,14 @@ impl State {
     fn start<F: Future<Output = ResultKind> + Send + 'static>(
         &mut self,
         origin: ChatOrigin,
+        kind: Option<neuromita::video_capture::CaptureKind>,
         run: impl FnOnce(CancellationToken) -> F,
     ) {
         let cancellation = CancellationToken::new();
         self.job = Some(Job {
             id: Uuid::new_v4(),
             origin,
+            kind,
             future: Box::pin(run(cancellation.clone())),
             cancellation,
         });
@@ -246,7 +258,7 @@ impl State {
 
     fn grab(&mut self, origin: ChatOrigin, source: VideoSource, count: u8) {
         let presenter = self.presenter.clone();
-        self.start(origin, move |stop| async move {
+        self.start(origin, Some(source.kind()), move |stop| async move {
             ResultKind::Capture(
                 presenter
                     .prepare_capture(origin.character, source, count, &stop)
@@ -346,6 +358,7 @@ mod tests {
     fn dropping_capture_job_cancels_its_token() {
         let cancellation = CancellationToken::new();
         let job = Job {
+            kind: None,
             id: Uuid::new_v4(),
             origin: origin(1),
             cancellation: cancellation.clone(),

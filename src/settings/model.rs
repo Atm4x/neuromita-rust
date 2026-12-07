@@ -94,6 +94,10 @@ impl Default for GameCameraSettings {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CaptureSettings {
+    #[serde(default = "allow_existing_capability")]
+    pub screen_allowed: bool,
+    #[serde(default = "allow_existing_capability")]
+    pub webcam_allowed: bool,
     // Legacy values are readable without retaining any automatic behavior.
     #[serde(default, rename = "enabled", skip_serializing, deserialize_with = "discard_retired_capture_flag")]
     retired_enabled: (),
@@ -560,11 +564,20 @@ const fn legacy_guide_completed() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GameLinkSettings {
+    pub enabled: bool,
     pub ignore_requests: bool,
 }
+
+impl Default for GameLinkSettings {
+    fn default() -> Self {
+        Self { enabled: true, ignore_requests: false }
+    }
+}
+
+fn allow_existing_capability() -> bool { true }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -662,6 +675,8 @@ impl AppSettings {
                 voice: "default".into(),
             },
             capture: CaptureSettings {
+                screen_allowed: true,
+                webcam_allowed: true,
                 retired_enabled: (),
                 retired_auto_attach: (),
                 interval_ms: 1000,

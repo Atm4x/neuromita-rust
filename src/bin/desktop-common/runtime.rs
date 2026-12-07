@@ -1164,6 +1164,9 @@ async fn observe(
             }
             match administration.settings.snapshot() {
                 Ok(settings) => {
+                    if media.revoke_disabled(&settings.values.capture) {
+                        publish(Update::VideoCapture(media.view()));
+                    }
                     let preferences = catalog_preferences(&settings.values);
                     if preferences != observed_catalog_preferences {
                         observed_catalog_preferences = preferences;

@@ -197,6 +197,13 @@ pub struct CapturePreview {
 impl CapturePreview {
     pub fn character(&self) -> CharacterId { self.character }
     pub(crate) fn fence(&self) -> TimelineFence { self.fence }
+    pub fn kind(&self) -> crate::video_capture::CaptureKind {
+        if matches!(self.source, crate::vision::VisualSource::Webcam) {
+            crate::video_capture::CaptureKind::Webcam
+        } else {
+            crate::video_capture::CaptureKind::Screen
+        }
+    }
     pub fn frames(&self) -> Arc<[CapturedJpeg]> {
         Arc::clone(&self.frames)
     }
@@ -369,10 +376,16 @@ impl ConversationPresenter {
             .await
     }
 
+    fn check_capture_allowed(&self, kind: crate::video_capture::CaptureKind) -> Result<(), String> {
+        let settings = self.settings.snapshot::<crate::settings::CaptureSettings>().map_err(|error| error.to_string())?;
+        kind.check(&settings.value).map_err(|error| error.to_string())
+    }
+
     pub async fn prepare_selected_camera(
         &self, character: CharacterId, cancelled: &CancellationToken,
     ) -> Result<CapturePreview, String> {
         let settings = self.settings.snapshot::<crate::settings::CaptureSettings>().map_err(|error| error.to_string())?;
+        crate::video_capture::CaptureKind::Webcam.check(&settings.value).map_err(|error| error.to_string())?;
         let id = settings.value.camera.device_id.as_deref().ok_or("Select a webcam in settings")?;
         let fence = self.current_fence()?;
         let source = self.list_cameras(cancelled).await.map_err(|error| error.to_string())?
@@ -408,6 +421,7 @@ impl ConversationPresenter {
             .await
             .map_err(|error| error.to_string())?;
         self.check_attachment_fence(fence)?;
+        self.check_capture_allowed(source.kind())?;
         Ok(CapturePreview {
             character,
             fence,
@@ -450,6 +464,7 @@ impl ConversationPresenter {
                 (roster.members().next().expect("nonempty roster"), vec![part], provenance)
             },
             AttachmentSource::Capture(preview) => {
+                self.check_capture_allowed(preview.kind())?;
                 if !roster.contains(preview.character) || preview.fence != fence {
                     return Err("Capture belongs to another audience or is stale".into());
                 }

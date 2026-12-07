@@ -31,6 +31,31 @@ pub enum VideoSource {
     Fixture,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureKind { Screen, Webcam }
+
+impl CaptureKind {
+    pub fn allowed(self, settings: &crate::settings::CaptureSettings) -> bool {
+        match self {
+            Self::Screen => settings.screen_allowed,
+            Self::Webcam => settings.webcam_allowed,
+        }
+    }
+
+    pub fn check(self, settings: &crate::settings::CaptureSettings) -> Result<(), CaptureError> {
+        if self.allowed(settings) { Ok(()) } else { Err(CaptureError::Disabled) }
+    }
+}
+
+impl VideoSource {
+    pub fn kind(&self) -> CaptureKind {
+        match self {
+            Self::Camera(_) => CaptureKind::Webcam,
+            _ => CaptureKind::Screen,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct CapturedJpeg(Arc<[u8]>);
 
@@ -49,6 +74,8 @@ impl CapturedJpeg {
 
 #[derive(Debug, thiserror::Error)]
 pub enum CaptureError {
+    #[error("Источник захвата выключен в настройках")]
+    Disabled,
     #[error("Захват изображения требует FFmpeg с поддержкой Windows gdigrab и DirectShow")]
     Unavailable,
     #[error("Захват отменён")]
@@ -131,6 +158,7 @@ impl VideoCapture {
         settings: &crate::settings::CaptureSettings,
         cancelled: &CancellationToken,
     ) -> Result<Vec<CapturedJpeg>, CaptureError> {
+        source.kind().check(settings)?;
         if !(1..=MAX_CAPTURE_FRAMES).contains(&count) {
             return Err(CaptureError::InvalidCount);
         }
@@ -321,6 +349,22 @@ mod tests {
         assert_eq!(cameras.len(), 2);
         assert_eq!(cameras[0].name, cameras[1].name);
         assert_ne!(cameras[0].input, cameras[1].input);
+    }
+
+    #[tokio::test]
+    async fn manual_capture_permissions_gate_only_the_selected_source() {
+        let capture = VideoCapture { binary: PathBuf::from("nonexistent-neuromita-test-capture-executable") };
+        let camera = VideoSource::Camera(CameraDevice { name: "fixture".into(), input: "fixture".into() });
+        let stop = CancellationToken::new();
+        let mut settings = crate::settings::AppSettings::initial_profile().capture;
+        settings.screen_allowed = false;
+        assert!(matches!(capture.capture(&VideoSource::Screen, 1, &settings, &stop).await, Err(CaptureError::Disabled)));
+        assert!(matches!(capture.capture(&camera, 0, &settings, &stop).await, Err(CaptureError::InvalidCount)));
+        settings.screen_allowed = true;
+        settings.webcam_allowed = false;
+        assert!(matches!(capture.capture(&camera, 1, &settings, &stop).await, Err(CaptureError::Disabled)));
+        assert!(matches!(capture.capture(&VideoSource::Screen, 0, &settings, &stop).await, Err(CaptureError::InvalidCount)));
+        assert!(!settings.game_camera.enabled);
     }
 
     #[tokio::test]

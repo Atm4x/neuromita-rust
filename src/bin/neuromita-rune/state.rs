@@ -2355,6 +2355,158 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
     }
 
     #[test]
+    fn sandbox_inspector_layout_and_dispatch_use_projected_state() {
+        use super::super::sandbox_state::InspectorTab;
+        use neuromita::{
+            audio::controller::{SpeechSessionPhase, SpeechSessionSnapshot},
+            presentation::StandardSettingsEdit,
+            settings::SettingsArea,
+        };
+        let (mut state, mut commands) = State::fixture_with_command_channel();
+        state.settings = Some(super::super::settings_state::fixture());
+        let values = &mut std::sync::Arc::make_mut(state.settings.as_mut().unwrap()).values;
+        values.speech.asr.enabled = true;
+        values.speech.asr.instant_send = false;
+        values.game_link.ignore_requests = false;
+        state.connection = Connection::Connected("fixture".into());
+        state.selection = Some(ChatSelection { character: neuromita::character::CharacterId::Crazy, revision: 1 });
+        state.game_sessions = Some(0);
+        state.sandbox_ui.capture = Some(crate::desktop_common::capture::View {
+            available: true, cameras: Vec::new(), camera_ids: Vec::new(),
+            camera_inventory: uuid::Uuid::nil(), busy: false, frames: std::sync::Arc::from([]),
+            preview_id: None, preview_origin: None, status: String::new(),
+        });
+        state.navigate(Page::Sandbox);
+        state.sandbox_ui.inspector_open = true;
+        let mut rt = Runtime::new(state, super::super::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.add_font(include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
+        let rect = |rt: &Runtime<State>, key: &str| rt.presented(key).unwrap_or_else(|| panic!("missing {key}")).0;
+        let settle = |rt: &mut Runtime<State>| { rt.frame(0.016); rt.settle_all(); rt.frame(0.016); };
+        settle(&mut rt);
+        for (w, h) in [(1440.0, 900.0), (1120.0, 680.0)] {
+            rt.set_viewport((w,h), 1.0);
+            for (tab, key) in [
+                (InspectorTab::Session, "sandbox-inspector-session"),
+                (InspectorTab::State, "sandbox-inspector-state"),
+                (InspectorTab::Debug, "sandbox-inspector-debug"),
+                (InspectorTab::Actions, "sandbox-inspector-actions"),
+            ] {
+                settle(&mut rt);
+                tap(&mut rt, key);
+                assert_eq!(rt.state.sandbox_ui.inspector, tab);
+                let popup = rect(&rt, "sandbox-inspector");
+                assert!(popup[0] >= 0.0 && popup[1] >= 0.0 && popup[0] + popup[2] <= w + 1.0 && popup[1] + popup[3] <= h + 1.0);
+                if tab == InspectorTab::Session {
+                    let rows = ["game", "voice", "mic", "rag", "screen", "webcam"];
+                    let switches = ["game", "voice", "mic", "rag", "screen", "webcam"];
+                    let x = rect(&rt, "sandbox-mic-toggle")[0];
+                    let mut y = 0.0;
+                    for (row, switch) in rows.into_iter().zip(switches) {
+                        let top = rect(&rt, &format!("sandbox-status-{row}"))[1];
+                        assert!(top > y, "row order {row}");
+                        y = top;
+                        assert!((rect(&rt, &format!("sandbox-{switch}-toggle"))[0]-x).abs() <= 0.6);
+                        assert!(rt.find(&format!("sandbox-status-{row}-settings")).is_none());
+                    }
+                    assert!(rt.find("sandbox-status-game-action").is_some());
+                    assert!(rt.find("sandbox-status-mic-action").is_some());
+                    assert!(rt.find("sandbox-status-screen-ready").is_some());
+                    assert!(rt.find("sandbox-status-webcam-action").is_some());
+                    assert!(rt.find("sandbox-mic-instant-row").is_none());
+                    assert!(rt.find("sandbox-capability-observations-divider").is_none());
+                }
+                assert!(rt.find("sandbox-game-requests-toggle").is_none());
+                assert!(!rt.a11y_json().contains("Запросы из игры"));
+                if tab == InspectorTab::State {
+                    assert!(rect(&rt,"sandbox-state-actions-divider")[1] < rect(&rt,"sandbox-open-memory")[1]);
+                }
+                if tab == InspectorTab::Debug {
+                    assert!(rect(&rt,"sandbox-debug-actions-divider")[1] < rect(&rt,"sandbox-debug-request")[1]);
+                }
+                if tab == InspectorTab::Actions {
+                    assert!(rt.find("sandbox-history").is_some() && rt.find("sandbox-clear").is_some());
+                }
+            }
+        }
+        rt.pointer_move(1.0, 1.0);
+        let mut images = Screenshots::new();
+        for (tab, name) in [(InspectorTab::Session,"inspector-session"),(InspectorTab::State,"inspector-state"),(InspectorTab::Debug,"inspector-debug"),(InspectorTab::Actions,"inspector-more")] {
+            rt.update(move |s, _| s.sandbox_ui.inspector = tab);
+            settle(&mut rt);
+            images.capture(&mut rt, name);
+        }
+        rt.update(|s, _| {
+            s.sandbox_ui.inspector = InspectorTab::Session;
+            s.game_sessions = Some(2);
+            s.asr_ui.session = SpeechSessionSnapshot { phase: SpeechSessionPhase::Listening, ..Default::default() };
+        });
+        settle(&mut rt);
+        assert!(rt.find("sandbox-status-game-ready").is_some() && rt.find("sandbox-status-mic-ready").is_some());
+        rt.update(|s, _| s.asr_ui.session.phase = SpeechSessionPhase::Failed);
+        settle(&mut rt);
+        assert!(rt.find("sandbox-status-mic-off").is_some());
+        assert!(rt.a11y_json().contains("Ошибка микрофона") || rt.a11y_json().contains("Не удалось открыть микрофон"));
+        while commands.try_recv().is_ok() {}
+        tap(&mut rt,"sandbox-game-toggle");
+        assert!(matches!(commands.try_recv().unwrap(), Command::SaveStandard(_, StandardSettingsEdit::GameLink(v)) if !v.enabled && !v.ignore_requests));
+        tap(&mut rt,"sandbox-mic-toggle");
+        assert!(commands.try_recv().is_err(), "pending save should lock other toggles");
+        rt.update(|s,_| { s.apply(UiUpdate::AdminError("rejected".into())); });
+        settle(&mut rt);
+        assert!(rt.find("sandbox-status-game-ready").is_some(), "rejection changed the observed permission");
+        tap(&mut rt,"sandbox-screen-toggle");
+        assert!(matches!(commands.try_recv().unwrap(), Command::SaveStandard(_, StandardSettingsEdit::Capture(v)) if !v.screen_allowed && v.webcam_allowed));
+        rt.update(|s,_| {
+            let snapshot = std::sync::Arc::make_mut(s.settings.as_mut().unwrap());
+            snapshot.values.capture.screen_allowed = false;
+            s.settings_ui.observe(&snapshot.values,true);
+        });
+        settle(&mut rt);
+        assert!(rt.find("sandbox-status-screen-off").is_some());
+        rt.update(|_,tx| tx.focus("sandbox-webcam-toggle",true));
+        settle(&mut rt);
+        assert_eq!(rt.presented_focus_key(),Some("sandbox-webcam-toggle"));
+        rt.key(rune::KeyEvent { key:rune::Key::Text(" ".into()), mods:Default::default() });
+        settle(&mut rt);
+        assert!(matches!(commands.try_recv().unwrap(), Command::SaveStandard(_, StandardSettingsEdit::Capture(v)) if !v.screen_allowed && !v.webcam_allowed));
+        rt.update(|s,_| s.settings_ui.failed());
+        settle(&mut rt);
+        tap(&mut rt,"sandbox-mic-toggle");
+        assert!(matches!(commands.try_recv().unwrap(), Command::AsrWorkerEnabled(false)));
+        assert!(commands.try_recv().is_err());
+        rt.update(|_,tx| tx.focus("sandbox-open-character-settings",true));
+        settle(&mut rt);
+        assert_eq!(rt.presented_focus_key(),Some("sandbox-open-character-settings"));
+        rt.key(rune::KeyEvent { key:rune::Key::Tab, mods:Default::default() });
+        settle(&mut rt);
+        assert_ne!(rt.presented_focus_key(),Some("sandbox-open-character-settings"));
+        rt.update(|_,tx| tx.focus("sandbox-open-character-settings",true));
+        settle(&mut rt);
+        rt.key(rune::KeyEvent { key:rune::Key::Text(" ".into()), mods:Default::default() });
+        settle(&mut rt);
+        assert_eq!(rt.state.page,Page::Settings);
+        assert!(matches!(rt.state.settings_ui.tab,super::super::settings_state::Tab::Section(SettingsArea::Characters)));
+        assert_eq!(rt.state.characters_ui.selected,neuromita::character::CharacterId::Crazy);
+        assert!(!rt.state.sandbox_ui.inspector_open);
+        rt.update(|s,_| {
+            s.settings_ui.failed();
+            s.select_settings_tab(super::super::settings_state::Tab::Section(SettingsArea::Games));
+        });
+        settle(&mut rt);
+        rt.update(|_, tx| tx.scroll_into_view("game-ignore-requests"));
+        settle(&mut rt);
+        while commands.try_recv().is_ok() {}
+        tap(&mut rt,"game-ignore-requests");
+        assert!(matches!(commands.try_recv().unwrap(), Command::SaveStandard(_, StandardSettingsEdit::GameLink(v)) if v.enabled && v.ignore_requests));
+        rt.update(|s,_| {
+            s.settings_ui.failed();
+            s.select_settings_tab(super::super::settings_state::Tab::Section(SettingsArea::Asr));
+        });
+        settle(&mut rt);
+        assert!(rt.find("settings-instant").is_some());
+    }
+
+    #[test]
     fn sandbox_workspace_layout_selection_attachment_and_confirmation_use_native_owner() {
         let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
         use super::super::sandbox_state::{InspectorTab, ChangeKind, ChangePhase};

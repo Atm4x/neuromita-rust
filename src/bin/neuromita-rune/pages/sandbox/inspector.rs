@@ -175,99 +175,179 @@ pub(super) fn model_name(s: &State) -> String {
     }).unwrap_or_else(|| "—".into())
 }
 
-fn status_row(s: &State, key: &str, title: String, detail: String, color: &str, area: SettingsArea, control: Option<El>) -> El {
-    row().key(key).w_full().min_h(34.0).gap(8.0).items_center()
-        .child(el().size(9.0,9.0).radius(4.5).fill(c(color)))
-        .child(col().grow(1.0).min_w(0.0).gap(2.0).child(label(title,12.0,650.0,TEXT)).child(label(&detail,11.0,400.0,MUTED).truncate().help(detail)))
-        .children(control)
-        .child(icon_button(&format!("{key}-settings"),local(s,"Открыть настройки","Open settings"),'\u{f013}',28.0,true,false)
-            .on_press(move |s: &mut State| settings(s,area)))
+#[derive(Clone, Copy)]
+enum Tone { Neutral, Ready }
+
+impl Tone {
+    fn style(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Neutral => ("neutral", SUBTLE),
+            Self::Ready => ("ready", ACCENT_HOVER),
+        }
+    }
+}
+
+fn trailing(toggle: Option<El>, settings: Option<El>) -> El {
+    row().w(78.0).shrink().gap(8.0).items_center()
+        .child(el().w(42.0).h(22.0).children(toggle))
+        .child(el().w(28.0).h(28.0).children(settings))
+}
+
+fn status_row(key: &str, title: String, detail: String, tone: Tone, toggle: Option<El>, settings: Option<El>) -> El {
+    let (state, color) = tone.style();
+    row().key(key).w_full().min_h(35.0).gap(8.0).items_center()
+        .child(el().key(format!("{key}-{state}")).size(8.0, 8.0).radius(4.0)
+            .fill(c(color)).a11y_hidden())
+        .child(col().key(format!("{key}-copy")).grow(1.0).min_w(0.0).gap(2.0)
+            .child(label(title, 12.0, 650.0, TEXT).wrap())
+            .child(label(&detail, 11.0, 400.0, MUTED).truncate().help_when_truncated(detail)))
+        .child(trailing(toggle, settings))
+}
+
+#[derive(Clone, Copy)]
+enum Readiness { Ready, Action, Off }
+
+fn capability_row(key: &str, title: String, (detail, readiness): (String, Readiness), switch: El) -> El {
+    let (state, color) = match readiness {
+        Readiness::Ready => ("ready", SUCCESS),
+        Readiness::Action => ("action", "#F2CA73"),
+        Readiness::Off => ("off", DANGER),
+    };
+    row().key(key).w_full().min_h(35.0).gap(8.0).items_center()
+        .child(el().key(format!("{key}-{state}")).size(8.0, 8.0).radius(4.0)
+            .fill(c(color)).a11y_hidden())
+        .child(col().grow(1.0).min_w(0.0).gap(2.0)
+            .child(label(title, 12.0, 650.0, TEXT).truncate())
+            .child(label(&detail, 11.0, 450.0, MUTED).truncate().help_when_truncated(detail.clone())))
+        .child(switch.description(detail))
 }
 
 fn status(s: &State) -> El {
-    let values = s.settings.as_ref().map(|v| &v.values);
-    let tts = values.map(|v| &v.speech.tts);
-    let voice_ready = s.runtime_status.service(AiService::Tts).phase == RuntimePhase::ModelReady;
-    let voice = match tts {
-        Some(p) if p.enabled && values.is_some_and(|v|v.voice.in_launcher) => match p.backend {
-            TtsBackend::Local => if p.local_model_id.is_empty() {local(s,"Модель не выбрана","No model selected")} else {p.local_model_id.clone()},
-            TtsBackend::Telegram => local(s,"Telegram · настроено","Telegram · configured"),
-            TtsBackend::Api => if p.api_model.is_empty() {local(s,"API · модель не выбрана","API · no model selected")} else {format!("API · {}",p.api_model)},
+    use Readiness::{Action, Off, Ready};
+    use neuromita::presentation::StandardSettingsEdit as Section;
+    let values = s.settings.as_ref().map(|snapshot| &snapshot.values);
+    let controls = s.sandbox_live() && !s.settings_locked();
+    let standard = controls && s.standard_editable();
+    let off = || (local(s, "Выключено", "Off"), Off);
+    let unknown = || (local(s, "Нет данных", "No status"), Off);
+    let voice_on = values.is_some_and(|v| v.voice.in_launcher);
+    let mic_on = values.is_some_and(|v| v.speech.asr.enabled);
+    let game_on = values.is_some_and(|v| v.game_link.enabled);
+    let rag_on = values.is_some_and(|v| v.history_generation.mode != HistoryGenerationMode::Off);
+    let screen_on = values.is_some_and(|v| v.capture.screen_allowed);
+    let webcam_on = values.is_some_and(|v| v.capture.webcam_allowed);
+    let game = if values.is_none() { unknown() } else if !game_on { off() } else {
+        match s.game_sessions {
+            Some(0) => (local(s, "Подключите игру", "Connect the game"), Action),
+            Some(_) => (local(s, "Подключено", "Connected"), Ready),
+            None => (local(s, "Связь недоступна", "Connection unavailable"), Off),
+        }
+    };
+    let voice = match values.map(|v| &v.speech.tts) {
+        None => unknown(),
+        Some(_) if !voice_on => off(),
+        Some(p) if !p.enabled => (local(s, "Включите озвучку в настройках", "Enable TTS in settings"), Action),
+        Some(p) => match p.backend {
+            TtsBackend::Local if p.local_model_id.is_empty() =>
+                (local(s, "Выберите модель", "Choose a model"), Action),
+            TtsBackend::Local => match s.runtime_status.service(AiService::Tts).phase {
+                RuntimePhase::ModelReady => (local(s, "Готово", "Ready"), Ready),
+                RuntimePhase::Failed => (local(s, "Ошибка озвучки", "Voice error"), Off),
+                RuntimePhase::Starting | RuntimePhase::WorkerRunning => (local(s, "Модель загружается…", "Loading model…"), Action),
+                RuntimePhase::Stopped => (local(s, "Модель не запущена", "Model is not running"), Action),
+            },
+            TtsBackend::Telegram if s.voice_ui.telegram_phase != 3 =>
+                (local(s, "Подключите Telegram", "Connect Telegram"), Action),
+            TtsBackend::Api if p.api_model.is_empty() =>
+                (local(s, "Выберите модель API", "Choose an API model"), Action),
+            _ => (local(s, "Настроено", "Configured"), Ready),
         },
-        Some(_) => local(s,"Не активен в лаунчере","Inactive in launcher"),
-        None => "—".into(),
     };
-    let voice_active = values.is_some_and(|v| v.voice.in_launcher && v.speech.tts.enabled && v.speech.tts.backend == TtsBackend::Local) && voice_ready;
-    let asr = &s.asr_ui.session;
-    let mic = match &asr.phase {
-        SpeechSessionPhase::Listening => local(s,"Прослушивание","Listening"),
-        SpeechSessionPhase::Starting => local(s,"Запуск…","Starting…"),
-        SpeechSessionPhase::Stopping => local(s,"Остановка…","Stopping…"),
-        SpeechSessionPhase::Failed => local(s,"Ошибка захвата","Capture failed"),
-        SpeechSessionPhase::Stopped => local(s,"Не активен","Not active"),
+    let mic = if values.is_none() { unknown() } else if !mic_on { off() } else {
+        match s.asr_ui.session.phase {
+            SpeechSessionPhase::Listening => (local(s, "Слушает", "Listening"), Ready),
+            SpeechSessionPhase::Starting | SpeechSessionPhase::Stopping => (local(s, "Подождите…", "Please wait…"), Action),
+            SpeechSessionPhase::Failed => (local(s, "Ошибка микрофона", "Microphone error"), Off),
+            SpeechSessionPhase::Stopped => (local(s, "Начните запись", "Start voice input"), Action),
+        }
     };
-    let rag = values.map(|v| match v.history_generation.mode {
-        HistoryGenerationMode::Off => local(s,"Отключён","Disabled"),
-        HistoryGenerationMode::Keyword => local(s,"Ключевые слова","Keyword"),
-        HistoryGenerationMode::Fts => "FTS".into(),
-        HistoryGenerationMode::Vector => local(s,"Векторный","Vector"),
-        HistoryGenerationMode::Fusion => local(s,"Гибридный","Fusion"),
-    }).unwrap_or_else(|| "—".into());
-    let ready=s.sandbox_live() && !s.settings_locked();
-    let voice_on=values.is_some_and(|v|v.voice.in_launcher);
-    let mic_on=values.is_some_and(|v|v.speech.asr.enabled);
-    let game = match s.game_sessions {
-        None => local(s,"GameLink недоступен","GameLink unavailable"),
-        Some(0) => local(s,"Нет подключений","No connections"),
-        Some(n) => format!("{}: {n}",local(s,"Подключено","Connected")),
+    let restore = s.standard_ui.last_history_mode.unwrap_or(HistoryGenerationMode::Keyword);
+    let rag = match values {
+        None => unknown(),
+        Some(_) if !rag_on => off(),
+        Some(v) if matches!(v.history_generation.mode, HistoryGenerationMode::Vector | HistoryGenerationMode::Fusion)
+            && v.native_knowledge.0.is_none() => (local(s, "Настройте модели поиска", "Set up retrieval models"), Action),
+        Some(_) => (local(s, "Готово", "Ready"), Ready),
     };
-    let game_requests=values.map(|v| {
-        let mut next=v.game_link;
-        let allowed=!next.ignore_requests;
-        next.ignore_requests=allowed;
-        let title=local(s,"Запросы из игры","Game requests");
-        row().key("sandbox-game-requests-row").w_full().min_h(24.0).pl(10.0).gap(6.0).items_center()
-            .child(label(&title,11.0,500.0,MUTED).grow(1.0).min_w(0.0).wrap())
-            .child(sk::switch(s,"sandbox-game-requests-toggle",title,allowed,Edit::Standard(neuromita::presentation::StandardSettingsEdit::GameLink(next)),ready&&s.standard_editable()))
-            .child(el().w(28.0))
-    });
-    let mut result=col().w_full().gap(8.0)
-        .child(status_row(s,"sandbox-status-game",local(s,"Связь с игрой","Game connection"),game,if s.game_sessions.is_some_and(|n|n>0){SUCCESS}else{SUBTLE},SettingsArea::Games,None))
-        .children(game_requests)
-        .child(status_row(s,"sandbox-status-voice",local(s,"Голос","Voice"),voice,if voice_active {SUCCESS}else{SUBTLE},SettingsArea::Voice,Some(sk::switch(s,"sandbox-voice-toggle",local(s,"Голос в лаунчере","Voice in launcher"),voice_on,Edit::VoiceInChat(!voice_on),ready))))
-        .child(status_row(s,"sandbox-status-mic",local(s,"Микрофон","Microphone"),mic,if asr.phase==SpeechSessionPhase::Listening {SUCCESS}else if asr.phase==SpeechSessionPhase::Failed {DANGER}else{SUBTLE},SettingsArea::Asr,Some(sk::switch(s,"sandbox-mic-toggle",local(s,"Распознавание речи","Speech recognition"),mic_on,Edit::AsrEnabled(!mic_on),ready))));
-    if let Some(v)=values.filter(|_|mic_on) {
-        let instant=v.speech.asr.instant_send;
-        result=result.child(row().key("sandbox-mic-instant-row").w_full().min_h(24.0).pl(10.0).gap(6.0).items_center()
-            .child(label(local(s,"Отправлять сразу","Send instantly"),11.0,500.0,MUTED).grow(1.0).min_w(0.0).wrap())
-            .child(sk::switch(s,"sandbox-mic-instant-toggle",local(s,"Отправлять сразу","Send instantly"),instant,Edit::InstantSend(!instant),ready))
-            .child(el().w(28.0)));
-    }
-    let rag_on=values.is_some_and(|v|v.history_generation.mode!=HistoryGenerationMode::Off);
-    let rag_switch=values.map(|v| {
-        let mut next=v.history_generation;
-        let restore=s.standard_ui.last_history_mode.unwrap_or(HistoryGenerationMode::Keyword);
-        let available=ready && (rag_on || !matches!(restore,HistoryGenerationMode::Vector|HistoryGenerationMode::Fusion) || v.native_knowledge.0.is_some());
-        next.mode=if rag_on{HistoryGenerationMode::Off}else{restore};
-        let title=if rag_on {local(s,"Отключить поиск по истории","Disable history retrieval")}else{format!("{}: {restore:?}",local(s,"Включить поиск по истории","Enable history retrieval"))};
-        sk::switch_control("sandbox-rag-toggle",title,rag_on,available,move |s|s.save_standard(neuromita::presentation::StandardSettingsEdit::History(next)))
-    });
-    result.child(status_row(s,"sandbox-status-rag","RAG".into(),rag,if rag_on{SUCCESS}else{SUBTLE},SettingsArea::Models,rag_switch))
+    let capture_available = s.sandbox_ui.capture.as_ref().is_some_and(|view| view.available);
+    let screen = if values.is_none() { unknown() } else if !screen_on { off() } else if !capture_available {
+        (local(s, "Захват недоступен", "Capture unavailable"), Off)
+    } else { (local(s, "Готово вручную", "Ready for manual capture"), Ready) };
+    let webcam = if values.is_none() { unknown() } else if !webcam_on { off() } else if !capture_available {
+        (local(s, "Захват недоступен", "Capture unavailable"), Off)
+    } else if let Some(id) = values.and_then(|v| v.capture.camera.device_id.as_deref()) {
+        if s.sandbox_ui.capture.as_ref().is_some_and(|view| !view.camera_ids.is_empty() && view.camera_index(id).is_none()) {
+            (local(s, "Выберите доступную камеру", "Choose an available webcam"), Action)
+        } else { (local(s, "Камера выбрана", "Webcam selected"), Ready) }
+    } else { (local(s, "Выберите камеру", "Choose a webcam"), Action) };
+    let no_write = |key: &str, title: String, checked: bool| sk::switch_control(key, title, checked, false, |_| {});
+    let game_switch = match values {
+        Some(v) => {
+            let next = neuromita::settings::GameLinkSettings { enabled: !game_on, ..v.game_link };
+            sk::switch(s, "sandbox-game-toggle", local(s, "Разрешить связь с игрой", "Allow game connection"),
+                game_on, Edit::Standard(Section::GameLink(next)), standard)
+        }
+        None => no_write("sandbox-game-toggle", local(s, "Разрешить связь с игрой", "Allow game connection"), false),
+    };
+    let rag_switch = match values {
+        Some(v) => {
+            let mut next = v.history_generation;
+            let available = standard && (rag_on || !matches!(restore, HistoryGenerationMode::Vector | HistoryGenerationMode::Fusion)
+                || v.native_knowledge.0.is_some());
+            next.mode = if rag_on { HistoryGenerationMode::Off } else { restore };
+            sk::switch(s, "sandbox-rag-toggle", local(s, "RAG", "RAG"), rag_on, Edit::Standard(Section::History(next)), available)
+        }
+        None => no_write("sandbox-rag-toggle", "RAG".into(), false),
+    };
+    let capture_switch = |key: &str, title: String, on: bool, webcam: bool| match values {
+        Some(v) => {
+            let mut next = v.capture.clone();
+            if webcam { next.webcam_allowed = !on; } else { next.screen_allowed = !on; }
+            sk::switch(s, key, title, on, Edit::Standard(Section::Capture(next)), standard)
+        }
+        None => no_write(key, title, false),
+    };
+    col().key("sandbox-capability-panel").w_full().gap(4.0)
+        .child(capability_row("sandbox-status-game", local(s, "Подключение к игре", "Game connection"), game, game_switch))
+        .child(capability_row("sandbox-status-voice", local(s, "Озвучка", "Voice"), voice,
+            sk::switch(s, "sandbox-voice-toggle", local(s, "Озвучка в лаунчере", "Voice in launcher"), voice_on, Edit::VoiceInChat(!voice_on), controls)))
+        .child(capability_row("sandbox-status-mic", local(s, "Микрофон", "Microphone"), mic,
+            sk::switch(s, "sandbox-mic-toggle", local(s, "Распознавание речи", "Speech recognition"), mic_on, Edit::AsrEnabled(!mic_on), controls)))
+        .child(capability_row("sandbox-status-rag", "RAG".into(), rag, rag_switch))
+        .child(capability_row("sandbox-status-screen", local(s, "Экран", "Screen"), screen,
+            capture_switch("sandbox-screen-toggle", local(s, "Разрешить захват экрана", "Allow screen capture"), screen_on, false)))
+        .child(capability_row("sandbox-status-webcam", local(s, "Веб-камера", "Webcam"), webcam,
+            capture_switch("sandbox-webcam-toggle", local(s, "Разрешить веб-камеру", "Allow webcam capture"), webcam_on, true)))
 }
 
 fn session(s: &State, _layer: &mut Vec<El>) -> El {
-    let capture = &s.sandbox_ui.capture;
-    let available = capture.as_ref().is_some_and(|v| v.available);
-    col().w_full().gap(12.0)
-        .child(strip(local(s,"Сессия","Session"),'\u{f2c2}',"sandbox-session-active", col().w_full().gap(6.0)
-            .child(field(s,"Модель","Model",model_name(s)))
-            .child(field(s,"Промпт","Prompt",prompt_name(s)))
-            .child(action("sandbox-open-character-settings",local(s,"Настройки персонажа","Character settings"),None,s.selection.is_some(),|s|s.sandbox_open_character_settings(false)))))
+    let has_selection = s.selection.is_some();
+    let gear = icon_button("sandbox-open-character-settings", local(s, "Настройки персонажа", "Character settings"), '', 28.0, has_selection, false);
+    let gear = if has_selection { gear.on_press(|s: &mut State| s.sandbox_open_character_settings(false)) } else { gear };
+    let model_tone = if s.group_mode() || s.conversation.as_ref().is_some_and(|snapshot| snapshot.model.is_ok()) { Tone::Ready } else { Tone::Neutral };
+    col().w_full().gap(9.0)
+        .child(strip(local(s, "Сессия", "Session"), '', "sandbox-session-active", col().w_full().gap(4.0)
+            .child(status_row("sandbox-session-model", local(s, "Модель", "Model"), model_name(s), model_tone, None, None))
+            .child(status_row("sandbox-session-prompt", local(s, "Промпт", "Prompt"), prompt_name(s),
+                if has_selection && s.settings.is_some() { Tone::Ready } else { Tone::Neutral }, None, Some(gear)))))
         .child(divider())
-        .child(strip(local(s,"Статус","Status"),'\u{f83e}',"sandbox-session-status",status(s)))
-        .child(divider())
-        .child(strip(local(s,"Захват","Capture"),'\u{f030}',"sandbox-session-capture",col().w_full().gap(8.0)
-            .child(status_row(s,"sandbox-status-capture",local(s,"Захват экрана / камеры","Screen / camera"), if available {local(s,"Ручной захват доступен","Manual capture available")}else if capture.is_none(){local(s,"Ожидание службы захвата","Waiting for capture service")}else{local(s,"Источник недоступен","Source unavailable")},if available{SUCCESS}else{SUBTLE},SettingsArea::Images,None))))
+        .child(strip(local(s, "Возможности", "Capabilities"), '', "sandbox-session-status", status(s)))
+}
+
+fn action_group(key: &str, actions: Vec<El>) -> Option<El> {
+    (!actions.is_empty()).then(|| col().key(key).w_full().gap(6.0)
+        .child(divider().key(format!("{key}-divider")))
+        .children(actions))
 }
 
 fn actions(s: &State) -> El {
@@ -298,8 +378,11 @@ fn character_state(s: &State) -> El {
         .child(strip(local(s,"Состояние персонажа","Character state"),'\u{f21e}',"sandbox-character-state",state))
         .child(strip(local(s,"Контекст и память","Context & memory"),'\u{f5dc}',"sandbox-context-memory",col().w_full().gap(6.0)
             .child(field(s,"Сообщений в окне","Messages in window",messages))
-            .child(field(s,"Последнее событие","Last event sequence",last))
-            .child(action("sandbox-open-memory",local(s,"Открыть RAG / память","Open RAG / memory"),None,true,|s|settings(s,SettingsArea::Models)))))
+            .child(field(s,"Последнее событие","Last event sequence",last))))
+        .children(action_group("sandbox-state-actions", vec![
+            action("sandbox-open-memory", local(s,"Открыть RAG / память","Open RAG / memory"),
+                Some(''), true, |s| settings(s, SettingsArea::Models)),
+        ]))
 }
 
 fn debug(s: &State) -> El {
@@ -307,13 +390,31 @@ fn debug(s: &State) -> El {
     let selection = s.selection.map(|v|v.revision.to_string()).unwrap_or_else(||"—".into());
     let anchor = s.conversation.as_ref().map(|v|v.at.through.to_string()).unwrap_or_else(||"—".into());
     let revision = s.settings.as_ref().map(|v|v.revision.to_string()).unwrap_or_else(||"—".into());
-    let diagnostics = col().w_full().gap(8.0)
-        .child(action("sandbox-debug-request",local(s,"Посмотреть последний запрос","View last request"),Some('\u{f188}'),s.sandbox_live(),State::sandbox_diagnostics))
-        .child(action("sandbox-debug-api",local(s,"Открыть API-настройки","Open API settings"),None,true,|s|settings(s,SettingsArea::Api)))
-        .children(s.settings.as_ref().map(|v|super::super::settings::chat_visibility(s,&v.values,"sandbox-debug-system",false)));
+    let mut diagnostics = vec![
+        action("sandbox-debug-request", local(s,"Посмотреть последний запрос","View last request"),
+            Some(''), s.sandbox_live(), State::sandbox_diagnostics),
+        action("sandbox-debug-api", local(s,"Открыть API-настройки","Open API settings"),
+            Some(''), true, |s| settings(s, SettingsArea::Api)),
+    ];
+    diagnostics.extend(s.settings.as_ref().map(|v|
+        super::super::settings::chat_visibility(s, &v.values, "sandbox-debug-system", false)));
     col().w_full().gap(16.0)
         .child(strip(local(s,"Контекст сессии","Session context"),'\u{f0ae}',"sandbox-debug-session",col().w_full().gap(6.0)
             .child(field(s,"Персонаж","Character",character)).child(field(s,"Промпты","Prompts",prompt_name(s))).child(field(s,"Модель","Model",model_name(s)))
             .child(field(s,"Ревизия выбора","Selection revision",selection)).child(field(s,"Позиция Timeline","Timeline position",anchor)).child(field(s,"Ревизия настроек","Settings revision",revision))))
-        .child(strip(local(s,"Диагностика","Diagnostics"),'\u{f7d9}',"sandbox-debug-diagnostics",diagnostics))
+        .children(action_group("sandbox-debug-actions", vec![
+            strip(local(s,"Диагностика","Diagnostics"), '', "sandbox-debug-diagnostics",
+                col().w_full().gap(6.0).children(diagnostics)),
+        ]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sandbox_inspector_empty_action_group_does_not_render_separator() {
+        assert!(action_group("empty", Vec::new()).is_none());
+        assert!(action_group("with-action", vec![el()]).is_some());
+    }
 }

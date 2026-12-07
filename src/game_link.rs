@@ -322,6 +322,15 @@ impl Sessions {
             session.disconnected_at = Some(Instant::now());
         }
     }
+    fn disconnect_all(&self) {
+        let now = Instant::now();
+        for session in self.0.lock().expect("game sessions poisoned").values_mut() {
+            if let Some((_, _, stop)) = session.connection.take() {
+                stop.cancel();
+                session.disconnected_at = Some(now);
+            }
+        }
+    }
     fn context(&self, id: Uuid) -> Result<Arc<GameRuntimeContext>, &'static str> {
         self.0
             .lock()
@@ -611,7 +620,7 @@ fn game_settings_frame(
     kind: &str,
 ) -> Value {
     let voice = &snapshot.values.voice;
-    json!({"type":kind,"command_id":command_id,"revision":snapshot.revision,"voice":{"enabled":voice.in_game,"volume":voice.volume,"profile":voice.voice},"game_camera":snapshot.values.capture.game_camera,"requests":snapshot.values.game_link})
+    json!({"type":kind,"command_id":command_id,"revision":snapshot.revision,"voice":{"enabled":voice.in_game,"volume":voice.volume,"profile":voice.voice},"game_camera":snapshot.values.capture.game_camera,"requests":{"ignore_requests":snapshot.values.game_link.ignore_requests}})
 }
 
 fn error(command_id: Option<Uuid>, code: &str, reason: impl std::fmt::Display) -> Value {
@@ -826,6 +835,8 @@ impl GameLinkLifecycle {
         api: Arc<ApiBindings>,
     ) -> io::Result<()> {
         let mut settings_updates = api.settings.observe().map_err(io::Error::other)?;
+        let mut connection_epoch = stop.child_token();
+        if !settings_updates.borrow().values.game_link.enabled { connection_epoch.cancel(); }
         let mut connections = JoinSet::new();
         let permits = Arc::new(Semaphore::new(self.config.max_connections.max(1)));
         let camera_validation = Arc::new(Semaphore::new(2));
@@ -836,11 +847,21 @@ impl GameLinkLifecycle {
                 changed = settings_updates.changed() => {
                     if changed.is_err() { break; }
                     let settings = settings_updates.borrow_and_update().clone();
-                    self.sessions.broadcast(game_settings_frame(&settings, None, "game_settings_updated")).await;
+                    if settings.values.game_link.enabled {
+                        if connection_epoch.is_cancelled() { connection_epoch = stop.child_token(); }
+                        self.sessions.broadcast(game_settings_frame(&settings, None, "game_settings_updated")).await;
+                    } else {
+                        connection_epoch.cancel();
+                        self.sessions.disconnect_all();
+                    }
                 },
                 result = connections.join_next(), if !connections.is_empty() => { let _ = result; },
                 accepted = self.listener.accept() => {
                     let (stream,_) = accepted?;
+                    if connection_epoch.is_cancelled() || !api.settings.snapshot_all().is_ok_and(|s| s.values.game_link.enabled) {
+                        drop(stream);
+                        continue;
+                    }
                     let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
                         drop(stream);
                         continue;
@@ -848,7 +869,7 @@ impl GameLinkLifecycle {
                     let sessions = Arc::clone(&self.sessions);
                     let api = Arc::clone(&api);
                     let config = self.config;
-                    let connection_stop = stop.child_token();
+                    let connection_stop = connection_epoch.child_token();
                     let beats = self.beats.clone();
                     let camera_validation = Arc::clone(&camera_validation);
                     connections.spawn(async move { let _permit = permit; let _ = client(stream,config,sessions,api,connection_stop,beats,camera_validation).await; });
@@ -881,7 +902,11 @@ async fn client(
             let frame = tokio::select! { biased; _ = writer_stop.cancelled() => break, value=rx.recv()=> match value {Some(value)=>value,None=>break} };
             let mut bytes = serde_json::to_vec(&frame).map_err(io::Error::other)?;
             bytes.push(b'\n');
-            write.write_all(&bytes).await?;
+            tokio::select! {
+                biased;
+                _ = writer_stop.cancelled() => break,
+                result = write.write_all(&bytes) => result?,
+            }
         }
         Ok::<(), io::Error>(())
     });
@@ -916,6 +941,9 @@ async fn client(
                     Err(e) => return Err(e),
                 },
             };
+            if !api.settings.snapshot_all().is_ok_and(|s| s.values.game_link.enabled) {
+                break;
+            }
             let frame: Frame = match serde_json::from_str(&line) {
                 Ok(frame) => frame,
                 Err(e) => { tx.send(error(None,"invalid_command",e)).await.map_err(io::Error::other)?; continue; }
@@ -948,6 +976,7 @@ async fn client(
                     // The gate spans owner validation, replay lookup, dispatch and receipt commit.
                     let gate = sessions.command_gate(session).ok_or_else(|| io::Error::other("session not found"))?;
                     let _admission = gate.lock().await;
+                    if !api.settings.snapshot_all().is_ok_and(|s| s.values.game_link.enabled) { break; }
                     if !sessions.is_active(session, connection) {
                         tx.send(error(Some(id),"session_replaced","another connection owns this session")).await.map_err(io::Error::other)?;
                         break;

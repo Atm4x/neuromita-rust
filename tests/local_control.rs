@@ -2123,6 +2123,43 @@ async fn game_link_restricts_audio_and_playback_to_session() {
 }
 
 #[tokio::test]
+async fn game_link_master_switch_closes_sessions_and_gates_new_handshakes() {
+    use neuromita::settings::{AppSettings, CaptureSettings, GameLinkSettings};
+    let previous: GameLinkSettings = serde_json::from_value(json!({"ignore_requests":true})).unwrap();
+    assert!(previous.enabled && previous.ignore_requests);
+    let mut previous = serde_json::to_value(AppSettings::initial_profile().capture).unwrap();
+    previous.as_object_mut().unwrap().remove("screen_allowed");
+    previous.as_object_mut().unwrap().remove("webcam_allowed");
+    let previous: CaptureSettings = serde_json::from_value(previous).unwrap();
+    assert!(previous.screen_allowed && previous.webcam_allowed && !previous.game_camera.enabled);
+    let fixture = Fixture::start(|_| {}).await;
+    let handle = fixture.app.game_link().unwrap();
+    let address = handle.address();
+    let mut existing = GameClient::connect(address).await;
+    existing.hello().await;
+    SettingsApi::edit::<GameLinkSettings>(|settings| settings.enabled = false).unwrap();
+    bounded(async {
+        let mut frame = String::new();
+        loop {
+            match existing.read.read_line(&mut frame).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => frame.clear(),
+            }
+        }
+    }).await;
+    let mut unavailable = GameClient::connect(address).await;
+    let command = line(json!({"command":"hello","command_id":Uuid::new_v4()}));
+    let _ = bounded(unavailable.write.write_all(&command)).await;
+    let mut frame = String::new();
+    assert!(matches!(bounded(unavailable.read.read_line(&mut frame)).await, Ok(0) | Err(_)));
+    SettingsApi::edit::<GameLinkSettings>(|settings| settings.enabled = true).unwrap();
+    // The listener's policy observer runs before accepting a new client after this edit.
+    let mut available = GameClient::connect(address).await;
+    available.hello().await;
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
 async fn game_link_pushes_scoped_game_settings_without_polling() {
     let fixture = Fixture::start(|_| {}).await;
     let address = fixture.app.game_link().unwrap().address();

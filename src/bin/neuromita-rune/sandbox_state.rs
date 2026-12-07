@@ -476,6 +476,8 @@ impl State {
         let allowed = match &action {
             Action::Discard => self.sandbox_ui.capture_busy() || self.sandbox_ui.has_preview(),
             Action::Commit(..) => false,
+            Action::Screen(_) if !self.settings.as_ref().is_some_and(|v| v.values.capture.screen_allowed) => false,
+            Action::SelectedCamera if !self.settings.as_ref().is_some_and(|v| v.values.capture.webcam_allowed) => false,
             #[cfg(feature = "gui")]
             Action::Save(_) => false,
             _ => view.available && self.sandbox_ui.media_idle() && self.sandbox_ui.file.is_none(),

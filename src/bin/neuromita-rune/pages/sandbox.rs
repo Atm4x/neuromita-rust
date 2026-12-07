@@ -64,6 +64,9 @@ fn attachments(s: &State, layer: &mut Vec<El>) {
     if !s.sandbox_ui.attach_menu_open || !can_attach(s) { return; }
     let close = |s: &mut State| s.sandbox_ui.attach_menu_open = false;
     let available = s.sandbox_ui.capture.as_ref().is_some_and(|view| view.available);
+    let permissions = s.settings.as_ref().map(|snapshot| &snapshot.values.capture);
+    let screen_allowed = available && permissions.is_some_and(|v| v.screen_allowed);
+    let webcam_allowed = available && permissions.is_some_and(|v| v.webcam_allowed);
     let selected = s.settings.as_ref().and_then(|v| v.values.capture.camera.device_id.as_deref()).is_some();
     let title = local(s, "Выберите файл", "Choose file");
     let file = attachment_action("sandbox-file-picker",local(s,"Файл","File"),'\u{f15b}',true)
@@ -80,13 +83,13 @@ fn attachments(s: &State, layer: &mut Vec<El>) {
                 }
             });
         });
-    let screen = attachment_action("sandbox-screen-grab",local(s,"Снимок экрана","Screenshot"),'\u{f108}',available)
+    let screen = attachment_action("sandbox-screen-grab",local(s,"Снимок экрана","Screenshot"),'\u{f108}',screen_allowed)
         .on_press(|s: &mut State| { if can_attach(s) { s.capture_action(Action::Screen(1)); } });
     let camera = attachment_action("sandbox-camera-grab",
         if selected { local(s,"Кадр с веб-камеры","Webcam snapshot") } else { local(s,"Выбрать веб-камеру…","Choose webcam…") },
-        '\u{f030}',available)
+        '\u{f030}',webcam_allowed)
         .on_press(move |s: &mut State| {
-            if !can_attach(s) { return; }
+            if !can_attach(s) || !webcam_allowed { return; }
             if selected { s.capture_action(Action::SelectedCamera); }
             else {
                 close(s);
