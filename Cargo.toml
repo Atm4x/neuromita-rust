@@ -71,9 +71,9 @@ slint = { version = "=1.18.1", optional = true, default-features = false, featur
 earshot = "1.2.2"
 cpal = "0.17"
 
-rune = { git = "https://github.com/anomalyco/rune", rev = "697ef46d07bc18c6c37454c41f905c663e28e73c", optional = true, features = ["tooling", "native-file-dialog"] }
-rune-core = { git = "https://github.com/anomalyco/rune", rev = "697ef46d07bc18c6c37454c41f905c663e28e73c", optional = true }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "697ef46d07bc18c6c37454c41f905c663e28e73c", optional = true }
+rune = { git = "https://github.com/anomalyco/rune", rev = "6efcb2210897bbeac44dcb50f72edeec2c490586", optional = true, features = ["tooling", "native-file-dialog"] }
+rune-core = { git = "https://github.com/anomalyco/rune", rev = "6efcb2210897bbeac44dcb50f72edeec2c490586", optional = true }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "6efcb2210897bbeac44dcb50f72edeec2c490586", optional = true, features = ["markdown"] }
 
 [build-dependencies]
 slint-build = { version = "=1.18.1", optional = true }
@@ -89,12 +89,8 @@ slint-fontique = { package = "fontique", version = "=0.11.1", optional = true, d
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging", "Win32_UI_Controls_Dialogs", "Win32_UI_Shell", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi", "Win32_System_JobObjects", "Win32_System_RemoteDesktop", "Win32_Security", "Wdk_Graphics_Direct3D"] }
 
 [patch.crates-io]
-winit = { git = "https://github.com/anomalyco/rune", rev = "697ef46d07bc18c6c37454c41f905c663e28e73c" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "697ef46d07bc18c6c37454c41f905c663e28e73c" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "697ef46d07bc18c6c37454c41f905c663e28e73c" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "697ef46d07bc18c6c37454c41f905c663e28e73c" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "697ef46d07bc18c6c37454c41f905c663e28e73c" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "697ef46d07bc18c6c37454c41f905c663e28e73c" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "697ef46d07bc18c6c37454c41f905c663e28e73c" }
-accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "697ef46d07bc18c6c37454c41f905c663e28e73c" }
-accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "697ef46d07bc18c6c37454c41f905c663e28e73c" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "6efcb2210897bbeac44dcb50f72edeec2c490586" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "6efcb2210897bbeac44dcb50f72edeec2c490586" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "6efcb2210897bbeac44dcb50f72edeec2c490586" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "6efcb2210897bbeac44dcb50f72edeec2c490586" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "6efcb2210897bbeac44dcb50f72edeec2c490586" }

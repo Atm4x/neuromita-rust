@@ -31,9 +31,9 @@ use windows_sys::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS,
 };
 use windows_sys::Win32::UI::Controls::{HOVER_DEFAULT, WM_MOUSELEAVE};
-use windows_sys::Win32::UI::Input::Ime::{GCS_COMPSTR, GCS_RESULTSTR, ISC_SHOWUICOMPOSITIONWINDOW};
+use windows_sys::Win32::UI::Input::Ime::{GCS_RESULTSTR, ISC_SHOWUICOMPOSITIONWINDOW};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY, VK_F4,
 };
 use windows_sys::Win32::UI::Input::Pointer::{
     POINTER_FLAG_DOWN, POINTER_FLAG_UP, POINTER_FLAG_UPDATE,
@@ -54,7 +54,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT,
     WMSZ_TOPRIGHT, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
     WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
-    WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_KEYDOWN,
+    WM_IME_NOTIFY, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_INPUT, WM_INPUT_DEVICE_CHANGE,
+    WM_KEYDOWN,
     WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK,
     WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MENUCHAR, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT,
@@ -77,7 +78,9 @@ use crate::platform_impl::platform::dark_mode::try_theme;
 use crate::platform_impl::platform::dpi::{become_dpi_aware, dpi_to_scale_factor};
 use crate::platform_impl::platform::drop_handler::FileDropHandler;
 use crate::platform_impl::platform::icon::WinCursor;
-use crate::platform_impl::platform::ime::ImeContext;
+use crate::platform_impl::platform::ime::{
+    has_preedit_update_flags, should_emit_preedit, ImeContext,
+};
 use crate::platform_impl::platform::keyboard::KeyEventBuilder;
 use crate::platform_impl::platform::keyboard_layout::LAYOUT_CACHE;
 use crate::platform_impl::platform::monitor::{self, MonitorHandle};
@@ -1309,6 +1312,7 @@ unsafe fn public_window_callback_inner(
         },
 
         WM_NCDESTROY => {
+            ImeContext::remove_window_state(window);
             unsafe { super::set_window_long(window, GWL_USERDATA, 0) };
             userdata.userdata_removed.set(true);
             result = ProcResult::Value(0);
@@ -1584,8 +1588,10 @@ unsafe fn public_window_callback_inner(
 
                 // Google Japanese Input and ATOK have both flags, so
                 // first, receive composing result if exist.
+                let mut committed = false;
                 if (lparam as u32 & GCS_RESULTSTR) != 0 {
                     if let Some(text) = unsafe { ime_context.get_composed_text() } {
+                        committed = true;
                         userdata.window_state_lock().ime_state = ImeState::Enabled;
 
                         userdata.send_event(Event::WindowEvent {
@@ -1600,17 +1606,21 @@ unsafe fn public_window_callback_inner(
                 }
 
                 // Next, receive preedit range for next composing if exist.
-                if (lparam as u32 & GCS_COMPSTR) != 0 {
+                // Also re-query on cursor/attribute/clause-only updates (caret navigation or
+                // active target-clause switches inside an existing preedit).
+                if has_preedit_update_flags(lparam) {
                     if let Some((text, first, last)) =
                         unsafe { ime_context.get_composing_text_and_cursor() }
                     {
-                        userdata.window_state_lock().ime_state = ImeState::Preedit;
-                        let cursor_range = first.map(|f| (f, last.unwrap_or(f)));
+                        if should_emit_preedit(lparam, committed, text.is_empty()) {
+                            userdata.window_state_lock().ime_state = ImeState::Preedit;
+                            let cursor_range = first.map(|f| (f, last.unwrap_or(f)));
 
-                        userdata.send_event(Event::WindowEvent {
-                            window_id: RootWindowId(WindowId(window)),
-                            event: WindowEvent::Ime(Ime::Preedit(text, cursor_range)),
-                        });
+                            userdata.send_event(Event::WindowEvent {
+                                window_id: RootWindowId(WindowId(window)),
+                                event: WindowEvent::Ime(Ime::Preedit(text, cursor_range)),
+                            });
+                        }
                     }
                 }
             }
@@ -1620,6 +1630,7 @@ unsafe fn public_window_callback_inner(
         },
 
         WM_IME_ENDCOMPOSITION => {
+            ImeContext::on_end_composition(window);
             let ime_allowed_or_composing = {
                 let w = userdata.window_state_lock();
                 w.ime_allowed || w.ime_state != ImeState::Disabled
@@ -1649,6 +1660,19 @@ unsafe fn public_window_callback_inner(
                 });
             }
 
+            result = ProcResult::DefWindowProc(wparam);
+        },
+
+        WM_IME_NOTIFY => {
+            let (ime_allowed, scale_factor) = {
+                let w = userdata.window_state_lock();
+                (w.ime_allowed, w.scale_factor)
+            };
+            if ime_allowed {
+                unsafe {
+                    ImeContext::handle_ime_notify(window, wparam as u32, lparam, scale_factor);
+                }
+            }
             result = ProcResult::DefWindowProc(wparam);
         },
 
@@ -1806,7 +1830,7 @@ unsafe fn public_window_callback_inner(
         },
 
         WM_KEYDOWN | WM_SYSKEYDOWN => {
-            if msg == WM_SYSKEYDOWN {
+            if msg == WM_SYSKEYDOWN && should_def_window_proc_syskeydown(wparam) {
                 result = ProcResult::DefWindowProc(wparam);
             }
         },
@@ -2716,6 +2740,15 @@ fn get_pointer_move_kind(
     }
 }
 
+/// Rune: Alt+F4 (`WM_SYSKEYDOWN` + `VK_F4`) is dispatched as `WindowEvent::KeyboardInput` so
+/// the application can offer it to focused elements (`KeyFallback::Close`) and close only if
+/// unhandled; skip `DefWindowProcW` here so Windows does not unconditionally turn it into
+/// `WM_SYSCOMMAND(SC_CLOSE)` -> `WM_CLOSE`.
+#[inline]
+fn should_def_window_proc_syskeydown(wparam: WPARAM) -> bool {
+    wparam as VIRTUAL_KEY != VK_F4
+}
+
 #[cfg(test)]
 mod mouse_dblclk_tests {
     use std::cell::RefCell;
@@ -2840,6 +2873,63 @@ mod mouse_dblclk_tests {
                 (ElementState::Released, MouseButton::Left),
                 (ElementState::Pressed, MouseButton::Left),
                 (ElementState::Released, MouseButton::Left),
+            ]
+        );
+    }
+
+    #[test]
+    fn syskeydown_alt_f4_emits_keyboard_input_without_def_window_proc_and_preserves_wm_close() {
+        use crate::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_F10, VK_MENU, VK_SPACE};
+
+        assert!(!should_def_window_proc_syskeydown(VK_F4 as WPARAM));
+        assert!(should_def_window_proc_syskeydown(VK_SPACE as WPARAM));
+        assert!(should_def_window_proc_syskeydown(VK_F10 as WPARAM));
+        assert!(should_def_window_proc_syskeydown(VK_MENU as WPARAM));
+
+        let (userdata, _) = test_window_data();
+        let seen = Rc::new(RefCell::new(Vec::<(&'static str, Option<(ElementState, PhysicalKey, Key, bool)>)>::new()));
+        let captured = Rc::clone(&seen);
+        unsafe {
+            userdata.event_loop_runner.set_event_handler(move |event| match event {
+                Event::WindowEvent { event: WindowEvent::KeyboardInput { event, is_synthetic: false, .. }, .. } => {
+                    captured.borrow_mut().push((
+                        "key",
+                        Some((event.state, event.physical_key, event.logical_key, event.repeat)),
+                    ));
+                },
+                Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+                    captured.borrow_mut().push(("close", None));
+                },
+                _ => {},
+            });
+        }
+        let _guard = ClearHandlerGuard(&userdata.event_loop_runner);
+
+        const SC_F4: isize = 0x3E;
+        const KF_ALTDOWN: isize = 1 << 29;
+        const KF_REPEAT: isize = 1 << 30;
+        const KF_UP: isize = 1 << 31;
+
+        let down_res = unsafe {
+            public_window_callback_inner(0, WM_SYSKEYDOWN, VK_F4 as WPARAM, (SC_F4 << 16) | KF_ALTDOWN | 1, &userdata)
+        };
+        assert_eq!(down_res, 0);
+
+        let up_res = unsafe {
+            public_window_callback_inner(0, WM_SYSKEYUP, VK_F4 as WPARAM, (SC_F4 << 16) | KF_ALTDOWN | KF_REPEAT | KF_UP | 1, &userdata)
+        };
+        assert_eq!(up_res, 0);
+
+        let close_res = unsafe { public_window_callback_inner(0, WM_CLOSE, 0, 0, &userdata) };
+        assert_eq!(close_res, 0);
+
+        assert_eq!(
+            *seen.borrow(),
+            vec![
+                ("key", Some((ElementState::Pressed, PhysicalKey::Code(KeyCode::F4), Key::Named(NamedKey::F4), false))),
+                ("key", Some((ElementState::Released, PhysicalKey::Code(KeyCode::F4), Key::Named(NamedKey::F4), false))),
+                ("close", None),
             ]
         );
     }

@@ -220,16 +220,32 @@ impl Default for TearOutSpec {
     }
 }
 
-/// One tab's place in the gesture: its index, the range it reorders in, and its pitch.
-#[derive(Clone, Copy, Debug)]
+/// One tab's place in the gesture: its index, the range it reorders in, its own pitch, and the
+/// strip's per-tab pitches for variable-width reordering.
+#[derive(Clone, Debug)]
 pub(super) struct Lane {
     pub index: usize,
     /// The partition it stays in: `lo..hi`.
     pub lo: usize,
     pub hi: usize,
     pub pitch: f32,
+    pub pitches: Rc<[f32]>,
     pub pinned: bool,
     pub tear: Option<TearOutSpec>,
+}
+
+impl Lane {
+    /// Whether `along` is still over this partition (within one tab pitch of either end).
+    fn over(&self, along: f32) -> bool {
+        let (min_d, max_d) = rune_headless::tab_strip::lane_delta_bounds(&self.pitches, self.index, self.lo, self.hi);
+        rune_headless::tab_strip::is_over_lane(along, min_d, max_d, self.pitch)
+    }
+
+    /// Resolves pointer travel `along` into `(to, clamped_delta)` using each neighbour's own
+    /// midpoint, matching [`GroupLane::resolve`] for variable-width tabs.
+    fn resolve(&self, along: f32) -> (usize, f32) {
+        rune_headless::tab_strip::resolve_reorder_slot(&self.pitches, self.index, self.lo, self.hi, along)
+    }
 }
 
 /// What a release did.
@@ -542,7 +558,7 @@ impl TabDragState {
         // A torn-out tab docks again only back over the strip: near it across, and along it
         // within a tab of its ends, not anywhere level with it.
         let pitch = lane.pitch.max(1.0);
-        let over = (((lane.lo as f32 - lane.index as f32) - 1.0) * pitch..=((lane.hi as f32 - lane.index as f32) * pitch)).contains(&along);
+        let over = lane.over(along);
         let detach = lane.tear.is_some_and(|t| if torn { across.abs() > t.reattach_distance || !over } else { across.abs() >= t.detach_distance });
         if detach {
             self.gesture = Gesture::Dragging { active: ActiveDrag::Tab(TabDragMode::TearOut { from: lane.index, offset }), grab, lifted };
@@ -553,10 +569,7 @@ impl TabDragState {
         if !reordering && along.hypot(across) < SLOP {
             return false;
         }
-        let min = (lane.lo as f32 - lane.index as f32) * pitch;
-        let max = (lane.hi.saturating_sub(1) as f32 - lane.index as f32) * pitch;
-        let delta = along.clamp(min.min(0.0), max.max(0.0));
-        let to = (lane.index as f32 + (delta / pitch).round()).max(0.0) as usize;
+        let (to, delta) = lane.resolve(along);
         let mode = TabDragMode::Reorder { from: lane.index, to, delta, pitch, pinned: lane.pinned };
         self.gesture = Gesture::Dragging { active: ActiveDrag::Tab(mode), grab, lifted: Lifted::default() };
         true

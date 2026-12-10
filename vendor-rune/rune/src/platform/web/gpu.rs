@@ -74,10 +74,11 @@ pub(super) async fn try_webgpu(
     let adapter = instance.request_adapter(&super::web_math::adapter_options(None))
         .await.map_err(|e| e.to_string())?;
     super::web_math::gpu_recovery::check_adapter(&adapter.get_info(), reject_software)?;
-    let required_limits = Gpu::webgpu_required_limits(&adapter.limits());
+    let (required_features, experimental_features) = crate::gpu::experimental::resolve(adapter.features(), features);
+    let required_limits = Gpu::webgpu_required_limits_for(&adapter.limits(), required_features);
     let (device, queue) = adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("rune web"), required_features: adapter.features() & features,
-        required_limits, experimental_features: Default::default(),
+        label: Some("rune web"), required_features,
+        required_limits, experimental_features,
         memory_hints: Default::default(), trace: Default::default(),
     }).await.map_err(|e| format!("GPU device: {e}"))?;
     if reject_software && health::is_software_device(&device) {
@@ -118,10 +119,11 @@ pub(super) async fn try_webgl2(
     super::web_math::gpu_recovery::check_adapter(&adapter.get_info(), reject_software)?;
     super::yield_turn().await;
     if quitting.load(Ordering::Acquire) { return Err("app quit".into()); }
-    let required_limits = Gpu::webgl2_required_limits(&adapter.limits());
+    let (required_features, experimental_features) = crate::gpu::experimental::resolve(adapter.features(), features);
+    let required_limits = Gpu::webgl2_required_limits_for(&adapter.limits(), required_features);
     let (device, queue) = adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("rune web"), required_features: adapter.features() & features,
-        required_limits, experimental_features: Default::default(),
+        label: Some("rune web"), required_features,
+        required_limits, experimental_features,
         memory_hints: Default::default(), trace: Default::default(),
     }).await.map_err(|e| format!("GPU device: {e}"))?;
     if quitting.load(Ordering::Acquire) {
@@ -218,7 +220,7 @@ pub(super) fn gpu_side(
     renderer.attach_text(&mut rt.text.atlas);
     // Re-upload every placed glyph row and outline record on a fresh renderer (for example after
     // a WebGL2 context restore, where a previous renderer had already cleared `atlas.dirty`).
-    rt.text.atlas.invalidate();
+    rt.invalidate_text_atlas();
     let side = GpuSide {
         gpu,
         surface,
@@ -412,6 +414,8 @@ pub(super) struct PreparedGpu {
     encoder: wgpu::CommandEncoder,
     size: (u32, u32),
     armed_cycle: bool,
+    part: Option<Vec<[i32; 4]>>,
+    whole_why: Option<&'static str>,
     readback: bool,
     copy: Option<Readback>,
     capture: Option<(crate::frame::capture::GpuCaptureBatch, Option<wgpu::Device>)>,
@@ -443,9 +447,10 @@ pub(super) fn prepare_gpu_frame(
     let in_place = !images_changed && !compositor_draws_own;
     #[cfg(feature = "web-video")]
     let in_place = in_place && rt.surfaces.is_empty();
+    let fade_stops = rt.fade_stops();
     let cycle_ok = tick
         && in_place
-        && side.damage.can_patch_loop(&rt.instances, &slots, size, rt.clear_color(), swap, atlas).is_ok();
+        && side.damage.can_patch_loop(side.renderer.last_instances(), &rt.instances, &slots, size, rt.clear_color(), swap, atlas, fade_stops).is_ok();
     let armed_cycle = cycle_ok
         && side.renderer.arm_cycle(
             &side.gpu.device,
@@ -458,36 +463,56 @@ pub(super) fn prepare_gpu_frame(
             side.config.format,
             copy_dst,
         ).is_ok();
-    if armed_cycle {
-        side.damage.patched(&rt.instances, &slots);
-    } else if let crate::window::damage::Plan::Part { draw, .. } = side.damage.plan(
-        &rt.instances,
-        size,
-        rt.clear_color(),
-        swap,
-        atlas,
-        in_place,
-    ) {
-        side.renderer.arm_damage(
-            &side.gpu.device,
-            &side.gpu.queue,
-            &draw,
-            rt.clear_color(),
-            size,
-            side.config.format,
-            copy_dst,
-        );
-    }
-    side.renderer.next_instances(paint, armed_cycle.then_some(slots));
+    let (part, whole_why) = if armed_cycle {
+        let rects = slots.iter().filter_map(|&slot| {
+            let [x, y, w, h] = rt.instances.get(slot as usize)?.rect;
+            (w > 0.0 && h > 0.0).then(|| [
+                x.floor().max(0.0) as i32,
+                y.floor().max(0.0) as i32,
+                (x + w).ceil().min(size.0 as f32) as i32,
+                (y + h).ceil().min(size.1 as f32) as i32,
+            ])
+        }).collect();
+        (Some(rects), None)
+    } else {
+        match side.damage.plan(side.renderer.last_instances(), &rt.instances, size, rt.clear_color(), swap, atlas, fade_stops, in_place) {
+            crate::window::damage::Plan::All(why) => {
+                let reason = if images_changed {
+                    "image"
+                } else if compositor_draws_own {
+                    "compositor"
+                } else {
+                    why
+                };
+                (None, Some(reason))
+            }
+            crate::window::damage::Plan::Part { draw, present } => {
+                side.renderer.arm_damage_culled(
+                    &side.gpu.device,
+                    &side.gpu.queue,
+                    &rt.instances,
+                    &draw,
+                    rt.clear_color(),
+                    size,
+                    side.config.format,
+                    copy_dst,
+                );
+                (Some(present), None)
+            }
+        }
+    };
+    side.renderer.next_instances_with_prefix(paint, armed_cycle.then_some(slots), rt.upload_prefix_proof(armed_cycle), &rt.instances);
     let encoder = side.gpu.device.create_command_encoder(&Default::default());
-    PreparedGpu { frame, encoder, size, armed_cycle, readback, copy: None, capture: None }
+    PreparedGpu { frame, encoder, size, armed_cycle, part, whole_why, readback, copy: None, capture: None }
 }
 
 /// Encodes the UI or custom compositor pass (plus optional hand-over drift readback copy) into
 /// `prepared.encoder`. Returns `true` when a custom compositor reported it is still animating.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn encode_gpu_frame(
     side: &mut GpuSide,
     app: &mut dyn WebApp,
+    in_canvas: &mut super::windows::WebWindows,
     prepared: &mut PreparedGpu,
     frame_capture: &crate::frame::capture::CaptureClient,
     dt: f64,
@@ -515,6 +540,7 @@ pub(super) fn encode_gpu_frame(
         crate::frame::host_step::draw_ui(&mut side.renderer, &side.gpu, &mut prepared.encoder, &target, rt, prepared.size, clear);
         false
     };
+    in_canvas.draw_gpu_over(side, &mut prepared.encoder, &target, prepared.size, &side.proxy);
     // A copy of the frame for counting how many of its pixels the CPU's differ in (drift).
     if prepared.readback && side.config.usage.contains(wgpu::TextureUsages::COPY_SRC) {
         let (width, height) = (side.config.width, side.config.height);
@@ -551,6 +577,7 @@ pub(super) fn encode_gpu_frame(
             &prepared.frame.texture,
             side.config.usage.contains(wgpu::TextureUsages::COPY_SRC),
             side.renderer.format(),
+            side.renderer.srgb_blend(),
             prepared.size,
             scale,
             captures,
@@ -562,7 +589,13 @@ pub(super) fn encode_gpu_frame(
         }
     }
     // Every frame: one drawn whole leaves the kept frame behind.
-    side.renderer.damage_drawn().ok();
+    let (present_rect, whole_why) = match (side.renderer.damage_drawn(), prepared.part.take()) {
+        (Ok(crate::render::KeptDraw::Partial), part) => (part, prepared.whole_why),
+        (Ok(crate::render::KeptDraw::Whole), Some(_)) => (None, Some("kept behind")),
+        (Err(why), Some(_)) => (None, Some(why)),
+        (Ok(crate::render::KeptDraw::Whole) | Err(_), None) => (None, prepared.whole_why),
+    };
+    app.rt_mut().record_gpu_present_damage(present_rect.as_deref(), whole_why);
     comp_animating
 }
 

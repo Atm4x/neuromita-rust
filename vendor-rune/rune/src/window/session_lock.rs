@@ -59,12 +59,16 @@ impl SessionLockController {
 
     /// Drains pending `lock_session` / `unlock_session` commands and dispatches Wayland events.
     pub(super) fn poll(&mut self, _event_loop: &ActiveEventLoop) {
+        self.poll_commands(hub().drain());
+    }
+
+    /// Dispatches Wayland events and processes `commands` in order.
+    pub(super) fn poll_commands(&mut self, commands: impl IntoIterator<Item = HubCommand>) {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if let Some(wire) = self.wire.as_mut() {
             let outcomes = wire.dispatch();
             self.deliver_wire_outcomes(outcomes, None);
         }
-        let commands = hub().drain();
         for command in commands {
             self.handle_command(command);
         }
@@ -222,6 +226,36 @@ impl SessionLockController {
             self.deliver_wire_outcomes(outcomes, None);
         }
         hub().disconnect();
+    }
+
+    /// Marks any attached Wayland `SessionLockWire` and its `Arc<SharedGlobals>` dead without
+    /// calling into `libwayland-client` or consulting `DisplayPool`.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    pub(super) fn mark_display_dead(&mut self) {
+        if let Some(wire) = self.wire.as_mut() {
+            wire.mark_dead();
+        }
+    }
+
+    /// Drops the Wayland `SessionLockWire` (and its `Arc<SharedGlobals>` handle) while winit's
+    /// `wl_display` is still open so neither proxy drop can run after `run_app` disconnects it.
+    /// Fail-closed: dropping while locked sends neither `unlock_and_destroy` nor `destroy`.
+    pub(super) fn release_wayland(&mut self) {
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        {
+            self.wire = None;
+        }
+    }
+
+    /// Post-`run_app` safety net: marks any still-attached `SessionLockWire` and its
+    /// `Arc<SharedGlobals>` dead directly (independent of `DisplayPool` and display pointer lookup)
+    /// and releases the wire with zero `libwayland-client` calls once winit has closed `wl_display`.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    pub(super) fn forget_wayland(&mut self) {
+        if let Some(mut wire) = self.wire.take() {
+            wire.mark_dead();
+            drop(wire);
+        }
     }
 }
 

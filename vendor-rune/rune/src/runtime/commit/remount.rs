@@ -8,11 +8,19 @@
 
 use super::*;
 
+mod boundary;
+#[cfg(test)]
+mod boundary_fallback_tests;
+#[cfg(test)]
+mod boundary_overlay_tests;
+#[cfg(test)]
+mod boundary_parity_tests;
 pub(super) mod eligibility;
 mod emit;
 #[cfg(test)]
 mod tests;
 
+pub(in crate::runtime) use boundary::RemountBoundaryEnv;
 use emit::{EmitCtx, ListPlan, Plan};
 
 #[allow(clippy::large_enum_variant, reason = "built, matched and dropped in one call; boxing would only add an allocation")]
@@ -28,24 +36,26 @@ fn build_indexed_row(
     path: &str,
     key: &str,
     i: usize,
-    key_warnings: &mut Option<Vec<String>>,
+    key_diagnostics: &mut crate::input::key_diagnostics::KeyDiagnostics,
 ) -> El {
     let tag = crate::memo::virtual_row_tag(path, key);
-    let mut row = crate::memo::in_virtual_row(tag, || (rows.build)(state, i)).key(key.to_owned());
+    let mut row = crate::memo::in_virtual_row(tag, || rows.build_row(state, i)).key(key.to_owned());
     if crate::input::key_diagnostics::clean(&row) {
         return row;
     }
     let duplicates = crate::input::key_diagnostics::repair_at(&mut row, &format!("{path}/{key}"));
-    match key_warnings.as_mut() {
-        Some(out) => out.extend(duplicates.into_iter().map(|d| d.message)),
-        None => crate::input::key_diagnostics::warn_once(&duplicates),
-    }
+    key_diagnostics.record_duplicates(duplicates);
     row
 }
 
 impl Measurement<'_> {
-    pub(in crate::runtime) fn remount_virtuals(mut self, text: &mut TextSystem) -> RemountOutcome {
+    pub(in crate::runtime) fn remount_virtuals(
+        mut self,
+        text: &mut TextSystem,
+        boundary_env: RemountBoundaryEnv,
+    ) -> RemountOutcome {
         self.virtual_culled.clear();
+        self.key_diagnostics.begin_commit();
 
         let mut ordered_virtuals: Vec<(usize, String)> = Vec::with_capacity(self.virtuals.len());
         let mut skipped_virtuals: Vec<String> = Vec::new();
@@ -56,14 +66,15 @@ impl Measurement<'_> {
                 self.path_ids,
                 self.node_index,
                 self.virtual_items,
+                self.retained,
                 path,
                 v,
             )
             .is_none()
             {
-                ordered_virtuals.push((self.node_index[&self.path_ids[path]], path.clone()));
+                ordered_virtuals.push((self.node_index[&self.path_ids[path.as_str()]], path.clone()));
             } else {
-                if let Some(&idx) = self.path_ids.get(path).and_then(|id| self.node_index.get(id)) {
+                if let Some(&idx) = self.path_ids.get(path.as_str()).and_then(|id| self.node_index.get(id)) {
                     skipped_indices.push(idx);
                 }
                 skipped_virtuals.push(path.clone());
@@ -84,27 +95,27 @@ impl Measurement<'_> {
         let mut plans: Vec<Plan> = Vec::with_capacity(ordered_virtuals.len() + self.virtual_items.keys().count());
         for (old_list_idx, path) in ordered_virtuals {
             let Some(v) = self.virtuals.get_mut(&path) else { continue };
-            let scroll_id = self.path_ids[&v.scroll_path];
+            let scroll_id = self.path_ids[v.scroll_path.as_str()];
             let scroll_idx = self.node_index[&scroll_id];
 
             let mut list_subtree_end = old_list_idx + 1;
             while list_subtree_end < self.nodes.len()
-                && self.nodes[list_subtree_end].parent.is_some_and(|p| p >= old_list_idx)
+                && self.nodes[list_subtree_end].parent().is_some_and(|p| p >= old_list_idx)
             {
                 list_subtree_end += 1;
             }
             let mut mounted_rows = HashMap::default();
             let mut cur = old_list_idx + 1;
             while cur < list_subtree_end {
-                debug_assert_eq!(self.nodes[cur].parent, Some(old_list_idx));
+                debug_assert_eq!(self.nodes[cur].parent(), Some(old_list_idx));
                 let mut row_end = cur + 1;
                 while row_end < list_subtree_end
-                    && self.nodes[row_end].parent.is_some_and(|p| p >= cur)
+                    && self.nodes[row_end].parent().is_some_and(|p| p >= cur)
                 {
                     row_end += 1;
                 }
                 if let Some(k) = &self.nodes[cur].key {
-                    mounted_rows.insert(k.clone(), (cur, row_end));
+                    mounted_rows.insert(k.to_string(), (cur, row_end));
                 }
                 cur = row_end;
             }
@@ -112,19 +123,28 @@ impl Measurement<'_> {
             let horizontal = v.horizontal;
             let sticky = self.nodes[scroll_idx].scroll.unwrap().stick_bottom;
             let old_scroll = self.scrolls.get(&scroll_id);
-            let held = if horizontal { false } else { old_scroll.map_or(sticky, |s| s.pinned()) };
-            let offset = if horizontal { old_scroll.map_or(0.0, |s| s.x.offset as f32) } else { old_scroll.map_or(0.0, |s| s.offset as f32) };
+            let held = !horizontal && sticky && old_scroll.is_none_or(|s| s.pinned());
+            let offset = if horizontal { old_scroll.map_or(0.0, |s| s.x.offset) } else { old_scroll.map_or(0.0, |s| s.offset) };
             v.viewport = if horizontal { self.nodes[scroll_idx].local.w } else { self.nodes[scroll_idx].local.h };
             let (mut offset, pinned) = v.locate(offset, held);
             v.anchor = if pinned || v.passed() || v.no_anchor { None } else { v.first_visible(offset, |_| true) };
             let owned = self.scroll_requests.owns(&v.scroll_path);
             let delta = if held || owned { 0.0 } else { v.anchor_delta() };
             offset = (offset + delta).max(0.0);
-            if let Some(st) = self.scrolls.get_mut(&scroll_id) && !held && !owned {
-                if horizontal { st.shift_anchor_x(delta); } else { st.shift_anchor(delta); }
+            if !held && !owned {
+                scroll_offset::shift_scroll_anchor(self.scrolls, self.touch_scroll, scroll_id, horizontal, delta);
             }
             let shown = std::mem::take(&mut v.shown);
-            v.select(offset, pinned, Some(&shown));
+            let budget = if pinned {
+                if v.has_deferred_pinned_fill() {
+                    crate::el::virtual_list::SelectBudget::PinnedFill(&shown)
+                } else {
+                    crate::el::virtual_list::SelectBudget::None
+                }
+            } else {
+                crate::el::virtual_list::SelectBudget::Scroll(&shown)
+            };
+            v.select_with(offset, pinned, budget, true);
             for key in shown.iter().filter(|k| v.index_of(k).is_some_and(|i| !v.is_mounted(i))) {
                 self.virtual_culled.insert(node_path(&path, Some(key), 0));
             }
@@ -133,6 +153,8 @@ impl Measurement<'_> {
             let list_group = v.selection.scope.group_path.clone();
             let inert = v.selection.scope.inert;
             let selection_off = v.selection.scope.selection_off;
+            let freeze_while_selected = v.selection.scope.freeze_while_selected;
+            let in_secure = v.selection.scope.in_secure;
             // Cleared in place: a later plan that falls back keeps this list's buffers too.
             v.selection.pins.clear_texts();
             let rows = v.selection.pins.source().and_then(|s| s.rebuild())
@@ -154,6 +176,8 @@ impl Measurement<'_> {
                 .filter(|&i| !v.is_mounted(i))
                 .collect();
 
+            rows.retain_rows(|i| v.is_mounted(i) || focused == Some(i) || pinned_rows.contains(&i));
+
             let unchanged = v.mounted == Some(crate::el::virtual_list::Mounted::of(v))
                 && focused.is_none()
                 && pinned_rows.is_empty();
@@ -161,7 +185,7 @@ impl Measurement<'_> {
                 .then(|| self.memo.flattened_lists.get(&rows.id.get()))
                 .flatten()
                 .map(|f| (rows.id.get(), f.inherited, f.hover_within.clone()));
-            let pinned_top = v.pinned_header.map_or(0.0, |h| v.pad_top + v.prefix(h));
+            let pinned_top = v.pinned_header.map_or(0.0, |h| v.pad_top + (v.prefix(h) - v.layout_origin) as f32);
             plans.push(Plan::List(ListPlan {
                 path: path.clone(),
                 old_list_idx,
@@ -169,8 +193,8 @@ impl Measurement<'_> {
                 range: v.range.clone(),
                 pinned_header: v.pinned_header,
                 pinned_top,
-                pad_start: v.pad_start() + v.before,
-                pad_end: v.pad_end() + v.after,
+                pad_start: v.pad_start() + v.taffy_before(),
+                pad_end: v.pad_end() + v.taffy_after(),
                 horizontal,
                 mounted_rows,
                 focused,
@@ -179,6 +203,8 @@ impl Measurement<'_> {
                 list_group,
                 inert,
                 selection_off,
+                freeze_while_selected,
+                in_secure,
                 quiet: Vec::new(),
                 built_rows: Vec::new(),
                 keep_flat,
@@ -194,13 +220,14 @@ impl Measurement<'_> {
                     self.node_index,
                     self.virtuals,
                     self.virtual_items,
+                    self.retained,
                     path,
                 )
                 .is_none()
                 {
                     eligible_items.insert(path.to_owned());
                 } else {
-                    if let Some(&idx) = self.path_ids.get(path).and_then(|id| self.node_index.get(id)) {
+                    if let Some(&idx) = self.path_ids.get(path.as_str()).and_then(|id| self.node_index.get(id)) {
                         skipped_indices.push(idx);
                     }
                     skipped_items.push(path.to_owned());
@@ -212,7 +239,7 @@ impl Measurement<'_> {
                     self.path_ids,
                     self.node_index,
                     self.focused,
-                    self.key_warnings,
+                    self.key_diagnostics,
                     self.virtual_culled,
                     |path| eligible_items.contains(path),
                 );
@@ -253,6 +280,54 @@ impl Measurement<'_> {
                 if outer.old_list_idx < child_idx && child_idx < outer.list_subtree_end && !row_stays(child_idx) {
                     self.virtual_items.clear_staged();
                     return RemountOutcome::Fallback;
+                }
+            }
+        }
+
+        // Scroll-only remount bypasses `relocate_portals`: fall back to a full rebuild whenever
+        // any leaving or rebuilt row/item owns a portal, hosts an `OverlayTarget`, or is referenced
+        // as the logical owner of a mounted portal root.
+        let nodes = &*self.nodes;
+        let mut portal_owners: Option<Vec<&str>> = None;
+        let mut range_has_portal = |rs: usize, re: usize| -> bool {
+            let Some(row_node) = nodes.get(rs) else { return false };
+            if nodes[rs..re].iter().any(Node::has_portal_state) {
+                return true;
+            }
+            let owners = portal_owners.get_or_insert_with(|| {
+                nodes.iter().filter_map(Node::portal_owner_path).collect()
+            });
+            if owners.is_empty() {
+                return false;
+            }
+            let row_path = row_node.path.as_str();
+            owners.iter().any(|&owner| {
+                owner == row_path
+                    || owner.strip_prefix(row_path).is_some_and(|rest| rest.starts_with('/'))
+            })
+        };
+        for plan in &plans {
+            match plan {
+                Plan::List(plan) => {
+                    let keys = &self.virtuals[&plan.path].keys;
+                    for (key, &(rs, re)) in &plan.mounted_rows {
+                        let stays = plan.mounted_indices().any(|row_i| {
+                            &keys[row_i] == key
+                                && plan.can_reuse_row(self.nodes, self.layout, key, row_i)
+                        });
+                        if !stays && range_has_portal(rs, re) {
+                            self.virtual_items.clear_staged();
+                            return RemountOutcome::Fallback;
+                        }
+                    }
+                }
+                Plan::Items(plan) => {
+                    for (key, &(is, ie)) in &plan.mounted_items {
+                        if !plan.next_mounted.contains(key) && range_has_portal(is, ie) {
+                            self.virtual_items.clear_staged();
+                            return RemountOutcome::Fallback;
+                        }
+                    }
                 }
             }
         }
@@ -299,10 +374,12 @@ impl Measurement<'_> {
             self.system_accent,
             self.system_reduced_motion,
             self.system_reduced_transparency,
+            self.system_increased_contrast,
             self.languages_gen,
             crate::theme::blends_srgb(),
             self.memo_chrome_bits(),
             self.window_size,
+            self.viewport_metrics,
             self.caret.clone(),
             self.layout_seen.clone(),
         );
@@ -315,9 +392,10 @@ impl Measurement<'_> {
                 Plan::List(plan) => {
                     let v = self.virtuals.get_mut(&plan.path).unwrap();
                     if let Some(i) = plan.focused {
-                        let row = build_indexed_row(&plan.rows, state, &plan.path, &v.keys[i], i, self.key_warnings);
+                        let row = build_indexed_row(&plan.rows, state, &plan.path, &v.keys[i], i, self.key_diagnostics);
                         measure::collect_virtual_inputs(&row, &plan.path, i, plan.inert, self.virtual_inputs);
                         if plan.pinned.contains(&i) {
+                            let before = v.selection.pins.texts().len();
                             selectable::virtual_selection::collect_row_into_pins(
                                 &mut v.selection.pins,
                                 &row,
@@ -328,13 +406,17 @@ impl Measurement<'_> {
                                 plan.inert,
                                 plan.selection_off,
                             );
+                            if let Some(fm) = self.frozen_texts && let Some((texts, _)) = v.selection.pins.text_buffers() {
+                                selectable::freeze::apply_frozen_offscreen(&row, &plan.path, &v.keys[i], plan.freeze_while_selected, plan.in_secure, fm, &mut texts[before..]);
+                            }
                         }
                     }
                     for &i in &plan.pinned {
                         if Some(i) == plan.focused {
                             continue;
                         }
-                        let row = build_indexed_row(&plan.rows, state, &plan.path, &v.keys[i], i, self.key_warnings);
+                        let row = build_indexed_row(&plan.rows, state, &plan.path, &v.keys[i], i, self.key_diagnostics);
+                        let before = v.selection.pins.texts().len();
                         selectable::virtual_selection::collect_row_into_pins(
                             &mut v.selection.pins,
                             &row,
@@ -345,6 +427,9 @@ impl Measurement<'_> {
                             plan.inert,
                             plan.selection_off,
                         );
+                        if let Some(fm) = self.frozen_texts && let Some((texts, _)) = v.selection.pins.text_buffers() {
+                            selectable::freeze::apply_frozen_offscreen(&row, &plan.path, &v.keys[i], plan.freeze_while_selected, plan.in_secure, fm, &mut texts[before..]);
+                        }
                     }
                     let mounted_iter = plan.mounted_indices();
                     for (pos, row_i) in mounted_iter.enumerate() {
@@ -352,8 +437,14 @@ impl Measurement<'_> {
                         if !plan.can_reuse_row(self.nodes, self.layout, key, row_i) {
                             #[cfg(debug_assertions)]
                             v.check_append_row_key(&plan.path, row_i, self.commits, |i| (plan.rows.key)(state, i));
-                            let mut row = build_indexed_row(&plan.rows, state, &plan.path, key, row_i, self.key_warnings);
-                            if row.flags.has(crate::el::ElFlags::HAS_VIRTUAL) {
+                            let p_before = crate::el::portal::portal_gen();
+                            let t_before = crate::el::portal::overlay_target_gen();
+                            let mut row = build_indexed_row(&plan.rows, state, &plan.path, key, row_i, self.key_diagnostics);
+                            if row.flags.has(crate::el::ElFlags::HAS_VIRTUAL)
+                                || ((crate::el::portal::portal_gen() != p_before
+                                    || crate::el::portal::overlay_target_gen() != t_before)
+                                    && crate::el::portal::scan_portal_flags(&row) != (false, false))
+                            {
                                 nested_virtual = true;
                                 break;
                             }
@@ -369,8 +460,14 @@ impl Measurement<'_> {
                 Plan::Items(plan) => {
                     for (pos, key) in plan.next_mounted.iter().enumerate() {
                         if !plan.mounted_items.contains_key(key) {
-                            let item = virtual_items::build_item_el(&*plan.source, &plan.path, key, self.key_warnings);
-                            if item.flags.has(crate::el::ElFlags::HAS_VIRTUAL) {
+                            let p_before = crate::el::portal::portal_gen();
+                            let t_before = crate::el::portal::overlay_target_gen();
+                            let item = virtual_items::build_item_el(&*plan.source, &plan.path, key, self.key_diagnostics);
+                            if item.flags.has(crate::el::ElFlags::HAS_VIRTUAL)
+                                || ((crate::el::portal::portal_gen() != p_before
+                                    || crate::el::portal::overlay_target_gen() != t_before)
+                                    && crate::el::portal::scan_portal_flags(&item) != (false, false))
+                            {
                                 nested_virtual = true;
                                 break;
                             }
@@ -394,12 +491,13 @@ impl Measurement<'_> {
         let (memo, replayed) = memo.finish();
         drop(view_time);
         *self.memo = memo;
-        if nested_virtual {
+        if nested_virtual || replayed.retained_seen {
             self.virtual_items.clear_staged();
             return RemountOutcome::Fallback;
         }
         self.caret_read |= replayed.caret;
         self.window_size_read |= replayed.window_size;
+        self.edr_headroom_read |= replayed.edr_headroom;
         for read in replayed.layout {
             layout_read::note_read_at(&mut self.layout_reads, &read.key, read.same, read.at);
         }
@@ -423,15 +521,30 @@ impl Measurement<'_> {
         for plan in &plans {
             let idx = plan.old_idx();
             on_spine[idx] = true;
-            let mut cur = self.nodes[idx].parent;
+            let mut cur = self.nodes[idx].parent();
             while let Some(p) = cur {
                 if on_spine[p] {
                     break;
                 }
                 on_spine[p] = true;
-                cur = self.nodes[p].parent;
+                cur = self.nodes[p].parent();
             }
         }
+
+        text.sync_external_fonts();
+        let start_text_epoch = text.text_epoch();
+        let (emit_boundary, mut pre_blocker) = match self.admit_pre_emit(
+            &plans,
+            &skipped_virtuals,
+            &skipped_items,
+            &skipped_indices,
+            &on_spine,
+            start_text_epoch,
+            boundary_env,
+        ) {
+            Ok(candidate) => (Some(boundary::EmitBoundary::new(candidate)), None),
+            Err(blocker) => (None, blocker),
+        };
 
         let scale = self.env.scale;
         let mut taffy = std::mem::replace(self.layout, LayoutEngine::with_capacity(0));
@@ -458,6 +571,7 @@ impl Measurement<'_> {
             path_ids: self.path_ids,
             next_id: self.next_id,
             foreground: self.defaults.foreground,
+            frozen_texts: self.frozen_texts,
             scale,
             virtuals: self.virtuals,
             on_spine: &on_spine,
@@ -469,9 +583,19 @@ impl Measurement<'_> {
             reused,
             path_buf,
             old_to_new,
+            boundary: emit_boundary,
         };
         emit.emit_range(0..old_len, None);
-        let EmitCtx { mut taffy, nodes, mut pending, mut reused, mut path_buf, mut old_to_new, .. } = emit;
+        let EmitCtx {
+            mut taffy,
+            mut nodes,
+            mut pending,
+            mut reused,
+            mut path_buf,
+            mut old_to_new,
+            boundary: emit_boundary,
+            ..
+        } = emit;
 
         on_spine.clear();
         self.memo.remount_spine = on_spine;
@@ -481,9 +605,49 @@ impl Measurement<'_> {
         self.memo.path_scratch = path_buf;
         taffy.finish_flatten();
         let root_id = nodes[0].taffy;
-        let (layout, mut nodes, above_fit_styles) = self.solve(text, taffy, root_id, nodes, &reused);
-        if self.measure_virtuals(&nodes, false) {
-            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused, &[]);
+        let mut solved_boundary_idx: Option<usize> = None;
+        let (mut layout, mut nodes, above_fit_styles) = if let Some(eb) = emit_boundary {
+            match self.try_solve_remount_boundary(
+                text,
+                &mut taffy,
+                &mut nodes,
+                &reused,
+                eb,
+                boundary_env,
+            ) {
+                Ok(b_idx) => {
+                    solved_boundary_idx = Some(b_idx);
+                    (taffy, nodes, Vec::new())
+                }
+                Err((blocker, b_idx_opt)) => {
+                    pre_blocker = Some(blocker);
+                    if let Some(b_idx) = b_idx_opt {
+                        boundary::dirty_boundary_ancestors_to_root(&mut taffy, &nodes, b_idx);
+                    }
+                    if text.text_epoch() != start_text_epoch {
+                        for n in nodes.iter().filter(|n| n.text().is_some()) {
+                            taffy.mark_dirty_and_ancestors(
+                                n.taffy,
+                                std::iter::successors(n.parent(), |&p| nodes[p].parent())
+                                    .map(|p| nodes[p].taffy),
+                            );
+                        }
+                    }
+                    self.solve(text, taffy, root_id, nodes, &reused)
+                }
+            }
+        } else {
+            self.solve(text, taffy, root_id, nodes, &reused)
+        };
+        if self.measure_virtuals(&nodes, false, None) {
+            if let Some(b_idx) = solved_boundary_idx {
+                boundary::dirty_boundary_ancestors_to_root(&mut layout, &nodes, b_idx);
+            }
+            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused);
+            self.node_index.rebuild(self.nodes.len());
+            for (i, n) in self.nodes.iter().enumerate() {
+                self.node_index.insert(n.id, i);
+            }
             nodes.clear();
             *self.spare_nodes = nodes;
             pending.clear();
@@ -493,6 +657,17 @@ impl Measurement<'_> {
             self.virtual_items.clear_staged();
             *self.layout = layout;
             return RemountOutcome::Retry;
+        }
+        if self.committing {
+            if solved_boundary_idx.is_some() {
+                self.stats.bounded_remounts += 1;
+                self.stats.layout_commit_kind = Some("remount_bounded");
+            } else {
+                if let Some(blocker) = pre_blocker {
+                    blocker.record(self.stats);
+                }
+                self.stats.layout_commit_kind = Some("remount_full");
+            }
         }
         RemountOutcome::Measured(Measured {
             kind: relayout::CommitKind::Remount,
@@ -507,13 +682,16 @@ impl Measurement<'_> {
             window_size_read: Some(self.window_size_read),
             wm_state_read: None,
             primary_pointer_read: None,
+            edr_headroom_read: Some(self.edr_headroom_read),
             app_drag_read: None,
             layout_reads: self.layout_reads,
             memo_flattened: Some(pending),
             memo_reused: reused,
-            taken_paths: Vec::new(),
             selection: Vec::new(),
             above_fit_styles,
+            retained_rebuilt: 0,
+            #[cfg(debug_assertions)]
+            retained_snapshots: Vec::new(),
         })
     }
 }
@@ -525,6 +703,9 @@ impl<S: 'static> Runtime<S> {
     pub(in crate::runtime) fn remount_falls_back(&mut self) -> bool {
         let (core, app) = self.split_mut();
         let (m, text) = core.measurement(&app, true);
-        matches!(m.remount_virtuals(text), RemountOutcome::Fallback)
+        matches!(
+            m.remount_virtuals(text, RemountBoundaryEnv::default()),
+            RemountOutcome::Fallback
+        )
     }
 }

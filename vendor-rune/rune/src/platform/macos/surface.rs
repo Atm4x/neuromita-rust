@@ -145,37 +145,86 @@ pub(crate) fn apply_window_color_space(
 pub(crate) fn pin_contents_top_left(
     surface: &wgpu::Surface,
     color_space: crate::MacColorSpace,
-    wide_color: bool,
+    wide_color_space: Option<wgpu::SurfaceColorSpace>,
 ) {
-    pin_contents(surface, color_space, wide_color, crate::ResizeAnchor::TopLeft);
+    pin_contents(surface, color_space, wide_color_space, crate::ResizeAnchor::TopLeft);
 }
 
-/// Updates `CAMetalLayer.contentsGravity` on a live surface to match `anchor`.
-pub(crate) fn set_contents_gravity(surface: &wgpu::Surface, anchor: crate::ResizeAnchor) {
-    use objc2::runtime::Bool;
+/// Tags `CAMetalLayer` with the wide-color CoreGraphics color space matching `color_space`
+/// (`kCGColorSpaceExtendedSRGB` for `ExtendedSrgb`, `kCGColorSpaceExtendedLinearSRGB` otherwise)
+/// and enables `wantsExtendedDynamicRangeContent`.
+pub(crate) fn apply_wide_color_layer(
+    surface: &wgpu::Surface,
+    color_space: wgpu::SurfaceColorSpace,
+) {
     // SAFETY: `layer` is a live `CAMetalLayer` on the main thread under wgpu's lock.
     crate::gpu::with_layer(surface, |layer| unsafe {
-        let flipped: Bool = msg_send![layer, contentsAreFlipped];
-        let _: () = msg_send![layer, setContentsGravity: anchor_gravity(anchor, flipped.as_bool())];
+        set_wide_color_layer(layer, color_space);
     });
 }
 
-/// Like [`pin_contents_top_left`], pinning the layer's contents to `anchor` so an unresized
-/// drawable stays anchored to the fixed edge while the opposite edge moves.
-pub(crate) fn pin_contents(
-    surface: &wgpu::Surface,
-    color_space: crate::MacColorSpace,
-    wide_color: bool,
+/// # Safety
+/// `layer` must be a live `CAMetalLayer` accessed on the AppKit main thread.
+unsafe fn set_wide_color_layer(
+    layer: &objc2::runtime::AnyObject,
+    color_space: wgpu::SurfaceColorSpace,
+) {
+    use objc2::runtime::Bool;
+    use objc2_core_graphics::{
+        CGColorSpace, kCGColorSpaceExtendedLinearSRGB, kCGColorSpaceExtendedSRGB,
+    };
+    // SAFETY: caller guarantees `layer` is a live `CAMetalLayer` on the main thread, and the
+    // CoreGraphics color-space symbols are immutable static constants.
+    unsafe {
+        let name = match color_space {
+            wgpu::SurfaceColorSpace::ExtendedSrgb => kCGColorSpaceExtendedSRGB,
+            _ => kCGColorSpaceExtendedLinearSRGB,
+        };
+        let _: () = msg_send![layer, setWantsExtendedDynamicRangeContent: Bool::new(true)];
+        if let Some(ext) = CGColorSpace::with_name(Some(name)) {
+            let _: () = msg_send![layer, setColorspace: &*ext];
+        }
+    }
+}
+
+/// Whether this Mac exposes at least one Metal device.
+///
+/// Checks `MTLCopyAllDevices()` first (matching how `rune-gpu` and `wgpu-hal` enumerate Metal
+/// adapters without paying `MTLCreateSystemDefaultDevice`'s extra window-server query on Macs
+/// with a GPU), then falls back to `MTLCreateSystemDefaultDevice()`.
+pub(crate) fn has_metal_device() -> bool {
+    !objc2_metal::MTLCopyAllDevices().is_empty()
+        || objc2_metal::MTLCreateSystemDefaultDevice().is_some()
+}
+
+/// Updates `CALayer.contentsGravity` on `layer` to match `anchor`, accounting for flipped
+/// ancestor geometry (such as winit's `isFlipped` content view).
+///
+/// # Safety
+/// `layer` must be a live `CALayer` accessed on the AppKit main thread.
+pub(crate) unsafe fn set_layer_contents_gravity(
+    layer: &objc2::runtime::AnyObject,
     anchor: crate::ResizeAnchor,
 ) {
-    use objc2::runtime::{AnyClass, AnyObject, Bool};
-    use objc2_core_graphics::{CGColorSpace, kCGColorSpaceExtendedLinearSRGB, kCGColorSpaceSRGB};
-    use objc2_foundation::{NSDictionary, NSString, ns_string};
-    // SAFETY: `layer` is a live `CAMetalLayer` on the main thread under wgpu's lock;
-    // `+[NSNull null]` returns the process-lifetime `NSNull` singleton.
-    crate::gpu::with_layer(surface, |layer| unsafe {
+    use objc2::runtime::Bool;
+    // SAFETY: caller guarantees `layer` is a live `CALayer` on the main thread.
+    unsafe {
         let flipped: Bool = msg_send![layer, contentsAreFlipped];
         let _: () = msg_send![layer, setContentsGravity: anchor_gravity(anchor, flipped.as_bool())];
+    }
+}
+
+/// Disables Core Animation's implicit 0.25 s animations for scale, geometry, gravity, and
+/// `contents` swaps on `layer`.
+///
+/// # Safety
+/// `layer` must be a live `CALayer` accessed on the AppKit main thread.
+pub(crate) unsafe fn disable_layer_actions(layer: &objc2::runtime::AnyObject) {
+    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2_foundation::{NSDictionary, NSString, ns_string};
+    // SAFETY: caller guarantees `layer` is a live `CALayer` on the main thread; `+[NSNull null]`
+    // returns the process-lifetime `NSNull` singleton.
+    unsafe {
         if let Some(null_cls) = AnyClass::get(c"NSNull") {
             let null: *const AnyObject = msg_send![null_cls, null];
             if let Some(null) = null.as_ref() {
@@ -190,11 +239,32 @@ pub(crate) fn pin_contents(
                 let _: () = msg_send![layer, setActions: &*actions];
             }
         }
-        if wide_color {
-            let _: () = msg_send![layer, setWantsExtendedDynamicRangeContent: Bool::new(true)];
-            if let Some(ext) = CGColorSpace::with_name(Some(kCGColorSpaceExtendedLinearSRGB)) {
-                let _: () = msg_send![layer, setColorspace: &*ext];
-            }
+    }
+}
+
+/// Updates `CAMetalLayer.contentsGravity` on a live surface to match `anchor`.
+pub(crate) fn set_contents_gravity(surface: &wgpu::Surface, anchor: crate::ResizeAnchor) {
+    // SAFETY: `layer` is a live `CAMetalLayer` on the main thread under wgpu's lock.
+    crate::gpu::with_layer(surface, |layer| unsafe {
+        set_layer_contents_gravity(layer, anchor);
+    });
+}
+
+/// Like [`pin_contents_top_left`], pinning the layer's contents to `anchor` so an unresized
+/// drawable stays anchored to the fixed edge while the opposite edge moves.
+pub(crate) fn pin_contents(
+    surface: &wgpu::Surface,
+    color_space: crate::MacColorSpace,
+    wide_color_space: Option<wgpu::SurfaceColorSpace>,
+    anchor: crate::ResizeAnchor,
+) {
+    use objc2_core_graphics::{CGColorSpace, kCGColorSpaceSRGB};
+    // SAFETY: `layer` is a live `CAMetalLayer` on the main thread under wgpu's lock.
+    crate::gpu::with_layer(surface, |layer| unsafe {
+        set_layer_contents_gravity(layer, anchor);
+        disable_layer_actions(layer);
+        if let Some(space) = wide_color_space {
+            set_wide_color_layer(layer, space);
             return;
         }
         match color_space {

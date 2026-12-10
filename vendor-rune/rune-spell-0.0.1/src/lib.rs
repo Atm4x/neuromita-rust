@@ -16,7 +16,7 @@ use std::rc::Rc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-#[cfg(any(test, all(any(target_os = "linux", target_arch = "wasm32"), feature = "hunspell")))]
+#[cfg(any(test, all(any(target_os = "linux", all(target_arch = "wasm32", target_os = "unknown")), feature = "hunspell")))]
 mod hunspell;
 #[cfg(any(test, all(target_os = "linux", feature = "hunspell")))]
 mod linux;
@@ -31,7 +31,7 @@ mod platform;
 #[cfg(not(any(
     target_os = "windows",
     target_os = "macos",
-    all(any(target_os = "linux", target_arch = "wasm32"), feature = "hunspell"),
+    all(any(target_os = "linux", all(target_arch = "wasm32", target_os = "unknown")), feature = "hunspell"),
 )))]
 mod platform {
     pub(super) const OFF_THREAD: bool = false;
@@ -44,11 +44,11 @@ mod platform {
     pub(super) fn name_in(_: &str, _: &str) -> Option<String> { None }
     pub(super) fn sort_in<T>(_: &mut [(String, T)], _: &str) -> bool { false }
 }
-#[cfg(any(test, all(target_arch = "wasm32", feature = "hunspell")))]
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell")))]
 mod web;
 #[cfg(all(target_os = "linux", feature = "hunspell"))]
 use linux as platform;
-#[cfg(all(target_arch = "wasm32", feature = "hunspell"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell"))]
 use web as platform;
 
 /// The most suggestions a field's menu offers, as Chromium's.
@@ -93,7 +93,7 @@ pub fn languages() -> Vec<String> {
 
 /// In a browser, the Hunspell dictionaries the page has beside it, as `spell/<tag>.aff` and
 /// `spell/<tag>.dic` (`en-US`): each is fetched the first time a field checks text in it.
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub fn set_web_dictionaries(tags: &[&str]) {
     #[cfg(feature = "hunspell")]
     {
@@ -211,7 +211,7 @@ fn resolve_languages(available: &[String], chosen: &[String], preferred: &[Strin
 
 /// Filters loaded dictionaries to only those in `active`, so deselected web dictionaries stop
 /// being consulted without needing to unload them.
-#[cfg_attr(not(any(test, all(target_arch = "wasm32", feature = "hunspell"))), allow(dead_code))]
+#[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell"))), allow(dead_code))]
 pub(crate) fn active_dicts<'a, T>(loaded: &'a [(String, T)], active: &[String]) -> Vec<&'a T> {
     loaded
         .iter()
@@ -244,13 +244,27 @@ fn default_languages(available: &[String], preferred: &[String]) -> Vec<String> 
 /// The current generation, for a thread's checkers to know when to start over.
 pub(crate) fn generation() -> u64 { GENERATION.load(Ordering::Relaxed) }
 
+/// Whether a whitespace-delimited token contains at least two alphabetic characters and is
+/// therefore worth checking. Empty, whitespace-only, numeric, punctuation-only, and
+/// single-letter tokens are intentionally skipped (matching `hunspell::checked`) so they
+/// short-circuit before spawning the worker thread or initializing platform COM / dictionary
+/// state.
+pub(crate) fn is_checkable_token(token: &str) -> bool {
+    token.chars().filter(|c| c.is_alphabetic()).take(2).count() >= 2
+}
+
+/// Whether `text` contains at least one checkable word token.
+pub(crate) fn has_checkable_word(text: &str) -> bool {
+    text.split_whitespace().any(is_checkable_token)
+}
+
 /// The byte ranges of `text`'s misspelled words. Where the platform's checker is slow to call
 /// (Windows' answers from another process, a cross-process call per misspelled word), the words
 /// it hasn't seen go to a thread of its own and show marked once they're back: the frame never
 /// waits on it. `wake` is the window to draw again then.
 #[doc(hidden)]
 pub fn misspelled(text: &str, wake: Option<&std::sync::Arc<rune_core::live::Wake>>) -> Ranges {
-    if text.trim().is_empty() {
+    if !has_checkable_word(text) {
         return Rc::default();
     }
     let key = {
@@ -274,13 +288,13 @@ pub fn misspelled(text: &str, wake: Option<&std::sync::Arc<rune_core::live::Wake
         // macOS finds each text's language from the text, so it checks the whole of it.
         // A page fetches its dictionaries the first time it checks: until they're in, nothing is
         // marked and nothing kept, and the window asking is woken when they arrive.
-        #[cfg(all(target_arch = "wasm32", feature = "hunspell"))]
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell"))]
         let ready = platform::prepare(wake);
-        #[cfg(not(all(target_arch = "wasm32", feature = "hunspell")))]
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell")))]
         let ready = true;
         let (found, whole) = if cfg!(any(
             target_os = "windows",
-            all(any(target_os = "linux", target_arch = "wasm32"), feature = "hunspell"),
+            all(any(target_os = "linux", all(target_arch = "wasm32", target_os = "unknown")), feature = "hunspell"),
         )) {
             by_words(text, wake)
         } else {
@@ -357,9 +371,11 @@ fn by_words(text: &str, wake: Option<&std::sync::Arc<rune_core::live::Wake>>) ->
         (found, whole)
     })
 }
-/// `line`'s words and where each starts in it.
+/// `line`'s checkable words and where each starts in it.
 fn words(line: &str) -> impl Iterator<Item = (usize, &str)> + '_ {
-    line.split_whitespace().map(move |s| (s.as_ptr() as usize - line.as_ptr() as usize, s))
+    line.split_whitespace()
+        .filter(|s| is_checkable_token(s))
+        .map(move |s| (s.as_ptr() as usize - line.as_ptr() as usize, s))
 }
 
 /// A word's misspelled parts, as byte ranges in it.
@@ -425,7 +441,15 @@ mod worker {
     pub(super) static ARRIVED: AtomicU64 = AtomicU64::new(0);
     static JOBS: OnceLock<Option<mpsc::Sender<Job>>> = OnceLock::new();
 
+    #[cfg(all(test, target_os = "windows"))]
+    pub(super) fn is_started() -> bool {
+        JOBS.get().is_some()
+    }
+
     pub(super) fn ask(generation: u64, words: Vec<String>, wake: Option<&Arc<rune_core::live::Wake>>) {
+        if words.is_empty() {
+            return;
+        }
         let jobs = JOBS.get_or_init(|| {
             let (send, take) = mpsc::channel::<Job>();
             std::thread::Builder::new().name("rune-spell".into()).spawn(move || run(take)).ok().map(|_| send)
@@ -475,6 +499,9 @@ mod worker {
 /// assert_eq!(rune_spell::misspelled_at("", 0), None);
 /// ```
 pub fn misspelled_at(text: &str, at: usize) -> Option<(usize, usize)> {
+    if at > text.len() {
+        return None;
+    }
     misspelled(text, None).iter().copied().find(|&(a, b)| a <= at && at <= b)
 }
 
@@ -486,6 +513,9 @@ pub fn misspelled_at(text: &str, at: usize) -> Option<(usize, usize)> {
 /// let _suggestions: Vec<String> = rune_spell::suggest("teh");
 /// ```
 pub fn suggest(word: &str) -> Vec<String> {
+    if !has_checkable_word(word) {
+        return Vec::new();
+    }
     let mut found = platform::suggest(word);
     found.retain(|s| s != word);
     found.truncate(MAX_SUGGESTIONS);
@@ -495,6 +525,9 @@ pub fn suggest(word: &str) -> Vec<String> {
 /// Adds `word` to the user's dictionary so the platform spell checker no longer marks it as
 /// misspelled and clears Rune's thread-local spellcheck cache.
 pub fn learn(word: &str) {
+    if word.trim().is_empty() {
+        return;
+    }
     platform::learn(word);
     CHECKED.with_borrow_mut(|(_, checked)| checked.clear());
     WORDS.with_borrow_mut(|w| *w = Words::default());

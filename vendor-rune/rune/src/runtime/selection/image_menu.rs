@@ -181,8 +181,8 @@ impl crate::El {
 }
 
 #[cfg(any(not(target_arch = "wasm32"), test))]
-const KNOWN_IMAGE_EXTS: [&str; 11] = [
-    "png", "jpg", "jpeg", "webp", "gif", "avif", "svg", "svgz", "bmp", "ico", "icns",
+const KNOWN_IMAGE_EXTS: [&str; 12] = [
+    "png", "jpg", "jpeg", "webp", "gif", "avif", "jxl", "svg", "svgz", "bmp", "ico", "icns",
 ];
 
 /// Sanitizes a single filename component: drops directory prefixes, strips path separators,
@@ -228,6 +228,11 @@ pub(crate) fn infer_image_ext(bytes: &[u8]) -> &'static str {
         if head.windows(4).any(|w| w == b"avif" || w == b"avis") {
             return "avif";
         }
+    }
+    if bytes.starts_with(&[0xFF, 0x0A])
+        || bytes.starts_with(&[0x00, 0x00, 0x00, 0x0C, b'J', b'X', b'L', b' ', 0x0D, 0x0A, 0x87, 0x0A])
+    {
+        return "jxl";
     }
     if bytes.len() >= 2 && bytes[0] == 0x1F && bytes[1] == 0x8B {
         return "svgz";
@@ -311,6 +316,7 @@ pub(crate) fn save_filter(ext: &'static str) -> (&'static str, &'static [&'stati
         "webp" => ("WebP Image", &["webp"]),
         "gif" => ("GIF Image", &["gif"]),
         "avif" => ("AVIF Image", &["avif"]),
+        "jxl" => ("JPEG XL Image", &["jxl"]),
         "svg" => ("SVG Image", &["svg"]),
         "svgz" => ("Compressed SVG Image", &["svgz"]),
         "bmp" => ("BMP Image", &["bmp"]),
@@ -422,7 +428,7 @@ impl RuntimeCore {
     /// Nearest allowed link enclosing node `i` (an `El::href` on `i` or an ancestor with a valid
     /// openable URL), for linked images: `(url, on_press)`.
     fn enclosing_href_link(&self, i: usize) -> Option<(String, Option<crate::el::PressFn>)> {
-        std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent)
+        std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent())
             .take_while(|&j| self.allowed(j) && !self.subtree_exiting(j))
             .find_map(|j| {
                 let n = &self.tree.nodes[j];

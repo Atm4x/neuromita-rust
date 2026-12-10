@@ -135,7 +135,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// Runs `App::into_parts` (invoking `init` and any `--scene`), then applies a restored
 /// `App::dev_state` payload before `AppSpec::setup` or the first `view`.
 #[cfg(debug_assertions)]
-pub(crate) type RestoredAppParts<S> = (AppSpec<S>, S, Arc<Shared<S>>, RuntimeConfig<S>, Option<DevState<S>>);
+pub(crate) type RestoredAppParts<S> = (AppSpec<S>, Box<S>, Arc<Shared<S>>, RuntimeConfig<S>, Option<DevState<S>>);
 
 #[cfg(debug_assertions)]
 pub(crate) fn init_state_with_dev_state<S: 'static>(
@@ -175,14 +175,29 @@ impl DevStateBridge {
         let writer_thread = std::thread::Builder::new()
             .name("rune-dev-state-io".into())
             .spawn(move || {
-                while let Ok(job) = writer_rx.recv() {
-                    let refs: Vec<(&str, &[u8])> = job
+                const MAX_BATCH: usize = 64;
+                let mut acks: Vec<mpsc::Sender<bool>> = Vec::new();
+                while let Ok(mut latest) = writer_rx.recv() {
+                    acks.clear();
+                    if let Some(ack) = latest.ack.take() {
+                        acks.push(ack);
+                    }
+                    for _ in 1..MAX_BATCH {
+                        let Ok(mut newer) = writer_rx.try_recv() else {
+                            break;
+                        };
+                        if let Some(ack) = newer.ack.take() {
+                            acks.push(ack);
+                        }
+                        latest.entries = newer.entries;
+                    }
+                    let refs: Vec<(&str, &[u8])> = latest
                         .entries
                         .iter()
                         .map(|(k, v)| (k.as_str(), v.as_slice()))
                         .collect();
                     let ok = write_snapshot_file(&path, &refs);
-                    if let Some(ack) = job.ack {
+                    for ack in acks.drain(..) {
                         ack.send(ok).ok();
                     }
                 }

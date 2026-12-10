@@ -32,6 +32,88 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn live_only_warnings(&self) -> &[String] { self.core().live_only_warnings() }
 
+    /// Diagnostics recorded on the most recent commit for [`El::portal`](crate::El::portal)
+    /// attachments whose [`OverlayTarget`](crate::OverlayTarget) was missing, empty, duplicated,
+    /// cyclic, or exceeded the maximum nesting depth. Cleared automatically once resolved.
+    #[inline(always)]
+    pub fn portal_warnings(&self) -> &[String] { self.core().portal_warnings() }
+
+    /// Duplicate sibling keys repaired during the most recent committing pass (including virtual
+    /// rows, virtual items, retained regions, and portals).
+    ///
+    /// Recorded per runtime on every commit and never silenced by process-global stderr
+    /// deduplication, so independent headless tests can assert `rt.duplicate_keys().is_empty()`.
+    /// Cleared automatically on the next committing pass once resolved, or drained via
+    /// [`Self::take_duplicate_keys`].
+    ///
+    /// ```
+    /// use rune::{Env, Runtime, col, el};
+    ///
+    /// let mut rt = Runtime::new(
+    ///     (),
+    ///     |_: &(), _| col().key("list").children([el().key("item"), el().key("item")]),
+    ///     (200.0, 120.0),
+    ///     Env::default(),
+    /// );
+    /// rt.frame(0.0);
+    /// assert_eq!(rt.duplicate_keys().len(), 1);
+    /// assert_eq!(rt.duplicate_keys()[0].key, "item");
+    /// assert_eq!(rt.duplicate_keys()[0].parent_path, "list");
+    /// ```
+    #[inline(always)]
+    pub fn duplicate_keys(&self) -> &[DuplicateKey] { self.core().duplicate_keys() }
+
+    /// Takes and clears the duplicate sibling keys recorded on this runtime.
+    #[inline(always)]
+    pub fn take_duplicate_keys(&mut self) -> Vec<DuplicateKey> { self.core_mut().take_duplicate_keys() }
+
+    /// Enables full per-commit key warning collection (duplicate sibling keys, duplicate or
+    /// unkeyed virtual rows, duplicate matched ids, and unkeyed sibling shifts), matching
+    /// headless `--tree` output. Inspect the collected messages with [`Self::key_warnings`].
+    #[inline(always)]
+    pub fn enable_key_warnings(&mut self) { self.core_mut().enable_key_warnings(); }
+
+    /// Key warnings collected during the most recent committing pass when
+    /// [`Self::enable_key_warnings`] has been called, or `None` otherwise.
+    #[inline(always)]
+    pub fn key_warnings(&self) -> Option<&[String]> { self.core().key_warnings() }
+
+    /// Builder that opts this runtime into (`true`) or out of (`false`) panicking when duplicate
+    /// sibling keys are committed, matching [`App::strict_keys`](crate::App::strict_keys).
+    ///
+    /// Off by default (duplicate siblings warn once and repair to `key#dupN`); when unset,
+    /// `RUNE_STRICT_KEYS=1` (or `RUNE_KEYS_STRICT=1`) enables strict mode from the environment.
+    ///
+    /// ```
+    /// use rune::{Env, Runtime, col, el};
+    ///
+    /// let mut rt = Runtime::new(
+    ///     (),
+    ///     |_: &(), _| col().children([el().key("a"), el().key("b")]),
+    ///     (200.0, 120.0),
+    ///     Env::default(),
+    /// )
+    /// .strict_keys(true);
+    /// rt.frame(0.0);
+    /// assert!(rt.duplicate_keys().is_empty());
+    /// ```
+    #[inline(always)]
+    pub fn strict_keys(mut self, strict: bool) -> Self {
+        self.core_mut().set_strict_keys(strict);
+        self
+    }
+
+    /// Opts this runtime into (`true`) or out of (`false`) panicking when duplicate sibling keys
+    /// are committed (in-place counterpart to [`Self::strict_keys`]).
+    #[inline(always)]
+    pub fn set_strict_keys(&mut self, strict: bool) { self.core_mut().set_strict_keys(strict); }
+
+    /// Whether committing duplicate sibling keys currently panics on this runtime (via
+    /// [`Self::strict_keys`], [`Self::set_strict_keys`], [`App::strict_keys`](crate::App::strict_keys),
+    /// or `RUNE_STRICT_KEYS=1`).
+    #[inline(always)]
+    pub fn is_strict_keys(&self) -> bool { self.core().is_strict_keys() }
+
     /// Debug builds: opt into panicking when `PaintKeep`'s self-check detects that a copied
     /// subtree would differ from a fresh paint (unshifted or scroll-shifted).
     ///
@@ -49,6 +131,26 @@ impl<S: 'static> Runtime<S> {
     /// ```
     #[inline(always)]
     pub fn set_paint_keep_strict(&mut self, strict: bool) { self.core_mut().paint.set_paint_keep_strict(strict); }
+
+    /// Debug builds: copy kept subtrees from the previous frame, matching release builds, instead
+    /// of repainting every kept node to run the self-check (the debug default).
+    ///
+    /// Intended for downstream headless test suites that want release-like paint cost and frames;
+    /// the self-check is skipped while enabled, so keep a separate pass with it off (optionally
+    /// with `RUNE_PAINT_KEEP_STRICT=1` or [`Self::set_paint_keep_strict`]). No-op in release
+    /// builds.
+    ///
+    /// ```
+    /// use rune::{Env, Runtime, el};
+    ///
+    /// let mut rt = Runtime::new((), |_: &(), _| el(), (200.0, 120.0), Env::new(true, 1.0));
+    /// rt.set_paint_keep_copies(true);
+    /// rt.frame(0.0);
+    /// rt.frame(1.0 / 60.0);
+    /// assert_eq!(rt.paint_keep_mismatches(), 0);
+    /// ```
+    #[inline(always)]
+    pub fn set_paint_keep_copies(&mut self, copies: bool) { self.core_mut().set_paint_keep_copies(copies); }
 
     /// Debug builds: total `PaintKeep` self-check mismatches observed on this runtime across both
     /// unshifted and scroll-shifted copies. Always `0` in release builds.
@@ -68,8 +170,7 @@ impl<S: 'static> Runtime<S> {
 
     #[inline(always)]
     pub fn set_live_visible(&mut self, visible: bool) {
-        let (core, mut app) = self.split_mut();
-        core.set_live_visible(&mut app, visible);
+        self.with_scoped_driver(|core, app| core.set_live_visible(app, visible));
         self.drain_headless_shared_windows();
     }
 
@@ -85,22 +186,30 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn motion_elements(&self, out: &mut Vec<MotionElement>) { self.core().motion_elements(out); }
 
+    /// Completed motion events ([`MotionEvent::Completed`](crate::MotionEvent::Completed)) drained
+    /// since the last [`Self::take_motion_events`] call.
+    #[inline(always)]
+    pub fn motion_events(&self) -> &[rune_motion::MotionEvent] { self.core().motion_events() }
+
+    /// Takes and clears the completed motion events
+    /// ([`MotionEvent::Completed`](crate::MotionEvent::Completed)) drained since the last call.
+    #[inline(always)]
+    pub fn take_motion_events(&mut self) -> Vec<rune_motion::MotionEvent> { self.core_mut().take_motion_events() }
+
     #[inline(always)]
     pub fn element_path(&self, id: NodeId) -> Option<(&str, Option<&str>)> { self.core().element_path(id) }
 
     #[inline(always)]
-    pub fn rewind(&self) -> Option<&crate::rewind::Rewind> { self.core().motion.rewind() }
+    pub fn rewind(&self) -> Option<&crate::rewind::Rewind> { self.core().rewind() }
 
     #[inline(always)]
     pub(crate) fn poll_hidden(&mut self) -> bool {
-        let (core, mut app) = self.split_mut();
-        core.poll_hidden(&mut app)
+        self.with_scoped_driver(|core, app| core.poll_hidden(app))
     }
 
     #[inline(always)]
     pub(crate) fn resting_wake(&mut self) -> Option<bool> {
-        let (core, mut app) = self.split_mut();
-        core.resting_wake(&mut app)
+        self.with_scoped_driver(|core, app| core.resting_wake(app))
     }
 
     #[inline(always)]
@@ -167,6 +276,60 @@ impl<S: 'static> Runtime<S> {
     pub fn invalidate_memos_by_prefix(&mut self, prefix: &str) {
         self.core_mut().invalidate_memos_by_prefix(prefix);
     }
+
+    /// Debug builds: configure stale-reuse verification for [`memo`](crate::memo) cache hits in
+    /// this runtime.
+    ///
+    /// Off by default unless `RUNE_VERIFY_MEMO` (or `RUNE_MEMO_AUDIT`) is set. When enabled, a
+    /// memo hit re-runs its closure in an isolated verification probe and compares the rebuilt
+    /// element tree against the reused subtree (ignoring closure pointer identity). Always a
+    /// no-op in release builds.
+    #[inline(always)]
+    pub fn verify_memos(&mut self, mode: crate::memo::MemoVerifyMode) {
+        self.core_mut().commit.memo.set_verify_mode(mode);
+    }
+
+    /// Debug builds: stale-[`memo`](crate::memo) reuse diagnostics recorded by this runtime while
+    /// memo verification is enabled. Always empty in release builds.
+    #[inline(always)]
+    pub fn stale_memo_reuses(&self) -> &[String] {
+        self.core().commit.memo.stale_reuses()
+    }
+
+    /// Debug builds: clears stale-[`memo`](crate::memo) reuse diagnostics recorded by this
+    /// runtime. No-op in release builds.
+    #[inline(always)]
+    pub fn clear_stale_memo_reuses(&mut self) {
+        self.core_mut().commit.memo.clear_stale_reuses();
+    }
+
+    /// Takes and clears the pending clipboard write requested by a focused field or handler
+    /// (`Tx::copy`), leaving `copy_request` empty.
+    ///
+    /// ```
+    /// use rune::{Env, Runtime, el};
+    ///
+    /// let mut rt = Runtime::new((), |_, _| el(), (40.0, 40.0), Env::default());
+    /// rt.update(|_, tx| tx.copy("hello"));
+    /// assert_eq!(rt.take_copy_request().as_deref(), Some("hello"));
+    /// assert!(rt.take_copy_request().is_none());
+    /// ```
+    #[inline(always)]
+    pub fn take_copy_request(&mut self) -> Option<crate::ClipboardWrite> { self.core_mut().take_copy_request() }
+
+    /// Takes and clears the pending window-close, quit, or relaunch request
+    /// ([`Tx::close_window`], [`Tx::quit`], [`Tx::relaunch`]), leaving `shell_request` empty.
+    ///
+    /// ```
+    /// use rune::{Env, Runtime, Shell, el};
+    ///
+    /// let mut rt = Runtime::new((), |_, _| el(), (40.0, 40.0), Env::default());
+    /// rt.update(|_, tx| tx.close_window());
+    /// assert_eq!(rt.take_shell_request(), Some(Shell::Close));
+    /// assert!(rt.take_shell_request().is_none());
+    /// ```
+    #[inline(always)]
+    pub fn take_shell_request(&mut self) -> Option<Shell> { self.core_mut().take_shell_request() }
 
     /// Takes the links handlers asked to open that this runtime didn't open.
     #[inline(always)]

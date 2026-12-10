@@ -12,9 +12,10 @@ fn input<'a>(content: &'a str, blocks: &'a [Block], style: TextStyle, dir: TextD
         span_boxes: &[],
         inline_boxes: &[],
         line_widgets: &[],
-        no_wrap_ranges: &[], span_styles: &[], element_features: &[],
+        no_wrap_ranges: &[], span_styles: &[], element_features: &[], mono_tab_columns: crate::DEFAULT_MONO_TAB_COLUMNS, line_height_mode: crate::LineHeightMode::Relative,
         text_indent: 0.0,
         hanging_indent: crate::HangingIndent::None,
+        line_layouts: &[],
         style,
         shape_key: None,
         wrap_anywhere: false,
@@ -150,9 +151,10 @@ fn rich_input<'a>(
         span_boxes: &[],
         inline_boxes: &[],
         line_widgets: &[],
-        no_wrap_ranges: &[], span_styles: &[], element_features: &[],
+        no_wrap_ranges: &[], span_styles: &[], element_features: &[], mono_tab_columns: crate::DEFAULT_MONO_TAB_COLUMNS, line_height_mode: crate::LineHeightMode::Relative,
         text_indent: 0.0,
         hanging_indent: crate::HangingIndent::None,
+        line_layouts: &[],
         style,
         shape_key: None,
         wrap_anywhere: false,
@@ -168,7 +170,7 @@ fn rich_input<'a>(
 fn as_paragraphs(tl: &TextLayout) -> &Rc<ParagraphLayout> {
     match tl {
         TextLayout::Paragraphs(p) => p,
-        TextLayout::Single(_) => panic!("expected ParagraphLayout"),
+        TextLayout::Single(_) | TextLayout::Columns(_) | TextLayout::Custom(_) => panic!("expected ParagraphLayout"),
     }
 }
 
@@ -763,12 +765,15 @@ fn fill_paragraphs_preserves_text_indent_and_applies_to_first_paragraph() {
         text_indent: indent_pt,
         text_indent_px: indent_px,
         hanging_indent: crate::HangingIndent::None,
+        line_layouts: Box::default(),
+        scale,
         code_block: crate::CodeBlockLayout::DEFAULT,
         whole: pl0.whole,
         shaped_epoch: pl0.shaped_epoch,
         newline: pl0.newline,
         blank_box: pl0.blank_box,
         disjoint_spans: pl0.disjoint_spans,
+        span_proof: pl0.span_proof,
         keyed: pl0.keyed.clone(),
         lazy: pl0.lazy.clone(),
     };
@@ -820,4 +825,166 @@ fn move_line_and_newline_range_boxes_preserve_dev_invariants() {
     assert_eq!(boxes.len(), 3);
     assert!(boxes.iter().all(|(bb, _)| bb.x1 > bb.x0 && bb.y1 > bb.y0));
     assert!(boxes[0].0.y0 < boxes[1].0.y0 && boxes[1].0.y0 < boxes[2].0.y0);
+}
+
+#[test]
+fn text_flow_visual_line_and_edge_respect_affinity_and_lazy_runs() {
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+
+    // Empty single layout reports (0, 1) and both edges true.
+    let empty = ts.layout_text(&input("", &[], style, TextDir::Fixed(Flow::Ltr)), false, 1.0, Some(120.0), Alignment::Start, None);
+    assert_eq!(empty.view().visual_line(0, Affinity::Downstream), (0, 1));
+    assert!(empty.view().at_visual_edge(0, Affinity::Downstream, true));
+    assert!(empty.view().at_visual_edge(0, Affinity::Downstream, false));
+
+    // Soft-wrapped single layout distinguishes Upstream vs Downstream at wrap boundary.
+    let wrapped = "alpha beta gamma delta epsilon";
+    let tl = ts.layout_text(&input(wrapped, &[], style, TextDir::Fixed(Flow::Ltr)), false, 1.0, Some(90.0), Alignment::Start, None);
+    let TextLayout::Single(ref single) = tl else { panic!("expected single layout") };
+    assert!(single.len() >= 2);
+    let boundary = single.get(0).unwrap().text_range().end;
+    let total = single.len();
+    assert_eq!(tl.view().visual_line(boundary, Affinity::Upstream), (0, total));
+    assert!(tl.view().at_visual_edge(boundary, Affinity::Upstream, true));
+    assert_eq!(tl.view().visual_line(boundary, Affinity::Downstream), (1, total));
+    assert!(!tl.view().at_visual_edge(boundary, Affinity::Downstream, true));
+
+    // Long ASCII paste with unshaped waiting runs counts lines accurately.
+    let lines: Vec<String> = (0..220).map(|i| format!("line {i:03} plain ascii")).collect();
+    let doc = lines.join("\n");
+    let big = ts.layout_text(&input(&doc, &[], style, TextDir::Fixed(Flow::Ltr)), true, 1.0, Some(400.0), Alignment::Start, None);
+    assert_eq!(big.view().visual_line(0, Affinity::Downstream), (0, 220));
+    assert!(big.view().at_visual_edge(0, Affinity::Downstream, true));
+    assert!(!big.view().at_visual_edge(0, Affinity::Downstream, false));
+    let mid_line = 110;
+    let mid_byte = doc.find(&format!("line {mid_line:03}")).unwrap();
+    assert_eq!(big.view().visual_line(mid_byte, Affinity::Downstream), (mid_line, 220));
+    assert!(!big.view().at_visual_edge(mid_byte, Affinity::Downstream, true));
+    assert!(!big.view().at_visual_edge(mid_byte, Affinity::Downstream, false));
+    assert_eq!(big.view().visual_line(doc.len(), Affinity::Downstream), (219, 220));
+    assert!(!big.view().at_visual_edge(doc.len(), Affinity::Downstream, true));
+    assert!(big.view().at_visual_edge(doc.len(), Affinity::Downstream, false));
+}
+
+#[test]
+fn is_shaped_identity_paragraph_accepts_only_nonempty_shaped_plain_paragraphs() {
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+
+    // 1. Single layout (`whole = true`, `shared = None`) is rejected.
+    let single_in = TextInput {
+        by_paragraph: false,
+        ..input("single layout text", &[], style, TextDir::Fixed(Flow::Ltr))
+    };
+    let single = ts.layout_text(&single_in, false, 1.0, Some(200.0), Alignment::Start, None);
+    let single_pieces: Vec<_> = single.view().pieces().collect();
+    assert_eq!(single_pieces.len(), 1);
+    assert!(!single_pieces[0].is_shaped_identity_paragraph());
+
+    // 2. Column slices (`whole = true` over a shared `Layout`) are rejected even with finite byte ranges.
+    let col_text = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu";
+    let col_in = TextInput {
+        by_paragraph: false,
+        ..input(col_text, &[], style, TextDir::Fixed(Flow::Ltr))
+    };
+    let cols = TextLayout::Columns(ts.layout_text_columns(
+        &col_in,
+        crate::TextColumns::new(2, 12.0),
+        1.0,
+        Some(180.0),
+        Some(180.0),
+        None,
+        0,
+        Alignment::Start,
+    ));
+    let col_pieces: Vec<_> = cols.view().pieces().collect();
+    assert!(!col_pieces.is_empty());
+    assert!(col_pieces.iter().all(|p| !p.is_shaped_identity_paragraph()));
+
+    // 3. Blank paragraphs (`start == end`) and pill-isolated paragraphs (`!isolates.is_empty()`)
+    // are rejected, while plain non-empty LTR, ligature, and RTL sibling paragraphs are accepted
+    // and bound every emitted glyph cluster start strictly inside `start..end`.
+    let mixed = "@app mention\n\nfirst workflow flag\nلا مرحبا rust_42 بالعالم";
+    let pills = [PillChip {
+        start: 0,
+        end: 4,
+        icon: None,
+        icon_anim_rate: None,
+        icon_playback: None,
+        image: None,
+        bg: None,
+        fg: None,
+        ring: None,
+        radius: None,
+        pad_x: None,
+        margin_x: None,
+        bare: None,
+    }];
+    let para_in = TextInput {
+        pills: &pills,
+        by_line: true,
+        ..input(mixed, &[], style, TextDir::Plaintext(None))
+    };
+    let laid = ts.layout_text(&para_in, false, 1.0, Some(260.0), Alignment::Start, None);
+    let pieces: Vec<_> = laid.view().pieces().collect();
+    assert_eq!(pieces.len(), 4);
+    assert!(!pieces[0].is_shaped_identity_paragraph(), "pill isolate piece must be rejected");
+    assert!(!pieces[1].is_shaped_identity_paragraph(), "blank paragraph must be rejected");
+    assert!(pieces[2].is_shaped_identity_paragraph(), "plain Latin/ligature paragraph accepted");
+    assert!(pieces[3].is_shaped_identity_paragraph(), "plain RTL/bidi paragraph accepted");
+
+    let mut quads = Vec::new();
+    ts.set_glyph_inks(Color::WHITE, &[]);
+    for p in [&pieces[2], &pieces[3]] {
+        quads.clear();
+        ts.glyphs_for_layout(p.layout, 1.0, [0.0, 0.0], true, &mut quads);
+        assert!(!quads.is_empty());
+        for q in &quads {
+            let cbyte = p.content(q.byte as usize);
+            assert!(
+                (p.start..p.end).contains(&cbyte),
+                "cluster byte {cbyte} must lie strictly inside {}..{}",
+                p.start,
+                p.end
+            );
+        }
+    }
+
+    // 4. Unshaped lazy waiting runs (`!shaped`) are rejected until `fill_paragraphs` shapes them.
+    let long_doc: String = (0..180)
+        .map(|i| format!("line {i:03} plain ascii"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let lazy_tl = ts.layout_text(
+        &input(&long_doc, &[], style, TextDir::Fixed(Flow::Ltr)),
+        true,
+        1.0,
+        Some(400.0),
+        Alignment::Start,
+        None,
+    );
+    let TextLayout::Paragraphs(mut pl) = lazy_tl else {
+        panic!("expected ParagraphLayout");
+    };
+    assert!(pl.waiting());
+    assert!(
+        TextFlow::Paragraphs(&pl)
+            .pieces()
+            .filter(|p| !p.shaped)
+            .all(|p| !p.is_shaped_identity_paragraph()),
+        "waiting lazy pieces must never pass is_shaped_identity_paragraph"
+    );
+    if let Some((filled, _)) =
+        ts.fill_paragraphs(&pl, std::time::Duration::MAX, (0.0, 1e6), f32::INFINITY)
+    {
+        pl = filled;
+    }
+    assert!(!pl.waiting());
+    assert!(
+        TextFlow::Paragraphs(&pl)
+            .pieces()
+            .all(|p| p.is_shaped_identity_paragraph()),
+        "filled plain paragraphs become shaped identity paragraphs"
+    );
 }

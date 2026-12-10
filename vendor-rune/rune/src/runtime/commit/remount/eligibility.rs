@@ -28,6 +28,8 @@ pub(in crate::runtime) enum RemountBlocker {
     VirtualItemsScrollX,
     /// `virtual_items` container contains a nested virtual list or `virtual_items` container.
     NestedVirtual,
+    /// Virtual list or `virtual_items` container holds a mounted `RetainedRegion`.
+    ContainsRetained,
 }
 
 impl RemountBlocker {
@@ -44,6 +46,7 @@ impl RemountBlocker {
             Self::NestedVirtualItems => Some("it contains a nested `.virtual_items(..)` container"),
             Self::VirtualItemsScrollX => Some("the `.virtual_items(..)` container itself scrolls horizontally; put `.virtual_items(..)` on a child inside the scroll viewport so entering items can remount without rebuilding the view"),
             Self::NestedVirtual => Some("the `.virtual_items(..)` container holds a nested virtual list"),
+            Self::ContainsRetained => Some("it contains a mounted `RetainedRegion`; falling back to full rebuild so entering and leaving rows mount and unmount cleanly"),
         }
     }
 }
@@ -85,14 +88,19 @@ fn has_nested_any(
 /// `remount_virtuals` clones `taffy.style(list_taffy)` (preserving that style) and updates only
 /// vertical padding, `list.scroll.is_none()` ensures rows never receive `ScrollXChild`, and
 /// `mark_dirty_and_ancestors` + `solve` recomputes `max_content` width and horizontal scroll range.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn virtual_list_blocker(
     nodes: &[Node],
-    path_ids: &HashMap<String, NodeId>,
+    path_ids: &HashMap<types::NodePath, NodeId>,
     node_index: &NodeIndex,
     virtual_items: &virtual_items::VirtualItemsState,
+    retained: &crate::memo::retained::RetainedRegistry,
     path: &str,
     v: &crate::el::virtual_list::VirtualList,
 ) -> Option<RemountBlocker> {
+    if retained.has_under(path) {
+        return Some(RemountBlocker::ContainsRetained);
+    }
     if !v.indexed || !v.selection.pins.source().and_then(|s| s.rebuild()).is_some_and(|s| s.count == v.keys.len()) {
         return Some(RemountBlocker::EagerVirtualize);
     }
@@ -101,7 +109,8 @@ pub(super) fn virtual_list_blocker(
     let Some(list_node) = nodes.get(list_idx) else { return Some(RemountBlocker::ListNode) };
     if !(list_node.id == list_id
         && list_node.path == path
-        && list_node.virtual_list
+        && !list_node.hidden
+        && list_node.virtual_list()
         && (list_node.growth.is_some() || !v.uses_growth_rows())
         && list_node.scroll.is_none())
     {
@@ -109,14 +118,15 @@ pub(super) fn virtual_list_blocker(
     }
     // A list that is itself a direct child of a growth stack computes `child_in_row` from its own
     // `animate_layout` flag in `flatten`, which `Node` does not retain.
-    if list_node.in_row == RowLayout::Free && list_node.parent.is_some_and(|p| nodes[p].growth.is_some()) {
+    if list_node.in_row() == RowLayout::Free && list_node.parent().is_some_and(|p| nodes[p].growth.is_some()) {
         return Some(RemountBlocker::DirectInGrowth);
     }
-    let Some(&scroll_id) = path_ids.get(&v.scroll_path) else { return Some(RemountBlocker::ScrollViewport) };
+    let Some(&scroll_id) = path_ids.get(v.scroll_path.as_str()) else { return Some(RemountBlocker::ScrollViewport) };
     let Some(&scroll_idx) = node_index.get(&scroll_id) else { return Some(RemountBlocker::ScrollViewport) };
     if !nodes.get(scroll_idx).is_some_and(|n| {
         n.id == scroll_id
             && n.path == v.scroll_path
+            && !n.hidden
             && n.scroll.is_some()
             && if v.horizontal { n.scroll_axes.x() } else { n.scroll_axes.y() }
             && n.growth.is_none()
@@ -132,24 +142,29 @@ pub(super) fn virtual_list_blocker(
 }
 
 /// Whether `virtual_items` container at `path` can remount in place, or the reason it cannot.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn virtual_items_blocker(
     nodes: &[Node],
-    path_ids: &HashMap<String, NodeId>,
+    path_ids: &HashMap<types::NodePath, NodeId>,
     node_index: &NodeIndex,
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
     virtual_items: &virtual_items::VirtualItemsState,
+    retained: &crate::memo::retained::RetainedRegistry,
     path: &str,
 ) -> Option<RemountBlocker> {
+    if retained.has_under(path) {
+        return Some(RemountBlocker::ContainsRetained);
+    }
     let Some(&container_id) = path_ids.get(path) else { return Some(RemountBlocker::ListNode) };
     let Some(&container_idx) = node_index.get(&container_id) else { return Some(RemountBlocker::ListNode) };
     let Some(n) = nodes.get(container_idx) else { return Some(RemountBlocker::ListNode) };
-    if !(n.id == container_id && n.path == path && n.virtual_items && !n.virtual_list && n.growth.is_none()) {
+    if !(n.id == container_id && n.path == path && !n.hidden && n.virtual_items() && !n.virtual_list() && n.growth.is_none()) {
         return Some(RemountBlocker::ListNode);
     }
     if n.scroll.is_some() && n.scroll_axes.x() {
         return Some(RemountBlocker::VirtualItemsScrollX);
     }
-    if n.in_row == RowLayout::Free && n.parent.is_some_and(|p| nodes[p].growth.is_some()) {
+    if n.in_row() == RowLayout::Free && n.parent().is_some_and(|p| nodes[p].growth.is_some()) {
         return Some(RemountBlocker::DirectInGrowth);
     }
     if has_nested_any(virtuals, virtual_items, path) {
@@ -175,7 +190,7 @@ impl CommitState {
         let check_aspect = tree.has_pixel_aspect;
         tree.nodes.iter().all(|n| {
             relayout::reusable(n)
-                && n.text.as_ref().is_none_or(|t| !t.redacted)
+                && n.text().is_none_or(|t| !t.redacted)
                 && (!check_aspect
                     || n.cold.get().and_then(|c| c.pixel_aspect).is_none_or(|r| {
                         n.vis.pixels.as_ref().is_some_and(|p| flatten::pixel_ratio(p) == r)
@@ -190,12 +205,12 @@ impl CommitState {
             return false;
         }
         for (path, v) in &self.virtuals {
-            if virtual_list_blocker(&tree.nodes, &tree.path_ids, &tree.node_index, &self.virtual_items, path, v).is_some() {
+            if virtual_list_blocker(&tree.nodes, &tree.path_ids, &tree.node_index, &self.virtual_items, &self.retained, path, v).is_some() {
                 return false;
             }
         }
         for path in self.virtual_items.keys() {
-            if virtual_items_blocker(&tree.nodes, &tree.path_ids, &tree.node_index, &self.virtuals, &self.virtual_items, path).is_some() {
+            if virtual_items_blocker(&tree.nodes, &tree.path_ids, &tree.node_index, &self.virtuals, &self.virtual_items, &self.retained, path).is_some() {
                 return false;
             }
         }
@@ -227,6 +242,7 @@ impl RuntimeCore {
                 &self.tree.path_ids,
                 &self.tree.node_index,
                 &self.commit.virtual_items,
+                &self.commit.retained,
                 path,
                 v,
             ) {
@@ -251,6 +267,7 @@ impl RuntimeCore {
                 &self.tree.node_index,
                 &self.commit.virtuals,
                 &self.commit.virtual_items,
+                &self.commit.retained,
                 path,
             ) {
                 if wants && wanted_blocker.is_none() {

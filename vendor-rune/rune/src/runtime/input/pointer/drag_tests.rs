@@ -322,3 +322,459 @@ fn escape_ending_selection_drag_does_not_taint_earlier_cancelled_drag_in_same_fr
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state, [(true, false)]);
 }
+
+#[test]
+fn drag_data_xy_carries_across_phases_and_resets_on_new_drag() {
+    #[derive(Default)]
+    struct S {
+        start: [f32; 2],
+        seen: Vec<(Phase, [f32; 2], bool)>,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let start = s.start;
+        el().key("box").size(200.0, 200.0).on_drag(move |s: &mut S, d: &mut Drag, _| {
+            if d.phase == Phase::Down {
+                s.seen.push((d.phase, d.data_xy(), d.cancelled()));
+                d.set_data_xy(start);
+            } else {
+                s.seen.push((d.phase, d.data_xy(), d.cancelled()));
+                if d.phase == Phase::Move {
+                    s.start = [999.0, 999.0];
+                }
+            }
+        })
+    }
+
+    let mut rt = Runtime::new(S { start: [12.0, -7.0], seen: Vec::new() }, view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.pointer_down(40.0, 40.0);
+    rt.frame(0.016);
+    rt.pointer_move(70.0, 55.0);
+    rt.frame(0.032);
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.frame(0.048);
+    assert_eq!(
+        rt.state.seen,
+        [
+            (Phase::Down, [0.0, 0.0], false),
+            (Phase::Move, [12.0, -7.0], false),
+            (Phase::Up, [12.0, -7.0], true),
+        ]
+    );
+
+    // Next drag starts fresh at [0.0, 0.0] on Down and carries the new value.
+    rt.update(|s, _| {
+        s.seen.clear();
+        s.start = [-3.0, 25.0];
+    });
+    rt.frame(0.064);
+    rt.pointer_down(40.0, 40.0);
+    rt.pointer_move(50.0, 60.0);
+    rt.pointer_up(50.0, 60.0);
+    rt.frame(0.080);
+    assert_eq!(
+        rt.state.seen,
+        [
+            (Phase::Down, [0.0, 0.0], false),
+            (Phase::Move, [-3.0, 25.0], false),
+            (Phase::Up, [-3.0, 25.0], false),
+        ]
+    );
+}
+
+#[test]
+fn drag_press_mods_survives_same_batch_modifier_release_and_mid_drag_changes() {
+    #[derive(Default)]
+    struct S {
+        seen: Vec<(Phase, Mods, Mods)>,
+    }
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        el().key("track").size(200.0, 200.0).on_drag(|s: &mut S, d: &mut Drag, tx| {
+            s.seen.push((d.phase, d.press_mods(), tx.mods()));
+        })
+    }
+
+    let shift = Mods { shift: true, ..Mods::default() };
+    let ctrl_alt = Mods { ctrl: true, alt: true, ..Mods::default() };
+    let all = Mods { shift: true, cmd: true, alt: true, ctrl: true, logo: true };
+
+    let mut rt = Runtime::new(S::default(), view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // Same frame batch: Shift pressed, pointer_down, Shift released before frame().
+    rt.physical_input(PhysicalInput::Modifiers(shift));
+    rt.pointer_down(40.0, 40.0);
+    rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
+    rt.frame(0.0);
+
+    // Mid-drag modifier changes update live tx.mods() without altering press_mods().
+    rt.physical_input(PhysicalInput::Modifiers(ctrl_alt));
+    rt.pointer_move(80.0, 40.0);
+    rt.frame(0.016);
+
+    rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
+    rt.pointer_up(80.0, 40.0);
+    rt.frame(0.032);
+
+    assert_eq!(
+        rt.state.seen,
+        [
+            (Phase::Down, shift, Mods::default()),
+            (Phase::Move, shift, ctrl_alt),
+            (Phase::Up, shift, Mods::default()),
+        ]
+    );
+
+    // All five modifier flags round-trip across a fresh press with a same-batch clear.
+    rt.state.seen.clear();
+    rt.physical_input(PhysicalInput::Modifiers(all));
+    rt.pointer_down(40.0, 40.0);
+    rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
+    rt.pointer_up(40.0, 40.0);
+    rt.frame(0.048);
+    assert_eq!(
+        rt.state.seen,
+        [
+            (Phase::Down, all, Mods::default()),
+            (Phase::Up, all, Mods::default()),
+        ]
+    );
+
+    // Next unmodified press resets press_mods() to default.
+    rt.state.seen.clear();
+    rt.pointer_down(40.0, 40.0);
+    rt.pointer_up(40.0, 40.0);
+    rt.frame(0.064);
+    assert_eq!(
+        rt.state.seen,
+        [
+            (Phase::Down, Mods::default(), Mods::default()),
+            (Phase::Up, Mods::default(), Mods::default()),
+        ]
+    );
+}
+
+#[test]
+fn drag_press_mods_survives_same_batch_physical_observation() {
+    #[derive(Default)]
+    struct S {
+        seen: Vec<(Phase, Mods, Mods)>,
+    }
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        el().key("box").size(200.0, 200.0).on_drag(|s: &mut S, d: &mut Drag, tx| {
+            s.seen.push((d.phase, d.press_mods(), tx.mods()));
+        })
+    }
+
+    let shift = Mods { shift: true, ..Mods::default() };
+    let mut rt = Runtime::new(S::default(), view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // Native/web host path: Modifiers arrive through physical_observation.
+    let _ = rt.physical_observation(PhysicalInput::Modifiers(shift));
+    rt.pointer_down(50.0, 50.0);
+    rt.pointer_move(70.0, 50.0);
+    rt.pointer_up(70.0, 50.0);
+    let _ = rt.physical_observation(PhysicalInput::Modifiers(Mods::default()));
+    rt.frame(0.0);
+
+    assert_eq!(
+        rt.state.seen,
+        [
+            (Phase::Down, shift, Mods::default()),
+            (Phase::Move, shift, Mods::default()),
+            (Phase::Up, shift, Mods::default()),
+        ]
+    );
+}
+
+#[test]
+fn drag_press_mods_preserved_on_repeat_escape_and_focus_loss() {
+    #[derive(Default)]
+    struct S {
+        seen: Vec<(Phase, bool, bool, bool, Mods)>,
+    }
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        el().key("box").size(200.0, 200.0).on_drag(|s: &mut S, d: &mut Drag, tx| {
+            s.seen.push((d.phase, tx.drag_repeat(), d.cancelled(), d.escaped(), d.press_mods()));
+            if d.phase == Phase::Down {
+                tx.drag_repeat_after(std::time::Duration::from_millis(100));
+            }
+        })
+    }
+
+    let shift = Mods { shift: true, ..Mods::default() };
+    let mut rt = Runtime::new(S::default(), view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    rt.physical_input(PhysicalInput::Modifiers(shift));
+    rt.pointer_down(50.0, 50.0);
+    rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
+    rt.frame(0.0);
+    // Advance past the 100 ms drag repeat delay with modifiers cleared.
+    rt.frame(0.15);
+    // Cancel via Escape.
+    rt.physical_input(PhysicalInput::Key {
+        key: PhysicalKeyCode::Escape,
+        mods: Mods::default(),
+        pressed: true,
+        repeat: false,
+        text: None,
+        consumed_mods: Mods::default(),
+    });
+    rt.frame(0.016);
+
+    assert_eq!(
+        rt.state.seen,
+        [
+            (Phase::Down, false, false, false, shift),
+            (Phase::Move, true, false, false, shift),
+            (Phase::Up, false, true, true, shift),
+        ]
+    );
+
+    // FocusLost + cancel_pointer in the same batch still delivers press_mods().
+    rt.state.seen.clear();
+    let alt = Mods { alt: true, ..Mods::default() };
+    rt.physical_input(PhysicalInput::Modifiers(alt));
+    rt.pointer_down(50.0, 50.0);
+    rt.physical_input(PhysicalInput::FocusLost);
+    rt.cancel_pointer();
+    rt.frame(0.016);
+    assert_eq!(
+        rt.state.seen,
+        [
+            (Phase::Down, false, false, false, alt),
+            (Phase::Up, false, true, false, alt),
+        ]
+    );
+}
+
+#[test]
+fn drag_press_mods_for_secondary_and_middle_buttons() {
+    #[derive(Default)]
+    struct S {
+        seen: Vec<(PointerButton, Phase, Mods)>,
+    }
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        el().key("pad")
+            .size(200.0, 200.0)
+            .pointer_buttons([PointerButton::Secondary, PointerButton::Middle])
+            .on_drag(|s: &mut S, d: &mut Drag, tx| {
+                s.seen.push((tx.button(), d.phase, d.press_mods()));
+            })
+    }
+
+    let shift = Mods { shift: true, ..Mods::default() };
+    let alt = Mods { alt: true, ..Mods::default() };
+    let mut rt = Runtime::new(S::default(), view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    rt.physical_input(PhysicalInput::Modifiers(shift));
+    rt.secondary_down(50.0, 50.0);
+    rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
+    rt.secondary_up(60.0, 50.0);
+    rt.frame(0.0);
+
+    rt.physical_input(PhysicalInput::Modifiers(alt));
+    rt.button_down(50.0, 50.0, PointerButton::Middle);
+    rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
+    rt.button_up(60.0, 50.0, PointerButton::Middle);
+    rt.frame(0.0);
+
+    assert_eq!(
+        rt.state.seen,
+        [
+            (PointerButton::Secondary, Phase::Down, shift),
+            (PointerButton::Secondary, Phase::Move, shift),
+            (PointerButton::Secondary, Phase::Up, shift),
+            (PointerButton::Middle, Phase::Down, alt),
+            (PointerButton::Middle, Phase::Move, alt),
+            (PointerButton::Middle, Phase::Up, alt),
+        ]
+    );
+}
+
+#[test]
+fn drag_press_mods_preserved_on_claims_drag_axis_handoff() {
+    #[derive(Default)]
+    struct S {
+        seen: Vec<(Phase, Mods)>,
+    }
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        col().key("pager")
+            .size(200.0, 120.0)
+            .claims_drag_axis(true)
+            .drag_threshold(4.0)
+            .on_drag(|s: &mut S, d: &mut Drag, _| {
+                s.seen.push((d.phase, d.press_mods()));
+            })
+            .child(el().key("card").size(100.0, 120.0).on_press(|_: &mut S| {}))
+    }
+
+    let shift = Mods { shift: true, ..Mods::default() };
+    let mut rt = Runtime::new(S::default(), view, (200.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    rt.physical_input(PhysicalInput::Modifiers(shift));
+    rt.pointer_move(20.0, 60.0);
+    rt.pointer_down(20.0, 60.0);
+    // Release Shift before the horizontal move crosses the claim threshold.
+    rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
+    rt.pointer_move(40.0, 60.0);
+    rt.pointer_up(40.0, 60.0);
+    rt.frame(0.0);
+
+    assert_eq!(
+        rt.state.seen,
+        [
+            (Phase::Down, shift),
+            (Phase::Move, shift),
+            (Phase::Up, shift),
+        ]
+    );
+}
+
+#[test]
+fn edge_drag_press_mods_captured_at_touch_start() {
+    #[derive(Default)]
+    struct S {
+        seen: Vec<(Phase, bool, Mods)>,
+    }
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        col().size(200.0, 200.0).on_edge_drag(SwipeEdge::Left, 20.0, |s: &mut S, d: &mut Drag, _| {
+            s.seen.push((d.phase, d.cancelled(), d.press_mods()));
+        })
+    }
+
+    let shift = Mods { shift: true, ..Mods::default() };
+    let alt = Mods { alt: true, ..Mods::default() };
+    let mut rt = Runtime::new(S::default(), view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // Start touch while Shift is held, release Shift before crossing TOUCH_SLOP.
+    rt.physical_input(PhysicalInput::Modifiers(shift));
+    rt.touch(1, TouchPhase::Started, 5.0, 100.0, 0.0);
+    rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
+    rt.touch(1, TouchPhase::Moved, 40.0, 100.0, 0.02);
+    rt.physical_input(PhysicalInput::Modifiers(alt));
+    rt.touch(1, TouchPhase::Moved, 60.0, 100.0, 0.04);
+    rt.touch(1, TouchPhase::Ended, 60.0, 100.0, 0.06);
+    rt.frame(1.0 / 60.0);
+
+    assert!(!rt.state.seen.is_empty());
+    assert!(rt.state.seen.iter().all(|&(_, cancelled, mods)| !cancelled && mods == shift), "{:?}", rt.state.seen);
+    assert_eq!(rt.state.seen.first().map(|e| e.0), Some(Phase::Down));
+    assert_eq!(rt.state.seen.last().map(|e| e.0), Some(Phase::Up));
+
+    // Cancelled edge drag also preserves press_mods() captured at touch start.
+    rt.state.seen.clear();
+    rt.physical_input(PhysicalInput::Modifiers(alt));
+    rt.touch(2, TouchPhase::Started, 5.0, 100.0, 0.10);
+    rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
+    rt.touch(2, TouchPhase::Moved, 40.0, 100.0, 0.12);
+    rt.cancel_pointer();
+    rt.frame(1.0 / 60.0);
+
+    assert_eq!(rt.state.seen.last(), Some(&(Phase::Up, true, alt)));
+}
+
+#[test]
+fn drag_data_rect_carries_across_phases_and_resets_on_new_drag() {
+    #[derive(Default)]
+    struct S {
+        start: [f32; 4],
+        seen: Vec<(Phase, [f32; 4], bool)>,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let start = s.start;
+        el().key("box").size(200.0, 200.0).on_drag(move |s: &mut S, d: &mut Drag, _| {
+            if d.phase == Phase::Down {
+                s.seen.push((d.phase, d.data_rect(), d.cancelled()));
+                d.set_data_rect(start);
+            } else {
+                s.seen.push((d.phase, d.data_rect(), d.cancelled()));
+                if d.phase == Phase::Move {
+                    s.start = [999.0; 4];
+                }
+            }
+        })
+    }
+
+    let mut rt = Runtime::new(
+        S { start: [400.0, 300.0, 12.0, -7.0], seen: Vec::new() },
+        view,
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.pointer_down(40.0, 40.0);
+    rt.frame(0.016);
+    rt.pointer_move(70.0, 55.0);
+    rt.frame(0.032);
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.frame(0.048);
+    assert_eq!(
+        rt.state.seen,
+        [
+            (Phase::Down, [0.0; 4], false),
+            (Phase::Move, [400.0, 300.0, 12.0, -7.0], false),
+            (Phase::Up, [400.0, 300.0, 12.0, -7.0], true),
+        ]
+    );
+
+    rt.update(|s, _| {
+        s.seen.clear();
+        s.start = [280.0, 220.0, -3.0, 25.0];
+    });
+    rt.frame(0.064);
+    rt.pointer_down(40.0, 40.0);
+    rt.pointer_move(50.0, 60.0);
+    rt.pointer_up(50.0, 60.0);
+    rt.frame(0.080);
+    assert_eq!(
+        rt.state.seen,
+        [
+            (Phase::Down, [0.0; 4], false),
+            (Phase::Move, [280.0, 220.0, -3.0, 25.0], false),
+            (Phase::Up, [280.0, 220.0, -3.0, 25.0], false),
+        ]
+    );
+}
+
+#[test]
+fn mirror_in_rtl_swaps_diagonal_resize_cursors_only_in_rtl() {
+    use crate::{Cursor, Direction};
+
+    fn view(rtl: &bool, _: &mut Cx<bool>) -> El {
+        let root = col()
+            .size(200.0, 120.0)
+            .child(el().size(200.0, 30.0).hit().cursor(Cursor::ResizeNwse).mirror_in_rtl())
+            .child(el().size(200.0, 30.0).hit().cursor(Cursor::ResizeNesw).mirror_in_rtl())
+            .child(el().size(200.0, 30.0).hit().cursor(Cursor::ResizeNwse))
+            .child(el().size(200.0, 30.0).hit().cursor(Cursor::Grab).mirror_in_rtl());
+        if *rtl { root.dir(Direction::Rtl) } else { root }
+    }
+
+    let mut rt = Runtime::new(false, view, (200.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.pointer_move(50.0, 15.0);
+    assert_eq!(rt.cursor(), Cursor::ResizeNwse);
+    rt.pointer_move(50.0, 45.0);
+    assert_eq!(rt.cursor(), Cursor::ResizeNesw);
+    rt.pointer_move(50.0, 75.0);
+    assert_eq!(rt.cursor(), Cursor::ResizeNwse);
+    rt.pointer_move(50.0, 105.0);
+    assert_eq!(rt.cursor(), Cursor::Grab);
+
+    rt.update(|rtl, _| *rtl = true);
+    rt.frame(0.016);
+    rt.pointer_move(50.0, 15.0);
+    assert_eq!(rt.cursor(), Cursor::ResizeNesw);
+    rt.pointer_move(50.0, 45.0);
+    assert_eq!(rt.cursor(), Cursor::ResizeNwse);
+    rt.pointer_move(50.0, 75.0);
+    assert_eq!(rt.cursor(), Cursor::ResizeNwse, "unmirrored cursor stays physical");
+    rt.pointer_move(50.0, 105.0);
+    assert_eq!(rt.cursor(), Cursor::Grab, "non-diagonal cursor stays unchanged");
+}

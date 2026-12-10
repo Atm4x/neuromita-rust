@@ -378,7 +378,7 @@ pub(super) fn view(s: &State) -> El {
                     false,
                     browse,
                 )
-                .on_press_tx(|s: &mut State, tx| s.history_export(tx)),
+                .on_press(|s: &mut State, tx: &mut rune::Tx| s.history_export(tx)),
             )
             .child(
                 sk::button_enabled(

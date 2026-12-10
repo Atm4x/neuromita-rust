@@ -18,6 +18,7 @@
 
 #[cfg(test)]
 use std::cell::Cell;
+use std::cell::RefCell;
 use std::panic::Location;
 use std::rc::Rc;
 
@@ -28,6 +29,7 @@ use rune::{Color, ScrollPos};
 use crate::Kit;
 
 mod bar;
+mod pose_chrome;
 mod press;
 mod reach;
 mod style;
@@ -158,13 +160,13 @@ impl ScrollBar for El {
     fn scroll_bar_hover(self, viewport_key: &str) -> El {
         let area_seg = rune::path_segment(&format!("{viewport_key}-scroll-area"));
         self.bind_path(move |scope, patch| {
-            let runtime_id = rune::current_runtime_id();
+            let bars = bar_map();
             let scope = scope.to_owned();
             let area_seg = area_seg.clone();
             patch.on_hover_change_any(move |inside, tx| {
                 tx.live_only();
                 let now = tx.clock();
-                for bar in bars_for_hover(runtime_id, &scope, &area_seg).into_iter().flatten() {
+                for bar in bars_for_hover(&bars, &scope, &area_seg).into_iter().flatten() {
                     bar.note_now(now);
                     bar.hover_target(inside);
                 }
@@ -177,37 +179,36 @@ impl ScrollBar for El {
 /// whose wrapper ends with `area_seg` nearest `scope` in the tree: inside `scope` first, then
 /// walking up ancestors innermost-first (matching `El::wheel_scrolls`), preferring mounted bars
 /// (`Rc::strong_count > 1`) when more than one path is cached.
-fn bars_for_hover(runtime_id: u64, scope: &str, area_seg: &str) -> [Option<Rc<Bar>>; 2] {
-    BARS.with(|bars| {
-        let bars = bars.borrow();
-        let mut cur = Some(scope);
-        while let Some(prefix) = cur {
-            let mut mounted: Option<(&str, &Rc<Bar>)> = None;
-            let mut any: Option<(&str, &Rc<Bar>)> = None;
-            for ((rid, path), bar) in bars.iter() {
-                if *rid != runtime_id || path.rsplit('/').next() != Some(area_seg) {
-                    continue;
-                }
-                let in_scope = path == prefix || path.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/'));
-                if !in_scope {
-                    continue;
-                }
-                let better = |best: Option<(&str, &Rc<Bar>)>| best.is_none_or(|(bp, _)| (path.len(), path.as_str()) < (bp.len(), bp));
-                if Rc::strong_count(bar) > 1 && better(mounted) {
-                    mounted = Some((path.as_str(), bar));
-                }
-                if better(any) {
-                    any = Some((path.as_str(), bar));
-                }
+fn bars_for_hover(slot: &RefCell<BarMap>, scope: &str, area_seg: &str) -> [Option<Rc<Bar>>; 2] {
+    let guard = slot.borrow();
+    let bars = &guard.0;
+    let mut cur = Some(scope);
+    while let Some(prefix) = cur {
+        let mut mounted: Option<(&str, &Rc<Bar>)> = None;
+        let mut any: Option<(&str, &Rc<Bar>)> = None;
+        for (path, bar) in bars.iter() {
+            if path.rsplit('/').next() != Some(area_seg) {
+                continue;
             }
-            if let Some((path, bar)) = mounted.or(any) {
-                let horiz = bars.get(&(runtime_id, format!("{path}#x"))).cloned();
-                return [Some(bar.clone()), horiz];
+            let in_scope = path == prefix || path.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/'));
+            if !in_scope {
+                continue;
             }
-            cur = prefix.rsplit_once('/').map(|(parent, _)| parent);
+            let better = |best: Option<(&str, &Rc<Bar>)>| best.is_none_or(|(bp, _)| (path.len(), path.as_str()) < (bp.len(), bp));
+            if Rc::strong_count(bar) > 1 && better(mounted) {
+                mounted = Some((path.as_str(), bar));
+            }
+            if better(any) {
+                any = Some((path.as_str(), bar));
+            }
         }
-        [None, None]
-    })
+        if let Some((path, bar)) = mounted.or(any) {
+            let horiz = bars.get(&format!("{path}#x")).cloned();
+            return [Some(bar.clone()), horiz];
+        }
+        cur = prefix.rsplit_once('/').map(|(parent, _)| parent);
+    }
+    [None, None]
 }
 
 pub(crate) fn wrap(style: ScrollBarStyle, viewport: El, site: &'static Location<'static>) -> El {
@@ -237,12 +238,38 @@ fn show_overlay(mode: ShowMode) -> bool {
     }
 }
 
-fn build_track(bar: &Rc<Bar>, style: ScrollBarStyle, track_key: &'static str, target: String, jumps: bool) -> El {
+fn attach_overlay_hit(
+    host: El,
+    bar: &Rc<Bar>,
+    place: impl Fn(El) -> El,
+    delay: f32,
+    on_drag: Rc<dyn Fn(&mut rune::Drag, &mut rune::Tx)>,
+) -> El {
+    let d_main = on_drag.clone();
+    let main = place(el().key("press-strip").absolute(0.0, 0.0))
+        .live_opacity(bar.hit.smooth_with(rune::Anim::INSTANT).rest_with(rune::Anim::INSTANT))
+        .on_drag_any(move |d, tx| d_main(d, tx));
+    let host = host.child(main);
+    if delay > 0.0 {
+        let hover = place(el().key("press-hover").absolute(0.0, 0.0))
+            .live_opacity(
+                bar.hover_hit
+                    .smooth_with(rune::Anim { delay, ..rune::Anim::INSTANT })
+                    .rest_with(rune::Anim::INSTANT),
+            )
+            .on_drag_any(move |d, tx| on_drag(d, tx));
+        host.child(hover)
+    } else {
+        host
+    }
+}
+
+fn build_track(bar: &Rc<Bar>, style: ScrollBarStyle, overlay: bool, track_key: &'static str, target: String, jumps: bool) -> El {
     let (drag, follows) = (bar.clone(), target.clone());
-    let on_drag = move |d: &mut rune::Drag, tx: &mut rune::Tx| {
+    let on_drag: Rc<dyn Fn(&mut rune::Drag, &mut rune::Tx)> = Rc::new(move |d: &mut rune::Drag, tx: &mut rune::Tx| {
         drag.note_now(tx.clock());
         drag.drag(&target, jumps, d, tx);
-    };
+    });
     let slot = el().key("thumb-slot").absolute(0.0, 0.0).live_rect(bar.slot.smooth(style.track.tint)).child(
         el().key("thumb").absolute(0.0, 0.0).live_rect(bar.thumb.smooth(style.track.tint))
             .radius(style.thumb_radius()).live_fill(bar.fill.smooth(style.track.tint)),
@@ -255,6 +282,10 @@ fn build_track(bar: &Rc<Bar>, style: ScrollBarStyle, track_key: &'static str, ta
         .wheel_scrolls(follows);
     if style.track_fill.is_some() || style.track_hover.is_some() {
         track = track.live_fill(bar.track_fill.smooth(style.track.tint));
+    }
+    if let Some((width, color)) = style.track_border {
+        let sides = if style.track.x { [width, 0.0, 0.0, 0.0] } else { [0.0, 0.0, 0.0, width] };
+        track = track.border_sides(sides, color).live_border(&bar.track_border);
     }
     if style.track.arrow > 0.0 {
         let (start_ic, end_ic) = if style.track.x { (&ARROW_LEFT, &ARROW_RIGHT) } else { (&ARROW_UP, &ARROW_DOWN) };
@@ -276,26 +307,44 @@ fn build_track(bar: &Rc<Bar>, style: ScrollBarStyle, track_key: &'static str, ta
         }
         track = track.child(start).child(end);
     }
-    // The transparent area beyond a ScrollView/MenuScroll thumb belongs to the viewport. A
-    // press there must not capture a drag, swallow a row's click, page or start a repeat timer.
-    if style.track.thumb_only { track.child(slot.on_drag_any(on_drag)) } else { track.on_drag_any(on_drag).child(slot) }
+    // The transparent area beyond a thumb-only thumb belongs to the viewport, and an overlay bar
+    // that is faded out, fading past its hold, or still settling its edge-hover reveal passes
+    // presses through to underlying controls rather than capturing drags on an invisible strip.
+    let gated_overlay = overlay && !style.track.gutter;
+    if style.track.thumb_only {
+        let slot = if gated_overlay {
+            attach_overlay_hit(slot, bar, |e| e.live_rect(bar.slot_hit.smooth(style.track.tint)), style.reveal_hit_delay(), on_drag)
+        } else {
+            slot.on_drag_any(move |d, tx| on_drag(d, tx))
+        };
+        track.child(slot)
+    } else if gated_overlay {
+        attach_overlay_hit(track, bar, |e| e.live_rect(&bar.hit_rect), style.reveal_hit_delay(), on_drag).child(slot)
+    } else {
+        track.on_drag_any(move |d, tx| on_drag(d, tx)).child(slot)
+    }
 }
 
 fn attach(style: ScrollBarStyle, key: &str, outer: El, viewport: El) -> El {
     let overlay = show_overlay(style.track.show);
     let jumps = rune::system_scroller_jumps();
     let key = key.to_owned();
+    let certified_native = style.is_certified_vertical_native();
     let viewport = viewport.bind_path(move |viewport_path, patch| {
         let area_path = viewport_path.rsplit_once('/').map_or("", |(p, _)| p);
         let watch = kept(area_path);
-        patch.on_scroll_offset(move |at| watch.follow_with_corner(at, overlay, 0.0));
+        if certified_native {
+            patch.native_scroll_chrome(pose_chrome::driver(watch, overlay));
+        } else {
+            patch.on_scroll_offset(move |at| watch.follow_with_corner(at, overlay, 0.0));
+        }
     });
     outer
         .bind_path(move |area_path, patch| {
             let bar = kept(area_path);
             bar.restyle_with_corner(style, 0.0);
             let target = rune::child_path(area_path, &key);
-            let track = build_track(&bar, style, "scroll-bar", target, jumps);
+            let track = build_track(&bar, style, overlay, "scroll-bar", target, jumps);
             let (moved, left) = (bar.clone(), bar);
             patch
                 .on_pointer_move_any(move |p, tx| {
@@ -338,8 +387,8 @@ fn attach_xy(vertical: ScrollBarStyle, horizontal: ScrollBarStyle, key: &str, ou
             v_bar.restyle_with_corner(vertical, cv);
             h_bar.restyle_with_corner(horizontal, ch);
             let target = rune::child_path(area_path, &key);
-            let v_track = build_track(&v_bar, vertical, "scroll-bar", target.clone(), jumps);
-            let h_track = build_track(&h_bar, horizontal, "scroll-bar-x", target, jumps);
+            let v_track = build_track(&v_bar, vertical, v_overlay, "scroll-bar", target.clone(), jumps);
+            let h_track = build_track(&h_bar, horizontal, h_overlay, "scroll-bar-x", target, jumps);
             let (v_moved, h_moved) = (v_bar.clone(), h_bar.clone());
             patch
                 .on_pointer_move_any(move |p, tx| {
@@ -367,9 +416,15 @@ fn attach_xy(vertical: ScrollBarStyle, horizontal: ScrollBarStyle, key: &str, ou
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod hit_tests;
+#[cfg(test)]
 mod motion_tests;
 #[cfg(test)]
 mod pitch_tests;
+#[cfg(test)]
+mod pose_chrome_tests;
+#[cfg(test)]
+mod style_tests;
 #[cfg(test)]
 mod visibility_tests;
 #[cfg(test)]

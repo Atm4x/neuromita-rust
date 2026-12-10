@@ -70,14 +70,14 @@ fn redacted_label_set_content_wipes_spare_capacity_source_and_links() {
     cased.text.as_mut().unwrap().apply_case();
     let mut cased = cased.secure();
     let (src_ptr, src_len) = {
-        let s = &cased.text.as_ref().unwrap().source.as_ref().unwrap().text;
+        let s = &cased.text.as_ref().unwrap().cold.source.as_ref().unwrap().text;
         (s.as_ptr(), s.len())
     };
     let (_, check) = watch_release(src_ptr, src_len, || {
         cased.set_content("replacement");
     });
     assert_eq!(check, ReleaseCheck::Zeroed, "redacted TextSpec::source must be wiped on set_content");
-    assert!(cased.text.as_ref().unwrap().source.is_none());
+    assert!(cased.text.as_ref().unwrap().cold.source.is_none());
 
     // 3. Links attached to a redacted label have id, label and help wiped on `set_content` and `conceal`.
     let make_linked = || {
@@ -116,6 +116,24 @@ fn redacted_label_set_content_wipes_spare_capacity_source_and_links() {
     };
     let (_, check) = watch_release(href_ptr, href_len, || { d.set_content("next"); });
     assert_eq!(check, ReleaseCheck::Zeroed, "redacted link href must be wiped on set_content");
+
+    // 4. Range-scoped text_help attached to a redacted label is wiped on `conceal` and `set_content`.
+    let make_helped = || rich("secret-text", vec![]).text_help(0..6, "secret-range-help").secure();
+    let mut e = make_helped();
+    let (th_ptr, th_len) = {
+        let h = &e.text.as_ref().unwrap().cold.helps[0].text;
+        (h.as_ptr(), h.len())
+    };
+    let (_, check) = watch_release(th_ptr, th_len, || { e.text.as_mut().unwrap().conceal(); });
+    assert_eq!(check, ReleaseCheck::Zeroed, "redacted text_help must be wiped on conceal");
+
+    let mut f = make_helped();
+    let (th_ptr, th_len) = {
+        let h = &f.text.as_ref().unwrap().cold.helps[0].text;
+        (h.as_ptr(), h.len())
+    };
+    let (_, check) = watch_release(th_ptr, th_len, || { f.set_content("next"); });
+    assert_eq!(check, ReleaseCheck::Zeroed, "redacted text_help must be wiped on set_content");
 }
 
 #[test]

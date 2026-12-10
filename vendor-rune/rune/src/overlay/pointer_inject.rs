@@ -87,6 +87,9 @@ impl PointerQueue {
         self.len = 0;
     }
 
+    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+    pub(super) fn is_empty(&self) -> bool { self.len == 0 }
+
     #[cfg(test)]
     pub(super) fn len(&self) -> usize { self.len }
 }
@@ -486,7 +489,8 @@ impl OverlayCore {
     ) {
         if self.pointer_owner.step(OwnershipEvent::Wheel(InputSource::Native)).is_empty() { return; }
         let scale = self.live_scale().unwrap_or(1.0);
-        host_events::wheel(app.rt_mut(), delta, host_events::gesture_phase(phase), scale, self.mods);
+        let (phase, cancelled) = host_events::gesture_step(phase);
+        host_events::wheel_step(app.rt_mut(), delta, phase, cancelled, scale, self.mods);
         self.dirty = true;
         self.release_frame_hold();
     }

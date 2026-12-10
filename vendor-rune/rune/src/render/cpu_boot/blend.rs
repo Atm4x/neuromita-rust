@@ -175,11 +175,99 @@ pub(super) fn over_lcd(p: &mut [u8], c: [f32; 4], k: [f32; 3]) {
     for ch in 0..4 { p[ch] = q(s[ch] + p[ch] as f32 * keep[ch]); }
 }
 
+/// Interpolates B, G, R, A pixel `p` toward premultiplied RGBA `col` by coverage `cov`
+/// (`col * cov + dst * (1 - cov)`) in 8-bit steps. Matches `over_rgba` byte-for-byte when
+/// `col[3] == 1.0`, without leaking sharp destination pixels when `col[3] < 1.0`.
+#[inline]
+pub(super) fn lerp_rgba(p: &mut [u8], col: [f32; 4], cov: f32) {
+    let s = [steps(col[2] * cov), steps(col[1] * cov), steps(col[0] * cov), steps(col[3] * cov)];
+    let keep = 1.0 - steps(cov) / 255.0;
+    for ch in 0..4 { p[ch] = q(s[ch] + p[ch] as f32 * keep); }
+}
+
+/// Blends one premultiplied sRGB `Bgra8` pixel `s` over destination `Bgra8` pixel `p`,
+/// matching `over_rgba` byte for byte when `s` is already in 8-bit steps.
+#[inline]
+pub(super) fn over_bgra8_px(p: &mut [u8], s: [u8; 4]) {
+    if u32::from_ne_bytes(s) == 0 { return; }
+    if s[3] == 255 {
+        p[..4].copy_from_slice(&s);
+        return;
+    }
+    let keep = 1.0 - s[3] as f32 / 255.0;
+    for ch in 0..4 {
+        p[ch] = q(s[ch] as f32 + p[ch] as f32 * keep);
+    }
+}
+
+/// Blends a tightly packed row of premultiplied sRGB `Bgra8` texels over destination row `dst`
+/// at full opacity, skipping clear pixels and copying opaque pixels directly.
+#[inline]
+pub(super) fn over_bgra8_row(dst: &mut [u8], src: &[u8]) {
+    for (d, s) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0) {
+        over_bgra8_px(d, *s);
+    }
+}
+
+/// Blends a tightly packed row of premultiplied sRGB `Bgra8` texels scaled by `opacity` over
+/// destination row `dst`.
+#[inline]
+pub(super) fn over_bgra8_row_by(dst: &mut [u8], src: &[u8], opacity: f32) {
+    let k = opacity / 255.0;
+    for (d, s) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0) {
+        if u32::from_ne_bytes(*s) == 0 { continue; }
+        over_rgba(d, [s[2] as f32 * k, s[1] as f32 * k, s[0] as f32 * k, s[3] as f32 * k]);
+    }
+}
+
 /// Writes pixel `px` over every pixel of `row`, as words when the row is word aligned.
 #[inline]
 pub(super) fn fill_row(row: &mut [u8], px: [u8; 4]) {
     match bytemuck::try_cast_slice_mut::<u8, u32>(row) {
         Ok(words) => words.fill(u32::from_ne_bytes(px)),
         Err(_) => for p in row.as_chunks_mut::<4>().0 { p.copy_from_slice(&px) },
+    }
+}
+
+/// Blends premultiplied RGBA `c` (0..=1) over B, G, R, A pixel `p` using hardware-matching
+/// [`BlendMode`](crate::render::BlendMode) math (`Normal` delegates to `over_rgba`).
+#[inline]
+pub(super) fn blend_rgba(p: &mut [u8], c: [f32; 4], mode: crate::render::BlendMode) {
+    if mode.is_normal() {
+        over_rgba(p, c);
+        return;
+    }
+    if let Some((px, _)) = p.split_first_chunk_mut::<4>() {
+        mode.blend_bgra_u8(px, c);
+    }
+}
+
+/// Composites a layer row over B, G, R, A pixels with `opacity` and `mode`.
+/// `BlendMode::Normal` stays on the fast SIMD `composite_row`/`composite_row_by` path.
+#[inline]
+pub(super) fn composite_row_mode(
+    row: &mut [u8],
+    src: &[[f32; 4]],
+    opacity: f32,
+    mode: crate::render::BlendMode,
+) {
+    if mode.is_normal() {
+        if opacity == 1.0 {
+            composite_row(row, src);
+        } else {
+            composite_row_by(row, src, opacity);
+        }
+        return;
+    }
+    let skip_zero = mode.preserves_transparent_source();
+    for (p, s) in row.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+        if skip_zero && *s == [0.0; 4] {
+            continue;
+        }
+        let c = if opacity == 1.0 { *s } else { s.map(|v| v * opacity) };
+        if skip_zero && c == [0.0; 4] {
+            continue;
+        }
+        mode.blend_bgra_u8(p, c);
     }
 }

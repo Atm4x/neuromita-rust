@@ -18,7 +18,8 @@ use super::{
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-/// How long a warmed device waits for a surface, from the last `warm_gpu`.
+/// How long a built warmed device waits unclaimed for a surface once ready (or from the last
+/// `warm_gpu` while parked).
 pub(super) const LINGER: Duration = Duration::from_secs(30);
 
 /// How long a parked device waits for the next surface.
@@ -31,8 +32,11 @@ const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 /// Ready device and renderer waiting in a [`WarmSlot`], with optional owning
 /// [`GpuLossLatch`] for [`crate::AppHandle::warm_gpu_with`].
 pub(super) struct Warmed {
-    pub(super) gpu: Option<Gpu>,
+    /// Declared before `gpu` so `WarmRenderer` (`effect_warm`, `pinned_building`) cancels and
+    /// joins background workers strictly before `Gpu` (`DevicePipelineGuard`, `wgpu::Device`)
+    /// tears down.
     pub(super) renderer: Option<WarmRenderer>,
+    pub(super) gpu: Option<Gpu>,
     pub(super) owner: Option<Arc<GpuLossLatch>>,
     /// Set to `true` only when `take_from_slot` unpacks this payload. Any other drop (clean
     /// `LINGER` expiry, `Discard`, `Cancel`, `Shutdown`) detaches `owner` cleanly first so
@@ -42,7 +46,7 @@ pub(super) struct Warmed {
 
 impl Warmed {
     pub(super) fn new(gpu: Gpu, renderer: WarmRenderer, owner: Option<Arc<GpuLossLatch>>) -> Self {
-        Self { gpu: Some(gpu), renderer: Some(renderer), owner, claimed: false }
+        Self { renderer: Some(renderer), gpu: Some(gpu), owner, claimed: false }
     }
 
     fn gpu(&self) -> &Gpu {
@@ -52,6 +56,8 @@ impl Warmed {
 
 impl Drop for Warmed {
     fn drop(&mut self) {
+        // Cancel and join renderer background workers before detaching or dropping `gpu`.
+        drop(self.renderer.take());
         if !self.claimed
             && let (Some(gpu), Some(owner)) = (&self.gpu, &self.owner)
         {
@@ -83,8 +89,8 @@ type PrepareFn = Box<dyn FnOnce(&wgpu::Device) + Send>;
 type CheckWarmedFn = Box<dyn FnOnce(&Warmed) -> bool + Send>;
 
 /// Starts making a device with `features` (whichever the adapter has) and the renderer,
-/// unless a surface's device lives or one is being made or waits; either way the warmed one
-/// waits `LINGER` from now. `prepare` runs on the warming thread with the new device, or the
+/// unless a surface's device lives or one is being made or waits; once built, the warmed one
+/// waits `LINGER` unclaimed (extended while parked by later calls). `prepare` runs on the warming thread with the new device, or the
 /// live one, so an app can make its own pipelines off the UI thread.
 pub(super) fn warm(features: wgpu::Features, prepare: Option<PrepareFn>) {
     warm_with_owner(features, None, prepare);
@@ -326,7 +332,10 @@ fn make_owned(features: wgpu::Features, owner: Option<Arc<GpuLossLatch>>) -> Opt
         return None;
     }
     let renderer = match Renderer::try_new_warm(&gpu.device, FORMAT) {
-        Ok(renderer) => renderer,
+        Ok(mut renderer) => {
+            renderer.device_key = gpu.device_key();
+            renderer
+        }
         Err(err) => {
             if let Some(owner) = &owner {
                 let _ = owner.record_failure(GpuFailureKind::InitFailed, err.to_string());

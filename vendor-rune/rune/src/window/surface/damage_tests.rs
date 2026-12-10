@@ -1,6 +1,13 @@
 use bytemuck::Zeroable;
-
 use super::*;
+#[derive(Default)] struct TrackedDamage { inner: Damage, last: Option<Vec<Instance>> }
+#[allow(clippy::too_many_arguments)] impl TrackedDamage {
+    fn plan(&mut self, i: &[Instance], s: (u32, u32), c: [f32; 4], sw: u64, a: GlyphAtlas, ip: bool) -> Plan { self.plan_with(i, s, c, sw, a, ip, whole_frames()) }
+    fn plan_with(&mut self, i: &[Instance], s: (u32, u32), c: [f32; 4], sw: u64, a: GlyphAtlas, ip: bool, w: bool) -> Plan { let p = self.inner.plan_with(self.last.as_deref(), i, s, c, sw, a, [0.0; 2], ip, w); if s.0 > 0 && s.1 > 0 { self.last = Some(i.to_vec()); } p }
+    fn can_patch_loop(&self, i: &[Instance], p: &[u32], s: (u32, u32), c: [f32; 4], sw: u64, a: GlyphAtlas) -> Result<(), &'static str> { self.inner.can_patch_loop(self.last.as_deref(), i, p, s, c, sw, a, [0.0; 2]) }
+    fn can_patch_loop_with(&self, i: &[Instance], p: &[u32], s: (u32, u32), c: [f32; 4], sw: u64, a: GlyphAtlas, w: bool) -> Result<(), &'static str> { self.inner.can_patch_loop_with(self.last.as_deref(), i, p, s, c, sw, a, [0.0; 2], w) }
+    fn reset(&mut self) { self.inner.reset(); }
+}
 use crate::render::{KIND_BACKDROP_BLUR, KIND_DASHED, KIND_EFFECT, KIND_GLYPH, KIND_GRADIENT, KIND_IMAGE, KIND_INSET, KIND_RADIAL, KIND_RECT, KIND_SEGMENT, KIND_SHADOW, KIND_TRIANGLE, Kind, LayerSpec, NO_CLIP, cpu_boot};
 
 fn old_bounds(i: &Instance, size: (u32, u32)) -> Option<[u32; 4]> {
@@ -141,9 +148,14 @@ fn changed_order_check_handles_inserts_deletes_duplicates_and_reorders() {
     let new_dup = [r(0.0), r(15.0), r(30.0), r(30.0), r(90.0)];
     assert!(matches!(changed(&old_dup, &new_dup, size, &mut s), Area::Rects(ref rs) if !rs.is_empty()));
 
-    // Swapping two unchanged instances triggers full redraw (`Area::All`).
+    // Swapping two nearby unchanged instances bounds to their union, excluding untouched siblings.
     let swapped = [r(0.0), r(60.0), r(30.0), r(90.0)];
-    assert_eq!(changed(&old, &swapped, size, &mut s), Area::All);
+    assert_eq!(changed(&old, &swapped, size, &mut s), Area::Rects(vec![[28, 8, 82, 32]]));
+
+    // Swapping two unchanged instances spanning > MOST of the target still falls back to `Area::All`.
+    let corner_a = Instance { rect: [0.0, 0.0, 20.0, 20.0], ..r(0.0) };
+    let corner_b = Instance { rect: [236.0, 236.0, 20.0, 20.0], ..r(0.0) };
+    assert_eq!(changed(&[corner_a, corner_b], &[corner_b, corner_a], size, &mut s), Area::All);
 }
 
 #[test]
@@ -172,7 +184,7 @@ fn glyph_atlas_changes_force_full_redraw_without_breaking_partial_updates() {
     let base_instances = [glyph(10.0, [1.0, 1.0, 16.0, 16.0]), caret(30.0)];
 
     // First frame always draws whole and records the baseline atlas state.
-    let mut damage = Damage::default();
+    let mut damage = TrackedDamage::default();
     assert!(matches!(
         damage.plan(&base_instances, size, clear, swap, GlyphAtlas::of(&text.atlas), true),
         Plan::All(_)
@@ -219,7 +231,7 @@ fn glyph_atlas_changes_force_full_redraw_without_breaking_partial_updates() {
     let after_drain = GlyphAtlas::of(&text.atlas);
     assert!(!after_drain.pending_fills && !after_drain.dirty_rows);
 
-    let mut d_before = Damage::default();
+    let mut d_before = TrackedDamage::default();
     let baseline = GlyphAtlas { resets: before_drain.resets, rasterized: before_drain.rasterized - 1, dirty_rows: false, pending_fills: false };
     let _ = d_before.plan(&with_new_glyph, size, clear, swap, baseline, true);
     assert!(
@@ -227,7 +239,7 @@ fn glyph_atlas_changes_force_full_redraw_without_breaking_partial_updates() {
         "pending GPU fills with unchanged instances must redraw whole"
     );
 
-    let mut d_after = Damage::default();
+    let mut d_after = TrackedDamage::default();
     let _ = d_after.plan(&with_new_glyph, size, clear, swap, baseline, true);
     assert!(
         matches!(d_after.plan(&with_new_glyph, size, clear, swap, after_drain, true), Plan::All(_)),
@@ -288,7 +300,7 @@ fn glyph_atlas_changes_force_full_redraw_without_breaking_partial_updates() {
         matches!(damage.plan(&caret_moved, size, clear, swap, after_reset, true), Plan::All(_)),
         "atlas reset with unchanged instances must redraw whole even with dirty cleared"
     );
-    let mut d_reset_partial = Damage::default();
+    let mut d_reset_partial = TrackedDamage::default();
     let before_reset = GlyphAtlas { resets: resets_before, rasterized: rasterized_before, dirty_rows: false, pending_fills: false };
     let _ = d_reset_partial.plan(&caret_moved, size, clear, swap, before_reset, true);
     assert!(
@@ -296,15 +308,15 @@ fn glyph_atlas_changes_force_full_redraw_without_breaking_partial_updates() {
         "atlas reset must redraw whole even when another instance also changed"
     );
 
-    // Animated icon in-place double-buffered update: dirty rows with flipped icon UV stays
-    // partial in both `can_patch_loop` and `plan`.
+    // Animated icon in-place double-buffered update: dirty rows decline `can_patch_loop` so the
+    // frame falls through to `plan`, where a lone flipped icon still stays partial.
     let icon_a = [glyph(10.0, [1.0, 1.0, 18.0, 18.0])];
     let icon_b = [glyph(10.0, [20.0, 1.0, 18.0, 18.0])];
     let clean = GlyphAtlas { resets: 3, rasterized: 10, dirty_rows: false, pending_fills: false };
     let icon_dirty = GlyphAtlas { dirty_rows: true, ..clean };
-    let mut d_icon = Damage::default();
+    let mut d_icon = TrackedDamage::default();
     let _ = d_icon.plan(&icon_a, size, clear, swap, clean, true);
-    assert!(d_icon.can_patch_loop(&icon_b, &[0], size, clear, swap, icon_dirty).is_ok());
+    assert_eq!(d_icon.can_patch_loop(&icon_b, &[0], size, clear, swap, icon_dirty), Err("glyph atlas"));
     assert!(d_icon.can_patch_loop(&icon_a, &[0], size, clear, swap, icon_dirty).is_err());
     assert!(d_icon.can_patch_loop(&icon_a, &[], size, clear, swap, icon_dirty).is_err());
     assert!(d_icon.can_patch_loop(&icon_b, &[0], size, clear, swap, GlyphAtlas { pending_fills: true, ..clean }).is_err());
@@ -336,17 +348,28 @@ fn damage_plan_redraws_whole_for_translucent_clear_and_keeps_partial_for_opaque(
         ..Instance::zeroed()
     }];
 
-    // Transparent clear (alpha 0.0, e.g. active WindowBackdrop): partial damage's blended clear
-    // quad cannot erase old pixels, so Damage::plan must request a whole-frame redraw.
-    let mut transparent = Damage::default();
+    // Transparent black clear ([0.0; 4], e.g. transparent windows / active WindowBackdrop):
+    // `render::damaged` clears damaged rects with a non-blending pipeline, so partial damage stays active.
+    let mut transparent = TrackedDamage::default();
     let _ = transparent.plan(&frame1, size, [0.0; 4], swap, atlas, true);
     assert!(
-        matches!(transparent.plan(&frame2, size, [0.0; 4], swap, atlas, true), Plan::All(_)),
-        "transparent clear must draw whole rather than arm partial damage",
+        matches!(transparent.plan(&frame2, size, [0.0; 4], swap, atlas, true), Plan::Part { .. }),
+        "transparent [0.0; 4] clear must allow partial damage",
     );
 
+    // Non-zero translucent clears (0 < alpha < 1 or non-zero RGB with alpha 0) must still draw whole.
+    for translucent_clear in [[0.0, 0.0, 0.0, 0.5], [0.1, 0.1, 0.1, 0.0]] {
+        let mut translucent = TrackedDamage::default();
+        let _ = translucent.plan(&frame1, size, translucent_clear, swap, atlas, true);
+        assert_eq!(
+            translucent.plan(&frame2, size, translucent_clear, swap, atlas, true),
+            Plan::All("translucent clear"),
+            "non-zero translucent clear {translucent_clear:?} must draw whole",
+        );
+    }
+
     // Opaque clear (alpha 1.0): partial damage stays active as before.
-    let mut opaque = Damage::default();
+    let mut opaque = TrackedDamage::default();
     let _ = opaque.plan(&frame1, size, [0.1, 0.1, 0.1, 1.0], swap, atlas, true);
     assert!(
         matches!(opaque.plan(&frame2, size, [0.1, 0.1, 0.1, 1.0], swap, atlas, true), Plan::Part { .. }),
@@ -377,7 +400,7 @@ fn damage_invalidates_on_first_frame_resize_swap_generation_reset_in_place_and_e
     let gen1 = configured_key(key);
     assert!(gen1 > gen0 && generation_for_key(key) == gen1);
 
-    let mut damage = Damage::default();
+    let mut damage = TrackedDamage::default();
     // 1. First frame always draws whole.
     assert!(matches!(damage.plan(&frame_a, size, clear, gen1, atlas, true), Plan::All(_)));
 
@@ -597,23 +620,11 @@ fn whole_frames_env_escape_hatch_disables_window_and_overlay_damage() {
     let size = (200, 80);
     let clear = [0.0, 0.0, 0.0, 1.0];
     let atlas = GlyphAtlas::default();
-    let frame_a = [Instance {
-        rect: [10.0, 10.0, 20.0, 20.0],
-        fill: [1.0, 0.0, 0.0, 1.0],
-        params: [0.0, KIND_RECT, 0.0, 1.0],
-        clip: NO_CLIP,
-        ..Instance::zeroed()
-    }];
-    let frame_b = [Instance {
-        rect: [40.0, 10.0, 20.0, 20.0],
-        fill: [0.0, 1.0, 0.0, 1.0],
-        params: [0.0, KIND_RECT, 0.0, 1.0],
-        clip: NO_CLIP,
-        ..Instance::zeroed()
-    }];
+    let frame_a = [Instance { rect: [10.0, 10.0, 20.0, 20.0], fill: [1.0, 0.0, 0.0, 1.0], params: [0.0, KIND_RECT, 0.0, 1.0], clip: NO_CLIP, ..Instance::zeroed() }];
+    let frame_b = [Instance { rect: [40.0, 10.0, 20.0, 20.0], fill: [0.0, 1.0, 0.0, 1.0], params: [0.0, KIND_RECT, 0.0, 1.0], clip: NO_CLIP, ..Instance::zeroed() }];
 
     // Window planner: baseline established, then whole_frames=true forces Plan::All and blocks loop patch.
-    let mut damage = Damage::default();
+    let mut damage = TrackedDamage::default();
     assert!(matches!(damage.plan_with(&frame_a, size, clear, 1, atlas, true, false), Plan::All(_)));
     assert!(matches!(damage.plan_with(&frame_b, size, clear, 1, atlas, true, false), Plan::Part { .. }));
     assert_eq!(damage.plan_with(&frame_a, size, clear, 1, atlas, true, true), Plan::All("whole frames"));
@@ -712,12 +723,17 @@ fn present_damage_tracks_incremental_changes_and_whole_fallbacks() {
     atlas.resets = 2;
     assert!(planner.plan_and_commit_with(&f2, PresentInput { atlas, ..swap2 }, false).is_none());
 
-    // 7. Reorder of instances, >60% area change, and explicit reset all present whole.
+    // 7. Local reorder bounds to its union; surface-spanning reorder, >60% area, and reset present whole.
     let re_input = PresentInput { atlas, ..swap2 };
     // Replacing `bg` (100% > 60%) presents whole and seeds `[dot, digit_1]`.
     assert!(planner.plan_and_commit_with(&[dot, digit_1], re_input, false).is_none());
-    // Reordering the two remaining instances presents whole.
-    assert!(planner.plan_and_commit_with(&[digit_1, dot], re_input, false).is_none());
+    // Reordering two localized instances (24.5% of 400x40) bounds to their single union rect.
+    assert_eq!(planner.plan_and_commit_with(&[digit_1, dot], re_input, false), Some(vec![[18, 8, 214, 28]]));
+    // Reordering opposite corners (100% > 60%) presents whole.
+    let left = make_rect(0.0, 0.0, 10.0, 10.0, [1.0; 4]);
+    let right = make_rect(390.0, 30.0, 10.0, 10.0, [1.0; 4]);
+    assert!(planner.plan_and_commit_with(&[left, right], re_input, false).is_some());
+    assert!(planner.plan_and_commit_with(&[right, left], re_input, false).is_none());
     // Adding `bg` (100% > 60%) presents whole.
     assert!(planner.plan_and_commit_with(&[bg], re_input, false).is_none());
     // Small addition over `bg` stays partial.
@@ -803,4 +819,176 @@ fn present_damage_rects_cover_all_differing_pixels_against_cpu_painter() {
         }
     }
     assert!(diff_pixels > 0, "frames must actually differ in rendered pixels");
+}
+
+#[test]
+fn overlay_card_layout_change_bounds_reorder_and_many_to_single_union_rect() {
+    let size = (592u32, 1080u32);
+    let rect = |x: f32, y: f32, w: f32, h: f32, fill: [f32; 4]| Instance {
+        rect: [x, y, w, h],
+        fill,
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    };
+    let glyph = |x: f32, y: f32| Instance {
+        rect: [x, y, 12.0, 16.0],
+        fill: [1.0; 4],
+        params: [0.0, KIND_GLYPH, 0.0, 1.0],
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    };
+    let header = rect(20.0, 8.0, 180.0, 24.0, [0.2, 0.2, 0.2, 0.9]);
+    let footer = rect(20.0, 1044.0, 180.0, 24.0, [0.2, 0.2, 0.2, 0.9]);
+    let row_a = rect(40.0, 90.0, 500.0, 32.0, [0.3, 0.3, 0.35, 1.0]);
+    let row_b = rect(40.0, 140.0, 500.0, 32.0, [0.35, 0.35, 0.4, 1.0]);
+    let row_new = rect(40.0, 190.0, 500.0, 32.0, [0.4, 0.45, 0.5, 1.0]);
+    let card_old = rect(23.0, 60.0, 546.0, 560.0, [0.1, 0.1, 0.12, 0.95]);
+    let card_new = rect(23.0, 60.0, 546.0, 608.0, [0.1, 0.1, 0.12, 0.95]);
+    let layer_old = Instance::begin_layer([23.0, 60.0, 546.0, 560.0], NO_CLIP, LayerSpec { opacity: 0.95, ..Default::default() });
+    let layer_new = Instance::begin_layer([23.0, 60.0, 546.0, 608.0], NO_CLIP, LayerSpec { opacity: 0.95, ..Default::default() });
+
+    // Card growing by one row (~52% of 592x1080) with reordered middle items and a balanced Layer
+    // whose matching LayerEnd lives in the common suffix -> single tight union rect; header/footer untouched.
+    let frame_a = vec![header, layer_old, card_old, row_a, row_b, Instance::end_layer(), footer];
+    let frame_b = vec![header, layer_new, card_new, row_b, row_new, row_a, Instance::end_layer(), footer];
+    let mut damage = TrackedDamage::default();
+    let atlas = GlyphAtlas::default();
+    assert!(matches!(damage.plan_with(&frame_a, size, [0.0; 4], 1, atlas, true, false), Plan::All(_)));
+    match damage.plan_with(&frame_b, size, [0.0; 4], 1, atlas, true, false) {
+        Plan::Part { draw, present } => {
+            assert_eq!(present, vec![[21, 58, 571, 670]]);
+            assert_eq!(draw, vec![[21, 58, 550, 612]]);
+            assert!(present[0][1] > 32 && present[0][3] < 1044, "outside chrome must stay untouched: {present:?}");
+        }
+        other => panic!("expected partial card union, got {other:?}"),
+    }
+
+    // > MANY glyph instances added inside the card still bound to the card union.
+    let mut many_card = vec![header, card_new];
+    for i in 0..=(MANY as u32) {
+        let (col, row) = (i % 32, (i / 32) % 33);
+        many_card.push(glyph(30.0 + col as f32 * 16.0, 70.0 + row as f32 * 16.0));
+    }
+    many_card.push(footer);
+    let mut s = Scratch::default();
+    assert_eq!(changed(&[header, card_old, footer], &many_card, size, &mut s), Area::Rects(vec![[21, 58, 571, 670]]));
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let input = PresentInput { size, swap: 1, fade_stops: [0.0; 2], atlas, instances_only: true };
+        let mut planner = PresentDamage::default();
+        assert!(planner.plan_and_commit_with(&frame_a, input, false).is_none());
+        assert_eq!(planner.plan_and_commit_with(&frame_b, input, false), Some(vec![[21, 58, 571, 670]]));
+        assert_eq!(planner.plan_and_commit_with(&many_card, input, false), Some(vec![[21, 58, 571, 670]]));
+
+        // > MANY instances spanning > MOST of the surface (e.g. full scroll) fall back to whole.
+        let scrolled: Vec<Instance> = (0..(MANY as u32 + 40))
+            .map(|i| glyph(10.0 + (i % 2) as f32 * 550.0, 10.0 + (i % 300) as f32 * 3.5))
+            .collect();
+        assert!(planner.plan_and_commit_with(&scrolled, input, false).is_none());
+
+        // Removing > MANY spanning instances bails directly to `middle_union` -> whole; reordering them also presents whole.
+        let top_left = rect(10.0, 10.0, 20.0, 20.0, [1.0; 4]);
+        let bot_right = rect(560.0, 1050.0, 20.0, 20.0, [1.0; 4]);
+        assert!(planner.plan_and_commit_with(&[top_left, bot_right], input, false).is_none());
+        assert!(planner.plan_and_commit_with(&[bot_right, top_left], input, false).is_none());
+    }
+}
+
+#[test]
+fn middle_union_falls_back_to_all_on_unsafe_layers_effects_and_nans() {
+    let size = (400u32, 400u32);
+    let rect = |x: f32, y: f32| Instance {
+        rect: [x, y, 20.0, 20.0],
+        fill: [1.0; 4],
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    };
+    let layer = |clip: [f32; 4], spec: LayerSpec| Instance::begin_layer([10.0, 10.0, 60.0, 60.0], clip, spec);
+    let a = rect(10.0, 10.0);
+    let b = rect(40.0, 10.0);
+    let mut s = Scratch::default();
+
+    // Closing a prefix layer inside a reordered slice -> Area::All.
+    let p_layer = layer(NO_CLIP, LayerSpec { opacity: 0.5, ..Default::default() });
+    assert_eq!(changed(&[p_layer, a, Instance::end_layer(), b], &[p_layer, b, Instance::end_layer(), a], size, &mut s), Area::All);
+
+    // Mismatched suffix layer tail (old opens a layer that steals a LayerEnd from suffix) -> Area::All.
+    let inner = layer(NO_CLIP, LayerSpec { opacity: 0.8, ..Default::default() });
+    let suffix = rect(300.0, 300.0);
+    let old_mis = [p_layer, inner, a, b, Instance::end_layer(), suffix, Instance::end_layer()];
+    let new_mis = [p_layer, b, a, Instance::end_layer(), suffix, Instance::end_layer()];
+    assert_eq!(changed(&old_mis, &new_mis, size, &mut s), Area::All);
+
+    // Unclosed layer inside a > MANY insertion -> Area::All.
+    let mut many_unclosed = vec![inner];
+    many_unclosed.extend((0..270u32).map(|i| rect(10.0 + (i % 10) as f32 * 4.0, 10.0 + (i / 10) as f32 * 2.0)));
+    assert_eq!(changed(&[a], &many_unclosed, size, &mut s), Area::All);
+
+    // Non-pointwise layers (blur, rotation, custom element shader) in middle or open in prefix -> Area::All.
+    let blurred = layer(NO_CLIP, LayerSpec { blur: 4.0, ..Default::default() });
+    let turned = layer(NO_CLIP, LayerSpec::default()).turned(0.5, [40.0, 40.0]);
+    let mut shaded = layer(NO_CLIP, LayerSpec::default());
+    shaded.params[3] = crate::render::LAYER_SHADER_PARAM;
+    for unsafe_l in [blurred, turned, shaded] {
+        assert_eq!(changed(&[unsafe_l, a, b, Instance::end_layer()], &[unsafe_l, b, a, Instance::end_layer()], size, &mut s), Area::All);
+        assert_eq!(changed(&[a, unsafe_l, b, Instance::end_layer()], &[unsafe_l, b, Instance::end_layer(), a], size, &mut s), Area::All);
+    }
+
+    // BackdropBlur, Effect, and NaN rect/clip inside a reordered slice -> Area::All.
+    let blur_inst = Instance { params: [8.0, KIND_BACKDROP_BLUR, 0.0, 1.0], ..a };
+    let fx_inst = Instance { params: [0.0, KIND_EFFECT, 4.0, 1.0], ..a };
+    let nan_rect = Instance { rect: [f32::NAN, 10.0, 20.0, 20.0], ..a };
+    let nan_clip = Instance { clip: [0.0, f32::NAN, 100.0, 100.0], ..a };
+    for bad in [blur_inst, fx_inst, nan_rect, nan_clip] {
+        assert_eq!(changed(&[bad, b], &[b, bad], size, &mut s), Area::All);
+    }
+
+    // Clipped balanced layer whose LayerEnd is in the suffix clips out an overflowing suffix child.
+    let clip = [10.0, 10.0, 80.0, 80.0];
+    let cl_a = layer(clip, LayerSpec { opacity: 0.5, ..Default::default() });
+    let cl_b = layer(clip, LayerSpec { opacity: 0.7, ..Default::default() });
+    let inside_suf = rect(55.0, 55.0);
+    let overflow_suf = rect(320.0, 320.0);
+    assert_eq!(
+        changed(
+            &[cl_a, a, b, inside_suf, overflow_suf, Instance::end_layer()],
+            &[cl_b, b, a, inside_suf, overflow_suf, Instance::end_layer()],
+            size,
+            &mut s,
+        ),
+        Area::Rects(vec![[9, 9, 77, 77]]),
+    );
+}
+
+#[test]
+fn over_256_changed_rects_in_separate_panes_cluster_instead_of_collapsing() {
+    let size = (1200u32, 800u32);
+    let mk = |x: f32, y: f32, c: f32| Instance {
+        rect: [x, y, 8.0, 8.0], fill: [c, 1.0, 1.0, 1.0],
+        params: [0.0, KIND_RECT, 0.0, 1.0], clip: NO_CLIP, ..Instance::zeroed()
+    };
+    let build = |c: f32| -> Vec<Instance> {
+        let mut v = Vec::with_capacity(180);
+        for i in 0..60u32 {
+            let (col, row) = ((i % 6) as f32 * 10.0, (i / 6) as f32 * 10.0);
+            v.push(mk(10.0 + col, 10.0 + row, c));
+            v.push(mk(1120.0 + col, 10.0 + row, c));
+            v.push(mk(300.0 + (i % 30) as f32 * 10.0, 760.0 + (i / 30) as f32 * 10.0, c));
+        }
+        v
+    };
+    let (old, new) = (build(0.2), build(0.8)); // 180 removed + 180 added = 360 > 256 rects.
+    let mut s = Scratch::default();
+    let Area::Rects(rects) = changed(&old, &new, size, &mut s) else { panic!("expected Area::Rects") };
+    assert_eq!(rects.len(), 3, "three distant panes must cluster into 3 tight rects: {rects:?}");
+    let sum: u64 = rects.iter().map(|&r| area_u64(r)).sum();
+    assert!((sum as f32) < 0.1 * (1200.0 * 800.0), "clustered area must stay well below MOST: {sum}");
+    let (out, _, _) = classify_changed(&old, &new, size, GlyphAtlas::default(), 0, &mut s);
+    assert!(matches!(out, Area::Rects(r) if r.len() == 3), "must not collapse to Area::All");
+    let full = |c: f32| (0..480u32).map(|i| mk((i % 24) as f32 * 50.0, (i / 24) as f32 * 40.0, c)).collect::<Vec<_>>();
+    let (all, why, _) = classify_changed(&full(0.2), &full(0.8), size, GlyphAtlas::default(), 0, &mut s);
+    assert_eq!((all, why), (Area::All, "most of it changed"));
 }

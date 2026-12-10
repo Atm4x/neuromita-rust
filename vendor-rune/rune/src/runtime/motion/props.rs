@@ -19,6 +19,10 @@ pub(in crate::runtime) const P_OUTLINE: Prop<Color> = Prop::custom(77, PropClass
 pub(in crate::runtime) const P_BORDER_BOTTOM: Prop<Color> = Prop::custom(78, PropClass::Color);
 /// `El::press_scale`'s presented factor, multiplied into the element's own scale.
 pub(in crate::runtime) const P_PRESS_SCALE: Prop<f32> = Prop::custom(79, PropClass::Scale);
+/// `El::hover_scale`'s presented factor, multiplied into the element's own scale.
+pub(in crate::runtime) const P_HOVER_SCALE: Prop<f32> = Prop::custom(105, PropClass::Scale);
+/// `El::group_scale`'s presented factor, multiplied into the element's own scale.
+pub(in crate::runtime) const P_GROUP_SCALE: Prop<f32> = Prop::custom(106, PropClass::Scale);
 /// `El::press_offset`'s presented horizontal and vertical shift in points.
 pub(in crate::runtime) const P_PRESS_OX: Prop<f32> = Prop::custom(96, PropClass::Spatial);
 pub(in crate::runtime) const P_PRESS_OY: Prop<f32> = Prop::custom(97, PropClass::Spatial);
@@ -62,6 +66,11 @@ pub(in crate::runtime) fn prop_name(id: u16) -> &'static str {
         100 => "brightness",
         101 => "w-frac",
         102 => "h-frac",
+        105 => "hover-scale",
+        106 => "group-scale",
+        107 => "rotate-y",
+        108 => "motion-blur",
+        109 => "motion-blur-affine",
         _ => "custom",
     }
 }
@@ -85,6 +94,16 @@ pub(in crate::runtime) const P_BRIGHTNESS: Prop<f32> = Prop::custom(100, PropCla
 pub(in crate::runtime) const P_W_FRAC: Prop<f32> = Prop::custom(101, PropClass::Scale);
 /// `El::live_h_frac`'s presented height fraction (clamped `>= 0.0`, default `1.0`).
 pub(in crate::runtime) const P_H_FRAC: Prop<f32> = Prop::custom(102, PropClass::Scale);
+/// `El::live_width`'s smoothed layout width in logical points (used only when smoothed).
+pub(in crate::runtime) const P_LIVE_W: Prop<f32> = Prop::custom(103, PropClass::Shape);
+/// `El::live_height`'s smoothed layout height in logical points (used only when smoothed).
+pub(in crate::runtime) const P_LIVE_H: Prop<f32> = Prop::custom(104, PropClass::Shape);
+/// `El::rotate_y` / `El::live_rotate_y`'s presented perspective rotation about Y, in radians.
+pub(in crate::runtime) const P_ROTATE_Y: Prop<f32> = Prop::custom(107, PropClass::Rotation);
+/// `El::live_motion_blur`'s presented directional smear `[dx, dy]` in logical points.
+pub(in crate::runtime) const P_MOTION_BLUR: Prop<rune_motion::Vec2> = Prop::custom(108, PropClass::Other);
+/// `El::live_motion_blur_affine`'s presented affine smear `[dx, dy, d_angle, d_scale]`.
+pub(in crate::runtime) const P_MOTION_BLUR_AFFINE: Prop<rune_motion::Corners> = Prop::custom(109, PropClass::Other);
 /// The first four shadows' geometry: x, y, blur and spread in a rect's lanes.
 pub(in crate::runtime) const P_SHADOW_GEO: [Prop<rune_motion::Rect>; 4] = [
     Prop::custom(90, PropClass::Shape),
@@ -143,10 +162,10 @@ pub(in crate::runtime) fn land_group_fades(scene: &mut Scene, nodes: &mut [Node]
             rune_motion::MotionEvent::Settled { node, prop, .. } if prop == P_GROUP_REST.id => node_index.get(&node).copied(),
             _ => None,
         })
-        .filter(|&i| nodes[i].group_fade && !scene.store().is_animating(nodes[i].id, P_GROUP_REST))
+        .filter(|&i| nodes[i].group_fade() && !scene.store().is_animating(nodes[i].id, P_GROUP_REST))
         .collect();
     for i in landed {
-        nodes[i].group_fade = false;
+        nodes[i].set_group_fade(false);
         scene.store_mut().remove(nodes[i].id, P_GROUP_REST);
     }
 }
@@ -163,7 +182,7 @@ pub(in crate::runtime) fn group_factor(
 ) -> f32 {
     let [rest, hovered] = match n.vis.group_opacity {
         Some(g) => g,
-        None if n.group_fade => [1.0, 1.0],
+        None if n.group_fade() => [1.0, 1.0],
         None => return 1.0,
     };
     let rest = scene.get(n.id, P_GROUP_REST).unwrap_or(rest);
@@ -180,6 +199,27 @@ pub(in crate::runtime) fn group_factor(
 #[inline]
 pub(in crate::runtime) fn group_lit(scene: &Scene, n: &Node, group: f32) -> f32 {
     if n.vis.group_motion.is_some() { scene.get(n.id, P_GROUP_LIT).unwrap_or(0.0).clamp(0.0, 1.0) } else { group }
+}
+
+/// Effective group-lit weight (0 to 1) for `El::group_fill` and `El::group_border`: uses the
+/// node's own `P_GROUP_LIT` track when `El::group_motion` is set (which already incorporates
+/// `group_focused`), `1.0` while keyboard focus triggers `group_focused`, else the nearest
+/// ancestor hover group's `group`.
+#[inline]
+pub(in crate::runtime) fn group_paint_lit(
+    scene: &Scene,
+    focus_keyboard: bool,
+    focus_path: Option<&str>,
+    n: &Node,
+    group: f32,
+) -> f32 {
+    if n.vis.group_motion.is_some() {
+        scene.get(n.id, P_GROUP_LIT).unwrap_or(0.0).clamp(0.0, 1.0)
+    } else if group_focused(focus_keyboard, focus_path, n) {
+        1.0
+    } else {
+        group
+    }
 }
 
 /// Whether keyboard focus shows node `n`'s group styles: focus on it or inside it, or on or

@@ -63,12 +63,15 @@ mod machine_tests;
 pub(crate) mod pacing;
 #[cfg(test)]
 mod pacing_tests;
+#[cfg(target_os = "ios")]
+mod photos;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod picker;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod picker_tests;
 #[cfg(target_os = "ios")]
 mod presses;
+pub(crate) mod remote_notification;
 #[cfg(test)]
 mod scroll_top_tests;
 pub(crate) mod text;
@@ -80,10 +83,21 @@ pub(crate) mod touch;
 mod touch_tests;
 #[cfg(target_os = "ios")]
 mod view;
+#[cfg(all(test, not(target_os = "ios")))]
+mod view {
+    mod scale;
+    mod scale_tests;
+}
 
+#[cfg(target_os = "ios")]
+pub use host::app_delegate_class;
 #[cfg(target_os = "ios")]
 pub(crate) use host::run;
 #[cfg(target_os = "ios")]
 pub use links::handle_open_url;
 #[cfg(target_os = "ios")]
-pub use view::{view, view_app};
+pub use remote_notification::{
+    handle_remote_notification, handle_remote_notification_token, register_remote_notifications,
+};
+#[cfg(target_os = "ios")]
+pub use view::{set_display_features, view, view_app};

@@ -133,9 +133,14 @@ impl Retire<Weak<Gpu>> {
     }
 
     /// Runs a due non-blocking poll, clearing once the tracked submission has retired or backing
-    /// off while it is still in flight. Returns `true` when a pending retirement finishes.
+    /// off while it is still in flight. Also clears immediately if the tracked device has already
+    /// dropped. Returns `true` when a pending retirement finishes.
     pub(crate) fn poll_due(&mut self, now: Instant) -> bool {
         let was_pending = matches!(self, Retire::Pending { .. });
+        if matches!(self, Retire::Pending { gpu, .. } if gpu.strong_count() == 0) {
+            self.clear();
+            return true;
+        }
         for effect in self.step(RetireEvent::Due { now }) {
             match effect {
                 RetireEffect::PollNow => {
@@ -147,11 +152,15 @@ impl Retire<Weak<Gpu>> {
                         self.clear();
                         return true;
                     };
-                    match rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll) {
-                        Ok(wgpu::PollStatus::Poll) if !done.load(Ordering::Acquire) => {
-                            self.step(RetireEvent::StillBusy { now });
-                        }
-                        _ => self.clear(),
+                    let still_busy = matches!(
+                        rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll),
+                        Ok(wgpu::PollStatus::Poll)
+                    ) && !done.load(Ordering::Acquire);
+                    drop(gpu);
+                    if still_busy && self.is_active() {
+                        self.step(RetireEvent::StillBusy { now });
+                    } else {
+                        self.clear();
                     }
                 }
             }
@@ -178,6 +187,28 @@ impl Retire<Weak<Gpu>> {
             self.retire_now(gpu, now);
             renderer.trim_uploads();
         }
+        let wid = rt.residency_window_id();
+        let snap = renderer.residency_snapshot(wid, Some(&rt.text.atlas), Some(&rt.images));
+        rt.set_gpu_residency(Some(snap));
+        rt.set_gpu_resource_usage(Some(renderer.gpu_resource_usage_for(wid)));
+        crate::render::residency::publish_window_residency(snap);
+    }
+
+    /// Periodic soft give-back during sustained active drawing (`RestEffect::TrimUnused`): uses
+    /// the same non-blocking poll guard as visible idle rest and keeps the warm 4 MiB spare layer
+    /// pool and recently-closed `El::cache` targets resident without blocking the UI thread.
+    pub(crate) fn trim_unused(&mut self, gpu: &Arc<Gpu>, renderer: &mut Renderer, rt: &mut RuntimeCore) {
+        if !gpu.is_lost()
+            && crate::window::rest::should_poll_on_idle_rest(cfg!(target_os = "macos"), renderer.has_oversized_uploads_in_flight())
+        {
+            rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
+        }
+        renderer.trim_unused(&mut rt.text.atlas.resident_caches, &rt.images);
+        let wid = rt.residency_window_id();
+        let snap = renderer.residency_snapshot(wid, Some(&rt.text.atlas), Some(&rt.images));
+        rt.set_gpu_residency(Some(snap));
+        rt.set_gpu_resource_usage(Some(renderer.gpu_resource_usage_for(wid)));
+        crate::render::residency::publish_window_residency(snap);
     }
 
     /// Upgrades and clears any pending shared device for one last non-blocking poll on drop.
@@ -186,6 +217,180 @@ impl Retire<Weak<Gpu>> {
             Retire::Pending { gpu, done, .. } if !done.load(Ordering::Acquire) => gpu.upgrade(),
             _ => None,
         }
+    }
+}
+
+impl<T> Retire<Weak<T>> {
+    fn is_active(&self) -> bool {
+        matches!(
+            self,
+            Retire::Pending { gpu, done, .. }
+                if gpu.strong_count() > 0 && !done.load(Ordering::Acquire)
+        )
+    }
+
+    fn live_deadline(&self) -> Option<Instant> {
+        match self {
+            Retire::Pending { gpu, done, due, .. }
+                if gpu.strong_count() > 0 && !done.load(Ordering::Acquire) =>
+            {
+                Some(*due)
+            }
+            _ => None,
+        }
+    }
+
+    fn tracks(&self, target: &Arc<T>) -> bool {
+        match self {
+            Retire::Idle => false,
+            Retire::Pending { gpu, .. } => {
+                gpu.strong_count() > 0 && std::ptr::eq(gpu.as_ptr(), Arc::as_ptr(target))
+            }
+        }
+    }
+}
+
+/// Whether a dropped window host should poll `gpu` (or arm deferred non-blocking retirement) after
+/// dropping its own surface, compositor holds, readback staging buffers, and renderers: only when
+/// at least one sibling owner keeps the device alive (`strong_count > 1`) and it is not lost.
+/// When `strong_count <= 1`, dropping the last `Arc<Gpu>` destroys the `wgpu::Device` itself;
+/// polling a lost device is skipped so teardown never stalls.
+pub(crate) const fn should_poll_dropped_gpu(strong_count: usize, gpu_lost: bool) -> bool {
+    strong_count > 1 && !gpu_lost
+}
+
+/// Deduplicates `candidates` by pointer identity—dropping duplicate internal references first so
+/// `Arc::strong_count` reflects only *external* sibling owners—and yields every distinct healthy
+/// handle kept alive outside `candidates`.
+pub(crate) fn dedup_shared_arcs<T, const N: usize>(
+    candidates: [Option<Arc<T>>; N],
+    is_lost: impl Fn(&T) -> bool,
+) -> impl Iterator<Item = Arc<T>> {
+    let mut unique: [Option<Arc<T>>; N] = std::array::from_fn(|_| None);
+    let mut len = 0usize;
+    for candidate in candidates.into_iter().flatten() {
+        if !unique[..len].iter().flatten().any(|seen| Arc::ptr_eq(seen, &candidate)) {
+            unique[len] = Some(candidate);
+            len += 1;
+        }
+    }
+    unique
+        .into_iter()
+        .flatten()
+        .filter(move |arc| should_poll_dropped_gpu(Arc::strong_count(arc), is_lost(arc)))
+}
+
+/// One-shot GPU slot teardown shared by `Host::release_gpu_for_drop` and `Drop for Host`.
+///
+/// Drops `initial_gpu`, `parked_gpu`'s renderer (and duplicate `Arc<Gpu>`), and `active_gpu`'s
+/// renderer, runs `terminal_loss.prepare_clean_gpu_drop` once with exact external-owner
+/// `Arc::strong_count` detection (upgrading `retire` strictly afterwards so its weak handle never
+/// inflates `is_last`), and invokes `on_shared` once for each distinct healthy `Arc<Gpu>` still
+/// owned by a sibling window or overlay.
+pub(crate) fn drain_host_gpus_for_drop(
+    gpu_dropped: &mut bool,
+    initial_gpu: &mut Option<Arc<Gpu>>,
+    parked_gpu: &mut Option<(Arc<Gpu>, Renderer)>,
+    active_gpu: &mut Option<(Arc<Gpu>, Renderer)>,
+    retire: &mut Retire,
+    terminal_loss: &crate::render::loss_latch::TerminalLoss,
+    mut on_shared: impl FnMut(Arc<Gpu>),
+) {
+    if *gpu_dropped {
+        return;
+    }
+    *gpu_dropped = true;
+    *initial_gpu = None;
+
+    let parked = parked_gpu.take().and_then(|(gpu, renderer)| {
+        drop(renderer);
+        let dup = active_gpu.as_ref().is_some_and(|(active, _)| Arc::ptr_eq(active, &gpu));
+        (!dup).then_some(gpu)
+    });
+    let active = active_gpu.take().map(|(gpu, renderer)| {
+        if gpu.is_lost() {
+            crate::render::residency::purge_lost_device_epoch(renderer.device_key().as_u64());
+        }
+        terminal_loss.prepare_clean_gpu_drop(Some(&gpu));
+        drop(renderer);
+        gpu
+    });
+    if active.is_none() {
+        terminal_loss.prepare_clean_gpu_drop(None);
+    }
+    // Upgrade `retire` strictly after `prepare_clean_gpu_drop` so its weak reference never
+    // inflates `Arc::strong_count(&gpu)` when determining `is_last` for a terminal latch.
+    let pending_retire = retire.take_gpu();
+
+    for gpu in dedup_shared_arcs([active, parked, pending_retire], Gpu::is_lost) {
+        on_shared(gpu);
+    }
+}
+
+/// Event-loop-owned pending GPU retirements handed off by permanently closed windows whose last
+/// submission was still in flight when their `Host` dropped.
+///
+/// Stores only `Weak` references so closed windows never pin a device alive, deduplicates by
+/// pointer identity (keeping at most one entry per live device), and drops completed or dead
+/// entries immediately.
+pub(crate) struct RetireSet<T = Gpu> {
+    entries: Vec<Retire<Weak<T>>>,
+}
+
+impl<T> Default for RetireSet<T> {
+    fn default() -> Self {
+        Self { entries: Vec::new() }
+    }
+}
+
+impl<T> RetireSet<T> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Earliest retry deadline across still-pending live entries (`None` when empty, completed,
+    /// or every tracked device has already dropped).
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.entries.iter().filter_map(Retire::live_deadline).min()
+    }
+
+    /// Drops completed, idle, or already-deallocated device entries without polling.
+    pub(crate) fn prune_inactive(&mut self) {
+        self.entries.retain(Retire::is_active);
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+impl RetireSet<Gpu> {
+    /// Polls `gpu` once without waiting and keeps a deferred non-blocking retry entry only while
+    /// work remains in flight on `gpu`. Replaces any existing entry for the same `Gpu`.
+    pub(crate) fn retire_now(&mut self, gpu: &Arc<Gpu>, now: Instant) {
+        self.prune_inactive();
+        if let Some(idx) = self.entries.iter().position(|entry| entry.tracks(gpu)) {
+            self.entries[idx].retire_now(gpu, now);
+            if !self.entries[idx].is_active() {
+                self.entries.swap_remove(idx);
+            }
+            return;
+        }
+        let mut entry = Retire::default();
+        entry.retire_now(gpu, now);
+        if entry.is_active() {
+            self.entries.push(entry);
+        }
+    }
+
+    /// Polls every entry whose retry deadline has arrived and removes completed, lost, or dropped
+    /// entries.
+    pub(crate) fn poll_due(&mut self, now: Instant) {
+        self.prune_inactive();
+        self.entries.retain_mut(|entry| {
+            entry.poll_due(now);
+            entry.is_active()
+        });
     }
 }
 

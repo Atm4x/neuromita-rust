@@ -10,6 +10,7 @@ fn solid_frame(r: u8, g: u8, b: u8, actual_time: f64) -> DecodedFrame {
         width: 2,
         height: 2,
         rgba: vec![r, g, b, 255, r, g, b, 255, r, g, b, 255, r, g, b, 255],
+        gamut: rune_image::ColorGamut::Srgb,
         actual_time,
     }
 }
@@ -252,12 +253,25 @@ fn explicit_cancel_settles_remaining_slots_and_unblocks_wait() {
 fn cancelled_queued_batches_prune_on_enqueue_while_uncancelled_keep_fifo() {
     let worker_cap = 4usize.min(std::thread::available_parallelism().map_or(1, |n| n.get()));
     let entered = Arc::new((Mutex::new(0usize), Condvar::new()));
-    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let gate_first = Arc::new((Mutex::new(false), Condvar::new()));
+    let gate_rest = Arc::new((Mutex::new(false), Condvar::new()));
+
+    struct ReleaseGates(Arc<(Mutex<bool>, Condvar)>, Arc<(Mutex<bool>, Condvar)>);
+    impl Drop for ReleaseGates {
+        fn drop(&mut self) {
+            for gate in [&self.0, &self.1] {
+                let mut open = gate.0.lock().unwrap_or_else(|e| e.into_inner());
+                *open = true;
+                gate.1.notify_all();
+            }
+        }
+    }
+    let _release_gates = ReleaseGates(gate_first.clone(), gate_rest.clone());
 
     let mut blockers = Vec::with_capacity(worker_cap);
     for i in 0..worker_cap {
         let entered = entered.clone();
-        let gate = gate.clone();
+        let gate = if i == 0 { gate_first.clone() } else { gate_rest.clone() };
         let opener: TestOpener = Arc::new(move |_, _, _, _| {
             {
                 let mut n = entered.0.lock().unwrap();
@@ -352,17 +366,26 @@ fn cancelled_queued_batches_prune_on_enqueue_while_uncancelled_keep_fifo() {
     let unreleased = cancelled_tokens.iter().filter(|t| Arc::strong_count(t) > 1).count();
     let live_queued = live_batches.iter().all(|(t, _)| Arc::strong_count(t) == 2);
 
-    // Always release workers before asserting so a failing assertion cannot leave workers parked.
+    // Release one worker first so the surviving queued batches drain strictly sequentially rather
+    // than racing across multiple concurrent workers when recording `order`, then release the rest.
     {
-        let mut open = gate.0.lock().unwrap();
+        let mut open = gate_first.0.lock().unwrap();
         *open = true;
-        gate.1.notify_all();
+        gate_first.1.notify_all();
     }
-    for blocker in &blockers {
+    blockers[0].wait();
+    for (_, strip) in &live_batches {
+        strip.wait();
+    }
+    {
+        let mut open = gate_rest.0.lock().unwrap();
+        *open = true;
+        gate_rest.1.notify_all();
+    }
+    for blocker in &blockers[1..] {
         blocker.wait();
     }
     for (_, strip) in &live_batches {
-        strip.wait();
         assert!(strip.is_done());
         assert!(strip.frame(0).unwrap().is_ready());
     }
@@ -567,6 +590,7 @@ fn reference_wgsl_convert(y_u8: u8, cb_u8: u8, cr_u8: u8, format: Format, color:
     let (kr, kb) = match color.matrix {
         Matrix::Bt601 => (0.299f32, 0.114f32),
         Matrix::Bt709 => (0.2126f32, 0.0722f32),
+        Matrix::Bt2020 => (0.2627f32, 0.0593f32),
     };
     let r = y + 2.0 * (1.0 - kr) * cr;
     let b = y + 2.0 * (1.0 - kb) * cb;
@@ -579,6 +603,12 @@ fn reference_wgsl_convert(y_u8: u8, cb_u8: u8, cr_u8: u8, format: Format, color:
                 let lin = if x < 0.081 { x / 4.5 } else { ((x + 0.099) / 1.099).powf(1.0 / 0.45) }.clamp(0.0, 1.0);
                 if lin <= 0.003_130_8 { lin * 12.92 } else { 1.055 * lin.powf(1.0 / 2.4) - 0.055 }
             }
+            Transfer::Linear => {
+                if x <= 0.003_130_8 { x * 12.92 } else { 1.055 * x.powf(1.0 / 2.4) - 0.055 }
+            }
+            Transfer::Pq | Transfer::Hlg => rune_core::color::srgb_encode(
+                crate::native_surface::tone_map_bt2390([crate::native_surface::linear(x, color.transfer); 3], crate::native_surface::DEFAULT_HDR_PEAK_NITS, 1.0)[0].clamp(0.0, 1.0),
+            ),
         };
         (out.clamp(0.0, 1.0) * 255.0).round() as u8
     };
@@ -599,8 +629,8 @@ fn nv12_color_conversions_match_video_wgsl_equations() {
     ];
     for format in [Format::Nv12Video, Format::Nv12Full] {
         for matrix in [Matrix::Bt601, Matrix::Bt709] {
-            for transfer in [Transfer::Srgb, Transfer::Bt709] {
-                let color = ColorInfo { matrix, transfer };
+            for transfer in [Transfer::Srgb, Transfer::Bt709, Transfer::Linear] {
+                let color = ColorInfo { matrix, transfer, gamut: rune_image::ColorGamut::Srgb };
                 for &(y, cb, cr) in &samples {
                     let frame = ByteFrame {
                         width: 2,
@@ -636,7 +666,7 @@ fn nv12_applies_all_eight_orient_transforms() {
         width: bw as u32,
         height: bh as u32,
         format: Format::Nv12Full,
-        color: ColorInfo { matrix: Matrix::Bt709, transfer: Transfer::Srgb },
+        color: ColorInfo::default(),
         planes: [luma.clone(), chroma],
     };
     let all_orients = [
@@ -667,7 +697,7 @@ fn nv12_applies_all_eight_orient_transforms() {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows")))]
 #[test]
 fn unsupported_platform_settles_immediately_with_error_and_no_blank_image() {
     let wakes = Arc::new(AtomicUsize::new(0));
@@ -688,12 +718,12 @@ fn unsupported_platform_settles_immediately_with_error_and_no_blank_image() {
     strip.wait();
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows"))]
 fn fixture_path(name: &str) -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rune/tests/fixtures").join(name)
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows"))]
 #[test]
 fn real_mp4_rgbw_exact_downscale_keyframe_and_clamping() {
     let path = fixture_path("rgbw.mp4");
@@ -779,7 +809,7 @@ fn real_mp4_rgbw_exact_downscale_keyframe_and_clamping() {
     assert!(c1[0] > 200 && c1[1] > 200 && c1[2] > 200, "clamped 10.0 -> white: {c1:?}");
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows"))]
 #[test]
 fn real_mp4_quadrants_rot90_decodes_upright_with_four_distinct_quadrants() {
     let path = fixture_path("quadrants-rot90.mp4");
@@ -810,7 +840,7 @@ fn real_mp4_quadrants_rot90_decodes_upright_with_four_distinct_quadrants() {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows"))]
 #[test]
 fn real_audio_only_missing_and_headers_fail_cleanly_without_blank_images() {
     for name in ["silence.m4a", "silence.wav"] {
@@ -842,4 +872,125 @@ fn real_audio_only_missing_and_headers_fail_cleanly_without_blank_images() {
         assert!(!headers.frame(0).unwrap().is_ready());
         assert!(headers.frame(0).unwrap().error().unwrap().contains("headers"));
     }
+}
+
+#[test]
+fn thumbnail_preserves_display_p3_gamut_and_clamps_to_rgba() {
+    use rune_image::ColorGamut;
+
+    let gate = Arc::new(Barrier::new(2));
+    let gate_dec = gate.clone();
+    let strip = Thumbnails::request("p3-clip.mov")
+        .times([0.0, 0.0, 0.5])
+        .start_with_decoder(Arc::new(move |_, _, _, _| {
+            let g = gate_dec.clone();
+            Ok(Box::new(FnDecoder {
+                decode: move |at, _, _| {
+                    if at == 0.0 {
+                        g.wait();
+                    }
+                    let gamut = if at == 0.0 { ColorGamut::DisplayP3 } else { ColorGamut::Srgb };
+                    Ok(DecodedFrame {
+                        width: 1,
+                        height: 1,
+                        rgba: vec![200, 120, 60, 255],
+                        gamut,
+                        actual_time: at,
+                    })
+                },
+                dropped: None,
+            }))
+        }));
+
+    // Unready thumbnail defaults to ColorGamut::Srgb.
+    assert_eq!(strip.frame(0).unwrap().gamut(), ColorGamut::Srgb);
+    gate.wait();
+    strip.wait();
+
+    // Both deduplicated slots at t=0.0 inherit DisplayP3 and raw P3 bytes while to_rgba() returns clamped sRGB.
+    for idx in [0, 1] {
+        let f = strip.frame(idx).unwrap();
+        assert!(f.is_ready());
+        assert_eq!(f.gamut(), ColorGamut::DisplayP3, "slot {idx}");
+        assert_eq!(f.pixels().gamut(), ColorGamut::DisplayP3, "slot {idx}");
+        assert_eq!(f.pixels().with_rgba(|_, _, b| b.to_vec()), Some(vec![200, 120, 60, 255]));
+        let (_, _, srgb) = f.pixels().to_rgba().unwrap();
+        assert!(srgb[0].abs_diff(213) <= 1 && srgb[1].abs_diff(115) <= 1 && srgb[2].abs_diff(42) <= 1, "{srgb:?}");
+    }
+
+    // sRGB slot at t=0.5 stays ColorGamut::Srgb with exact byte round-trip.
+    let srgb_frame = strip.frame(2).unwrap();
+    assert_eq!(srgb_frame.gamut(), ColorGamut::Srgb);
+    assert_eq!(srgb_frame.pixels().to_rgba(), Some((1, 1, vec![200, 120, 60, 255])));
+}
+
+#[test]
+fn rgba16float_thumbnail_encodes_linear_and_rejects_truncated() {
+    // Two pixels: [4.0, 0.25, -0.25, 1.0] and [0.5, 0.0, 1.0, 1.0] in IEEE 754 binary16.
+    let mut bytes = Vec::with_capacity(16);
+    for h in [0x4400u16, 0x3400, 0xb400, 0x3c00, 0x3800, 0x0000, 0x3c00, 0x3c00] {
+        bytes.extend_from_slice(&h.to_le_bytes());
+    }
+    let frame = ByteFrame {
+        width: 2,
+        height: 1,
+        format: Format::Rgba16Float,
+        color: ColorInfo { matrix: Matrix::Bt709, transfer: Transfer::Linear, gamut: rune_image::ColorGamut::Srgb },
+        planes: [bytes, Vec::new()],
+    };
+    let (w, h, rgba) = byte_frame_to_rgba(&frame, Orient::UP).unwrap();
+    assert_eq!((w, h), (2, 1));
+    let srgb_quarter = (rune_core::color::srgb_encode(0.25) * 255.0).round() as u8;
+    let srgb_half = (rune_core::color::srgb_encode(0.5) * 255.0).round() as u8;
+    assert_eq!(rgba, vec![255, srgb_quarter, 0, 255, srgb_half, 0, 255, 255]);
+
+    let truncated = ByteFrame { planes: [vec![0u8; 15], Vec::new()], ..frame };
+    assert!(byte_frame_to_rgba(&truncated, Orient::UP).is_err());
+}
+
+#[test]
+fn p010_and_bt2020_thumbnail_conversion_and_truncation() {
+    let pack = |words: &[u16]| words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+    // 2x2 P010Video neutral black (64), neutral white (940), and pure BT.2020 red (294, 387, 960).
+    let color = ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Linear, gamut: rune_image::ColorGamut::Bt2020 };
+    let black = ByteFrame {
+        width: 2,
+        height: 2,
+        format: Format::P010Video,
+        color,
+        planes: [pack(&[64 << 6; 4]), pack(&[512 << 6, 512 << 6])],
+    };
+    assert_eq!(byte_frame_to_rgba(&black, Orient::UP).unwrap(), (2, 2, [0, 0, 0, 255].repeat(4)));
+
+    let white = ByteFrame {
+        planes: [pack(&[940 << 6; 4]), pack(&[512 << 6, 512 << 6])],
+        ..black
+    };
+    assert_eq!(byte_frame_to_rgba(&white, Orient::UP).unwrap(), (2, 2, [255, 255, 255, 255].repeat(4)));
+
+    // Full-range P010 white uses 1023 << 6 = 65472 (not 65535) and maps to exact 255.
+    let full_white = ByteFrame {
+        width: 2,
+        height: 2,
+        format: Format::P010Full,
+        color,
+        planes: [pack(&[1023 << 6; 4]), pack(&[512 << 6, 512 << 6])],
+    };
+    assert_eq!(byte_frame_to_rgba(&full_white, Orient::UP).unwrap(), (2, 2, [255, 255, 255, 255].repeat(4)));
+
+    // BT.2020 pure red clamps negative G/B to 0 and R (> 1.0) to 255 in sRGB RGBA8.
+    let red = ByteFrame {
+        width: 2,
+        height: 2,
+        format: Format::P010Video,
+        color,
+        planes: [pack(&[294 << 6; 4]), pack(&[387 << 6, 960 << 6])],
+    };
+    assert_eq!(byte_frame_to_rgba(&red, Orient::UP).unwrap(), (2, 2, [255, 0, 0, 255].repeat(4)));
+
+    // Truncated luma or chroma plane returns an error.
+    let bad_y = ByteFrame { width: 2, height: 2, format: Format::P010Video, color, planes: [vec![0u8; 7], vec![0u8; 4]] };
+    let bad_uv = ByteFrame { width: 2, height: 2, format: Format::P010Video, color, planes: [vec![0u8; 8], vec![0u8; 3]] };
+    assert!(byte_frame_to_rgba(&bad_y, Orient::UP).is_err());
+    assert!(byte_frame_to_rgba(&bad_uv, Orient::UP).is_err());
 }

@@ -2,14 +2,45 @@
 use super::*;
 use rune::PointerPress;
 
-pub(super) type LinkWire = (Rc<dyn Fn(El) -> El>, Option<std::any::TypeId>);
+pub(super) struct LinkWire {
+    pub(super) wire: Rc<dyn Fn(El) -> El>,
+    pub(super) type_id: std::any::TypeId,
+    pub(super) captures: bool,
+}
 pub(super) type LinkLook = Rc<dyn Fn(&str) -> Option<(Span, LinkPaint)>>;
 pub(super) type LinkRing = Rc<dyn Fn(&str) -> Option<(Color, f32)>>;
-pub(super) type LinkHelp = Rc<dyn Fn(&str) -> Option<String>>;
+pub(super) type LinkHelp = (Rc<dyn Fn(&str) -> Option<String>>, std::any::TypeId);
+pub(super) type LinkTargets = Rc<dyn Fn(&str) -> bool>;
 pub(super) type CodeLink = (Rc<dyn Fn(&str) -> Option<String>>, Color);
+pub(super) type LinkPillWire = (Rc<dyn Fn(&str) -> Option<(rune::PillStyle, Option<rune::Pixels>)>>, std::any::TypeId);
+pub(super) type ResolvedLinkPills = Vec<(usize, usize, rune::PillStyle, Option<rune::Pixels>)>;
 
-fn fn_tag<F: 'static>(_: &F) -> Option<std::any::TypeId> {
-    (std::mem::size_of::<F>() == 0).then(std::any::TypeId::of::<F>)
+/// Explicit caller-supplied cache keys for capturing link callbacks, so settled blocks and
+/// 32-block chunks containing links stay memoised across streaming tokens and invalidate only
+/// when the key changes.
+#[derive(Default)]
+pub(super) struct LinkMemoKeys {
+    pub(super) on_link: Option<u64>,
+    pub(super) on_link_secondary: Option<u64>,
+    pub(super) on_link_hover: Option<u64>,
+    pub(super) link_help: Option<u64>,
+    pub(super) link_favicon: Option<u64>,
+    pub(super) link_pill: Option<u64>,
+}
+
+pub(super) fn type_id_of<F: 'static>(_: &F) -> std::any::TypeId {
+    std::any::TypeId::of::<F>()
+}
+
+fn fn_meta<F: 'static>(_: &F) -> (std::any::TypeId, bool) {
+    (std::any::TypeId::of::<F>(), std::mem::size_of::<F>() != 0)
+}
+
+fn wire_memoable(wire: Option<&LinkWire>, key: Option<u64>) -> bool {
+    match wire {
+        None => true,
+        Some(w) => !w.captures || key.is_some(),
+    }
 }
 
 impl Markdown {
@@ -25,15 +56,24 @@ impl Markdown {
     /// commit (an app's own `scheme:id` links, say). Replaces any earlier `on_link` or `on_link_tx`
     /// handler (the later call wins).
     pub fn on_link_tx<S: 'static>(mut self, f: impl Fn(&mut S, &str, &mut Tx) + 'static) -> Self {
-        let tag = fn_tag(&f);
+        let (type_id, captures) = fn_meta(&f);
         let f = Rc::new(f);
-        self.on_link = Some((
-            Rc::new(move |e: El| {
+        self.on_link = Some(LinkWire {
+            wire: Rc::new(move |e: El| {
                 let f = f.clone();
                 e.on_link(move |s: &mut S, url, tx| f(s, url, tx))
             }),
-            tag,
-        ));
+            type_id,
+            captures,
+        });
+        self
+    }
+    /// Cache key for [`Self::on_link`] / [`Self::on_link_tx`]: pass everything a capturing
+    /// handler depends on (such as a session or message ID) so settled blocks and chunks with
+    /// links stay memoised across streaming tokens and rebuild only when the key changes.
+    /// Non-capturing handlers stay memoised automatically without a key.
+    pub fn on_link_key(mut self, key: impl Hash) -> Self {
+        self.link_keys.on_link = Some(crate::syntax::hash_of(key));
         self
     }
     /// Whether right-clicking (or pressing the context-menu key on) a Markdown link with a real
@@ -63,15 +103,23 @@ impl Markdown {
     /// press from the menus of the elements around the Markdown, which still get right-clicks
     /// elsewhere in the text. Links show a hand and are Tab stops with this alone, too.
     pub fn on_link_secondary<S: 'static>(mut self, f: impl Fn(&mut S, &str, PointerPress, &mut Tx) + 'static) -> Self {
-        let tag = fn_tag(&f);
+        let (type_id, captures) = fn_meta(&f);
         let f = Rc::new(f);
-        self.on_link_secondary = Some((
-            Rc::new(move |e: El| {
+        self.on_link_secondary = Some(LinkWire {
+            wire: Rc::new(move |e: El| {
                 let f = f.clone();
                 e.on_link_secondary(move |s: &mut S, url, p, tx| f(s, url, p, tx))
             }),
-            tag,
-        ));
+            type_id,
+            captures,
+        });
+        self
+    }
+    /// Cache key for [`Self::on_link_secondary`]: pass everything a capturing handler depends on
+    /// so settled blocks and chunks with links stay memoised across streaming tokens and rebuild
+    /// only when the key changes.
+    pub fn on_link_secondary_key(mut self, key: impl Hash) -> Self {
+        self.link_keys.on_link_secondary = Some(crate::syntax::hash_of(key));
         self
     }
     /// Called when the pointer enters, switches between, or leaves any rendered link (mirroring
@@ -107,15 +155,23 @@ impl Markdown {
         mut self,
         f: impl Fn(&mut S, Option<&str>, Option<[f32; 4]>, &mut Tx) + 'static,
     ) -> Self {
-        let tag = fn_tag(&f);
+        let (type_id, captures) = fn_meta(&f);
         let f = Rc::new(f);
-        self.on_link_hover = Some((
-            Rc::new(move |e: El| {
+        self.on_link_hover = Some(LinkWire {
+            wire: Rc::new(move |e: El| {
                 let f = f.clone();
                 e.on_link_hover(move |s: &mut S, url, rect, tx| f(s, url, rect, tx))
             }),
-            tag,
-        ));
+            type_id,
+            captures,
+        });
+        self
+    }
+    /// Cache key for [`Self::on_link_hover`]: pass everything a capturing handler depends on so
+    /// settled blocks and chunks with links stay memoised across streaming tokens and rebuild
+    /// only when the key changes.
+    pub fn on_link_hover_key(mut self, key: impl Hash) -> Self {
+        self.link_keys.on_link_hover = Some(crate::syntax::hash_of(key));
         self
     }
     /// A look for some links by destination. `f` returns `None` for the default look
@@ -140,7 +196,36 @@ impl Markdown {
     /// the pointer rests on the link ([`Link::help`]): where it goes, say. Links take it only
     /// with a handler ([`Self::on_link`], [`Self::on_link_secondary`], or [`Self::on_link_hover`]).
     pub fn link_help(mut self, f: impl Fn(&str) -> Option<String> + 'static) -> Self {
-        self.link_help = Some(Rc::new(f));
+        let tid = type_id_of(&f);
+        self.link_help = Some((Rc::new(f), tid));
+        self
+    }
+    /// Cache key for [`Self::link_help`]: pass everything the tooltip callback depends on beyond
+    /// the URL (such as the UI locale or revision) so settled blocks and chunks with links stay
+    /// memoised without re-querying every URL per frame, rebuilding only when the key changes.
+    pub fn link_help_key(mut self, key: impl Hash) -> Self {
+        self.link_keys.link_help = Some(crate::syntax::hash_of(key));
+        self
+    }
+    /// Which link destinations render as links (`true` keeps the link; `false` draws its label
+    /// as plain text). Called with every destination: written (inline, reference, `<…>`),
+    /// autolinked, matched by [`Self::text_links`], or named by [`Self::code_link`]. A refused link keeps its emphasis and inline
+    /// code, draws without link styling, rings or icons, takes no press, secondary press, hover,
+    /// context menu or [`Self::link_help`] tooltip, is not a Tab stop, and has no `link` role.
+    /// Applies with or without a handler; without this, every destination is a link.
+    ///
+    /// ```
+    /// # use rune_kit::{Kit, Markdown};
+    /// # struct App;
+    /// # impl App { fn open(&mut self, _: &str) {} }
+    /// # let kit = Kit::neutral(true);
+    /// let _view = Markdown::new("[site](https://example.com), [hosts](file:///etc/hosts)")
+    ///     .link_targets(|url| url.starts_with("https:") || url.starts_with("http:"))
+    ///     .on_link(|s: &mut App, url| s.open(url))
+    ///     .build(&kit);
+    /// ```
+    pub fn link_targets(mut self, f: impl Fn(&str) -> bool + 'static) -> Self {
+        self.link_targets = Some(Rc::new(f));
         self
     }
     /// Inline code that names something to open, as Desktop's Markdown draws a path to a file
@@ -153,6 +238,73 @@ impl Markdown {
         self.code_link = Some((Rc::new(f), color));
         self
     }
+    /// Draws chosen links as rounded inline pills (with an optional leading full-colour
+    /// [`Pixels`](rune::Pixels) image inside the chip, matching [`El::pill`] and
+    /// [`El::pill_with_image`]) by destination (`None`: draw as a regular link).
+    ///
+    /// Matched links render as pills in place of [`MarkdownStyle::link_icons`],
+    /// [`Self::link_style`] and [`Self::link_ring`], and work for any link scheme (not only
+    /// `http:` / `https:`), while keeping link click ([`Self::on_link`]), secondary press
+    /// ([`Self::on_link_secondary`]), hover ([`Self::on_link_hover`]), tooltips
+    /// ([`Self::link_help`]), keyboard focus, accessibility, selection and copy. Links refused
+    /// by [`Self::link_targets`] never invoke this callback.
+    ///
+    /// Pair with [`Self::link_pill_key`] when the closure captures changing state (such as a
+    /// loaded-logo revision counter) so settled blocks and chunks stay memoised across
+    /// streaming tokens.
+    ///
+    /// ```
+    /// # use rune::{Color, PillStyle, Pixels};
+    /// # use rune_kit::{Kit, Markdown};
+    /// # let chip = Color::WHITE.alpha(0.12);
+    /// # let border = Color::WHITE.alpha(0.24);
+    /// # let logo = Pixels::new();
+    /// # let kit = Kit::neutral(true);
+    /// let _view = Markdown::new("[Gmail](plugin:gmail) get me my recent emails")
+    ///     .link_pill(move |url| {
+    ///         (url == "plugin:gmail").then(|| {
+    ///             (PillStyle::new().bg(chip).ring(border, 1.0).radius(999.0), Some(logo.clone()))
+    ///         })
+    ///     })
+    ///     .build(&kit);
+    /// ```
+    pub fn link_pill(
+        mut self,
+        f: impl Fn(&str) -> Option<(rune::PillStyle, Option<rune::Pixels>)> + 'static,
+    ) -> Self {
+        let tid = type_id_of(&f);
+        self.link_pill = Some((Rc::new(f), tid));
+        self
+    }
+    /// Cache key for [`Self::link_pill`]: pass everything the pill callback depends on beyond
+    /// the URL (such as a loaded-logo revision counter or theme revision) so settled blocks,
+    /// table rows and chunks with links stay memoised without re-querying every URL per frame,
+    /// rebuilding only when the key changes.
+    pub fn link_pill_key(mut self, key: impl Hash) -> Self {
+        self.link_keys.link_pill = Some(crate::syntax::hash_of(key));
+        self
+    }
+}
+
+pub(super) fn is_link_pill(
+    pills: &[(usize, usize, rune::PillStyle, Option<rune::Pixels>)],
+    a: usize,
+    b: usize,
+) -> bool {
+    !pills.is_empty() && pills.binary_search_by_key(&(a, b), |p| (p.0, p.1)).is_ok()
+}
+
+pub(super) fn apply_link_pills(
+    mut e: El,
+    pills: &[(usize, usize, rune::PillStyle, Option<rune::Pixels>)],
+) -> El {
+    for (a, b, style, image) in pills {
+        e = match image {
+            Some(pixels) => e.pill_with_image(*a..*b, *style, pixels.clone()),
+            None => e.pill(*a..*b, *style),
+        };
+    }
+    e
 }
 
 fn find_link_url(links: &[(usize, usize, String)], a: usize, b: usize) -> Option<&str> {
@@ -160,37 +312,68 @@ fn find_link_url(links: &[(usize, usize, String)], a: usize, b: usize) -> Option
     links.get(idx).filter(|l| (l.0, l.1) == (a, b)).map(|l| l.2.as_str())
 }
 
-impl Renderer {
-    /// `inl` with the inline code [`Markdown::code_link`] names as links among its links.
-    pub(super) fn with_code_links<'a>(&self, inl: &'a Inline) -> std::borrow::Cow<'a, Inline> {
-        let Some((f, _)) = &self.code_link else { return std::borrow::Cow::Borrowed(inl) };
-        let found: Vec<(usize, usize, String)> = inl
-            .spans
-            .iter()
-            .filter(|&&(a, b, st)| {
-                matches!(st, Style::Code)
-                    && !inl
-                        .links
-                        .partition_point(|l| l.0 <= a)
-                        .checked_sub(1)
-                        .is_some_and(|i| b <= inl.links[i].1)
-            })
-            .filter_map(|&(a, b, _)| f(inl.text[a..b].trim()).map(|url| (a, b, url)))
-            .collect();
-        if found.is_empty() {
+impl Renderer<'_> {
+    /// `inl` with [`Markdown::code_link`] destinations added and destinations refused by
+    /// [`Markdown::link_targets`] removed from both `links` and `Style::Link` spans.
+    pub(super) fn resolve_links<'a>(&self, inl: &'a Inline) -> std::borrow::Cow<'a, Inline> {
+        if self.code_link.is_none() && self.link_targets.is_none() {
+            return std::borrow::Cow::Borrowed(inl);
+        }
+        let allow = |url: &str| self.link_targets.as_ref().is_none_or(|f| f(url));
+        let found: Vec<(usize, usize, String)> = match &self.code_link {
+            Some((f, _)) => inl
+                .spans
+                .iter()
+                .filter(|&&(a, b, st)| {
+                    let (a, b) = (a as usize, b as usize);
+                    matches!(st, Style::Code)
+                        && !inl
+                            .links
+                            .partition_point(|l| l.0 <= a)
+                            .checked_sub(1)
+                            .is_some_and(|i| b <= inl.links[i].1)
+                })
+                .filter_map(|&(a, b, _)| {
+                    let (a, b) = (a as usize, b as usize);
+                    f(inl.text[a..b].trim()).filter(|u| allow(u)).map(|url| (a, b, url))
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        let keep: Option<Vec<bool>> = self.link_targets.as_ref().filter(|_| !inl.links.is_empty()).map(|f| {
+            inl.links.iter().map(|(_, _, url)| f(url)).collect()
+        });
+        let dropped_any = keep.as_ref().is_some_and(|k| k.iter().any(|&ok| !ok));
+        if found.is_empty() && !dropped_any {
             return std::borrow::Cow::Borrowed(inl);
         }
         let mut out = inl.clone();
-        for (a, b, url) in found {
-            out.spans.push((a, b, Style::Link));
-            out.links.push((a, b, url));
+        if let Some(keep) = keep
+            && dropped_any
+        {
+            let mut li = 0;
+            out.links.retain(|_| {
+                let ok = keep[li];
+                li += 1;
+                ok
+            });
+            out.spans.retain(|sp| !matches!(sp.2, Style::Link) || find_link_url(&out.links, sp.0 as usize, sp.1 as usize).is_some());
         }
-        out.links.sort_by_key(|l| (l.0, l.1));
-        let mut k = 0;
-        for sp in &mut out.spans {
-            if matches!(sp.2, Style::Link) {
-                (sp.0, sp.1) = (out.links[k].0, out.links[k].1);
-                k += 1;
+        if !found.is_empty() {
+            for (a, b, url) in found {
+                if push_span(&mut out.spans, a, b, Style::Link) {
+                    out.links.push((a, b, url));
+                }
+            }
+            out.links.sort_by_key(|l| (l.0, l.1));
+            let mut k = 0;
+            for sp in &mut out.spans {
+                if matches!(sp.2, Style::Link) && k < out.links.len() {
+                    if let (Ok(a), Ok(b)) = (u32::try_from(out.links[k].0), u32::try_from(out.links[k].1)) {
+                        (sp.0, sp.1) = (a, b);
+                    }
+                    k += 1;
+                }
             }
         }
         std::borrow::Cow::Owned(out)
@@ -205,7 +388,7 @@ impl Renderer {
             .spans
             .iter()
             .filter(|s| matches!(s.2, Style::Code))
-            .map(|&(a, b, _)| (a, b))
+            .map(|&(a, b, _)| (a as usize, b as usize))
             .collect();
         ranges.sort_unstable();
         ranges
@@ -242,12 +425,82 @@ impl Renderer {
         }
     }
 
-    /// The single place a link press is connected: each of `inl.links` becomes a pressable
-    /// span of `e` (the text element holding it) reporting its destination.
-    pub(super) fn wire_link(&self, mut e: El, inl: &Inline) -> El {
-        let inl = &*self.with_code_links(inl);
+    /// Resolves [`Markdown::link_pill`] once per link in `inl` (sorted by `(start, end)`).
+    pub(super) fn resolve_link_pills(&self, inl: &Inline) -> ResolvedLinkPills {
+        let Some((f, _)) = &self.link_pill else { return Vec::new() };
+        if inl.links.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for (a, b, url) in &inl.links {
+            if *a >= *b
+                || *b > inl.text.len()
+                || !inl.text.is_char_boundary(*a)
+                || !inl.text.is_char_boundary(*b)
+            {
+                continue;
+            }
+            if let Some((style, image)) = f(url) {
+                out.push((*a, *b, style, image));
+            }
+        }
+        out
+    }
+
+    /// Adjusts table cell `(min, max)` content widths for links drawn as pills by
+    /// [`Markdown::link_pill`].
+    pub(super) fn link_pill_content_widths(
+        &self,
+        resolved: &Inline,
+        spans: &[Span],
+        pills: &[(usize, usize, rune::PillStyle, Option<rune::Pixels>)],
+        font: TextStyle,
+        (min, max): (f32, f32),
+    ) -> (f32, f32) {
+        if pills.is_empty() {
+            return (min, max);
+        }
+        let mut max = max;
+        let mut widest = 0.0f32;
+        for (a, b, style, image) in pills {
+            let extra = style.extra_width(font.size, image.is_some());
+            if extra > 0.0 && extra.is_finite() {
+                max += extra;
+            }
+            let label_w = resolved.text.get(*a..*b).map_or(0.0, |t| {
+                let (rs, re) = (*a as u32, *b as u32);
+                let sub: Vec<Span> = spans
+                    .iter()
+                    .filter(|sp| sp.start < re && rs < sp.end)
+                    .map(|sp| Span {
+                        start: sp.start.max(rs) - rs,
+                        end: sp.end.min(re) - rs,
+                        ..sp.clone()
+                    })
+                    .collect();
+                let w = rune::text::measure(t, &sub, font, None).0;
+                if w.is_finite() { w.max(0.0) } else { 0.0 }
+            });
+            widest = widest.max(label_w + if extra.is_finite() { extra.max(0.0) } else { 0.0 });
+        }
+        let max = max.max(widest);
+        (min.min(max).max(widest), max)
+    }
+
+    /// The single place a link press is connected: each of `inl.links` (already resolved via
+    /// [`Self::resolve_links`]) becomes a pressable span of `e` (the text element holding it)
+    /// reporting its destination.
+    pub(super) fn wire_link_resolved(
+        &self,
+        mut e: El,
+        inl: &Inline,
+        link_pills: &[(usize, usize, rune::PillStyle, Option<rune::Pixels>)],
+    ) -> El {
         if let Some(ring) = self.link_ring.as_ref().filter(|_| !inl.links.is_empty()) {
             for (a, b, url) in &inl.links {
+                if is_link_pill(link_pills, *a, *b) {
+                    continue;
+                }
                 if let Some((color, width)) = ring(url) {
                     e = e.span_ring(*a, *b, color, width);
                 }
@@ -263,16 +516,69 @@ impl Renderer {
             None => LinkPaint::new().underline(self.s.accent),
         };
         let hover = |url: &str| self.link_look.as_ref().and_then(|f| f(url)).map_or(default, |l| l.1);
-        let help = |url: &str| self.link_help.as_ref().and_then(|f| f(url)).unwrap_or_default();
+        let help = |url: &str| self.link_help.as_ref().and_then(|(f, _)| f(url)).unwrap_or_default();
         let code_ranges = self.code_link_ranges(inl);
-        let hover_at = |a: usize, b: usize, url: &str| match self.code_link_color_in(a, b, &code_ranges, &inl.links) {
-            Some(c) => LinkPaint::new().underline(c.alpha(0.4)),
-            None => hover(url),
+        let hover_at = |a: usize, b: usize, url: &str| {
+            if is_link_pill(link_pills, a, b) {
+                return LinkPaint::new();
+            }
+            match self.code_link_color_in(a, b, &code_ranges, &inl.links) {
+                Some(c) => LinkPaint::new().underline(c.alpha(0.4)),
+                None => hover(url),
+            }
         };
         let e = inl.links.iter().fold(e, |e, (a, b, url)| e.link(Link::new(*a..*b, url.clone()).hover(hover_at(*a, *b, url)).help(help(url))));
         let e = if self.link_menu { e } else { e.link_menu(false) };
-        let e = match &self.on_link { Some((f, _)) => f(e), None => e };
-        let e = match &self.on_link_secondary { Some((f, _)) => f(e), None => e };
-        match &self.on_link_hover { Some((f, _)) => f(e), None => e }
+        let e = match &self.on_link { Some(w) => (w.wire)(e), None => e };
+        let e = match &self.on_link_secondary { Some(w) => (w.wire)(e), None => e };
+        match &self.on_link_hover { Some(w) => (w.wire)(e), None => e }
+    }
+
+    /// Whether blocks or chunks containing links can be memoised: non-capturing link handlers
+    /// qualify automatically, while capturing handlers require an explicit `*_key`.
+    pub(super) fn can_memo_links(&self, has_links: bool) -> bool {
+        !has_links
+            || (wire_memoable(self.on_link.as_ref(), self.link_keys.on_link)
+                && wire_memoable(self.on_link_secondary.as_ref(), self.link_keys.on_link_secondary)
+                && wire_memoable(self.on_link_hover.as_ref(), self.link_keys.on_link_hover))
+    }
+
+    /// Whether any per-URL link callback lacks an explicit memo key and must be queried per URL
+    /// (preventing chunk-level memoisation of link-bearing chunks).
+    pub(super) fn has_unkeyed_link_url_callbacks(&self) -> bool {
+        self.link_look.is_some()
+            || self.link_ring.is_some()
+            || (self.link_help.is_some() && self.link_keys.link_help.is_none())
+            || (self.s.link_icon.is_some()
+                && self.link_favicon.is_some()
+                && self.link_keys.link_favicon.is_none())
+            || (self.link_pill.is_some() && self.link_keys.link_pill.is_none())
+    }
+
+    /// Mixes link handler identities and explicit link callback keys into a link-bearing block
+    /// or chunk memo digest.
+    pub(super) fn hash_link_keys(&self, h: &mut memo::PairHasher) {
+        (
+            self.on_link.as_ref().map(|w| (w.type_id, self.link_keys.on_link)),
+            self.on_link_secondary.as_ref().map(|w| (w.type_id, self.link_keys.on_link_secondary)),
+            self.on_link_hover.as_ref().map(|w| (w.type_id, self.link_keys.on_link_hover)),
+            self.link_help.as_ref().map(|(_, tid)| self.link_keys.link_help.map(|k| (*tid, k))),
+            self.s
+                .link_icon
+                .and_then(|_| self.link_favicon.as_ref())
+                .map(|(_, tid)| self.link_keys.link_favicon.map(|k| (*tid, k))),
+            self.link_pill
+                .as_ref()
+                .map(|(_, tid)| self.link_keys.link_pill.map(|k| (*tid, k))),
+        )
+            .hash(h);
     }
 }
+
+#[cfg(test)]
+#[path = "links_tests.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "link_pill_tests.rs"]
+mod link_pill_tests;

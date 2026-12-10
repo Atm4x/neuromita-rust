@@ -23,18 +23,35 @@ pub(in crate::window) struct Native {
     pub(in crate::window) panel: Option<crate::platform::macos::Panel>,
     /// `El::system_material` views behind the Metal layer.
     pub(in crate::window) materials: crate::system_material::macos::Materials,
+    /// Hosted `El::native_view` containers above the Metal layer.
+    pub(in crate::window) native_views: crate::native_view::macos::NativeViews,
+    /// Core Animation `El::dot_cycle` layers above the Metal layer and below `native_views`.
+    pub(in crate::window) dot_cycles: crate::platform::macos::dot_cycle::DotCycleLayers,
     pub(in crate::window) help: crate::platform::macos::help::NativeHelp,
+    /// Tracks whether a macOS cursor sync was deferred during `-[NSWindow inLiveResize]`.
+    pub(in crate::window) cursor_sync: crate::window::chrome::platform_sync::MacosCursorSync,
     /// Redraws on full screen changes.
     pub(in crate::window) full_screen: crate::window::chrome::mac::FullScreenWatch,
+    /// Coalesced observer for screen-parameter and window-screen EDR headroom shifts.
+    pub(in crate::window) edr_observer: Option<crate::platform::macos::edr::EdrObserver>,
     /// Fn presses, which winit doesn't send, while the app wants modifier keys.
     pub(in crate::window) fn_key: Option<crate::input::fn_key::FnKey>,
     /// Hardware media keys (`NSEventTypeSystemDefined`), while the app opts into `App::media_keys`.
     pub(in crate::window) media_keys: Option<crate::input::media_keys::MediaKeys>,
     /// The new window's first frames, which may draw before AppKit reports it on screen.
     pub(in crate::window) prime: Prime,
+    /// Tracks whether the launch window's first drawable has reached the display, triggering one
+    /// immediate uncover redraw if a pre-order-in drawable was skipped or has not displayed yet.
+    pub(in crate::window) launch_display: super::LaunchDisplay,
     pub(in crate::window) launch_drawables: super::LaunchDrawables,
     /// Whether the layer's `drawableSize` was shrunk to `1×1` while hidden.
     pub(in crate::window) hidden_drawable: super::HiddenDrawable,
+    /// Lazy `COPY_SRC` upgrade state preserving `CAMetalLayer.framebufferOnly` (AFBC) at rest.
+    pub(in crate::window) copy_src: super::MetalCopySrc,
+    /// Coalesced, generation-scoped completion wake for native Metal GPU-slot backpressure.
+    pub(in crate::window) slot_wake: super::MetalSlotWake,
+    /// Whether the GPU or the CPU renderer draws this window's frames (`window::macos`).
+    pub(in crate::window) mode: crate::window::macos::SurfaceMode,
     /// Forgets the window's traffic-light spot.
     pub(in crate::window) _spot: crate::platform::macos::traffic_lights::Spot,
     /// Forgets the window's drag-destination state.
@@ -102,15 +119,40 @@ pub(in crate::window) struct Native {
     pub(in crate::window) wayland_backdrop: Option<crate::platform::wayland::backdrop::SurfaceBlur>,
     /// Per-surface Wayland `wp_presentation` feedback handle, dropped strictly before `wl_surface`.
     pub(in crate::window) wayland_present: Option<crate::platform::wayland::presentation::SurfacePresentation>,
+    pub(in crate::window) wayland_present_probed: bool,
     /// Per-window Wayland `zxdg_imported_v2` / `xdg_dialog_v1` proxies, dropped strictly before
     /// the window's `xdg_toplevel` and `wl_surface`. Held for its `Drop` implementation.
     #[allow(dead_code)]
     pub(in crate::window) wayland_transient: Option<crate::platform::wayland::transient::TransientGuard>,
     /// Paces sub-frame `poll` wakes onto the display's refresh grid (`poll_pace`).
     pub(in crate::window) poll_pace: crate::window::poll_pace::PollPace,
+    /// Enforces opt-in `App::ambient_fps` and `App::unfocused_fps` redraw caps (`frame_cap`).
+    pub(in crate::window) frame_cap: std::cell::Cell<crate::window::frame_cap::FrameCap>,
     /// `App::float_on_open`: holds fixed size limits until the first paint after the first
     /// frame's compositor callback (`chrome::float_on_open`).
     pub(in crate::window) float_on_open: crate::window::chrome::float_on_open::State,
+    /// Whether this window opened without native decorations so Rune draws its caption buttons
+    /// and interior resize bands (`titlebar::linux::choose`), decided once at window creation.
+    pub(in crate::window) own_frame: bool,
+    /// Last `titlebar::linux::desktop_layout_generation()` synced into this window's caption.
+    pub(in crate::window) desktop_layout_gen: std::cell::Cell<u64>,
+    /// X11: keeps a replacement window created for runtime transparency switching unmapped until
+    /// its first frame lands (or `deadline` passes) so no blank frame flashes on screen.
+    #[cfg(x11)]
+    pub(in crate::window) x11_pending_show: std::cell::Cell<Option<X11PendingShow>>,
+    /// X11: latest validated resize extent waiting to configure the swap chain inside
+    /// `WindowFrame::acquire` instead of synchronously inside every `WindowEvent::Resized`.
+    #[cfg(x11)]
+    pub(in crate::window) x11_pending_resize: crate::platform::x11::resize_sync::PendingSurfaceResize,
+}
+
+/// Deferred X11 map state applied once a recreated window's first frame presents.
+#[cfg(x11)]
+#[derive(Clone, Copy)]
+pub(in crate::window) struct X11PendingShow {
+    pub(in crate::window) open_as: crate::windows::OpenAs,
+    pub(in crate::window) focus: bool,
+    pub(in crate::window) deadline: crate::time::Instant,
 }
 
 #[cfg(target_os = "windows")]
@@ -135,10 +177,14 @@ pub(in crate::window) struct Native {
     pub(in crate::window) dxgi_present: crate::window::win32::present_time::DxgiPresentTracker,
     /// Paces sub-frame `poll` wakes onto the display's vblank grid (`poll_pace`).
     pub(in crate::window) poll_pace: crate::window::poll_pace::PollPace,
+    /// Enforces opt-in `App::ambient_fps` and `App::unfocused_fps` redraw caps (`frame_cap`).
+    pub(in crate::window) frame_cap: std::cell::Cell<crate::window::frame_cap::FrameCap>,
     /// Opt-in Windows 11 `El::system_material` visuals behind the swap chain. Declared before
     /// `mode` so `DesktopWindowTarget` closes before `Handover` drops.
     #[cfg(feature = "windows-system-material")]
     pub(in crate::window) materials: crate::system_material::windows::Materials,
+    /// Hosted `El::native_view` child `HWND` containers above the window's surface.
+    pub(in crate::window) native_views: crate::native_view::windows::NativeViews,
     /// Playing clips shown on their own layer under the UI (`video_layer`). Declared before
     /// `mode` so child `IDCompositionVisual` handles drop before `Handover` drops.
     pub(in crate::window) video_layers: crate::window::win32::video_layer::VideoLayers,
@@ -150,6 +196,8 @@ pub(in crate::window) struct Native {
     pub(in crate::window) resize_sync: crate::window::win32::resize_sync::DragResizeSync,
     /// Revokes the window's OLE drop target and prunes its registry entry when the window goes.
     pub(in crate::window) drop_target: Option<crate::platform::win32::drop_target::DropTarget>,
+    /// Per-window `IDirectManipulation` controller for Precision Touchpad scroll inertia and pinch.
+    pub(in crate::window) direct_manipulation: Option<crate::platform::win32::direct_manipulation::DirectManipulation>,
     /// Cached DWM system backdrop state for this live `HWND` (`platform::win32::backdrop`).
     pub(in crate::window) backdrop: crate::platform::win32::backdrop::BackdropTracker,
     /// Last observed maximized state, so maximize/unmaximize transitions re-apply an active DWM

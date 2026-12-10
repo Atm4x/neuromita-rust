@@ -6,6 +6,7 @@ pub(crate) mod action;
 pub(super) mod api;
 pub(super) mod app_drag;
 pub(super) mod app_ime;
+pub mod arena;
 pub(super) mod autoscroll;
 pub(super) mod capture;
 pub(super) mod directional_focus;
@@ -22,9 +23,12 @@ pub(super) mod hit;
 pub(super) mod hover;
 pub(super) mod hover_delay;
 pub(super) mod key_releases;
+pub(super) mod keymap;
 pub(super) mod keys;
+pub(super) mod long_press;
 pub(super) mod modal_focus;
 pub(super) mod modifier_keys;
+pub(crate) mod paste;
 pub(super) mod physical;
 pub(super) mod pointer;
 pub(super) mod pointer_lock;
@@ -35,9 +39,11 @@ pub(super) mod press_run;
 #[cfg(any(target_os = "linux", test))]
 pub(super) mod primary_selection;
 pub(super) mod secondary;
+pub(super) mod share;
 pub(super) mod titlebar;
 pub(super) mod touch;
 pub(super) mod touch_machine;
+pub(super) mod user_presence;
 
 /// Result of routing a logical key press through handlers and built-in fallbacks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +53,9 @@ pub(in crate::runtime) enum KeyOutcome {
     /// Built-in keyboard scrolling took the key without running an app handler or changing
     /// view state: the key is consumed, and no view commit is needed.
     Scrolled,
+    /// Built-in runtime handling (such as selectable-text Cmd+A / Cmd+C) took the key without
+    /// running an app handler or mutating state: consumed, and no view commit is needed.
+    Local,
     /// A handler or state-changing action took the key.
     Handled,
 }

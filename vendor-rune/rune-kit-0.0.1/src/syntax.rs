@@ -1,21 +1,30 @@
 //! Syntax highlighting for code: kinds of token ([`Syntax`]) over byte ranges, coloured by a
-//! [`SyntaxTheme`]. [`Markdown`](crate::Markdown) colours its code fences with it, and the same
+//! [`SyntaxTheme`]. `Markdown` colours its code fences with it, and the same
 //! output paints any other text, such as code in a composer or a diff.
 //!
+//! Use [`SyntaxSession`] (and [`SyntaxSessionPool`] for multiple files or diff sides) for
+//! incremental, viewport-prioritized highlighting with **no** whole-document byte or token cap.
+//! Use [`Highlighter`] for synchronous widget callbacks (`Markdown`, `CodeEditor`, `DiffView`)
+//! and custom closure highlighters; its built-in cache keeps a `128 KiB` / `32,768`-range work
+//! ceiling so oversized pasted fences never stall a frame.
+//!
 //! ```
-//! # use rune_kit::{Kit, syntax::{Highlight, Highlighter, SyntaxTheme}};
+//! # use rune_kit::{Kit, syntax::{Highlight, Highlighter, SyntaxSession, SyntaxTheme}};
 //! # let kit = Kit::neutral(true);
 //! # let (code, code_start) = ("fn main() {}", 0);
 //! # fn my_brainfuck(_: &str) -> Vec<Highlight> { Vec::new() }
-//! // The built-in lexers, cached per (language, code):
-//! let found = rune_kit::syntax::highlight(Some("rust"), code);
-//! // Colour-only spans, shifted to where the code starts in a longer text:
-//! let spans: Vec<rune::Span> = SyntaxTheme::from_kit(&kit).spans(&found, code_start);
-//! // An app's own highlighter, falling back to the built-in one:
+//! // Canonical incremental session (no 128 KiB cutoff):
+//! let mut session = SyntaxSession::new(Some("rust"), code);
+//! session.flush();
+//! let theme = SyntaxTheme::from_kit(&kit);
+//! let (_, spans) = session.line_spans(0, &theme, code_start).unwrap();
+//! # let _ = spans;
+//! // Bounded (128 KiB) widget callback fallback for custom highlighters:
 //! let mine = Highlighter::new(|lang, code| match lang {
 //!     Some("brainfuck") => my_brainfuck(code),
-//!     _ => rune_kit::syntax::builtin(lang, code),
+//!     _ => Highlighter::builtin().highlight(lang, code).to_vec(),
 //! });
+//! # let _ = mine;
 //! ```
 //!
 //! **Languages.** The built-in highlighter is the one OpenCode's desktop app draws with:
@@ -32,12 +41,21 @@
 //! the kinds as Desktop's `syntax-*` tokens matches it token for token.
 //!
 //! **Cost.** The lexers move only forward and run in linear time, 0.1 to 0.6 ms per thousand
-//! lines in an optimised build. Only the first 128 KiB of a source (cut at a line end) and its
-//! first 32,768 coloured ranges get colour; the rest draws plain. An app's highlighter gets the
-//! same 128 KiB. Results are cached per highlighter, language and code (every source the last
-//! two commits drew, and others up to a memory budget), so rebuilding a view highlights nothing.
+//! lines in an optimised build. [`SyntaxSession`] tokenizes arbitrary-sized documents incrementally
+//! within a caller-supplied [`StepBudget`]. [`Highlighter::highlight`] intentionally caps synchronous
+//! widget callbacks to the first 128 KiB (cut at a line end) and 32,768 coloured ranges, caching
+//! results per highlighter, language, and code (every source the last two commits drew, plus others
+//! up to a memory budget) and streaming growing code blocks through a bounded [`SyntaxSession`] LRU.
+//! Live streaming fences can call [`Highlighter::highlight_streaming`] to reuse that session LRU
+//! without inserting superseded prefixes into the settled cache.
 
 mod paths;
+#[cfg(feature = "syntax")]
+mod session;
+#[cfg(all(test, feature = "syntax"))]
+mod session_tests;
+#[cfg(feature = "syntax")]
+mod stream;
 mod theme;
 
 use std::any::TypeId;
@@ -52,11 +70,19 @@ use std::sync::OnceLock;
 
 use rune::Color;
 #[cfg(feature = "syntax")]
-use rune_highlights::{Lang, Stream, Token};
+use rune_highlights::{Lang, Token};
 
 use crate::budget::Budget;
 
 pub use paths::lang_for_path;
+#[cfg(feature = "syntax")]
+pub use rune_highlights::{
+    EditError, EditReport, HighlightSession, LEXER_DIGEST, LineBytePos, LineChange, LineEnding,
+    LineStatus, LineTokens, SessionConfig, SessionEdit, SessionPhase, SessionStamp, StepBudget,
+    StepResult, Utf16Pos,
+};
+#[cfg(feature = "syntax")]
+pub use session::{LineHighlights, SyntaxSession, SyntaxSessionPool};
 pub use theme::SyntaxTheme;
 
 /// A kind of token in code, each with its own colour in a [`SyntaxTheme`].
@@ -150,27 +176,6 @@ pub fn known(lang: &str) -> bool {
     }
 }
 
-/// The built-in highlighter's highlights of `code`, in order and not overlapping, uncached:
-/// empty for a language it doesn't know, when none is given, or when the `syntax` feature is
-/// disabled. For an app's [`Highlighter`] to fall back on; to highlight directly, use the cached
-/// [`highlight`].
-pub fn builtin(lang: Option<&str>, code: &str) -> Vec<Highlight> {
-    #[cfg(feature = "syntax")]
-    {
-        let Some(lang) = lang.and_then(Lang::from_name).filter(|&l| l != Lang::PLAIN) else { return Vec::new() };
-        let code = &code[..coloured_len(code)];
-        if code.is_empty() {
-            return Vec::new();
-        }
-        LEXERS.with_borrow_mut(|l| l.highlights_vec(lang, code))
-    }
-    #[cfg(not(feature = "syntax"))]
-    {
-        let _ = (lang, code);
-        Vec::new()
-    }
-}
-
 /// Built-in highlights directly as `Rc<[Highlight]>` for an already-bounded `code` slice,
 /// avoiding an intermediate `Vec` copy on streamed blocks.
 fn builtin_rc(lang: Option<&str>, code: &str) -> Rc<[Highlight]> {
@@ -186,6 +191,45 @@ fn builtin_rc(lang: Option<&str>, code: &str) -> Rc<[Highlight]> {
     {
         let _ = (lang, code);
         Rc::from([])
+    }
+}
+
+fn builtin_streaming_rc(lang: Option<&str>, code: &str) -> Rc<[Highlight]> {
+    #[cfg(feature = "syntax")]
+    {
+        let Some(lang) = lang.and_then(Lang::from_name).filter(|&l| l != Lang::PLAIN) else { return Rc::from([]) };
+        if code.is_empty() {
+            return Rc::from([]);
+        }
+        LEXERS.with_borrow_mut(|l| l.highlights_streaming_rc(lang, code))
+    }
+    #[cfg(not(feature = "syntax"))]
+    {
+        let _ = (lang, code);
+        Rc::from([])
+    }
+}
+
+fn builtin_streaming_certified_spans(
+    lang: Option<&str>,
+    code: &str,
+    theme: &SyntaxTheme,
+    offset: usize,
+) -> rune::text::CertifiedSpans {
+    #[cfg(feature = "syntax")]
+    {
+        let Some(lang) = lang.and_then(Lang::from_name).filter(|&l| l != Lang::PLAIN) else {
+            return rune::text::CertifiedSpans::new();
+        };
+        if code.is_empty() {
+            return rune::text::CertifiedSpans::new();
+        }
+        LEXERS.with_borrow_mut(|l| l.certified_spans_streaming(lang, code, theme, offset))
+    }
+    #[cfg(not(feature = "syntax"))]
+    {
+        let _ = (lang, code, theme, offset);
+        rune::text::CertifiedSpans::new()
     }
 }
 
@@ -261,278 +305,9 @@ const KINDS: &[(&str, Option<Syntax>)] = {
 };
 
 #[cfg(feature = "syntax")]
-const MAX_STREAMS: usize = 4;
-
-#[cfg(feature = "syntax")]
-const MAX_LAST: usize = 4;
-
-/// Estimated bytes of cached stream state kept across concurrent streaming blocks.
-#[cfg(feature = "syntax")]
-const STREAM_CACHE_BYTES: usize = 4 << 20;
-
+use stream::LEXERS;
 #[cfg(all(test, feature = "syntax"))]
-thread_local! {
-    static MAPPED_TOKENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// Maps lexer runs into merged [`Highlight`]s up to [`MAX_TOKENS`], setting `capped` once a
-/// non-mergeable token past [`MAX_TOKENS`] stops the scan.
-#[cfg(feature = "syntax")]
-fn push_highlights(out: &mut Vec<Highlight>, capped: &mut bool, runs: &[(Range<usize>, Token)]) {
-    if *capped || runs.is_empty() {
-        return;
-    }
-    #[cfg(test)]
-    let mut mapped = 0usize;
-    for (r, token) in runs {
-        #[cfg(test)]
-        {
-            mapped += 1;
-        }
-        let Some(k) = kind(*token) else { continue };
-        if let Some((last, Paint::Kind(prev))) = out.last_mut()
-            && last.end == r.start
-            && *prev == k
-        {
-            last.end = r.end;
-            continue;
-        }
-        if out.len() == MAX_TOKENS {
-            *capped = true;
-            break;
-        }
-        out.push((r.clone(), Paint::Kind(k)));
-    }
-    #[cfg(test)]
-    MAPPED_TOKENS.with(|c| c.set(c.get() + mapped));
-}
-
-/// One active streaming lexer paired with its already-mapped settled [`Highlight`]s, so each
-/// appended chunk maps only newly settled tokens and the unfinished final line.
-#[cfg(feature = "syntax")]
-struct CachedStream {
-    stream: Stream,
-    /// Settled highlights (`..settled`) followed by the last call's unfinished tail (`settled..`).
-    highlights: Vec<Highlight>,
-    /// How many entries of `highlights` belong to settled lines.
-    settled: usize,
-    /// Whether `highlights[..settled]` already hit `MAX_TOKENS` and broke.
-    capped: bool,
-    /// Original `end` of `highlights[settled - 1]` when the last call's tail merged into it.
-    merged_tail_end: Option<usize>,
-    /// Cached `Rc<[Highlight]>` for the current `highlights`, reused when nothing changed.
-    rc: Option<Rc<[Highlight]>>,
-    /// The `rune::commit_generation()` when this stream was last used.
-    commit: u64,
-}
-
-#[cfg(feature = "syntax")]
-impl CachedStream {
-    fn new(lang: Lang) -> Self {
-        CachedStream {
-            stream: Stream::new(lang),
-            highlights: Vec::new(),
-            settled: 0,
-            capped: false,
-            merged_tail_end: None,
-            rc: None,
-            commit: rune::commit_generation(),
-        }
-    }
-
-    fn update(&mut self, code: &str) {
-        self.commit = rune::commit_generation();
-        // Once settled lines already hit MAX_TOKENS and broke, any extension of that prefix
-        // yields the exact same highlights without lexing or mapping more tokens.
-        if self.capped && self.stream.continues(code) {
-            return;
-        }
-        let had_tail = self.highlights.len() > self.settled || self.merged_tail_end.is_some();
-        let step = self.stream.highlight_runs(code);
-        if !step.reset() && !had_tail && step.newly_settled().is_empty() && step.tail().is_empty() {
-            return;
-        }
-        self.rc = None;
-        if step.reset() {
-            self.highlights.clear();
-            self.settled = 0;
-            self.capped = false;
-            self.merged_tail_end = None;
-        } else {
-            self.highlights.truncate(self.settled);
-            if let Some(end) = self.merged_tail_end.take()
-                && let Some(last) = self.highlights.last_mut()
-            {
-                last.0.end = end;
-            }
-        }
-        push_highlights(&mut self.highlights, &mut self.capped, step.newly_settled());
-        self.settled = self.highlights.len();
-        if !self.capped && !step.tail().is_empty() {
-            let saved_end = self.highlights.last().map(|(r, _)| r.end);
-            let mut tail_capped = false;
-            push_highlights(&mut self.highlights, &mut tail_capped, step.tail());
-            if let (Some(orig), Some(cur)) = (saved_end, self.settled.checked_sub(1).and_then(|i| self.highlights.get(i)))
-                && cur.0.end != orig
-            {
-                self.merged_tail_end = Some(orig);
-            }
-        }
-    }
-
-    fn rc(&mut self) -> Rc<[Highlight]> {
-        self.rc.get_or_insert_with(|| Rc::from(self.highlights.as_slice())).clone()
-    }
-
-    fn bytes(&self) -> usize {
-        self.stream.settled_bytes()
-            + self.highlights.capacity() * size_of::<Highlight>()
-            + self.highlights.len() * size_of::<(Range<usize>, Token)>()
-            + 512 * 1024
-    }
-}
-
-#[cfg(feature = "syntax")]
-thread_local! {
-    static LEXERS: RefCell<Lexers> = {
-        rune::register_thread_rest_hook(rest_syntax_cache);
-        RefCell::new(Lexers::default())
-    };
-}
-
-/// The thread's lexers: one for whole sources, and a small LRU of [`CachedStream`]s for sources
-/// growing at their end (code blocks streaming in), which then lex and map only their new lines.
-#[cfg(feature = "syntax")]
-#[derive(Default)]
-struct Lexers {
-    whole: rune_highlights::Highlighter,
-    /// Active streaming sources (MRU at the back), bounded by `MAX_STREAMS` and `STREAM_CACHE_BYTES`.
-    streams: Vec<CachedStream>,
-    /// Recent whole sources (MRU at the back), to spot ones that grow into streams.
-    last: Vec<(Lang, String)>,
-}
-
-#[cfg(feature = "syntax")]
-impl Lexers {
-    fn stream_for(&mut self, lang: Lang, code: &str) -> Option<usize> {
-        // 1. Existing stream that continues `code` (longest settled prefix wins; ties go to MRU).
-        let existing = self
-            .streams
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.stream.lang() == lang && s.stream.continues(code))
-            .max_by_key(|(i, s)| (s.stream.settled_bytes(), *i))
-            .map(|(i, _)| i);
-        if let Some(i) = existing {
-            let back = self.streams.len() - 1;
-            if i != back {
-                self.streams[i..].rotate_left(1);
-            }
-            return Some(back);
-        }
-
-        // 2. A recent whole source that `code` strictly extends with at least one finished line.
-        if code.contains('\n')
-            && let Some(i) = self
-                .last
-                .iter()
-                .enumerate()
-                .filter(|(_, (l, prev))| *l == lang && code.len() > prev.len() && code.starts_with(prev.as_str()))
-                .max_by_key(|(i, (_, prev))| (prev.len(), *i))
-                .map(|(i, _)| i)
-        {
-            self.last.remove(i);
-            self.streams.push(CachedStream::new(lang));
-            self.evict_streams();
-            return Some(self.streams.len() - 1);
-        }
-
-        // 3. One-shot source: remember it in `last` to detect growth on the next chunk.
-        self.remember_last(lang, code);
-        None
-    }
-
-    fn remember_last(&mut self, lang: Lang, code: &str) {
-        if let Some(i) = self
-            .last
-            .iter()
-            .enumerate()
-            .filter(|(_, (l, prev))| *l == lang && code.starts_with(prev.as_str()))
-            .max_by_key(|(i, (_, prev))| (prev.len(), *i))
-            .map(|(i, _)| i)
-        {
-            let back = self.last.len() - 1;
-            if i != back {
-                self.last[i..].rotate_left(1);
-            }
-            let slot = &mut self.last[back].1;
-            if code.len() > slot.len() {
-                slot.push_str(&code[slot.len()..]);
-            }
-            return;
-        }
-        if self.last.len() >= MAX_LAST {
-            self.last.rotate_left(1);
-            let back = self.last.last_mut().unwrap();
-            back.0 = lang;
-            back.1.clear();
-            back.1.push_str(code);
-            if back.1.capacity() > 4096 && back.1.capacity() > code.len().saturating_mul(4) {
-                back.1.shrink_to_fit();
-            }
-        } else {
-            self.last.push((lang, code.to_owned()));
-        }
-    }
-
-    fn stream_bytes(&self) -> usize {
-        self.streams.iter().map(CachedStream::bytes).sum()
-    }
-
-    fn evict_streams(&mut self) {
-        while self.streams.len() > MAX_STREAMS
-            || (self.streams.len() > 1 && self.stream_bytes() > STREAM_CACHE_BYTES)
-        {
-            self.streams.remove(0);
-        }
-    }
-
-    fn highlights_vec(&mut self, lang: Lang, code: &str) -> Vec<Highlight> {
-        if let Some(i) = self.stream_for(lang, code) {
-            self.streams[i].update(code);
-            let out = self.streams[i].highlights.clone();
-            self.evict_streams();
-            return out;
-        }
-        let tokens = self.whole.highlight(lang, code);
-        let mut out = Vec::with_capacity(tokens.len().min(MAX_TOKENS));
-        let mut capped = false;
-        push_highlights(&mut out, &mut capped, &tokens);
-        out
-    }
-
-    fn highlights_rc(&mut self, lang: Lang, code: &str) -> Rc<[Highlight]> {
-        if let Some(i) = self.stream_for(lang, code) {
-            self.streams[i].update(code);
-            let out = self.streams[i].rc();
-            self.evict_streams();
-            return out;
-        }
-        let tokens = self.whole.highlight(lang, code);
-        let mut out = Vec::with_capacity(tokens.len().min(MAX_TOKENS));
-        let mut capped = false;
-        push_highlights(&mut out, &mut capped, &tokens);
-        out.into()
-    }
-
-    fn rest(&mut self) {
-        let now = rune::commit_generation();
-        self.streams.retain(|s| now > 0 && s.commit == now);
-        self.streams.shrink_to_fit();
-        self.last.clear();
-        self.last.shrink_to_fit();
-    }
-}
+use stream::{CachedStream, Lexers, MAPPED_TOKENS, MAX_LAST, MAX_STREAMS, STREAM_CACHE_BYTES, push_highlights};
 
 /// How much of `src` gets colour: all of it, or up to the last line end within [`MAX_SOURCE`].
 fn coloured_len(src: &str) -> usize {
@@ -540,12 +315,6 @@ fn coloured_len(src: &str) -> usize {
         return src.len();
     }
     src.as_bytes()[..MAX_SOURCE].iter().rposition(|&b| b == b'\n').unwrap_or(0)
-}
-
-/// [`builtin`], cached per language and code: the same call with the same code returns the
-/// same `Rc` without highlighting again.
-pub fn highlight(lang: Option<&str>, code: &str) -> Rc<[Highlight]> {
-    Highlighter::builtin().highlight(lang, code)
 }
 
 type HighlightFn = dyn Fn(Option<&str>, &str) -> Vec<Highlight>;
@@ -606,6 +375,57 @@ impl Highlighter {
         out
     }
 
+    /// Highlights a still-growing streaming code prefix (up to the first 128 KiB, cut at a line
+    /// end) without inserting superseded live prefixes into the settled highlight cache.
+    ///
+    /// For [`Highlighter::builtin`], this streams directly through the bounded incremental lexer
+    /// cache so live streaming fences never evict settled code blocks from the main cache. Custom
+    /// highlighters delegate to [`Self::highlight`] so unchanged mid-line prefixes stay cached.
+    pub fn highlight_streaming(&self, lang: Option<&str>, code: &str) -> Rc<[Highlight]> {
+        if self.f.is_some() {
+            return self.highlight(lang, code);
+        }
+        let code = &code[..coloured_len(code)];
+        if code.is_empty() {
+            return Rc::from([]);
+        }
+        builtin_streaming_rc(lang, code)
+    }
+
+    /// Themed [`CertifiedSpans`](rune::text::CertifiedSpans) for `code`'s first 128 KiB (cut at a
+    /// line end), shifted by `offset` bytes and carrying a [`SpanProof`](rune::text::SpanProof)
+    /// proven over every emitted span.
+    pub fn certified_spans(
+        &self,
+        lang: Option<&str>,
+        code: &str,
+        theme: &SyntaxTheme,
+        offset: usize,
+    ) -> rune::text::CertifiedSpans {
+        let highlights = self.highlight(lang, code);
+        theme.certified_spans(&highlights, offset)
+    }
+
+    /// Themed [`CertifiedSpans`](rune::text::CertifiedSpans) for a still-growing streaming code
+    /// prefix, reusing [`Highlighter::builtin`]'s incremental settled-line frontier when unchanged
+    /// without inserting superseded prefixes into the settled highlight cache.
+    pub fn certified_spans_streaming(
+        &self,
+        lang: Option<&str>,
+        code: &str,
+        theme: &SyntaxTheme,
+        offset: usize,
+    ) -> rune::text::CertifiedSpans {
+        if self.f.is_some() {
+            return self.certified_spans(lang, code, theme, offset);
+        }
+        let code = &code[..coloured_len(code)];
+        if code.is_empty() {
+            return rune::text::CertifiedSpans::new();
+        }
+        builtin_streaming_certified_spans(lang, code, theme, offset)
+    }
+
     /// Whether this is [`Highlighter::builtin`], which leaves languages [`known`] doesn't list plain.
     pub fn is_builtin(&self) -> bool {
         self.f.is_none()
@@ -645,8 +465,10 @@ fn tidy(mut v: Vec<Highlight>, src: &str) -> Vec<Highlight> {
     v
 }
 
+pub(crate) static SYNTAX_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.kit.syntax");
+
 /// Estimated bytes of highlights kept beyond those on screen (see [`Budget`]).
-const CACHE_BYTES: usize = 4 << 20;
+const CACHE_BYTES: usize = 2 << 20;
 
 struct Entry {
     id: u64,
@@ -665,10 +487,24 @@ fn rest_syntax_cache() {
     }).ok();
 }
 
+/// Soft-trims syntax caches on this thread: sweeps stale entries from the settled highlight cache
+/// and streaming lexer LRU, shrinks oversized scratch buffers with hysteresis, and compacts idle
+/// one-shot lexer memory while keeping active streaming state warm.
+pub fn trim_unused() {
+    CACHE.try_with(|c| {
+        if let Ok(mut c) = c.try_borrow_mut() { c.trim_unused(); }
+    }).ok();
+    #[cfg(feature = "syntax")]
+    LEXERS.try_with(|l| {
+        if let Ok(mut l) = l.try_borrow_mut() { l.trim_unused(); }
+    }).ok();
+}
+
 thread_local! {
+    // Pure font-independent syntax highlight spans shared across windows; rested once all runtimes rest.
     static CACHE: RefCell<Budget<u64, Entry>> = {
         rune::register_thread_rest_hook(rest_syntax_cache);
-        RefCell::new(Budget::new(CACHE_BYTES))
+        RefCell::new(Budget::with_gauge(CACHE_BYTES, &SYNTAX_GAUGE))
     };
 }
 
@@ -679,5 +515,21 @@ pub(crate) fn hash_of(v: impl Hash) -> u64 {
     h.finish()
 }
 
+#[cfg(all(test, feature = "syntax"))]
+pub(crate) fn cache_stats() -> (usize, usize) {
+    CACHE.with_borrow(|c| (c.keys().count(), c.bytes()))
+}
+
+#[cfg(all(test, feature = "syntax"))]
+pub(crate) fn cache_contains(lang: Option<&str>, code: &str) -> bool {
+    let code = &code[..coloured_len(code)];
+    let key = hash_of((0u64, lang, code));
+    CACHE.with_borrow(|c| {
+        c.peek(&key).is_some_and(|e| e.id == 0 && e.lang.as_deref() == lang && e.src == code)
+    })
+}
+
+#[cfg(test)]
+mod certified_tests;
 #[cfg(test)]
 mod tests;

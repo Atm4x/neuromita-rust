@@ -9,6 +9,7 @@
 //!   lists, and the event and touched buffers keep their capacity.
 //! - **Ids, not references.** `NodeId` + `Prop<T>` or a generational `TrackId`.
 
+use core::num::NonZeroU32;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
@@ -31,10 +32,24 @@ use self::tracks::Mode;
 const NONE: u32 = u32::MAX;
 
 /// A generational handle to one track.
+///
+/// `generation` starts at `1` and wraps `u32::MAX -> 1` via [`NonZeroU32`] so `Option<TrackId>`
+/// niche-packs into 8 bytes (cutting `[Option<TrackId>; 12]` on every scene node from 144 B to 96 B).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TrackId {
     index: u32,
-    generation: u32,
+    generation: NonZeroU32,
+}
+
+const _: () = assert!(core::mem::size_of::<TrackId>() == 8);
+const _: () = assert!(core::mem::size_of::<Option<TrackId>>() == 8);
+
+#[inline]
+const fn next_generation(generation: NonZeroU32) -> NonZeroU32 {
+    match NonZeroU32::new(generation.get().wrapping_add(1)) {
+        Some(next) => next,
+        None => NonZeroU32::MIN,
+    }
 }
 
 impl TrackId {
@@ -44,6 +59,11 @@ impl TrackId {
 
     pub(crate) fn set_index(&mut self, index: u32) {
         self.index = index;
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn generation_raw(self) -> u32 {
+        self.generation.get()
     }
 }
 
@@ -84,6 +104,8 @@ struct Pending {
     velocity: f32,
     curve: Curve,
     blend: Blend,
+    /// `None`: derive from `PropClass::eps(pixel_scale)` when due.
+    rest_within: Option<f32>,
     next: u32,
 }
 
@@ -92,7 +114,7 @@ struct Meta {
     node: NodeId,
     prop: PropId,
     class: PropClass,
-    generation: u32,
+    generation: NonZeroU32,
     alive: bool,
     epoch: u32,
     token: u64,
@@ -156,6 +178,8 @@ pub struct AnimationStore {
     reduced_motion: bool,
 
     l_target: Vec<f32>,
+    /// Reversing-adjusted start value per lane for `Blend::Proportional` tween scaling.
+    l_origin: Vec<f32>,
     l_value: Vec<f32>,
     l_vel: Vec<f32>,
     l_layer: Vec<Layer>,
@@ -217,6 +241,7 @@ impl AnimationStore {
             pixel_scale: 2.0,
             reduced_motion: false,
             l_target: Vec::new(),
+            l_origin: Vec::new(),
             l_value: Vec::new(),
             l_vel: Vec::new(),
             l_layer: Vec::new(),
@@ -258,6 +283,7 @@ impl AnimationStore {
         let mut s = Self::new();
         let lanes = tracks * lanes_per_track;
         s.l_target.reserve(lanes);
+        s.l_origin.reserve(lanes);
         s.l_value.reserve(lanes);
         s.l_vel.reserve(lanes);
         s.l_layer.reserve(lanes);
@@ -404,6 +430,12 @@ impl AnimationStore {
         self.events.as_slice()
     }
 
+    /// Marks every event pushed so far (including post-tick removals in `Scene::frame`) as
+    /// reported for this frame so the next `tick` drains them without duplicating delivery.
+    pub(crate) fn seal_events(&mut self) {
+        self.events.end();
+    }
+
     /// The values presented at the last tick for a track, as raw lanes.
     pub fn values_of(&self, id: TrackId) -> Option<&[f32]> {
         self.contains(id).then(|| self.lane_values(id.index as usize))
@@ -474,6 +506,7 @@ impl AnimationStore {
             let l0 = self.l_target.len();
             let end = l0 + n;
             self.l_target.resize(end, 0.0);
+            self.l_origin.resize(end, 0.0);
             self.l_value.resize(end, 0.0);
             self.l_vel.resize(end, 0.0);
             self.l_layer.resize(end, Layer::REST);
@@ -485,6 +518,7 @@ impl AnimationStore {
         for (i, &x) in init.iter().enumerate() {
             let l = l0 as usize + i;
             self.l_target[l] = x;
+            self.l_origin[l] = x;
             self.l_value[l] = x;
             self.l_vel[l] = 0.0;
             self.l_layer[l] = Layer::REST;
@@ -497,7 +531,7 @@ impl AnimationStore {
         let t = match self.track_free.pop() {
             Some(t) => {
                 let t = t as usize;
-                let generation = self.t_meta[t].generation.wrapping_add(1);
+                let generation = next_generation(self.t_meta[t].generation);
                 self.t_meta[t] = Meta::new(node, prop, class, generation, head);
                 self.t_lane0[t] = l0;
                 self.t_n[t] = n as u8;
@@ -509,7 +543,7 @@ impl AnimationStore {
                 t as u32
             }
             None => {
-                self.t_meta.push(Meta::new(node, prop, class, 0, head));
+                self.t_meta.push(Meta::new(node, prop, class, NonZeroU32::MIN, head));
                 self.t_lane0.push(l0);
                 self.t_n.push(n as u8);
                 self.t_settle_at.push(f64::NEG_INFINITY);
@@ -556,6 +590,7 @@ impl AnimationStore {
             self.free_extra(l);
             self.l_layer[l] = Layer::REST;
             self.l_target[l] = x;
+            self.l_origin[l] = x;
             self.l_value[l] = x;
             self.l_vel[l] = 0.0;
             self.l_curve[l] = Curve::Instant;
@@ -580,12 +615,14 @@ impl AnimationStore {
         }
         let class = self.t_meta[t].class;
         if self.reduced_motion {
-            anim.curve = class.reduce(anim.curve);
+            anim.curve = anim.reduce_for(class);
         }
-        let eps = class.eps(self.pixel_scale);
+        let rest_within = anim.sanitized_rest_within();
+        let eps = anim.eps_for(class, self.pixel_scale);
         let blend = anim.resolved_blend();
         let l0 = self.t_lane0[t] as usize;
         let mut changed = false;
+        let mut max_end = now;
         for (i, &target) in targets.iter().enumerate() {
             let l = l0 + i;
             let vel = match (lane_vel, anim.velocity) {
@@ -595,7 +632,8 @@ impl AnimationStore {
                 (None, Velocity::Uniform(u)) => Some(u),
             };
             let decay = matches!(anim.curve, Curve::Decay(_));
-            if vel.is_none() && !decay && self.final_target(l) == target {
+            let impulse = lane_vel.is_some() || matches!(anim.velocity, Velocity::Uniform(_));
+            if !impulse && !decay && self.final_target(l) == target {
                 continue; // unchanged target: keep the running trajectory and any pending due time
             }
             changed = true;
@@ -607,13 +645,16 @@ impl AnimationStore {
                     velocity: vel.unwrap_or(f32::NAN),
                     curve: anim.curve,
                     blend,
+                    rest_within,
                     next: NONE,
                 });
+                max_end = max_end.max(now + anim.delay as f64 + anim.curve.logical_duration() as f64);
             } else {
                 let before = (self.retarget_audit.is_some() && class == PropClass::Spatial
                     && matches!(anim.curve, Curve::Spring(_)) && vel.is_none()
                     && self.l_layer[l].end > now).then(|| self.sample_lane(l, now).1);
-                self.start_lane(l, now, target, anim.curve, blend, vel, eps);
+                let dur = self.start_lane(l, now, target, anim.curve, blend, vel, eps);
+                max_end = max_end.max(now + dur as f64);
                 if let Some(before) = before {
                     let error = (self.sample_lane(l, now).1 - before).abs();
                     if let Some(audit) = self.retarget_audit.as_mut() {
@@ -624,8 +665,7 @@ impl AnimationStore {
             }
         }
         if changed {
-            let end = now + anim.delay as f64 + anim.curve.logical_duration() as f64;
-            self.commit_scheduled(t, end, anim.token);
+            self.commit_scheduled(t, max_end, anim.token);
         } else if anim.token != 0 {
             if self.t_slot[t] == NONE {
                 let m = self.t_meta[t];
@@ -653,14 +693,15 @@ impl AnimationStore {
             self.apply_due(t, now);
         }
         let class = self.t_meta[t].class;
-        let eps = class.eps(self.pixel_scale);
         let l0 = self.t_lane0[t] as usize;
         let mut end = now;
         for (i, (&target, &vel)) in targets.iter().zip(&vels).enumerate() {
             let mut anim = anims[i];
             if self.reduced_motion {
-                anim.curve = class.reduce(anim.curve);
+                anim.curve = anim.reduce_for(class);
             }
+            let rest_within = anim.sanitized_rest_within();
+            let eps = anim.eps_for(class, self.pixel_scale);
             let blend = anim.resolved_blend();
             let l = l0 + i;
             self.cancel_pending(l);
@@ -671,20 +712,75 @@ impl AnimationStore {
                     velocity: vel,
                     curve: anim.curve,
                     blend,
+                    rest_within,
                     next: NONE,
                 });
+                end = end.max(now + anim.delay as f64 + anim.curve.logical_duration() as f64);
             } else {
-                self.start_lane(l, now, target, anim.curve, blend, Some(vel), eps);
+                let dur = self.start_lane(l, now, target, anim.curve, blend, Some(vel), eps);
+                end = end.max(now + dur as f64);
             }
-            end = end.max(now + anim.delay as f64 + anim.curve.logical_duration() as f64);
         }
         let token = if anims[1].token != 0 { anims[1].token } else { anims[0].token };
         self.commit_scheduled(t, end, token);
     }
+
+    /// Estimates heap bytes retained by this animation store's lane, track, pool, and map tables.
+    pub fn estimated_bytes(&self) -> usize {
+        let lane_free_inner = self
+            .lane_free
+            .iter()
+            .fold(0usize, |acc, v| acc.saturating_add(v.capacity().saturating_mul(size_of::<u32>())));
+        [
+            self.l_target.capacity().saturating_mul(size_of::<f32>()),
+            self.l_origin.capacity().saturating_mul(size_of::<f32>()),
+            self.l_value.capacity().saturating_mul(size_of::<f32>()),
+            self.l_vel.capacity().saturating_mul(size_of::<f32>()),
+            self.l_layer.capacity().saturating_mul(size_of::<Layer>()),
+            self.l_more.capacity().saturating_mul(size_of::<u32>()),
+            self.l_pending.capacity().saturating_mul(size_of::<u32>()),
+            self.l_curve.capacity().saturating_mul(size_of::<Curve>()),
+            self.lane_free.capacity().saturating_mul(size_of::<Vec<u32>>()),
+            lane_free_inner,
+            self.t_lane0.capacity().saturating_mul(size_of::<u32>()),
+            self.t_n.capacity().saturating_mul(size_of::<u8>()),
+            self.t_settle_at.capacity().saturating_mul(size_of::<f64>()),
+            self.t_next_due.capacity().saturating_mul(size_of::<f64>()),
+            self.t_slot.capacity().saturating_mul(size_of::<u32>()),
+            self.t_meta.capacity().saturating_mul(size_of::<Meta>()),
+            self.t_clock.capacity().saturating_mul(size_of::<u32>()),
+            self.t_held.capacity().saturating_mul(size_of::<bool>()),
+            self.track_free.capacity().saturating_mul(size_of::<u32>()),
+            self.clocks.capacity().saturating_mul(size_of::<SubClock>()),
+            self.clock_free.capacity().saturating_mul(size_of::<u32>()),
+            self.node_clock.capacity().saturating_mul(size_of::<(u64, u32)>() + 1),
+            self.active.capacity().saturating_mul(size_of::<u32>()),
+            self.touched.capacity().saturating_mul(size_of::<TrackId>()),
+            self.set_touched.capacity().saturating_mul(size_of::<TrackId>()),
+            self.starts.capacity().saturating_mul(size_of::<TrackId>()),
+            self.ticked_starts.capacity().saturating_mul(size_of::<TrackId>()),
+            self.extra.capacity().saturating_mul(size_of::<Extra>()),
+            self.pending.capacity().saturating_mul(size_of::<Pending>()),
+            self.index.capacity().saturating_mul(size_of::<((u64, u16), u32)>() + 1),
+            self.node_head.capacity().saturating_mul(size_of::<(u64, u32)>() + 1),
+            self.events.capacity().saturating_mul(size_of::<MotionEvent>()),
+        ]
+        .into_iter()
+        .fold(0usize, usize::saturating_add)
+    }
 }
 
 impl Meta {
-    fn new(node: NodeId, prop: PropId, class: PropClass, generation: u32, node_next: u32) -> Meta {
+    fn new(node: NodeId, prop: PropId, class: PropClass, generation: NonZeroU32, node_next: u32) -> Meta {
         Meta { node, prop, class, generation, alive: true, epoch: 0, token: 0, logical_at: f64::NEG_INFINITY, node_next }
+    }
+}
+
+#[cfg(test)]
+impl AnimationStore {
+    pub(crate) fn set_track_generation_for_test(&mut self, id: TrackId, generation: NonZeroU32) {
+        if let Some(meta) = self.t_meta.get_mut(id.index as usize) {
+            meta.generation = generation;
+        }
     }
 }

@@ -374,8 +374,10 @@ fn remaining_app_hooks_dispatch_through_patch_table_with_panic_fallback() {
         closes: u32,
         quits: u32,
         rests: u32,
+        active_trims: u32,
         reopens: Vec<bool>,
         power: Vec<crate::PowerEvent>,
+        clipboard_changes: u32,
         urls: Vec<String>,
         files: Vec<Vec<std::path::PathBuf>>,
     }
@@ -396,8 +398,10 @@ fn remaining_app_hooks_dispatch_through_patch_table_with_panic_fallback() {
         .on_close(|s, _| { panics_once(); s.closes += 1; })
         .on_quit(|s, _| { panics_once(); s.quits += 1; })
         .on_rest(|s, _| { panics_once(); s.rests += 1; true })
+        .on_active_trim(|s, _| { panics_once(); s.active_trims += 1; true })
         .on_reopen(|s, vis, _| { panics_once(); s.reopens.push(vis); true })
         .on_power(|s, ev, _| { panics_once(); s.power.push(ev); })
+        .on_clipboard_change(|s, _| { panics_once(); s.clipboard_changes += 1; })
         .on_open_url(|s, url, _| { panics_once(); s.urls.push(url.to_owned()); })
         .on_open_files(|s, paths, _| { panics_once(); s.files.push(paths.to_vec()); });
 
@@ -440,8 +444,12 @@ fn remaining_app_hooks_dispatch_through_patch_table_with_panic_fallback() {
     assert_eq!((win.rt.state.quits, CALLS.get()), (1, 2), "on_quit");
 
     CALLS.set(0);
-    win.run_on_rest();
+    assert!(win.run_on_rest());
     assert_eq!((win.rt.state.rests, CALLS.get()), (1, 2), "on_rest");
+
+    CALLS.set(0);
+    assert!(win.run_on_active_trim());
+    assert_eq!((win.rt.state.active_trims, CALLS.get()), (1, 2), "on_active_trim");
 
     CALLS.set(0);
     let handled = win.queue_on_reopen(true).expect("on_reopen queued");
@@ -453,6 +461,11 @@ fn remaining_app_hooks_dispatch_through_patch_table_with_panic_fallback() {
     assert!(win.queue_on_power(crate::PowerEvent::DidWake { user: true }));
     for f in win.shared.take_updates() { win.rt.update_if(f); }
     assert_eq!((win.rt.state.power.as_slice(), CALLS.get()), (&[crate::PowerEvent::DidWake { user: true }][..], 2), "on_power");
+
+    CALLS.set(0);
+    assert!(win.queue_on_clipboard_change());
+    for f in win.shared.take_updates() { win.rt.update_if(f); }
+    assert_eq!((win.rt.state.clipboard_changes, CALLS.get()), (1, 2), "on_clipboard_change");
 
     CALLS.set(0);
     inbox.receive("myapp://open?id=1".into());
@@ -482,9 +495,12 @@ fn cx_defaults_survive_hot_builds_and_discard_panicked_writes() {
         cx.focus_ring(2.0, 1.0, crate::Color { r: 0.0, g: 0.6, b: 1.0, a: 1.0 });
         cx.help_look(crate::HelpLook::system(false));
         cx.press_cursor(crate::el::Cursor::Pointer);
+        cx.disabled_cursor(crate::el::Cursor::NotAllowed);
         cx.force_focus_rings();
         cx.web_focus();
         cx.press_on_return();
+        cx.no_focus_rescue();
+        cx.keyboard_focus_only();
         el().size(40.0, 20.0)
     }
     CALLS.set(0);
@@ -495,9 +511,12 @@ fn cx_defaults_survive_hot_builds_and_discard_panicked_writes() {
     assert_eq!(rt.commit.defaults.focus_ring, Some(crate::el::Outline { width: 2.0, offset: 1.0, color: ring }), "cx.focus_ring survives hot builds");
     assert_eq!(rt.commit.defaults.help, Some(look), "cx.help_look survives hot builds");
     assert_eq!(rt.commit.defaults.press_cursor, Some(crate::el::Cursor::Pointer), "cx.press_cursor survives hot builds");
+    assert_eq!(rt.commit.defaults.disabled_cursor, Some(crate::el::Cursor::NotAllowed), "cx.disabled_cursor survives hot builds");
     assert!(rt.commit.defaults.force_focus_rings, "cx.force_focus_rings survives hot builds");
     assert!(rt.commit.defaults.web_focus, "cx.web_focus survives hot builds");
     assert!(rt.commit.defaults.press_on_return, "cx.press_on_return survives hot builds");
+    assert!(rt.commit.defaults.no_focus_rescue, "cx.no_focus_rescue survives hot builds");
+    assert!(rt.commit.defaults.keyboard_focus_only, "cx.keyboard_focus_only survives hot builds");
 }
 
 #[test]
@@ -555,7 +574,7 @@ fn panicking_on_popup_menu_patch_falls_back_with_owned_request() {
         picks: Vec<Option<String>>,
     }
     fn view(_: &State, _: &mut Cx<State>) -> El {
-        col().size(300.0, 200.0).child(el().key("btn").size(120.0, 32.0).on_press_tx(|_: &mut State, tx: &mut crate::Tx| {
+        col().size(300.0, 200.0).child(el().key("btn").size(120.0, 32.0).on_press(|_: &mut State, tx: &mut crate::Tx| {
             let menu = crate::PopupMenu::new().item(crate::PopupItem::new("ok", "OK"));
             tx.popup_menu(menu, "btn", |s: &mut State, picked, _| s.picks.push(picked.map(str::to_owned)));
         }))

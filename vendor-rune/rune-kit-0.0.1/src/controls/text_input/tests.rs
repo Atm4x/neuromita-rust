@@ -585,3 +585,225 @@ fn caret_blink_opt_out_reaches_all_kit_text_fields() {
         assert_eq!(rt.wake_deadline(), None, "kit field {path} with caret_blink(false) must schedule zero wakes");
     }
 }
+
+#[test]
+fn caret_style_reaches_all_kit_text_fields() {
+    use std::time::Duration;
+    use crate::{CodeEditor, NumberField, NumberFieldState, TextArea, TextField, TextInput};
+
+    const ACCENT: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+    const STYLE: rune::CaretStyle = rune::CaretStyle::new()
+        .width(4.0)
+        .inset(1.0)
+        .radius(2.0)
+        .pulse(Duration::from_secs(1));
+
+    struct State {
+        ti: TextEdit,
+        ta: TextEdit,
+        tf: TextEdit,
+        nf: NumberFieldState,
+        ce: TextEdit,
+    }
+
+    let mut state = State {
+        ti: TextEdit::new("one"),
+        ta: TextEdit::new("two"),
+        tf: TextEdit::new("three"),
+        nf: NumberFieldState::new(Some(42.0)),
+        ce: TextEdit::new("let x = 1;"),
+    };
+    state.ti.focused = true;
+
+    let mut rt = Runtime::new(
+        state,
+        |s: &State, _| {
+            let k = Kit::neutral(true);
+            col()
+                .size(360.0, 420.0)
+                .child(TextInput::new(&s.ti).label("TI").caret_color(ACCENT).caret_style(STYLE).on_edit(|s: &mut State| &mut s.ti).build(&k).key("ti"))
+                .child(TextArea::new(&s.ta).label("TA").caret_color(ACCENT).caret_style(STYLE).rows(1).on_edit(|s: &mut State| &mut s.ta).build(&k).key("ta"))
+                .child(TextField::new("TF", &s.tf).caret_color(ACCENT).caret_style(STYLE).on_edit(|s: &mut State| &mut s.tf).build(&k).key("tf"))
+                .child(NumberField::new(&s.nf).label("NF").caret_color(ACCENT).caret_style(STYLE).on_edit(|s: &mut State| &mut s.nf).build(&k).key("nf"))
+                .child(CodeEditor::new(&s.ce).caret_color(ACCENT).caret_style(STYLE).rows(1).on_edit(|s: &mut State| &mut s.ce).build(&k).key("ce"))
+        },
+        (360.0, 420.0),
+        Env::new(true, 1.0),
+    );
+    rt.window_focus(true);
+    rt.frame(0.0);
+
+    let ce_path = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.path.split('/').any(|seg| seg == "ce") && e.key.as_deref() == Some("input"))
+        .expect("CodeEditor inner input element")
+        .path;
+
+    for path in [
+        "ti/value/input".to_owned(),
+        "ta/input".to_owned(),
+        "tf/wrapper/input".to_owned(),
+        "nf/value/input".to_owned(),
+        ce_path,
+    ] {
+        let target = path.clone();
+        rt.update(move |_, tx| tx.focus(&target, false));
+        rt.frame(0.0);
+        let q = rt
+            .instances
+            .iter()
+            .find(|i| {
+                i.params[1] == rune::render::KIND_RECT
+                    && (i.rect[2] - 4.0).abs() < 0.01
+                    && (i.radii[0] - 2.0).abs() < 0.01
+                    && i.fill[0] > 0.9
+                    && i.fill[1] < 0.01
+            })
+            .unwrap_or_else(|| panic!("kit field {path} did not paint styled 4pt pill caret"));
+        assert_eq!(q.radii, [2.0; 4], "{path} radii");
+        assert!(rt.animating, "{path} pulse should animate continuously");
+    }
+}
+
+#[test]
+fn kit_text_controls_on_edit_opt_edits_some_and_drops_none() {
+    struct State {
+        ti: Option<TextEdit>,
+        ta: Option<TextEdit>,
+        tf: Option<TextEdit>,
+        fb: Option<TextEdit>,
+        ce: Option<TextEdit>,
+        snap: TextEdit,
+        steps: usize,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let k = Kit::neutral(true);
+        col()
+            .size(320.0, 420.0)
+            .child(
+                TextInput::new(s.ti.as_ref().unwrap_or(&s.snap))
+                    .on_edit_opt(|s: &mut State| s.ti.as_mut())
+                    .build(&k)
+                    .key("ti"),
+            )
+            .child(
+                TextArea::new(s.ta.as_ref().unwrap_or(&s.snap))
+                    .on_edit_opt(|s: &mut State| s.ta.as_mut())
+                    .build(&k)
+                    .key("ta"),
+            )
+            .child(
+                TextField::new("Label", s.tf.as_ref().unwrap_or(&s.snap))
+                    .on_edit_opt(|s: &mut State| s.tf.as_mut())
+                    .build(&k)
+                    .key("tf"),
+            )
+            .child(
+                crate::FindBar::new(s.fb.as_ref().unwrap_or(&s.snap))
+                    .on_edit_opt(|s: &mut State| s.fb.as_mut())
+                    .on_step(|s: &mut State, _, _| s.steps += 1)
+                    .build(&k)
+                    .key("fb"),
+            )
+            .child(
+                crate::CodeEditor::new(s.ce.as_ref().unwrap_or(&s.snap))
+                    .on_edit_opt(|s: &mut State| s.ce.as_mut())
+                    .build(&k)
+                    .key("ce"),
+            )
+    }
+    let mut ti = TextEdit::new("ok");
+    ti.focused = true;
+    ti.set_caret(2);
+    let mut rt = Runtime::new(
+        State {
+            ti: Some(ti),
+            ta: Some(TextEdit::new("a")),
+            tf: Some(TextEdit::new("b")),
+            fb: Some(TextEdit::new("q")),
+            ce: Some(TextEdit::new("fn main() {}")),
+            snap: TextEdit::new("snap"),
+            steps: 0,
+        },
+        view,
+        (320.0, 420.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.key(rune::KeyEvent { key: rune::Key::Text("!".into()), mods: rune::Mods::default() });
+    rt.frame(0.0);
+    assert_eq!(rt.state.ti.as_ref().unwrap().text, "ok!");
+
+    rt.state.ti = None;
+    rt.state.ta = None;
+    rt.state.tf = None;
+    rt.state.fb = None;
+    rt.state.ce = None;
+    rt.key(rune::KeyEvent { key: rune::Key::Text("?".into()), mods: rune::Mods::default() });
+    rt.paste("dropped");
+    rt.frame(0.0);
+    assert_eq!(rt.state.snap.text, "snap");
+    assert!(!rt.state.snap.focused);
+    assert_eq!(rt.state.steps, 0);
+}
+
+#[test]
+fn an_empty_text_area_grows_to_hold_its_wrapped_placeholder_at_every_text_scale() {
+    const HINT: &str = "Describe what changed, why it changed, and how a reviewer can check it";
+    struct Form {
+        scale: f32,
+        filled: bool,
+        hint: &'static str,
+    }
+    fn form(s: &Form, _: &mut Cx<Form>) -> El {
+        let k = Kit::neutral(true).with_text_scale(s.scale);
+        let edit = TextEdit::new(if s.filled { HINT } else { "" });
+        col()
+            .items_start()
+            .child(TextArea::new(&edit).placeholder(s.hint).width(Some(200.0)).build(&k).key("area"))
+            .child(rune::el().key("below").size(200.0, 20.0))
+    }
+    let measure = |scale: f32, filled: bool, hint: &'static str| {
+        let mut rt = Runtime::new(Form { scale, filled, hint }, form, (400.0, 2000.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        (find(&rt, "area").rect, find(&rt, "below").rect)
+    };
+
+    for scale in [1.0, 1.6, 2.5] {
+        let (area, below) = measure(scale, false, HINT);
+        let (filled, _) = measure(scale, true, HINT);
+        assert_eq!(area[3], filled[3], "scale {scale}: empty area must match same words typed");
+        assert!(below[1] >= area[1] + area[3], "scale {scale}: row below overlapped area: {area:?} vs {below:?}");
+    }
+    let (short_25, _) = measure(2.5, false, "Notes");
+    let (long_25, _) = measure(2.5, false, HINT);
+    assert!(long_25[3] > short_25[3], "at text scale 2.5 wrapped placeholder ({}) should outgrow minimum ({})", long_25[3], short_25[3]);
+}
+
+#[test]
+fn an_empty_text_area_measures_again_when_its_placeholder_changes() {
+    const HINT: &str = "Describe what changed, why it changed, and how a reviewer can check it";
+    struct Form {
+        hint: &'static str,
+    }
+    fn form(s: &Form, _: &mut Cx<Form>) -> El {
+        let k = Kit::neutral(true).with_text_scale(2.5);
+        let edit = TextEdit::new("");
+        col()
+            .items_start()
+            .child(TextArea::new(&edit).placeholder(s.hint).width(Some(200.0)).build(&k).key("area"))
+    }
+    let mut rt = Runtime::new(Form { hint: "Notes" }, form, (400.0, 2000.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let short = find(&rt, "area").rect[3];
+    rt.update(|s, _| s.hint = HINT);
+    rt.frame(1.0 / 60.0);
+    rt.settle_all();
+    let long = find(&rt, "area").rect[3];
+    assert!(long > short, "a longer placeholder left the area at {short}");
+    rt.update(|s, _| s.hint = "Notes");
+    rt.frame(2.0 / 60.0);
+    rt.settle_all();
+    assert_eq!(find(&rt, "area").rect[3], short);
+}

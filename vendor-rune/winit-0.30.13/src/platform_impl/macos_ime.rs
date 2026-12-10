@@ -36,6 +36,41 @@ enum KeyDownPhase {
     Committed,
 }
 
+/// Phase within a single `mouseDown:` / `rightMouseDown:` / `otherMouseDown:` marked-text
+/// flush (`-[NSTextInputContext handleEvent:]` plus fallback `discardMarkedText`).
+#[derive(Debug, Eq, PartialEq, Clone, Copy, Default)]
+enum MouseDownPhase {
+    /// Outside a mouse-down marked-text flush.
+    #[default]
+    Idle,
+
+    /// Inside a mouse-down marked-text flush, before any `insertText:` commit.
+    Active,
+
+    /// `insertText:replacementRange:` committed during this mouse-down flush.
+    Committed,
+}
+
+/// Decision returned by [`MacosIme::finish_mouse_down`].
+#[derive(Debug, Eq, PartialEq, Clone, Copy)]
+pub(crate) enum MouseDownAction {
+    /// Nothing left to emit (no marked text existed, `insertText:` already committed, or IME
+    /// disabled re-entrantly).
+    None,
+    /// Clear remaining `marked_text` and emit empty `Ime::Preedit` without committing (for
+    /// example after a commit left residual marked text, or when marked text holds only control
+    /// characters).
+    ClearOnly,
+    /// `marked_text` was cleared by `unmarkText` or empty `setMarkedText:` without an
+    /// `insertText:` commit: emit `Ime::Commit` with the pre-flush marked text so the
+    /// composition becomes text rather than vanishing.
+    CommitUnmarked,
+    /// `marked_text` survived `handleEvent:` and `discardMarkedText`: clear `marked_text`,
+    /// return to `Ground`, emit empty `Ime::Preedit`, and emit `Ime::Commit` with the remaining
+    /// marked text.
+    ClearAndCommit,
+}
+
 /// Decision returned by [`MacosIme::insert_text`].
 #[derive(Debug, Eq, PartialEq, Clone, Copy)]
 pub(crate) enum InsertTextAction {
@@ -48,12 +83,78 @@ pub(crate) enum InsertTextAction {
     None,
 }
 
+/// Lifecycle state of `WinitView`'s lazy `NSTextInputContext`.
+#[derive(Debug, Eq, PartialEq, Clone, Copy, Default)]
+pub(crate) enum InputContextState {
+    /// `-[NSView inputContext]` (`super`) has not been called on this view yet.
+    #[default]
+    Uncreated,
+    /// `-[NSView inputContext]` (`super`) has instantiated and cached an `NSTextInputContext`.
+    Created,
+}
+
+/// Side effect for `WinitView::set_ime_allowed` to perform on its `NSTextInputContext`.
+#[derive(Debug, Eq, PartialEq, Clone, Copy)]
+pub(crate) enum InputContextAction {
+    /// Do not create, activate, or deactivate `NSTextInputContext`.
+    None,
+    /// Fetch `[super inputContext]` (creating it lazily if needed) and call `activate`.
+    Activate,
+    /// Fetch the already-created `[super inputContext]` and call `deactivate` if it is currently
+    /// `NSTextInputContext.currentInputContext`.
+    DeactivateIfCurrent,
+}
+
+/// Tracks whether `WinitView` has created AppKit's `NSTextInputContext` and decides when
+/// `-[WinitView inputContext]` exposes it and when `set_ime_allowed` activates or deactivates it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LazyInputContext {
+    state: InputContextState,
+}
+
+impl LazyInputContext {
+    pub(crate) fn is_created(&self) -> bool {
+        self.state == InputContextState::Created
+    }
+
+    pub(crate) fn mark_created(&mut self) {
+        self.state = InputContextState::Created;
+    }
+
+    /// Whether `-[WinitView inputContext]` should call `[super inputContext]` rather than
+    /// returning `nil` (matching Apple's `-[NSView inputContext]` contract and Chromium's
+    /// `BridgedContentView`).
+    pub(crate) fn should_expose(&self, ime_allowed: bool, has_marked_text: bool) -> bool {
+        ime_allowed || has_marked_text
+    }
+
+    /// Decides the `NSTextInputContext` transition when `ime_allowed` changes.
+    pub(crate) fn on_ime_allowed_changed(
+        &self,
+        ime_allowed: bool,
+        is_active_first_responder: bool,
+    ) -> InputContextAction {
+        if ime_allowed {
+            if is_active_first_responder {
+                InputContextAction::Activate
+            } else {
+                InputContextAction::None
+            }
+        } else if self.is_created() {
+            InputContextAction::DeactivateIfCurrent
+        } else {
+            InputContextAction::None
+        }
+    }
+}
+
 /// Tracks macOS `WinitView` IME state across `setMarkedText:`, `unmarkText`,
 /// `insertText:replacementRange:`, `doCommandBySelector:`, `keyDown:`, and `keyUp:`.
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct MacosIme {
     state: ImeState,
     key_down_phase: KeyDownPhase,
+    mouse_down_phase: MouseDownPhase,
     forward_key_to_app: bool,
 }
 
@@ -71,6 +172,7 @@ impl MacosIme {
         let was_enabled = self.is_enabled();
         self.state = ImeState::Disabled;
         self.key_down_phase = KeyDownPhase::Idle;
+        self.mouse_down_phase = MouseDownPhase::Idle;
         self.forward_key_to_app = false;
         was_enabled
     }
@@ -140,6 +242,9 @@ impl MacosIme {
                 self.state = ImeState::Committed;
                 self.key_down_phase = KeyDownPhase::Committed;
             }
+            if self.mouse_down_phase == MouseDownPhase::Active {
+                self.mouse_down_phase = MouseDownPhase::Committed;
+            }
             return InsertTextAction::CommitMarked;
         }
 
@@ -153,6 +258,9 @@ impl MacosIme {
         {
             if self.state == ImeState::Committed {
                 self.state = ImeState::Ground;
+            }
+            if self.mouse_down_phase == MouseDownPhase::Active {
+                self.mouse_down_phase = MouseDownPhase::Committed;
             }
             return InsertTextAction::CommitDirect;
         }
@@ -169,11 +277,14 @@ impl MacosIme {
     }
 
     /// Called from `doCommandBySelector:`.
-    pub(crate) fn do_command_by_selector(&mut self, has_marked_text: bool, is_noop: bool) {
+    /// Returns `true` when a non-`noop:` selector arrived during an active `keyDown:` pass and
+    /// should be recorded alongside the forwarded `KeyboardInput` event.
+    pub(crate) fn do_command_by_selector(&mut self, has_marked_text: bool, is_noop: bool) -> bool {
         if self.key_down_phase == KeyDownPhase::Committed && is_noop {
-            return;
+            return false;
         }
 
+        let record = !is_noop && self.key_down_phase != KeyDownPhase::Idle;
         if self.key_down_phase != KeyDownPhase::Idle {
             self.forward_key_to_app = true;
         }
@@ -182,6 +293,7 @@ impl MacosIme {
             // Leave preedit so that we also report the key-up for this key.
             self.state = ImeState::Ground;
         }
+        record
     }
 
     /// Called at the end of `keyDown:` after `interpretKeyEvents:`.
@@ -207,6 +319,59 @@ impl MacosIme {
         !had_ime_input || forward
     }
 
+    /// Called at the start of `mouseDown:` / `rightMouseDown:` / `otherMouseDown:`.
+    /// Returns `true` when marked text is active and the caller should forward the event to
+    /// `NSTextInputContext` (`handleEvent:` + fallback `discardMarkedText`) and then call
+    /// [`Self::finish_mouse_down`].
+    pub(crate) fn begin_mouse_down(&mut self, has_marked_text: bool) -> bool {
+        if !has_marked_text {
+            self.mouse_down_phase = MouseDownPhase::Idle;
+            return false;
+        }
+        self.mouse_down_phase = MouseDownPhase::Active;
+        true
+    }
+
+    /// Called after `handleEvent:` (and fallback `discardMarkedText`) during a mouse-down flush.
+    /// Guarantees marked text is cleared and committed exactly once without wiping compositions
+    /// when `unmarkText` ran without `insertText:`, while skipping control-only text or
+    /// re-entrantly disabled IME sessions.
+    pub(crate) fn finish_mouse_down(
+        &mut self,
+        has_marked_text: bool,
+        text: &str,
+    ) -> MouseDownAction {
+        let phase = self.mouse_down_phase;
+        self.mouse_down_phase = MouseDownPhase::Idle;
+        if phase == MouseDownPhase::Idle {
+            return MouseDownAction::None;
+        }
+        let committable = !text.is_empty() && !text.chars().any(char::is_control);
+        if phase == MouseDownPhase::Committed {
+            if has_marked_text {
+                if self.is_enabled() {
+                    self.state = ImeState::Ground;
+                }
+                return MouseDownAction::ClearOnly;
+            }
+            return MouseDownAction::None;
+        }
+        if has_marked_text {
+            if self.is_enabled() {
+                self.state = ImeState::Ground;
+            }
+            if committable {
+                MouseDownAction::ClearAndCommit
+            } else {
+                MouseDownAction::ClearOnly
+            }
+        } else if committable {
+            MouseDownAction::CommitUnmarked
+        } else {
+            MouseDownAction::None
+        }
+    }
+
     /// Returns `true` if `keyUp:` should emit `WindowEvent::KeyboardInput` (Released).
     pub(crate) fn should_emit_key_up(&self) -> bool {
         matches!(self.state, ImeState::Ground | ImeState::Disabled)
@@ -215,7 +380,10 @@ impl MacosIme {
 
 #[cfg(test)]
 mod tests {
-    use super::{ImeState, InsertTextAction, MacosIme};
+    use super::{
+        ImeState, InputContextAction, InputContextState, InsertTextAction, LazyInputContext,
+        MacosIme, MouseDownAction,
+    };
 
     #[derive(Debug, Default)]
     struct Harness {
@@ -265,7 +433,12 @@ mod tests {
         }
 
         fn do_command(&mut self, is_noop: bool) {
-            self.ime.do_command_by_selector(self.has_marked(), is_noop);
+            let recorded = self.ime.do_command_by_selector(self.has_marked(), is_noop);
+            assert_eq!(recorded, !is_noop);
+        }
+
+        fn do_command_recorded(&mut self, is_noop: bool) -> bool {
+            self.ime.do_command_by_selector(self.has_marked(), is_noop)
         }
 
         fn key_down(&mut self, label: &str, interpret: impl FnOnce(&mut Self)) {
@@ -743,5 +916,153 @@ mod tests {
         h.key_down("x", |h| h.insert_text("x"));
         h.key_up("x");
         assert_eq!(h.events, vec!["key_down:x", "key_up:x"]);
+    }
+
+    #[test]
+    fn lazy_input_context_stays_uncreated_until_ime_is_allowed_and_active() {
+        let mut ctx = LazyInputContext::default();
+        assert!(!ctx.is_created());
+        assert_eq!(ctx.state, InputContextState::Uncreated);
+
+        // At window creation (`makeKeyAndOrderFront:`), IME is disallowed and nothing is marked:
+        // `-[WinitView inputContext]` returns `nil` so AppKit does not start text input /
+        // Writing Tools before any text field has focus.
+        assert!(!ctx.should_expose(false, false));
+        // Disabling IME while uncreated does not materialize the context.
+        assert_eq!(ctx.on_ime_allowed_changed(false, true), InputContextAction::None);
+        assert_eq!(ctx.on_ime_allowed_changed(false, false), InputContextAction::None);
+
+        // Enabling IME on an unfocused or inactive window exposes `inputContext` when AppKit asks
+        // on activation, without eagerly creating or activating it while unfocused.
+        assert!(ctx.should_expose(true, false));
+        assert_eq!(ctx.on_ime_allowed_changed(true, false), InputContextAction::None);
+        assert!(!ctx.is_created());
+
+        // Enabling IME while this view is the key window's active first responder lazily creates
+        // and activates the context.
+        assert_eq!(ctx.on_ime_allowed_changed(true, true), InputContextAction::Activate);
+        ctx.mark_created();
+        assert!(ctx.is_created());
+
+        // Active marked text keeps `inputContext` exposed even if `ime_allowed` is cleared first,
+        // so `discardMarkedText` can still clean up composition.
+        assert!(ctx.should_expose(false, true));
+        assert!(!ctx.should_expose(false, false));
+
+        // Disabling IME after creation deactivates the context if it is still current.
+        assert_eq!(
+            ctx.on_ime_allowed_changed(false, true),
+            InputContextAction::DeactivateIfCurrent
+        );
+        assert_eq!(
+            ctx.on_ime_allowed_changed(false, false),
+            InputContextAction::DeactivateIfCurrent
+        );
+
+        // Re-enabling IME while active reuses the cached context and activates it again.
+        assert_eq!(ctx.on_ime_allowed_changed(true, true), InputContextAction::Activate);
+    }
+
+    #[test]
+    fn mouse_down_commits_and_clears_marked_text_across_all_input_context_outcomes() {
+        // 1. No marked text: no-op so lazy NSTextInputContext stays untouched.
+        let mut h = Harness::default();
+        assert!(!h.ime.begin_mouse_down(false));
+        assert_eq!(h.ime.finish_mouse_down(false, ""), MouseDownAction::None);
+
+        // 2. handleEvent: commits via insertText: (CommitMarked): no duplicate commit.
+        h.set_marked_text("か");
+        h.events.clear();
+        assert!(h.ime.begin_mouse_down(h.has_marked()));
+        let action = h.ime.insert_text(h.has_marked(), "家");
+        assert_eq!(action, InsertTextAction::CommitMarked);
+        h.marked.clear();
+        assert_eq!(h.ime.finish_mouse_down(h.has_marked(), "か"), MouseDownAction::None);
+        assert_eq!(h.ime.state(), ImeState::Ground);
+        assert!(h.ime.should_emit_key_up());
+
+        // 3. handleEvent: calls unmarkText then insertText: (CommitDirect): no duplicate commit.
+        h.set_marked_text("にほん");
+        assert!(h.ime.begin_mouse_down(h.has_marked()));
+        h.marked.clear();
+        assert!(h.ime.unmark_text());
+        assert_eq!(h.ime.insert_text(h.has_marked(), "日本"), InsertTextAction::CommitDirect);
+        assert_eq!(h.ime.finish_mouse_down(h.has_marked(), "にほん"), MouseDownAction::None);
+        assert_eq!(h.ime.state(), ImeState::Ground);
+
+        // 4. handleEvent: or discardMarkedText calls unmarkText without insertText::
+        //    CommitUnmarked preserves the pre-flush composition as text instead of dropping it.
+        h.set_marked_text("か");
+        assert!(h.ime.begin_mouse_down(h.has_marked()));
+        h.marked.clear();
+        assert!(h.ime.unmark_text());
+        assert_eq!(h.ime.finish_mouse_down(h.has_marked(), "か"), MouseDownAction::CommitUnmarked);
+        assert_eq!(h.ime.state(), ImeState::Ground);
+
+        // 5. handleEvent: and discardMarkedText leave marked text open (dead key / right-click /
+        //    characterIndexForPoint returning 0): ClearAndCommit drops mark, returns to Ground,
+        //    and commits the remaining text.
+        h.set_marked_text("´");
+        assert!(h.ime.begin_mouse_down(h.has_marked()));
+        assert_eq!(h.ime.finish_mouse_down(h.has_marked(), "´"), MouseDownAction::ClearAndCommit);
+        h.marked.clear();
+        assert_eq!(h.ime.state(), ImeState::Ground);
+        assert!(h.ime.should_emit_key_up());
+
+        // 6. Control-only marked text is cleared without emitting a bogus commit.
+        h.set_marked_text("\u{001b}");
+        assert!(h.ime.begin_mouse_down(h.has_marked()));
+        assert_eq!(
+            h.ime.finish_mouse_down(h.has_marked(), "\u{001b}"),
+            MouseDownAction::ClearOnly
+        );
+        h.marked.clear();
+        assert_eq!(h.ime.state(), ImeState::Ground);
+
+        // 7. Re-entrant disable() during handleEvent: returns None (never commits after Disabled).
+        h.set_marked_text("か");
+        assert!(h.ime.begin_mouse_down(h.has_marked()));
+        h.marked.clear();
+        assert!(h.ime.disable());
+        assert_eq!(h.ime.finish_mouse_down(false, "か"), MouseDownAction::None);
+        assert_eq!(h.ime.state(), ImeState::Disabled);
+    }
+
+    #[test]
+    fn do_command_by_selector_records_only_non_noop_selectors_inside_key_down() {
+        let mut h = Harness::default();
+
+        // Outside keyDown: (Idle) must not record selectors.
+        assert!(!h.do_command_recorded(false));
+        assert!(!h.do_command_recorded(true));
+
+        // Inside keyDown:, non-noop DefaultKeyBinding.dict selectors record and forward the key,
+        // including multi-selector arrays, while noop: is ignored.
+        h.key_down("Opt+F", |h| {
+            assert!(h.do_command_recorded(false));
+            assert!(h.do_command_recorded(false));
+            assert!(!h.do_command_recorded(true));
+        });
+        assert_eq!(h.events, vec!["key_down:Opt+F"]);
+
+        // After a marked-text commit in the same keyDown:, noop: does not record or forward,
+        // while a real selector (e.g. insertNewline:) records and forwards.
+        h.events.clear();
+        h.key_down("o", |h| h.set_marked_text("ni"));
+        h.events.clear();
+        h.key_down("Space", |h| {
+            h.insert_text("你");
+            assert!(!h.do_command_recorded(true));
+        });
+        assert_eq!(h.events, vec!["preedit:", "commit:你"]);
+
+        h.events.clear();
+        h.key_down("j", |h| h.set_marked_text("việt"));
+        h.events.clear();
+        h.key_down("Return", |h| {
+            h.insert_text("việt");
+            assert!(h.do_command_recorded(false));
+        });
+        assert_eq!(h.events, vec!["preedit:", "commit:việt", "key_down:Return"]);
     }
 }

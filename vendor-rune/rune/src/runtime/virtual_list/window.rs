@@ -16,6 +16,8 @@ impl types::TreeState {
         let fresh = self.is_built() && drawn.len() == self.nodes.len();
         let nodes = &self.nodes;
         for (path, v) in virtuals.iter_mut() {
+            if let Some(list) = self.index_of_path(path) && nodes[list].hidden { continue; }
+            if let Some(view) = self.index_of_path(&v.scroll_path) && nodes[view].hidden { continue; }
             v.drawn.clear();
             let (true, Some(list), Some(view)) = (fresh, self.index_of_path(path), self.index_of_path(&v.scroll_path)) else { continue };
             let (start, end) = if v.horizontal {
@@ -23,12 +25,12 @@ impl types::TreeState {
             } else {
                 (drawn[view][1], drawn[view][1] + drawn[view][3])
             };
-            let rows = (list + 1..nodes.len()).take_while(|&j| nodes[j].parent >= Some(list)).filter(|&j| nodes[j].parent == Some(list));
+            let rows = (list + 1..nodes.len()).take_while(|&j| nodes[j].parent() >= Some(list)).filter(|&j| nodes[j].parent() == Some(list));
             for j in rows.filter(|&j| {
                 let (pos, ext) = if v.horizontal { (drawn[j][0], drawn[j][2]) } else { (drawn[j][1], drawn[j][3]) };
                 ext > 0.0 && pos < end && pos + ext > start
             }) {
-                v.drawn.extend(nodes[j].key.clone());
+                v.drawn.extend(nodes[j].key.as_deref().map(str::to_owned));
             }
         }
     }
@@ -39,10 +41,10 @@ impl types::TreeState {
         &self,
         scrolls: &HashMap<NodeId, ScrollState>,
         v: &crate::el::virtual_list::VirtualList,
-    ) -> (f32, bool) {
+    ) -> (f64, bool) {
         self.id_of_path(&v.scroll_path).and_then(|id| scrolls.get(&id))
             .map_or((0.0, false), |s| {
-                if v.horizontal { v.at(s.x.offset as f32, false) } else { v.at(s.offset as f32, s.pinned()) }
+                if v.horizontal { v.at(s.x.offset, false) } else { v.at(s.offset, s.pinned()) }
             })
     }
 }
@@ -60,7 +62,7 @@ impl RuntimeCore {
         let focused = self.kbd.focus.path();
         self.commit.virtual_items.iter().any(|(path, c)| {
             let Some(i) = self.tree.id_of_path(path).and_then(|id| self.tree.index_of_id(id)) else { return false };
-            !self.subtree_exiting(i) && c.wants_window(path, focused)
+            !self.tree.nodes[i].hidden && !self.subtree_exiting(i) && c.wants_window(path, focused)
         })
     }
 
@@ -72,7 +74,7 @@ impl RuntimeCore {
 
     fn viewport_uncovered(&self, path: &str, v: &crate::el::virtual_list::VirtualList) -> bool {
         let Some(i) = self.tree.id_of_path(path).and_then(|id| self.tree.index_of_id(id)) else { return false };
-        if self.subtree_exiting(i) { return false; }
+        if self.tree.nodes[i].hidden || self.subtree_exiting(i) { return false; }
         let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, v);
         v.viewport_uncovered(offset, pinned)
     }
@@ -85,14 +87,14 @@ impl RuntimeCore {
         let mut reports = Vec::new();
         let lists = self.node_lists();
         for &i in &lists.on_visible_rows {
-            if self.subtree_exiting(i) { continue; }
+            if self.tree.nodes[i].hidden || self.subtree_exiting(i) { continue; }
             let path = &self.tree.nodes[i].path;
-            let Some(v) = self.commit.virtuals.get_mut(path) else { continue };
+            let Some(v) = self.commit.virtuals.get_mut(path.as_str()) else { continue };
             let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, v);
             let range = v.visible_range(offset, pinned);
             if v.reported_visible.as_ref() != Some(&range) {
                 v.reported_visible = Some(range.clone());
-                let p = path.clone();
+                let p = path.to_string();
                 self.frame.queue.retain(|a| !matches!(a, Action::VisibleRows(q, _) if *q == p));
                 if !quiet {
                     reports.push((p, range));
@@ -142,7 +144,7 @@ impl RuntimeCore {
             if reports.is_empty() { break; }
             let mut changed = false;
             for (path, range) in reports {
-                changed |= self.run_action(app, Action::VisibleRows(path, range), &mut scratch_tx).ran;
+                changed |= self.run_action(app, Action::VisibleRows(path, range), None, &mut scratch_tx).ran;
             }
             if !changed || !self.layout_feedback_open() { break; }
             self.count_layout_echo(true, false);
@@ -173,7 +175,7 @@ impl RuntimeCore {
 
     pub(in crate::runtime) fn wants_window(&self, path: &str, v: &crate::el::virtual_list::VirtualList) -> bool {
         let Some(i) = self.tree.id_of_path(path).and_then(|id| self.tree.index_of_id(id)) else { return false };
-        if self.subtree_exiting(i) { return false; }
+        if self.tree.nodes[i].hidden || self.subtree_exiting(i) { return false; }
         let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, v);
         v.needs_window(offset, pinned)
     }

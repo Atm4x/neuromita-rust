@@ -19,39 +19,16 @@ pub struct TextLine {
     pub next: Option<usize>,
 }
 
-/// Where an IME preedit sits in the drawn text: the model range it replaces and its length.
-fn splice(e: &crate::edit::TextEdit) -> Option<(usize, usize, usize)> {
-    let (p, _) = e.preedit()?;
-    let (a, b) = e.range();
-    Some((a, b, p.len()))
-}
-
-/// Model byte `byte` in the drawn (display) text: a byte the preedit replaces, and the byte it
-/// sits at, land where the preedit starts.
-fn to_display(e: &crate::edit::TextEdit, byte: usize) -> usize {
-    let byte = byte.min(e.text.len());
-    match splice(e) {
-        Some((a, _, _)) if byte <= a => byte,
-        Some((a, b, _)) if byte < b => a,
-        Some((a, b, len)) => byte - (b - a) + len,
-        None => byte,
-    }
-}
-
-/// Drawn (display) byte `byte` in the model text: a byte inside the preedit lands where it starts.
-fn to_model(e: &crate::edit::TextEdit, byte: usize) -> usize {
-    match splice(e) {
-        Some((a, b, len)) if byte >= a + len => (byte - len + (b - a)).min(e.text.len()),
-        Some((a, _, _)) if byte > a => a,
-        _ => byte.min(e.text.len()),
-    }
-}
-
 /// Whether the visual line starting at display byte `start` begins a model line. A line that
-/// starts inside the preedit or just past it continues the one above, so the visual lines a
-/// composition covers read as one line and model line starts strictly increase.
-fn heads(e: &crate::edit::TextEdit, start: usize) -> bool {
-    splice(e).is_none_or(|(a, _, len)| !(a < start && start <= a + len))
+/// starts inside a drawn replacement (a pill, or the IME preedit) continues the one above, so
+/// the visual lines a replacement covers read as one line and model line starts strictly
+/// increase. So does the line that starts right after an insertion (a preedit over a collapsed
+/// caret): its model byte is the same one the insertion began at.
+fn heads(map: &crate::edit::DisplayMap, start: usize) -> bool {
+    !map.spans().iter().any(|span| {
+        (span.display.start < start && start < span.display.end)
+            || (span.model.is_empty() && span.display.start < start && start == span.display.end)
+    })
 }
 
 /// The first display byte of the visual line above (`!down`) or below (`down`) the one
@@ -72,26 +49,30 @@ impl RuntimeCore {
         let i = self.live_named(None, key)?;
         let n = &self.tree.nodes[i];
         if n.is_secure() { return None; }
-        let (inp, spec, laid) = (n.input.as_deref()?, n.text.as_deref()?, n.text_layout.as_ref()?);
+        let (inp, spec, laid) = (n.input.as_deref()?, n.text_spec()?, n.text_layout()?);
         let e = &inp.edit;
+        // The drawn text's own map: concealed ranges, replacement pills and any IME preedit sit
+        // between the model bytes the caller passes and the visual lines the layout holds.
+        let map = e.display_map_cow();
         let flow = laid.view();
         let s = self.env.scale;
-        let len = spec.content.len();
-        let at = spec.content.floor_char_boundary(to_display(e, byte).min(len));
-        let mut start = flow.line_edge(at, false).min(len);
-        while !heads(e, start) && let Some(up) = step(flow, len, start, false) {
+        let content = spec.display_str(Some(inp));
+        let len = content.len();
+        let d = map.model_to_display(byte.min(e.text.len())).min(len);
+        let mut start = flow.line_edge(content.floor_char_boundary(d), false).min(len);
+        while !heads(&map, start) && let Some(up) = step(flow, len, start, false) {
             start = up;
         }
         let mut last = start;
         let next = loop {
             match step(flow, len, last, true) {
-                Some(b) if heads(e, b) => break Some(b),
+                Some(b) if heads(&map, b) => break Some(b),
                 Some(b) => last = b,
                 None => break None,
             }
         };
         let mut prev = step(flow, len, start, false);
-        while let Some(p) = prev.filter(|&p| !heads(e, p)) {
+        while let Some(p) = prev.filter(|&p| !heads(&map, p)) {
             prev = step(flow, len, p, false);
         }
         let [x, y] = self.field_text_origin(&self.tree.nodes, i, inp, spec, laid);
@@ -100,15 +81,102 @@ impl RuntimeCore {
         let (bot_y0, bot_y1) = flow.line_bounds(last, parley::Affinity::Downstream);
         let y0 = top_y0 / s;
         let y1 = if bot_y1 > bot_y0 { bot_y1 / s } else { bot_y0 / s + line_px };
+        // Line starts take a display boundary's leading model byte, so a concealed range at the
+        // line's start reports the line's own first byte and not the bytes it hides.
+        let model = |d: usize| map.display_to_model_start(d).min(e.text.len());
         Some(TextLine {
             rect: [x, y + y0, text_width(flow.full_width()) / s, (y1 - y0).max(0.0)],
-            start: to_model(e, start),
-            prev: prev.map(|b| to_model(e, b)),
-            next: next.map(|b| to_model(e, b)),
+            start: model(start),
+            prev: prev.map(model),
+            next: next.map(model),
         })
     }
-}
 
+    fn input_caret_display_index(
+        inp: &crate::el::InputSpec,
+        spec: &crate::el::TextSpec,
+        live: Option<&crate::edit::TextEdit>,
+    ) -> (usize, parley::Affinity) {
+        let e = live.unwrap_or(&inp.edit);
+        let content = spec.display_str(Some(inp));
+        let raw = if let Some(live) = live {
+            if live.text == inp.edit.text && live.preedit() == inp.edit.preedit() {
+                if live.preedit().is_some() {
+                    caret_index(&inp.edit, content)
+                } else {
+                    let focus = inp.edit.text.floor_char_boundary(live.focus.min(inp.edit.text.len()));
+                    inp.edit.display_index(focus).min(content.len())
+                }
+            } else {
+                caret_index(live, content)
+            }
+        } else {
+            caret_index(&inp.edit, content)
+        };
+        (content.floor_char_boundary(raw), e.affinity)
+    }
+
+    fn node_input_visual(
+        &self,
+        i: usize,
+        live: Option<&crate::edit::TextEdit>,
+    ) -> Option<crate::el::InputVisualSnapshot> {
+        if self.subtree_exiting(i) || self.subtree_unmounted(i) {
+            return None;
+        }
+        if std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
+            .any(|k| self.tree.nodes[k].is_secure())
+        {
+            return None;
+        }
+        let n = &self.tree.nodes[i];
+        let (inp, spec) = (n.input.as_deref()?, n.text_spec()?);
+        if live.is_some_and(crate::edit::TextEdit::is_secure) {
+            return None;
+        }
+        let (caret, affinity) = Self::input_caret_display_index(inp, spec, live);
+        let source = if let Some(g) = inp.geometry.as_deref() {
+            let (line, total) = crate::el::TextGeometryLine::visual_line(g, spec.display_str(Some(inp)), caret, affinity)?;
+            crate::el::InputVisualSource::Computed(line, total)
+        } else {
+            crate::el::InputVisualSource::Layout(n.text_layout().cloned()?)
+        };
+        Some(crate::el::InputVisualSnapshot {
+            path: n.path.to_string(),
+            key: n.key.as_deref().map(str::to_owned),
+            source,
+            caret,
+            affinity,
+        })
+    }
+
+    /// Snapshot of the currently focused mounted non-secure text field for synchronous
+    /// `Tx::input_visual_line` and `Tx::input_at_visual_edge` queries during key dispatch.
+    pub(in crate::runtime) fn focused_input_visual_for(
+        &self,
+        live: Option<&crate::edit::TextEdit>,
+    ) -> Option<std::rc::Rc<crate::el::InputVisualSnapshot>> {
+        let i = self.focused_index()?;
+        self.node_input_visual(i, live).map(std::rc::Rc::new)
+    }
+
+    /// 0-based visual line `(line, total)` holding the caret of the text field named `key`
+    /// (focused or not), accounting for soft wrapping, explicit newlines, IME preedit, and
+    /// [`Affinity`](crate::text::parley::Affinity). Returns `None` when `key` is empty, missing,
+    /// exiting, unmounted, not a text field, secure, or not yet laid out.
+    pub fn input_visual_line(&self, key: &str) -> Option<(usize, usize)> {
+        let i = self.live_named(None, key)?;
+        Some(self.node_input_visual(i, None)?.visual_line())
+    }
+
+    /// Whether the caret of the text field named `key` (focused or not) sits on its first (`top`)
+    /// or last (`!top`) visual line. Returns `None` whenever [`Self::input_visual_line`] returns
+    /// `None`.
+    pub fn input_at_visual_edge(&self, key: &str, top: bool) -> Option<bool> {
+        let i = self.live_named(None, key)?;
+        Some(self.node_input_visual(i, None)?.at_visual_edge(top))
+    }
+}
 
 /// One laid-out visual run of the currently focused non-secure `text_input`, with per-character
 /// boxes in window points (after scroll and zoom). Used by iOS `UITextInput` geometry queries
@@ -236,7 +304,7 @@ impl RuntimeCore {
         if n.is_secure() {
             return None;
         }
-        let (inp, spec) = (n.input.as_deref()?, n.text.as_deref()?);
+        let (inp, spec) = (n.input.as_deref()?, n.text_spec()?);
         if !inp.edit.focused || inp.edit.is_secure() {
             return None;
         }
@@ -248,23 +316,24 @@ impl RuntimeCore {
             1.0
         };
         let zoom = self.host.zoom.k;
+        let content = spec.display_str(Some(inp));
         if let Some(g) = inp.geometry.as_deref() {
-            let runs = crate::a11y::text::runs::geometry_lines(g, &spec.content, [rect[0], rect[1]], z);
+            let runs = crate::a11y::text::runs::geometry_lines(g, content, [rect[0], rect[1]], z);
             return Some(runs.into_iter().map(|r| field_line_from_run(r, zoom)).collect());
         }
-        let laid = n.text_layout.as_ref()?;
+        let laid = n.text_layout()?;
         let flow = laid.view();
         let s = self.env.scale;
         let [mut ox, oy] = links::origin(n, spec, flow, rect, s, z);
         if inp.single_line {
             ox -= self.edit.single_line_scroll(&n.path) * z;
         }
-        let runs = crate::a11y::text::runs::lines(flow, &spec.content, &spec.cold.pills, s / z, [ox, oy]);
+        let runs = crate::a11y::text::runs::lines(flow, content, &spec.cold.pills, s / z, [ox, oy]);
         let mut out: Vec<FieldLine> = runs.into_iter().map(|r| field_line_from_run(r, zoom)).collect();
         // When text ends with a newline, append a trailing empty line at `content.len()` so
         // caret/hit queries on the blank line below the break land on the right row.
-        if spec.content.ends_with('\n') && out.last().is_none_or(|l| !l.range.is_empty()) {
-            let end = spec.content.len();
+        if content.ends_with('\n') && out.last().is_none_or(|l| !l.range.is_empty()) {
+            let end = content.len();
             let bb = flow.caret(end, parley::Affinity::Downstream, 0.0);
             let x = (ox + (bb.x0 as f32 / s) * z) * zoom;
             let y = (oy + (bb.y0 as f32 / s) * z) * zoom;
@@ -286,6 +355,7 @@ impl RuntimeCore {
         Some(out)
     }
 }
+
 #[cfg(test)]
-#[path = "field_lines_tests.rs"]
-mod tests;
+#[path = "input_visual_line_tests.rs"]
+mod input_visual_line_tests;

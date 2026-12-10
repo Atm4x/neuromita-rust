@@ -64,7 +64,7 @@ pub(super) fn view(s:&GameWindow,_:&mut Cx<GameWindow>)->El {
     let (ru,en)=s.kind.title();
     let body=match s.kind {Kind::Chess=>chess::view(s),Kind::SeaBattle=>sea_battle::view(s)};
     col().key("native-game-window").w_full().h_full().padding(20.0).gap(12.0).fill(c(BACKGROUND))
-        .child(row().w_full().items_center().gap(10.0).child(label(local(s,ru,en),24.0,750.0,TEXT).grow(1.0)).child(sk::button_enabled("game-window-hide",local(s,"Закрыть окно","Close window"),None,false,true).on_press_tx(|_:&mut GameWindow,tx|tx.close_window())))
+        .child(row().w_full().items_center().gap(10.0).child(label(local(s,ru,en),24.0,750.0,TEXT).grow(1.0)).child(sk::button_enabled("game-window-hide",local(s,"Закрыть окно","Close window"),None,false,true).on_press(|_:&mut GameWindow,tx: &mut rune::Tx|tx.close_window())))
         .child(divider())
         .child(col().key("native-game-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(body))
 }
@@ -81,7 +81,7 @@ impl Windows {
             let mut spec=AppSpec::new(title,size,init,view);
             spec.fonts=fonts;spec.min_size=Some(minimum);
             spec.families=("Segoe UI Variable, Segoe UI, Arial, Arimo, Liberation Sans, Inter","ui-monospace");
-            let (handle,_)=app.window(WindowSpec::new(key,spec).options(WindowOptions{visible:false,..Default::default()}));
+            let (handle,_)=app.window(WindowSpec::new(key,spec).options(WindowOptions::default().visible(false)));
             let main=main.clone();
             handle.update(move|window,_|window.sink=Some(Arc::new(move|kind,revision,intent|main.update(move|s,_|s.game_intent_fenced(kind,revision,intent)))));
             handle

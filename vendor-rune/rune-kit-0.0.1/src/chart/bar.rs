@@ -128,7 +128,7 @@ impl BarChart {
             marks = marks.fill(vec![[x - half, zero], [x + half, zero], [x + half, y], [x - half, y]], tint(i));
         }
         if self.hover.is_some() || hovered.is_some() {
-            let mut head = row().key("readout").h(16.0).gap(6.0).center_y();
+            let mut head = row().key("readout").h(k.text_size(16.0)).gap(6.0).center_y();
             if let Some((name, v)) = hovered.and_then(|i| self.bars.get(i)) {
                 head = head
                     .child(text(name.clone()).font(label_font(k)).color(k.c.text_weak).single_line())
@@ -146,6 +146,8 @@ impl BarChart {
             height: self.height,
             format: &self.format,
             hover: self.hover.as_ref(),
+            max_x_labels: None,
+            auto_fit_x: false,
         };
         root.child(frame.build(k, marks))
     }

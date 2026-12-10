@@ -26,10 +26,7 @@ license = "MIT"
 [features]
 default = ["syntax"]
 frame-profile = ["rune/frame-profile"]
-markdown = [
-    "syntax",
-    "dep:pulldown-cmark",
-]
+markdown = ["dep:pulldown-cmark"]
 math = [
     "markdown",
     "dep:miniz_oxide",
@@ -44,6 +41,7 @@ mermaid = [
     "markdown",
     "dep:rune-mermaid",
 ]
+serde = ["rune-headless/serde"]
 syntax = ["dep:rune-highlights"]
 
 [lib]
@@ -174,6 +172,9 @@ features = ["with-alloc"]
 optional = true
 default-features = false
 
+[dependencies.procwatch]
+path = '..\procwatch'
+
 [dependencies.pulldown-cmark]
 version = "0.13"
 optional = true
@@ -182,6 +183,9 @@ default-features = false
 [dependencies.rune]
 path = '..\rune'
 default-features = false
+
+[dependencies.rune-headless]
+path = '..\rune-headless'
 
 [dependencies.rune-highlights]
 path = '..\rune-highlights'
@@ -199,7 +203,7 @@ version = "0.44"
 optional = true
 
 [dependencies.tiny-skia]
-version = "0.11"
+version = "0.12"
 features = [
     "std",
     "simd",
@@ -210,11 +214,8 @@ default-features = false
 [dependencies.unicode-segmentation]
 version = "1.13"
 
-[dev-dependencies.procwatch]
-path = '..\procwatch'
-
 [dev-dependencies.resvg]
-version = "0.45"
+version = "0.50"
 default-features = false
 
 [dev-dependencies.rune]
@@ -227,20 +228,15 @@ path = '..\..\themes\opencode'
 [dev-dependencies.serde_json]
 version = "1"
 
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies.wasmi]
-version = "1.1"
-optional = true
-default-features = false
-
-[target.'cfg(target_arch = "wasm32")'.dependencies.js-sys]
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.js-sys]
 version = "0.3"
 optional = true
 
-[target.'cfg(target_arch = "wasm32")'.dependencies.wasm-bindgen]
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.wasm-bindgen]
 version = "0.2"
 optional = true
 
-[target.'cfg(target_arch = "wasm32")'.dependencies.web-sys]
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.web-sys]
 version = "0.3"
 features = [
     "Blob",
@@ -253,17 +249,41 @@ features = [
 ]
 optional = true
 
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.wasmi]
+version = "1.1"
+optional = true
+default-features = false
+
 [lints.clippy]
+assertions_on_constants = "allow"
 await_holding_lock = "deny"
 await_holding_refcell_ref = "deny"
+chunks_exact_to_as_chunks = "allow"
+cloned_ref_to_slice_refs = "allow"
+collapsible_if = "allow"
+collapsible_match = "allow"
 dbg_macro = "deny"
 disallowed_methods = "deny"
 disallowed_types = "deny"
-expect_used = "warn"
+enum_variant_names = "allow"
+expect_used = "allow"
+field_reassign_with_default = "allow"
+large_enum_variant = "allow"
+len_zero = "allow"
 let_underscore_must_use = "deny"
+manual_is_multiple_of = "allow"
+manual_range_contains = "allow"
+needless_borrows_for_generic_args = "allow"
+needless_range_loop = "allow"
+ptr_arg = "allow"
+result_large_err = "allow"
+single_range_in_vec_init = "allow"
 todo = "warn"
+too_many_arguments = "allow"
+type_complexity = "allow"
 undocumented_unsafe_blocks = "deny"
-unwrap_used = "warn"
+unwrap_used = "allow"
+wrong_self_convention = "allow"
 
 [lints.rust]
 unsafe_code = "deny"

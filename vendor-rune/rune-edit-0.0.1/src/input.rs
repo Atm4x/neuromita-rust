@@ -1,25 +1,83 @@
 //! Keys, IME and paste on a [`TextEdit`].
 
 use parley::Layout;
-
-use super::*;
 use rune_text::{Flow, Ink, TextFlow};
 
+use super::*;
+use crate::display_map::{TransformShift, push_transform_shift};
+
+pub(super) fn str_line_edge(s: &str, at: usize, end: bool) -> usize {
+    if end {
+        s[at..].find('\n').map_or(s.len(), |i| at + i)
+    } else {
+        s[..at].rfind('\n').map_or(0, |i| i + 1)
+    }
+}
+
 impl TextEdit {
-    fn insert_newline(&mut self, block_for_new_line: Block, soft: bool) {
+    /// Whether plain `Return` inserts a newline in a multi-line field and primary+`Return`
+    /// (`⌘Return` on macOS/iOS, `Ctrl+Return` elsewhere) submits. Off (`false`) by default.
+    pub fn return_inserts_newline(&self) -> bool {
+        self.return_inserts_newline
+    }
+
+    /// Opt into document-editor `Return` semantics on a multi-line field: plain `Return` inserts
+    /// a newline and primary+`Return` (`⌘Return` on macOS/iOS, `Ctrl+Return` elsewhere) submits.
+    pub fn set_return_inserts_newline(&mut self, on: bool) {
+        self.return_inserts_newline = on;
+    }
+
+    /// Builder form of [`Self::set_return_inserts_newline`].
+    pub fn with_return_inserts_newline(mut self, on: bool) -> Self {
+        self.return_inserts_newline = on;
+        self
+    }
+
+    fn fits_user_newline(&self, a: usize, b: usize) -> bool {
+        !matches!(self.active_budget(EditOrigin::User), Some(budget) if self.fit_with(budget, a, b, "\n").is_empty())
+    }
+
+    pub(super) fn insert_with(&mut self, s: &str, kind: EditKind, origin: EditOrigin) {
+        if !self.secondary.is_empty() && !self.secure {
+            self.multi_insert(s, kind, origin);
+        } else {
+            self.replace_with_origin(self.range(), s, kind, origin);
+        }
+    }
+
+    pub(super) fn select_all_inner(&mut self) {
+        self.anchor = 0;
+        self.focus = self.text.len();
+        self.secondary.clear();
+        self.typing = Typing::Inherited;
+    }
+
+    pub(super) fn finish_vertical_move(&mut self, target: usize, down: bool, extend: bool, kept: Option<f32>) {
+        if extend {
+            self.focus = self.extend_out_of_rule(target, down);
+            self.snap_to_pills();
+            self.snap_to_display_transforms();
+            self.typing = Typing::Inherited;
+        } else {
+            let landed = self.out_of_rule(target, down);
+            self.set_caret(landed);
+        }
+        self.column = kept.map_or(Column::Free, Column::Kept);
+    }
+
+    pub(super) fn insert_newline(&mut self, block_for_new_line: Block, soft: bool) {
         if self.secure || self.is_single_line() {
             return;
         }
         self.sync_invariants();
-        let before = self.snapshot();
         let (a, b) = self.range();
+        if !self.fits_user_newline(a, b) {
+            return;
+        }
+        let before = self.ranged(a, b, EditKind::LineBreak);
         let inserted_marks = self.typing.take_at((self.anchor, self.focus)).unwrap_or_else(|| self.inherited_marks_at(a));
         self.apply_text_and_attr_replace((a, b), "\n", &inserted_marks, Some(block_for_new_line), soft);
-        self.record_change_with_shifts(
-            before,
-            EditKind::LineBreak,
-            &[crate::display_map::TransformShift { at: a, del: b - a, ins: 1 }],
-        );
+        self.record_ranged_with_shifts(before, "\n", EditKind::LineBreak, &[TransformShift { at: a, del: b - a, ins: 1 }]);
     }
 
     pub(super) fn set(&mut self, i: usize, extend: bool) {
@@ -27,11 +85,7 @@ impl TextEdit {
         let forward = i > self.focus;
         let i = self.out_of_pill(i, forward);
         let i = self.out_of_display_transform(i, forward);
-        let i = if extend {
-            self.extend_out_of_rule(i, forward)
-        } else {
-            self.out_of_rule(i, forward)
-        };
+        let i = if extend { self.extend_out_of_rule(i, forward) } else { self.out_of_rule(i, forward) };
         self.focus = i;
         if !extend {
             self.anchor = i;
@@ -44,7 +98,7 @@ impl TextEdit {
 
     /// Moves the caret to `i` (on `side` of it, from a visual step), or collapses a selection to
     /// the end the arrow points at (`right`).
-    fn move_h(&mut self, (i, side): (usize, parley::Affinity), extend: bool, right: bool, layout: Option<TextFlow<'_>>) {
+    pub(super) fn move_h(&mut self, (i, side): (usize, parley::Affinity), extend: bool, right: bool, layout: Option<TextFlow<'_>>) {
         let (a, b) = self.range();
         if !extend && a != b {
             let to = self.collapse_to(layout, right);
@@ -107,7 +161,6 @@ impl TextEdit {
                 'f' => (Key::Right, false), 'p' => (Key::Up, false), 'n' => (Key::Down, false),
                 'd' if !read_only => (Key::Delete, false),
                 'h' if !read_only => (Key::Backspace, false),
-                'd' | 'h' => return out,
                 _ if read_only => return out,
                 _ => {
                     // Ctrl-K deletes to the end of the line, or the line break at its end.
@@ -134,23 +187,14 @@ impl TextEdit {
         let word = m.alt || (m.ctrl && !cfg!(any(target_os = "macos", target_os = "ios")));
         let line = m.cmd && (cfg!(any(target_os = "macos", target_os = "ios")) || !m.ctrl);
         match &ev.key {
-            Key::Text(_) if read_only => {}
-            Key::Text(s) => {
-                if s.chars().any(|c| !c.is_control() || (!self.is_single_line() && matches!(c, '\n' | '\r' | '\t'))) {
-                    let s = self.sanitize(s);
-                    if !s.is_empty() {
-                        let kind = if s.contains(['\r', '\n']) { EditKind::LineBreak } else { EditKind::Text };
-                        if !self.secondary.is_empty() && !self.secure {
-                            self.multi_insert(&s, kind);
-                        } else {
-                            self.replace(self.range(), &s, kind);
-                        }
-                    }
-                }
-            }
+            Key::Text(_) | Key::Enter | Key::Tab | Key::Backspace | Key::Delete if read_only => {}
             // A composition's Return and Escape are the input method's.
             Key::Enter | Key::Escape if self.preedit().is_some() => {}
-            Key::Enter if read_only => {}
+            Key::Text(s) => {
+                if s.chars().any(|c| !c.is_control() || c == '\t' || (!self.is_single_line() && matches!(c, '\n' | '\r'))) {
+                    self.commit_composed(s);
+                }
+            }
             Key::Enter => {
                 if self.is_single_line() {
                     out.submit = true;
@@ -160,72 +204,25 @@ impl TextEdit {
                     } else {
                         self.replace(self.range(), "\n", EditKind::LineBreak);
                     }
+                } else if self.return_inserts_newline {
+                    match classify_return_newline_on(m, KeyPlatform::current()) {
+                        ReturnNewlineAction::Submit => out.submit = true,
+                        ReturnNewlineAction::InsertNewline if !self.secondary.is_empty() => {
+                            self.multi_insert("\n", EditKind::LineBreak, EditOrigin::User);
+                        }
+                        ReturnNewlineAction::InsertNewline => { self.enter_single_caret(m, true); }
+                        ReturnNewlineAction::Ignore => {}
+                    }
                 } else if !self.secondary.is_empty() {
                     if m.shift || m.alt {
-                        self.multi_insert("\n", EditKind::LineBreak);
+                        self.multi_insert("\n", EditKind::LineBreak, EditOrigin::User);
                     } else {
                         out.submit = true;
                     }
-                } else {
-                    let (a, b) = self.range();
-                    let line_idx = self.line_of_byte(a);
-                    let blk = self.blocks.get(line_idx).copied().unwrap_or(Block::Paragraph);
-                    let line_range = self.line_range(line_idx);
-                    if m.shift && self.rich {
-                        // Shift+Return: soft line break keeping the current paragraph's block
-                        // (rules are standalone dividers and always break into a paragraph).
-                        if blk == Block::Rule {
-                            self.insert_newline(Block::Paragraph, false);
-                        } else {
-                            self.insert_newline(blk, true);
-                        }
-                    } else if m.shift || m.alt {
-                        let next_blk = if blk == Block::Rule { Block::Paragraph } else { blk };
-                        self.insert_newline(next_blk, false);
-                    } else {
-                        match blk {
-                            Block::Code => {
-                                // Return on a blank last line leaves the block, as on an empty
-                                // list item; anywhere else it inserts a newline.
-                                if a == b && line_range.is_empty() && self.blocks.get(line_idx + 1) != Some(&Block::Code) {
-                                    self.set_block(Block::Paragraph);
-                                } else {
-                                    self.insert_newline(Block::Code, false);
-                                }
-                            }
-                            Block::Bullet(_) | Block::Numbered(_) => {
-                                // Return in an empty list item ends the list; otherwise continues it.
-                                if a == b && line_range.is_empty() {
-                                    self.set_block(Block::Paragraph);
-                                } else {
-                                    self.insert_newline(blk, false);
-                                }
-                            }
-                            Block::Quote => {
-                                if a == b && line_range.is_empty() {
-                                    self.set_block(Block::Paragraph);
-                                } else {
-                                    self.insert_newline(Block::Quote, false);
-                                }
-                            }
-                            Block::Heading(_) => {
-                                if a == b && line_range.is_empty() {
-                                    self.set_block(Block::Paragraph);
-                                } else {
-                                    self.insert_newline(Block::Paragraph, false);
-                                }
-                            }
-                            Block::Rule => {
-                                self.insert_newline(Block::Paragraph, false);
-                            }
-                            Block::Paragraph => {
-                                out.submit = true;
-                            }
-                        }
-                    }
+                } else if self.enter_single_caret(m, false) {
+                    out.submit = true;
                 }
             }
-            Key::Tab if read_only => {}
             Key::Tab => {
                 if !m.cmd && !m.alt && !m.ctrl && !self.secure && !self.is_single_line() {
                     if self.active_block() == Block::Code && !m.shift {
@@ -243,41 +240,29 @@ impl TextEdit {
                     out.blur = true;
                 }
             }
-            Key::Backspace if read_only => {}
-            Key::Backspace if !self.secondary.is_empty() => {
-                self.multi_backspace(word, line);
-            }
+            Key::Backspace if !self.secondary.is_empty() => self.multi_backspace(word, line),
             Key::Backspace => {
                 let (a, b) = self.range();
                 if a != b || (self.is_hidden_multiline() && self.is_pristine()) {
                     self.replace(self.range(), "", EditKind::Delete);
                 } else {
-                    let line_idx = self.line_of_byte(a);
-                    let line_range = self.line_range(line_idx);
-                    let blk = self.blocks.get(line_idx).copied().unwrap_or(Block::Paragraph);
+                    let line_idx = if self.blocks.is_empty() && self.soft_breaks.is_empty() { 0 } else { self.line_of_byte(a) };
+                    let blk = self.blocks.get(line_idx);
+                    let line_range = if blk != Block::Paragraph { self.line_range(line_idx) } else { 0..0 };
                     let is_soft = self.soft_breaks.binary_search(&(line_idx as u32)).is_ok();
                     if !line && !word && a == line_range.start && !is_soft && blk != Block::Paragraph {
                         match blk {
                             Block::Bullet(lvl) | Block::Numbered(lvl) => {
-                                if lvl > 0 {
-                                    self.set_block(blk.with_level(lvl - 1));
-                                } else {
-                                    self.set_block(Block::Paragraph);
-                                }
+                                self.set_block(if lvl > 0 { blk.with_level(lvl - 1) } else { Block::Paragraph });
                             }
+                            Block::Quote | Block::Code if a == 0 || line_range.is_empty() => self.set_block(Block::Paragraph),
                             Block::Quote | Block::Code => {
-                                if a == 0 || line_range.is_empty() {
-                                    self.set_block(Block::Paragraph);
-                                } else {
-                                    let from = prev_backspace(&self.text, a);
-                                    self.replace((from, a), "", EditKind::Delete);
-                                }
+                                let from = prev_backspace(&self.text, a);
+                                self.replace((from, a), "", EditKind::Delete);
                             }
-                            Block::Heading(_) => {
-                                self.set_block(Block::Paragraph);
-                            }
+                            Block::Heading(_) => self.set_block(Block::Paragraph),
                             Block::Rule => {
-                                if self.blocks.len() <= 1 {
+                                if !self.text.contains('\n') {
                                     self.set_block(Block::Paragraph);
                                 } else if a > 0 {
                                     self.replace((a - 1, a), "", EditKind::Delete);
@@ -289,7 +274,7 @@ impl TextEdit {
                         }
                     } else if a > 0 {
                         let from = if line {
-                            if self.is_masked() { 0 } else { self.text[..a].rfind('\n').map_or(0, |i| i + 1) }
+                            if self.is_masked() { 0 } else { str_line_edge(&self.text, a, false) }
                         } else if word {
                             self.prev_word(a)
                         } else if self.has_display_transforms() {
@@ -301,10 +286,7 @@ impl TextEdit {
                     }
                 }
             }
-            Key::Delete if read_only => {}
-            Key::Delete if !self.secondary.is_empty() => {
-                self.multi_delete(word);
-            }
+            Key::Delete if !self.secondary.is_empty() => self.multi_delete(word),
             Key::Delete => {
                 let (a, b) = self.range();
                 if a != b || (self.is_hidden_multiline() && self.is_pristine()) {
@@ -323,24 +305,32 @@ impl TextEdit {
             Key::Left | Key::Right | Key::Up | Key::Down | Key::Home | Key::End if !self.secondary.is_empty() => {
                 self.multi_navigate(ev, layout, column);
             }
-            Key::Left if !line && let Some(to) = self.visual_step(layout, false, word) => self.move_h(to, m.shift, false, layout),
-            Key::Left => {
-                let i = if line { self.line_edge(layout, false) } else if word { self.prev_word(self.focus) } else { self.prev_visible_char(self.focus) };
-                self.move_h((i, parley::Affinity::Downstream), m.shift, false, layout);
+            Key::Right | Key::Down if !read_only && !m.shift && !m.cmd && !m.alt && !m.ctrl && self.at_end_of_trailing_block() => {
+                self.leave_trailing_block();
             }
-            Key::Right if !read_only && !m.shift && !m.cmd && !m.alt && !m.ctrl && self.at_end_of_trailing_block() => self.leave_trailing_block(),
-            Key::Down if !read_only && !m.shift && !m.cmd && !m.alt && !m.ctrl && self.at_end_of_trailing_block() => self.leave_trailing_block(),
-            Key::Right if !line && let Some(to) = self.visual_step(layout, true, word) => self.move_h(to, m.shift, true, layout),
-            Key::Right => {
-                let i = if line { self.line_edge(layout, true) } else if word { self.next_word(self.focus) } else { self.next_visible_char(self.focus) };
-                self.move_h((i, parley::Affinity::Downstream), m.shift, true, layout);
+            Key::Left | Key::Right => {
+                let right = ev.key == Key::Right;
+                if !line && let Some(to) = self.visual_step(layout, right, word) {
+                    self.move_h(to, m.shift, right, layout);
+                } else {
+                    let i = if line {
+                        self.line_edge(layout, right)
+                    } else if word {
+                        if right { self.next_word(self.focus) } else { self.prev_word(self.focus) }
+                    } else if right {
+                        self.next_visible_char(self.focus)
+                    } else {
+                        self.prev_visible_char(self.focus)
+                    };
+                    self.move_h((i, parley::Affinity::Downstream), m.shift, right, layout);
+                }
             }
             // Home and End go to the text's ends on macOS unless `line_home_end` opts into
             // visual line edges (keeping Cmd+Home/End and Ctrl+Home/End on the text's ends).
             // Elsewhere they go to the line's edge, and with Ctrl to the text's ends.
             Key::Home | Key::End => {
                 let i = self.home_end_target(layout, ev.key == Key::End, m, cfg!(any(target_os = "macos", target_os = "ios")));
-                self.set(i, m.shift)
+                self.set(i, m.shift);
             }
             Key::Up | Key::Down => {
                 let down = ev.key == Key::Down;
@@ -359,34 +349,16 @@ impl TextEdit {
                         }
                         None => n,
                     }
-                } else if down {
-                    n
-                } else {
-                    0
-                }
+                } else if down { n } else { 0 }
                 .min(n);
-                if m.shift {
-                    self.focus = self.extend_out_of_rule(i, down);
-                    self.snap_to_pills();
-                    self.snap_to_display_transforms();
-                    self.typing = Typing::Inherited;
-                } else {
-                    let target = self.out_of_rule(i, down);
-                    self.set_caret(target);
-                }
-                self.column = kept.map_or(Column::Free, Column::Kept);
+                self.finish_vertical_move(i, down, m.shift, kept);
             }
             // Only the plain chord: with another modifier it's the app's (Ctrl+Alt+Z).
             Key::Command(_) => match ev.edit_command() {
                 Some('z') if !read_only && m.shift => self.redo(),
                 Some('z') if !read_only => self.undo(),
                 Some('y') if !read_only && !cfg!(any(target_os = "macos", target_os = "ios")) => self.redo(),
-                Some('a') => {
-                    self.anchor = 0;
-                    self.focus = self.text.len();
-                    self.secondary.clear();
-                    self.typing = Typing::Inherited;
-                }
+                Some('a') => self.select_all_inner(),
                 Some('b' | 'i' | 'u') if !read_only => {
                     if let Some(mark) = self.format_chord(ev) {
                         self.toggle_mark(mark);
@@ -407,14 +379,15 @@ impl TextEdit {
     /// The caret is at the end of the text, in a code block, quote, or trailing horizontal rule
     /// that it can't move past by itself.
     fn at_end_of_trailing_block(&self) -> bool {
-        if self.secure || self.is_single_line() || self.preedit().is_some() || self.anchor != self.focus {
+        if self.secure || self.is_single_line() || self.preedit().is_some() || self.anchor != self.focus || self.blocks.is_empty() {
             return false;
         }
         let n = self.text.len();
-        match self.blocks.last().copied() {
-            Some(Block::Code | Block::Quote) => self.focus == n,
-            Some(Block::Rule) => {
-                let last_editable = self.blocks.iter().rposition(|&b| b != Block::Rule);
+        let line_count = 1 + count_newlines(self.text.as_bytes());
+        match self.blocks.get(line_count - 1) {
+            Block::Code | Block::Quote => self.focus == n,
+            Block::Rule => {
+                let last_editable = self.blocks.find_prev_not(line_count, Block::Rule);
                 let stop = last_editable.map_or(n, |l| self.line_range(l).end);
                 self.focus == stop || self.focus == n
             }
@@ -426,16 +399,15 @@ impl TextEdit {
     /// one undo step.
     fn leave_trailing_block(&mut self) {
         self.sync_invariants();
+        let n = self.text.len();
+        if !self.fits_user_newline(n, n) {
+            return;
+        }
         self.break_history_group();
         let before = self.snapshot();
-        let n = self.text.len();
         self.typing = Typing::Inherited;
         self.apply_text_and_attr_replace((n, n), "\n", &[], Some(Block::Paragraph), false);
-        self.record_change_with_shifts(
-            before,
-            EditKind::Other,
-            &[crate::display_map::TransformShift { at: n, del: 0, ins: 1 }],
-        );
+        self.record_change_with_shifts(before, EditKind::Other, &[TransformShift { at: n, del: 0, ins: 1 }]);
     }
 
     /// Where Left (Right when `right`) moves the caret, by a character or a `word`, when the
@@ -492,7 +464,7 @@ impl TextEdit {
         }
     }
 
-    fn line_edge(&self, layout: Option<TextFlow<'_>>, end: bool) -> usize {
+    pub(super) fn line_edge(&self, layout: Option<TextFlow<'_>>, end: bool) -> usize {
         if self.is_masked() {
             return if end { self.text.len() } else { 0 };
         }
@@ -502,18 +474,9 @@ impl TextEdit {
         if self.has_display_transforms() {
             let disp = self.display_plain();
             let d = self.transform_model_to_display(self.focus);
-            let edge = if end {
-                disp[d..].find('\n').map_or(disp.len(), |i| d + i)
-            } else {
-                disp[..d].rfind('\n').map_or(0, |i| i + 1)
-            };
-            return self.transform_display_to_model(edge);
+            return self.transform_display_to_model(str_line_edge(&disp, d, end));
         }
-        if end {
-            self.text[self.focus..].find('\n').map_or(self.text.len(), |i| self.focus + i)
-        } else {
-            self.text[..self.focus].rfind('\n').map_or(0, |i| i + 1)
-        }
+        str_line_edge(&self.text, self.focus, end)
     }
 
     pub fn ime(&mut self, ev: &Ime) -> EditOutcome {
@@ -543,11 +506,14 @@ impl TextEdit {
         let clean = self.sanitize(s);
         if clean.is_empty() { return; }
         let kind = if clean.contains(['\r', '\n']) { EditKind::LineBreak } else { EditKind::Text };
-        if !self.secondary.is_empty() && !self.secure {
-            self.multi_insert(&clean, kind);
-        } else {
-            self.replace(self.range(), &clean, kind);
-        }
+        self.insert_with(&clean, kind, EditOrigin::User);
+    }
+
+    /// Inserts `s` as user-originated input (subject to [`BudgetScope::UserInputOnly`]), used
+    /// by host bridges such as browser DOM input mirrors.
+    #[doc(hidden)]
+    pub fn insert_user(&mut self, s: &str) {
+        self.insert_with(s, EditKind::Other, EditOrigin::User);
     }
 
     pub fn paste(&mut self, s: &str) -> EditOutcome {
@@ -556,7 +522,7 @@ impl TextEdit {
         if !self.secondary.is_empty() && !self.secure {
             self.multi_paste(&s);
         } else {
-            self.insert(&s);
+            self.replace_with_origin(self.range(), &s, EditKind::Other, EditOrigin::User);
         }
         EditOutcome::default()
     }
@@ -578,7 +544,7 @@ impl TextEdit {
 
     fn paste_rich(&mut self, html_str: &str, plain: &str, pills: bool) -> EditOutcome {
         // A field with a limit takes the plain text, cut to fit (`replace`).
-        if self.secure || html_str.trim().is_empty() || self.max_len.is_some() {
+        if self.secure || html_str.trim().is_empty() || self.active_budget(EditOrigin::User).is_some() {
             return self.paste(plain);
         }
         let mut frag = html::parse_html(html_str).rich();
@@ -589,20 +555,21 @@ impl TextEdit {
         // editor's copy on a field that has not opted into colour) would collapse plain
         // whitespace for nothing.
         let frag = self.keep_allowed(frag);
-        let has_rule = frag.blocks.contains(&Block::Rule);
-        let unformatted = frag.marks.is_empty() && frag.blocks.iter().all(|&b| b == Block::Paragraph);
+        let has_rule = frag.blocks.contains(Block::Rule);
+        let unformatted = frag.marks.is_empty() && frag.blocks.is_empty();
         if !plain.is_empty() && ((frag.text.is_empty() && !has_rule) || unformatted) {
             return self.paste(plain);
         }
+        let fallback = if plain.is_empty() { frag.text.as_str() } else { plain };
         if !self.rich {
-            return self.paste(if plain.is_empty() { frag.text.as_str() } else { plain });
+            return self.paste(fallback);
         }
         self.sync_invariants();
         // A code block takes the plain text, whose whitespace HTML would have collapsed.
         if !self.is_single_line() {
             let (a, _) = self.range();
-            if self.blocks.get(self.line_of_byte(a)) == Some(&Block::Code) {
-                return self.paste(if plain.is_empty() { frag.text.as_str() } else { plain });
+            if !self.blocks.is_empty() && self.blocks.get(self.line_of_byte(a)) == Block::Code {
+                return self.paste(fallback);
             }
         }
         // The paste replaces one range at the primary caret: extra carets would be left
@@ -618,7 +585,7 @@ impl TextEdit {
             let mut byte_map = vec![0usize; frag.text.len() + 1];
             for (i, ch) in frag.text.char_indices() {
                 byte_map[i] = clean.len();
-                if !ch.is_control() && !matches!(ch, '\u{2028}' | '\u{2029}') {
+                if !is_line_break(ch) {
                     clean.push(ch);
                 } else if ch == '\n' && !clean.ends_with(' ') && !clean.is_empty() {
                     clean.push(' ');
@@ -626,104 +593,133 @@ impl TextEdit {
             }
             byte_map[frag.text.len()] = clean.len();
             self.apply_text_and_attr_replace((a, b), &clean, &[], None, false);
-            for m in &frag.marks {
+            self.marks.extend_from_iter(frag.marks.iter().filter_map(|m| {
                 let s_idx = a + byte_map[m.start.min(frag.text.len())];
                 let e_idx = a + byte_map[m.end.min(frag.text.len())];
-                if s_idx < e_idx {
-                    self.marks.push(MarkRange { start: s_idx, end: e_idx, mark: m.mark.clone() });
-                }
-            }
+                (s_idx < e_idx).then(|| MarkRange { start: s_idx, end: e_idx, mark: m.mark.clone() })
+            }));
             self.typing = Typing::Inherited;
             self.normalize_marks();
-            self.record_change_with_shifts(
-                before,
-                EditKind::Other,
-                &[crate::display_map::TransformShift { at: a, del: b - a, ins: clean.len() }],
-            );
+            self.record_change_with_shifts(before, EditKind::Other, &[TransformShift { at: a, del: b - a, ins: clean.len() }]);
             return EditOutcome::default();
         }
 
         let mut shifts = Vec::with_capacity(3);
-        // First delete `a..b` if non-empty.
         if a < b {
             self.apply_text_and_attr_replace((a, b), "", &[], None, false);
-            shifts.push(crate::display_map::TransformShift { at: a, del: b - a, ins: 0 });
+            shifts.push(TransformShift { at: a, del: b - a, ins: 0 });
         }
         let ins_at = a;
         let line_idx = self.line_of_byte(ins_at);
         let line_range = self.line_range(line_idx);
         let line_was_empty = line_range.is_empty();
-        let orig_block = self.blocks.get(line_idx).copied().unwrap_or(Block::Paragraph);
+        let orig_block = self.blocks.get(line_idx);
 
         self.apply_text_and_attr_replace((ins_at, ins_at), &frag.text, &[], None, false);
-        crate::display_map::push_transform_shift(
-            &mut shifts,
-            crate::display_map::TransformShift { at: ins_at, del: 0, ins: frag.text.len() },
-        );
+        push_transform_shift(&mut shifts, TransformShift { at: ins_at, del: 0, ins: frag.text.len() });
 
         // Apply `frag.blocks` and `frag.soft_breaks`.
-        let frag_lines = frag.blocks.len();
+        let frag_lines = 1 + count_newlines(frag.text.as_bytes());
+        let first_frag_blk = frag.blocks.get(0);
         if frag_lines == 1 {
-            if frag.blocks[0] == Block::Rule && !line_was_empty {
-                if ins_at == line_range.start {
-                    self.apply_text_and_attr_replace((ins_at, ins_at), "\n", &[], Some(orig_block), false);
-                    crate::display_map::push_transform_shift(
-                        &mut shifts,
-                        crate::display_map::TransformShift { at: ins_at, del: 0, ins: 1 },
-                    );
-                    if let Some(slot) = self.blocks.get_mut(line_idx) {
-                        *slot = Block::Rule;
-                    }
+            if first_frag_blk == Block::Rule && !line_was_empty {
+                let (nl, rule_line, next_blk) = if ins_at == line_range.start {
+                    ("\n", line_idx, orig_block)
                 } else {
-                    self.apply_text_and_attr_replace((ins_at, ins_at), "\n\n", &[], Some(Block::Paragraph), false);
-                    crate::display_map::push_transform_shift(
-                        &mut shifts,
-                        crate::display_map::TransformShift { at: ins_at, del: 0, ins: 2 },
-                    );
-                    if let Some(slot) = self.blocks.get_mut(line_idx + 1) {
-                        *slot = Block::Rule;
-                    }
-                }
-            } else if line_was_empty
-                && orig_block == Block::Paragraph
-                && frag.blocks[0] != Block::Paragraph
-                && let Some(slot) = self.blocks.get_mut(line_idx)
-            {
-                *slot = frag.blocks[0];
+                    ("\n\n", line_idx + 1, Block::Paragraph)
+                };
+                self.apply_text_and_attr_replace((ins_at, ins_at), nl, &[], Some(next_blk), false);
+                push_transform_shift(&mut shifts, TransformShift { at: ins_at, del: 0, ins: nl.len() });
+                self.blocks.set(rule_line, Block::Rule);
+            } else if line_was_empty && orig_block == Block::Paragraph && first_frag_blk != Block::Paragraph {
+                self.blocks.set(line_idx, first_frag_blk);
             }
         } else if frag_lines > 1 {
-            if (line_was_empty || ins_at == line_range.start)
-                && orig_block == Block::Paragraph
-                && let Some(slot) = self.blocks.get_mut(line_idx)
-            {
-                *slot = frag.blocks[0];
+            if (line_was_empty || ins_at == line_range.start) && orig_block == Block::Paragraph {
+                self.blocks.set(line_idx, first_frag_blk);
             }
-            for k in 1..frag_lines {
-                if let Some(slot) = self.blocks.get_mut(line_idx + k) {
-                    *slot = frag.blocks[k];
-                }
-            }
-            for &sb in &frag.soft_breaks {
+            self.blocks.overlay_from(line_idx + 1, &frag.blocks, 1, frag_lines);
+            self.soft_breaks.extend_from_iter(frag.soft_breaks.iter().filter_map(|&sb| {
                 let target = line_idx + sb as usize;
-                if target > 0 {
-                    self.soft_breaks.push(target as u32);
-                }
-            }
+                (target > 0).then_some(target as u32)
+            }));
         }
 
         // Add `frag.marks` shifted by `ins_at`.
-        for m in &frag.marks {
-            self.marks.push(MarkRange {
-                start: ins_at + m.start,
-                end: ins_at + m.end,
-                mark: m.mark.clone(),
-            });
-        }
+        self.marks.extend_from_iter(frag.marks.iter().map(|m| MarkRange {
+            start: ins_at + m.start,
+            end: ins_at + m.end,
+            mark: m.mark.clone(),
+        }));
         self.typing = Typing::Inherited;
         self.sync_invariants();
         self.record_change_with_shifts(before, EditKind::Other, &shifts);
         EditOutcome::default()
     }
+
+    fn enter_single_caret(&mut self, m: Mods, newline_in_paragraph: bool) -> bool {
+        let (a, b) = self.range();
+        let (line_idx, blk, line_range) = if self.blocks.is_empty() {
+            (0, Block::Paragraph, 0..0)
+        } else {
+            let idx = self.line_of_byte(a);
+            (idx, self.blocks.get(idx), self.line_range(idx))
+        };
+        if m.shift && self.rich {
+            // Shift+Return: soft line break keeping the current paragraph's block
+            // (rules are standalone dividers and always break into a paragraph).
+            if blk == Block::Rule { self.insert_newline(Block::Paragraph, false); }
+            else { self.insert_newline(blk, true); }
+            return false;
+        }
+        if m.shift || m.alt {
+            let next_blk = if blk == Block::Rule { Block::Paragraph } else { blk };
+            self.insert_newline(next_blk, false);
+            return false;
+        }
+        let empty = a == b && line_range.is_empty();
+        match blk {
+            Block::Code | Block::Bullet(_) | Block::Numbered(_) | Block::Quote => {
+                let next_is_code = self.blocks.get(line_idx + 1) == Block::Code;
+                if empty && !continues_on_empty_line(blk, next_is_code) {
+                    self.set_block(Block::Paragraph);
+                } else {
+                    self.insert_newline(blk, false);
+                }
+            }
+            // A heading's Return starts a paragraph whether or not it is empty; empty leaves it.
+            Block::Heading(_) if empty => self.set_block(Block::Paragraph),
+            Block::Heading(_) | Block::Rule => self.insert_newline(Block::Paragraph, false),
+            Block::Paragraph if newline_in_paragraph => self.insert_newline(Block::Paragraph, false),
+            Block::Paragraph => return true,
+        }
+        false
+    }
+}
+
+/// Action for `Key::Enter` on a non-secure, multi-line field when `return_inserts_newline` is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReturnNewlineAction {
+    Submit,
+    InsertNewline,
+    Ignore,
+}
+
+/// Classifies `Key::Enter` modifiers under `platform` conventions for `return_inserts_newline`.
+pub(crate) fn classify_return_newline_on(m: Mods, platform: KeyPlatform) -> ReturnNewlineAction {
+    let bits = held(m, platform);
+    if bits == PRIMARY { ReturnNewlineAction::Submit }
+    else if bits & !(SHIFT | ALT) == 0 { ReturnNewlineAction::InsertNewline }
+    else { ReturnNewlineAction::Ignore }
+}
+
+/// Whether Return on a block's empty line continues the block rather than ending it.
+///
+/// A list item, quote and code line all end their block there (the empty line becomes a
+/// paragraph, so Return twice ends a list). A code run alone keeps going, and only while its next
+/// line is code too, so the blank line that ends a code block leaves it.
+fn continues_on_empty_line(block: Block, next_is_code: bool) -> bool {
+    matches!(block, Block::Code) && next_is_code
 }
 
 #[cfg(test)]

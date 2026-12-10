@@ -504,7 +504,7 @@ fn weights(s: &State, p: &Package, m: &Model) -> El {
             .child(
                 button(&format!("hub-file-{arg}"), s.t(tr::hub_choose_file()))
                     .disabled(s.hub.locked())
-                    .on_press_tx(move |s: &mut State, tx| {
+                    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                         if s.hub.locked() {
                             return;
                         }
@@ -718,7 +718,7 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>) -> El {
                     .label(s.t(tr::hub_back()))
                     .w(34.0)
                     .h(34.0)
-                    .on_press_tx(|s: &mut State, tx| {
+                    .on_press(|s: &mut State, tx: &mut rune::Tx| {
                         s.hub_close();
                         tx.instant();
                     }),

@@ -12,31 +12,39 @@ use std::{cell::{Cell, RefCell}, rc::Rc};
 pub mod appearance;
 pub(crate) mod aspect_ratio;
 pub(crate) mod cursor;
+pub(crate) mod display_link_recovery;
 pub(crate) mod document;
+pub(crate) mod dot_cycle;
 pub(crate) mod drop;
+pub(crate) mod edr;
 mod geometry;
 pub(crate) mod haptics;
 mod hold;
 pub(crate) mod help;
 pub(crate) mod launch;
 pub(crate) mod launch_policy;
+pub(crate) mod lookup;
 #[doc(hidden)]
 pub mod panel_bridge;
 mod pointer;
+pub(crate) mod popup;
 pub(crate) mod presence;
 mod presentation;
 pub(crate) mod restorable_state;
+pub(crate) mod services;
 mod surface;
+pub(crate) mod tabbing;
+pub(crate) mod text_scale;
 pub(crate) mod traffic_lights;
 pub(crate) mod window_shape;
 
-pub(crate) use geometry::{backing_scale, content_origin, display_bounds, display_wide_color, display_work_area, outer_size, overlay_rect, overlay_screen_area, place_window, pointer_display, screen_bounds, set_window_frame, window_geometry};
+pub(crate) use geometry::{backing_scale, content_origin, content_rect_for_outer, current_outer_size, display_bounds, display_wide_color, display_work_area, outer_rect_for_content, outer_size, overlay_rect, overlay_screen_area, place_window, pointer_display, screen_bounds, set_outer_frame, set_window_frame, visible_area_for_rect, window_geometry};
 pub(crate) use aspect_ratio::AspectRatio;
 pub(crate) use pointer::PointerState;
 pub(crate) use presentation::Prewarm;
 #[cfg(test)]
 pub(crate) use surface::layer_occluded;
-pub(crate) use surface::{PresumeShown, flush_while_launching, launching, pin_contents, pin_contents_top_left, present_with_transaction, set_contents_gravity, set_drawable_size, surface_occluded, sync_contents_scale, window_occluded};
+pub(crate) use surface::{PresumeShown, apply_wide_color_layer, disable_layer_actions, flush_while_launching, has_metal_device, launching, pin_contents, pin_contents_top_left, present_with_transaction, set_contents_gravity, set_drawable_size, set_layer_contents_gravity, surface_occluded, sync_contents_scale, window_occluded};
 use geometry::{overlay_rect_on, overlay_rect_on_sized, screen_id};
 use pointer::MouseMonitors;
 use presence::Presence;
@@ -110,6 +118,40 @@ pub(crate) fn set_dock_icon(visible: bool) {
     let app = NSApplication::sharedApplication(mtm);
     if visible { crate::native_menu::promote_default_menu(&app); }
     app.setActivationPolicy(policy);
+}
+
+#[allow(unsafe_code)]
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    static kCFRunLoopDefaultMode: *const std::ffi::c_void;
+    fn CFRunLoopGetMain() -> *mut std::ffi::c_void;
+    fn CFRunLoopPerformBlock(
+        run_loop: *mut std::ffi::c_void,
+        mode: *const std::ffi::c_void,
+        block: &block2::Block<dyn Fn()>,
+    );
+    fn CFRunLoopWakeUp(run_loop: *mut std::ffi::c_void);
+}
+
+/// Runs `f` on the main run loop after the current callout returns, in the default mode, as
+/// winit queues its own deferred work. Panics are caught and logged under `what`.
+#[allow(unsafe_code)]
+pub(crate) fn run_later(what: &'static str, f: impl FnOnce() + 'static) {
+    let f = Cell::new(Some(f));
+    let block = block2::RcBlock::new(move || {
+        if let Some(f) = f.take()
+            && std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err()
+        {
+            eprintln!("rune: {what} panicked");
+        }
+    });
+    // SAFETY: the main run loop is valid for the process, the mode is a CFStringRef, and
+    // CFRunLoopPerformBlock copies the block.
+    unsafe {
+        let run_loop = CFRunLoopGetMain();
+        CFRunLoopPerformBlock(run_loop, kCFRunLoopDefaultMode, &block);
+        CFRunLoopWakeUp(run_loop);
+    }
 }
 
 /// winit's content view. Once a [`Panel`] adopts it, its window is the panel.
@@ -240,6 +282,7 @@ fn configure_native(window: &NSWindow, options: &crate::MacWindowOptions, wide_c
     if options.document_edited {
         document::apply_document_edited(window, true);
     }
+    tabbing::apply_options(window, options);
 }
 
 /// `sharingType` none keeps the window out of captures; read-only lets recorders see it.
@@ -259,6 +302,8 @@ pub(crate) fn set_exclude_from_capture(window: &winit::window::Window, exclude: 
 
 /// Orders a window front without making it key or activating the app.
 pub(crate) fn show_without_focus(window: &winit::window::Window) {
+    use winit::platform::macos::WindowExtMacOS;
+    window.cancel_pending_hide();
     let Some(w) = ns_window(window) else { return };
     w.orderFrontRegardless();
 }
@@ -266,6 +311,8 @@ pub(crate) fn show_without_focus(window: &winit::window::Window) {
 /// Orders an initially hidden window front after deferred setup (such as
 /// `MacWindowOptions::restorable_state`), matching winit's `create_window` ordering.
 pub(crate) fn order_front(window: &winit::window::Window, focus: bool) {
+    use winit::platform::macos::WindowExtMacOS;
+    window.cancel_pending_hide();
     let Some(w) = ns_window(window) else { return };
     if focus {
         w.makeKeyAndOrderFront(None);
@@ -282,6 +329,7 @@ pub(crate) fn is_visible(window: &winit::window::Window) -> bool {
 /// Sets `NSWindow.alphaValue` on `window` (or its adopting `NSPanel`). Returns `false` when
 /// `window` has no native `NSWindow`.
 pub(crate) fn set_alpha(window: &winit::window::Window, alpha: f64) -> bool {
+    let Some(_mtm) = MainThreadMarker::new() else { return false };
     let Some(w) = ns_window(window) else { return false };
     w.setAlphaValue(alpha);
     true

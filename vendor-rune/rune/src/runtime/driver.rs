@@ -18,6 +18,9 @@ use crate::states::{States, StatesRef};
 /// playground vtable or UI code.
 pub(crate) trait PlaygroundDriver {
     fn is_open(&self) -> bool;
+    fn check_story(&self, story: &str, variant: Option<&str>) -> Result<(), String>;
+    fn window_size_for_stage(&self, stage: (f32, f32)) -> (f32, f32);
+    fn reset_for_plan_shot(&mut self, story: &str, variant: Option<&str>) -> Result<(), String>;
     fn is_shortcut(&self, ev: &KeyEvent) -> bool;
     fn request(&mut self, requests: Vec<Request>);
     fn has_pending(&self) -> bool;
@@ -30,6 +33,8 @@ pub(crate) trait PlaygroundDriver {
     fn set_pressing(&mut self, pressing: bool);
     fn app_time_scale(&self) -> f32;
     fn set_app_time_scale(&mut self, scale: f32);
+    fn reset_story_time_scale(&mut self);
+    fn take_step(&mut self) -> f64;
     fn region(&self) -> Region;
     fn region_at(&self, x: f32, width: f32) -> Region;
     fn saw_focus(&self, focus: Option<&str>) -> bool;
@@ -43,12 +48,14 @@ pub(crate) trait PlaygroundDriver {
 }
 
 /// Read-only access to the app's state and view function, sufficient for `Measurement`,
-/// virtual-row collection, and drag-out item queries.
+/// virtual-row collection, drag-out item queries, and pointer coordinate mapping.
 pub(crate) trait ViewDriver {
     fn states_ref(&self) -> StatesRef<'_>;
     fn view(&self, cx: cx::CxCore, viewport: (f32, f32)) -> (El, cx::CxCore);
     fn has_panic_fallback(&self) -> bool;
     fn panic_fallback(&self, report: &super::PanicReport, cx: cx::CxCore, viewport: (f32, f32)) -> Option<(El, cx::CxCore)>;
+    fn has_pointer_map(&self) -> bool { false }
+    fn map_pointer(&self, _window_point: (f32, f32)) -> Option<(f32, f32)> { None }
 }
 
 /// Full app-state and hook driver for `RuntimeCore`'s frame, input, and commit pipelines.
@@ -60,6 +67,8 @@ pub(crate) trait AppDriver: ViewDriver {
     fn on_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool;
     fn has_on_key_capture(&self) -> bool;
     fn on_key_capture(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool;
+    fn has_on_key_up_capture(&self) -> bool;
+    fn on_key_up_capture(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool;
     fn has_on_focus(&self) -> bool;
     fn on_focus(&mut self, focused: bool, tx: &mut Tx);
     fn has_on_mods(&self) -> bool;
@@ -68,6 +77,8 @@ pub(crate) trait AppDriver: ViewDriver {
     fn on_visibility(&mut self, visible: bool, tx: &mut Tx);
     fn has_on_file_drag(&self) -> bool;
     fn on_file_drag(&mut self, active: bool, tx: &mut Tx);
+    fn has_on_frame_landed(&self) -> bool;
+    fn on_frame_landed(&mut self, landed: crate::FrameLanded, tx: &mut Tx);
     fn has_on_ime(&self) -> bool;
     fn on_ime(&mut self, ev: &Ime, tx: &mut Tx) -> bool;
     fn has_on_field_menu(&self) -> bool;
@@ -92,17 +103,26 @@ pub(crate) trait AppDriver: ViewDriver {
 
 type OnFileDrag<S> = std::rc::Rc<dyn Fn(&mut S, bool, &mut Tx)>;
 
+/// Maps a logical window point into a logical view point, or `None` when off-plane/occluded.
+#[allow(clippy::type_complexity)]
+pub(crate) type PointerMap<S> = std::rc::Rc<dyn Fn(&S, (f32, f32)) -> Option<(f32, f32)>>;
+
 /// The non-public `S`-dependent hooks owned by [`super::Runtime<S>`] after the shared prefix.
 pub(crate) struct RuntimeHooks<S: 'static> {
     pub(crate) view: fn(&S, &mut Cx<S>) -> El,
+    pub(crate) map_pointer: Option<PointerMap<S>>,
     pub(crate) on_focus: Option<fn(&mut S, bool, &mut Tx)>,
     pub(crate) on_key_capture: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
+    pub(crate) on_key_up_capture: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
     pub(crate) on_mods: Option<fn(&mut S, crate::Mods, &mut Tx)>,
     pub(crate) on_visibility: Option<fn(&mut S, bool, &mut Tx)>,
     pub(crate) on_file_drag: Option<OnFileDrag<S>>,
+    pub(crate) on_frame_landed: Option<crate::app::OnFrameLanded<S>>,
     pub(crate) on_ime: Option<fn(&mut S, &Ime, &mut Tx) -> bool>,
     pub(crate) on_field_menu: Option<fn(&mut S, crate::FieldMenuRequest, &mut Tx)>,
     pub(crate) on_popup_menu: Option<fn(&mut S, crate::PopupMenuRequest, &mut Tx)>,
+    pub(crate) turn_scope: Option<crate::app::TurnScope<S>>,
+    pub(crate) turn_scope_open: bool,
     #[cfg(feature = "hot")]
     pub(crate) setup: Option<(fn(&mut S, super::Waker), super::Waker)>,
     #[allow(clippy::type_complexity)]
@@ -111,26 +131,33 @@ pub(crate) struct RuntimeHooks<S: 'static> {
     pub(crate) on_panic: Option<std::rc::Rc<dyn Fn(&mut S, &super::PanicReport, &mut Tx)>>,
     pub(crate) playground: Option<Box<crate::playground::Live<S>>>,
     pub(crate) shared_windows: Option<Box<super::shared_state::HeadlessSharedState<S>>>,
+    pub(crate) headless_lifecycle: Option<Box<super::shared_state::HeadlessLifecycle<S>>>,
 }
 
 impl<S: 'static> RuntimeHooks<S> {
     pub(crate) fn new(view: fn(&S, &mut Cx<S>) -> El) -> Self {
         Self {
             view,
+            map_pointer: None,
             on_focus: None,
             on_key_capture: None,
+            on_key_up_capture: None,
             on_mods: None,
             on_visibility: None,
             on_file_drag: None,
+            on_frame_landed: None,
             on_ime: None,
             on_field_menu: None,
             on_popup_menu: None,
+            turn_scope: None,
+            turn_scope_open: false,
             #[cfg(feature = "hot")]
             setup: None,
             panic_fallback: None,
             on_panic: None,
             playground: None,
             shared_windows: None,
+            headless_lifecycle: None,
         }
     }
 }
@@ -193,6 +220,15 @@ impl<S: 'static> ViewDriver for AppRef<'_, S> {
     fn panic_fallback(&self, report: &super::PanicReport, cx: cx::CxCore, _viewport: (f32, f32)) -> Option<(El, cx::CxCore)> {
         AppRef { state: self.state, hooks: self.hooks }.panic_fallback_inner(report, cx)
     }
+
+    fn has_pointer_map(&self) -> bool {
+        self.hooks.map_pointer.is_some()
+    }
+
+    fn map_pointer(&self, window_point: (f32, f32)) -> Option<(f32, f32)> {
+        let f = self.hooks.map_pointer.as_deref()?;
+        f(self.state, window_point)
+    }
 }
 
 impl<S: 'static> ViewDriver for AppRefMut<'_, S> {
@@ -210,6 +246,15 @@ impl<S: 'static> ViewDriver for AppRefMut<'_, S> {
 
     fn panic_fallback(&self, report: &super::PanicReport, cx: cx::CxCore, _viewport: (f32, f32)) -> Option<(El, cx::CxCore)> {
         AppRef { state: self.state, hooks: self.hooks }.panic_fallback_inner(report, cx)
+    }
+
+    fn has_pointer_map(&self) -> bool {
+        self.hooks.map_pointer.is_some()
+    }
+
+    fn map_pointer(&self, window_point: (f32, f32)) -> Option<(f32, f32)> {
+        let f = self.hooks.map_pointer.as_deref()?;
+        f(self.state, window_point)
     }
 }
 
@@ -249,6 +294,19 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
 
     fn on_key_capture(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         let Some(f) = self.hooks.on_key_capture else { return false };
+        let state = match &mut self.hooks.playground {
+            Some(playground) => playground.key_state(self.state),
+            None => Some(&mut *self.state),
+        };
+        state.is_some_and(|state| app_call!(f, state, ev, tx))
+    }
+
+    fn has_on_key_up_capture(&self) -> bool {
+        self.hooks.on_key_up_capture.is_some()
+    }
+
+    fn on_key_up_capture(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        let Some(f) = self.hooks.on_key_up_capture else { return false };
         let state = match &mut self.hooks.playground {
             Some(playground) => playground.key_state(self.state),
             None => Some(&mut *self.state),
@@ -298,6 +356,16 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
     fn on_file_drag(&mut self, active: bool, tx: &mut Tx) {
         if let Some(f) = &self.hooks.on_file_drag {
             f(self.state, active, tx);
+        }
+    }
+
+    fn has_on_frame_landed(&self) -> bool {
+        self.hooks.on_frame_landed.is_some()
+    }
+
+    fn on_frame_landed(&mut self, landed: crate::FrameLanded, tx: &mut Tx) {
+        if let Some(f) = &self.hooks.on_frame_landed {
+            f(self.state, landed, tx);
         }
     }
 

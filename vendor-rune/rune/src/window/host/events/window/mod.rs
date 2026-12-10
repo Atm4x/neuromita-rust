@@ -8,7 +8,19 @@ mod geometry;
 #[cfg(test)]
 pub(in crate::window) use geometry::clear_surface_cover_on_resize;
 mod keys;
+pub(in crate::window) use keys::window_key_fallback;
+#[cfg(test)]
+pub(in crate::window) use keys::{is_windows_close_chord, resolve_window_key_fallback};
 mod pointer;
+#[cfg(test)]
+#[path = "ime_tests.rs"]
+mod ime_tests;
+
+/// Whether `handle_window_event` defers `note_input_now`, `timer_frame.no_longer_quiet`, and
+/// `loop_frame.touched` until the event's handler confirms a redraw is needed.
+pub(in crate::window) fn defers_input_wake(event: &WindowEvent) -> bool {
+    matches!(event, WindowEvent::CursorMoved { .. } | WindowEvent::Ime(_))
+}
 
 impl Host {
     pub(in crate::window) fn handle_window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
@@ -16,8 +28,12 @@ impl Host {
             return;
         }
         // A window replaying `--window-script` takes its pointer from the script alone.
-        if crate::window::host::window_script::drops(self.window_script.is_some(), &event) {
+        if self.drops_window_script_event(&event) {
             return;
+        }
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if matches!(event, WindowEvent::Destroyed) {
+            self.cancel_wayland_flash();
         }
         if self.poll_gpu_loss() {
             match crate::window::host::gpu_loss::classify_latched_window_event(&event) {
@@ -35,8 +51,11 @@ impl Host {
             }
             return;
         }
-        if crate::input::time::current().is_some() {
-            self.note_input(crate::time::now());
+        // Defer `CursorMoved` and `Ime` until their handlers know whether the event requests a
+        // redraw so no-op motion or idle IME repeats do not inflate `input_to_frame` or lift
+        // ambient frame caps.
+        if !defers_input_wake(&event) && crate::input::time::current().is_some() {
+            self.note_input_now();
         }
         self.a11y_window_event(&event);
         // What says whether other windows cover it (`look`): the pointer reaching it shows some
@@ -47,9 +66,13 @@ impl Host {
             WindowEvent::Focused(true) | WindowEvent::Moved(_) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => self.look_stale(),
             _ => {}
         }
-        if !matches!(event, WindowEvent::RedrawRequested | WindowEvent::CursorMoved { .. }) && let Some(w) = &mut self.win {
+        if !matches!(event, WindowEvent::RedrawRequested) && !defers_input_wake(&event) && let Some(w) = &mut self.win {
             w.timer_frame.no_longer_quiet();
-            w.loop_frame.touched();
+            if matches!(event, WindowEvent::MouseWheel { .. }) {
+                w.loop_frame.touched_wheel();
+            } else {
+                w.loop_frame.touched();
+            }
         }
         #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
         if matches!(event, WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. })
@@ -62,9 +85,10 @@ impl Host {
             }
         }
         #[cfg(target_os = "macos")]
-        if matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Occluded(_))
-            && let Some(w) = &mut self.win && let Some(pacing) = &mut w.native.pacing {
-            pacing.update_display(&w.window);
+        if matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Occluded(true))
+            && let Some(w) = &mut self.win
+        {
+            crate::platform::display_link::DisplayLink::update_slot(&mut w.native.pacing, &w.window);
         }
         if matches!(&event, WindowEvent::ScaleFactorChanged { .. }) { self.apply_placement(event_loop); }
         match event {
@@ -73,6 +97,7 @@ impl Host {
                 if self.life.finished() || self.win.is_none() { return; }
             }
             WindowEvent::CloseRequested => {
+                if self.dispatch_window_event_hook(event_loop, &event) { return; }
                 self.close_requested(event_loop);
                 return;
             }
@@ -91,16 +116,45 @@ impl Host {
             WindowEvent::Resized(size) => size.width == 0 || size.height == 0,
             _ => false,
         };
-        if stops { self.land_frame(); }
+        if stops {
+            self.land_frame();
+            if matches!(event, WindowEvent::Occluded(true)) { self.land_opacity_if_occluded(); } else { self.land_opacity(); }
+        }
         // Minimised on Windows, where no occlusion event need say so.
-        if matches!(event, WindowEvent::Resized(size) if size.width == 0 || size.height == 0) { self.rest_step(RestEvent::Unseen); }
-        if let WindowEvent::Occluded(occluded) = event {
+        if matches!(event, WindowEvent::Resized(size) if size.width == 0 || size.height == 0)
+            && self.rest_step_and_flush(event_loop, RestEvent::Unseen)
+        {
+            return;
+        }
+        if let WindowEvent::Occluded(occluded) = &event {
+            let occluded = *occluded;
+            if self.dispatch_window_event_hook(event_loop, &event) { return; }
             self.placement_watch.mark_dirty();
             crate::marks::mark(if occluded { "window.covered" } else { "window.uncovered" });
             if !occluded && let Some(w) = self.win.as_mut() { w.damage.reset(); }
             // Alpha-zero launcher panels remain renderable on explicit invalidation.
             // Their native occlusion transitions must not settle or redraw a reveal.
-            if !(self.macos_window.launcher && cfg!(target_os = "macos")) { self.set_cover(Cover::System, occluded); }
+            if !(self.macos_window.launcher && cfg!(target_os = "macos")) {
+                let rest_before = self.rest;
+                self.set_cover(Cover::System, occluded);
+                if occluded && self.flush_rest_if_ran(event_loop, rest_before) {
+                    return;
+                }
+            } else {
+                #[cfg(target_os = "macos")]
+                if !occluded && let Some(w) = self.win.as_mut() && !w.native.mode.cpu_draws() {
+                    crate::platform::display_link::DisplayLink::rebuild_or_create_slot(
+                        &mut w.native.pacing,
+                        &w.window,
+                        &self.frame_wake,
+                        |p| self.pacing_config.apply(p),
+                    );
+                }
+            }
+            #[cfg(target_os = "macos")]
+            if !occluded && !self.macos_window.launcher {
+                self.on_macos_window_uncovered(event_loop);
+            }
             return;
         }
         if matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }) {
@@ -108,6 +162,25 @@ impl Host {
         }
         if matches!(event, WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. }) { self.sync_origin(); }
         if self.drops_promoted_touch(&event) { return; }
+        #[cfg(target_os = "macos")]
+        if matches!(event, WindowEvent::CursorMoved { .. }) {
+            self.drain_macos_quick_look();
+        }
+        if self.dispatch_window_event_hook(event_loop, &event) { return; }
+        if matches!(event, WindowEvent::MouseInput { state: ElementState::Pressed, .. }) {
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            {
+                let _ = self.drain_native_view_focus();
+                if let Some(l) = &self.win
+                    && l.native.native_views.has_hosted_first_responder()
+                {
+                    l.native.native_views.schedule_reclaim_on_rune_press();
+                }
+            }
+            if let Some(l) = &self.win {
+                host_events::reset_dead_keys_on_pointer_press(&l.window, &mut self.ime, self.app.rt().has_focus());
+            }
+        }
         match event {
             WindowEvent::Moved(_) => self.on_moved(event_loop),
             WindowEvent::Resized(size) => self.on_resized(event_loop, size),
@@ -138,17 +211,109 @@ impl Host {
         }
     }
 
+    /// Runs `App::on_window_event` before Rune's input pipeline. Returns `true` only when
+    /// default handling should be skipped (either a consumable input event returned `true` or
+    /// the hook closed/finished the window). Zero overhead when unregistered.
+    fn dispatch_window_event_hook(&mut self, event_loop: &ActiveEventLoop, event: &WindowEvent) -> bool {
+        if !self.app.has_window_event() {
+            return false;
+        }
+        let Some(scale) = self.win.as_ref().map(|w| w.window.scale_factor()) else {
+            return false;
+        };
+        let is_left = matches!(event, WindowEvent::CursorLeft { .. });
+        match event {
+            WindowEvent::CursorMoved { position, .. } => {
+                let s = crate::input::window_event::sanitize_scale(scale);
+                self.app.rt_mut().set_hook_pointer(Some(((position.x / s) as f32, (position.y / s) as f32)));
+            }
+            WindowEvent::CursorLeft { .. } => {
+                let rt = self.app.rt_mut();
+                rt.set_hook_pointer(None);
+                rt.clear_cursor_override();
+            }
+            _ => {}
+        }
+        let pointer_pos = {
+            let rt = self.app.rt();
+            rt.hook_pointer().or_else(|| rt.pointer().map(|(x, y)| (x * rt.zoom(), y * rt.zoom())))
+        };
+        let Some(mapped) = crate::input::window_event::from_winit(event, self.mods, scale, pointer_pos) else {
+            return false;
+        };
+        let outcome = self.app.run_on_window_event(&mapped);
+        let can_sync_cursor = self.life.shown() && !self.gpu_loss_failed();
+        if (outcome.sync_host || is_left) && let Some(l) = self.win.as_mut() {
+            let rt = self.app.rt_mut();
+            if let Some(action) = rt.take_titlebar_action() {
+                l.run_titlebar_action(rt, action);
+            }
+            if let Some(edge) = rt.take_window_resize_drag()
+                && l.drag_resize_window(edge)
+            {
+                rt.cancel_pointer();
+            }
+            if can_sync_cursor {
+                let focused = l.window.has_focus();
+                l.apply_pointer_lock_core(rt, focused);
+                l.apply_cursor_core(rt, focused);
+            }
+        }
+        if outcome.sync_host {
+            self.start_pending_drag_out();
+        }
+        let suppress = crate::input::window_event::should_suppress_default(&mapped, outcome.consumed);
+        if suppress && matches!(event, WindowEvent::Ime(_)) {
+            self.ime.reset_dead_key();
+        }
+        if outcome.redraw {
+            if defers_input_wake(event) && crate::input::time::current().is_some() {
+                self.note_input_now();
+            }
+            if let Some(l) = self.win.as_mut() {
+                l.timer_frame.no_longer_quiet();
+                l.loop_frame.touched();
+                l.request_redraw();
+            }
+            self.reset_frame_hold();
+        }
+        if outcome.sync_host {
+            self.shell(event_loop);
+            if self.life.finished() || self.win.is_none() {
+                return true;
+            }
+        }
+        suppress
+    }
+
     pub(super) fn on_theme_changed(&mut self, theme: Theme) {
         let Some(l) = self.win.as_mut() else { return };
         let app = &mut *self.app;
         if self.args.theme.is_none() {
-            app.rt_mut().set_system_dark(theme == Theme::Dark);
-            l.request_redraw();
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            {
+                let dark = crate::window::resolve_theme_changed_dark(
+                    crate::platform::preferences::reread_dark(),
+                    theme,
+                );
+                let rt = app.rt_mut();
+                let changed = rt.env.system_dark != dark;
+                rt.set_system_dark(dark);
+                if changed || rt.help_tooltip().is_some() {
+                    l.request_redraw();
+                }
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            {
+                let dark = crate::window::resolve_theme_changed_dark(None, theme);
+                app.rt_mut().set_system_dark(dark);
+                l.request_redraw();
+            }
             #[cfg(target_os = "windows")]
             {
-                // winit's `set_theme` does not update `preferred_theme`, so
-                // `WM_SETTINGCHANGE` resets a runtime `ColorScheme::Light`/`Dark`
-                // override to the OS theme; restore the explicit override if one is set.
+                // Vendored winit updates `preferred_theme` in `set_theme`, so `WM_SETTINGCHANGE`
+                // skips overridden windows; keep the restore in case a queued `ThemeChanged`
+                // raced `set_theme`.
                 if let Some(explicit) = self
                     .color_scheme
                     .effective_for_window(crate::window::app_color_scheme())
@@ -157,7 +322,73 @@ impl Host {
                     l.window.set_theme(Some(explicit));
                 }
                 self.sync_window_backdrop(true);
+                self.sync_subpixel_order();
+                self.note_edr_screen_change();
             }
+        }
+    }
+
+    /// Presents native macOS Look Up for the visible, non-redacted word at logical top-down
+    /// window point `(wx, wy)`, if any.
+    #[cfg(target_os = "macos")]
+    pub(in crate::window) fn show_macos_lookup_at(&mut self, wx: f64, wy: f64) {
+        if !self.life.shown() || self.life.finished() || self.poll_gpu_loss() {
+            return;
+        }
+        let Some(scale) = self.win.as_ref().map(|w| w.window.scale_factor()) else { return };
+        if !(scale.is_finite() && scale > 0.0) {
+            return;
+        }
+        let Some((vx, vy)) = self.app.map_physical_point(wx * scale, wy * scale) else {
+            return;
+        };
+        let Some(found) = self.app.rt().word_at_point(vx, vy) else {
+            return;
+        };
+        let zoom = f64::from(self.app.rt().zoom());
+        let baseline_pt = [
+            f64::from(found.baseline_origin[0]) * zoom,
+            f64::from(found.baseline_origin[1]) * zoom,
+        ];
+        let font_size = found.font_size * (zoom as f32);
+        if let Some(l) = self.win.as_ref() {
+            crate::platform::macos::lookup::show_definition(
+                &l.window,
+                &found.word,
+                baseline_pt,
+                font_size,
+            );
+        }
+    }
+
+    /// Drains any pending `WinitView::quickLookWithEvent:` request for this window.
+    #[cfg(target_os = "macos")]
+    pub(in crate::window) fn drain_macos_quick_look(&mut self) {
+        let Some(id) = self.win.as_ref().map(|w| w.window.id()) else { return };
+        if let Some((wx, wy)) = winit::platform::macos::take_quick_look(id) {
+            self.show_macos_lookup_at(wx, wy);
+        }
+    }
+
+    /// Drains any pending unhandled `Ctrl+Cmd+D` Look Up request for this window, querying the
+    /// live pointer position inside its content view (falling back to the runtime's last pointer).
+    #[cfg(target_os = "macos")]
+    pub(in crate::window) fn drain_macos_keyboard_lookup(&mut self) {
+        let Some(id) = self.win.as_ref().map(|w| w.window.id()) else { return };
+        if !crate::platform::macos::lookup::take_keyboard_lookup(id) {
+            return;
+        }
+        let pt = self
+            .win
+            .as_ref()
+            .and_then(|l| crate::platform::macos::lookup::pointer_in_window(&l.window))
+            .or_else(|| {
+                let rt = self.app.rt();
+                let zoom = f64::from(rt.zoom());
+                rt.pointer().map(|(x, y)| (f64::from(x) * zoom, f64::from(y) * zoom))
+            });
+        if let Some((wx, wy)) = pt {
+            self.show_macos_lookup_at(wx, wy);
         }
     }
 }

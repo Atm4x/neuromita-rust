@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use super::Scene;
 use super::bin::{Bins, Show, Solid, TILE_H, TILE_W, covers, cut, interior};
-use super::shade::{Clip, has_sides};
+use super::shade::{Clip, has_sides, is_slanted};
 use crate::render::instance::shader_consts;
 use crate::render::{INSTANCE_WORDS, Instance, Kind, word};
 
@@ -171,8 +171,10 @@ fn same(scene: &Scene<'_>, bins: &Bins, prev: &Prev, n: u32, m: u32, dy: i32, bo
     let kind = a.kind();
     if !movable(kind) { return false; }
     let marker = matches!(kind, Some(Kind::Layer | Kind::LayerEnd));
-    // A turned layer's end draws its contents turned, which moving rows doesn't follow.
-    if marker && bins.scope.get(&n).is_some_and(|&p| bins.layers[p as usize].turn.is_some()) { return false; }
+    // A turned or cached layer's end composites an offscreen buffer whose source coordinates do
+    // not live in the `LayerEnd` marker bytes.
+    if marker && (bins.scope.get(&n).is_some_and(|&p| bins.layers[p as usize].turn.is_some() || bins.layers[p as usize].cache_ref.is_some())
+        || prev.bins.scope.get(&m).is_some_and(|&q| prev.bins.layers[q as usize].turn.is_some() || prev.bins.layers[q as usize].cache_ref.is_some())) { return false; }
     if wa == wb {
         // In place: it must look the same everywhere it reaches over both.
         return if marker { layer_same(bins, prev, n, m, 0) && layer_covers(scene, bins, n, both) } else { flat_over(a, both) || rows_alike(a, both) };
@@ -224,7 +226,7 @@ fn rows_alike(i: &Instance, r: [f32; 4]) -> bool {
     let reach = i.radii.iter().fold(0.0f32, |m, v| m.max(v.abs()));
     let alike = match i.kind() {
         // `sd_rounded` there is `|x| - half width`, or deep inside past the border's reach.
-        Some(Kind::Rect) => !has_sides(i) && middle(reach + 4.0 * (i.params[0].max(0.0) + i.params[2].max(shader_consts::SOFT_MIN)) + 4.0),
+        Some(Kind::Rect) => !has_sides(i) && !is_slanted(i) && middle(reach + 4.0 * (i.params[0].max(0.0) + i.params[2].max(shader_consts::SOFT_MIN)) + 4.0),
         // `shadow_row`'s samples and its interior test are the same on every row there.
         Some(Kind::Shadow) => i.uv[2] <= 0.0 && {
             let half = [i.rect[2] * 0.5, i.rect[3] * 0.5];

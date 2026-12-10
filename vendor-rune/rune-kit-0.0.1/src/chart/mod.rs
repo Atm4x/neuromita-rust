@@ -7,6 +7,8 @@
 //! app's state, as a [`crate::Tooltip`]'s `open` is: pass it back with `.hovered(i)` and update
 //! it from `.on_hover(|s, i| ..)`; the chart then draws a guide and a readout of that index.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use rune::{Color, El, Shape, TextStyle, canvas, col, el, row, text};
@@ -119,8 +121,57 @@ pub(crate) fn show(format: &Format, v: f32) -> String {
 }
 
 pub(crate) fn label_font(k: &Kit) -> TextStyle {
-    let t = k.ty.small.lh(16.0);
+    let t = k.ty.small.lh(k.text_size(16.0));
     if t.features.is_empty() { t.features("'tnum' 1") } else { t }
+}
+
+/// Default upper bound on visible x-axis labels when `max_x_labels` is unset.
+pub(crate) const DEFAULT_MAX_X_LABELS: usize = 12;
+
+/// Minimum horizontal gap in points between consecutive rendered x-axis labels.
+pub(crate) const X_LABEL_MIN_GAP: f32 = 8.0;
+
+/// Maximum cached `(runtime_id, chart_key)` plot widths per thread.
+const MAX_PLOT_WIDTHS: usize = 512;
+
+/// Ignore sub-half-point width changes (matches `El::on_layout`'s report threshold).
+const PLOT_WIDTH_EPS: f32 = 0.5;
+
+/// Fallback cap on sequential stride probes before jumping to a widest-label bound.
+const MAX_STRIDE_PROBES: usize = 64;
+
+#[derive(Default)]
+pub(crate) struct PlotWidths(HashMap<String, f32>);
+
+impl PlotWidths {
+    fn rest(&mut self, _commit_gen: u64) {
+        self.0.clear();
+        self.0.shrink_to_fit();
+    }
+
+    pub(crate) fn get(&self, key: &str) -> Option<f32> {
+        self.0.get(key).copied()
+    }
+
+    pub(crate) fn update(&mut self, key: &str, width: f32) -> bool {
+        if !width.is_finite() || width <= 0.0 {
+            return false;
+        }
+        if let Some(&prev) = self.0.get(key)
+            && (prev - width).abs() <= PLOT_WIDTH_EPS
+        {
+            return false;
+        }
+        if !self.0.contains_key(key) && self.0.len() >= MAX_PLOT_WIDTHS {
+            self.0.clear();
+        }
+        self.0.insert(key.to_owned(), width);
+        true
+    }
+}
+
+pub(crate) fn plot_widths_slot() -> Rc<RefCell<PlotWidths>> {
+    rune::runtime_slot(PlotWidths::default, Some(PlotWidths::rest))
 }
 
 /// Every how many bands an x label shows, so at most `max` of `n` do.
@@ -128,12 +179,206 @@ pub(crate) fn label_stride(n: usize, max: usize) -> usize {
     n.div_ceil(max.max(1)).max(1)
 }
 
+/// Logical inline alignment of a visible x label inside its equal-width band slot.
+/// Because flex rows reverse in `Direction::Rtl`, `Start` and `End` mirror automatically.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LabelAlign {
+    Start,
+    Center,
+    End,
+}
+
+/// One rendered x-axis label: its band index and logical alignment inside its slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PlacedLabel {
+    pub index: usize,
+    pub align: LabelAlign,
+}
+
+/// Logical alignment and `[start, end]` span of band `i`'s label measured from the plot's
+/// inline start edge (`0.0..=plot_width`).
+pub(crate) fn x_label_span(i: usize, bands: usize, label_width: f32, plot_width: f32) -> (LabelAlign, [f32; 2]) {
+    let n = bands.max(1) as f32;
+    let band_w = plot_width / n;
+    let w = if label_width.is_finite() { label_width.max(0.0) } else { 0.0 };
+    if bands > 1 && i == 0 && w > band_w {
+        (LabelAlign::Start, [0.0, w])
+    } else if bands > 1 && i + 1 == bands && w > band_w {
+        (LabelAlign::End, [plot_width - w, plot_width])
+    } else {
+        let center = (i as f32 + 0.5) * band_w;
+        (LabelAlign::Center, [center - w * 0.5, center + w * 0.5])
+    }
+}
+
+fn try_x_label_stride(
+    bands: usize,
+    widths: &[Option<f32>],
+    plot_width: f32,
+    stride: usize,
+    gap: f32,
+    cap: usize,
+) -> Option<Vec<PlacedLabel>> {
+    let mut placed = Vec::new();
+    let mut prev_end: Option<f32> = None;
+    for i in (0..widths.len()).step_by(stride.max(1)) {
+        let Some(w) = widths[i] else { continue };
+        let (align, span) = x_label_span(i, bands, w, plot_width);
+        if let Some(end) = prev_end {
+            if span[0] < end + gap - 1e-3 {
+                return None;
+            }
+            if i + 1 < bands && span[1] > plot_width + 0.5 {
+                return None;
+            }
+        }
+        placed.push(PlacedLabel { index: i, align });
+        if placed.len() > cap {
+            return None;
+        }
+        prev_end = Some(span[1]);
+    }
+    Some(placed)
+}
+
+/// Picks non-overlapping x-axis labels in ascending band order for `plot_width`.
+///
+/// - `max_labels == Some(0)` returns empty (caller hides the x-label strip).
+/// - `plot_width == None` falls back to `label_stride(bands, cap)` until layout reports width.
+/// - Edge labels wider than one band align flush to the plot's start/end edges so they stay
+///   inside the plot bounds and clear of the y axis in both LTR and RTL.
+pub(crate) fn plan_x_labels(
+    bands: usize,
+    label_widths: &[Option<f32>],
+    plot_width: Option<f32>,
+    max_labels: Option<usize>,
+    min_gap: f32,
+) -> Vec<PlacedLabel> {
+    if bands == 0 || max_labels == Some(0) {
+        return Vec::new();
+    }
+    let cap = max_labels.unwrap_or(DEFAULT_MAX_X_LABELS);
+    let widths = &label_widths[..bands.min(label_widths.len())];
+    let Some(first) = widths.iter().position(Option::is_some) else {
+        return Vec::new();
+    };
+    let last = widths.iter().rposition(Option::is_some).unwrap_or(first);
+    let first_w = widths[first].unwrap_or(0.0);
+    let Some(pw) = plot_width.filter(|w| w.is_finite() && *w > 0.0) else {
+        let stride = label_stride(bands, cap);
+        let mut out: Vec<PlacedLabel> = (0..widths.len())
+            .step_by(stride)
+            .filter(|&i| widths[i].is_some())
+            .map(|index| PlacedLabel { index, align: LabelAlign::Center })
+            .collect();
+        if out.is_empty() {
+            out.push(PlacedLabel { index: first, align: LabelAlign::Center });
+        }
+        return out;
+    };
+    let (first_align, first_span) = x_label_span(first, bands, first_w, pw);
+    if first == last || cap == 1 {
+        return vec![PlacedLabel { index: first, align: first_align }];
+    }
+
+    let gap = if min_gap.is_finite() { min_gap.max(0.0) } else { 0.0 };
+    let band_w = pw / bands as f32;
+    let min_stride = label_stride(bands, cap);
+    let all_present = widths.len() == bands && widths.iter().all(Option::is_some);
+    let start_stride = if all_present && band_w > 0.0 {
+        let min_w = widths
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|w| w.is_finite())
+            .map(|w| w.max(0.0))
+            .fold(f32::INFINITY, f32::min);
+        if min_w.is_finite() {
+            let raw = ((min_w + gap - 1e-3).max(0.0) / band_w).ceil();
+            min_stride.max(if raw >= bands as f32 { bands } else { (raw as usize).max(1) })
+        } else {
+            min_stride
+        }
+    } else {
+        min_stride
+    };
+
+    let mut stride = start_stride;
+    let mut probes = 0usize;
+    let mut chosen_stride = bands;
+    let mut placed = Vec::new();
+    while stride <= bands {
+        if let Some(found) = try_x_label_stride(bands, widths, pw, stride, gap, cap) {
+            chosen_stride = stride;
+            placed = found;
+            break;
+        }
+        probes += 1;
+        if probes == MAX_STRIDE_PROBES && band_w > 0.0 {
+            let max_w = widths
+                .iter()
+                .flatten()
+                .copied()
+                .filter(|w| w.is_finite())
+                .map(|w| w.max(0.0))
+                .fold(0.0_f32, f32::max);
+            let jump = ((1.5 * max_w + gap - 1e-3).max(0.0) / band_w).ceil();
+            let jump = if jump >= bands as f32 { bands } else { (jump as usize).max(1) };
+            stride = (stride + 1).max(jump);
+        } else {
+            stride += 1;
+        }
+    }
+
+    if placed.is_empty() {
+        placed.push(PlacedLabel { index: first, align: first_align });
+    }
+
+    let last_w = widths[last].unwrap_or(0.0);
+    let (last_align, last_span) = x_label_span(last, bands, last_w, pw);
+    let last_in_bounds = last + 1 == bands || last_span[1] <= pw + 0.5;
+    if placed.len() <= 2 && cap >= 2 {
+        let first_in_bounds = first == 0 || first_span[0] >= -0.5;
+        if first_in_bounds && last_in_bounds && last_span[0] >= first_span[1] + gap - 1e-3 {
+            return vec![
+                PlacedLabel { index: first, align: first_align },
+                PlacedLabel { index: last, align: last_align },
+            ];
+        }
+        if placed.len() == 1 {
+            return placed;
+        }
+    } else if placed.len() < cap
+        && last + 1 == bands
+        && let Some(prev) = placed.last().copied()
+        && prev.index < last
+        && (last - prev.index).saturating_mul(3) >= chosen_stride.saturating_mul(2)
+    {
+        let prev_w = widths[prev.index].unwrap_or(0.0);
+        let (_, prev_span) = x_label_span(prev.index, bands, prev_w, pw);
+        if last_span[0] >= prev_span[1] + gap - 1e-3 {
+            placed.push(PlacedLabel { index: last, align: last_align });
+        }
+    }
+
+    placed
+}
+
+fn measure_x_labels(labels: &[String], bands: usize, font: TextStyle) -> Rc<[Option<f32>]> {
+    let limit = bands.min(labels.len());
+    labels[..limit]
+        .iter()
+        .map(|s| if s.is_empty() { None } else { Some(rune::text::measure(s, &[], font, None).0) })
+        .collect::<Vec<_>>()
+        .into()
+}
+
 /// A coloured key and its text: `● name` or `● name value`.
 pub(crate) fn key_item(k: &Kit, color: Color, words: String) -> El {
     row()
         .gap(4.0)
         .center_y()
-        .child(el().size(8.0, 8.0).radius(2.0).fill(color).a11y_hidden())
+        .child(el().size(k.text_size(8.0), k.text_size(8.0)).radius(2.0).fill(color).a11y_hidden())
         .child(text(words).font(label_font(k)).color(k.c.text_base).single_line())
 }
 
@@ -150,6 +395,8 @@ pub(crate) struct Frame<'a> {
     pub height: f32,
     pub format: &'a Format,
     pub hover: Option<&'a Hover>,
+    pub max_x_labels: Option<usize>,
+    pub auto_fit_x: bool,
 }
 
 /// The plot's coordinates: `[0, 100]` both ways, y down.
@@ -203,18 +450,82 @@ impl Frame<'_> {
         if let Some(h) = self.hover {
             plot = h(plot, None);
         }
-        let stride = label_stride(self.bands, 12);
-        let mut xs = row().key("x-axis").w_full().pt(4.0).a11y_hidden();
-        for i in 0..self.bands {
-            let words = if i % stride == 0 { self.labels.get(i).cloned().unwrap_or_default() } else { String::new() };
-            xs = xs.child(
-                row()
-                    .w_frac(1.0 / n as f32)
-                    .justify_center()
-                    .child(text(words).font(font).color(c.text_weak).single_line()),
-            );
+        let mut body = col().grow(1.0).min_w(0.0);
+        if self.auto_fit_x {
+            let hide_strip = self.max_x_labels == Some(0);
+            let widths = if hide_strip {
+                Rc::from([])
+            } else {
+                measure_x_labels(self.labels, self.bands, font)
+            };
+            let has_labels = widths.iter().any(Option::is_some);
+            let widths_slot = has_labels.then(plot_widths_slot);
+            let plot_width = widths_slot.as_ref().and_then(|s| s.borrow().get(self.key));
+            let placed = plan_x_labels(self.bands, &widths, plot_width, self.max_x_labels, X_LABEL_MIN_GAP);
+            if self.bands > 1 && let Some(widths_slot) = widths_slot && !hide_strip {
+                let cache_key = self.key.to_owned();
+                let bands = self.bands;
+                let max_x = self.max_x_labels;
+                let rendered = placed.clone();
+                let widths_for_layout = Rc::clone(&widths);
+                plot = plot.on_layout_any(move |rect, tx| {
+                    if !widths_slot.borrow_mut().update(&cache_key, rect[2]) {
+                        tx.live_only();
+                        return;
+                    }
+                    let next = plan_x_labels(bands, &widths_for_layout, Some(rect[2]), max_x, X_LABEL_MIN_GAP);
+                    if next == rendered {
+                        tx.live_only();
+                    }
+                });
+            }
+            body = body.child(plot);
+            if !hide_strip {
+                let mut xs = row().key("x-axis").w_full().pt(4.0).a11y_hidden();
+                if !placed.is_empty() {
+                    xs = xs.min_h(lh);
+                }
+                let mut cursor = 0usize;
+                for i in 0..self.bands {
+                    let mut slot = row().w_frac(1.0 / n as f32).min_w(0.0);
+                    if let Some(p) = placed.get(cursor).filter(|p| p.index == i) {
+                        cursor += 1;
+                        slot = match p.align {
+                            LabelAlign::Start => slot.justify_start(),
+                            LabelAlign::Center => slot.justify_center(),
+                            LabelAlign::End => slot.justify_end(),
+                        };
+                        if let Some(words) = self.labels.get(i) {
+                            slot = slot.child(
+                                text(words.clone())
+                                    .key(format!("{}-x-{i}", self.key))
+                                    .font(font)
+                                    .color(c.text_weak)
+                                    .single_line()
+                                    .shrink_by(0.0),
+                            );
+                        }
+                    }
+                    xs = xs.child(slot);
+                }
+                body = body.child(xs);
+            }
+        } else {
+            body = body.child(plot);
+            let stride = label_stride(self.bands, DEFAULT_MAX_X_LABELS);
+            let mut xs = row().key("x-axis").w_full().pt(4.0).a11y_hidden();
+            for i in 0..self.bands {
+                let words = if i % stride == 0 { self.labels.get(i).cloned().unwrap_or_default() } else { String::new() };
+                xs = xs.child(
+                    row()
+                        .w_frac(1.0 / n as f32)
+                        .justify_center()
+                        .child(text(words).font(font).color(c.text_weak).single_line()),
+                );
+            }
+            body = body.child(xs);
         }
-        row().key("frame").w_full().items_start().child(axis).child(col().grow(1.0).min_w(0.0).child(plot).child(xs))
+        row().key("frame").w_full().items_start().child(axis).child(body)
     }
 }
 

@@ -17,10 +17,11 @@ use crate::render::instance::shader_consts;
 /// The composite's pixels: the rect inside its clip, by whole pixels (the GPU's scissor).
 pub(super) fn bounds(i: &Instance, viewport: (u32, u32)) -> [i32; 4] {
     let (r, c) = (i.rect, i.clip);
-    let x0 = r[0].max(c[0]).floor().clamp(0.0, viewport.0 as f32);
-    let y0 = r[1].max(c[1]).floor().clamp(0.0, viewport.1 as f32);
-    let x1 = (r[0] + r[2]).min(c[2]).ceil().clamp(0.0, viewport.0 as f32);
-    let y1 = (r[1] + r[3]).min(c[3]).ceil().clamp(0.0, viewport.1 as f32);
+    let (rx0, ry0) = (r[0].max(c[0]).max(0.0), r[1].max(c[1]).max(0.0));
+    let (rx1, ry1) = ((r[0] + r[2]).min(c[2]).min(viewport.0 as f32), (r[1] + r[3]).min(c[3]).min(viewport.1 as f32));
+    if !(rx1 > rx0 && ry1 > ry0) { return [0; 4]; }
+    let (x0, y0) = (rx0.floor().clamp(0.0, viewport.0 as f32), ry0.floor().clamp(0.0, viewport.1 as f32));
+    let (x1, y1) = (rx1.ceil().clamp(0.0, viewport.0 as f32), ry1.ceil().clamp(0.0, viewport.1 as f32));
     if x1 <= x0 || y1 <= y0 { return [0; 4]; }
     [x0 as i32, y0 as i32, x1 as i32, y1 as i32]
 }
@@ -113,8 +114,8 @@ pub(super) struct Blurred {
     place: [f32; 4],
 }
 
-/// Blurs the window's pixels under `rec`: `window(x, y)` reads pixel `(x, y)` as the target
-/// holds it, R, G, B, A in 0..=1.
+/// Blurs the window's pixels under `rec`: `window(x, y)` reads premultiplied pixel `(x, y)` as
+/// the target holds it (including negative wide-gamut and `> 1.0` extended-range float channels).
 pub(super) fn blur(rec: &Record, viewport: (u32, u32), exec: &dyn Exec, window: impl Fn(u32, u32) -> [f32; 4] + Sync) -> Blurred {
     let [pw, ph] = rec.size;
     let extent = [pw as f32 * 2.0, ph as f32 * 2.0];
@@ -218,28 +219,24 @@ pub(super) fn blur(rec: &Record, viewport: (u32, u32), exec: &dyn Exec, window: 
     }    Blurred { up: coarse.unwrap_or_else(|| down.swap_remove(0)), place: [rec.origin[0], rec.origin[1], extent[0], extent[1]] }
 }
 
-/// `fs_down`'s 13 taps, `s` sampling at a texel offset, summed in its order.
+/// `fs_down`'s 13 taps, `s` sampling at a texel offset, summed in canonical shader order.
 fn down13(s: impl Fn([f32; 2]) -> [f32; 4]) -> [f32; 4] {
-    let (a, b, c) = (s([-2.0, -2.0]), s([0.0, -2.0]), s([2.0, -2.0]));
-    let (d, e) = (s([-1.0, -1.0]), s([1.0, -1.0]));
-    let (f, g, h) = (s([-2.0, 0.0]), s([0.0, 0.0]), s([2.0, 0.0]));
-    let (i, j) = (s([-1.0, 1.0]), s([1.0, 1.0]));
-    let (k, l, m) = (s([-2.0, 2.0]), s([0.0, 2.0]), s([2.0, 2.0]));
-    std::array::from_fn(|ch| {
-        (d[ch] + e[ch] + i[ch] + j[ch]) * shader_consts::BACKDROP_DOWN_INNER_WEIGHT
-            + (a[ch] + b[ch] + g[ch] + f[ch]) * shader_consts::BACKDROP_DOWN_OUTER_WEIGHT
-            + (b[ch] + c[ch] + h[ch] + g[ch]) * shader_consts::BACKDROP_DOWN_OUTER_WEIGHT
-            + (f[ch] + g[ch] + l[ch] + k[ch]) * shader_consts::BACKDROP_DOWN_OUTER_WEIGHT
-            + (g[ch] + h[ch] + m[ch] + l[ch]) * shader_consts::BACKDROP_DOWN_OUTER_WEIGHT
-    })
+    crate::render::backdrop_blur::jimenez_down13([
+        s([-2.0, -2.0]), s([0.0, -2.0]), s([2.0, -2.0]),
+        s([-1.0, -1.0]), s([1.0, -1.0]),
+        s([-2.0, 0.0]), s([0.0, 0.0]), s([2.0, 0.0]),
+        s([-1.0, 1.0]), s([1.0, 1.0]),
+        s([-2.0, 2.0]), s([0.0, 2.0]), s([2.0, 2.0]),
+    ])
 }
 
-/// The composite at pixel centre `p`: the blur inside the rounded rect, cut by the clip, at the
-/// record's opacity.
-pub(super) fn composite(b: &Blurred, i: &Instance, clip: &Clip, p: [f32; 2]) -> [f32; 4] {
+/// The composite at pixel centre `p`: the blurred premultiplied sample and the rounded-rect,
+/// clip, and opacity coverage in `0..=1`.
+pub(super) fn composite(b: &Blurred, i: &Instance, clip: &Clip, p: [f32; 2]) -> ([f32; 4], f32) {
     let half = [i.rect[2] * 0.5, i.rect[3] * 0.5];
     let d = sd_rounded([p[0] - i.rect[0] - half[0], p[1] - i.rect[1] - half[1]], half, i.radii);
     let cov = (0.5 - d).clamp(0.0, 1.0) * clip.alpha(p) * i.fill[3];
+    if cov <= 0.0 { return ([0.0; 4], 0.0); }
     let col = b.up.sample([(p[0] - b.place[0]) / b.place[2], (p[1] - b.place[1]) / b.place[3]]);
-    col.map(|v| v * cov)
+    (col, cov)
 }

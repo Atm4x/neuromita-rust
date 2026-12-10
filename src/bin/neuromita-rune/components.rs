@@ -158,7 +158,7 @@ pub fn sidebar(s: &State) -> El {
                                         .size(40.0, 38.0)
                                         .px(0.0)
                                         .child(s.assets.icon(key, 17.0, ICON))
-                                        .on_press_tx(move |_: &mut State, tx| {
+                                        .on_press(move |_: &mut State, tx: &mut rune::Tx| {
                                             let _ = tx.open_url(url);
                                         })
                                 }),

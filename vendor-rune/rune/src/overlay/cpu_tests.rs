@@ -3,7 +3,7 @@ use std::cell::Cell;
 use super::*;
 use crate::color::Color;
 use crate::memo::memo;
-use crate::overlay::options::{ConfiguredOverlay, OverlayOptions};
+use crate::overlay::options::OverlayOptions;
 use crate::overlay::OverlaySpec;
 use crate::render::cpu_boot::{NeedsGpu, attach_text};
 use crate::render::{Instance, KIND_BACKDROP_BLUR, KIND_EFFECT, KIND_RECT, LayerSpec, NO_CLIP};
@@ -80,6 +80,7 @@ impl LayeredSeam for TestLayeredSeam {
 struct RecordingBackdropSeam {
     backdrop_calls: Vec<(isize, i32)>,
     dark_calls: Vec<(isize, bool)>,
+    nc_rendering_calls: Vec<(isize, i32)>,
 }
 
 impl BackdropSeam for RecordingBackdropSeam {
@@ -89,6 +90,10 @@ impl BackdropSeam for RecordingBackdropSeam {
     }
     fn set_immersive_dark_mode(&mut self, hwnd: isize, dark: bool) -> i32 {
         self.dark_calls.push((hwnd, dark));
+        0
+    }
+    fn set_nc_rendering_policy(&mut self, hwnd: isize, policy: i32) -> i32 {
+        self.nc_rendering_calls.push((hwnd, policy));
         0
     }
 }
@@ -135,8 +140,8 @@ fn selection_policy_covers_platforms_compositor_and_one_shot_failure() {
 }
 
 #[test]
-fn configured_overlay_renderer_defaults_to_gpu_and_builder_sets_cpu() {
-    let default_cfg: ConfiguredOverlay<()> = OverlaySpec::new("hud", (200.0, 80.0), |_: &(), _| el()).into();
+fn overlay_spec_renderer_defaults_to_gpu_and_builder_sets_cpu() {
+    let default_cfg: OverlaySpec<()> = OverlaySpec::new("hud", (200.0, 80.0), |_: &(), _| el());
     assert_eq!(default_cfg.renderer, RendererKind::Gpu);
     assert!(default_cfg.renderer.is_gpu());
     assert!(!default_cfg.renderer.is_cpu());
@@ -184,6 +189,10 @@ fn cpu_overlay_window_backdrop_always_reports_none_and_makes_zero_dwm_calls() {
     }
     assert!(seam.backdrop_calls.is_empty(), "CPU overlay must never call DwmSetWindowAttribute");
     assert!(seam.dark_calls.is_empty());
+    assert!(
+        seam.nc_rendering_calls.is_empty(),
+        "CPU overlay must never call DwmSetWindowAttribute(DWMWA_NCRENDERING_POLICY)",
+    );
 }
 
 #[test]
@@ -255,6 +264,7 @@ fn needs_gpu_classification_covers_every_degradable_and_non_degradable_variant()
         NeedsGpu::LinearBlend,
         NeedsGpu::NativeSurface,
         NeedsGpu::LayerBlur,
+        NeedsGpu::ElementShader,
         NeedsGpu::TurnedLayer,
         NeedsGpu::BackdropBlur,
         NeedsGpu::Effect,

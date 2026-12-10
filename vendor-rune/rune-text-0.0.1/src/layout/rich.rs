@@ -1,7 +1,12 @@
 //! The entry points that lay out rich text: [`TextSystem::layout_rich`] and its aligned,
 //! option, block-indented and per-spec variants, all over `layout_blocks_inner`; and the tab
 //! stops monospace text widens to.
+use std::num::NonZeroU8;
+
 use crate::*;
+
+/// Default monospace tab stop interval in space columns (`4`), matching CSS `tab-size: 4`.
+pub const DEFAULT_MONO_TAB_COLUMNS: NonZeroU8 = NonZeroU8::new(4).unwrap();
 
 /// Borrowed read-only layout inputs for laying out a text element or paragraph stack.
 #[doc(hidden)]
@@ -18,8 +23,11 @@ pub struct TextInput<'a> {
     pub no_wrap_ranges: &'a [(u32, u32)],
     pub span_styles: &'a [SpanStyle],
     pub element_features: &'a [([u8; 4], u16)],
+    pub mono_tab_columns: NonZeroU8,
+    pub line_height_mode: LineHeightMode,
     pub text_indent: f32,
     pub hanging_indent: HangingIndent,
+    pub line_layouts: &'a [LineLayout],
     pub style: TextStyle,
     pub shape_key: Option<u64>,
     pub wrap_anywhere: bool,
@@ -41,7 +49,7 @@ fn keep_cache(cache: bool) -> Keep { if cache { Keep::Cached } else { Keep::Secr
 
 impl<'a> TextInput<'a> {
     pub(crate) fn plain(content: &'a str, spans: &'a [Span], style: TextStyle) -> Self {
-        Self { content, spans, blocks: &[], code_block: CodeBlockLayout::DEFAULT, pills: &[], span_boxes: &[], inline_boxes: &[], line_widgets: &[], no_wrap_ranges: &[], span_styles: &[], element_features: &[], text_indent: 0.0, hanging_indent: HangingIndent::None, style, shape_key: None, wrap_anywhere: false, pretty: false, total_fit: false, redacted: false, by_line: false, by_paragraph: false, dir: TextDir::Auto }
+        Self { content, spans, blocks: &[], code_block: CodeBlockLayout::DEFAULT, pills: &[], span_boxes: &[], inline_boxes: &[], line_widgets: &[], no_wrap_ranges: &[], span_styles: &[], element_features: &[], mono_tab_columns: DEFAULT_MONO_TAB_COLUMNS, line_height_mode: LineHeightMode::Relative, text_indent: 0.0, hanging_indent: HangingIndent::None, line_layouts: &[], style, shape_key: None, wrap_anywhere: false, pretty: false, total_fit: false, redacted: false, by_line: false, by_paragraph: false, dir: TextDir::Auto }
     }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn cut(
@@ -101,14 +109,22 @@ impl TextInput<'_> {
     }
 
     /// [`shape_key`] of this text in its direction.
+    #[allow(dead_code)]
     pub(crate) fn fresh_shape_key(&self, scale: f32) -> u64 {
-        let key = crate::shape_key(self.content, self.spans, self.style, scale, self.wrap_anywhere, self.pills);
+        self.fresh_shape_key_with_proof(SpanProof::UNCERTIFIED, scale)
+    }
+
+    /// Like [`Self::fresh_shape_key`], honoring a proven [`SpanProof`] for `self.spans`.
+    pub(crate) fn fresh_shape_key_with_proof(&self, proof: SpanProof, scale: f32) -> u64 {
+        let key = super::hash::shape_key_with_proof(self.content, self.spans, proof, self.style, scale, self.wrap_anywhere, self.pills);
         let key = crate::mix_span_boxes(key, self.span_boxes);
         let key = crate::mix_inline_boxes(key, self.inline_boxes);
         let key = crate::mix_line_widgets(key, self.line_widgets);
         let key = crate::mix_no_wrap_ranges(key, self.no_wrap_ranges);
         let key = crate::mix_span_styles(key, self.span_styles);
         let key = crate::mix_element_features(key, self.element_features);
+        let key = crate::mix_mono_tab_columns(key, self.mono_tab_columns);
+        let key = crate::mix_line_height_mode(key, self.line_height_mode);
         crate::byte_ordered(crate::directed(key, self.base()), self.is_byte_order())
     }
 }
@@ -121,11 +137,20 @@ pub struct RichLayoutOptions {
     wrap_anywhere: bool,
     direction: parley::BaseDirection,
     byte_order: bool,
+    mono_tab_columns: NonZeroU8,
+    line_height_mode: LineHeightMode,
 }
 
 impl Default for RichLayoutOptions {
     fn default() -> Self {
-        RichLayoutOptions { align: Alignment::Start, wrap_anywhere: false, direction: parley::BaseDirection::Auto, byte_order: false }
+        RichLayoutOptions {
+            align: Alignment::Start,
+            wrap_anywhere: false,
+            direction: parley::BaseDirection::Auto,
+            byte_order: false,
+            mono_tab_columns: DEFAULT_MONO_TAB_COLUMNS,
+            line_height_mode: LineHeightMode::Relative,
+        }
     }
 }
 
@@ -176,9 +201,39 @@ impl RichLayoutOptions {
         self
     }
 
+    /// Sets the width of each monospace tab stop in space columns, matching CSS `tab-size`
+    /// (default [`DEFAULT_MONO_TAB_COLUMNS`], `4`). Applies to `Family::Mono`,
+    /// `Family::SystemMono`, and inline `Span::mono` runs while keeping raw `\t` bytes intact in
+    /// the source string for byte offsets, selection, highlights, and copy.
+    pub fn mono_tab_columns(mut self, columns: NonZeroU8) -> Self {
+        self.mono_tab_columns = columns;
+        self
+    }
+
+    /// Sets how Parley resolves line height and vertical run alignment for this paragraph
+    /// (default [`LineHeightMode::Relative`]).
+    pub fn line_height_mode(mut self, mode: LineHeightMode) -> Self {
+        self.line_height_mode = mode;
+        self
+    }
+
+    #[inline]
+    pub(crate) const fn line_height_mode_value(self) -> LineHeightMode {
+        self.line_height_mode
+    }
+
     fn text_dir(self) -> TextDir {
         if self.byte_order { TextDir::ByteOrder } else { text_dir_of(self.direction) }
     }
+
+    #[inline]
+    pub(crate) fn alignment(self) -> Alignment { self.align }
+    #[inline]
+    pub(crate) fn is_wrap_anywhere(self) -> bool { self.wrap_anywhere }
+    #[inline]
+    pub(crate) fn mono_tab_columns_value(self) -> NonZeroU8 { self.mono_tab_columns }
+    #[inline]
+    pub(crate) fn text_dir_value(self) -> TextDir { self.text_dir() }
 }
 
 impl TextSystem {
@@ -238,6 +293,8 @@ impl TextSystem {
         self.layout_input(
             &TextInput {
                 span_styles,
+                mono_tab_columns: options.mono_tab_columns,
+                line_height_mode: options.line_height_mode,
                 wrap_anywhere: options.wrap_anywhere,
                 dir: options.text_dir(),
                 ..TextInput::plain(text, spans, style)
@@ -253,11 +310,57 @@ impl TextSystem {
     /// shaped once into an uncached `Keep::Owned` layout and broken at `Some(0.0)` and `None` so
     /// zero throwaway layouts enter `self.layouts`.
     pub(crate) fn content_widths(&mut self, text: &str, spans: &[Span], style: TextStyle) -> (f32, f32) {
-        let mut l = self.layout_input(&TextInput::plain(text, spans, style), 1.0, Some(0.0), Alignment::Start, Keep::Owned);
+        self.content_widths_with(text, spans, style, RichLayoutOptions::default())
+    }
+
+    /// Like [`Self::content_widths`], applying [`RichLayoutOptions`].
+    pub(crate) fn content_widths_with(
+        &mut self,
+        text: &str,
+        spans: &[Span],
+        style: TextStyle,
+        options: RichLayoutOptions,
+    ) -> (f32, f32) {
+        self.content_widths_styled(text, spans, &[], style, options)
+    }
+
+    /// Like [`Self::content_widths_with`], applying per-range [`SpanStyle`] overrides.
+    pub(crate) fn content_widths_styled(
+        &mut self,
+        text: &str,
+        spans: &[Span],
+        span_styles: &[SpanStyle],
+        style: TextStyle,
+        options: RichLayoutOptions,
+    ) -> (f32, f32) {
+        if self.has_measurer() && spans.is_empty() && span_styles.is_empty() {
+            let wrap = if options.wrap_anywhere { PlainWrap::Anywhere } else { PlainWrap::Word };
+            if let (Some(min_m), Some(max_m)) = (
+                self.try_measure_custom(
+                    text, style, TextWidth::MinContent, wrap, options.align,
+                    options.line_height_mode, true, options.mono_tab_columns, 1.0,
+                ),
+                self.try_measure_custom(
+                    text, style, TextWidth::MaxContent, wrap, options.align,
+                    options.line_height_mode, true, options.mono_tab_columns, 1.0,
+                ),
+            ) {
+                return (min_m.width(), max_m.width());
+            }
+        }
+        let input = TextInput {
+            span_styles,
+            mono_tab_columns: options.mono_tab_columns,
+            line_height_mode: options.line_height_mode,
+            wrap_anywhere: options.wrap_anywhere,
+            dir: options.text_dir(),
+            ..TextInput::plain(text, spans, style)
+        };
+        let mut l = self.layout_input(&input, 1.0, Some(0.0), options.align, Keep::Owned);
         let min = l.width();
         let layout = Rc::make_mut(&mut l);
         layout.break_all_lines(None);
-        layout.align(Alignment::Start, parley::AlignmentOptions::default());
+        layout.align(options.align, parley::AlignmentOptions::default());
         let max = layout.width();
         self.layout_ids.forget(&l);
         (min, max)
@@ -275,7 +378,7 @@ impl TextSystem {
         max_width: Option<f32>,
         options: RichLayoutOptions,
     ) -> Rc<Layout<Ink>> {
-        self.layout_input(&TextInput { inline_boxes, wrap_anywhere: options.wrap_anywhere, dir: options.text_dir(), ..TextInput::plain(text, spans, style) }, scale, max_width, options.align, Keep::Cached)
+        self.layout_input(&TextInput { inline_boxes, mono_tab_columns: options.mono_tab_columns, line_height_mode: options.line_height_mode, wrap_anywhere: options.wrap_anywhere, dir: options.text_dir(), ..TextInput::plain(text, spans, style) }, scale, max_width, options.align, Keep::Cached)
     }
 
     /// [`layout_aligned`](Self::layout_aligned) with per-paragraph [`Block`](crate::Block)
@@ -342,6 +445,22 @@ impl TextSystem {
         align: Alignment,
     ) -> Rc<Layout<Ink>> {
         self.layout_input(&TextInput { shape_key: None, ..*spec }, scale, max_width, align, Keep::Owned)
+    }
+
+    /// Shapes an ephemeral terminal grid row owned by `GridRow::laid`: skips shared `layouts`,
+    /// `shapes`, and `layout_ids` insertion, and bypasses ICU line/word/dictionary segmentation
+    /// when `max_width` is `None`.
+    #[doc(hidden)]
+    pub fn layout_grid_spec(
+        &mut self,
+        spec: &TextInput<'_>,
+        scale: f32,
+        max_width: Option<f32>,
+        align: Alignment,
+    ) -> Rc<Layout<Ink>> {
+        let keep = if spec.redacted { Keep::Secret } else { Keep::Owned };
+        let no_wrap = max_width.is_none() && !cfg!(all(target_arch = "wasm32", target_os = "unknown"));
+        self.layout_input_mode(&TextInput { shape_key: None, ..*spec }, scale, max_width, align, keep, no_wrap, false, false)
     }
 
     /// [`Self::layout_blocks_inner`] of a cut of `spec`'s content, in its direction.
@@ -439,11 +558,18 @@ impl TextSystem {
     }
 }
 
-/// Tab stops in monospace text: a tab shapes as a space and widens to the next 4-column stop.
-/// The byte of each tab in monospace text (mono spans, or all of it in a mono style) with the
-/// columns it fills to reach the next 4-column stop. Columns count from the start of the line
-/// or of the monospace run, whichever is later.
-pub(crate) fn mono_tab_stops(text: &str, spans: &[Span], mono_style: bool) -> Vec<(usize, u32)> {
+/// Tab stops in monospace text: a tab shapes as a space and widens to the next
+/// `tab_columns`-column stop (default 4). Returns the UTF-8 byte index of each tab in monospace
+/// text (mono spans, or all of it in a mono style) paired with the columns it fills to reach the
+/// next stop. Columns count from the start of the line or of the monospace run, whichever is
+/// later.
+pub(crate) fn mono_tab_stops(
+    text: &str,
+    spans: &[Span],
+    mono_style: bool,
+    tab_columns: NonZeroU8,
+) -> Vec<(usize, u32)> {
+    let stop = u32::from(tab_columns.get());
     let mut regions: Vec<(usize, usize)> = if mono_style {
         vec![(0, text.len())]
     } else {
@@ -466,7 +592,7 @@ pub(crate) fn mono_tab_stops(text: &str, spans: &[Span], mono_style: bool) -> Ve
             match ch {
                 '\n' => column = 0,
                 '\t' => {
-                    let fill = 4 - column % 4;
+                    let fill = stop - column % stop;
                     out.push((start + i, fill));
                     column += fill;
                 }

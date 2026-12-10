@@ -262,6 +262,11 @@ impl SurfaceMode {
         }
     }
 
+    /// Mutable access to the active CPU painter for rest/trim layer-cache reclamation.
+    pub(in crate::window) fn cpu_painter_mut(&mut self) -> Option<&mut crate::render::cpu_boot::CpuPainter> {
+        self.cpu().map(|c| &mut c.painter)
+    }
+
     /// The one point where a window goes from the CPU to the GPU: its CPU frames are retired, and
     /// from here nothing of the CPU's reaches the display. Only a window whose GPU was being made
     /// switches; its try's number comes back.
@@ -480,6 +485,8 @@ impl Host {
         let on_software = self.gpu.as_ref().is_some_and(|(gpu, _)| gpu.adapter.get_info().device_type == wgpu::DeviceType::Cpu);
         if on_software && let Some(w) = self.win.as_mut() { w.surface_retries.note_software(); }
         self.app.rt_mut().set_renderer_kind(crate::RendererKind::Gpu);
+        self.wayland_backdrop_ready();
+        self.sync_window_backdrop(false);
         crate::marks::mark("gpu.window.attached");
         if let Some(w) = self.win.as_ref() { w.request_redraw(); }
     }
@@ -501,7 +508,9 @@ impl Host {
         crate::marks::mark("gpu.window.failed");
         if !crate::marks::noted("gpu.window.why") { crate::marks::note("gpu.window.why", Box::leak(why.into_boxed_str())); }
         w.surface = None;
+        w.swap_generation = 0;
         w.surface_ok = false;
+        self.recover_wake.disconnect();
         let old_gpu = self.gpu.take().map(|(gpu, renderer)| {
             drop(renderer);
             gpu
@@ -541,6 +550,8 @@ impl Host {
         // restore CPU glyph fills and invalidate both atlases so the CPU painter keeps drawing
         // and the next GPU try uploads everything cleanly.
         w.surface = None;
+        w.swap_generation = 0;
+        self.recover_wake.disconnect();
         let old_gpu = self.gpu.take().map(|(gpu, renderer)| {
             drop(renderer);
             gpu

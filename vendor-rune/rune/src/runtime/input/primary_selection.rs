@@ -91,12 +91,24 @@ impl RuntimeCore {
     /// by its hash, or for selectable text reaching rows a virtual list hasn't built, its ends
     /// (`primary_selection_key`), read when asked for. `None` when empty or secret.
     fn primary_offer(&mut self, app: &mut dyn AppDriver) -> Option<(u64, Offer)> {
-        if self.focused_input().is_none() && self.selection_spans_unmounted() {
+        if self.focused_input().is_none()
+            && (self.selection_spans_unmounted() || self.has_virtual_document_copy_selection())
+        {
             return self.primary_selection_key(app).map(|key| (key, Offer::Selection));
         }
         let text = self.primary_selection_text(app)?;
         let key = std::hash::BuildHasherDefault::<std::hash::DefaultHasher>::default().hash_one(&text);
         Some((key, Offer::Text(text.into())))
+    }
+
+    /// Plain text for a selectable-text primary selection offer: uses `El::virtual_document_copy`
+    /// when one covers the selection (without building intermediate virtual rows), falling back to
+    /// drawn text otherwise.
+    fn primary_selectable_text(&self, app: &dyn ViewDriver) -> Option<String> {
+        if let Some(text) = self.try_virtual_document_copy() {
+            return (!text.is_empty()).then_some(text);
+        }
+        self.selected_text(app)
     }
 
     /// Claims the primary selection for an app's own selection, read by `provider` when asked for.
@@ -138,7 +150,7 @@ impl RuntimeCore {
         let text = match self.edit.primary.offer.clone() {
             Offer::None => None,
             Offer::Text(text) => Some(text.to_string()),
-            Offer::Selection => self.selected_text(app),
+            Offer::Selection => self.primary_selectable_text(app),
             Offer::App(provider) => provider.text(app.states()),
         };
         text.filter(|t| !t.is_empty())
@@ -160,7 +172,7 @@ impl RuntimeCore {
             Offer::None => None,
             Offer::Text(text) => Some(text.to_string()),
             // The selection, though focus has moved since (a middle click into a field).
-            Offer::Selection => self.selected_text(app),
+            Offer::Selection => self.primary_selectable_text(app),
             Offer::App(provider) => provider.text(app.states()),
         };
         self.edit.primary.served = Some(text.unwrap_or_default());
@@ -169,7 +181,7 @@ impl RuntimeCore {
     /// Whether the focus is in, or under, a secure element.
     fn primary_focus_secure(&self) -> bool {
         self.focused_index().is_some_and(|i| {
-            std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent).any(|k| self.tree.nodes[k].is_secure())
+            std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent()).any(|k| self.tree.nodes[k].is_secure())
         })
     }
 
@@ -181,7 +193,7 @@ impl RuntimeCore {
             if input.edit.is_secure() || self.primary_focus_secure() { return None; }
             let (a, b) = match input.access.clone() {
                 Some(access) => {
-                    let edit = access(app.states());
+                    let edit = access(app.states())?;
                     if edit.is_secure() { return None; }
                     edit.range()
                 }
@@ -193,7 +205,15 @@ impl RuntimeCore {
         }
         let s = self.edit.selectable.phase.selection()?;
         if s.anchor == s.focus && s.far.is_none() { return None; }
-        Some(hasher.hash_one(("text", &s.path, s.anchor, s.focus, s.far.as_ref().map(|f| &f.path), s.between)))
+        Some(hasher.hash_one((
+            "text",
+            &s.path,
+            s.anchor,
+            s.focus,
+            s.far.as_ref().map(|f| &f.path),
+            s.between,
+            self.virtual_document_copy_revision(),
+        )))
     }
 
     /// What's selected, as the primary selection gives it: a field's selection (with its pills
@@ -205,7 +225,7 @@ impl RuntimeCore {
             Some((true, _, _)) => None,
             Some((_, _, _)) if focused_secure => None,
             Some((_, Some(access), pill_copy_text)) => {
-                let edit = access(app.states());
+                let edit = access(app.states())?;
                 if edit.is_secure() {
                     None
                 } else {
@@ -224,7 +244,7 @@ impl RuntimeCore {
                 };
                 (!text.is_empty()).then_some(text)
             }
-            None => self.selected_text(app),
+            None => self.primary_selectable_text(app),
         }
     }
 
@@ -235,7 +255,7 @@ impl RuntimeCore {
             .filter(|&i| self.allowed(i) && !self.subtree_exiting(i))
             .and_then(|i| self.textbox_input(i))
         else { return false };
-        let blocked = std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent).any(|k| {
+        let blocked = std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent()).any(|k| {
             let n = &self.tree.nodes[k];
             n.is_secure() || n.a11y.disabled || n.a11y.more.as_ref().is_some_and(|m| m.read_only)
         });
@@ -243,7 +263,7 @@ impl RuntimeCore {
         let takes = self.tree.nodes[i].input.as_ref().is_some_and(|input| input.access.is_some());
         if !takes { return false; }
         self.place_caret(i, x, y);
-        self.edit.primary.paste = Some(self.tree.nodes[i].path.clone());
+        self.edit.primary.paste = Some(self.tree.nodes[i].path.to_string());
         true
     }
 }

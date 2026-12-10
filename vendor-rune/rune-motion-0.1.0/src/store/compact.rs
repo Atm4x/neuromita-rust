@@ -14,6 +14,17 @@ impl AnimationStore {
         !self.active.is_empty()
     }
 
+    /// Shrinks overshot transient per-frame buffers without moving live track or lane indices.
+    /// Safe to call while tracks are actively animating (for example during a continuous loop).
+    pub(crate) fn shrink_transient(&mut self) {
+        shrink_vec(&mut self.touched, 64);
+        shrink_vec(&mut self.set_touched, 64);
+        shrink_vec(&mut self.starts, 64);
+        shrink_vec(&mut self.ticked_starts, 64);
+        self.events.shrink();
+        shrink_vec(&mut self.clock_free, 16);
+    }
+
     /// Compacts live tracks and lanes when idle (no active tracks) and capacity has grown far
     /// beyond live count. Returns `Some(remap)` mapping old track indices to new ones whenever
     /// any live track moved so `Scene` can rewrite its track handles.
@@ -43,6 +54,7 @@ impl AnimationStore {
 
         if live_tracks == 0 {
             self.l_target = Vec::new();
+            self.l_origin = Vec::new();
             self.l_value = Vec::new();
             self.l_vel = Vec::new();
             self.l_layer = Vec::new();
@@ -87,6 +99,7 @@ impl AnimationStore {
 
         let mut remap = vec![NONE; old_len];
         let mut l_target = Vec::with_capacity(live_lanes);
+        let mut l_origin = Vec::with_capacity(live_lanes);
         let mut l_value = Vec::with_capacity(live_lanes);
         let mut l_vel = Vec::with_capacity(live_lanes);
         let mut l_layer = Vec::with_capacity(live_lanes);
@@ -119,6 +132,7 @@ impl AnimationStore {
             let new_l0 = l_target.len() as u32;
             for l in old_l0..old_l0 + n {
                 l_target.push(self.l_target[l]);
+                l_origin.push(self.l_origin[l]);
                 l_value.push(self.l_value[l]);
                 l_vel.push(self.l_vel[l]);
                 l_layer.push(self.l_layer[l]);
@@ -187,6 +201,7 @@ impl AnimationStore {
         remap_ids(&mut self.ticked_starts, &self.t_meta);
 
         self.l_target = l_target;
+        self.l_origin = l_origin;
         self.l_value = l_value;
         self.l_vel = l_vel;
         self.l_layer = l_layer;

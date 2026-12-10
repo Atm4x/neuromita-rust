@@ -48,7 +48,16 @@ fn native_urls_name_files_and_refuse_the_network() {
         assert_eq!(file_path("FILE://localhost/tmp/x.png").unwrap(), std::path::PathBuf::from("/tmp/x.png"));
     }
     assert_eq!(file_path(r"C:\art\x.png").unwrap(), std::path::PathBuf::from(r"C:\art\x.png"), "a drive letter isn't a scheme");
-    for url in ["https://example.com/a.png", "data:image/png;base64,AAAA", "file:relative.png", "file:///bad%zz.png"] {
+    for url in [
+        "https://example.com/a.png",
+        "data:image/png;base64,AAAA",
+        "file:relative.png",
+        "file:///bad%zz.png",
+        r"\\host\share\a.png",
+        "file:////host/share/a.png",
+        r"\\.\NUL",
+        r"\\?\C:\a.png",
+    ] {
         assert!(file_path(url).is_err(), "{url}");
     }
 }
@@ -96,8 +105,8 @@ fn manifest_gates_wasm_png_and_moxcms_behind_default_on_png_feature() {
         "rune-image must enable png by default"
     );
     assert!(
-        image_manifest.contains(r#"png = ["dep:image", "dep:moxcms"]"#),
-        "rune-image png feature must gate optional wasm32 image and moxcms dependencies"
+        image_manifest.contains(r#"png = ["dep:image", "dep:moxcms", "dep:png"]"#),
+        "rune-image png feature must gate optional wasm32 image, moxcms, and png dependencies"
     );
     assert!(
         image_manifest.contains(r#"image = { workspace = true, features = ["png"], optional = true }"#),
@@ -106,6 +115,10 @@ fn manifest_gates_wasm_png_and_moxcms_behind_default_on_png_feature() {
     assert!(
         image_manifest.contains(r#"moxcms = { workspace = true, optional = true }"#),
         "rune-image wasm32 moxcms dependency must be optional"
+    );
+    assert!(
+        image_manifest.contains(r#"png = { workspace = true, optional = true }"#),
+        "rune-image wasm32 png dependency must be optional"
     );
 
     let rune_manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../rune/Cargo.toml"))
@@ -121,6 +134,11 @@ fn manifest_gates_wasm_png_and_moxcms_behind_default_on_png_feature() {
         rune_manifest.contains(r#"png = { workspace = true, optional = true }"#),
         "rune wasm32 png dependency must be optional"
     );
+
+    let image_jxl = feature_list(&image_manifest, "jxl").expect("rune-image manifest must declare a jxl feature");
+    assert_eq!(image_jxl, vec!["dep:jxl-oxide"]);
+    let rune_jxl = feature_list(&rune_manifest, "jxl").expect("rune manifest must declare a jxl feature");
+    assert_eq!(rune_jxl, vec!["rune-image/jxl"]);
 }
 
 fn feature_list<'a>(manifest: &'a str, feature: &str) -> Option<Vec<&'a str>> {
@@ -310,4 +328,30 @@ fn browser_animation_builder_enforces_limits_budget_fallback_and_dimension_consi
     assert_eq!(scaled.check_frame(64, 32).unwrap(), BrowserFrameStep::Continue);
     assert_eq!(scaled.push_frame(100_000.0, solid([0, 255, 0, 255])), BrowserFrameStep::Continue);
     assert!(scaled.finish().unwrap().motion.is_some());
+
+    // first_frame_only disables browser animation on both unscaled and scaled loads, taking
+    // precedence over stream_animations_over, and stops BrowserAnimationBuilder after frame 0.
+    use crate::animated::web::allow_browser_animation;
+    let def = ImageLimits::new();
+    let stream = ImageLimits::new().with_stream_animations_over(0);
+    let first = ImageLimits::new().with_first_frame_only(true);
+    let both = stream.with_first_frame_only(true);
+    assert!(allow_browser_animation(None, def));
+    assert!(allow_browser_animation(None, stream));
+    assert!(!allow_browser_animation(None, first));
+    assert!(!allow_browser_animation(None, both));
+    assert!(!allow_browser_animation(Some(64), def));
+    assert!(allow_browser_animation(Some(64), stream));
+    assert!(!allow_browser_animation(Some(64), first));
+    assert!(!allow_browser_animation(Some(64), both));
+
+    let mut first_builder = BrowserAnimationBuilder::new(3, f64::INFINITY, first, None);
+    assert_eq!(first_builder.check_frame(16, 8).unwrap(), BrowserFrameStep::Continue);
+    assert_eq!(
+        first_builder.push_frame(100_000.0, solid([255, 0, 0, 255])),
+        BrowserFrameStep::FallBackToStill,
+    );
+    let first_only = first_builder.finish().unwrap();
+    assert!(first_only.motion.is_none());
+    assert_eq!(first_only.decoded_bytes(), frame0_bytes);
 }

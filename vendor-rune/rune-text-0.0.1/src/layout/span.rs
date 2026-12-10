@@ -2,11 +2,19 @@
 
 use crate::*;
 
+mod decoration;
 mod link;
+mod proof;
 mod style;
 
+pub use decoration::{DecorationLine, DecorationStyle, TextDecoration};
 pub use link::{Link, LinkPaint};
-pub use style::{SpanFamily, SpanStyle, parse_css_features, push_feature};
+pub use proof::{
+    CertifiedSpans, SpanProof, SpanProofStats, record_spans_converted, reset_span_proof_stats,
+    span_proof_stats,
+};
+pub(crate) use proof::{is_slice_sorted_disjoint, record_spans_scanned, resolve_layout_spans};
+pub use style::{LineHeightMode, SpanFamily, SpanStyle, parse_css_features, push_feature};
 pub(crate) use style::{flatten_span_styles, merge_parley_features};
 
 /// Brush carried through Parley: 0 is unspanned, n is the nth layout-affecting span; glyph

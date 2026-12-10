@@ -12,9 +12,9 @@ impl VirtualList {
         path: &str,
         count: usize,
         commit: u64,
-        offset: Option<f32>,
+        offset: Option<f64>,
         mut key_at: impl FnMut(usize) -> std::borrow::Cow<'a, str>,
-    ) -> Option<Option<(String, f32)>> {
+    ) -> Option<Option<(String, f64)>> {
         if self.keys.is_empty() || count <= self.keys.len() {
             return None;
         }
@@ -72,13 +72,14 @@ impl VirtualList {
         &mut self,
         new: Vec<String>,
         commit: u64,
-        offset: Option<f32>,
-    ) -> Option<Option<(String, f32)>> {
+        offset: Option<f64>,
+    ) -> Option<Option<(String, f64)>> {
+        let vp = f64::from(self.viewport);
         if new.is_empty() {
             return Some(
                 offset
                     .and_then(|o| self.first_visible(o, |_| true))
-                    .filter(|(_, top)| offset.is_some_and(|o| *top < o + self.viewport)),
+                    .filter(|(_, top)| offset.is_some_and(|o| *top < o + vp)),
             );
         }
         if new.len() == 1 {
@@ -95,34 +96,27 @@ impl VirtualList {
         }
         let anchor = offset
             .and_then(|o| self.first_visible(o, |_| true))
-            .filter(|(_, top)| offset.is_some_and(|o| *top < o + self.viewport));
+            .filter(|(_, top)| offset.is_some_and(|o| *top < o + vp));
         let held = offset.is_none_or(|o| anchor.is_some() || self.any_visible_in_viewport(o, |_| true));
-        let sums_fresh =
-            !self.sums_stale.get() && self.sums.borrow().len() == self.row_heights.len() + 1;
+        let prev_len = self.keys.len();
+        let prev_rows = self.measured.len();
         let added = new.len();
+        let partial_grid_row = self.grid_cols > 0 && prev_len % self.grid_cols != 0;
         let added_rows = if self.grid_cols > 0 {
-            (self.keys.len() + added).div_ceil(self.grid_cols).saturating_sub(self.row_heights.len())
+            (prev_len + added).div_ceil(self.grid_cols).saturating_sub(prev_rows)
         } else {
             added
         };
+        let track_known = !self.known.is_empty();
+        let track_estimates = !self.estimates.is_empty();
         let track_no_anchor = !self.row_no_anchor.is_empty();
         self.places.reserve(added);
         self.keys.reserve(added);
         self.measured.reserve(added_rows);
+        if track_known { self.known.reserve(added_rows); }
+        if track_estimates { self.estimates.reserve(added_rows); }
         if track_no_anchor { self.row_no_anchor.reserve(added); }
         self.born.reserve(added);
-        self.row_heights.reserve(added_rows);
-        if sums_fresh {
-            let mut sums = self.sums.borrow_mut();
-            sums.reserve(added_rows);
-            let mut y = sums.last().copied().unwrap_or(0.0);
-            for _ in 0..added_rows {
-                y += self.estimate + self.gap;
-                sums.push(y);
-            }
-        } else {
-            self.sums_stale.set(true);
-        }
         for key in new {
             let index = self.keys.len();
             self.places.insert(&self.keys, &key, index);
@@ -130,10 +124,21 @@ impl VirtualList {
             if track_no_anchor { self.row_no_anchor.push(false); }
             self.born.push(commit);
         }
-        for _ in 0..added_rows {
-            self.measured.push(None);
-            self.row_heights.push(self.estimate);
+        if partial_grid_row {
+            let last_row = prev_rows - 1;
+            self.set_measured_slot(last_row, None);
+            self.sync_row_extent(last_row);
+            self.heights_cache.clear_stamp();
         }
+        self.measured.resize(prev_rows + added_rows, None);
+        if track_known { self.known.resize(prev_rows + added_rows, None); }
+        if track_estimates { self.estimates.resize(prev_rows + added_rows, None); }
+        if self.extents.has_stale() {
+            self.extents.append_stale(added_rows);
+        } else {
+            self.extents.append_default(added_rows);
+        }
+        self.keys_gen = self.keys_gen.wrapping_add(1);
         self.keys_fresh = true;
         self.held = held;
         self.reported_visible = None;
@@ -166,17 +171,22 @@ impl VirtualList {
     /// The list's own scroll offset, and whether its window is pinned to its end, for its
     /// viewport scrolled to `scroll` (`pinned`: the viewport holds its end). A nested list
     /// is never pinned itself: it stands where the viewport's end leaves it.
-    pub fn at(&self, scroll: f32, pinned: bool) -> (f32, bool) {
+    pub fn at(&self, scroll: f64, pinned: bool) -> (f64, bool) {
+        let top = f64::from(self.top);
         if !self.nested {
-            return ((scroll - self.top).max(0.0), pinned);
+            return ((scroll - top).max(0.0), pinned);
         }
-        let offset = if pinned { self.extent() + self.tail - self.viewport } else { scroll - self.top };
+        let offset = if pinned {
+            self.extent() + f64::from(self.tail) - f64::from(self.viewport)
+        } else {
+            scroll - top
+        };
         (offset.max(0.0), false)
     }
 
     /// [`VirtualList::at`], noting whether a nested list lies wholly above the viewport's top
     /// and so anchors nothing (`select`, `hold` and the commits that anchor the reader).
-    pub fn locate(&mut self, scroll: f32, pinned: bool) -> (f32, bool) {
+    pub fn locate(&mut self, scroll: f64, pinned: bool) -> (f64, bool) {
         let at = self.at(scroll, pinned);
         self.passed = self.nested && at.0 >= self.extent();
         at
@@ -186,5 +196,47 @@ impl VirtualList {
     /// ([`VirtualList::locate`]).
     pub fn passed(&self) -> bool {
         self.passed
+    }
+
+    /// Row `row`'s `(start, end)` bounds (including `pad_start`, excluding trailing gap) relative
+    /// to `viewport_origin` in list coordinates, subtracting the origin in `f64` before casting to
+    /// local `f32` paint/layout coordinates so sub-pixel and `1 pt` spans stay distinct past 2^24.
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn row_local_span(&self, row: usize, viewport_origin: f64) -> (f32, f32) {
+        let pad = f64::from(self.pad_start());
+        let start = (pad + self.prefix(row) - viewport_origin) as f32;
+        let end = (pad + self.row_end(row.saturating_add(1)) - viewport_origin) as f32;
+        (start, end)
+    }
+
+    /// Exact `f64` rounding residual lost when projecting `pad_start + before_f64` and
+    /// `pad_end + after_f64` to `f32` layout padding once cumulative offsets reach 2^24 pt
+    /// (`0.0` below 2^24 pt).
+    #[inline]
+    pub(crate) fn padding_rounding_residual(&self) -> f64 {
+        const F32_INT_LIMIT: f64 = 16_777_216.0;
+        let start_f64 = f64::from(self.pad_start()) + self.before_f64;
+        let end_f64 = f64::from(self.pad_end()) + self.after_f64;
+        if start_f64 < F32_INT_LIMIT && end_f64 < F32_INT_LIMIT {
+            return 0.0;
+        }
+        (start_f64 - f64::from(self.pad_start() + self.before))
+            + (end_f64 - f64::from(self.pad_end() + self.after))
+    }
+
+    /// First anchor-eligible visible item's raw key and viewport-relative offset
+    /// (`self.top + row_start - scroll_offset`, negative when partially scrolled off the start
+    /// edge) for a viewport scrolled to `scroll_offset` along this list's axis.
+    ///
+    /// Stops once rows start at or past `scroll_offset + self.viewport` and skips
+    /// `El::no_scroll_anchor` rows, matching [`Self::first_visible`].
+    pub(crate) fn scroll_anchor(&self, scroll_offset: f64) -> Option<(String, f32)> {
+        self.scroll_anchor_wide(scroll_offset)
+            .map(|a| {
+                let rel = a.viewport_relative_start() as f32;
+                (a.key, rel)
+            })
+            .filter(|(_, rel)| *rel < self.viewport)
     }
 }

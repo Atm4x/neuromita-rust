@@ -104,13 +104,37 @@ impl TextSystem {
         band: std::ops::Range<f32>,
         out: &mut Vec<GlyphQuad>,
     ) {
+        let lo = first_line_in_band(layout, band.start);
+        let mut hi = lo;
+        while layout.get(hi).is_some_and(|l| l.metrics().block_min_coord <= band.end) {
+            hi += 1;
+        }
+        self.glyphs_in_lines(layout, lo..hi, origin, k, bytes, out);
+    }
+
+    /// Like [`Self::glyphs_in_band`], emitting only the visual lines in `line_range`.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn glyphs_in_lines(
+        &mut self,
+        layout: &Layout<Ink>,
+        line_range: std::ops::Range<usize>,
+        origin: [f32; 2],
+        k: f32,
+        bytes: bool,
+        out: &mut Vec<GlyphQuad>,
+    ) {
+        let end = line_range.end.min(layout.len());
+        let start = line_range.start.min(end);
+        if start >= end {
+            return;
+        }
         let mut table = std::mem::take(&mut self.cluster_scratch);
         let mut coords = std::mem::take(&mut self.coords_scratch);
-        let lo = first_line_in_band(layout, band.start);
         let need_bytes = bytes || !self.ink_spans.is_empty();
         let mut cursor = 0usize;
-        let lines = (lo..layout.len()).map_while(|i| layout.get(i).filter(|l| l.metrics().block_min_coord <= band.end));
-        for line in lines {
+        for li in start..end {
+            let Some(line) = layout.get(li) else { break };
             if need_bytes {
                 line_glyph_bytes(&line, &mut table);
             }
@@ -212,7 +236,7 @@ impl TextSystem {
     /// Rasterizes (once) and appends one glyph at device position `at`, `k` times its size.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn push_glyph(&mut self, face: &Face, coords: &[i16], glyph: u32, at: [f32; 2], k: f32, ink: u32, byte: u32, out: &mut Vec<GlyphQuad>) -> Placed {
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         if crate::fonts::platform_face::is(&face.font) {
             if let Some(effect) = self.glyph_effect {
                 return self.push_platform_effect_glyph(face, glyph, at, k, ink, byte, effect, out);
@@ -242,7 +266,7 @@ impl TextSystem {
             subpx,
             subpy,
             dilation: if direct_write { gamma as u32 } else { (radius as f32).to_bits() },
-            apple: if direct_write { DIRECT_WRITE_KEY | (self.smoothing == FontSmoothing::ClearType) as u8 } else { self.smoothing.outline_key().unwrap_or_else(|| self.apple.key()) },
+            apple: self.glyph_key_tag(direct_write),
             skew,
             bold: face.bold,
         };
@@ -253,7 +277,7 @@ impl TextSystem {
             Some(e) => {
                 let mask = e.mask();
                 if let Some(a) = mask {
-                    self.atlas.touch(a.page, a.w * a.h);
+                    self.atlas.touch(u16::from(a.page), a.texels());
                 }
                 mask
             }
@@ -261,10 +285,13 @@ impl TextSystem {
                 let _glyph_atlas = crate::profile::TextStageScope::enter(crate::profile::TextStage::GlyphAtlas);
                 // Colour glyphs sit on whole pixels and ignore emboldening and obliques.
                 let color_key = GlyphKey { subpx: 0, subpy: 0, dilation: 0, apple: 0, skew: 0, bold: false, ..key };
+                #[cfg(test)]
+                { self.color_lookups += 1; }
                 if let Some(c) = self.color_glyphs.get_mut(&color_key) {
                     c.used = true;
+                    let c = *c;
                     out.push(c.quad(gx, gy, glide, ink, byte));
-                    return Placed::Other;
+                    return Placed::Color(c);
                 }
                 let landed = |placed: Rasterized, out: &mut Vec<GlyphQuad>| match placed {
                     Rasterized::Placed(a) => {
@@ -287,8 +314,9 @@ impl TextSystem {
                 let has_bitmap = has_table(b"CBDT") || has_table(b"sbix");
                 let color_font = has_colr || has_bitmap;
                 if color_font && let Some((pixels, at)) = self.cached_color(&color_key, face) {
-                    out.push(self.add_color_glyph(color_key, face, pixels, at).quad(gx, gy, glide, ink, byte));
-                    return Placed::Other;
+                    let c = self.add_color_glyph(color_key, face, pixels, at);
+                    out.push(c.quad(gx, gy, glide, ink, byte));
+                    return Placed::Color(c);
                 }
                 // COLR v1 / v0 first, then embedded colour bitmaps (`sbix` / `CBDT`), and last
                 // an embedded `sbix` image only the platform's text system decodes (iOS's `emjc`
@@ -303,8 +331,9 @@ impl TextSystem {
                     has_bitmap.then(|| crate::raster::color_glyph::platform(&mut self.color_faces, font, &font_ref, glyph, font_size)).flatten()
                 });
                 if let Some((pixels, at)) = color_image {
-                    out.push(self.add_color_glyph(color_key, face, pixels, at).quad(gx, gy, glide, ink, byte));
-                    return Placed::Other;
+                    let c = self.add_color_glyph(color_key, face, pixels, at);
+                    out.push(c.quad(gx, gy, glide, ink, byte));
+                    return Placed::Color(c);
                 }
                 // Windfoil masks place their own entries (GPU-filled ones are queued, not uploaded).
                 if windfoil {
@@ -315,9 +344,11 @@ impl TextSystem {
                 }
                 let (phase_x, shift_y) = (subpx as f32 / coretext_match::PHASES, subpy as f32 / GLIDE_PHASES as f32);
                 #[cfg(target_os = "windows")]
+                let bgr = self.subpixel_order().is_bgr();
+                #[cfg(target_os = "windows")]
                 let placed = (direct_write && !face.bold).then(|| self.windows.rasterize(&mut self.atlas, &windows::Job {
                     font: &font_ref, blob: &font.data, key: (key.font, key.index, key.coords), coords, glyph: glyph as u16, ppem: font_size,
-                    phase_x, shift_y, skew, lum: gamma, lcd: self.smoothing == FontSmoothing::ClearType,
+                    phase_x, shift_y, skew, lum: gamma, lcd: self.smoothing == FontSmoothing::ClearType, bgr,
                 })).flatten();
                 #[cfg(not(target_os = "windows"))]
                 let placed = None;
@@ -372,7 +403,9 @@ impl TextSystem {
     fn add_color_glyph(&mut self, key: GlyphKey, face: &Face, pixels: rune_image::pixels::Pixels, at: zeno::Placement) -> ColorGlyph {
         self.note_mask_font(face);
         self.color_bytes = self.color_bytes.saturating_add((at.width as usize) * (at.height as usize) * 4);
+        self.sync_color_gauge();
         self.color_pixels.push(pixels);
+        self.color_used.push(true);
         self.color_placed += 1;
         let index = self.color_pixels.len() as u32;
         let c = ColorGlyph { index, used: true, left: at.left, top: at.top, w: at.width, h: at.height };
@@ -383,7 +416,7 @@ impl TextSystem {
     /// A glyph of the browser's face (`platform_face`): the unit it carries drawn on the page's
     /// canvas once per size and quarter-pixel phase, into the atlas (text) or as a colour image
     /// (emoji). Asked for again each frame, as the glyph cache's phases are CoreGraphics'.
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     #[allow(clippy::too_many_arguments)]
     fn push_platform_glyph(&mut self, face: &Face, glyph: u32, at: [f32; 2], k: f32, ink: u32, byte: u32, out: &mut Vec<GlyphQuad>) -> Placed {
         let size = face.size * k;
@@ -400,7 +433,7 @@ impl TextSystem {
         }
         if let Some(entry) = self.atlas.map.get(&key) {
             if let Some(a) = entry.mask() {
-                self.atlas.touch(a.page, a.w * a.h);
+                self.atlas.touch(u16::from(a.page), a.texels());
                 out.push(atlas_quad(a, fx, fy, ink, byte));
             }
             return Placed::Other;
@@ -411,9 +444,11 @@ impl TextSystem {
         };
         if image.color {
             self.color_bytes = self.color_bytes.saturating_add(image.data.len());
+            self.sync_color_gauge();
             let pixels = rune_image::pixels::Pixels::new();
             pixels.set(image.w, image.h, image.data);
             self.color_pixels.push(pixels);
+            self.color_used.push(true);
             self.color_placed += 1;
             let c = ColorGlyph { index: self.color_pixels.len() as u32, used: true, left: image.left, top: image.top, w: image.w, h: image.h };
             self.color_glyphs.insert(key, c);
@@ -446,6 +481,9 @@ pub(crate) const DIRECT_WRITE_KEY: u8 = 0x80;
 /// The glyph key tag of a Windfoil mask (`windfoil.rs`), with the mode's number in its low bits
 /// (`FontSmoothing::outline_key`).
 pub(crate) const WINDFOIL_KEY: u8 = 0x40;
+/// Bit ORed into `GlyphKey::apple` (and `GlyphCache` keys) for BGR LCD masks so RGB and BGR
+/// subpixel masks stay cached separately in the atlas, glyph run cache, and on-disk mask cache.
+pub(crate) const SUBPIXEL_BGR_KEY: u8 = 0x20;
 
 /// Where a glyph with its resting pen at `at` draws at `ppem` device px, gliding by `glide`: its
 /// quad's whole-pixel pen and its x phase (sixtieths, [`coretext_match::PHASES`]) and y phase
@@ -463,21 +501,22 @@ pub(crate) fn place(at: [f32; 2], ppem: f32, glide: [f32; 2], skia: bool) -> ([f
     ([fx, fy], [subpx, (y - fy * n) as u8])
 }
 
-/// What [`TextSystem::push_glyph`] drew: an atlas mask or nothing at an x and y phase, which a
-/// later frame can replay at those phases, or a quad it must ask for again.
+/// What [`TextSystem::push_glyph`] drew: an atlas mask or nothing at an x and y phase, a colour
+/// glyph slot valid while `TextSystem::color_epoch` holds, or a quad it must ask for again.
 pub(crate) enum Placed {
     Atlas(AtlasGlyph, [u8; 2]),
     Empty([u8; 2]),
+    Color(ColorGlyph),
     Other,
 }
 
 /// The quad of atlas mask `a` for a pen at whole-pixel x `fx` and baseline `gy`.
 pub(crate) fn atlas_quad(a: AtlasGlyph, fx: f32, gy: f32, ink: u32, byte: u32) -> GlyphQuad {
     // A subpixel mask is three texels a pixel.
-    let w = if a.lcd { a.w / 3 } else { a.w };
+    let w = if a.lcd { u32::from(a.w) / 3 } else { u32::from(a.w) };
     GlyphQuad {
-        rect: [fx + a.left as f32, gy.round() - a.top as f32, w as f32, a.h as f32],
-        uv: [a.x as f32, (a.page as u32 * ATLAS_SIZE + a.y) as f32],
+        rect: [fx + f32::from(a.left), gy.round() - f32::from(a.top), w as f32, f32::from(a.h)],
+        uv: [f32::from(a.x), (u32::from(a.page) * ATLAS_SIZE + u32::from(a.y)) as f32],
         ink,
         byte,
         color: 0,

@@ -227,7 +227,7 @@ fn structured(s: &State, message: &ProjectedMessage, segments: &[ResponseSegment
             Some(delta)=>vec![state_badge("Attitude",delta.attitude,"#F472B6",(size-1.0).max(7.0)),state_badge("Boredom",delta.boredom,"#A78BFA",(size-1.0).max(7.0)),state_badge("Stress",delta.stress,"#FBBF24",(size-1.0).max(7.0))],
             None=>vec![label(title,size,650.0,"#9CA3AF").wrap()],
         })
-        .on_press_tx(move |s: &mut State,tx| {
+        .on_press(move |s: &mut State,tx: &mut rune::Tx| {
             if s.origin()==origin && s.conversation.as_ref().is_some_and(|v|v.messages.iter().any(|message|message.event_id==id)) {
                 tx.keep_on_screen(&format!("sandbox-structured-{key}"));
                 s.sandbox_ui.messages.toggle(id);

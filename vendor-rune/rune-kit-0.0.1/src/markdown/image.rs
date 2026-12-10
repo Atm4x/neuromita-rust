@@ -6,6 +6,10 @@ use rune::{Image, Pixels};
 
 use super::*;
 
+#[cfg(test)]
+#[path = "image_tests.rs"]
+mod tests;
+
 /// The picture an app has for an image's source.
 pub(super) type ImageWire = Rc<dyn Fn(&str) -> Option<Image>>;
 /// Wraps a shown image (see [`Markdown::image_frame`]).
@@ -42,6 +46,7 @@ pub struct ImageFrame<'a> {
 const BROKEN: &[u8; 1024] = include_bytes!("broken-image.rgba");
 
 thread_local! {
+    // Immutable 16x16 broken-image placeholder `Pixels` shared across runtimes on this thread.
     static BROKEN_PIXELS: Pixels = {
         let p = Pixels::new();
         p.set(16, 16, BROKEN.to_vec());
@@ -98,7 +103,7 @@ impl Markdown {
     }
 }
 
-impl Renderer {
+impl Renderer<'_> {
     pub(super) fn image(&self, src: &str, alt: &str, title: &str) -> El {
         let shown = self.images.as_ref().and_then(|f| f(src)).filter(|i| i.is_ready() && i.error().is_none()).and_then(|i| Some((i.size()?, i)));
         let Some(([w, _], picture)) = shown else { return self.broken(alt) };
@@ -128,7 +133,7 @@ impl Renderer {
         match self.missing_image {
             MissingImage::Glyph => {
                 let glyph = BROKEN_PIXELS.with(|p| el().size(16.0, 16.0).pixels(p).a11y_hidden());
-                row().role("image").label(alt).w_full().cursor(Cursor::ZoomIn).child(glyph).child(alt_el.shrink())
+                row().role("image").label(alt).w_full().gap(6.0).cursor(Cursor::ZoomIn).child(glyph).child(alt_el.shrink())
             }
             MissingImage::AltText => {
                 let alt_el = if self.selectable { alt_el.selectable(true).selection_color(self.s.selection) } else { alt_el };

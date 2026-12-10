@@ -51,7 +51,7 @@ fn cpu_atlas_starts_small_and_grows_in_power_of_two_row_steps_with_intact_pixels
 
     // Every earlier mask kept its exact pixels across all four resizes.
     for (g, want) in [(g0, 41u8), (g1, 82), (g2, 123), (g3, 164), (g4, 205)] {
-        let at = ((g.y + g.h / 2) * ATLAS_SIZE + g.x + g.w / 2) as usize;
+        let at = ((u32::from(g.y) + u32::from(g.h) / 2) * ATLAS_SIZE + u32::from(g.x) + u32::from(g.w) / 2) as usize;
         assert_eq!(atlas.data[at], want, "mask at y={} corrupted after growth", g.y);
     }
 
@@ -67,8 +67,8 @@ fn cpu_atlas_starts_small_and_grows_in_power_of_two_row_steps_with_intact_pixels
     let p1_b = atlas.put(2000, 80, &vec![222u8; 2000 * 80], 0, 0).expect("page 1 second band");
     assert_eq!(p1_b.page, 1);
     assert_eq!(atlas.pages[0].data.len(), 256 * ATLAS_SIZE as usize, "secondary page grows to 512 KiB");
-    assert_eq!(atlas.pages[0].data[((p1_a.y + 40) * ATLAS_SIZE + p1_a.x + 10) as usize], 211);
-    assert_eq!(atlas.pages[0].data[((p1_b.y + 40) * ATLAS_SIZE + p1_b.x + 10) as usize], 222);
+    assert_eq!(atlas.pages[0].data[((u32::from(p1_a.y) + 40) * ATLAS_SIZE + u32::from(p1_a.x) + 10) as usize], 211);
+    assert_eq!(atlas.pages[0].data[((u32::from(p1_b.y) + 40) * ATLAS_SIZE + u32::from(p1_b.x) + 10) as usize], 222);
 
     // resend_rows() stays within each page's allocated CPU rows.
     atlas.resend_rows();
@@ -123,7 +123,7 @@ fn page_evictions_bound_empty_icon_entries() {
     let mut atlas = Atlas::new();
     assert_eq!(atlas.put(2040, 2040, &vec![1; 2040 * 2040], 0, 0).expect("fills page 0").page, 0);
     let kept = atlas.put(8, 8, &[2; 64], 0, 0).expect("page 1 mask");
-    let ik = |icon, size| IconKey { icon, size, stroke_scale: crate::icon::stroke_scale::DEFAULT_STROKE_SCALE_Q };
+    let ik = |icon, size| IconKey { icon: IconCacheKey::Static(icon), size, stroke_scale: crate::icon::stroke_scale::DEFAULT_STROKE_SCALE_Q };
     atlas.icons.insert(ik(usize::MAX, 0), Some(kept));
     atlas.icons.insert(ik(usize::MAX, 1), None);
     let per_round = MAX_EMPTY_ICONS / 3;
@@ -198,19 +198,19 @@ fn a_page_zero_resend_refills_its_gpu_masks_and_leaves_other_pages_alone() {
 fn dirty_rects_track_the_written_columns_and_fall_back_to_full_rows() {
     let mut atlas = Atlas::new();
     let a = atlas.put(10, 6, &[1; 60], 0, 0).unwrap();
-    assert_eq!(atlas.take_dirty_rect(0), Some((a.x - 1, a.y - 1, a.x + a.w + 1, a.y + a.h + 1)));
+    assert_eq!(atlas.take_dirty_rect(0), Some((u32::from(a.x) - 1, u32::from(a.y) - 1, u32::from(a.x + a.w) + 1, u32::from(a.y + a.h) + 1)));
     assert!(atlas.dirty.is_none() && atlas.take_dirty_rect(0).is_none());
 
     let b = atlas.put(20, 4, &[2; 80], 0, 0).unwrap();
     let c = atlas.put(6, 8, &[3; 48], 0, 0).unwrap();
     let rect = atlas.take_dirty_rect(0).expect("both masks");
-    assert_eq!((rect.0, rect.2), (b.x.min(c.x) - 1, (b.x + b.w).max(c.x + c.w) + 1), "the union's columns");
-    assert_eq!((rect.1, rect.3), (b.y.min(c.y) - 1, (b.y + b.h).max(c.y + c.h) + 1), "and rows");
+    assert_eq!((rect.0, rect.2), (u32::from(b.x.min(c.x)) - 1, u32::from((b.x + b.w).max(c.x + c.w)) + 1), "the union's columns");
+    assert_eq!((rect.1, rect.3), (u32::from(b.y.min(c.y)) - 1, u32::from((b.y + b.h).max(c.y + c.h)) + 1), "and rows");
 
     let (slot, _) = atlas.put_bordered(12, &[4; 144]).unwrap();
     assert_eq!(
         atlas.take_dirty_rect(0),
-        Some((slot.x - 1, slot.y - 1, slot.x + slot.w + 1, slot.y + slot.h + 1)),
+        Some((u32::from(slot.x) - 1, u32::from(slot.y) - 1, u32::from(slot.x + slot.w) + 1, u32::from(slot.y + slot.h) + 1)),
         "an icon slot marks its apron too",
     );
 
@@ -250,13 +250,14 @@ fn direct_dirty_mutation_widens_to_full_width_on_both_pages() {
 
     // Expanding dirty rows past a tracked put rect also widens to full width.
     let g = atlas.put(10, 6, &[3; 60], 0, 0).unwrap();
-    let p = g.page as usize;
+    let p = usize::from(g.page);
+    let hi = u32::from(g.y + g.h) + 20;
     if p == 0 {
-        atlas.dirty = Some((0, g.y + g.h + 20));
+        atlas.dirty = Some((0, hi));
     } else {
-        atlas.pages[p - 1].dirty = Some((0, g.y + g.h + 20));
+        atlas.pages[p - 1].dirty = Some((0, hi));
     }
-    assert_eq!(atlas.take_dirty_rect(p), Some((0, 0, ATLAS_SIZE, g.y + g.h + 20)));
+    assert_eq!(atlas.take_dirty_rect(p), Some((0, 0, ATLAS_SIZE, hi)));
 }
 
 #[test]
@@ -304,7 +305,7 @@ fn mark_dirty_rect_tracks_columns_across_pages_and_clamps_bounds() {
     assert_eq!(g.page, 0);
     assert_eq!(
         atlas.take_dirty_rect(0),
-        Some(((g.x - 1).min(100), (g.y - 1).min(10), (g.x + g.w + 1).max(140), (g.y + g.h + 1).max(24))),
+        Some(((u32::from(g.x) - 1).min(100), (u32::from(g.y) - 1).min(10), (u32::from(g.x + g.w) + 1).max(140), (u32::from(g.y + g.h) + 1).max(24))),
     );
 
     // Clamps out-of-bounds coordinates to ATLAS_SIZE.
@@ -414,12 +415,12 @@ fn cpu_row_uploads_skip_the_scan_until_a_mask_is_gpu_filled() {
     assert_eq!(atlas.take_fills().len(), 1);
     assert!(matches!(atlas.map[&key(3)], Residency::Filled(..)));
     // Rows below it, or another page, leave it filled.
-    atlas.rows_uploaded(0, (g.y + g.h + 1, ATLAS_SIZE));
+    atlas.rows_uploaded(0, (u32::from(g.y + g.h) + 1, ATLAS_SIZE));
     atlas.rows_uploaded(1, (0, ATLAS_SIZE));
     assert!(!atlas.has_pending_fills());
     assert!(matches!(atlas.map[&key(3)], Residency::Filled(..)));
     // Rows over it bring the page's zeros back: it's filled again.
-    atlas.rows_uploaded(0, (g.y, g.y + 1));
+    atlas.rows_uploaded(0, (u32::from(g.y), u32::from(g.y) + 1));
     assert!(matches!(atlas.map[&key(3)], Residency::Pending(..)));
     assert!(atlas.fills[0] == [key(3)]);
     assert!(matches!(atlas.map[&key(1)], Residency::Uploaded(_)));
@@ -476,7 +477,7 @@ fn summary(atlas: &Atlas) -> Summary {
             Residency::Pending(g, _) => (2, Some(g)),
             Residency::Filled(g, _) => (3, Some(g)),
         };
-        (k.glyph, tag, g.map_or([0; 3], |g| [g.page as u32, g.x, g.y]))
+        (k.glyph, tag, g.map_or([0; 3], |g| [u32::from(g.page), u32::from(g.x), u32::from(g.y)]))
     }).collect();
     entries.sort_unstable();
     let fills = atlas.fills.iter().map(|q| q.iter().map(|k| k.glyph).collect()).collect();
@@ -539,7 +540,7 @@ fn released_masks_free_every_page_and_no_old_slot_matches_again() {
     assert_eq!(fill0.page, 0);
     let (slot1, gen1) = atlas.put_bordered(12, &[9; 144]).expect("page 1 slot");
     assert_eq!(slot1.page, 1);
-    let ik = IconKey { icon: 1, size: 12, stroke_scale: crate::icon::stroke_scale::DEFAULT_STROKE_SCALE_Q };
+    let ik = IconKey { icon: IconCacheKey::Static(1), size: 12, stroke_scale: crate::icon::stroke_scale::DEFAULT_STROKE_SCALE_Q };
     atlas.icons.insert(ik, Some(slot1));
     assert_eq!(atlas.page_count(), 2);
     assert!(atlas.has_pending_fills());
@@ -650,4 +651,270 @@ fn text_system_release_masks_frees_caches_and_keeps_compiled_icon_animations() {
         .expect("animated icon re-placed");
     assert_eq!(second_anim.quad.rect, first_anim.quad.rect);
     assert!(text.icon_anim_slots_ready(&ANIM_ICON, (24, 24.0), Facing::Upright, 1));
+}
+
+#[test]
+fn explicit_dirty_rows_survive_invalidate_resend_rows_and_resend_page() {
+    // 1. Explicit rows only, no shelf placement (repro from #4076).
+    let mut atlas = Atlas::new();
+    atlas.data.resize((ATLAS_SIZE * ATLAS_SIZE) as usize, 0);
+    for y in 300..320usize {
+        atlas.data[y * ATLAS_SIZE as usize..][..8].fill(255);
+    }
+    assert!(atlas.resident_caches.insert(7, 42).is_none());
+    atlas.outlines.set_support(crate::outline::Support::Drawn);
+    assert_eq!(atlas.outlines.hint([1.0; 11]), 1);
+    assert!(atlas.outlines.take_dirty().is_some());
+
+    atlas.dirty = Some((300, 320));
+    assert_eq!(atlas.page_rows(0), 320);
+    atlas.invalidate();
+    assert_eq!(atlas.dirty, Some((300, 320)));
+    assert_eq!(atlas.page_rows(0), 320);
+    assert!(atlas.resident_caches.is_empty(), "invalidate still clears resident caches");
+    assert!(atlas.outlines.take_dirty().is_some(), "invalidate still marks outlines dirty");
+    assert_eq!(atlas.take_dirty_rect(0), Some((0, 300, ATLAS_SIZE, 320)));
+    assert_eq!(atlas.page_rows(0), 0);
+
+    // 2. Same for resend_rows() and resend_page(0) without shelf placements.
+    atlas.dirty = Some((300, 320));
+    atlas.resend_rows();
+    assert_eq!(atlas.dirty, Some((300, 320)));
+    assert_eq!(atlas.take_dirty_rect(0), Some((0, 300, ATLAS_SIZE, 320)));
+
+    atlas.dirty = Some((300, 320));
+    atlas.resend_page(0);
+    assert_eq!(atlas.dirty, Some((300, 320)));
+    assert_eq!(atlas.take_dirty_rect(0), Some((0, 300, ATLAS_SIZE, 320)));
+
+    // 3. Consecutive calls are idempotent and preserve full-width upload.
+    atlas.dirty = Some((300, 320));
+    atlas.invalidate();
+    atlas.invalidate();
+    atlas.resend_rows();
+    atlas.resend_rows();
+    atlas.resend_page(0);
+    assert_eq!(atlas.dirty, Some((300, 320)));
+    assert_eq!(atlas.take_dirty_rect(0), Some((0, 300, ATLAS_SIZE, 320)));
+
+    // 4. Explicit rows combined with shelf placement union cleanly (both above and inside shelf).
+    let mut mixed = Atlas::new();
+    let g = mixed.put(12, 10, &[9; 120], 0, 0).expect("shelf mask");
+    let shelf_hi = u32::from(g.y + g.h) + 1;
+    assert_eq!(mixed.take_dirty_rect(0), Some((0, 0, 14, shelf_hi)));
+
+    mixed.dirty = Some((300, 320));
+    assert_eq!(mixed.page_rows(0), 320);
+    mixed.invalidate();
+    assert_eq!(mixed.dirty, Some((0, 320)));
+    assert_eq!(mixed.take_dirty_rect(0), Some((0, 0, ATLAS_SIZE, 320)));
+
+    mixed.dirty = Some((2, 6));
+    assert_eq!(mixed.page_rows(0), shelf_hi);
+    mixed.resend_rows();
+    assert_eq!(mixed.dirty, Some((0, shelf_hi)));
+    assert_eq!(mixed.take_dirty_rect(0), Some((0, 0, ATLAS_SIZE, shelf_hi)));
+
+    // Narrow put followed by external dirty overwrite and resend_page(0) uploads full union.
+    let g2 = mixed.put(8, 8, &[5; 64], 0, 0).expect("second shelf mask");
+    assert_eq!(g2.page, 0);
+    mixed.dirty = Some((400, 440));
+    mixed.resend_page(0);
+    assert_eq!(mixed.dirty, Some((0, 440)));
+    assert_eq!(mixed.take_dirty_rect(0), Some((0, 0, ATLAS_SIZE, 440)));
+}
+
+#[test]
+fn empty_atlas_stays_clean_and_lazy_across_invalidate_and_resend() {
+    let mut atlas = Atlas::new();
+    atlas.invalidate();
+    atlas.resend_rows();
+    atlas.resend_page(0);
+    atlas.resend_page(99);
+    assert!(atlas.dirty.is_none());
+    assert!(atlas.data.is_empty(), "lazy first-page CPU allocation must stay untouched");
+    assert_eq!(atlas.page_rows(0), 0);
+    assert_eq!(atlas.page_rows(99), 0);
+    assert!(atlas.take_dirty_rect(0).is_none());
+}
+
+#[test]
+fn multipage_explicit_dirty_rows_survive_invalidate_and_resend_page_is_scoped() {
+    let mut atlas = Atlas::new();
+    assert_eq!(atlas.put(2040, 2040, &vec![1; 2040 * 2040], 0, 0).expect("page 0").page, 0);
+    let p1 = atlas.put(16, 16, &[2; 256], 0, 0).expect("page 1");
+    assert_eq!(p1.page, 1);
+    let p0_hi = atlas.page_rows(0);
+    let p1_hi = atlas.page_rows(1);
+    assert!(atlas.take_dirty_rect(0).is_some());
+    assert!(atlas.take_dirty_rect(1).is_some());
+
+    // resend_page(1) widens page 1 with its explicit rows and leaves page 0's narrow rect intact.
+    atlas.mark_dirty_rect(0, (10, 4, 24, 12));
+    atlas.pages[0].dirty = Some((500, 560));
+    assert_eq!(atlas.page_rows(1), 560);
+    atlas.resend_page(1);
+    assert_eq!(atlas.pages[0].dirty, Some((0, 560)));
+    assert_eq!(atlas.take_dirty_rect(0), Some((10, 4, 24, 12)));
+    assert_eq!(atlas.take_dirty_rect(1), Some((0, 0, ATLAS_SIZE, 560)));
+
+    // resend_page(0) widens page 0 and leaves page 1's narrow rect intact.
+    atlas.dirty = Some((20, 40));
+    atlas.mark_dirty_rect(1, (30, 6, 50, 14));
+    atlas.resend_page(0);
+    assert_eq!(atlas.dirty, Some((0, p0_hi)));
+    assert_eq!(atlas.take_dirty_rect(1), Some((30, 6, 50, 14)));
+    assert_eq!(atlas.take_dirty_rect(0), Some((0, 0, ATLAS_SIZE, p0_hi)));
+
+    // invalidate() preserves explicit rows past shelf on page 1 alongside page 0's used rows.
+    atlas.pages[0].dirty = Some((700, 740));
+    atlas.invalidate();
+    assert_eq!(atlas.dirty, Some((0, p0_hi)));
+    assert_eq!(atlas.pages[0].dirty, Some((0, 740)));
+    assert_eq!(atlas.take_dirty_rect(0), Some((0, 0, ATLAS_SIZE, p0_hi)));
+    assert_eq!(atlas.take_dirty_rect(1), Some((0, 0, ATLAS_SIZE, 740)));
+    assert_eq!(atlas.page_rows(1), p1_hi);
+    assert_eq!(atlas.page_rows(2), 0);
+}
+
+#[test]
+fn out_of_range_empty_and_inverted_dirty_rows_are_clamped_or_dropped() {
+    // Empty atlas (no shelf placement): partially out-of-range clamps to ATLAS_SIZE.
+    let mut atlas = Atlas::new();
+    atlas.dirty = Some((300, ATLAS_SIZE + 500));
+    assert_eq!(atlas.page_rows(0), ATLAS_SIZE);
+    atlas.invalidate();
+    assert_eq!(atlas.dirty, Some((300, ATLAS_SIZE)));
+    assert_eq!(atlas.take_dirty_rect(0), Some((0, 300, ATLAS_SIZE, ATLAS_SIZE)));
+
+    atlas.dirty = Some((0, u32::MAX));
+    assert_eq!(atlas.page_rows(0), ATLAS_SIZE);
+    atlas.resend_rows();
+    assert_eq!(atlas.dirty, Some((0, ATLAS_SIZE)));
+    assert_eq!(atlas.take_dirty_rect(0), Some((0, 0, ATLAS_SIZE, ATLAS_SIZE)));
+
+    // Entirely out-of-range, empty, or inverted bands drop cleanly to None / 0.
+    for bad in [(ATLAS_SIZE, ATLAS_SIZE + 50), (ATLAS_SIZE + 10, ATLAS_SIZE + 20), (50, 50), (80, 20)] {
+        atlas.dirty = Some(bad);
+        assert_eq!(atlas.page_rows(0), 0, "bad range {bad:?} page_rows");
+        atlas.invalidate();
+        assert_eq!(atlas.dirty, None, "bad range {bad:?} after invalidate");
+
+        atlas.dirty = Some(bad);
+        atlas.resend_page(0);
+        assert_eq!(atlas.dirty, None, "bad range {bad:?} after resend_page");
+
+        atlas.dirty = Some(bad);
+        assert_eq!(atlas.take_dirty_rect(0), None, "bad range {bad:?} take_dirty_rect");
+        assert_eq!(atlas.dirty, None);
+    }
+
+    // With shelf placement, empty/inverted/past-end bands must not inflate dirty past shelf rows.
+    let g = atlas.put(10, 8, &[3; 80], 0, 0).expect("mask");
+    let shelf_hi = u32::from(g.y + g.h) + 1;
+    assert!(atlas.take_dirty_rect(0).is_some());
+    for bad in [(50, 50), (80, 20), (ATLAS_SIZE + 5, ATLAS_SIZE + 40)] {
+        atlas.dirty = Some(bad);
+        assert_eq!(atlas.page_rows(0), shelf_hi, "bad range {bad:?} with shelf");
+        atlas.resend_rows();
+        assert_eq!(atlas.dirty, Some((0, shelf_hi)), "bad range {bad:?} must not inflate");
+        assert_eq!(atlas.take_dirty_rect(0), Some((0, 0, ATLAS_SIZE, shelf_hi)));
+    }
+
+    // External expansion past ATLAS_SIZE after a narrow rect reaching ATLAS_SIZE still widens.
+    atlas.mark_dirty_rect(0, (10, 0, 20, ATLAS_SIZE));
+    atlas.dirty = Some((0, ATLAS_SIZE + 10));
+    assert_eq!(atlas.take_dirty_rect(0), Some((0, 0, ATLAS_SIZE, ATLAS_SIZE)));
+}
+
+#[test]
+fn trim_unused_reclaims_empty_and_post_reset_cpu_atlas_pages_with_hysteresis() {
+    let mut atlas = Atlas::new();
+    let full_bytes = (ATLAS_SIZE * ATLAS_SIZE) as usize;
+    let strip = vec![17u8; (ATLAS_SIZE - 2) as usize * 300];
+    for _ in 0..5 {
+        assert!(atlas.put(ATLAS_SIZE - 2, 300, &strip, 0, 0).is_some());
+    }
+    assert_eq!(atlas.data.len(), full_bytes, "page 0 grew to full 4 MiB");
+
+    // Evicting page 0 leaves an empty shelf; trim_unused drops the 4 MiB CPU buffer completely.
+    atlas.evict_page(0);
+    assert_eq!(atlas.data.capacity(), full_bytes);
+    atlas.trim_unused();
+    assert_eq!(atlas.data.capacity(), 0, "empty page frees full 4 MiB shadow buffer");
+
+    // Re-grow page 0 to 4 MiB, reset, then place one small glyph (uses <= 128 rows = 256 KiB).
+    for _ in 0..5 {
+        assert!(atlas.put(ATLAS_SIZE - 2, 300, &strip, 0, 0).is_some());
+    }
+    assert_eq!(atlas.data.len(), full_bytes);
+    atlas.evict_page(0);
+    let g = atlas.put(8, 8, &[99u8; 64], 0, 0).expect("small glyph after reset");
+    atlas.trim_unused();
+    let start_bytes = (ATLAS_CPU_START_ROWS * ATLAS_SIZE) as usize;
+    assert_eq!(atlas.data.len(), start_bytes, "post-reset page truncates to 128 rows");
+    assert!(
+        atlas.data.capacity() <= start_bytes * 2,
+        "post-reset page shrinks with 2x hysteresis: cap={}",
+        atlas.data.capacity(),
+    );
+    let px = g.y as usize * ATLAS_SIZE as usize + g.x as usize;
+    assert_eq!(atlas.data[px], 99, "live glyph pixel preserved across trim_unused");
+
+    // Explicit external dirty rows on an empty shelf prevent premature truncation.
+    atlas.evict_page(0);
+    atlas.data.resize(full_bytes, 0);
+    atlas.dirty = Some((0, 1500));
+    atlas.trim_unused();
+    assert_eq!(atlas.data.len(), full_bytes, "explicit dirty rows remain intact");
+
+    // External-only direct write on a fresh atlas survives trim_unused even after take_dirty_rect.
+    let mut external = Atlas::new();
+    external.data = vec![0u8; full_bytes];
+    external.data[42 * ATLAS_SIZE as usize + 7] = 205;
+    external.dirty = Some((42, 43));
+    assert_eq!(external.take_dirty_rect(0), Some((0, 42, ATLAS_SIZE, 43)));
+    external.trim_unused();
+    assert_eq!(external.data.len(), full_bytes, "external-only page must not be dropped");
+    assert_eq!(external.data[42 * ATLAS_SIZE as usize + 7], 205);
+
+    // External direct write after evict_page + take_dirty_rect also survives trim_unused.
+    atlas.evict_page(0);
+    atlas.data.resize(full_bytes, 0);
+    atlas.data[10 * ATLAS_SIZE as usize + 3] = 188;
+    atlas.dirty = Some((10, 11));
+    assert_eq!(atlas.take_dirty_rect(0), Some((0, 10, ATLAS_SIZE, 11)));
+    atlas.trim_unused();
+    assert_eq!(atlas.data.len(), full_bytes, "external write after eviction must stay intact");
+    assert_eq!(atlas.data[10 * ATLAS_SIZE as usize + 3], 188);
+}
+
+#[test]
+fn text_system_release_hidden_frees_atlas_and_shaped_caches_and_reshapes_cleanly() {
+    let mut text = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+    let layout = text.layout_rich("Release hidden caches", &[], style, 2.0, None);
+    let mut quads = Vec::new();
+    text.glyphs_in_band_cached(&layout, [0.0, 0.0], 1.0, false, 0.0..100.0, &mut quads);
+    assert!(!quads.is_empty());
+    assert!(text.atlas.data.capacity() > 0);
+    assert!(text.cached_layout_count() > 0);
+    assert!(!text.glyph_cache.is_empty());
+    let epoch_before = text.text_epoch();
+    drop(layout);
+
+    text.release_hidden();
+    assert_eq!(text.atlas.data.capacity(), 0);
+    assert_eq!(text.atlas.pages.capacity(), 0);
+    assert_eq!(text.atlas.map.capacity(), 0);
+    assert_eq!(text.atlas.icons.capacity(), 0);
+    assert_eq!(text.cached_layout_count(), 0);
+    assert_eq!(text.cached_elision_count(), 0);
+    assert!(text.glyph_cache.is_empty());
+    assert_ne!(text.text_epoch(), epoch_before);
+
+    let rebuilt = text.layout_rich("Release hidden caches", &[], style, 2.0, None);
+    let mut rebuilt_quads = Vec::new();
+    text.glyphs_in_band_cached(&rebuilt, [0.0, 0.0], 1.0, false, 0.0..100.0, &mut rebuilt_quads);
+    assert_eq!(rebuilt_quads.len(), quads.len());
 }

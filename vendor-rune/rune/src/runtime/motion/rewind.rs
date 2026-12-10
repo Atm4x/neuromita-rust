@@ -11,10 +11,17 @@ impl tracks::MotionState {
         tape.begin(clock, viewport);
         if paint.drawn.len() == nodes.len() && paint.inh_scratch.len() == nodes.len() {
             for (i, n) in nodes.iter().enumerate() {
-                if n.key.is_none() && n.trace_name.is_none() { continue; }
-                if !paint.was_seen(i, true) { continue; }
+                let secure = n.is_secure();
+                if (n.key.is_none() && n.trace_name.is_none()) || !paint.was_seen(i, true) {
+                    if secure {
+                        tape.scrub_node_name(n.id.0);
+                    }
+                    continue;
+                }
                 let q = crate::rewind::quantize(paint.drawn[i], paint.inh_scratch[i].opacity);
-                tape.sample(n.id.0, q, || n.trace_name.map_or_else(|| n.key.clone().unwrap_or_else(|| n.path.clone()), str::to_owned));
+                tape.sample_tagged(n.id.0, q, secure, n.trace_name, || {
+                    n.key.as_deref().unwrap_or(n.path.as_str()).to_owned()
+                });
             }
         }
         tape.end();

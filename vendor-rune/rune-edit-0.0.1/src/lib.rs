@@ -5,7 +5,7 @@
 //!
 //! Invariants: `anchor` and `focus` are byte offsets on char boundaries of `text`; preedit text
 //! is never part of `text` until committed; inline `marks` are non-empty char-boundary byte
-//! ranges sorted by start; `blocks` has one entry per `\n`-separated line of `text`.
+//! ranges sorted by start; `blocks()` exposes one entry per `\n`-separated line of `text` (stored sparsely).
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -14,12 +14,17 @@ use zeroize::{Zeroize, Zeroizing};
 use rune_core::color::Color;
 use rune_text::Link;
 
+mod amend;
+mod blocks;
+mod budget;
 mod caret_motion;
+mod commands;
 mod direction_keys;
 mod display;
 mod display_map;
 mod format;
 mod history;
+mod history_json;
 mod html;
 mod ime;
 mod input;
@@ -30,89 +35,49 @@ mod multi_caret;
 mod pills;
 mod replace;
 mod rules;
+mod secret;
 mod secure;
 mod typing;
 
+pub use budget::{BudgetScope, InputBudget, LengthUnit};
 #[doc(hidden)]
-pub use caret_motion::Arrow as CaretArrow;
+pub use caret_motion::{
+    Arrow as CaretArrow, CaretMove, Landing as CaretLanding, classify_caret_key, collapse_edge,
+    home_end_is_doc, next_word_in, prev_word_in, space_ahead, visual_in,
+};
 #[doc(hidden)]
-pub use caret_motion::CaretMove;
+pub use commands::{EditCmd, KeyCommands};
 #[doc(hidden)]
-pub use caret_motion::Landing as CaretLanding;
-#[doc(hidden)]
-pub use caret_motion::classify_caret_key;
-#[doc(hidden)]
-pub use caret_motion::collapse_edge;
-#[doc(hidden)]
-pub use caret_motion::home_end_is_doc;
-#[doc(hidden)]
-pub use caret_motion::next_word_in;
-#[doc(hidden)]
-pub use caret_motion::prev_word_in;
-#[doc(hidden)]
-pub use caret_motion::space_ahead;
-#[doc(hidden)]
-pub use caret_motion::visual_in;
-#[doc(hidden)]
-pub use direction_keys::DirChord;
-#[doc(hidden)]
-pub use direction_keys::step_dir_chord;
-pub use display_map::DisplayMap;
-pub use display_map::DisplaySpan;
+pub use direction_keys::{DirChord, step_dir_chord};
+pub use display_map::{DisplayMap, DisplaySpan};
 #[doc(hidden)]
 pub use history::History;
-pub use ime::Clause;
-pub use ime::Ime;
+pub use ime::{Clause, Ime};
 #[doc(hidden)]
-pub use ime::ImeText;
+pub use ime::{IME_WINDOW_BYTES, ImeText};
+pub use keys::{Key, KeyEvent, KeyModifierState, KeyPlatform, KeySide, MediaKey, Modifier, Mods};
 #[doc(hidden)]
-pub use keys::ALT;
-#[doc(hidden)]
-pub use keys::CTRL;
-#[doc(hidden)]
-pub use keys::HYPER;
-pub use keys::Key;
-pub use keys::KeyEvent;
-pub use keys::KeyModifierState;
-pub use keys::KeyPlatform;
-pub use keys::KeySide;
-pub use keys::MediaKey;
-pub use keys::Modifier;
-pub use keys::Mods;
-#[doc(hidden)]
-pub use keys::PRIMARY;
-#[doc(hidden)]
-pub use keys::SHIFT;
-#[doc(hidden)]
-pub use keys::SUPER;
-#[doc(hidden)]
-pub use keys::fold;
-#[doc(hidden)]
-pub use keys::held;
-pub use model::Block;
-pub use model::CodeBlockStyle;
-pub use model::MAX_HEADING_LEVEL;
-pub use model::MAX_LIST_LEVEL;
-pub use model::Mark;
-pub use model::MarkRange;
-pub use model::ParagraphInfo;
-pub use model::RichStyle;
+pub use keys::{ALT, CTRL, HYPER, PRIMARY, SHIFT, SUPER, fold, held};
+pub use model::{
+    Block, CodeBlockStyle, MAX_HEADING_LEVEL, MAX_LIST_LEVEL, Mark, MarkRange, ParagraphInfo,
+    RichStyle,
+};
 pub use multi_caret::Caret;
 #[doc(hidden)]
-pub use replace::next_char;
+pub use replace::{next_char, prev_backspace, prev_char};
+pub use secret::{SecretInput, SecretString, SecretVisibility};
 #[doc(hidden)]
-pub use replace::prev_char;
-#[doc(hidden)]
-pub use secure::MULTILINE_SECURE_MASK;
-#[doc(hidden)]
-pub use secure::Masking;
+pub use secure::{MULTILINE_SECURE_MASK, Masking};
 
+use blocks::{BlockStore, SharedSlice, SparseBlocks};
+use budget::EditOrigin;
 use caret_motion::Column;
 use direction_keys::FieldDir;
+use display_map::PlainMapCache;
 use history::{EditKind, EditedTag, Group};
 use multi_caret::SecondaryCaret;
-use replace::{count_newlines, prev_backspace};
-use secure::LineMode;
+use replace::{count_newlines, is_line_break};
+use secure::{EditRevision, LineMode};
 use typing::Typing;
 
 #[derive(Clone, Default, PartialEq)]
@@ -126,11 +91,11 @@ pub struct TextEdit {
     /// The input method's composition (`TextEdit::preedit`).
     composition: ime::Composition,
     pub focused: bool,
-    marks: Vec<MarkRange>,
-    blocks: Vec<Block>,
+    marks: SharedSlice<MarkRange>,
+    blocks: BlockStore,
     /// Line indices (`> 0`) created by `Shift+Return` (`<br>`): indented with their block,
     /// without starting a new list marker or incrementing list numbering.
-    pub(crate) soft_breaks: Vec<u32>,
+    pub(crate) soft_breaks: SharedSlice<u32>,
     /// The style the next typed text takes: a mark toggled on an empty selection arms it.
     typing: Typing,
     history: Arc<History>,
@@ -140,11 +105,13 @@ pub struct TextEdit {
     revealed: bool,
     /// Mirrors the field's `El::single_line()`; the runtime sets it before each edit.
     line_mode: LineMode,
-    /// Mirrors the field's `El::max_len`: the most characters the text may hold (`replace`).
-    max_len: Option<usize>,
+    /// Length budget (`El::max_len` / `El::input_budget` / `TextEdit::set_input_budget`).
+    input_budget: Option<InputBudget>,
     /// Opt-in macOS code-editor mode: plain `Home`/`End` move to the current visual line's edges
     /// instead of the document's ends. Off by default.
     line_home_end: bool,
+    /// Multi-line document-editor mode: plain `Return` inserts a newline and primary+`Return` submits.
+    return_inserts_newline: bool,
     /// Formatting keys and rich paste are on (see [`TextEdit::rich`]).
     rich: bool,
     /// The mark kinds this field keeps, one bit per [`Mark::kind_order`]; `None` keeps
@@ -154,6 +121,7 @@ pub struct TextEdit {
     allowed_blocks: Option<u16>,
     /// Whether a user has edited the value since `replace_text`.
     edited_tag: EditedTag,
+    content_rev: EditRevision,
     /// The column a run of Up and Down keeps.
     column: Column,
     /// Which side of `focus` the caret is drawn on where two runs of different direction meet:
@@ -167,6 +135,9 @@ pub struct TextEdit {
     concealed: Vec<Range<usize>>,
     /// Sorted, disjoint `(model_range, replacement)` ranges drawn in place of `text` bytes.
     replacements: Vec<(Range<usize>, String)>,
+    /// The display map those transforms draw, built on first use and dropped when they change.
+    /// Derived state, so `PartialEq` compares the transforms rather than the cache.
+    plain_map: PlainMapCache,
     /// Strict left-to-right byte-order drawing, bypassing UAX #9 bidi reordering.
     byte_order: bool,
 }
@@ -311,7 +282,6 @@ impl TextEdit {
     pub fn new(text: impl Into<String>) -> TextEdit {
         let text = text.into();
         let n = text.len();
-        let line_count = 1 + count_newlines(text.as_bytes());
         TextEdit {
             text,
             anchor: n,
@@ -319,26 +289,29 @@ impl TextEdit {
             secondary: Vec::new(),
             composition: ime::Composition::Idle,
             focused: false,
-            marks: Vec::new(),
-            blocks: vec![Block::Paragraph; line_count],
-            soft_breaks: Vec::new(),
+            marks: SharedSlice::EMPTY,
+            blocks: BlockStore::default(),
+            soft_breaks: SharedSlice::EMPTY,
             typing: Typing::Inherited,
             history: Arc::default(),
             group: Group::Closed,
             secure: false,
             revealed: false,
             line_mode: LineMode::Default,
-            max_len: None,
+            input_budget: None,
             line_home_end: false,
+            return_inserts_newline: false,
             rich: false,
             allowed_marks: None,
             allowed_blocks: None,
             edited_tag: EditedTag::default(),
+            content_rev: EditRevision::default(),
             column: Column::Free,
             affinity: parley::Affinity::Downstream,
             dir: FieldDir::Natural,
             concealed: Vec::new(),
             replacements: Vec::new(),
+            plain_map: PlainMapCache::default(),
             byte_order: false,
         }
     }
@@ -353,21 +326,32 @@ impl TextEdit {
         self.allowed_marks.unwrap_or(Self::DEFAULT_ALLOWED_MARKS)
     }
 
+    fn from_rich_parts(
+        text: String,
+        marks: Vec<MarkRange>,
+        blocks: Vec<Block>,
+        soft_breaks: Vec<u32>,
+        allow_color: bool,
+    ) -> TextEdit {
+        let mut edit = Self::new(text).rich();
+        if allow_color {
+            edit.allowed_marks = Some(Self::DEFAULT_ALLOWED_MARKS | (1 << Mark::Color(String::new()).kind_order()));
+        }
+        edit.marks = SharedSlice::from_vec(marks);
+        edit.blocks.set_dense(&blocks);
+        edit.soft_breaks = SharedSlice::from_vec(soft_breaks);
+        edit.sync_invariants();
+        edit.snap_off_rules(false);
+        edit
+    }
+
     /// Construct a [`TextEdit`] from plain text, inline [`MarkRange`]s, and per-line [`Block`]s.
     /// Caret starts at the end of `text`. Ranges are clamped to char boundaries and canonicalized,
     /// and `blocks` is padded or truncated to match the number of `\n`-separated lines in `text`.
     /// Passing any [`Mark::Color`] in `marks` enables text colours on the returned field.
     pub fn from_parts(text: impl Into<String>, marks: Vec<MarkRange>, blocks: Vec<Block>) -> TextEdit {
-        let mut edit = Self::new(text).rich();
-        if marks.iter().any(|m| matches!(m.mark, Mark::Color(_))) {
-            edit.allowed_marks = Some(Self::DEFAULT_ALLOWED_MARKS | (1 << Mark::Color(String::new()).kind_order()));
-        }
-        edit.marks = marks;
-        edit.blocks = blocks;
-        edit.clamp_list_levels();
-        edit.sync_invariants();
-        edit.snap_off_rules(false);
-        edit
+        let allow_color = marks.iter().any(|m| matches!(m.mark, Mark::Color(_)));
+        Self::from_rich_parts(text.into(), marks, blocks, Vec::new(), allow_color)
     }
 
     /// Internal constructor for `html::parse_html` that keeps parsed [`Mark::Color`] marks until
@@ -379,21 +363,7 @@ impl TextEdit {
         blocks: Vec<Block>,
         soft_breaks: Vec<u32>,
     ) -> TextEdit {
-        let mut edit = Self::new(text).rich();
-        edit.allowed_marks = Some(Self::DEFAULT_ALLOWED_MARKS | (1 << Mark::Color(String::new()).kind_order()));
-        edit.marks = marks;
-        edit.blocks = blocks;
-        edit.soft_breaks = soft_breaks;
-        edit.clamp_list_levels();
-        edit.sync_invariants();
-        edit.snap_off_rules(false);
-        edit
-    }
-
-    fn clamp_list_levels(&mut self) {
-        for b in &mut self.blocks {
-            *b = b.normalize();
-        }
+        Self::from_rich_parts(text, marks, blocks, soft_breaks, true)
     }
 
     /// Rich editing: `⌘B` / `⌘I` / `⌘U` toggle marks, `Shift+Return` inserts a soft break and
@@ -495,34 +465,32 @@ impl TextEdit {
 
     /// Inline [`MarkRange`]s on `self.text`, sorted by start byte.
     pub fn marks(&self) -> &[MarkRange] {
-        &self.marks
+        self.marks.as_slice()
     }
 
     /// Paragraph [`Block`] attributes, one per `\n`-delimited line of `self.text`.
     pub fn blocks(&self) -> &[Block] {
-        if self.blocks.is_empty() {
-            &[Block::Paragraph]
-        } else {
-            &self.blocks
+        if self.secure {
+            return blocks::single_paragraph_slice();
         }
+        self.blocks.as_dense_slice(1 + count_newlines(self.text.as_bytes()))
     }
 
     /// Replace the inline [`MarkRange`]s on `self.text` and canonicalize them.
     pub fn set_marks(&mut self, marks: Vec<MarkRange>) {
-        self.marks = marks;
+        self.marks = SharedSlice::from_vec(marks);
         self.sync_invariants();
     }
 
     /// Replace the per-line [`Block`] list on `self.text`.
     pub fn set_blocks(&mut self, blocks: Vec<Block>) {
-        self.blocks = blocks;
-        self.clamp_list_levels();
+        self.blocks.set_dense(&blocks);
         self.sync_invariants();
     }
 
     /// Line indices (`> 0`) created by `Shift+Return` (`<br>`) rather than a hard paragraph break.
     pub fn soft_breaks(&self) -> &[u32] {
-        &self.soft_breaks
+        self.soft_breaks.as_slice()
     }
 
     /// `self` with soft breaks before lines `lines` (indices into `\n`-delimited lines, as
@@ -545,89 +513,8 @@ impl TextEdit {
     /// Replace the soft breaks (see [`with_soft_breaks`](Self::with_soft_breaks)). Like
     /// `set_marks` and `set_blocks`, this isn't an undo step.
     pub fn set_soft_breaks(&mut self, lines: Vec<u32>) {
-        self.soft_breaks = lines;
+        self.soft_breaks = SharedSlice::from_vec(lines);
         self.sync_invariants();
-    }
-
-    /// Iterate the `\n`-delimited paragraphs of `self.text` with their byte range and [`Block`].
-    pub fn paragraphs(&self) -> Vec<ParagraphInfo> {
-        let mut out = Vec::new();
-        let mut line_start = 0;
-        let mut idx = 0;
-        for (i, b) in self.text.bytes().enumerate() {
-            if b == b'\n' {
-                let block = self.blocks.get(idx).copied().unwrap_or(Block::Paragraph);
-                let soft_break = self.soft_breaks.binary_search(&(idx as u32)).is_ok();
-                out.push(ParagraphInfo { index: idx, range: line_start..i, block, soft_break });
-                line_start = i + 1;
-                idx += 1;
-            }
-        }
-        let block = self.blocks.get(idx).copied().unwrap_or(Block::Paragraph);
-        let soft_break = self.soft_breaks.binary_search(&(idx as u32)).is_ok();
-        out.push(ParagraphInfo { index: idx, range: line_start..self.text.len(), block, soft_break });
-        out
-    }
-
-    /// The input method's composition, drawn at the caret and not yet part of `text`, with the
-    /// byte range of its cursor or selection in it.
-    pub fn preedit(&self) -> Option<(&str, Option<(usize, usize)>)> {
-        self.composition.preedit()
-    }
-
-    /// An input method is composing in this field.
-    pub fn is_composing(&self) -> bool {
-        self.composition != ime::Composition::Idle
-    }
-
-    /// The clause the input method is converting, a byte range of the preedit, when it marks
-    /// one.
-    pub fn preedit_target(&self) -> Option<(usize, usize)> {
-        self.composition.target()
-    }
-
-    /// The composition's clauses, each a byte range of the preedit, the one being converted
-    /// marked (one clause over the whole preedit when the input method gives none). Empty when
-    /// not composing.
-    pub fn preedit_clauses(&self) -> Vec<Clause> {
-        self.composition.clauses()
-    }
-
-    /// The text around the selection for the platform's input method to read (reconversion,
-    /// document feed); none for a secret or mid-composition.
-    #[doc(hidden)]
-    pub fn ime_text(&self) -> Option<ImeText> {
-        if self.secure || self.is_composing() { return None; }
-        let (a, b) = self.range();
-        let t = &self.text;
-        let mut start = t[..a].rfind('\n').map_or(0, |i| i + 1).max(a.saturating_sub(1024));
-        while !t.is_char_boundary(start) { start += 1; }
-        let mut end = t[b..].find('\n').map_or(t.len(), |i| b + i).min(b + 1024);
-        while !t.is_char_boundary(end) { end -= 1; }
-        Some(ImeText { text: t[start..end].to_owned(), start, selection: a - start..b - start })
-    }
-
-    /// Ends the input method's composition without writing it, as an edit replacing the text
-    /// under it does.
-    pub fn cancel_composition(&mut self) {
-        let _ = ime::step(&mut self.composition, ime::Event::Cancel);
-    }
-
-    /// Writes what the composition shows into the text and ends it, as a field that loses
-    /// focus or the window mid-composition keeps it (a browser's field and an `NSTextView`
-    /// do). True when there was one. The runtime tells the platform's input method to drop its
-    /// own copy.
-    pub fn finish_composition(&mut self) -> bool {
-        if self.secure { self.cancel_composition(); return false; }
-        let mut finished = false;
-        for effect in ime::step(&mut self.composition, ime::Event::Finish) {
-            if let ime::Effect::Commit(mut s) = effect {
-                self.commit_composed(&s);
-                s.zeroize();
-                finished = true;
-            }
-        }
-        finished
     }
 
     #[doc(hidden)]
@@ -636,19 +523,21 @@ impl TextEdit {
     }
 
     /// Replace the whole draft and discard its history, preserving focus and password mode.
+    /// To replace the whole text as a discrete undo step, use [`Self::replace_text_recorded`]; to shape user input in place, use [`Self::amend_text`].
     pub fn replace_text(&mut self, text: impl Into<String>) {
         let text = text.into();
         wipe(&mut self.text);
-        let line_count = if self.secure { 0 } else { 1 + count_newlines(text.as_bytes()) };
         self.text = text;
+        self.content_rev.bump();
         self.anchor = self.text.len();
         self.focus = self.anchor;
         self.secondary.clear();
         self.marks.clear();
-        self.blocks = vec![Block::Paragraph; line_count];
+        self.blocks.clear();
         self.soft_breaks.clear();
         self.concealed.clear();
         self.replacements.clear();
+        self.plain_map.forget();
         self.typing = Typing::Inherited;
         self.cancel_composition();
         self.edited_tag = EditedTag(false);
@@ -736,11 +625,7 @@ impl TextEdit {
     }
 
     pub fn insert(&mut self, s: &str) {
-        if !self.secondary.is_empty() && !self.secure {
-            self.multi_insert(s, EditKind::Other);
-            return;
-        }
-        self.replace(self.range(), s, EditKind::Other);
+        self.insert_with(s, EditKind::Other, EditOrigin::Programmatic);
     }
 
     /// Line index (`0..line_count`) containing `byte`.

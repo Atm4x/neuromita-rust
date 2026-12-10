@@ -2,6 +2,18 @@
 use super::*;
 
 impl RuntimeCore {
+    /// Takes and clears the pending clipboard write requested by a focused field or handler.
+    #[inline]
+    pub fn take_copy_request(&mut self) -> Option<crate::ClipboardWrite> {
+        self.copy_request.take()
+    }
+
+    /// Takes and clears the pending window-close, quit, or relaunch request.
+    #[inline]
+    pub fn take_shell_request(&mut self) -> Option<Shell> {
+        self.shell_request.take()
+    }
+
     /// Starts an [`Runtime::update`] transaction with the clock reading now and begins its
     /// stall timer right before the app callback runs.
     pub(crate) fn begin_update(&self, app: &dyn ViewDriver) -> (Tx, crate::tooling::perf_warn::Stall) {
@@ -22,22 +34,39 @@ impl RuntimeCore {
     ) -> (bool, Option<std::num::NonZeroU64>) {
         stall.end_named("an `update` closure");
         let queued_before = self.frame.queue.len();
-        let mut stale = changed || one.frame_work() || one.cold().is_some_and(|cold| cold.window_frame.is_some()) || one.cold().is_some_and(|cold| cold.srgb_blend.is_some_and(|b| b != self.paint.srgb_blend()) || cold.font_smoothing.is_some_and(|m| m != self.text.font_smoothing()) || (cold.wheel_glide == Some(false) && self.scroll.has_active_wheel_ease()) || (cold.trackpad_momentum == Some(false) && self.scroll.trackpad_momentum() && self.has_active_trackpad_scroll()))
+        let dirty_before = self.commit.dirty;
+        let pending_picks_before = self.frame.pending.cold().map_or(0, |cold| cold.pick_reads.len());
+        let asked = ordered.then(|| one.cold().and_then(|cold| cold.minimize_order)).flatten();
+        self.run_pick_reads(app, &mut one);
+        let minimize = if asked.is_some() && one.cold().and_then(|cold| cold.minimize_order) == asked {
+            one.take_cold(|cold| &mut cold.minimize_order)
+        } else {
+            None
+        };
+        let mut stale = changed
+            || (!dirty_before && self.commit.dirty)
+            || self.frame.pending.cold().map_or(0, |cold| cold.pick_reads.len()) > pending_picks_before
+            || one.frame_work() || one.cold().is_some_and(|cold| cold.window_frame.is_some() || cold.window_opacity.is_some()) || one.cold().is_some_and(|cold| cold.srgb_blend.is_some_and(|b| b != self.paint.srgb_blend()) || cold.animated_images_paused.is_some_and(|p| p != self.images.animated_images_paused()) || cold.font_smoothing.is_some_and(|m| m != self.text.font_smoothing()) || (cold.wheel_glide == Some(false) && self.scroll.has_active_wheel_ease()) || (cold.trackpad_momentum == Some(false) && self.scroll.trackpad_momentum() && self.has_active_trackpad_scroll()))
             || self.changes_families(&one)
             || (one.blur && self.kbd.focus.path().is_some())
             || (one.cold().is_some_and(|cold| cold.cancel_pointer) && self.has_pointer_activity())
-            || one.pointer_mode_set.is_some_and(|m| m != self.requested_pointer_mode());
-        let minimize = if ordered {
-            let asked = one.cold().and_then(|cold| cold.minimize_order);
-            self.run_pick_reads(app, &mut one);
-            let survived = if asked.is_some() && one.cold().and_then(|cold| cold.minimize_order) == asked { one.take_cold(|cold| &mut cold.minimize_order) } else { None };
-            self.latch_after_picks(app, &mut one);
-            survived
-        } else {
-            self.latch_requests(app, &mut one);
-            None
-        };
-        stale |= self.frame.queue.len() > queued_before;
+            || (one.cold().is_some_and(|cold| cold.handoff_drag_out.is_some()) && self.owns_active_app_drag())
+            || one.cold().is_some_and(|cold| cold.drag_window)
+            || one.cold().and_then(|cold| cold.cursor_override).is_some_and(|c| c != self.pointer.cursor_override)
+            || one.pointer_mode_set.is_some_and(|m| m != self.requested_pointer_mode())
+            || (self.host.titlebar.caption.is_some()
+                && one.cold().and_then(|cold| cold.color_scheme).is_some_and(|scheme| {
+                    let app = crate::window::app_color_scheme();
+                    let next = self.host.theme_override.unwrap_or_else(|| scheme.effective_for_window(app)).is_dark(self.env.system_dark);
+                    next != self.caption_dark_with_app(app)
+                }));
+        self.latch_after_picks(app, &mut one);
+        let retained_pending = self.commit.retained.has_pending_live();
+        stale |= (!dirty_before && self.commit.dirty) || self.frame.queue.len() > queued_before || retained_pending;
+        if !changed && !self.needs_commit() && !one.frame_work() && self.frame.queue.len() == queued_before {
+            let rechecks = one.take_cold(|cold| &mut cold.recheck_held_drag);
+            stale |= self.arm_recheck_held_drags(rechecks);
+        }
         // An update runs at `now_clock()` (`begin_update`); if a resting timer's frame is
         // still pending, cancel it so the upcoming frame polls at the newer clock instead of
         // running handlers at the earlier poll's clock.
@@ -48,7 +77,7 @@ impl RuntimeCore {
         self.cancel_timer_frame();
         merge(&mut self.frame.pending, one);
         self.commit.dirty |= changed;
-        if changed && !local_only {
+        if (changed || retained_pending) && !local_only {
             app.notify_state_changed();
         }
         if changed && !self.live_visible() {
@@ -74,9 +103,34 @@ impl RuntimeCore {
         self.latch_after_picks(app, tx);
     }
 
+    /// Latches any `Tx::request_paste` calls from `tx` into the bounded FIFO paste queue so
+    /// subsequent keystrokes in the same frame buffer behind them.
+    pub(in crate::runtime) fn latch_paste_requests(&mut self, tx: &mut Tx) {
+        let count = tx.take_cold(|cold| &mut cold.paste);
+        if count == 0 {
+            return;
+        }
+        let target = self.paste_target();
+        for _ in 0..count {
+            self.queue_paste_request(target.clone());
+        }
+    }
+
     /// Latches programmatic focus requests (`Tx::blur`, `Tx::focus*`) so the next commit's
     /// `sync_requested_focus` applies them against the new view's accessors.
     pub(in crate::runtime) fn latch_focus(&mut self, tx: &mut Tx) {
+        if let Some(show) = tx.take_cold(|cold| &mut cold.keyboard_cues)
+            && self.kbd.access_keys.set_cues_latched(show)
+        {
+            self.commit.dirty = true;
+        }
+        let return_op = tx.take_cold(|cold| &mut cold.menu_return_focus);
+        if let Some(crate::el::MenuReturnFocusOp::Save) = return_op {
+            self.kbd.access_keys.save_focus(self.focused_key());
+        } else if let Some(crate::el::MenuReturnFocusOp::Clear) = return_op {
+            self.kbd.access_keys.clear_saved_focus();
+        }
+        let had_explicit = tx.blur || tx.cold().is_some_and(|cold| cold.focus_to.is_some());
         if std::mem::take(&mut tx.blur) {
             if self.kbd.focus.path().is_some() {
                 self.kbd.focus_request = Some(focus_machine::FocusRequest::Blur);
@@ -92,17 +146,26 @@ impl RuntimeCore {
         if let Some((key, ring, ask)) = tx.take_cold(|cold| &mut cold.focus_to) {
             self.kbd.focus_request = Some(focus_machine::FocusRequest::Focus(key, ring, ask));
             self.commit.dirty = true;
+        } else if !had_explicit && matches!(return_op, Some(crate::el::MenuReturnFocusOp::Restore)) {
+            if let Some(saved) = self.kbd.access_keys.take_saved_focus() {
+                self.kbd.focus_request = Some(focus_machine::FocusRequest::Focus(saved, true, crate::el::FocusAsk::Return));
+                self.commit.dirty = true;
+            } else if self.kbd.focus.path().is_some() {
+                self.kbd.focus_request = Some(focus_machine::FocusRequest::Blur);
+                self.commit.dirty = true;
+            }
         }
     }
 
     /// [`Self::latch_requests`] once the pick callbacks have run.
-    fn latch_after_picks(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) {
+    pub(in crate::runtime) fn latch_after_picks(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) {
         if let Some(picked) = tx.take_cold(|cold| &mut cold.field_menu_resolution) {
             self.latch_field_menu_resolution(app, picked, tx);
         }
         if let Some(picked) = tx.take_cold(|cold| &mut cold.popup_menu_resolution) {
             self.latch_popup_menu_resolution(app, picked, tx);
         }
+        self.latch_drop_finishes(tx);
         self.shell_request = self.shell_request.max(tx.take_cold(|cold| &mut cold.shell));
         self.host.user_close_request |= tx.take_cold(|cold| &mut cold.user_close_request);
         self.host.urgent_frame |= tx.take_cold(|cold| &mut cold.urgent_frame);
@@ -112,17 +175,35 @@ impl RuntimeCore {
         if tx.take_cold(|cold| &mut cold.minimize_order).is_some() { self.minimize_step(crate::window::MinimizeEvent::Asked); }
         self.host.titlebar.toggle_maximized |= tx.take_cold(|cold| &mut cold.toggle_maximized);
         if let Some(req) = tx.take_cold(|cold| &mut cold.full_screen) { self.host.titlebar.full_screen = Some(req); }
-        for ev in tx.take_cold(|cold| &mut cold.keys) { self.key(ev); }
+        let keys = tx.take_cold(|cold| &mut cold.keys);
+        if !crate::compose::offscreen_refusal_keys_suppressed() {
+            for ev in keys { self.key(ev); }
+        }
+        self.latch_keymap(tx);
         self.latch_playground(app, tx);
         for prefix in tx.take_cold(|cold| &mut cold.evict_memos) { self.invalidate_memos_by_prefix(&prefix); }
+        for token in tx.take_cold(|cold| &mut cold.retained_invalidations) {
+            if token.invalidate() && !self.commit.retained.owns_token(&token) {
+                self.commit.dirty = true;
+            }
+        }
         let open_urls = tx.take_cold(|cold| &mut cold.open_urls);
         if !open_urls.is_empty() { self.open_urls(open_urls); }
         let open_paths = tx.take_cold(|cold| &mut cold.open_paths);
         if !open_paths.is_empty() { self.open_paths(open_paths); }
         let url_schemes = tx.take_cold(|cold| &mut cold.url_schemes);
         if !url_schemes.is_empty() { self.host.claim_url_schemes(url_schemes); }
+        if tx.take_cold(|cold| &mut cold.register_remote_notifications) {
+            #[cfg(target_os = "ios")]
+            if self.host.open_urls_natively {
+                crate::platform::ios::register_remote_notifications();
+            }
+        }
         let shared_windows = tx.take_cold(|cold| &mut cold.shared_windows);
         if !shared_windows.is_empty() { self.host.pending_shared_windows.extend(shared_windows); }
+        if let Some((order, key)) = tx.take_cold(|cold| &mut cold.focus_window) {
+            self.host.queue_focus_window(order, key);
+        }
         if tx.take_cold(|cold| &mut cold.clear_secret) {
             if self.copy_request.as_ref().is_some_and(crate::ClipboardWrite::is_secret) { self.copy_request = None; }
             self.edit.clear_secret_request = true;
@@ -161,7 +242,7 @@ impl RuntimeCore {
                 .filter(|(_, pills)| !pills.is_empty());
             self.copy_request = Some(copy);
         }
-        if tx.take_cold(|cold| &mut cold.paste) { self.edit.paste_request = Some(self.paste_target()); }
+        self.latch_paste_requests(tx);
         let primary = tx.take_cold(|cold| &mut cold.primary_selection);
         #[cfg(any(target_os = "linux", test))]
         if let Some(provider) = primary { self.offer_primary(app, provider); }
@@ -223,11 +304,30 @@ impl RuntimeCore {
         for request in tx.take_cold(|cold| &mut cold.file_dialogs).into_iter().filter_map(|call| call.take()) {
             self.request_file_dialog(request);
         }
+        for request in tx.take_cold(|cold| &mut cold.shares).into_iter().filter_map(|call| call.take()) {
+            self.request_share(request);
+        }
+        for request in tx.take_cold(|cold| &mut cold.user_presence).into_iter().filter_map(|call| call.take()) {
+            self.request_user_presence(request);
+        }
         for request in tx.take_cold(|cold| &mut cold.frame_captures) {
             self.host.frame_captures.enqueue(request);
         }
+        for request in tx.take_cold(|cold| &mut cold.after_presented) {
+            self.host.after_presented.enqueue(request);
+        }
+        for request in tx.take_cold(|cold| &mut cold.anim_completions) {
+            self.motion.completions.register(request);
+        }
         for request in tx.take_cold(|cold| &mut cold.subtree_captures) {
             self.request_subtree_capture(request);
+        }
+        if tx.take_cold(|cold| &mut cold.release_damage_copy) {
+            self.host.companion.request_release_damage_copy();
+        }
+        let gpu_reads = tx.take_cold(|cold| &mut cold.gpu_resource_reads);
+        if !gpu_reads.is_empty() {
+            self.host.companion.push_gpu_resource_reads(gpu_reads);
         }
         if let Some(mode) = tx.take_cold(|cold| &mut cold.font_smoothing) { self.set_font_smoothing(mode); }
         if tx.take_cold(|cold| &mut cold.fonts_added) { self.follow_font_families(); }
@@ -237,17 +337,30 @@ impl RuntimeCore {
         let script_updates = tx.take_cold(|cold| &mut cold.script_fallback_updates);
         for (tag, fam) in script_updates { self.set_script_fallback(tag, fam.as_deref()); }
         if let Some(srgb) = tx.take_cold(|cold| &mut cold.srgb_blend) { self.set_srgb_blend(srgb); }
+        if let Some(paused) = tx.take_cold(|cold| &mut cold.animated_images_paused) { self.set_animated_images_paused(paused); }
         if let Some(on) = tx.take_cold(|cold| &mut cold.wheel_glide) { self.set_wheel_glide(on); }
         if let Some(curve) = tx.take_cold(|cold| &mut cold.wheel_curve) { self.set_wheel_curve(curve); }
         if let Some(on) = tx.take_cold(|cold| &mut cold.trackpad_momentum) { self.set_trackpad_momentum(on); }
         if let Some(rewind) = tx.take_cold(|cold| &mut cold.rewind) { self.motion.set_rewind(rewind); }
         self.latch_focus(tx);
-        if tx.take_cold(|cold| &mut cold.cancel_pointer) { self.cancel_pointer(); }
+        if tx.take_cold(|cold| &mut cold.cancel_pointer) {
+            drop(tx.take_cold(|cold| &mut cold.handoff_drag_out));
+            self.cancel_pointer();
+        } else if let Some(item) = tx.take_cold(|cold| &mut cold.handoff_drag_out) {
+            self.handoff_active_app_drag_with_item(item);
+        }
         if tx.take_cold(|cold| &mut cold.recover_panic) { self.recover_panic_at(self.now_clock()); }
         if let Some(mode) = tx.pointer_mode_set.take() { self.set_pointer_mode(mode); }
+        if tx.take_cold(|cold| &mut cold.drag_window) {
+            self.host.titlebar.action = Some(crate::TitlebarAction::Drag);
+        }
+        if let Some(cursor) = tx.take_cold(|cold| &mut cold.cursor_override) {
+            self.pointer.cursor_override = cursor;
+        }
         if let Some(title) = tx.take_cold(|cold| &mut cold.title) { self.host.window_title.set(title); }
-        if let Some(scheme) = tx.take_cold(|cold| &mut cold.color_scheme) { self.host.window_color_scheme = Some(scheme); }
+        if let Some(scheme) = tx.take_cold(|cold| &mut cold.color_scheme) { self.set_color_scheme(scheme); self.host.window_color_scheme = Some(scheme); }
         if let Some(backdrop) = tx.take_cold(|cold| &mut cold.window_backdrop) { self.host.window_backdrop_request = Some(backdrop); }
+        if let Some(transparent) = tx.take_cold(|cold| &mut cold.window_transparent) { self.host.window_transparent_request = Some(transparent); }
         if let Some(anchor) = tx.take_cold(|cold| &mut cold.resize_anchor) { self.host.resize_anchor = anchor; self.host.window_resize_anchor = Some(anchor); }
         if let Some(limits) = tx.take_cold(|cold| &mut cold.window_size_limits) { self.host.window_size_limits = Some(limits); }
         if let Some(ratio) = tx.take_cold(|cold| &mut cold.window_aspect_ratio) { self.host.window_aspect_ratio = Some(ratio); }
@@ -255,29 +368,69 @@ impl RuntimeCore {
 
         if let Some(path) = tx.take_cold(|cold| &mut cold.represented_file) { self.host.represented_file.set(crate::window::spec::normalize_represented_file(path)); }
         if let Some(edited) = tx.take_cold(|cold| &mut cold.document_edited) { self.host.document_edited.set(edited); }
-        if let Some((text, how)) = tx.take_cold(|cold| &mut cold.announce) { self.host.announcement.say(text, how); }
+        let announcements = tx.take_cold(|cold| &mut cold.announcements);
+        if !announcements.is_empty() {
+            let a11y_active = self.host.a11y().is_some();
+            for (text, how) in announcements {
+                self.host.announcement.say(text, how, a11y_active);
+            }
+        }
         let haptics = tx.take_cold(|cold| &mut cold.haptics);
         if !haptics.is_empty() {
             let now = self.now_clock();
             self.host.haptics.push_at(haptics, now);
         }
         if let Some(mut request) = tx.take_cold(|cold| &mut cold.window_frame) {
-            request.spring = (request.animate && !tx.commit.snaps() && !self.reduced_motion).then(|| tx.motion.map_or(crate::tok::motion::DEFAULT, MotionSource::spring));
+            request.spring = request.resolve_tx_spring(tx.commit.snaps(), self.reduced_motion, tx.motion.map(MotionSource::spring));
             self.host.window_frame = Some(self.host.window_frame.unwrap_or_default().merge(request));
+        }
+        if let Some(opacity) = tx.take_cold(|cold| &mut cold.window_opacity) {
+            let spring = crate::window::opacity::resolve_tx_opacity_spring(tx.commit.snaps(), self.reduced_motion, tx.motion.map(MotionSource::spring), tx.color_motion);
+            self.host.window_opacity = Some(crate::window::opacity::OpacityRequest::new(opacity, spring));
         }
         crate::clipboard::flush_memory(self);
     }
 
+    /// Takes only the pending `Tx::drag_resize_window` edge from `host.window_frame` so
+    /// synchronous pre-dispatch callers leave concurrent size/center requests intact.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn take_window_resize_drag(&mut self) -> Option<crate::ResizeEdge> {
+        let req = self.host.window_frame.as_mut()?;
+        let edge = req.resize_drag.take()?;
+        if !req.has_frame_change() {
+            self.host.window_frame = None;
+        }
+        Some(edge)
+    }
+
     pub fn tracing(&self) -> bool { self.frame.tracing_channels() || self.scene.tracing() }
 
-    pub(in crate::runtime) fn transaction(&self, app: &dyn ViewDriver) -> Tx {
+    /// Refreshes the focus snapshot fields on `tx` together so [`Tx::focused`],
+    /// [`Tx::focused_path`], [`Tx::text_focused`], and [`Tx::focus_within`] stay consistent.
+    pub(in crate::runtime) fn refresh_tx_focus(&self, tx: &mut Tx) {
         let focused_at = self.focused_index();
-        let focused_link = focused_at.and_then(|i| self.edit.focused_link_id(&self.tree.nodes[i])).map(String::into_boxed_str);
-        let mut tx = Tx { mods: self.kbd.held_mods, key_modifier_state: self.kbd.key_modifier_state, selection: self.selection_snapshot(app),
-            input_time: crate::input::time::current(), clock: self.polled_at(), scale: self.env.scale, focus_visible: self.kbd.focus.keyboard(),
-            focused: self.focused_key_at(focused_at).map(String::into_boxed_str), focused_path: self.kbd.focus.owned().map(String::into_boxed_str), focused_link, hover: self.hover_snapshot(),
-            app_drag_pointer: crate::app_drag::is_globally_active().then(|| self.app_drag_window_pointer()).flatten().map(|(x, y)| [x, y]),
+        tx.focused = self.focused_key_at(focused_at).map(String::into_boxed_str);
+        tx.text_focused = self.text_focused();
+        tx.focused_path = self.kbd.focus.owned().map(String::into_boxed_str);
+        tx.focused_link = focused_at
+            .and_then(|i| self.edit.focused_link_id(&self.tree.nodes[i]))
+            .map(String::into_boxed_str);
+        self.attach_tx_keymap_snapshot(tx);
+    }
+
+    pub(in crate::runtime) fn transaction(&self, app: &dyn ViewDriver) -> Tx {
+        let (selection, virtual_selection) = self.selection_state_snapshot(app);
+        let mut tx = Tx { mods: self.kbd.held_mods, key_modifier_state: self.kbd.key_modifier_state, selection,
+            input_time: crate::input::time::current(), clock: self.polled_at(), t: self.t, scale: self.env.scale, focus_visible: self.kbd.focus.keyboard(), keyboard_focus_only: self.commit.defaults.keyboard_focus_only, keyboard_cues_latched: self.kbd.access_keys.cues_latched(),
+            hover: self.hover_snapshot(),
             assistive: self.host.a11y.is_some() || cfg!(target_arch = "wasm32"), window_hidden: !self.live_visible(), window_key: self.host.window_key.clone(), window_maximized: self.host.maximized, pointer_mode: self.pointer_mode(), raw_pointer: self.share_raw_pointer(), ..Tx::default() };
+        self.refresh_tx_focus(&mut tx);
+        if let Some(virtual_selection) = virtual_selection {
+            tx.cold_mut().virtual_selection = Some(virtual_selection);
+        }
+        if let Some((x, y)) = crate::app_drag::is_globally_active().then(|| self.app_drag_window_pointer()).flatten() {
+            tx.cold_mut().app_drag_pointer = Some([x, y]);
+        }
         if self.tracing() { tx.cold_mut().trace = Some(crate::el::TraceCalls::default()); }
         tx
     }
@@ -298,5 +451,11 @@ impl RuntimeCore {
     pub(crate) fn trace_event_dyn(&mut self, event: &dyn std::fmt::Display) {
         if self.frame.tracing_channels() { event_log::push(&mut self.events, event.to_string()); }
         if let Some(trace) = self.scene.trace_mut() { trace.event(event); }
+    }
+
+    /// Drops this runtime's cached subtrees whose memo id starts with `prefix`, then invalidates.
+    pub(crate) fn invalidate_memos_by_prefix(&mut self, prefix: &str) {
+        self.commit.evict_memo_prefix(prefix);
+        self.invalidate();
     }
 }

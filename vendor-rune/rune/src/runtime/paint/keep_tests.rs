@@ -324,6 +324,7 @@ fn held_header_after_dropping_sticky_never_copies_stale_paint() {
     }
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn record_mismatch_counts_both_plain_and_scroll_and_enforces_strict_policy() {
     // Downstream debug builds (is_test = false) must never panic by default.
@@ -679,7 +680,15 @@ fn paint_order_scratch_unresolved_anchor_and_scroll_paths_reuse_and_rest_cleanly
     assert_eq!(rt.paint.unresolved_anchor_warnings.len(), 1);
     let first_ptr = rt.paint.order_first.as_ptr();
     let ranks_ptr = rt.paint.order_ranks.as_ptr();
-    assert!(rt.paint.order_first.capacity() > 200 && rt.paint.order_ranks.capacity() > 200);
+    assert!(
+        rt.paint.order_first.capacity() > 200
+            && rt.paint.order_ranks.capacity() > 100
+            && rt.paint.order_ranks.len() < rt.paint.order_first.len(),
+        "order_ranks should retain only non-default-rank nodes (len={}, first_len={}, cap={})",
+        rt.paint.order_ranks.len(),
+        rt.paint.order_first.len(),
+        rt.paint.order_ranks.capacity(),
+    );
     let vscroll_ptr = rt.commit.virtuals.values().next().unwrap().scroll_path.as_ptr();
 
     rt.update(|s, tx| {
@@ -882,8 +891,8 @@ fn paint_keep_repaints_relayout_cjk_text_after_text_epoch_change() {
 
     let live_epoch0 = strict.core().tree.nodes[live_i].epoch;
     let stat_epoch0 = strict.core().tree.nodes[stat_i].epoch;
-    let live_addr0 = strict.core().tree.nodes[live_i].text_layout.as_ref().unwrap().address();
-    let stat_addr0 = strict.core().tree.nodes[stat_i].text_layout.as_ref().unwrap().address();
+    let live_layout0 = strict.core().tree.nodes[live_i].text_layout().unwrap().clone();
+    let stat_layout0 = strict.core().tree.nodes[stat_i].text_layout().unwrap().clone();
 
     let (orig_sans, orig_mono) = {
         let (s, m) = strict.text.families();
@@ -907,8 +916,8 @@ fn paint_keep_repaints_relayout_cjk_text_after_text_epoch_change() {
     assert_eq!(strict.stats.relayouts, relayouts0 + 1, "font change must commit via Relayout");
     assert_ne!(strict.core().tree.nodes[live_i].epoch, live_epoch0, "live CJK paint epoch must bump");
     assert_ne!(strict.core().tree.nodes[stat_i].epoch, stat_epoch0, "static CJK paint epoch must bump");
-    assert_ne!(strict.core().tree.nodes[live_i].text_layout.as_ref().unwrap().address(), live_addr0);
-    assert_ne!(strict.core().tree.nodes[stat_i].text_layout.as_ref().unwrap().address(), stat_addr0);
+    assert_ne!(strict.core().tree.nodes[live_i].text_layout().unwrap().address(), live_layout0.address());
+    assert_ne!(strict.core().tree.nodes[stat_i].text_layout().unwrap().address(), stat_layout0.address());
     #[cfg(debug_assertions)]
     assert_eq!(strict.core().paint.keep.check_mismatches, 0, "zero PaintKeep mismatches on relayout frame");
     assert_eq!(

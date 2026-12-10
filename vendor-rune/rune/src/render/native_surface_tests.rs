@@ -42,17 +42,17 @@ fn the_element_carries_its_placement_to_the_draw() {
         let mut rt = Runtime::new((surface.clone(), anchored), view, (80.0, 60.0), Env::new(true, 1.0));
         rt.frame(0.0);
         assert_eq!(rt.surfaces.len(), 1);
-        assert_eq!(rt.surfaces[0].surface.place(), want);
+        assert_eq!(rt.surfaces[0].place, want);
         assert_eq!(rt.surfaces[0].surface.key(), surface.key(), "same frames");
     }
 }
 
 on_each_backend!(
-    video_interleaves_with_renderer_springs_and_external_timing,
-    video_interleaves_with_renderer_springs_and_external_timing_on_metal,
-    video_interleaves_with_renderer_springs_and_external_timing_on
+    video_interleaves_with_renderer_and_external_timing,
+    video_interleaves_with_renderer_and_external_timing_on_metal,
+    video_interleaves_with_renderer_and_external_timing_on
 );
-fn video_interleaves_with_renderer_springs_and_external_timing_on(gpu: Gpu) {
+fn video_interleaves_with_renderer_and_external_timing_on(gpu: Gpu) {
     let surface = NativeSurface::new();
     surface
         .push_bytes(
@@ -93,19 +93,6 @@ fn video_interleaves_with_renderer_springs_and_external_timing_on(gpu: Gpu) {
     assert_eq!(&p[0..4], &[0, 0, 0, 255], "border must paint over video");
     assert_eq!(&p[(3 * 16 + 3) * 4..(3 * 16 + 3) * 4 + 4], &[0, 0, 0, 255], "child must paint over video");
     assert_eq!(&p[(4 * 16 + 10) * 4..(4 * 16 + 10) * 4 + 4], &[255; 4], "video must paint over background");
-
-    // A video pipeline switch must also restore the retained-springs bind group before
-    // painting the border and child. Identity tracks should exactly match ordinary rendering.
-    let zero = crate::gpu::springs::Track::constant(0.0);
-    let node = crate::gpu::springs::Node { x: zero, y: zero, opacity: crate::gpu::springs::Track::constant(1.0) };
-    let mut sprung = Renderer::with_springs(&gpu.device, OFFSCREEN_FORMAT, &[node], &vec![0; rt.instances.len()]);
-    sprung.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (16, 8));
-    sprung.prepare_surfaces(&gpu.device, &gpu.queue, &rt.surfaces, (16, 8));
-    let mut encoder = gpu.device.create_command_encoder(&Default::default());
-    sprung.draw(&mut encoder, &target.view, [0.0; 4]);
-    target.copy(&mut encoder);
-    sprung.submit(&gpu.queue, encoder);
-    assert_eq!(target.read(&gpu.device), p, "retained-springs binding must survive the video draw");
 
     // A custom compositor can omit video. Preparing it alone must not report a submission.
     let submitted = surface.counts().0;
@@ -218,6 +205,8 @@ fn video_continuous_corners_match_uber_shader() {
         let draw = crate::native_surface::SurfaceDraw {
             surface: surface.clone(),
             fit: SurfaceFit::Fill,
+            place: SurfacePlace::CENTRED,
+            filter: ImageFilter::Linear,
             before_instance: 0,
             rect: box_rect,
             radii,
@@ -283,10 +272,52 @@ fn the_element_carries_image_filter_to_the_draw() {
         let mut rt = Runtime::new((surface.clone(), want), view, (80.0, 60.0), Env::new(true, 1.0));
         rt.frame(0.0);
         assert_eq!(rt.surfaces.len(), 1);
+        assert_eq!(rt.surfaces[0].filter, want);
         assert_eq!(rt.surfaces[0].image_filter(), want);
-        assert_eq!(rt.surfaces[0].surface.filter(), want);
         assert_eq!(rt.surfaces[0].surface.key(), surface.key(), "same frames");
     }
+}
+
+#[test]
+fn two_elements_sharing_surface_emit_independent_draw_settings() {
+    fn view(s: &NativeSurface, _: &mut Cx<NativeSurface>) -> El {
+        row()
+            .size(160.0, 60.0)
+            .child(
+                el().size(80.0, 60.0)
+                    .native_surface(s, SurfaceFit::Fit)
+                    .surface_anchor(Align::Start, Align::End)
+                    .surface_unscaled(true)
+                    .image_filter(ImageFilter::Nearest)
+                    .opacity(0.6),
+            )
+            .child(
+                el().size(80.0, 60.0)
+                    .native_surface(s, SurfaceFit::Fill)
+                    .surface_anchor(Align::End, Align::Start)
+                    .image_filter(ImageFilter::Linear),
+            )
+    }
+    let surface = NativeSurface::new();
+    surface
+        .push_bytes(
+            ByteFrame { width: 4, height: 2, format: Format::Bgra, color: ColorInfo::default(), planes: [vec![0; 32], vec![]] },
+            1,
+        )
+        .unwrap();
+    let mut rt = Runtime::new(surface.clone(), view, (160.0, 60.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(rt.surfaces.len(), 2);
+    assert_eq!(rt.surfaces[0].surface.key(), surface.key());
+    assert_eq!(rt.surfaces[1].surface.key(), surface.key());
+    assert_eq!(rt.surfaces[0].fit, SurfaceFit::Fit);
+    assert_eq!(rt.surfaces[0].place, SurfacePlace::anchored(Align::Start, Align::End).with_unscaled(true));
+    assert_eq!(rt.surfaces[0].filter, ImageFilter::Nearest);
+    assert!((rt.surfaces[0].opacity - 0.6).abs() < 1e-6);
+    assert_eq!(rt.surfaces[1].fit, SurfaceFit::Fill);
+    assert_eq!(rt.surfaces[1].place, SurfacePlace::anchored(Align::End, Align::Start));
+    assert_eq!(rt.surfaces[1].filter, ImageFilter::Linear);
+    assert!((rt.surfaces[1].opacity - 1.0).abs() < 1e-6);
 }
 
 on_each_backend!(

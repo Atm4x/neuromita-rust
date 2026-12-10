@@ -1,35 +1,58 @@
-//! GPU adapter selection, backend dispatch, device error logging, analytic GPU springs and
+//! GPU adapter selection, backend dispatch, device error logging and
 //! Rune's native Apple Metal backend. On macOS and iOS, `metal-backend` (on by default) provides
 //! the native Metal backend (`metal`) alongside wgpu's: a Mac app draws with the native one
 //! unless `GpuBackend::Wgpu` or `RUNE_GPU_BACKEND=wgpu` selects wgpu's, and an iOS app draws with
 //! wgpu's unless it chooses `GpuBackend::Metal`. Apps normally reach this crate through `rune`.
 
 pub mod backend;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod binding_array;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod bundle_check;
 pub mod configure;
 #[cfg(any(target_os = "windows", test))]
 #[doc(hidden)]
 pub mod d3d11_interop;
 pub mod dx12_compiler;
+pub mod experimental;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod external_texture;
 pub mod fallback;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod features;
 pub mod health;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod indirect;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod lazy_init;
+pub mod limits;
 pub mod memory;
 #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
 pub mod metal;
+pub mod mipmap;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod msl_version;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod naga_override_tests;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pick;
+pub mod power;
+pub mod present_policy;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod query_check;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod ray_query;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod shared_texture;
-pub mod springs;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod surface_hdr;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod texture_clear;
 
 pub use backend::GpuBackend;
 pub use backend::describe as describe_gpu;
 pub use memory::GpuMemoryPolicy;
+pub use mipmap::{MipmapError, MipmapGenerator, generate_mipmaps};
 
 /// Opt-in environment switch for GPU-less test hosts (such as a headless Linux container without
 /// Vulkan): when set to `"1"`, `"true"`, `"TRUE"`, or `"yes"`, GPU test helpers skip with one
@@ -92,6 +115,17 @@ pub fn with_layer<R>(surface: &wgpu::Surface<'_>, f: impl FnOnce(&AnyObject) -> 
     None
 }
 
+/// Why a non-transactional native Metal `get_current_texture` returned `Timeout`.
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetalTimeoutReason {
+    /// Per-surface in-flight GPU frame slot budget was full (`try_pace_surface`); an off-thread
+    /// completion wake was armed for the oldest in-flight frame.
+    SlotBusy,
+    /// `CAMetalLayer::nextDrawable()` timed out and returned `nil`.
+    NextDrawableNil,
+}
+
 /// Whether `queue` is Rune's native Metal backend's, where a frame's submit and present commit
 /// one command buffer, too cheap to hand to a present thread.
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -102,5 +136,58 @@ pub fn native(queue: &wgpu::Queue) -> bool {
     {
         let _ = queue;
         false
+    }
+}
+
+/// Registers or clears a wake callback invoked off the main thread once a contended in-flight
+/// frame on `surface` finishes and retires its drawable back to `CAMetalLayer`.
+///
+/// Returns `true` when `surface` belongs to Rune's native Metal backend, and `false` otherwise.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg_attr(not(feature = "metal-backend"), allow(unused_variables))]
+pub fn set_frame_slot_wake(
+    surface: &wgpu::Surface<'_>,
+    wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+) -> bool {
+    #[cfg(feature = "metal-backend")]
+    return metal::set_frame_slot_wake(surface, wake);
+    #[cfg(not(feature = "metal-backend"))]
+    {
+        drop(wake);
+        false
+    }
+}
+
+/// Registers a ticketed wake callback whose active ticket is captured from `ticket` at arm time
+/// and passed directly to `wake` once the contended in-flight frame retires.
+///
+/// Returns `true` when `surface` belongs to Rune's native Metal backend, and `false` otherwise.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg_attr(not(feature = "metal-backend"), allow(unused_variables))]
+pub fn set_frame_slot_wake_ticketed(
+    surface: &wgpu::Surface<'_>,
+    ticket: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    wake: std::sync::Arc<dyn Fn(u64) + Send + Sync>,
+) -> bool {
+    #[cfg(feature = "metal-backend")]
+    return metal::set_frame_slot_wake_ticketed(surface, ticket, wake);
+    #[cfg(not(feature = "metal-backend"))]
+    {
+        drop((ticket, wake));
+        false
+    }
+}
+
+/// Takes and clears the reason behind the most recent `Timeout` returned by a native Metal
+/// `surface.get_current_texture()` call, distinguishing per-surface GPU-slot backpressure
+/// (`SlotBusy`) from `CAMetalLayer::nextDrawable()` returning `nil` (`NextDrawableNil`).
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg_attr(not(feature = "metal-backend"), allow(unused_variables))]
+pub fn take_frame_timeout_reason(surface: &wgpu::Surface<'_>) -> Option<MetalTimeoutReason> {
+    #[cfg(feature = "metal-backend")]
+    return metal::take_frame_timeout_reason(surface);
+    #[cfg(not(feature = "metal-backend"))]
+    {
+        None
     }
 }

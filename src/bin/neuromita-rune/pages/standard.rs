@@ -207,7 +207,7 @@ pub fn updates(s:&State)->El{
             ReleaseLoadState::Failed(error) => Some((error.to_string(), DANGER)),
             _ => None,
         }));
-    for (i,r) in s.releases.records.iter().take(3).enumerate(){let url=r.url.clone();releases=releases.child(row().gap(8.0).items_center().child(sk::ink(&r.title).grow(1.0).wrap()).child(sk::hint(&r.date)).child(sk::button(&format!("updates-release-{i}"),s.t(strings::releases_open()),None,false).on_press_tx(move|_:&mut State,tx|{let _=tx.open_url(&url);})));}
+    for (i,r) in s.releases.records.iter().take(3).enumerate(){let url=r.url.clone();releases=releases.child(row().gap(8.0).items_center().child(sk::ink(&r.title).grow(1.0).wrap()).child(sk::hint(&r.date)).child(sk::button(&format!("updates-release-{i}"),s.t(strings::releases_open()),None,false).on_press(move|_:&mut State,tx: &mut rune::Tx|{let _=tx.open_url(&url);})));}
     col().w_full().gap(12.0).child(section(s,"updates-native",local(s,"Обновление приложения","App update"),local(s,"Проверка, скачивание и установка новой версии.","Check for, download, and install a new version."),'\u{f2f1}',true,native.child(note(s,"Если папка данных перенесена, обновите приложение вручную.","If you moved the app’s data folder, update the app manually.")))).child(section(s,"updates-feed",local(s,"История релизов","Release history"),local(s,"Лента релизов проекта.","Project release feed."),'\u{f1da}',true,releases))
 }
 pub fn mcp(s:&State)->El{
@@ -217,7 +217,7 @@ pub fn mcp(s:&State)->El{
         body=body.child(row().w_full().min_h(30.0).items_center().child(sk::ink(name.clone()).grow(1.0).wrap()).child(sk::switch_control(key,name,on,enabled,move|s|{let u=&mut s.standard_ui.mcp;match i{0=>u.enabled=!u.enabled,1=>u.write=!u.write,_=>u.content=!u.content}})));
         if i==0{body=body.child(sk::field_row("HTTP URL".into(),sk::line_edit(&u.endpoint,"mcp-endpoint","HTTP URL","http://127.0.0.1:8766/mcp".into(),enabled,false,false,|s:&mut State|&mut s.standard_ui.mcp.endpoint)));}
     }
-    if let Some(v)=&s.standard_ui.mcp_status{let endpoint=v.endpoint.clone();body=body.child(row().w_full().items_center().gap(8.0).child(sk::status_pill("mcp-status",format!("{} {}",if v.active{title("settings.mcp.active","Активен")}else{title("settings.mcp.inactive","Неактивен")},v.endpoint),if v.active{SUCCESS}else{MUTED}).grow(1.0).min_w(0.0)).child(sk::button_enabled("mcp-copy",local(s,"Копировать URL","Copy URL"),None,false,!v.endpoint.is_empty()).on_press_tx(move|_:&mut State,tx|tx.copy(endpoint.clone()))));}
+    if let Some(v)=&s.standard_ui.mcp_status{let endpoint=v.endpoint.clone();body=body.child(row().w_full().items_center().gap(8.0).child(sk::status_pill("mcp-status",format!("{} {}",if v.active{title("settings.mcp.active","Активен")}else{title("settings.mcp.inactive","Неактивен")},v.endpoint),if v.active{SUCCESS}else{MUTED}).grow(1.0).min_w(0.0)).child(sk::button_enabled("mcp-copy",local(s,"Копировать URL","Copy URL"),None,false,!v.endpoint.is_empty()).on_press(move|_:&mut State,tx: &mut rune::Tx|tx.copy(endpoint.clone()))));}
     body = body.child(sk::operation_feedback("mcp-operation-feedback",
         s.standard_ui.mcp_status.as_ref().and_then(|status| status.error.as_ref())
             .map(|error| (error.to_string(), DANGER))));

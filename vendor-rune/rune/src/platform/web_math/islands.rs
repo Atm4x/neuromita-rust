@@ -66,8 +66,6 @@ impl<S: 'static> SharedStateCell<S> {
     }
 }
 
-
-
 /// Inherited font and mirror defaults copied from a primary web app to its shared-state islands.
 #[derive(Clone)]
 pub(crate) struct SharedIslandDefaults {
@@ -138,7 +136,7 @@ impl<S: 'static> SharedIslandRuntime<S> {
     ) -> Self {
         let text = TextSystem::for_window(defaults.fonts, defaults.families);
         let mut rt = Runtime::with_text((), |_, _| crate::el(), viewport, env, text);
-        rt.motion.enable_motion_needs_cause();
+        rt.core_mut().enable_motion_needs_cause();
         rt.set_live_waker(live_wake);
         let (mut core, _, _, _, _) = rt.into_parts();
         core.set_window_key(Some(&island.canvas_id));
@@ -342,10 +340,6 @@ impl IslandRegistry {
         self.primary_canvas = None;
     }
 
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-    pub(crate) fn active_island_count(&self) -> usize {
-        self.islands.len()
-    }
 
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub(crate) fn primary_alive(&self) -> bool {

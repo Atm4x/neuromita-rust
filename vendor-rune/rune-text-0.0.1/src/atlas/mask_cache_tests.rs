@@ -15,12 +15,12 @@ fn slots(text: &mut TextSystem) -> Vec<Vec<u8>> {
         assert!(text.icon_quad_sized(&ICON, size, [0.0, 0.0], facing).is_some());
         assert_eq!(text.atlas.icons.len(), before + 1, "each ask is an atlas entry of its own");
         let short = ((size.0 as f32 - size.1) * 64.0).round() as u32;
-        let key = super::super::IconKey { icon: &ICON as *const Icon as usize, size: size.0 | (short << 24) | (u32::from(facing == Facing::Mirrored) << 31), stroke_scale: crate::icon::stroke_scale::DEFAULT_STROKE_SCALE_Q };
+        let key = super::super::IconKey { icon: IconCacheKey::Static(&ICON as *const Icon as usize), size: size.0 | (short << 24) | (u32::from(facing == Facing::Mirrored) << 31), stroke_scale: crate::icon::stroke_scale::DEFAULT_STROKE_SCALE_Q };
         let g = text.atlas.icons[&key].expect("placed");
-        let page = text.atlas.page_data(g.page as usize).expect("its page");
-        (0..g.h).flat_map(|row| {
-            let at = ((g.y + row) * ATLAS_SIZE + g.x) as usize;
-            page[at..at + g.w as usize].iter().copied()
+        let page = text.atlas.page_data(usize::from(g.page)).expect("its page");
+        (0..u32::from(g.h)).flat_map(|row| {
+            let at = ((u32::from(g.y) + row) * ATLAS_SIZE + u32::from(g.x)) as usize;
+            page[at..at + usize::from(g.w)].iter().copied()
         }).collect()
     }).collect()
 }
@@ -91,13 +91,13 @@ fn saved_icons_keep_distinct_stroke_scales_apart() {
     let read_slot = |text: &mut TextSystem, scale: f32| -> Vec<u8> {
         let q = text.icon_quad_sized_scaled(&STROKED, (24, 24.0), [0.0, 0.0], Facing::Upright, scale).expect("placed");
         let (scale_q, _) = crate::icon::stroke_scale::quantize(scale);
-        let key = super::super::IconKey { icon: &STROKED as *const Icon as usize, size: 24, stroke_scale: scale_q };
+        let key = super::super::IconKey { icon: IconCacheKey::Static(&STROKED as *const Icon as usize), size: 24, stroke_scale: scale_q };
         let g = text.atlas.icons[&key].expect("entry");
-        let page = text.atlas.page_data(g.page as usize).expect("page");
+        let page = text.atlas.page_data(usize::from(g.page)).expect("page");
         let _ = q;
-        (0..g.h).flat_map(|row| {
-            let at = ((g.y + row) * ATLAS_SIZE + g.x) as usize;
-            page[at..at + g.w as usize].iter().copied()
+        (0..u32::from(g.h)).flat_map(|row| {
+            let at = ((u32::from(g.y) + row) * ATLAS_SIZE + u32::from(g.x)) as usize;
+            page[at..at + usize::from(g.w)].iter().copied()
         }).collect()
     };
 
@@ -177,6 +177,7 @@ fn blank_entries_count_toward_snapshot_budget() {
         icons,
         fills: Vec::new(),
         store: None,
+        rebuild: None,
         fonts: FxHashMap::default(),
         earlier: None,
     };
@@ -190,4 +191,187 @@ fn blank_entries_count_toward_snapshot_budget() {
     );
     let cache = decode(&encoded, Some(11)).expect("valid bounded cache");
     assert_eq!(cache.len(), BUDGET / ENTRY_BYTES);
+}
+
+/// Local `OfferedSlot` and per-`Masks` boot snapshots drop once startup settles (`Saving::Written`
+/// via `SavingEvent::Settle`, or idle `rest()` when no sink/stamp is active), preserve newer
+/// `offer()` snapshots via `Arc::ptr_eq`, and leave later windows rasterizing cleanly.
+#[test]
+fn offered_mask_cache_releases_after_settle_and_rest() {
+    let mut source = TextSystem::default();
+    let drawn = slots(&mut source);
+    let encoded = source.mask_snapshot(13).encode();
+    let decoded = decode(&encoded, Some(13)).expect("valid snapshot");
+    assert_eq!(decoded.len(), ASKS.len());
+
+    // Isolated local slot: zero shared-state interference with parallel tests.
+    let slot = OfferedSlot::new();
+    slot.set(decoded);
+    assert!(slot.is_present());
+
+    let mut win1 = Masks::default();
+    let mut win2 = Masks::default();
+    win1.offered = slot.get();
+    win2.offered = slot.get();
+    let weak = Arc::downgrade(win1.offered.as_ref().expect("win1 offered"));
+
+    // Soft trim and idle rest before win1's write finishes keep the slot warm for startup.
+    win1.trim_with(&slot, false, true);
+    win1.trim_with(&slot, true, true);
+    assert!(slot.is_present());
+    assert!(win1.offered.is_some());
+
+    // Once win1 finishes writing (done == true), trim_with routes through Saving::step(Settle),
+    // transitions Writing -> Written, drops win1.offered, and clears the matching slot.
+    win1.saving.writing(Arc::new(AtomicBool::new(true)), 1);
+    win1.trim_with(&slot, false, true);
+    assert!(matches!(win1.saving, Saving::Written { .. }));
+    assert!(win1.offered.is_none());
+    assert!(!slot.is_present());
+
+    // win2 drops its stale clone on rest() once the slot retired it, freeing the MaskCache.
+    win2.trim_with(&slot, true, true);
+    assert!(win2.offered.is_none());
+    assert!(weak.upgrade().is_none(), "last Arc<MaskCache> must drop after rest()");
+
+    // A later window opened post-boot starts cleanly with no offered snapshot and draws identically.
+    let mut late = TextSystem::default();
+    late.masks.offered = slot.get();
+    assert!(late.masks.offered.is_none());
+    assert_eq!(slots(&mut late), drawn);
+
+    // Arc::ptr_eq guard: a settled window never discards a newer offer() placed in the slot.
+    slot.set(decode(&encoded, Some(13)).expect("v1"));
+    let mut older = Masks::default();
+    older.offered = slot.get();
+    let older_weak = Arc::downgrade(older.offered.as_ref().expect("older offered"));
+    slot.set(decode(&encoded, Some(13)).expect("v2"));
+    let newer_arc = slot.get().expect("v2 present");
+    older.saving.writing(Arc::new(AtomicBool::new(true)), 1);
+    older.trim_with(&slot, false, true);
+    assert!(older.offered.is_none());
+    assert!(older_weak.upgrade().is_none(), "old snapshot dropped");
+    assert!(slot.holds_same(&newer_arc), "newer offer() must remain intact");
+    drop(newer_arc);
+
+    // Without a save sink / build stamp, soft trim keeps it, while idle rest releases the matching slot.
+    let mut ro = Masks::default();
+    ro.offered = slot.get();
+    let ro_weak = Arc::downgrade(ro.offered.as_ref().expect("ro offered"));
+    ro.trim_with(&slot, false, false);
+    assert!(slot.is_present());
+    assert!(ro.offered.is_some());
+    ro.trim_with(&slot, true, false);
+    assert!(ro.offered.is_none());
+    assert!(!slot.is_present());
+    assert!(ro_weak.upgrade().is_none());
+}
+
+#[test]
+fn mask_snapshot_rebuilds_windfoil_fills_after_gpu_outline_drop() {
+    let mut cpu = TextSystem::default();
+    let mut gpu = TextSystem::default();
+    for ts in [&mut cpu, &mut gpu] {
+        ts.set_font_smoothing(FontSmoothing::WindfoilChromium);
+        ts.atlas.outlines.set_support(outline::Support::Drawn);
+    }
+    let style = TextStyle::new(15.0, 400.0);
+    let lc = cpu.layout_rich("Disk cache 123", &[], style, 1.0, None);
+    let lg = gpu.layout_rich("Disk cache 123", &[], style, 1.0, None);
+    let mut qc = Vec::new();
+    let mut qg = Vec::new();
+    cpu.glyphs_for_layout(&lc, 1.0, [0.0, 0.0], true, &mut qc);
+    gpu.glyphs_for_layout(&lg, 1.0, [0.0, 0.0], true, &mut qg);
+
+    gpu.atlas.outlines.drain_dirty_rects(|_, _, _, _, _| {});
+    gpu.atlas.outlines.set_backing(outline::OutlineBacking::Gpu);
+    assert_eq!(gpu.atlas.outlines.cpu_texel_bytes(), 0);
+
+    let cpu_bytes = cpu.mask_snapshot(77).encode();
+    let gpu_bytes = gpu.mask_snapshot(77).encode();
+    let cpu_cache = decode(&cpu_bytes, Some(77)).expect("cpu cache decodes");
+    let gpu_cache = decode(&gpu_bytes, Some(77)).expect("gpu cache decodes");
+    assert!(!gpu_cache.entries.is_empty(), "gpu snapshot must save Windfoil fills");
+    assert_eq!(gpu_cache.entries.len(), cpu_cache.entries.len());
+    for (k, ce) in &cpu_cache.entries {
+        let ge = gpu_cache.entries.get(k).expect("same glyph key in gpu snapshot");
+        assert_eq!((ge.w, ge.h, ge.left, ge.top, ge.lcd), (ce.w, ce.h, ce.left, ce.top, ce.lcd));
+        assert_eq!(
+            &gpu_cache.data[ge.at..ge.at + ge.len()],
+            &cpu_cache.data[ce.at..ce.at + ce.len()],
+            "rebuilt mask bytes in gpu snapshot must match cpu snapshot byte-for-byte",
+        );
+    }
+}
+#[test]
+fn mask_snapshot_skips_unmapped_record_or_hint_instead_of_writing_blank_masks() {
+    let mut ts = TextSystem::default();
+    ts.set_font_smoothing(FontSmoothing::WindfoilChromium);
+    ts.atlas.outlines.set_support(outline::Support::Drawn);
+    let style = TextStyle::new(15.0, 400.0);
+    let layout = ts.layout_rich("AB", &[], style, 1.0, None);
+    let mut quads = Vec::new();
+    ts.glyphs_for_layout(&layout, 1.0, [0.0, 0.0], true, &mut quads);
+    ts.atlas.outlines.drain_dirty_rects(|_, _, _, _, _| {});
+    ts.atlas.outlines.set_backing(outline::OutlineBacking::Gpu);
+
+    // Snapshot with missing record metadata: every fill whose record fails to remap must be
+    // omitted rather than written as an all-zero mask.
+    let mut snap_missing_rec = ts.mask_snapshot(88);
+    if let Some(ref mut rb) = snap_missing_rec.rebuild {
+        rb.records.clear();
+    }
+    let decoded_rec = decode(&snap_missing_rec.encode(), Some(88)).expect("valid cache");
+    assert!(decoded_rec.entries.is_empty(), "unmapped record fills must be skipped, not written blank");
+
+    // Snapshot where every fill expects a non-zero hint that is missing from `rebuild.hints`:
+    // those fills must also be skipped rather than silently falling back to hint = 0.
+    let mut snap_missing_hint = ts.mask_snapshot(89);
+    for q in &mut snap_missing_hint.fills {
+        q.fill.hint = 9999;
+    }
+    if let Some(ref mut rb) = snap_missing_hint.rebuild {
+        rb.hints.clear();
+    }
+    let decoded_hint = decode(&snap_missing_hint.encode(), Some(89)).expect("valid cache");
+    assert!(decoded_hint.entries.is_empty(), "unmapped non-zero hint fills must be skipped");
+}
+
+#[test]
+fn trim_masks_retires_unreferenced_font_blobs_and_preserves_live_ones() {
+    use parley::fontique::Blob;
+
+    let mut ts = TextSystem::default();
+    ts.set_font_smoothing(FontSmoothing::WindfoilChromium);
+    ts.atlas.outlines.set_support(outline::Support::Drawn);
+    let style = TextStyle::new(15.0, 400.0);
+    let layout = ts.layout_rich("Live glyphs", &[], style, 1.0, None);
+    let mut quads = Vec::new();
+    ts.glyphs_for_layout(&layout, 1.0, [0.0, 0.0], true, &mut quads);
+    assert!(!ts.masks.fonts.is_empty(), "live Windfoil glyphs record their font blob");
+
+    let live_ids: Vec<u64> = ts.masks.fonts.keys().copied().collect();
+    let stale_blob = Blob::new(Arc::new(vec![0u8; 64]));
+    let stale_id = stale_blob.id();
+    ts.masks.fonts.insert(stale_id, (stale_blob.clone(), Some(1234)));
+    assert_eq!(stale_blob.strong_count(), 2);
+
+    ts.trim_masks(true);
+    assert!(
+        ts.mask_font_blob(stale_id).is_none(),
+        "unreferenced font blob must be retired from masks.fonts on trim_masks",
+    );
+    assert_eq!(stale_blob.strong_count(), 1, "retired blob strong ref must be released");
+    for id in &live_ids {
+        assert!(
+            ts.mask_font_blob(*id).is_some(),
+            "font blob referenced by live atlas masks/outlines must be preserved",
+        );
+    }
+
+    // Once atlas masks and outlines clear, the previously live font blobs retire on trim_masks too.
+    ts.atlas.map.clear();
+    ts.atlas.outlines.release();
+    ts.trim_masks(true);
+    assert!(ts.masks.fonts.is_empty(), "all unreferenced font blobs retire once atlas & outlines clear");
 }

@@ -20,6 +20,7 @@ mod cloak;
 pub(crate) mod dark_mode;
 pub(crate) mod dcomp_handover;
 pub(crate) mod dib;
+pub(crate) mod direct_manipulation;
 mod dpi_drag;
 pub(crate) mod drop_target;
 mod frame;
@@ -27,7 +28,9 @@ mod hide_now;
 pub(crate) mod jump_list;
 pub(crate) mod layered;
 pub(crate) mod occlusion;
+pub(crate) mod opacity;
 mod placement;
+pub(crate) mod popup;
 pub(crate) mod press_point;
 mod pointer;
 #[cfg(not(feature = "segmenter-dictionaries"))]
@@ -35,7 +38,10 @@ pub(crate) use rune_text::segmenter;
 pub(crate) mod session_lock;
 pub(crate) mod taskbar;
 pub(crate) mod touch_input;
+#[cfg(test)]
+mod maximize_no_activate_tests;
 mod window_options;
+pub(crate) mod winrt;
 
 pub(crate) use aspect_ratio::AspectRatio;
 pub(crate) use cloak::{Cloak, set_cloaked};
@@ -58,10 +64,13 @@ pub(crate) use frame::has_window_menu;
 pub(crate) use frame::request_inner_size;
 pub(crate) use frame::window_menu;
 pub(crate) use hide_now::hide_now;
-pub(crate) use placement::{apply_window_frame, restore_frame};
+pub(crate) use placement::{
+    apply_window_frame, is_minimized_from_maximized, outer_size, restore_frame, restore_minimized,
+    set_outer_frame, window_placement_rects,
+};
 pub(crate) use window_options::{
-    apply_hwnd_styles, apply_window_styles, configure_window, set_exclude_from_capture,
-    set_hwnd_exclude_from_capture,
+    apply_hwnd_skip_taskbar, apply_hwnd_styles, apply_window_skip_taskbar, apply_window_styles,
+    configure_window, set_exclude_from_capture, set_hwnd_exclude_from_capture,
 };
 
 /// Whether this process is running under Wine or Proton (`ntdll.dll` exports `wine_get_version`).
@@ -92,6 +101,19 @@ pub(crate) fn load_system_dll(name: &str) -> windows_sys::Win32::Foundation::HMO
 pub(crate) fn hwnd(window: &winit::window::Window) -> Option<HWND> {
     let RawWindowHandle::Win32(h) = window.window_handle().ok()?.as_raw() else { return None };
     Some(h.hwnd.get() as HWND)
+}
+
+/// Whether `hwnd` currently identifies an existing Win32 window (`IsWindow != 0`).
+#[allow(unsafe_code)]
+pub(crate) fn is_live_hwnd(hwnd: HWND) -> bool {
+    // SAFETY: `IsWindow` is a read-only Win32 query that safely accepts any `HWND` (including
+    // null or already-destroyed handles) without sending messages or dereferencing pointers.
+    !hwnd.is_null() && unsafe { IsWindow(hwnd) != 0 }
+}
+
+/// Whether `window`'s native Win32 handle still identifies a live window (`IsWindow != 0`).
+pub(crate) fn is_live_window(window: &winit::window::Window) -> bool {
+    hwnd(window).is_some_and(is_live_hwnd)
 }
 
 /// Whether `window`'s native Win32 handle currently has `WS_VISIBLE` set.
@@ -431,16 +453,23 @@ unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wparam: WPARAM, lpa
         _ => {}
     }
     let refresh_theme = message == WM_SETTINGCHANGE && dark_mode::should_refresh_color_policy(lparam);
+    if message == WM_SETTINGCHANGE {
+        crate::platform::scroll_bars::notify_wm_setting_change();
+    }
     #[cfg(feature = "windows-system-material")]
     if matches!(message, WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED) {
         crate::system_material::windows::notify_wm_setting_change();
     }
     if refresh_theme {
         dark_mode::with_system_theme_query_and_flush(|| {
+            crate::platform::accent::on_windows_setting_change();
             // SAFETY: forwards the unhandled message to the next procedure in this window's subclass chain.
             unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
         })
     } else {
+        if matches!(message, WM_SYSCOLORCHANGE | WM_THEMECHANGED) {
+            crate::platform::accent::on_windows_setting_change();
+        }
         // SAFETY: forwards the unhandled message to the next procedure in this window's subclass chain.
         unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
     }
@@ -483,6 +512,7 @@ impl OverlayWindow {
             unsafe { drop(Rc::from_raw(data)); }
             return Err(format!("SetWindowSubclass failed: {}", last_error()));
         }
+        press_point::install_hwnd(hwnd);
         touch_input::install_hwnd(hwnd);
         Ok(Self { input, observing: false, exclusion, watch: None, wake, keys: options.keys, layered_cpu })
     }

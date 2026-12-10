@@ -120,7 +120,7 @@ fn a_press_sees_the_modifiers_held() {
         seen: Vec<Mods>,
     }
     fn view(_: &S, _: &mut Cx<S>) -> El {
-        col().size(100.0, 100.0).child(el().key("b").size(100.0, 100.0).on_press_tx(|s: &mut S, tx: &mut Tx| s.seen.push(tx.mods())))
+        col().size(100.0, 100.0).child(el().key("b").size(100.0, 100.0).on_press(|s: &mut S, tx: &mut Tx| s.seen.push(tx.mods())))
     }
     let mut rt = Runtime::new(S::default(), view, (100.0, 100.0), Env::new(true, 1.0));
     rt.frame(0.0);
@@ -308,7 +308,7 @@ fn scroll_into_view_in_reveals_only_inside_its_scope() {
     let mut rt = Runtime::new((), twins, (200.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
     let offset = |rt: &Runtime<()>, scope: &str| {
-        let id = rt.tree.path_ids[&format!("#0/{scope}/viewport")];
+        let id = rt.tree.path_ids[format!("#0/{scope}/viewport").as_str()];
         rt.scroll.scrolls[&id].offset
     };
     rt.update(|_, tx| tx.scroll_into_view_in("b", "r500"));

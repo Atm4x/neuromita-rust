@@ -1,9 +1,20 @@
 //! Linear-light mip chains, built whole on a cache worker or a slice at a time where the
 //! same thread also draws frames (the browser's main thread), so it can stop between slices.
-use super::{Decoded, ImageError, Mip};
+use super::{ColorGamut, Decoded, ImageError, Mip};
 
 pub(super) fn mip_chain(width: u32, height: u32, bytes: &[u8]) -> Result<Decoded, ImageError> {
-    mip_chain_with_intrinsic(width, height, bytes, None)
+    mip_chain_with_gamut(width, height, bytes, ColorGamut::Srgb)
+}
+
+pub(super) fn mip_chain_with_gamut(
+    width: u32,
+    height: u32,
+    bytes: &[u8],
+    gamut: ColorGamut,
+) -> Result<Decoded, ImageError> {
+    let mut decoded = mip_chain_with_intrinsic(width, height, bytes, None)?;
+    decoded.gamut = gamut;
+    Ok(decoded)
 }
 
 pub(super) fn mip_chain_with_intrinsic(
@@ -17,6 +28,41 @@ pub(super) fn mip_chain_with_intrinsic(
     let mut decoded = steps.finish();
     decoded.intrinsic = intrinsic;
     Ok(decoded)
+}
+
+/// Chooses the smallest prefiltered mip level in `mips` whose dimensions still cover both axes of
+/// `drawn` (in target device pixels, clamped to `[1, base_side]`; `NaN` behaves as `1.0`).
+/// Returns `None` when `mips` is empty.
+pub(crate) fn select_mip_level(mips: &[Mip], drawn: [f32; 2]) -> Option<usize> {
+    let base = mips.first()?;
+    let target_w = if drawn[0].is_nan() { 1.0 } else { drawn[0].clamp(1.0, base.width as f32) };
+    let target_h = if drawn[1].is_nan() { 1.0 } else { drawn[1].clamp(1.0, base.height as f32) };
+    let mut level = 0;
+    while let Some(next) = mips.get(level + 1) {
+        if (next.width as f32) < target_w || (next.height as f32) < target_h {
+            break;
+        }
+        level += 1;
+    }
+    Some(level)
+}
+
+/// Exact CPU byte length of an RGBA8 mip chain from `w × h` down to `1 × 1`.
+pub(crate) fn mip_chain_bytes(mut w: u32, mut h: u32) -> usize {
+    if w == 0 || h == 0 {
+        return 0;
+    }
+    let mut total = 0usize;
+    loop {
+        let level = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+        total = total.saturating_add(level);
+        if w == 1 && h == 1 {
+            break;
+        }
+        w = (w / 2).max(1);
+        h = (h / 2).max(1);
+    }
+    total
 }
 
 /// Target dimensions fitting `(w, h)` inside `max_px` square while preserving aspect ratio.
@@ -44,10 +90,24 @@ pub fn downsample_rgba_to(
     nw: u32,
     nh: u32,
 ) -> Result<(u32, u32, Vec<u8>), ImageError> {
+    downsample_rgba_to_with_max_source(w, h, bytes, nw, nh, super::MAX_SIDE)
+}
+
+/// Like [`downsample_rgba_to`], allowing source sides up to `max_source_side` while keeping
+/// output sides within [`super::MAX_SIDE`].
+pub(super) fn downsample_rgba_to_with_max_source(
+    w: u32,
+    h: u32,
+    bytes: Vec<u8>,
+    nw: u32,
+    nh: u32,
+    max_source_side: u32,
+) -> Result<(u32, u32, Vec<u8>), ImageError> {
+    let expected = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4));
     if w == 0 || h == 0 || nw == 0 || nh == 0
-        || w > super::MAX_SIDE || h > super::MAX_SIDE
+        || w > max_source_side || h > max_source_side
         || nw > super::MAX_SIDE || nh > super::MAX_SIDE
-        || bytes.len() != w as usize * h as usize * 4
+        || expected != Some(bytes.len())
     {
         return Err(ImageError("RGBA image dimensions or byte length are invalid".into()));
     }
@@ -59,7 +119,8 @@ pub fn downsample_rgba_to(
 
 /// Validates opaque sRGB RGB8 `bytes` and resamples them in linear light directly into opaque
 /// sRGB RGBA8 (`a = 255`) at `(nw, nh)`, avoiding a full-size RGBA8 intermediate buffer.
-#[cfg_attr(all(target_arch = "wasm32", not(feature = "png")), allow(dead_code))]
+#[cfg(test)]
+#[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(feature = "png")), allow(dead_code))]
 pub(super) fn downsample_rgb_to_rgba(
     w: u32,
     h: u32,
@@ -67,10 +128,25 @@ pub(super) fn downsample_rgb_to_rgba(
     nw: u32,
     nh: u32,
 ) -> Result<(u32, u32, Vec<u8>), ImageError> {
+    downsample_rgb_to_rgba_with_max_source(w, h, bytes, nw, nh, super::MAX_SIDE)
+}
+
+/// Like `downsample_rgb_to_rgba`, allowing source sides up to `max_source_side` while keeping
+/// output sides within [`super::MAX_SIDE`].
+#[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(feature = "png")), allow(dead_code))]
+pub(super) fn downsample_rgb_to_rgba_with_max_source(
+    w: u32,
+    h: u32,
+    bytes: &[u8],
+    nw: u32,
+    nh: u32,
+    max_source_side: u32,
+) -> Result<(u32, u32, Vec<u8>), ImageError> {
+    let expected = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(3));
     if w == 0 || h == 0 || nw == 0 || nh == 0
-        || w > super::MAX_SIDE || h > super::MAX_SIDE
+        || w > max_source_side || h > max_source_side
         || nw > super::MAX_SIDE || nh > super::MAX_SIDE
-        || bytes.len() != w as usize * h as usize * 3
+        || expected != Some(bytes.len())
     {
         return Err(ImageError("RGB image dimensions or byte length are invalid".into()));
     }
@@ -86,34 +162,46 @@ pub(super) fn downsample_rgb_to_rgba(
 
 /// Validates straight-alpha RGBA8 `bytes` and, when `max_px` is `Some` and smaller than the
 /// longest side, downsamples them in linear-premultiplied light to fit `max_px`.
+#[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
 pub(super) fn maybe_downsample_rgba(
     w: u32,
     h: u32,
     bytes: Vec<u8>,
     max_px: Option<u32>,
 ) -> Result<(u32, u32, Vec<u8>), ImageError> {
+    maybe_downsample_rgba_with_max_source(w, h, bytes, max_px, super::MAX_SIDE)
+}
+
+/// Like [`maybe_downsample_rgba`], allowing source sides up to `max_source_side`.
+pub(super) fn maybe_downsample_rgba_with_max_source(
+    w: u32,
+    h: u32,
+    bytes: Vec<u8>,
+    max_px: Option<u32>,
+    max_source_side: u32,
+) -> Result<(u32, u32, Vec<u8>), ImageError> {
     let (nw, nh) = match max_px {
         Some(max_px) => scaled_dimensions(w, h, max_px),
         None => (w, h),
     };
-    downsample_rgba_to(w, h, bytes, nw, nh)
+    downsample_rgba_to_with_max_source(w, h, bytes, nw, nh, max_source_side)
 }
 
 #[derive(Clone, Copy)]
-struct ColSpan {
-    x0: f32,
-    x1: f32,
-    sx_start: u32,
-    sx_end: u32,
+pub(super) struct ColSpan {
+    pub(super) x0: f64,
+    pub(super) x1: f64,
+    pub(super) sx_start: u32,
+    pub(super) sx_end: u32,
 }
 
-fn col_spans(w: u32, nw: u32) -> Vec<ColSpan> {
-    let wf = w as f32;
-    let nwf = nw as f32;
+pub(super) fn col_spans(w: u32, nw: u32) -> Vec<ColSpan> {
+    let wf = f64::from(w);
+    let nwf = f64::from(nw);
     (0..nw)
         .map(|x| {
-            let x0 = (x as f32 * wf / nwf).min(wf);
-            let x1 = ((x + 1) as f32 * wf / nwf).min(wf);
+            let x0 = (f64::from(x) * wf / nwf).min(wf);
+            let x1 = if x + 1 == nw { wf } else { (f64::from(x + 1) * wf / nwf).min(wf) };
             ColSpan {
                 x0,
                 x1,
@@ -158,55 +246,55 @@ fn downsample_area<P: SourcePixel>(w: u32, h: u32, src: &[P], nw: u32, nh: u32) 
     let srgb = &*SRGB;
     let spans = col_spans(w, nw);
     let mut out = Vec::with_capacity(nw as usize * nh as usize * 4);
-    let mut row_sum = vec![[0.0f32; 4]; nw as usize];
-    let hf = h as f32;
-    let nhf = nh as f32;
+    let mut row_sum = vec![[0.0f64; 4]; nw as usize];
+    let hf = f64::from(h);
+    let nhf = f64::from(nh);
     let w_usize = w as usize;
     for y in 0..nh {
         row_sum.fill([0.0; 4]);
-        let y0 = (y as f32 * hf / nhf).min(hf);
-        let y1 = ((y + 1) as f32 * hf / nhf).min(hf);
+        let y0 = (f64::from(y) * hf / nhf).min(hf);
+        let y1 = if y + 1 == nh { hf } else { (f64::from(y + 1) * hf / nhf).min(hf) };
         let sy_start = y0.floor() as u32;
         let sy_end = (y1.ceil() as u32).min(h);
         for sy in sy_start..sy_end {
-            let wy = (((sy + 1) as f32).min(y1) - (sy as f32).max(y0)).max(0.0);
+            let wy = (f64::from(sy + 1).min(y1) - f64::from(sy).max(y0)).max(0.0);
             if wy == 0.0 { continue; }
             let src_row = &src[sy as usize * w_usize..(sy as usize + 1) * w_usize];
             for (span, acc) in spans.iter().zip(&mut row_sum) {
                 for sx in span.sx_start..span.sx_end {
-                    let wx = (((sx + 1) as f32).min(span.x1) - (sx as f32).max(span.x0)).max(0.0);
+                    let wx = (f64::from(sx + 1).min(span.x1) - f64::from(sx).max(span.x0)).max(0.0);
                     let weight = wx * wy;
                     let p = &src_row[sx as usize];
-                    let aw = if P::OPAQUE { weight } else { p.alpha() * weight };
+                    let aw = if P::OPAQUE { weight } else { f64::from(p.alpha()) * weight };
                     let [r, g, b] = p.rgb();
-                    acc[0] += srgb.decode[r as usize] * aw;
-                    acc[1] += srgb.decode[g as usize] * aw;
-                    acc[2] += srgb.decode[b as usize] * aw;
+                    acc[0] += f64::from(srgb.decode[r as usize]) * aw;
+                    acc[1] += f64::from(srgb.decode[g as usize]) * aw;
+                    acc[2] += f64::from(srgb.decode[b as usize]) * aw;
                     acc[3] += aw;
                 }
             }
         }
-        let y_span = (y1 - y0).max(f32::EPSILON);
+        let y_span = (y1 - y0).max(f64::EPSILON);
         for (span, sum) in spans.iter().zip(&row_sum) {
             if P::OPAQUE {
                 let inv_w = if sum[3] > 0.0 { 1.0 / sum[3] } else { 0.0 };
                 out.extend_from_slice(&[
-                    srgb.encode(sum[0] * inv_w, 255),
-                    srgb.encode(sum[1] * inv_w, 255),
-                    srgb.encode(sum[2] * inv_w, 255),
+                    srgb.encode((sum[0] * inv_w) as f32, 255),
+                    srgb.encode((sum[1] * inv_w) as f32, 255),
+                    srgb.encode((sum[2] * inv_w) as f32, 255),
                     255,
                 ]);
             } else {
-                let area = (span.x1 - span.x0).max(f32::EPSILON) * y_span;
-                let a = byte(sum[3] / area);
+                let area = (span.x1 - span.x0).max(f64::EPSILON) * y_span;
+                let a = byte((sum[3] / area) as f32);
                 if a == 0 || sum[3] <= 0.0 {
                     out.extend_from_slice(&[0, 0, 0, 0]);
                 } else {
                     let inv_a = 1.0 / sum[3];
                     out.extend_from_slice(&[
-                        srgb.encode(sum[0] * inv_a, 255),
-                        srgb.encode(sum[1] * inv_a, 255),
-                        srgb.encode(sum[2] * inv_a, 255),
+                        srgb.encode((sum[0] * inv_a) as f32, 255),
+                        srgb.encode((sum[1] * inv_a) as f32, 255),
+                        srgb.encode((sum[2] * inv_a) as f32, 255),
                         a,
                     ]);
                 }
@@ -249,7 +337,7 @@ impl<'a> MipSteps<'a> {
                 p[c] = srgb.encode_u16(lin, a);
             }
         }
-        Ok(MipSteps { source: bytes, mips: vec![Mip { width, height, pixels: top }], next: Vec::new(), row: 0 })
+        Ok(MipSteps { source: bytes, mips: vec![Mip { width, height, pixels: top.into_boxed_slice() }], next: Vec::new(), row: 0 })
     }
 
     /// Build at most about `budget` more pixels (whole rows, at least one); true once the
@@ -286,13 +374,15 @@ impl<'a> MipSteps<'a> {
             self.row += rows;
             budget = budget.saturating_sub(rows as usize * nw as usize);
             if self.row == nh {
-                self.mips.push(Mip { width: nw, height: nh, pixels: std::mem::take(&mut self.next) });
+                self.mips.push(Mip { width: nw, height: nh, pixels: std::mem::take(&mut self.next).into_boxed_slice() });
                 self.row = 0;
             }
         }
     }
 
-    pub(super) fn finish(self) -> Decoded { Decoded { mips: self.mips, motion: None, intrinsic: None } }
+    pub(super) fn finish(self) -> Decoded {
+        Decoded { mips: self.mips, motion: None, intrinsic: None, gamut: ColorGamut::Srgb }
+    }
 }
 
 /// Pure-integer `u16` linear-light 2×2 box halving for straight-alpha sRGB RGBA8 (`mip 0 → mip 1`),
@@ -445,26 +535,126 @@ fn downsample_rows_odd(
         out.extend_from_slice(&[srgb.encode(r, a), srgb.encode(g, a), srgb.encode(b, a), a]);
     }}
 }
-/// Mip 0's linear-premultiplied bytes back to straight-alpha sRGB RGBA8, undoing
-/// [`MipSteps::new`]: opaque pixels are unchanged, and a translucent one keeps the colour its
-/// premultiplied bytes still hold.
-pub(super) fn straight_rgba(pixels: &[u8]) -> Vec<u8> {
+/// Chooses the mip level for `drawn` under `filter`, stepping down until both sides fit `limit`
+/// (or reaching the smallest available level).
+pub(crate) fn pick_mip_level(
+    mips: &[Mip],
+    drawn: [f32; 2],
+    filter: crate::place::ImageFilter,
+    limit: u32,
+) -> usize {
+    let mut level = if filter == crate::place::ImageFilter::Linear {
+        select_mip_level(mips, drawn).unwrap_or(0)
+    } else {
+        0
+    };
+    while mips[level].width.max(mips[level].height) > limit && level + 1 < mips.len() {
+        level += 1;
+    }
+    level
+}
+
+/// Linear-premultiplied mip bytes back to straight-alpha RGBA8 in the stored pixels' native
+/// [`ColorGamut`] (sRGB or Display P3, both sharing the sRGB transfer curve) without gamut
+/// conversion or Display P3 clipping.
+///
+/// Opaque pixels (`a == 255`) pass through unchanged, translucent pixels (`1..=254`) undo
+/// linear-light premultiplication, and fully transparent pixels (`a == 0`) zero RGB.
+pub(crate) fn straight_rgba_native(pixels: &[u8]) -> Vec<u8> {
+    straight_rgba_for_gamut(pixels, ColorGamut::Srgb)
+}
+
+/// Linear-premultiplied mip bytes back to straight-alpha sRGB RGBA8, undoing [`MipSteps::new`]:
+/// opaque sRGB pixels are unchanged, translucent ones un-premultiply in linear light, and
+/// [`ColorGamut::DisplayP3`] pixels convert to clamped sRGB in linear light.
+pub(super) fn straight_rgba_for_gamut(pixels: &[u8], gamut: ColorGamut) -> Vec<u8> {
     let srgb = &*SRGB;
     let mut out = pixels.to_vec();
-    for p in out.as_chunks_mut::<4>().0 {
-        match p[3] {
-            255 => {}
-            0 => *p = [0; 4],
-            alpha => {
-                let a = alpha as f32 / 255.0;
-                for c in &mut p[..3] { *c = srgb.encode(srgb.decode[*c as usize] / a, 255); }
+    match gamut {
+        ColorGamut::Srgb => {
+            for p in out.as_chunks_mut::<4>().0 {
+                match p[3] {
+                    255 => {}
+                    0 => *p = [0; 4],
+                    alpha => {
+                        let a = alpha as f32 / 255.0;
+                        for c in &mut p[..3] { *c = srgb.encode(srgb.decode[*c as usize] / a, 255); }
+                    }
+                }
+            }
+        }
+        ColorGamut::DisplayP3 | ColorGamut::Bt2020 => {
+            let to_srgb: fn([f32; 3]) -> [f32; 3] = if gamut == ColorGamut::Bt2020 {
+                rune_core::color::linear_bt2020_to_srgb
+            } else {
+                rune_core::color::linear_p3_to_srgb
+            };
+            for p in out.as_chunks_mut::<4>().0 {
+                match p[3] {
+                    0 => *p = [0; 4],
+                    alpha => {
+                        let lin = if alpha == 255 {
+                            [
+                                srgb.decode[p[0] as usize],
+                                srgb.decode[p[1] as usize],
+                                srgb.decode[p[2] as usize],
+                            ]
+                        } else {
+                            let inv_a = 255.0 / alpha as f32;
+                            [
+                                srgb.decode[p[0] as usize] * inv_a,
+                                srgb.decode[p[1] as usize] * inv_a,
+                                srgb.decode[p[2] as usize] * inv_a,
+                            ]
+                        };
+                        let [sr, sg, sb] = to_srgb(lin);
+                        p[0] = srgb.encode(sr, 255);
+                        p[1] = srgb.encode(sg, 255);
+                        p[2] = srgb.encode(sb, 255);
+                    }
+                }
             }
         }
     }
     out
 }
 
+fn convert_straight_gamut_to_srgb(rgba: &mut [u8], to_srgb: fn([f32; 3]) -> [f32; 3]) {
+    let srgb = &*SRGB;
+    for p in rgba.as_chunks_mut::<4>().0 {
+        let lin = [
+            srgb.decode[p[0] as usize],
+            srgb.decode[p[1] as usize],
+            srgb.decode[p[2] as usize],
+        ];
+        let [sr, sg, sb] = to_srgb(lin);
+        p[0] = srgb.encode(sr, 255);
+        p[1] = srgb.encode(sg, 255);
+        p[2] = srgb.encode(sb, 255);
+    }
+}
+
+/// Converts straight-alpha Display P3 RGBA8 pixels in place to clamped sRGB RGBA8 (for sRGB-only
+/// callers such as `png_rgba8` on `cICP`-tagged Display P3 PNGs and `Pixels::to_rgba` /
+/// `Pixels::with_copy_pixels` on Display P3 `Pixels` buffers).
+pub(super) fn convert_straight_p3_to_srgb(rgba: &mut [u8]) {
+    convert_straight_gamut_to_srgb(rgba, rune_core::color::linear_p3_to_srgb);
+}
+
+/// Converts straight-alpha BT.2020 RGBA8 pixels in place to clamped sRGB RGBA8.
+pub(super) fn convert_straight_bt2020_to_srgb(rgba: &mut [u8]) {
+    convert_straight_gamut_to_srgb(rgba, rune_core::color::linear_bt2020_to_srgb);
+}
+
 pub(super) fn byte(v: f32) -> u8 { (v.clamp(0.0, 1.0) * 255.0).round() as u8 }
+
+#[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(feature = "png")), allow(dead_code))]
+#[inline(always)]
+pub(super) fn srgb_decode_f64(b: u8) -> f64 { f64::from(SRGB.decode[b as usize]) }
+
+#[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(feature = "png")), allow(dead_code))]
+#[inline(always)]
+pub(super) fn srgb_encode_f64(v: f64, a: u8) -> u8 { SRGB.encode(v as f32, a) }
 
 #[cfg(test)]
 pub(super) fn srgb_encode_u16(v: u16, a: u8) -> u8 { SRGB.encode_u16(v, a) }

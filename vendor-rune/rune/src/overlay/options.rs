@@ -1,16 +1,26 @@
 //! Placement and input policy for native overlays. Coordinates inside a display are points.
 
-use crate::{Align, OverlaySpec, ScreenEdge};
+use crate::{Align, Cx, El, ScreenEdge};
 
 #[path = "configured.rs"]
 mod configured;
 
-/// An opaque display identity, valid for this event-loop session. Obtain it from `Display::id`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DisplayId(pub(crate) winit::monitor::MonitorHandle, Option<NativeDisplayId>);
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum DisplayIdInner {
+    Monitor {
+        handle: winit::monitor::MonitorHandle,
+        native: Option<NativeDisplayId>,
+    },
+    Synthetic(u64),
+}
+
+/// An opaque display identity, valid for this event-loop session. Obtain it from `Display::id`,
+/// or construct deterministic synthetic identities for tests with [`DisplayId::from_raw`].
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DisplayId(DisplayIdInner);
 
 /// Native display identity. Windows handles retain their full pointer width.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum NativeDisplayId {
     MacOS(u32), Windows(isize),
     /// winit identifies X11 monitors by RandR CRTC. Output IDs can also be targeted below.
@@ -19,8 +29,91 @@ pub enum NativeDisplayId {
     Wayland(u32),
 }
 
+impl NativeDisplayId {
+    #[inline]
+    const fn raw_u64(self) -> u64 {
+        match self {
+            Self::MacOS(n) | Self::X11Crtc(n) | Self::X11Output(n) | Self::Wayland(n) => n as u64,
+            Self::Windows(n) => n as u64,
+        }
+    }
+
+    #[inline]
+    #[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions, test))), allow(dead_code))]
+    pub(crate) const fn virtual_id(self) -> i64 {
+        match self {
+            Self::MacOS(n) | Self::X11Crtc(n) | Self::X11Output(n) | Self::Wayland(n) => n as i64,
+            Self::Windows(n) => n as i64,
+        }
+    }
+}
+
 impl DisplayId {
-    pub fn native_id(&self) -> Option<NativeDisplayId> { self.1 }
+    /// Constructs a synthetic [`DisplayId`] from a caller-chosen raw integer, for unit tests and
+    /// headless virtual displays.
+    ///
+    /// Synthetic IDs compare equal when built with the same `raw` value, never compare equal to
+    /// a live OS monitor's [`DisplayId`], and resolve by numeric ID against headless virtual
+    /// displays when wrapped in [`DisplayTarget::Id`]. Passing a synthetic ID to a live native
+    /// event loop matches no connected monitor (falling back to primary or reporting the output
+    /// gone, just like a disconnected display).
+    #[inline]
+    pub const fn from_raw(raw: u64) -> Self {
+        Self(DisplayIdInner::Synthetic(raw))
+    }
+
+    /// Underlying numeric identifier, when present: the raw value for [`DisplayId::from_raw`],
+    /// or the platform native identifier's raw integer on desktop platforms (`None` on platforms
+    /// without a numeric native display ID).
+    #[inline]
+    pub const fn raw(&self) -> Option<u64> {
+        match &self.0 {
+            DisplayIdInner::Synthetic(id) => Some(*id),
+            DisplayIdInner::Monitor { native: Some(native), .. } => Some((*native).raw_u64()),
+            DisplayIdInner::Monitor { native: None, .. } => None,
+        }
+    }
+
+    /// The underlying OS native display identity, when this [`DisplayId`] comes from a live
+    /// desktop monitor. Synthetic IDs from [`DisplayId::from_raw`] return `None`.
+    #[inline]
+    pub const fn native_id(&self) -> Option<NativeDisplayId> {
+        match &self.0 {
+            DisplayIdInner::Monitor { native, .. } => *native,
+            DisplayIdInner::Synthetic(_) => None,
+        }
+    }
+
+    /// The live winit monitor handle, when this [`DisplayId`] came from an OS monitor.
+    #[inline]
+    #[cfg_attr(any(target_os = "ios", target_os = "android", target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) fn monitor(&self) -> Option<&winit::monitor::MonitorHandle> {
+        match &self.0 {
+            DisplayIdInner::Monitor { handle, .. } => Some(handle),
+            DisplayIdInner::Synthetic(_) => None,
+        }
+    }
+
+    /// The raw identifier when this [`DisplayId`] was constructed via [`DisplayId::from_raw`].
+    #[inline]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) const fn synthetic_id(&self) -> Option<u64> {
+        match &self.0 {
+            DisplayIdInner::Synthetic(id) => Some(*id),
+            DisplayIdInner::Monitor { .. } => None,
+        }
+    }
+
+    /// Numeric display ID for headless virtual-desktop matching (`VirtualDisplay::id`): matches
+    /// either a synthetic ID or a live monitor's native ID.
+    #[inline]
+    #[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions, test))), allow(dead_code))]
+    pub(crate) fn virtual_id(&self) -> Option<i64> {
+        match &self.0 {
+            DisplayIdInner::Synthetic(id) => i64::try_from(*id).ok(),
+            DisplayIdInner::Monitor { native, .. } => (*native).map(NativeDisplayId::virtual_id),
+        }
+    }
 
     pub(crate) fn from_monitor(monitor: winit::monitor::MonitorHandle, _wayland: bool) -> Self {
         #[cfg(target_os = "macos")]
@@ -40,7 +133,7 @@ impl DisplayId {
         let native = { use winit::platform::wayland::MonitorHandleExtWayland; Some(NativeDisplayId::Wayland(monitor.native_id())) };
         #[cfg(any(target_os = "ios", target_os = "android", target_arch = "wasm32"))]
         let native = None;
-        Self(monitor, native)
+        Self(DisplayIdInner::Monitor { handle: monitor, native })
     }
 }
 
@@ -73,7 +166,7 @@ pub enum OverlayPlacement {
     ///
     /// On Windows, `Rect` stays in full display coordinates for both placement and
     /// [`ContentSizing`](crate::ContentSizing) (unlike `Edge`, it does not clamp to
-    /// [`crate::Display::work_area`]); pass [`ConfiguredOverlay::max_size`] if a
+    /// [`crate::Display::work_area`]); pass [`OverlaySpec::max_size`] if a
     /// content-sized `Rect` overlay should stay within the work area.
     Rect { x: f32, y: f32, width: f32, height: f32 },
     /// Covers the entire selected display (including taskbar/menu-bar areas).
@@ -114,9 +207,10 @@ pub enum KeyPolicy {
     /// interactivity, so the overlay keeps the keys wherever the pointer goes until
     /// `OverlayHandle::release_keys` or a hide. Works on every layer-shell version. While it
     /// holds them no other surface gets keys, so release them as soon as input ends. As a
-    /// safety net, if the overlay's event loop stops turning for about 2 s while holding
-    /// exclusive keys, Rune releases keyboard interactivity back to the compositor and delivers
-    /// a blur once the loop resumes. Other hosts treat it as `OnDemand`.
+    /// safety net (controlled by [`OverlayOptions::release_keys_on_stall`], on by default), if
+    /// unread input waits for about 2 s without an event-loop turn while holding exclusive keys
+    /// and no secure field holds focus, Rune releases keyboard interactivity back to the
+    /// compositor and delivers a blur once the loop resumes. Other hosts treat it as `OnDemand`.
     Exclusive,
 }
 
@@ -139,7 +233,6 @@ pub enum OverlayInput {
     All,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl OverlayInput {
     pub(crate) fn resolved(self, interactive: bool) -> Self {
         match self { Self::Legacy => if interactive { Self::All } else { Self::None }, other => other }
@@ -150,7 +243,7 @@ impl OverlayInput {
 /// area (with [`OverlayInput::Regions`], a hit region). On macOS that works for a non-key
 /// overlay only while its app is frontmost, unless `rune` is built with the
 /// `macos-background-cursor` feature, which uses private API (an App Store review risk).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct OverlayOptions {
     /// None preserves the spec's edge, margin, alignment and inset.
     pub placement: Option<OverlayPlacement>,
@@ -168,7 +261,7 @@ pub struct OverlayOptions {
     pub input: OverlayInput,
     /// Create and warm a hidden native host on the event thread at startup. Desktop hosts
     /// retain their window and GPU surface across hide/show (unless
-    /// `ConfiguredOverlay::release_gpu_when_hidden`); Wayland must recreate on hide.
+    /// `OverlaySpec::release_gpu_when_hidden`); Wayland must recreate on hide.
     /// macOS orders the panel in at alpha zero only for a scoped prewarm, then orders it out.
     /// Initial preparation settles the view, and a prewarmed overlay keeps its CPU glyph and icon
     /// masks across hides even with `release_gpu_when_hidden` or `release_gpu_after`. Later
@@ -190,9 +283,34 @@ pub struct OverlayOptions {
     /// Requires a key-taking [`KeyPolicy`]; off by default. `OverlayHandle::set_inhibit_shortcuts`
     /// changes it later.
     pub inhibit_shortcuts: bool,
+    /// Wayland layer-shell with [`KeyPolicy::Exclusive`]: release exclusive keyboard interactivity
+    /// if unread input waits for about 2 s without an event-loop turn (never while a secure field
+    /// holds keyboard focus). On by default (`true`). Set to `false` for prompts that must never
+    /// hand keyboard focus back to another client while shown; when `false`, no watchdog thread is
+    /// spawned.
+    pub release_keys_on_stall: bool,
 }
 
-/// Wayland surface role requested by an overlay (`ConfiguredOverlay::wayland`).
+impl Default for OverlayOptions {
+    fn default() -> Self {
+        Self {
+            placement: None,
+            display: DisplayTarget::default(),
+            follow_pointer: false,
+            level: OverlayLevel::default(),
+            exclude_from_capture: false,
+            keys: KeyPolicy::default(),
+            input: OverlayInput::default(),
+            prewarm: false,
+            xwayland_input: false,
+            inhibit_idle: false,
+            inhibit_shortcuts: false,
+            release_keys_on_stall: true,
+        }
+    }
+}
+
+/// Wayland surface role requested by an overlay (`OverlaySpec::wayland`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum WaylandSurface {
@@ -206,9 +324,26 @@ pub enum WaylandSurface {
     SessionLock,
 }
 
-/// Keeps existing exhaustive `OverlaySpec` literals source compatible.
-pub struct ConfiguredOverlay<T: 'static> {
-    pub spec: OverlaySpec<T>,
+/// Description and configuration for a standalone transparent overlay surface.
+///
+/// Construct with [`OverlaySpec::new`] and customize with chainable builder methods.
+#[non_exhaustive]
+pub struct OverlaySpec<T: 'static> {
+    /// The window title, or the layer-shell namespace on Wayland.
+    pub name: &'static str,
+    /// In points.
+    pub size: (f32, f32),
+    pub edge: ScreenEdge,
+    /// Distance from the edge, in points.
+    pub margin: f32,
+    /// Along the edge: centred, or at the start (left) or end (right) `inset` points in.
+    pub align: Align,
+    pub inset: f32,
+    /// Clicks reach the view (meeting capsule buttons); otherwise they pass through.
+    pub interactive: bool,
+    /// The overlay's view. Its root should have no fill: whatever it leaves clear stays
+    /// transparent.
+    pub view: fn(&T, &mut Cx<T>) -> El,
     pub options: OverlayOptions,
     pub on_key: Option<fn(&mut T, &crate::KeyEvent, &mut crate::Tx) -> bool>,
     pub on_created: Option<Box<dyn FnMut(OverlayCreated)>>,
@@ -222,11 +357,13 @@ pub struct ConfiguredOverlay<T: 'static> {
     pub(crate) wheel_curve: Option<crate::WheelCurve>,
     pub(crate) wheel_line: Option<Option<f32>>,
     pub(crate) trackpad_momentum: Option<bool>,
+    pub(crate) in_window_popup_menus: Option<bool>,
     pub(crate) macos_level: Option<isize>,
     pub(crate) macos_color_space: crate::MacColorSpace,
     pub(crate) window_backdrop: crate::WindowBackdrop,
     pub(crate) frame_latency: Option<u32>,
     pub(crate) wide_color: bool,
+    pub(crate) wide_color_blend: crate::WideColorBlend,
     pub(crate) vsync: bool,
     pub(crate) keyboard_dispatch: crate::KeyboardDispatch,
     pub(crate) pointer_dispatch: crate::PointerDispatch,
@@ -238,19 +375,86 @@ pub struct ConfiguredOverlay<T: 'static> {
     pub(crate) min_size: Option<(f32, f32)>,
     pub(crate) max_size: Option<(f32, f32)>,
     pub(crate) outside_namespace: Option<String>,
+    pub(crate) outside_all_outputs: bool,
+    pub(crate) outside_layer: Option<crate::WaylandLayer>,
+    pub(crate) outside_hole_frame: OutsideHoleFrame,
     pub(crate) on_outside_press: Option<fn(&mut T, crate::PointerButton, &mut crate::Tx)>,
     pub(crate) wayland_layer: crate::overlay::wayland_layer::WaylandLayerConfig,
     pub(crate) wayland_surface: WaylandSurface,
+    pub(crate) scenes: &'static [(&'static str, fn(&mut T))],
 }
 
-/// Holes left out of a layer-shell overlay's outside-press catcher, in the display's logical
-/// points (`[x, y, width, height]`).
+/// Coordinate frame for [`OutsideArea::holes`] on a Wayland layer-shell outside-press catcher.
+///
+/// Set via [`OverlaySpec::outside_hole_frame`] (default [`Self::Catcher`]).
+/// [`OutsideArea::bands`] always stay in the catcher surface's own frame either way, and
+/// [`OutsideArea::holes`] still apply only to the overlay's own output.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum OutsideHoleFrame {
+    /// Holes are measured from the catcher surface's top-left corner in compositor logical
+    /// output/window points (the default).
+    #[default]
+    Catcher,
+    /// Holes are measured from the overlay surface's own top-left corner in compositor logical
+    /// points and translated into the catcher's frame whenever both share the same layout box
+    /// (`exclusive_zone` `0` or `-1`: [`ExclusiveZone::Auto`](crate::ExclusiveZone::Auto),
+    /// [`ExclusiveZone::None`](crate::ExclusiveZone::None),
+    /// [`ExclusiveZone::Ignore`](crate::ExclusiveZone::Ignore), or
+    /// [`OverlayPlacement::FullScreen`]).
+    ///
+    /// Translated holes are clipped only to the catcher's bounds (not the overlay's own box), so
+    /// negative or extended rectangles can exclude adjacent controls beside a bottom- or
+    /// right-anchored card. Holes recompute automatically when the catcher resizes or the
+    /// overlay's placement, anchors, margins, or size change.
+    ///
+    /// Under [`ExclusiveZone::Reserve`](crate::ExclusiveZone::Reserve) (positive exclusive zone),
+    /// overlay-local holes are ignored while [`OutsideArea::bands`] still apply (logging once in
+    /// debug builds when non-empty holes are supplied).
+    Overlay,
+}
+
+/// Click-through areas left out of a Wayland layer-shell overlay's outside-press catcher.
+///
+/// By default both [`Self::holes`] and [`Self::bands`] are expressed in the **catcher surface's
+/// own frame** in compositor logical (output/window) points — not view points scaled by
+/// [`Cx::zoom`](crate::Cx::zoom). Use [`OverlaySpec::outside_hole_frame`] with
+/// [`OutsideHoleFrame::Overlay`] to supply [`Self::holes`] relative to the overlay surface's own
+/// top-left corner instead; [`Self::bands`] always stay in the catcher's frame. If you derive a
+/// hole or band from layout inside a zoomed view, multiply by that view's zoom factor first.
+///
+/// The catcher's exclusive zone follows the owning overlay's resolved
+/// [`ExclusiveZone`](crate::ExclusiveZone):
+/// - **Clear area (`exclusive_zone = 0`):** when the overlay resolves to `>= 0`
+///   ([`ExclusiveZone::Auto`](crate::ExclusiveZone::Auto) on non-fullscreen placements,
+///   [`ExclusiveZone::None`](crate::ExclusiveZone::None), and
+///   [`ExclusiveZone::Reserve`](crate::ExclusiveZone::Reserve)). The catcher spans the area left
+///   once every positive exclusive zone (including the overlay itself when it reserves space) is
+///   taken, matching [`OverlayPlacement::Rect`] margin coordinates; zone-holding bars lie outside
+///   the catcher and need no holes.
+/// - **Whole output (`exclusive_zone = -1`):** when the overlay resolves to `< 0`
+///   ([`ExclusiveZone::Ignore`](crate::ExclusiveZone::Ignore), or
+///   [`ExclusiveZone::Auto`](crate::ExclusiveZone::Auto) on [`OverlayPlacement::FullScreen`]).
+///
+/// Changing the overlay's exclusive zone or placement live updates the catcher's exclusive zone in
+/// place without recreating the surface.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct OutsideArea {
-    /// Rectangles (`[x, y, width, height]` in display-local logical points) left click-through on
-    /// the catcher surface (for example the overlay card and its trigger bar). Each positive-area
-    /// rectangle is grown outward to whole points; non-finite or non-positive ones are ignored.
+    /// Rectangles (`[x, y, width, height]` in logical output/window points, relative to the
+    /// catcher surface by default or the overlay surface under [`OutsideHoleFrame::Overlay`]) left
+    /// click-through on the overlay's own output catcher (for example the overlay card). When
+    /// [`OverlaySpec::outside_all_outputs`] is `true`, holes apply only to the overlay's own
+    /// output. Each positive-area rectangle is grown outward to whole points and clipped to the
+    /// catcher's bounds; non-finite or non-positive ones are ignored.
     pub holes: Vec<[f32; 4]>,
+    /// Edge strips in CSS `[top, right, bottom, left]` order (matching
+    /// [`Cx::safe_area`](crate::Cx::safe_area) and [`El::border_sides`](crate::El::border_sides)),
+    /// measured inward from each edge of the catcher's configured size in logical output/window
+    /// points (for example an auto-hiding bar's reveal strip along the bottom or right edge of the
+    /// clear area). When [`OverlaySpec::outside_all_outputs`] is `true`, bands apply to
+    /// every output's catcher. Each positive finite band is grown inward to whole points via
+    /// `ceil` and clamped to the catcher's configured size; non-finite or non-positive values are
+    /// ignored.
+    pub bands: [f32; 4],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -297,7 +501,7 @@ pub struct OverlayCapabilities {
     /// [`KeyPolicy`]). `Unknown` until a surface exists; reading it binds nothing.
     pub shortcuts_inhibit: OverlaySupport,
     /// Whether this overlay can host a Wayland layer-shell outside-press catcher
-    /// (`ConfiguredOverlay::outside` + `OverlayHandle::set_outside`). `Supported` only for a
+    /// (`OverlaySpec::outside` + `OverlayHandle::set_outside`). `Supported` only for a
     /// Wayland layer-shell overlay built with `outside` when the compositor advertises
     /// `wp_viewporter` and either `wp_single_pixel_buffer_manager_v1` or `wl_shm` (probed on
     /// connect without binding); `Unsupported` elsewhere.

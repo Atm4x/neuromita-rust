@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -14,7 +14,8 @@ use super::{Input, LayerSurface};
 use crate::drag_out::{DragImage, DragItem, DragOutStart, DragOutcome};
 use crate::el::Align;
 use crate::overlay::{Placement, ScreenEdge};
-use crate::platform::wayland::pipe::unix::make_pipe;
+use crate::platform::wayland::pipe::ReadOutcome;
+use crate::platform::wayland::pipe::unix::{CancelToken, make_pipe, read_fd_bounded};
 use crate::platform::wayland::wire_test_support::{host_read_once, push_str, push_u32, send_msg, u32_at};
 use crate::window::FileStep;
 use crate::{KeyPolicy, OverlayInput, OverlayOptions};
@@ -227,7 +228,7 @@ fn spawn_dnd_compositor(
         let mut sources = HashSet::<u32>::new();
         let mut viewporters = HashSet::<u32>::new();
         let mut viewports = HashSet::<u32>::new();
-        let mut offer_ids: HashSet<u32> = HashSet::from([0xff00_0001, 0xff00_0002, 0xff00_0003]);
+        let mut offer_ids: HashSet<u32> = HashSet::from([0xff00_0000, 0xff00_0001, 0xff00_0002]);
         let mut layer_surfaces = HashMap::<u32, u32>::new();
 
         while let Ok(n) = recv_chunk(&server, &mut buf, &mut fds) {
@@ -471,11 +472,11 @@ fn layer_shell_file_drop_delivers_hover_move_and_drop_and_rejects_non_uri_offers
         (s.data_device_id, s.surface_id)
     };
 
-    // 1. Send a non-URI offer (text/plain only) -> rejected with accept(None) + set_actions(0, 0).
-    let bad_offer = 0xff00_0001u32;
+    // 1. Send an unsupported offer (application/octet-stream only) -> rejected with accept(None) + set_actions(0, 0).
+    let bad_offer = 0xff00_0000u32;
     send_msg(&mut tx, dev_id, 0, &bad_offer.to_ne_bytes()).unwrap(); // data_offer
     let mut p = Vec::new();
-    push_str(&mut p, "text/plain");
+    push_str(&mut p, "application/octet-stream");
     send_msg(&mut tx, bad_offer, 0, &p).unwrap(); // offer
     let mut enter = Vec::new();
     push_u32(&mut enter, 10); // serial
@@ -487,16 +488,16 @@ fn layer_shell_file_drop_delivers_hover_move_and_drop_and_rejects_non_uri_offers
     host_read_once(&conn);
     let changes = layer.dispatch();
     assert!(!changes.input.iter().any(|i| matches!(i, Input::FileDrop(_))));
-    let events = log.wait_for(|s| {
+    log.wait_for(|s| {
         s.events.iter().any(|e| matches!(e, DndWire::OfferAccept { offer_id, mime: None, .. } if *offer_id == bad_offer))
+            && s.events.iter().any(|e| matches!(
+                e,
+                DndWire::OfferSetActions { offer_id, actions: 0, preferred: 0 } if *offer_id == bad_offer
+            ))
     });
-    assert!(events.iter().any(|e| matches!(
-        e,
-        DndWire::OfferSetActions { offer_id, actions: 0, preferred: 0 } if *offer_id == bad_offer
-    )));
 
     // 2. Send a text/uri-list offer with Copy action -> Enter, Motion, Drop.
-    let good_offer = 0xff00_0002u32;
+    let good_offer = 0xff00_0001u32;
     send_msg(&mut tx, dev_id, 0, &good_offer.to_ne_bytes()).unwrap(); // data_offer
     let mut p = Vec::new();
     push_str(&mut p, "text/uri-list");
@@ -519,7 +520,7 @@ fn layer_shell_file_drop_delivers_hover_move_and_drop_and_rejects_non_uri_offers
         let changes = layer.dispatch();
         if changes.input.iter().any(|i| matches!(
             i,
-            Input::FileDrop(FileStep::Enter(paths, Some((x, y))))
+            Input::FileDrop(FileStep::EnterWith { paths, at: (x, y), .. })
                 if *paths == vec![PathBuf::from("/tmp/photo.png")] && (*x, *y) == (30.0, 40.0)
         )) {
             got_enter = true;
@@ -540,7 +541,7 @@ fn layer_shell_file_drop_delivers_hover_move_and_drop_and_rejects_non_uri_offers
     let changes = layer.dispatch();
     assert!(changes.input.iter().any(|i| matches!(
         i,
-        Input::FileDrop(FileStep::Drop(paths, Some((x, y))))
+        Input::FileDrop(FileStep::DropWith { paths, at: (x, y), operation: Some(crate::DragOperation::Copy), .. })
             if *paths == vec![PathBuf::from("/tmp/photo.png")] && (*x, *y) == (55.0, 65.0)
     )));
     log.wait_for(|s| {
@@ -572,7 +573,10 @@ fn layer_shell_drag_out_uses_press_serial_viewport_icon_streams_pipe_and_reports
     };
     let mut layer = LayerSurface::new(display, "dnd-src", placement(), true, &opts, None, false).unwrap();
 
-    log.wait_for(|s| s.data_device_id != 0 && s.surface_id != 0 && s.pointer_id != 0 && s.keyboard_id != 0);
+    log.wait_for(|s| s.data_device_id != 0 && s.surface_id != 0);
+    host_read_once(&conn);
+    let _ = layer.dispatch();
+    log.wait_for(|s| s.pointer_id != 0 && s.keyboard_id != 0);
     let (surface_id, pointer_id, keyboard_id) = {
         let s = log.shared.lock().unwrap();
         (s.surface_id, s.pointer_id, s.keyboard_id)
@@ -642,9 +646,10 @@ fn layer_shell_drag_out_uses_press_serial_viewport_icon_streams_pipe_and_reports
     host_read_once(&conn);
     let _ = layer.dispatch();
 
-    let mut received = Vec::new();
-    std::fs::File::from(read_fd).read_to_end(&mut received).unwrap();
-    assert_eq!(received, b"file:///tmp/export.txt\r\n");
+    // `make_pipe()` sets `O_NONBLOCK` on `read_fd`; poll until the background writer reaches EOF.
+    let cancel = CancelToken::new().expect("cancel token");
+    let received = read_fd_bounded(read_fd, &cancel, 1024, Duration::from_secs(2));
+    assert_eq!(received, Some(ReadOutcome::Bytes(b"file:///tmp/export.txt\r\n".to_vec())));
 
     send_msg(&mut tx, source_id, 5, &2u32.to_ne_bytes()).unwrap(); // action(Move)
     send_msg(&mut tx, source_id, 3, &[]).unwrap(); // dnd_drop_performed
@@ -672,9 +677,12 @@ fn layer_shell_foreign_enter_does_not_reject_and_drop_cancels_active_drag() {
     let opts = OverlayOptions { input: OverlayInput::All, ..Default::default() };
     let mut layer = LayerSurface::new(display, "dnd-foreign", placement(), true, &opts, None, false).unwrap();
     let other_opts = OverlayOptions { input: OverlayInput::None, ..Default::default() };
-    let _other = LayerSurface::new(display, "dnd-sibling", placement(), false, &other_opts, None, false).unwrap();
+    let other = LayerSurface::new(display, "dnd-sibling", placement(), false, &other_opts, None, false).unwrap();
 
-    log.wait_for(|s| s.data_device_id != 0 && s.surface_ids.len() >= 2 && s.pointer_id != 0);
+    log.wait_for(|s| s.data_device_id != 0 && s.surface_ids.len() >= 2);
+    host_read_once(&conn);
+    let _ = layer.dispatch();
+    log.wait_for(|s| s.pointer_id != 0);
     let (dev_id, surface_id, other_surface_id, pointer_id) = {
         let s = log.shared.lock().unwrap();
         (s.data_device_id, s.surface_ids[0], s.surface_ids[1], s.pointer_id)
@@ -682,7 +690,7 @@ fn layer_shell_foreign_enter_does_not_reject_and_drop_cancels_active_drag() {
 
     // Foreign surface (a real sibling wl_surface on the same display): enter must NOT send
     // accept(None) or set_actions(0, 0) so sibling drop acceptance is never clobbered.
-    let foreign_offer = 0xff00_0003u32;
+    let foreign_offer = 0xff00_0000u32;
     send_msg(&mut tx, dev_id, 0, &foreign_offer.to_ne_bytes()).unwrap();
     let mut p = Vec::new();
     push_str(&mut p, "text/uri-list");
@@ -735,6 +743,107 @@ fn layer_shell_foreign_enter_does_not_reject_and_drop_cancels_active_drag() {
     drop(layer);
     assert_eq!(*outcomes.lock().unwrap(), vec![DragOutcome::Cancelled]);
 
+    // Drop every foreign-display `LayerSurface` before disconnecting `conn` (`wl_display_disconnect`).
+    drop(other);
+    drop(conn);
+    drop(tx);
+    handle.join().ok();
+}
+
+#[test]
+fn layer_shell_drop_negotiates_source_actions_feedback_and_deferred_ask_finish() {
+    let (client, server) = UnixStream::pair().expect("socketpair");
+    let (log, mut tx, handle) = spawn_dnd_compositor(server, 3, Some(b"file:///tmp/ask.txt\r\n".to_vec()));
+    let conn = Connection::from_socket(client).expect("wayland conn");
+    let display = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
+        NonNull::new(conn.backend().display_ptr().cast()).unwrap(),
+    ));
+    let opts = OverlayOptions { input: OverlayInput::All, ..Default::default() };
+    let mut layer = LayerSurface::new(display, "dnd-ask", placement(), true, &opts, None, false).unwrap();
+
+    log.wait_for(|s| s.data_device_id != 0 && s.surface_id != 0);
+    let (dev_id, surface_id) = {
+        let s = log.shared.lock().unwrap();
+        (s.data_device_id, s.surface_id)
+    };
+
+    let offer = 0xff00_0000u32;
+    let all_bits = 1u32 | 2u32 | 4u32; // Copy | Move | Ask
+    send_msg(&mut tx, dev_id, 0, &offer.to_ne_bytes()).unwrap(); // data_offer
+    let mut p = Vec::new();
+    push_str(&mut p, "text/uri-list");
+    send_msg(&mut tx, offer, 0, &p).unwrap(); // offer
+    send_msg(&mut tx, offer, 1, &all_bits.to_ne_bytes()).unwrap(); // source_actions(Copy|Move|Ask)
+    send_msg(&mut tx, offer, 2, &1u32.to_ne_bytes()).unwrap(); // action(Copy)
+    let mut enter = Vec::new();
+    push_u32(&mut enter, 30);
+    push_u32(&mut enter, surface_id);
+    push_u32(&mut enter, fixed_u32(12.0));
+    push_u32(&mut enter, fixed_u32(18.0));
+    push_u32(&mut enter, offer);
+    send_msg(&mut tx, dev_id, 1, &enter).unwrap(); // enter
+    host_read_once(&conn);
+    let _ = layer.dispatch();
+
+    log.wait_for(|s| s.events.iter().any(|e| matches!(e, DndWire::OfferReceive { offer_id, .. } if *offer_id == offer)));
+    let mut got_enter = false;
+    for _ in 0..40 {
+        let changes = layer.dispatch();
+        if changes.input.iter().any(|i| matches!(
+            i,
+            Input::FileDrop(FileStep::EnterWith { paths, allowed, operation: Some(crate::DragOperation::Copy), .. })
+                if *paths == vec![PathBuf::from("/tmp/ask.txt")]
+                    && *allowed == (crate::DragOperations::COPY | crate::DragOperations::MOVE | crate::DragOperations::ASK)
+        )) {
+            got_enter = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(got_enter, "layer surface must forward source_actions and initial action in EnterWith");
+
+    // App declares DropFeedback::ask().accepts(COPY | MOVE | ASK) -> sends set_actions(7, 4).
+    let fb = crate::DropFeedback::ask().accepts(
+        crate::DragOperations::COPY | crate::DragOperations::MOVE | crate::DragOperations::ASK,
+    );
+    layer.set_drop_feedback(Some(&fb));
+    log.wait_for(|s| {
+        s.events.iter().any(|e| matches!(
+            e,
+            DndWire::OfferSetActions { offer_id, actions: 7, preferred: 4 } if *offer_id == offer
+        ))
+    });
+
+    // Compositor selects Ask, user drops, and compositor sends immediate post-drop Leave.
+    send_msg(&mut tx, offer, 2, &4u32.to_ne_bytes()).unwrap(); // action(Ask)
+    send_msg(&mut tx, dev_id, 4, &[]).unwrap(); // drop
+    send_msg(&mut tx, dev_id, 2, &[]).unwrap(); // leave
+    host_read_once(&conn);
+    let changes = layer.dispatch();
+    assert!(changes.input.iter().any(|i| matches!(
+        i,
+        Input::FileDrop(FileStep::DropWith { paths, operation: Some(crate::DragOperation::Ask), .. })
+            if *paths == vec![PathBuf::from("/tmp/ask.txt")]
+    )));
+    // Offer must stay alive (no finish/destroy yet).
+    {
+        let s = log.shared.lock().unwrap();
+        assert!(!s.events.iter().any(|e| matches!(e, DndWire::OfferFinish { offer_id } if *offer_id == offer)));
+        assert!(!s.events.iter().any(|e| matches!(e, DndWire::OfferDestroy { offer_id } if *offer_id == offer)));
+    }
+
+    // User picks Move in the in-window menu -> set_actions(2, 2), finish, destroy.
+    layer.finish_drop(Some(crate::DragOperation::Move));
+    let events = log.wait_for(|s| {
+        s.events.iter().any(|e| matches!(e, DndWire::OfferFinish { offer_id } if *offer_id == offer))
+            && s.events.iter().any(|e| matches!(e, DndWire::OfferDestroy { offer_id } if *offer_id == offer))
+    });
+    assert!(events.iter().any(|e| matches!(
+        e,
+        DndWire::OfferSetActions { offer_id, actions: 2, preferred: 2 } if *offer_id == offer
+    )));
+
+    drop(layer);
     drop(conn);
     drop(tx);
     handle.join().ok();

@@ -7,8 +7,8 @@ use crate::text::TextFlow;
 /// One laid-out run or visual line: its bytes in the drawn text and each character's place in points.
 pub(crate) struct Line {
     pub range: std::ops::Range<usize>,
-    /// Substituted spoken text when this run contains labelled replaced inline images (`None`
-    /// means use `&content[self.range]` directly).
+    /// Substituted spoken text when this run contains labelled replaced inline images or omits
+    /// `El::uncopied` bytes (`None` means use `&content[self.range]` directly).
     pub text: Option<String>,
     /// Raw byte offsets in `content` for each character index (`lengths.len() + 1` entries),
     /// populated only when `text.is_some()` so caret/selection mapping stays on char boundaries.
@@ -26,10 +26,13 @@ pub(crate) struct Line {
 /// Each visual line splits at directional boundaries (`RightToLeft` runs measure positions from the
 /// run's right edge) and links sibling runs of the same visual line with `continues_line`.
 pub(crate) fn lines(layout: TextFlow<'_>, content: &str, pills: &[crate::text::PillChip], s: f32, origin: [f32; 2]) -> Vec<Line> {
+    if let TextFlow::Custom(c) = layout {
+        return custom_lines(c, content, origin);
+    }
     let mut out = Vec::new();
     let waiting = match layout {
         TextFlow::Paragraphs(pl) => pl.waiting_ascii(),
-        TextFlow::Single(_) => None,
+        TextFlow::Single(_) | TextFlow::Columns(_) | TextFlow::Custom(_) => None,
     };
     let mut y_acc = 0.0f64;
     for p in layout.pieces() {
@@ -48,7 +51,8 @@ pub(crate) fn lines(layout: TextFlow<'_>, content: &str, pills: &[crate::text::P
             }
             if !ok { break; }
         } else {
-            push_piece_runs(p, content, pills, s, origin, &mut out);
+            let blank_dx = layout.blank_line_layout_x(&p) / s;
+            push_piece_runs(p, content, pills, s, origin, blank_dx, &mut out);
             y_acc += f64::from(p.height);
         }
     }
@@ -515,12 +519,15 @@ fn push_piece_runs(
     pills: &[crate::text::PillChip],
     s: f32,
     origin: [f32; 2],
+    blank_dx: f32,
     out: &mut Vec<Line>,
 ) {
+    let origin = [origin[0] + p.x / s, origin[1]];
     let first = out.len();
     let piece_pills = p.pills(pills);
     if !p.is_blank() {
-        for (li, ln) in p.layout.lines().enumerate() {
+        for li in p.line_range() {
+            let Some(ln) = p.layout.get(li) else { break };
             if !push_bidi_line_runs(&p, ln, li, content, &piece_pills, s, origin, out) {
                 break;
             }
@@ -531,7 +538,7 @@ fn push_piece_runs(
             range: p.start..p.start,
             text: None,
             raw_offsets: None,
-            rect: [origin[0], origin[1] + p.y / s, 0.0, p.height / s],
+            rect: [origin[0] + blank_dx, origin[1] + p.y / s, 0.0, p.height / s],
             lengths: Vec::new(),
             positions: Vec::new(),
             widths: Vec::new(),
@@ -585,7 +592,9 @@ fn finish_piece_newline(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn push_piece_lines_in(
+    layout: TextFlow<'_>,
     p: crate::text::Piece<'_>,
     content: &str,
     s: f32,
@@ -595,6 +604,8 @@ pub(super) fn push_piece_lines_in(
     out: &mut Vec<Line>,
 ) {
     if out.len() >= max_out { return; }
+    let blank_dx = layout.blank_line_layout_x(&p) / s;
+    let origin = [origin[0] + p.x / s, origin[1]];
     let first = out.len();
     if p.is_blank() {
         if band.is_none_or(|(top_px, bot_px)| p.y + p.height >= top_px && p.y <= bot_px) {
@@ -602,7 +613,7 @@ pub(super) fn push_piece_lines_in(
                 range: p.start..p.start,
                 text: None,
                 raw_offsets: None,
-                rect: [origin[0], origin[1] + p.y / s, 0.0, p.height / s],
+                rect: [origin[0] + blank_dx, origin[1] + p.y / s, 0.0, p.height / s],
                 lengths: Vec::new(),
                 positions: Vec::new(),
                 widths: Vec::new(),
@@ -614,10 +625,12 @@ pub(super) fn push_piece_lines_in(
         }
         return;
     }
-    let total = p.layout.len();
+    let range = p.line_range();
+    let total = range.end.min(p.layout.len());
+    let start = range.start.min(total);
     let lo = match band {
         Some((top_px, _)) => {
-            let (mut l, mut h) = (0usize, total);
+            let (mut l, mut h) = (start, total);
             while l < h {
                 let mid = l + (h - l) / 2;
                 if p.layout.get(mid).is_some_and(|ln| p.y + ln.metrics().block_max_coord < top_px) {
@@ -628,7 +641,7 @@ pub(super) fn push_piece_lines_in(
             }
             l
         }
-        None => 0,
+        None => start,
     };
     let mut last_built = None;
     for li in lo..total {
@@ -669,7 +682,56 @@ pub(super) fn push_piece_lines_in(
 
 /// End byte in `content` of `layout`'s last laid-out line (mapped through [`Piece::content`],
 /// plus any paragraph-ending line break), in O(1) without building every line.
+fn custom_lines(custom: &crate::text::CustomTextLayout, content: &str, origin: [f32; 2]) -> Vec<Line> {
+    custom
+        .measured
+        .lines
+        .iter()
+        .filter_map(|l| {
+            let words = content.get(l.bytes.clone())?;
+            let n = words.chars().count();
+            let mut lengths = Vec::with_capacity(n);
+            let mut positions = Vec::with_capacity(n);
+            let mut widths = Vec::with_capacity(n);
+            let line_x0 = l.clusters.first().map_or(0.0, |c| c.x.start);
+            let mut cursor_b = l.bytes.start;
+            for ch in words.chars() {
+                let len = ch.len_utf8();
+                let next_b = cursor_b + len;
+                let (cx0, cw) = l
+                    .clusters
+                    .iter()
+                    .find(|cl| cl.bytes.start <= cursor_b && cursor_b < cl.bytes.end)
+                    .map_or((0.0, 0.0), |cl| {
+                        let first_in_cluster = cl.bytes.start == cursor_b;
+                        let span_w = (cl.x.end - cl.x.start).max(0.0);
+                        (cl.x.start - line_x0, if first_in_cluster { span_w } else { 0.0 })
+                    });
+                lengths.push(len as u8);
+                positions.push(cx0.max(0.0));
+                widths.push(cw);
+                cursor_b = next_b;
+            }
+            Some(Line {
+                range: l.bytes.clone(),
+                text: None,
+                raw_offsets: None,
+                rect: [origin[0] + line_x0, origin[1] + l.top, l.full_advance.max(l.advance).max(0.0), l.height.max(0.0)],
+                lengths,
+                positions,
+                widths,
+                word_starts: rune_text::segmenter::non_complex_word_starts(words, n),
+                rtl: false,
+                continues_line: false,
+            })
+        })
+        .collect()
+}
+
 pub(super) fn layout_end_byte(layout: TextFlow<'_>, content: &str) -> Option<usize> {
+    if let TextFlow::Custom(c) = layout {
+        return c.end_byte(content);
+    }
     // Parley shapes an empty text as one space, so its caret has a line: that line ends at
     // byte 1 of nothing.
     if content.is_empty() || matches!(layout, TextFlow::Paragraphs(pl) if pl.paragraphs.is_empty()) {
@@ -681,7 +743,8 @@ pub(super) fn layout_end_byte(layout: TextFlow<'_>, content: &str) -> Option<usi
     } else if p.is_blank() || p.layout.is_empty() {
         if p.is_whole() { 0 } else { p.start }
     } else {
-        let last_ln = p.layout.get(p.layout.len() - 1)?;
+        let last_ix = p.line_range().end.min(p.layout.len()).checked_sub(1)?;
+        let last_ln = p.layout.get(last_ix)?;
         p.content(last_ln.text_range().end)
     };
     if end > content.len() { return None; }

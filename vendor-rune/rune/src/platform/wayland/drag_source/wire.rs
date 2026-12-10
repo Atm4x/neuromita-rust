@@ -257,12 +257,32 @@ impl DragSourceWire {
         }
     }
 
+    /// Stops writer threads and forgets every Wayland proxy without touching `libwayland-client`,
+    /// used when the foreign display connection has already failed or closed.
+    pub(in crate::platform::wayland) fn abandon_dead_display(&mut self) {
+        self.pending_fds.clear();
+        for (_, mut live) in self.sources.drain() {
+            ActiveWriter::cancel_and_join_all(&mut live.writers);
+            std::mem::forget(live.icon);
+            std::mem::forget(live.source);
+        }
+        for (_, done) in self.pending_done.drain() {
+            report_done(done, DragOutcome::Cancelled);
+        }
+        std::mem::forget(self.shm.take());
+        std::mem::forget(self.compositor.take());
+    }
+
     pub(in crate::platform::wayland) fn on_shutdown(
         &mut self,
         conn: &Connection,
         wakers: &WakePool,
         needs_flush: &mut bool,
     ) {
+        if crate::platform::wayland::foreign_connection_is_dead(conn) {
+            self.abandon_dead_display();
+            return;
+        }
         let effects = machine::step(&mut self.state, Event::Shutdown);
         for effect in effects {
             self.apply_effect(effect, wakers, needs_flush);
@@ -293,10 +313,10 @@ impl DragSourceWire {
                 let Some(fd) = self.pending_fds.remove(&fd_id) else { return };
                 let done_tx = self.writer_done_tx.clone();
                 let wake_pool = wakers.clone();
-                if let Some(writer) = ActiveWriter::spawn(
+                if let Some(writer) = ActiveWriter::spawn_lazy(
                     "rune-wayland-drag-write",
                     fd,
-                    payload,
+                    move || payload.resolve(),
                     MAX_PIPE_WRITE_BYTES,
                     PIPE_WRITE_TIMEOUT,
                     move || {

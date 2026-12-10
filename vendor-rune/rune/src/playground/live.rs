@@ -96,6 +96,7 @@ pub(crate) struct LiveCore {
     pub(super) dark: Option<bool>,
     pub(super) size: usize,
     pub(super) reduce_motion: bool,
+    pub(super) time: StageTime,
     pub(super) pending: Vec<Request>,
     /// Keys the stage's steps pressed with [`Play::press`], until the runtime routes them.
     pub(super) pressed: Vec<KeyEvent>,
@@ -198,6 +199,7 @@ impl LiveCore {
             dark: None,
             size: 0,
             reduce_motion: false,
+            time: StageTime::default(),
             pending: Vec::new(),
             pressed: Vec::new(),
             pressing: false,
@@ -330,6 +332,11 @@ impl LiveCore {
                 Request::Dark(dark) => self.dark = Some(dark),
                 Request::Size(i) => self.size = i,
                 Request::ReduceMotion(on) => self.reduce_motion = on,
+                Request::TimeScale(i) => self.time.set_scale(i),
+                Request::Paused(on) => self.time.set_paused(on),
+                Request::StepFrame if self.time.is_paused() => self.time.step(),
+                Request::StepFrame => {}
+                Request::ResetTime => self.time.reset(),
                 Request::Header(group) => self.header = Some(group),
                 Request::Fold(group, fold) => self.fold(group, fold),
             }
@@ -377,6 +384,7 @@ impl LiveCore {
         self.controls.filter = crate::TextEdit::default();
         self.variant.iter_mut().for_each(|v| *v = 0);
         for own in self.owned.iter_mut().flatten() { own.stage = None; }
+        self.time.clear_steps();
         self.pending_scene_setup = None;
     }
 
@@ -624,10 +632,46 @@ impl<S: 'static> Live<S> {
     pub(crate) fn driver_mut(&mut self) -> &mut dyn crate::runtime::driver::PlaygroundDriver {
         (self.as_driver_mut)(self)
     }
+
+    /// Resets any open stage without calling `Playground::keep` (so real app state `S` stays
+    /// isolated across headless `--plan` shots), selects `story`/`variant`, and queues open.
+    fn reset_for_plan_shot(&mut self, story: &str, variant: Option<&str>) -> Result<(), String> {
+        let (idx, variant_idx) = self.core.check_story(story, variant)?;
+        if let Some(own) = self.core.own_slot_mut(self.core.selected)
+            && let Some(stage) = own.stage.as_mut()
+        {
+            own.story.stop(stage.as_mut());
+        }
+        self.stage.scene = None;
+        for own in self.core.owned.iter_mut().flatten() { own.stage = None; }
+        self.core.open = false;
+        self.core.header = None;
+        self.core.dark = None;
+        self.core.size = 0;
+        self.core.reduce_motion = false;
+        self.core.time.reset();
+        self.core.pressed.clear();
+        self.core.pending.clear();
+        self.core.pending_scene_setup = None;
+        self.core.controls.filter = crate::TextEdit::default();
+        self.core.variant.fill(0);
+        self.core.variant[idx] = variant_idx;
+        self.core.pending.push(Request::Open(Some(story.to_owned())));
+        Ok(())
+    }
 }
 
 impl<S: 'static> crate::runtime::driver::PlaygroundDriver for Live<S> {
     fn is_open(&self) -> bool { self.core.is_open() }
+    fn check_story(&self, story: &str, variant: Option<&str>) -> Result<(), String> {
+        self.core.check_story(story, variant).map(|_| ())
+    }
+    fn window_size_for_stage(&self, stage: (f32, f32)) -> (f32, f32) {
+        self.core.window_size_for_stage(stage)
+    }
+    fn reset_for_plan_shot(&mut self, story: &str, variant: Option<&str>) -> Result<(), String> {
+        Live::reset_for_plan_shot(self, story, variant)
+    }
     fn is_shortcut(&self, ev: &KeyEvent) -> bool { self.core.is_shortcut(ev) }
     fn request(&mut self, requests: Vec<Request>) { self.core.request(requests); }
     fn has_pending(&self) -> bool { self.core.has_pending() }
@@ -639,7 +683,12 @@ impl<S: 'static> crate::runtime::driver::PlaygroundDriver for Live<S> {
     fn pressing(&self) -> bool { self.core.pressing }
     fn set_pressing(&mut self, pressing: bool) { self.core.pressing = pressing; }
     fn app_time_scale(&self) -> f32 { self.core.app_time_scale }
-    fn set_app_time_scale(&mut self, scale: f32) { self.core.app_time_scale = scale; }
+    fn set_app_time_scale(&mut self, scale: f32) {
+        self.core.app_time_scale = scale;
+        self.core.time.reset_story(scale);
+    }
+    fn reset_story_time_scale(&mut self) { self.core.time.reset_story(self.core.app_time_scale); }
+    fn take_step(&mut self) -> f64 { self.core.time.take_step(self.core.open) }
     fn region(&self) -> Region { self.core.region() }
     fn region_at(&self, x: f32, width: f32) -> Region { self.core.region_at(x, width) }
     fn saw_focus(&self, focus: Option<&str>) -> bool { self.core.saw_focus(focus) }

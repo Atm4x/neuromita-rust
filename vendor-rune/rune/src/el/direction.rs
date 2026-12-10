@@ -47,14 +47,14 @@ impl El {
         if let Some(t) = &mut self.text {
             let next = if enabled {
                 TextDir::ByteOrder
-            } else if t.dir == TextDir::ByteOrder {
+            } else if t.dir() == TextDir::ByteOrder {
                 TextDir::Auto
             } else {
-                t.dir
+                t.dir()
             };
-            if t.dir != next {
-                t.dir = next;
-                t.shape = None;
+            if t.dir() != next {
+                t.set_dir(next);
+                t.clear_shape();
             }
         }
         self
@@ -75,6 +75,7 @@ impl El {
     /// `data-directional` icons do. Icons that don't point keep their drawing. A turned element
     /// or icon (`El::rotate`, `El::icon_rotation`) turns the other way, as a CSS `scaleX(-1)`
     /// outside its rotation: a collapsed disclosure's chevron turned to point right points left.
+    /// Diagonal resize cursors (`Cursor::ResizeNwse` and `Cursor::ResizeNesw`) swap in kind.
     pub fn mirror_in_rtl(mut self) -> Self {
         self.vis.cold_mut().mirror_rtl = true;
         self
@@ -109,7 +110,7 @@ pub(crate) enum DirEvent<'a> {
 impl<'a> DirEvent<'a> {
     pub(crate) fn of(el: &'a El) -> DirEvent<'a> {
         // Byte-order text/fields stay strictly LTR regardless of ancestor direction or Ctrl+Shift.
-        if el.text.as_ref().is_some_and(|t| t.dir == TextDir::ByteOrder)
+        if el.text.as_ref().is_some_and(|t| t.dir() == TextDir::ByteOrder)
             || el.cold.input.as_ref().is_some_and(|i| i.edit.is_byte_order())
         {
             return DirEvent::Set(Flow::Ltr);
@@ -164,12 +165,13 @@ fn first_strong(el: &El) -> Option<Direction> {
     // A by-paragraph field reads as a `contenteditable` with `dir="auto"`: its text across its
     // lines, each mention pill (a `dir="auto"` span) skipped, and none while it's empty (its
     // placeholder is another element).
-    if let (Some(t), Some(_)) = (&el.text, el.cold.input.as_ref())
-        && matches!(t.dir, TextDir::Plaintext(_))
+    if let (Some(t), Some(inp)) = (&el.text, el.cold.input.as_deref())
+        && matches!(t.dir(), TextDir::Plaintext(_))
     {
+        let content = t.display_str(Some(inp));
         let mut at = 0;
-        for p in t.cold.pills.iter().map(|p| (p.start as usize, p.end as usize)).chain([(t.content.len(), t.content.len())]) {
-            if let Some(d) = t.content.get(at..p.0).and_then(|s| first_strong_char(s, true)) {
+        for p in t.cold.pills.iter().map(|p| (p.start as usize, p.end as usize)).chain([(content.len(), content.len())]) {
+            if let Some(d) = content.get(at..p.0).and_then(|s| first_strong_char(s, true)) {
                 return Some(d);
             }
             at = at.max(p.1);
@@ -177,7 +179,7 @@ fn first_strong(el: &El) -> Option<Direction> {
         return None;
     }
     if let Some(t) = &el.text
-        && let Some(d) = Direction::of(&t.content)
+        && let Some(d) = Direction::of(t.display_str(el.cold.input.as_deref()))
     {
         return Some(d);
     }
@@ -201,6 +203,7 @@ pub(crate) fn mirror_visual(vis: &mut Visual) {
     let Some(cold) = vis.cold.get() else { return };
     let turns = cold.mirror_rtl && (cold.rotate != 0.0 || cold.icon_turn != 0.0);
     let flips = turns || cold.border_sides.is_some() || cold.clip.is_some() || cold.clip_corners.is_some()
+        || cold.mask.is_some()
         || cold.radial.as_ref().is_some_and(|r| matches!(r.geometry, GradientGeometry::Linear { .. }));
     if !flips {
         return;
@@ -216,6 +219,9 @@ pub(crate) fn mirror_visual(vis: &mut Visual) {
     {
         // CSS angles run clockwise from up: a left-to-right ramp runs right to left.
         *angle = -*angle;
+    }
+    if let Some(mask) = &mut cold.mask && mask.angle != 0.0 {
+        mask.angle = -mask.angle;
     }
     if let Some([t, r, b, l]) = cold.border_sides {
         cold.border_sides = Some([t, l, b, r]);

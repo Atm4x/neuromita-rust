@@ -184,7 +184,9 @@ fn a_view_shown_again_after_a_while_does_not_reshape() {
 fn stale_layouts_stay_within_their_budget_newest_kept() {
     let mut text = TextSystem::default();
     let style = TextStyle::new(13.0, 400.0);
-    let labels: Vec<String> = (0..1200).map(|i| format!("label {i:04}")).collect();
+    let pad = "x".repeat(440);
+    // Each 451-byte entry costs 451 * 40 + 1280 = 19,320 B; 600 entries = ~11.05 MiB > 2 MiB.
+    let labels: Vec<String> = (0..600).map(|i| format!("label {i:04} {pad}")).collect();
     for label in &labels {
         text.layout_rich(label, &[], style, 2.0, None);
         text.end_commit();
@@ -195,7 +197,7 @@ fn stale_layouts_stay_within_their_budget_newest_kept() {
     assert!(cost <= STALE_BYTES, "{cost}");
     assert!(cost > STALE_BYTES * 9 / 10, "{cost}");
     let key = |label: &str| text_hash(label, &[], style, 2.0, None);
-    assert!(text.layouts.contains_key(&key(&labels[1199])));
+    assert!(text.layouts.contains_key(&key(&labels[599])));
     assert!(!text.layouts.contains_key(&key(&labels[0])));
 }
 
@@ -204,12 +206,13 @@ fn stale_layouts_stay_within_their_budget_newest_kept() {
 fn a_view_over_the_budget_keeps_a_budget_of_its_layouts() {
     let mut text = TextSystem::default();
     let style = TextStyle::new(13.0, 400.0);
-    let labels: Vec<String> = (0..1200).map(|i| format!("label {i:04}")).collect();
+    let pad = "x".repeat(440);
+    let labels: Vec<String> = (0..600).map(|i| format!("label {i:04} {pad}")).collect();
     let show = |text: &mut TextSystem| for label in &labels { text.layout_rich(label, &[], style, 2.0, None); };
     show(&mut text);
     for _ in 0..2 {
         text.end_commit();
-        assert_eq!(text.layouts.len(), 1200, "the current and previous commits are never evicted");
+        assert_eq!(text.layouts.len(), 600, "the current and previous commits are never evicted");
     }
     text.end_commit();
     let cost: usize = text.layouts.values().map(|e| e.cost as usize).sum();
@@ -218,10 +221,10 @@ fn a_view_over_the_budget_keeps_a_budget_of_its_layouts() {
     let kept = text.layouts.len();
     let shaped = text.shaped;
     show(&mut text);
-    assert_eq!((text.shaped - shaped) as usize, 1200 - kept, "shown again, only what was dropped reshapes");
+    assert_eq!((text.shaped - shaped) as usize, 600 - kept, "shown again, only what was dropped reshapes");
     for _ in 0..2 {
         text.end_commit();
-        assert_eq!(text.layouts.len(), 1200, "the current and previous commits are never evicted");
+        assert_eq!(text.layouts.len(), 600, "the current and previous commits are never evicted");
     }
 }
 
@@ -313,7 +316,7 @@ fn atlas_eviction_preserves_cached_empty_outlines() {
     let mut atlas = Atlas::new();
     let key = GlyphKey { font: 0, index: 0, glyph: 0, size: 0, coords: 0, subpx: 0, subpy: 0, dilation: 0, apple: 0, skew: 0, bold: false };
     atlas.map.insert(key, super::atlas::fill::Residency::Blank);
-    let icon_key = IconKey { icon: 0, size: 0, stroke_scale: crate::icon::stroke_scale::DEFAULT_STROKE_SCALE_Q };
+    let icon_key = IconKey { icon: IconCacheKey::Static(0), size: 0, stroke_scale: crate::icon::stroke_scale::DEFAULT_STROKE_SCALE_Q };
     atlas.icons.insert(icon_key, None);
     atlas.evict_page(0);
     assert!(atlas.map.contains_key(&key));
@@ -356,7 +359,7 @@ fn four_hundred_scales_never_exhaust_the_atlas_or_poison_glyphs() {
     let mut text = TextSystem::default();
     // Unplaceable request must not poison the icon cache with `Some(None)`.
     assert!(text.icon_quad(&ICON, ATLAS_SIZE, [0.0, 0.0]).is_none());
-    assert!(!text.atlas.icons.contains_key(&IconKey { icon: &ICON as *const Icon as usize, size: ATLAS_SIZE, stroke_scale: crate::icon::stroke_scale::DEFAULT_STROKE_SCALE_Q }));
+    assert!(!text.atlas.icons.contains_key(&IconKey { icon: IconCacheKey::Static(&ICON as *const Icon as usize), size: ATLAS_SIZE, stroke_scale: crate::icon::stroke_scale::DEFAULT_STROKE_SCALE_Q }));
 
     let sample = "The quick brown fox jumps over the lazy dog 0123456789";
     let mut quads = Vec::new();
@@ -563,9 +566,10 @@ fn text_flow_line_span_covers_single_wrapped_multiline_and_blank_lines() {
         span_boxes: &[],
         inline_boxes: &[],
         line_widgets: &[],
-        no_wrap_ranges: &[], span_styles: &[], element_features: &[],
+        no_wrap_ranges: &[], span_styles: &[], element_features: &[], mono_tab_columns: crate::DEFAULT_MONO_TAB_COLUMNS, line_height_mode: crate::LineHeightMode::Relative,
         text_indent: 0.0,
         hanging_indent: crate::HangingIndent::None,
+        line_layouts: &[],
         style,
         shape_key: None,
         wrap_anywhere: false,

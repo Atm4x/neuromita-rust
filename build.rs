@@ -4,6 +4,15 @@ mod build_check;
 mod extract;
 
 fn main() {
+    // Rune's Windows DX12 first frame needs more than the default PE stack reserve.
+    // Reserve virtual address space for this executable only; keep the GPU backend unchanged.
+    if std::env::var_os("CARGO_FEATURE_RUNE_UI").is_some()
+        && std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        println!("cargo:rustc-link-arg-bin=neuromita=/STACK:8388608");
+    }
+
     let root = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let output = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     println!("cargo:rerun-if-changed=localization");

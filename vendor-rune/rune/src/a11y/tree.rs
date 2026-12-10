@@ -1,8 +1,9 @@
-//! The runtime's elements as an AccessKit tree, built only while an assistive client listens
-//! (`Runtime::a11y_activate`). A turn that changed nothing the tree reads costs one stamp
-//! comparison. Otherwise one walk over the elements finds the tree's nodes and a fingerprint of
-//! everything each node shows (its own state, its children, the text a reader names it by);
-//! only the nodes whose fingerprint moved are built and sent.
+//! The runtime's elements as an accessibility tree, built only while an assistive client listens
+//! (`tree::activate`). A turn that changed nothing the tree reads costs one stamp comparison with
+//! zero heap allocations. Otherwise one walk over the elements finds the tree's nodes and a
+//! fingerprint of everything each node shows (its own state, its children, the text a reader names
+//! it by); only the nodes whose fingerprint moved are built and sent, under a monotonic
+//! [`SemanticRevision`].
 //!
 //! Bounds are the elements' drawn boxes in points under a root that scales them to physical
 //! pixels. A scroll viewport carries its offset as its own transform, so scrolling changes one
@@ -11,9 +12,28 @@
 use accesskit::{Node as AkNode, NodeId as AkId, Rect as AkRect, Role, TreeId, TreeInfo, TreeUpdate};
 use rune_motion::NodeId;
 
-use crate::runtime::{HashMap, RuntimeCore};
+use super::key_index::{Relations, ResolvedRels};
+use super::node;
+use super::semantic::SemanticRevision;
+use super::text;
+use crate::runtime::HashMap;
+use crate::runtime::semantic::{SemanticHost, SemanticView};
 
+mod cache;
+#[cfg(test)]
+mod cache_tests;
+mod scroll;
+mod sent;
+mod stamp;
 mod walk;
+
+use sent::Sent;
+use stamp::{Stamp, StampKey};
+
+#[cfg(test)]
+pub(crate) use cache::A11yWalkStats;
+pub(crate) use walk::virtual_set_pos;
+pub(super) use walk::own_content_print;
 
 /// The window or overlay itself.
 pub(super) const ROOT: AkId = AkId(1);
@@ -30,7 +50,7 @@ pub(super) const ICON_BASE: u64 = 0xF000;
 pub(super) const LINES_BOX_CLASS: &str = "\x1frune-lines";
 pub(super) const LINE_CLASS: &str = "\x1frune-line";
 
-pub(super) fn element_id(id: NodeId) -> AkId { AkId(id.0 << SUB) }
+pub(crate) fn element_id(id: NodeId) -> AkId { AkId(id.0 << SUB) }
 pub(super) fn line_id(id: NodeId, line: usize) -> AkId { AkId((id.0 << SUB) | (1 + line as u64).min(LINK_BASE - 2)) }
 pub(super) fn lines_box_id(id: NodeId) -> AkId { AkId((id.0 << SUB) | (LINK_BASE - 1)) }
 pub(super) fn drawn_line_id(id: NodeId, line: usize) -> AkId { AkId((id.0 << SUB) | (1 + line as u64).min(LINK_BASE - 2)) }
@@ -44,37 +64,39 @@ pub(super) fn icon_id(id: NodeId, k: usize) -> AkId { AkId((id.0 << SUB) | (ICON
 pub(super) fn split_id(id: AkId) -> (NodeId, u64) { (NodeId(id.0 >> SUB), id.0 & ((1 << SUB) - 1)) }
 pub(super) fn sub_link(sub: u64) -> Option<usize> { (LINK_BASE..BLOCK_BASE).contains(&sub).then(|| (sub - LINK_BASE) as usize) }
 
-/// What a tree update read last time: when none of it moved, nothing it builds can have.
-#[derive(Clone, PartialEq, Default)]
-struct Stamp {
-    commits: u64,
-    live_texts: u64,
-    scrolls: u64,
-    text_fills: u64,
-    text_settled: u64,
-    focus: u64,
-    caret_sel: u64,
-    animating: bool,
-    viewport: (u32, u32, u32),
-    name: u64,
-    tooltip: u64,
-    announced: u32,
-}
-
 /// An activated tree: what the platform adapter holds, to diff the next update against.
 #[derive(Default)]
 pub(crate) struct A11yTree {
-    /// Each node as last sent: its fingerprint, the update that last saw it, and the node.
+    /// Compact metadata per sent node: its fingerprint, pass, children, bounds, rare scroll/live
+    /// fields, and 128-bit content hash (without retaining cloned `accesskit::Node` payloads).
     sent: HashMap<u64, Sent>,
     /// Counts updates, to find nodes an update no longer has.
     pass: u32,
+    /// Latest [`SemanticRevision`] emitted by this active tree (`NONE` until first update).
+    revision: SemanticRevision,
+    /// [`SemanticRevision`] of the most recent `Full` / `Reset` emission on this tree.
+    reset_revision: SemanticRevision,
     /// The last walk's scroll viewports (node index and place), which a turn that only
     /// scrolled rebuilds alone.
     scrollers: Vec<(usize, Walk)>,
+    /// Emitted non-scroller nodes inside a sticky element's subtree, paired with their last
+    /// content-space origin `[drawn[0] + shift[0], drawn[1] + shift[1]]`. Updated directly on
+    /// `scrolled_only` turns so sticky headers never force a full walk.
+    sticky_nodes: Vec<(usize, [f64; 2])>,
     /// The last walk's long fields, whose `lines_box_id` containers rebuild on scroll or lazy fill
     /// without rebuilding the field node or copying its value.
     long_fields: Vec<usize>,
+    /// Pre-resolved keyed/portal relation targets for scrollers and sticky nodes so `scrolled_only`
+    /// rebuilds stay O(1) without constructing a `KeyIndex`.
+    scroll_rels: HashMap<usize, ResolvedRels>,
+    /// Indices of non-secure nodes that [`stamp::compute`] reads (text inputs, lazy `Paragraphs`
+    /// layouts, and positioned text), reused across turns while `stamp_key` holds.
+    stamp_nodes: Vec<usize>,
+    stamp_key: Option<StampKey>,
+    /// Cached across turns matching `stamp_key`: avoids scanning nodes when no `El::a11y_clip` exists.
+    has_a11y_clip: bool,
     stamp: Option<Stamp>,
+    proxy_focus: Option<AkId>,
     /// The next update must hold the whole tree (activation, or the adapter asked again).
     full: bool,
     /// First activation found the runtime out of date (or unbuilt), so one covered wake must
@@ -90,6 +112,17 @@ pub(crate) struct A11yTree {
     changes: Changes,
     /// Live roots hidden by an open modal or muted on return until their spoken content changes.
     live_modal: HashMap<u64, ModalLive>,
+    /// Double-buffered incremental walk cache and scratch storage.
+    cache: cache::WalkCache,
+    /// Reusable per-update diff flags and sub-node pass-marking stacks.
+    changed_scratch: Vec<bool>,
+    kept_boxes_scratch: Vec<AkId>,
+    sub_stack: Vec<u64>,
+    gauge: cache::A11yGauge,
+    #[cfg(test)]
+    last_stats: cache::A11yWalkStats,
+    #[cfg(test)]
+    last_scroll_built_key_index: bool,
 }
 
 /// A live region temporarily suppressed across a modal open/close cycle so platform adapters do
@@ -103,31 +136,84 @@ enum ModalLive {
 }
 
 impl A11yTree {
+    #[inline]
+    pub(super) const fn revision(&self) -> SemanticRevision {
+        self.revision
+    }
+
+    #[inline]
+    pub(super) const fn reset_revision(&self) -> SemanticRevision {
+        self.reset_revision
+    }
+
+    #[inline]
+    pub(super) const fn is_full_pending(&self) -> bool {
+        self.full
+    }
+
+    #[inline]
+    pub(super) fn contains_sent(&self, id: AkId) -> bool {
+        self.sent.contains_key(&id.0)
+    }
+
     pub(crate) fn rest(&mut self) {
         let cap = (self.sent.len().saturating_mul(2)).max(64);
         if self.sent.capacity() > cap { self.sent.shrink_to(cap); }
         let sc = (self.scrollers.len().saturating_mul(2)).max(16);
         if self.scrollers.capacity() > sc { self.scrollers.shrink_to(sc); }
+        let st = (self.sticky_nodes.len().saturating_mul(2)).max(16);
+        if self.sticky_nodes.capacity() > st { self.sticky_nodes.shrink_to(st); }
         let lf = (self.long_fields.len().saturating_mul(2)).max(16);
         if self.long_fields.capacity() > lf { self.long_fields.shrink_to(lf); }
+        let sn = (self.stamp_nodes.len().saturating_mul(2)).max(16);
+        if self.stamp_nodes.capacity() > sn { self.stamp_nodes.shrink_to(sn); }
         let lm = (self.live_modal.len().saturating_mul(2)).max(16);
         if self.live_modal.capacity() > lm { self.live_modal.shrink_to(lm); }
+        let sr = (self.scroll_rels.len().saturating_mul(2)).max(8);
+        if self.scroll_rels.capacity() > sr { self.scroll_rels.shrink_to(sr); }
+        self.cache.rest();
+        let ch = (self.sent.len().saturating_mul(2)).max(64);
+        self.changed_scratch.clear(); if self.changed_scratch.capacity() > ch { self.changed_scratch.shrink_to(ch); }
+        self.kept_boxes_scratch.clear(); if self.kept_boxes_scratch.capacity() > 16 { self.kept_boxes_scratch.shrink_to(16); }
+        self.sub_stack.clear(); if self.sub_stack.capacity() > 32 { self.sub_stack.shrink_to(32); }
+        self.sync_gauge();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gauge_bytes(&self) -> usize { self.gauge.bytes() }
+
+    pub(super) fn sync_gauge(&mut self) {
+        if !procwatch::gauges_enabled() { return; }
+        let sent_table = self.sent.capacity() * std::mem::size_of::<(u64, Sent)>();
+        let sent_nodes: usize = self.sent.values().map(Sent::heap_bytes).sum();
+        let own = self.scrollers.capacity() * std::mem::size_of::<(usize, Walk)>()
+            + self.sticky_nodes.capacity() * std::mem::size_of::<(usize, [f64; 2])>()
+            + self.long_fields.capacity() * std::mem::size_of::<usize>()
+            + self.stamp_nodes.capacity() * std::mem::size_of::<usize>()
+            + self.live_modal.capacity() * std::mem::size_of::<(u64, ModalLive)>()
+            + self.scroll_rels.capacity() * std::mem::size_of::<(usize, ResolvedRels)>()
+            + self.scroll_rels.values().map(ResolvedRels::heap_bytes).sum::<usize>()
+            + self.changed_scratch.capacity()
+            + self.kept_boxes_scratch.capacity() * std::mem::size_of::<AkId>()
+            + self.sub_stack.capacity() * std::mem::size_of::<u64>()
+            + self.name.capacity();
+        self.gauge.set(sent_table + sent_nodes + own + self.cache.heap_bytes());
     }
 
     pub(super) fn is_live_muted(&self, id: AkId) -> bool {
         matches!(self.live_modal.get(&id.0), Some(ModalLive::Muted(_)))
     }
 
-    fn sync_modal_live(&mut self, found: &Found, full: bool) {
+    fn sync_modal_live(&mut self, found: WalkView<'_>, full: bool) {
         if full {
             self.live_modal.clear();
-            for &(id, sig) in &found.modal_hidden_live {
+            for &(id, sig) in found.modal_hidden_live {
                 self.live_modal.insert(id, ModalLive::Hidden(sig));
             }
             return;
         }
         let mut keep = rustc_hash::FxHashSet::default();
-        for &(id, _) in &found.modal_hidden_live {
+        for &(id, _) in found.modal_hidden_live {
             match self.live_modal.get(&id).copied() {
                 Some(ModalLive::Hidden(_)) => { keep.insert(id); }
                 Some(ModalLive::Muted(sig)) => {
@@ -135,14 +221,14 @@ impl A11yTree {
                     keep.insert(id);
                 }
                 None => {
-                    if let Some(prev_sig) = self.sent.get(&id).and_then(|s| s.live_sig) {
+                    if let Some(prev_sig) = self.sent.get(&id).and_then(Sent::live_sig) {
                         self.live_modal.insert(id, ModalLive::Hidden(prev_sig));
                         keep.insert(id);
                     }
                 }
             }
         }
-        for s in &found.slots {
+        for s in found.slots {
             let id = s.id.0;
             let Some(entry) = self.live_modal.get(&id).copied() else { continue };
             let Some(cur_sig) = s.live_sig else { continue };
@@ -170,16 +256,9 @@ pub(crate) struct Changes {
     pub(crate) moved: bool,
 }
 
-struct Sent {
-    print: u64,
-    pass: u32,
-    live_sig: Option<u64>,
-    node: AkNode,
-}
-
 /// One element's place while a tree builds.
 #[derive(Clone, Copy, Default)]
-pub(super) struct Walk {
+pub(crate) struct Walk {
     /// Index into the walk's slots of the nearest ancestor in the tree (0: the root).
     slot: usize,
     /// Left out with everything inside it for a non-modal reason (hidden, exiting, secure, ...).
@@ -188,12 +267,19 @@ pub(super) struct Walk {
     modal_gone: bool,
     /// How far the scroll viewports above carried it, x and y in points: added back so its
     /// bounds stay in its viewport's content space.
-    pub(super) shift: [f32; 2],
+    pub(super) shift: [f64; 2],
     /// Inside a scroll viewport, so it can be scrolled into view.
     pub(super) scrolled: bool,
+    /// This element or an ancestor is sticky (`sticky_top` / `sticky_bottom` / `sticky_left`,
+    /// a `Tx::keep_on_screen` hold) or anchored (`El::anchored` / `El::above`), so its
+    /// content-space box may move relative to enclosing scroll viewports on scroll.
+    pub(super) in_sticky: bool,
     /// Vertical window-space clip band from clipping/scrolling ancestors, for a long field's
     /// drawn-line geometry.
     pub(super) clip_y: [f32; 2],
+    /// Unrounded `El::a11y_clip` viewport intersection in window points (with `x0 > x1` or
+    /// `y0 > y1` representing disjoint nested viewports).
+    pub(super) clip: Option<AkRect>,
     /// Inside a secure ancestor: descendants are omitted so a secure container never leaks its
     /// children's text into the tree.
     secure: bool,
@@ -203,6 +289,7 @@ pub(super) struct Walk {
 
 /// A node the walk found: the element it is (`None` for the root), where it is, and its
 /// fingerprint.
+#[derive(Clone, Copy)]
 struct Slot {
     id: AkId,
     element: Option<usize>,
@@ -216,16 +303,46 @@ struct Slot {
     set_size: Option<(usize, u32)>,
 }
 
+/// Borrowed slice view over either a fresh [`Found`] or a cached walk buffer in `cache.rs`.
+#[derive(Clone, Copy)]
+pub(super) struct WalkView<'a> {
+    slots: &'a [Slot],
+    kids: &'a [(usize, AkId)],
+    focus: AkId,
+    proxy_focus: Option<AkId>,
+    scrollers: &'a [(usize, Walk)],
+    sticky_nodes: &'a [(usize, [f64; 2])],
+    long_fields: &'a [(usize, Walk, u64)],
+    modal_hidden_live: &'a [(u64, u64)],
+}
+
 /// What a walk found: every node, each node's element children in order, and the focus.
 struct Found {
     slots: Vec<Slot>,
     /// (parent slot, child id) in tree order.
     kids: Vec<(usize, AkId)>,
     focus: AkId,
+    proxy_focus: Option<AkId>,
     scrollers: Vec<(usize, Walk)>,
+    sticky_nodes: Vec<(usize, [f64; 2])>,
     long_fields: Vec<(usize, Walk, u64)>,
     /// Live roots omitted solely because an open modal hides them: `(ak_id, live_sig)`.
     modal_hidden_live: Vec<(u64, u64)>,
+}
+
+impl Found {
+    fn as_view(&self) -> WalkView<'_> {
+        WalkView {
+            slots: &self.slots,
+            kids: &self.kids,
+            focus: self.focus,
+            proxy_focus: self.proxy_focus,
+            scrollers: &self.scrollers,
+            sticky_nodes: &self.sticky_nodes,
+            long_fields: &self.long_fields,
+            modal_hidden_live: &self.modal_hidden_live,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -244,343 +361,407 @@ pub(super) fn hash_str(s: &str) -> u64 {
 /// Folds `v` into `h`, order-sensitively.
 pub(super) fn mix(h: u64, v: u64) -> u64 { (h.rotate_left(5) ^ v).wrapping_mul(0x517c_c1b7_2722_0a95) }
 
-pub(super) fn round(v: f32) -> f64 { (f64::from(v) * 32.0).round() / 32.0 }
+pub(super) fn round(v: f64) -> f64 { (v * 32.0).round() / 32.0 }
 
-pub(super) fn rect(r: [f32; 4], shift: [f32; 2]) -> AkRect {
-    let (x, y) = (round(r[0] + shift[0]), round(r[1] + shift[1]));
-    AkRect { x0: x, y0: y, x1: x + round(r[2].max(0.0)), y1: y + round(r[3].max(0.0)) }
+pub(super) fn rect(r: [f32; 4], shift: [f64; 2]) -> AkRect {
+    let (x, y) = (round(f64::from(r[0]) + shift[0]), round(f64::from(r[1]) + shift[1]));
+    AkRect { x0: x, y0: y, x1: x + round(f64::from(r[2].max(0.0))), y1: y + round(f64::from(r[3].max(0.0))) }
 }
 
-impl RuntimeCore {
-    /// An assistive client asked for this surface's tree: the next update holds all of it.
-    /// On the first activation while the last frame is out of date or unbuilt, record that one
-    /// covered wake must build the view once so the initial tree is current.
-    pub(crate) fn a11y_activate(&mut self, name: &str) {
-        let first = self.host.a11y().is_none();
-        let stale = self.needs_commit() || self.commit.commits == 0;
-        let tree = self.host.a11y_or_insert();
-        tree.full = true;
-        tree.stamp = None;
-        if first && stale { tree.activation_build = true; }
-        name.clone_into(&mut tree.name);
-    }
+/// An assistive client asked for this surface's tree: the next update holds all of it.
+/// On the first activation while the last frame is out of date or unbuilt, record that one
+/// covered wake must build the view once so the initial tree is current.
+pub(crate) fn activate(host: &mut SemanticHost<'_>, name: &str) {
+    let view = host.view();
+    let first = view.a11y().is_none();
+    let stale = view.needs_commit() || view.commits() == 0;
+    let tree = host.a11y_or_insert();
+    tree.full = true;
+    tree.stamp = None;
+    tree.stamp_key = None;
+    if first && stale { tree.activation_build = true; }
+    name.clone_into(&mut tree.name);
+    if view_changed(host.view()) { host.invalidate(); }
+}
 
-    /// Whether first activation still owes one view build while covered.
-    pub(crate) fn a11y_activation_build_pending(&self) -> bool {
-        self.host.a11y().is_some_and(|t| t.activation_build)
-    }
+/// Whether first activation still owes one view build while covered.
+pub(crate) fn activation_build_pending(view: SemanticView<'_>) -> bool {
+    view.a11y().is_some_and(|t| t.activation_build)
+}
 
-    /// Clears the first-activation covered-build debt once a frame has committed.
-    pub(crate) fn clear_a11y_activation_build(&mut self) {
-        if let Some(tree) = self.host.a11y_mut() {
-            tree.activation_build = false;
+/// Clears the first-activation covered-build debt once a frame has committed.
+pub(crate) fn clear_activation_build(host: &mut SemanticHost<'_>) {
+    if let Some(tree) = host.a11y_mut() {
+        tree.activation_build = false;
+    }
+}
+
+/// Nobody listens any more: drop the tree, expire pending proxy/revisioned actions, and stop
+/// building updates. The runtime's monotonic revision counter is retained so a later activation
+/// starts at a strictly higher [`SemanticRevision`].
+pub(crate) fn deactivate(host: &mut SemanticHost<'_>) {
+    if host.a11y().is_none() { return; }
+    host.deactivate_a11y();
+    host.clear_a11y_proxy_actions();
+    host.clear_revisioned_a11y_actions();
+    if view_changed(host.view()) { host.invalidate(); }
+}
+
+/// Whether a view that called `Cx::a11y_active` last saw a different active state.
+pub(crate) fn view_changed(view: SemanticView<'_>) -> bool {
+    view.a11y_view_seen().is_some_and(|seen| seen != view.a11y().is_some())
+}
+
+/// Whether an assistive client has activated this runtime's accessibility tree.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[inline]
+pub(crate) fn active(view: SemanticView<'_>) -> bool { view.a11y().is_some() }
+
+/// `O(1)` check for changes that must flush immediately to desktop AccessKit even while
+/// scroll or drag motion is active: activation, held announcement, commit, live-text change,
+/// focus or link-focus move, caret-browse selection change, or `Tx::announce`.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn urgent(view: SemanticView<'_>) -> bool {
+    let Some(tree) = view.a11y() else { return false };
+    let nodes = view.nodes();
+    if view.drawn().len() != nodes.len() || nodes.is_empty() {
+        return false;
+    }
+    if tree.full || tree.held {
+        return true;
+    }
+    let Some(last) = tree.stamp.as_ref() else {
+        return true;
+    };
+    let ann = view.announcement();
+    last.commits != view.commits()
+        || last.live_texts != view.live_text_gen()
+        || last.announced != ann.said()
+        || ann.has_queued()
+        || last.focus != stamp::focus_hash(view)
+        || last.caret_sel != stamp::caret_sel_hash(view)
+}
+
+/// Whether live region `id` is temporarily muted after returning unchanged from behind a modal.
+pub(super) fn live_muted(view: SemanticView<'_>, id: AkId) -> bool {
+    view.a11y().is_some_and(|t| t.is_live_muted(id))
+}
+
+/// What the last update changed that AccessKit doesn't announce.
+#[cfg_attr(not(all(feature = "accessibility", target_os = "windows")), allow(dead_code))]
+pub(crate) fn changes(view: SemanticView<'_>) -> Changes {
+    view.a11y().map_or_else(Changes::default, |t| t.changes)
+}
+
+/// Latest published [`SemanticRevision`] on this runtime (`SemanticRevision::NONE` before first
+/// update; stays strictly monotonic across deactivation and between `activate()` and its first
+/// `update()`).
+#[cfg(test)]
+#[inline]
+pub(crate) fn current_revision(view: SemanticView<'_>) -> SemanticRevision {
+    view.last_semantic_revision()
+}
+
+/// The AccessKit [`TreeUpdate`] to send the adapter, when active and something it shows changed.
+#[cfg(test)]
+pub(crate) fn update(host: &mut SemanticHost<'_>) -> Option<TreeUpdate> {
+    update_with_revision(host).map(|(upd, _)| upd)
+}
+
+/// Builds the incremental or full AccessKit [`TreeUpdate`] and returns it paired with the
+/// monotonic [`SemanticRevision`] assigned to this emission, or `None` on an unchanged turn
+/// (zero heap allocations).
+pub(super) fn update_with_revision(
+    host: &mut SemanticHost<'_>,
+) -> Option<(TreeUpdate, SemanticRevision)> {
+    {
+        let view = host.view();
+        let nodes = view.nodes();
+        if view.a11y().is_none() || view_changed(view) || view.drawn().len() != nodes.len() || nodes.is_empty() {
+            return None;
         }
     }
-
-    /// Nobody listens any more: drop the tree and stop building it.
-    pub(crate) fn a11y_deactivate(&mut self) { self.host.a11y_deactivate(); }
-
-    /// Whether live region `id` is temporarily muted after returning unchanged from behind a modal.
-    pub(super) fn a11y_live_muted(&self, id: AkId) -> bool {
-        self.host.a11y().is_some_and(|t| t.is_live_muted(id))
+    if !host.a11y().is_some_and(|t| t.held) {
+        host.announcement_mut().advance_if_delivered();
     }
-
-    /// What the last update changed that AccessKit doesn't announce.
-    #[cfg_attr(not(all(feature = "accessibility", target_os = "windows")), allow(dead_code))]
-    pub(crate) fn a11y_changes(&self) -> Changes { self.host.a11y().map_or_else(Changes::default, |t| t.changes) }
-
-    /// The update to send the adapter, when the tree is active and something it shows changed
-    /// since the last one. `None` before the first frame has laid anything out.
-    pub(crate) fn a11y_update(&mut self) -> Option<TreeUpdate> {
-        if self.host.a11y().is_none() || self.paint.drawn.len() != self.tree.nodes.len() || self.tree.nodes.is_empty() { return None; }
-        let stamp = self.a11y_stamp();
-        let tree = self.host.a11y()?;
-        if !tree.full && !tree.held && tree.stamp.as_ref() == Some(&stamp) { return None; }
-        // Only scrolled or lazily shaped waiting paragraphs: rows keep their bounds in their
-        // viewport's content space, so only scroll viewports and long fields' drawn-line
-        // containers change, with zero work proportional to a field's full text.
-        let scrolled_only = !tree.full && !self.tree.has_sticky()
+    let stamp = stamp::compute(host);
+    let (scrolled_only, focus_only) = {
+        let view = host.view();
+        let tree = view.a11y()?;
+        if !tree.full && !tree.held && tree.stamp.as_ref() == Some(&stamp) {
+            return None;
+        }
+        // Only scrolled or lazily shaped waiting paragraphs: regular rows keep their bounds in
+        // their viewport's content space, so only scroll viewports, sticky subtrees, and long
+        // fields' drawn-line containers update, with zero work proportional to tree size.
+        let scrolled_only = !tree.full && !tree.held
             && tree.stamp.as_ref().is_some_and(|s| Stamp { scrolls: stamp.scrolls, text_fills: stamp.text_fills, ..s.clone() } == stamp);
-        let update = if scrolled_only {
-            self.a11y_scrolled(stamp)?
-        } else {
-            let mut found = self.a11y_walk();
-            let hold = self.host.a11y()?.full && self.host.announcement.recent();
-            let tree = self.host.a11y_mut()?;
-            let full = tree.full;
-            // Held words go out with the root, whose node carries the announcer.
-            let held = tree.held;
-            tree.sync_modal_live(&found, full);
-            for s in &mut found.slots {
-                if tree.is_live_muted(s.id) { s.print = mix(s.print, 1); }
+        // Pure focus move when no watched input, descendant-targeted truncation tooltip, live
+        // geometry binding, or queued announcement changed: return the new focus id and skip
+        // the full walk.
+        let focus_only = !scrolled_only
+            && !tree.full
+            && !tree.held
+            && !stamp.animating
+            && tree.cache.matches_nodes_gen(view.nodes_gen())
+            && !view.announcement().has_queued()
+            && tree.stamp.as_ref().is_some_and(|s| !s.animating && Stamp { focus: stamp.focus, ..s.clone() } == stamp)
+            && view.link_focus().is_none_or(|k| {
+                view.focused_index().is_some_and(|i| tree.sent.contains_key(&link_id(view.nodes()[i].id, k).0))
+            })
+            && tree.cache.allows_focus_only(view);
+        (scrolled_only, focus_only)
+    };
+    let result = if scrolled_only {
+        #[cfg(test)]
+        if let Some(tree) = host.a11y_mut() { tree.last_stats = cache::A11yWalkStats::default(); }
+        scroll::scrolled(host, stamp)?
+    } else if focus_only {
+        let (focus, focused_idx) = {
+            let view = host.view();
+            (focus_now(view), view.focused_index())
+        };
+        let revision = host.next_semantic_revision();
+        let tree = host.a11y_mut()?;
+        tree.cache.note_focus_only(focused_idx);
+        tree.stamp = Some(stamp);
+        tree.changes = Changes::default();
+        tree.revision = revision;
+        #[cfg(test)]
+        { tree.last_stats = cache::A11yWalkStats { focus_only: true, ..Default::default() }; }
+        (
+            TreeUpdate {
+                nodes: Vec::new(),
+                tree: None,
+                tree_id: TreeId::ROOT,
+                focus,
+            },
+            revision,
+        )
+    } else {
+        let modal_mask = node::modal_mask(host.view());
+        let rels = Relations::with_modal_mask(modal_mask.as_ref());
+        let (full, held, mut cache, mut changed, mut kept_boxes, mut sub_stack, mut scroll_rels) = {
+            let tree = host.a11y_mut()?;
+            (
+                tree.full,
+                // Held words go out with the root, whose node carries the announcer.
+                tree.held,
+                std::mem::take(&mut tree.cache),
+                std::mem::take(&mut tree.changed_scratch),
+                std::mem::take(&mut tree.kept_boxes_scratch),
+                std::mem::take(&mut tree.sub_stack),
+                std::mem::take(&mut tree.scroll_rels),
+            )
+        };
+        let outcome = cache::walk_cached(host.view(), modal_mask.as_ref(), &rels, &mut cache, full, stamp.caret_sel);
+        let found = cache.as_view();
+        let hold = full && host.view().announcement().recent();
+        host.a11y_mut()?.sync_modal_live(found, full);
+        let nodes = {
+            let view = host.view();
+            let tree = view.a11y()?;
+            changed.clear();
+            changed.reserve(found.slots.len());
+            for (k, s) in found.slots.iter().enumerate() {
+                let print = if tree.is_live_muted(s.id) { mix(s.print, 1) } else { s.print };
+                changed.push(full || (held && k == 0) || tree.sent.get(&s.id.0).is_none_or(|old| old.print != print));
             }
-            let tree = self.host.a11y()?;
-            let changed: Vec<bool> = found.slots.iter().enumerate()
-                .map(|(k, s)| full || (held && k == 0) || tree.sent.get(&s.id.0).is_none_or(|old| old.print != s.print)).collect();
-            let mut nodes = self.a11y_build(&found, &changed, &tree.name, hold);
-            let mut kept_boxes: Vec<AkId> = Vec::new();
-            for &(i, w, box_print) in &found.long_fields {
-                let box_id = lines_box_id(self.tree.nodes[i].id);
+            let mut built = walk::build(view, found, &changed, &tree.name, hold, &rels);
+            kept_boxes.clear();
+            let rt_nodes = view.nodes();
+            for &(i, w, box_print) in found.long_fields {
+                let box_id = lines_box_id(rt_nodes[i].id);
                 if full || tree.sent.get(&box_id.0).is_none_or(|old| old.print != box_print) {
-                    for (id, node) in self.a11y_build_lines_box(i, &w) {
-                        nodes.push((id, node, box_print));
+                    for (id, bnode) in text::build_lines_box(view, i, &w) {
+                        built.push((id, bnode, box_print));
                     }
                 } else {
                     kept_boxes.push(box_id);
                 }
             }
-            if hold { self.commit.dirty = true; }
-            let tree = self.host.a11y_mut()?;
-            tree.stamp = Some(stamp);
-            tree.full = false;
-            tree.held = hold;
-            tree.pass = tree.pass.wrapping_add(1);
-            let pass = tree.pass;
-            for s in &found.slots {
-                if let Some(old) = tree.sent.get_mut(&s.id.0) { old.pass = pass; }
+            if outcome.relations_dirty {
+                scroll_rels.clear();
             }
-            let mut out = Vec::with_capacity(nodes.len());
-            let (mut structure, mut moved) = (false, false);
-            for (id, node, print) in nodes {
-                // A text's lines and links come and go with it, and carry its fingerprint.
-                match tree.sent.get_mut(&id.0) {
-                    Some(old) => {
-                        structure |= old.node.children() != node.children();
-                        moved |= old.node.bounds() != node.bounds() || old.node.transform() != node.transform();
-                        old.pass = pass;
-                        old.print = print;
-                        old.node = node.clone();
-                    }
-                    None => {
-                        structure = true;
-                        tree.sent.insert(id.0, Sent { print, pass, live_sig: None, node: node.clone() });
-                    }
-                }
-                out.push((id, node));
-            }
-            for s in &found.slots {
-                if let Some(old) = tree.sent.get_mut(&s.id.0) { old.live_sig = s.live_sig; }
-            }
-            // Lines, block wrappers and links of unchanged texts stay: mark them seen.
-            for s in found.slots.iter().zip(&changed).filter(|(_, c)| !**c).map(|(s, _)| s) {
-                let mut stack: Vec<u64> = tree.sent.get(&s.id.0)
-                    .map(|o| o.node.children().iter().map(|c| c.0).filter(|&k| split_id(AkId(k)).1 != 0).collect())
-                    .unwrap_or_default();
-                while let Some(k) = stack.pop() {
-                    if let Some(old) = tree.sent.get_mut(&k) {
-                        old.pass = pass;
-                        stack.extend(old.node.children().iter().map(|c| c.0).filter(|&c| split_id(AkId(c)).1 != 0));
+            for &i in found.scrollers.iter().map(|(i, _)| i).chain(found.sticky_nodes.iter().map(|(i, _)| i)) {
+                if outcome.relations_dirty || !scroll_rels.contains_key(&i) {
+                    if let Some(resolved) = Relations::resolve_node(view, i, &rels) {
+                        scroll_rels.insert(i, resolved);
                     }
                 }
             }
-            for box_id in kept_boxes {
-                let line_kids: Vec<u64> = tree.sent.get(&box_id.0).map(|o| o.node.children().iter().map(|c| c.0).collect()).unwrap_or_default();
-                if let Some(old) = tree.sent.get_mut(&box_id.0) { old.pass = pass; }
-                for k in line_kids {
-                    if let Some(old) = tree.sent.get_mut(&k) { old.pass = pass; }
-                }
+            if !outcome.relations_dirty && !scroll_rels.is_empty() {
+                scroll_rels.retain(|&i, _| {
+                    found.scrollers.iter().any(|&(s, _)| s == i)
+                        || found.sticky_nodes.iter().any(|&(s, _)| s == i)
+                });
             }
-            let before = tree.sent.len();
-            tree.sent.retain(|_, s| s.pass == pass);
-            structure |= tree.sent.len() != before;
-            tree.changes = Changes { structure, moved };
-            tree.scrollers = found.scrollers;
-            tree.long_fields = found.long_fields.iter().map(|&(i, _, _)| i).collect();
-            TreeUpdate { nodes: out, tree: full.then(|| self.a11y_info()), tree_id: TreeId::ROOT, focus: found.focus }
+            built
         };
-        #[cfg(test)]
-        self.a11y_check_sent();
-        Some(update)
-    }
-
-    /// Tests: what was sent is what a whole build gives now.
-    #[cfg(test)]
-    fn a11y_check_sent(&self) {
-        if !CHECK_SENT.get() { return; }
-        let Some(tree) = self.host.a11y() else { return };
-        let whole = self.accessibility_tree();
-        assert_eq!(whole.nodes.len(), tree.sent.len(), "the sent tree has the whole tree's nodes");
-        for (id, node) in &whole.nodes {
-            let sent = tree.sent.get(&id.0).map(|s| &s.node);
-            assert_eq!(sent, Some(node), "node {id:?} changed without its fingerprint");
-        }
-    }
-
-    /// A turn that only scrolled or filled waiting paragraphs: rebuilds the scroll viewports and
-    /// any affected long field's `lines_box_id` container alone, never the field or its value.
-    fn a11y_scrolled(&mut self, stamp: Stamp) -> Option<TreeUpdate> {
-        let scrollers = std::mem::take(&mut self.host.a11y_mut()?.scrollers);
-        let long_fields = std::mem::take(&mut self.host.a11y_mut()?.long_fields);
-        let mut changed = Vec::new();
-        let (mut structure, mut moved) = (false, false);
-        for &(i, w) in &scrollers {
-            let Some(role) = self.a11y_role(i) else { continue };
-            let mut node = self.a11y_node(i, role, &w);
-            let id = element_id(self.tree.nodes[i].id);
-            let tree = self.host.a11y_mut()?;
-            let Some(old) = tree.sent.get_mut(&id.0) else { continue };
-            node.set_children(old.node.children().to_vec());
-            if let Some(size) = old.node.size_of_set() { node.set_size_of_set(size); }
-            if let Some(ls) = old.node.list_style() { node.set_list_style(ls); }
-            if let Some(rows) = old.node.row_count() { node.set_row_count(rows); }
-            if let Some(row) = old.node.row_index() { node.set_row_index(row); }
-            if old.node != node {
-                moved = true;
-                changed.push((id, node.clone()));
-                old.node = node;
-            }
-            // Its fingerprint no longer matches what was sent: the next walk rebuilds it.
-            old.print = old.print.wrapping_add(1);
-        }
-        for &i in &long_fields {
-            if i >= self.tree.nodes.len() || !self.a11y_uses_long_field(i) { continue; }
-            let w = self.a11y_walk_at(i);
-            let box_print = self.a11y_lines_box_print(i, &w);
-            let box_id = lines_box_id(self.tree.nodes[i].id);
-            let same = self.host.a11y().is_some_and(|t| t.sent.get(&box_id.0).is_some_and(|o| o.print == box_print));
-            if same { continue; }
-            let built = self.a11y_build_lines_box(i, &w);
-            let Some(tree) = self.host.a11y_mut() else { break };
-            let old_kids: Vec<AkId> = tree.sent.get(&box_id.0).map(|o| o.node.children().to_vec()).unwrap_or_default();
-            let new_kids: Vec<AkId> = built.first().map(|(_, b)| b.children().to_vec()).unwrap_or_default();
-            for old_kid in old_kids {
-                if !new_kids.contains(&old_kid) {
-                    tree.sent.remove(&old_kid.0);
-                    structure = true;
-                }
-            }
-            let pass = tree.pass;
-            for (id, node) in built {
-                match tree.sent.get_mut(&id.0) {
-                    Some(old) => {
-                        if old.node != node {
-                            structure |= old.node.children() != node.children();
-                            moved |= old.node.bounds() != node.bounds();
-                            changed.push((id, node.clone()));
-                            old.node = node;
-                        }
-                        old.print = box_print;
-                        old.pass = pass;
-                    }
-                    None => {
-                        structure = true;
-                        tree.sent.insert(id.0, Sent { print: box_print, pass, live_sig: None, node: node.clone() });
-                        changed.push((id, node));
-                    }
-                }
+        if hold {
+            host.mark_dirty();
+        } else {
+            host.announcement_mut().mark_delivered();
+            if host.view().announcement().has_queued() {
+                host.schedule_immediate_wake();
             }
         }
-        let tree = self.host.a11y_mut()?;
-        tree.scrollers = scrollers;
-        tree.long_fields = long_fields;
+        let focus = found.focus;
+        let revision = host.next_semantic_revision();
+        let tree = host.a11y_mut()?;
         tree.stamp = Some(stamp);
+        tree.full = false;
+        tree.held = hold;
+        tree.pass = tree.pass.wrapping_add(1);
+        let pass = tree.pass;
+        for s in found.slots {
+            if let Some(old) = tree.sent.get_mut(&s.id.0) { old.pass = pass; }
+        }
+        let mut out = Vec::with_capacity(nodes.len());
+        let (mut structure, mut moved) = (false, false);
+        for (id, built_node, print) in nodes {
+            // A text's lines and links come and go with it, and carry its fingerprint.
+            match tree.sent.get_mut(&id.0) {
+                Some(old) => {
+                    structure |= old.children() != built_node.children();
+                    moved |= old.bounds() != built_node.bounds()
+                        || old.transform() != built_node.transform();
+                    old.update_from_node(print, pass, &built_node);
+                }
+                None => {
+                    structure = true;
+                    tree.sent.insert(id.0, Sent::from_node(print, pass, None, &built_node));
+                }
+            }
+            out.push((id, built_node));
+        }
+        for s in found.slots {
+            if let Some(old) = tree.sent.get_mut(&s.id.0) { old.set_live_sig(s.live_sig); }
+        }
+        // Lines, block wrappers and links of unchanged texts stay: mark them seen.
+        sub_stack.clear();
+        for (s, &is_changed) in found.slots.iter().zip(changed.iter()) {
+            if is_changed { continue; }
+            if let Some(o) = tree.sent.get(&s.id.0) {
+                sub_stack.extend(o.children().iter().map(|c| c.0).filter(|&k| split_id(AkId(k)).1 != 0));
+            }
+            while let Some(k) = sub_stack.pop() {
+                if let Some(old) = tree.sent.get_mut(&k) {
+                    old.pass = pass;
+                    sub_stack.extend(old.children().iter().map(|c| c.0).filter(|&c| split_id(AkId(c)).1 != 0));
+                }
+            }
+        }
+        for &box_id in &kept_boxes {
+            sub_stack.clear();
+            if let Some(o) = tree.sent.get_mut(&box_id.0) {
+                o.pass = pass;
+                sub_stack.extend(o.children().iter().map(|c| c.0));
+            }
+            for &k in &sub_stack {
+                if let Some(old) = tree.sent.get_mut(&k) { old.pass = pass; }
+            }
+        }
+        let before = tree.sent.len();
+        tree.sent.retain(|_, s| s.pass == pass);
+        structure |= tree.sent.len() != before;
         tree.changes = Changes { structure, moved };
-        let focus = self.a11y_focus_now();
-        Some(TreeUpdate { nodes: changed, tree: None, tree_id: TreeId::ROOT, focus })
-    }
+        tree.revision = revision;
+        if full { tree.reset_revision = revision; }
+        tree.scrollers.clear();
+        tree.scrollers.extend_from_slice(found.scrollers);
+        tree.sticky_nodes.clear();
+        tree.sticky_nodes.extend_from_slice(found.sticky_nodes);
+        tree.proxy_focus = found.proxy_focus;
+        tree.long_fields.clear();
+        tree.long_fields.extend(found.long_fields.iter().map(|&(i, _, _)| i));
+        #[cfg(test)]
+        { tree.last_stats = outcome.stats; }
+        tree.cache = cache;
+        tree.scroll_rels = scroll_rels;
+        tree.changed_scratch = changed;
+        tree.kept_boxes_scratch = kept_boxes;
+        tree.sub_stack = sub_stack;
+        (TreeUpdate { nodes: out, tree: full.then(tree_info), tree_id: TreeId::ROOT, focus }, revision)
+    };
+    if !focus_only && !scrolled_only && let Some(tree) = host.a11y_mut() { tree.sync_gauge(); }
+    #[cfg(test)]
+    check_sent(host.view());
+    Some(result)
+}
 
-    fn a11y_walk_at(&self, i: usize) -> Walk {
-        let mut ancs = Vec::new();
-        let mut cur = self.tree.nodes[i].parent;
-        while let Some(p) = cur {
-            ancs.push(p);
-            cur = self.tree.nodes[p].parent;
-        }
-        let mut w = Walk { clip_y: [0.0, self.viewport.1], ..Walk::default() };
-        for p in ancs.into_iter().rev() {
-            let pn = &self.tree.nodes[p];
-            if !self.allowed(p) || self.subtree_exiting(p) {
-                w.delegated_a11y = false;
-            } else if !pn.a11y.disabled && pn.handlers.get().is_some_and(|h| h.on_a11y_action.is_some()) {
-                w.delegated_a11y = true;
-            }
-            if pn.vis.clip.is_some() || pn.scroll.is_some() {
-                let pr = self.paint.drawn[p];
-                w.clip_y = [w.clip_y[0].max(pr[1]), w.clip_y[1].min(pr[1] + pr[3].max(0.0))];
-            }
-            if let Some(st) = self.scroll.scrolls.get(&pn.id) {
-                let [x, y] = self.content_to_window(p, [st.drawn_x, st.drawn.y()]);
-                w.shift = [w.shift[0] + x, w.shift[1] + y];
-                w.scrolled = true;
-            }
-        }
-        w
+/// Tests: what was sent is what a whole build gives now.
+#[cfg(test)]
+fn check_sent(view: SemanticView<'_>) {
+    if !CHECK_SENT.get() { return; }
+    let Some(tree) = view.a11y() else { return };
+    let whole = accessibility_tree(view);
+    assert_eq!(whole.nodes.len(), tree.sent.len(), "the sent tree has the whole tree's nodes");
+    for (id, node) in &whole.nodes {
+        let sent = tree.sent.get(&id.0);
+        assert!(
+            sent.is_some_and(|s| s.matches_node(node)),
+            "node {id:?} changed without its fingerprint"
+        );
     }
+}
 
-    /// The node holding keyboard focus, when it is in the sent tree.
-    fn a11y_focus_now(&self) -> AkId {
-        let Some(i) = self.focused_index() else { return ROOT };
-        let n = &self.tree.nodes[i];
-        let id = self.link_focus().filter(|&k| n.text.as_ref().is_some_and(|t| k < t.cold.links.len()))
-            .map_or(element_id(n.id), |k| link_id(n.id, k));
-        let sent = self.host.a11y().is_some_and(|t| t.sent.contains_key(&id.0));
-        if sent { id } else { ROOT }
-    }
+/// The accessibility focus in the sent tree.
+pub(super) fn focus_now(view: SemanticView<'_>) -> AkId {
+    if let Some(id) = view.a11y().and_then(|t| t.proxy_focus) { return id; }
+    let Some(i) = view.focused_index() else { return ROOT };
+    let n = &view.nodes()[i];
+    let id = view.link_focus().filter(|&k| n.text().is_some_and(|t| k < t.cold.links.len()))
+        .map_or(element_id(n.id), |k| link_id(n.id, k));
+    let sent = view.a11y().is_some_and(|t| t.sent.contains_key(&id.0));
+    if sent { id } else { ROOT }
+}
 
-    /// The whole tree now, whether or not a client listens: `--tree` and tests read it.
-    pub fn accessibility_tree(&self) -> TreeUpdate {
-        let found = self.a11y_walk();
-        let name = self.host.a11y().map_or("", |t| t.name.as_str());
-        let mut nodes: Vec<(AkId, AkNode)> = self.a11y_build(&found, &vec![true; found.slots.len()], name, false).into_iter().map(|(id, n, _)| (id, n)).collect();
-        for &(i, w, _) in &found.long_fields {
-            nodes.extend(self.a11y_build_lines_box(i, &w));
-        }
-        TreeUpdate { nodes, tree: Some(self.a11y_info()), tree_id: TreeId::ROOT, focus: found.focus }
+/// The whole tree now, whether or not a client listens: `--tree` and tests read it.
+pub(crate) fn accessibility_tree(view: SemanticView<'_>) -> TreeUpdate {
+    let modal_mask = node::modal_mask(view);
+    let rels = Relations::with_modal_mask(modal_mask.as_ref());
+    let found = walk::walk(view, modal_mask.as_ref(), &rels);
+    let name = view.a11y().map_or("", |t| t.name.as_str());
+    let mut nodes: Vec<(AkId, AkNode)> = walk::build(view, found.as_view(), &vec![true; found.slots.len()], name, false, &rels)
+        .into_iter()
+        .map(|(id, n, _)| (id, n))
+        .collect();
+    for &(i, w, _) in &found.long_fields {
+        nodes.extend(text::build_lines_box(view, i, &w));
     }
+    TreeUpdate { nodes, tree: Some(tree_info()), tree_id: TreeId::ROOT, focus: found.focus }
+}
 
-    /// [`Runtime::accessibility_tree`] as nested JSON, as `--tree` writes it under
-    /// `"accessibility"`: each node's role, key, name, value, states, actions and bounds in
-    /// window points. Tests assert on it.
-    pub fn accessibility_json(&self) -> serde_json::Value {
-        crate::a11y::dump::json(&self.accessibility_tree(), false)
-    }
+/// [`accessibility_tree`] as nested JSON, as `--tree` writes it under `"accessibility"`.
+pub(crate) fn accessibility_json(view: SemanticView<'_>) -> serde_json::Value {
+    super::dump::json(&accessibility_tree(view), false)
+}
 
-    fn a11y_info(&self) -> TreeInfo {
-        TreeInfo { root: ROOT, toolkit_name: Some("Rune".into()), toolkit_version: Some(env!("CARGO_PKG_VERSION").into()) }
-    }
+fn tree_info() -> TreeInfo {
+    TreeInfo { root: ROOT, toolkit_name: Some("Rune".into()), toolkit_version: Some(env!("CARGO_PKG_VERSION").into()) }
+}
 
-    fn a11y_stamp(&self) -> Stamp {
-        let mut scrolls = 0u64;
-        for (id, s) in &self.scroll.scrolls {
-            scrolls = scrolls.wrapping_add(id.0.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (s.drawn_x.to_bits() as u64) << 32 ^ s.drawn.y().to_bits() as u64);
-        }
-        let mut text_fills = 0u64;
-        let mut text_settled = 0u64;
-        for (idx, n) in self.tree.nodes.iter().enumerate() {
-            if n.is_secure() { continue; }
-            if let Some(tl) = &n.text_layout {
-                if n.input.is_some() {
-                    text_fills = mix(text_fills, tl.address() as u64);
-                }
-                if let crate::text::TextLayout::Paragraphs(p) = tl {
-                    text_settled = mix(mix(text_settled, n.id.0), u64::from(p.waiting()));
-                }
-            } else if n.text.as_deref().is_some_and(|t| t.positioned().is_some()) {
-                let d = self.paint.drawn[idx];
-                let z = self.paint.drawn_scale.get(idx).copied().unwrap_or(1.0);
-                text_settled = mix(
-                    mix(text_settled, n.id.0),
-                    mix(u64::from(z.to_bits()), u64::from(d[2].to_bits()) ^ (u64::from(d[3].to_bits()) << 32)),
-                );
-            }
-        }
-        let focus = self.kbd.focus.path().map_or(0, hash_str) ^ self.link_focus().map_or(0, |k| k as u64 + 1) << 48;
-        let caret_sel = self.caret_browse_endpoints().map_or(0, |(h, ai, a, fi, f)| {
-            mix(mix(mix(mix(self.tree.nodes[h].id.0, self.tree.nodes[ai].id.0), a as u64), self.tree.nodes[fi].id.0), f as u64)
-        });
-        Stamp {
-            commits: self.commit.commits,
-            live_texts: self.frame.live_text_gen,
-            scrolls,
-            text_fills,
-            text_settled,
-            focus,
-            caret_sel,
-            animating: self.animating,
-            viewport: (self.viewport.0.to_bits(), self.viewport.1.to_bits(), self.env.scale.to_bits()),
-            name: self.host.window_title.current().map_or(0, hash_str),
-            tooltip: self.help_tooltip().map_or(0, |(t, r)| mix(hash_str(t), r[0].to_bits() as u64 ^ (r[1].to_bits() as u64) << 32)),
-            announced: self.host.announcement.said(),
-        }
-    }
+#[cfg(test)]
+pub(crate) fn stamp_nodes_len(view: SemanticView<'_>) -> usize {
+    view.a11y().map_or(0, |t| t.stamp_nodes.len())
+}
+
+#[cfg(test)]
+pub(crate) fn walk_builds_key_index(view: SemanticView<'_>) -> bool {
+    let modal_mask = node::modal_mask(view);
+    let rels = Relations::with_modal_mask(modal_mask.as_ref());
+    let found = walk::walk(view, modal_mask.as_ref(), &rels);
+    let _built = walk::build(view, found.as_view(), &vec![true; found.slots.len()], "NoRel", false, &rels);
+    rels.is_built()
+}
+
+#[cfg(test)]
+pub(crate) fn last_walk_stats(view: SemanticView<'_>) -> cache::A11yWalkStats {
+    view.a11y().map_or_else(Default::default, |t| t.last_stats)
+}
+
+#[cfg(test)]
+pub(super) fn last_scroll_built_key_index(view: SemanticView<'_>) -> bool {
+    view.a11y().is_some_and(|t| t.last_scroll_built_key_index)
 }

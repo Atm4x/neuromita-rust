@@ -36,7 +36,7 @@ impl GuideWindow {
         spec.min_size = Some((820.0, 560.0));
         spec.families = ("Segoe UI Variable, Segoe UI, Arial, Arimo, Liberation Sans, Inter", "ui-monospace");
         let (handle, _) = app.window(WindowSpec::new("guide-window", spec)
-            .options(WindowOptions { visible: false, ..Default::default() })
+            .options(WindowOptions::default().visible(false))
             .on_close(|window, _| window.send(GuideAction::Close)));
         handle.update(move |window, _| {
             window.sink = Some(Arc::new(move |generation, action| {

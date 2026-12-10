@@ -67,16 +67,20 @@ impl RuntimeCore {
             .filter(|n| !self.is_exiting(n.id))
             .map(|n| {
                 let live = super::paint_tracks::live_colors(n);
-                let mut text = n.text.clone();
+                let mut text = n.text().cloned();
                 if live.text && let Some(t) = &mut text { t.color = Color::TRANSPARENT; }
+                let input_text = n.text_spec()
+                    .filter(|t| t.is_input_plain_content() && !t.redacted)
+                    .and_then(|_| n.input.as_deref().map(|i| i.edit.text.clone()));
                 NodePrint {
-                    path: n.path.clone(),
+                    path: n.path.to_string(),
                     target: n.target,
                     fill: (!live.fill).then_some(n.vis.fill),
                     border: (if live.border { Color::TRANSPARENT } else { n.vis.border() }, n.vis.border_width()),
                     opacity: n.vis.opacity,
                     radius: n.vis.radii(),
                     text,
+                    input_text,
                 }
             })
             .collect())
@@ -116,6 +120,7 @@ struct NodePrint {
     opacity: f32,
     radius: [f32; 4],
     text: Option<crate::cold::SharedBox<TextSpec>>,
+    input_text: Option<String>,
 }
 
 /// The first element whose build differs: what differs, and the two values where they're short.
@@ -185,13 +190,13 @@ fn points(xs: &[f32]) -> String {
 }
 
 #[cfg(debug_assertions)]
-fn snippet(t: &TextSpec) -> String {
+fn snippet_str(t: &TextSpec, content: &str) -> String {
     if t.redacted { return "[redacted]".into(); }
     if t.cold.live.is_some() { return "(live)".into(); }
     const MAX: usize = 40;
-    match t.content.char_indices().nth(MAX) {
-        Some((at, _)) => format!("{:?}", format!("{}…", &t.content[..at])),
-        None => format!("{:?}", t.content),
+    match content.char_indices().nth(MAX) {
+        Some((at, _)) => format!("{:?}", format!("{}…", &content[..at])),
+        None => format!("{:?}", content),
     }
 }
 
@@ -215,17 +220,23 @@ impl NodePrint {
             (None, None) => return None,
             (Some(a), Some(b)) => (a, b),
             (a, b) => {
-                let show = |t: &Option<crate::cold::SharedBox<TextSpec>>| t.as_ref().map_or("no text".into(), |t| snippet(t));
-                return Some(Difference { path: self.path.clone(), what: "text", values: Some((show(a), show(b))) });
+                let show = |t: &Option<crate::cold::SharedBox<TextSpec>>, inp: Option<&str>| {
+                    t.as_ref().map_or("no text".into(), |t| snippet_str(t, inp.unwrap_or(t.content.as_str())))
+                };
+                return Some(Difference { path: self.path.clone(), what: "text", values: Some((show(a, self.input_text.as_deref()), show(b, now.input_text.as_deref()))) });
             }
         };
+        let (ca, cb) = (self.input_text.as_deref().unwrap_or(a.content.as_str()), now.input_text.as_deref().unwrap_or(b.content.as_str()));
+        if key(|h| a.cold.live.is_none().then_some(ca).hash(h)) != key(|h| b.cold.live.is_none().then_some(cb).hash(h)) {
+            return Some(Difference { path: self.path.clone(), what: "text", values: Some((snippet_str(a, ca), snippet_str(b, cb))) });
+        }
         type TextPart = (&'static str, fn(&TextSpec) -> u64, Option<fn(&TextSpec) -> String>);
-        let parts: [TextPart; 22] = [
-            ("text", |t| key(|h| t.cold.live.is_none().then_some(&t.content).hash(h)), Some(snippet)),
+        let parts: [TextPart; 34] = [
             ("text colour", |t| key(|h| rgba(t.color).hash(h)), Some(|t| colour(t.color))),
             ("text style", |t| key(|h| bits(&[t.style.size, t.style.weight]).hash(h)), Some(|t| format!("{:.1}pt weight {}", t.style.size, t.style.weight))),
             ("text indent", |t| u64::from(if t.cold.text_indent == 0.0 { 0 } else { t.cold.text_indent.to_bits() }), Some(|t| format!("{:.1}pt", t.cold.text_indent))),
             ("hanging indent", |t| { let (tag, b) = t.cold.hanging_indent.hash_bits(); u64::from(b) | (u64::from(tag) << 32) }, Some(|t| match t.cold.hanging_indent { crate::text::HangingIndent::None => "none".into(), crate::text::HangingIndent::Points(pt) => format!("{pt:.1}pt"), crate::text::HangingIndent::Chars(n) => format!("{n}ch") })),
+            ("line layouts", |t| crate::text::mix_line_layouts(0, &t.cold.line_layouts), Some(|t| format!("{} lines", t.cold.line_layouts.len()))),
             ("vertical align", |t| t.cold.align_y as u64, Some(|t| format!("{:?}", t.cold.align_y))),
             ("pills", |t| key(|h| for p in &t.cold.pills {
                 (
@@ -246,7 +257,10 @@ impl NodePrint {
             }), None),
             ("rings", |t| key(|h| for &(a, b, c, w) in &t.cold.rings { (a, b, c, w.to_bits()).hash(h) }), None),
             ("strikes", |t| key(|h| t.cold.strikes.hash(h)), None),
+            ("double strikes", |t| key(|h| t.cold.double_strikes.hash(h)), None),
+            ("double underlines", |t| key(|h| t.cold.double_underlines.hash(h)), None),
             ("overlines", |t| key(|h| t.cold.overlines.hash(h)), None),
+            ("text decorations", |t| key(|h| t.cold.text_decorations.hash(h)), None),
             ("span boxes", |t| key(|h| for b in &t.cold.span_boxes {
                 (
                     b.start,
@@ -275,10 +289,13 @@ impl NodePrint {
             ("highlights", |t| key(|h| for hl in &t.cold.highlights {
                 (hl.start, hl.end, hl.bg, hl.fg, hl.pad.to_bits(), &hl.key, hl.ring.map(|(c, w)| (c, w.to_bits()))).hash(h)
             }), None),
-            ("line fills", |t| key(|h| for f in &t.cold.line_fills {
-                (f.start, f.end, f.bg, f.left_bar.map(|(w, c)| (w.to_bits(), c)), f.radius.to_bits()).hash(h)
-            }), None),
+            ("line fills", |t| key(|h| t.cold.line_fills.hash(h)), None),
             ("no-wrap ranges", |t| key(|h| t.cold.no_wrap_ranges.hash(h)), None),
+            ("text source", |t| key(|h| (t.case(), t.cold.live.is_none().then_some(&t.cold.source)).hash(h)), None),
+            ("text case ranges", |t| key(|h| t.cold.case_ranges.hash(h)), None),
+            ("concealed ranges", |t| key(|h| t.cold.concealed.hash(h)), None),
+            ("replacement ranges", |t| key(|h| t.cold.replacements.hash(h)), None),
+            ("a11y replacement ranges", |t| key(|h| t.cold.a11y_replacements.hash(h)), None),
             ("text stroke", |t| key(|h| t.cold.text_stroke.map(|s| (s.width.to_bits(), rgba(s.color))).hash(h)), None),
             ("text shadows", |t| key(|h| for sh in &t.cold.text_shadows {
                 (sh.x.to_bits(), sh.y.to_bits(), sh.blur.to_bits(), rgba(sh.color)).hash(h);
@@ -286,6 +303,12 @@ impl NodePrint {
             ("text gradient", |t| key(|h| t.cold.text_gradient.hash(h)), None),
             ("span styles", |t| key(|h| t.cold.span_styles.hash(h)), None),
             ("font features", |t| key(|h| t.cold.font_features.hash(h)), None),
+            ("mono tab columns", |t| u64::from(t.cold.mono_tab_columns.get()), None),
+            ("text helps", |t| key(|h| for th in &t.cold.helps {
+                (th.start, th.end, &th.text, th.side.map(|s| s as u8), th.delay.map(f64::to_bits)).hash(h);
+            }), None),
+            ("line height mode", |t| t.cold.line_height_mode as u64, Some(|t| format!("{:?}", t.cold.line_height_mode))),
+            ("text columns", |t| key(|h| t.cold.text_columns.hash_bits().hash(h)), None),
         ];
         parts.iter().find(|(_, k, _)| k(a) != k(b)).map(|&(what, _, show)| Difference {
             path: self.path.clone(),

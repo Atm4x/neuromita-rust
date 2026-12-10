@@ -19,7 +19,9 @@ use crate::windows::AnyWindowSpec;
 use super::editor::EditorSnapshot;
 #[cfg(target_os = "android")]
 use crate::Haptic;
-use crate::{ColorScheme, KeyEvent, TouchPhase};
+#[cfg(test)]
+use crate::KeyEvent;
+use crate::{ColorScheme, TouchPhase};
 
 use super::page::{AndroidPage, PageShellAction, StackEnv};
 pub(crate) use super::page::PageEntry;
@@ -28,9 +30,11 @@ use super::host::ViewBridge;
 #[cfg(target_os = "android")]
 use super::ime_window::{ImeEdit, ImeWindow, WindowSync};
 #[cfg(target_os = "android")]
-use super::input::TextInputAction;
+use super::input::{MappedKey, TextInputAction};
 #[cfg(target_os = "android")]
 use super::picker::{PickAnswer, PickStep};
+#[cfg(target_os = "android")]
+use super::presence::PresenceStep;
 #[cfg(target_os = "android")]
 use super::surface::AndroidSurface;
 
@@ -59,8 +63,12 @@ pub(crate) struct PageStack {
     handle_events: Arc<Mutex<Vec<WakeEvent>>>,
     waker: Waker,
     env: StackEnv,
+    host_visible: bool,
+    host_focused: bool,
     #[cfg(target_os = "android")]
     pending_pick_owner: Option<(u64, usize)>,
+    #[cfg(target_os = "android")]
+    pending_presence_owner: Option<(u64, usize)>,
 }
 
 impl PageStack {
@@ -71,8 +79,12 @@ impl PageStack {
             handle_events: Arc::new(Mutex::new(Vec::new())),
             waker,
             env: StackEnv::default(),
+            host_visible: false,
+            host_focused: false,
             #[cfg(target_os = "android")]
             pending_pick_owner: None,
+            #[cfg(target_os = "android")]
+            pending_presence_owner: None,
         }
     }
 
@@ -111,53 +123,100 @@ impl PageStack {
         }
     }
 
-    pub(crate) fn set_viewport(&mut self, viewport: (f32, f32), scale: f32) {
-        self.env.viewport = viewport;
-        self.env.scale = scale;
-        let env = self.env;
+    fn sync_top_env(&mut self) {
+        let env = self.env.clone();
         if let Some(top) = self.top_page_mut() {
             top.sync_env(env);
         }
+    }
+
+    pub(crate) fn set_viewport(&mut self, viewport: (f32, f32), scale: f32) {
+        self.env.viewport = viewport;
+        self.env.scale = scale;
+        self.sync_top_env();
     }
 
     pub(crate) fn set_safe_area(&mut self, insets: [f32; 4]) {
         self.env.safe_area = insets;
-        let env = self.env;
-        if let Some(top) = self.top_page_mut() {
-            top.sync_env(env);
-        }
+        self.sync_top_env();
     }
 
     pub(crate) fn set_keyboard_inset(&mut self, points: f32) {
         self.env.keyboard_inset = points;
-        let env = self.env;
-        if let Some(top) = self.top_page_mut() {
-            top.sync_env(env);
-        }
+        self.sync_top_env();
+    }
+
+    pub(crate) fn set_display_features(&mut self, features: Vec<crate::DisplayFeature>) {
+        self.env.display_features = if features.is_empty() { None } else { Some(std::rc::Rc::from(features)) };
+        self.sync_top_env();
     }
 
     pub(crate) fn set_dark(&mut self, dark: bool) {
         self.env.dark = dark;
-        let env = self.env;
-        if let Some(top) = self.top_page_mut() {
-            top.sync_env(env);
+        self.sync_top_env();
+    }
+
+    pub(crate) fn set_accent(&mut self, accent: crate::SystemAccent) {
+        self.env.accent = accent;
+        self.sync_top_env();
+    }
+
+    pub(crate) fn set_reduced_transparency(&mut self, reduced: bool) {
+        self.env.reduced_transparency = reduced;
+        self.sync_top_env();
+    }
+
+    pub(crate) fn set_text_scale(&mut self, scale: f32) {
+        self.env.text_scale = super::machine::sanitize_text_scale(scale);
+        self.sync_top_env();
+    }
+
+    pub(crate) fn set_host_visible(&mut self, visible: bool) {
+        if self.host_visible == visible {
+            return;
         }
+        self.host_visible = visible;
+        if let Some(top) = self.top_page_mut() {
+            top.set_host_visible(visible);
+        }
+    }
+
+    pub(crate) fn set_host_focused(&mut self, focused: bool) {
+        if self.host_focused == focused {
+            return;
+        }
+        self.host_focused = focused;
+        if let Some(top) = self.top_page_mut() {
+            top.set_host_focused(focused);
+        }
+    }
+
+    pub(crate) fn set_touch_controls(&mut self, touch: bool) {
+        self.env.touch_controls = touch;
+        self.sync_top_env();
     }
 
     pub(crate) fn set_touch_long_press(&mut self, secs: Option<f64>) {
         self.env.touch_long_press = secs;
-        let env = self.env;
-        if let Some(top) = self.top_page_mut() {
-            top.sync_env(env);
-        }
+        self.sync_top_env();
     }
 
+    #[cfg(test)]
     pub(crate) fn touch(&mut self, id: u64, phase: TouchPhase, x: f32, y: f32, time_secs: f64) {
-        let env = self.env;
-        let wake = self.waker.clone();
-        if let Some(top) = self.top_page_mut() {
-            top.touch(id, phase, x, y, time_secs, env, &wake);
-        }
+        self.touch_with_telemetry(id, phase, x, y, time_secs, crate::el::PointerTelemetry::touch(id, None));
+    }
+    pub(crate) fn touch_with_telemetry(&mut self, id: u64, phase: TouchPhase, x: f32, y: f32, time_secs: f64, telemetry: crate::el::PointerTelemetry) {
+        let (env, wake) = (self.env.clone(), self.waker.clone());
+        if let Some(top) = self.top_page_mut() { top.touch(id, phase, x, y, time_secs, telemetry, env, &wake); }
+    }
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn pointer_hover(&mut self, x: f32, y: f32, telemetry: crate::el::PointerTelemetry) {
+        let (env, wake) = (self.env.clone(), self.waker.clone());
+        if let Some(top) = self.top_page_mut() { top.pointer_hover(x, y, telemetry, env, &wake); }
+    }
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn pointer_leave(&mut self) {
+        if let Some(top) = self.top_page_mut() { top.pointer_leave(); }
     }
 
     #[cfg(target_os = "android")]
@@ -172,14 +231,14 @@ impl PageStack {
 
     #[cfg(target_os = "android")]
     pub(crate) fn text_input(&mut self, action: TextInputAction) -> bool {
-        let env = self.env;
+        let env = self.env.clone();
         let wake = self.waker.clone();
         self.top_page_mut().is_some_and(|p| p.text_input(action, env, &wake))
     }
 
     #[cfg(target_os = "android")]
     pub(crate) fn ime_edit(&mut self, edit: ImeEdit) -> bool {
-        let env = self.env;
+        let env = self.env.clone();
         let wake = self.waker.clone();
         self.top_page_mut().is_some_and(|p| p.ime_edit(edit, env, &wake))
     }
@@ -190,10 +249,10 @@ impl PageStack {
     }
 
     #[cfg(target_os = "android")]
-    pub(crate) fn key_up(&mut self, ev: KeyEvent) -> bool {
-        let env = self.env;
+    pub(crate) fn key_up(&mut self, mapped: MappedKey) -> bool {
+        let env = self.env.clone();
         let wake = self.waker.clone();
-        self.top_page_mut().is_some_and(|p| p.key_up(ev, env, &wake))
+        self.top_page_mut().is_some_and(|p| p.key_up(mapped, env, &wake))
     }
 
     #[cfg(target_os = "android")]
@@ -293,16 +352,16 @@ impl PageStack {
         if let Some(prev) = prev_top
             && let Some(Some(page)) = self.slots.get_mut(prev)
         {
-            page.set_active(false, self.env, &self.waker);
+            page.set_active(false, self.host_visible, self.host_focused, self.env.clone(), &self.waker);
         }
         if let Some(pos) = self.visible_stack.iter().position(|&s| s == slot) {
             self.visible_stack.remove(pos);
         }
         self.visible_stack.push(slot);
-        let env = self.env;
+        let env = self.env.clone();
         let wake = self.waker.clone();
         if let Some(Some(page)) = self.slots.get_mut(slot) {
-            page.set_active(true, env, &wake);
+            page.set_active(true, self.host_visible, self.host_focused, env, &wake);
             page.announce_created();
         }
     }
@@ -338,16 +397,16 @@ impl PageStack {
         };
         let was_top = pos + 1 == self.visible_stack.len();
         self.visible_stack.remove(pos);
-        let env = self.env;
+        let env = self.env.clone();
         let wake = self.waker.clone();
         if let Some(Some(page)) = self.slots.get_mut(slot) {
-            page.set_active(false, env, &wake);
+            page.set_active(false, self.host_visible, self.host_focused, env.clone(), &wake);
         }
         if was_top
             && let Some(&next) = self.visible_stack.last()
             && let Some(Some(page)) = self.slots.get_mut(next)
         {
-            page.set_active(true, env, &wake);
+            page.set_active(true, self.host_visible, self.host_focused, env, &wake);
         }
         true
     }
@@ -368,21 +427,22 @@ impl PageStack {
         if visible_pos.is_none() && keep {
             return false;
         }
-        let env = self.env;
+        let env = self.env.clone();
         let wake = self.waker.clone();
         let was_top = visible_pos.is_some_and(|pos| pos + 1 == self.visible_stack.len());
         if let Some(pos) = visible_pos {
             self.visible_stack.remove(pos);
         }
         if visible_pos.is_some() {
-            page.run_on_close(env, &wake);
+            page.run_on_close(env.clone(), &wake);
         }
         page.cancel_file_dialogs();
+        page.cancel_user_presence();
         page.mark_closed();
         #[cfg(target_os = "android")]
-        if self.pending_pick_owner.is_some_and(|(_, owner)| owner == slot) {
-            self.pending_pick_owner = None;
-        }
+        if self.pending_pick_owner.is_some_and(|(_, owner)| owner == slot) { self.pending_pick_owner = None; }
+        #[cfg(target_os = "android")]
+        if self.pending_presence_owner.is_some_and(|(_, owner)| owner == slot) { self.pending_presence_owner = None; }
         if !keep {
             self.slots[slot] = None;
         }
@@ -390,7 +450,7 @@ impl PageStack {
             && let Some(&next) = self.visible_stack.last()
             && let Some(Some(next_page)) = self.slots.get_mut(next)
         {
-            next_page.set_active(true, env, &wake);
+            next_page.set_active(true, self.host_visible, self.host_focused, env, &wake);
         }
         true
     }
@@ -399,7 +459,7 @@ impl PageStack {
         if slot == 0 {
             return false;
         }
-        let env = self.env;
+        let env = self.env.clone();
         let wake = self.waker.clone();
         let response = match self.slots.get_mut(slot).and_then(Option::as_mut) {
             Some(page) => page.run_on_close_request(env, &wake),
@@ -481,7 +541,7 @@ impl PageStack {
         let mut changed = false;
         let mut slot = 0;
         while slot < self.slots.len() {
-            let env = self.env;
+            let env = self.env.clone();
             let wake = self.waker.clone();
             let batch = match self.slots[slot].as_mut() {
                 Some(page) => page.drain_shared(env, &wake),
@@ -568,7 +628,7 @@ impl PageStack {
         let Some(&top_slot) = self.visible_stack.last() else {
             return BackOutcome::Unhandled;
         };
-        let env = self.env;
+        let env = self.env.clone();
         let wake = self.waker.clone();
         let escape_consumed = match self.slots.get_mut(top_slot).and_then(Option::as_mut) {
             Some(page) => page.dispatch_escape(env, &wake),
@@ -627,17 +687,45 @@ impl PageStack {
     }
 
     #[cfg(target_os = "android")]
-    pub(crate) fn draw_top(&mut self, surface: &mut AndroidSurface) -> Option<(EmbedFrame, Vec<Haptic>, PickStep, (EditorSnapshot, WindowSync))> {
+    pub(super) fn deliver_user_presence(&mut self, id: u64, result: crate::UserPresenceResult) {
+        let target = self
+            .pending_presence_owner
+            .filter(|&(req_id, _)| req_id == id)
+            .map(|(_, slot)| slot)
+            .or_else(|| self.visible_stack.last().copied());
+        if self.pending_presence_owner.is_some_and(|(req_id, _)| req_id == id) {
+            self.pending_presence_owner = None;
+        }
+        if let Some(slot) = target && let Some(Some(page)) = self.slots.get_mut(slot) {
+            page.deliver_user_presence(id, result);
+        }
+    }
+
+    /// Drops per-page GPU renderers after `AndroidSurface` switches GPU devices.
+    #[cfg(target_os = "android")]
+    pub(crate) fn drop_renderers(&mut self) {
+        for page in self.slots.iter_mut().flatten() { page.drop_renderer(); }
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn draw_top(
+        &mut self,
+        surface: &mut AndroidSurface,
+        target: Option<crate::time::Instant>,
+    ) -> Option<(EmbedFrame, Vec<Haptic>, PickStep, PresenceStep, (EditorSnapshot, WindowSync))> {
         let _ = self.pump();
         let top_slot = *self.visible_stack.last()?;
-        let env = self.env;
+        let env = self.env.clone();
         let wake = self.waker.clone();
-        let (result, haptics, pick_step) = match self.slots.get_mut(top_slot).and_then(Option::as_mut) {
-            Some(page) => (page.draw(surface, env, &wake), page.take_haptics(), page.take_file_pick()),
+        let (result, haptics, pick_step, presence_step) = match self.slots.get_mut(top_slot).and_then(Option::as_mut) {
+            Some(page) => (page.draw(surface, env, &wake, target), page.take_haptics(), page.take_file_pick(), page.take_user_presence()),
             None => return None,
         };
         if let PickStep::Start(ref req) = pick_step {
             self.pending_pick_owner = Some((req.id, top_slot));
+        }
+        if let PresenceStep::Start(ref req) = presence_step {
+            self.pending_presence_owner = Some((req.id, top_slot));
         }
         let mut frame = match result {
             Ok(frame) => frame,
@@ -652,7 +740,7 @@ impl PageStack {
         let editor = self
             .top_page_mut()
             .map_or((EditorSnapshot::default(), WindowSync::NONE), |p| p.sample_editor());
-        Some((frame, haptics, pick_step, editor))
+        Some((frame, haptics, pick_step, presence_step, editor))
     }
 
     #[cfg(target_os = "android")]
@@ -697,18 +785,20 @@ impl PageStack {
     /// Runs `on_close` on all visible pages (top-to-bottom) and drops every page.
     pub(crate) fn shutdown(&mut self) {
         let visible = std::mem::take(&mut self.visible_stack);
-        let env = self.env;
+        let env = self.env.clone();
         let wake = self.waker.clone();
         for slot in visible.into_iter().rev() {
             if let Some(Some(page)) = self.slots.get_mut(slot) {
                 page.cancel_file_dialogs();
-                page.run_on_close(env, &wake);
+                page.cancel_user_presence();
+                page.run_on_close(env.clone(), &wake);
                 page.mark_closed();
             }
         }
         #[cfg(target_os = "android")]
         {
             self.pending_pick_owner = None;
+            self.pending_presence_owner = None;
         }
         self.slots.clear();
         self.handle_events.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -720,7 +810,7 @@ impl PageStack {
         let Some(&top_slot) = self.visible_stack.last() else {
             return false;
         };
-        let env = self.env;
+        let env = self.env.clone();
         let wake = self.waker.clone();
         let mut animating = self
             .slots
@@ -739,7 +829,7 @@ impl PageStack {
         let Some(&top_slot) = self.visible_stack.last() else {
             return false;
         };
-        let env = self.env;
+        let env = self.env.clone();
         let wake = self.waker.clone();
         let tapped = self
             .slots
@@ -756,7 +846,7 @@ impl PageStack {
         let Some(&top_slot) = self.visible_stack.last() else {
             return;
         };
-        let env = self.env;
+        let env = self.env.clone();
         let wake = self.waker.clone();
         if let Some(Some(page)) = self.slots.get_mut(top_slot) {
             page.send_key(ev, env, &wake);

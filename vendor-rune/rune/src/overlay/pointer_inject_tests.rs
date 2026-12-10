@@ -214,7 +214,7 @@ fn parity_view(s: &Trace, cx: &mut Cx<Trace>) -> El {
         .pointer_buttons([PointerButton::Secondary])
         .on_hover(|t: &mut Trace| t.events.push("hover".into()))
         .on_hover_change(|t: &mut Trace, on, _| t.events.push(format!("hover_change:{on}")))
-        .on_press_tx(|t: &mut Trace, tx| {
+        .on_press(|t: &mut Trace, tx: &mut Tx| {
             t.had_input_time |= tx.input_time().is_some();
             t.events.push("press".into());
         })
@@ -328,7 +328,11 @@ fn native_and_injected_pointer_streams_produce_identical_handler_traces() {
         assert!(injected.0.iter().any(|e| e == "btn:Middle"), "middle button fired");
         assert!(injected.0.iter().any(|e| e.contains("c=true")), "Cancel delivered cancelled drag");
         assert!(injected.1 > 0.0, "wheel scrolled the ScrollSpec container");
-        assert!(injected.2 != 0.0, "Ctrl+wheel triggered on_magnify");
+        if cfg!(target_os = "macos") {
+            assert_eq!(injected.2, 0.0, "macOS Ctrl+wheel scrolls instead of triggering on_magnify");
+        } else {
+            assert!(injected.2 != 0.0, "Ctrl+wheel triggered on_magnify");
+        }
     }
 }
 
@@ -398,7 +402,7 @@ fn injected_press_refuses_window_drag_and_drag_out_suppresses_cursor_and_keeps_h
             .child(
                 el().key("card").size(120.0, 50.0).hit()
                     .drag_out(|_: &S| Some(crate::DragItem::new().text("item")))
-                    .on_press_tx(|s: &mut S, tx: &mut Tx| { s.pressed += 1; tx.haptic(Haptic::Selection); }),
+                    .on_press(|s: &mut S, tx: &mut Tx| { s.pressed += 1; tx.haptic(Haptic::Selection); }),
             )
     }
     let app = AppSpec::new("refuse", (120.0, 80.0), S::default, view);
@@ -482,7 +486,7 @@ fn overlay_wheel_line_and_glide_apply_to_notches_while_touchpad_points_stay_exac
     }
     let offset = |overlay: &Overlay<()>| {
         let id = overlay.rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
-        overlay.rt.scroll.scrolls[&id].offset
+        overlay.rt.core().semantic_view().scroll_state(id).unwrap().offset
     };
     let app = AppSpec::new("ov-wheel", (200.0, 200.0), || (), view);
 

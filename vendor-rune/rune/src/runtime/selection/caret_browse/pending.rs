@@ -28,7 +28,7 @@ pub(crate) enum Landing {
     /// Last visual line of the row's last selectable text at unscrolled `goal_x` (Up).
     BottomAtX(f32),
     /// Unscrolled point `(goal_x, list_y)` inside the virtual list (PageUp / PageDown).
-    PageAt { goal_x: f32, list_y: f32, down: bool },
+    PageAt { goal_x: f32, list_y: f64, down: bool },
     /// Exact byte offset inside `Target::rel_path` (collapsing to an offscreen anchor or
     /// returning to an offscreen focus row).
     ExactOffset { offset: usize },
@@ -121,7 +121,7 @@ pub(crate) enum Effect {
         list_path: String,
         row_index: usize,
         row_key: String,
-        page_y: Option<f32>,
+        page_y: Option<f64>,
         down: bool,
     },
     /// The target row is mounted and selectable: land the caret/selection on it now.
@@ -131,7 +131,8 @@ pub(crate) enum Effect {
 fn scroll_effect(target: &Target) -> Effect {
     let (page_y, down) = match target.landing {
         Landing::PageAt { list_y, down, .. } => (Some(list_y), down),
-        Landing::Start | Landing::WordForward | Landing::TopAtX(_) => (None, true),
+        Landing::Start => (None, target.scan_dir >= 0),
+        Landing::WordForward | Landing::TopAtX(_) => (None, true),
         Landing::End | Landing::WordBackward | Landing::BottomAtX(_) => (None, false),
         Landing::ExactOffset { .. } => (None, target.scan_dir >= 0),
     };

@@ -6,9 +6,7 @@
 //! outcome callback fires exactly once across drop completion, cancellation, replacement,
 //! window close, display loss, or shutdown.
 
-use std::sync::Arc;
-
-use super::mime::{DND_ACTION_ASK, DND_ACTION_COPY, DND_ACTION_MOVE, OfferedMime};
+use super::mime::{DND_ACTION_ASK, DND_ACTION_COPY, DND_ACTION_MOVE, OfferedMime, OfferedPayload};
 use crate::drag_out::DragOutcome;
 use crate::platform::wayland::drop::machine::SurfaceId;
 
@@ -175,7 +173,7 @@ pub(crate) enum Effect {
         with_icon: bool,
     },
     /// Spawn a bounded non-blocking background writer for `fd_id` with `payload`.
-    WritePipe { drag_id: DragId, fd_id: FdId, payload: Arc<[u8]> },
+    WritePipe { drag_id: DragId, fd_id: FdId, payload: OfferedPayload },
     /// Close `fd_id` immediately (unknown MIME, writer cap exceeded, or stale drag).
     CloseFd { fd_id: FdId },
     /// Cancel all in-flight pipe writers for the ending drag.
@@ -258,7 +256,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Vec<Effect> {
                 out.push(Effect::CloseFd { fd_id });
                 return out;
             }
-            let Some(payload) = s.offers.iter().find(|o| o.mime == mime).map(|o| o.bytes.clone()) else {
+            let Some(payload) = s.offers.iter().find(|o| o.mime == mime).map(OfferedMime::to_payload) else {
                 out.push(Effect::CloseFd { fd_id });
                 return out;
             };
@@ -291,10 +289,15 @@ pub(crate) fn step(state: &mut State, event: Event) -> Vec<Effect> {
             }
         }
         Event::Cancelled { drag_id } => {
-            if state.active_drag_id() == Some(drag_id)
-                && let Some(s) = take_session(state)
-            {
-                let outcome = if s.version < 3 && s.sent_any {
+            if state.active_drag_id() == Some(drag_id) {
+                let (s, dropped) = match std::mem::take(state) {
+                    State::Active(s) => (s, false),
+                    State::Dropped(s) => (s, true),
+                    State::Idle => unreachable!(),
+                };
+                let outcome = if dropped {
+                    DragOutcome::NotAccepted
+                } else if s.version < 3 && s.sent_any {
                     DragOutcome::Copied
                 } else {
                     DragOutcome::Cancelled

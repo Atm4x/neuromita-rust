@@ -111,6 +111,7 @@ pub struct MaskCache {
     data: Vec<u8>,
     /// It holds colour glyphs, so a colour font's lookups are worth naming it.
     color: bool,
+    _gauge: crate::layout::cache::CacheLease,
 }
 
 impl MaskCache {
@@ -157,20 +158,85 @@ fn decode(bytes: &[u8], stamp: Option<u64>) -> Option<MaskCache> {
         at = at.checked_add(entry.len())?;
     }
     let color = entries.values().any(|e| e.color);
-    (at == data.len()).then_some(MaskCache { entries, data, color })
+    if at != data.len() {
+        return None;
+    }
+    let mut gauge = crate::layout::cache::CacheLease::default();
+    let held = entries.capacity().saturating_mul(std::mem::size_of::<(StableKey, Entry)>())
+        .saturating_add(data.capacity());
+    gauge.set(held);
+    Some(MaskCache { entries, data, color, _gauge: gauge })
+}
+
+/// Thread-safe slot holding the decoded boot-time mask snapshot until startup settles.
+struct OfferedSlot {
+    cache: Mutex<Option<Arc<MaskCache>>>,
+    /// Fast lock-free mirror of `cache.is_some()`, updated while holding `cache`.
+    present: AtomicBool,
+}
+
+impl OfferedSlot {
+    const fn new() -> Self {
+        Self { cache: Mutex::new(None), present: AtomicBool::new(false) }
+    }
+
+    fn set(&self, cache: MaskCache) {
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.is_empty() {
+            *guard = None;
+            self.present.store(false, Ordering::Release);
+        } else {
+            *guard = Some(Arc::new(cache));
+            self.present.store(true, Ordering::Release);
+        }
+    }
+
+    fn get(&self) -> Option<Arc<MaskCache>> {
+        if !self.present.load(Ordering::Acquire) {
+            return None;
+        }
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn holds_same(&self, target: &Arc<MaskCache>) -> bool {
+        if !self.present.load(Ordering::Acquire) {
+            return false;
+        }
+        self.cache.lock().unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, target))
+    }
+
+    /// Clears the slot only if it still holds the exact `Arc<MaskCache>` snapshot `consumed`,
+    /// so a settled window can never discard a newer `offer()`.
+    fn clear_if_same(&self, consumed: &Arc<MaskCache>) {
+        if !self.present.load(Ordering::Acquire) {
+            return;
+        }
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, consumed)) {
+            *guard = None;
+            self.present.store(false, Ordering::Release);
+        }
+    }
+
+    #[cfg(test)]
+    fn is_present(&self) -> bool {
+        self.present.load(Ordering::Acquire)
+    }
 }
 
 /// The masks offered for the text systems made from now on, and those already running.
-static OFFERED: Mutex<Option<Arc<MaskCache>>> = Mutex::new(None);
+static OFFERED: OfferedSlot = OfferedSlot::new();
 /// Where text systems hand the masks they save.
 static SINK: OnceLock<fn(Vec<u8>)> = OnceLock::new();
 
 /// Gives every text system the masks an earlier launch saved (`bytes` as [`save_with`]'s sink
 /// got them): decoded here, on the caller's thread. Call it as early as the bytes are read, on
-/// any thread; a text system takes it at its next frame, the first one included.
+/// any thread; a text system takes it at its next frame, the first one included, and releases it
+/// once startup saving settles.
 pub fn offer(bytes: &[u8]) {
-    let cache = MaskCache::decode(bytes);
-    *OFFERED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(cache));
+    OFFERED.set(MaskCache::decode(bytes));
 }
 
 /// Where text systems hand the masks to keep: `sink` gets the encoded bytes on a thread of the
@@ -222,6 +288,9 @@ pub(super) enum SavingEvent {
     /// A timer's poll on a window that draws nothing new: it writes when due, but never starts
     /// the settling (the first frame does).
     Poll { now: Instant, placed: u64 },
+    /// A rest or trim check: advances a completed background write (`Writing` -> `Written`)
+    /// without starting settling or scheduling a new write.
+    Settle { now: Instant },
 }
 
 #[derive(PartialEq, Eq)]
@@ -234,19 +303,33 @@ pub(super) enum SavingEffect {
 
 impl Saving {
     pub(super) fn step(&mut self, event: SavingEvent) -> Effects<SavingEffect> {
-        let (now, placed, frame) = match event {
-            SavingEvent::Frame { now, placed } => (now, placed, true),
-            SavingEvent::Poll { now, placed } => (now, placed, false),
-        };
-        match self {
-            Saving::Unstarted if frame => {
-                *self = Saving::Settling { since: now };
-                return Effects::one(SavingEffect::WakeIn(std::time::Duration::from_secs_f64(SETTLE)));
+        match event {
+            SavingEvent::Settle { now } => {
+                if let Saving::Writing { done, placed } = self
+                    && done.load(Ordering::Acquire)
+                {
+                    *self = Saving::Written { at: now, placed: *placed };
+                }
             }
-            Saving::Settling { since } if now.duration_since(*since).as_secs_f64() >= SETTLE => return Effects::one(SavingEffect::Write),
-            Saving::Writing { done, placed: p } if done.load(Ordering::Acquire) => *self = Saving::Written { at: now, placed: *p },
-            Saving::Written { at, placed: p } if *p != placed && now.duration_since(*at).as_secs_f64() >= BETWEEN => return Effects::one(SavingEffect::Write),
-            _ => {}
+            SavingEvent::Frame { now, placed } | SavingEvent::Poll { now, placed } => {
+                let frame = matches!(event, SavingEvent::Frame { .. });
+                match self {
+                    Saving::Unstarted if frame => {
+                        *self = Saving::Settling { since: now };
+                        return Effects::one(SavingEffect::WakeIn(std::time::Duration::from_secs_f64(SETTLE)));
+                    }
+                    Saving::Settling { since } if now.duration_since(*since).as_secs_f64() >= SETTLE => {
+                        return Effects::one(SavingEffect::Write);
+                    }
+                    Saving::Writing { done, placed: p } if done.load(Ordering::Acquire) => {
+                        *self = Saving::Written { at: now, placed: *p };
+                    }
+                    Saving::Written { at, placed: p } if *p != placed && now.duration_since(*at).as_secs_f64() >= BETWEEN => {
+                        return Effects::one(SavingEffect::Write);
+                    }
+                    _ => {}
+                }
+            }
         }
         Effects::none()
     }
@@ -267,6 +350,50 @@ pub(crate) struct Masks {
     /// Each icon the atlas was asked for (its `icons` key), by the key a write stores it under.
     icons: FxHashMap<super::IconKey, StableKey>,
     saving: Saving,
+}
+
+impl Masks {
+    /// Drops this text system's retained boot-time mask snapshot and clears `OFFERED` (only if
+    /// `Arc::ptr_eq` matches the snapshot this window consumed) once this window's own write has
+    /// settled—or on idle `rest()` when no save sink / build stamp is configured—and drops a stale
+    /// local clone once another settled window has retired that snapshot.
+    pub(crate) fn trim(&mut self, idle_rest: bool) {
+        self.trim_with(&OFFERED, idle_rest, SINK.get().is_some() && build_stamp().is_some());
+    }
+
+    fn trim_with(&mut self, slot: &OfferedSlot, idle_rest: bool, has_sink_and_stamp: bool) {
+        let _ = self.saving.step(SavingEvent::Settle { now: rune_core::time::now() });
+        let settled = matches!(self.saving, Saving::Written { .. })
+            || (idle_rest && !has_sink_and_stamp);
+        if settled {
+            if let Some(consumed) = self.offered.take() {
+                slot.clear_if_same(&consumed);
+            }
+        } else if let Some(cur) = &self.offered
+            && !slot.holds_same(cur)
+        {
+            self.offered = None;
+        }
+    }
+
+    /// Retires font blobs whose masks, colour glyphs, and outline records are no longer live.
+    pub(crate) fn retain_fonts(&mut self, live: &FxHashSet<u64>) {
+        if self.fonts.is_empty() {
+            return;
+        }
+        self.fonts.retain(|id, _| live.contains(id));
+        let cap = self.fonts.len().saturating_mul(2).max(8);
+        if self.fonts.capacity() > cap {
+            self.fonts.shrink_to(cap);
+        }
+    }
+}
+
+#[cfg(test)]
+impl Masks {
+    pub(crate) fn has_icon_key(&self, key: IconCacheKey) -> bool {
+        self.icons.keys().any(|k| k.icon == key)
+    }
 }
 
 impl TextSystem {
@@ -325,6 +452,29 @@ impl TextSystem {
         self.masks.fonts.entry(face.font.data.id()).or_insert_with(|| (face.font.data.clone(), None));
     }
 
+    /// Returns the font blob previously recorded for `font_id`, if any.
+    pub(crate) fn mask_font_blob(&self, font_id: u64) -> Option<&parley::fontique::Blob<u8>> {
+        self.masks.fonts.get(&font_id).map(|(blob, _)| blob)
+    }
+
+    /// Trims boot-time mask snapshots and retires unreferenced font blobs from `masks.fonts`
+    /// while preserving every font referenced by live atlas masks, colour glyphs, or outline records.
+    pub(crate) fn trim_masks(&mut self, idle_rest: bool) {
+        self.masks.trim(idle_rest);
+        if self.masks.fonts.is_empty() {
+            return;
+        }
+        let mut live = FxHashSet::default();
+        for key in self.atlas.map.keys() {
+            live.insert(key.font);
+        }
+        for key in self.color_glyphs.keys() {
+            live.insert(key.font);
+        }
+        self.atlas.outlines.live_font_ids(&mut live);
+        self.masks.retain_fonts(&live);
+    }
+
     /// `face`'s font's identity, worked out once.
     fn font_hash(&mut self, face: &Face) -> u64 {
         let entry = self.masks.fonts.entry(face.font.data.id()).or_insert_with(|| (face.font.data.clone(), None));
@@ -335,8 +485,8 @@ impl TextSystem {
     /// write when it's due. Returns when the window should wake for the first write.
     #[doc(hidden)]
     pub fn mask_cache_frame(&mut self, frame: bool) -> Option<std::time::Duration> {
-        if self.masks.offered.is_none() {
-            self.masks.offered = OFFERED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if self.masks.offered.is_none() && !matches!(self.masks.saving, Saving::Written { .. }) {
+            self.masks.offered = OFFERED.get();
         }
         let &sink = SINK.get()?;
         let placed = self.atlas.rasterized + self.color_placed;
@@ -349,6 +499,11 @@ impl TextSystem {
                 SavingEffect::Write => write = true,
                 SavingEffect::WakeIn(after) => wake = Some(after),
             }
+        }
+        if matches!(self.masks.saving, Saving::Written { .. })
+            && let Some(consumed) = self.masks.offered.take()
+        {
+            OFFERED.clear_if_same(&consumed);
         }
         if !write { return wake; }
         let Some(stamp) = build_stamp() else { return wake };
@@ -374,16 +529,14 @@ impl TextSystem {
             match *residency {
                 Residency::Blank => items.push((*key, Item::Blank)),
                 Residency::Uploaded(g) => {
-                    let Some(page) = self.atlas.page_data(g.page as usize) else { continue };
-                    let bytes = (0..g.h).flat_map(|row| {
-                        let at = ((g.y + row) * ATLAS_SIZE + g.x) as usize;
-                        page[at..at + g.w as usize].iter().copied()
-                    }).collect();
-                    items.push((*key, Item::Bytes(Mask { w: g.w, h: g.h, left: g.left, top: g.top, lcd: g.lcd, color: false }, bytes)));
+                    let (x, y, w, h) = (u32::from(g.x), u32::from(g.y), u32::from(g.w), u32::from(g.h));
+                    let Some(bytes) = self.atlas.copy_mask_bytes(usize::from(g.page), x, y, w, h) else { continue };
+                    items.push((*key, Item::Bytes(Mask { w, h, left: i32::from(g.left), top: i32::from(g.top), lcd: g.lcd, color: false }, bytes)));
                 }
                 Residency::Pending(g, fill) | Residency::Filled(g, fill) => {
-                    items.push((*key, Item::Fill(Mask { w: g.w, h: g.h, left: g.left, top: g.top, lcd: g.lcd, color: false }, fills.len())));
-                    fills.push(QueuedFill { rect: [g.x, g.y, g.w, g.h], fill });
+                    let (x, y, w, h) = (u32::from(g.x), u32::from(g.y), u32::from(g.w), u32::from(g.h));
+                    items.push((*key, Item::Fill(Mask { w, h, left: i32::from(g.left), top: i32::from(g.top), lcd: g.lcd, color: false }, fills.len())));
+                    fills.push(QueuedFill { rect: [x, y, w, h], fill });
                 }
             }
         }
@@ -403,17 +556,40 @@ impl TextSystem {
                 icons.push((stable, Item::Blank));
                 continue;
             };
-            let Some(page) = self.atlas.page_data(g.page as usize) else { continue };
-            let px = g.w.saturating_sub(2);
-            let bytes = (0..px).flat_map(|row| {
-                let at = ((g.y + 1 + row) * ATLAS_SIZE + g.x + 1) as usize;
-                page[at..at + px as usize].iter().copied()
-            }).collect();
+            let px = u32::from(g.w).saturating_sub(2);
+            let Some(bytes) = self.atlas.copy_mask_bytes(usize::from(g.page), u32::from(g.x) + 1, u32::from(g.y) + 1, px, px) else { continue };
             icons.push((stable, Item::Bytes(Mask { w: px, h: px, left: 0, top: 0, lcd: false, color: false }, bytes)));
         }
-        let store = (!fills.is_empty()).then(|| outline::OutlineStore::from_texels(self.atlas.outlines.used_texels().to_vec()));
+        let (store, rebuild) = if fills.is_empty() {
+            (None, None)
+        } else if self.atlas.outlines.has_full_cpu_texels() {
+            (Some(outline::OutlineStore::from_texels(self.atlas.outlines.used_texels().to_vec())), None)
+        } else {
+            let mut wanted = rune_core::HashSet::default();
+            let mut hints = FxHashMap::default();
+            for q in &fills {
+                wanted.insert(q.fill.record);
+                if q.fill.hint != 0
+                    && let std::collections::hash_map::Entry::Vacant(slot) = hints.entry(q.fill.hint)
+                    && let Some(bits) = self.atlas.outlines.hint_bits_for_record(q.fill.hint)
+                {
+                    slot.insert(bits);
+                }
+            }
+            let records = self.atlas.outlines.collect_keys_for_records(&wanted);
+            let mut coords = FxHashMap::default();
+            for key in records.values() {
+                let ck = (key.font, key.index, key.coords);
+                if let std::collections::hash_map::Entry::Vacant(slot) = coords.entry(ck)
+                    && let Some(c) = self.outline_coords.get(&ck)
+                {
+                    slot.insert(c.clone());
+                }
+            }
+            (None, Some(OutlineRebuild { records, hints, coords }))
+        };
         let fonts = self.masks.fonts.iter().map(|(&id, (blob, hash))| (id, (blob.clone(), *hash))).collect();
-        Snapshot { stamp, items, icons, fills, store, fonts, earlier: self.masks.offered.clone() }
+        Snapshot { stamp, items, icons, fills, store, rebuild, fonts, earlier: self.masks.offered.clone() }
     }
 }
 
@@ -428,6 +604,14 @@ enum Item {
     Fill(Mask, usize),
 }
 
+/// Compact metadata captured when `OutlineBacking::Gpu` has dropped CPU texels so the background
+/// mask-cache thread can re-extract only the unique records referenced by `Snapshot::fills`.
+struct OutlineRebuild {
+    records: FxHashMap<u32, outline::Key>,
+    hints: FxHashMap<u32, [u32; 11]>,
+    coords: FxHashMap<(u64, u32, u64), Box<[i16]>>,
+}
+
 /// A write's inputs, owned, for its thread.
 struct Snapshot {
     stamp: u64,
@@ -435,6 +619,7 @@ struct Snapshot {
     icons: Vec<(StableKey, Item)>,
     fills: Vec<QueuedFill>,
     store: Option<outline::OutlineStore>,
+    rebuild: Option<OutlineRebuild>,
     fonts: FxHashMap<u64, (parley::fontique::Blob<u8>, Option<u64>)>,
     earlier: Option<Arc<MaskCache>>,
 }
@@ -442,20 +627,67 @@ struct Snapshot {
 impl Snapshot {
     /// The cache's bytes: the masks in use (the GPU's filled again here), then earlier ones not
     /// among them, until [`BUDGET`].
-    fn encode(self) -> Vec<u8> {
+    fn encode(mut self) -> Vec<u8> {
         let mut filled: Vec<Vec<u8>> = vec![Vec::new(); self.fills.len()];
+        let mut active_indices: Option<Vec<usize>> = None;
+        let mut active_fills: Vec<QueuedFill> = Vec::new();
+        if self.store.is_none()
+            && let Some(rebuild) = self.rebuild.take()
+        {
+            let mut local = outline::OutlineStore::default();
+            let mut rec_map: FxHashMap<u32, u32> = FxHashMap::default();
+            let mut hint_map: FxHashMap<u32, u32> = FxHashMap::default();
+            for (old_hint, bits) in rebuild.hints {
+                let new_hint = local.push_hint_bits(bits);
+                if new_hint != 0 {
+                    hint_map.insert(old_hint, new_hint);
+                }
+            }
+            for (old_rec, key) in rebuild.records {
+                let Some((blob, _)) = self.fonts.get(&key.font) else { continue };
+                let Ok(font_ref) = skrifa::FontRef::from_index(blob.as_ref(), key.index) else { continue };
+                let coords: &[i16] = rebuild
+                    .coords
+                    .get(&(key.font, key.index, key.coords))
+                    .map_or(&[], |c| c.as_ref());
+                let hinting = outline::Hinting::from_key(key.hinted);
+                if let outline::Found::Outline(g) = local.glyph(key, || {
+                    outline::extract(&font_ref, key.font, key.index, coords, key.glyph as u16, key.skew, hinting)
+                }) {
+                    rec_map.insert(old_rec, g.record);
+                }
+            }
+            let mut idx_map = Vec::with_capacity(self.fills.len());
+            for (orig_idx, q) in self.fills.iter().enumerate() {
+                let Some(&record) = rec_map.get(&q.fill.record) else { continue };
+                let hint = if q.fill.hint == 0 {
+                    0
+                } else {
+                    let Some(&h) = hint_map.get(&q.fill.hint) else { continue };
+                    h
+                };
+                idx_map.push(orig_idx);
+                active_fills.push(QueuedFill { rect: q.rect, fill: crate::atlas::fill::Fill { record, hint, ..q.fill } });
+            }
+            active_indices = Some(idx_map);
+            self.store = Some(local);
+        }
         if let Some(store) = &self.store {
-            for group in outline::share_rows(&self.fills) {
+            let fills_slice: &[QueuedFill] = if active_indices.is_some() { &active_fills } else { &self.fills };
+            for group in outline::share_rows(fills_slice) {
                 let mut outs: Vec<Vec<u8>> = group.iter().map(|_| Vec::new()).collect();
-                outline::fill_shared::<outline::F4>(store, &self.fills, &group, &mut outs, None);
-                for (&i, bytes) in group.iter().zip(outs) { filled[i as usize] = bytes; }
+                outline::fill_shared::<outline::F4>(store, fills_slice, &group, &mut outs, None);
+                for (&i, bytes) in group.iter().zip(outs) {
+                    let dst = active_indices.as_ref().map_or(i as usize, |m| m[i as usize]);
+                    filled[dst] = bytes;
+                }
             }
         }
         let font = |id: u64| self.fonts.get(&id).map(|(blob, hash)| hash.unwrap_or_else(|| font_identity(blob.as_ref())));
         let mut sums: FxHashMap<u64, u64> = FxHashMap::default();
         let mut table = Vec::new();
         let mut data = Vec::new();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = FxHashSet::default();
         let mut add = |key: StableKey, m: Option<Mask>, bytes: &[u8], table: &mut Vec<u8>, data: &mut Vec<u8>| {
             if table.len() + ENTRY_BYTES + data.len() + bytes.len() > BUDGET || !seen.insert(key) { return; }
             key.put(table);
@@ -464,8 +696,13 @@ impl Snapshot {
             data.extend_from_slice(bytes);
         };
         for (key, item) in &self.items {
-            let Some(hash) = sums.get(&key.font).copied().or_else(|| font(key.font)) else { continue };
-            sums.insert(key.font, hash);
+            let hash = match sums.entry(key.font) {
+                std::collections::hash_map::Entry::Occupied(occ) => *occ.get(),
+                std::collections::hash_map::Entry::Vacant(vac) => {
+                    let Some(h) = font(key.font) else { continue };
+                    *vac.insert(h)
+                }
+            };
             let stable = match item {
                 Item::Bytes(m, _) if m.color => StableKey::color(key, hash),
                 _ => StableKey::of(key, hash),
@@ -473,7 +710,7 @@ impl Snapshot {
             match item {
                 Item::Blank => add(stable, None, &[], &mut table, &mut data),
                 Item::Bytes(m, bytes) => add(stable, Some(*m), bytes, &mut table, &mut data),
-                Item::Fill(m, i) => add(stable, Some(*m), &filled[*i], &mut table, &mut data),
+                Item::Fill(m, i) => if filled[*i].len() == (m.w as usize).saturating_mul(m.h as usize) { add(stable, Some(*m), &filled[*i], &mut table, &mut data); },
             }
         }
         for (key, item) in &self.icons {

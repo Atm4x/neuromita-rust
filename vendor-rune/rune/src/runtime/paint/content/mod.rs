@@ -1,11 +1,13 @@
 //! Leaf content painting inside a box: vector shapes, images, icons and rich text.
 
-mod clip;
+pub(in crate::runtime) mod clip;
 pub(in crate::runtime::paint) mod icon;
 mod shape;
+pub(in crate::runtime) mod shape_patch;
 mod text;
 
 pub(in crate::runtime) use text::GradientGlyphCache;
+pub(in crate::runtime::paint) use text::TextLeaf;
 
 use super::*;
 
@@ -31,6 +33,9 @@ pub(in crate::runtime) struct LeafBox {
     pub snaps: bool,
     pub radii: [f32; 4],
     pub sc: f32,
+    /// Scale factor for vector shape stroke widths (`sc` normally, or the target DPI ratio
+    /// `scale_ratio` under `El::non_scaling_strokes` so strokes stay in screen units).
+    pub stroke_sc: f32,
     pub o: f32,
     pub draw: f32,
     pub clip: [f32; 4],
@@ -44,7 +49,18 @@ pub(in crate::runtime) struct LeafBox {
     pub scale_motion: ScaleMotion,
     /// The scale of the nearest still ancestor, which moving text rasterizes at.
     pub rest: f32,
+    /// Resting exact box in device px where a `moving_to_one` leaf lands at scale `1.0`,
+    /// shared by text, icons and shapes so resting grid alignment scales continuously to `Still`.
+    pub still_exact: Option<[f32; 4]>,
+    /// Resting text box in device px where a `moving_to_one` text lands at scale `1.0`, so
+    /// moving glyphs rasterize at their resting baseline and subpixel phase and meet the
+    /// `ScaleMotion::Still` frame without a jump.
+    pub still_r: Option<[f32; 4]>,
+    /// True while a `ScaleMotion::Moving` animation settles back to scale `1.0`.
+    pub moving_to_one: bool,
     pub gliding: bool,
+    /// True while position/size tracks are gliding (excluding pure `!unscaled` scale motion).
+    pub pos_gliding: bool,
     /// Refused for rotation slot recording because the icon isolates itself or sits in a cached/turned layer.
     pub rot_in_layer: bool,
     /// Eligible to record a `LoopKind::Rotation` leaf slot for `Runtime::loop_step`.
@@ -83,26 +99,27 @@ impl RuntimeCore {
         glyph_count: &mut usize,
     ) -> Option<usize> {
         let s = self.env.scale;
-        let link_fx = self.tree.nodes[i].text.is_some().then(|| self.link_fx(i));
+        let link_fx = self.tree.nodes[i].text().is_some().then(|| self.link_fx(i));
         let node_id = self.tree.nodes[i].id;
-        let text_color = self.tree.nodes[i].vis.icon.map(|(_, c)| c)
-            .or_else(|| self.tree.nodes[i].text.as_ref().map(|sp| sp.color))
+        let text_color = self.tree.nodes[i].vis.icon.as_ref().map(|(_, c)| *c)
+            .or_else(|| self.tree.nodes[i].text().map(|sp| sp.color))
             .map(|c| self.color(node_id, P_TEXT, c));
         // A terminal's cell grid paints its rows itself (`grid.rs`).
         if let Some(g) = self.tree.nodes[i].vis.grid.as_deref() {
-            self.paint.paint_grid(node_id, self.tree.nodes[i].flow, s, g, b.r, b.r_exact, b.clip, b.fade, b.o, glyph_count, &mut self.text, &mut self.images, &mut self.instances);
+            let grid_s = if b.sc == 1.0 { s } else { s * b.sc };
+            self.paint.paint_grid(node_id, self.tree.nodes[i].flow, grid_s, g, b.r, b.r_exact, b.clip, b.fade, b.o, glyph_count, &mut self.text, &mut self.images, &mut self.instances);
         }
-        self.fill_visible_by_line(i, b.r, b.exact_off, b.sc, b.cover, b.scale_motion, b.rest, b.gliding, b.shown);
+        self.fill_visible_by_line(i, b.r, b.exact_off, b.sc, b.cover, b.scale_motion, b.rest, b.moving_to_one, b.gliding, b.shown);
         let group = group_lit(&self.scene, &self.tree.nodes[i], b.group);
         self.paint_box_shape_and_pixels(i, &b);
-        if let (Some((ic, _)), Some(tc)) = (self.tree.nodes[i].vis.icon, text_color) {
-            self.paint_leaf_icon(i, &b, ic, group, tc);
+        if let (Some((ic, _)), Some(tc)) = (self.tree.nodes[i].vis.icon.clone(), text_color) {
+            self.paint_leaf_icon(i, &b, &ic, group, tc);
             None
-        } else if self.tree.nodes[i].text.as_deref().is_some_and(|t| t.positioned().is_some()) {
+        } else if self.tree.nodes[i].text_spec().is_some_and(|t| t.positioned().is_some()) {
             let text_start = self.instances.len();
             self.paint_positioned_text(i, &b, text_color, sel_ranges, mark_ranges);
             Some(text_start)
-        } else if self.tree.nodes[i].text.is_some() && self.tree.nodes[i].text_layout.is_some() {
+        } else if self.tree.nodes[i].text().is_some() && self.tree.nodes[i].text_layout().is_some() {
             let (Some(tc), Some(lfx)) = (text_color, link_fx) else { return None };
             self.paint_leaf_text(i, &b, group, tc, lfx, sel_ranges, mark_ranges, glyph_count)
         } else {

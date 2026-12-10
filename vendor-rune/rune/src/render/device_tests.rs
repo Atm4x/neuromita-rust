@@ -50,7 +50,7 @@ fn required_device_limits_falls_back_to_downlevel_for_16k_uniform_buffer_adapter
     let desktop = Gpu::required_device_limits(&full, 128);
     assert_eq!(desktop.max_uniform_buffer_binding_size, wgpu::Limits::default().max_uniform_buffer_binding_size);
     assert_eq!(desktop.max_immediate_size, 128);
-    assert!(desktop.max_non_sampler_bindings <= 65_536);
+    assert!(desktop.max_non_sampler_bindings <= super::MAX_VIEWS);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -803,7 +803,7 @@ fn gpu_memory_policy_defaults_to_memory_usage_and_maps_to_wgpu_hints() {
     };
 
     assert_eq!(GpuMemoryPolicy::default(), GpuMemoryPolicy::MemoryUsage);
-    assert!(matches!(to_wgpu_hints(&GpuMemoryPolicy::default()), wgpu::MemoryHints::MemoryUsage));
+    assert_manual(GpuMemoryPolicy::default(), crate::gpu::memory::MEMORY_USAGE_BLOCK_SIZE);
     assert!(matches!(to_wgpu_hints(&GpuMemoryPolicy::Performance), wgpu::MemoryHints::Performance));
     assert_manual(GpuMemoryPolicy::Manual { block_size: (4 * MIB)..(8 * MIB) }, (4 * MIB)..(8 * MIB));
     assert_manual(GpuMemoryPolicy::Manual { block_size: (4 * MIB)..(4 * MIB) }, (4 * MIB)..(4 * MIB));
@@ -895,14 +895,14 @@ fn gpu_memory_policy_child() {
 
     let mode = crate::env::var("RUNE_TEST_GPU_MEMORY_POLICY").expect("policy test mode");
     let (expected_device, expected_host) = match mode.as_str() {
-        "default" => (8 * MIB, 4 * MIB),
+        "default" => (4 * MIB, 4 * MIB),
         "manual-setter" => {
-            crate::set_gpu_memory_policy(GpuMemoryPolicy::Manual { block_size: (4 * MIB)..(8 * MIB) });
+            crate::set_gpu_memory_policy(GpuMemoryPolicy::Manual { block_size: (4 * MIB)..(4 * MIB) });
             (4 * MIB, 4 * MIB)
         }
         "manual-app" => {
             let _app = crate::App::new(crate::AppSpec::new("test", (40.0, 30.0), || (), |_, _| crate::el()))
-                .gpu_memory_policy(GpuMemoryPolicy::Manual { block_size: (4 * MIB)..(8 * MIB) });
+                .gpu_memory_policy(GpuMemoryPolicy::Manual { block_size: (4 * MIB)..(4 * MIB) });
             (4 * MIB, 4 * MIB)
         }
         "performance" => {
@@ -921,7 +921,7 @@ fn gpu_memory_policy_child() {
                 let (gpu, renderer) = super::super::prewarm::take().expect("unchanged policy keeps parked GPU");
                 super::super::prewarm::park(gpu, renderer, super::super::prewarm::PARKED);
                 // Changing the policy discards the parked device so it is never silently reused.
-                crate::set_gpu_memory_policy(GpuMemoryPolicy::Manual { block_size: (4 * MIB)..(8 * MIB) });
+                crate::set_gpu_memory_policy(GpuMemoryPolicy::Manual { block_size: (4 * MIB)..(4 * MIB) });
                 assert!(super::super::prewarm::take().is_none(), "changed policy must discard parked GPU");
             }
             return;
@@ -969,7 +969,7 @@ fn gpu_memory_policy_child() {
 
 /// Verifies startup `GpuMemoryPolicy` end-to-end in isolated child processes so parallel tests
 /// never race on the process-wide policy or parked warm-up slot: default stays `MemoryUsage`,
-/// `set_gpu_memory_policy` and `App::gpu_memory_policy` apply `Manual` (4..8 MiB, with larger
+/// `set_gpu_memory_policy` and `App::gpu_memory_policy` apply `Manual` (4..4 MiB, with larger
 /// dedicated resources still succeeding) and `Performance` to created devices, and changing the
 /// policy discards a parked warm-up device.
 #[cfg(not(target_arch = "wasm32"))]

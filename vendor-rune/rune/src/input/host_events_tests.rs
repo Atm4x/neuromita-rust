@@ -3,7 +3,7 @@ use winit::event::{MouseScrollDelta, TouchPhase};
 use winit::keyboard::ModifiersState;
 
 use super::*;
-use crate::{Cx, El, Env, GesturePhase, Runtime, WheelEvent, el};
+use crate::{Cx, El, Env, GesturePhase, Ime, Runtime, Tx, WheelEvent, el};
 
 #[test]
 fn gesture_phase_maps_every_winit_touch_phase() {
@@ -38,12 +38,12 @@ fn shared_wheel_translates_pixel_and_line_deltas_with_zoom_and_modifiers() {
     assert_eq!(ev.phase, GesturePhase::Moved);
 
     // Magnify / rotate / smart_magnify require a pointer and return false when pointer is None.
-    assert!(magnify(rt.core_mut(), 0.25, gesture_phase(TouchPhase::Moved)));
-    assert!(rotate(rt.core_mut(), 15.0, gesture_phase(TouchPhase::Moved)));
+    assert!(magnify(rt.core_mut(), 0.25, gesture_phase(TouchPhase::Moved), false));
+    assert!(rotate(rt.core_mut(), 15.0, gesture_phase(TouchPhase::Moved), false));
     assert!(smart_magnify(rt.core_mut()));
     rt.pointer_leave();
-    assert!(!magnify(rt.core_mut(), 0.25, gesture_phase(TouchPhase::Moved)));
-    assert!(!rotate(rt.core_mut(), 15.0, gesture_phase(TouchPhase::Moved)));
+    assert!(!magnify(rt.core_mut(), 0.25, gesture_phase(TouchPhase::Moved), false));
+    assert!(!rotate(rt.core_mut(), 15.0, gesture_phase(TouchPhase::Moved), false));
     assert!(!smart_magnify(rt.core_mut()));
 }
 
@@ -112,7 +112,7 @@ fn pointer_wheel_hover_and_ime_area_scale_by_view_zoom() {
     rt.frame(0.0);
     assert_eq!(rt.state.clicks, ["mid", "top"]);
 
-    let wheel_in = |dx, dy, mods| WheelInput { dx, dy, ticks: None, mods, phase: GesturePhase::Moved, precise: true, notch: false, pinch: false };
+    let wheel_in = |dx, dy, mods| WheelInput { dx, dy, ticks: None, unrouted_dy: None, page: false, mods, phase: GesturePhase::Moved, cancelled: false, precise: true, notch: false, pinch: false };
     let (redraw, used) = web_wheel(rt.core_mut(), wheel_in(0.0, -30.0, crate::Mods::default()), false, false);
     assert!(redraw && used.is_none());
     rt.frame(0.0);
@@ -163,7 +163,7 @@ fn web_page_wheel_scales_by_viewport_zoom_and_respects_shift_without_double_swap
     let (dx, dy) = wheel_page_delta(rt.core(), 0.0, -1.0, false);
     assert!((dx - 0.0).abs() < 1e-4 && (dy - (-175.0)).abs() < 1e-4);
     let page_in = |dx, dy, mods| WheelInput {
-        dx, dy, ticks: None, mods, phase: GesturePhase::Moved, precise: false, notch: true, pinch: false,
+        dx, dy, ticks: None, unrouted_dy: None, page: true, mods, phase: GesturePhase::Moved, cancelled: false, precise: false, notch: true, pinch: false,
     };
     let (redraw, _) = web_wheel(rt.core_mut(), page_in(dx, dy, crate::Mods::default()), false, false);
     assert!(redraw);
@@ -206,7 +206,7 @@ fn sync_modifiers_observes_changes_updates_press_mods_and_deduplicates_repeats()
                 }
                 false
             })
-            .on_press_tx(|s: &mut S, tx| s.click_mods.push(tx.mods()))
+            .on_press(|s: &mut S, tx: &mut Tx| s.click_mods.push(tx.mods()))
     }
     let mut rt = Runtime::new(S::default(), view, (100.0, 100.0), Env::default());
     rt.frame(0.0);
@@ -418,9 +418,9 @@ fn mouse_button_core_handles_macos_ctrl_click_left_down_mods_and_middle_buttons(
     }
     fn view(_: &S, _: &mut Cx<S>) -> El {
         el().key("target").size(100.0, 100.0).focusable(true)
-            .on_press_tx(|s: &mut S, tx| s.primary.push(tx.mods()))
+            .on_press(|s: &mut S, tx: &mut Tx| s.primary.push(tx.mods()))
             .on_secondary_press(|s: &mut S, _, _| s.secondary += 1)
-            .on_middle_press(|s: &mut S, _| s.middle += 1)
+            .on_middle_press(|s: &mut S| s.middle += 1)
             .on_physical_input(|s: &mut S, ev, _| {
                 if let crate::PhysicalInput::Modifiers(m) = ev {
                     s.physical_mods.push(*m);
@@ -777,15 +777,15 @@ fn web_primary_up_activates_only_when_release_focuses_an_editable_field() {
     }
     fn view(s: &S, _: &mut Cx<S>) -> El {
         crate::col().size(240.0, 240.0)
-            .child(crate::text("Recall").key("recall").size(100.0, 32.0).on_press_tx(|s: &mut S, tx| {
+            .child(crate::text("Recall").key("recall").size(100.0, 32.0).on_press(|s: &mut S, tx: &mut Tx| {
                 s.edit.replace_text("Recalled text");
                 s.edit.set_caret(s.edit.text.len());
                 tx.focus("editor", false);
             }))
-            .child(crate::text("Secret").key("focus_secret").size(100.0, 32.0).on_press_tx(|_: &mut S, tx| {
+            .child(crate::text("Secret").key("focus_secret").size(100.0, 32.0).on_press(|_: &mut S, tx: &mut Tx| {
                 tx.focus("secret", false);
             }))
-            .child(crate::text("Control").key("focus_btn").size(100.0, 32.0).on_press_tx(|_: &mut S, tx| {
+            .child(crate::text("Control").key("focus_btn").size(100.0, 32.0).on_press(|_: &mut S, tx: &mut Tx| {
                 tx.focus("other", false);
             }))
             .child(crate::text("Count").key("plain").size(100.0, 32.0).on_press(|s: &mut S| {
@@ -893,16 +893,18 @@ fn ctrl_wheel_line_delta_uses_chrome_notch_step_and_keeps_pixel_delta_scale() {
     wheel(rt.core_mut(), MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 40.0)), GesturePhase::Moved, 2.0, ModifiersState::CONTROL);
     // Horizontal line-delta wheel does not pinch.
     wheel(rt.core_mut(), MouseScrollDelta::LineDelta(1.0, 0.0), GesturePhase::Moved, 1.0, ModifiersState::CONTROL);
-    // Line-delta Ctrl+wheel is independent of scroll-line pixel distance (e.g. WHEEL_PAGESCROLL or 0 lines).
     let ctrl = crate::Mods { ctrl: true, ..crate::Mods::default() };
-    assert_eq!(
-        wheel_core(rt.core_mut(), WheelInput { dx: 0.0, dy: 700.0, ticks: Some(1.0), mods: ctrl, phase: GesturePhase::Moved, precise: false, notch: true, pinch: true }),
-        WheelOutcome::Pinched,
-    );
-    assert_eq!(
-        wheel_core(rt.core_mut(), WheelInput { dx: 0.0, dy: 0.0, ticks: Some(1.0), mods: ctrl, phase: GesturePhase::Moved, precise: false, notch: true, pinch: true }),
-        WheelOutcome::Pinched,
-    );
+    let pinch_in = |dx, dy, ticks, page, precise, notch| WheelInput { dx, dy, ticks, unrouted_dy: None, page, mods: ctrl, phase: GesturePhase::Moved, cancelled: false, precise, notch, pinch: true };
+    if cfg!(target_os = "macos") {
+        rt.frame(0.0);
+        assert!(rt.state.pinches.is_empty(), "macOS Ctrl+wheel must not synthesize pinch_wheel");
+        for (input, want) in [(pinch_in(0.0, 40.0, Some(1.0), false, false, true), WheelOutcome::Pinched), (pinch_in(0.0, -40.0, Some(-1.0), false, false, true), WheelOutcome::Pinched), (pinch_in(0.0, 20.0, None, false, true, false), WheelOutcome::Pinched), (pinch_in(40.0, 0.0, Some(0.0), false, false, true), WheelOutcome::Scrolled)] {
+            assert_eq!(wheel_core(rt.core_mut(), input), want);
+        }
+    }
+    // Line-delta Ctrl+wheel is independent of scroll-line pixel distance (e.g. WHEEL_PAGESCROLL or 0 lines).
+    assert_eq!(wheel_core(rt.core_mut(), pinch_in(0.0, 700.0, Some(1.0), true, false, true)), WheelOutcome::Pinched);
+    assert_eq!(wheel_core(rt.core_mut(), pinch_in(0.0, 0.0, Some(1.0), false, false, true)), WheelOutcome::Pinched);
     rt.frame(0.0);
 
     assert_eq!(rt.state.pinches.len(), 5);
@@ -932,7 +934,7 @@ fn web_touch_end_does_not_activate_while_popup_menu_is_open_or_touch_ended_in_me
             .child(crate::text("Custom").key("custom").size(120.0, 32.0)
                 .on_secondary_press(|s: &mut S, _, _| { s.secondary += 1; }))
             .child(crate::text("Menu").key("open_menu").size(120.0, 32.0)
-                .on_press_tx(|_: &mut S, tx| {
+                .on_press(|_: &mut S, tx: &mut Tx| {
                     tx.popup_menu(crate::PopupMenu::new().item(crate::PopupItem::new("a", "A")), "open_menu", |_: &mut S, _, _| {});
                 }))
     }

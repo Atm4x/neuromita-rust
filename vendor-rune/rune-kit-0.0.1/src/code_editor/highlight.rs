@@ -12,7 +12,7 @@ use crate::budget::Budget;
 use crate::syntax::{Highlighter, SyntaxTheme, hash_of};
 
 /// Maximum bytes retained in the resolved-span cache beyond the last two commits.
-const SPAN_CACHE_BYTES: usize = 2 << 20;
+const SPAN_CACHE_BYTES: usize = 1 << 20;
 
 /// A custom span highlighter callback returning [`rune::Span`] ranges for a buffer.
 pub type HighlightSpanFn = dyn Fn(&str) -> Vec<Span>;
@@ -41,9 +41,10 @@ struct SpanEntry {
 }
 
 thread_local! {
+    // Pure font-independent resolved highlight spans shared across windows; rested once all runtimes rest.
     static SPAN_CACHE: RefCell<Budget<u64, SpanEntry>> = {
         rune::register_thread_rest_hook(rest_span_cache);
-        RefCell::new(Budget::new(SPAN_CACHE_BYTES))
+        RefCell::new(Budget::with_gauge(SPAN_CACHE_BYTES, &crate::syntax::SYNTAX_GAUGE))
     };
 }
 

@@ -1,5 +1,5 @@
-//! Declarative content-driven sizing for overlays (`ContentSizing`, `ConfiguredOverlay::sizing`,
-//! `min_size`, `max_size`, and `ConfiguredOverlay::fit_content_height`), pure clamping/rounding
+//! Declarative content-driven sizing for overlays (`ContentSizing`, `OverlaySpec::sizing`,
+//! `min_size`, `max_size`, and `OverlaySpec::fit_content_height`), pure clamping/rounding
 //! helpers, an explicit Wayland layer-shell `PendingConfigure` state machine, and `OverlayCore`
 //! pre-show measurement and same-frame resize integration.
 
@@ -10,11 +10,11 @@ use crate::OverlayPlacement;
 
 /// How an overlay derives its surface size from its layout content.
 ///
-/// Pass to [`ConfiguredOverlay::sizing`](crate::ConfiguredOverlay::sizing) (default
+/// Pass to [`OverlaySpec::sizing`](crate::OverlaySpec::sizing) (default
 /// [`ContentSizing::Fixed`]), optionally bounded by
-/// [`ConfiguredOverlay::min_size`](crate::ConfiguredOverlay::min_size) and
-/// [`ConfiguredOverlay::max_size`](crate::ConfiguredOverlay::max_size).
-/// [`ConfiguredOverlay::fit_content_height`](crate::ConfiguredOverlay::fit_content_height) is
+/// [`OverlaySpec::min_size`](crate::OverlaySpec::min_size) and
+/// [`OverlaySpec::max_size`](crate::OverlaySpec::max_size).
+/// [`OverlaySpec::fit_content_height`](crate::OverlaySpec::fit_content_height) is
 /// shorthand for `.sizing(ContentSizing::FitHeight)`.
 ///
 /// ```no_run
@@ -583,13 +583,17 @@ impl super::OverlayCore {
         let base = match self.options.placement {
             Some(OverlayPlacement::Rect { width, height, .. }) => (width.max(1.0), height.max(1.0)),
             _ => {
-                let inset = super::wayland_layer::inset_for_placement(self.at, self.options.placement);
+                let insets = super::wayland_layer::span_insets_for_placement(
+                    self.at,
+                    self.options.placement,
+                    self.wayland_layer.span_insets,
+                );
                 super::wayland_layer::stretched_base_size(
                     stretched,
                     self.canvas_size,
                     use_live_stretched_axis.then_some(self.at.size),
                     work_area,
-                    inset,
+                    insets,
                 )
             }
         };
@@ -732,11 +736,11 @@ impl super::OverlayCore {
         }
         self.record_client_size(next);
         let (action, commit_target) = plan_wayland_content_resize(&mut self.wayland_resize, self.at.size, next);
-        if let Some(target) = commit_target
-            && let Some(super::Live { backing: super::Backing::Layer(layer), .. }) = self.surface.live_mut()
-        {
-            layer.place(super::Placement { size: (target.0 as f32, target.1 as f32), ..self.at });
-            layer.commit();
+        if let Some(target) = commit_target {
+            if let Some(super::Live { backing: super::Backing::Layer(layer), .. }) = self.surface.live_mut() {
+                layer.place(super::Placement { size: (target.0 as f32, target.1 as f32), ..self.at });
+            }
+            self.commit_live_layer();
         }
         action
     }

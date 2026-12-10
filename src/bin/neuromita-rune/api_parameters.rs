@@ -95,7 +95,7 @@ impl ParametersDraft {
 pub(super) fn toolbar(s: &State, enabled: bool) -> El {
     let enabled=enabled && s.api_ui.parameters.base.is_some();
     row().gap(10.0).items_center()
-        .child(sk::button_enabled("api-import",s.t(tr::api_import()),Some('\u{f56f}'),false,enabled).h(40.0).on_press_tx(|s: &mut State,tx| {
+        .child(sk::button_enabled("api-import",s.t(tr::api_import()),Some('\u{f56f}'),false,enabled).h(40.0).on_press(|s: &mut State,tx: &mut rune::Tx| {
             let id=s.api_ui.selected; let provider=s.api_ui.template.clone();
             tx.open_file(FileDialogOptions { title:s.t(tr::api_import()),..Default::default() }.filter("JSON",&["json"]),move |s: &mut State,result,_| {
                 if s.api_ui.selected!=id || s.api_ui.template!=provider || s.api_ui.busy() { return; }
@@ -107,7 +107,7 @@ pub(super) fn toolbar(s: &State, enabled: bool) -> El {
                 })(); s.api_ui.error=result.err();
             });
         }))
-        .child(sk::button_enabled("api-export",s.t(tr::api_export()),Some('\u{f56e}'),false,enabled).h(40.0).on_press_tx(|s: &mut State,tx| {
+        .child(sk::button_enabled("api-export",s.t(tr::api_export()),Some('\u{f56e}'),false,enabled).h(40.0).on_press(|s: &mut State,tx: &mut rune::Tx| {
             let Some(d)=s.api_ui.parameters.document() else { return; };
             let bytes=serde_json::to_vec_pretty(&d.schema).expect("validated schema");
             tx.save_file(FileDialogOptions { title:s.t(tr::api_export()),file_name:Some(format!("{}.json",d.schema.id)),..Default::default() }.filter("JSON",&["json"]),move |s: &mut State,result,_| {

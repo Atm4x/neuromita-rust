@@ -1,0 +1,415 @@
+//! Pointer-drag, keyboard (per-row when idle, container-owned while keyboard-lifted), focus
+//! restoration, and AccessKit custom-action wiring for virtualized
+//! [`SortableList`](super::super::SortableList) rows.
+
+use std::collections::HashSet;
+use std::rc::Rc;
+
+use rune::machine::Effects;
+use rune::{Drag, El, KeyEvent, LiveRegion, Phase, Tx};
+
+use super::super::handlers::{
+    DragHandlers, DragTurnOutcome, LiftedKey, alt_arrow_step, decode_lifted_key, is_lift_trigger,
+};
+use super::super::items::{SortableDragPresentation, apply_slot_focus_ring, item_key};
+use super::super::labels::{SortableLabel, resolve as resolve_label};
+use super::super::layout::KeyboardStep;
+use super::super::machine::{PointerCommit, SLOP, SortableKeyboardMode, SortablePhase, SortableState};
+use super::measure::{VirtualDragSnapshot, multi_move_from_ids};
+use super::step::VirtualDragSource;
+use super::{RowBuildFn, RowDraggableFn, RowIdFn, RowSelectedFn};
+use crate::Kit;
+
+/// Shared handlers and configuration cloned once per virtual list build.
+pub(crate) struct VirtualCtx<S: 'static> {
+    pub core: DragHandlers<S>,
+    pub id_fn: RowIdFn<S>,
+    pub build_row: RowBuildFn<S>,
+    pub selected: Option<RowSelectedFn<S>>,
+    pub draggable: Option<RowDraggableFn<S>>,
+}
+
+impl<S: 'static> VirtualCtx<S> {
+    #[inline]
+    fn access<'a>(&self, s: &'a mut S) -> &'a mut SortableState {
+        self.core.access(s)
+    }
+
+    fn snapshot(&self, index: usize, item_id: &str) -> VirtualDragSnapshot {
+        let (viewport_rect, scroll_offset, max_scroll) = self.core.measure.viewport_snapshot();
+        let dragged_rect = self.core.measure.virtual_measure().item_rect(index, item_id);
+        VirtualDragSnapshot { viewport_rect, scroll_offset, max_scroll, dragged_rect }
+    }
+}
+
+struct VirtualItemRef {
+    index: usize,
+    item_id: String,
+    item_label: String,
+    selected: bool,
+}
+
+fn resolve_live_index<S>(s: &S, count: usize, hint: usize, item_id: &str, id_fn: &RowIdFn<S>) -> Option<usize> {
+    if hint < count && id_fn(s, hint) == item_id {
+        return Some(hint);
+    }
+    (0..count).find(|&i| id_fn(s, i) == item_id)
+}
+
+fn collect_virtual_selected<S>(
+    s: &S,
+    count: usize,
+    pressed_index: usize,
+    item_selected: bool,
+    ctx: &VirtualCtx<S>,
+) -> Option<(Vec<usize>, Vec<String>)> {
+    let pred_selected = ctx.selected.as_ref().is_some_and(|p| p(s, pressed_index));
+    if !item_selected && !pred_selected {
+        return None;
+    }
+    let vm = ctx.core.measure.virtual_measure();
+    let (indices, ids) = if let Some(pred) = &ctx.selected {
+        let mut indices = Vec::new();
+        let mut ids: Vec<String> = Vec::new();
+        let mut seen: Option<HashSet<String>> = None;
+        for i in 0..count {
+            if !pred(s, i) && !(item_selected && i == pressed_index) {
+                continue;
+            }
+            if ctx.draggable.as_ref().is_some_and(|d| !d(s, i)) {
+                continue;
+            }
+            let id = (ctx.id_fn)(s, i).into_owned();
+            if !vm.is_mounted_item_draggable(i, &id) {
+                continue;
+            }
+            let unique = if let Some(set) = &mut seen {
+                set.insert(id.clone())
+            } else if ids.iter().any(|existing| existing == &id) {
+                false
+            } else {
+                if ids.len() >= 15 {
+                    let mut set: HashSet<String> = ids.iter().cloned().collect();
+                    set.insert(id.clone());
+                    seen = Some(set);
+                }
+                true
+            };
+            if unique {
+                indices.push(i);
+                ids.push(id);
+            }
+        }
+        (indices, ids)
+    } else {
+        vm.selected_mounted_where(|i| ctx.draggable.as_ref().is_none_or(|d| d(s, i)))
+    };
+    (ids.len() > 1).then_some((indices, ids))
+}
+
+fn reveal_and_focus_item(list_key: &str, item_id: &str, tx: &mut Tx) {
+    let key = item_key(list_key, item_id);
+    tx.scroll_into_view(key.clone());
+    tx.focus_when_shown(key, true);
+}
+
+fn exec_virtual_direct<S: 'static>(
+    s: &mut S,
+    ctx: &VirtualCtx<S>,
+    item: &VirtualItemRef,
+    live_index: usize,
+    count: usize,
+    up: bool,
+    tx: &mut Tx,
+) {
+    let next_index = if up { live_index.saturating_sub(1) } else { (live_index + 1).min(count.saturating_sub(1)) };
+    if let Some((mv, msg)) = ctx.access(s).keyboard_direct_virtual(
+        item.item_id.clone(),
+        item.item_label.clone(),
+        live_index,
+        next_index,
+        count,
+        ctx.core.labels.as_ref(),
+    ) {
+        ctx.core.emit_move(s, mv, tx);
+        reveal_and_focus_item(&ctx.core.list_key, &item.item_id, tx);
+        tx.announce(msg, LiveRegion::Polite);
+    }
+}
+
+/// Handles keyboard input while a virtual list row is keyboard-lifted.
+fn handle_lifted_key<S: 'static>(s: &mut S, ev: &KeyEvent, ctx: &VirtualCtx<S>, tx: &mut Tx) -> bool {
+    let current_index = match ctx.access(s).phase() {
+        SortablePhase::KeyboardLifted { target, .. } => target.index,
+        _ => return false,
+    };
+    let vm = ctx.core.measure.virtual_measure();
+    let count = vm.count();
+    let max_idx = count.saturating_sub(1);
+
+    let next_index = match decode_lifted_key(ev, tx.key_repeat()) {
+        Some(LiftedKey::Step(KeyboardStep::Up)) => current_index.saturating_sub(1),
+        Some(LiftedKey::Step(KeyboardStep::Down)) => (current_index + 1).min(max_idx),
+        Some(LiftedKey::Step(KeyboardStep::Start)) => 0,
+        Some(LiftedKey::Step(KeyboardStep::End)) => max_idx,
+        Some(LiftedKey::PageUp) => {
+            let (vr, ..) = ctx.core.measure.viewport_snapshot();
+            current_index.saturating_sub(vm.page_step(vr.map(|r| r[3])))
+        }
+        Some(LiftedKey::PageDown) => {
+            let (vr, ..) = ctx.core.measure.viewport_snapshot();
+            current_index.saturating_add(vm.page_step(vr.map(|r| r[3]))).min(max_idx)
+        }
+        Some(LiftedKey::Cancel) => {
+            if let Some((item_id, msg)) = ctx.access(s).keyboard_cancel_virtual(ctx.core.labels.as_ref()) {
+                reveal_and_focus_item(&ctx.core.list_key, &item_id, tx);
+                tx.announce(msg, LiveRegion::Polite);
+            }
+            return true;
+        }
+        Some(LiftedKey::Commit) => {
+            if let Some((item_id, maybe_mv, msg)) =
+                ctx.access(s).keyboard_commit_virtual(count, ctx.core.labels.as_ref())
+            {
+                if let Some(mv) = maybe_mv {
+                    ctx.core.emit_move(s, mv, tx);
+                }
+                reveal_and_focus_item(&ctx.core.list_key, &item_id, tx);
+                tx.announce(msg, LiveRegion::Polite);
+            }
+            return true;
+        }
+        None => return false,
+    };
+
+    if count == 0 {
+        return true;
+    }
+    if let Some((next_target, msg)) = ctx.access(s).keyboard_step_virtual(next_index, count, ctx.core.labels.as_ref()) {
+        let reveal_idx = next_target.gap.min(count - 1);
+        let reveal_id = (ctx.id_fn)(s, reveal_idx);
+        tx.scroll_into_view(item_key(&ctx.core.list_key, &reveal_id));
+        tx.announce(msg, LiveRegion::Polite);
+    }
+    true
+}
+
+/// Attaches container-level focus, lifted keyboard handling, and blur cancellation while a virtual
+/// row is keyboard-lifted so offscreen jumps survive unmounting of the original row.
+pub(crate) fn wire_virtual_container_handlers<S: 'static>(
+    mut list: El,
+    ctx: &Rc<VirtualCtx<S>>,
+    is_kbd_lifted: bool,
+    k: &Kit,
+) -> El {
+    if !is_kbd_lifted || ctx.core.keyboard_mode == SortableKeyboardMode::Disabled {
+        return list;
+    }
+    list = apply_slot_focus_ring(list.focusable(true), k);
+    {
+        let ctx = ctx.clone();
+        list = list.on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| handle_lifted_key(s, ev, &ctx, tx));
+    }
+    {
+        let ctx = ctx.clone();
+        list = list.on_focus_change(move |s: &mut S, focused, tx: &mut Tx| {
+            if focused || ctx.access(s).keyboard_lifted_id().is_none() {
+                return;
+            }
+            if let Some((_, msg)) = ctx.access(s).keyboard_cancel_virtual(ctx.core.labels.as_ref()) {
+                tx.announce(msg, LiveRegion::Polite);
+            }
+        });
+    }
+    list
+}
+
+/// Attaches pointer-drag, lost-release guard, idle per-row keyboard lift / `Alt+Arrow` direct
+/// moves, and AccessKit custom actions to one mounted virtual row slot.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn wire_virtual_item_handlers<S: 'static>(
+    mut slot: El,
+    ctx: &Rc<VirtualCtx<S>>,
+    index: usize,
+    count: usize,
+    item_id: String,
+    item_label: String,
+    selected: bool,
+    draggable: bool,
+    held: bool,
+) -> El {
+    let item = Rc::new(VirtualItemRef { index, item_id, item_label, selected });
+
+    if held {
+        let ctx = ctx.clone();
+        slot = slot.on_pointer_move_local(move |s: &mut S, p, tx: &mut Tx| {
+            let st = ctx.access(s);
+            let before = st.is_held();
+            st.observe_pointer([p.window_x, p.window_y]);
+            if before && !st.is_held() {
+                let vm = ctx.core.measure.virtual_measure();
+                vm.clear_drag_indices();
+                vm.clear_drag_content();
+                tx.animated();
+            } else {
+                tx.live_only();
+            }
+        });
+    }
+
+    if !draggable {
+        if ctx.core.keyboard_mode != SortableKeyboardMode::Disabled {
+            slot = slot.focusable(true);
+        }
+        return slot;
+    }
+
+    {
+        let ctx = ctx.clone();
+        let item = item.clone();
+        slot =
+            slot.claims_drag_axis(false).drag_threshold(SLOP).on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
+                handle_virtual_drag(s, d, tx, &ctx, &item);
+            });
+    }
+
+    if ctx.core.keyboard_mode == SortableKeyboardMode::Disabled {
+        return slot;
+    }
+
+    slot = slot.focusable(true);
+
+    {
+        let ctx = ctx.clone();
+        let item = item.clone();
+        slot = slot.on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
+            if ctx.access(s).keyboard_lifted_id() == Some(item.item_id.as_str()) {
+                return handle_lifted_key(s, ev, &ctx, tx);
+            }
+            let count = ctx.core.measure.virtual_measure().count();
+            let Some(live_index) = resolve_live_index(s, count, item.index, &item.item_id, &ctx.id_fn) else {
+                return false;
+            };
+            if ctx.draggable.as_ref().is_some_and(|p| !p(s, live_index)) {
+                return false;
+            }
+            if let Some(step) = alt_arrow_step(ev) {
+                exec_virtual_direct(s, &ctx, &item, live_index, count, step == KeyboardStep::Up, tx);
+                return true;
+            }
+            if is_lift_trigger(ev, ctx.core.keyboard_mode, tx.key_repeat()) {
+                let msg = ctx.access(s).keyboard_lift_virtual(
+                    item.item_id.clone(),
+                    item.item_label.clone(),
+                    live_index,
+                    count,
+                    ctx.core.labels.as_ref(),
+                );
+                tx.focus(ctx.core.list_key.clone(), true);
+                tx.announce(msg, LiveRegion::Polite);
+                return true;
+            }
+            false
+        });
+    }
+
+    for (up, action, label_kind) in
+        [(true, "move-up", SortableLabel::MoveUp), (false, "move-down", SortableLabel::MoveDown)]
+    {
+        let can_step = if up { index > 0 } else { index + 1 < count };
+        if !can_step {
+            continue;
+        }
+        let label = resolve_label(ctx.core.labels.as_ref(), label_kind);
+        let ctx = ctx.clone();
+        let item = item.clone();
+        slot = slot.a11y_action(action, label, move |s: &mut S, tx: &mut Tx| {
+            let count = ctx.core.measure.virtual_measure().count();
+            let Some(live_index) = resolve_live_index(s, count, item.index, &item.item_id, &ctx.id_fn) else {
+                return;
+            };
+            if ctx.draggable.as_ref().is_some_and(|p| !p(s, live_index)) {
+                return;
+            }
+            exec_virtual_direct(s, &ctx, &item, live_index, count, up, tx);
+        });
+    }
+
+    slot
+}
+
+fn handle_virtual_drag<S: 'static>(s: &mut S, d: &mut Drag, tx: &mut Tx, ctx: &VirtualCtx<S>, item: &VirtualItemRef) {
+    let vm = ctx.core.measure.virtual_measure();
+    let count = vm.count();
+    let turn = match d.phase {
+        Phase::Down => {
+            let live_index = resolve_live_index(s, count, item.index, &item.item_id, &ctx.id_fn)
+                .unwrap_or_else(|| item.index.min(count.saturating_sub(1)));
+            if ctx.draggable.as_ref().is_some_and(|p| !p(s, live_index)) {
+                tx.live_only();
+                return;
+            }
+            let multi = collect_virtual_selected(s, count, live_index, item.selected, ctx);
+            let snap = ctx.snapshot(live_index, &item.item_id);
+            let st = ctx.access(s);
+            let was_held = st.is_held();
+            st.begin_pointer_down(
+                item.item_id.clone(),
+                item.item_label.clone(),
+                None,
+                live_index,
+                d.window_point(),
+                [d.start_x, d.start_y],
+                snap.dragged_rect,
+                snap.scroll_offset,
+            );
+            if let Some((indices, ids)) = multi {
+                st.set_pressed_drag_ids(&ids);
+                vm.set_drag_indices(indices);
+            } else {
+                vm.clear_drag_indices();
+            }
+            DragTurnOutcome {
+                effects: Effects::none(),
+                commit: PointerCommit::None,
+                started_drag: false,
+                visual_changed: !was_held,
+                animate_move: false,
+            }
+        }
+        Phase::Move => {
+            let src = VirtualDragSource { snap: ctx.snapshot(item.index, &item.item_id), vm };
+            ctx.core.step_drag_move(s, d.window_point(), tx, &src)
+        }
+        Phase::Up => {
+            let src = VirtualDragSource { snap: ctx.snapshot(item.index, &item.item_id), vm };
+            ctx.core.refresh_before_up(s, d.cancelled(), d.window_point(), &src);
+            let multi_query = {
+                let st = ctx.access(s);
+                if !d.cancelled() && st.drop_onto_target().is_none() && st.dragging_ids().len() > 1 {
+                    st.target().map(|t| (t.gap, st.dragging_ids().to_vec()))
+                } else {
+                    None
+                }
+            };
+            let multi_resolved =
+                multi_query.map(|(gap, ids)| multi_move_from_ids(s, count, gap, &ids, ctx.id_fn.as_ref()));
+            let (effects, commit) = ctx
+                .access(s)
+                .finish_pointer_up(d.cancelled(), |target, _| multi_resolved.unwrap_or((target.index, true)));
+            vm.clear_drag_indices();
+            vm.clear_drag_content();
+            DragTurnOutcome { effects, commit, started_drag: false, visual_changed: true, animate_move: false }
+        }
+    };
+
+    if turn.started_drag
+        && matches!(ctx.core.presentation, SortableDragPresentation::Ghost { .. } | SortableDragPresentation::Lift)
+        && !vm.has_cached_drag_content(&item.item_id)
+        && let Some(idx) = resolve_live_index(s, count, item.index, &item.item_id, &ctx.id_fn)
+    {
+        vm.cache_drag_content(&item.item_id, (ctx.build_row)(s, idx).content);
+    }
+
+    ctx.core.finish_drag_turn(s, tx, turn, true, true);
+}

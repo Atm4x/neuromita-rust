@@ -35,13 +35,13 @@ impl RuntimeCore {
         h.finish()
     }
 
-    /// The page's horizontal scroll viewports: their paths and how far each is scrolled right.
+    /// The page's horizontal scroll viewports: `(path, offset, rtl)` in tree order.
     /// The browser's mirror holds the containers, so the DOM keeps an offset Rune scrolls too.
-    pub(crate) fn page_scroll_x(&self) -> Vec<(String, f32)> {
+    pub(crate) fn page_scroll_x(&self) -> Vec<(String, f32, bool)> {
         if self.host.page.is_none() { return Vec::new(); }
         self.tree.nodes.iter()
             .filter(|n| n.scroll_axes == crate::el::ScrollAxes::X)
-            .filter_map(|n| self.scroll.scrolls.get(&n.id).map(|st| (n.path.clone(), st.x.offset as f32)))
+            .filter_map(|n| self.scroll.scrolls.get(&n.id).map(|st| (n.path.to_string(), st.x.offset as f32, n.flow == crate::el::Flow::Rtl)))
             .collect()
     }
 
@@ -51,7 +51,7 @@ impl RuntimeCore {
         let mut digest = 0u64;
         for (i, n) in self.tree.nodes.iter().enumerate() {
             if n.is_secure() { continue; }
-            if let Some(pt) = n.text.as_deref().and_then(crate::el::TextSpec::positioned) {
+            if let Some(pt) = n.text_spec().and_then(crate::el::TextSpec::positioned) {
                 let d = self.paint.drawn.get(i).copied().unwrap_or([0.0; 4]);
                 let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
                 let mut h = std::collections::hash_map::DefaultHasher::new();

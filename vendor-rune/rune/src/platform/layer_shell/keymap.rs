@@ -9,7 +9,7 @@
 use std::cell::RefCell;
 use std::os::fd::OwnedFd;
 
-use xkbcommon::xkb;
+use super::xkb;
 
 use crate::input::xkb_mods::{ResolvedModMasks, resolve_keymap_masks};
 use crate::platform::layer_shell_machine::keyboard;
@@ -58,13 +58,8 @@ pub(super) fn compile_keymap(text: String) -> Option<CompiledKeymap> {
             {
                 *compiles += 1;
             }
-            let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-            let keymap = xkb::Keymap::new_from_string(
-                &context,
-                map,
-                xkb::KEYMAP_FORMAT_TEXT_V1,
-                xkb::COMPILE_NO_FLAGS,
-            )?;
+            let context = xkb::Context::new()?;
+            let keymap = xkb::Keymap::new_from_str(&context, &map)?;
             let mod_masks = resolve_keymap_masks(&keymap);
             Some(CompiledKeymap { keymap, mod_masks })
         })
@@ -96,7 +91,7 @@ pub(super) fn read_keymap_fd(fd: OwnedFd, size: u32) -> Option<String> {
 }
 
 pub(super) fn key_mods(state: &xkb::State, masks: ResolvedModMasks) -> crate::Mods {
-    let active = |name: &str| state.mod_name_is_active(name, xkb::STATE_MODS_EFFECTIVE);
+    let active = |name: &std::ffi::CStr| state.mod_name_is_active(name, xkb::STATE_MODS_EFFECTIVE);
     let eff = state.serialize_mods(xkb::STATE_MODS_EFFECTIVE);
     crate::input::key_table::mods_from_keys(
         active(xkb::MOD_NAME_SHIFT),
@@ -110,12 +105,12 @@ pub(super) fn key_modifier_state(
     state: &xkb::State,
     masks: ResolvedModMasks,
 ) -> crate::KeyModifierState {
-    let effective = xkb::STATE_MODS_EFFECTIVE;
-    let eff = state.serialize_mods(effective);
-    let caps_lock = state.mod_name_is_active(xkb::MOD_NAME_CAPS, effective);
-    let num_lock = state.mod_name_is_active(xkb::MOD_NAME_NUM, effective);
+    let eff = state.serialize_mods(xkb::STATE_MODS_EFFECTIVE);
+    let caps_lock = state.mod_name_is_active(xkb::MOD_NAME_CAPS, xkb::STATE_MODS_EFFECTIVE);
+    let num_lock = state.mod_name_is_active(xkb::MOD_NAME_NUM, xkb::STATE_MODS_EFFECTIVE);
+    let scroll_led = state.keymap().led_get_index(xkb::LED_NAME_SCROLL);
     let scroll_lock = masks.scroll_lock_active(eff)
-        || state.led_name_is_active(xkb::LED_NAME_SCROLL);
+        || (scroll_led != xkb::LED_INVALID && state.led_index_is_active(scroll_led));
     let alt_graph = masks.alt_graph_active(eff);
     crate::KeyModifierState::default()
         .with_caps_lock(caps_lock)
@@ -131,7 +126,7 @@ pub(super) fn key_modifier_state(
 pub(super) fn unmodified_text(state: &xkb::State, code: u32) -> Option<String> {
     let code = xkb::Keycode::new(code);
     let sym = *state
-        .get_keymap()
+        .keymap()
         .key_get_syms_by_level(code, state.key_get_layout(code), 0)
         .first()?;
     Some(xkb::keysym_to_utf8(sym)).filter(|t| !t.is_empty() && !t.chars().any(char::is_control))
@@ -174,7 +169,7 @@ pub(super) fn key_event(
     let code = xkb::Keycode::new(code);
     let sym = state.key_get_one_sym(code);
     let base_sym = state
-        .get_keymap()
+        .keymap()
         .key_get_syms_by_level(code, state.key_get_layout(code), 0)
         .first()
         .map(|s| s.raw());
@@ -213,7 +208,7 @@ pub(super) fn key_event(
 
 /// Layout-level logical modifier override for an XKB keysym (`ISO_Level3_*` -> `AltGraph`,
 /// `Hyper_L/R` -> `HyperLeft/Right`, `Meta_L/R` -> `MetaLeft/Right` unless level 0 is `Alt_L/R`).
-pub(super) fn modifier_keysym(symbol: u32, base_symbol: Option<u32>) -> Option<crate::Modifier> {
+pub(crate) fn modifier_keysym(symbol: u32, base_symbol: Option<u32>) -> Option<crate::Modifier> {
     match symbol {
         0xfe03..=0xfe05 => Some(crate::Modifier::AltGraph),
         0xffed => Some(crate::Modifier::HyperLeft),
@@ -225,7 +220,7 @@ pub(super) fn modifier_keysym(symbol: u32, base_symbol: Option<u32>) -> Option<c
 }
 
 /// The named key an XKB keysym is, or None for one that types (or nothing Rune names).
-pub(super) fn named_keysym(symbol: u32) -> Option<crate::Key> {
+pub(crate) fn named_keysym(symbol: u32) -> Option<crate::Key> {
     Some(match symbol {
         0xff1b => crate::Key::Escape,
         0xff0d | 0xff8d => crate::Key::Enter,

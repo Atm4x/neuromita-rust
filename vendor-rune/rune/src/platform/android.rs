@@ -26,15 +26,29 @@ mod ime_window_tests;
 pub(crate) mod input;
 #[cfg(test)]
 mod input_tests;
+pub(crate) mod links;
+#[cfg(test)]
+mod links_tests;
 #[cfg(target_os = "android")]
 mod logcat;
 pub(crate) mod machine;
 #[cfg(test)]
 mod machine_tests;
 mod page;
+pub(crate) mod perf_hint;
+#[cfg(test)]
+mod perf_hint_tests;
 pub(crate) mod picker;
 #[cfg(test)]
 mod picker_tests;
+#[cfg(target_os = "android")]
+pub(crate) mod pipeline_cache;
+pub(crate) mod presence;
+pub(crate) mod prewarm;
+#[cfg(test)]
+mod prewarm_tests;
+#[cfg(target_os = "android")]
+mod presence_jni;
 pub(crate) mod selection;
 #[cfg(target_os = "android")]
 mod selection_jni;
@@ -44,7 +58,7 @@ pub(crate) mod stack;
 #[cfg(test)]
 mod stack_tests;
 #[cfg(any(target_os = "android", test))]
-mod surface;
+pub(crate) mod surface;
 pub(crate) mod touch;
 #[cfg(test)]
 mod touch_tests;

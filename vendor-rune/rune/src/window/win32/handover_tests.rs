@@ -145,6 +145,7 @@ fn windows_handover_state_machine_matrix_software_deferred_and_hardware_bit_iden
         // NativeSurface, LinearBlend): paints degraded live and hands over to WARP.
         for reason in [
             NeedsGpu::LayerBlur,
+            NeedsGpu::ElementShader,
             NeedsGpu::TurnedLayer,
             NeedsGpu::BackdropBlur,
             NeedsGpu::Effect,
@@ -258,6 +259,7 @@ fn handover_keeps_previous_cpu_frame_instead_of_painting_degraded_effect_slots()
         NeedsGpu::NativeSurface,
         NeedsGpu::SlugText,
         NeedsGpu::LayerBlur,
+        NeedsGpu::ElementShader,
         NeedsGpu::TurnedLayer,
         NeedsGpu::BackdropBlur,
         NeedsGpu::Effect,
@@ -269,6 +271,7 @@ fn handover_keeps_previous_cpu_frame_instead_of_painting_degraded_effect_slots()
         NeedsGpu::LinearBlend,
         NeedsGpu::NativeSurface,
         NeedsGpu::LayerBlur,
+        NeedsGpu::ElementShader,
         NeedsGpu::TurnedLayer,
         NeedsGpu::BackdropBlur,
         NeedsGpu::Effect,
@@ -464,6 +467,30 @@ fn vrr_alpha_mode_premultiplies_initial_nvidia_directcomposition_only() {
     }
 }
 
+#[test]
+fn hold_premultiplied_covers_transparent_windows_and_nvidia_vrr_guard() {
+    use super::hold_premultiplied;
+    use wgpu::CompositeAlphaMode::{Auto, Inherit, Opaque, PostMultiplied, PreMultiplied};
+
+    // Transparent DirectComposition windows hold PreMultiplied on every GPU vendor so
+    // VideoLayers never tries to downgrade them back to Opaque after OPAQUE_AFTER.
+    for vendor in [0x10DE, 0x1002, 0x8086, 0x1414, 0x0000] {
+        assert!(hold_premultiplied(true, vendor, PreMultiplied), "transparent {vendor:#x}");
+        for mode in [Auto, Opaque, PostMultiplied, Inherit] {
+            assert!(!hold_premultiplied(true, vendor, mode), "transparent {vendor:#x} {mode:?}");
+        }
+    }
+
+    // Opaque windows hold PreMultiplied only on NVIDIA adapters (vrr_guard) configured PreMultiplied.
+    assert!(hold_premultiplied(false, 0x10DE, PreMultiplied));
+    for mode in [Auto, Opaque, PostMultiplied, Inherit] {
+        assert!(!hold_premultiplied(false, 0x10DE, mode), "opaque NVIDIA {mode:?}");
+    }
+    for vendor in [0x1002, 0x8086, 0x1414, 0x0000] {
+        assert!(!hold_premultiplied(false, vendor, PreMultiplied), "opaque {vendor:#x}");
+    }
+}
+
 #[cfg(target_os = "windows")]
 #[test]
 fn dx12_swapchain_flags_omit_allow_tearing_for_vsynced_modes() {
@@ -542,4 +569,59 @@ fn count_drift_uses_dib_dimensions_when_smaller_or_larger_than_readback() {
     assert_eq!(drift_large.pixels, 24);
     assert_eq!(drift_large.differ, 0);
     assert_eq!(drift_large.max, 0);
+}
+
+#[test]
+fn warp_hwnd_handover_policy_skips_dcomp_only_for_automatic_warp_without_visual_override() {
+    use super::{
+        should_prefer_warp_hwnd_handover, should_retry_warp_on_hwnd,
+        should_start_warp_hwnd_directly,
+    };
+    use crate::gpu::fallback::Policy;
+    use wgpu::{AdapterInfo, Backend, DeviceType, Dx12SwapchainKind};
+
+    // Automatic selection prefers HWND for WARP unless WGPU_DX12_PRESENTATION_SYSTEM=visual.
+    assert!(should_prefer_warp_hwnd_handover(Policy::Automatic, None));
+    assert!(should_prefer_warp_hwnd_handover(Policy::Automatic, Some(Dx12SwapchainKind::DxgiFromHwnd)));
+    assert!(!should_prefer_warp_hwnd_handover(Policy::Automatic, Some(Dx12SwapchainKind::DxgiFromVisual)));
+
+    // Pinned adapter (WGPU_ADAPTER_NAME) never triggers automatic WARP HWND swap.
+    assert!(!should_prefer_warp_hwnd_handover(Policy::Pinned, None));
+    assert!(!should_prefer_warp_hwnd_handover(Policy::Pinned, Some(Dx12SwapchainKind::DxgiFromHwnd)));
+    assert!(!should_prefer_warp_hwnd_handover(Policy::Pinned, Some(Dx12SwapchainKind::DxgiFromVisual)));
+
+    // Direct HWND start applies only when escalating out of SoftwareDeferred on DxgiFromVisual.
+    assert!(should_start_warp_hwnd_directly(true, Dx12SwapchainKind::DxgiFromVisual, Policy::Automatic, None));
+    assert!(!should_start_warp_hwnd_directly(false, Dx12SwapchainKind::DxgiFromVisual, Policy::Automatic, None));
+    assert!(!should_start_warp_hwnd_directly(true, Dx12SwapchainKind::DxgiFromHwnd, Policy::Automatic, Some(Dx12SwapchainKind::DxgiFromHwnd)));
+    assert!(!should_start_warp_hwnd_directly(true, Dx12SwapchainKind::DxgiFromVisual, Policy::Automatic, Some(Dx12SwapchainKind::DxgiFromVisual)));
+    assert!(!should_start_warp_hwnd_directly(true, Dx12SwapchainKind::DxgiFromVisual, Policy::Pinned, None));
+
+    let warp = AdapterInfo {
+        name: "Microsoft Basic Render Driver".into(),
+        vendor: 0x1414,
+        device: 0x008C,
+        driver: "10.0.19041.3636".into(),
+        ..AdapterInfo::new(DeviceType::Cpu, Backend::Dx12)
+    };
+    assert!(should_retry_warp_on_hwnd(true, true, &warp));
+    assert!(!should_retry_warp_on_hwnd(false, true, &warp));
+    assert!(!should_retry_warp_on_hwnd(true, false, &warp));
+
+    // Modern Intel Xe/Arc, NVIDIA, AMD, and Intel Haswell hardware GPUs stay on DirectComposition.
+    for (vendor, device, name, driver) in [
+        (0x8086, 0x9A49, "Intel(R) Iris(R) Xe Graphics", "31.0.101.5590"),
+        (0x8086, 0x0412, "Intel(R) HD Graphics 4600", "20.19.15.5126"),
+        (0x10DE, 0x2684, "NVIDIA GeForce RTX 4090", "32.0.15.6636"),
+        (0x1002, 0x744C, "AMD Radeon RX 7900 XTX", "32.0.11037.4004"),
+    ] {
+        let hw = AdapterInfo {
+            name: name.into(),
+            vendor,
+            device,
+            driver: driver.into(),
+            ..AdapterInfo::new(DeviceType::DiscreteGpu, Backend::Dx12)
+        };
+        assert!(!should_retry_warp_on_hwnd(true, true, &hw), "{name} must keep DirectComposition");
+    }
 }

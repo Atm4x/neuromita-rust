@@ -472,3 +472,316 @@ fn audio_lifecycle_primes_play_while_loading_and_handles_errors() {
     assert!(!host.has_element());
     assert!(host.commands.contains(&Command::Drop));
 }
+
+#[test]
+fn js_element_access_classification_and_lazy_creation() {
+    assert_eq!(classify_element_access(false, false, false), ElementAccess::Unavailable);
+    assert_eq!(classify_element_access(false, false, true), ElementAccess::Unavailable);
+    assert_eq!(classify_element_access(true, true, false), ElementAccess::Unavailable);
+    assert_eq!(classify_element_access(true, true, true), ElementAccess::Unavailable);
+    assert_eq!(classify_element_access(true, false, false), ElementAccess::Create);
+    assert_eq!(classify_element_access(true, false, true), ElementAccess::Ready);
+
+    // Lazy creation for a paused video clip (before preload/play/first draw) creates the
+    // detached element on demand for a valid URL (including MediaSource blob: URLs).
+    let t0 = rune_core::time::now();
+    let mut c = Control { muted: true, kind: Kind::Video, ..Control::default() };
+    let source = MediaSource::Url("blob:https://example.com/1234-5678".into());
+    let mut host = FakeMediaHost::new(Kind::Video, true);
+    assert!(!host.has_element());
+    assert_eq!(classify_element_access(true, c.failed(), host.has_element()), ElementAccess::Create);
+    assert!(run_web_turn(&mut c, &source, &[], &mut host, t0, false));
+    assert!(host.has_element());
+    assert!(!c.failed());
+    assert_eq!(classify_element_access(true, c.failed(), host.has_element()), ElementAccess::Ready);
+
+    // Invalid source fails the clip and leaves no element to expose.
+    let mut bad = Control { muted: true, kind: Kind::Video, ..Control::default() };
+    let bad_source = MediaSource::Url("file:///tmp/movie.mp4".into());
+    let mut bad_host = FakeMediaHost::new(Kind::Video, true);
+    assert!(!run_web_turn(&mut bad, &bad_source, &[], &mut bad_host, t0, false));
+    assert!(!bad_host.has_element());
+    assert!(bad.failed());
+    assert_eq!(classify_element_access(true, bad.failed(), bad_host.has_element()), ElementAccess::Unavailable);
+}
+#[test]
+fn validate_track_url_accepts_web_urls_and_rejects_local_paths() {
+    assert_eq!(validate_track_url("  https://cdn.example.com/en.vtt \n").unwrap(), "https://cdn.example.com/en.vtt");
+    assert_eq!(validate_track_url("http://localhost:8080/subs.vtt").unwrap(), "http://localhost:8080/subs.vtt");
+    assert_eq!(validate_track_url("blob:https://example.com/abcd-1234").unwrap(), "blob:https://example.com/abcd-1234");
+    assert_eq!(validate_track_url("data:text/vtt;base64,V0VCVlRU").unwrap(), "data:text/vtt;base64,V0VCVlRU");
+    assert_eq!(validate_track_url("subs/en.vtt").unwrap(), "subs/en.vtt");
+    assert_eq!(validate_track_url("/api/subtitles/42.vtt").unwrap(), "/api/subtitles/42.vtt");
+
+    assert!(validate_track_url("").is_err());
+    assert!(validate_track_url("   \t ").is_err());
+    assert!(validate_track_url("file:///tmp/en.vtt").is_err());
+    assert!(validate_track_url("FILE:///tmp/en.vtt").is_err());
+    assert!(validate_track_url(r"C:\subs\en.vtt").is_err());
+    assert!(validate_track_url(r"subs\en.vtt").is_err());
+}
+
+#[test]
+fn text_track_registry_add_select_replace_remove_and_clear() {
+    let mut reg = TextTrackRegistry::default();
+    assert!(reg.is_empty());
+    assert_eq!(reg.active(), None);
+    assert!(reg.active_cues().is_empty());
+
+    // Invalid URLs fail cleanly without mutating state.
+    assert_eq!(reg.add("   ", "en", Some("English")), None);
+    assert_eq!(reg.add("file:///subs.vtt", "en", None), None);
+    assert!(reg.is_empty());
+
+    // First track added to an empty registry auto-selects in `hidden` mode.
+    let (en, dirty) = reg.add(" https://example.com/en.vtt ", " en ", Some(" English ")).unwrap();
+    assert!(dirty);
+    assert_eq!(en, 1);
+    assert_eq!(reg.active(), Some(en));
+    assert_eq!(reg.mode_for(en, false, false), TrackMode::Hidden);
+    assert_eq!(reg.tracks()[0].url, "https://example.com/en.vtt");
+    assert_eq!(reg.tracks()[0].language, "en");
+    assert_eq!(reg.tracks()[0].label.as_deref(), Some("English"));
+    let en_rev1 = reg.tracks()[0].revision;
+    assert!(reg.has_revision(en, en_rev1));
+
+    // Additional tracks preserve the current active track.
+    let (fr, dirty) = reg.add("https://example.com/fr.vtt", "fr", Some("  ")).unwrap();
+    assert!(!dirty);
+    assert_eq!(fr, 2);
+    assert_eq!(reg.active(), Some(en));
+    assert_eq!(reg.mode_for(fr, false, false), TrackMode::Disabled);
+    assert_eq!(reg.tracks()[1].label, None);
+
+    // Selecting unknown track fails; selecting already-active track is a no-op.
+    assert_eq!(reg.select(Some(999)), None);
+    assert_eq!(reg.select(Some(en)), Some(false));
+
+    // Active cues normalize & deduplicate; switching tracks clears stale cues.
+    assert!(reg.set_active_cues(vec![String::new(), "Hello\nworld".into(), "Second speaker".into()]));
+    assert!(!reg.set_active_cues(vec!["Hello\nworld".into(), "Second speaker".into()]));
+    assert_eq!(reg.active_cues(), &["Hello\nworld", "Second speaker"]);
+    assert_eq!(join_active_cues(reg.active_cues()).as_deref(), Some("Hello\nworld\nSecond speaker"));
+    assert_eq!(join_active_cues(&[]), None);
+
+    assert_eq!(reg.select(Some(fr)), Some(true));
+    assert_eq!(reg.active(), Some(fr));
+    assert_eq!(reg.mode_for(en, false, false), TrackMode::Disabled);
+    assert_eq!(reg.mode_for(fr, false, false), TrackMode::Hidden);
+    assert!(reg.active_cues().is_empty());
+
+    // Explicit `None` disable stays disabled when another track is appended.
+    assert_eq!(reg.select(None), Some(true));
+    assert_eq!(reg.select(None), Some(false));
+    let (es, dirty) = reg.add("https://example.com/es.vtt", "es", Some("Español")).unwrap();
+    assert!(!dirty);
+    assert_eq!(reg.active(), None);
+    assert_eq!(reg.mode_for(es, false, false), TrackMode::Disabled);
+
+    // Replace with identical spec is idempotent (no DOM reload, revision unchanged).
+    assert_eq!(
+        reg.replace(en, "https://example.com/en.vtt", "en", Some("English")),
+        Some(TrackReplaceOutcome { dom_dirty: false, view_dirty: false }),
+    );
+    assert!(reg.has_revision(en, en_rev1));
+
+    // Replace inactive track updates revision & marks DOM dirty without triggering view rebuild.
+    assert_eq!(
+        reg.replace(en, "https://example.com/en-v2.vtt", "en-US", Some("English (CC)")),
+        Some(TrackReplaceOutcome { dom_dirty: true, view_dirty: false }),
+    );
+    assert!(!reg.has_revision(en, en_rev1));
+
+    // Replace active track with displayed cues clears stale cues and marks view dirty.
+    assert_eq!(reg.select(Some(en)), Some(true));
+    assert!(reg.set_active_cues(vec!["Old line".into()]));
+    assert_eq!(
+        reg.replace(en, "https://example.com/en-v3.vtt", "en-US", Some("English (CC)")),
+        Some(TrackReplaceOutcome { dom_dirty: true, view_dirty: true }),
+    );
+    assert_eq!(reg.active(), Some(en));
+    assert!(reg.active_cues().is_empty());
+
+    // Invalid replace URL or unknown ID returns None without losing active track.
+    assert_eq!(reg.replace(en, "file:///bad.vtt", "en", None), None);
+    assert_eq!(reg.replace(404, "https://example.com/x.vtt", "en", None), None);
+    assert_eq!(reg.active(), Some(en));
+
+    // Removing inactive track keeps active selection; removing active track clears selection & cues.
+    assert_eq!(reg.remove(404), None);
+    assert_eq!(reg.remove(fr), Some(false));
+    assert_eq!(reg.active(), Some(en));
+    assert!(reg.set_active_cues(vec!["Line".into()]));
+    assert_eq!(reg.remove(en), Some(true));
+    assert_eq!(reg.active(), None);
+    assert!(reg.active_cues().is_empty());
+
+    // Clear removes remaining tracks; clearing an already-empty registry is a no-op.
+    assert_eq!(reg.clear(), (true, false));
+    assert_eq!(reg.clear(), (false, false));
+
+    // Adding after emptying auto-selects again (single-track remove-then-add workflow).
+    let (de, dirty) = reg.add("https://example.com/de.vtt", "de", Some("Deutsch")).unwrap();
+    assert!(dirty);
+    assert_eq!(reg.active(), Some(de));
+    assert!(de > es);
+    assert!(reg.set_active_cues(vec!["Hallo".into()]));
+    assert_eq!(reg.clear(), (true, true));
+    assert!(!reg.clear_active_cues());
+}
+
+#[test]
+fn pip_access_classification_and_event_state_transitions() {
+    // Audio clips never allow PiP.
+    assert_eq!(classify_pip_access(Kind::Audio, true, false, false), ElementAccess::Unavailable);
+    assert_eq!(classify_pip_access(Kind::Audio, true, false, true), ElementAccess::Unavailable);
+    // Headless or failed video clips cannot enter PiP.
+    assert_eq!(classify_pip_access(Kind::Video, false, false, true), ElementAccess::Unavailable);
+    assert_eq!(classify_pip_access(Kind::Video, true, true, true), ElementAccess::Unavailable);
+    // Active non-failed video clips lazily create or reuse the element.
+    assert_eq!(classify_pip_access(Kind::Video, true, false, false), ElementAccess::Create);
+    assert_eq!(classify_pip_access(Kind::Video, true, false, true), ElementAccess::Ready);
+
+    assert!(can_enter_pip(Kind::Video, true, false, true, false, true));
+    assert!(!can_enter_pip(Kind::Audio, true, false, true, false, true));
+    assert!(!can_enter_pip(Kind::Video, false, false, true, false, true));
+    assert!(!can_enter_pip(Kind::Video, true, true, true, false, true));
+    assert!(!can_enter_pip(Kind::Video, true, false, false, false, true));
+    assert!(!can_enter_pip(Kind::Video, true, false, true, true, true));
+    assert!(!can_enter_pip(Kind::Video, true, false, true, false, false));
+
+    // Event-driven PiP state transitions deduplicate repeated events.
+    let mut pip = false;
+    assert!(!apply_pip_state(&mut pip, false));
+    assert!(apply_pip_state(&mut pip, true));
+    assert!(pip);
+    assert!(!apply_pip_state(&mut pip, true));
+    assert!(apply_pip_state(&mut pip, false));
+    assert!(!pip);
+}
+
+#[test]
+fn desired_track_mode_truth_table_and_strings() {
+    let cases = [
+        (false, false, false, TrackMode::Disabled),
+        (false, false, true, TrackMode::Disabled),
+        (false, true, false, TrackMode::Disabled),
+        (false, true, true, TrackMode::Disabled),
+        (true, false, false, TrackMode::Hidden),
+        (true, false, true, TrackMode::Hidden),
+        (true, true, false, TrackMode::Hidden),
+        (true, true, true, TrackMode::Showing),
+    ];
+    for (is_active, in_pip, pip_native_captions, expected) in cases {
+        assert_eq!(
+            desired_track_mode(is_active, in_pip, pip_native_captions),
+            expected,
+            "is_active={is_active} in_pip={in_pip} pip_native_captions={pip_native_captions}",
+        );
+    }
+    assert_eq!(TrackMode::Disabled.as_str(), "disabled");
+    assert_eq!(TrackMode::Hidden.as_str(), "hidden");
+    assert_eq!(TrackMode::Showing.as_str(), "showing");
+}
+
+#[test]
+fn pip_native_captions_mode_transitions() {
+    let mut reg = TextTrackRegistry::default();
+    let (en, _) = reg.add("https://example.com/en.vtt", "en", Some("English")).unwrap();
+    let (fr, _) = reg.add("https://example.com/fr.vtt", "fr", Some("French")).unwrap();
+    let mut in_pip = false;
+    let mut pip_native_captions = false;
+
+    // Default (opt-in false): entering and leaving PiP keeps active track Hidden.
+    assert!(apply_pip_state(&mut in_pip, true));
+    assert_eq!(reg.mode_for(en, in_pip, pip_native_captions), TrackMode::Hidden);
+    assert_eq!(reg.mode_for(fr, in_pip, pip_native_captions), TrackMode::Disabled);
+    assert!(apply_pip_state(&mut in_pip, false));
+    assert_eq!(reg.mode_for(en, in_pip, pip_native_captions), TrackMode::Hidden);
+
+    // Enabling pip_native_captions outside PiP keeps active track Hidden (no canvas double-render).
+    pip_native_captions = true;
+    assert_eq!(reg.mode_for(en, in_pip, pip_native_captions), TrackMode::Hidden);
+    assert_eq!(reg.mode_for(fr, in_pip, pip_native_captions), TrackMode::Disabled);
+
+    // enterpictureinpicture -> active switches Hidden -> Showing; inactive remains Disabled.
+    assert!(apply_pip_state(&mut in_pip, true));
+    assert_eq!(reg.mode_for(en, in_pip, pip_native_captions), TrackMode::Showing);
+    assert_eq!(reg.mode_for(fr, in_pip, pip_native_captions), TrackMode::Disabled);
+
+    // leavepictureinpicture -> active restores Showing -> Hidden.
+    assert!(apply_pip_state(&mut in_pip, false));
+    assert_eq!(reg.mode_for(en, in_pip, pip_native_captions), TrackMode::Hidden);
+    assert_eq!(reg.mode_for(fr, in_pip, pip_native_captions), TrackMode::Disabled);
+
+    // Toggling pip_native_captions while already in PiP switches Hidden <-> Showing immediately.
+    assert!(apply_pip_state(&mut in_pip, true));
+    assert_eq!(reg.mode_for(en, in_pip, pip_native_captions), TrackMode::Showing);
+    pip_native_captions = false;
+    assert_eq!(reg.mode_for(en, in_pip, pip_native_captions), TrackMode::Hidden);
+    assert_eq!(reg.mode_for(fr, in_pip, pip_native_captions), TrackMode::Disabled);
+    pip_native_captions = true;
+    assert_eq!(reg.mode_for(en, in_pip, pip_native_captions), TrackMode::Showing);
+
+    // select_text_track while in PiP swaps Showing to the new active track and disables the old.
+    assert_eq!(reg.select(Some(fr)), Some(true));
+    assert_eq!(reg.mode_for(en, in_pip, pip_native_captions), TrackMode::Disabled);
+    assert_eq!(reg.mode_for(fr, in_pip, pip_native_captions), TrackMode::Showing);
+
+    // replace_text_track while in PiP keeps replaced active track Showing and inactive Disabled.
+    let fr_outcome = reg.replace(fr, "https://example.com/fr-v2.vtt", "fr", Some("Français")).unwrap();
+    assert!(fr_outcome.dom_dirty);
+    assert_eq!(reg.mode_for(fr, in_pip, pip_native_captions), TrackMode::Showing);
+    let en_outcome = reg.replace(en, "https://example.com/en-v2.vtt", "en", Some("English")).unwrap();
+    assert!(en_outcome.dom_dirty);
+    assert_eq!(reg.mode_for(en, in_pip, pip_native_captions), TrackMode::Disabled);
+
+    // select(None) while in PiP disables all tracks; re-entering PiP with None stays Disabled.
+    assert_eq!(reg.select(None), Some(true));
+    assert_eq!(reg.mode_for(en, in_pip, pip_native_captions), TrackMode::Disabled);
+    assert_eq!(reg.mode_for(fr, in_pip, pip_native_captions), TrackMode::Disabled);
+    assert!(apply_pip_state(&mut in_pip, false));
+    assert!(apply_pip_state(&mut in_pip, true));
+    assert_eq!(reg.mode_for(en, in_pip, pip_native_captions), TrackMode::Disabled);
+    assert_eq!(reg.mode_for(fr, in_pip, pip_native_captions), TrackMode::Disabled);
+
+    // remove_text_track while in PiP: removing inactive keeps active Showing; removing active disables all.
+    assert_eq!(reg.select(Some(fr)), Some(true));
+    assert_eq!(reg.remove(en), Some(false));
+    assert_eq!(reg.mode_for(fr, in_pip, pip_native_captions), TrackMode::Showing);
+    assert_eq!(reg.remove(fr), Some(true));
+    assert_eq!(reg.active(), None);
+
+    // add_text_track while in PiP: first track into empty registry auto-selects as Showing;
+    // second track stays Disabled while the first remains Showing.
+    let (es, dirty) = reg.add("https://example.com/es.vtt", "es", Some("Español")).unwrap();
+    assert!(dirty);
+    assert_eq!(reg.mode_for(es, in_pip, pip_native_captions), TrackMode::Showing);
+    let (de, dirty) = reg.add("https://example.com/de.vtt", "de", Some("Deutsch")).unwrap();
+    assert!(!dirty);
+    assert_eq!(reg.mode_for(es, in_pip, pip_native_captions), TrackMode::Showing);
+    assert_eq!(reg.mode_for(de, in_pip, pip_native_captions), TrackMode::Disabled);
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
+#[test]
+fn non_web_player_text_tracks_and_pip_are_clean_no_ops() {
+    let player = crate::video::Player::url("https://example.com/movie.mp4");
+    assert_eq!(player.add_text_track("https://example.com/en.vtt", "en", Some("English")), None);
+    assert!(!player.replace_text_track(1, "https://example.com/fr.vtt", "fr", None));
+    assert!(!player.remove_text_track(1));
+    player.clear_text_tracks();
+    assert!(!player.select_text_track(Some(1)));
+    assert!(!player.select_text_track(None));
+    assert_eq!(player.active_text_track(), None);
+    assert!(player.active_text_cues().is_empty());
+    assert_eq!(player.active_text_cue(), None);
+    assert!(!player.can_enter_picture_in_picture());
+    player.request_picture_in_picture();
+    player.exit_picture_in_picture();
+    assert!(!player.is_picture_in_picture());
+    assert!(!player.pip_native_captions());
+    player.set_pip_native_captions(true);
+    assert!(!player.pip_native_captions());
+}
+

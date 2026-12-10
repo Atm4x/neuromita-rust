@@ -283,7 +283,7 @@ fn underscore_zero_crossing_at_2x_and_centered_wrap_overflow_match_uncached() {
     let mut probe = Runtime::new(0.0f32, y_view, (240.0, 240.0), Env::new(true, 2.0));
     probe.frame(0.0);
     let layout = probe.tree.nodes.iter().find(|n| n.key.as_deref() == Some("u")).unwrap()
-        .text_layout.as_ref().unwrap().single().unwrap();
+        .text_layout().unwrap().single().unwrap();
     let baseline = layout.get(0).unwrap().items().find_map(|it| match it {
         parley::PositionedLayoutItem::GlyphRun(gr) => Some(gr.baseline()),
         _ => None,
@@ -388,7 +388,7 @@ fn incomplete_or_empty_text_quads_entries_never_serve_translated_hits() {
     let mut rt = Runtime::new((), |_, _| text("seed").key("s"), (120.0, 60.0), Env::new(true, 2.0));
     rt.frame(0.0);
     let layout = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("s")).unwrap()
-        .text_layout.as_ref().unwrap().single().unwrap().clone();
+        .text_layout().unwrap().single().unwrap().clone();
     let layout_id = rt.text.layout_id(&layout).unwrap();
     let sample = *rt.instances.iter().find(|i| i.params[1] == KIND_GLYPH).unwrap();
     let clip = [0.0, 0.0, 240.0, 120.0];
@@ -420,4 +420,138 @@ fn incomplete_or_empty_text_quads_entries_never_serve_translated_hits() {
     assert!(tq.get(empty_id, 0, layout_id, 42, [20.0, 30.0], clip, 1.0, 1.0).is_some());
     assert!(tq.get(empty_id, 0, layout_id, 42, [20.0, 34.0], clip, 1.0, 1.0).is_none());
     assert!(tq.get(empty_id, 0, layout_id, 42, [20.5, 30.0], clip, 1.25, 1.0).is_none());
+}
+
+#[test]
+fn text_quads_heap_gauge_tracks_insert_remove_rest_clear_and_drop() {
+    if !procwatch::gauges_enabled() {
+        return;
+    }
+    let sample = Instance {
+        rect: [20.0, 30.0, 8.0, 12.0],
+        radii: [0.0; 4],
+        fill: [1.0; 4],
+        border: [0.0; 4],
+        params: [0.0, KIND_GLYPH, 0.0, 1.0],
+        uv: [0.0, 0.0, 0.1, 0.1],
+        clip: [0.0, 0.0, 200.0, 200.0],
+        fade: [0; 4],
+    };
+    let meta = QuadMeta {
+        key: 7,
+        origin: [20.0, 30.0],
+        cull: [28.0, 42.0, 20.0, 30.0],
+        bounds: [20.0, 30.0, 28.0, 42.0],
+        margin: 40.0,
+        lead: [0.0, 0.0],
+        ltr_unindented: true,
+    };
+    let layout_id = LayoutId::default();
+    let mut tq = TextQuads::new();
+    assert_eq!(tq.gauge_bytes(), 0);
+
+    tq.insert(NodeId(1), 0, layout_id, meta, true, &[sample; 4], &[(0, 4)]);
+    let after_one = tq.gauge_bytes();
+    assert!(after_one >= tq.bytes() && after_one > 0);
+
+    tq.insert(NodeId(2), 0, layout_id, meta, true, &[sample; 16], &[(0, 16)]);
+    let after_two = tq.gauge_bytes();
+    assert!(after_two > after_one);
+
+    // Remove stashes spare buffer; `rest` drops spare and unmounted entries.
+    tq.remove(NodeId(2), 0);
+    let after_remove = tq.gauge_bytes();
+    tq.rest(true, |id| id == NodeId(1));
+    assert!(tq.gauge_bytes() <= after_remove);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        tq.clear();
+        assert_eq!(tq.gauge_bytes(), 0);
+    }
+
+    tq.insert(NodeId(3), 0, layout_id, meta, true, &[sample; 8], &[(0, 8)]);
+    assert!(tq.gauge_bytes() > 0);
+    assert!(super::TEXT_QUADS_GAUGE.get() >= tq.gauge_bytes() as i64);
+    assert_eq!(super::TEXT_QUADS_GAUGE.kind(), procwatch::GaugeKind::Heap);
+    drop(tq);
+}
+
+#[test]
+fn text_quads_rest_evicts_offscreen_and_stale_pieces_and_enforces_idle_cap() {
+    let sample = Instance {
+        rect: [20.0, 30.0, 8.0, 12.0],
+        radii: [0.0; 4],
+        fill: [1.0; 4],
+        border: [0.0; 4],
+        params: [0.0, KIND_GLYPH, 0.0, 1.0],
+        uv: [0.0, 0.0, 0.1, 0.1],
+        clip: [0.0, 0.0, 200.0, 200.0],
+        fade: [0; 4],
+    };
+    let meta = QuadMeta {
+        key: 9,
+        origin: [20.0, 30.0],
+        cull: [28.0, 42.0, 20.0, 30.0],
+        bounds: [20.0, 30.0, 28.0, 42.0],
+        margin: 40.0,
+        lead: [0.0, 0.0],
+        ltr_unindented: true,
+    };
+    let clip = [0.0, 0.0, 200.0, 200.0];
+    let layout_id = LayoutId::default();
+    let mut tq = TextQuads::new();
+
+    // Frame 1: visible single-piece node (1), multi-piece node (2, piece 0), off-screen node (3).
+    tq.begin_frame();
+    tq.insert(NodeId(1), 0, layout_id, meta, true, &[sample; 12], &[(0, 12)]);
+    // Overwrite with fewer glyphs to leave Vec slack (cap > len) before idle rest.
+    tq.insert(NodeId(1), 0, layout_id, meta, true, &[sample; 7], &[(0, 7)]);
+    tq.insert(NodeId(2), 0, layout_id, meta, true, &[sample; 16], &[(0, 16)]);
+    tq.insert(NodeId(3), 0, layout_id, meta, true, &[sample; 32], &[(0, 32)]);
+
+    // Frame 2: multi-piece node (2) scrolls to piece 1; node (1) stays visible via PaintKeep.
+    tq.begin_frame();
+    tq.insert(NodeId(2), 1, layout_id, meta, true, &[sample; 10], &[(0, 10)]);
+    assert_eq!(tq.len(), 4);
+
+    // Active soft trim (idle_rest = false) preserves all live nodes including off-screen (3)
+    // and scrolled-off piece (2, 0).
+    tq.rest(false, |_| true);
+    assert_eq!(tq.len(), 4);
+
+    let bytes_before = tq.bytes();
+    let gauge_before = tq.gauge_bytes();
+
+    // Idle rest (idle_rest = true) drops off-screen node (3), drops stale piece (2, 0),
+    // keeps visible node (1) and active piece (2, 1), and reclaims per-entry Vec slack.
+    tq.rest(true, |id| id == NodeId(1) || id == NodeId(2));
+    assert_eq!(tq.len(), 2);
+    assert!(tq.bytes() < bytes_before);
+    assert!(tq.get(NodeId(1), 0, layout_id, 9, [20.0, 30.0], clip, 1.0, 1.0).is_some());
+    assert!(tq.get(NodeId(2), 1, layout_id, 9, [20.0, 30.0], clip, 1.0, 1.0).is_some());
+    assert!(tq.get(NodeId(2), 0, layout_id, 9, [20.0, 30.0], clip, 1.0, 1.0).is_none());
+    assert!(tq.get(NodeId(3), 0, layout_id, 9, [20.0, 30.0], clip, 1.0, 1.0).is_none());
+    assert_eq!(tq.instance_ptr_and_cap(NodeId(1), 0).unwrap().1, 7, "idle rest shrinks Vec slack");
+    if procwatch::gauges_enabled() {
+        assert!(tq.gauge_bytes() < gauge_before);
+    }
+
+    // Idle cap: even if > IDLE_TEXT_QUAD_BYTES of visible nodes are cached, idle rest bounds it.
+    let big = vec![sample; 1024]; // ~57 KiB per entry
+    for i in 10..40u64 {
+        tq.insert(NodeId(i), 0, layout_id, meta, true, &big, &[(0, 1024)]);
+    }
+    assert!(tq.bytes() > IDLE_TEXT_QUAD_BYTES);
+    tq.rest(true, |_| true);
+    assert!(tq.bytes() <= IDLE_TEXT_QUAD_BYTES, "idle rest exceeded cap: {}", tq.bytes());
+    assert!(tq.len() <= IDLE_TEXT_QUAD_ENTRIES);
+
+    // Empty idle rest releases the backing map so gauge drops to 0.
+    tq.rest(true, |_| false);
+    assert_eq!(tq.len(), 0);
+    assert_eq!(tq.bytes(), 0);
+    if procwatch::gauges_enabled() {
+        assert_eq!(tq.gauge_bytes(), 0);
+    }
 }

@@ -62,6 +62,14 @@ fn dialog_options_sets_multiselect_and_pickfolders_only_when_applicable() {
     assert_eq!(save & FOS_OVERWRITEPROMPT, FOS_OVERWRITEPROMPT);
     assert_eq!(save & FOS_ALLOWMULTISELECT, FILEOPENDIALOGOPTIONS(0));
     assert_eq!(save & FOS_PICKFOLDERS, FILEOPENDIALOGOPTIONS(0));
+
+    // allow_directories is a no-op on Windows (FOS_PICKFOLDERS is folder-only).
+    let allow_dirs = FileDialogOptions::default().allow_directories(true);
+    let open_single = dialog_options(FILEOPENDIALOGOPTIONS(0), FileDialogKind::Open, false, &allow_dirs);
+    assert_eq!(open_single & FOS_PICKFOLDERS, FILEOPENDIALOGOPTIONS(0));
+    let open_multi = dialog_options(FILEOPENDIALOGOPTIONS(0), FileDialogKind::Open, true, &allow_dirs);
+    assert_eq!(open_multi & FOS_ALLOWMULTISELECT, FOS_ALLOWMULTISELECT);
+    assert_eq!(open_multi & FOS_PICKFOLDERS, FILEOPENDIALOGOPTIONS(0));
 }
 
 #[test]
@@ -139,6 +147,69 @@ fn dialog_future_wakes_and_delivers_outcome() {
 
     match Pin::new(&mut fut).poll(&mut cx) {
         Poll::Ready(Ok(DialogAnswer::Single(Some(path)))) => assert_eq!(path, PathBuf::from("movie.srt")),
+        other => panic!("unexpected poll result: {other:?}"),
+    }
+}
+
+#[test]
+fn resolve_filter_index_maps_one_based_com_indices_and_rejects_invalid_values() {
+    let contiguous = [0usize, 1, 2];
+    assert_eq!(resolve_filter_index(0, &contiguous), None);
+    assert_eq!(resolve_filter_index(1, &contiguous), Some(0));
+    assert_eq!(resolve_filter_index(2, &contiguous), Some(1));
+    assert_eq!(resolve_filter_index(3, &contiguous), Some(2));
+    assert_eq!(resolve_filter_index(4, &contiguous), None);
+    assert_eq!(resolve_filter_index(u32::MAX, &contiguous), None);
+    assert_eq!(resolve_filter_index(1, &[]), None);
+}
+
+#[test]
+fn format_filters_indexed_preserves_original_indices_across_skipped_entries() {
+    let options = FileDialogOptions::new()
+        .filter("Empty", &[])
+        .filter("HRT", &["hrt"])
+        .filter("MIME only", &["image/png", "image/*"])
+        .filter("NCZ", &["ncz"])
+        .filter("Broken MIME", &["image/"])
+        .filter("DXF", &["dxf"]);
+
+    let indexed = format_filters_indexed(&options);
+    assert_eq!(
+        indexed,
+        vec![
+            (1, "HRT".to_owned(), "*.hrt".to_owned()),
+            (3, "NCZ".to_owned(), "*.ncz".to_owned()),
+            (5, "DXF".to_owned(), "*.dxf".to_owned()),
+        ]
+    );
+    let original_indices: Vec<usize> = indexed.iter().map(|(i, _, _)| *i).collect();
+    assert_eq!(resolve_filter_index(0, &original_indices), None);
+    assert_eq!(resolve_filter_index(1, &original_indices), Some(1));
+    assert_eq!(resolve_filter_index(2, &original_indices), Some(3));
+    assert_eq!(resolve_filter_index(3, &original_indices), Some(5));
+    assert_eq!(resolve_filter_index(4, &original_indices), None);
+}
+
+#[test]
+fn dialog_future_delivers_saved_choice_and_cancellation() {
+    let slot = Arc::new(Mutex::new(Slot { result: None, waker: None }));
+    let mut fut = DialogFuture::from_slot(Arc::clone(&slot));
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    let expected = SaveFileChoice { path: PathBuf::from("drawing.dxf"), filter_index: Some(2) };
+    complete_slot(&slot, Ok(DialogAnswer::Saved(Some(expected.clone()))));
+    match Pin::new(&mut fut).poll(&mut cx) {
+        Poll::Ready(Ok(answer)) => assert_eq!(answer.into_save_choice(), Some(expected)),
+        other => panic!("unexpected poll result: {other:?}"),
+    }
+
+    let cancel_slot = Arc::new(Mutex::new(Slot { result: None, waker: None }));
+    let mut cancel_fut = DialogFuture::from_slot(Arc::clone(&cancel_slot));
+    complete_slot(&cancel_slot, Ok(DialogAnswer::Saved(None)));
+    match Pin::new(&mut cancel_fut).poll(&mut cx) {
+        Poll::Ready(Ok(answer)) => {
+            assert_eq!(answer.clone().into_save_choice(), None);
+            assert_eq!(answer.into_single(), None);
+        }
         other => panic!("unexpected poll result: {other:?}"),
     }
 }

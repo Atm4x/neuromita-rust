@@ -7,6 +7,27 @@ fn tray_is_send() {
 }
 
 #[test]
+fn tray_event_menu_opened_is_clone_eq_and_distinct() {
+    let opened = TrayEvent::MenuOpened;
+    assert_eq!(opened.clone(), TrayEvent::MenuOpened);
+    assert_ne!(opened, TrayEvent::Activate { token: None });
+    assert_ne!(opened, TrayEvent::Menu("open".into()));
+    assert_ne!(opened, TrayEvent::HostChanged(true));
+    assert_eq!(format!("{opened:?}"), "MenuOpened");
+}
+
+#[test]
+fn tray_event_host_changed_is_clone_eq_and_distinct() {
+    let shown = TrayEvent::HostChanged(true);
+    let hidden = TrayEvent::HostChanged(false);
+    assert_eq!(shown.clone(), TrayEvent::HostChanged(true));
+    assert_ne!(shown, hidden);
+    assert_ne!(shown, TrayEvent::MenuOpened);
+    assert_eq!(format!("{shown:?}"), "HostChanged(true)");
+    assert_eq!(format!("{hidden:?}"), "HostChanged(false)");
+}
+
+#[test]
 fn tray_icon_template_defaults_false_and_toggles() {
     let plain = TrayIcon::rgba(2, 2, vec![0; 16]);
     assert!(!plain.template);
@@ -14,6 +35,109 @@ fn tray_icon_template_defaults_false_and_toggles() {
     assert!(templated.template);
     assert_ne!(plain, templated);
     assert_eq!(templated.template(false), plain);
+}
+
+#[test]
+fn tray_icon_multi_scale_builders_preserve_representations_point_size_and_eq() {
+    let px_1x = vec![10; 22 * 22 * 4];
+    let px_2x = vec![20; 44 * 44 * 4];
+    let px_3x = vec![30; 66 * 66 * 4];
+
+    let via_with_rgba = TrayIcon::rgba(22, 22, px_1x.clone())
+        .with_rgba(44, 44, px_2x.clone())
+        .with_rgba(66, 66, px_3x.clone())
+        .point_size(22.0, 22.0)
+        .template(true);
+
+    let extra = TrayIcon::rgba(44, 44, px_2x.clone())
+        .with_rgba(66, 66, px_3x.clone())
+        .point_size(99.0, 99.0)
+        .template(false);
+    let via_with_rep = TrayIcon::rgba(22, 22, px_1x.clone())
+        .point_size(22.0, 22.0)
+        .template(true)
+        .with_representation(extra);
+
+    assert_eq!(via_with_rgba, via_with_rep);
+    assert_eq!(via_with_rgba.bitmap_count(), 3);
+    let dims: Vec<(u32, u32, usize)> =
+        via_with_rgba.bitmaps().map(|b| (b.width, b.height, b.rgba.len())).collect();
+    assert_eq!(dims, vec![(22, 22, 22 * 22 * 4), (44, 44, 44 * 44 * 4), (66, 66, 66 * 66 * 4)]);
+
+    // Signed zero and NaN canonicalize cleanly so Eq holds.
+    let neg_zero = TrayIcon::rgba(1, 1, vec![0; 4]).point_size(-0.0, 18.0);
+    let pos_zero = TrayIcon::rgba(1, 1, vec![0; 4]).point_size(0.0, 18.0);
+    assert_eq!(neg_zero, pos_zero);
+    let nan = TrayIcon::rgba(1, 1, vec![0; 4]).point_size(f32::NAN, 18.0);
+    assert_eq!(nan, nan.clone());
+}
+
+#[test]
+fn validate_icon_checks_additional_representations_and_point_size() {
+    let valid = TrayIcon::rgba(18, 18, vec![255; 18 * 18 * 4])
+        .with_rgba(36, 36, vec![255; 36 * 36 * 4])
+        .point_size(18.0, 18.0);
+    assert!(validate_icon(&valid).is_ok());
+
+    let short_variant = TrayIcon::rgba(18, 18, vec![255; 18 * 18 * 4]).with_rgba(36, 36, vec![0; 12]);
+    assert!(matches!(validate_icon(&short_variant), Err(TrayError::Backend(_))));
+
+    let overflow_variant =
+        TrayIcon::rgba(18, 18, vec![255; 18 * 18 * 4]).with_rgba(u32::MAX, 2, Vec::new());
+    assert!(matches!(validate_icon(&overflow_variant), Err(TrayError::Backend(_))));
+
+    for (w, h) in [
+        (0.0, 18.0),
+        (18.0, 0.0),
+        (-18.0, 18.0),
+        (18.0, -1.0),
+        (f32::NAN, 18.0),
+        (18.0, f32::INFINITY),
+        (f32::NEG_INFINITY, 18.0),
+    ] {
+        let bad = TrayIcon::rgba(18, 18, vec![255; 18 * 18 * 4]).point_size(w, h);
+        assert!(matches!(validate_icon(&bad), Err(TrayError::Backend(_))), "({w}, {h})");
+        let spec = TraySpec::new("t", "T", bad);
+        assert!(matches!(Tray::new(spec, |_| {}), Err(TrayError::Backend(_))), "({w}, {h})");
+    }
+}
+
+#[test]
+fn macos_resolved_point_size_uses_explicit_point_size_or_bar_thickness() {
+    let bar_sized = TrayIcon::rgba(22, 22, vec![0; 22 * 22 * 4]).with_rgba(44, 44, vec![0; 44 * 44 * 4]);
+    assert_eq!(macos_resolved_point_size(&bar_sized, 22.0), Some((22.0, 22.0)));
+
+    let wide = TrayIcon::rgba(30, 22, vec![0; 30 * 22 * 4]).with_rgba(60, 44, vec![0; 60 * 44 * 4]);
+    assert_eq!(macos_resolved_point_size(&wide, 22.0), Some((30.0, 22.0)));
+
+    let explicit = TrayIcon::rgba(18, 18, vec![0; 18 * 18 * 4])
+        .with_rgba(36, 36, vec![0; 36 * 36 * 4])
+        .point_size(18.0, 18.0);
+    assert_eq!(macos_resolved_point_size(&explicit, 22.0), Some((18.0, 18.0)));
+
+    let invalid = TrayIcon::rgba(18, 18, vec![0; 18 * 18 * 4]).point_size(0.0, 18.0);
+    assert_eq!(macos_resolved_point_size(&invalid, 22.0), None);
+}
+
+#[test]
+fn select_bitmap_for_size_picks_smallest_covering_or_largest_fallback() {
+    let icon = TrayIcon::rgba(22, 22, vec![1; 22 * 22 * 4]).with_rgba(44, 44, vec![2; 44 * 44 * 4]);
+    assert_eq!(select_bitmap_for_size(&icon, 16, 16).width, 22);
+    assert_eq!(select_bitmap_for_size(&icon, 22, 22).width, 22);
+    assert_eq!(select_bitmap_for_size(&icon, 24, 24).width, 44);
+    assert_eq!(select_bitmap_for_size(&icon, 32, 32).width, 44);
+    assert_eq!(select_bitmap_for_size(&icon, 64, 64).width, 44);
+
+    // Independent of insertion order (2x first, 1x second).
+    let reversed =
+        TrayIcon::rgba(44, 44, vec![2; 44 * 44 * 4]).with_rgba(22, 22, vec![1; 22 * 22 * 4]);
+    assert_eq!(select_bitmap_for_size(&reversed, 16, 16).width, 22);
+    assert_eq!(select_bitmap_for_size(&reversed, 32, 32).width, 44);
+
+    // Wide aspect ratio chooses 1x at 16px and 2x at 32px.
+    let wide = TrayIcon::rgba(32, 16, vec![1; 32 * 16 * 4]).with_rgba(64, 32, vec![2; 64 * 32 * 4]);
+    assert_eq!((select_bitmap_for_size(&wide, 16, 16).width, select_bitmap_for_size(&wide, 16, 16).height), (32, 16));
+    assert_eq!((select_bitmap_for_size(&wide, 32, 32).width, select_bitmap_for_size(&wide, 32, 32).height), (64, 32));
 }
 
 #[test]
@@ -76,6 +200,86 @@ fn enabled_and_checked_handle_action_check_and_separator() {
         TrayItem::action("mute", "Mute").enabled(false).checked(true),
         TrayItem::Check { id: "mute".into(), label: "Mute".into(), enabled: false, checked: true }
     );
+}
+
+#[test]
+fn tray_item_submenu_and_key_equivalent_builders_preserve_backward_compat() {
+    let sc_q: Shortcut = Shortcut::parse_on("mod+q", crate::KeyPlatform::Windows).unwrap();
+    let sc_w: Shortcut = Shortcut::parse_on("mod+w", crate::KeyPlatform::Windows).unwrap();
+
+    // Exhaustive struct-literal construction and destructuring for Action/Check stay intact.
+    let raw_action = TrayItem::Action { id: "a".into(), label: "A".into(), enabled: true };
+    let TrayItem::Action { id, label, enabled } = raw_action else { unreachable!() };
+    assert_eq!((id.as_str(), label.as_str(), enabled), ("a", "A", true));
+
+    let raw_check =
+        TrayItem::Check { id: "c".into(), label: "C".into(), enabled: false, checked: true };
+    let TrayItem::Check { id, label, enabled, checked } = raw_check else { unreachable!() };
+    assert_eq!((id.as_str(), label.as_str(), enabled, checked), ("c", "C", false, true));
+
+    // key_equivalent works on Action and Check and commutes with enabled()/checked().
+    let a1 = TrayItem::action("q", "Quit").key_equivalent(sc_q.clone()).enabled(false);
+    let a2 = TrayItem::action("q", "Quit").enabled(false).key_equivalent(sc_q.clone());
+    assert_eq!(a1, a2);
+    assert_eq!(a1.key_equivalent_shortcut(), Some(&sc_q));
+
+    let c1 = TrayItem::action("m", "Mute").key_equivalent(sc_q.clone()).checked(true);
+    let c2 = TrayItem::check("m", "Mute", true).key_equivalent(sc_q.clone());
+    assert_eq!(c1, c2);
+    assert_eq!(c1.key_equivalent_shortcut(), Some(&sc_q));
+
+    // Re-applying key_equivalent replaces rather than double-wrapping.
+    let replaced = TrayItem::action("q", "Quit").key_equivalent(sc_q.clone()).key_equivalent(sc_w.clone());
+    assert_eq!(replaced, TrayItem::action("q", "Quit").key_equivalent(sc_w.clone()));
+    assert_eq!(replaced.key_equivalent_shortcut(), Some(&sc_w));
+
+    // Separator and Submenu ignore key_equivalent; Submenu honors enabled() and ignores checked().
+    assert_eq!(TrayItem::Separator.key_equivalent(sc_q.clone()), TrayItem::Separator);
+    assert_eq!(TrayItem::Separator.key_equivalent_shortcut(), None);
+
+    let sub = TrayItem::submenu("Recent", [TrayItem::action("doc", "Doc.md")]);
+    assert_eq!(sub.clone().key_equivalent(sc_q.clone()), sub);
+    assert_eq!(sub.clone().checked(true), sub);
+    assert_eq!(sub.key_equivalent_shortcut(), None);
+    assert_eq!(
+        sub.enabled(false),
+        TrayItem::Submenu {
+            label: "Recent".into(),
+            enabled: false,
+            items: vec![TrayItem::action("doc", "Doc.md")],
+        }
+    );
+
+    // Manually nested internal KeyEquivalent keeps the outermost shortcut cleanly.
+    let nested = TrayItem::KeyEquivalent {
+        item: Box::new(TrayItem::KeyEquivalent {
+            item: Box::new(TrayItem::action("q", "Quit")),
+            shortcut: sc_q,
+        }),
+        shortcut: sc_w.clone(),
+    };
+    assert_eq!(nested.key_equivalent_shortcut(), Some(&sc_w));
+    assert_eq!(dbusmenu_shortcut(&sc_w), vec![vec!["Control", "w"]]);
+}
+
+#[test]
+fn win32_menu_label_with_shortcut_escapes_base_and_appends_single_tab() {
+    let _guard = crate::labels::test_lock();
+    crate::set_labels(|_| None);
+
+    assert_eq!(win32_menu_label_with_shortcut("Save & Quit", None), "Save && Quit");
+    let sc = Shortcut::parse_on("mod+shift+s", crate::KeyPlatform::Windows).unwrap();
+    let formatted = win32_menu_label_with_shortcut("Save & 	Quit\0!", Some(&sc));
+    assert_eq!(formatted, format!("Save &&  Quit!\t{}", sc.menu_keycaps().join("+")));
+    assert_eq!(formatted.matches('\t').count(), 1);
+    if !cfg!(target_os = "macos") {
+        assert_eq!(formatted, "Save &&  Quit!\tCtrl+Shift+S");
+        let comma = Shortcut::parse_on("mod+comma", crate::KeyPlatform::Windows).unwrap();
+        assert_eq!(
+            win32_menu_label_with_shortcut("Preferences…", Some(&comma)),
+            "Preferences…\tCtrl+,"
+        );
+    }
 }
 
 #[test]
@@ -203,13 +407,12 @@ fn dbusmenu_ids_stay_stable_and_never_switch_kind_across_updates() {
 
     // Inserting an action before the separator must not reuse the separator's id for the new
     // action or the quit action's id for the separator.
-    let rev = menu.update(vec![
+    assert!(menu.update(vec![
         TrayItem::action("show", "Show"),
         TrayItem::action("disconnect", "Disconnect"),
         TrayItem::Separator,
         TrayItem::action("quit", "Quit"),
-    ]);
-    assert_eq!(rev, 2);
+    ]));
     assert_eq!(menu.revision(), 2);
     let updated_ids: Vec<i32> = menu.ids().collect();
     assert_eq!(updated_ids.len(), 4);
@@ -530,4 +733,41 @@ fn tray_icon_from_png_rejects_invalid_bytes_and_out_of_range_sizes() {
         TrayIcon::from_png_resized(&valid_png, MAX_PNG_SIDE + 1),
         Err(TrayError::Backend(_))
     ));
+}
+
+#[test]
+fn tray_spec_menu_on_primary_click_defaults_false_and_toggles() {
+    let icon = TrayIcon::rgba(1, 1, vec![255; 4]);
+    let spec = TraySpec::new("dev.rune.app", "App", icon);
+    assert!(!spec.menu_on_primary_click);
+    let enabled = spec.menu_on_primary_click(true);
+    assert!(enabled.menu_on_primary_click);
+    let disabled = enabled.menu_on_primary_click(false);
+    assert!(!disabled.menu_on_primary_click);
+}
+
+#[test]
+fn primary_click_opens_menu_truth_table() {
+    assert!(!primary_click_opens_menu(false, false));
+    assert!(!primary_click_opens_menu(false, true));
+    assert!(!primary_click_opens_menu(true, false));
+    assert!(primary_click_opens_menu(true, true));
+}
+
+#[test]
+fn win32_resolved_tip_prefers_tooltip_and_falls_back_to_accessibility_label() {
+    assert_eq!(win32_resolved_tip("Tooltip", "Label"), "Tooltip");
+    assert_eq!(win32_resolved_tip("Tooltip", ""), "Tooltip");
+    assert_eq!(win32_resolved_tip("", "Agent unavailable"), "Agent unavailable");
+    assert_eq!(win32_resolved_tip("", ""), "");
+}
+
+#[test]
+fn dbusmenu_is_empty_tracks_updates() {
+    let mut menu = DbusMenu::new(Vec::new());
+    assert!(menu.is_empty());
+    menu.update(vec![TrayItem::action("quit", "Quit")]);
+    assert!(!menu.is_empty());
+    menu.update(Vec::new());
+    assert!(menu.is_empty());
 }

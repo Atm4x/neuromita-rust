@@ -1,6 +1,8 @@
 //! Plain-data layout snapshot, mixed-height pointer hit-testing, and keyboard slot stepping for
 //! [`SortableState`](super::SortableState).
 
+use std::collections::HashSet;
+
 use super::machine::{SortableReveal, SortableTarget};
 
 /// A keyboard reorder step direction.
@@ -112,11 +114,11 @@ pub(crate) fn destination_index_to_gap(
     }
 }
 
-fn rect_has_height(r: [f32; 4]) -> bool {
+pub(crate) fn rect_has_height(r: [f32; 4]) -> bool {
     r[1].is_finite() && r[3].is_finite() && r[3] > 0.0
 }
 
-fn rect_contains_y(r: [f32; 4], y: f32) -> bool {
+pub(crate) fn rect_contains_y(r: [f32; 4], y: f32) -> bool {
     rect_has_height(r) && y >= r[1] && y <= r[1] + r[3]
 }
 
@@ -143,9 +145,14 @@ fn group_vertical_span(g: &SortableGroupLayout) -> Option<(f32, f32)> {
 }
 
 fn gap_from_midpoints(items: &[SortableItemLayout], pointer_y: f32) -> usize {
+    let mut first_measured = false;
     let mut gap = 0;
     for (idx, it) in items.iter().enumerate() {
         if rect_has_height(it.rect) {
+            if !first_measured {
+                first_measured = true;
+                gap = idx;
+            }
             let mid = it.rect[1] + it.rect[3] * 0.5;
             if pointer_y >= mid {
                 gap = idx + 1;
@@ -345,6 +352,188 @@ pub(crate) fn find_item_rect(
         }
     }
     None
+}
+
+pub(crate) enum DragIdSet<'a> {
+    Slice(&'a [String]),
+    Set(HashSet<&'a str>),
+}
+
+impl<'a> DragIdSet<'a> {
+    pub(crate) fn new(ids: &'a [String]) -> Self {
+        if ids.len() > 16 {
+            Self::Set(ids.iter().map(String::as_str).collect())
+        } else {
+            Self::Slice(ids)
+        }
+    }
+
+    pub(crate) fn contains(&self, id: &str) -> bool {
+        match self {
+            Self::Slice(s) => s.iter().any(|d| d == id),
+            Self::Set(set) => set.contains(id),
+        }
+    }
+}
+
+/// Converts a pre-removal visual insertion `gap` in `to_group` into the post-group-removal
+/// destination index once every id in `dragged_ids` is removed from its source group.
+pub(crate) fn multi_gap_to_destination_index(
+    layout: &SortableLayout,
+    to_group: Option<&str>,
+    gap: usize,
+    dragged_ids: &[String],
+) -> usize {
+    let Some(g) = layout.group(to_group) else {
+        return gap;
+    };
+    let clamped = gap.min(g.items.len());
+    let set = DragIdSet::new(dragged_ids);
+    g.items[..clamped].iter().filter(|it| !set.contains(&it.id)).count()
+}
+
+/// Returns `true` when removing all `dragged_ids` and splicing them (in order) into `to_group`
+/// at post-group-removal `to_index` preserves the exact existing order across every group.
+pub(crate) fn is_multi_move_noop(
+    layout: &SortableLayout,
+    to_group: Option<&str>,
+    to_index: usize,
+    dragged_ids: &[String],
+) -> bool {
+    if dragged_ids.is_empty() {
+        return true;
+    }
+    let Some(g) = layout.group(to_group) else {
+        return false;
+    };
+    let Some(end) = to_index.checked_add(dragged_ids.len()) else {
+        return false;
+    };
+    let Some(slice) = g.items.get(to_index..end) else {
+        return false;
+    };
+    if !slice.iter().zip(dragged_ids.iter()).all(|(it, id)| it.id == *id) {
+        return false;
+    }
+    let set = DragIdSet::new(dragged_ids);
+    let total_matches: usize = layout
+        .groups
+        .iter()
+        .flat_map(|grp| grp.items.iter())
+        .filter(|it| set.contains(&it.id))
+        .count();
+    total_matches == dragged_ids.len()
+}
+
+/// Top and bottom edge-band fraction for drop-onto-enabled items (`0.25` top / `0.50` middle /
+/// `0.25` bottom).
+pub(crate) const DROP_ONTO_EDGE_FRACTION: f32 = 0.25;
+
+/// Outcome of resolving a pointer's vertical position during a pointer drag.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ResolvedDragTarget {
+    /// Drop into an insertion gap or onto a group header.
+    Gap { target: Option<SortableTarget>, noop: bool },
+    /// Drop directly onto the middle band of an enabled, non-dragged item.
+    OntoItem { target_id: String, target_group: Option<String> },
+}
+
+fn resolve_drop_onto_item(
+    layout: &SortableLayout,
+    drop_onto: &[Vec<bool>],
+    dragged_ids: &[String],
+    primary_id: &str,
+    pointer_y: f32,
+) -> Option<(String, Option<String>)> {
+    if layout.groups.is_empty() || drop_onto.is_empty() || !pointer_y.is_finite() {
+        return None;
+    }
+    // Avoid targeting off-screen clipped rows while dragging above or below a scroll viewport.
+    if let Some(vr) = layout.viewport_rect
+        && rect_has_height(vr)
+        && !rect_contains_y(vr, pointer_y)
+    {
+        return None;
+    }
+    // Group headers keep precedence over items (matching `resolve_pointer_target`).
+    for g in &layout.groups {
+        if let Some(hr) = g.header_rect
+            && rect_contains_y(hr, pointer_y)
+        {
+            return None;
+        }
+    }
+    let drag_set = DragIdSet::new(dragged_ids);
+    for (g_idx, g) in layout.groups.iter().enumerate() {
+        if g.collapsed {
+            continue;
+        }
+        let Some(flags) = drop_onto.get(g_idx) else {
+            continue;
+        };
+        for (i_idx, it) in g.items.iter().enumerate() {
+            if !flags.get(i_idx).copied().unwrap_or(false) || !rect_has_height(it.rect) {
+                continue;
+            }
+            let top = it.rect[1];
+            let h = it.rect[3];
+            let mid_start = top + h * DROP_ONTO_EDGE_FRACTION;
+            let mid_end = top + h * (1.0 - DROP_ONTO_EDGE_FRACTION);
+            if pointer_y >= mid_start && pointer_y < mid_end {
+                if it.id == primary_id || drag_set.contains(&it.id) {
+                    return None;
+                }
+                return Some((it.id.clone(), g.id.clone()));
+            }
+        }
+    }
+    None
+}
+
+/// Resolves whether a pointer drag targets the middle band of an enabled item or falls back to
+/// gap / group-header reordering.
+pub(crate) fn resolve_drag_target_with_drop_onto(
+    layout: &SortableLayout,
+    from_group: Option<&str>,
+    from_index: usize,
+    primary_id: &str,
+    dragged_ids: &[String],
+    drop_onto: &[Vec<bool>],
+    pointer_y: f32,
+) -> ResolvedDragTarget {
+    if let Some((target_id, target_group)) =
+        resolve_drop_onto_item(layout, drop_onto, dragged_ids, primary_id, pointer_y)
+    {
+        return ResolvedDragTarget::OntoItem { target_id, target_group };
+    }
+    let (target, noop) =
+        resolve_drag_target(layout, from_group, from_index, dragged_ids, pointer_y);
+    ResolvedDragTarget::Gap { target, noop }
+}
+
+/// Resolves the pointer target and whether dropping there is a no-op for single- or multi-item
+/// pointer drags.
+pub(crate) fn resolve_drag_target(
+    layout: &SortableLayout,
+    from_group: Option<&str>,
+    from_index: usize,
+    dragged_ids: &[String],
+    pointer_y: f32,
+) -> (Option<SortableTarget>, bool) {
+    if dragged_ids.len() <= 1 {
+        let target = resolve_pointer_target(layout, from_group, from_index, pointer_y);
+        let noop = target
+            .as_ref()
+            .is_none_or(|t| t.group.as_deref() == from_group && t.index == from_index);
+        return (target, noop);
+    }
+    let Some(mut target) = resolve_pointer_target(layout, from_group, from_index, pointer_y) else {
+        return (None, true);
+    };
+    target.index =
+        multi_gap_to_destination_index(layout, target.group.as_deref(), target.gap, dragged_ids);
+    let noop = is_multi_move_noop(layout, target.group.as_deref(), target.index, dragged_ids);
+    (Some(target), noop)
 }
 
 /// Picks the element or group to reveal when stepping to `target` with the keyboard.

@@ -23,11 +23,16 @@ impl ApplicationHandler<Wake> for Browser {
             return;
         }
         if self.window.is_some() { return; }
+        if let Some(scheme) = self.shared.take_color_scheme() {
+            crate::window::set_app_color_scheme_state(scheme);
+        }
         self.on_gpu_fallback = self.app.as_mut().expect("app before canvas").on_gpu_fallback.take();
         let app = self.app.as_ref().expect("app before canvas");
         self.document = app.document;
         self.embedded = app.embedded;
         self.transparent = app.transparent;
+        self.click_through_empty = web_math::click_through::resolve_click_through_empty(app.click_through_empty, self.document);
+        self.preserve_host_focus = web_math::focus_policy::resolve_preserve_host_focus(app.preserve_host_focus, self.document);
         self.gpu_loss_policy = app.gpu_loss_policy;
         let existing = match &app.canvas_id {
             Some(id) => {
@@ -82,9 +87,13 @@ impl ApplicationHandler<Wake> for Browser {
             }
         } else if self.embedded {
             platform::style_inline_canvas(&canvas, app.size.1, app.fit_height);
+        } else if self.click_through_empty {
+            // Full-viewport click-through overlay: sit fixed over the host page without locking
+            // document.body scrolling or overwriting document.title.
+            canvas.style().set_css_text("position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:pinch-zoom;outline:none;user-select:none;-webkit-user-select:none;pointer-events:none");
         } else {
             // No border/padding: winit's physical input and resize coordinates must match pixels.
-            canvas.style().set_css_text("position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none;outline:none;user-select:none;-webkit-user-select:none");
+            canvas.style().set_css_text("position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:pinch-zoom;outline:none;user-select:none;-webkit-user-select:none");
             if let Some(document) = web_sys::window().and_then(|w| w.document()) {
                 self.borrowed.viewport(&document);
                 document.set_title(app.title);
@@ -116,7 +125,7 @@ impl ApplicationHandler<Wake> for Browser {
             let mut loaded = Vec::new();
             for (url, font) in fonts {
                 match wasm_bindgen_futures::JsFuture::from(font).await {
-                    Ok(bytes) => loaded.push(js_sys::Uint8Array::new(&bytes).to_vec()),
+                    Ok(bytes) => loaded.extend(super::page_fonts::decode_fetched_font(&url, js_sys::Uint8Array::new(&bytes).to_vec())),
                     Err(e) => web_sys::console::warn_2(&format!("rune: font {url} did not load:").into(), &e),
                 }
             }
@@ -197,14 +206,16 @@ impl ApplicationHandler<Wake> for Browser {
                 self.poll_handover_timeout();
                 if let Some(r) = &mut *self.running.borrow_mut()
                     && let Some(side) = r.draw.gpu_mut()
-                    && side.subtree_readbacks.poll(Some(&side.gpu.device), side.gpu.is_lost(), r.app.rt_mut())
                 {
-                    r.full_redraw = true;
-                    if let Some(window) = self.window.as_ref() { window.request_redraw(); }
+                    let completed = side.subtree_readbacks.poll(Some(&side.gpu.device), side.gpu.is_lost());
+                    if r.app.rt_mut().resolve_subtree_captures(completed) {
+                        r.full_redraw = true;
+                        if let Some(window) = self.window.as_ref() { window.request_redraw(); }
+                    }
                 }
             }
             Wake::Live => {
-                if let Some(r) = &mut *self.running.borrow_mut() && r.app.rt().live_pending() {
+                if let Some(r) = &mut *self.running.borrow_mut() && (r.app.rt().live_pending() || r.in_canvas.has_live_pending()) {
                     r.full_redraw = true;
                     if let Some(window) = self.window.as_ref() { window.request_redraw(); }
                 }
@@ -224,6 +235,7 @@ impl ApplicationHandler<Wake> for Browser {
             r.shortcuts.drain();
             r.clipboard.receive_core(r.app.rt_mut());
             r.frame_capture.receive_core(r.app.rt_mut());
+            let _ = r.app.rt_mut().take_share_answers();
             let newly_queued = r.app.take_queued_web_islands();
             for island in newly_queued {
                 if let Err(err) = self.islands.enqueue(island) {
@@ -231,19 +243,25 @@ impl ApplicationHandler<Wake> for Browser {
                 }
             }
             let requests = self.shared.take_window();
+            if let Some(scheme) = requests.color_scheme {
+                crate::window::set_app_color_scheme_state(scheme);
+            }
             if requests.quit.is_some() {
                 should_end = true;
             } else {
                 warn_native_window(&requests);
+                let (in_canvas_changed, in_canvas_quit) = r.drain_in_canvas();
                 let had_updates = {
                     let _receiving = r.shortcuts.receiving();
                     r.app.drain_updates()
                 };
-                if !had_updates { r.app.rt_mut().invalidate(); }
+                if in_canvas_quit {
+                    should_end = true;
+                }
+                if !had_updates && !in_canvas_changed { r.app.rt_mut().invalidate(); }
                 if web_math::web_wake_covered(!self.shared.is_visible(), r.suspended) {
                     r.app.covered_wake();
-                    r.apply_frame_requests(window);
-                    r.clipboard.flush_core(r.app.rt_mut());
+                    r.commit_requests(window);
                     should_end = r.app.rt_mut().shell_request.take().is_some();
                 } else {
                     window.request_redraw();
@@ -267,6 +285,7 @@ impl ApplicationHandler<Wake> for Browser {
         let mut running = self.running.borrow_mut();
         let (Some(window), Some(r)) = (&self.window, &mut *running) else { return };
         let _input = crate::input::time::arrived(&event);
+        if _input.is_some() { r.frame_reports.note_input_now(); }
         if r.window_input(&event, window) { r.full_redraw = true; window.request_redraw(); return; }
         match event {
             // Reconfiguring the surface clears the canvas. These arrive from winit's
@@ -284,7 +303,7 @@ impl ApplicationHandler<Wake> for Browser {
                 r.resize_surface(window, window.inner_size(), scale_factor as f32);
                 self.resize_redraw.resized();
             }
-            WindowEvent::ThemeChanged(theme) => { r.full_redraw = true; r.app.rt_mut().set_system_dark(theme == winit::window::Theme::Dark); window.request_redraw(); }
+            WindowEvent::ThemeChanged(theme) => { let dark = theme == winit::window::Theme::Dark; r.full_redraw = true; r.app.rt_mut().set_system_dark(dark); r.in_canvas.manager.set_system_dark(dark); window.request_redraw(); }
             _ => {}
         }
     }
@@ -306,7 +325,11 @@ impl ApplicationHandler<Wake> for Browser {
         {
             let rt = r.app.rt();
             let covered = web_math::web_wake_covered(!self.shared.is_visible(), r.suspended);
-            match rt.wake_deadline() {
+            let merged_deadline = match (rt.wake_deadline(), r.in_canvas.earliest_deadline()) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            match merged_deadline {
                 Some(deadline) if !covered && deadline <= rt.wall_start.unwrap().elapsed().as_secs_f64() => {
                     if let Some(window) = &self.window { window.request_redraw(); }
                 }
@@ -369,6 +392,7 @@ impl ApplicationHandler<Wake> for Browser {
         INSETS.set([0.0; 4]);
         LARGE_VIEWPORT.set(0.0);
         PRIMARY_POINTER.set(PrimaryPointer::Hover);
+        super::windows::clear_wake();
         page::vacate();
     }
 }

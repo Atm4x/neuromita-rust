@@ -3,6 +3,87 @@
 //! always on a hidden window, and on a shown one while it rests.
 use super::*;
 
+/// One armed keyed wake stored sorted by `(deadline, key)` inside [`FrameState`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::runtime) struct KeyedWakeDeadline {
+    pub(in crate::runtime) deadline: f64,
+    pub(in crate::runtime) key: crate::WakeKey,
+}
+
+/// Prefix lengths of due unkeyed and keyed wakes captured before a frame's poll runs.
+#[derive(Clone, Copy, Debug, Default)]
+pub(in crate::runtime) struct DueWakes {
+    unkeyed: usize,
+    keyed: usize,
+}
+
+impl DueWakes {
+    #[inline]
+    pub(in crate::runtime) fn any(self) -> bool {
+        self.unkeyed > 0 || self.keyed > 0
+    }
+}
+
+#[inline]
+fn min_deadline(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(if a.total_cmp(&b).is_le() { a } else { b }),
+        (a, b) => a.or(b),
+    }
+}
+
+#[inline]
+fn insert_unkeyed_wake(deadlines: &mut Vec<f64>, deadline: f64) {
+    if let Err(index) = deadlines.binary_search_by(|t| t.total_cmp(&deadline)) {
+        deadlines.insert(index, deadline);
+    }
+}
+
+fn apply_keyed_wake(
+    keyed: &mut Vec<KeyedWakeDeadline>,
+    now: f64,
+    wake: crate::el::KeyedWake,
+    #[cfg(test)] mutations: &mut u64,
+) {
+    let target = match wake.op {
+        crate::el::KeyedWakeOp::At(deadline) => Some(deadline),
+        crate::el::KeyedWakeOp::After(delay) => {
+            crate::el::normalize_wake_deadline(now + delay.as_secs_f64(), now)
+        }
+        crate::el::KeyedWakeOp::Cancel => None,
+    };
+    let Some(deadline) = target else {
+        if let Some(pos) = keyed.iter().position(|entry| entry.key == wake.key) {
+            keyed.remove(pos);
+            #[cfg(test)]
+            { *mutations += 1; }
+        }
+        return;
+    };
+    let order = |entry: &KeyedWakeDeadline, d: f64, k: crate::WakeKey| {
+        entry.deadline.total_cmp(&d).then_with(|| entry.key.cmp(&k))
+    };
+    if let Some(pos) = keyed.iter().position(|entry| entry.key == wake.key) {
+        if keyed[pos].deadline.to_bits() == deadline.to_bits() {
+            return;
+        }
+        #[cfg(test)]
+        { *mutations += 1; }
+        let after_prev = pos == 0 || order(&keyed[pos - 1], deadline, wake.key).is_lt();
+        let before_next = pos + 1 == keyed.len() || order(&keyed[pos + 1], deadline, wake.key).is_gt();
+        if after_prev && before_next {
+            keyed[pos].deadline = deadline;
+            return;
+        }
+        keyed.remove(pos);
+    } else {
+        #[cfg(test)]
+        { *mutations += 1; }
+    }
+    let index = keyed.partition_point(|entry| order(entry, deadline, wake.key).is_lt());
+    keyed.insert(index, KeyedWakeDeadline { deadline, key: wake.key });
+}
+
 /// Frame loop, timer wake deadlines, action queue, pending transaction, live value latch,
 /// tracing and hot-reload session state owned by [`RuntimeCore`]. Under `#[repr(C)]`, the
 /// cold `pending: Tx` buffer precedes the hot per-frame fields (`wake_deadlines`, `timer_wake`,
@@ -25,20 +106,29 @@ pub(crate) struct FrameState {
     hot: Option<crate::hot::Session>,
     /// The live-only event this frame's commit checks: its handler, and what the view had built.
     #[cfg(debug_assertions)]
-    pub(super) live_check: Option<(String, live_check::ViewPrint)>,
+    pub(in crate::runtime) live_check: Option<(String, live_check::ViewPrint)>,
     /// Live-only events checked (and so committed) so far.
     #[cfg(debug_assertions)]
     pub(super) live_checks: u64,
     /// Stale-view warnings printed for `Tx::live_only` handlers, each once.
     #[cfg(debug_assertions)]
     pub(super) live_only_warnings: Vec<String>,
-    pub(super) live_clock: Arc<()>,
+    pub(in crate::runtime) live_clock: Arc<()>,
     pub(super) live_subscriptions: HashMap<live_latch::SourceKey, Arc<crate::live::Subscription>>,
     /// Events whose handler said `Tx::live_only`, and so didn't commit.
     pub(in crate::runtime) live_only_skips: u64,
     /// Incremented once per frame when `latch_live` mutates an in-scene, non-secure `LiveText`
     /// in place without a commit, so accessibility stamps notice in O(1).
     pub(crate) live_text_gen: u64,
+    pub(in crate::runtime) live_layout_gen: u64,
+    /// True when the latest `latch_live` mutated any `LiveText` or `Live` property binding.
+    pub(in crate::runtime) last_latch_mutated: bool,
+    pub(in crate::runtime) live_size_patches: Vec<commit::live_size::LiveSizePatch>,
+    pub(in crate::runtime) live_text_reflows: Vec<commit::live_size::LiveTextReflow>,
+    pub(in crate::runtime) live_size_scratch: commit::live_size::LiveSizeScratch,
+    pub(in crate::runtime) live_size_springs: bool,
+    pub(in crate::runtime) cache_counts: crate::FrameCacheCounts,
+    pub(in crate::runtime) last_damage: crate::runtime::elements::LastDamage,
     last_dt: f64,
     /// Record `events` without a trace: headless runs. Live hosts turn it off.
     record_events: bool,
@@ -46,6 +136,9 @@ pub(crate) struct FrameState {
     #[cfg(debug_assertions)]
     pub(super) live_only_check: bool,
     wake_deadlines: Vec<f64>,
+    keyed_wakes: Vec<KeyedWakeDeadline>,
+    #[cfg(test)]
+    keyed_wake_mutations: u64,
     timer_wake: TimerWake,
     /// Whether the latest `frame_step` hit `frame::drain::MAX_POLL_ROUNDS`.
     poll_capped: bool,
@@ -65,9 +158,14 @@ impl FrameState {
             queue: ActionQueue::default(),
             pending: Tx::default(),
             wake_deadlines: Vec::new(),
+            keyed_wakes: Vec::new(),
+            #[cfg(test)]
+            keyed_wake_mutations: 0,
             timer_wake: Default::default(),
             poll_capped: false,
             compositor_redraw: false,
+            cache_counts: crate::FrameCacheCounts::default(),
+            last_damage: crate::runtime::elements::LastDamage::default(),
             idle_meter: Default::default(),
             last_dt: 0.0,
             scene_setup: None,
@@ -79,6 +177,12 @@ impl FrameState {
             live_subscriptions: HashMap::default(),
             live_only_skips: 0,
             live_text_gen: 0,
+            live_layout_gen: 0,
+            last_latch_mutated: false,
+            live_size_patches: Vec::new(),
+            live_text_reflows: Vec::new(),
+            live_size_scratch: commit::live_size::LiveSizeScratch::default(),
+            live_size_springs: false,
             #[cfg(debug_assertions)]
             live_only_check: true,
             #[cfg(debug_assertions)]
@@ -254,6 +358,13 @@ impl FrameState {
         &self.live_only_warnings
     }
 
+    pub(in crate::runtime) fn rest(&mut self) {
+        crate::runtime::rest::shrink_map(&mut self.live_subscriptions, 16);
+        crate::runtime::rest::shrink_vec(&mut self.live_size_patches, 8);
+        crate::runtime::rest::shrink_vec(&mut self.live_text_reflows, 8);
+        self.live_size_scratch.rest();
+    }
+
     #[inline]
     pub(in crate::runtime) fn has_live_subscriptions(&self) -> bool {
         !self.live_subscriptions.is_empty()
@@ -282,26 +393,89 @@ impl FrameState {
     #[inline]
     pub(in crate::runtime) fn schedule_wakes_from(&mut self, now: f64, wakes: impl IntoIterator<Item = std::time::Duration>) {
         for delay in wakes {
-            let deadline = now + delay.as_secs_f64();
-            if let Err(index) = self.wake_deadlines.binary_search_by(|t| t.total_cmp(&deadline)) {
-                self.wake_deadlines.insert(index, deadline);
+            insert_unkeyed_wake(&mut self.wake_deadlines, now + delay.as_secs_f64());
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn schedule_keyed_wakes_from(&mut self, now: f64, wakes: impl IntoIterator<Item = crate::el::KeyedWake>) {
+        for wake in wakes {
+            apply_keyed_wake(
+                &mut self.keyed_wakes,
+                now,
+                wake,
+                #[cfg(test)]
+                &mut self.keyed_wake_mutations,
+            );
+        }
+    }
+
+    /// Drains and applies both unkeyed and keyed wake requests queued on `self.pending`.
+    #[inline]
+    pub(in crate::runtime) fn schedule_pending_wakes_from(&mut self, now: f64) {
+        for delay in self.pending.wakes.drain(..) {
+            insert_unkeyed_wake(&mut self.wake_deadlines, now + delay.as_secs_f64());
+        }
+        if let Some(cold) = self.pending.cold.as_deref_mut() {
+            for wake in cold.keyed_wakes.drain(..) {
+                apply_keyed_wake(
+                    &mut self.keyed_wakes,
+                    now,
+                    wake,
+                    #[cfg(test)]
+                    &mut self.keyed_wake_mutations,
+                );
             }
         }
     }
 
     #[inline]
     pub(in crate::runtime) fn next_wake_deadline(&self) -> Option<f64> {
-        self.wake_deadlines.first().copied()
+        min_deadline(
+            self.wake_deadlines.first().copied(),
+            self.keyed_wakes.first().map(|entry| entry.deadline),
+        )
+    }
+
+    /// Earliest armed deadline excluding any keyed wake cancelled or pushed later in
+    /// `self.pending`, so coarse headless steps do not sub-step at a superseded deadline.
+    #[inline]
+    pub(in crate::runtime) fn next_unshadowed_wake_deadline(&self, clock: f64) -> Option<f64> {
+        let pending_keyed = self.pending.cold().map_or(&[][..], |cold| cold.keyed_wakes.as_slice());
+        let keyed = if pending_keyed.is_empty() {
+            self.keyed_wakes.first().map(|entry| entry.deadline)
+        } else {
+            self.keyed_wakes
+                .iter()
+                .find(|entry| {
+                    !pending_keyed.iter().any(|pending| {
+                        pending.key == entry.key
+                            && match pending.op {
+                                crate::el::KeyedWakeOp::Cancel => true,
+                                crate::el::KeyedWakeOp::At(due) => due > entry.deadline,
+                                crate::el::KeyedWakeOp::After(delay) => {
+                                    crate::el::normalize_wake_deadline(clock + delay.as_secs_f64(), clock)
+                                        .is_none_or(|due| due > entry.deadline)
+                                }
+                            }
+                    })
+                })
+                .map(|entry| entry.deadline)
+        };
+        min_deadline(self.wake_deadlines.first().copied(), keyed)
     }
 
     #[inline]
-    pub(in crate::runtime) fn begin_frame_poll(&mut self, clock: f64) -> (bool, usize) {
+    pub(in crate::runtime) fn begin_frame_poll(&mut self, clock: f64) -> (bool, DueWakes) {
         if matches!(self.timer_wake, TimerWake::FollowUp { .. }) {
             let polled = self.timer_wake.frame_polled(false);
-            return (polled, 0);
+            return (polled, DueWakes::default());
         }
-        let polled = self.timer_wake.frame_polled(self.wake_deadlines.first().is_some_and(|t| *t <= clock));
-        let due = self.wake_deadlines.partition_point(|t| *t <= clock);
+        let polled = self.timer_wake.frame_polled(self.next_wake_deadline().is_some_and(|t| t <= clock));
+        let due = DueWakes {
+            unkeyed: self.wake_deadlines.partition_point(|t| *t <= clock),
+            keyed: self.keyed_wakes.partition_point(|entry| entry.deadline <= clock),
+        };
         (polled, due)
     }
 
@@ -321,8 +495,17 @@ impl FrameState {
     }
 
     #[inline]
-    pub(in crate::runtime) fn drain_due_wakes(&mut self, due: usize) {
-        self.wake_deadlines.drain(..due);
+    pub(in crate::runtime) fn drain_due_wakes(&mut self, due: DueWakes) {
+        self.wake_deadlines.drain(..due.unkeyed);
+        self.keyed_wakes.drain(..due.keyed);
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn drain_due_wakes_at(&mut self, clock: f64) {
+        let unkeyed = self.wake_deadlines.partition_point(|t| *t <= clock);
+        self.wake_deadlines.drain(..unkeyed);
+        let keyed = self.keyed_wakes.partition_point(|entry| entry.deadline <= clock);
+        self.keyed_wakes.drain(..keyed);
     }
 
     #[inline]
@@ -338,8 +521,27 @@ impl FrameState {
 
     #[cfg(test)]
     #[inline]
+    pub(in crate::runtime) fn keyed_wakes(&self) -> &[KeyedWakeDeadline] {
+        &self.keyed_wakes
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(in crate::runtime) fn keyed_wakes_capacity(&self) -> usize {
+        self.keyed_wakes.capacity()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(in crate::runtime) fn keyed_wake_mutations(&self) -> u64 {
+        self.keyed_wake_mutations
+    }
+
+    #[cfg(test)]
+    #[inline]
     pub(in crate::runtime) fn clear_wake_deadlines(&mut self) {
         self.wake_deadlines.clear();
+        self.keyed_wakes.clear();
     }
 }
 
@@ -421,13 +623,12 @@ impl RuntimeCore {
     /// its drawable: its timers count from it, and nothing polls again unless another came due.
     pub(crate) fn poll_hidden(&mut self, app: &mut dyn AppDriver) -> bool {
         let now = self.now_clock();
-        if self.frame.timer_wake.asked() && self.frame.wake_deadlines.first().is_none_or(|t| *t > now) {
+        if self.frame.timer_wake.asked() && self.frame.next_wake_deadline().is_none_or(|t| t > now) {
             self.cancel_timer_frame();
             return self.needs_commit();
         }
         let stale = self.poll_alone(app);
-        let wakes = std::mem::take(&mut self.frame.pending.wakes);
-        self.schedule_wakes(wakes);
+        self.frame.schedule_pending_wakes_from(self.clock);
         stale
     }
 
@@ -436,7 +637,7 @@ impl RuntimeCore {
     /// `(stale, true)`. Otherwise schedules the poll's wakes and reports `(stale, false)`.
     pub(crate) fn poll_hidden_or_arm_follow_up(&mut self, app: &mut dyn AppDriver) -> (bool, bool) {
         let now = self.now_clock();
-        if self.frame.timer_wake.asked() && self.frame.wake_deadlines.first().is_none_or(|t| *t > now) {
+        if self.frame.timer_wake.asked() && self.frame.next_wake_deadline().is_none_or(|t| t > now) {
             self.cancel_timer_frame();
             return (self.needs_commit(), self.has_pending_input() || self.drag_ends_pending());
         }
@@ -446,22 +647,19 @@ impl RuntimeCore {
             self.frame.set_follow_up_poll(polled);
             return (stale, true);
         }
-        let wakes = std::mem::take(&mut self.frame.pending.wakes);
-        self.schedule_wakes(wakes);
+        self.frame.schedule_pending_wakes_from(self.clock);
         (stale, false)
     }
 
     /// `poll_hidden`, leaving the poll's `wake_after`s in `pending`.
-    fn poll_alone(&mut self, app: &mut dyn AppDriver) -> bool {
+    pub(in crate::runtime) fn poll_alone(&mut self, app: &mut dyn AppDriver) -> bool {
         self.frame.timer_wake = self.frame.timer_wake.step(TimerWakeEvent::PollAlone).0;
         if let Some(clock) = self.wall_clock() { self.clock = clock; }
         // An `update`'s `wake_after` counts from now; no frame may come to schedule it.
-        let wakes = std::mem::take(&mut self.frame.pending.wakes);
-        self.schedule_wakes(wakes);
+        self.frame.schedule_pending_wakes_from(self.clock);
         // Due timers are spent with or without a poll, as a frame spends them; one left due
         // would wake the host again every frame interval.
-        let due = self.frame.wake_deadlines.partition_point(|t| *t <= self.clock);
-        self.frame.wake_deadlines.drain(..due);
+        self.frame.drain_due_wakes_at(self.clock);
         // A glyph mask cache write that came due while nothing draws (`mask_cache`).
         let _ = self.text.mask_cache_frame(false);
         let patched = self.patch_pending();
@@ -507,9 +705,17 @@ impl RuntimeCore {
             self.drop_images();
         }
         self.frame.pending.polled_change |= changed;
-        let asks_frame = one.cold().is_some_and(|cold| cold.srgb_blend.is_some_and(|b| b != self.paint.srgb_blend()) || cold.font_smoothing.is_some_and(|m| m != self.text.smoothing)) || self.changes_families(&one) || (one.blur && self.kbd.focus.path().is_some());
-        self.latch_requests(app, &mut one);
-        let stale = changed || one.frame_work() || patched || asks_frame || self.frame.queue.len() > queued;
+        let (dirty_before, pending_picks_before) = (self.commit.dirty, self.frame.pending.cold().map_or(0, |cold| cold.pick_reads.len()));
+        self.run_pick_reads(app, &mut one);
+        let asks_frame = one.frame_work() || one.cold().is_some_and(|cold| cold.srgb_blend.is_some_and(|b| b != self.paint.srgb_blend()) || cold.font_smoothing.is_some_and(|m| m != self.text.smoothing)) || self.changes_families(&one) || (one.blur && self.kbd.focus.path().is_some());
+        self.latch_after_picks(app, &mut one);
+        let recheck_armed = if !changed && !self.needs_commit() && !one.frame_work() && self.frame.queue.len() == queued {
+            let rechecks = one.take_cold(|cold| &mut cold.recheck_held_drag);
+            self.arm_recheck_held_drags(rechecks)
+        } else {
+            false
+        };
+        let stale = changed || (!dirty_before && self.commit.dirty) || self.frame.pending.cold().map_or(0, |cold| cold.pick_reads.len()) > pending_picks_before || one.frame_work() || patched || asks_frame || recheck_armed || self.frame.queue.len() > queued;
         if std::mem::take(&mut one.request_poll) {
             one.wakes.push(std::time::Duration::ZERO);
         }
@@ -527,9 +733,9 @@ impl RuntimeCore {
     pub(crate) fn resting_wake(&mut self, app: &mut dyn AppDriver) -> Option<bool> {
         if !self.rests() { return None; }
         let stale = self.poll_alone(app);
-        let steps = self.frame.pending.wakes.iter().any(|d| d.is_zero());
+        let steps = self.frame.pending.has_immediate_wake(self.clock);
         // A starved fill's wake draws the frame that resumes it; the poll alone never does.
-        Some(stale || self.host.window_frame.is_some() || steps || self.commit.virtual_fill.resuming(self.clock) || self.commit.virtual_items.fill_resuming(self.clock))
+        Some(stale || self.host.window_frame.is_some() || self.host.window_opacity.is_some() || steps || self.commit.virtual_fill.resuming(self.clock) || self.commit.virtual_items.fill_resuming(self.clock))
     }
 
     /// Whether the host asked for a frame after `resting_wake`. That frame doesn't poll again
@@ -538,8 +744,7 @@ impl RuntimeCore {
         if frame {
             self.frame.timer_wake = self.frame.timer_wake.step(TimerWakeEvent::Asked { at: self.clock }).0;
         } else {
-            let wakes = std::mem::take(&mut self.frame.pending.wakes);
-            self.schedule_wakes(wakes);
+            self.frame.schedule_pending_wakes_from(self.clock);
         }
     }
 
@@ -549,8 +754,7 @@ impl RuntimeCore {
         let (next, polled) = self.frame.timer_wake.step(TimerWakeEvent::Cancel);
         self.frame.timer_wake = next;
         let Some(polled) = polled else { return };
-        let wakes = std::mem::take(&mut self.frame.pending.wakes);
-        self.schedule_wakes_from(polled, wakes);
+        self.frame.schedule_pending_wakes_from(polled);
     }
 
     /// Whether user input is queued in the action queue (`ActionQueue::has_input`), as
@@ -581,10 +785,11 @@ impl RuntimeCore {
         #[cfg(feature = "hot")]
         if self.frame.has_hot() { return Some("live edit"); }
         if self.stale() { Some("a commit or input") }
-        else if self.commit.is_settling() || self.host.window_frame.is_some() { Some("a settle or window frame") }
+        else if self.commit.is_settling() || self.host.window_frame.is_some() || self.host.window_opacity.is_some() { Some("a settle or window frame") }
         else if self.pointer.hover_delays.waiting() || self.tooltip_waiting() || self.press_repeat_waiting() || self.drag_ends_pending() || self.pointer.drag_out_request.is_some() { Some("pointer work") }
         else if self.files_held() { Some("files") }
         else if self.live_pending() { Some("a live value") }
+        else if self.has_pending_after_presented() { Some("an after_presented callback") }
         else if self.text.async_fallbacks_ready() { Some("async system font fallbacks") }
         else if !self.surfaces.is_empty() { Some("a native surface") }
         else if self.steps_frames() { Some("a poll that steps every frame") }
@@ -595,7 +800,7 @@ impl RuntimeCore {
     /// The last poll asked for the next frame (`wake_after(ZERO)`, due at once): it steps
     /// something every frame.
     fn steps_frames(&self) -> bool {
-        self.frame.wake_deadlines.first().is_some_and(|t| *t <= self.clock)
+        self.frame.next_wake_deadline().is_some_and(|t| t <= self.clock)
     }
 }
 

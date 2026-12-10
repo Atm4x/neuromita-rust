@@ -4,6 +4,7 @@ use rune::{Color, Span, oklch};
 
 use super::{Highlight, Paint, Syntax};
 use crate::Kit;
+use crate::tokens::legible::{legible_on_all, opaque_over};
 
 /// A colour per kind of token, and optionally a weight. [`SyntaxTheme::from_kit`] follows the
 /// kit's light or dark theme; [`SyntaxTheme::with`] overrides one kind's colour.
@@ -41,14 +42,19 @@ impl SyntaxTheme {
         s[Syntax::Function as usize] = paint(255.0);
         s[Syntax::Property as usize] = paint(15.0);
         s[Syntax::Punctuation as usize] = c.text_muted;
-        s[Syntax::Inserted as usize] = c.success.icon;
-        s[Syntax::Deleted as usize] = c.danger.icon;
+        s[Syntax::Inserted as usize] = k.role_color(crate::TextRole::Added);
+        s[Syntax::Deleted as usize] = k.role_color(crate::TextRole::Removed);
         s[Syntax::Heading as usize] = paint(335.0);
         s[Syntax::Link as usize] = paint(225.0);
         s[Syntax::Operator as usize] = c.text_muted.mix(c.text_base, 0.5);
         s[Syntax::Regex as usize] = paint(170.0);
         s[Syntax::Attribute as usize] = paint(40.0);
         s[Syntax::Variable as usize] = c.text_base.mix(c.text_contrast, 0.25);
+        let floor = k.text_floor();
+        let surfaces = k.text_surfaces();
+        for color in &mut s {
+            *color = legible_on_all(opaque_over(*color, c.bg_base), &surfaces, floor);
+        }
         SyntaxTheme { colors: s, weights: [0; Syntax::COUNT] }
     }
 
@@ -88,16 +94,42 @@ impl SyntaxTheme {
     /// [`Span`]s for `highlights`, each range moved `offset` bytes on: where the code starts in
     /// the text the spans style. They set a colour, and a weight for kinds the theme gives one.
     pub fn spans(&self, highlights: &[Highlight], offset: usize) -> Vec<Span> {
-        highlights
-            .iter()
-            .map(|(r, p)| {
-                let mut sp = Span::new(r.start + offset, r.end + offset);
-                sp.color = Some(self.paint(*p));
-                if let Paint::Kind(k) = p {
-                    sp.weight = self.weight(*k);
-                }
-                sp
-            })
-            .collect()
+        self.certified_spans(highlights, offset).into_vec()
+    }
+
+    /// [`CertifiedSpans`](rune::text::CertifiedSpans) for `highlights`, each range moved `offset`
+    /// bytes on, classifying every emitted span as it is pushed so paint-only and sorted/disjoint
+    /// proofs reflect the actual tokens emitted under this theme.
+    pub fn certified_spans(&self, highlights: &[Highlight], offset: usize) -> rune::text::CertifiedSpans {
+        let mut out = rune::text::CertifiedSpans::with_capacity(highlights.len());
+        self.append_certified_spans(highlights, offset, &mut out);
+        out
+    }
+
+    /// Appends themed [`Span`]s for `highlights` (shifted by `offset` bytes) onto `out`,
+    /// updating `out`'s [`SpanProof`](rune::text::SpanProof) from each emitted span.
+    pub fn append_certified_spans(
+        &self,
+        highlights: &[Highlight],
+        offset: usize,
+        out: &mut rune::text::CertifiedSpans,
+    ) {
+        rune::text::record_spans_converted(highlights.len());
+        for (r, p) in highlights {
+            let Some(start) = r.start.checked_add(offset).and_then(|v| u32::try_from(v).ok()) else {
+                out.invalidate_proof();
+                break;
+            };
+            let Some(end) = r.end.checked_add(offset).and_then(|v| u32::try_from(v).ok()) else {
+                out.invalidate_proof();
+                break;
+            };
+            let mut sp = Span::new(start as usize, end as usize);
+            sp.color = Some(self.paint(*p));
+            if let Paint::Kind(k) = p {
+                sp.weight = self.weight(*k);
+            }
+            out.push(sp);
+        }
     }
 }

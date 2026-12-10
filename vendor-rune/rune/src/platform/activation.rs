@@ -12,9 +12,9 @@
 
 use std::collections::HashMap;
 
-use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
-use wayland_backend::client::{Backend, ObjectId, WaylandError};
-use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
+use wayland_backend::client::{ObjectId, WaylandError};
+use wayland_client::protocol::wl_callback::WlCallback;
+use wayland_client::protocol::wl_fixes::WlFixes;
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::protocol::wl_surface::WlSurface;
@@ -33,8 +33,13 @@ use crate::platform::wayland::activation::{
     begin_token_request,
 };
 use crate::platform::wayland::drain_queue;
-use crate::platform::wayland::drop::watch::destroy_globals;
 use crate::time::Instant;
+
+mod bind;
+mod flash;
+mod slot;
+
+pub(crate) use slot::ActivatorSlot;
 
 /// Result of one activation action or non-blocking poll step for a Wayland window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,14 +54,21 @@ pub(crate) enum Outcome {
 enum TokenOwner {
     Window(Attempt),
     ExternalLink(Attempt),
+    Flash(Attempt),
 }
 
 #[derive(Default)]
 struct QueueState {
+    registry_sync_done: bool,
+    activation_globals: Vec<u32>,
     activation_global_name: Option<u32>,
+    seat_globals: HashMap<u32, u32>,
+    wl_fixes: Option<WlFixes>,
     seats: HashMap<u32, WlSeat>,
     completed_window: Vec<(Attempt, String)>,
     completed_links: Vec<(Attempt, String)>,
+    completed_flash_tokens: Vec<(Attempt, String)>,
+    completed_flash_syncs: Vec<Attempt>,
     tearing_down: bool,
 }
 
@@ -82,23 +94,55 @@ fn is_fatal_error(flush: Option<&WaylandError>, last: Option<&WaylandError>) -> 
     flush.is_some_and(is_fatal_wayland_error) || last.is_some_and(is_fatal_wayland_error)
 }
 
-impl Dispatch<WlRegistry, GlobalListContents> for QueueState {
+impl Dispatch<WlRegistry, ()> for QueueState {
     fn event(
         state: &mut Self,
-        _: &WlRegistry,
+        registry: &WlRegistry,
         event: wl_registry::Event,
-        _: &GlobalListContents,
+        _: &(),
         conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if state.tearing_down {
+            return;
+        }
+        match event {
+            wl_registry::Event::Global { name, interface, version } => {
+                if interface == XdgActivationV1::interface().name && version >= 1 {
+                    state.activation_globals.push(name);
+                } else if interface == WlSeat::interface().name {
+                    state.seat_globals.insert(name, version);
+                } else if interface == WlFixes::interface().name
+                    && state.wl_fixes.is_none()
+                    && version >= 1
+                {
+                    state.wl_fixes = Some(registry.bind::<WlFixes, _, _>(name, 1, qh, ()));
+                }
+            }
+            wl_registry::Event::GlobalRemove { name } => {
+                state.activation_globals.retain(|n| *n != name);
+                if state.activation_global_name == Some(name) {
+                    state.activation_global_name = None;
+                }
+                state.seat_globals.remove(&name);
+                if let Some(seat) = state.seats.remove(&name) {
+                    release_seat(conn, seat);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WlFixes, ()> for QueueState {
+    fn event(
+        _: &mut Self,
+        _: &WlFixes,
+        _: <WlFixes as Proxy>::Event,
+        _: &(),
+        _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_registry::Event::GlobalRemove { name } = event {
-            if state.activation_global_name == Some(name) {
-                state.activation_global_name = None;
-            }
-            if let Some(seat) = state.seats.remove(&name) {
-                release_seat(conn, seat);
-            }
-        }
     }
 }
 
@@ -142,6 +186,7 @@ impl Dispatch<XdgActivationTokenV1, TokenOwner> for QueueState {
             match *owner {
                 TokenOwner::Window(attempt) => state.completed_window.push((attempt, token)),
                 TokenOwner::ExternalLink(attempt) => state.completed_links.push((attempt, token)),
+                TokenOwner::Flash(attempt) => state.completed_flash_tokens.push((attempt, token)),
             }
         }
     }
@@ -211,110 +256,21 @@ impl Wire for TokenWire<'_> {
     }
 }
 
-/// Per-window Wayland `xdg_activation_v1` slot: unbound until first activation, then either
-/// bound or marked unavailable so compositors without `xdg_activation_v1` never repeat roundtrips.
-#[derive(Default)]
-pub(crate) enum ActivatorSlot {
-    #[default]
-    Unbound,
-    Ready(Box<Activator>),
-    Unavailable,
-}
-
-impl ActivatorSlot {
-    fn ensure(&mut self, window: &Window) -> Option<&mut Activator> {
-        if matches!(self, Self::Unbound) {
-            *self = match Activator::new(window) {
-                Some(activator) => Self::Ready(Box::new(activator)),
-                None => Self::Unavailable,
-            };
-        }
-        match self {
-            Self::Ready(activator) => Some(activator),
-            Self::Unbound | Self::Unavailable => None,
-        }
-    }
-
-    pub(crate) fn request_activation(
-        &mut self,
-        window: &Window,
-        token: Option<String>,
-        input: Option<(InputContext, Option<ObjectId>)>,
-        app_id: Option<&str>,
-        allow_async_token: bool,
-        now: Instant,
-    ) -> Outcome {
-        let no_explicit_token = token.is_none();
-        let Some(activator) = self.ensure(window) else {
-            return if no_explicit_token { Outcome::RequestAttention } else { Outcome::Handled };
-        };
-        activator.request_activation(token, input, app_id, allow_async_token, now)
-    }
-
-    pub(crate) fn request_external_link(
-        &mut self,
-        window: &Window,
-        link: Link,
-        input: Option<(InputContext, Option<ObjectId>)>,
-        allow_async_token: bool,
-        now: Instant,
-    ) -> Vec<(Link, Option<String>)> {
-        if !allow_async_token {
-            return vec![(link, None)];
-        }
-        let Some(activator) = self.ensure(window) else {
-            return vec![(link, None)];
-        };
-        activator.request_external_link(link, input, allow_async_token, now)
-    }
-
-    pub(crate) fn poll(&mut self, now: Instant) -> Outcome {
-        match self {
-            Self::Ready(activator) => activator.poll(now),
-            Self::Unbound | Self::Unavailable => Outcome::Handled,
-        }
-    }
-
-    pub(crate) fn poll_external_links(&mut self, now: Instant) -> Vec<(Link, Option<String>)> {
-        match self {
-            Self::Ready(activator) => activator.poll_external_links(now),
-            Self::Unbound | Self::Unavailable => Vec::new(),
-        }
-    }
-
-    pub(crate) fn flush_external_links(&mut self) -> Vec<(Link, Option<String>)> {
-        match self {
-            Self::Ready(activator) => activator.flush_external_links(),
-            Self::Unbound | Self::Unavailable => Vec::new(),
-        }
-    }
-
-    pub(crate) fn cancel(&mut self) {
-        if let Self::Ready(activator) = self {
-            activator.cancel();
-        }
-    }
-
-    pub(crate) fn needs_wake_on_read(&self) -> bool {
-        matches!(self, Self::Ready(activator) if activator.needs_wake_on_read())
-    }
-
-    pub(crate) fn has_pending_events(&self) -> bool {
-        matches!(self, Self::Ready(activator) if activator.has_pending_events())
-    }
-
-    pub(crate) fn deadline(&self) -> Option<Instant> {
-        match self {
-            Self::Ready(activator) => activator.deadline(),
-            Self::Unbound | Self::Unavailable => None,
-        }
-    }
+struct BoundParts {
+    conn: Connection,
+    registry: WlRegistry,
+    queue: EventQueue<QueueState>,
+    state: QueueState,
+    activation: XdgActivationV1,
+    surface: WlSurface,
+    seq: Seq,
+    flash_machine: crate::platform::wayland::flash::State,
 }
 
 /// One window's activation binding, made on first use and kept with the window.
 pub(crate) struct Activator {
     conn: Connection,
-    globals: Option<GlobalList>,
+    registry: Option<WlRegistry>,
     queue: EventQueue<QueueState>,
     state: QueueState,
     activation: XdgActivationV1,
@@ -324,71 +280,87 @@ pub(crate) struct Activator {
     pending_token: Option<(Attempt, XdgActivationTokenV1)>,
     link_queue: ExternalLinkQueue<Link>,
     pending_link_tokens: Vec<(Attempt, XdgActivationTokenV1)>,
+    flash_machine: crate::platform::wayland::flash::State,
+    pending_flash_token: Option<(Attempt, XdgActivationTokenV1)>,
+    pending_flash_sync: Option<(Attempt, WlCallback)>,
     dead: bool,
 }
 
 impl Activator {
+    fn from_bound(parts: BoundParts) -> Self {
+        Self {
+            conn: parts.conn,
+            registry: Some(parts.registry),
+            queue: parts.queue,
+            state: parts.state,
+            activation: parts.activation,
+            surface: parts.surface,
+            machine: ActivationState::Idle,
+            seq: parts.seq,
+            pending_token: None,
+            link_queue: ExternalLinkQueue::default(),
+            pending_link_tokens: Vec::new(),
+            flash_machine: parts.flash_machine,
+            pending_flash_token: None,
+            pending_flash_sync: None,
+            dead: false,
+        }
+    }
+
     /// None off Wayland or when the compositor lacks `xdg_activation_v1`.
-    #[allow(unsafe_code)]
     pub fn new(window: &Window) -> Option<Activator> {
-        let (RawDisplayHandle::Wayland(display), RawWindowHandle::Wayland(handle)) = (
-            window.display_handle().ok()?.as_raw(),
-            window.window_handle().ok()?.as_raw(),
-        ) else {
-            return None;
-        };
-        // SAFETY: winit owns this `wl_display` and keeps it alive for the event loop, which
-        // outlives every window; a foreign backend never closes it.
-        let backend = unsafe { Backend::from_foreign_display(display.display.as_ptr().cast()) };
-        let conn = Connection::from_backend(backend);
-        // SAFETY: the pointer is the live `wl_surface` proxy winit created for this window, and
-        // the activator is dropped before the window.
-        let id = unsafe {
-            ObjectId::from_ptr(WlSurface::interface(), handle.surface.as_ptr().cast()).ok()?
-        };
-        let surface = WlSurface::from_id(&conn, id).ok()?;
+        let (conn, surface) = bind::wayland_connection_from_window(window)?;
         Self::from_connection(conn, surface)
     }
 
     pub(crate) fn from_connection(conn: Connection, surface: WlSurface) -> Option<Activator> {
-        let (globals, mut queue) = registry_queue_init::<QueueState>(&conn).ok()?;
-        let activation_global_name = globals.contents().with_list(|list| {
-            list.iter()
-                .find(|g| g.interface == XdgActivationV1::interface().name)
-                .map(|g| g.name)
-        });
-        let Some(activation_global_name) = activation_global_name else {
-            destroy_globals(&conn, globals);
-            let mut state = QueueState::default();
-            let _ = drain_queue(&mut queue, &mut state);
-            queue.flush().ok();
+        if conn.backend().last_error().as_ref().is_some_and(is_fatal_wayland_error) {
+            return None;
+        }
+        let mut queue = conn.new_event_queue::<QueueState>();
+        let mut state = QueueState::default();
+        let registry = conn.display().get_registry(&queue.handle(), ());
+        if queue.roundtrip(&mut state).is_err() {
+            state.tearing_down = true;
+            let wl_fixes = state.wl_fixes.take();
+            bind::destroy_registry(&conn, registry, wl_fixes);
+            if drain_queue(&mut queue, &mut state) {
+                queue.flush().ok();
+            }
+            return None;
+        }
+        if !drain_queue(&mut queue, &mut state) {
+            state.tearing_down = true;
+            let wl_fixes = state.wl_fixes.take();
+            bind::destroy_registry(&conn, registry, wl_fixes);
+            return None;
+        }
+        let Some(activation_global_name) = state.activation_globals.first().copied() else {
+            state.tearing_down = true;
+            let wl_fixes = state.wl_fixes.take();
+            bind::destroy_registry(&conn, registry, wl_fixes);
+            if drain_queue(&mut queue, &mut state) {
+                queue.flush().ok();
+            }
             return None;
         };
-        let Ok(activation) = globals.bind::<XdgActivationV1, _, _>(&queue.handle(), 1..=1, ()) else {
-            destroy_globals(&conn, globals);
-            let mut state = QueueState::default();
-            let _ = drain_queue(&mut queue, &mut state);
-            queue.flush().ok();
-            return None;
-        };
-        let state = QueueState {
-            activation_global_name: Some(activation_global_name),
-            ..Default::default()
-        };
-        Some(Activator {
+        let activation = registry.bind::<XdgActivationV1, _, _>(
+            activation_global_name,
+            1,
+            &queue.handle(),
+            (),
+        );
+        state.activation_global_name = Some(activation_global_name);
+        Some(Self::from_bound(BoundParts {
             conn,
-            globals: Some(globals),
+            registry,
             queue,
             state,
             activation,
             surface,
-            machine: ActivationState::Idle,
             seq: Seq::default(),
-            pending_token: None,
-            link_queue: ExternalLinkQueue::default(),
-            pending_link_tokens: Vec::new(),
-            dead: false,
-        })
+            flash_machine: crate::platform::wayland::flash::State::Idle,
+        }))
     }
 
     fn can_request_token(&self) -> bool {
@@ -409,13 +381,9 @@ impl Activator {
         if let Some(seat) = self.state.seats.get(&seat_name) {
             return Some(seat.clone());
         }
-        let globals = self.globals.as_ref()?;
-        let version = globals.contents().with_list(|list| {
-            list.iter()
-                .find(|g| g.name == seat_name && g.interface == WlSeat::interface().name)
-                .map(|g| g.version)
-        })?;
-        let seat = globals.registry().bind::<WlSeat, _, _>(
+        let registry = self.registry.as_ref()?;
+        let version = *self.state.seat_globals.get(&seat_name)?;
+        let seat = registry.bind::<WlSeat, _, _>(
             seat_name,
             version.min(5),
             &self.queue.handle(),
@@ -742,8 +710,9 @@ impl Activator {
         self.apply_effects(effects, None, None)
     }
 
-    /// Cancels any in-flight token request without activating or requesting user attention.
+    /// Cancels any in-flight activation or flash request without requesting user attention.
     pub fn cancel(&mut self) {
+        self.cancel_flash();
         if !self.machine.is_pending() {
             return;
         }
@@ -752,7 +721,10 @@ impl Activator {
     }
 
     pub fn needs_wake_on_read(&self) -> bool {
-        (self.machine.is_pending() || self.link_queue.has_pending()) && !self.dead
+        (self.machine.is_pending()
+            || self.link_queue.has_pending()
+            || self.flash_machine.is_pending())
+            && !self.dead
     }
 
     pub fn has_pending_events(&self) -> bool {
@@ -760,16 +732,20 @@ impl Activator {
     }
 
     pub fn deadline(&self) -> Option<Instant> {
-        match (self.machine.deadline(), self.link_queue.deadline()) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        [self.machine.deadline(), self.link_queue.deadline(), self.flash_machine.deadline()]
+            .into_iter()
+            .flatten()
+            .min()
     }
 }
 
 impl Drop for Activator {
     fn drop(&mut self) {
         self.state.tearing_down = true;
+        if crate::platform::wayland::foreign_connection_is_dead(&self.conn) {
+            crate::platform::wayland::forget_foreign_connection(&self.conn);
+            return;
+        }
         let _ = drain_queue(&mut self.queue, &mut self.state);
         if let Some((_, token)) = self.pending_token.take() {
             token.destroy();
@@ -777,16 +753,19 @@ impl Drop for Activator {
         for (_, token) in self.pending_link_tokens.drain(..) {
             token.destroy();
         }
+        self.drop_flash_proxies();
         let seats: Vec<WlSeat> = self.state.seats.drain().map(|(_, s)| s).collect();
         for seat in seats {
             release_seat(&self.conn, seat);
         }
         self.activation.destroy();
-        if let Some(globals) = self.globals.take() {
-            destroy_globals(&self.conn, globals);
+        if let Some(registry) = self.registry.take() {
+            let wl_fixes = self.state.wl_fixes.take();
+            bind::destroy_registry(&self.conn, registry, wl_fixes);
         }
-        let _ = drain_queue(&mut self.queue, &mut self.state);
-        self.queue.flush().ok();
+        if drain_queue(&mut self.queue, &mut self.state) {
+            self.queue.flush().ok();
+        }
     }
 }
 

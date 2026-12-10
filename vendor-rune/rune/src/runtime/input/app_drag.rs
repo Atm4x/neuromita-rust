@@ -11,6 +11,7 @@ use crate::app_drag::{
 use crate::machine::Effects;
 
 use super::*;
+mod handoff;
 
 /// Explicit lifecycle state machine for an in-app payload drag owned by one window.
 #[derive(Clone, Debug, Default)]
@@ -50,6 +51,8 @@ pub(crate) enum AppDragEvent {
     Escape,
     /// Cancelled externally (new press, focus/modal cancel, `cancel_pointer`, stage clear).
     Cancel,
+    /// Handed off cleanly to an OS `drag_out` session.
+    Handoff,
     /// Another window finished session `id` with `outcome`.
     RemoteFinished { id: AppDragId, outcome: PayloadDragOutcome },
 }
@@ -111,30 +114,23 @@ pub(crate) fn step_app_drag(
         }
         (
             AppDragPhase::Pending { .. },
-            AppDragEvent::Declined | AppDragEvent::Release | AppDragEvent::Escape | AppDragEvent::Cancel,
-        ) => {
-            *state = AppDragPhase::Idle;
-            Effects::none()
-        }
+            AppDragEvent::Declined | AppDragEvent::Release | AppDragEvent::Escape | AppDragEvent::Cancel | AppDragEvent::Handoff,
+        ) => { *state = AppDragPhase::Idle; Effects::none() }
         (AppDragPhase::Dragging { id, source_path, payload, .. }, AppDragEvent::Release) => {
             *state = AppDragPhase::Idle;
             Effects::one(AppDragEffect::ResolveLocalDrop { id, source_path, payload })
         }
         (AppDragPhase::Dragging { id, source_path, .. }, AppDragEvent::Escape) => {
             *state = AppDragPhase::Idle;
-            Effects::one(AppDragEffect::Finish {
-                id,
-                source_path,
-                outcome: PayloadDragOutcome::Escaped,
-            })
+            Effects::one(AppDragEffect::Finish { id, source_path, outcome: PayloadDragOutcome::Escaped })
         }
         (AppDragPhase::Dragging { id, source_path, .. }, AppDragEvent::Cancel) => {
             *state = AppDragPhase::Idle;
-            Effects::one(AppDragEffect::Finish {
-                id,
-                source_path,
-                outcome: PayloadDragOutcome::Cancelled,
-            })
+            Effects::one(AppDragEffect::Finish { id, source_path, outcome: PayloadDragOutcome::Cancelled })
+        }
+        (AppDragPhase::Dragging { id, source_path, .. }, AppDragEvent::Handoff) => {
+            *state = AppDragPhase::Idle;
+            Effects::one(AppDragEffect::Finish { id, source_path, outcome: PayloadDragOutcome::HandedOff })
         }
         (
             AppDragPhase::Dragging { id, source_path, .. },
@@ -192,6 +188,8 @@ pub(in crate::runtime) struct AppDragState {
     phase: AppDragPhase,
     end_handler: Option<PayloadDragEndFn>,
     hovered: Option<HoveredAppDrop>,
+    handoff: Option<handoff::DualDragOut>,
+    fallbacks: handoff::HandoffFallbacks,
     pub(in crate::runtime) preview: super::paint::build::drag_preview::AppDragPreviewState,
 }
 
@@ -202,12 +200,15 @@ impl AppDragState {
             phase: AppDragPhase::Idle,
             end_handler: None,
             hovered: None,
+            handoff: None,
+            fallbacks: Default::default(),
             preview: Default::default(),
         }
     }
 
     #[inline] pub(in crate::runtime) fn is_idle(&self) -> bool { matches!(self.phase, AppDragPhase::Idle) }
     #[inline] pub(in crate::runtime) fn is_pending(&self) -> bool { matches!(self.phase, AppDragPhase::Pending { .. }) }
+    #[inline] pub(in crate::runtime) fn pending_path(&self) -> Option<&str> { match &self.phase { AppDragPhase::Pending { path, .. } => Some(path), _ => None } }
     #[inline] pub(in crate::runtime) fn owns_active(&self) -> bool { matches!(&self.phase, AppDragPhase::Dragging { id, .. } if crate::app_drag::is_global_id(*id)) }
     #[inline] pub(in crate::runtime) fn has_hover(&self) -> bool { self.hovered.is_some() }
 
@@ -227,6 +228,8 @@ impl AppDragState {
         self.phase = AppDragPhase::Idle;
         self.end_handler = None;
         self.hovered = None;
+        self.handoff = None;
+        self.fallbacks.clear();
         self.preview.clear_all();
     }
 }
@@ -280,13 +283,8 @@ impl RuntimeCore {
         started
     }
 
-    fn try_start_app_drag(
-        &mut self,
-        app: &dyn ViewDriver,
-        path: &str,
-        at: (f32, f32),
-    ) -> bool {
-        let Some(i) = self.live_index(path) else {
+    pub(super) fn try_start_app_drag(&mut self, app: &dyn ViewDriver, path: &str, at: (f32, f32)) -> bool {
+        let Some(i) = self.live_index(path).filter(|&i| self.allowed(i) && !self.node_disabled(i)) else {
             let _ = step_app_drag(&mut self.pointer.app_drag.phase, AppDragEvent::Declined);
             return false;
         };
@@ -300,11 +298,14 @@ impl RuntimeCore {
         };
         let origin = match self.pointer.app_drag.phase { AppDragPhase::Pending { origin, .. } => origin, _ => at };
         let (grab_offset, source_size, prepared) = self.init_app_drag_preview(i, origin, &spec);
+        let handoff = self.capture_app_drag_handoff(i, origin, grab_offset);
+        let can_drag_out = handoff.has_drag_out();
         let (id, source_window) = (crate::app_drag::alloc_drag_id(), self.pointer.app_drag.window_id);
         crate::app_drag::publish_global(ActiveAppDrag {
             id, payload: payload.clone(), preview: spec.preview, source_window,
-            source_path: path.to_owned(), grab_offset, source_size, prepared,
+            source_path: path.to_owned(), grab_offset, source_size, can_drag_out, prepared,
         });
+        self.pointer.app_drag.handoff = Some(handoff);
         self.pointer.app_drag.end_handler = spec.on_end;
         let effects = step_app_drag(
             &mut self.pointer.app_drag.phase,
@@ -372,6 +373,7 @@ impl RuntimeCore {
         if let AppDragPhase::Dragging { id, .. } = &self.pointer.app_drag.phase {
             let id = *id;
             if crate::app_drag::take_global_if_id(id).is_some() {
+                self.pointer.app_drag.handoff = None;
                 let effects = step_app_drag(&mut self.pointer.app_drag.phase, AppDragEvent::Release);
                 for effect in effects {
                     if let AppDragEffect::ResolveLocalDrop { id, source_path, payload } = effect {
@@ -420,6 +422,7 @@ impl RuntimeCore {
                 self.app_drag_pointer_leave();
                 return false;
             }
+            self.pointer.app_drag.handoff = None;
             let event = if escaped { AppDragEvent::Escape } else { AppDragEvent::Cancel };
             let effects = step_app_drag(&mut self.pointer.app_drag.phase, event);
             self.app_drag_pointer_leave();
@@ -464,12 +467,10 @@ impl RuntimeCore {
         }
         let ended = crate::app_drag::drain_pending_ends(self.pointer.app_drag.window_id);
         for (id, outcome) in ended {
-            let effects = step_app_drag(
-                &mut self.pointer.app_drag.phase,
-                AppDragEvent::RemoteFinished { id, outcome },
-            );
+            let effects = step_app_drag(&mut self.pointer.app_drag.phase, AppDragEvent::RemoteFinished { id, outcome });
             for effect in effects {
                 if let AppDragEffect::Finish { id: _, source_path, outcome } = effect {
+                    self.pointer.app_drag.handoff = None;
                     self.pointer.note_button_up(crate::PointerButton::Primary);
                     self.leave_after_release(false);
                     self.frame.queue.push(Action::AppDrag(AppDragAction::End {
@@ -513,7 +514,7 @@ impl RuntimeCore {
         Some(
             self.node(&hovered.path)
                 .and_then(|n| n.key.clone())
-                .unwrap_or_else(|| hovered.path.clone()),
+                .as_deref().unwrap_or(hovered.path.as_str()).to_owned(),
         )
     }
 
@@ -592,6 +593,7 @@ impl RuntimeCore {
         if let AppDragPhase::Dragging { id, .. } = &self.pointer.app_drag.phase {
             let id = *id;
             if crate::app_drag::take_global_if_id(id).is_some() {
+                self.pointer.app_drag.handoff = None;
                 let effects = step_app_drag(&mut self.pointer.app_drag.phase, AppDragEvent::Cancel);
                 self.app_drag_pointer_leave();
                 for effect in effects {
@@ -650,7 +652,7 @@ impl RuntimeCore {
             }
             AppDragAction::HoverLeave => self.clear_app_drag_hover(app, tx),
             AppDragAction::Drop { id, payload, at, outside, screen, source_window, source_path } => {
-                let mut ran = self.clear_app_drag_hover(app, tx);
+                let mut ran = false;
                 let outcome = if outside {
                     log_event!(self, "app-drag-release-outside");
                     PayloadDragOutcome::ReleasedOutside { screen }
@@ -673,6 +675,7 @@ impl RuntimeCore {
                         PayloadDragOutcome::Cancelled
                     }
                 };
+                ran |= self.clear_app_drag_hover(app, tx);
                 if source_window == self.pointer.app_drag.window_id {
                     ran |= self.deliver_app_drag_end(app, &source_path, outcome, tx);
                 } else {
@@ -751,7 +754,7 @@ impl RuntimeCore {
             .as_ref()
             .and_then(|d| d.on_hover.clone());
         self.pointer.app_drag.hovered = Some(HoveredAppDrop {
-            path,
+            path: path.to_string(),
             id,
             payload: payload.clone(),
             on_hover: on_hover.clone(),
@@ -795,6 +798,9 @@ impl RuntimeCore {
     }
 }
 
+#[cfg(test)]
+#[path = "app_drag/handoff_tests.rs"]
+mod handoff_tests;
 #[cfg(test)]
 #[path = "app_drag_tests.rs"]
 mod tests;

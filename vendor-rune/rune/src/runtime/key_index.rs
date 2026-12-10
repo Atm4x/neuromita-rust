@@ -46,7 +46,7 @@ fn hash(key: &str) -> u64 {
 }
 
 /// `selector` and each tail of it after a `/`: the keys a node or highlight it picks can have.
-fn tails(selector: &str) -> impl Iterator<Item = &str> {
+pub(super) fn tails(selector: &str) -> impl Iterator<Item = &str> {
     std::iter::once(selector).chain(selector.match_indices('/').map(|(at, _)| &selector[at + 1..]))
 }
 
@@ -73,6 +73,14 @@ impl KeyIndex {
     /// The index, when it describes `nodes` as of `commit`.
     pub(super) fn get(&self, nodes: &[Node], commit: u64) -> Option<&Self> {
         (self.built == Some(NodesId::of(nodes, commit))).then_some(self)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn retained_bytes(&self) -> usize {
+        self.keys.capacity() * size_of::<(u64, u32)>()
+            + self.next_key.capacity() * size_of::<u32>()
+            + self.marks.capacity() * size_of::<(u64, u32)>()
+            + self.mark_chain.capacity() * size_of::<(u32, u32)>()
     }
 
     pub(super) fn rest(&mut self) {
@@ -105,7 +113,7 @@ impl KeyIndex {
             if let Some(key) = &n.key {
                 self.next_key[i] = self.keys.insert(hash(key), i as u32).unwrap_or(NONE);
             }
-            let Some(text) = n.text.as_ref() else { continue };
+            let Some(text) = n.text() else { continue };
             for key in text.cold.highlights.iter().filter_map(|h| h.key.as_deref()) {
                 let first = self.marks.entry(hash(key)).or_insert(NONE);
                 if *first != NONE && self.mark_chain[*first as usize].0 == i as u32 { continue; }
@@ -147,9 +155,9 @@ impl KeyIndex {
             .filter(move |&i| nodes[i].key.as_deref() == Some(key))
     }
 
-    /// The nodes holding a highlight `selector` may pick, in order. Each still needs checking.
-    pub(super) fn marked(&self, selector: &str) -> Vec<usize> {
-        let mut out = Vec::new();
+    /// Appends candidate node indices holding a highlight `selector` may pick (unsorted, may
+    /// contain duplicates). Callers sort and deduplicate before visiting.
+    pub(super) fn extend_marked(&self, selector: &str, out: &mut Vec<usize>) {
         for key in tails(selector) {
             let Some(&first) = self.marks.get(&hash(key)) else { continue };
             let mut e = first;
@@ -159,6 +167,12 @@ impl KeyIndex {
                 e = next;
             }
         }
+    }
+
+    /// The nodes holding a highlight `selector` may pick, in order. Each still needs checking.
+    pub(super) fn marked(&self, selector: &str) -> Vec<usize> {
+        let mut out = Vec::new();
+        self.extend_marked(selector, &mut out);
         out.sort_unstable();
         out.dedup();
         out
@@ -169,7 +183,7 @@ impl KeyIndex {
 pub(super) fn node_in_scope(nodes: &[Node], i: usize, scope: Option<&str>) -> bool {
     match scope {
         None => true,
-        Some(scope) => nodes[i].parent.is_some_and(|p| super::in_scope(&nodes[p].path, Some(scope))),
+        Some(scope) => nodes[i].parent().is_some_and(|p| super::in_scope(&nodes[p].path, Some(scope))),
     }
 }
 

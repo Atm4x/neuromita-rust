@@ -21,7 +21,7 @@ impl RuntimeCore {
         mut wanted: impl FnMut(usize, &crate::text::TextHighlight) -> bool,
     ) -> Vec<(usize, [f32; 4])> {
         let n = &nodes[i];
-        let Some(spec) = n.text.as_deref() else { return Vec::new() };
+        let Some(spec) = n.text_spec() else { return Vec::new() };
         if spec.cold.highlights.is_empty() || n.is_secure() { return Vec::new(); }
         self.span_boxes_indexed(
             n,
@@ -40,7 +40,7 @@ impl RuntimeCore {
         let mut union: Option<[f32; 4]> = None;
         let mut visit = |i: usize| {
             let n = &nodes[i];
-            let Some(spec) = n.text.as_ref().filter(|t| !t.cold.highlights.is_empty() && !n.is_secure()) else { return };
+            let Some(spec) = n.text().filter(|t| !t.cold.highlights.is_empty() && !n.is_secure()) else { return };
             if !super::in_scope(&n.path, scope) {
                 return;
             }
@@ -75,7 +75,7 @@ impl RuntimeCore {
         let mut union: Option<[f32; 4]> = None;
         let mut visit = |i: usize| {
             let n = &nodes[i];
-            if !n.text.as_ref().is_some_and(|t| !t.cold.highlights.is_empty() && !n.is_secure()) { return; }
+            if !n.text().is_some_and(|t| !t.cold.highlights.is_empty() && !n.is_secure()) { return; }
             if !super::in_scope(&n.path, scope) {
                 return;
             }
@@ -93,27 +93,120 @@ impl RuntimeCore {
         Some((first_node?, union?))
     }
 
-    /// Centre of the first drawn line box of the highlight keyed `key`, in points.
-    pub(in crate::runtime) fn find_highlight(&self, key: &str) -> Option<(f32, f32)> {
+    /// Unscrolled target rect `[x0, y0, x1, y1]` (in window points) and first live node index for
+    /// the highlight keyed `key` anywhere inside `root`'s subtree (`root` itself or any live,
+    /// non-exiting, mounted descendant).
+    pub(in crate::runtime) fn highlight_target_in_subtree(&self, root: usize, key: &str) -> Option<(usize, [f32; 4])> {
+        let nodes = &self.tree.nodes;
+        let root_path = nodes.get(root)?.path.as_str();
+        let in_subtree = |path: &str| {
+            path == root_path || (path.starts_with(root_path) && path.as_bytes().get(root_path.len()) == Some(&b'/'))
+        };
+        let mut first_node = None;
+        let mut union: Option<[f32; 4]> = None;
+        let mut visit = |i: usize| {
+            let n = &nodes[i];
+            if !n.text().is_some_and(|t| !t.cold.highlights.is_empty() && !n.is_secure()) { return; }
+            if !in_subtree(&n.path) || self.subtree_exiting(i) || self.subtree_unmounted(i) { return; }
+            for (_, r) in self.highlight_boxes_where(nodes, i, n.target, 1.0, |_, h| {
+                h.key.as_deref().is_some_and(|hkey| crate::flight::selects_under(key, &n.path, hkey))
+            }) {
+                first_node.get_or_insert(i);
+                union = Some(union.map_or(r, |u| [u[0].min(r[0]), u[1].min(r[1]), u[2].max(r[2]), u[3].max(r[3])]));
+            }
+        };
+        match self.key_index_for(nodes) {
+            Some(index) => index.marked(key).into_iter().for_each(&mut visit),
+            None => {
+                visit(root);
+                for i in (root + 1)..nodes.len() {
+                    if !in_subtree(&nodes[i].path) { break; }
+                    visit(i);
+                }
+            }
+        }
+        Some((first_node?, union?))
+    }
+
+    /// Resolves a live reveal target `(scope, key, highlight)` to
+    /// `(node_index, [x0, y0, x1, y1], is_whole_node)` in unscrolled window target points.
+    ///
+    /// When `highlight` is `Some(hkey)`, locates live element `key` within `scope` and returns
+    /// the union rect of matching `TextHighlight` line boxes anywhere in its subtree (falling back
+    /// to `key`'s own box when no highlight matches). When `highlight` is `None`, matches a live
+    /// element `key`, then `highlight_target_in`, then a `"row/mark"` split locating highlight
+    /// `mark` anywhere inside live element `row` (across keyed intermediate wrappers).
+    pub(in crate::runtime) fn resolve_reveal_target(
+        &self,
+        scope: Option<&str>,
+        key: &str,
+        highlight: Option<&str>,
+    ) -> Option<(usize, [f32; 4], bool)> {
+        let find_row = |row_key: &str| {
+            self.live_named(scope, row_key).or_else(|| {
+                let s = scope?;
+                (row_key == s).then(|| self.live_named(None, row_key)).flatten()
+            })
+        };
+        if let Some(hkey) = highlight {
+            let row = find_row(key)?;
+            if !hkey.is_empty()
+                && let Some((i, rect)) = self.highlight_target_in_subtree(row, hkey)
+            {
+                return Some((i, rect, false));
+            }
+            return Some((row, self.tree.nodes[row].target, true));
+        }
+        if let Some(i) = self.live_named(scope, key) {
+            return Some((i, self.tree.nodes[i].target, true));
+        }
+        if let Some((i, rect)) = self.highlight_target_in(&self.tree.nodes, scope, key)
+            && !self.subtree_exiting(i)
+            && !self.subtree_unmounted(i)
+        {
+            return Some((i, rect, false));
+        }
+        if key.contains('/') {
+            for (at, _) in key.rmatch_indices('/') {
+                let (row_key, mark_key) = (&key[..at], &key[at + 1..]);
+                if row_key.is_empty() || mark_key.is_empty() { continue; }
+                if let Some(row) = find_row(row_key)
+                    && let Some((i, rect)) = self.highlight_target_in_subtree(row, mark_key)
+                {
+                    return Some((i, rect, false));
+                }
+            }
+        }
+        None
+    }
+
+    /// Owning text node and first drawn line box `[x0, y0, x1, y1]` (in points) of the highlight
+    /// keyed `key`.
+    pub(in crate::runtime) fn find_highlight_box(&self, key: &str) -> Option<(usize, [f32; 4])> {
         (0..self.tree.nodes.len()).filter(|&i| !self.subtree_exiting(i)).find_map(|i| {
             let n = &self.tree.nodes[i];
-            let k = n.text.as_ref()?.cold.highlights.iter().position(|h| {
+            let k = n.text()?.cold.highlights.iter().position(|h| {
                 h.key.as_deref().is_some_and(|hk| crate::flight::selects_under(key, &n.path, hk))
             })?;
             let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
             let (_, r) = self.highlight_boxes_where(&self.tree.nodes, i, self.drawn_box(i), z, |j, _| j == k).into_iter().next()?;
-            Some(((r[0] + r[2]) * 0.5, (r[1] + r[3]) * 0.5))
+            Some((i, r))
         })
+    }
+
+    /// Centre of the first drawn line box of the highlight keyed `key`, in points.
+    pub(in crate::runtime) fn find_highlight(&self, key: &str) -> Option<(f32, f32)> {
+        self.find_highlight_box(key).map(|(_, r)| ((r[0] + r[2]) * 0.5, (r[1] + r[3]) * 0.5))
     }
 
     /// Reports each text highlight as its own `"mark"` element after its text.
     pub(in crate::runtime) fn highlight_elements(&self, elements: &mut Vec<ElementInfo>) {
-        if !self.tree.nodes.iter().any(|n| n.text.as_ref().is_some_and(|t| !t.cold.highlights.is_empty())) { return; }
+        if !self.tree.nodes.iter().any(|n| n.text().is_some_and(|t| !t.cold.highlights.is_empty())) { return; }
         let text_elements: std::collections::HashMap<_, _> = elements.iter().enumerate().map(|(i, e)| (e.path.clone(), i)).collect();
         for i in 0..self.tree.nodes.len() {
             let n = &self.tree.nodes[i];
-            let Some(spec) = n.text.as_ref().filter(|t| !t.cold.highlights.is_empty()) else { continue };
-            let Some(&at) = text_elements.get(&n.path) else { continue };
+            let Some(spec) = n.text().filter(|t| !t.cold.highlights.is_empty()) else { continue };
+            let Some(&at) = text_elements.get(n.path.as_str()) else { continue };
             let text = elements[at].clone();
             let boxes = self.highlight_boxes(i, self.drawn_box(i));
             let targets = self.highlight_boxes_in(&self.tree.nodes, i, n.target, 1.0);
@@ -131,13 +224,13 @@ impl RuntimeCore {
                 let v = text.visible;
                 let (x0, y0) = (r[0].max(v[0]), r[1].max(v[1]));
                 let (x1, y1) = (r[2].min(v[0] + v[2]), r[3].min(v[1] + v[3]));
-                let words = spec.source_slice(h.start, h.end).map(str::to_owned);
+                let words = spec.inner_source_slice_with(n.input.as_deref(), h.start, h.end).map(str::to_owned);
                 elements.push(ElementInfo {
-                    backdrop_blur: 0.0, stuck: 0.0,
+                    backdrop_blur: 0.0, stuck: 0.0, stuck_xy: [0.0; 2],
                     material_fallback: false,
                     border_color: None,
                     description: None,
-                    inset: [0.0; 4],
+                    inset: [0.0; 4], margin: [0.0; 4], layout: None, memo: None,
                     text_size: None,
                     wrap: false,
                     truncate: false,
@@ -168,8 +261,62 @@ impl RuntimeCore {
                     level: None,
                     expanded: None,
                     item_selected: false,
+                    busy: false,
                     ..text.clone()
                 });
+            }
+        }
+    }
+}
+
+/// Emits window-point rects for any positive-width `El::inline` boxes anchored on a zero-advance
+/// `U+2060` display-projection placeholder inside drawn byte range `a..b`, so highlight queries
+/// (`read_highlights_after_layout`, `find_highlight_box`, `Cx::layout`, `"mark"` elements) stay
+/// addressable when a match falls inside an inline replacement such as a shortcut keycap group.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn push_replaced_inline_boxes(
+    n: &Node,
+    spec: &TextSpec,
+    flow: TextFlow<'_>,
+    a: usize,
+    b: usize,
+    ox: f32,
+    oy: f32,
+    px: f32,
+    k: usize,
+    out: &mut Vec<(usize, [f32; 4])>,
+) {
+    if spec.cold.inline_boxes.is_empty() || spec.cold.source.is_none() || a >= b {
+        return;
+    }
+    let content = spec.display_str(n.input.as_deref());
+    for piece in flow.pieces() {
+        for li in piece.line_range() {
+            let Some(line) = piece.layout.get(li) else { continue };
+            for item in line.items() {
+                let parley::PositionedLayoutItem::InlineBox(ib) = item else { continue };
+                if ib.id & crate::text::INLINE_BOX == 0 || ib.width <= 0.0 {
+                    continue;
+                }
+                let Some(meta) = piece.layout.inline_boxes().find(|m| m.id == ib.id) else {
+                    continue;
+                };
+                let at = piece.content(meta.index);
+                if at < a || at >= b {
+                    continue;
+                }
+                let orig_at = n.elided.map_or(at, |e| e.content(at));
+                if content.get(orig_at..).is_some_and(|s| s.starts_with('\u{2060}')) {
+                    out.push((
+                        k,
+                        [
+                            ox + (piece.x + ib.x) / px,
+                            oy + (piece.y + ib.y) / px,
+                            ox + (piece.x + ib.x + ib.width) / px,
+                            oy + (piece.y + ib.y + ib.height) / px,
+                        ],
+                    ));
+                }
             }
         }
     }

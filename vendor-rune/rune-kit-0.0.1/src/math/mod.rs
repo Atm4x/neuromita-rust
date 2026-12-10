@@ -18,12 +18,12 @@ use rune::{Color, Direction, El, Pixels, Waker, col, el};
 
 mod cache;
 mod raster;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod sandbox;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 mod web_worker;
 mod wire;
-#[cfg(any(target_arch = "wasm32", test))]
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
 mod worker_machine;
 
 #[cfg(test)]
@@ -33,9 +33,9 @@ mod inline_tests;
 
 use cache::{CacheEntry, MathCache, Rows, Waiting};
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use sandbox::MAX_INPUT_BYTES;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use web_worker::MAX_INPUT_BYTES;
 
 /// Sources a full worker queue refused, sent as it drains (each at most 16 KiB of TeX).
@@ -149,13 +149,17 @@ impl Client {
     pub fn rest(&self) {
         self.0.resting.store(true, Ordering::Relaxed);
         let all_rest = CLIENTS.lock().is_ok_and(|list| list.iter().filter_map(std::sync::Weak::upgrade).all(|c| c.resting.load(Ordering::Relaxed)));
-        if all_rest
-            && let Some(c) = CACHE.get()
-            && let Ok(mut guard) = c.lock()
-        {
-            guard.clear_bitmaps();
-            let kept: std::collections::HashSet<Arc<str>> = guard.entries.keys().map(|k| k.src.clone()).collect();
-            guard.finished.retain(|src| kept.contains(src));
+        if all_rest {
+            if let Some(c) = CACHE.get()
+                && let Ok(mut guard) = c.lock()
+            {
+                guard.clear_bitmaps();
+                let kept: std::collections::HashSet<Arc<str>> = guard.entries.keys().map(|k| k.src.clone()).collect();
+                guard.finished.retain(|src| kept.contains(src));
+            }
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            sandbox::request_rest();
+            raster::clear_font_store();
         }
     }
 }
@@ -163,18 +167,51 @@ impl Client {
 type PendingMath = Vec<(Arc<str>, u64)>;
 
 thread_local! {
-    /// Sources still rendering that the builds now running drew, each with its finish count as it was
-    /// drawn, innermost build last (`collect`).
+    // Scoped synchronous build stack popped on `Drop` by `CollectGuard`; never persists past `collect`.
     static COLLECTING: std::cell::RefCell<Vec<PendingMath>> = const { std::cell::RefCell::new(Vec::new()) };
-    static ROWS: std::cell::RefCell<Rows> = std::cell::RefCell::new(Rows::default());
+}
+
+fn rows_slot() -> std::rc::Rc<std::cell::RefCell<Rows>> {
+    rune::runtime_slot(Rows::default, None)
+}
+
+struct CollectGuard {
+    active: bool,
+}
+
+impl CollectGuard {
+    fn push() -> Self {
+        COLLECTING.with_borrow_mut(|stack| stack.push(Vec::new()));
+        Self { active: true }
+    }
+
+    fn finish(mut self) -> PendingMath {
+        self.active = false;
+        COLLECTING.with_borrow_mut(|stack| stack.pop()).unwrap_or_default()
+    }
+}
+
+impl Drop for CollectGuard {
+    fn drop(&mut self) {
+        if self.active {
+            COLLECTING
+                .try_with(|cell| {
+                    if let Ok(mut stack) = cell.try_borrow_mut() {
+                        stack.pop();
+                    }
+                })
+                .ok();
+        }
+    }
 }
 
 /// Builds `f` (a row of a host's own memo, under its `key`), noting which display math it drew
 /// that is still rendering, for [`version`].
 pub fn collect<R>(key: &str, f: impl FnOnce() -> R) -> R {
-    COLLECTING.with_borrow_mut(|stack| stack.push(Vec::new()));
+    let runtime_id = rune::current_runtime_id();
+    let guard = CollectGuard::push();
     let out = f();
-    let mut waiting = COLLECTING.with_borrow_mut(|stack| stack.pop()).unwrap_or_default();
+    let mut waiting = guard.finish();
     waiting.sort();
     waiting.dedup_by(|a, b| a.0 == b.0);
     COLLECTING.with_borrow_mut(|stack| {
@@ -182,7 +219,7 @@ pub fn collect<R>(key: &str, f: impl FnOnce() -> R) -> R {
             outer.extend(waiting.iter().cloned());
         }
     });
-    ROWS.with_borrow_mut(|rows| rows.set_waiting(key, waiting));
+    rows_slot().borrow_mut().set_waiting(runtime_id, key, waiting);
     out
 }
 
@@ -190,11 +227,10 @@ pub fn collect<R>(key: &str, f: impl FnOnce() -> R) -> R {
 /// moves only when a source that row drew while it was still rendering finishes. A bitmap leaving
 /// the cache never moves it.
 pub fn version(key: &str) -> u64 {
-    ROWS.with_borrow_mut(|rows| {
-        rows.version(key, |waiting| {
-            let Some(c) = CACHE.get() else { return false };
-            c.lock().is_ok_and(|guard| guard.finished.advance(waiting))
-        })
+    let runtime_id = rune::current_runtime_id();
+    rows_slot().borrow_mut().version(runtime_id, key, |waiting| {
+        let Some(c) = CACHE.get() else { return false };
+        c.lock().is_ok_and(|guard| guard.finished.advance(waiting))
     })
 }
 
@@ -241,9 +277,9 @@ fn pump_waiting() {
 }
 
 fn send(key: MathKey, em_pt: f32, ink: Color, scale: f32) -> bool {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     return sandbox::enqueue(key, em_pt, ink, scale);
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     return web_worker::enqueue(key, em_pt, ink, scale);
 }
 
@@ -411,11 +447,36 @@ pub(crate) fn view(
         .child(scroller.child(img))
 }
 
+/// Serializes tests that inspect process-wide math `FONTS` / `WORKER` state.
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+pub(crate) fn font_test_lock() -> &'static Mutex<()> {
+    &raster::FONT_TEST_LOCK
+}
+
+/// Drains and hibernates the global math worker and clears `FONTS` before releasing `font_test_lock`.
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+pub(crate) fn hibernate_worker_for_test() {
+    sandbox::hibernate_for_test();
+    raster::clear_font_store();
+}
+
+/// Synchronously populates [`poll_inline`]'s cache entry for deterministic unit tests.
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+pub(crate) fn warm_inline_for_test(raw: &str, body_pt: f32, ink: Color, scale: f32) {
+    let Some(tex) = inline_tex(raw) else { return };
+    let key = MathKey::new(tex.trim(), body_pt, ink, scale);
+    let rendered = eval_wire_for_proof(&tex)
+        .and_then(|bytes| wire::decode(&bytes))
+        .and_then(|dl| raster::rasterize(&dl, body_pt, ink, scale));
+    finish_job(key, rendered);
+}
+
 /// Synchronous host-sandbox helper for external proof/fuzz harnesses (never called from the UI).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[doc(hidden)]
 pub fn eval_wire_for_proof(source: &str) -> Option<Vec<u8>> {
     thread_local! {
+        // Reusable Wasmi sandbox for external proof/fuzz harnesses; never called from UI views.
         static PROOF_SB: std::cell::RefCell<Option<sandbox::Sandbox>> = const { std::cell::RefCell::new(None) };
     }
     PROOF_SB.with(|cell| {

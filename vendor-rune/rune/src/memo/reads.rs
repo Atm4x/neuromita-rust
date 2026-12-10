@@ -1,6 +1,7 @@
 //! Layout, caret, selection and [`Tracked`](crate::Tracked) reads recorded inside a memo build,
 //! validated on reuse, and replayed toward the enclosing view.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use crate::runtime::layout_read::{
@@ -25,6 +26,17 @@ pub(super) enum Read {
     FieldSelection(String, Rc<[[f32; 4]]>),
     /// A `Cx::window_size` read, and the content size in view points it returned.
     WindowSize((f32, f32)),
+    /// A `Cx::visible_viewport` read, and the unoccluded rect in view points it returned.
+    VisibleViewport([f32; 4]),
+    /// A `Cx::unoccluded_viewport_size` read, and the pre-keyboard size in view points it returned.
+    UnoccludedViewportSize((f32, f32)),
+    /// A `Cx::keyboard_resizes_viewport` read, and the flag it returned.
+    KeyboardResizesViewport(bool),
+    /// A `Cx::popup_menu_fallback_open` or `PopupMenuRequest::is_open` read: its live shared flag
+    /// and the open state it returned.
+    PopupOpen(Rc<Cell<bool>>, bool),
+    /// A `Cx::edr_headroom` read: its live shared cell and the sanitized headroom it returned.
+    EdrHeadroom(Rc<Cell<crate::EdrHeadroom>>, crate::EdrHeadroom),
 }
 
 impl PartialEq for Read {
@@ -36,6 +48,11 @@ impl PartialEq for Read {
             (Read::Selection(a), Read::Selection(b)) => a == b,
             (Read::FieldSelection(a, x), Read::FieldSelection(b, y)) => a == b && x == y,
             (Read::WindowSize(a), Read::WindowSize(b)) => a == b,
+            (Read::VisibleViewport(a), Read::VisibleViewport(b)) => a == b,
+            (Read::UnoccludedViewportSize(a), Read::UnoccludedViewportSize(b)) => a == b,
+            (Read::KeyboardResizesViewport(a), Read::KeyboardResizesViewport(b)) => a == b,
+            (Read::PopupOpen(a, x), Read::PopupOpen(b, y)) => Rc::ptr_eq(a, b) && x == y,
+            (Read::EdrHeadroom(a, x), Read::EdrHeadroom(b, y)) => Rc::ptr_eq(a, b) && x == y,
             _ => false,
         }
     }
@@ -46,6 +63,7 @@ pub(super) struct Seen {
     pub(super) caret: Option<(String, [f32; 4])>,
     pub(super) layout: LayoutRects,
     pub(super) window_size: (f32, f32),
+    pub(super) viewport_metrics: crate::runtime::ViewportMetrics,
 }
 
 impl Seen {
@@ -58,12 +76,17 @@ impl Seen {
             Read::Selection(boxes) => !boxes_moved(boxes, &self.layout.selection),
             Read::FieldSelection(key, boxes) => !boxes_moved(boxes, field_selection_of(&self.layout.field_selection, key)),
             Read::WindowSize(size) => self.window_size == *size,
+            Read::VisibleViewport(rect) => self.viewport_metrics.visible == *rect,
+            Read::UnoccludedViewportSize(size) => self.viewport_metrics.unoccluded == *size,
+            Read::KeyboardResizesViewport(resizes) => self.viewport_metrics.keyboard_resizes == *resizes,
+            Read::PopupOpen(flag, open) => flag.get() == *open,
+            Read::EdrHeadroom(cell, value) => cell.get() == *value,
         }
     }
 }
 
 /// Each cell once, at the latest version a frame recorded for it.
-pub(super) fn dedup_states(states: &mut Vec<(u32, u64)>) {
+pub(super) fn dedup_states(states: &mut Vec<(u64, u64)>) {
     if states.len() < 2 || states.windows(2).all(|w| w[0].0 < w[1].0) {
         return;
     }
@@ -81,16 +104,46 @@ pub(super) fn replay_cx(cx: &[Read], replayed: &mut Replayed) {
             Read::AnchorPlacement(k, _) => note_read(&mut replayed.layout, &anchor_key(k), None),
             Read::Selection(_) => note_read(&mut replayed.layout, SELECTION, None),
             Read::FieldSelection(k, _) => note_read(&mut replayed.layout, &field_selection_key(k), None),
-            Read::WindowSize(_) => replayed.window_size = true,
+            Read::WindowSize(_)
+            | Read::VisibleViewport(_)
+            | Read::UnoccludedViewportSize(_)
+            | Read::KeyboardResizesViewport(_) => replayed.window_size = true,
+            Read::PopupOpen(..) => {}
+            Read::EdrHeadroom(..) => replayed.edr_headroom = true,
         }
     }
 }
 
-/// Appends `cx` and `states` reads to the innermost building memo/region frame, if any.
-pub(super) fn note_reads(frames: &mut [Reads], cx: &[Read], states: &[(u32, u64)]) {
+/// Deduplicates recorded pull-validated selector deps, keeping the latest revision per `(id, key)`.
+pub(super) fn dedup_deps(deps: &mut Vec<crate::tracked::RecordedDep>) {
+    crate::tracked::dedup_deps(deps);
+}
+
+/// Appends `cx`, `states`, `deps`, and `deferred` reads to the innermost building memo/region frame, if any.
+pub(super) fn note_reads(
+    frames: &mut [Reads],
+    cx: &[Read],
+    states: &[(u64, u64)],
+    deps: &[crate::tracked::RecordedDep],
+    deferred: &[super::deferred::Deferred],
+) {
     let Some(frame) = frames.last_mut() else { return };
     if !states.is_empty() {
         frame.states.extend_from_slice(states);
+    }
+    if !deps.is_empty() {
+        if crate::tracked::is_recording() {
+            // Append directly into the active `tracked` read frame so nested-region selector
+            // reads stay interleaved in exact chronological order with the parent's own reads.
+            crate::tracked::record_deps(deps);
+        } else {
+            frame.deps.extend_from_slice(deps);
+        }
+    }
+    for read in deferred {
+        if !frame.deferred.iter().any(|r| r.same(read)) {
+            frame.deferred.push(read.clone());
+        }
     }
     for read in cx {
         if !frame.cx.contains(read) {
@@ -104,12 +157,40 @@ pub(super) fn note_reads(frames: &mut [Reads], cx: &[Read], states: &[(u32, u64)
 pub(crate) struct Replayed {
     pub(crate) caret: bool,
     pub(crate) window_size: bool,
+    pub(crate) edr_headroom: bool,
+    pub(crate) retained_seen: bool,
     pub(crate) layout: crate::runtime::layout_read::LayoutReads,
 }
 
 /// Records a `Cx::window_size` read for the memo building, if any.
 pub(crate) fn read_window_size(size: (f32, f32)) {
     record(|| Read::WindowSize(size));
+}
+
+/// Records a `Cx::visible_viewport` read for the memo building, if any.
+pub(crate) fn read_visible_viewport(rect: [f32; 4]) {
+    record(|| Read::VisibleViewport(rect));
+}
+
+/// Records a `Cx::unoccluded_viewport_size` read for the memo building, if any.
+pub(crate) fn read_unoccluded_viewport_size(size: (f32, f32)) {
+    record(|| Read::UnoccludedViewportSize(size));
+}
+
+/// Records a `Cx::keyboard_resizes_viewport` read for the memo building, if any.
+pub(crate) fn read_keyboard_resizes_viewport(resizes: bool) {
+    record(|| Read::KeyboardResizesViewport(resizes));
+}
+
+/// Records a `Cx::popup_menu_fallback_open` or `PopupMenuRequest::is_open` read for the memo
+/// building, if any.
+pub(crate) fn read_popup_open(flag: &Rc<Cell<bool>>, open: bool) {
+    record(|| Read::PopupOpen(Rc::clone(flag), open));
+}
+
+/// Records a `Cx::edr_headroom` read for the memo building, if any.
+pub(crate) fn read_edr_headroom(cell: &Rc<Cell<crate::EdrHeadroom>>, value: crate::EdrHeadroom) {
+    record(|| Read::EdrHeadroom(Rc::clone(cell), value));
 }
 
 /// Records a `Cx::caret` read for the memo building, if any.
@@ -219,9 +300,10 @@ pub fn anchor_placement(key: &str) -> Option<(crate::Side, crate::Align)> {
     SCOPES.with_borrow_mut(|scopes| {
         let s = scopes.last_mut()?;
         let placement = seen_placement(&s.seen.layout, key);
+        if s.verifying { return placement; }
         note_read(&mut s.replayed.layout, &anchor_key(key), None);
         if !s.reads.is_empty() {
-            note_reads(&mut s.reads, &[Read::AnchorPlacement(key.to_owned(), placement)], &[]);
+            note_reads(&mut s.reads, &[Read::AnchorPlacement(key.to_owned(), placement)], &[], &[], &[]);
         }
         placement
     })
@@ -235,10 +317,11 @@ fn read_outside_cx(key: &str, read: impl FnOnce(Option<[f32; 4]>) -> Read) -> Op
         let s = scopes.last_mut()?;
         let rect = seen_rect(&s.seen.layout, key);
         let made = read(rect);
+        if s.verifying { return Some(rect); }
         let same = match &made { Read::LayoutWith(_, same, _) => Some(same.clone()), _ => None };
         note_read(&mut s.replayed.layout, key, same);
         if !s.reads.is_empty() {
-            note_reads(&mut s.reads, &[made], &[]);
+            note_reads(&mut s.reads, &[made], &[], &[], &[]);
         }
         Some(rect)
     })
@@ -246,66 +329,295 @@ fn read_outside_cx(key: &str, read: impl FnOnce(Option<[f32; 4]>) -> Read) -> Op
 
 fn record(read: impl FnOnce() -> Read) {
     SCOPES.with_borrow_mut(|scopes| {
-        if let Some(s) = scopes.last_mut()
+        if let Some(s) = scopes.last_mut().filter(|s| !s.verifying)
             && !s.reads.is_empty()
         {
-            note_reads(&mut s.reads, &[read()], &[]);
+            note_reads(&mut s.reads, &[read()], &[], &[], &[]);
         }
     });
 }
 
-/// What a build read, as a region's reads: its [`Tracked`](crate::Tracked) values, layout rects
-/// and caret, and those of the memos it built or reused.
+/// What a build read, as a region's reads: its [`Tracked`](crate::Tracked) values, pull-validated
+/// [`Selector`](crate::Selector) outputs, layout rects and caret, and those of the memos it built
+/// or reused.
 #[derive(Default, Clone)]
 pub(crate) struct Reads {
     pub(super) cx: Vec<Read>,
-    pub(super) states: Vec<(u32, u64)>,
+    pub(super) states: Vec<(u64, u64)>,
+    pub(super) deps: Vec<crate::tracked::RecordedDep>,
+    pub(super) deferred: Vec<super::deferred::Deferred>,
 }
 
 impl std::fmt::Debug for Reads {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Reads({})", self.cx.len() + self.states.len())
+        write!(f, "Reads({})", self.cx.len() + self.states.len() + self.deps.len())
+    }
+}
+
+const INLINE_DEP_CAP: usize = 8;
+const POOLED_DEP_CAP: usize = 64;
+const MAX_POOLED_DEP_VECS: usize = 4;
+
+thread_local! {
+    static DEP_SCRATCH_POOL: std::cell::RefCell<Vec<Vec<crate::tracked::RecordedDep>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Drops any pooled overflow validation buffers when a window enters idle rest.
+pub(super) fn trim_dep_scratch_pool() {
+    DEP_SCRATCH_POOL
+        .try_with(|pool| {
+            if let Ok(mut pool) = pool.try_borrow_mut() {
+                pool.clear();
+                pool.shrink_to_fit();
+            }
+        })
+        .ok();
+}
+
+fn take_pooled_dep_vec(needed: usize) -> Vec<crate::tracked::RecordedDep> {
+    let mut vec = DEP_SCRATCH_POOL
+        .try_with(|pool| pool.try_borrow_mut().ok().and_then(|mut p| p.pop()))
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    vec.clear();
+    if vec.capacity() < needed {
+        vec.reserve(needed);
+    }
+    vec
+}
+
+/// Zero-allocation scratch buffer for pull-validating [`Selector`](crate::Selector) dependencies
+/// outside the `SCOPES` borrow.
+///
+/// Starts as `Empty` (a single tag write on the fast path), holds up to `INLINE_DEP_CAP` edges
+/// inline on the stack with zero heap allocations, and spills into a bounded thread-local pool
+/// (at most `MAX_POOLED_DEP_VECS` buffers capped at `POOLED_DEP_CAP` entries each) for larger
+/// dependency lists. Dropping immediately clears every `Weak` edge and returns pooled storage,
+/// even during unwinding.
+pub(super) enum DepScratch {
+    Empty,
+    Inline {
+        buf: [Option<crate::tracked::RecordedDep>; INLINE_DEP_CAP],
+        len: usize,
+    },
+    Heap(Vec<crate::tracked::RecordedDep>),
+}
+
+impl DepScratch {
+    #[inline]
+    pub(super) fn extend_from_slice(&mut self, slice: &[crate::tracked::RecordedDep]) {
+        if slice.is_empty() {
+            return;
+        }
+        match self {
+            Self::Empty if slice.len() <= INLINE_DEP_CAP => {
+                let mut buf = [const { None }; INLINE_DEP_CAP];
+                for (slot, dep) in buf.iter_mut().zip(slice.iter()) {
+                    *slot = Some(dep.clone());
+                }
+                *self = Self::Inline { buf, len: slice.len() };
+            }
+            Self::Empty => {
+                let mut vec = take_pooled_dep_vec(slice.len());
+                vec.extend_from_slice(slice);
+                *self = Self::Heap(vec);
+            }
+            Self::Inline { buf, len } if *len + slice.len() <= INLINE_DEP_CAP => {
+                for dep in slice {
+                    buf[*len] = Some(dep.clone());
+                    *len += 1;
+                }
+            }
+            Self::Inline { buf, len } => {
+                let needed = *len + slice.len();
+                let mut vec = take_pooled_dep_vec(needed);
+                for slot in &mut buf[..*len] {
+                    if let Some(dep) = slot.take() {
+                        vec.push(dep);
+                    }
+                }
+                vec.extend_from_slice(slice);
+                *self = Self::Heap(vec);
+            }
+            Self::Heap(vec) => vec.extend_from_slice(slice),
+        }
+    }
+
+    /// Pull-validates dependencies strictly in first-read order, returning the first mismatch
+    /// `(selector_id, recorded_rev)` if any.
+    pub(super) fn find_missed(&self) -> Option<(u64, u64)> {
+        match self {
+            Self::Empty => None,
+            Self::Inline { buf, len } => buf[..*len]
+                .iter()
+                .flatten()
+                .find(|d| !d.holds())
+                .map(|d| (d.id(), d.rev())),
+            Self::Heap(vec) => vec.iter().find(|d| !d.holds()).map(|d| (d.id(), d.rev())),
+        }
+    }
+}
+
+impl Drop for DepScratch {
+    fn drop(&mut self) {
+        if let Self::Heap(vec) = self {
+            vec.clear();
+            let cap = vec.capacity();
+            if cap > 0 && cap <= POOLED_DEP_CAP {
+                let recycled = std::mem::take(vec);
+                DEP_SCRATCH_POOL
+                    .try_with(|pool| {
+                        if let Ok(mut pool) = pool.try_borrow_mut()
+                            && pool.len() < MAX_POOLED_DEP_VECS
+                        {
+                            pool.push(recycled);
+                        }
+                    })
+                    .ok();
+            }
+        }
     }
 }
 
 impl Reads {
-    /// Whether everything read still reads the same.
+    /// Whether everything read still reads the same. Checks clean selector dependencies inline
+    /// with zero allocation and releases `SCOPES` only when a selector requires pull-validation.
     pub(crate) fn hold(&self) -> bool {
-        crate::tracked::all_hold(&self.states)
-            && (self.cx.is_empty()
-                || SCOPES.with_borrow(|scopes| scopes.last().is_none_or(|s| self.cx.iter().all(|r| s.seen.holds(r)))))
+        let mut deps = DepScratch::Empty;
+        let resolved = SCOPES.with_borrow(|scopes| {
+            if !self.holds_sync(scopes.last().map(|s| &s.seen)) {
+                return Some(false);
+            }
+            match self.check_deps_inline() {
+                crate::tracked::DepsCheck::Hold => Some(true),
+                crate::tracked::DepsCheck::Missed(..) => Some(false),
+                crate::tracked::DepsCheck::NeedsPull => {
+                    self.collect_deps(&mut deps);
+                    None
+                }
+            }
+        });
+        resolved.unwrap_or_else(|| deps.find_missed().is_none())
+    }
+
+    /// Pure inline check of direct and deferred pull-validated selector dependencies without
+    /// invoking any user closures or allocating.
+    #[inline]
+    pub(super) fn check_deps_inline(&self) -> crate::tracked::DepsCheck {
+        if self.deps.is_empty() && self.deferred.is_empty() {
+            return crate::tracked::DepsCheck::Hold;
+        }
+        let mut now = None;
+        self.check_deps_inline_with(&mut now)
+    }
+
+    pub(super) fn check_deps_inline_with(
+        &self,
+        now: &mut Option<(u64, u64)>,
+    ) -> crate::tracked::DepsCheck {
+        if !self.deps.is_empty() {
+            let epoch = *now.get_or_insert_with(crate::tracked::current_mutation_epoch);
+            match crate::tracked::check_deps_inline(&self.deps, epoch) {
+                crate::tracked::DepsCheck::Hold => {}
+                other => return other,
+            }
+        }
+        for deferred in &self.deferred {
+            match deferred.check_deps_inline_with(now) {
+                crate::tracked::DepsCheck::Hold => {}
+                other => return other,
+            }
+        }
+        crate::tracked::DepsCheck::Hold
+    }
+
+    pub(super) fn collect_deps(&self, out: &mut DepScratch) {
+        out.extend_from_slice(&self.deps);
+        for deferred in &self.deferred {
+            deferred.collect_deps(out);
+        }
+    }
+
+    /// Checks raw `Tracked` and `Cx` reads without invoking any pull-validated selector closures.
+    pub(super) fn holds_sync(&self, seen: Option<&Seen>) -> bool {
+        crate::tracked::all_hold_generational(&self.states)
+            && seen.is_none_or(|s| self.cx.iter().all(|r| s.holds(r)))
+            && self.deferred.iter().all(|r| r.holds_sync(seen))
+    }
+
+    pub(super) fn replay_cx(&self, replayed: &mut Replayed) {
+        replay_cx(&self.cx, replayed);
+        for read in &self.deferred { read.replay_cx(replayed); }
     }
 
     /// Counts the reads as made again, as a reused memo's are: what was built from them is
     /// used again without being built.
     pub(crate) fn replay(&self) {
         SCOPES.with_borrow_mut(|scopes| {
-            let Some(s) = scopes.last_mut() else { return };
-            replay_cx(&self.cx, &mut s.replayed);
-            note_reads(&mut s.reads, &self.cx, &self.states);
+            let Some(s) = scopes.last_mut().filter(|s| !s.verifying) else { return };
+            self.replay_cx(&mut s.replayed);
+            note_reads(&mut s.reads, &self.cx, &self.states, &self.deps, &self.deferred);
         });
     }
 }
 
 fn begin_recording() -> bool {
-    let framed = SCOPES.with_borrow_mut(|scopes| scopes.last_mut().map(|s| s.reads.push(Reads::default())).is_some());
-    crate::tracked::begin();
-    framed
+    SCOPES.with_borrow_mut(|scopes| scopes.last_mut().filter(|s| !s.verifying).map(|s| s.reads.push(Reads::default())).is_some())
 }
 
-fn end_recording(framed: bool) -> Reads {
-    let states = crate::tracked::end();
+fn end_recording(
+    framed: bool,
+    states: Vec<(u64, u64)>,
+    deps: Vec<crate::tracked::RecordedDep>,
+) -> Reads {
     let mut reads = SCOPES.with_borrow_mut(|scopes| scopes.last_mut().filter(|_| framed).and_then(|s| s.reads.pop())).unwrap_or_default();
     reads.states.extend(states);
     dedup_states(&mut reads.states);
-    SCOPES.with_borrow_mut(|scopes| if let Some(s) = scopes.last_mut() { note_reads(&mut s.reads, &reads.cx, &reads.states) });
+    reads.deps.extend(deps);
+    dedup_deps(&mut reads.deps);
+    SCOPES.with_borrow_mut(|scopes| if let Some(s) = scopes.last_mut().filter(|s| !s.verifying) { note_reads(&mut s.reads, &reads.cx, &reads.states, &reads.deps, &reads.deferred) });
     reads
 }
 
 /// Runs `f` recording what it reads, for a caller that reuses what `f` built while the reads hold.
 #[inline]
 pub(crate) fn recording<R>(f: impl FnOnce() -> R) -> (R, Reads) {
-    let framed = begin_recording();
+    recording_with(true, f)
+}
+
+/// Plain memos pause raw state reads, but still collect Cx and nested-region dependencies.
+pub(crate) fn recording_with<R>(tracked: bool, f: impl FnOnce() -> R) -> (R, Reads) {
+    let scope = Recording(begin_recording());
+    let tracked_scope = tracked.then(crate::tracked::ReadScope::new);
+    let paused = (!tracked).then(crate::tracked::Paused::new);
     let out = f();
-    (out, end_recording(framed))
+    let (states, deps) = tracked_scope
+        .map(crate::tracked::ReadScope::finish_generational_with_deps)
+        .unwrap_or_default();
+    drop(paused);
+    (out, scope.finish(states, deps))
+}
+
+struct Recording(bool);
+
+impl Recording {
+    fn finish(
+        mut self,
+        states: Vec<(u64, u64)>,
+        deps: Vec<crate::tracked::RecordedDep>,
+    ) -> Reads {
+        end_recording(std::mem::take(&mut self.0), states, deps)
+    }
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        if self.0 {
+            SCOPES.with_borrow_mut(|scopes| {
+                if let Some(s) = scopes.last_mut() { s.reads.pop(); }
+            });
+        }
+    }
 }

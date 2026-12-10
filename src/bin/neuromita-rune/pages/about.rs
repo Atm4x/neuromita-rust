@@ -15,7 +15,7 @@ fn link(s: &State, key: &str, title: String, url: &'static str) -> El {
         .child(label(title, 13.0, 650.0, TEXT).truncate())
         .child(spacer())
         .child(s.assets.icon("external", 12.0, SUBTLE))
-        .on_press_tx(move |_: &mut State, tx| {
+        .on_press(move |_: &mut State, tx: &mut rune::Tx| {
             let _ = tx.open_url(url);
         })
 }

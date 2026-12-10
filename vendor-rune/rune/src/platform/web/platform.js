@@ -98,7 +98,7 @@ export async function writeClipboard(text, html, png) {
                 const forms = {};
                 if (text) forms['text/plain'] = new Blob([text], { type: 'text/plain' });
                 if (hasHtml) forms['text/html'] = new Blob([html], { type: 'text/html' });
-                if (hasPng) forms['image/png'] = new Blob([png], { type: 'image/png' });
+                if (hasPng) forms['image/png'] = new Blob([png.slice()], { type: 'image/png' });
                 await clipboard.write([new ClipboardItem(forms)]);
                 return;
             } catch (err) {
@@ -563,7 +563,9 @@ export function assignLink(href) {
 }
 
 export function objectUrl(bytes, type) {
-    return URL.createObjectURL(new Blob([bytes], { type }));
+    // `bytes` may be a view over shared wasm memory (threaded builds), which
+    // `Blob` rejects; copy into an unshared buffer first, matching `printPdf`.
+    return URL.createObjectURL(new Blob([bytes.slice()], { type }));
 }
 
 export function revokeUrl(url) {
@@ -589,10 +591,197 @@ export function nextIdle(timeout) {
     return new Promise((resolve) => globalThis.requestIdleCallback ? requestIdleCallback(() => resolve(), { timeout }) : setTimeout(resolve, timeout));
 }
 
-export async function fetchBytes(url) {
-    const response = await fetch(new URL(url, document.baseURI));
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    return new Uint8Array(await response.arrayBuffer());
+// Matches `MAX_FONT_BYTES` in `rune-text` (`crates/rune-text/src/fonts/full_faces.rs`).
+export const DEFAULT_MAX_FETCH_BYTES = 64 * 1024 * 1024;
+export const DEFAULT_FETCH_TIMEOUT_MS = 30_000;
+
+function fetchSizeLimitError(cap) {
+    const err = new Error(`response exceeds maximum size of ${cap} bytes`);
+    err.runeLimit = true;
+    return err;
+}
+
+function fetchTimeoutError(timeoutMs) {
+    const err = new Error(`fetch timed out after ${timeoutMs}ms`);
+    err.name = 'TimeoutError';
+    return err;
+}
+
+function fetchAbortError(reason) {
+    if (reason instanceof Error) return reason;
+    const err = new Error(typeof reason === 'string' && reason ? reason : 'fetch aborted');
+    err.name = 'AbortError';
+    return err;
+}
+
+function parseFetchContentLength(headers) {
+    const raw = headers?.get?.('content-length');
+    if (raw == null) return null;
+    let max = null;
+    for (const part of String(raw).split(',')) {
+        const trimmed = part.trim();
+        if (!/^\d+$/.test(trimmed)) return null;
+        const n = Number(trimmed);
+        if (max === null || n > max) max = n;
+    }
+    return max;
+}
+
+async function cancelFetchBody(body) {
+    if (body && typeof body.cancel === 'function') {
+        try { await body.cancel(); } catch {}
+    }
+}
+
+export async function fetchBytes(
+    url,
+    maxBytes = DEFAULT_MAX_FETCH_BYTES,
+    timeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
+    signal = undefined,
+) {
+    const cap = maxBytes == null ? DEFAULT_MAX_FETCH_BYTES : maxBytes;
+    if (typeof cap !== 'number' || !Number.isFinite(cap) || cap < 0) {
+        throw new RangeError(`invalid maxBytes: ${cap}`);
+    }
+    const timeout = timeoutMs == null ? DEFAULT_FETCH_TIMEOUT_MS : timeoutMs;
+    if (typeof timeout !== 'number' || !Number.isFinite(timeout) || timeout <= 0) {
+        throw new RangeError(`invalid timeoutMs: ${timeout}`);
+    }
+    const externalSignal = signal && typeof signal === 'object' ? signal : null;
+    if (externalSignal?.aborted) {
+        throw fetchAbortError(externalSignal.reason);
+    }
+
+    const base = globalThis.document?.baseURI;
+    const target = base ? new URL(url, base) : new URL(url);
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    let timedOut = false;
+    let aborted = false;
+    let activeReader = null;
+    let abortReject;
+    const abortPromise = new Promise((_, reject) => {
+        abortReject = reject;
+    });
+    abortPromise.catch(() => {});
+
+    const triggerAbort = (reason) => {
+        if (aborted) return;
+        aborted = true;
+        const reader = activeReader;
+        activeReader = null;
+        if (reader) {
+            try { reader.cancel(reason).catch(() => {}); } catch {}
+        }
+        if (controller && !controller.signal.aborted) {
+            controller.abort(reason);
+        }
+        abortReject(reason);
+    };
+
+    const raceAbort = (promise) => {
+        if (aborted) {
+            promise.catch(() => {});
+            return abortPromise;
+        }
+        promise.catch(() => {});
+        return Promise.race([promise, abortPromise]);
+    };
+
+    const onExternalAbort = externalSignal
+        ? () => triggerAbort(fetchAbortError(externalSignal.reason))
+        : null;
+    if (externalSignal && onExternalAbort) {
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+    const timer = setTimeout(() => {
+        timedOut = true;
+        triggerAbort(fetchTimeoutError(timeout));
+    }, timeout);
+
+    try {
+        const init = controller ? { signal: controller.signal } : undefined;
+        const fetchPromise = fetch(target, init);
+        fetchPromise.then((res) => {
+            if (aborted) cancelFetchBody(res?.body);
+        }, () => {});
+        const response = await raceAbort(fetchPromise);
+        if (!response.ok) {
+            await cancelFetchBody(response.body);
+            throw new Error(`HTTP ${response.status}`);
+        }
+        const declared = parseFetchContentLength(response.headers);
+        if (declared !== null && declared > cap) {
+            const err = fetchSizeLimitError(cap);
+            await cancelFetchBody(response.body);
+            if (controller && !controller.signal.aborted) controller.abort(err);
+            throw err;
+        }
+        if (response.body && typeof response.body.getReader === 'function') {
+            const reader = response.body.getReader();
+            activeReader = reader;
+            const chunks = [];
+            let total = 0;
+            let completed = false;
+            try {
+                while (true) {
+                    const { done, value } = await raceAbort(reader.read());
+                    if (done) {
+                        completed = true;
+                        break;
+                    }
+                    if (!value) continue;
+                    const chunk = value instanceof Uint8Array
+                        ? value
+                        : ArrayBuffer.isView(value)
+                            ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+                            : new Uint8Array(value);
+                    if (chunk.byteLength === 0) continue;
+                    if (total + chunk.byteLength > cap) {
+                        const err = fetchSizeLimitError(cap);
+                        if (controller && !controller.signal.aborted) controller.abort(err);
+                        throw err;
+                    }
+                    chunks.push(chunk);
+                    total += chunk.byteLength;
+                }
+            } finally {
+                if (activeReader === reader) activeReader = null;
+                if (!completed) {
+                    try { await reader.cancel(); } catch {}
+                }
+                try { reader.releaseLock(); } catch {}
+            }
+            if (chunks.length === 0) return new Uint8Array(0);
+            if (chunks.length === 1) {
+                const only = chunks[0];
+                return only.byteOffset === 0 && only.byteLength === only.buffer.byteLength
+                    ? only
+                    : only.slice();
+            }
+            const out = new Uint8Array(total);
+            let offset = 0;
+            for (const chunk of chunks) {
+                out.set(chunk, offset);
+                offset += chunk.byteLength;
+            }
+            return out;
+        }
+        const buf = await raceAbort(response.arrayBuffer());
+        if (buf.byteLength > cap) {
+            const err = fetchSizeLimitError(cap);
+            if (controller && !controller.signal.aborted) controller.abort(err);
+            throw err;
+        }
+        return new Uint8Array(buf);
+    } catch (err) {
+        if (timedOut) throw fetchTimeoutError(timeout);
+        throw err;
+    } finally {
+        clearTimeout(timer);
+        if (externalSignal && onExternalAbort) {
+            externalSignal.removeEventListener('abort', onExternalAbort);
+        }
+    }
 }
 
 export function resolveUrl(url, base) {
@@ -640,7 +829,15 @@ export function viewport(canvas, callback, embedded) {
             visual,
         };
     };
-    const update = () => callback(JSON.stringify({ kind: 'viewport', ...readViewport() }));
+    let disposed = false;
+    const update = () => {
+        if (disposed) return;
+        checkDpr();
+        if (disposed) return;
+        textScale();
+        if (disposed) return;
+        callback(JSON.stringify({ kind: 'viewport', ...readViewport() }));
+    };
     const motion = matchMedia('(prefers-reduced-motion: reduce)');
     const reduced = () => callback(JSON.stringify({ kind: 'motion', reduced: motion.matches }));
     const transparency = matchMedia('(prefers-reduced-transparency: reduce)');
@@ -681,9 +878,10 @@ export function viewport(canvas, callback, embedded) {
     };
     let lastTextScale = readTextScale();
     const textScaleProbe = document.createElement('div');
-    textScaleProbe.style.cssText = 'position:fixed;top:0;left:0;width:10rem;height:0;visibility:hidden;pointer-events:none';
+    textScaleProbe.style.cssText = 'position:fixed;top:0;left:0;width:10rem;height:1px;visibility:hidden;pointer-events:none';
     document.body.append(textScaleProbe);
     const textScale = () => {
+        if (disposed) return;
         const next = readTextScale();
         if (next === lastTextScale) return;
         lastTextScale = next;
@@ -691,24 +889,54 @@ export function viewport(canvas, callback, embedded) {
     };
     const focus = () => callback(JSON.stringify({ kind: 'focus', focused: document.hasFocus() }));
     const languageChange = () => callback(JSON.stringify({ kind: 'languages', languages: preferredLanguages() }));
-    const visibility = () => callback(JSON.stringify({ kind: 'visibility', visible: !document.hidden, focused: document.hasFocus() }));
+    const visibility = () => {
+        if (disposed) return;
+        if (!document.hidden) {
+            checkDpr();
+            if (disposed) return;
+            textScale();
+        }
+        if (disposed) return;
+        callback(JSON.stringify({ kind: 'visibility', visible: !document.hidden, focused: document.hasFocus() }));
+    };
+    const readDpr = () => {
+        const dpr = window.devicePixelRatio;
+        return typeof dpr === 'number' && Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
+    };
     let dprMedia = null;
-    const watchDpr = () => {
+    let lastDpr = readDpr();
+    const watchDpr = (dpr = readDpr()) => {
         dprMedia?.removeEventListener('change', onDpr);
-        const dpr = window.devicePixelRatio || 1;
+        dprMedia = null;
+        if (disposed) return;
         let media = matchMedia(`(resolution: ${dpr}dppx)`);
         if (!media.matches) {
             const webkit = matchMedia(`(-webkit-device-pixel-ratio: ${dpr})`);
             if (webkit.matches) media = webkit;
         }
         dprMedia = media;
-        dprMedia.addEventListener('change', onDpr);
+        dprMedia.addEventListener('change', onDpr, { once: true });
     };
+    const emitDpr = (dpr) => {
+        if (disposed || dpr === lastDpr) return;
+        lastDpr = dpr;
+        watchDpr(dpr);
+        callback(JSON.stringify({ kind: 'dpr', scale: dpr }));
+    };
+    // Browser zoom, synthetic DPR overrides, and fractional DPR changes can shift
+    // `devicePixelRatio` alongside `resize`, `visualViewport`, `device-pixel-content-box`, or
+    // foreground `visibilitychange` without firing `matchMedia`.
+    const checkDpr = () => emitDpr(readDpr());
     function onDpr() {
-        watchDpr();
-        callback(JSON.stringify({ kind: 'dpr', scale: window.devicePixelRatio || 1 }));
+        if (disposed) return;
+        const dpr = readDpr();
+        if (dpr === lastDpr) {
+            watchDpr(dpr);
+            return;
+        }
+        emitDpr(dpr);
     }
-    watchDpr();
+    watchDpr(lastDpr);
     window.visualViewport?.addEventListener('resize', update);
     window.visualViewport?.addEventListener('scroll', update);
     window.addEventListener('resize', update);
@@ -719,6 +947,16 @@ export function viewport(canvas, callback, embedded) {
     insets.observe(probe, { box: 'border-box' });
     const textScaleObserver = new ResizeObserver(textScale);
     textScaleObserver.observe(textScaleProbe, { box: 'border-box' });
+    let dprObserver = null;
+    if (canvas) {
+        try {
+            dprObserver = new ResizeObserver(checkDpr);
+            dprObserver.observe(canvas, { box: 'device-pixel-content-box' });
+        } catch {
+            dprObserver?.disconnect();
+            dprObserver = null;
+        }
+    }
     motion.addEventListener('change', reduced);
     transparency.addEventListener('change', reducedTransparency);
     hoverNone.addEventListener('change', pointer);
@@ -729,7 +967,6 @@ export function viewport(canvas, callback, embedded) {
     window.addEventListener('blur', focus);
     window.addEventListener('languagechange', languageChange);
     document.addEventListener('visibilitychange', visibility);
-    let disposed = false;
     // Mount is called while Rust is installing the shell; enter it once after installation with a
     // single snapshot instead of six separate callbacks.
     queueMicrotask(() => {
@@ -748,10 +985,14 @@ export function viewport(canvas, callback, embedded) {
             focused: document.hasFocus(),
             visible: !document.hidden,
         }));
+        checkDpr();
     });
     return () => {
         disposed = true;
         dprMedia?.removeEventListener('change', onDpr);
+        dprMedia = null;
+        dprObserver?.disconnect();
+        dprObserver = null;
         window.visualViewport?.removeEventListener('resize', update);
         window.visualViewport?.removeEventListener('scroll', update);
         window.removeEventListener('resize', update);
@@ -784,7 +1025,7 @@ export function styleInlineCanvas(canvas, specHeight, fitHeight) {
     const props = [
         ['display', 'block'],
         ['width', '100%'],
-        ['touch-action', fitHeight ? 'pan-y' : 'none'],
+        ['touch-action', fitHeight ? 'pan-y pinch-zoom' : 'pinch-zoom'],
         ['outline', 'none'],
         ['user-select', 'none'],
         ['-webkit-user-select', 'none'],
@@ -838,11 +1079,46 @@ export function styleInlineCanvas(canvas, specHeight, fitHeight) {
     }
 }
 
+const ownedFontFaces = typeof WeakSet === 'function' ? new WeakSet() : null;
+
 // One face of an app font as the page's own, so the semantic mirror's text sets in it.
 export function addFontFace(family, bytes, weight, style) {
+    if (typeof FontFace !== 'function' || !globalThis.document?.fonts) return;
     const face = new FontFace(family, bytes.slice(), { weight, style });
-    document.fonts.add(face);
+    ownedFontFaces?.add(face);
+    globalThis.document.fonts.add(face);
     face.load().catch(() => {});
+}
+
+// Watches `document.fonts` for external host-page CSS `@font-face` completions (skipping faces
+// added by Rune's own `addFontFace`) so browser/system fallback text updates when page web fonts
+// finish loading. Returns a dispose function.
+export function watchDocumentFonts(onChange) {
+    const fonts = globalThis.document?.fonts;
+    if (!fonts || typeof onChange !== 'function') return () => {};
+    let disposed = false;
+    const onDone = (event) => {
+        if (disposed) return;
+        const faces = event?.fontfaces;
+        if (Array.isArray(faces) && faces.length > 0 && ownedFontFaces && faces.every((f) => ownedFontFaces.has(f))) {
+            return;
+        }
+        onChange();
+    };
+    if (typeof fonts.addEventListener === 'function') {
+        fonts.addEventListener('loadingdone', onDone);
+    }
+    if (fonts.status === 'loading' && fonts.ready && typeof fonts.ready.then === 'function') {
+        fonts.ready.then(() => {
+            if (!disposed) onChange();
+        }).catch(() => {});
+    }
+    return () => {
+        disposed = true;
+        if (typeof fonts.removeEventListener === 'function') {
+            fonts.removeEventListener('loadingdone', onDone);
+        }
+    };
 }
 
 function createHiddenPrintFrame() {
@@ -942,6 +1218,8 @@ export function printRgbaPages(dims, buffers, css, title) {
     const pagesHtml = urls
         .map((src) => `<div class="rune-print-page"><img src="${src}" alt=""></div>`)
         .join('');
-    const html = `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title><style data-rune-print>${css}</style></head><body>${pagesHtml}</body></html>`;
+    const rawLang = String(document.documentElement?.getAttribute?.('lang') ?? document.documentElement?.lang ?? '').trim();
+    const lang = /^[A-Za-z]{2,8}(-[A-Za-z0-9]{1,8})*$/.test(rawLang) ? rawLang : 'en';
+    const html = `<!doctype html><html lang="${lang}"><head><meta charset="utf-8"><title>${title}</title><style data-rune-print>${css}</style></head><body>${pagesHtml}</body></html>`;
     return printHtml(html);
 }

@@ -41,8 +41,7 @@ impl RuntimeCore {
         let mut rounds_used = 0usize;
         let mut any_shared = false;
         for _ in 0..max_rounds {
-            let prev = self.commit.take_mounted_seen();
-            let mut live_seen = HashSet::with_capacity_and_hasher(prev.len(), Default::default());
+            let (prev, mut live_seen) = self.commit.take_mounted_seen();
             let mut to_fire = Vec::new();
             if self.tree.has_mount {
                 for (i, n) in self.tree.nodes.iter().enumerate() {
@@ -58,7 +57,7 @@ impl RuntimeCore {
                     }
                 }
             }
-            self.commit.set_mounted_seen(live_seen);
+            self.commit.set_mounted_seen(live_seen, prev);
             if to_fire.is_empty() {
                 self.commit.set_mounted_gen(self.commit.commit_gen());
                 return (rounds_used, any_shared);
@@ -93,7 +92,7 @@ impl RuntimeCore {
             }
             end_of_frame.extend_from(&mut round_tx);
             self.latch_requests(app, &mut round_tx);
-            self.schedule_wakes(round_tx.wakes.drain(..));
+            self.schedule_tx_wakes(&mut round_tx);
 
             let needs_commit = dirty
                 || self.commit.dirty
@@ -159,8 +158,7 @@ impl RuntimeCore {
     /// `El::on_mount` without marking newly mounted (un-fired) nodes as seen. If no un-fired
     /// live mounts remain, marks the current commit generation synchronized.
     fn prune_mounted_seen_after_cap(&mut self) {
-        let prev = self.commit.take_mounted_seen();
-        let mut kept = HashSet::with_capacity_and_hasher(prev.len(), Default::default());
+        let (prev, mut kept) = self.commit.take_mounted_seen();
         let mut any_unfired = false;
         if self.tree.has_mount {
             for (i, n) in self.tree.nodes.iter().enumerate() {
@@ -177,7 +175,7 @@ impl RuntimeCore {
                 }
             }
         }
-        self.commit.set_mounted_seen(kept);
+        self.commit.set_mounted_seen(kept, prev);
         if !any_unfired {
             self.commit.set_mounted_gen(self.commit.commit_gen());
         }

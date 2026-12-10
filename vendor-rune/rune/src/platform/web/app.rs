@@ -36,6 +36,8 @@ pub(super) struct PendingApp {
     pub(super) document: bool,
     pub(super) fit_height: bool,
     pub(super) transparent: bool,
+    pub(super) click_through_empty: bool,
+    pub(super) preserve_host_focus: bool,
     pub(super) srgb_blend: bool,
     pub(super) keep_awake: bool,
     pub(super) cpu_first: crate::CpuFirst,
@@ -51,6 +53,9 @@ pub(super) struct PendingApp {
     pub(super) compositor_features: wgpu::Features,
     pub(super) shared: Arc<SharedCore>,
     pub(super) initial_windows: Vec<super::islands::PendingIsland>,
+    pub(super) initial_in_canvas: Vec<crate::AnyWindowSpec>,
+    pub(super) initial_overlays: Vec<super::web_math::in_canvas::PendingWebOverlay>,
+    pub(super) overlay_defaults: super::web_math::in_canvas::WebOverlayDefaults,
     #[cfg(debug_assertions)]
     pub(super) dev_state_key: Option<String>,
     start: StartFn,
@@ -58,13 +63,9 @@ pub(super) struct PendingApp {
 
 impl PendingApp {
     pub(super) fn check(
-        has_overlays: bool,
         unsupported_window_mode: bool,
         shared_islands_unsupported: bool,
     ) -> Result<(), String> {
-        if has_overlays {
-            return Err("web does not support overlays".into());
-        }
         if unsupported_window_mode {
             return Err("web does not support windowless apps or native window hooks".into());
         }
@@ -163,6 +164,10 @@ impl dyn WebApp + '_ {
         self.driver(|rt, app| rt.cancel_frame_captures(app, error));
     }
 
+    pub(super) fn cancel_after_presented(&mut self) {
+        self.driver(|rt, app| rt.cancel_after_presented(app));
+    }
+
     pub(super) fn apply_init(
         &mut self,
         shared: &SharedCore,
@@ -173,6 +178,10 @@ impl dyn WebApp + '_ {
         self.driver(|rt, app| {
             super::web_math::platform_events::apply_init(rt, app, shared, event, viewport_changed, pointer_changed)
         })
+    }
+
+    pub(super) fn set_window_focus(&mut self, focused: bool) {
+        self.driver(|rt, app| { let _ = rt.window_focus(app, focused); });
     }
 
     pub(super) fn apply_focus(
@@ -198,8 +207,24 @@ impl dyn WebApp + '_ {
         self.driver(|rt, app| rt.pointer_move(app, x, y));
     }
 
+    pub(super) fn map_window_point(&mut self, x: f32, y: f32) -> Option<(f32, f32)> {
+        self.driver(|rt, app| rt.map_window_point(app, x, y))
+    }
+
     pub(super) fn observe_pointer(&mut self, x: f32, y: f32) -> bool {
         self.driver(|rt, app| rt.observe_pointer(app, x, y))
+    }
+
+    pub(super) fn observe_physical_pointer(&mut self, x: f64, y: f64) -> bool {
+        self.driver(|rt, app| rt.observe_physical_pointer(app, x, y))
+    }
+
+    pub(super) fn has_pointer_map(&mut self) -> bool {
+        self.driver(|_, app| app.has_pointer_map())
+    }
+
+    pub(super) fn release_off_plane(&mut self, button: crate::PointerButton) -> bool {
+        self.driver(|rt, app| rt.release_off_plane(app, button))
     }
 
     pub(super) fn mouse_button(
@@ -222,8 +247,17 @@ impl dyn WebApp + '_ {
         self.driver(|rt, app| crate::input::host_events::keyboard(rt, app, event, mods, None, false))
     }
 
-    pub(super) fn touch_at(&mut self, touch: &winit::event::Touch, time: f64) {
-        self.driver(|rt, app| crate::window::touch_core_at(rt, app, touch, time));
+    pub(super) fn touch_at_with(
+        &mut self,
+        touch: &winit::event::Touch,
+        time: f64,
+        telemetry: Option<crate::el::PointerTelemetry>,
+    ) {
+        self.driver(|rt, app| {
+            let prev = rt.replace_pointer_telemetry(telemetry);
+            crate::window::touch_core_at(rt, app, touch, time);
+            let _ = rt.replace_pointer_telemetry(prev);
+        });
     }
 
     pub(super) fn confirm_touch_hold(&mut self, attempt: crate::machine::Attempt) -> bool {
@@ -244,6 +278,10 @@ impl dyn WebApp + '_ {
 
     pub(super) fn web_key(&mut self, event: &serde_json::Value) -> bool {
         self.driver(|rt, app| rt.web_key(app, event))
+    }
+
+    pub(super) fn web_ime(&mut self, event: &serde_json::Value) -> bool {
+        self.driver(|rt, app| rt.web_ime(app, event))
     }
 
     pub(super) fn web_edit(&mut self, event: &serde_json::Value, mirror: &mut crate::runtime::web_runtime::Mirror) {
@@ -288,7 +326,7 @@ impl<S: 'static> TypedWebApp<S> {
         let test_id_attribute = app.runtime.test_id_attribute.clone();
         Box::new(move |fonts, viewport, env, wake, live_wake| {
             app.spec.fonts = with_fonts(app.spec.fonts, fonts);
-            let observability = crate::frame::stage::HostObservability::new(app.observability.take(), window_key.as_deref());
+            let observability = crate::frame::stage::new_host_observability(app.observability.take(), window_key.as_deref());
             #[cfg(debug_assertions)]
             let restored = restore_key.as_deref().and_then(super::dev_state::take_stored);
             #[cfg(debug_assertions)]
@@ -355,14 +393,20 @@ impl<S: 'static> TypedWebApp<S> {
         let shared_islands_unsupported = !app.web_islands.is_empty()
             && (app.compositor.is_some() || app.on_frame_drawn.is_some() || app.playground.is_some());
         PendingApp::check(
-            app.has_overlays,
             !app.open || app.on_window.is_some() || app.on_window_released.is_some(),
             shared_islands_unsupported,
         )?;
+        let overlay_defaults = app.web_overlay_defaults();
+        let initial_overlays = std::mem::take(&mut app.web_overlays);
         let raw_windows = std::mem::take(&mut app.windows);
-        let mut initial_windows = Vec::with_capacity(raw_windows.len());
+        let mut initial_windows = Vec::new();
+        let mut initial_in_canvas = Vec::new();
         for window in raw_windows {
-            initial_windows.push(window.into_web_island()?);
+            if window.has_canvas_id() {
+                initial_windows.push(window.into_web_island()?);
+            } else {
+                initial_in_canvas.push(window);
+            }
         }
         let document = app.web_document;
         let automation = resolve_web_automation(app.web_automation);
@@ -372,6 +416,8 @@ impl<S: 'static> TypedWebApp<S> {
         let canvas_id = app.canvas_id.take();
         let fit_height = app.fit_content_height;
         let transparent = app.window_options.transparent;
+        let click_through_empty = app.click_through_empty;
+        let preserve_host_focus = app.preserve_host_focus;
         let srgb_blend = app.runtime.srgb_blend;
         let keep_awake = app.keep_awake;
         let cpu_first = app.cpu_first;
@@ -408,6 +454,8 @@ impl<S: 'static> TypedWebApp<S> {
             document,
             fit_height,
             transparent,
+            click_through_empty,
+            preserve_host_focus,
             srgb_blend,
             keep_awake,
             cpu_first,
@@ -422,6 +470,9 @@ impl<S: 'static> TypedWebApp<S> {
             compositor_features,
             shared,
             initial_windows,
+            initial_in_canvas,
+            initial_overlays,
+            overlay_defaults,
             #[cfg(debug_assertions)]
             dev_state_key,
             start,

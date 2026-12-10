@@ -70,7 +70,7 @@ fn attachments(s: &State, layer: &mut Vec<El>) {
     let selected = s.settings.as_ref().and_then(|v| v.values.capture.camera.device_id.as_deref()).is_some();
     let title = local(s, "Выберите файл", "Choose file");
     let file = attachment_action("sandbox-file-picker",local(s,"Файл","File"),'\u{f15b}',true)
-        .on_press_tx(move |s: &mut State, tx| {
+        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
             if !can_attach(s) { return; }
             let Some(origin) = s.origin() else { return; };
             close(s);
@@ -287,7 +287,7 @@ fn chat_history(s: &State, layer: &mut Vec<El>, empty: bool, centered: bool) -> 
     if !s.sandbox_ui.chat_at_bottom {
         host = host.child(icon_button("sandbox-jump-latest", local(s,"К последнему сообщению","Jump to latest"), '\u{f107}', 36.0, true, false)
             .pin(None,None,Some(12.0),Some(12.0)).fill(c(CONTROL)).border(1.0,c(BORDER))
-            .on_press_tx(|_: &mut State, tx| tx.scroll_to_bottom("chat-scroll")));
+            .on_press(|_: &mut State, tx: &mut rune::Tx| tx.scroll_to_bottom("chat-scroll")));
     }
     host
 }
@@ -299,7 +299,7 @@ fn messages(s: &State, layer: &mut Vec<El>) -> El {
         if start > 0 {
             let anchor = snapshot.messages[start].event_id.0.to_string();
             list = list.child(sk::button("sandbox-older",local(s,"Показать предыдущие сообщения","Show earlier messages"),Some('\u{f106}'),false)
-                .w_full().h(32.0).no_scroll_anchor().on_press_tx(move |s: &mut State,tx| {
+                .w_full().h(32.0).no_scroll_anchor().on_press(move |s: &mut State,tx: &mut rune::Tx| {
                     tx.keep_on_screen(&anchor);
                     s.sandbox_ui.history.reveal_older();
                 }));

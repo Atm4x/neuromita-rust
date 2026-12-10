@@ -1,6 +1,6 @@
 use super::super::gpu_tests::{Gpu, OFFSCREEN_FORMAT, Offscreen, bgra_ramp, draw, pixel, render};
 use super::super::*;
-use super::frame::{UNIFORM_BYTES, UniformCache};
+use super::frame::{UNIFORM_BYTES, UniformCache, color_uniform};
 use super::TIMING_SLOTS;
 
 fn solid_bgra(width: u32, height: u32, bgra: [u8; 4]) -> ByteFrame {
@@ -91,7 +91,7 @@ fn uniform_cache_target_viewport_coherence_and_staging_lost_recovery() {
     assert!(!cache.update_full(full, 0));
 
     // Staging::lost() increments: target() must upload its 16 bytes, AND the next prepare()
-    // must still re-upload all 144 bytes (not treat staging_lost as synced by a partial write).
+    // must still re-upload all UNIFORM_BYTES (160) bytes (not treat staging_lost as synced by a partial write).
     assert!(cache.update_viewport(win_vp, 1), "target() must re-upload after staging.lost() grew");
     assert!(cache.update_full(full, 1), "prepare() must still resend full uniforms after staging.lost()");
     assert!(!cache.update_full(full, 1), "steady after full resend at new staging_lost");
@@ -418,10 +418,12 @@ fn image_filter_nearest_upscale_downscale_and_dynamic_toggle_on(gpu: Gpu) {
         assert!(levels.len() > 2, "{label}: Linear must blend into intermediate levels, got {levels:?}");
     };
 
-    // Literal SurfaceDraw defaults to Linear; with_image_filter opts into Nearest.
+    // Explicit per-draw place/filter on SurfaceDraw; with_image_filter updates `filter`.
     let linear_draw = SurfaceDraw {
         surface: surface.clone(),
         fit: SurfaceFit::Fill,
+        place: SurfacePlace::CENTRED,
+        filter: ImageFilter::Linear,
         before_instance: 0,
         rect: [0.0, 0.0, 16.0, 16.0],
         radii: [0.0; 4],
@@ -429,8 +431,10 @@ fn image_filter_nearest_upscale_downscale_and_dynamic_toggle_on(gpu: Gpu) {
         fade: [0; 4],
         opacity: 1.0,
     };
+    assert_eq!(linear_draw.filter, ImageFilter::Linear);
     assert_eq!(linear_draw.image_filter(), ImageFilter::Linear);
     let nearest_draw = linear_draw.clone().with_image_filter(ImageFilter::Nearest);
+    assert_eq!(nearest_draw.filter, ImageFilter::Nearest);
     assert_eq!(nearest_draw.image_filter(), ImageFilter::Nearest);
 
     // Dynamic filter toggle on the same renderer & unchanged frame: Linear -> Nearest -> Linear.
@@ -443,12 +447,30 @@ fn image_filter_nearest_upscale_downscale_and_dynamic_toggle_on(gpu: Gpu) {
     let p_lin2 = render(&gpu, &mut renderer, &[linear_draw], (16, 16));
     assert_blurred_8x(&p_lin2, 16, 0, "toggled back to Linear");
 
-    // Same NativeSurface drawn twice in one frame: Linear on the left, Nearest on the right.
-    let left = SurfaceDraw { rect: [0.0, 0.0, 16.0, 16.0], ..draw(&surface, [0.0, 0.0, 16.0, 16.0]) };
+    // Same NativeSurface drawn twice in one frame: Linear on the left, Nearest on the right,
+    // sharing one cached GPU import without duplicating textures.
+    let left = draw(&surface, [0.0, 0.0, 16.0, 16.0]);
     let right = draw(&surface, [16.0, 0.0, 16.0, 16.0]).with_image_filter(ImageFilter::Nearest);
-    let p_both = render(&gpu, &mut renderer, &[left, right], (32, 16));
+    let p_both = render(&gpu, &mut renderer, &[left.clone(), right.clone()], (32, 16));
+    assert_eq!(renderer.draws.len(), 2);
+    assert!(
+        Arc::ptr_eq(&renderer.draws[0].imported, &renderer.draws[1].imported),
+        "two draws of one NativeSurface must share one imported GPU frame"
+    );
+    assert_eq!(renderer.draws[0].filter, ImageFilter::Linear);
+    assert_eq!(renderer.draws[1].filter, ImageFilter::Nearest);
     assert_blurred_8x(&p_both, 32, 0, "same frame Linear");
     assert_crisp_8x(&p_both, 32, 16, "same frame Nearest");
+
+    // Swapping filters across reused Prepared slots updates each slot independently.
+    let left_near = left.with_image_filter(ImageFilter::Nearest);
+    let right_lin = right.with_image_filter(ImageFilter::Linear);
+    let p_swapped = render(&gpu, &mut renderer, &[left_near, right_lin], (32, 16));
+    assert!(Arc::ptr_eq(&renderer.draws[0].imported, &renderer.draws[1].imported));
+    assert_eq!(renderer.draws[0].filter, ImageFilter::Nearest);
+    assert_eq!(renderer.draws[1].filter, ImageFilter::Linear);
+    assert_crisp_8x(&p_swapped, 32, 0, "swapped slot 0 Nearest");
+    assert_blurred_8x(&p_swapped, 32, 16, "swapped slot 1 Linear");
 
     // Downscaling (8x8 checkerboard -> 4x4): Nearest point-samples without multi-tap averaging,
     // whereas Linear averages taps into intermediate grey values.
@@ -489,4 +511,43 @@ fn image_filter_nearest_upscale_downscale_and_dynamic_toggle() {
 fn image_filter_nearest_upscale_downscale_and_dynamic_toggle_on_metal() {
     let Some(gpu) = Gpu::try_new(rune_gpu::metal::instance()) else { return };
     image_filter_nearest_upscale_downscale_and_dynamic_toggle_on(gpu);
+}
+
+#[test]
+fn rgba16float_and_linear_color_uniform_mapping() {
+    let bt601_srgb = ColorInfo { matrix: Matrix::Bt601, transfer: Transfer::Srgb, gamut: ColorGamut::Srgb };
+    let bt709_p3 = ColorInfo { matrix: Matrix::Bt709, transfer: Transfer::Bt709, gamut: ColorGamut::DisplayP3 };
+    let linear_srgb = ColorInfo { matrix: Matrix::Bt709, transfer: Transfer::Linear, gamut: ColorGamut::Srgb };
+
+    // Existing SDR format/transfer codes remain bit-identical.
+    assert_eq!(color_uniform(Format::Bgra, bt601_srgb, false, 1.0), [0.0, 0.0, 0.0, 1.0]);
+    assert_eq!(color_uniform(Format::Bgra, bt601_srgb, true, 0.5), [0.0, 0.0, 2.0, 0.5]);
+    assert_eq!(color_uniform(Format::Nv12Video, bt709_p3, false, 1.0), [1.0, 3.0, 1.0, 1.0]);
+    assert_eq!(color_uniform(Format::Nv12Full, bt709_p3, true, 0.75), [2.0, 3.0, 3.0, 0.75]);
+
+    // Rgba16Float uses single-plane RGB format code 0.0; Transfer::Linear uses 4.0 (linear) / 5.0 (srgb_blend).
+    assert_eq!(color_uniform(Format::Rgba16Float, linear_srgb, false, 1.0), [0.0, 1.0, 4.0, 1.0]);
+    assert_eq!(color_uniform(Format::Rgba16Float, linear_srgb, true, 0.25), [0.0, 1.0, 5.0, 0.25]);
+    assert_eq!(color_uniform(Format::Rgba16Float, bt601_srgb, false, 1.0), [0.0, 0.0, 0.0, 1.0]);
+}
+
+#[test]
+fn p010_bt2020_pq_and_hlg_color_uniform_mapping() {
+    let bt2020 = ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Bt709, gamut: ColorGamut::Bt2020 };
+    let bt601_srgb = ColorInfo { matrix: Matrix::Bt601, transfer: Transfer::Srgb, gamut: ColorGamut::Srgb };
+    let bt2020_p3 = ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Bt709, gamut: ColorGamut::DisplayP3 };
+    let pq_2020 = ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Pq, gamut: ColorGamut::Bt2020 };
+    let hlg_2020 = ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Hlg, gamut: ColorGamut::Bt2020 };
+
+    // P010Video/P010Full map to 3.0/4.0; Matrix::Bt2020 sets bit 2 (4.0); ColorGamut::Bt2020 sets bit 3 (8.0).
+    assert_eq!(color_uniform(Format::P010Video, bt2020, false, 1.0), [3.0, 12.0, 1.0, 1.0]);
+    assert_eq!(color_uniform(Format::P010Full, bt2020, true, 0.5), [4.0, 12.0, 3.0, 0.5]);
+    assert_eq!(color_uniform(Format::P010Video, bt601_srgb, false, 1.0), [3.0, 0.0, 0.0, 1.0]);
+    assert_eq!(color_uniform(Format::Nv12Video, bt2020_p3, false, 1.0), [1.0, 6.0, 1.0, 1.0]);
+
+    // PQ uses transfer codes 6.0 (linear) / 7.0 (srgb_blend); HLG uses 8.0 (linear) / 9.0 (srgb_blend).
+    assert_eq!(color_uniform(Format::P010Video, pq_2020, false, 1.0), [3.0, 12.0, 6.0, 1.0]);
+    assert_eq!(color_uniform(Format::P010Video, pq_2020, true, 1.0), [3.0, 12.0, 7.0, 1.0]);
+    assert_eq!(color_uniform(Format::P010Video, hlg_2020, false, 0.5), [3.0, 12.0, 8.0, 0.5]);
+    assert_eq!(color_uniform(Format::P010Full, hlg_2020, true, 0.5), [4.0, 12.0, 9.0, 0.5]);
 }

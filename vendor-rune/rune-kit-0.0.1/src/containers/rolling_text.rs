@@ -250,6 +250,7 @@ impl Look {
             let mut r = el().key(k.clone()).absolute(0.0, 0.0).w_full().h(self.h).frame_motion(Anim::INSTANT)
                 .offset(0.0, -((w.target - w.base) as f32) * self.h + dy)
                 .offset_motion(roll)
+                .pixel_snap_offset(false)
                 .transition(Transition::identity());
             for p in lo..=hi {
                 r = r.child(
@@ -286,22 +287,27 @@ impl Look {
                 .transition(Transition::asymmetric(Transition::offset(0.0, self.rise * self.h), Transition::identity()))
                 .transition_motion(Curve::tween(self.d, Easing::Piecewise(wheel::ENTRANCE.as_slice())), Anim::INSTANT)
                 .enter_delay(c.delay);
+        } else {
+            rise = rise.transition(Transition::identity());
         }
         let enter = if c.enters { self.slide(c).combined(Transition::opacity()) } else { Transition::identity() };
         // Rune lets a child under an entering parent ride its entrance, so the rise sits under a
         // spacer that is simply there.
         let spacer = el().key(format!("{key}.s")).h(self.h).transition(Transition::identity()).child(rise);
-        self.lead(
-            el().key(key.to_owned())
-                .h(self.h)
-                .a11y_hidden()
-                .px(side)
-                .ml(-side)
-                .mr(-side)
-                .clip_fade_linear(0.0, fade, 0.0, fade)
-                .transition(Transition::asymmetric(enter, Transition::opacity()).springs(SpringPair::new(self.spring, wheel::spring(self.d * 0.65))))
-                .child(spacer),
-        )
+        let slot = el().key(key.to_owned())
+            .h(self.h)
+            .a11y_hidden()
+            .px(side)
+            .ml(-side)
+            .mr(-side)
+            .transition(Transition::asymmetric(enter, Transition::opacity()).springs(SpringPair::new(self.spring, wheel::spring(self.d * 0.65))))
+            .child(spacer);
+        let slot = if !self.reduced && fade > 0.0 {
+            slot.clip_fade_linear(0.0, fade, 0.0, fade).clip_fade_while_moving()
+        } else {
+            slot.clip_soft(0.0)
+        };
+        self.lead(slot)
     }
 
     /// A sign, currency, separator, decimal point or prose glyph: it slides and crossfades over

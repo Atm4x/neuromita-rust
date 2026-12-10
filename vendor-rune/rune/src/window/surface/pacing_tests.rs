@@ -165,6 +165,7 @@ fn acquire_checked_skips_zero_sized_surface_as_occluded_and_recovers_on_nonzero(
             1,
             &mut meter,
             false,
+            false,
             || {
                 get_calls += 1;
                 Ok(())
@@ -190,6 +191,7 @@ fn acquire_checked_skips_zero_sized_surface_as_occluded_and_recovers_on_nonzero(
         1,
         &mut meter,
         false,
+        false,
         || {
             get_calls += 1;
             Ok("frame")
@@ -202,6 +204,66 @@ fn acquire_checked_skips_zero_sized_surface_as_occluded_and_recovers_on_nonzero(
     assert_eq!(res, Ok("frame"));
     assert_eq!(get_calls, 1);
     assert_eq!(configure_calls, 0);
+    assert_eq!(meter.totals().configures, 0);
+}
+
+#[test]
+fn acquire_checked_counts_only_successful_outdated_reconfigures() {
+    use std::sync::Arc;
+    use super::{Missed, acquire_checked_with};
+    use crate::frame::surface_stats::SurfaceMeter;
+
+    let valid = surface_config_sized(640, 480);
+    let mut meter = SurfaceMeter::new("outdated-count", Arc::default());
+
+    // 1. Outdated once, reconfigure succeeds, retry succeeds -> configures == 1.
+    let mut attempts = 0u32;
+    let res = acquire_checked_with(
+        false,
+        &valid,
+        true,
+        1,
+        &mut meter,
+        false,
+        false,
+        || {
+            attempts += 1;
+            if attempts == 1 { Err(Missed::Outdated) } else { Ok("frame") }
+        },
+        || Ok(()),
+    );
+    assert_eq!(res, Ok("frame"));
+    assert_eq!(meter.totals().configures, 1);
+
+    // 2. Outdated with reconfigures == 0, final reconfigure succeeds -> configures == 2.
+    let res: Result<&str, Missed> = acquire_checked_with(
+        false,
+        &valid,
+        true,
+        0,
+        &mut meter,
+        false,
+        false,
+        || Err(Missed::Outdated),
+        || Ok(()),
+    );
+    assert_eq!(res, Err(Missed::Outdated));
+    assert_eq!(meter.totals().configures, 2);
+
+    // 3. Outdated where reconfigure fails -> configures stays 2.
+    let res: Result<&str, Missed> = acquire_checked_with(
+        false,
+        &valid,
+        true,
+        1,
+        &mut meter,
+        false,
+        false,
+        || Err(Missed::Outdated),
+        || Err("refused".to_owned()),
+    );
+    assert_eq!(res, Err(Missed::Unconfigured));
+    assert_eq!(meter.totals().configures, 2);
 }
 
 #[test]
@@ -221,4 +283,89 @@ fn timer_wants_frame_keeps_f32_display_rate_loops_locked_to_display_link() {
     assert!(super::timer_wants_frame_core(rt.core(), Some(due - Duration::from_micros(100))));
     // A genuinely slower timer (e.g. 50 ms ahead of next tick) must not keep the display link active.
     assert!(!super::timer_wants_frame_core(rt.core(), Some(due - Duration::from_millis(50))));
+}
+
+#[test]
+fn acquire_checked_counts_native_metal_occluded_as_skipped_not_failed() {
+    use std::sync::Arc;
+    use super::{Missed, acquire_checked_with};
+    use crate::frame::surface_stats::SurfaceMeter;
+
+    let valid = surface_config_sized(640, 480);
+    let mut meter = SurfaceMeter::new("native-metal-occ", Arc::default());
+    let res: Result<(), Missed> = acquire_checked_with(
+        false,
+        &valid,
+        true,
+        1,
+        &mut meter,
+        false,
+        true,
+        || Err(Missed::Occluded),
+        || Ok(()),
+    );
+    assert_eq!(res, Err(Missed::Occluded));
+    assert_eq!(meter.totals().skipped, 1);
+    assert_eq!(meter.totals().failed(), 0);
+
+    let res: Result<(), Missed> = acquire_checked_with(
+        false,
+        &valid,
+        true,
+        1,
+        &mut meter,
+        false,
+        true,
+        || Err(Missed::Timeout),
+        || Ok(()),
+    );
+    assert_eq!(res, Err(Missed::Timeout));
+    assert_eq!(meter.totals().skipped, 1);
+    assert_eq!(meter.totals().timeouts, 1);
+}
+
+#[test]
+fn acquire_slot_busy_counts_as_skipped_while_next_drawable_nil_counts_as_timeout() {
+    use std::sync::Arc;
+    use super::{Missed, TimeoutCause, acquire_checked_with_timeout_cause};
+    use crate::frame::surface_stats::SurfaceMeter;
+
+    let valid = surface_config_sized(640, 480);
+    let mut meter = SurfaceMeter::new("slot-busy", Arc::default());
+    let mut cause = None;
+
+    let res: Result<(), Missed> = acquire_checked_with_timeout_cause(
+        false,
+        &valid,
+        true,
+        1,
+        &mut meter,
+        false,
+        true,
+        Some(&mut cause),
+        || Err(Missed::Timeout),
+        || TimeoutCause::SlotBusy,
+        || Ok(()),
+    );
+    assert_eq!(res, Err(Missed::Timeout));
+    assert_eq!(cause, Some(TimeoutCause::SlotBusy));
+    assert_eq!(meter.totals().skipped, 1, "expected GPU-slot pressure counts as skipped");
+    assert_eq!(meter.totals().timeouts, 0, "expected GPU-slot pressure must not count as timeout");
+
+    let res: Result<(), Missed> = acquire_checked_with_timeout_cause(
+        false,
+        &valid,
+        true,
+        1,
+        &mut meter,
+        false,
+        true,
+        Some(&mut cause),
+        || Err(Missed::Timeout),
+        || TimeoutCause::NextDrawableNil,
+        || Ok(()),
+    );
+    assert_eq!(res, Err(Missed::Timeout));
+    assert_eq!(cause, Some(TimeoutCause::NextDrawableNil));
+    assert_eq!(meter.totals().timeouts, 1, "nextDrawable nil counts as a real timeout");
 }

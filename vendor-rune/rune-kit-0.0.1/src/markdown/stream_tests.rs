@@ -30,7 +30,7 @@ fn shown(blocks: &[Block]) -> String {
 /// The text under `style` in the first inline.
 fn styled(blocks: &[Block], style: Style) -> Vec<String> {
     let Some(Block::Para(i) | Block::Heading(_, i)) = blocks.first() else { return Vec::new() };
-    i.spans.iter().filter(|s| s.2 == style).map(|s| i.text[s.0..s.1].to_owned()).collect()
+    i.spans.iter().filter(|s| s.2 == style).map(|s| i.text[s.0 as usize..s.1 as usize].to_owned()).collect()
 }
 
 fn stream(src: &str) -> Vec<Block> {
@@ -162,6 +162,6 @@ fn a_stream_grows_its_parse_like_a_whole_one() {
         let (blocks, sources, tasks, starts, maps) = stream_cached(src);
         let (want, want_sources, want_tasks, _, want_starts, want_maps) = parse_streaming(src, true);
         assert_eq!(*blocks, want, "blocks of {src:?}");
-        assert_eq!((&*sources, &*tasks, &*starts, &*maps), (&want_sources[..], &want_tasks[..], &want_starts[..], &want_maps[..]), "{src:?}");
+        assert_eq!((&sources[..], &tasks[..], &starts[..], &maps[..]), (&want_sources[..], &want_tasks[..], &want_starts[..], &want_maps[..]), "{src:?}");
     }
 }

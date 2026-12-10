@@ -227,7 +227,12 @@ fn exact_rect_preserves_unquantized_shown_rect() {
         let off = Vec2::new(0.0031, -0.0027);
         scene.set(child, prop::OFFSET, off);
         scene.frame_at(1.0 / 60.0);
-        let expected_off = expected.translated(off);
+        let expected_off = Rect::new(
+            (f64::from(p_frame.x) + f64::from(c_frame.x) + f64::from(off.x)) as f32,
+            (f64::from(p_frame.y) + f64::from(c_frame.y) + f64::from(off.y)) as f32,
+            c_frame.w,
+            c_frame.h,
+        );
         assert_eq!(scene.exact_rect(child), Some(expected_off), "scale {scale}: exact_rect includes offset");
 
         scene.shrink_to_live();
@@ -235,5 +240,113 @@ fn exact_rect_preserves_unquantized_shown_rect() {
 
         scene.unmount(child);
         assert_eq!(scene.exact_rect(child), None, "scale {scale}: None after unmount");
+    }
+}
+
+#[test]
+fn paint_changed_omits_unmoved_children_on_parent_size_only_resize() {
+    let mut scene = Scene::new();
+    let parent = NodeId(1);
+    let fixed = NodeId(2);
+    let grand = NodeId(3);
+    let trailing = NodeId(4);
+    scene.insert(parent, NodeSpec::new(Rect::new(0.0, 0.0, 300.0, 200.0)), Mount::Initial);
+    scene.insert(fixed, NodeSpec::new(Rect::new(10.0, 10.0, 50.0, 20.0)).parent(parent), Mount::Initial);
+    scene.insert(grand, NodeSpec::new(Rect::new(2.0, 2.0, 12.0, 12.0)).parent(fixed), Mount::Initial);
+    scene.insert(trailing, NodeSpec::new(Rect::new(260.0, 10.0, 30.0, 20.0)).parent(parent), Mount::Initial);
+    scene.set_ride_trailing(trailing, true);
+    scene.frame_at(0.0);
+
+    // Width-only resize at same origin (0, 0): `fixed` and `grand` keep bit-identical presented
+    // pose, exact rect, and rest state, so `paint_changed` skips them while `changed` keeps all.
+    scene.land_frame(parent, Rect::new(0.0, 0.0, 301.0, 200.0));
+    scene.frame_at(1.0 / 165.0);
+    assert!(scene.paint_changed().contains(&parent));
+    assert!(!scene.paint_changed().contains(&fixed), "unmoved child omitted from paint_changed");
+    assert!(!scene.paint_changed().contains(&grand), "unmoved grandchild omitted from paint_changed");
+
+    // Child with its own paint-only change IS still reported.
+    scene.land_frame(parent, Rect::new(0.0, 0.0, 302.0, 200.0));
+    scene.set(fixed, prop::FILL, Color::rgba(1.0, 0.0, 0.0, 1.0));
+    scene.frame_at(2.0 / 165.0);
+    assert!(scene.paint_changed().contains(&parent));
+    assert!(scene.paint_changed().contains(&fixed), "own paint_dirty child included");
+    assert!(!scene.paint_changed().contains(&grand), "unchanged grandchild still omitted");
+
+    // Origin shift moves descendants' root-space rects: all children ARE reported.
+    scene.land_frame(parent, Rect::new(1.0, 0.0, 302.0, 200.0));
+    scene.frame_at(3.0 / 165.0);
+    assert!(scene.paint_changed().contains(&parent));
+    assert!(scene.paint_changed().contains(&fixed));
+    assert!(scene.paint_changed().contains(&grand));
+    assert!(scene.paint_changed().contains(&trailing));
+}
+
+#[test]
+fn counter_slide_cancels_bit_identically_across_binade_boundaries() {
+    for scale in [1.0f32, 1.5, 2.0] {
+        for base_x in [240.3f32, 250.25, 255.75, 490.3, 505.25, 511.75] {
+            let mut scene = Scene::new();
+            scene.set_pixel_scale(scale);
+            let ancestor = NodeId(1);
+            let label = NodeId(2);
+            let base_text = NodeId(3);
+            let sheen = NodeId(4);
+            let lit = NodeId(5);
+            let lit_text = NodeId(6);
+
+            scene.insert(ancestor, NodeSpec::new(Rect::new(0.0, 0.0, 900.0, 80.0)), Mount::Initial);
+            scene.insert(label, NodeSpec::new(Rect::new(base_x, 12.25, 160.0, 20.0)).parent(ancestor), Mount::Initial);
+            scene.insert(base_text, NodeSpec::new(Rect::new(0.0, 0.0, 160.0, 20.0)).parent(label), Mount::Initial);
+            scene.insert(sheen, NodeSpec::new(Rect::new(0.0, 0.0, 48.0, 20.0)).parent(label), Mount::Initial);
+            scene.insert(lit, NodeSpec::new(Rect::new(0.0, 0.0, 48.0, 20.0)).parent(sheen), Mount::Initial);
+            scene.insert(lit_text, NodeSpec::new(Rect::new(0.0, 0.0, 160.0, 20.0)).parent(lit), Mount::Initial);
+            scene.frame_at(0.0);
+
+            // Sweep across 256 / 512 pt binades at rest: lit_text stays bit-identical to base_text.
+            for step in 1..=40 {
+                let ow = -48.0 + (step as f32) * 5.7131;
+                scene.set(sheen, prop::OFFSET, Vec2::new(ow, 0.0));
+                scene.set(lit, prop::OFFSET, Vec2::new(-ow, 0.0));
+                scene.frame_at(step as f64 / 60.0);
+                assert_eq!(
+                    scene.exact_rect(lit_text).unwrap().x.to_bits(),
+                    scene.exact_rect(base_text).unwrap().x.to_bits(),
+                    "scale {scale} base_x {base_x} ow {ow}: exact_rect.x must cancel bit-identically",
+                );
+                assert_eq!(
+                    scene.presented(lit_text).unwrap().rect.x.to_bits(),
+                    scene.presented(base_text).unwrap().rect.x.to_bits(),
+                    "scale {scale} base_x {base_x} ow {ow}: Presented::rect.x must cancel bit-identically",
+                );
+                assert_eq!(scene.rest(lit_text), None);
+                assert!(!scene.paint_changed().contains(&lit_text), "stationary lit_text omitted from paint_changed");
+            }
+
+            // Animate ancestor offset while sweeping: rest() and exact_rest() must stay bit-identical
+            // to base_text so pixel_snap::Glide preserves g.rest == m.rest continuity.
+            scene.animate(ancestor, prop::OFFSET, Vec2::new(14.3, 0.0), Spring::new(0.3, 0.0));
+            for step in 1..=20 {
+                let ow = -48.0 + (step as f32) * 11.317;
+                scene.set(sheen, prop::OFFSET, Vec2::new(ow, 0.0));
+                scene.set(lit, prop::OFFSET, Vec2::new(-ow, 0.0));
+                scene.frame_at(1.0 + step as f64 / 60.0);
+                assert_eq!(
+                    scene.exact_rect(lit_text).unwrap().x.to_bits(),
+                    scene.exact_rect(base_text).unwrap().x.to_bits(),
+                    "animated scale {scale} base_x {base_x} ow {ow}: exact_rect.x",
+                );
+                assert_eq!(
+                    scene.exact_rest(lit_text).map(|r| r.x.to_bits()),
+                    scene.exact_rest(base_text).map(|r| r.x.to_bits()),
+                    "animated scale {scale} base_x {base_x} ow {ow}: exact_rest.x",
+                );
+                assert_eq!(
+                    scene.rest(lit_text).map(|r| r.x.to_bits()),
+                    scene.rest(base_text).map(|r| r.x.to_bits()),
+                    "animated scale {scale} base_x {base_x} ow {ow}: rest.x",
+                );
+            }
+        }
     }
 }

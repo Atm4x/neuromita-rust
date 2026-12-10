@@ -16,6 +16,8 @@ use crate::app_drag::{ActiveAppDragInfo, AppDragId, DEFAULT_DRAG_PREVIEW_OPACITY
 use crate::el::{El, el, text as el_text};
 use crate::runtime::commit::{flatten, inline, memo_reuse, relayout, text_layout};
 
+pub(in crate::runtime) mod paint_carry;
+
 /// Default opacity for the built-in `El::drag_preview_label` pill when no explicit
 /// `El::drag_preview_opacity` override is configured.
 const DEFAULT_LABEL_PREVIEW_OPACITY: f32 = 0.95;
@@ -29,6 +31,7 @@ pub(in crate::runtime) struct AppDragPreviewState {
     pointer_left: bool,
     drawn_id: Option<AppDragId>,
     drawn_rect: Option<[f32; 4]>,
+    drawn_occluders: Vec<crate::runtime::Occluder>,
     view_read: u8,
     last_committed: Option<(AppDragId, Option<[f32; 2]>)>,
 }
@@ -43,10 +46,12 @@ impl AppDragPreviewState {
     #[inline] pub(in crate::runtime) fn set_pointer_left(&mut self, left: bool) { self.pointer_left = left; }
     #[inline] pub(in crate::runtime) fn pointer_left(&self) -> bool { self.pointer_left }
     #[inline] pub(in crate::runtime) fn clear_session(&mut self) { self.armed_source_rect = None; self.builder = None; self.dirty = false; self.pointer_left = false; }
-    #[inline] pub(in crate::runtime) fn clear_all(&mut self) { self.clear_session(); self.drawn_id = None; self.drawn_rect = None; }
+    #[inline] pub(in crate::runtime) fn clear_all(&mut self) { self.clear_session(); self.drawn_id = None; self.drawn_rect = None; self.drawn_occluders.clear(); }
     #[inline] pub(in crate::runtime) fn set_drawn(&mut self, id: AppDragId, rect: [f32; 4]) { self.drawn_id = Some(id); self.drawn_rect = Some(rect); }
-    #[inline] pub(in crate::runtime) fn clear_drawn(&mut self) { self.drawn_id = None; self.drawn_rect = None; }
+    #[inline] pub(in crate::runtime) fn set_drawn_occluders(&mut self, occs: Vec<crate::runtime::Occluder>) { self.drawn_occluders = occs; }
+    #[inline] pub(in crate::runtime) fn clear_drawn(&mut self) { self.drawn_id = None; self.drawn_rect = None; self.drawn_occluders.clear(); }
     #[inline] pub(in crate::runtime) fn drawn_rect(&self) -> Option<[f32; 4]> { self.drawn_rect }
+    #[inline] pub(in crate::runtime) fn drawn_occluders(&self) -> &[crate::runtime::Occluder] { &self.drawn_occluders }
     #[inline] pub(in crate::runtime) fn has_stale_drawn(&self) -> bool { self.drawn_id.is_some_and(|id| !crate::app_drag::is_global_id(id)) }
     #[inline] pub(in crate::runtime) fn note_view_commit(&mut self, read: u8, drag: Option<(AppDragId, Option<[f32; 2]>)>) { self.view_read = read; self.last_committed = drag; }
     #[inline] pub(in crate::runtime) fn view_read(&self) -> u8 { self.view_read }
@@ -89,26 +94,42 @@ fn resolve_preview_dim(d: Dimension, source_dim: f32) -> (Dimension, bool) {
 
 /// Clones only the visual, layout, and text state of `old` for a standalone preview subtree.
 fn clone_visual_node(old: &Node, id: NodeId, parent: Option<usize>, local: MRect, target: [f32; 4]) -> Node {
+    let mut text_node = old.text_node.clone();
     let mut cold = old.cold.clone();
     if let Some(c) = cold.get_mut_if_some() {
-        c.live.clear();
-        (c.looping, c.above, c.above_boundary, c.resolved_anchor) = (None, None, None, None);
-        (c.scroll, c.sticky, c.growth, c.glide, c.matched, c.matched_motion) = (None, None, None, None, None, None);
+        c.focus = Default::default();
+        c.time_scale = 1.0;
+        c.scroll = None;
+        if let Some(r) = c.rare.get_mut_if_some() {
+            // Materialize direct-borrowed input text before dropping `r.input` so standalone preview
+            // nodes stay self-contained (zero extra allocation by moving the cloned `edit.text`).
+            if let Some(mut inp) = r.input.take()
+                && text_node.as_deref().is_some_and(|tn| tn.spec.is_input_plain_content())
+                && let Some(tn) = text_node.as_deref_mut()
+            {
+                tn.spec.content = std::mem::take(&mut inp.edit.text);
+                tn.spec.set_input_plain_content(false);
+            }
+            r.live.clear();
+            (r.looping, r.above, r.above_boundary, r.portal, r.span_y_of, r.resolved_anchor) = (None, None, None, None, None, None);
+            (r.sticky, r.growth, r.glide, r.matched, r.matched_motion, r.native_view) = (None, None, None, None, None, None);
+        }
     }
+    let mut node_flags = types::NodeFlags::default();
+    node_flags.set(types::NodeFlags::INSTANT_CHANGES, true);
+    node_flags.set(types::NodeFlags::INSTANT_ENTRANCES, true);
+    node_flags.set(types::NodeFlags::DIRECTED, old.directed());
+    node_flags.set_pin(old.pin());
+    node_flags.set(types::NodeFlags::IN_FLOW, old.in_flow());
     Node {
-        id, path: old.path.clone(), key: old.key.clone(), role: "group", parent, taffy: old.taffy,
-        text: old.text.clone(), text_layout: old.text_layout.clone(), elided: old.elided,
-        input: None, focus: Default::default(), handlers: Default::default(), cold,
-        vis: old.vis.clone(), vis_flags: old.vis_flags, hover_within: None, target, local,
-        inset: old.inset, motion: Spring::NONE, static_scale: old.static_scale, time_scale: 1.0,
-        in_row: RowLayout::Free, width_leads: false, instant_changes: true, animated_changes: false,
-        instant_entrances: true, streaming: false, whole: false, inert: true, selection_off: true,
-        flow: old.flow, directed: old.directed, pin: old.pin, scale_track: false, group_fade: false,
-        virtual_mount: false, virtual_list: false, virtual_items: false, selection_group: false,
-        window_drag: crate::el::WindowDrag::None, ime_cursor: false,
-        ime_option_as_alt: crate::OptionAsAlt::None, ime_purpose: crate::ImePurpose::Normal,
-        in_flow: old.in_flow, collapsing: false, moved_stub: false,
-        text_epoch: old.text_epoch, epoch: old.epoch,
+        id, path: old.path.clone(), key: old.key.clone(),
+        text_node,
+        handlers: Default::default(), cold,
+        vis: old.vis.clone(), hover_within: None,
+        target, local, inset: old.inset, motion: Spring::NONE, taffy: old.taffy, epoch: old.epoch,
+        flags: node_flags, parent_idx: types::ParentIdx::from_option(parent), role_tag: crate::el::RoleTag::GROUP,
+        vis_flags: old.vis_flags, hidden: old.hidden, inert: true, selection_off: true,
+        flow: old.flow,
     }
 }
 
@@ -128,7 +149,7 @@ fn populate_preview_scene(
         let opacity = if i == 0 && let Some(ov) = root_opacity_override { ov } else { live_presented.map_or(n.vis.opacity, |p| p.opacity) };
         let radii = live_presented.map_or_else(|| n.vis.radii(), |p| p.radius.0);
         let mut spec = NodeSpec::new(n.local).opacity(opacity).radius(Corners(radii)).transition(Transition::none());
-        if let Some(p) = n.parent { spec = spec.parent(nodes[p].id); }
+        if let Some(p) = n.parent() { spec = spec.parent(nodes[p].id); }
         scene.insert(n.id, spec, Mount::Initial);
 
         if n.vis.offset != [0.0; 2] && live_scene.is_none() {
@@ -137,6 +158,8 @@ fn populate_preview_scene(
         if n.static_scale != 1.0 && live_scene.is_none() { scene.set(n.id, P_SCALE, n.static_scale); }
         let rot = live_presented.map_or(n.vis.rotate, |p| p.transform.rotate);
         if rot != 0.0 { scene.set(n.id, prop::ROTATION, rot); }
+        let ry = src_scene.zip(live_id).and_then(|(s, id)| s.get(id, P_ROTATE_Y)).unwrap_or(n.vis.rotate_y);
+        if ry != 0.0 { scene.set(n.id, P_ROTATE_Y, ry); }
         let blur = live_presented.map_or(n.vis.blur, |p| p.blur);
         if blur != 0.0 { scene.set(n.id, prop::BLUR, blur); }
         let fill = src_scene.zip(live_id).and_then(|(s, id)| s.get(id, P_FILL)).unwrap_or(n.vis.fill);
@@ -212,10 +235,10 @@ impl RuntimeCore {
         let (empty_index, empty_committed, empty_lists) = (NodeIndex::default(), HashMap::default(), HashMap::default());
         let mut memo_ctx = memo_reuse::MemoFlattenCtx {
             old_nodes: &mut [], old_present_len: 0, old_node_index: &empty_index, old_cursor: 0,
-            committing: false, committed: &empty_committed, committed_lists: &empty_lists,
-            pending: Vec::new(), reused: Vec::new(), taken_paths: Vec::new(),
+            committing: false, committed: &empty_committed, committed_lists: &empty_lists, committed_siblings: None, retained: None,
+            pending: Vec::new(), reused: Vec::new(),
             path_ids: &mut path_ids, next_id: &mut next_id,
-            foreground: self.commit.defaults.foreground, missed_virtual_memo: false,
+            foreground: self.commit.defaults.foreground, live_clock: Some((&self.frame.live_clock, self.clock)), lands: false, missed_virtual_memo: false, frozen_texts: None, frozen_applied: 0,
         };
         let (root_id, _) = flatten::flatten_with_buf(
             el,
@@ -238,12 +261,12 @@ impl RuntimeCore {
             node_index.insert(nodes[i].id, i);
             let mut l = taffy.box_layout(nodes[i].taffy);
             if i == 0 { l.x = 0.0; l.y = 0.0; }
-            if let Some(p) = nodes[i].parent.filter(|&p| nodes[p].flow == crate::el::Flow::Rtl && nodes[i].pin == crate::el::Pin::Flowing) {
+            if let Some(p) = nodes[i].parent().filter(|&p| nodes[p].flow == crate::el::Flow::Rtl && nodes[i].pin() == crate::el::Pin::Flowing) {
                 l.x = nodes[p].local.w - l.x - l.w;
             }
             if nodes[i].flow == crate::el::Flow::Rtl { l.inset.swap(0, 2); }
             nodes[i].local = MRect::new(l.x, l.y, l.w, l.h);
-            let (px, py) = nodes[i].parent.map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
+            let (px, py) = nodes[i].parent().map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
             let (x, y) = (px + l.x, py + l.y);
             nodes[i].target = [x, y, x + l.w, y + l.h];
             nodes[i].inset = l.inset;
@@ -251,10 +274,10 @@ impl RuntimeCore {
             nodes[i].selection_off = true;
         }
         for i in 0..nodes.len() {
-            if nodes[i].text.is_none() { continue; }
+            if nodes[i].text().is_none() { continue; }
             let w = (nodes[i].local.w - nodes[i].inset[0] - nodes[i].inset[2]).max(0.0);
             relayout::lay_out_text(&mut self.text, &mut nodes[i], w, scale);
-            if nodes[i].text.as_ref().is_some_and(|t| {
+            if nodes[i].text().is_some_and(|t| {
                 !t.cold.inline_boxes.is_empty() || t.cold.trailing_last_line.is_some() || !t.cold.line_widgets.is_empty()
             }) {
                 inline::place_inline_children(&mut taffy, &mut self.text, &mut nodes, i, scale);
@@ -267,8 +290,13 @@ impl RuntimeCore {
     }
 
     /// Builds a compact system-styled pill `PreparedDragPreview` for `El::drag_preview_label`.
+    #[cfg(test)]
+    pub(crate) fn label_drag_preview_fill(&mut self, label: &str) -> Color {
+        self.build_label_drag_preview(label, None).nodes[0].vis.fill
+    }
+
     pub(in crate::runtime) fn build_label_drag_preview(&mut self, label: &str, opacity: Option<f32>) -> PreparedDragPreview {
-        let dark = self.backdrop_dark().unwrap_or(self.env.system_dark);
+        let dark = self.surface_dark();
         let look = super::super::HelpLook::system(dark);
         let border_color = look.ring.map_or(Color::TRANSPARENT, |(_, c)| c);
         let shadow_alpha = if dark { 0.36 } else { 0.16 };
@@ -302,7 +330,7 @@ impl RuntimeCore {
 
         for (new_idx, &old_idx) in live_order.iter().enumerate() {
             let old = &self.tree.nodes[old_idx];
-            let new_parent = if new_idx == 0 { None } else { old.parent.and_then(|p| old_to_new.get(&p).copied()) };
+            let new_parent = if new_idx == 0 { None } else { old.parent().and_then(|p| old_to_new.get(&p).copied()) };
             let rect = self.source_drag_rect(old_idx).unwrap_or([
                 old.target[0], old.target[1],
                 (old.target[2] - old.target[0]).max(0.0), (old.target[3] - old.target[1]).max(0.0),
@@ -397,7 +425,7 @@ impl RuntimeCore {
         // Cross-window Retina <-> non-Retina drags: re-shape preview text at this window's scale.
         if (prepared.scale - s).abs() > 1e-4 {
             for n in &mut prepared.nodes {
-                if n.text.is_some() {
+                if n.text().is_some() {
                     let w = (n.local.w - n.inset[0] - n.inset[2]).max(0.0);
                     relayout::lay_out_text(&mut self.text, n, w, s);
                 }
@@ -428,17 +456,12 @@ impl RuntimeCore {
         let saved_has_sticky = std::mem::replace(&mut self.tree.has_sticky, false);
         let saved_has_dissolve = std::mem::replace(&mut self.tree.has_dissolve, false);
         let saved_inh = std::mem::replace(&mut self.paint.inh_scratch, vec![root_inh; n_nodes]);
-        let saved_inh_cold_len = self.paint.inh_cold.len();
         let saved_drawn = std::mem::replace(&mut self.paint.drawn, vec![[0.0; 4]; n_nodes]);
         let saved_drawn_scale = std::mem::replace(&mut self.paint.drawn_scale, vec![1.0; n_nodes]);
         let saved_seen = std::mem::replace(&mut self.paint.seen, vec![false; n_nodes]);
-        let saved_turn_len = self.paint.turn_scratch.len();
-        let saved_unturned = std::mem::take(&mut self.paint.unturned_drawn);
-        let saved_self_origin = std::mem::take(&mut self.paint.self_origin_delta);
         let saved_row_dy = std::mem::take(&mut self.paint.row_dy);
         let saved_row_h = std::mem::take(&mut self.paint.row_h);
         let saved_row_mask = std::mem::take(&mut self.paint.row_mask);
-        let saved_native_materials = std::mem::replace(&mut self.paint.native_materials, false);
 
         let (outer_start, outer_surfaces, wrap_layer) = (self.instances.len(), self.surfaces.len(), prepared.opacity < 1.0);
         if wrap_layer {
@@ -448,23 +471,33 @@ impl RuntimeCore {
             ));
         }
 
-        self.paint_preview_nodes(origin, s);
+        // Emissive outputs and per-node scratch are restored when the guard drops at the end of this
+        // statement, so a preview with material content can't leak draws into the live window frame.
+        // The preview's layers stay in `instances`, so its element shaders, shader-clock wake, icon
+        // aprons and compositor markers stay paired with them.
+        let off_mode = if self.paint.passive_shape_mode == crate::el::PassiveShapeMode::Hold {
+            crate::el::PassiveShapeMode::Hold
+        } else {
+            crate::el::PassiveShapeMode::Peek
+        };
+        let drawn_occluders = RuntimeCore::with_passive_shape_mode_in(self, |rt| rt, off_mode, |rt| {
+            let mut carry = rt.carry_paint(true);
+            carry.paint_preview_nodes(origin, s);
+            carry.collect_preview_occluders(prepared.opacity)
+        });
 
         if wrap_layer {
             crate::render::end_layer(&mut self.instances, &mut self.surfaces, &mut self.marks, outer_start, outer_surfaces);
         }
 
-        self.paint.native_materials = saved_native_materials;
         (self.paint.row_mask, self.paint.row_h, self.paint.row_dy) = (saved_row_mask, saved_row_h, saved_row_dy);
-        (self.paint.self_origin_delta, self.paint.unturned_drawn) = (saved_self_origin, saved_unturned);
-        self.paint.turn_scratch.truncate(saved_turn_len);
         (self.paint.seen, self.paint.drawn_scale, self.paint.drawn) = (saved_seen, saved_drawn_scale, saved_drawn);
-        self.paint.inh_cold.truncate(saved_inh_cold_len);
         self.paint.inh_scratch = saved_inh;
         (self.tree.has_dissolve, self.tree.has_sticky) = (saved_has_dissolve, saved_has_sticky);
         prepared.scene = std::mem::replace(&mut self.scene, saved_scene);
         prepared.node_index = std::mem::replace(&mut self.tree.node_index, saved_index);
         prepared.nodes = std::mem::replace(&mut self.tree.nodes, saved_nodes);
+        self.pointer.app_drag.preview.set_drawn_occluders(drawn_occluders);
     }
 
     fn paint_preview_nodes(&mut self, origin: [f32; 2], s: f32) {
@@ -476,7 +509,7 @@ impl RuntimeCore {
         let (mut layers, mut active_cache): (Vec<(usize, usize, usize)>, Option<ActiveCache>) = (Vec::new(), None);
 
         for i in 0..n_nodes {
-            let (is_root, node_id, node_parent) = (i == 0, self.tree.nodes[i].id, self.tree.nodes[i].parent);
+            let (is_root, node_id, node_parent) = (i == 0, self.tree.nodes[i].id, self.tree.nodes[i].parent());
             if !is_root { self.close_layers(Some(node_parent), &mut layers, &mut active_cache, &mut glyph_count); }
             let Some(p) = self.scene.presented(node_id) else { continue };
             let mut pinh = if is_root {
@@ -503,14 +536,16 @@ impl RuntimeCore {
             let mut isolate = effective_opacity > 0.001
                 && (p.blur > 0.0
                     || (paint_own > 0.001 && paint_own < 1.0
-                        && (next.is_some_and(|j| self.tree.nodes[j].parent == Some(i))
-                            || n.vis.resolve_shape(shape_size, s).is_some_and(|sh| sh.overlaps())
+                        && (next.is_some_and(|j| self.tree.nodes[j].parent() == Some(i))
+                            || n.vis.resolve_shape(shape_size, s, self.paint.passive_shape_mode).is_some_and(|sh| sh.overlaps())
                             || (n.vis.layer_opacity < 1.0 && own_paints(n) >= 2))));
             let (mut clip, mut fade, mut fade_origin, mut rounded) =
                 (pinh.paint_clip, pcold.paint_fade, pcold.paint_fade_origin, pcold.rounded);
 
-            let own_sc = p.transform.scale.x * n.static_scale;
-            let sc = pinh.scale * own_sc;
+            let screen_units = n.vis.resolve_screen_units(pcold.screen_units);
+            let (_, own_sc, sc, _) = pose::resolve_screen_text_scale(
+                n, screen_units, false, pinh.scale, p.transform.scale.x * n.static_scale * n.vis.uniform_scale_xy(), ScaleMotion::Still,
+            );
             let pivot = match n.vis.origin {
                 Some([ox, oy]) => [p.rect.x + ox * p.rect.w, p.rect.y + oy * p.rect.h],
                 None => [p.anchor.x, p.anchor.y],
@@ -522,7 +557,7 @@ impl RuntimeCore {
             ];
             let (anchor, anchor_to) = if (own_sc - 1.0).abs() > 1e-5 { (centre, centre_to) } else { (pcold.anchor, pcold.anchor_to) };
             let blur = pcold.blur + p.blur * sc;
-            let text_bleed = n.text.as_deref().map_or(0.0, TextSpec::effect_bleed_pt);
+            let text_bleed = n.text_spec().map_or(0.0, TextSpec::paint_bleed_pt);
             let shadow_margin = n.vis.shadows.iter().enumerate().fold(0.0f32, |acc, (k, sh)| {
                 if sh.inset { acc } else {
                     let at = self.shadow_at(n.id, k, sh);
@@ -543,7 +578,8 @@ impl RuntimeCore {
             } else { raw_edges };
             let snap_disabled = pinh.snap_off() || n.vis_flags.no_pixel_snap();
             let r_exact = if snap_disabled { rect_pt.map(|v| v * s) } else { rect_pt.map(snap_px) };
-            let can_snap = !snap_disabled && p.transform.rotate == 0.0;
+            let own_rotate_y = presented_rotate_y(&self.scene, n);
+            let can_snap = !snap_disabled && p.transform.rotate == 0.0 && own_rotate_y == 0.0 && !n.vis.has_layer_affine();
             let unscaled = (sc - 1.0).abs() <= 1e-5 && anchor == anchor_to;
             let mut r = if can_snap && unscaled { r_exact.map(f32::round) } else { r_exact };
             let hairline_alpha = if n.vis.cold.get().is_some_and(|c| c.hairline) {
@@ -553,40 +589,43 @@ impl RuntimeCore {
             } else { 1.0 };
             let (w, h) = ((r[2] - r[0]).max(0.0), (r[3] - r[1]).max(0.0));
 
-            let own_turn = p.transform.rotate;
-            let own_turn = (own_turn != 0.0 && own_turn.is_finite() && own_turn.abs() > 1e-6).then_some(own_turn);
             let turn_pivot = pose::turn_pivot(None, n.vis.origin, rect_pt, centre_to, s);
+            let own_turn = resolve_own_turn(p.transform.rotate, own_rotate_y, &n.vis, turn_pivot, sc * s);
             let (node_turn, turn_index) = if pinh.turn == 0 && own_turn.is_none() {
                 (None, 0)
             } else {
                 let mut outer_clip = intersect(pinh.clip, clip);
                 if let Some((mask, _)) = rounded { outer_clip = intersect(outer_clip, mask); }
-                compose_turn(&mut self.paint.turn_scratch, pinh.turn, own_turn, ([r[0], r[1], w, h], turn_pivot, outer_clip))
+                compose_turn(&mut self.paint.turn_scratch, pinh.turn, own_turn, ([r[0], r[1], w, h], outer_clip))
             };
             let mut screen_r = [r[0], r[1], r[2].max(r[0]), r[3].max(r[1])];
             if let Some(t) = node_turn { screen_r = t.bbox(screen_r); }
-            if let Some(angle) = own_turn {
-                open_turned_layer(
-                    &mut self.instances, &mut layers, (i, self.surfaces.len()), [r[0], r[1], w, h],
-                    (angle, turn_pivot), (&mut clip, &mut fade, &mut fade_origin, &mut rounded),
-                );
+            if let Some(lt) = own_turn {
+                if !node_turn.is_some_and(Turn::is_singular) {
+                    open_turned_layer(
+                        &mut self.instances, &mut layers, (i, self.surfaces.len()), [r[0], r[1], w, h],
+                        lt, (&mut clip, &mut fade, &mut fade_origin, &mut rounded),
+                    );
+                } else {
+                    (clip, fade, fade_origin, rounded) = (NO_CLIP, [0.0; 4], NO_CLIP, None);
+                }
                 pinh.clip = NO_CLIP;
             }
             self.paint.drawn[i] = [screen_r[0] / s, screen_r[1] / s, (screen_r[2] - screen_r[0]) / s, (screen_r[3] - screen_r[1]) / s];
             self.paint.drawn_scale[i] = sc;
             let radii = p.radius.0.map(|v| v * sc * s);
             let m = filter_margin + 2.0;
-            let visible = clip[2] > clip[0] && clip[3] > clip[1]
+            let visible = !node_turn.is_some_and(Turn::is_singular) && clip[2] > clip[0] && clip[3] > clip[1]
                 && screen_r[2] >= clip[0].max(vp[0]) - m && screen_r[0] <= clip[2].min(vp[2]) + m
                 && screen_r[3] >= clip[1].max(vp[1]) - m && screen_r[1] <= clip[3].min(vp[3]) + m;
             self.paint.seen[i] = visible;
 
             let layers::LayerScope {
                 o, skip_paint, in_cache, blur_hole, effect_emitted, glyphs_clear, hit_clip,
-                mut hit_fade, mut hit_origin, primitive_start, surface_start, ..
+                mut hit_fade, mut hit_origin, primitive_start, surface_start, layer_round, ..
             } = self.open_node_layers(layers::NodeLayers {
                 i, s, now, p: &p, pinh: &pinh, pcold: &pcold, r, r_exact, radii, w, h, sc,
-                scale_target: None, m, effective_opacity, paint_own, hairline_alpha, mark: 0, visible,
+                scale_target: None, m, base_own: 1.0, base_opacity: effective_opacity, effective_opacity, paint_own, loop_value: None, loop_vis: false, hairline_alpha, mark: 0, visible,
                 dissolve: false, additive_parent: false, is_flight: false, allow_cache: false, own_turn,
                 node_turn: node_turn.as_ref(), next, scale_motion: ScaleMotion::Still, vp,
                 paint_state_hash: 0, glyph_count, clip: &mut clip, fade: &mut fade,
@@ -599,13 +638,13 @@ impl RuntimeCore {
             let (faded_slot, text_start) = if painted {
                 self.paint_node_box(primitives::NodePaint {
                     i, s, now, pinh: &pinh, pcold: &pcold, r, r_exact, raw_edges,
-                    shape: (can_snap, [rect_pt[0], rect_pt[1]], shape_size), radii, w, h, sc,
-                    o: o * hairline_alpha, effective_opacity, base_opacity: effective_opacity,
-                    draw: p.draw, m, clip, fade, fade_origin, vp, pressed: 0.0, press_to: None,
+                    shape: (can_snap, [rect_pt[0], rect_pt[1]], shape_size), radii, w, h, sc, scale_ratio: 1.0,
+                    o: o * hairline_alpha, base_own: 1.0, hairline_alpha, effective_opacity, base_opacity: effective_opacity,
+                    draw: p.draw, m, clip, hit_clip, fade, fade_origin, vp, pressed: 0.0, press_to: None,
                     loop_value: None, blur_hole, effect_emitted, cover: None,
-                    scale_motion: ScaleMotion::Still, snap_rest: None, next, default_ring: None,
-                    primitive_start, mark: 0, isolate, in_cache, skip_paint, loop_vis: false,
-                    gliding: false, un_snapped_offset: self.tree.nodes[i].vis.offset != [0.0; 2],
+                    scale_motion: ScaleMotion::Still, scale_lands_at_one: false, snap_rest: None, next, default_ring: None,
+                    primitive_start, mark: 0, isolate, in_cache, skip_paint, in_open_layer: true, loop_vis: false,
+                    gliding: false, pos_gliding: false, unscaled, un_snapped_offset: self.tree.nodes[i].vis.offset != [0.0; 2] && !(unscaled && self.tree.nodes[i].vis.cold.get().is_some_and(|c| c.no_offset_snap)),
                     turn_index, direct_shape_turn: None, caret: None, video_clock,
                     sel_ranges: &[], mark_ranges: &[],
                     video_signature: &mut video_signature, glyph_count: &mut glyph_count,
@@ -617,24 +656,25 @@ impl RuntimeCore {
                 instance.fade = if instance.clip == clip { packed_fade } else { crate::render::pack_fade(fade, fade_origin, instance.clip) };
             }
             self.clip_text_instances(i, text_start, (r, r_exact), sc, clip, fade, fade_origin);
-            if let Some((_, radii)) = rounded {
-                for (idx, instance) in self.instances[primitive_start..].iter_mut().enumerate() {
-                    if glyphs_clear && text_start.is_some_and(|ts| primitive_start + idx >= ts) { continue; }
-                    instance.round_clip_corners(radii);
-                }
-                let packed = crate::render::pack_clip_radii(clip, radii);
-                for surface in &mut self.surfaces[surface_start..] { surface.fade[3] = packed; }
-            }
+            paint_content::clip::apply_node_rounded_clip(
+                &mut self.instances[primitive_start..],
+                &mut self.surfaces[surface_start..],
+                clip,
+                rounded,
+                layer_round,
+                glyphs_clear,
+                text_start.and_then(|ts| ts.checked_sub(primitive_start)),
+            );
             if let Some(at) = faded_slot {
                 for instance in &mut self.instances[at..at + 2] { instance.fade = [0; 4]; }
             }
 
-            if self.tree.nodes[i].vis.clip.is_some() { clip = intersect(r, clip); }
-            inherit_fade(&mut hit_fade, &mut hit_origin, fade_origin, fade);
+            if self.tree.nodes[i].vis.clip.is_some() { clip = self.tree.nodes[i].clip_axes().unwrap_or(crate::el::ClipAxes::Both).intersect(clip, r); }
             let full_clip = intersect(hit_clip, clip);
+            inherit_fade(&mut hit_fade, &mut hit_origin, full_clip, fade_origin, fade);
             let mut next_cold = pcold;
             (next_cold.fade, next_cold.fade_origin, next_cold.paint_fade, next_cold.paint_fade_origin) = (hit_fade, hit_origin, fade, fade_origin);
-            (next_cold.rounded, next_cold.anchor, next_cold.anchor_to, next_cold.blur) = (rounded, anchor, anchor_to, blur);
+            (next_cold.rounded, next_cold.anchor, next_cold.anchor_to, next_cold.blur, next_cold.screen_units) = (rounded, anchor, anchor_to, blur, screen_units);
             let cold_idx = self.paint.store_inh_cold(if is_root { 0 } else { parent_cold }, next_cold);
             self.paint.inh_scratch[i] = Inh {
                 opacity: effective_opacity, paint_opacity: o, hit_opacity: 0.0, scale: sc,

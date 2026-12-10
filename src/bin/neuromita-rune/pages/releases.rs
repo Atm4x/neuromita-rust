@@ -41,8 +41,8 @@ pub fn view(s: &State) -> El {
                 )
                 .child(body(if expanded{&record.details}else{&record.summary}).wrap_anywhere().selectable(true))
                 .child(row().justify_end().gap(8.0).child(button(&format!("release-details-{id}"),if expanded{local("Свернуть","Collapse")}else{local("Подробнее","Details")}).on_press(move|s:&mut State|s.resources.release_expanded=if s.resources.release_expanded.as_ref()==Some(&id){None}else{Some(id.clone())})).child(
-                    button(&format!("release-open-{}",record.id), s.t(strings::releases_open())).on_press_tx(
-                        move |_: &mut State, tx| {
+                    button(&format!("release-open-{}",record.id), s.t(strings::releases_open())).on_press(
+                        move |_: &mut State, tx: &mut rune::Tx| {
                             let _ = tx.open_url(&url);
                         },
                     ),

@@ -48,6 +48,14 @@ impl PopupFallbackState {
     pub(crate) fn is_active(&self) -> bool {
         !matches!(self, Self::Idle)
     }
+
+    /// Whether a fallback menu is currently open and still waiting for `Tx::resolve_popup_menu`.
+    /// Returns `false` once answered (including during `DeferredPick` while a closing modal
+    /// unmounts) or dismissed by Rune.
+    #[inline]
+    pub(crate) fn is_open(&self) -> bool {
+        matches!(self, Self::Open { .. })
+    }
 }
 
 /// Events that drive [`step`].
@@ -136,9 +144,24 @@ pub(crate) fn step(
 }
 
 impl RuntimeCore {
+    /// Whether this runtime routes pop-up and text-field menus to `App::on_popup_menu` and
+    /// `App::on_field_menu` even on platforms with native pop-up menus (macOS and Windows).
+    #[inline]
+    pub(crate) fn in_window_popup_menus(&self) -> bool {
+        self.host.in_window_popup_menus
+    }
+
+    /// Configures whether pop-up and text-field menus route to `App::on_popup_menu` and
+    /// `App::on_field_menu` even on platforms with native pop-up menus (macOS and Windows).
+    #[inline]
+    pub(crate) fn set_in_window_popup_menus(&mut self, enabled: bool) {
+        self.host.in_window_popup_menus = enabled;
+    }
+
     /// Whether the opt-in in-window pop-up menu fallback (`App::on_popup_menu`) is active for
-    /// this runtime: only when native pop-up menus are unavailable, NOT on `wasm32` (where
-    /// `bridge.js:showMenu` renders `take_popup()`), and the app registered `on_popup_menu`.
+    /// this runtime: when `App::on_popup_menu` is registered, NOT on `wasm32` (where
+    /// `bridge.js:showMenu` renders `take_popup()`), and either native pop-up menus are
+    /// unavailable or the app opted in via `App::in_window_popup_menus(true)`.
     pub(crate) fn popup_menu_fallback_active(&self, app: &dyn AppDriver) -> bool {
         if !app.has_on_popup_menu() {
             return false;
@@ -147,7 +170,37 @@ impl RuntimeCore {
         if self.host.force_popup_menu_fallback {
             return true;
         }
-        !crate::popup_menu_supported() && !cfg!(target_arch = "wasm32")
+        !cfg!(target_arch = "wasm32") && (self.host.in_window_popup_menus || !crate::popup_menu_supported())
+    }
+
+    /// Advances `self.host.popup_fallback` via [`step`], keeping the live open flags in sync
+    /// and marking the view dirty whenever the open state flips.
+    fn step_popup_fallback(&mut self, event: PopupFallbackEvent) -> Effects<PopupFallbackEffect> {
+        let was_open = self.host.popup_fallback.is_open();
+        let effects = step(&mut self.host.popup_fallback, &mut self.host.popup_fallback_seq, event);
+        let is_open = self.host.popup_fallback.is_open();
+        if was_open != is_open {
+            self.host.popup_fallback_open.set(is_open);
+            if !is_open && let Some(flag) = self.host.popup_fallback_request_open.take() {
+                flag.set(false);
+            }
+            self.commit.dirty = true;
+        }
+        effects
+    }
+
+    /// Resets `self.host.popup_fallback` to `Idle`, clearing live open flags and marking the
+    /// view dirty when a fallback menu was open.
+    pub(in crate::runtime) fn clear_popup_fallback(&mut self) {
+        let was_open = self.host.popup_fallback.is_open();
+        self.host.popup_fallback = PopupFallbackState::Idle;
+        self.host.popup_fallback_open.set(false);
+        if let Some(flag) = self.host.popup_fallback_request_open.take() {
+            flag.set(false);
+        }
+        if was_open {
+            self.commit.dirty = true;
+        }
     }
 
     /// Latches `Tx::resolve_popup_menu` during request latching.
@@ -170,11 +223,7 @@ impl RuntimeCore {
             if !item.enabled { return; }
         }
         let defer = picked.is_some() && self.active_modal().is_some();
-        let effects = step(
-            &mut self.host.popup_fallback,
-            &mut self.host.popup_fallback_seq,
-            PopupFallbackEvent::Resolve { picked, defer },
-        );
+        let effects = self.step_popup_fallback(PopupFallbackEvent::Resolve { picked, defer });
         if defer && matches!(self.host.popup_fallback, PopupFallbackState::DeferredPick { .. }) {
             self.commit.dirty = true;
             return;
@@ -195,22 +244,20 @@ impl RuntimeCore {
         if incoming.is_empty() {
             return;
         }
-        if self.host.popup_fallback.is_active() {
-            let effects = step(
-                &mut self.host.popup_fallback,
-                &mut self.host.popup_fallback_seq,
-                PopupFallbackEvent::Supersede,
-            );
-            for effect in effects {
-                if let PopupFallbackEffect::Resolve(picked) = effect {
-                    // Dismissing an open menu with None before superseding; ignore if already closed.
-                    self.resolve_popup_into(app, picked.as_deref(), tx).ok();
+        if !crate::compose::offscreen_dialogs_suppressed() {
+            if self.host.popup_fallback.is_active() {
+                let effects = self.step_popup_fallback(PopupFallbackEvent::Supersede);
+                for effect in effects {
+                    if let PopupFallbackEffect::Resolve(picked) = effect {
+                        // Dismissing an open menu with None before superseding; ignore if already closed.
+                        self.resolve_popup_into(app, picked.as_deref(), tx).ok();
+                    }
                 }
+            } else if self.front_is_text_menu() {
+                // An app `Tx::popup_menu` supersedes any open or queued native text menu so it is
+                // never blocked behind a floating selection toolbar.
+                self.resolve_popup_into(app, None, tx).ok();
             }
-        } else if self.front_is_text_menu() {
-            // An app `Tx::popup_menu` supersedes any open or queued native text menu so it is
-            // never blocked behind a floating selection toolbar.
-            self.resolve_popup_into(app, None, tx).ok();
         }
         self.host.popups.extend(incoming);
     }
@@ -220,11 +267,7 @@ impl RuntimeCore {
         if !self.host.popup_fallback.is_active() {
             return;
         }
-        let effects = step(
-            &mut self.host.popup_fallback,
-            &mut self.host.popup_fallback_seq,
-            PopupFallbackEvent::Dismiss,
-        );
+        let effects = self.step_popup_fallback(PopupFallbackEvent::Dismiss);
         for effect in effects {
             if let PopupFallbackEffect::Resolve(picked) = effect {
                 // Dismissing on window blur; ignore if already closed.
@@ -245,11 +288,7 @@ impl RuntimeCore {
             return;
         };
         let field_missing = field_path.as_deref().is_some_and(|p| self.live(p).is_none());
-        let effects = step(
-            &mut self.host.popup_fallback,
-            &mut self.host.popup_fallback_seq,
-            PopupFallbackEvent::PostCommit,
-        );
+        let effects = self.step_popup_fallback(PopupFallbackEvent::PostCommit);
         for effect in effects {
             if let PopupFallbackEffect::Resolve(picked) = effect {
                 let effective = if field_missing { None } else { picked };
@@ -273,6 +312,9 @@ impl RuntimeCore {
         tx: &mut Tx,
         mut end_of_frame: Option<&mut crate::runtime::frame::EndOfFrameRequests>,
     ) -> bool {
+        if crate::compose::offscreen_dialogs_suppressed() {
+            return false;
+        }
         let mut changed = false;
         let auto_event = match &self.host.popup_fallback {
             PopupFallbackState::Open { queued_at_open, .. } if self.host.popups.len() > *queued_at_open + 1 => {
@@ -284,7 +326,7 @@ impl RuntimeCore {
             _ => None,
         };
         if let Some(ev) = auto_event {
-            let effects = step(&mut self.host.popup_fallback, &mut self.host.popup_fallback_seq, ev);
+            let effects = self.step_popup_fallback(ev);
             for effect in effects {
                 if let PopupFallbackEffect::Resolve(picked) = effect {
                     let mut post_tx = self.transaction(app);
@@ -351,6 +393,9 @@ impl RuntimeCore {
     }
 
     fn deliver_one_popup_fallback_no_commit(&mut self, app: &mut dyn AppDriver, post_tx: &mut Tx) -> bool {
+        if crate::compose::offscreen_dialogs_suppressed() || self.host.popups.front_is_offscreen() {
+            return false;
+        }
         let Some(front) = self.host.popups.front() else { return false };
         if self.host.text_menus && front.text_menu {
             return false;
@@ -372,13 +417,12 @@ impl RuntimeCore {
             }
             Some(Some(show)) => {
                 let request = PopupMenuRequest::from_show(&show, anchor, self.zoom());
-                let effects = step(
-                    &mut self.host.popup_fallback,
-                    &mut self.host.popup_fallback_seq,
+                let effects = self.step_popup_fallback(
                     PopupFallbackEvent::Open { anchor_key, field_path, queued_behind },
                 );
                 for effect in effects {
                     if matches!(effect, PopupFallbackEffect::Deliver) {
+                        self.host.popup_fallback_request_open = Some(request.open_flag());
                         let mut one = self.transaction(app);
                         one.cold_mut().popup_menu_opened = true;
                         if self.panic_recovery_enabled() {
@@ -418,7 +462,7 @@ impl RuntimeCore {
         tx: &mut Tx,
         end_of_frame: Option<&mut crate::runtime::frame::EndOfFrameRequests>,
     ) {
-        let wanted_paste = post_tx.cold().is_some_and(|cold| cold.paste);
+        let wanted_paste = post_tx.cold().is_some_and(|cold| cold.paste > 0);
         let mut deferred = crate::runtime::frame::EndOfFrameRequests::take_from(&mut post_tx);
         self.latch_requests(app, &mut post_tx);
         if wanted_paste && self.edit.clipboard().is_some() {
@@ -427,7 +471,7 @@ impl RuntimeCore {
                     self.frame.queue.push_queued(queued);
                     continue;
                 }
-                let res = self.run_action(app, queued.action, &mut post_tx);
+                let res = self.run_action(app, queued.action, queued.press_activation, &mut post_tx);
                 if res.ran {
                     self.commit.dirty = true;
                 }
@@ -443,7 +487,7 @@ impl RuntimeCore {
         } else {
             deferred.restore_into(&mut post_tx);
         }
-        self.schedule_wakes(post_tx.wakes.drain(..));
+        self.schedule_tx_wakes(&mut post_tx);
         if self.commit.dirty || self.commit.relayout || self.kbd.focus_request.is_some() {
             self.capture_keeps(&mut post_tx);
             self.commit.set_state_unchanged(false);
@@ -457,3 +501,7 @@ impl RuntimeCore {
 #[cfg(test)]
 #[path = "popup_fallback_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "popup_fallback_open_tests.rs"]
+mod open_tests;

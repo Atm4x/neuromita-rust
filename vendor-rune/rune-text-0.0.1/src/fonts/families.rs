@@ -7,7 +7,7 @@ use rune_core::tok::Family;
 use skrifa::string::StringId;
 use skrifa::{FontRef, MetadataProvider};
 
-use crate::{Ink, TextLayout, TextSystem, family_list, is_hidden_size, measure, named_list, names_system_mono};
+use crate::{Ink, TextLayout, TextSystem, family_list, is_hidden_size, measure, named_list, named_list_uses_system_mono, names_system_mono};
 
 #[derive(Default)]
 struct Chosen {
@@ -55,11 +55,12 @@ pub fn choose_emoji_family(family: Option<&str>) {
     });
 }
 
-/// The slot strings for `sans` and `mono`. Web has no system fonts to fall back on, so its
-/// slots end in the bundled faces.
+/// The slot strings for `sans` and `mono`. On web with `embedded-fonts`, slots end in the
+/// bundled faces before falling through to browser/system fonts; without `embedded-fonts`, the
+/// caller's family lists pass straight through to browser/system fallback.
 pub(crate) fn slots(sans: &str, mono: &str) -> (String, String) {
-    if cfg!(target_arch = "wasm32") {
-        (format!("{sans}, Inter"), format!("{mono}, IBM Plex Mono"))
+    if cfg!(all(target_arch = "wasm32", target_os = "unknown")) {
+        super::web_fallback::web_slot_families(sans, mono, cfg!(feature = "embedded-fonts"))
     } else {
         (sans.to_owned(), mono.to_owned())
     }
@@ -77,6 +78,29 @@ impl TextSystem {
             let (_, scripts) = super::script_fonts::chosen_snapshot();
             measure::note_fonts_with_emoji(fonts, families, emoji, &scripts);
             let mut text = TextSystem::new_local(fonts, families);
+            text.apply_emoji_family(emoji);
+            text.chosen = chosen.epoch;
+            text
+        })
+    }
+
+    /// Builds a child-surface [`TextSystem`] (such as an anchored popup owned by a parent window)
+    /// inheriting the app's currently registered fonts, families, and emoji preference without
+    /// calling `measure::note_fonts*`, so opening a child surface never overwrites custom fonts or
+    /// bumps [`measure::font_epoch`].
+    #[doc(hidden)]
+    pub fn for_child_surface() -> Self {
+        let (fonts, snap_families, snap_emoji) = measure::active_fonts_snapshot();
+        CHOSEN.with_borrow(|chosen| {
+            let families = chosen.families.as_ref().map_or(
+                (snap_families.0.as_str(), snap_families.1.as_str()),
+                |(sans, mono)| (sans.as_str(), mono.as_str()),
+            );
+            let emoji = match chosen.emoji.as_ref() {
+                Some(explicit) => explicit.as_deref(),
+                None => snap_emoji.as_deref(),
+            };
+            let mut text = TextSystem::new_local(&fonts, families);
             text.apply_emoji_family(emoji);
             text.chosen = chosen.epoch;
             text
@@ -133,7 +157,9 @@ impl TextSystem {
         if self.preferred_emoji == next {
             return false;
         }
-        measure::note_emoji_family(next.as_deref());
+        if !self.isolated {
+            measure::note_emoji_family(next.as_deref());
+        }
         self.apply_emoji_family(next.as_deref());
         true
     }
@@ -159,7 +185,9 @@ impl TextSystem {
         if self.families.0 == sans && self.families.1 == mono {
             return false;
         }
-        measure::note_families(sans, mono);
+        if !self.isolated {
+            measure::note_families(sans, mono);
+        }
         self.apply_families(sans, mono);
         true
     }
@@ -187,6 +215,7 @@ impl TextSystem {
         family == rune_core::tok::Family::SystemMono
             || (self.slot_system_mono[1] && (family == rune_core::tok::Family::Mono || has_mono_span))
             || (self.slot_system_mono[0] && matches!(family, rune_core::tok::Family::Sans | rune_core::tok::Family::Named(_)))
+            || matches!(family, rune_core::tok::Family::Named(list) if named_list_uses_system_mono(list))
     }
 
     /// Generation counter incremented whenever [`Self::drop_shaped`] clears shaped caches (font
@@ -198,10 +227,20 @@ impl TextSystem {
         self.shaped_epoch
     }
 
+    /// Synchronizes global language and script-fallback changes before layout checks
+    /// [`Self::text_epoch`], so commits that reuse every text node still observe updates made
+    /// through [`crate::set_language`] or [`crate::set_script_fonts`].
+    #[doc(hidden)]
+    pub fn sync_external_fonts(&mut self) {
+        self.follow_language();
+        self.follow_script_fonts();
+    }
+
     /// Drops every layout, run and measurement shaped so far, for new families or a new
     /// language. Glyphs stay in the atlas under their own font's key until they age out.
     pub(crate) fn drop_shaped(&mut self) {
         self.shaped_epoch = self.shaped_epoch.wrapping_add(1);
+        self.has_unresolved_fallback = false;
         self.layouts.clear();
         self.shapes.clear();
         self.superseded.clear();
@@ -216,10 +255,22 @@ impl TextSystem {
         self.glyph_cache.clear();
     }
 
+    /// Drops shaped caches after synchronous fallback registration only when an earlier layout in
+    /// this epoch produced `.notdef` glyphs or deferred an async fallback lookup.
+    pub(crate) fn drop_shaped_if_unresolved(&mut self) {
+        if self.has_unresolved_fallback {
+            self.drop_shaped();
+        }
+        self.sync_fonts_gauge();
+    }
+
     /// Whether families, the emoji family, or runtime faces changed since this text system last
     /// followed them.
     #[doc(hidden)]
     pub fn families_behind(&self) -> bool {
+        if self.isolated {
+            return self.full_faces_behind() || self.async_fallbacks_ready();
+        }
         CHOSEN.with_borrow(|chosen| chosen.epoch != self.chosen)
             || self.script_fonts_behind()
             || self.full_faces_behind()
@@ -230,6 +281,9 @@ impl TextSystem {
     /// changed.
     #[doc(hidden)]
     pub fn follow_chosen(&mut self) -> bool {
+        if self.isolated {
+            return false;
+        }
         let mut changed = CHOSEN.with_borrow(|chosen| {
             if chosen.epoch == self.chosen {
                 return false;
@@ -261,10 +315,10 @@ impl TextSystem {
             }?;
             collection.family_name(id).map(str::to_owned)
         };
-        match family {
+        let resolved = match family {
             Family::Sans => family_list(&self.sans, system, &self.sans).into_iter().find_map(&mut find),
             Family::Mono => family_list(&self.mono, system, &self.sans).into_iter().find_map(&mut find),
-            Family::Named(list) => named_list(list)
+            Family::Named(list) => named_list(list, system)
                 .into_iter()
                 .chain(family_list(&self.sans, system, &self.sans))
                 .find_map(&mut find),
@@ -273,7 +327,16 @@ impl TextSystem {
                 .map(|name| FontFamilyName::named(name.as_str()))
                 .chain(family_list(&self.mono, system, &self.sans))
                 .find_map(&mut find),
+        };
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        if resolved.is_none() {
+            return super::platform_face::FAMILY
+                .iter()
+                .copied()
+                .map(FontFamilyName::named)
+                .find_map(&mut find);
         }
+        resolved
     }
 }
 
@@ -282,6 +345,8 @@ impl TextSystem {
 pub fn resolved_family_of(layout: &TextLayout) -> Option<String> {
     match layout {
         TextLayout::Single(l) => layout_resolved_family(l),
+        TextLayout::Columns(c) => layout_resolved_family(&c.layout),
+        TextLayout::Custom(_) => None,
         TextLayout::Paragraphs(p) => p
             .paragraphs
             .iter()

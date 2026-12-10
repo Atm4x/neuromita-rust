@@ -122,7 +122,7 @@ fn deleting_a_focused_row_does_not_call_its_stale_edit_accessor() {
     let mut rt = Runtime::new(vec![edit], view, (100.0, 100.0), Env::new(true, 1.0));
     rt.frame(0.0);
     let path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("delete")).unwrap().path.clone();
-    rt.frame.queue.push(Action::Press(path, crate::PointerButton::Primary, false, None));
+    rt.frame.queue.push(Action::Press(path.to_string(), crate::PointerButton::Primary, false, None));
     rt.frame(0.0);
     assert!(rt.state.is_empty());
     assert!(!rt.has_focus());
@@ -554,13 +554,15 @@ fn hoverable_child_with_own_cursor_overrides_draggable_parent() {
     rt.pointer_move(50.0, 100.0);
     assert_eq!(rt.cursor(), Cursor::Crosshair, "hoverable child inherits cursor from wrapper inside parent");
     rt.pointer_move(200.0, 100.0);
-    assert_eq!(rt.cursor(), Cursor::Grab, "outside the hoverable child, the draggable parent's cursor shows");
+    assert_eq!(rt.cursor(), Cursor::Crosshair, "handler-less wrapper with explicit cursor overrides draggable parent inside its bounds");
     rt.pointer_move(50.0, 140.0);
     assert_eq!(rt.cursor(), Cursor::Pointer, "a pointer-move observer without a cursor does not mask a pressable sibling");
     rt.pointer_move(100.0, 180.0);
     assert_eq!(rt.cursor(), Cursor::Grab, "bare area of the draggable parent shows Grab");
     rt.pointer_move(50.0, 230.0);
     assert_eq!(rt.cursor(), Cursor::Move, "hoverable child with no primary ancestor inherits cursor from its wrapper");
+    rt.pointer_move(200.0, 230.0);
+    assert_eq!(rt.cursor(), Cursor::Default, "handler-less cursor outside any hit target stays default");
 }
 
 #[test]

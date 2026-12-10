@@ -729,12 +729,19 @@ fn ordering_of_ask_let_go_configure_closed_and_withdrawal_destroys_at_most_once(
         assert!(has_live_inhibitor(&layer));
 
         // Compositor sends zwlr_layer_surface_v1.closed -> inhibitor destroyed once.
+        // Async server events (wl_seat.capabilities / inhibitor.active) may arrive ahead of the
+        // CloseSync wl_callback.done reply, so pump until the close sync finishes.
         send_msg(&mut server_tx, layer_id, 1, &[])?;
-        host_read_once(&host);
-        let _ = layer.dispatch();
-        host_read_once(&host);
-        let changes = layer.dispatch();
-        assert_eq!(changes.closed, Some(CloseKind::Closed));
+        let mut closed = None;
+        for _ in 0..8 {
+            host_read_once(&host);
+            let changes = layer.dispatch();
+            if changes.closed.is_some() {
+                closed = changes.closed;
+                break;
+            }
+        }
+        assert_eq!(closed, Some(CloseKind::Closed));
         assert!(!has_live_inhibitor(&layer));
 
         // Post-closed asks must not create a new inhibitor.
@@ -817,7 +824,7 @@ fn watchdog_stall_release_destroys_shortcuts_inhibitor_and_recovers_on_request_k
     let w = wakes.clone();
     layer.watch_exclusive_keys_with_stall(
         Arc::new(move || {
-            w.fetch_add(1, Ordering::Relaxed);
+            w.fetch_add(1, Ordering::Release);
         }),
         true,
         Duration::from_millis(60),
@@ -826,19 +833,19 @@ fn watchdog_stall_release_destroys_shortcuts_inhibitor_and_recovers_on_request_k
     layer.state.keyboard_focus = super::keyboard::FocusState::Focused;
 
     let mut released = false;
-    for _ in 0..100 {
+    for _ in 0..200 {
         if layer
             .key_watchdog
             .as_ref()
             .is_some_and(super::key_watchdog::KeyWatchdog::is_released_pending)
+            && wakes.load(Ordering::Acquire) >= 1
         {
             released = true;
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(released, "watchdog must release exclusive keys after stall timeout");
-    assert!(wakes.load(Ordering::Relaxed) >= 1, "watchdog must probe idle loop before releasing");
+    assert!(released, "watchdog must release exclusive keys and wake loop after stall timeout");
 
     // While the loop is still stalled (before dispatch), the watchdog must already have sent
     // zwp_keyboard_shortcuts_inhibitor_v1.destroy and set_keyboard_interactivity(None).

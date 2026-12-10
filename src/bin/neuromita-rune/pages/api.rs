@@ -23,7 +23,7 @@ fn input(s: &State, f: Field, key: &str, title: &str, hint: String, enabled: boo
 fn link(_s: &State, title: String, url: &'static str) -> El {
     let enabled = url.starts_with("https://");
     label(title.clone(), 12.0, 400.0, if enabled { ACCENT_HOVER } else { MUTED }).role("link").label(title)
-        .focusable(enabled).disabled(!enabled).on_press_tx(move |s: &mut State, tx| {
+        .focusable(enabled).disabled(!enabled).on_press(move |s: &mut State, tx: &mut rune::Tx| {
             if enabled && tx.open_url(url).is_err() { s.api_ui.error = Some(s.t(tr::api_unavailable())); }
         })
 }

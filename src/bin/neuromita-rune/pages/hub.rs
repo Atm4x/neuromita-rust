@@ -244,7 +244,7 @@ fn card_view(s: &State, card: &Card) -> El {
             controls = controls.child(action(&format!("hub-open-{id}"), &s.t(tr::hub_open()))
                 .size(36.0, 36.0).px(0.0).disabled(s.hub.locked())
                 .child(s.assets.icon("settings", 16.0, ICON))
-                .on_press_tx(move |s: &mut State, tx| { s.hub_open(k.clone()); tx.instant(); }));
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| { s.hub_open(k.clone()); tx.instant(); }));
         } else {
             let k = key.clone();
             let prepared = card.status == SpeechHubResourceState::PackageOnly;
@@ -327,7 +327,7 @@ fn voice_set_catalog(s: &State) -> El {
     col().grow(1.0).min_h(0.0).gap(12.0).child(category_bar(s))
         .child(row().items_center().gap(9.0).child(heading(s.t(tr::hub_voice_sets())).grow(1.0))
             .child(button("hub-voice-set-refresh", s.t(tr::refresh())).disabled(s.hub.locked()).on_press(|s: &mut State| s.hub_submit(Pending::VoiceSet, Command::RefreshVoiceSets)))
-            .child(button("hub-voice-set-import", s.t(tr::hub_voice_set_import())).disabled(s.hub.locked()).on_press_tx(|s: &mut State, tx| {
+            .child(button("hub-voice-set-import", s.t(tr::hub_voice_set_import())).disabled(s.hub.locked()).on_press(|s: &mut State, tx: &mut rune::Tx| {
                 tx.open_file(FileDialogOptions { title: s.t(tr::hub_voice_set_import()), ..Default::default() }, |s: &mut State, result, _| match result {
                     Ok(Some(path)) => s.hub_submit(Pending::VoiceSet, Command::ImportVoiceSet(path)),
                     Ok(None) => {}, Err(error) => s.hub.error = Some(error.to_string()),
@@ -544,7 +544,7 @@ fn recipe_dialog(s: &State, key: &Key, layer: &mut Vec<El>) -> El {
         (Some(_), _) => { content = content.child(label(heading_text.clone(),15.0,600.0,TEXT)).child(recipe_progress(s)).child(label(s.t(tr::hub_recipe_background_hint()),12.0,400.0,MUTED).wrap()); }
     }
     let trt = recipe.and_then(|r| r.plan.as_ref()).is_some_and(|plan| plan.requires_license()) && stage == Some(RecipeStage::Review);
-    if trt { content = content.child(button("hub-runtime-license", s.t(tr::hub_license())).on_press_tx(|_: &mut State, tx| { let _ = tx.open_url(TENSORRT_LICENSE_URL); })); }
+    if trt { content = content.child(button("hub-runtime-license", s.t(tr::hub_license())).on_press(|_: &mut State, tx: &mut rune::Tx| { let _ = tx.open_url(TENSORRT_LICENSE_URL); })); }
     let mut footer = row().justify_end().items_center().gap(8.0);
     if stage != Some(RecipeStage::Review) {
         footer = footer.child(super::super::settings_kit::button("hub-confirm-cancel", s.t(tr::hub_recipe_close()),None,false).on_press(|s: &mut State| s.hub_cancel_confirmation()));
@@ -640,8 +640,8 @@ fn confirm(s: &State, confirm: &Confirm, layer: &mut Vec<El>) -> El {
         .child(body(details).wrap());
     if trt {
         result = result.child(
-            button("hub-runtime-license", s.t(tr::hub_license())).on_press_tx(
-                |_: &mut State, tx| {
+            button("hub-runtime-license", s.t(tr::hub_license())).on_press(
+                |_: &mut State, tx: &mut rune::Tx| {
                     let _ = tx.open_url(TENSORRT_LICENSE_URL);
                 },
             ),

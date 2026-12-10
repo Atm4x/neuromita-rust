@@ -66,9 +66,9 @@ pub(crate) enum FocusEvent {
     Pointed,
     /// A press on content that takes no focus: Tab goes on from there.
     StartAt(String),
-    /// `Tx::blur` or a modal returning focus to nowhere: focus was dropped explicitly, so nothing
-    /// hands the keyboard on when the element it left goes too, unlike Escape or a press that
-    /// blurred a non-modal field.
+    /// `Tx::blur`, `Cx::no_focus_rescue`, or a modal returning focus to nowhere: focus was
+    /// dropped without rescue, so nothing hands the keyboard on when the element it left goes
+    /// too, unlike Escape or a press that blurred a non-modal field under default focus rescue.
     Dropped,
     /// A commit settled with no press held, or `Tx::blur`: a blur it carried is final.
     Settled,
@@ -323,9 +323,15 @@ pub(crate) struct KeyboardState {
     pub(in crate::runtime) held: crate::runtime::physical_dispatch::Activation,
     /// Modifier keys down, for `Key::Modifier` (off unless the app opts in).
     pub(super) modifier_keys: crate::runtime::modifier_keys::ModifierKeys,
+    /// Menu access-key underline cues, lone-Alt tap tracking, and saved pre-menubar focus.
+    pub(in crate::runtime) access_keys: crate::runtime::focus::access_keys::AccessKeyState,
+    /// Opt-in core keymap engine, pending chord machine, and tracked view-read channel.
+    pub(in crate::runtime) keymap: crate::runtime::input::keymap::KeymapRuntime,
     /// Key releases an input method takes, and the focus where the held non-IME key(s) went
     /// down, so a release after focus moves still reaches that element first.
     pub(super) key_releases: crate::runtime::key_releases::KeyReleases,
+    /// Whether an app/window `on_key_up_capture` hook is installed on the matching `RuntimeHooks`.
+    pub(super) has_on_key_up_capture: bool,
     /// The open modals and where focus returns as each closes (`modal_focus`).
     pub(super) modal_focus: crate::runtime::modal_focus::ModalFocus,
     /// Focus when the running commit began, before a new view's focus request applied: what a
@@ -368,6 +374,8 @@ pub(crate) struct KeyboardState {
     focus_returned: bool,
     /// Whether the most recently dispatched key press was consumed by a Rune handler or editor.
     last_key_consumed: bool,
+    /// Platform first-responder handoff state machine for hosted `El::native_view` containers.
+    pub(crate) native_view_focus: crate::native_view::focus::NativeViewFocus,
 }
 
 impl KeyboardState {
@@ -381,10 +389,13 @@ impl KeyboardState {
             type_select: Default::default(),
             held: Default::default(),
             modifier_keys: Default::default(),
+            access_keys: Default::default(),
+            keymap: crate::runtime::input::keymap::KeymapRuntime::new(),
             mods_heard: Default::default(),
             held_mods: Default::default(),
             key_modifier_state: Default::default(),
             key_releases: Default::default(),
+            has_on_key_up_capture: false,
             keys_lost: false,
             focus_lost_sent: false,
             focus_lost_dirty: false,
@@ -397,6 +408,7 @@ impl KeyboardState {
             focus_owed: None,
             focus_returned: false,
             last_key_consumed: false,
+            native_view_focus: crate::native_view::focus::NativeViewFocus::default(),
             unmounted_focused: Vec::new(),
             synced_inputs: rustc_hash::FxHashMap::default(),
             synced_inputs_gen: 0,
@@ -454,8 +466,13 @@ impl KeyboardState {
     }
 
     #[inline]
-    pub(super) fn composing_release(&mut self) {
-        self.key_releases.composing_release();
+    pub(super) fn release_unrouted_key(
+        &mut self,
+        composing: bool,
+        physical: Option<crate::PhysicalKeyCode>,
+        logical: Option<&crate::Key>,
+    ) {
+        self.key_releases.release_unrouted(composing, physical, logical);
     }
 
     #[inline]

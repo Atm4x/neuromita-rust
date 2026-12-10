@@ -124,8 +124,23 @@ impl RuntimeCore {
         drag_cancelled: &mut bool,
         #[cfg(debug_assertions)] ran_other: &mut bool,
     ) {
-        let mut iter = queue.into_iter();
-        while let Some(Queued { action, at, input }) = iter.next() {
+        let mut pending_actions = queue.into_deque();
+        while let Some(queued) = pending_actions.pop_front() {
+            if tx.cold().is_some_and(|cold| cold.paste > 0) {
+                self.latch_paste_requests(tx);
+            }
+            if self.edit.paste_queue.should_buffer(&queued.action) {
+                if let Some(flushed) = self.edit.paste_queue.buffer_or_overflow(queued) {
+                    for item in flushed.into_iter().rev() {
+                        pending_actions.push_front(item);
+                    }
+                }
+                continue;
+            }
+            let Queued { action, at, input, press_activation, a11y_fence } = queued;
+            if let Some(fence) = a11y_fence && !self.verify_queued_a11y_fence(fence) {
+                continue;
+            }
             if *drag_cancelled {
                 match &action {
                     Action::Drag(_, d, _) | Action::DragRepeat(_, d, _) if d.phase != Phase::Down => continue,
@@ -136,14 +151,14 @@ impl RuntimeCore {
             if matches!(action, Action::Key { stage: false, .. } | Action::Physical(crate::PhysicalInput::Key { pressed: true, .. }, _, _) | Action::KeyboardEdit { .. }) {
                 crate::marks::input_handled(true);
             }
-            *pointer_hover |= matches!(action, Action::Hover(_));
+            *pointer_hover |= matches!(action, Action::Hover(_) | Action::HoverChange(_, true) | Action::HoverFocus(Some(_)));
             // The user's own key or press takes over from a `Tx::focus_when_shown` still waiting.
             if matches!(action, Action::Key { stage: false, .. } | Action::Physical(crate::PhysicalInput::Key { pressed: true, .. }, _, _) | Action::KeyboardEdit { .. } | Action::Press(..) | Action::Focus(..)) {
                 self.kbd.focus_owed = None;
             }
             // State may have requested focus on a newly mounted field. Resolve the new tree before
             // routing this frame's text, not after it has gone to the previous field.
-            let routed = matches!(&action, Action::Key { .. } | Action::KeyUp(_) | Action::Physical(..) | Action::Ime(_) | Action::FinishIme { .. } | Action::KeyboardEdit { .. } | Action::KeyboardClosed(_) | Action::Paste(..) | Action::Files(_) | Action::SecondaryRepost { .. } | Action::WheelRepost(_));
+            let routed = matches!(&action, Action::Key { .. } | Action::KeyUp(_) | Action::Keymap(_) | Action::Physical(..) | Action::Ime(_) | Action::EditCommands(_) | Action::FinishIme { .. } | Action::KeyboardEdit { .. } | Action::KeyboardClosed(_) | Action::Paste(..) | Action::Files(_) | Action::SecondaryRepost { .. } | Action::WheelRepost(_));
             if routed {
                 self.latch_playground(app, tx);
                 self.latch_focus(tx);
@@ -153,17 +168,30 @@ impl RuntimeCore {
                 if let Some(picked) = tx.take_cold(|cold| &mut cold.popup_menu_resolution) {
                     self.latch_popup_menu_resolution(app, picked, tx);
                 }
+                self.latch_drop_finishes(tx);
+                for token in tx.take_cold(|cold| &mut cold.retained_invalidations) {
+                    if token.invalidate() && !self.commit.retained.owns_token(&token) {
+                        self.commit.dirty = true;
+                    }
+                }
             }
+            let retained_routed = routed && self.commit.retained.prune_and_has_live();
             // Both callbacks see ordinary &mut S. Observe the poll's tree now, without drawing it
             // or advancing time. A key already needed this same routing boundary.
             let split = self.motion.motion_needs_cause() && *why & CommitWhy::POLL != 0 && (input || routed);
-            if split || (*ran || self.commit.dirty || !tx.reveals_asked().is_empty()) && routed {
+            if split || (*ran || self.commit.dirty || retained_routed || !tx.reveals_asked().is_empty()) && routed {
                 if split {
                     let deferred = EndOfFrameRequests::take_from(tx);
                     self.latch_requests(app, tx);
                     deferred.restore_into(tx);
                 }
-                if *ran || self.commit.dirty {
+                if *ran || self.commit.dirty || retained_routed {
+                    if retained_routed && !*ran && !self.commit.dirty && !self.commit.is_settling() && !*ran_layout {
+                        self.commit.set_state_unchanged(self.commit.commits > 0);
+                    }
+                    if retained_routed {
+                        *why |= CommitWhy::RETAINED;
+                    }
                     let tracing = self.tracing();
                     self.motion.capture_flights(&self.tree.nodes, &mut self.paint, &mut self.text, self.env.scale, self.viewport, self.t, tracing, tx);
                     match self.commit.pending_settle() {
@@ -174,6 +202,7 @@ impl RuntimeCore {
                     self.settled |= tx.commit.lands();
                     #[cfg(debug_assertions)]
                     if *ran_other || self.commit.dirty || *ran_layout { self.frame.clear_live_check(); }
+                    self.capture_highlight_read_anchors(tx);
                     self.capture_keeps(tx);
                     tx.unprompted = self.motion.motion_needs_cause() && *why & CommitWhy::INPUT == 0 && !tx.asked_motion;
                     if split && tx.unprompted { tx.commit = tx.commit.without_input(); }
@@ -198,9 +227,17 @@ impl RuntimeCore {
                     tx.follow_edge = false;
                     *ran_layout = false;
                 } else if !tx.reveals_asked().is_empty() {
+                    let released = tx.cold()
+                        .filter(|cold| !cold.scroll_releases.is_empty())
+                        .map(|cold| cold.scroll_releases.clone())
+                        .map(|keys| self.release_stick_bottoms(&keys))
+                        .unwrap_or_default();
                     self.drop_scroll_holds();
-                    for r in tx.take_cold(|cold| &mut cold.scroll_to) { self.reveal_row(app, &r, tx.commit.snaps()); }
+                    for r in tx.take_cold(|cold| &mut cold.scroll_to) { self.reveal_row(app, &r, tx.commit.snaps(), &released); }
                 }
+            }
+            if let Some(fence) = a11y_fence && !self.verify_queued_a11y_fence(fence) {
+                continue;
             }
             let _input = crate::input::time::scope(at);
             if matches!(action, Action::Key { .. } | Action::Physical(..)) && let Some(request) = tx.take_cold(|cold| &mut cold.select) {
@@ -208,15 +245,15 @@ impl RuntimeCore {
                 self.apply_select_request(app, request, from_change);
             }
             if matches!(action, Action::Layout(..) | Action::ScreenLayout(..) | Action::DrawnLayout(_, _, false) | Action::VisibleRows(..)) {
-                *ran_layout |= self.run_action(app, action, tx).ran;
+                *ran_layout |= self.run_action(app, action, press_activation, tx).ran;
             } else {
-                let observer = matches!(action, Action::DrawnLayout(..) | Action::Visible(..) | Action::AtBottom(..) | Action::GrowthSettled(..) | Action::FarFromBottom(..));
+                let observer = matches!(action, Action::DrawnLayout(..) | Action::Visible(..) | Action::Intersection(..) | Action::AtBottom(..) | Action::ScrollSnap(..) | Action::GrowthSettled(..) | Action::FarFromBottom(..));
                 #[cfg(debug_assertions)]
                 let checks = self.frame.live_checks();
                 if matches!(action, Action::Physical(crate::PhysicalInput::Modifiers(_), _, _)) {
-                    self.kbd.set_defer_modifier_releases(input::modifier_keys::upcoming_physical_releases(iter.as_slice()));
+                    self.kbd.set_defer_modifier_releases(input::modifier_keys::upcoming_physical_releases(pending_actions.make_contiguous()));
                 }
-                let res = self.run_action(app, action, tx);
+                let res = self.run_action(app, action, press_activation, tx);
                 #[cfg(debug_assertions)]
                 let non_live = res.ran && checks == self.frame.live_checks();
                 #[cfg(not(debug_assertions))]
@@ -228,10 +265,26 @@ impl RuntimeCore {
                 }
                 *ran |= res.ran;
                 *ran_shared |= res.shared;
-                if res.ran { *why |= if input { CommitWhy::INPUT } else { CommitWhy::DIRTY }; }
+                if res.ran { *why |= if input { CommitWhy::INPUT } else { CommitWhy::DIRTY }; } else if res.retained_only && input { *why |= CommitWhy::INPUT; }
             }
             if self.commit.panic.caught_in_frame() {
                 break;
+            }
+            if self.has_raw_touch_replay() {
+                self.flush_raw_touch_replay(
+                    app,
+                    tx,
+                    ran,
+                    ran_shared,
+                    why,
+                    handler_ran,
+                    drag_cancelled,
+                    #[cfg(debug_assertions)]
+                    ran_other,
+                );
+                if self.commit.panic.caught_in_frame() {
+                    break;
+                }
             }
             self.run_pick_reads(app, tx);
             if self.commit.panic.caught_in_frame() {
@@ -305,7 +358,7 @@ impl RuntimeCore {
                 !c.rt.commit.panic.caught_in_frame()
                     && (*c.handler_ran
                         || c.tx.request_poll
-                        || c.tx.cold().is_some_and(|cold| !cold.keys.is_empty())
+                        || c.tx.cold().is_some_and(|cold| !cold.keys.is_empty() || !cold.dispatch_actions.is_empty() || cold.keymap_op.is_some() || cold.cancel_pending_key_sequence)
                         || (c.rt.frame.queue.has_input() && !c.rt.files_held()))
             },
             |c, _| {
@@ -339,6 +392,7 @@ impl RuntimeCore {
                 for ev in c.tx.take_cold(|cold| &mut cold.keys) {
                     c.rt.key(ev);
                 }
+                c.rt.latch_keymap(c.tx);
                 let mut drag_cancelled = c.rt.flush_cancel_pointer(
                     c.app,
                     c.tx,

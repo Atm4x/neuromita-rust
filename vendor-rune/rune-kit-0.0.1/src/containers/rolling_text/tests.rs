@@ -218,6 +218,45 @@ fn prose_keeps_its_prefixes_suffixes_and_runs() {
     assert_eq!(kept("e\u{301}x", "e\u{301}y"), "e\u{301}_");
 }
 
+fn kept_in(old: &str, new: &str, trailing: bool) -> String {
+    let (o, n): (Vec<&str>, Vec<&str>) = (old.graphemes(true).collect(), new.graphemes(true).collect());
+    diff(&o, &n, trailing).iter().zip(&n).map(|(m, c)| if m.is_some() { *c } else { "_" }).collect()
+}
+
+/// The literal segment before a number is diffed on its own: "Copy password" against
+/// "Copied, clears in ", whose "a" and "s" sit the same distance from the end as in "password".
+#[test]
+fn a_leading_label_holds_lone_letters_in_place_from_its_start() {
+    let seg = |t: &str| split(t).segments[0].iter().map(|(_, g)| g.clone()).collect::<String>();
+    assert_eq!(seg("Copied, clears in 0:30"), "Copied, clears in ");
+    assert_eq!(kept_in("Copy password", "Copied, clears in ", false), "Cop_______________");
+    assert_eq!(kept_in("ab:x", "cd:y", false), "__:_", "a lone match in the same place from the start holds");
+    assert_eq!(kept_in("ab:x", "c:y", false), "___", "one that only lines up from the end changes");
+    assert_eq!(kept_in("ab:x", "c:y", true), "_:_", "a trailing label counts places from its end");
+    assert_eq!(kept_in("hello world", "hi world", false), "h_ world");
+    assert_eq!(kept_in("hello world", "hi world", true), "h_ world");
+}
+
+/// "Copy password" → "Copied, clears in 0:30" keeps "Cop" where it was; nothing else in the old
+/// label slides across to a new place.
+#[test]
+fn copy_password_keeps_only_its_prefix_and_glides_nothing_across() {
+    let before = plan("copy-password", "Copy password");
+    let after = plan("copy-password", "Copied, clears in 0:30");
+    let old: std::collections::HashMap<&str, &memory::Col> = before.cols.iter().map(|c| (c.token.as_str(), c)).collect();
+    let stayed: Vec<(&memory::Col, &memory::Col)> = after.cols.iter().filter_map(|c| old.get(c.token.as_str()).map(|o| (*o, c))).collect();
+    assert_eq!(stayed.iter().map(|(_, c)| c.text.as_str()).collect::<String>(), "Cop");
+    for (o, c) in &stayed {
+        assert!(!c.enters && (c.x - o.x).abs() < 0.01, "{:?} moved from {} to {}", c.text, o.x, c.x);
+    }
+    let a = after.cols.iter().find(|c| c.text == "a").unwrap();
+    let s = after.cols.iter().find(|c| c.text == "s").unwrap();
+    assert!(a.enters && s.enters, "the a and s of \"clears\" are new, not \"password\"'s gliding over");
+    let password_a = before.cols.iter().find(|c| c.text == "a").unwrap();
+    assert!(after.cols.iter().all(|c| c.id != password_a.id), "the old a leaves");
+    assert!(after.cols.iter().filter(|c| c.replaces).all(|c| c.dx.abs() < 20.0), "replacements crossfade near where they land");
+}
+
 #[test]
 fn replaced_prose_pairs_within_each_changed_run() {
     let m = [Some(0), None, None, Some(2)];
@@ -261,4 +300,124 @@ fn magnitude_trend_compares_padded_fractions_and_grouped_integers_accurately() {
     assert_eq!(mag("1.25").trend(&mag("1.2")), -1);
     assert_eq!(mag("$1,234.50").trend(&mag("$1,234.501")), 1);
     assert_eq!(mag("$1,234.501").trend(&mag("$1,234.5")), -1);
+}
+
+#[test]
+fn memory_isolates_same_key_across_runtimes_on_one_thread() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct State {
+        text: &'static str,
+        last: Rc<RefCell<Option<(u64, memory::Wheel)>>>,
+    }
+
+    fn view(s: &State, _: &mut rune::Cx<State>) -> El {
+        let p = memory::plan("shared-rt-key", s.text, FONT, OPTS);
+        let w = wheel_of(&p, "n0d0").clone();
+        *s.last.borrow_mut() = Some((rune::current_runtime_id(), w));
+        rune::el()
+    }
+
+    let last_a = Rc::new(RefCell::new(None));
+    let last_b = Rc::new(RefCell::new(None));
+    let mut rt_a = rune::Runtime::new(
+        State { text: "1", last: last_a.clone() },
+        view,
+        (200.0, 100.0),
+        rune::Env::new(true, 1.0),
+    );
+    let mut rt_b = rune::Runtime::new(
+        State { text: "5", last: last_b.clone() },
+        view,
+        (200.0, 100.0),
+        rune::Env::new(true, 1.0),
+    );
+
+    rt_a.frame(0.0);
+    let (id_a, wa1) = last_a.borrow().clone().unwrap();
+    assert_ne!(id_a, 0);
+    assert_eq!((wa1.base, wa1.target, wa1.moved, wa1.rolls), (1, 1, 0, 0));
+
+    // A second runtime on the same thread using the same key starts fresh rather than rolling from rt_a.
+    rt_b.frame(0.0);
+    let (id_b, wb1) = last_b.borrow().clone().unwrap();
+    assert_ne!(id_b, 0);
+    assert_ne!(id_a, id_b);
+    assert_eq!((wb1.base, wb1.target, wb1.moved, wb1.rolls), (5, 5, 0, 0));
+
+    // Updating rt_a rolls from its own previous "1" -> "2", unaffected by rt_b's "5".
+    rt_a.update(|s, _| s.text = "2");
+    rt_a.frame(0.0);
+    let (_, wa2) = last_a.borrow().clone().unwrap();
+    assert_eq!((wa2.base, wa2.target, wa2.moved, wa2.rolls), (1, 2, 1, 1));
+
+    // Updating rt_b rolls from its own previous "5" -> "6", unaffected by rt_a's "2".
+    rt_b.update(|s, _| s.text = "6");
+    rt_b.frame(0.0);
+    let (_, wb2) = last_b.borrow().clone().unwrap();
+    assert_eq!((wb2.base, wb2.target, wb2.moved, wb2.rolls), (5, 6, 1, 1));
+}
+
+/// Rolled digits ("9" -> "10" -> "11" -> "12") must land on the exact same device-pixel baseline
+/// as unrolled digits and plain `text(...)` at every fractional scale: a reel's internal
+/// `El::offset` cancels its face's `El::absolute` and must not shift rolled digits via
+/// `offset_delta_px`.
+#[test]
+fn rolled_digits_keep_identical_baseline_at_fractional_scales() {
+    use rune::render::KIND_GLYPH;
+    const UI: TextStyle = TextStyle::new(13.0, 440.0).lh(16.0);
+    const SCALES: [f32; 9] = [1.0, 1.1, 1.25, 1.3333334, 1.5, 1.6666666, 1.75, 1.8, 2.0];
+
+    struct State {
+        key: &'static str,
+        label: &'static str,
+    }
+
+    fn view(s: &State, _: &mut rune::Cx<State>) -> El {
+        let k = Kit::neutral(true);
+        rune::col().size(240.0, 80.0).pt(20.25).child(
+            rune::row()
+                .key("line")
+                .h(28.0)
+                .gap(12.0)
+                .center_y()
+                .child(RollingText::new(s.key, s.label).font(UI).color(Color::WHITE).build(&k))
+                .child(rune::text(s.label).key("plain").font(UI.features("\"tnum\"")).color(Color::WHITE)),
+        )
+    }
+
+    const KEYS: [&str; 9] = ["odo-a0", "odo-a1", "odo-a2", "odo-a3", "odo-a4", "odo-a5", "odo-a6", "odo-a7", "odo-a8"];
+    for (idx, scale) in SCALES.into_iter().enumerate() {
+        let key = KEYS[idx];
+        let mut rt = rune::Runtime::new(
+            State { key, label: "9" },
+            view,
+            (240.0, 80.0),
+            rune::Env::new(true, scale),
+        );
+        rt.frame(0.0);
+        for next in ["10", "11", "12", "11"] {
+            rt.update(move |s, _| s.label = next);
+            for f in 0..80 {
+                rt.frame(if f == 0 { 0.0 } else { 1.0 / 60.0 });
+            }
+            let plain = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("plain")).unwrap();
+            let split_x = plain.rect[0] * scale - 2.0;
+            let odo_ys: Vec<f32> = rt.instances.iter()
+                .filter(|q| q.params[1] == KIND_GLYPH && q.rect[0] < split_x && q.fill[3] > 0.5)
+                .map(|q| q.rect[1])
+                .collect();
+            let plain_ys: Vec<f32> = rt.instances.iter()
+                .filter(|q| q.params[1] == KIND_GLYPH && q.rect[0] >= split_x && q.fill[3] > 0.5)
+                .map(|q| q.rect[1])
+                .collect();
+            assert_eq!(odo_ys.len(), 2, "scale={scale} next={next}: expected 2 rolled digit glyphs, got {odo_ys:?}");
+            assert_eq!(plain_ys.len(), 2, "scale={scale} next={next}: expected 2 plain digit glyphs, got {plain_ys:?}");
+            assert_eq!(
+                odo_ys, plain_ys,
+                "scale={scale} next={next}: rolled digits misaligned vs plain text: odo={odo_ys:?} plain={plain_ys:?}"
+            );
+        }
+    }
 }

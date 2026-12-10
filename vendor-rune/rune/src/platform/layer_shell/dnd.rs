@@ -34,9 +34,11 @@ use crate::platform::wayland::drag_source::machine::{
 };
 use crate::platform::wayland::drag_source::mime::{OfferedMime, dnd_action_mask, offers_from_item};
 use crate::platform::wayland::drag_source::report_done;
+use std::borrow::Cow;
+
 use crate::platform::wayland::drop::machine::{
-    self as drop_machine, Effect as DropEffect, Event as DropEvent, MAX_URI_LIST_BYTES, OfferId,
-    OfferSet, ReadOutcome, ReadPhase, SelectedAction, State as DropState, SurfaceId, URI_LIST_MIME,
+    self as drop_machine, Effect as DropEffect, Event as DropEvent, OfferId,
+    OfferSet, ReadOutcome, ReadPhase, SelectedAction, State as DropState, SurfaceId,
     WindowToken,
 };
 use crate::platform::wayland::pipe::unix::{ActiveReader, CancelToken, make_pipe};
@@ -84,9 +86,6 @@ pub(super) struct DndState {
     drop_state: DropState,
     pending_offers: OfferSet,
     offers: HashMap<OfferId, WlDataOffer>,
-    /// Offer received on `wl_data_device.enter` for a foreign surface (another window/overlay or
-    /// the outside catcher). Destroyed on `leave`/replacement without calling `accept(None)`.
-    foreign_offer: Option<OfferId>,
     drop_seq: Seq,
     readers: HashMap<Attempt, ActiveReader>,
     read_reply_tx: mpsc::Sender<ReadReply>,
@@ -115,7 +114,6 @@ impl Default for DndState {
             drop_state: DropState::Idle,
             pending_offers: OfferSet::default(),
             offers: HashMap::new(),
-            foreign_offer: None,
             drop_seq: Seq::default(),
             readers: HashMap::new(),
             read_reply_tx,
@@ -162,18 +160,9 @@ impl DndState {
     }
 
     fn destroy_offer(&mut self, offer_id: OfferId) {
-        if self.foreign_offer == Some(offer_id) {
-            self.foreign_offer = None;
-        }
         if let Some(offer) = self.offers.remove(&offer_id) {
             offer.destroy();
             self.needs_flush = true;
-        }
-    }
-
-    fn clear_foreign_offer(&mut self) {
-        if let Some(offer_id) = self.foreign_offer.take() {
-            self.destroy_offer(offer_id);
         }
     }
 
@@ -183,7 +172,14 @@ impl DndState {
         }
     }
 
-    fn start_read(&mut self, offer: OfferId, attempt: Attempt, phase: ReadPhase) {
+    fn start_read(
+        &mut self,
+        offer: OfferId,
+        mime: Cow<'static, str>,
+        max_bytes: usize,
+        attempt: Attempt,
+        phase: ReadPhase,
+    ) {
         let Some(wl_offer) = self.offers.get(&offer) else {
             self.read_reply_tx.send(ReadReply { attempt, outcome: ReadOutcome::Error }).ok();
             self.reply_pending.store(true, Ordering::Release);
@@ -196,7 +192,7 @@ impl DndState {
             self.wake();
             return;
         };
-        wl_offer.receive(URI_LIST_MIME.to_owned(), write_fd.as_fd());
+        wl_offer.receive(mime.into_owned(), write_fd.as_fd());
         drop(write_fd);
         self.needs_flush = true;
 
@@ -208,7 +204,7 @@ impl DndState {
             "rune-layer-drop-read",
             read_fd,
             cancel,
-            MAX_URI_LIST_BYTES,
+            max_bytes,
             phase.timeout(),
             move |outcome| {
                 if reply_tx.send(ReadReply { attempt, outcome }).is_ok() {
@@ -235,10 +231,10 @@ impl DndState {
                 let done_tx = self.writer_done_tx.clone();
                 let reply_pending = self.reply_pending.clone();
                 let wake = self.wake.clone();
-                if let Some(writer) = ActiveWriter::spawn(
+                if let Some(writer) = ActiveWriter::spawn_lazy(
                     "rune-layer-drag-write",
                     fd,
-                    payload,
+                    move || payload.resolve(),
                     MAX_PIPE_WRITE_BYTES,
                     PIPE_WRITE_TIMEOUT,
                     move || {
@@ -349,7 +345,6 @@ impl DndState {
 
         let _ = drop_machine::step(&mut self.drop_seq, &mut self.drop_state, DropEvent::Gone);
         ActiveReader::cancel_and_join_all(self.readers.drain().map(|(_, r)| r));
-        self.foreign_offer = None;
         for _ in self.pending_offers.drain_ids() {}
         for (_, offer) in self.offers.drain() {
             offer.destroy();
@@ -358,15 +353,51 @@ impl DndState {
         while self.read_reply_rx.try_recv().is_ok() {}
         while self.writer_done_rx.try_recv().is_ok() {}
     }
+
+    /// Stops local DnD worker threads and forgets every Wayland proxy without calling into
+    /// `libwayland-client`, used when dropping a `LayerSurface` on a dead or closed display.
+    pub(super) fn abandon_dead_display(&mut self) {
+        self.tearing_down = true;
+        self.drag_serial.step(DragSerialEvent::Reset);
+        self.reply_pending.store(false, Ordering::Release);
+        self.pending_fds.clear();
+        for (_, mut live) in self.sources.drain() {
+            ActiveWriter::cancel_and_join_all(&mut live.writers);
+            std::mem::forget(live.icon);
+            std::mem::forget(live.source);
+        }
+        for (_, done) in self.pending_done.drain() {
+            report_done(done, DragOutcome::Cancelled);
+        }
+        ActiveReader::cancel_and_join_all(self.readers.drain().map(|(_, r)| r));
+        for _ in self.pending_offers.drain_ids() {}
+        for (_, offer) in self.offers.drain() {
+            std::mem::forget(offer);
+        }
+        std::mem::forget(self.device.take());
+        while self.read_reply_rx.try_recv().is_ok() {}
+        while self.writer_done_rx.try_recv().is_ok() {}
+    }
 }
 
 impl State {
-    fn push_file_step(&mut self, step: FileStep) {
-        if let FileStep::Move(pos) = step
-            && let Some(Input::FileDrop(FileStep::Move(prev))) = self.input.last_mut()
-        {
-            *prev = pos;
-            return;
+    fn push_file_step(&mut self, mut step: FileStep) {
+        let live_mods = self.xkb.as_ref().map(|xkb| super::key_mods(xkb, self.xkb_mod_masks)).unwrap_or_default();
+        match &mut step {
+            FileStep::EnterWith { mods, .. }
+            | FileStep::EnterTextWith { mods, .. }
+            | FileStep::EnterFilesAndTextWith { mods, .. }
+            | FileStep::MoveWith { mods, .. }
+            | FileStep::DropWith { mods, .. }
+            | FileStep::DropTextWith { mods, .. }
+            | FileStep::DropFilesAndTextWith { mods, .. }
+                if *mods == crate::Mods::default() => { *mods = live_mods; }
+            _ => {}
+        }
+        match (&step, self.input.last_mut()) {
+            (FileStep::Move(pos), Some(Input::FileDrop(FileStep::Move(prev)))) => { *prev = *pos; return; }
+            (FileStep::MoveWith { .. }, Some(Input::FileDrop(prev @ FileStep::MoveWith { .. }))) => { *prev = step; return; }
+            _ => {}
         }
         self.input.push(Input::FileDrop(step));
     }
@@ -377,20 +408,19 @@ impl State {
             match effect {
                 DropEffect::AcceptOffer { offer, serial, mime } => {
                     if let Some(wl_offer) = self.dnd.offers.get(&offer) {
-                        wl_offer.accept(serial, mime.map(str::to_owned));
+                        wl_offer.accept(serial, mime.map(Cow::into_owned));
                     }
                 }
-                DropEffect::SetActions { offer, copy } => {
+                DropEffect::SetActions { offer, actions, preferred } => {
                     if let Some(wl_offer) = self.dnd.offers.get(&offer)
                         && wl_offer.version() >= 3
                     {
-                        let action = if copy { DndAction::Copy } else { DndAction::None };
-                        wl_offer.set_actions(action, action);
+                        wl_offer.set_actions(DndAction::from_bits_truncate(actions), DndAction::from_bits_truncate(preferred));
                     }
                 }
-                DropEffect::StartRead { offer, attempt, phase } => {
+                DropEffect::StartRead { offer, mime, max_bytes, attempt, phase } => {
                     if !self.dnd.tearing_down {
-                        self.dnd.start_read(offer, attempt, phase);
+                        self.dnd.start_read(offer, mime, max_bytes, attempt, phase);
                     }
                 }
                 DropEffect::CancelRead(attempt) => {
@@ -457,14 +487,9 @@ impl Dispatch<WlDataDevice, ()> for State {
                 let offer_info = offer_id.and_then(|oid| state.dnd.pending_offers.take(oid));
                 match routing {
                     EnterRouting::ForeignSurface => {
-                        state.dnd.clear_foreign_offer();
-                        state.step_drop(DropEvent::Leave);
-                        if let Some(oid) = offer_id {
-                            state.dnd.foreign_offer = Some(oid);
-                        }
+                        state.step_drop(DropEvent::EnterForeign { offer: offer_info.map(|o| o.id) });
                     }
                     EnterRouting::RejectOwnSurface | EnterRouting::AcceptOwnSurface => {
-                        state.dnd.clear_foreign_offer();
                         let target = (routing == EnterRouting::AcceptOwnSurface)
                             .then_some(LAYER_SURFACE_TOKEN);
                         state.step_drop(DropEvent::Enter {
@@ -482,11 +507,9 @@ impl Dispatch<WlDataDevice, ()> for State {
                 state.step_drop(DropEvent::Motion { x: x as f32, y: y as f32 });
             }
             wl_data_device::Event::Leave => {
-                state.dnd.clear_foreign_offer();
                 state.step_drop(DropEvent::Leave);
             }
             wl_data_device::Event::Drop => {
-                state.dnd.clear_foreign_offer();
                 state.step_drop(DropEvent::Drop);
             }
             wl_data_device::Event::Selection { id } => {
@@ -535,7 +558,16 @@ impl Dispatch<WlDataOffer, ()> for State {
                 state.dnd.pending_offers.set_action(offer_id, action);
                 state.step_drop(DropEvent::OfferAction { offer: offer_id, action });
             }
-            wl_data_offer::Event::SourceActions { .. } | _ => {}
+            wl_data_offer::Event::SourceActions { source_actions } => {
+                let bits = match source_actions {
+                    WEnum::Value(a) => a.bits(),
+                    WEnum::Unknown(v) => v,
+                };
+                let actions = drop_machine::drag_operations_from_wayland_mask(bits);
+                state.dnd.pending_offers.set_source_actions(offer_id, actions);
+                state.step_drop(DropEvent::OfferSourceActions { offer: offer_id, actions });
+            }
+            _ => {}
         }
     }
 }
@@ -619,6 +651,23 @@ impl LayerSurface {
             self.state.dnd.needs_flush = false;
             self.flush_checked();
         }
+    }
+
+    /// Syncs this layer surface's hovered [`crate::DropFeedback`] to `wl_data_offer.accept` / `set_actions`.
+    pub(crate) fn set_drop_feedback(&mut self, feedback: Option<&crate::DropFeedback>) {
+        let Some(fb) = feedback else { return };
+        let (actions, preferred) = drop_machine::wayland_actions_from_feedback(fb);
+        let accepted = !fb.accepted_operations().is_empty();
+        let surface = self.surface.id().protocol_id();
+        self.state.step_drop(DropEvent::SetFeedback { surface, token: LAYER_SURFACE_TOKEN, accepted, actions, preferred });
+        if self.state.dnd.needs_flush { self.state.dnd.needs_flush = false; self.flush_checked(); }
+    }
+
+    /// Resolves or cancels a pending Wayland v3 `Ask` drop on this layer surface (`Tx::finish_drop`).
+    pub(crate) fn finish_drop(&mut self, action: Option<crate::DragOperation>) {
+        let surface = self.surface.id().protocol_id();
+        self.state.step_drop(DropEvent::FinishAsk { surface, token: LAYER_SURFACE_TOKEN, action });
+        if self.state.dnd.needs_flush { self.state.dnd.needs_flush = false; self.flush_checked(); }
     }
 
     /// Cancels all active DnD resources (called on connection failure and `Drop`).

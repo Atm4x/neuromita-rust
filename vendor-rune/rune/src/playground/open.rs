@@ -47,6 +47,19 @@ impl LiveCore {
         ids.iter().find(exact).or_else(|| ids.iter().find(loose)).or_else(|| ids.iter().find(slugged)).copied()
     }
 
+    /// Resolves `story` and optional `variant` (defaulting to variant `0`) without mutating state.
+    pub(super) fn check_story(&self, story: &str, variant: Option<&str>) -> Result<(usize, usize), String> {
+        let Some(idx) = self.find(story) else {
+            let names: Vec<_> = self.order.iter().map(|&i| self.path(i)).collect();
+            return Err(format!("no story {story:?} in the playground; it has: {}", names.join(", ")));
+        };
+        let variant_idx = match variant {
+            Some(v) => self.resolve_variant(idx, v)?,
+            None => 0,
+        };
+        Ok((idx, variant_idx))
+    }
+
     /// Checks that story `name` (else the one selected) is there, and picks `variant` of it.
     pub(super) fn open_at(&mut self, name: Option<&str>, variant: Option<&str>) -> Result<(), String> {
         if let Some(name) = name && self.find(name).is_none() {
@@ -60,11 +73,12 @@ impl LiveCore {
     }
 
     /// Validates `--playground`/`--variant` at launch and queues the initial open request.
-    pub(super) fn queue_launch(&mut self, open: Option<Option<String>>, variant: Option<String>) {
+    pub(super) fn queue_launch(&mut self, open: Option<Option<String>>, variant: Option<String>) -> Result<(), String> {
         if let Some(name) = open {
-            self.open_at(name.as_deref(), variant.as_deref()).unwrap_or_else(|e| crate::tooling::die(&e));
+            self.open_at(name.as_deref(), variant.as_deref())?;
             self.pending.push(Request::Open(name));
         }
+        Ok(())
     }
 
     /// [`Tx::open_playground_at`]'s story, once checked. An app can't stop over a bad link, so

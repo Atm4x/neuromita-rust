@@ -2,6 +2,20 @@
 
 use super::*;
 
+/// Clears any latched quiet timer or resting app wake when an unrequested platform/OS expose
+/// arrives (`Redraw::Idle`), so OS expose always draws and presents. On X11, an `Expose`
+/// arriving while `Redraw::Asked` coalesces into the same `RedrawRequested` event, so
+/// `QuietOrigin::App` is additionally disallowed on X11 (`allows_quiet_app_platform`).
+#[inline]
+pub(in crate::window) fn clear_quiet_on_expose(
+    redraw: crate::window::surface::Redraw,
+    timer_frame: &mut crate::window::surface::TimerFrame,
+) {
+    if redraw == crate::window::surface::Redraw::Idle {
+        timer_frame.no_longer_quiet();
+    }
+}
+
 impl Host {
     #[cfg(target_os = "macos")]
     pub(super) fn sync_macos_full_screen_if_changed(&mut self) {
@@ -18,8 +32,12 @@ impl Host {
     /// The system's paint (`RedrawRequested`), or one the loop runs for a window whose paint
     /// the system keeps putting off (`Redraw`).
     pub(in crate::window) fn paint(&mut self, event_loop: &ActiveEventLoop) {
-        // The frame a due timer asked for drew, or ran covered in `draw`.
-        if let Some(l) = &mut self.win { l.timer_frame.drawn(); }
+        // An unrequested platform/OS expose arrives while `redraw` is `Idle`: clear any latched
+        // quiet flag so OS expose always draws and presents.
+        if let Some(l) = &mut self.win {
+            clear_quiet_on_expose(l.redraw.get(), &mut l.timer_frame);
+            l.timer_frame.drawn();
+        }
         // AppKit paints off its own display link; elsewhere a paint holds what it asks for.
         #[cfg(not(target_os = "macos"))]
         if let Some(l) = &self.win { l.redraw_step(RedrawEvent::Paint); }
@@ -58,6 +76,7 @@ impl Host {
             #[cfg(target_os = "linux")]
             {
                 rt.set_system_reduced_motion(crate::platform::preferences::reduced_motion());
+                rt.set_system_reduced_transparency(crate::platform::preferences::reduced_transparency());
                 let has_contrast = rt.system_contrast().is_some();
                 rt.set_system_increased_contrast(crate::platform::preferences::increased_contrast_with(has_contrast));
                 rt.double_click_interval = crate::platform::preferences::double_click_interval();
@@ -67,6 +86,9 @@ impl Host {
                 rt.set_system_dark(dark);
             }
         }
+        if self.app.rt().text.needs_subpixel_detection() {
+            self.sync_subpixel_order();
+        }
         #[cfg(target_os = "linux")]
         self.apply_window_color_scheme();
         #[cfg(target_os = "macos")]
@@ -75,9 +97,9 @@ impl Host {
         // `RedrawRequested` in winit's queue. Skip it while resting with nothing changed so it
         // cannot bump a coasting display link back to `Active` for a duplicate frame.
         #[cfg(target_os = "macos")]
-        if satisfied && self.win.as_ref().is_some_and(|l| l.presented.is_some() && !l.has_urgent_admission()) {
+        if satisfied && self.win.as_ref().is_some_and(|l| crate::window::Presented::is_valid(&l.presented) && !l.has_urgent_admission()) {
             let rt = self.app.rt();
-            if !rt.stale() && !rt.live_pending() && !rt.text.async_fallbacks_ready() && !rt.has_pending_input() && !rt.has_pending_frame_captures() && rt.host.window_frame.is_none() {
+            if !rt.stale() && !rt.live_pending() && !rt.text.async_fallbacks_ready() && !rt.has_pending_input() && !rt.has_pending_frame_captures() && !rt.has_pending_after_presented() && !self.window_motion_pending() && !self.opacity_moving() {
                 return;
             }
         }
@@ -85,22 +107,32 @@ impl Host {
         // press changes.
         #[cfg(target_os = "windows")]
         if let Some(l) = &self.win { sync_chrome_core(self.app.rt_mut(), l, self.chrome, self.titlebar); }
-        // A Linux frame of Rune's own takes the desktop's button layout, which the settings
-        // portal asks for this paint to show, and whether the window is maximized. Wayland
-        // windows also refresh server-decoration state (decoration mode, full screen, maximize)
-        // from winit's cached configure state with no IPC.
+        // Wayland windows refresh chrome, desktop button layout, and configure state (decoration
+        // mode, tiled edges, allowed actions, full screen, maximize) from winit's cached state
+        // with no IPC.
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        if (crate::titlebar::linux::chosen() || self.wayland) && let Some(l) = &self.win { sync_chrome_core(self.app.rt_mut(), l, self.chrome, self.titlebar); }
+        if self.wayland && let Some(l) = &self.win { sync_chrome_core(self.app.rt_mut(), l, self.chrome, self.titlebar); }
         // X11 `PropertyNotify` on EWMH/GTK WM-state atoms sets a per-window flag and asks for
-        // `RedrawRequested`; sync chrome only when that flag fired (zero IPC on ordinary redraws).
+        // `RedrawRequested`; sync chrome only when that flag fired, or refresh the caption without
+        // an X11 round trip when the desktop's button layout changed (zero IPC on ordinary redraws).
         #[cfg(x11)]
-        if !self.wayland && let Some(l) = &self.win
-            && winit::platform::x11::WindowExtX11::take_wm_state_changed(&*l.window)
-        {
-            sync_chrome_core(self.app.rt_mut(), l, self.chrome, self.titlebar);
+        if !self.wayland && let Some(l) = &self.win {
+            if winit::platform::x11::WindowExtX11::take_wm_state_changed(&*l.window) {
+                sync_chrome_core(self.app.rt_mut(), l, self.chrome, self.titlebar);
+            } else if l.native.own_frame
+                && l.native.desktop_layout_gen.get() != crate::titlebar::linux::desktop_layout_generation()
+            {
+                chrome::sync_chrome_without_wm_query(self.app.rt_mut(), l, self.chrome, self.titlebar);
+            }
         }
+        #[cfg(target_os = "windows")]
+        let dm_keep_polling = self.flush_direct_manipulation();
         self.redraw();
         self.shell(event_loop);
+        #[cfg(target_os = "windows")]
+        if dm_keep_polling && let Some(l) = &self.win {
+            l.request_redraw();
+        }
         // What asked for a frame while it painted waits for the turn's end.
         #[cfg(not(target_os = "macos"))]
         if let Some(l) = &self.win { l.redraw_step(RedrawEvent::Painted); }

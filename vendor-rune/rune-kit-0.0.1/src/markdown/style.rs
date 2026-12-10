@@ -45,6 +45,8 @@ pub struct MarkdownStyle {
     pub(super) inline_code_scale: f32,
     pub(super) inline_code_weight: f32,
     pub(super) inline_code_pad: f32,
+    pub(super) shortcut_keycaps: bool,
+    pub(super) shortcut_border: Option<Color>,
     pub(super) code_block_pad: [f32; 2],
     pub(super) code_block_radius: f32,
     pub(super) list_indent: f32,
@@ -106,6 +108,7 @@ pub struct MarkdownStyle {
     pub(super) diff_remove_text: Color,
     pub(super) diff_hues: [Color; 2],
     pub(super) diff_hunk: Color,
+    pub(super) text_floor: f32,
     pub(super) syntax: SyntaxTheme,
     pub(super) highlight: bool,
     pub(super) selection: Color,
@@ -179,15 +182,19 @@ pub(crate) struct DiagramPaint {
 impl MarkdownStyle {
     pub fn from_kit(k: &Kit) -> MarkdownStyle {
         let c = &k.c;
-        let body = TextStyle { line_height: 22.4, ..k.ty.body };
-        let heading = |size, lh| TextStyle { size, weight: 600.0, line_height: lh, ..body };
+        let link = k.role_color(crate::TextRole::Link);
+        let added = k.role_color(crate::TextRole::Added);
+        let removed = k.role_color(crate::TextRole::Removed);
+        let find_hl = k.find_highlight_colors();
+        let body = TextStyle { line_height: k.text_size(22.4), ..k.ty.body };
+        let heading = |size, lh| TextStyle { size: k.text_size(size), weight: 600.0, line_height: k.text_size(lh), ..body };
         MarkdownStyle {
             text: c.text_base,
             muted: c.text_muted,
-            accent: c.text_accent,
-            link_underline: k.alpha(c.text_accent, 0.4),
+            accent: link,
+            link_underline: k.alpha(link, 0.4),
             code_bg: k.alpha(c.text_base, 0.08),
-            inline_code_text: None,
+            inline_code_text: k.roles.code,
             code_block_fill: c.layer_01,
             code_block_border: c.border_muted,
             quote_rule: c.layer_03,
@@ -196,7 +203,7 @@ impl MarkdownStyle {
             body,
             headings: [heading(17.0, 24.0), heading(15.0, 24.0), heading(13.0, 20.0), heading(13.0, 20.0)],
             heading_color: None,
-            code_block: TextStyle { size: 13.0, line_height: 20.0, ..k.ty.mono },
+            code_block: TextStyle { size: k.text_size(13.0), line_height: k.text_size(20.0), ..k.ty.mono },
             code_text: None,
             plain_code_text: None,
             shell: None,
@@ -207,9 +214,11 @@ impl MarkdownStyle {
             inline_code_scale: 0.9,
             inline_code_weight: 400.0,
             inline_code_pad: 3.5,
+            shortcut_keycaps: true,
+            shortcut_border: k.forced.map(|_| c.text_base),
             code_block_pad: [12.0, 12.0],
             code_block_radius: 6.0,
-            list_indent: 32.0,
+            list_indent: k.text_size(32.0),
             list_gap: 4.0,
             strong_weight: 670.0,
             strong_color: None,
@@ -246,21 +255,22 @@ impl MarkdownStyle {
             table_fade: 24.0,
             math_scale: 2.0,
             link_icon: None,
-            diff_add: tint(c.layer_01, c.success.icon, if k.dark { 0.11 } else { 0.14 }),
-            diff_remove: tint(c.layer_01, c.danger.icon, if k.dark { 0.11 } else { 0.14 }),
+            diff_add: k.change_tint(c.layer_01, added, if k.dark { 0.11 } else { 0.14 }),
+            diff_remove: k.change_tint(c.layer_01, removed, if k.dark { 0.11 } else { 0.14 }),
             diff_add_text: c.text_base,
             diff_remove_text: c.text_base,
-            diff_hues: [c.success.icon, c.danger.icon],
-            diff_hunk: c.text_muted,
+            diff_hues: [added, removed],
+            diff_hunk: k.role_color(crate::TextRole::Meta),
+            text_floor: k.text_floor(),
             syntax: SyntaxTheme::from_kit(k),
             highlight: true,
             selection: k.selection(),
-            highlight_bg: if k.dark { k.alpha(c.warning.icon, 0.24) } else { rune::oklcha(0.86, 0.15, 85.0, 0.42) },
-            highlight_fg: None,
-            highlight_ring: None,
-            highlight_current_bg: if k.dark { k.alpha(c.warning.icon, 0.40) } else { rune::oklcha(0.82, 0.17, 75.0, 0.58) },
-            highlight_current_fg: None,
-            highlight_current_ring: Some((if k.dark { c.warning.icon } else { rune::oklch(0.66, 0.16, 70.0) }, 1.0)),
+            highlight_bg: find_hl.bg,
+            highlight_fg: find_hl.fg,
+            highlight_ring: find_hl.ring,
+            highlight_current_bg: find_hl.current_bg,
+            highlight_current_fg: find_hl.current_fg,
+            highlight_current_ring: find_hl.current_ring,
             task: TaskPaint {
                 fill_on: c.surface_weak,
                 border_on: c.std_border,
@@ -273,7 +283,7 @@ impl MarkdownStyle {
                 radius: k.radius.sm,
                 motion: k.motion.control,
                 hover_motion: k.motion.hover,
-                size: 16.0,
+                size: k.text_size(16.0),
                 left: None,
                 top: None,
                 active: None,
@@ -291,7 +301,7 @@ impl MarkdownStyle {
                 cluster_fill: k.alpha(c.text_base, if k.dark { 0.035 } else { 0.03 }),
                 note_fill: c.warning.bg,
                 note_border: c.warning.border,
-                font: TextStyle { size: 13.0, line_height: 18.0, ..k.ty.body },
+                font: TextStyle { size: k.text_size(13.0), line_height: k.text_size(18.0), ..k.ty.body },
                 max_width: 680.0,
                 min_scale: 0.75,
                 max_items: DEFAULT_DIAGRAM_MAX_ITEMS,
@@ -304,4 +314,51 @@ impl MarkdownStyle {
     pub fn neutral(dark: bool) -> MarkdownStyle {
         MarkdownStyle::from_kit(&Kit::neutral(dark))
     }
+    /// The standard and active find-match highlight colours resolved on this style (including any
+    /// builder overrides), for matching plain-text [`rune::TextHighlight`] ranges to Markdown.
+    pub fn find_highlight_colors(&self) -> crate::FindHighlightColors {
+        crate::FindHighlightColors {
+            bg: self.highlight_bg,
+            fg: self.highlight_fg,
+            ring: self.highlight_ring,
+            current_bg: self.highlight_current_bg,
+            current_fg: self.highlight_current_fg,
+            current_ring: self.highlight_current_ring,
+        }
+    }
+    /// Width of a single body space in points, used as the gap between an ordered list marker and
+    /// its item text.
+    pub(super) fn list_marker_space(&self) -> f32 {
+        (rune::text::measure("x x", &[], self.body, None).0
+            - rune::text::measure("xx", &[], self.body, None).0)
+            .max(0.0)
+    }
+    /// Marker column width and cached space width (when measured) for a list with `count` real
+    /// items. Floored at the style's base indent (scaled by [`Kit::text_scale`] via
+    /// [`Self::from_kit`]) and widened for ordered lists so the widest marker
+    /// (`start + count - 1` followed by `.`) in the tabular-number body font leaves at least one
+    /// space before item text.
+    pub(super) fn list_column(&self, start: Option<u64>, count: usize, nested: bool) -> (f32, Option<f32>) {
+        let base = table::pts(match self.list_nested {
+            Some([bullets, numbers]) if nested => if start.is_some() { numbers } else { bullets },
+            _ => self.list_indent,
+        });
+        let Some(start) = start.filter(|_| count > 0) else {
+            return (base, None);
+        };
+        let widest = format!("{}.", start.saturating_add((count - 1) as u64));
+        let font = TextStyle { features: table::with_tnum(self.body.features), ..self.body };
+        let marker_w = rune::text::measure(&widest, &[], font, None).0;
+        let sp = self.list_marker_space();
+        // Outside markers right-align with `pr(sp)`, so they need `marker_w + sp`; centred
+        // markers split spare width evenly on both sides, so keeping `sp` before item text needs
+        // `marker_w + 2 * sp`.
+        let pad = if self.list_outside { sp } else { 2.0 * sp };
+        (base.max((marker_w + pad).ceil()), Some(sp))
+    }
 }
+
+#[cfg(test)]
+mod list_marker_tests;
+#[cfg(test)]
+mod roles_tests;

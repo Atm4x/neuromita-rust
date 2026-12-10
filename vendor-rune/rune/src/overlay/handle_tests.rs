@@ -324,13 +324,19 @@ fn outside_handle_coalesces_latest_area_respects_close_and_delivers_press_callba
         .outside("popover-catcher", on_outside);
     let (mut overlay, handle) = Overlay::new(spec, State::default(), &app);
     assert_eq!(overlay.outside_namespace.as_deref(), Some("popover-catcher"));
+    assert!(!overlay.outside_all_outputs);
+    assert_eq!(overlay.outside_layer, None);
+    assert_eq!(overlay.outside_hole_frame, crate::OutsideHoleFrame::Catcher);
     assert_eq!(handle.capabilities().outside, OverlaySupport::Unknown);
 
     // Latest set_outside call in one turn wins (Some -> Some -> None).
-    handle.set_outside(Some(crate::OutsideArea { holes: vec![[10.0, 10.0, 100.0, 100.0]] }));
-    handle.set_outside(Some(crate::OutsideArea { holes: vec![[20.0, 20.0, 50.0, 50.0]] }));
+    handle.set_outside(Some(crate::OutsideArea { holes: vec![[10.0, 10.0, 100.0, 100.0]], bands: [0.0; 4] }));
+    handle.set_outside(Some(crate::OutsideArea { holes: vec![[20.0, 20.0, 50.0, 50.0]], bands: [1.0, 2.0, 10.0, 4.0] }));
     let q = std::mem::take(&mut *overlay.shared.core.requests.lock().unwrap());
-    assert_eq!(q.outside, Some(Some(crate::OutsideArea { holes: vec![[20.0, 20.0, 50.0, 50.0]] })));
+    assert_eq!(
+        q.outside,
+        Some(Some(crate::OutsideArea { holes: vec![[20.0, 20.0, 50.0, 50.0]], bands: [1.0, 2.0, 10.0, 4.0] }))
+    );
 
     handle.set_outside(None);
     let q = std::mem::take(&mut *overlay.shared.core.requests.lock().unwrap());
@@ -353,4 +359,30 @@ fn outside_handle_coalesces_latest_area_respects_close_and_delivers_press_callba
     handle.set_outside(Some(crate::OutsideArea::default()));
     let q = std::mem::take(&mut *overlay.shared.core.requests.lock().unwrap());
     assert_eq!(q.outside, None);
+
+    // outside_all_outputs and outside_layer builders work regardless of call order.
+    let all_top = OverlaySpec::new("card", (320.0, 240.0), view)
+        .options(OverlayOptions::default())
+        .outside_all_outputs(true)
+        .outside_layer(crate::WaylandLayer::Top)
+        .outside_hole_frame(crate::OutsideHoleFrame::Overlay)
+        .outside("card-catcher", on_outside);
+    let (card, _) = Overlay::new(all_top, State::default(), &app);
+    assert_eq!(card.outside_namespace.as_deref(), Some("card-catcher"));
+    assert!(card.outside_all_outputs);
+    assert_eq!(card.outside_layer, Some(crate::WaylandLayer::Top));
+    assert_eq!(card.outside_hole_frame, crate::OutsideHoleFrame::Overlay);
+
+    let reset_single = OverlaySpec::new("card2", (320.0, 240.0), view)
+        .options(OverlayOptions::default())
+        .outside("card2-catcher", on_outside)
+        .outside_all_outputs(true)
+        .outside_all_outputs(false)
+        .outside_layer(crate::WaylandLayer::Bottom)
+        .outside_hole_frame(crate::OutsideHoleFrame::Overlay)
+        .outside_hole_frame(crate::OutsideHoleFrame::Catcher);
+    let (card2, _) = Overlay::new(reset_single, State::default(), &app);
+    assert!(!card2.outside_all_outputs);
+    assert_eq!(card2.outside_layer, Some(crate::WaylandLayer::Bottom));
+    assert_eq!(card2.outside_hole_frame, crate::OutsideHoleFrame::Catcher);
 }

@@ -117,7 +117,7 @@ impl Slack {
             // (`target > h`), which would otherwise grow one and keep `moving()` true after it lands.
             let edge = crate::StreamEdge { mask_max: 0.0, floor: 0.0, ..spec.edge };
             for step in crate::growth::substeps(dt) {
-                self.track.step_by(step, spec.spring, &edge, false);
+                self.track.step_by(step, spec.spring, &edge, false, false);
             }
             self.phase = if self.track.moving() { SlackPhase::Closing } else {
                 self.track = GrowTrack::default();
@@ -147,18 +147,23 @@ impl ScrollState {
 pub(in crate::runtime) fn glide(st: &mut ScrollState, dt: f32) -> bool {
     let ScrollMode::Glide { v, to: aim, direct, .. } = st.mode else { return false };
     let to = aim.offset().map_or(st.max, |to| to.min(st.max));
+    let detach = matches!(aim, GlideTo::OffsetDetached(_));
     // Content shrinking past the glide's end lands it there, rather than its speed carrying
     // it past and springing back.
     if st.offset >= st.max && to >= st.max {
         st.offset = st.max;
         st.mode = st.mode.to_rest();
+        st.let_down = detach;
         return false;
     }
     let mut glide = Some(v);
     let moving = scroll_offset::glide_axis(st.glide_spring(), &mut st.offset, &mut glide, to, dt);
     st.mode = match glide {
         Some(v) => st.mode.to_glide_with(v, aim, direct),
-        None => st.mode.to_rest(),
+        None => {
+            st.let_down = detach && st.offset >= st.max - 0.5;
+            st.mode.to_rest()
+        }
     };
     moving
 }
@@ -177,54 +182,97 @@ impl RuntimeCore {
             .position(|(i, n)| n.named(key) && !self.subtree_exiting(i))?;
         loop {
             if self.tree.nodes[i].scroll.is_some() && self.tree.nodes[i].scroll_axes.y() { return Some(i); }
-            i = self.tree.nodes[i].parent?;
+            i = self.tree.nodes[i].parent()?;
         }
     }
 
     pub(in crate::runtime) fn scroll_to_bottom(&mut self, app: &mut dyn AppDriver, requests: Vec<(String, bool)>) {
+        self.resolve_stale_virtuals_for_viewports(app, requests.iter().map(|(k, _)| k.as_str()));
         // This frame's commit may have changed the content: measure the extent first.
         self.step_scroll(0.0);
-        let mut targets = Vec::new();
+        struct BottomTarget {
+            id: NodeId,
+            animated: bool,
+            sticky: bool,
+            view_h: f64,
+            start: f64,
+            glide: Option<f32>,
+            prev_disarmed: Option<std::rc::Rc<str>>,
+        }
+        let mut targets: Vec<BottomTarget> = Vec::new();
         for (key, animated) in requests {
             let Some(i) = self.scroll_viewport(&key) else { continue };
             let (id, sticky, view_h) = (self.tree.nodes[i].id, self.tree.nodes[i].scroll.is_some_and(|s| s.stick_bottom), f64::from(self.tree.nodes[i].local.h));
+            let active_stop = self.tree.nodes[i].stick_bottom_stop.as_ref().map(|(k, _)| std::rc::Rc::clone(k));
             let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
-            targets.push((id, animated, sticky, view_h, st.offset, st.glide()));
+            let prev_disarmed = targets
+                .iter()
+                .find(|t| t.id == id)
+                .map_or_else(|| st.stop.snapshot(), |t| t.prev_disarmed.clone());
+            // Temporarily disarm the active stop key while probing the bottom virtual window so
+            // intermediate `step_scroll(0.0)` calls never snap `st.offset` back up mid-request.
+            if let Some(ref stop_key) = active_stop {
+                st.stop.disarm(stop_key);
+            }
+            targets.push(BottomTarget { id, animated, sticky, view_h, start: st.offset, glide: st.glide(), prev_disarmed });
             // Stand at the bottom first so a virtual list mounts and measures its tail rows,
             // which can differ from the estimate: the trip below then ends at the true bottom.
             st.offset = st.max;
             st.pin();
         }
+        if !self.scroll.stop_reanchor.is_empty() {
+            self.scroll.stop_reanchor.retain(|(id, _)| !targets.iter().any(|t| t.id == *id));
+        }
         for _ in 0..3 {
             if !self.virtual_window_changed() { break; }
             self.commit_virtual_scroll(app, &Tx::default());
             self.step_scroll(0.0);
-            for (id, ..) in &targets {
-                if let Some(st) = self.scroll.scrolls.get_mut(id) { st.offset = st.max; }
+            for t in &targets {
+                if let Some(st) = self.scroll.scrolls.get_mut(&t.id) { st.offset = st.max; }
             }
         }
-        for (id, animated, sticky, view_h, start, glide) in targets {
-            let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
+        let mut restored = Vec::with_capacity(targets.len());
+        for t in targets {
+            let snap_end = (!t.sticky).then(|| self.tree.node_index.get(&t.id).copied()).flatten()
+                .filter(|&vi| self.snap_axis_active(vi, false))
+                .map(|vi| {
+                    let max = self.scroll.scrolls.get(&t.id).map_or(0.0, |st| st.max);
+                    self.snap_offset_target(vi, false, max, max)
+                });
+            let Some(st) = self.scroll.scrolls.get_mut(&t.id) else { continue };
+            let end = snap_end.unwrap_or(st.max);
+            let needs_glide = if snap_end.is_some() { (end - t.start).abs() > 0.5 } else { st.max - t.start > 0.5 };
             // A settled frame (a window showing or uncovering) lands at the end.
-            if animated && !self.reduced_motion && !self.settled && st.max - start > 0.5 {
-                st.offset = start.max(st.max - GLIDE_REACH * view_h);
-                if (st.offset - start).abs() > 1e-6 { st.note_source(crate::ScrollSource::Programmatic); }
-                st.mode = st.mode.to_glide(glide.unwrap_or(0.0), GlideTo::Bottom);
+            if t.animated && !self.reduced_motion && !self.settled && needs_glide {
+                st.offset = t.start.clamp(end - GLIDE_REACH * t.view_h, end + GLIDE_REACH * t.view_h);
+                if (st.offset - t.start).abs() > 1e-6 { st.note_source(crate::ScrollSource::Programmatic); }
+                let aim = snap_end.map_or(GlideTo::Bottom, GlideTo::Offset);
+                st.mode = st.mode.to_glide(t.glide.unwrap_or(0.0), aim);
                 st.spring = None;
             } else {
-                if (st.max - start).abs() > 1e-6 { st.note_source(crate::ScrollSource::Programmatic); }
-                st.offset = st.max;
-                if sticky { st.pin() } else { st.mode = st.mode.to_rest() }
+                if (end - t.start).abs() > 1e-6 { st.note_source(crate::ScrollSource::Programmatic); }
+                st.offset = end;
+                if t.sticky { st.pin() } else { st.mode = st.mode.to_rest() }
             }
+            restored.push((t.id, t.prev_disarmed));
         }
         if self.virtual_window_changed() {
             self.commit_virtual_scroll(app, &Tx::default());
             self.step_scroll(0.0);
         }
+        for (id, prev_disarmed) in restored {
+            if let Some(st) = self.scroll.scrolls.get_mut(&id) {
+                st.stop.restore(prev_disarmed);
+            }
+            if let Some(&i) = self.tree.node_index.get(&id) {
+                self.disarm_stop_if_past(i);
+            }
+        }
     }
 
     /// `Tx::scroll_page`: each viewport moves by its requested pages.
     pub(in crate::runtime) fn scroll_pages(&mut self, app: &mut dyn AppDriver, requests: Vec<(String, i32, crate::ScrollSource)>) {
+        self.resolve_stale_virtuals_for_viewports(app, requests.iter().map(|(k, ..)| k.as_str()));
         // This frame's commit may have changed the content: measure the extent first.
         self.step_scroll(0.0);
         for (key, pages, source) in requests {
@@ -254,15 +302,16 @@ impl RuntimeCore {
         let lag = self.stuck_lag(i, c, bottom)?;
         // How far the rows end above the bottom in the layout (negative past it), beside the
         // stack's own bottom padding and border.
+        let vp_path = &n.path;
         let content_bottom = self.scroll_children(i)
             .map(|k| {
                 let pad = self.motion.stacks.get(&self.tree.nodes[k].id).map_or(0.0, |s| (s.pad_bottom - self.tree.nodes[k].inset[3]).max(0.0));
-                self.tree.nodes[k].target[3] - pad
+                f64::from(self.tree.nodes[k].target[3] - pad) + self.virtual_omitted_under(k, vp_path)
             })
-            .reduce(f32::max)?;
-        let short = f64::from(n.target[3] - content_bottom);
+            .reduce(f64::max)?;
+        let short = f64::from(n.target[3]) - content_bottom;
         // Stuck on a shrinking stack's end: the rows' last fraction collapses under it (see `step_scroll`).
-        let end = st.laid().filter(|&end| st.offset <= end + 1e-6).unwrap_or(f64::INFINITY);
+        let end = st.collapse_tail_end(st.laid()).unwrap_or(f64::INFINITY);
         if st.held && (short <= 0.5 || lag - short >= -0.5) {
             Some(self.scroll_overflow(i).min(end) + lag)
         } else if st.max > 0.0 {
@@ -285,8 +334,8 @@ impl RuntimeCore {
     /// Scroll viewport `i`'s present direct children.
     pub(in crate::runtime) fn scroll_children(&self, i: usize) -> impl Iterator<Item = usize> + '_ {
         (i + 1..self.tree.nodes.len())
-            .take_while(move |&j| self.tree.nodes[j].parent >= Some(i))
-            .filter(move |&j| self.tree.nodes[j].parent == Some(i) && !self.is_exiting(self.tree.nodes[j].id) && self.scene.contains(self.tree.nodes[j].id))
+            .take_while(move |&j| self.tree.nodes[j].parent() >= Some(i))
+            .filter(move |&j| self.tree.nodes[j].parent() == Some(i) && !self.is_exiting(self.tree.nodes[j].id) && self.scene.contains(self.tree.nodes[j].id))
     }
 
     /// Scroll viewport `i`'s growth-stack child, or the child that supplies its content end.
@@ -342,7 +391,7 @@ impl RuntimeCore {
         // moved ancestor), or once its edges reach their layout.
         let frame_moving = self.scene.store().is_animating(id, prop::FRAME);
         let Some(c) = self.scroll_content(i) else { return false };
-        let instant = self.reduced_motion || self.tree.nodes[i].instant_changes || self.tree.nodes[c].instant_changes;
+        let instant = self.reduced_motion || self.tree.nodes[i].instant_changes() || self.tree.nodes[c].instant_changes();
         let stack = self.tree.nodes[c].growth.as_deref().copied().and_then(|spec| Some((spec, self.motion.stacks.get_mut(&self.tree.nodes[c].id)?)));
         let view = self.scene.presented(id).map(|p| p.rect.edges());
         let (Some((spec, stack)), Some(view), false) = (stack, view, instant) else {
@@ -426,27 +475,45 @@ impl RuntimeCore {
         for &i in &lists.at_bottom {
             let n = &self.tree.nodes[i];
             let Some(h) = n.handlers.get().filter(|h| h.on_at_bottom.is_some() || h.on_far_from_bottom.is_some()) else { continue };
-            if self.subtree_exiting(i) { continue; }
+            if n.hidden || self.subtree_exiting(i) { continue; }
             let Some(st) = self.scroll.scrolls.get_mut(&n.id) else { continue };
             if h.on_at_bottom.is_some() {
                 let at = st.offset >= st.max - AT_BOTTOM;
                 if st.at_bottom != Some(at) {
                     st.at_bottom = Some(at);
-                    self.frame.queue.push(Action::AtBottom(n.path.clone(), at));
+                    self.frame.queue.push(Action::AtBottom(n.path.to_string(), at));
                 }
             }
-            if let Some((min, under, _)) = &h.on_far_from_bottom {
-                // Under a frame, its height counts: the nearest ancestor with that key.
-                let tall = under.as_deref().and_then(|k| {
-                    self.tree.nodes.iter().filter(|m| m.key.as_deref() == Some(k) && n.path.starts_with(&m.path) && n.path[m.path.len()..].starts_with('/'))
-                        .max_by_key(|m| m.path.len()).map(|m| m.local.h)
-                }).unwrap_or(n.local.h);
+            if let Some((min, basis, _)) = &h.on_far_from_bottom {
+                let threshold = match basis {
+                    crate::el::FarFromBottomBasis::Viewport => min.max(n.local.h),
+                    crate::el::FarFromBottomBasis::Frame(k) => {
+                        // Under a frame, its height counts: the nearest logical ancestor with
+                        // that key, crossing relocated portal roots back to their logical owner.
+                        let mut tall = n.local.h;
+                        let mut cur = i;
+                        let mut limit = self.tree.nodes.len();
+                        while limit > 0 {
+                            limit -= 1;
+                            let next = commit::portal::portal_owner_index(&self.tree, cur)
+                                .or_else(|| self.tree.nodes[cur].parent());
+                            let Some(p) = next else { break };
+                            if self.tree.nodes[p].key.as_deref() == Some(k.as_ref()) {
+                                tall = self.tree.nodes[p].local.h;
+                                break;
+                            }
+                            cur = p;
+                        }
+                        min.max(tall)
+                    }
+                    crate::el::FarFromBottomBasis::Fixed => min.max(0.0),
+                };
                 // Rows collapsing measure from the end they head for, glide or not.
                 let end = st.laid().map_or(st.max, |end| end.min(st.max));
-                let far = end - st.offset > f64::from(min.max(tall));
+                let far = end - st.offset > f64::from(threshold);
                 if st.far_from_bottom != Some(far) {
                     st.far_from_bottom = Some(far);
-                    self.frame.queue.push(Action::FarFromBottom(n.path.clone(), far));
+                    self.frame.queue.push(Action::FarFromBottom(n.path.to_string(), far));
                 }
             }
         }
@@ -458,8 +525,19 @@ impl RuntimeCore {
         let i = self.scroll_viewport(key)?;
         self.scroll.at_bottom(self.tree.nodes[i].id)
     }
+
+    /// Whether the vertical scroll viewport keyed `key` (or the nearest one containing it) is
+    /// currently following its content's bottom (`stick_bottom` pinned), as of the last frame.
+    pub fn scroll_pinned(&self, key: &str) -> Option<bool> {
+        let i = self.scroll_viewport(key)?;
+        self.scroll.scrolls.get(&self.tree.nodes[i].id).map(|st| st.pinned())
+    }
 }
 
 #[cfg(test)]
 #[path = "bottom_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tail_gap_tests.rs"]
+mod tail_gap_tests;

@@ -1211,7 +1211,7 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>) {
                 false,
                 browse && d.page.is_some() && d.graph.is_none(),
             )
-            .on_press_tx(|s: &mut State, tx| s.memory_file(tx, false)),
+            .on_press(|s: &mut State, tx: &mut rune::Tx| s.memory_file(tx, false)),
         )
         .child(
             sk::button_enabled(
@@ -1221,7 +1221,7 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>) {
                 false,
                 browse && d.page.is_some() && d.graph.is_none(),
             )
-            .on_press_tx(|s: &mut State, tx| s.memory_file(tx, true)),
+            .on_press(|s: &mut State, tx: &mut rune::Tx| s.memory_file(tx, true)),
         )
         .child(spacer())
         .child(

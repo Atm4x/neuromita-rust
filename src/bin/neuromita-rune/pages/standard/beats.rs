@@ -17,7 +17,7 @@ pub(super) fn view(s:&State,v:&BeatSettings)->El {
         .child(note(s,"Auto использует нативный DSP. Beat This и Librosa пока не подключены.","Auto uses native DSP. Beat This and Librosa are not connected."))
         .child(sk::value_row(local(s,"Музыкальная папка","Music directory"),current))
         .child(row().w_full().gap(8.0)
-            .child(sk::button_enabled("beats-folder",local(s,"Выбрать папку","Choose folder"),None,false,editable).on_press_tx(move|s:&mut State,tx|{
+            .child(sk::button_enabled("beats-folder",local(s,"Выбрать папку","Choose folder"),None,false,editable).on_press(move|s:&mut State,tx: &mut rune::Tx|{
                 if !s.standard_editable(){return;}
                 let expected=expected.clone();
                 tx.open_folder(FileDialogOptions::default(),move|s:&mut State,result,_|match result {
@@ -37,7 +37,7 @@ pub(super) fn view(s:&State,v:&BeatSettings)->El {
             .child(sk::value_row(local(s,"Записей в кеше","Cache entries"),view.stats.entries.to_string()))
             .child(sk::value_row(local(s,"Размер кеша","Cache size"),format!("{:.1} KiB",view.stats.bytes as f64/1024.0)));
         let path=view.cache_root.clone();
-        cache=cache.child(sk::button_enabled("beats-cache-open",local(s,"Открыть папку кеша","Open cache folder"),None,false,live&&!busy).on_press_tx(move|s:&mut State,tx|{
+        cache=cache.child(sk::button_enabled("beats-cache-open",local(s,"Открыть папку кеша","Open cache folder"),None,false,live&&!busy).on_press(move|s:&mut State,tx: &mut rune::Tx|{
             if !s.engine_live()||s.standard_ui.beat_ticket.is_some(){return;}
             if let Err(e)=std::fs::create_dir_all(&path){s.error=Some(e.to_string());return;}
             if let Err(e)=tx.open_path(&path){s.error=Some(e.to_string());}

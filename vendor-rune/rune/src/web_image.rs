@@ -134,7 +134,7 @@ impl<S> Runtime<S> {
     /// Visible [`El::web_image`] / [`El::web_image_fit`] elements from the last built frame, in
     /// paint order and CSS pixels.
     pub fn web_images(&self) -> &[WebImageDraw] {
-        self.core().paint.web_images()
+        self.core().web_images()
     }
 }
 
@@ -155,7 +155,7 @@ pub(crate) fn css_fit(fit: Option<crate::SurfaceFit>, unscaled: bool) -> &'stati
         "none"
     } else {
         match fit {
-            None => "fill",
+            None | Some(crate::SurfaceFit::Stretch) => "fill",
             Some(crate::SurfaceFit::Fit) => "contain",
             Some(crate::SurfaceFit::Fill) => "cover",
         }

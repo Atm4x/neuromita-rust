@@ -9,7 +9,120 @@ impl RuntimeCore {
         let Some(i) = self.live(path) else { return false };
         self.tree.nodes[i].input.is_none()
             && !self.commit.virtual_inputs.contains_key(path)
-            && std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent).any(|j| self.tree.nodes[j].handlers.get().is_some_and(|h| h.modal.is_some()) && self.is_menu_modal(j))
+            && ancestor_indices(&self.tree.nodes, Some(i))
+                .any(|j| self.tree.nodes[j].handlers.get().is_some_and(|h| h.modal.is_some()) && self.is_menu_modal(j))
+    }
+
+    /// Wrapping counter incremented whenever keyboard focus moves to a different element path.
+    #[inline]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn focus_gen(&self) -> u64 { self.kbd.focus_gen }
+
+    /// The occupied, non-inert, non-disabled, non-modal-blocked `NativeViewId` on the currently
+    /// focused node, if any.
+    fn focused_native_view_id(&self) -> Option<crate::NativeViewId> {
+        let i = self.focused_index()?;
+        let n = &self.tree.nodes[i];
+        if n.inert || n.focus.disabled || n.focus.opt_out {
+            return None;
+        }
+        // During `sync_requested_focus` `tree.nodes` is temporarily swapped before
+        // `refresh_modal_index`; only consult `modal_scope` when its generation matches.
+        if let Some(scope) = self.kbd.modal_scope.as_ref()
+            && scope.nodes_gen == self.tree.nodes_gen()
+            && !scope.members.get(i).copied().unwrap_or(false)
+        {
+            return None;
+        }
+        let nv = n.native_view.as_ref()?;
+        nv.takes_tab_focus().then(|| nv.id())
+    }
+
+    fn find_live_native_view_node(&self, view: crate::NativeViewId) -> Option<usize> {
+        (0..self.tree.nodes.len()).rev().find(|&i| {
+            self.can_focus(i)
+                && self.tree.nodes[i]
+                    .native_view
+                    .as_ref()
+                    .is_some_and(|nv| nv.id() == view && nv.takes_tab_focus())
+        })
+    }
+
+    fn reconcile_native_view_focus(&mut self, moved: bool, keep_entry: bool) {
+        let focused_view = self.focused_native_view_id();
+        self.kbd.native_view_focus.reconcile(focused_view, moved, keep_entry);
+    }
+
+    /// Takes the latest deferred platform first-responder command for hosted `El::native_view`
+    /// containers (`Enter` or `Reclaim`).
+    #[cfg_attr(not(any(target_os = "macos", target_os = "ios", target_os = "windows", test)), allow(dead_code))]
+    #[inline]
+    pub(crate) fn take_native_view_focus_command(
+        &mut self,
+    ) -> Option<crate::native_view::focus::ResponderCommand> {
+        self.kbd.native_view_focus.take_command()
+    }
+
+    /// Applies inbound platform focus notifications from hosted `El::native_view` containers.
+    /// Returns `true` when focus or focus-ring visibility changed and a repaint is needed.
+    #[cfg_attr(not(any(target_os = "macos", target_os = "ios", target_os = "windows", test)), allow(dead_code))]
+    pub(crate) fn apply_native_view_focus_events(
+        &mut self,
+        app: &mut dyn AppDriver,
+        events: Vec<crate::native_view::focus::PlatformFocusEvent>,
+    ) -> bool {
+        use crate::native_view::focus::PlatformFocusEvent;
+        let mut changed = false;
+        for ev in events {
+            match ev {
+                PlatformFocusEvent::Entered { view, seq } => {
+                    if self.kbd.native_view_focus.on_entered(view, seq) && self.kbd.focus.keyboard() {
+                        changed = true;
+                    }
+                }
+                PlatformFocusEvent::Refused { view, seq } => {
+                    if self.kbd.native_view_focus.on_refused(view, seq) && self.kbd.focus.keyboard() {
+                        changed = true;
+                    }
+                }
+                PlatformFocusEvent::ClickedIn { view } => {
+                    let Some(idx) = self.find_live_native_view_node(view) else {
+                        // Host is behind an active modal, inert, disabled, or unmounted: take
+                        // platform first responder back so focus cannot escape Rune's isolation.
+                        self.kbd.native_view_focus.request_reclaim(Some(view));
+                        continue;
+                    };
+                    let path = self.tree.nodes[idx].path.clone();
+                    let already = self.kbd.focus.is(&path) && !self.kbd.focus.keyboard();
+                    self.kbd.native_view_focus.on_clicked_in(view);
+                    if !already {
+                        self.kbd.native_view_focus.set_syncing_from_platform(true);
+                        let (_moved, _cb_dirty) = self.set_focus_notifying(app, Some(path.to_string()), false);
+                        self.kbd.native_view_focus.set_syncing_from_platform(false);
+                        changed = true;
+                    }
+                }
+                PlatformFocusEvent::TabbedOut { view, dir } => {
+                    let focused_view = self.focused_native_view_id();
+                    let ios_tap_in = cfg!(target_os = "ios")
+                        && self.find_live_native_view_node(view).is_some();
+                    if !self.kbd.native_view_focus.accepts_tab_out(view, focused_view)
+                        && !ios_tap_in
+                    {
+                        // Stale/duplicate exit: rescue first responder off the sentinel without
+                        // double-advancing Rune focus.
+                        if self.kbd.native_view_focus.owner()
+                            == crate::native_view::focus::KeyboardOwner::Rune
+                        {
+                            self.kbd.native_view_focus.request_reclaim(Some(view));
+                        }
+                        continue;
+                    }
+                    changed |= self.step_native_view_tab_out(app, view, dir);
+                }
+            }
+        }
+        changed
     }
 
     pub(crate) fn set_focus(&mut self, app: &mut dyn AppDriver, path: Option<String>, keyboard: bool) -> bool {
@@ -17,24 +130,59 @@ impl RuntimeCore {
         changed || cb_changed
     }
 
+    /// Focuses the first reachable `El::autofocus` control in the current tree when nothing is
+    /// focused yet (used by standalone `PopupHost` child surfaces whose root is not an `El::modal`).
+    pub(crate) fn focus_autofocus(&mut self, app: &mut dyn AppDriver) -> bool {
+        if self.has_focus() {
+            return false;
+        }
+        let Some(path) = (0..self.tree.nodes.len())
+            .find(|&i| self.tree.nodes[i].focus.autofocus && self.can_focus(i))
+            .map(|i| self.tree.nodes[i].path.to_string())
+        else {
+            return false;
+        };
+        let _ = self.set_focus(app, Some(path), true);
+        self.has_focus()
+    }
+
     pub(in crate::runtime) fn set_focus_notifying(&mut self, app: &mut dyn AppDriver, path: Option<String>, keyboard: bool) -> (bool, bool) {
-        let old_path = self.kbd.focus.owned();
-        let moved = old_path.as_deref() != path.as_deref();
-        let changed = self.set_focus_entry(app, path, keyboard, focus_machine::FocusPass::Settle);
-        let mut cb_changed = false;
-        if moved && let Some((dirty, cb_shared, mut cb_tx)) = self.notify_focus_change(app, old_path.as_deref(), None) {
-            cb_changed = dirty;
-            if dirty { self.commit.dirty = true; }
-            if cb_shared { app.notify_state_changed(); }
+        self.set_focus_notifying_with_select(app, path, keyboard, keyboard)
+    }
+
+    pub(in crate::runtime) fn set_focus_notifying_with_select(&mut self, app: &mut dyn AppDriver, path: Option<String>, keyboard: bool, select_all: bool) -> (bool, bool) {
+        let (changed, cb_changed, cb_tx) = self.set_focus_collecting(app, path, keyboard, select_all);
+        if let Some(mut cb_tx) = cb_tx {
             self.finish_focus_tx(app, &mut cb_tx);
         }
         (changed, cb_changed)
     }
 
+    /// Sets focus like [`Self::set_focus_notifying_with_select`], returning any callback
+    /// transaction instead of latching and merging it into `self.frame.pending`, so callers with
+    /// an active `Tx` (such as [`Self::focus_and_reveal`]) can inspect and fold it into the same
+    /// frame.
+    pub(super) fn set_focus_collecting(
+        &mut self,
+        app: &mut dyn AppDriver,
+        path: Option<String>,
+        keyboard: bool,
+        select_all: bool,
+    ) -> (bool, bool, Option<Tx>) {
+        let old_path = self.kbd.focus.owned();
+        let moved = old_path.as_deref() != path.as_deref();
+        let changed = self.set_focus_entry(app, path, keyboard, focus_machine::FocusPass::Settle, select_all);
+        if moved && let Some((dirty, cb_shared, cb_tx)) = self.notify_focus_change(app, old_path.as_deref(), None) {
+            if dirty { self.commit.dirty = true; }
+            if cb_shared { app.notify_state_changed(); }
+            return (changed, dirty, Some(cb_tx));
+        }
+        (changed, false, None)
+    }
+
     pub(super) fn finish_focus_tx(&mut self, app: &mut dyn AppDriver, cb_tx: &mut Tx) {
-        let wakes = std::mem::take(&mut cb_tx.wakes);
         self.latch_requests(app, cb_tx);
-        if !wakes.is_empty() { self.schedule_wakes(wakes); }
+        self.schedule_tx_wakes(cb_tx);
         merge(&mut self.frame.pending, std::mem::take(cb_tx));
     }
 
@@ -51,9 +199,8 @@ impl RuntimeCore {
                     let f = if within { h.on_focus_within_change.clone() } else { h.on_focus_change.clone() }?;
                     Some((f, super::super::action::nodes_local_only(nodes, idx)))
                 };
-                self.tree.nodes.iter().enumerate()
-                    .find(|&(i, n)| n.path == path && (allow_old || old_nodes.is_some() || !self.subtree_exiting(i)))
-                    .and_then(|(i, _)| pick(&self.tree.nodes, i))
+                self.tree.find_path(path, |i| allow_old || old_nodes.is_some() || !self.subtree_exiting(i))
+                    .and_then(|i| pick(&self.tree.nodes, i))
                     .or_else(|| {
                         allow_old.then(|| {
                             let old = old_nodes?;
@@ -102,13 +249,26 @@ impl RuntimeCore {
         Some((dirty, shared_dirty, out))
     }
 
-    pub(super) fn set_focus_entry(&mut self, app: &mut dyn AppDriver, path: Option<String>, keyboard: bool, pass: focus_machine::FocusPass) -> bool {
+    pub(super) fn set_focus_entry(&mut self, app: &mut dyn AppDriver, path: Option<String>, keyboard: bool, pass: focus_machine::FocusPass, select_all: bool) -> bool {
+        self.set_focus_entry_with_inputs(app, path, keyboard, pass, select_all, None)
+    }
+
+    pub(super) fn set_focus_entry_with_inputs(
+        &mut self,
+        app: &mut dyn AppDriver,
+        path: Option<String>,
+        keyboard: bool,
+        pass: focus_machine::FocusPass,
+        select_all: bool,
+        known_inputs: Option<&[usize]>,
+    ) -> bool {
         let (keep_entry, sync_all) = pass.flags();
         self.edit.on_input_focus_change(path.as_deref());
         let moved = self.kbd.focus.path() != path.as_deref();
+        let had_composition = moved && (self.composing(app) || self.app_ime_composing(app));
         // A field left mid-composition keeps what it showed, as a browser's does (Tab the input
         // method let through, a click on another control, `Tx::focus`).
-        if moved && self.focused_input().is_some() && self.composing(app) {
+        if had_composition && self.focused_input().is_some() {
             let mut tx = self.transaction(app);
             let finished = self.finish_field_composition(app, &mut tx);
             if finished && !tx.stays_local() {
@@ -140,7 +300,7 @@ impl RuntimeCore {
         if sync_all { self.kbd.synced_inputs_gen = self.kbd.synced_inputs_gen.wrapping_add(1); }
         let synced_gen = self.kbd.synced_inputs_gen;
         let synced_inputs = &mut self.kbd.synced_inputs;
-        let mut sync_one = |p: &str, input: &mut crate::el::InputSpec, focused: bool| -> bool {
+        let mut sync_one = |p: &str, input: &mut crate::el::InputSpec, text_spec: Option<&mut crate::cold::SharedBox<crate::el::TextSpec>>, focused: bool| -> bool {
             let endpoint = prev == Some(p) || next == Some(p);
             let desired = focus_machine::SyncedInputFlags::of(input, focused);
             let mut flags_need_sync = false;
@@ -157,13 +317,15 @@ impl RuntimeCore {
             if !sync_all && !endpoint {
                 return false;
             }
+            let select_now = moved && focused && select_all && input.select_all_on_focus;
             let do_sync = (moved && !sync_all && endpoint)
                 || flags_need_sync
+                || select_now
                 || input_needs_sync(input, focused, focused || input.edit.is_secure());
             if !do_sync {
                 return false;
             }
-            let did = sync_input_focus(input, app.states(), focused);
+            let Some(did) = sync_input_focus(input, text_spec, app.states(), focused, select_now) else { return false; };
             if input.access.is_some() {
                 if let Some((last, seen_gen)) = synced_inputs.get_mut(p) {
                     *last = desired;
@@ -178,21 +340,57 @@ impl RuntimeCore {
             did || (sync_all && flags_need_sync)
         };
         let mut reveal_caret = false;
-        for n in &mut self.tree.nodes {
-            if let Some(input) = &mut n.input {
+        let mut saw_revealed = false;
+        let mut visit_node = |n: &mut Node| {
+            #[cfg(test)]
+            note_focus_input_visit();
+            let Some(input_ref) = n.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.input.as_deref()) else {
+                return;
+            };
+            let p = n.path.as_str();
+            let endpoint = prev == Some(p) || next == Some(p);
+            if !sync_all && !endpoint {
+                if input_ref.edit.masking() == crate::edit::Masking::Shown {
+                    saw_revealed = true;
+                }
+                return;
+            }
+            if let Some(input) = n.cold.rare_mut().input.as_deref_mut() {
                 let focused = next == Some(n.path.as_str());
                 if moved && focused && input.reveal_caret_on_focus {
                     reveal_caret = true;
                 }
-                changed |= sync_one(n.path.as_str(), input, focused);
+                changed |= sync_one(n.path.as_str(), input, n.text_node.as_deref_mut().map(|t| &mut t.spec), focused);
+                if input.edit.masking() == crate::edit::Masking::Shown {
+                    saw_revealed = true;
+                }
             }
+        };
+        if let Some(inputs) = known_inputs {
+            for &i in inputs {
+                visit_node(&mut self.tree.nodes[i]);
+            }
+        } else if self.tree.input_indices.is_fresh(self.tree.nodes_gen(), &self.tree.nodes) {
+            let nodes = &mut self.tree.nodes;
+            let inputs = &self.tree.input_indices.inputs;
+            for &i in inputs {
+                visit_node(&mut nodes[i]);
+            }
+        } else {
+            for n in &mut self.tree.nodes {
+                visit_node(n);
+            }
+        }
+        drop(visit_node);
+        if saw_revealed {
+            self.commit.note_revealed();
         }
         for (p, input) in &mut self.commit.virtual_inputs {
             let focused = next == Some(p.as_str());
             if moved && focused && input.reveal_caret_on_focus {
                 reveal_caret = true;
             }
-            changed |= sync_one(p.as_str(), input, focused);
+            changed |= sync_one(p.as_str(), input, None, focused);
         }
         if sync_all && !synced_inputs.is_empty() {
             synced_inputs.retain(|_, (_, g)| *g == synced_gen);
@@ -205,17 +403,31 @@ impl RuntimeCore {
             match effect {
                 focus_machine::FocusEffect::Moved => {
                     self.kbd.focus_gen = self.kbd.focus_gen.wrapping_add(1);
+                    self.on_focus_moved_keymap();
+                    self.cancel_pending_pastes();
                     self.ime_area = None;
-                    self.edit.ime_reset = true;
+                    // Only ask the host to cancel/restart IME when leaving an active composition,
+                    // on Android (InputMethodManager caches the prior field's buffer), or on
+                    // Linux/Unix (Wayland `zwp_text_input_v3` requires disable/enable/commit on
+                    // field-to-field focus moves even when idle).
+                    if had_composition
+                        || cfg!(any(
+                            target_os = "android",
+                            all(unix, not(target_os = "macos"), not(target_os = "ios")),
+                        ))
+                    {
+                        self.edit.ime_reset = true;
+                    }
                     self.edit.caret_blink.activity();
                     self.edit.blur_links();
                 }
             }
         }
         if let Some((mark, at)) = self.focused_index().and_then(|f| landmark_of(&self.tree.nodes, f).map(|m| (m, f))) {
-            let (mark, at) = (self.tree.nodes[mark].path.clone(), self.tree.nodes[at].path.clone());
+            let (mark, at) = (self.tree.nodes[mark].path.to_string(), self.tree.nodes[at].path.to_string());
             self.kbd.focus.remember_scope(mark, at);
         }
+        self.reconcile_native_view_focus(moved, keep_entry);
         self.sync_side_focus(app);
         if moved {
             self.cancel_pending_caret();
@@ -227,7 +439,7 @@ impl RuntimeCore {
         // Focus that stayed where it was, shown as it was (every commit's focus pass, most of
         // the time), moves no group: the frame's own interaction pass sees the rest.
         let regrouped = moved || shown != (self.kbd.focus.keyboard(), self.kbd.focus.shown());
-        if regrouped && self.tree.nodes.iter().any(|n| n.vis_flags.hover_group()) {
+        if regrouped && (self.tree.has_group_motion || self.tree.has_hover_scale || self.tree.has_group_scale || self.tree.has_hover_group) {
             changed |= self.update_interaction(None);
         }
         changed
@@ -251,8 +463,9 @@ impl RuntimeCore {
     ///   hands its selection to the neighbour.
     ///
     /// Without a rescue focus fell to nothing: a screen reader went back to the window and Tab
-    /// started over at its top. A modal's own focus is left to the modal machine, which returns
-    /// it where it was.
+    /// started over at its top. Windows that want focus to end with the control that held it can
+    /// opt out with [`Cx::no_focus_rescue`](crate::Cx::no_focus_rescue). A modal's own focus is
+    /// left to the modal machine, which returns it where it was.
     pub(super) fn focus_fallback(&self, nodes: &[Node]) -> Option<String> {
         // A field that Escape blurred and that then closed (a comment box cancelled, gone once
         // its exit ends) counts as focused: the keyboard was on it, and nothing took focus since.
@@ -303,12 +516,10 @@ impl RuntimeCore {
         };
         // Each surviving container, nearest first, with its descendants' span in the old tree.
         let mut scopes = Vec::new();
-        let mut scope = self.tree.nodes[at].parent;
-        while let Some(s) = scope {
+        for s in ancestor_indices(&self.tree.nodes, self.tree.nodes[at].parent()) {
             if at_new(s).is_some() {
                 scopes.push((s, (s + 1..self.tree.nodes.len()).find(|&j| !within(j, s)).unwrap_or(self.tree.nodes.len())));
             }
-            scope = self.tree.nodes[s].parent;
         }
         // The container itself counts after its children, when it takes focus (a list row whose
         // comment box closed under it).
@@ -319,7 +530,7 @@ impl RuntimeCore {
         let item = |i: usize| survivor(i).filter(|&j| home.is_some() && self.group_in(nodes, j) == home);
         let tab = |i: usize| survivor(i).filter(|&j| self.tab_stop_in(nodes, j));
         let lost_tab_stop = self.tree.nodes[at].focus.order >= 0 && self.focus_group(at).is_none();
-        rescue(lost_tab_stop, at, &scopes, &item, &tab, &survivor).map(|j| nodes[j].path.clone())
+        rescue(lost_tab_stop, at, &scopes, &item, &tab, &survivor).map(|j| nodes[j].path.to_string())
     }
 
     /// [`Self::focus_fallback`] when the old tree holds the part that had focus only as a moved
@@ -347,14 +558,14 @@ impl RuntimeCore {
             let home = self.roving_home_in(nodes, at);
             let item = |m: usize| (can(m) && home.is_some() && self.group_in(nodes, m) == home).then_some(m);
             let tab = |m: usize| (can(m) && self.tab_stop_in(nodes, m)).then_some(m);
-            return rescue(self.tab_stop_in(nodes, at), at, &scopes, &item, &tab, &any).map(|m| nodes[m].path.clone());
+            return rescue(self.tab_stop_in(nodes, at), at, &scopes, &item, &tab, &any).map(|m| nodes[m].path.to_string());
         }
         let mut p = gone;
         while let Some(k) = p.rfind('/') {
             p = &p[..k];
             let Some(j) = nodes.iter().position(|n| n.path == p) else { continue };
             let inside = |m: usize| nodes[m].path.len() > p.len() && nodes[m].path.starts_with(p) && nodes[m].path.as_bytes()[p.len()] == b'/';
-            return std::iter::once(j).chain((j + 1..nodes.len()).take_while(|&m| inside(m))).find(|&m| can(m)).map(|m| nodes[m].path.clone());
+            return std::iter::once(j).chain((j + 1..nodes.len()).take_while(|&m| inside(m))).find(|&m| can(m)).map(|m| nodes[m].path.to_string());
         }
         None
     }

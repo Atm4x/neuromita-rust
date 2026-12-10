@@ -202,7 +202,7 @@ fn overlay_inherits_and_overrides_app_trackpad_momentum_in_either_order() {
     assert_eq!(app_default.overlays[0].trackpad_momentum(), crate::runtime::NATIVE_TRACKPAD_MOMENTUM);
 
     // App::trackpad_momentum set before App::overlay (both false and true) is inherited,
-    // while ConfiguredOverlay::trackpad_momentum overrides it.
+    // while OverlaySpec::trackpad_momentum overrides it.
     let mut app = App::new(AppSpec::new("ov-tp-before", (120.0, 80.0), || (), view))
         .trackpad_momentum(false);
     let _ = app.overlay(OverlaySpec::new("inherit", (120.0, 80.0), view), ());
@@ -216,7 +216,7 @@ fn overlay_inherits_and_overrides_app_trackpad_momentum_in_either_order() {
     assert!(app.overlays[1].trackpad_momentum());
 
     // App::trackpad_momentum set after App::overlay (and via WindowSpec) updates inherited overlays
-    // without overwriting an explicit ConfiguredOverlay::trackpad_momentum override.
+    // without overwriting an explicit OverlaySpec::trackpad_momentum override.
     let mut app = App::new(AppSpec::new("ov-tp-after", (120.0, 80.0), || (), view));
     let _ = app.overlay(
         OverlaySpec::new("explicit-on", (120.0, 80.0), view)
@@ -231,6 +231,47 @@ fn overlay_inherits_and_overrides_app_trackpad_momentum_in_either_order() {
     let window = window.trackpad_momentum(true);
     assert!(window.app.overlays[0].trackpad_momentum());
     assert!(window.app.overlays[1].trackpad_momentum());
+}
+
+#[test]
+fn overlay_inherits_and_overrides_in_window_popup_menus_in_either_order() {
+    fn view(_: &(), _: &mut Cx<()>) -> El { col().size(120.0, 80.0) }
+
+    // Default is false on both app and overlay.
+    let mut app_default = App::new(AppSpec::new("ov-pm-default", (120.0, 80.0), || (), view));
+    let _ = app_default.overlay(OverlaySpec::new("default", (120.0, 80.0), view), ());
+    assert!(!app_default.overlays[0].in_window_popup_menus());
+
+    // App::in_window_popup_menus(true) set before App::overlay is inherited, while
+    // OverlaySpec::in_window_popup_menus(false) overrides it.
+    let mut app = App::new(AppSpec::new("ov-pm-before", (120.0, 80.0), || (), view))
+        .in_window_popup_menus(true);
+    let _ = app.overlay(OverlaySpec::new("inherit", (120.0, 80.0), view), ());
+    let _ = app.overlay(
+        OverlaySpec::new("override-off", (120.0, 80.0), view)
+            .options(Default::default())
+            .in_window_popup_menus(false),
+        (),
+    );
+    assert!(app.overlays[0].in_window_popup_menus());
+    assert!(!app.overlays[1].in_window_popup_menus());
+
+    // App::in_window_popup_menus / WindowSpec::in_window_popup_menus set after App::overlay
+    // updates inherited overlays without overwriting explicit OverlaySpec overrides.
+    let mut app = App::new(AppSpec::new("ov-pm-after", (120.0, 80.0), || (), view));
+    let _ = app.overlay(
+        OverlaySpec::new("explicit-off", (120.0, 80.0), view)
+            .options(Default::default())
+            .in_window_popup_menus(false),
+        (),
+    );
+    let _ = app.overlay(OverlaySpec::new("inherit", (120.0, 80.0), view), ());
+    let window = WindowSpec::from_app("main", app).in_window_popup_menus(true);
+    assert!(!window.app.overlays[0].in_window_popup_menus());
+    assert!(window.app.overlays[1].in_window_popup_menus());
+    let window = window.in_window_popup_menus(false);
+    assert!(!window.app.overlays[0].in_window_popup_menus());
+    assert!(!window.app.overlays[1].in_window_popup_menus());
 }
 
 #[test]
@@ -316,8 +357,14 @@ fn overlay_macos_color_space_defaults_to_srgb_and_retains_unmanaged() {
     let (default_overlay, _) = Overlay::new(default_cfg, (), &app);
     assert_eq!(default_overlay.core.macos_color_space, crate::MacColorSpace::Srgb);
 
-    let from_spec: crate::ConfiguredOverlay<()> = OverlaySpec::new("from-spec", app.size, view).into();
+    let from_spec: crate::OverlaySpec<()> = OverlaySpec::new("from-spec", app.size, view);
     assert_eq!(from_spec.macos_color_space, crate::MacColorSpace::Srgb);
+
+    // Calling .options(...) after other builders preserves previously set options.
+    let before_options = OverlaySpec::new("before-options", app.size, view)
+        .macos_color_space(crate::MacColorSpace::Unmanaged)
+        .options(Default::default());
+    assert_eq!(before_options.macos_color_space, crate::MacColorSpace::Unmanaged);
 
     let unmanaged_cfg = OverlaySpec::new("unmanaged", app.size, view)
         .options(Default::default())
@@ -403,6 +450,15 @@ fn overlay_wide_color_defaults_false_and_retains_opt_in() {
         .wide_color(false);
     let (toggled_overlay, _) = Overlay::new(toggled, (), &app);
     assert!(!toggled_overlay.core.wide_color);
+    assert_eq!(toggled_overlay.core.wide_color_blend, crate::WideColorBlend::Linear);
+
+    let srgb_cfg = OverlaySpec::new("wide-srgb", app.size, view)
+        .options(Default::default())
+        .wide_color(true)
+        .wide_color_blend(crate::WideColorBlend::Srgb);
+    assert_eq!(srgb_cfg.wide_color_blend, crate::WideColorBlend::Srgb);
+    let (srgb_overlay, _) = Overlay::new(srgb_cfg, (), &app);
+    assert_eq!(srgb_overlay.core.wide_color_blend, crate::WideColorBlend::Srgb);
 }
 
 #[test]
@@ -541,6 +597,7 @@ fn an_overlay_added_through_the_handle_is_built_later_for_the_handle_already_giv
             wheel_curve: app.runtime.wheel_curve,
             wheel_line: app.runtime.wheel_line,
             trackpad_momentum: app.runtime.trackpad_momentum,
+            in_window_popup_menus: app.runtime.in_window_popup_menus,
         },
         app.runtime.emoji_family.clone(),
         app.prewarm_effects,
@@ -672,6 +729,7 @@ fn an_overlay_closed_before_build_is_skipped_and_drops_its_builder() {
             wheel_curve: app.runtime.wheel_curve,
             wheel_line: app.runtime.wheel_line,
             trackpad_momentum: app.runtime.trackpad_momentum,
+            in_window_popup_menus: app.runtime.in_window_popup_menus,
         },
         app.runtime.emoji_family.clone(),
         app.prewarm_effects,

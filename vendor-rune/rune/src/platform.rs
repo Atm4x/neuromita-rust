@@ -3,20 +3,24 @@ pub(crate) mod accent;
 pub(crate) mod activation;
 pub(crate) mod app_icon;
 pub(crate) mod caret_blink;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", all(test, not(target_arch = "wasm32"))))]
 pub(crate) mod cpu_frames;
 pub(crate) mod desktop_settings;
 #[cfg(target_os = "macos")]
 pub(crate) mod display_link;
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) mod display_link_machine;
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) mod present_drain;
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) mod promotion;
 #[cfg(target_os = "android")]
 pub mod android;
 #[cfg(all(test, not(target_os = "android")))]
 pub(crate) mod android;
-#[cfg(any(target_vendor = "apple", target_os = "android"))]
+#[cfg(any(target_vendor = "apple", target_os = "android", desktop_embed))]
 pub mod embed;
-#[cfg(any(test, target_vendor = "apple", target_os = "android"))]
+#[cfg(any(test, target_vendor = "apple", target_os = "android", desktop_embed))]
 pub(crate) mod embed_frame;
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) mod gl_links;
@@ -36,8 +40,17 @@ pub(crate) mod linux_color_scheme;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
 #[cfg(all(test, not(target_os = "macos")))]
+#[path = "platform/macos/display_link_recovery.rs"]
+pub(crate) mod macos_display_link_recovery;
+#[cfg(all(test, not(target_os = "macos")))]
 #[path = "platform/macos/launch_policy.rs"]
 pub(crate) mod macos_launch_policy;
+#[cfg(all(test, not(target_os = "macos")))]
+#[path = "platform/macos/popup/geometry.rs"]
+pub(crate) mod macos_popup_geometry;
+#[cfg(all(test, not(target_os = "macos")))]
+#[path = "platform/macos/popup/lifecycle.rs"]
+pub(crate) mod macos_popup_lifecycle;
 #[cfg(target_vendor = "apple")]
 pub(crate) use rune_core::main_queue;
 #[cfg(any(test, all(target_os = "linux", feature = "dbus")))]
@@ -52,6 +65,7 @@ pub(crate) mod scroll_bars;
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 pub(crate) mod session_lock;
 pub(crate) mod session_lock_machine;
+pub(crate) mod text_offsets;
 pub(crate) mod text_scale;
 #[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
 pub(crate) mod wayland;
@@ -71,10 +85,25 @@ pub(crate) mod win32_backdrop;
 #[path = "platform/win32/clicks.rs"]
 pub(crate) mod win32_clicks;
 #[cfg(all(test, not(target_os = "windows")))]
+#[path = "platform/win32/direct_manipulation.rs"]
+pub(crate) mod win32_direct_manipulation;
+#[cfg(all(test, not(target_os = "windows")))]
 #[path = "platform/win32/drop_target/session.rs"]
 pub(crate) mod win32_drop_target_session;
 #[cfg(all(test, not(target_os = "windows")))]
 #[path = "platform/win32/layered.rs"]
 pub(crate) mod win32_layered;
+#[cfg(all(test, not(target_os = "windows")))]
+#[path = "platform/win32/maximize_no_activate_tests.rs"]
+mod win32_maximize_no_activate_tests;
+#[cfg(all(test, not(target_os = "windows")))]
+#[path = "platform/win32/popup"]
+pub(crate) mod win32_popup {
+    pub(crate) mod geometry;
+    pub(crate) mod machine;
+}
+#[cfg(all(test, not(target_os = "windows")))]
+#[path = "platform/win32/winrt.rs"]
+pub(crate) mod win32_winrt;
 #[cfg(any(test, x11))]
 pub(crate) mod x11;

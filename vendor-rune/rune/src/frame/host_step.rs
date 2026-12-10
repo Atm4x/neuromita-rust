@@ -28,7 +28,7 @@ pub(crate) enum Outcome {
     /// Rendering could not prepare its target (e.g. a CPU-boot frame needs the GPU or lacked a
     /// buffer, or the web host rejected unsupported native surfaces) and deferred to the host's
     /// recovery path.
-    #[cfg(any(test, target_os = "windows", target_os = "linux", target_arch = "wasm32"))]
+    #[cfg(any(test, target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32"))]
     Aborted,
     /// A frame was drawn, submitted/presented, recorded on the clock and interaction tracker, and
     /// settled.
@@ -92,7 +92,15 @@ pub(crate) enum ReacquireReason {
     /// reconfigure its surface before re-acquiring so the new content presents in the same frame.
     #[cfg(not(target_arch = "wasm32"))]
     ContentResize,
+    /// A Metal surface needs `TextureUsages::COPY_SRC` enabled for a mid-frame backdrop copy or
+    /// staged frame capture introduced during the runtime step; reconfigure before re-acquiring.
+    #[cfg(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple"))]
+    SurfaceUsage,
 }
+
+/// Upper bound on post-step drawable re-acquisitions per frame (one each for content resize,
+/// native materials, blend switch, and Metal `COPY_SRC` lazy upgrade).
+pub(crate) const MAX_POST_STEP_REACQUIRES: u8 = 4;
 
 /// Result of [`FrameHost::post_step_check`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,7 +122,7 @@ pub(crate) enum PostStepCheck {
 #[derive(Debug)]
 pub(crate) enum RenderPrep<P> {
     Ready(P),
-    #[cfg(any(test, target_os = "windows", target_os = "linux", target_arch = "wasm32"))]
+    #[cfg(any(test, target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32"))]
     Abort,
 }
 
@@ -187,7 +195,7 @@ pub(crate) enum Event {
     ReacquireMissed(Missed),
     Synced,
     Prepared,
-    #[cfg(any(test, target_os = "windows", target_os = "linux", target_arch = "wasm32"))]
+    #[cfg(any(test, target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32"))]
     PrepareAborted,
     Rendered,
     Presented,
@@ -224,7 +232,7 @@ pub(crate) enum Effect {
 ///
 /// The `stepped` flag carried by `PreReblending` and `Acquiring` guarantees that a frame missed
 /// after a quiet pre-step or after a post-step reconfiguration never runs the runtime a second
-/// time. `PostStepChecking` caps re-acquisition to two passes (native materials and blend switch).
+/// time. `PostStepChecking` caps re-acquisition to `MAX_POST_STEP_REACQUIRES` passes.
 #[inline(always)]
 pub(crate) fn step(phase: &mut Phase, event: Event) -> Effects<Effect> {
     match (*phase, event) {
@@ -288,7 +296,7 @@ pub(crate) fn step(phase: &mut Phase, event: Event) -> Effects<Effect> {
             *phase = Phase::Syncing;
             Effects::one(Effect::Sync)
         }
-        (Phase::PostStepChecking { reacquired }, Event::PostStepReacquire(reason)) if reacquired < 2 => {
+        (Phase::PostStepChecking { reacquired }, Event::PostStepReacquire(reason)) if reacquired < MAX_POST_STEP_REACQUIRES => {
             *phase = Phase::Reacquiring { reacquired: reacquired + 1 };
             Effects::one(Effect::DropAndReacquire(reason))
         }
@@ -322,7 +330,7 @@ pub(crate) fn step(phase: &mut Phase, event: Event) -> Effects<Effect> {
             *phase = Phase::Rendering;
             Effects::one(Effect::Render)
         }
-        #[cfg(any(test, target_os = "windows", target_os = "linux", target_arch = "wasm32"))]
+        #[cfg(any(test, target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32"))]
         (Phase::Preparing, Event::PrepareAborted) => {
             *phase = Phase::Done(Outcome::Aborted);
             Effects::none()
@@ -582,7 +590,7 @@ pub(crate) fn run<H: FrameHost>(host: &mut H) -> Outcome {
             let Effects::One(Effect::Render) = step(&mut phase, Event::Prepared) else { unreachable!() };
             prepared
         }
-        #[cfg(any(test, target_os = "windows", target_os = "linux", target_arch = "wasm32"))]
+        #[cfg(any(test, target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32"))]
         RenderPrep::Abort => {
             let Effects::None = step(&mut phase, Event::PrepareAborted) else { unreachable!() };
             return phase.outcome();
@@ -625,6 +633,10 @@ pub(crate) fn prepare_gpu_resources_with(
     before_surfaces(renderer, rt);
     renderer.prepare_surfaces(&gpu.device, &gpu.queue, &rt.surfaces, size);
     renderer.set_element_shaders(rt.element_shaders());
+    renderer.set_sync_element_shaders(rt.has_pending_frame_captures());
+    renderer.set_layer_masks(rt.layer_masks());
+    renderer.set_layer_motion_blurs(rt.layer_motion_blurs());
+    renderer.set_layer_scroll_fade_blurs(rt.layer_scroll_fade_blurs());
     if async_surfaces {
         renderer.set_frame_wake(rt.live_wake());
     }
@@ -643,53 +655,90 @@ pub(crate) fn prepare_gpu_resources(
     prepare_gpu_resources_with(renderer, gpu, rt, size, async_surfaces, |_, _| {});
 }
 
-/// Whether a frame on `backend` should run one non-blocking `Device::poll(Poll)` right after
-/// `create_command_encoder` and before recording passes, retiring completed submissions from
-/// earlier frames or sibling surfaces sharing the device.
+/// Intel PCI vendor ID (`0x8086`), skipped on D3D12 to avoid Iris Xe's post-poll cost.
+#[cfg(not(target_arch = "wasm32"))]
+const INTEL_VENDOR_ID: u32 = 0x8086;
+
+/// When [`create_frame_encoder`] runs a non-blocking `Device::poll(Poll)` relative to
+/// `Device::create_command_encoder`.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EncoderPoll { Skip, BeforeCreate, AfterCreate }
+
+/// Selects the per-frame `Device::poll(Poll)` order for `(backend, vendor)`.
 ///
-/// Only live Vulkan devices poll here: wgpu 30 retires finished command buffers only inside
-/// `Device::maintain`, and the draw path otherwise runs `maintain(Poll)` only at the end of
-/// `Queue::submit` (after the next frame is already recorded), so back-to-back draws on a shared
-/// Vulkan device keep extra command buffers live (growing Mesa ANV's non-shrinking binding-table
-/// pool). D3D12 skips this to avoid Intel Iris Xe's post-poll cost, Metal uses Rune's native
-/// backend, and lost devices skip it so `poll` is never entered on a known-dead device.
+/// wgpu 30 retires completed encoders only in `Device::maintain` (otherwise called at the end of
+/// `Queue::submit`). Live Vulkan polls *after* `create_command_encoder` (bounds Mesa ANV's
+/// binding-table pool without NVIDIA Vulkan churn). Live non-Intel D3D12 polls *before*
+/// `create_command_encoder` so frame `N - 1`'s allocator returns to `free_encoders` before frame
+/// `N` pops, keeping NVIDIA's monotonic `WC32` pool bounded and separate from `PendingWrites`.
+/// Intel D3D12 (`0x8086`), Metal, GL, WebGPU, Noop, and lost devices skip polling.
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
-pub(crate) const fn should_poll_after_encoder(backend: wgpu::Backend, lost: bool) -> bool {
-    matches!(backend, wgpu::Backend::Vulkan) && !lost
+pub(crate) const fn encoder_poll_order(backend: wgpu::Backend, vendor: u32, lost: bool) -> EncoderPoll {
+    if lost { return EncoderPoll::Skip; }
+    match backend {
+        wgpu::Backend::Vulkan => EncoderPoll::AfterCreate,
+        wgpu::Backend::Dx12 if vendor != INTEL_VENDOR_ID => EncoderPoll::BeforeCreate,
+        _ => EncoderPoll::Skip,
+    }
 }
+
+/// Caches the PCI vendor ID for a D3D12 adapter by its boot-unique `LUID` (no per-frame alloc).
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+fn cached_adapter_vendor(gpu: &Gpu) -> u32 {
+    thread_local! {
+        static LAST: std::cell::Cell<Option<(i32, u32, u32)>> = const { std::cell::Cell::new(None) };
+    }
+    // SAFETY: `as_hal` borrows the live D3D12 device; `GetAdapterLuid` reads its immutable LUID.
+    let luid = unsafe { gpu.device.as_hal::<wgpu::hal::api::Dx12>().map(|h| h.raw_device().GetAdapterLuid()) };
+    if let Some(l) = luid && let Some((hi, lo, v)) = LAST.get() && hi == l.HighPart && lo == l.LowPart {
+        return v;
+    }
+    let vendor = gpu.adapter.get_info().vendor;
+    if let Some(l) = luid { LAST.set(Some((l.HighPart, l.LowPart, vendor))); }
+    vendor
+}
+
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "windows")))]
+fn cached_adapter_vendor(gpu: &Gpu) -> u32 { gpu.adapter.get_info().vendor }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
 fn create_frame_encoder_with<E>(
     backend: wgpu::Backend,
+    vendor: u32,
     lost: bool,
     create: impl FnOnce() -> E,
     poll: impl FnOnce() -> Result<wgpu::PollStatus, rune_gpu::health::PollFailed>,
     mark_lost: impl FnOnce(),
 ) -> E {
-    let encoder = create();
-    if should_poll_after_encoder(backend, lost)
-        && matches!(poll(), Err(rune_gpu::health::PollFailed::Lost))
-    {
-        mark_lost();
+    match encoder_poll_order(backend, vendor, lost) {
+        EncoderPoll::Skip => create(),
+        EncoderPoll::BeforeCreate => {
+            if matches!(poll(), Err(rune_gpu::health::PollFailed::Lost)) { mark_lost(); }
+            create()
+        }
+        EncoderPoll::AfterCreate => {
+            let encoder = create();
+            if matches!(poll(), Err(rune_gpu::health::PollFailed::Lost)) { mark_lost(); }
+            encoder
+        }
     }
-    encoder
 }
 
-/// Creates a frame command encoder and, on live Vulkan devices, runs one non-blocking
-/// `Device::poll(Poll)` immediately afterward (before any passes are recorded) so completed
-/// submissions release their command buffers back to wgpu's pool.
-///
-/// Taking the encoder before polling matters on NVIDIA Vulkan, where the preceding frame is often
-/// still in flight when `prepare_render` starts and polling before `create_command_encoder`
-/// causes per-submission command-buffer allocation churn.
+/// Creates a frame command encoder and runs a non-blocking `Device::poll(Poll)` on live Vulkan
+/// (after creation) and non-Intel D3D12 (before creation) to recycle completed allocators.
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
 pub(crate) fn create_frame_encoder(gpu: &Gpu) -> wgpu::CommandEncoder {
+    let (backend, lost) = (gpu.backend(), gpu.is_lost());
+    let vendor = if !lost && matches!(backend, wgpu::Backend::Dx12) { cached_adapter_vendor(gpu) } else { 0 };
     create_frame_encoder_with(
-        gpu.backend(),
-        gpu.is_lost(),
+        backend,
+        vendor,
+        lost,
         || gpu.device.create_command_encoder(&Default::default()),
         || rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll),
         || gpu.mark_lost(),
@@ -708,10 +757,16 @@ pub(crate) fn draw_ui(
     size: (u32, u32),
     clear: [f32; 4],
 ) {
-    renderer.set_fade_stops(rt.fade_stops());
-    renderer.set_element_shaders(rt.element_shaders());
-    renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
-    renderer.draw(encoder, target, clear);
+    crate::compose::draw_default_ui(
+        renderer,
+        &gpu.device,
+        &gpu.queue,
+        encoder,
+        target,
+        rt,
+        size,
+        clear,
+    );
 }
 
 #[cfg(test)]

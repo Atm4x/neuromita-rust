@@ -7,11 +7,14 @@ use rune::{Direction, El, Icon, Key, KeyEvent, TextStyle, Tx, col, el, icon, row
 
 use super::super::overlay::Placement;
 use super::super::popover::anchored;
-use super::{
-    AnyState, Closers, Menu, MenuEntry, MenuStyle, RowHover, SUBMENU_HOVER_DELAY, Select, SubToggle,
-    close_submenus, plain, submenu_arrows,
+use super::access_key::{
+    MnemonicAction, MnemonicTarget, SelectEntry, SelectFn, access_key_text, normalize_access_key,
 };
-use crate::{Kit, State};
+use super::{
+    AnyState, Bind, Closers, KeyFn, Menu, MenuEntry, MenuStyle, RowHover, SUBMENU_HOVER_DELAY,
+    SubToggle, close_other_submenus, close_submenus, plain, submenu_arrows,
+};
+use crate::{Kit, State, headless};
 
 /// Width and height of each trailing accessory column (check indicator or submenu chevron).
 const TRAILING_SLOT: f32 = 16.0;
@@ -19,12 +22,14 @@ const TRAILING_SLOT: f32 = 16.0;
 pub struct MenuItem {
     key: Option<String>,
     label: String,
+    access_key: Option<char>,
     a11y_label: Option<String>,
     icon: Option<&'static Icon>,
     lead: Option<El>,
     shortcut: Option<String>,
     badge: Option<String>,
     description: Option<String>,
+    help: Option<String>,
     danger: bool,
     /// Checkbox and radio items: whether the indicator shows.
     checked: Option<bool>,
@@ -33,20 +38,27 @@ pub struct MenuItem {
     sub_min_width: f32,
     pub(super) sub_toggle: Option<SubToggle>,
     state: State,
-    selects: Vec<Select>,
+    selects: Vec<SelectEntry>,
 }
 
 impl MenuItem {
+    #[inline]
     pub fn new(label: impl Into<String>) -> MenuItem {
+        Self::new_inner(label.into())
+    }
+
+    fn new_inner(label: String) -> MenuItem {
         MenuItem {
             key: None,
-            label: label.into(),
+            label,
+            access_key: None,
             a11y_label: None,
             icon: None,
             lead: None,
             shortcut: None,
             badge: None,
             description: None,
+            help: None,
             danger: false,
             checked: None,
             sub: None,
@@ -108,6 +120,20 @@ impl MenuItem {
         self.description = Some(d.into());
         self
     }
+    /// Tooltip text shown after the hover delay ([`El::help`](rune::El::help)), for example to
+    /// show a truncated label in full or an extra hint. Also supplies the accessible description
+    /// when neither [`Self::description`] nor [`Self::badge`] is set (unless it repeats the
+    /// item's label). Blank values leave no tooltip.
+    ///
+    /// ```
+    /// use rune_kit::MenuItem;
+    ///
+    /// let _item = MenuItem::new("…/menu.rs").help("crates/rune-kit/src/overlays/menu.rs");
+    /// ```
+    pub fn help(mut self, text: impl Into<String>) -> Self {
+        self.help = crate::nonblank(text);
+        self
+    }
     /// A destructive choice: the label and icon take the danger ink.
     pub fn danger(mut self, on: bool) -> Self {
         self.danger = on;
@@ -131,7 +157,11 @@ impl MenuItem {
     /// opens and Right closes, as the row's chevron points. The keys don't change when the
     /// submenu flips to the other side for lack of room. Resting the pointer on the row opens
     /// it, and resting on another row of the same menu (disabled rows included) closes it, after
-    /// a short delay.
+    /// a short delay. Unless [`Self::on_select`] is also attached, clicking or tapping the row
+    /// opens the submenu immediately without waiting for the hover delay (closing any open
+    /// sibling submenu and leaving focus on the row, and keeping it open when already open),
+    /// assistive `Click` (`AXPress`) and `Expand` open it immediately with focus on its first
+    /// item, and assistive `Collapse` closes it and returns focus to the row.
     ///
     /// The menu also closes its open submenus through `f` when it is dismissed
     /// ([`Menu::on_close`]: Escape, a press outside) and when an item other than a checkbox or
@@ -204,14 +234,70 @@ impl MenuItem {
     pub fn on_select<S: 'static>(self, f: impl Fn(&mut S) + 'static) -> Self {
         self.on_select_tx(move |s: &mut S, _: &mut Tx| f(s))
     }
-    pub fn on_select_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.selects.push(Box::new(move |e: El, closers: Closers| {
-            e.on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                close_submenus(&closers, s);
-                f(s, tx)
-            })
-        }));
+    /// Explicit mnemonic access key for this item (case-insensitive). Underlines the first
+    /// matching character (or appends `(X)` when absent) while keyboard cues are active, and
+    /// activates the item (or opens its submenu) when pressed in an open menu. Keeps literal `&`
+    /// characters in the label intact (such as `"Save & Close"`). Control characters, whitespace,
+    /// and `&` are ignored.
+    pub fn access_key(mut self, key: char) -> Self {
+        self.access_key = normalize_access_key(key);
         self
+    }
+    pub fn on_select_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        self.selects.push(SelectEntry::new(f));
+        self
+    }
+
+    pub(super) fn mnemonic_target(
+        &self,
+        menu_key: &str,
+        index: usize,
+        tree: &Closers,
+    ) -> Option<(MnemonicTarget, Option<Bind<KeyFn>>)> {
+        if !self.is_enabled() {
+            return None;
+        }
+        let key = self.access_key?;
+        let row_key = self.resolved_key(menu_key, index);
+        if let Some((_, open)) = &self.sub
+            && let Some(t) = &self.sub_toggle
+        {
+            return Some((
+                MnemonicTarget {
+                    key,
+                    row_key: row_key.clone(),
+                    action: MnemonicAction::Submenu {
+                        toggle: t.set.clone(),
+                        sub_menu_key: format!("{row_key}-sub-menu"),
+                        already_open: *open,
+                    },
+                },
+                Some(t.key.clone()),
+            ));
+        }
+        if !self.selects.is_empty() {
+            let calls: Rc<[SelectFn]> = self.selects.iter().map(|s| s.call.clone()).collect();
+            let keep_cues = self.checked.is_some();
+            let closers: Closers = if keep_cues { Rc::new([]) } else { tree.clone() };
+            let bind = self.selects.first().map(|s| s.key.clone());
+            return Some((
+                MnemonicTarget {
+                    key,
+                    row_key,
+                    action: MnemonicAction::Select { calls, closers, keep_cues },
+                },
+                bind,
+            ));
+        }
+        Some((MnemonicTarget { key, row_key, action: MnemonicAction::FocusOnly }, None))
+    }
+
+    pub(super) fn is_enabled(&self) -> bool {
+        self.state != State::Disabled
+    }
+
+    pub(super) fn resolved_key(&self, menu_key: &str, index: usize) -> String {
+        self.key.clone().unwrap_or_else(|| format!("{menu_key}-item{index}"))
     }
 
     /// Number of 16 pt trailing accessory columns this item occupies (check indicator and/or
@@ -221,7 +307,7 @@ impl MenuItem {
     }
 
     pub(super) fn build(self, k: &Kit, style: MenuStyle, fallback_key: String, row_hover: Option<RowHover>, tree: &Closers, layer: &mut Vec<El>) -> El {
-        let MenuStyle { standard, look, trailing_slots } = style;
+        let MenuStyle { standard, look, trailing_slots, show_cues } = style;
         let key = self.key.unwrap_or(fallback_key);
         let a11y_name = self.a11y_label.unwrap_or_else(|| self.label.clone());
         let c = &k.c;
@@ -244,7 +330,7 @@ impl MenuItem {
             content = content.child(l);
         }
         if let Some(i) = self.icon {
-            content = content.child(icon(i, 14.0).key("icon").color(if danger {
+            content = content.child(icon(i, k.text_size(14.0)).key("icon").color(if danger {
                 c.danger.fg
             } else if standard {
                 c.std_icon
@@ -252,7 +338,7 @@ impl MenuItem {
                 c.icon_base
             }));
         }
-        let label = text(self.label).key("label").font(font).color(ink).truncate();
+        let label = access_key_text(self.label, self.access_key, show_cues, font, ink, true);
         content = match &self.description {
             Some(d) => {
                 let (font, ink) = if standard { (k.ty.text_xsmall, c.text_weak) } else { (k.ty.small, c.text_faint) };
@@ -264,27 +350,30 @@ impl MenuItem {
             }
             None => content.child(label),
         };
-        let mut e = row()
-            .key(key.clone())
-            .role(if self.checked.is_some() { "menuitemcheckbox" } else { "menuitem" })
-            .label(a11y_name.clone())
+        let base = row()
             .radius(if standard { k.radius.sm } else { row_m.radius })
             .gap(8.0)
             .center_y();
+        let mut h_item = headless::MenuItem::new(&key, a11y_name.as_str()).disabled(disabled).visual(base);
         if let Some(on) = self.checked {
-            e = e.checked(on);
+            h_item = h_item.checked(on);
         }
-        if let Some(s) = &self.shortcut {
-            e = e.shortcut_hint(s.clone());
+        if let Some(s) = self.shortcut.as_deref() {
+            h_item = h_item.shortcut(s);
+        }
+        if let Some(h) = self.help {
+            h_item = h_item.help(h);
         }
         match (&self.description, &self.badge) {
-            (Some(d), Some(b)) => e = e.description(format!("{d}, {b}")),
-            (Some(d), None) | (None, Some(d)) => e = e.description(d.clone()),
+            (Some(d), Some(b)) => h_item = h_item.description(format!("{d}, {b}")),
+            (Some(d), None) | (None, Some(d)) => h_item = h_item.description(d.as_str()),
             (None, None) => {}
         }
         if let Some((_, open)) = &self.sub {
-            e = e.expanded(*open);
+            h_item = h_item.expanded(*open);
         }
+        // A popup opens on its checked item (NSPopUpButton).
+        let mut e = h_item.build_menu_item(key.clone(), self.checked == Some(true));
         e = match (standard, self.description.is_some()) {
             (true, _) => e.px(8.0).py(4.0),
             (false, false) => e.h(row_m.height).pl(12.0).pr(6.0),
@@ -303,7 +392,7 @@ impl MenuItem {
             e = e.child(spacer().a11y_hidden());
         }
         if let Some(s) = self.shortcut {
-            let st = TextStyle { line_height: 11.0, ..k.ty.small_medium };
+            let st = TextStyle { line_height: k.text_size(11.0), ..k.ty.small_medium };
             e = e.child(text(s).key("shortcut").font(st).color(c.text_faint).dir(Direction::Ltr).a11y_hidden());
         }
         if let Some(b) = self.badge {
@@ -311,33 +400,38 @@ impl MenuItem {
                 row()
                     .a11y_hidden()
                     .key("badge")
-                    .h(16.0)
+                    .h(k.text_size(16.0))
                     .px(4.0)
                     .center()
                     .radius(2.0)
                     .fill(c.layer_02)
                     .border(0.5, c.border_base)
-                    .child(text(b).font(TextStyle { line_height: 11.0, ..k.ty.small_medium }).color(c.text_muted)),
+                    .child(text(b).font(TextStyle { line_height: k.text_size(11.0), ..k.ty.small_medium }).color(c.text_muted)),
             );
         }
         if let Some(on) = self.checked {
-            let mark = icon(k.glyph.check_small, 14.0)
+            let mark = icon(k.glyph.check_small, k.text_size(14.0))
                 .color(if standard { c.std_icon } else { c.icon_base })
                 .opacity(if on { 1.0 } else { 0.0 });
-            e = e.child(el().key("indicator").size(TRAILING_SLOT, TRAILING_SLOT).center().child(mark).a11y_hidden());
+            e = e.child(el().key("indicator").size(k.text_size(TRAILING_SLOT), k.text_size(TRAILING_SLOT)).center().child(mark).a11y_hidden());
         } else if trailing_slots >= 2 {
-            e = e.child(el().key("indicator-slot").size(TRAILING_SLOT, TRAILING_SLOT).a11y_hidden());
+            e = e.child(el().key("indicator-slot").size(k.text_size(TRAILING_SLOT), k.text_size(TRAILING_SLOT)).a11y_hidden());
         }
         let sub_open = self.sub.as_ref().is_some_and(|s| s.1);
         let toggle = self.sub.as_ref().and(self.sub_toggle.clone()).filter(|_| !disabled);
+        let siblings = toggle.as_ref().and_then(|_| row_hover.as_ref().map(|h| (h.index, h.close.clone())));
         if let Some(t) = &toggle {
             let set = t.set.clone();
             let sub_menu = format!("{key}-sub-menu");
+            let siblings = siblings.clone();
             e = (t.key)(
                 e,
                 Rc::new(move |s: &mut AnyState, ev: &KeyEvent, tx: &mut Tx| {
                     if !plain(ev) || !(ev.key == submenu_arrows(tx).0 || ev.key == Key::Enter || ev.key == Key::Text(" ".into())) {
                         return false;
+                    }
+                    if let Some((index, closers)) = &siblings {
+                        close_other_submenus(closers, *index, s);
                     }
                     if !sub_open {
                         set(s, true);
@@ -350,37 +444,41 @@ impl MenuItem {
         }
         if let Some(h) = row_hover {
             // A disabled row still closes an open sibling submenu; it just opens nothing.
+            // Keep the handler attached on every row (matching Menubar) so opening a submenu via
+            // keyboard while the pointer rests on a sibling does not fire a spurious enter, and
+            // skip full-view commits whenever no submenu opens or closes.
             let own = toggle.as_ref().filter(|_| !sub_open).map(|t| t.set.clone());
             let RowHover { bind, index, close: closers } = h;
             e = bind(
                 e.hover_delays(SUBMENU_HOVER_DELAY, Duration::ZERO),
-                Rc::new(move |s: &mut AnyState, inside: bool, _: &mut Tx| {
+                Rc::new(move |s: &mut AnyState, inside: bool, tx: &mut Tx| {
                     if !inside {
+                        tx.live_only();
                         return;
                     }
-                    for (i, close) in closers.iter() {
-                        if *i != index {
-                            close(&mut *s, false);
-                        }
-                    }
+                    let mut changed = close_other_submenus(&closers, index, s);
                     if let Some(open) = &own {
                         open(&mut *s, true);
+                        changed = true;
+                    }
+                    if !changed {
+                        tx.live_only();
                     }
                 }),
             );
         }
         if let Some((entries, open)) = self.sub {
             // It points where the submenu opens: left, right to left (`menu.css`).
-            let chevron = icon(k.glyph.caret_right, TRAILING_SLOT).key("chevron").a11y_hidden().mirror_in_rtl().color(if standard {
+            let chevron = icon(k.glyph.caret_right, k.text_size(TRAILING_SLOT)).key("chevron").a11y_hidden().mirror_in_rtl().color(if standard {
                 c.std_icon
             } else {
                 c.text_faint
             });
-            e = e.child(el().size(TRAILING_SLOT, TRAILING_SLOT).center().child(chevron).a11y_hidden());
+            e = e.child(el().size(k.text_size(TRAILING_SLOT), k.text_size(TRAILING_SLOT)).center().child(chevron).a11y_hidden());
             if open {
                 let min_width = if self.sub_min_width.is_finite() { self.sub_min_width.max(0.0) } else { 0.0 };
                 let label = (!a11y_name.trim().is_empty()).then_some(a11y_name);
-                let sub = Menu { key: format!("{key}-sub"), label, entries, standard, min_width, look, ..Menu::new("") };
+                let sub = Menu { key: format!("{key}-sub"), label, entries, standard, min_width: Some(min_width), look, show_access_keys: Some(show_cues), ..Menu::new("") };
                 let mut deeper = Vec::new();
                 let mut surface = sub.surface(k, tree, &mut deeper);
                 if let Some(t) = &toggle {
@@ -401,19 +499,66 @@ impl MenuItem {
                 layer.extend(deeper);
             }
         } else if trailing_slots >= 2 {
-            e = e.child(el().key("chevron-slot").size(TRAILING_SLOT, TRAILING_SLOT).a11y_hidden());
+            e = e.child(el().key("chevron-slot").size(k.text_size(TRAILING_SLOT), k.text_size(TRAILING_SLOT)).a11y_hidden());
         } else if trailing_slots == 1 && !has_checked {
-            e = e.child(el().key("trailing-slot").size(TRAILING_SLOT, TRAILING_SLOT).a11y_hidden());
+            e = e.child(el().key("trailing-slot").size(k.text_size(TRAILING_SLOT), k.text_size(TRAILING_SLOT)).a11y_hidden());
         }
-        e = k.disabled_dim(e, disabled && !standard);
-        // A popup opens on its checked item (NSPopUpButton).
-        let mut e = e.focusable(!disabled).focus_selected(self.checked == Some(true)).disabled(disabled);
-        if !disabled {
-            // A checkbox or radio pick may keep the menu open, so it leaves submenus alone.
-            let closers: Closers = if self.checked.is_some() { Rc::new([]) } else { tree.clone() };
-            for select in self.selects {
-                e = select(e, closers.clone());
-            }
+        let mut e = k.disabled_dim(e, disabled && !standard);
+        if !disabled && let Some(first) = self.selects.first() {
+            // A checkbox or radio pick may keep the menu open, so it leaves submenus and cues alone.
+            let keep_cues = self.checked.is_some();
+            let closers: Closers = if keep_cues { Rc::new([]) } else { tree.clone() };
+            let press = first.press.clone();
+            let calls: Rc<[SelectFn]> = self.selects.into_iter().map(|s| s.call).collect();
+            e = press(
+                e,
+                Rc::new(move |s: &mut AnyState, tx: &mut Tx| {
+                    close_submenus(&closers, s);
+                    if !keep_cues {
+                        tx.set_keyboard_cues(false);
+                    }
+                    for call in calls.iter() {
+                        call(s, tx);
+                    }
+                }),
+            );
+        } else if let Some(t) = toggle {
+            let SubToggle { set, press, .. } = t;
+            let row_key = key;
+            let sub_menu = format!("{row_key}-sub-menu");
+            e = press(
+                e,
+                Rc::new(move |s: &mut AnyState, tx: &mut Tx| {
+                    if tx.press_point().is_some() {
+                        // Pointer click or touch tap: open immediately without moving focus off
+                        // the row; pressing an already-open submenu row keeps it open.
+                        let mut changed = match &siblings {
+                            Some((index, closers)) => close_other_submenus(closers, *index, s),
+                            None => false,
+                        };
+                        if !sub_open {
+                            set(s, true);
+                            changed = true;
+                        }
+                        if !changed {
+                            tx.live_only();
+                        }
+                    } else if sub_open {
+                        // Assistive Collapse (or re-activating an open submenu row from assistive
+                        // technology): close and return focus to the row.
+                        set(s, false);
+                        tx.focus(row_key.clone(), true);
+                    } else {
+                        // Assistive Click (`AXPress`) / Expand (or non-pointer activation
+                        // fallback): open immediately and move focus to the submenu's first item.
+                        if let Some((index, closers)) = &siblings {
+                            close_other_submenus(closers, *index, s);
+                        }
+                        set(s, true);
+                        tx.focus_when_shown(sub_menu.clone(), true);
+                    }
+                }),
+            );
         }
         e
     }

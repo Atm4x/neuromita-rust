@@ -5,6 +5,7 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.PixelFormat
 import android.graphics.Rect
@@ -15,29 +16,37 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.OpenableColumns
 import android.text.InputType
+import android.util.SparseArray
 import android.view.Choreographer
+import android.view.Display
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.ViewConfiguration
+import android.view.ViewStructure
 import android.view.WindowInsets
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityManager
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityNodeProvider
+import android.view.autofill.AutofillManager
+import android.view.autofill.AutofillValue
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 import java.io.IOException
+import java.util.function.Consumer
 
 /**
  * Native Android [SurfaceView] hosting one Rune [LayerHost], driven on demand by [Choreographer].
  *
  * Loads [libName] via [System.loadLibrary] (which triggers `JNI_OnLoad` from `rune::android_main!`),
  * forwards surface lifecycle, touch pointers (including batched historical samples), the system
- * long-press timeout, display density, system-bar/cutout insets, separate IME keyboard inset,
- * dark mode, and back navigation to Rust, and tears down the GPU swapchain synchronously inside
+ * long-press timeout, display density, system font scale (`Configuration.fontScale`),
+ * system-bar/cutout insets, separate IME keyboard inset, dark mode, and back navigation to Rust,
+ * and tears down the GPU swapchain synchronously inside
  * [surfaceDestroyed].
  */
 open class RuneView(
@@ -48,9 +57,17 @@ open class RuneView(
     private val mainHandler = Handler(Looper.getMainLooper())
     private var frameScheduled = false
     private var surfaceTranslucent = false
+    private var votedRefreshHz: Float = 0f
     private var imeEnabled = false
     private var imeInputType: Int = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
     private var imeOptions: Int = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN
+    private var imeAutofillHint: String? = null
+    private var imeAutofillOff: Boolean = false
+    private var autofillVirtualId: Int = 0
+    private var nextAutofillVirtualId: Int = 1
+    private val autofillFieldBounds = Rect()
+    private val autofillManager: AutofillManager? =
+        context.getSystemService(AutofillManager::class.java)
     private val wakeRunnable = Runnable { nativeWake() }
     private val timerWakeRunnable = Runnable { nativeWake() }
     private var a11yWakeRunnable: Runnable? = null
@@ -58,6 +75,7 @@ open class RuneView(
     private val selectionOverlay: RuneSelectionOverlay
     private val accessibilityManager: AccessibilityManager? =
         context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
+    private var crossWindowBlurListener: Consumer<Boolean>? = null
     private val tmpRect = Rect()
     private val tmpLocation = IntArray(2)
 
@@ -104,6 +122,25 @@ open class RuneView(
      */
     var onDocumentPick: ((requestId: Long, intent: Intent) -> Unit)? = null
 
+    /**
+     * Optional launcher for OS user-presence / biometric verification (`Tx::request_user_presence`).
+     *
+     * [RuneActivity] wires this automatically. An embedding host with its own [Activity] sets
+     * this callback and forwards the outcome back via [deliverUserPresenceSuccess],
+     * [deliverUserPresenceCancelled], [deliverUserPresenceUnavailable],
+     * [deliverUserPresenceNotEnrolled], [deliverUserPresenceLockedOut],
+     * [deliverUserPresenceFailed], or [onUserPresenceActivityResult].
+     *
+     * Note: `cancelLabel` is always `null` when `allowDeviceCredential` is `true` because Android
+     * API 29+ `BiometricPrompt` forbids `setNegativeButton` alongside device-credential fallback.
+     */
+    var onUserPresence: ((
+        requestId: Long,
+        reason: String,
+        cancelLabel: String?,
+        allowDeviceCredential: Boolean,
+    ) -> Unit)? = null
+
     init {
         System.loadLibrary(libName)
         clipboard = RuneClipboard.getOrCreate(context)
@@ -123,17 +160,32 @@ open class RuneView(
             dispatchInsets(insets)
         }
         nativeInit()
+        syncTouchControls()
         syncLongPressTimeout()
+        syncSystemAppearance()
+        syncTextScale()
     }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        registerCrossWindowBlurListener()
+        syncSystemAppearance()
+        syncTextScale()
         requestApplyInsets()
     }
 
     override fun onDetachedFromWindow() {
+        unregisterCrossWindowBlurListener()
+        exitAutofillSession()
         selectionOverlay.dismissAll()
         super.onDetachedFromWindow()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        syncTouchControls(newConfig)
+        syncSystemAppearance()
+        syncTextScale(newConfig)
     }
 
     override fun getAccessibilityNodeProvider(): AccessibilityNodeProvider = a11yProvider
@@ -232,18 +284,166 @@ open class RuneView(
         return connection
     }
 
+    override fun onProvideAutofillVirtualStructure(structure: ViewStructure, flags: Int) {
+        super.onProvideAutofillVirtualStructure(structure, flags)
+        val hint = imeAutofillHint ?: return
+        val vid = autofillVirtualId
+        if (!imeEnabled || imeAutofillOff || vid == 0) return
+
+        // Use ViewStructure.getAutofillId() (API 26) rather than View.getAutofillId() (API 28).
+        val hostId = structure.autofillId ?: return
+        structure.setChildCount(1)
+        val child = structure.newChild(0) ?: return
+        child.setAutofillId(hostId, vid)
+        child.setAutofillType(AUTOFILL_TYPE_TEXT)
+        child.setAutofillHints(arrayOf(hint))
+        child.setInputType(imeInputType)
+        child.setFocused(true)
+        child.setFocusable(true)
+        child.setEnabled(true)
+        child.setVisibility(VISIBLE)
+        child.setClassName("android.widget.EditText")
+        val currentText = nativeGetWindowText()
+        if (currentText != null) {
+            child.setAutofillValue(AutofillValue.forText(currentText))
+        }
+        val local = resolveAutofillLocalBounds()
+        child.setDimens(
+            local.left,
+            local.top,
+            0,
+            0,
+            local.width().coerceAtLeast(1),
+            local.height().coerceAtLeast(1),
+        )
+        child.setDataIsSensitive(isSensitiveInputType(imeInputType) || hint == "smsOTPCode")
+    }
+
+    override fun autofill(values: SparseArray<AutofillValue>) {
+        if (!imeEnabled) return
+        val vid = autofillVirtualId
+        if (vid == 0) return
+        val value = values.get(vid) ?: return
+        applyAutofillValue(value)
+    }
+
+    override fun autofill(value: AutofillValue?) {
+        if (!imeEnabled || value == null) return
+        applyAutofillValue(value)
+    }
+
+    private fun applyAutofillValue(value: AutofillValue) {
+        if (!value.isText) return
+        val text = value.textValue?.toString() ?: return
+        if (text.isEmpty()) return
+        val existing = nativeGetWindowText()
+        if (!existing.isNullOrEmpty()) {
+            nativeSetSelection(0, existing.length)
+        } else if (isSensitiveInputType(imeInputType)) {
+            nativeKeyDown(KeyEvent.KEYCODE_A, KeyEvent.META_CTRL_ON, 0, 0, false)
+        }
+        nativeCommitText(text)
+    }
+
+    private fun isSensitiveInputType(inputType: Int): Boolean {
+        val cls = inputType and InputType.TYPE_MASK_CLASS
+        val variation = inputType and InputType.TYPE_MASK_VARIATION
+        return (cls == InputType.TYPE_CLASS_TEXT &&
+            variation == InputType.TYPE_TEXT_VARIATION_PASSWORD) ||
+            (cls == InputType.TYPE_CLASS_NUMBER &&
+                variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD)
+    }
+
+    private fun resolveAutofillLocalBounds(): Rect {
+        if (autofillFieldBounds.right > autofillFieldBounds.left &&
+            autofillFieldBounds.bottom > autofillFieldBounds.top
+        ) {
+            return Rect(autofillFieldBounds)
+        }
+        return Rect(0, 0, width.coerceAtLeast(1), height.coerceAtLeast(1))
+    }
+
+    private fun resolveAutofillScreenBounds(): Rect {
+        val rect = resolveAutofillLocalBounds()
+        getLocationOnScreen(tmpLocation)
+        rect.offset(tmpLocation[0], tmpLocation[1])
+        return rect
+    }
+
+    private fun exitAutofillSession() {
+        val prev = autofillVirtualId
+        if (prev != 0) {
+            autofillVirtualId = 0
+            autofillManager?.notifyViewExited(this, prev)
+        }
+    }
+
+    private fun syncAutofillState(
+        wasEnabled: Boolean,
+        enabled: Boolean,
+        restart: Boolean,
+        prevHint: String?,
+        autofillHint: String?,
+        autofillOff: Boolean,
+    ) {
+        if (!enabled || autofillOff || autofillHint == null) {
+            exitAutofillSession()
+            if (enabled && autofillOff) {
+                importantForAutofill = IMPORTANT_FOR_AUTOFILL_NO
+            } else {
+                importantForAutofill = IMPORTANT_FOR_AUTOFILL_AUTO
+            }
+            setAutofillHints()
+            return
+        }
+
+        importantForAutofill = IMPORTANT_FOR_AUTOFILL_YES
+        setAutofillHints(autofillHint)
+
+        val needNewSession = !wasEnabled || restart || prevHint != autofillHint || autofillVirtualId == 0
+        if (needNewSession) {
+            exitAutofillSession()
+            val id = nextAutofillVirtualId
+            nextAutofillVirtualId = if (id == Int.MAX_VALUE) 1 else id + 1
+            autofillVirtualId = id
+        }
+        if (windowToken != null) {
+            autofillManager?.notifyViewEntered(this, autofillVirtualId, resolveAutofillScreenBounds())
+        }
+    }
+
     /**
      * Called by Rust (UI thread) after frames or lifecycle changes when text input enables,
-     * disables, switches editor kind, resets composition (including paragraph changes), or
-     * re-shows after a tap on a focused field.
+     * disables, switches editor kind or autofill hint, resets composition (including paragraph
+     * changes), or re-shows after a tap on a focused field.
      */
-    fun setImeState(enabled: Boolean, restart: Boolean, inputType: Int, imeOptions: Int) {
+    fun setImeState(
+        enabled: Boolean,
+        restart: Boolean,
+        inputType: Int,
+        imeOptions: Int,
+        autofillHint: String?,
+        autofillOff: Boolean,
+        fieldLeft: Int,
+        fieldTop: Int,
+        fieldRight: Int,
+        fieldBottom: Int,
+    ) {
         val wasEnabled = imeEnabled
+        val prevHint = imeAutofillHint
         imeEnabled = enabled
         if (enabled) {
             imeInputType = inputType
             this.imeOptions = imeOptions
+            imeAutofillHint = autofillHint
+            imeAutofillOff = autofillOff
+            autofillFieldBounds.set(fieldLeft, fieldTop, fieldRight, fieldBottom)
+        } else {
+            imeAutofillHint = null
+            imeAutofillOff = false
+            autofillFieldBounds.setEmpty()
         }
+        syncAutofillState(wasEnabled, enabled, restart, prevHint, imeAutofillHint, imeAutofillOff)
         val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
             ?: return
         if (enabled) {
@@ -261,6 +461,13 @@ open class RuneView(
                         }
                         imm.restartInput(this)
                         imm.showSoftInput(this, 0)
+                        if (autofillVirtualId != 0 && imeAutofillHint != null && !imeAutofillOff) {
+                            autofillManager?.notifyViewEntered(
+                                this,
+                                autofillVirtualId,
+                                resolveAutofillScreenBounds(),
+                            )
+                        }
                     }
                 }
             }
@@ -411,8 +618,82 @@ open class RuneView(
         return mask == Configuration.UI_MODE_NIGHT_YES
     }
 
+    private fun hasTouchControls(config: Configuration = resources.configuration): Boolean {
+        val isTv = (config.uiMode and Configuration.UI_MODE_TYPE_MASK) == Configuration.UI_MODE_TYPE_TELEVISION
+        if (isTv) return false
+        return context.packageManager.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)
+            || config.touchscreen != Configuration.TOUCHSCREEN_NOTOUCH
+    }
+
+    private fun syncTouchControls(config: Configuration = resources.configuration) {
+        nativeTouchControls(hasTouchControls(config))
+    }
+
     private fun syncLongPressTimeout() {
         nativeLongPressTimeout(ViewConfiguration.getLongPressTimeout())
+    }
+
+    private fun syncTextScale(config: Configuration = resources.configuration) {
+        nativeTextScale(config.fontScale)
+    }
+
+    private fun resolveThemeColor(attr: Int): Int? {
+        val ta = context.obtainStyledAttributes(intArrayOf(attr))
+        return try {
+            if (ta.hasValue(0)) ta.getColor(0, 0) else null
+        } finally {
+            ta.recycle()
+        }
+    }
+
+    private fun readCrossWindowBlurEnabled(): Boolean? {
+        if (Build.VERSION.SDK_INT < 31) return null
+        val wm = context.getSystemService(WindowManager::class.java) ?: return null
+        return try {
+            wm.isCrossWindowBlurEnabled
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun syncSystemAppearance(blurEnabledOverride: Boolean? = null) {
+        val accent = resolveThemeColor(android.R.attr.colorAccent)
+        val selection = resolveThemeColor(android.R.attr.textColorHighlight)
+        val blur = blurEnabledOverride ?: readCrossWindowBlurEnabled()
+        nativeSystemAppearance(
+            accent != null,
+            accent ?: 0,
+            selection != null,
+            selection ?: 0,
+            blur != null,
+            blur ?: true,
+        )
+    }
+
+    private fun registerCrossWindowBlurListener() {
+        if (Build.VERSION.SDK_INT < 31 || crossWindowBlurListener != null) return
+        val wm = context.getSystemService(WindowManager::class.java) ?: return
+        val listener = Consumer<Boolean> { enabled ->
+            syncSystemAppearance(blurEnabledOverride = enabled)
+        }
+        try {
+            wm.addCrossWindowBlurEnabledListener(listener)
+            crossWindowBlurListener = listener
+        } catch (_: Throwable) {
+            // Ignore WindowManager environments that refuse blur listeners.
+        }
+    }
+
+    private fun unregisterCrossWindowBlurListener() {
+        val listener = crossWindowBlurListener ?: return
+        crossWindowBlurListener = null
+        if (Build.VERSION.SDK_INT < 31) return
+        val wm = context.getSystemService(WindowManager::class.java) ?: return
+        try {
+            wm.removeCrossWindowBlurEnabledListener(listener)
+        } catch (_: Throwable) {
+            // Ignore teardown races.
+        }
     }
 
     private fun dispatchInsets(insets: WindowInsets): WindowInsets {
@@ -443,6 +724,58 @@ open class RuneView(
         return true
     }
 
+    private fun emitPointerSample(
+        action: Int,
+        flags: Int,
+        event: MotionEvent,
+        pointerIndex: Int,
+        x: Float,
+        y: Float,
+        timeMs: Long,
+        historyIndex: Int = -1,
+    ) {
+        val pressure = if (historyIndex >= 0) {
+            event.getHistoricalPressure(pointerIndex, historyIndex)
+        } else {
+            event.getPressure(pointerIndex)
+        }
+        val tilt = if (historyIndex >= 0) {
+            event.getHistoricalAxisValue(MotionEvent.AXIS_TILT, pointerIndex, historyIndex)
+        } else {
+            event.getAxisValue(MotionEvent.AXIS_TILT, pointerIndex)
+        }
+        val orientation = if (historyIndex >= 0) {
+            event.getHistoricalOrientation(pointerIndex, historyIndex)
+        } else {
+            event.getOrientation(pointerIndex)
+        }
+        val major = if (historyIndex >= 0) {
+            event.getHistoricalTouchMajor(pointerIndex, historyIndex)
+        } else {
+            event.getTouchMajor(pointerIndex)
+        }
+        val minor = if (historyIndex >= 0) {
+            event.getHistoricalTouchMinor(pointerIndex, historyIndex)
+        } else {
+            event.getTouchMinor(pointerIndex)
+        }
+        nativeTouch(
+            action,
+            flags,
+            event.getPointerId(pointerIndex),
+            event.getToolType(pointerIndex),
+            event.buttonState,
+            x,
+            y,
+            pressure,
+            tilt,
+            orientation,
+            major,
+            minor,
+            timeMs,
+        )
+    }
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val action = event.actionMasked
         val flags = event.flags
@@ -450,27 +783,13 @@ open class RuneView(
         when (action) {
             MotionEvent.ACTION_DOWN -> {
                 if (count <= 0) return false
-                nativeTouch(
-                    action,
-                    flags,
-                    event.getPointerId(0),
-                    event.getX(0),
-                    event.getY(0),
-                    event.eventTime,
-                )
+                emitPointerSample(action, flags, event, 0, event.getX(0), event.getY(0), event.eventTime)
                 return true
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
                 val idx = event.actionIndex
                 if (idx !in 0 until count) return false
-                nativeTouch(
-                    action,
-                    flags,
-                    event.getPointerId(idx),
-                    event.getX(idx),
-                    event.getY(idx),
-                    event.eventTime,
-                )
+                emitPointerSample(action, flags, event, idx, event.getX(idx), event.getY(idx), event.eventTime)
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
@@ -478,52 +797,33 @@ open class RuneView(
                 for (h in 0 until history) {
                     val t = event.getHistoricalEventTime(h)
                     for (p in 0 until count) {
-                        nativeTouch(
+                        emitPointerSample(
                             MotionEvent.ACTION_MOVE,
                             flags,
-                            event.getPointerId(p),
+                            event,
+                            p,
                             event.getHistoricalX(p, h),
                             event.getHistoricalY(p, h),
                             t,
+                            h,
                         )
                     }
                 }
                 val t = event.eventTime
                 for (p in 0 until count) {
-                    nativeTouch(
-                        MotionEvent.ACTION_MOVE,
-                        flags,
-                        event.getPointerId(p),
-                        event.getX(p),
-                        event.getY(p),
-                        t,
-                    )
+                    emitPointerSample(MotionEvent.ACTION_MOVE, flags, event, p, event.getX(p), event.getY(p), t)
                 }
                 return true
             }
             MotionEvent.ACTION_POINTER_UP -> {
                 val idx = event.actionIndex
                 if (idx !in 0 until count) return false
-                nativeTouch(
-                    action,
-                    flags,
-                    event.getPointerId(idx),
-                    event.getX(idx),
-                    event.getY(idx),
-                    event.eventTime,
-                )
+                emitPointerSample(action, flags, event, idx, event.getX(idx), event.getY(idx), event.eventTime)
                 return true
             }
             MotionEvent.ACTION_UP -> {
                 if (count <= 0) return false
-                nativeTouch(
-                    action,
-                    flags,
-                    event.getPointerId(0),
-                    event.getX(0),
-                    event.getY(0),
-                    event.eventTime,
-                )
+                emitPointerSample(action, flags, event, 0, event.getX(0), event.getY(0), event.eventTime)
                 if ((flags and FLAG_CANCELED) == 0) {
                     performClick()
                 }
@@ -532,14 +832,7 @@ open class RuneView(
             MotionEvent.ACTION_CANCEL -> {
                 val t = event.eventTime
                 for (p in 0 until count) {
-                    nativeTouch(
-                        MotionEvent.ACTION_CANCEL,
-                        flags,
-                        event.getPointerId(p),
-                        event.getX(p),
-                        event.getY(p),
-                        t,
-                    )
+                    emitPointerSample(MotionEvent.ACTION_CANCEL, flags, event, p, event.getX(p), event.getY(p), t)
                 }
                 return true
             }
@@ -547,7 +840,106 @@ open class RuneView(
         }
     }
 
+    override fun onHoverEvent(event: MotionEvent): Boolean {
+        val action = event.actionMasked
+        if (event.pointerCount <= 0) return super.onHoverEvent(event)
+        val tool = event.getToolType(0)
+        if (tool != MotionEvent.TOOL_TYPE_STYLUS &&
+            tool != MotionEvent.TOOL_TYPE_ERASER &&
+            tool != MotionEvent.TOOL_TYPE_MOUSE
+        ) {
+            return super.onHoverEvent(event)
+        }
+        return when (action) {
+            MotionEvent.ACTION_HOVER_ENTER,
+            MotionEvent.ACTION_HOVER_MOVE,
+            MotionEvent.ACTION_HOVER_EXIT -> {
+                emitPointerSample(action, event.flags, event, 0, event.getX(0), event.getY(0), event.eventTime)
+                true
+            }
+            else -> super.onHoverEvent(event)
+        }
+    }
+
+    private fun activeDisplay(): Display? {
+        val viewDisplay = display
+        if (viewDisplay != null) return viewDisplay
+        if (Build.VERSION.SDK_INT >= 30) {
+            return try {
+                context.display
+            } catch (_: Throwable) {
+                null
+            }
+        }
+        return null
+    }
+
+    /** Called by Rust (UI thread) to align ADPF target work duration with the active display refresh rate. */
+    fun targetRefreshHz(): Float = maxDisplayRefreshHz()
+
+    private fun maxDisplayRefreshHz(): Float {
+        val d = activeDisplay() ?: return 0f
+        val fallback = d.refreshRate
+        var best = if (fallback.isFinite() && fallback > 0f) fallback else 0f
+        try {
+            val current = d.mode
+            val w = current.physicalWidth
+            val h = current.physicalHeight
+            for (mode in d.supportedModes) {
+                if (mode.physicalWidth == w && mode.physicalHeight == h) {
+                    val hz = mode.refreshRate
+                    if (hz.isFinite() && hz > best) {
+                        best = hz
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+            // Fall back to Display.getRefreshRate() when a virtual display omits mode lists.
+        }
+        return best
+    }
+
+    private fun applySurfaceFrameRate(surface: Surface?, hz: Float) {
+        if (Build.VERSION.SDK_INT < 30) return
+        if (surface == null || !surface.isValid) {
+            if (hz == 0f) votedRefreshHz = 0f
+            return
+        }
+        if (votedRefreshHz == hz) return
+        try {
+            if (Build.VERSION.SDK_INT >= 31) {
+                surface.setFrameRate(
+                    hz,
+                    Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+                    Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS,
+                )
+            } else {
+                surface.setFrameRate(hz, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
+            }
+            votedRefreshHz = hz
+        } catch (_: Throwable) {
+            // Ignore environments or mock surfaces that refuse frame-rate votes.
+        }
+    }
+
+    private fun voteHighRefreshRate(surface: Surface?) {
+        if (Build.VERSION.SDK_INT < 30) return
+        val targetHz = maxDisplayRefreshHz()
+        if (targetHz > BASE_REFRESH_HZ) {
+            applySurfaceFrameRate(surface, targetHz)
+        } else {
+            clearRefreshRateVote(surface)
+        }
+    }
+
+    private fun clearRefreshRateVote(surface: Surface?) {
+        if (votedRefreshHz <= 0f) return
+        applySurfaceFrameRate(surface, 0f)
+    }
+
     override fun surfaceCreated(holder: SurfaceHolder) {
+        votedRefreshHz = 0f
+        voteHighRefreshRate(holder.surface)
         val frame = holder.surfaceFrame
         val w = if (frame.width() > 0) frame.width() else width
         val h = if (frame.height() > 0) frame.height() else height
@@ -555,10 +947,12 @@ open class RuneView(
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        voteHighRefreshRate(holder.surface)
         nativeSurfaceChanged(width, height, density())
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
+        votedRefreshHz = 0f
         selectionOverlay.dismissAll()
         cancelFrame()
         nativeSurfaceDestroyed()
@@ -566,7 +960,8 @@ open class RuneView(
 
     override fun doFrame(frameTimeNanos: Long) {
         frameScheduled = false
-        nativeFrame()
+        val lagNanos = if (frameTimeNanos > 0L) System.nanoTime() - frameTimeNanos else 0L
+        nativeFrame(lagNanos)
     }
 
     /** Called by Rust (UI thread) when a redraw is needed on the next vsync. */
@@ -630,7 +1025,7 @@ open class RuneView(
 
     /**
      * Called by Rust (UI thread) when the active window requests a translucent surface
-     * (`WindowOptions { transparent: true, .. }`) or returns to an opaque one.
+     * (`WindowOptions::default().transparent(true)`) or returns to an opaque one.
      *
      * Sets the [SurfaceHolder] buffer format to [PixelFormat.TRANSLUCENT] (or back to
      * [PixelFormat.OPAQUE]) so SurfaceFlinger composites per-pixel alpha from the GPU swapchain.
@@ -660,6 +1055,30 @@ open class RuneView(
         } catch (e: RuntimeException) {
             e.message ?: e.javaClass.simpleName
         }
+    }
+
+    /**
+     * Forwards an incoming URL (custom scheme or Android App Link) to `App::on_open_url`.
+     *
+     * Returns `true` when the URL was valid and either delivered to a listening app or buffered
+     * before startup settled.
+     */
+    fun handleOpenUrl(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        return nativeOpenUrl(url)
+    }
+
+    /**
+     * Extracts the data URI of an [Intent.ACTION_VIEW] intent and forwards it to [handleOpenUrl].
+     *
+     * Returns `false` for non-`ACTION_VIEW` intents, intents replayed from Android Recents
+     * ([Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY]), and intents with null or blank data URIs.
+     */
+    fun handleViewIntent(intent: Intent?): Boolean {
+        if (intent == null) return false
+        if (intent.action != Intent.ACTION_VIEW) return false
+        if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return false
+        return handleOpenUrl(intent.dataString)
     }
 
     private fun findActivity(ctx: Context): Activity? {
@@ -769,6 +1188,68 @@ open class RuneView(
         nativeFilePickError(requestId, message)
     }
 
+    /** Called by Rust (UI thread) when the app invokes `Tx::request_user_presence`. */
+    fun startUserPresence(
+        requestId: Long,
+        reason: String,
+        cancelLabel: String?,
+        allowDeviceCredential: Boolean,
+    ) {
+        val launcher = onUserPresence
+        if (launcher == null) {
+            nativeUserPresenceResult(requestId, USER_PRESENCE_UNAVAILABLE, null)
+            return
+        }
+        try {
+            launcher(requestId, reason, cancelLabel, allowDeviceCredential)
+        } catch (t: Throwable) {
+            nativeUserPresenceResult(
+                requestId,
+                USER_PRESENCE_FAILED,
+                t.message ?: t.javaClass.simpleName,
+            )
+        }
+    }
+
+    /** Forwards a `KeyguardManager.createConfirmDeviceCredentialIntent` activity result. */
+    fun onUserPresenceActivityResult(requestId: Long, resultCode: Int) {
+        if (resultCode == Activity.RESULT_OK) {
+            deliverUserPresenceSuccess(requestId)
+        } else {
+            deliverUserPresenceCancelled(requestId)
+        }
+    }
+
+    /** Delivers successful user-presence verification for [requestId] back to Rust. */
+    fun deliverUserPresenceSuccess(requestId: Long) {
+        nativeUserPresenceResult(requestId, USER_PRESENCE_OK, null)
+    }
+
+    /** Delivers `UserPresenceError::Unavailable` for [requestId] back to Rust. */
+    fun deliverUserPresenceUnavailable(requestId: Long) {
+        nativeUserPresenceResult(requestId, USER_PRESENCE_UNAVAILABLE, null)
+    }
+
+    /** Delivers `UserPresenceError::NotEnrolled` for [requestId] back to Rust. */
+    fun deliverUserPresenceNotEnrolled(requestId: Long) {
+        nativeUserPresenceResult(requestId, USER_PRESENCE_NOT_ENROLLED, null)
+    }
+
+    /** Delivers `UserPresenceError::Cancelled` for [requestId] back to Rust. */
+    fun deliverUserPresenceCancelled(requestId: Long) {
+        nativeUserPresenceResult(requestId, USER_PRESENCE_CANCELLED, null)
+    }
+
+    /** Delivers `UserPresenceError::LockedOut` for [requestId] back to Rust. */
+    fun deliverUserPresenceLockedOut(requestId: Long) {
+        nativeUserPresenceResult(requestId, USER_PRESENCE_LOCKED_OUT, null)
+    }
+
+    /** Delivers `UserPresenceError::Failed` with [message] for [requestId] back to Rust. */
+    fun deliverUserPresenceFailed(requestId: Long, message: String) {
+        nativeUserPresenceResult(requestId, USER_PRESENCE_FAILED, message)
+    }
+
     private fun queryDisplayName(uri: Uri): String {
         try {
             context.applicationContext.contentResolver.query(
@@ -796,19 +1277,48 @@ open class RuneView(
             ?: "document"
     }
 
+    fun onStart() {
+        nativeStart()
+    }
+
     fun onResume() {
+        voteHighRefreshRate(holder.surface)
         syncLongPressTimeout()
+        syncSystemAppearance()
+        syncTextScale()
         nativeResume()
     }
 
     fun onPause() {
+        clearRefreshRateVote(holder.surface)
         selectionOverlay.dismissAll()
         cancelFrame()
         nativePause()
     }
 
+    fun onStop() {
+        nativeStop()
+    }
+
     fun onDarkModeChanged(dark: Boolean) {
         nativeDarkMode(dark)
+        syncSystemAppearance()
+    }
+
+    /**
+     * Forwards the Android system font scale (`Configuration.fontScale`) into
+     * `Cx::system_text_scale()`. Non-finite or non-positive values fall back to `1.0`.
+     */
+    fun onTextScaleChanged(fontScale: Float) {
+        nativeTextScale(fontScale)
+    }
+
+    /**
+     * Forwards packed foldable display features (`[left, top, right, bottom, type, state, ...]`)
+     * in window physical pixels into `Cx::display_features()`.
+     */
+    fun onDisplayFeaturesChanged(packed: IntArray, density: Float = density()) {
+        nativeDisplayFeatures(packed, density)
     }
 
     /** Returns true if Rune consumed Back (routed as Escape); false lets the Activity go back. */
@@ -838,6 +1348,7 @@ open class RuneView(
     }
 
     fun onDestroy() {
+        unregisterCrossWindowBlurListener()
         selectionOverlay.dismissAll()
         cancelFrame()
         nativeDestroy()
@@ -853,7 +1364,7 @@ open class RuneView(
     )
     private external fun nativeSurfaceChanged(width: Int, height: Int, density: Float)
     private external fun nativeSurfaceDestroyed()
-    private external fun nativeFrame()
+    private external fun nativeFrame(lagNanos: Long)
     private external fun nativeInsets(
         top: Int,
         right: Int,
@@ -862,18 +1373,38 @@ open class RuneView(
         imeBottom: Int,
         density: Float,
     )
+    private external fun nativeDisplayFeatures(packed: IntArray, density: Float)
     private external fun nativeDarkMode(dark: Boolean)
+    private external fun nativeSystemAppearance(
+        hasAccent: Boolean,
+        accentArgb: Int,
+        hasSelection: Boolean,
+        selectionArgb: Int,
+        hasBlurState: Boolean,
+        blurEnabled: Boolean,
+    )
+    private external fun nativeTextScale(fontScale: Float)
+    private external fun nativeStart()
     private external fun nativeResume()
     private external fun nativePause()
+    private external fun nativeStop()
     private external fun nativeBack(): Boolean
     private external fun nativeTouch(
         action: Int,
         flags: Int,
         pointerId: Int,
+        toolType: Int,
+        buttonState: Int,
         xPx: Float,
         yPx: Float,
+        pressure: Float,
+        tiltRad: Float,
+        orientationRad: Float,
+        touchMajorPx: Float,
+        touchMinorPx: Float,
         timeMs: Long,
     )
+    private external fun nativeTouchControls(touch: Boolean)
     private external fun nativeLongPressTimeout(timeoutMs: Int)
     private external fun nativeWake()
     private external fun nativeDestroy()
@@ -884,6 +1415,8 @@ open class RuneView(
     )
     private external fun nativeFilePickCancelled(requestId: Long)
     private external fun nativeFilePickError(requestId: Long, message: String)
+    private external fun nativeUserPresenceResult(requestId: Long, status: Int, message: String?)
+    private external fun nativeOpenUrl(url: String): Boolean
     private external fun nativeCommitText(text: String)
     private external fun nativeSetComposingText(text: String, newCursorPosition: Int)
     private external fun nativeSetComposingRegion(start: Int, end: Int)
@@ -939,9 +1472,17 @@ open class RuneView(
     private external fun nativeSelectionToolbarAction(action: Int)
 
     private companion object {
+        /** Refresh-rate floor above standard 60 Hz panels (accounts for 60.02 Hz reports). */
+        private const val BASE_REFRESH_HZ: Float = 60.5f
         /** API 33+ MotionEvent.FLAG_CANCELED, safe to mask on API 26+. */
         private const val FLAG_CANCELED: Int = 0x20
         private const val FLAG_SCREEN_READER_FOCUSABLE = 1 shl 0
         private const val FLAG_HEADING = 1 shl 1
+        private const val USER_PRESENCE_OK = 0
+        private const val USER_PRESENCE_UNAVAILABLE = 1
+        private const val USER_PRESENCE_NOT_ENROLLED = 2
+        private const val USER_PRESENCE_CANCELLED = 3
+        private const val USER_PRESENCE_LOCKED_OUT = 4
+        private const val USER_PRESENCE_FAILED = 5
     }
 }

@@ -87,11 +87,11 @@ fn a_leave_and_an_enter_in_one_frame_blame_neither_when_the_enter_changes_state(
     // The other order: the changing enter first, then a checked live-only leave.
     rt.frame(0.3);
     let code = |rt: &Runtime<Rows>, row: &str| rt.tree.nodes.iter()
-        .find(|n| n.key.as_deref() == Some("code") && n.parent.is_some_and(|p| rt.tree.nodes[p].key.as_deref() == Some(row)))
+        .find(|n| n.key.as_deref() == Some("code") && n.parent().is_some_and(|p| rt.tree.nodes[p].key.as_deref() == Some(row)))
         .unwrap().path.clone();
     let (enter, leave) = (code(&rt, "r4"), code(&rt, "r3"));
-    rt.frame.queue.push(Action::HoverChange(enter, true));
-    rt.frame.queue.push(Action::HoverChange(leave, false));
+    rt.frame.queue.push(Action::HoverChange(enter.to_string(), true));
+    rt.frame.queue.push(Action::HoverChange(leave.to_string(), false));
     rt.frame(1.0 / 60.0);
     assert_eq!((rt.state.copy, rt.state.changes), (Side::New, 2));
     assert!(rt.frame.live_only_warnings().is_empty(), "{:#?}", rt.frame.live_only_warnings());
@@ -104,16 +104,45 @@ fn dragging_a_text_selection_across_hover_rows_blames_no_hover_handler() {
     rt.pointer_move(60.0, row_y(0));
     rt.pointer_down(60.0, row_y(0));
     for _ in 0..30 { rt.frame(1.0 / 60.0); }
-    // Each move enters a new-side row (a live-only hover change, checked a quarter second on)
-    // and grows the selection, whose handler changes what the view shows.
+    assert_eq!(rt.state.hovered, [0]);
+    let checks_before_drag = rt.frame.live_checks();
+    // 1. Active selection drag holds captured hover, suppresses mid-drag hover changes, and syncs on pointer_up.
     for i in [1, 2, 4, 5] {
         rt.frame(0.3);
         rt.pointer_move(200.0, row_y(i));
         rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.hovered, [0], "row {i} hover suppressed during drag: {:?}", rt.state.hovered);
+    }
+    assert_eq!(rt.frame.live_checks(), checks_before_drag, "no mid-drag hover callbacks fired");
+    rt.pointer_up(200.0, row_y(5));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.hovered, [5], "hover syncs cleanly on pointer_up");
+    assert!(rt.state.selections > 1, "expected selection growth during drag, got {}", rt.state.selections);
+    assert!(rt.frame.live_only_warnings().is_empty(), "{:#?}", rt.frame.live_only_warnings());
+
+    // 2. Co-queuing a live-only HoverChange alongside a view-mutating selection drag still runs
+    //    the debug live_only check and blames no hover handler.
+    let code = |rt: &Runtime<Rows>, row: &str| rt.tree.nodes.iter()
+        .find(|n| n.key.as_deref() == Some("code") && n.parent().is_some_and(|p| rt.tree.nodes[p].key.as_deref() == Some(row)))
+        .unwrap().path.clone();
+    rt.pointer_move(60.0, row_y(0));
+    rt.pointer_down(60.0, row_y(0));
+    for _ in 0..30 { rt.frame(1.0 / 60.0); }
+    let checks_before = rt.frame.live_checks();
+    let mut prev_sel = rt.state.selections;
+    for i in [1, 2, 4, 5] {
+        rt.frame(0.3);
+        let enter = code(&rt, &format!("r{i}"));
+        rt.frame.queue.push(Action::HoverChange(enter.to_string(), true));
+        rt.pointer_move(200.0, row_y(i));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.selections > prev_sel, "row {i} drag mutated selection");
+        prev_sel = rt.state.selections;
     }
     rt.pointer_up(200.0, row_y(5));
     rt.frame(1.0 / 60.0);
-    assert!(rt.state.selections > 1 && rt.frame.live_checks() >= 4, "{} selections, {} checks", rt.state.selections, rt.frame.live_checks());
+    assert!(rt.frame.live_checks() - checks_before >= 4, "co-queued checks: {}", rt.frame.live_checks() - checks_before);
+    assert!(rt.frame.live_checks() >= 4, "total checks: {}", rt.frame.live_checks());
     assert!(rt.frame.live_only_warnings().is_empty(), "{:#?}", rt.frame.live_only_warnings());
 }
 
@@ -143,7 +172,7 @@ fn case_app(case: u8) -> Runtime<Case> {
 }
 
 fn list_path(rt: &Runtime<Case>) -> String {
-    rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().path.clone()
+    rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().path.to_string()
 }
 
 #[test]
@@ -323,7 +352,7 @@ fn live_only_request_poll_commit_does_not_warn() {
     rt.frame(1.0 / 60.0);
     assert!(rt.frame.live_checks() > checks, "the live_only key handler was checked");
     let shown = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("displayed")).unwrap();
-    assert_eq!(shown.text.as_ref().unwrap().content, "1", "follow-up poll committed in the same frame");
+    assert_eq!(shown.text().unwrap().content, "1", "follow-up poll committed in the same frame");
     assert!(rt.frame.live_only_warnings().is_empty(), "{:#?}", rt.frame.live_only_warnings());
 
     // Split-commit path: follow-up poll commits and queues a routed key in the same frame.
@@ -335,8 +364,8 @@ fn live_only_request_poll_commit_does_not_warn() {
     assert!(rt.frame.live_checks() > checks, "the second live_only key handler was checked");
     let shown = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("displayed")).unwrap();
     let keys = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("keys")).unwrap();
-    assert_eq!(shown.text.as_ref().unwrap().content, "2");
-    assert_eq!(keys.text.as_ref().unwrap().content, "1");
+    assert_eq!(shown.text().unwrap().content, "2");
+    assert_eq!(keys.text().unwrap().content, "1");
     assert!(rt.frame.live_only_warnings().is_empty(), "{:#?}", rt.frame.live_only_warnings());
 }
 

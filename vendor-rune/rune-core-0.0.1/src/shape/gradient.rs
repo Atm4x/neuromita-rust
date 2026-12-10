@@ -44,6 +44,80 @@ pub enum GradientKind {
     Radial { center: [f32; 2], radius: [f32; 2], rotation: f32 },
 }
 
+/// Compact stop storage: `0` or `2` normalized `(position, color)` stops live inline with zero
+/// heap allocation (single-stop inputs always expand to `[(0.0, c), (1.0, c)]`); ramps of `3..`
+/// stops spill to a `Vec`.
+enum Stops {
+    Empty,
+    Pair([(f32, Color); 2]),
+    Heap(Vec<(f32, Color)>),
+}
+
+impl Stops {
+    #[inline]
+    fn as_slice(&self) -> &[(f32, Color)] {
+        match self {
+            Self::Empty => &[],
+            Self::Pair(pair) => pair.as_slice(),
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+
+    fn map_alpha(&self, a: f32) -> Self {
+        let scale = |(t, c): (f32, Color)| (t, Color { a: c.a * a, ..c });
+        match self {
+            Self::Empty => Self::Empty,
+            Self::Pair([s0, s1]) => Self::Pair([scale(*s0), scale(*s1)]),
+            Self::Heap(v) => Self::Heap(v.iter().copied().map(scale).collect()),
+        }
+    }
+
+    #[cfg(test)]
+    fn is_inline(&self) -> bool {
+        !matches!(self, Self::Heap(_))
+    }
+}
+
+impl Clone for Stops {
+    #[inline]
+    fn clone(&self) -> Self {
+        match self {
+            Self::Empty => Self::Empty,
+            Self::Pair(pair) => Self::Pair(*pair),
+            Self::Heap(v) => Self::Heap(v.clone()),
+        }
+    }
+}
+
+impl PartialEq for Stops {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl std::fmt::Debug for Stops {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.as_slice().fmt(f)
+    }
+}
+
+impl std::hash::Hash for Stops {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let slice = self.as_slice();
+        slice.len().hash(state);
+        for &(t, c) in slice {
+            crate::color::hash_bits(t).hash(state);
+            c.hash(state);
+        }
+    }
+}
+
 /// A linear or radial colour gradient for filling vector [`Shape`](super::Shape) geometry.
 ///
 /// Coordinates are in the shape's own coordinate space (the same space as polygon and path points,
@@ -62,47 +136,77 @@ pub enum GradientKind {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Gradient {
     kind: GradientKind,
-    stops: Vec<(f32, Color)>,
+    stops: Stops,
 }
 
-fn normalize_stops(raw: &[(f32, Color)]) -> Vec<(f32, Color)> {
-    let mut stops: Vec<(f32, Color)> = raw
-        .iter()
-        .copied()
-        .filter(|(t, _)| t.is_finite())
-        .map(|(t, c)| (t.clamp(0.0, 1.0), c))
-        .collect();
-    if stops.is_empty() {
-        return stops;
+fn normalize_stops(raw: &[(f32, Color)]) -> Stops {
+    let mut inline = [(0.0f32, Color::TRANSPARENT); 2];
+    let mut count = 0usize;
+    let mut heap: Option<Vec<(f32, Color)>> = None;
+
+    for (idx, &(t, c)) in raw.iter().enumerate() {
+        if !t.is_finite() {
+            continue;
+        }
+        let stop = (t.clamp(0.0, 1.0), c);
+        if let Some(vec) = &mut heap {
+            vec.push(stop);
+        } else if count < 2 {
+            inline[count] = stop;
+            count += 1;
+        } else {
+            let est = (raw.len() - idx).saturating_add(2).clamp(3, MAX_STOPS);
+            let mut vec = Vec::with_capacity(est);
+            vec.push(inline[0]);
+            vec.push(inline[1]);
+            vec.push(stop);
+            heap = Some(vec);
+        }
     }
-    stops.sort_by(|a, b| a.0.total_cmp(&b.0));
-    stops.truncate(MAX_STOPS);
-    if stops.len() == 1 {
-        let c = stops[0].1;
-        stops = vec![(0.0, c), (1.0, c)];
+
+    if let Some(mut vec) = heap {
+        vec.sort_by(|a, b| a.0.total_cmp(&b.0));
+        vec.truncate(MAX_STOPS);
+        Stops::Heap(vec)
+    } else {
+        match count {
+            0 => Stops::Empty,
+            1 => {
+                let c = inline[0].1;
+                Stops::Pair([(0.0, c), (1.0, c)])
+            }
+            _ => {
+                if inline[0].0.total_cmp(&inline[1].0).is_gt() {
+                    inline.swap(0, 1);
+                }
+                Stops::Pair(inline)
+            }
+        }
     }
-    stops
 }
 
 impl Gradient {
     /// A linear gradient from `start` (`0.0`) to `end` (`1.0`) in shape coordinates.
     pub fn linear(start: [f32; 2], end: [f32; 2], stops: impl AsRef<[(f32, Color)]>) -> Gradient {
         let valid = start[0].is_finite() && start[1].is_finite() && end[0].is_finite() && end[1].is_finite();
-        let stops = if valid { normalize_stops(stops.as_ref()) } else { Vec::new() };
+        let stops = if valid { normalize_stops(stops.as_ref()) } else { Stops::Empty };
         Gradient { kind: GradientKind::Linear { start, end }, stops }
     }
 
     /// A linear gradient at CSS `angle` radians (`0.0` bottom-to-top, `PI / 2` left-to-right,
     /// `PI` top-to-bottom), spanning the filled geometry's bounding box.
     pub fn linear_angle(angle: f32, stops: impl AsRef<[(f32, Color)]>) -> Gradient {
-        let stops = if angle.is_finite() { normalize_stops(stops.as_ref()) } else { Vec::new() };
+        let stops = if angle.is_finite() { normalize_stops(stops.as_ref()) } else { Stops::Empty };
         Gradient { kind: GradientKind::LinearAngle { angle }, stops }
     }
 
     /// A vertical linear gradient from `top` to `bottom` across the filled geometry's height
     /// (CSS `linear-gradient(180deg, top, bottom)`, matching `El::gradient`).
     pub fn vertical(top: Color, bottom: Color) -> Gradient {
-        Gradient::linear_angle(std::f32::consts::PI, [(0.0, top), (1.0, bottom)])
+        Gradient {
+            kind: GradientKind::LinearAngle { angle: std::f32::consts::PI },
+            stops: Stops::Pair([(0.0, top), (1.0, bottom)]),
+        }
     }
 
     /// A radial gradient from `center` (`0.0`) to `radius` (`1.0`) in shape coordinates.
@@ -119,7 +223,7 @@ impl Gradient {
             && ry.is_finite()
             && rx > 0.0
             && ry > 0.0;
-        let stops = if valid { normalize_stops(stops.as_ref()) } else { Vec::new() };
+        let stops = if valid { normalize_stops(stops.as_ref()) } else { Stops::Empty };
         Gradient {
             kind: GradientKind::Radial { center, radius: [rx, ry], rotation: 0.0 },
             stops,
@@ -133,7 +237,7 @@ impl Gradient {
 
     /// Normalized, sorted `(position, color)` stops in `0.0..=1.0`.
     pub fn stops(&self) -> &[(f32, Color)] {
-        &self.stops
+        self.stops.as_slice()
     }
 
     /// The gradient's geometry.
@@ -145,30 +249,24 @@ impl Gradient {
     /// Samples the gradient at normalized position `t` (clamped to `0.0..=1.0`), interpolating
     /// in premultiplied linear colour to match Rune's GPU and CPU gradient shaders.
     pub fn sample(&self, t: f32) -> Color {
-        if self.stops.is_empty() {
+        let stops = self.stops.as_slice();
+        if stops.is_empty() {
             return Color::TRANSPARENT;
         }
         let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
-        if t <= self.stops[0].0 {
-            return self.stops[0].1;
+        if t <= stops[0].0 {
+            return stops[0].1;
         }
-        let last = self.stops[self.stops.len() - 1];
+        let last = stops[stops.len() - 1];
         if t >= last.0 {
             return last.1;
         }
-        for w in self.stops.windows(2) {
+        for w in stops.windows(2) {
             let (t0, c0) = w[0];
             let (t1, c1) = w[1];
             if t <= t1 {
                 let u = if t1 <= t0 + 1e-6 { 1.0 } else { ((t - t0) / (t1 - t0)).clamp(0.0, 1.0) };
-                let a = c0.a + (c1.a - c0.a) * u;
-                if a <= 1e-6 {
-                    return Color::TRANSPARENT;
-                }
-                let r = (c0.r * c0.a + (c1.r * c1.a - c0.r * c0.a) * u) / a;
-                let g = (c0.g * c0.a + (c1.g * c1.a - c0.g * c0.a) * u) / a;
-                let b = (c0.b * c0.a + (c1.b * c1.a - c0.b * c0.a) * u) / a;
-                return Color { r, g, b, a };
+                return c0.mix_premul(c1, u);
             }
         }
         last.1
@@ -179,7 +277,7 @@ impl Gradient {
         let a = if alpha.is_finite() { alpha.clamp(0.0, 1.0) } else { 1.0 };
         Gradient {
             kind: self.kind,
-            stops: self.stops.iter().map(|&(t, c)| (t, Color { a: c.a * a, ..c })).collect(),
+            stops: self.stops.map_alpha(a),
         }
     }
 
@@ -200,6 +298,60 @@ impl Gradient {
                 radius,
                 rotation: rotation + radians,
             },
+        };
+        Gradient { kind, stops: self.stops.clone() }
+    }
+
+    /// Constructs a gradient from a pre-validated [`GradientKind`] and raw stop list.
+    pub(crate) fn from_kind_and_stops(kind: GradientKind, stops: &[(f32, Color)]) -> Gradient {
+        Gradient { kind, stops: normalize_stops(stops) }
+    }
+
+    /// Returns a copy transformed by column-major 2×3 affine matrix `[a, b, c, d, tx, ty]`
+    /// (`x' = a * x + c * y + tx`, `y' = b * x + d * y + ty`).
+    pub fn transformed(&self, affine: [f32; 6]) -> Gradient {
+        if self.is_empty() || !affine.iter().all(|v| v.is_finite()) {
+            return self.clone();
+        }
+        let [a, b, c, d, tx, ty] = affine;
+        if (a - 1.0).abs() <= 1e-6
+            && b.abs() <= 1e-6
+            && c.abs() <= 1e-6
+            && (d - 1.0).abs() <= 1e-6
+            && tx.abs() <= 1e-6
+            && ty.abs() <= 1e-6
+        {
+            return self.clone();
+        }
+        let xform = |p: [f32; 2]| [a * p[0] + c * p[1] + tx, b * p[0] + d * p[1] + ty];
+        let rot = b.atan2(a);
+        let kind = match self.kind {
+            GradientKind::Linear { start, end } => {
+                let s = xform(start);
+                let e = xform(end);
+                if !(s[0].is_finite() && s[1].is_finite() && e[0].is_finite() && e[1].is_finite()) {
+                    return Gradient { kind: self.kind, stops: Stops::Empty };
+                }
+                GradientKind::Linear { start: s, end: e }
+            }
+            GradientKind::LinearAngle { angle } => {
+                GradientKind::LinearAngle { angle: angle + rot }
+            }
+            GradientKind::Radial { center, radius, rotation } => {
+                let ctr = xform(center);
+                let rx = radius[0] * a.hypot(b);
+                let ry = radius[1] * c.hypot(d);
+                if !(ctr[0].is_finite()
+                    && ctr[1].is_finite()
+                    && rx.is_finite()
+                    && ry.is_finite()
+                    && rx > 0.0
+                    && ry > 0.0)
+                {
+                    return Gradient { kind: self.kind, stops: Stops::Empty };
+                }
+                GradientKind::Radial { center: ctr, radius: [rx, ry], rotation: rotation + rot }
+            }
         };
         Gradient { kind, stops: self.stops.clone() }
     }
@@ -360,22 +512,39 @@ impl super::Shape {
                 cap: *cap,
                 color: *color,
             },
-            super::Op::Fill { points, color } => super::Op::Fill {
+            super::Op::StrokeStyled { points, closed, width, style, color } => super::Op::StrokeStyled {
                 points: points.iter().copied().map(rot).collect(),
+                closed: *closed,
+                width: *width,
+                style: style.clone(),
                 color: *color,
             },
-            super::Op::FillCompound { contours, rule, color } => super::Op::FillCompound {
+            super::Op::Fill { points, color, anti_alias } => super::Op::Fill {
+                points: points.iter().copied().map(rot).collect(),
+                color: *color,
+                anti_alias: *anti_alias,
+            },
+            super::Op::FillCompound { contours, rule, color, anti_alias } => super::Op::FillCompound {
                 contours: contours.iter().map(|c| c.iter().copied().map(rot).collect()).collect(),
                 rule: *rule,
                 color: *color,
+                anti_alias: *anti_alias,
             },
-            super::Op::FillArea { area, color } => super::Op::FillArea {
+            super::Op::FillArea { area, color, anti_alias } => super::Op::FillArea {
                 area: area.rotated(radians, pivot),
                 color: *color,
+                anti_alias: *anti_alias,
+            },
+            super::Op::FillDiagram { spec, offset, color, budget } => super::Op::FillDiagram {
+                spec: spec.rotated(radians, [pivot[0] - offset[0], pivot[1] - offset[1]]),
+                offset: *offset,
+                color: *color,
+                budget: budget.clone(),
             },
             super::Op::Rect { rect, radii, color } => super::Op::Fill {
                 points: rounded_rect_points(*rect, *radii).into_iter().map(rot).collect(),
                 color: *color,
+                anti_alias: true,
             },
             super::Op::Tris { points, colors } => super::Op::Tris {
                 points: points.iter().copied().map(rot).collect(),

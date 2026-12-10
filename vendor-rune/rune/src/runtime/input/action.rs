@@ -1,7 +1,6 @@
 //! The actions input and layout queue for the next frame's handlers, and how a frame runs them.
-
 use super::*;
-
+mod host_callbacks;
 mod queue;
 
 #[cfg(debug_assertions)]
@@ -26,7 +25,9 @@ pub(in crate::runtime) enum Action {
     /// `El::on_selection_change`.
     SelectionChange(String, crate::SelectionChange),
     AtBottom(String, bool),
+    ScrollSnap(String, Option<std::rc::Rc<str>>),
     GrowthSettled(String),
+    AnimComplete { path: Option<String>, token: u64, finished: bool },
     FarFromBottom(String, bool),
     VisibleRows(String, std::ops::Range<usize>),
     Layout(String, [f32; 4]),
@@ -35,8 +36,10 @@ pub(in crate::runtime) enum Action {
     DrawnLayout(String, [f32; 4], bool),
     /// `El::on_visible`: the element came on screen or left it.
     Visible(String, bool),
+    /// `El::on_intersection`: the element crossed a configured ratio threshold.
+    Intersection(String, crate::IntersectionEntry),
     Press(String, crate::PointerButton, bool, Option<PointerEvent>), // true for a touch tap
-    DoublePress(String, Option<PointerEvent>),
+    DoublePress(String, bool, Option<PointerEvent>), // true for a touch double tap
     /// `El::on_middle_press`.
     MiddlePress(String, Option<PointerEvent>),
     /// `El::on_any_press`: passive window-wide mouse button-down observer.
@@ -59,6 +62,8 @@ pub(in crate::runtime) enum Action {
     DragEnd(String, crate::DragOutcome),
     /// A phase of an `El::on_edge_drag` swipe (`runtime/input/edge_drag.rs`).
     EdgeDrag(String, Drag),
+    LongPress(String, PointerEvent),
+    LongPressDrag(String, Drag),
     /// A file drag from another app moved, left, or dropped (`drop_dispatch`).
     Files(drop_dispatch::FileEvent),
     /// An in-app typed payload drag started, hovered, dropped, or ended (`app_drag`).
@@ -66,6 +71,7 @@ pub(in crate::runtime) enum Action {
     /// `stage`: a playground step pressed it, for the stage (`Play::press`).
     Key { ev: KeyEvent, repeat: bool, stage: bool },
     KeyUp(KeyEvent),
+    Keymap(keymap::KeymapAction),
     /// A wheel delta at window point (x, y) for the `on_wheel` handlers at the pointer,
     /// innermost first, with the gesture's own axis policy: whether the platform reported its
     /// phases (`runtime/input/gesture.rs`).
@@ -77,7 +83,13 @@ pub(in crate::runtime) enum Action {
     /// before routing to what lies under it.
     WheelRepost(WheelRepost),
     Gesture(Vec<String>, gesture_dispatch::Gesture),
+    Touch(touch_input::RawTouchAction),
+    GestureArena(super::arena::GestureArenaAction),
     Ime(Ime),
+    /// Follow-up platform selector commands (such as `("insertText:", "()", "moveBackward:")`
+    /// in macOS `DefaultKeyBinding.dict`) queued after an `Ime::Commit` in the same `keyDown:`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    EditCommands(crate::edit::KeyCommands),
     /// An open composition becomes text. `reset_ime` tells the platform IME to drop its copy
     /// (true when the host ended composition; false when the IME itself called `finishComposingText`).
     FinishIme { reset_ime: bool },
@@ -99,10 +111,18 @@ pub(in crate::runtime) enum Action {
     /// A `Tx::open_file`, `Tx::open_files`, `Tx::save_file` or `Tx::open_folder` callback's id
     /// and the dialog's answer.
     FileDialog(u64, crate::file_dialog::DialogOutcome),
+    /// A `Tx::share` callback and what the share sheet answered.
+    Shared(crate::share::DoneFn, crate::ShareResult),
+    /// A `Tx::request_user_presence` callback's id and outcome.
+    UserPresence(u64, crate::UserPresenceResult),
     /// A `Tx::open_url_then` callback and what came of the open.
     UrlOpened(crate::open_url::OpenedFn, Result<(), crate::open_url::OpenUrlError>),
-    /// A `Tx::capture_frame` or `Tx::capture_frame_rect` callback's id and captured pixels.
-    FrameCaptured(u64, Result<crate::FramePixels, crate::CaptureError>),
+    /// A `Tx::capture_frame*` callback's id and captured pixels.
+    FrameCaptured(u64, Result<crate::frame::capture::CapturedData, crate::CaptureError>),
+    /// A `Tx::after_presented` or `OverlayHandle::after_presented` callback's id and outcome.
+    AfterPresented(u64, crate::PresentedOutcome),
+    /// A programmatic window frame request settled or was superseded mid-flight.
+    FrameLanded(crate::FrameLanded),
     /// A `Tx::capture_subtree` callback's id and the captured pixels or error.
     SubtreeCapture(u64, Result<crate::Pixels, String>),
     Focus(String, f32, f32),
@@ -130,17 +150,51 @@ pub(in crate::runtime) struct WheelRepost {
     pub(in crate::runtime) phased: bool,
 }
 
+fn invoke_drag(
+    app: &mut dyn AppDriver,
+    d: &mut Drag,
+    saved: (f32, [f32; 2], [f32; 4]),
+    f: impl FnOnce(crate::states::States<'_>, &mut Drag, &mut Tx),
+    one: &mut Tx,
+) -> (f32, [f32; 2], [f32; 4]) {
+    if d.phase == Phase::Move {
+        one.commit = one.commit.instant();
+    }
+    (d.data, d.data_xy, d.data_rect) = if d.phase == Phase::Down { (0.0, [0.0; 2], [0.0; 4]) } else { saved };
+    f(app.states(), d, one);
+    (d.data, d.data_xy, d.data_rect)
+}
+
 impl RuntimeCore {
+    fn mark_wasm_own_pills(&self, content: &mut crate::ClipboardContent) {
+        if cfg!(target_arch = "wasm32")
+            && !self.edit.has_clipboard()
+            && content.html().is_some_and(|h| self.edit.has_pill_copy_matching(content.text(), h))
+        {
+            content.mark_own_pills();
+        }
+    }
+
     /// Runs `action`'s handlers; debug builds warn when they block the main thread.
-    pub(in crate::runtime) fn run_action(&mut self, app: &mut dyn AppDriver, action: Action, tx: &mut Tx) -> ActionResult {
+    pub(in crate::runtime) fn run_action(
+        &mut self,
+        app: &mut dyn AppDriver,
+        action: Action,
+        press_activation: Option<crate::PressActivation>,
+        tx: &mut Tx,
+    ) -> ActionResult {
         #[cfg(debug_assertions)]
         let (name, path, at) = (handler_name(&action), stall_path(&action).map(str::to_owned), self.handler_location(&action));
         let stall = crate::tooling::perf_warn::Stall::start();
         let timed = self.interaction_note(&action).map(|note| (note, crate::time::now()));
-        let res = self.dispatch_action(app, action, tx);
+        #[cfg(debug_assertions)]
+        let checks = self.frame.live_checks();
+        let res = self.dispatch_action(app, action, press_activation, tx);
         if res.ran && let Some((note, started)) = timed { self.interaction_ran(note, started); }
         #[cfg(debug_assertions)]
-        if res.ran && name.starts_with("on_") { self.commit.watch.meter.handler(name, path.as_deref(), at); }
+        if res.ran && checks == self.frame.live_checks() && name.starts_with("on_") {
+            self.commit.watch.meter.handler(name, path.as_deref(), at);
+        }
         #[cfg(debug_assertions)]
         stall.end(|| match path {
             Some(path) => (crate::tooling::perf_warn::handler_site(name, &path), format!("`{name}` on {path:?}")),
@@ -167,11 +221,18 @@ impl RuntimeCore {
         }
     }
 
-    fn dispatch_action(&mut self, app: &mut dyn AppDriver, action: Action, tx: &mut Tx) -> ActionResult {
+    fn dispatch_action(
+        &mut self,
+        app: &mut dyn AppDriver,
+        action: Action,
+        press_activation: Option<crate::PressActivation>,
+        tx: &mut Tx,
+    ) -> ActionResult {
         // A caret key or a press reads the field's layout where it lands: a long paste's
         // paragraphs still waiting there are shaped first. Typing at the caret needs none.
         if !self.paint.text_rows.is_empty() && reads_text_layout(&action) { self.fill_text_near(); }
         let mut one = self.transaction(app);
+        one.press_activation = press_activation;
         // Debug builds name the element too, for the stale-view warning.
         #[cfg(debug_assertions)]
         let live_label = live_only_handler(&action).map(|h| match action_path(&action) {
@@ -190,20 +251,31 @@ impl RuntimeCore {
                 Err(payload) => {
                     drop(one);
                     self.handle_caught_panic(app, panic_recovery::PanicPhase::Handler, payload);
-                    return ActionResult { ran: true, shared: true };
+                    return ActionResult { ran: true, shared: true, retained_only: false };
                 }
             }
         } else {
             self.dispatch_action_inner(app, action, &mut one)
         };
         let live_only = std::mem::take(&mut one.live_only);
+        let retained_only = one.take_cold(|cold| &mut cold.retained_only);
         let local_only = std::mem::take(&mut one.local_only) || element_local;
+        if ran && retained_only {
+            let tokens = one.cold().map_or(&[][..], |c| c.retained_invalidations.as_slice());
+            let all_owned_here = !tokens.is_empty()
+                && tokens.iter().all(|t| self.commit.retained.owns_token(t));
+            merge(tx, one);
+            if all_owned_here {
+                return ActionResult { ran: false, shared: !local_only, retained_only: true };
+            }
+            return ActionResult { ran: true, shared: !local_only, retained_only: false };
+        }
         if is_physical {
             merge(tx, one);
             if ran && live_only {
-                return ActionResult { ran: self.skip_view("a key handler"), shared: false };
+                return ActionResult { ran: self.skip_view("a key handler"), shared: false, retained_only: false };
             }
-            return ActionResult { ran, shared: ran && !local_only };
+            return ActionResult { ran, shared: ran && !local_only, retained_only: false };
         }
         if live_only && live_label.is_some() {
             // A handler that asks for no commit cannot change another handler's animation.
@@ -214,23 +286,46 @@ impl RuntimeCore {
         }
         merge(tx, one);
         if ran && live_only && let Some(label) = live_label {
-            return ActionResult { ran: self.skip_view(label), shared: false };
+            return ActionResult { ran: self.skip_view(label), shared: false, retained_only: false };
         }
-        ActionResult { ran, shared: ran && !local_only }
+        ActionResult { ran, shared: ran && !local_only, retained_only: false }
     }
 
     fn dispatch_action_inner(&mut self, app: &mut dyn AppDriver, action: Action, one: &mut Tx) -> bool {
+        macro_rules! node_tx {
+            ($path:expr, $field:ident $(, $arg:expr)*) => {{
+                let Some(f) = self.node(&$path).and_then(|n| n.handlers.$field.clone()) else { return false };
+                f(app.states(), $($arg,)* one);
+                true
+            }};
+        }
+        macro_rules! edit_cb {
+            ($take:ident, $id:expr, $arg:expr) => {{
+                let Some(f) = self.edit.$take($id) else { return false };
+                f(app.states(), $arg, one);
+                true
+            }};
+        }
         let repeat = matches!(action, Action::DragRepeat(..));
         match action {
             Action::WindowFocus(focused) => {
-                if !focused { self.kbd.clear_held(); }
-                let Some(f) = self.tree.nodes.get(self.app_root()).and_then(|n| n.handlers.on_window_focus.clone()) else { return false };
+                let mut cues_changed = false;
+                if !focused {
+                    self.kbd.clear_held();
+                    self.cancel_pending_pastes();
+                    cues_changed = self.kbd.access_keys.clear_transient();
+                    if cues_changed { self.commit.dirty = true; }
+                }
+                let Some(f) = self.tree.nodes.get(self.app_root()).and_then(|n| n.handlers.on_window_focus.clone()) else { return cues_changed };
                 f(app.states(), focused, one);
                 true
             }
             Action::Physical(event, fallback, logical_modifier) => {
                 // The window lost key focus (an internal focus move also notifies handlers).
-                if matches!(event, crate::PhysicalInput::FocusLost) { self.kbd.clear_held(); }
+                if matches!(event, crate::PhysicalInput::FocusLost) {
+                    self.kbd.clear_held();
+                    self.cancel_pending_pastes();
+                }
                 self.dispatch_physical(app, event, fallback, logical_modifier, one)
             }
             Action::FocusControl(path) => {
@@ -259,16 +354,8 @@ impl RuntimeCore {
                 f(app.states(), one);
                 true
             }
-            Action::ScrimWheelDismiss(path) => {
-                let Some(f) = self.node(&path).and_then(|n| n.handlers.on_press.clone()) else { return false };
-                f(app.states(), one);
-                true
-            }
-            Action::PointerMove(path, point) => {
-                let Some(f) = self.node(&path).and_then(|n| n.handlers.on_pointer_move.clone()) else { return false };
-                f(app.states(), point, one);
-                true
-            }
+            Action::ScrimWheelDismiss(path) => node_tx!(path, on_press),
+            Action::PointerMove(path, point) => node_tx!(path, on_pointer_move, point),
             Action::PointerLockMotion(path, delta) => {
                 let Some(i) = self.live_index(&path).filter(|&i| self.allowed(i) && !self.node_disabled(i)) else { return false };
                 let Some(f) = self.tree.nodes[i].handlers.pointer_lock.clone() else { return false };
@@ -276,47 +363,29 @@ impl RuntimeCore {
                 true
             }
             Action::AtBottom(path, at) => {
-                let Some(f) = self.node(&path).and_then(|n| n.handlers.on_at_bottom.clone()) else { return false };
-                f(app.states(), at)
+                self.node(&path).and_then(|n| n.handlers.on_at_bottom.clone()).is_some_and(|f| f(app.states(), at))
             }
-            Action::GrowthSettled(path) => {
-                let Some(f) = self.node(&path).and_then(|n| n.handlers.on_growth_settled.clone()) else { return false };
-                f(app.states(), one);
-                true
+            Action::ScrollSnap(path, key) => {
+                self.node(&path).and_then(|n| n.handlers.on_scroll_snap.clone()).is_some_and(|f| f(app.states(), key.as_deref()))
             }
+            Action::GrowthSettled(path) => node_tx!(path, on_growth_settled),
+            Action::AnimComplete { path, token, finished } => self.run_anim_complete(app, path, token, finished, one),
             Action::FarFromBottom(path, far) => {
-                let Some((_, _, f)) = self.node(&path).and_then(|n| n.handlers.on_far_from_bottom.clone()) else { return false };
-                f(app.states(), far)
+                self.node(&path).and_then(|n| n.handlers.on_far_from_bottom.clone()).is_some_and(|(_, _, f)| f(app.states(), far))
             }
             Action::VisibleRows(path, range) => {
-                let Some(f) = self.node(&path).and_then(|n| n.handlers.on_visible_rows.clone()) else { return false };
-                f(app.states(), range)
+                self.node(&path).and_then(|n| n.handlers.on_visible_rows.clone()).is_some_and(|f| f(app.states(), range))
             }
-            Action::Layout(path, rect) => {
-                let Some(f) = self.node(&path).and_then(|n| n.handlers.on_layout.clone()) else { return false };
-                f(app.states(), rect, one);
+            Action::Layout(path, rect) => node_tx!(path, on_layout, rect),
+            Action::ScreenLayout(path, rect) => node_tx!(path, on_screen_layout, rect),
+            Action::DrawnLayout(path, rect, _) => node_tx!(path, on_drawn_layout, rect),
+            Action::Visible(path, on) => node_tx!(path, on_visible, on),
+            Action::Intersection(path, entry) => {
+                let Some(f) = self.node(&path).and_then(|n| n.handlers.on_intersection.as_ref().map(|o| o.handler.clone())) else { return false };
+                f(app.states(), entry, one);
                 true
             }
-            Action::ScreenLayout(path, rect) => {
-                let Some(f) = self.node(&path).and_then(|n| n.handlers.on_screen_layout.clone()) else { return false };
-                f(app.states(), rect);
-                true
-            }
-            Action::DrawnLayout(path, rect, _) => {
-                let Some(f) = self.node(&path).and_then(|n| n.handlers.on_drawn_layout.clone()) else { return false };
-                f(app.states(), rect, one);
-                true
-            }
-            Action::Visible(path, on) => {
-                let Some(f) = self.node(&path).and_then(|n| n.handlers.on_visible.clone()) else { return false };
-                f(app.states(), on, one);
-                true
-            }
-            Action::Hover(path) => {
-                let Some(f) = self.node(&path).and_then(|n| n.handlers.on_hover.clone()) else { return false };
-                f(app.states(), one);
-                true
-            }
+            Action::Hover(path) => node_tx!(path, on_hover),
             Action::HoverChange(path, inside) => {
                 let gone = self.pointer.take_hover_gone(&path);
                 // A leave still reaches an element on its way out.
@@ -336,14 +405,15 @@ impl RuntimeCore {
                 log_event!(self, "press {path}");
                 one.button = button;
                 one.touch_tap = touch;
-                one.press_point = point;
+                one.press_point = point.map(Box::new);
                 f(app.states(), one);
                 true
             }
-            Action::DoublePress(path, point) => {
+            Action::DoublePress(path, touch, point) => {
                 let Some(f) = self.node(&path).and_then(|n| n.handlers.on_double_press.clone()) else { return false };
                 log_event!(self, "double press {path}");
-                one.press_point = point;
+                one.touch_tap = touch;
+                one.press_point = point.map(Box::new);
                 f(app.states(), one);
                 true
             }
@@ -351,7 +421,7 @@ impl RuntimeCore {
                 let Some(f) = self.node(&path).and_then(|n| n.handlers.on_middle_press.clone()) else { return false };
                 log_event!(self, "middle press {path}");
                 one.button = crate::PointerButton::Middle;
-                one.press_point = point;
+                one.press_point = point.map(Box::new);
                 f(app.states(), one);
                 true
             }
@@ -363,10 +433,7 @@ impl RuntimeCore {
                 f(app.states(), button, point, one);
                 true
             }
-            Action::Link(path, k, button) => {
-                one.button = button;
-                self.press_link(app, &path, k, one)
-            }
+            Action::Link(path, k, button) => { one.button = button; self.press_link(app, &path, k, one) }
             Action::LinkSecondary(path, k, point) => self.secondary_press_link_or_menu(app, &path, k, point, one),
             Action::LinkHover(path, url, rect, pressing) => {
                 one.pressing = pressing;
@@ -386,22 +453,28 @@ impl RuntimeCore {
                 self.run_secondary_repost(app, &modal, outer.as_deref(), down, up, one)
             }
             Action::Drag(path, mut d, button) | Action::DragRepeat(path, mut d, button) => {
-                let gone = (d.phase == Phase::Up && d.cancelled).then(|| self.pointer.take_drag_gone(&path)).flatten();
-                let Some(f) = gone.or_else(|| self.node(&path).and_then(|n| n.handlers.on_drag.clone())) else { return false };
-                if d.phase == Phase::Move {
-                    one.commit = one.commit.instant();
-                }
+                let gone = (d.phase == Phase::Up).then(|| self.pointer.take_drag_gone(&path)).flatten();
+                let Some(f) = gone
+                    .or_else(|| self.node(&path).and_then(|n| n.handlers.on_drag.clone()))
+                    .or_else(|| {
+                        self.pointer
+                            .press_held()
+                            .filter(|h| h.path == path && self.virtual_drag_alive(&path))
+                            .and_then(|h| h.drag_handler.clone())
+                    })
+                    .or_else(|| (d.phase == Phase::Move).then(|| self.pointer.peek_drag_gone(&path)).flatten())
+                else { return false };
                 one.button = button;
                 one.drag_repeat = repeat;
-                d.data = if d.phase == Phase::Down { 0.0 } else { self.pointer.drag_data() };
-                f(app.states(), &mut d, one);
-                self.pointer.set_drag_data(d.data);
-                if let Some(after) = one.drag_repeat_after.take() {
+                let saved = (self.pointer.drag_data(), self.pointer.drag_data_xy(), self.pointer.drag_data_rect());
+                let (data, data_xy, data_rect) = invoke_drag(app, &mut d, saved, |s, d, tx| f(s, d, tx), one);
+                self.pointer.set_drag_data(data);
+                self.pointer.set_drag_data_xy(data_xy);
+                self.pointer.set_drag_data_rect(data_rect);
+                if let Some(after) = one.take_cold(|cold| &mut cold.drag_repeat_after) {
                     self.arm_press_repeat(&path, after);
                 }
-                if d.phase != Phase::Move {
-                    log_event!(self, "drag {:?} {path}", d.phase);
-                }
+                if d.phase != Phase::Move { log_event!(self, "drag {:?} {path}", d.phase); }
                 true
             }
             Action::EdgeDrag(path, mut d) => {
@@ -413,28 +486,25 @@ impl RuntimeCore {
                     self.node(&path).and_then(|n| {
                         n.handlers.edge_drags.as_deref().and_then(|e| e.get(edge)).map(|(_, f)| f.clone())
                     })
-                }) else {
-                    return false;
-                };
-                if d.phase == Phase::Move {
-                    one.commit = one.commit.instant();
-                }
-                d.data = if d.phase == Phase::Down { 0.0 } else { self.pointer.touch.edge_data };
-                f(app.states(), &mut d, one);
-                self.pointer.touch.edge_data = d.data;
-                if d.phase != Phase::Move {
-                    log_event!(self, "edge drag {:?} {path}", d.phase);
-                }
+                }) else { return false };
+                let saved = (self.pointer.touch.edge_data, self.pointer.touch.edge_data_xy, self.pointer.touch.edge_data_rect);
+                (self.pointer.touch.edge_data, self.pointer.touch.edge_data_xy, self.pointer.touch.edge_data_rect) =
+                    invoke_drag(app, &mut d, saved, |s, d, tx| f(s, d, tx), one);
+                if d.phase != Phase::Move { log_event!(self, "edge drag {:?} {path}", d.phase); }
                 true
             }
+            Action::LongPress(path, point) => self.run_long_press(app, path, point, one),
+            Action::LongPressDrag(path, d) => self.run_long_press_drag(app, path, d, one),
             Action::DragStart(path) => {
-                let Some(f) = self.node(&path).and_then(|n| n.handlers.on_drag_start.clone()) else { return false };
+                let fallback = self.pointer.app_drag.take_handoff_drag_start(&path);
+                let Some(f) = self.node(&path).and_then(|n| n.handlers.on_drag_start.clone()).or(fallback) else { return false };
                 f(app.states(), one);
                 true
             }
             Action::DragEnd(path, outcome) => {
                 log_event!(self, "drag-end {outcome:?} {path}");
-                let Some(f) = self.node(&path).and_then(|n| n.handlers.on_drag_end.clone()) else { return false };
+                let fallback = self.pointer.app_drag.take_handoff_drag_end(&path);
+                let Some(f) = self.node(&path).and_then(|n| n.handlers.on_drag_end.clone()).or(fallback) else { return false };
                 f(app.states(), outcome, one);
                 true
             }
@@ -445,32 +515,35 @@ impl RuntimeCore {
                     self.kbd.note_key_consumed(false);
                     return false;
                 }
-                if ! matches!(ev.key, crate::Key::Modifier { .. }) { self.note_key_down(app, repeat); }
+                if !matches!(ev.key, crate::Key::Modifier { .. }) { self.note_key_down(app, None, Some(&ev.key), repeat); }
                 let outcome = if stage { self.route_stage_key(app, &ev, one) } else { self.route_key(app, &ev, repeat, one) };
                 self.kbd.note_key_consumed(outcome.consumed());
                 outcome.commits()
             }
             Action::KeyUp(ev) => self.route_key_up(app, &ev, one),
+            Action::Keymap(act) => self.run_keymap_action(app, act, one),
             Action::Wheel { gesture, chain, ev, phased } => self.run_wheel(app, gesture, chain, ev, phased, one),
             Action::WheelRepost(repost) => self.run_wheel_repost(app, repost, one),
             Action::Gesture(chain, gesture) => self.run_gesture(app, chain, gesture, one),
+            Action::Touch(ev) => self.run_raw_touch(app, ev, one),
+            Action::GestureArena(ev) => self.run_gesture_arena(app, ev, one),
             Action::Ime(ev) => self.run_ime(app, ev, one),
+            Action::EditCommands(commands) => {
+                let outcome = self.route_commands_only(app, &commands, one);
+                self.kbd.note_key_consumed(outcome.consumed());
+                outcome.commits()
+            }
             Action::FinishIme { reset_ime } => self.finish_ime(app, one, reset_ime),
             Action::KeyboardEdit { target, edit } => self.run_keyboard_edit(app, target, edit, one),
             Action::KeyboardClosed(target) => self.run_keyboard_closed(app, target, one),
             Action::Paste(mut content, target) => {
                 if target.is_some_and(|target| target != self.paste_target()) { return false; }
                 let hook = self.focused_input().and_then(|i| i.paste.clone());
-                if cfg!(target_arch = "wasm32")
-                    && !self.edit.has_clipboard()
-                    && content.html().is_some_and(|h| self.edit.has_pill_copy_matching(content.text(), h))
-                {
-                    content.mark_own_pills();
-                }
+                self.mark_wasm_own_pills(&mut content);
                 let own_pills = content.has_own_pills();
                 let into_field = |mut state: crate::states::States<'_>, access: &crate::el::EditFn, tx: &mut Tx| {
                     if hook.is_some_and(|hook| hook(state.reborrow(), &content, tx)) { return EditOutcome::default(); }
-                    let edit = access(state);
+                    let Some(edit) = access(state) else { return EditOutcome::default(); };
                     // A rich field keeps the paste's formatting. The HTML was sanitised when it
                     // was read, and `from_html` keeps only its own safe subset anyway.
                     if let Some(html) = content.html() && edit.is_rich() && !edit.is_secure() {
@@ -488,46 +561,21 @@ impl RuntimeCore {
                 } else { false }
             }
             Action::ClipboardRead(id, mut content) => {
-                if cfg!(target_arch = "wasm32")
-                    && !self.edit.has_clipboard()
-                    && content.html().is_some_and(|h| self.edit.has_pill_copy_matching(content.text(), h))
-                {
-                    content.mark_own_pills();
-                }
-                let Some(f) = self.edit.take_clipboard_read(id) else { return false };
-                f(app.states(), &content, one);
-                true
+                self.mark_wasm_own_pills(&mut content);
+                edit_cb!(take_clipboard_read, id, &content)
             }
-            Action::PrimarySelectionRead(id, text) => {
-                let Some(f) = self.edit.take_primary_read(id) else { return false };
-                f(app.states(), text, one);
-                true
-            }
-            Action::ClipboardFormats(id, formats) => {
-                let Some(f) = self.edit.take_clipboard_formats_read(id) else { return false };
-                f(app.states(), formats, one);
-                true
-            }
-            Action::ClipboardFormatRead(id, data) => {
-                let Some(f) = self.edit.take_clipboard_format_read(id) else { return false };
-                f(app.states(), data, one);
-                true
-            }
+            Action::PrimarySelectionRead(id, text) => edit_cb!(take_primary_read, id, text),
+            Action::ClipboardFormats(id, formats) => edit_cb!(take_clipboard_formats_read, id, formats),
+            Action::ClipboardFormatRead(id, data) => edit_cb!(take_clipboard_format_read, id, data),
             Action::FileDialog(id, result) => self.run_file_dialog(app, id, result, one),
+            Action::UserPresence(id, result) => self.run_user_presence(app, id, result, one),
             Action::SubtreeCapture(id, result) => self.run_subtree_capture(app, id, result, one),
-            Action::CopyImageDone(id, result) => {
-                if let Some(f) = self.edit.take_copy_image_callback(id) {
-                    f(app.states(), result, one);
-                    true
-                } else {
-                    false
-                }
-            }
-            Action::UrlOpened(f, result) => {
-                f(app.states(), result, one);
-                true
-            }
+            Action::CopyImageDone(id, result) => edit_cb!(take_copy_image_callback, id, result),
+            Action::Shared(f, result) => { f(app.states(), result, one); true }
+            Action::UrlOpened(f, result) => { f(app.states(), result, one); true }
             Action::FrameCaptured(id, result) => self.run_frame_capture(app, id, result, one),
+            Action::AfterPresented(id, outcome) => self.run_after_presented(app, id, outcome, one),
+            Action::FrameLanded(landed) => { if !app.has_on_frame_landed() { return false; } app.on_frame_landed(landed, one); true }
             Action::Focus(path, x, y) => self.focus_input(app, path, x, y, one),
             Action::FieldMenu(path, at, local) => self.field_menu(app, path, at, local, one),
             Action::HandleDrag(x, y) => self.drag_field_handle_view(app, x, y),
@@ -539,78 +587,6 @@ impl RuntimeCore {
             }
             Action::A11y(path, act) => self.run_a11y(app, path, act, one),
         }
-    }
-
-    pub(crate) fn queue_a11y(&mut self, path: String, act: crate::a11y::actions::A11yAct) {
-        self.frame.queue.push(Action::A11y(path, act));
-    }
-    pub(crate) fn clear_a11y_steps(&mut self, path: &str) -> bool {
-        let before = self.frame.queue.len();
-        self.frame.queue.retain(|a| !matches!(a, Action::A11y(p, crate::a11y::actions::A11yAct::Step(_)) if p == path));
-        self.frame.queue.len() != before
-    }
-    /// Whether any `Tx::capture_frame` or `Tx::capture_frame_rect` request waits for the next frame.
-    #[inline]
-    pub(crate) fn has_pending_frame_captures(&self) -> bool {
-        self.host.frame_captures.has_pending()
-    }
-
-    /// Takes the capture requests waiting for the frame just rendered.
-    pub(crate) fn take_frame_captures(&mut self) -> Vec<crate::frame::capture::PendingCapture> {
-        self.host.frame_captures.take_pending()
-    }
-
-    /// Queues capture `id`'s result for the next frame's action drain.
-    pub(crate) fn answer_frame_capture(&mut self, id: u64, result: Result<crate::FramePixels, crate::CaptureError>) {
-        self.frame.queue.push(Action::FrameCaptured(id, result));
-    }
-
-    pub(in crate::runtime) fn run_frame_capture(
-        &mut self,
-        app: &mut dyn AppDriver,
-        id: u64,
-        result: Result<crate::FramePixels, crate::CaptureError>,
-        one: &mut Tx,
-    ) -> bool {
-        let Some(f) = self.host.frame_captures.take_callback(id) else { return false };
-        f(app.states(), result, one);
-        true
-    }
-
-    /// Answers every pending or in-flight frame capture with `error` while the app state is alive.
-    /// Bounded against callbacks that keep requesting new captures during teardown.
-    pub(crate) fn cancel_frame_captures(&mut self, app: &mut dyn AppDriver, error: crate::CaptureError) {
-        for _ in 0..64 {
-            for id in self.host.frame_captures.take_all_unanswered_ids() {
-                self.frame.queue.push(Action::FrameCaptured(id, Err(error.clone())));
-            }
-            let Some(pos) = self.frame.queue.iter().position(|a| matches!(a, Action::FrameCaptured(..))) else { return };
-            let Action::FrameCaptured(id, result) = self.frame.queue.remove(pos) else { unreachable!() };
-            let mut one = self.transaction(app);
-            self.run_frame_capture(app, id, result, &mut one);
-            self.latch_requests(app, &mut one);
-            merge(&mut self.frame.pending, one);
-            self.commit.dirty = true;
-        }
-        eprintln!(
-            "rune: frame capture callbacks kept requesting captures during teardown; dropping {}",
-            self.host.frame_captures.len_callbacks()
-        );
-        self.host.frame_captures.clear();
-        self.frame.queue.retain(|a| !matches!(a, Action::FrameCaptured(..)));
-    }
-
-    pub(crate) fn queue_a11y_press(&mut self, path: String) {
-        self.frame.queue.push(Action::Press(path, crate::PointerButton::Primary, false, None));
-    }
-    pub(crate) fn queue_a11y_secondary_press(&mut self, path: String, ev: PointerEvent) {
-        self.frame.queue.push(Action::SecondaryPress(path, ev));
-    }
-    pub(crate) fn queue_a11y_link(&mut self, path: String, link: usize) {
-        self.frame.queue.push(Action::Link(path, link, crate::PointerButton::Primary));
-    }
-    pub(crate) fn queue_a11y_link_secondary(&mut self, path: String, link: usize, ev: PointerEvent) {
-        self.frame.queue.push(Action::LinkSecondary(path, link, ev));
     }
 }
 
@@ -624,7 +600,9 @@ fn reads_text_layout(action: &Action) -> bool {
             Key::Modifier { .. } => false,
             _ => true,
         },
-        Action::Press(..) | Action::DoublePress(..) | Action::MiddlePress(..) | Action::SecondaryPress(..) | Action::SecondaryRepost { .. } | Action::Drag(..) | Action::DragStart(..) => true,
+        Action::Physical(_, Some(fb), _) if fb.has_commands() => true,
+        Action::EditCommands(_) => true,
+        Action::Press(..) | Action::DoublePress(..) | Action::MiddlePress(..) | Action::SecondaryPress(..) | Action::SecondaryRepost { .. } | Action::LongPress(..) | Action::LongPressDrag(..) | Action::Drag(..) | Action::DragStart(..) => true,
         _ => false,
     }
 }

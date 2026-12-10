@@ -9,6 +9,7 @@ pub(crate) mod heap_trim;
 pub(crate) mod hold;
 pub(in crate::window) mod life;
 pub(in crate::window) mod minimize;
+pub(crate) mod opacity;
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::window) mod reopen;
 #[cfg(not(target_arch = "wasm32"))]
@@ -26,11 +27,13 @@ pub(crate) use hold::{FrameHoldEffect, FrameHoldEvent, FrameHoldState, HoldFacts
 pub(crate) use life::Life;
 pub(crate) use minimize::{Minimize, MinimizeEvent};
 #[cfg(not(target_arch = "wasm32"))]
-pub(in crate::window) use reopen::{LiveWindowState, ReopenState, apply_create_plan};
+pub(in crate::window) use reopen::{ReopenState, apply_create_plan};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use rest::{Rest, RestEffect, RestEvent};
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::window) use reveal::{Found, ResumeAction, Reveal, RevealEffect, create_visible, resume_action};
+#[cfg(not(target_arch = "wasm32"))]
+pub(in crate::window) use reveal::found_for_window;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use sight::Cover;
 pub(crate) use sight::Sight;

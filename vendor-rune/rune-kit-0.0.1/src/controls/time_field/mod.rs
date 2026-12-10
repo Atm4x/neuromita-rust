@@ -1,37 +1,388 @@
 //! Segmented local time input ([`TimeField`]) and combined date-time input ([`DateTimeField`]).
 //!
-//! Each editable part (hour, minute, optional second, optional AM/PM, and year/month/day in
-//! `DateTimeField`) is a focusable `role="spinbutton"` inside a `role="group"` field shell
-//! styled with [`Kit::field_metrics`](crate::Kit). Supports direct digit typing with
-//! auto-advance and clamping, `Up`/`Down`/`PageUp`/`PageDown`/`Home`/`End` stepping,
-//! `Left`/`Right` and `Tab`/`Shift+Tab` segment navigation, optional `min`/`max` bounds, and
-//! AccessKit `Increment`/`Decrement`/`SetValue` actions.
+//! Powered by [`rune_headless::TimeField`] and [`rune_headless::DateTimeField`] as the single
+//! source of truth for segment state machines, keyboard navigation, and WAI-ARIA `group` /
+//! `spinbutton` semantics, styled with [`Kit::field_metrics`](crate::Kit).
 
-pub(crate) mod bind;
 mod date_time;
-mod dt_state;
-pub(crate) mod machine;
-mod picker;
+mod field_look;
+pub(crate) use self::field_look::field_look_setters;
+pub(crate) mod picker;
 pub(crate) mod segment_ui;
-mod state;
-pub(crate) mod value;
-mod wiring;
 
-use std::ops::RangeInclusive;
-use std::rc::Rc;
+use rune::{Color, El, TextStyle, row};
+use rune_headless::{DatePickerPopover, TimeSegment};
 
-use rune::{Direction, El, Key, KeyEvent, TextStyle, Tx, el, row};
-
-use self::bind::{Bind, Erased, FocusFn, KeyFn, LensFn, ValueFn, erase_lens, state, typed};
-use self::machine::{EditEffect, EditEvent, TimeSegment, TimeSpec, neighbor, step, time_segments};
-use self::segment_ui::{SegmentProps, build_segment, field_colors_and_height, leading_icon, seg_key, separator};
+use self::picker::{BindPopover, wrap_styled_picker_popover};
+use self::segment_ui::{SegmentLook, field_colors_and_height, leading_icon, time_separator_el};
 use crate::controls::text_input::field_shell;
 use crate::{Kit, State, glyphs};
 
 pub use date_time::DateTimeField;
-pub use dt_state::DateTimeFieldState;
-pub use state::TimeFieldState;
-pub use value::{DateOrder, DateTimeValue, DateValue, HourCycle, ParseDateTimeError, TimeValue, Weekday};
+pub use rune_headless::{
+    DateOrder, DateTimeFieldState, DateTimeValue, DateValue, HourCycle, ParseDateTimeError, TimeFieldState, TimeValue,
+    Weekday,
+};
+
+/// Shared `Kit` presentation and accessibility state for [`TimeField`], [`DateTimeField`], and
+/// [`DateField`](crate::DateField).
+pub(crate) struct SegmentedFieldChrome {
+    pub(crate) label: Option<String>,
+    pub(crate) description: Option<String>,
+    pub(crate) large: bool,
+    pub(crate) style: Option<TextStyle>,
+    pub(crate) height: Option<f32>,
+    pub(crate) width: Option<f32>,
+    pub(crate) plain: bool,
+    pub(crate) invalid: bool,
+    pub(crate) read_only: bool,
+    pub(crate) visual_state: State,
+}
+
+/// Copyable outer-shell parameters extracted during [`SegmentedFieldChrome::prepare`].
+#[derive(Clone, Copy)]
+pub(crate) struct SegmentedFieldShell {
+    plain: bool,
+    visual_state: State,
+    show_invalid: bool,
+    full_width: bool,
+}
+
+impl SegmentedFieldShell {
+    pub(crate) fn finish(self, k: &Kit, box_el: El, is_focused: bool) -> El {
+        field_shell(k, box_el, self.plain, self.visual_state, self.show_invalid, is_focused)
+    }
+
+    pub(crate) fn finish_with_popover(
+        self,
+        k: &Kit,
+        box_el: El,
+        is_focused: bool,
+        popover_spec: Option<DatePickerPopover>,
+        bind_popover: Option<BindPopover>,
+        layer: Option<&mut Vec<El>>,
+    ) -> El {
+        let field_el = self.finish(k, box_el, is_focused);
+        if let (Some(layer), Some(spec)) = (layer, popover_spec) {
+            return wrap_styled_picker_popover(k, field_el, spec, bind_popover, self.full_width, layer);
+        }
+        field_el
+    }
+}
+
+/// Resolved visual tokens, container element, and shell parameters produced by
+/// [`SegmentedFieldChrome::prepare`].
+pub(crate) struct PreparedSegmentedField {
+    pub(crate) disabled: bool,
+    pub(crate) style: TextStyle,
+    pub(crate) height: f32,
+    pub(crate) look: SegmentLook,
+    pub(crate) sep_color: Color,
+    pub(crate) container: El,
+    pub(crate) invalid: bool,
+    pub(crate) read_only: bool,
+    pub(crate) label: Option<String>,
+    pub(crate) description: Option<String>,
+    pub(crate) shell: SegmentedFieldShell,
+}
+
+impl SegmentedFieldChrome {
+    pub(crate) fn new(default_width: f32) -> Self {
+        Self {
+            label: None,
+            description: None,
+            large: false,
+            style: None,
+            height: None,
+            width: Some(default_width),
+            plain: false,
+            invalid: false,
+            read_only: false,
+            visual_state: State::Rest,
+        }
+    }
+
+    pub(crate) fn prepare(self, k: &Kit, state_invalid: bool, has_picker: bool) -> PreparedSegmentedField {
+        let disabled = self.visual_state == State::Disabled;
+        let show_invalid = (self.invalid || state_invalid) && !disabled;
+        let (style, height, ink, hint) = field_colors_and_height(
+            k,
+            self.large,
+            self.style,
+            self.height,
+            self.plain,
+            self.visual_state,
+            show_invalid,
+        );
+        let m = k.field_metrics();
+        let pr = if has_picker { 4.0 } else { m.padding_x };
+        let mut container = row().h(height).pl(m.padding_x).pr(pr).gap(6.0).center_y();
+        container = match self.width {
+            Some(w) => container.w(w),
+            None => container.w_full(),
+        };
+        PreparedSegmentedField {
+            disabled,
+            style,
+            height,
+            look: SegmentLook::new(k, style, ink, hint),
+            sep_color: if disabled { k.c.text_faint } else { k.c.text_muted },
+            container,
+            invalid: self.invalid,
+            read_only: self.read_only,
+            label: self.label,
+            description: self.description,
+            shell: SegmentedFieldShell {
+                plain: self.plain,
+                visual_state: self.visual_state,
+                show_invalid,
+                full_width: self.width.is_none(),
+            },
+        }
+    }
+}
+
+/// Builds the inner `"segments"` row container shared by segmented date/time fields.
+pub(crate) fn segments_row(grow: bool) -> El {
+    let r = row().key("segments");
+    let r = if grow { r.grow(1.0).shrink().min_w(0.0) } else { r };
+    r.center_y().gap(1.0)
+}
+
+/// Generates shared presentation, bounds, callback, time-cycle, and calendar-picker builder
+/// setters across [`TimeField`], [`DateTimeField`], and [`DateField`](crate::DateField).
+macro_rules! impl_segmented_field_builders {
+    (common: $ValueTy:ty) => {
+        /// Sets an explicit key prefix for this field and its inner segments.
+        pub fn key(mut self, key: impl Into<String>) -> Self {
+            self.inner = self.inner.key(key);
+            self
+        }
+
+        /// Sets the inclusive minimum valid value.
+        pub fn min(mut self, min: $ValueTy) -> Self {
+            self.inner = self.inner.min(min);
+            self
+        }
+
+        /// Sets the inclusive maximum valid value.
+        pub fn max(mut self, max: $ValueTy) -> Self {
+            self.inner = self.inner.max(max);
+            self
+        }
+
+        /// Sets both inclusive minimum and maximum value bounds.
+        pub fn range(mut self, range: std::ops::RangeInclusive<$ValueTy>) -> Self {
+            self.inner = self.inner.range(range);
+            self
+        }
+
+        /// Whether clearing a segment produces `None` (default `true`).
+        pub fn allow_empty(mut self, allow: bool) -> Self {
+            self.inner = self.inner.allow_empty(allow);
+            self
+        }
+
+        /// Accessible name for the control (not drawn; wrap in [`crate::Field`] for a visible
+        /// label).
+        pub fn label(mut self, label: impl Into<String>) -> Self {
+            self.chrome.label = Some(label.into());
+            self
+        }
+
+        /// Accessible description for the control (not drawn).
+        pub fn description(mut self, description: impl Into<String>) -> Self {
+            self.chrome.description = Some(description.into());
+            self
+        }
+
+        /// Uses the large field height (`FieldMetrics::large_height`, 32 pt by default).
+        pub fn large(mut self) -> Self {
+            self.chrome.large = true;
+            self
+        }
+
+        /// Overrides the control's text style (defaults to `k.ty.ui_compact`).
+        pub fn text_style(mut self, style: rune::TextStyle) -> Self {
+            self.chrome.style = Some(style);
+            self
+        }
+
+        /// Overrides the box height in points (clamped to at least one point).
+        pub fn height(mut self, points: f32) -> Self {
+            self.chrome.height = Some(points.max(1.0));
+            self
+        }
+
+        /// Width in points; pass `None` to fill the parent (such as a [`crate::Field`]).
+        pub fn width(mut self, width: Option<f32>) -> Self {
+            self.chrome.width = width;
+            self
+        }
+
+        /// Borderless appearance with no fill, shadow, hover tint, or focus outline.
+        pub fn plain(mut self) -> Self {
+            self.chrome.plain = true;
+            self
+        }
+
+        /// Marks the field invalid in addition to internal validation.
+        pub fn invalid(mut self, invalid: bool) -> Self {
+            self.chrome.invalid = invalid;
+            self
+        }
+
+        /// Keeps focus, caret, and navigation while refusing edits, stepping, and clearing.
+        pub fn read_only(mut self, read_only: bool) -> Self {
+            self.chrome.read_only = read_only;
+            self
+        }
+
+        /// Forces a visual state for galleries and stories (`State::Rest` uses live interaction).
+        pub fn state(mut self, state: crate::State) -> Self {
+            self.chrome.visual_state = state;
+            self
+        }
+
+        /// Disables the field, dimming it and stripping all input and assistive handlers.
+        pub fn disabled(mut self, disabled: bool) -> Self {
+            if disabled {
+                self.chrome.visual_state = crate::State::Disabled;
+            }
+            self
+        }
+
+        /// Called whenever the accepted value changes.
+        pub fn on_change<S: 'static>(mut self, f: impl Fn(&mut S, Option<$ValueTy>) + 'static) -> Self {
+            self.inner = self.inner.on_change(f);
+            self
+        }
+
+        /// [`Self::on_change`] with access to [`rune::Tx`].
+        pub fn on_change_tx<S: 'static>(
+            mut self,
+            f: impl Fn(&mut S, Option<$ValueTy>, &mut rune::Tx) + 'static,
+        ) -> Self {
+            self.inner = self.inner.on_change_tx(f);
+            self
+        }
+
+        /// Called when the user commits a value via Enter, blur, stepping, or assistive `SetValue`.
+        pub fn on_commit<S: 'static>(mut self, f: impl Fn(&mut S, Option<$ValueTy>) + 'static) -> Self {
+            self.inner = self.inner.on_commit(f);
+            self
+        }
+
+        /// [`Self::on_commit`] with access to [`rune::Tx`].
+        pub fn on_commit_tx<S: 'static>(
+            mut self,
+            f: impl Fn(&mut S, Option<$ValueTy>, &mut rune::Tx) + 'static,
+        ) -> Self {
+            self.inner = self.inner.on_commit_tx(f);
+            self
+        }
+
+        /// Called with `true` when focus enters the field and `false` when focus leaves it.
+        pub fn on_focus_change<S: 'static>(mut self, f: impl Fn(&mut S, bool, &mut rune::Tx) + 'static) -> Self {
+            self.inner = self.inner.on_focus_change(f);
+            self
+        }
+
+        /// Intercepts keys while any segment inside the field has focus ([`rune::El::on_key`]).
+        pub fn on_key<S: 'static>(
+            mut self,
+            f: impl Fn(&mut S, &rune::KeyEvent, &mut rune::Tx) -> bool + 'static,
+        ) -> Self {
+            self.inner = self.inner.on_key(f);
+            self
+        }
+    };
+    (time) => {
+        /// Sets the 12-hour or 24-hour display and entry cycle (default [`crate::HourCycle::H24`]).
+        pub fn hour_cycle(mut self, cycle: crate::HourCycle) -> Self {
+            self.inner = self.inner.hour_cycle(cycle);
+            self
+        }
+
+        /// Shorthand for selecting 12-hour (`true`) vs 24-hour (`false`) mode.
+        pub fn hour_12(mut self, use_12_hour: bool) -> Self {
+            self.inner = self.inner.hour_12(use_12_hour);
+            self
+        }
+
+        /// Shows or hides the seconds segment (`HH:MM:SS`). Default `false`.
+        pub fn show_seconds(mut self, show: bool) -> Self {
+            self.inner = self.inner.show_seconds(show);
+            self
+        }
+
+        /// Sets the minute increment used by `Up`/`Down` stepping (clamped to `1..=59`, default `1`).
+        pub fn minute_step(mut self, step: u8) -> Self {
+            self.inner = self.inner.minute_step(step);
+            self
+        }
+
+        /// Sets the second increment used by `Up`/`Down` stepping (clamped to `1..=59`, default `1`).
+        pub fn second_step(mut self, step: u8) -> Self {
+            self.inner = self.inner.second_step(step);
+            self
+        }
+    };
+    (date_picker: $StateTy:ty) => {
+        /// Sets the date segment order (default [`crate::DateOrder::Ymd`]).
+        pub fn date_order(mut self, order: crate::DateOrder) -> Self {
+            self.inner = self.inner.date_order(order);
+            self
+        }
+
+        /// Sets the date segment order from a BCP 47 locale tag via
+        /// [`DateOrder::from_locale`](crate::DateOrder::from_locale).
+        pub fn locale(mut self, locale: &str) -> Self {
+            self.inner = self.inner.locale(locale);
+            self
+        }
+
+        /// Highlights `date` as today in the calendar popover.
+        pub fn today(mut self, date: crate::DateValue) -> Self {
+            self.inner = self.inner.today(date);
+            self
+        }
+
+        /// Sets the first weekday column in the calendar popover.
+        pub fn first_day_of_week(mut self, day: crate::Weekday) -> Self {
+            self.inner = self.inner.first_day_of_week(day);
+            self
+        }
+
+        /// Marks dates matching `f` as disabled in the calendar popover and typed validation.
+        pub fn is_date_disabled(mut self, f: impl Fn(crate::DateValue) -> bool + 'static) -> Self {
+            self.inner = self.inner.is_date_disabled(f);
+            self
+        }
+
+        /// Placement of the calendar popover relative to the field (default
+        /// [`crate::Placement::BottomStart`]).
+        pub fn placement(mut self, placement: crate::Placement) -> Self {
+            self.inner = self.inner.placement(placement);
+            self
+        }
+
+        /// Shows or hides the decorative leading calendar icon (defaults to `true` when no
+        /// trailing calendar button is shown, `false` when one is shown).
+        pub fn leading_icon(mut self, show: bool) -> Self {
+            self.leading_icon = Some(show);
+            self
+        }
+
+        /// Binds this field to its state in the application state.
+        pub fn on_edit<S: 'static>(mut self, f: impl for<'a> Fn(&'a mut S) -> &'a mut $StateTy + 'static) -> Self {
+            self.inner = self.inner.on_edit(f);
+            self.bind_popover = Some(crate::controls::time_field::picker::bind_popover_for::<S>());
+            self
+        }
+    };
+}
+pub(crate) use impl_segmented_field_builders;
 
 /// Segmented local time field (`role="group"` containing `role="spinbutton"` parts), styled with
 /// [`Kit::field_metrics`](crate::Kit).
@@ -58,132 +409,24 @@ pub use value::{DateOrder, DateTimeValue, DateValue, HourCycle, ParseDateTimeErr
 /// # let _ = el;
 /// ```
 pub struct TimeField {
-    state: TimeFieldState,
-    key: Option<String>,
-    cycle: HourCycle,
-    show_seconds: bool,
-    minute_step: u8,
-    second_step: u8,
-    min: Option<TimeValue>,
-    max: Option<TimeValue>,
-    allow_empty: bool,
+    inner: rune_headless::TimeField,
     leading_icon: bool,
-    label: Option<String>,
-    description: Option<String>,
-    large: bool,
-    style: Option<TextStyle>,
-    height: Option<f32>,
-    width: Option<f32>,
-    plain: bool,
-    invalid: bool,
-    read_only: bool,
-    visual_state: State,
-    lens: Option<LensFn<TimeFieldState>>,
-    on_change: Option<ValueFn<TimeValue>>,
-    on_commit: Option<ValueFn<TimeValue>>,
-    on_focus_change: Option<FocusFn>,
-    on_key: Option<KeyFn>,
-    bind: Option<Rc<dyn Bind>>,
+    chrome: SegmentedFieldChrome,
 }
 
 impl TimeField {
     /// Creates a time field displaying `state`. Defaults to [`HourCycle::H24`], minute precision
-    /// (`show_seconds(false)`), `allow_empty(true)`, and width `None` (hug/fill container; pass
-    /// `.width(Some(pts))` for a fixed width).
+    /// (`show_seconds(false)`), `allow_empty(true)`, and width `Some(140.0)`.
     pub fn new(state: &TimeFieldState) -> TimeField {
         TimeField {
-            state: state.clone(),
-            key: None,
-            cycle: HourCycle::H24,
-            show_seconds: false,
-            minute_step: 1,
-            second_step: 1,
-            min: None,
-            max: None,
-            allow_empty: true,
+            inner: rune_headless::TimeField::new(state),
             leading_icon: true,
-            label: None,
-            description: None,
-            large: false,
-            style: None,
-            height: None,
-            width: Some(140.0),
-            plain: false,
-            invalid: false,
-            read_only: false,
-            visual_state: State::Rest,
-            lens: None,
-            on_change: None,
-            on_commit: None,
-            on_focus_change: None,
-            on_key: None,
-            bind: None,
+            chrome: SegmentedFieldChrome::new(140.0),
         }
     }
 
-    /// Sets an explicit key prefix for this field and its inner segments (`"{key}-hour"`,
-    /// `"{key}-minute"`, `"{key}-second"`, `"{key}-period"`).
-    pub fn key(mut self, key: impl Into<String>) -> Self {
-        self.key = Some(key.into());
-        self
-    }
-
-    /// Sets the 12-hour or 24-hour display and entry cycle (default [`HourCycle::H24`]).
-    /// Switching cycles preserves the underlying [`TimeValue`].
-    pub fn hour_cycle(mut self, cycle: HourCycle) -> Self {
-        self.cycle = cycle;
-        self
-    }
-
-    /// Shorthand for selecting 12-hour (`true`) vs 24-hour (`false`) mode.
-    pub fn hour_12(mut self, use_12_hour: bool) -> Self {
-        self.cycle = if use_12_hour { HourCycle::H12 } else { HourCycle::H24 };
-        self
-    }
-
-    /// Shows or hides the seconds segment (`HH:MM:SS`). Default `false`.
-    pub fn show_seconds(mut self, show: bool) -> Self {
-        self.show_seconds = show;
-        self
-    }
-
-    /// Sets the minute increment used by `Up`/`Down` stepping (clamped to `1..=59`, default `1`).
-    pub fn minute_step(mut self, step: u8) -> Self {
-        self.minute_step = step;
-        self
-    }
-
-    /// Sets the second increment used by `Up`/`Down` stepping (clamped to `1..=59`, default `1`).
-    pub fn second_step(mut self, step: u8) -> Self {
-        self.second_step = step;
-        self
-    }
-
-    /// Sets the inclusive minimum valid time.
-    pub fn min(mut self, min: TimeValue) -> Self {
-        self.min = Some(min);
-        self
-    }
-
-    /// Sets the inclusive maximum valid time.
-    pub fn max(mut self, max: TimeValue) -> Self {
-        self.max = Some(max);
-        self
-    }
-
-    /// Sets both inclusive minimum and maximum time bounds.
-    pub fn range(mut self, range: RangeInclusive<TimeValue>) -> Self {
-        self.min = Some(*range.start());
-        self.max = Some(*range.end());
-        self
-    }
-
-    /// Whether clearing a segment produces `None` (default `true`). When `false`, committing an
-    /// incomplete field restores the last accepted time.
-    pub fn allow_empty(mut self, allow: bool) -> Self {
-        self.allow_empty = allow;
-        self
-    }
+    impl_segmented_field_builders!(common: TimeValue);
+    impl_segmented_field_builders!(time);
 
     /// Shows or hides the leading clock icon (default `true`).
     pub fn leading_icon(mut self, show: bool) -> Self {
@@ -191,545 +434,46 @@ impl TimeField {
         self
     }
 
-    /// Accessible name for the outer `group` (not drawn; wrap in [`crate::Field`] for a visible
-    /// label).
-    pub fn label(mut self, label: impl Into<String>) -> Self {
-        self.label = Some(label.into());
-        self
-    }
-
-    /// Accessible description for the outer `group` (not drawn).
-    pub fn description(mut self, description: impl Into<String>) -> Self {
-        self.description = Some(description.into());
-        self
-    }
-
-    /// Uses the large field height (`FieldMetrics::large_height`, 32 pt by default).
-    pub fn large(mut self) -> Self {
-        self.large = true;
-        self
-    }
-
-    /// Overrides the segment text style (defaults to `k.ty.ui_compact`).
-    pub fn text_style(mut self, style: TextStyle) -> Self {
-        self.style = Some(style);
-        self
-    }
-
-    /// Overrides the box height in points (clamped to at least the text style's line height).
-    pub fn height(mut self, points: f32) -> Self {
-        self.height = Some(points.max(1.0));
-        self
-    }
-
-    /// Width in points (default `Some(140.0)`); pass `None` to fill the parent.
-    pub fn width(mut self, width: Option<f32>) -> Self {
-        self.width = width;
-        self
-    }
-
-    /// Borderless appearance with no fill, shadow, hover tint, or focus outline.
-    pub fn plain(mut self) -> Self {
-        self.plain = true;
-        self
-    }
-
-    /// Marks the field invalid in addition to internal out-of-range validation.
-    pub fn invalid(mut self, invalid: bool) -> Self {
-        self.invalid = invalid;
-        self
-    }
-
-    /// Keeps focus and navigation while refusing digit typing, stepping, clearing, and assistive
-    /// `SetValue`.
-    pub fn read_only(mut self, read_only: bool) -> Self {
-        self.read_only = read_only;
-        self
-    }
-
-    crate::controls::state_setters!(
-        visual_state;
-        /// Forces a visual state for galleries and stories (`State::Rest` uses live interaction).
-        ;
-        /// Disables the field, dimming it and stripping all input and assistive handlers.
-    );
-
     /// Binds this field to its [`TimeFieldState`] in the application state.
-    pub fn on_edit<S: 'static>(
-        mut self,
-        f: impl for<'a> Fn(&'a mut S) -> &'a mut TimeFieldState + 'static,
-    ) -> Self {
-        self.lens = Some(erase_lens::<S, TimeFieldState>(f));
-        self.bind = Some(typed::<S>());
-        self
-    }
-
-    /// Called whenever the accepted [`TimeValue`] changes.
-    pub fn on_change<S: 'static>(self, f: impl Fn(&mut S, Option<TimeValue>) + 'static) -> Self {
-        self.on_change_tx(move |s: &mut S, v, _| f(s, v))
-    }
-
-    /// [`Self::on_change`] with access to [`Tx`].
-    pub fn on_change_tx<S: 'static>(mut self, f: impl Fn(&mut S, Option<TimeValue>, &mut Tx) + 'static) -> Self {
-        self.on_change = Some(Rc::new(move |s: &mut Erased, v, tx: &mut Tx| f(state::<S>(s), v, tx)));
-        self.bind = Some(typed::<S>());
-        self
-    }
-
-    /// Called when the user commits a value via Enter, blur, stepping, or assistive `SetValue`.
-    pub fn on_commit<S: 'static>(self, f: impl Fn(&mut S, Option<TimeValue>) + 'static) -> Self {
-        self.on_commit_tx(move |s: &mut S, v, _| f(s, v))
-    }
-
-    /// [`Self::on_commit`] with access to [`Tx`].
-    pub fn on_commit_tx<S: 'static>(mut self, f: impl Fn(&mut S, Option<TimeValue>, &mut Tx) + 'static) -> Self {
-        self.on_commit = Some(Rc::new(move |s: &mut Erased, v, tx: &mut Tx| f(state::<S>(s), v, tx)));
-        self.bind = Some(typed::<S>());
-        self
-    }
-
-    /// Called with `true` when focus enters the field and `false` when focus leaves it.
-    pub fn on_focus_change<S: 'static>(mut self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
-        self.on_focus_change = Some(Rc::new(move |s: &mut Erased, focused, tx: &mut Tx| f(state::<S>(s), focused, tx)));
-        self.bind = Some(typed::<S>());
-        self
-    }
-
-    /// Intercepts keys while any segment inside the field has focus (`El::on_key`).
-    pub fn on_key<S: 'static>(mut self, f: impl Fn(&mut S, &KeyEvent, &mut Tx) -> bool + 'static) -> Self {
-        self.on_key = Some(Rc::new(move |s: &mut Erased, ev, tx: &mut Tx| f(state::<S>(s), ev, tx)));
-        self.bind = Some(typed::<S>());
+    pub fn on_edit<S: 'static>(mut self, f: impl for<'a> Fn(&'a mut S) -> &'a mut TimeFieldState + 'static) -> Self {
+        self.inner = self.inner.on_edit(f);
         self
     }
 
     /// Builds the segmented time field element using semantic tokens from `k`.
     pub fn build(self, k: &Kit) -> El {
-        let disabled = self.visual_state == State::Disabled;
-        let spec = TimeSpec::normalized(
-            self.cycle,
-            self.show_seconds,
-            self.minute_step,
-            self.second_step,
-            self.min,
-            self.max,
-            self.allow_empty,
-        );
-        let show_invalid = (self.invalid || self.state.is_invalid()) && !disabled;
-        let (style, height, ink, hint) = field_colors_and_height(
-            k,
-            self.large,
-            self.style,
-            self.height,
-            self.plain,
-            self.visual_state,
-            show_invalid,
-        );
-        let m = k.field_metrics();
-        let prefix = self.key.clone().unwrap_or_else(|| format!("time-{}", self.state.id));
-        let segments = time_segments(spec.cycle, spec.show_seconds);
+        let is_focused = self.inner.state_ref().is_focused();
+        let state_invalid = self.inner.state_ref().is_invalid();
+        let prep = self.chrome.prepare(k, state_invalid, false);
+        let shell = prep.shell;
+        let look = prep.look;
+        let style = prep.style;
+        let sep_color = prep.sep_color;
 
-        let wire = (!disabled)
-            .then(|| {
-                let bind = self.bind.as_ref()?;
-                let lens = self.lens.as_ref()?;
-                Some(TimeWiring {
-                    bind: Rc::clone(bind),
-                    lens: Rc::clone(lens),
-                    on_change: self.on_change.clone(),
-                    on_commit: self.on_commit.clone(),
-                    on_key: self.on_key.clone(),
-                    spec,
-                    prefix: Rc::from(prefix.as_str()),
-                    read_only: self.read_only,
-                })
+        let mut inner = self
+            .inner
+            .invalid(prep.invalid)
+            .read_only(prep.read_only)
+            .disabled(prep.disabled)
+            .container(prep.container)
+            .segments_container(segments_row(false))
+            .render_segment(move |seg| {
+                let min_width = if seg.segment == TimeSegment::Period { 28.0 } else { 22.0 };
+                look.render(seg, min_width)
             })
-            .flatten();
+            .render_separator(move |kind| time_separator_el(kind, style, sep_color));
 
-        let mut seg_row = row().key("segments").center_y().gap(1.0);
-        for (idx, &seg) in segments.iter().enumerate() {
-            if idx > 0 {
-                match seg {
-                    TimeSegment::Minute | TimeSegment::Second => {
-                        seg_row = seg_row.child(separator(k, ":", style, disabled));
-                    }
-                    TimeSegment::Period => {
-                        seg_row = seg_row.child(el().w(4.0).a11y_hidden());
-                    }
-                    TimeSegment::Hour => {}
-                }
-            }
-            let fmt = self.state.format_segment(seg, spec.cycle, self.state.phase.typing_for(seg));
-            let active = !disabled && self.state.phase.active_segment() == Some(seg);
-            let min_width = if seg == TimeSegment::Period { 28.0 } else { 22.0 };
-            let mut seg_el = build_segment(
-                k,
-                SegmentProps {
-                    key: seg_key(&prefix, seg.key_suffix()),
-                    label: seg.label(),
-                    display: fmt.display,
-                    placeholder: fmt.placeholder,
-                    active,
-                    invalid: show_invalid,
-                    read_only: self.read_only,
-                    disabled,
-                    min_width,
-                    range: fmt.range,
-                    a11y_value: fmt.a11y_value,
-                    style,
-                    ink,
-                    hint,
-                },
-            );
-            if let Some(w) = &wire {
-                seg_el = w.bind_segment(seg_el, seg);
-            }
-            seg_row = seg_row.child(seg_el);
+        if let Some(label) = prep.label {
+            inner = inner.label(label);
         }
-
-        let mut box_el = row()
-            .role("group")
-            .h(height)
-            .px(m.padding_x)
-            .gap(6.0)
-            .center_y()
-            .invalid(show_invalid)
-            .disabled(disabled);
-        if let Some(key) = self.key {
-            box_el = box_el.key(key);
+        if let Some(desc) = prep.description {
+            inner = inner.description(desc);
         }
-        if let Some(label) = self.label.filter(|l| !l.trim().is_empty()) {
-            box_el = box_el.label(label);
-        }
-        if let Some(desc) = self.description.filter(|d| !d.trim().is_empty()) {
-            box_el = box_el.description(desc);
-        }
-        box_el = match self.width {
-            Some(w) => box_el.w(w),
-            None => box_el.w_full(),
-        };
         if self.leading_icon {
-            box_el = box_el.child(leading_icon(k, &glyphs::CLOCK, 14.0));
-        }
-        box_el = box_el.child(seg_row);
-
-        if let Some(w) = &wire {
-            box_el = w.bind_container(box_el, self.on_focus_change);
+            inner = inner.leading(leading_icon(k, &glyphs::CLOCK, 14.0));
         }
 
-        field_shell(k, box_el, self.plain, self.visual_state, show_invalid, self.state.is_focused())
-    }
-}
-
-struct TimeWiring {
-    bind: Rc<dyn Bind>,
-    lens: LensFn<TimeFieldState>,
-    on_change: Option<ValueFn<TimeValue>>,
-    on_commit: Option<ValueFn<TimeValue>>,
-    on_key: Option<KeyFn>,
-    spec: TimeSpec,
-    prefix: Rc<str>,
-    read_only: bool,
-}
-
-impl TimeWiring {
-    fn bind_container(&self, mut e: El, on_focus_change: Option<FocusFn>) -> El {
-        let first_key = seg_key(&self.prefix, TimeSegment::Hour.key_suffix());
-        let (lens, prefix) = (Rc::clone(&self.lens), Rc::clone(&self.prefix));
-        e = self.bind.press(
-            e.hit(),
-            Rc::new(move |s: &mut Erased, tx: &mut Tx| {
-                let target = lens(s)
-                    .phase
-                    .active_segment()
-                    .map(|seg| seg_key(&prefix, seg.key_suffix()))
-                    .unwrap_or_else(|| first_key.clone());
-                tx.focus(target, false);
-            }),
-        ).role("group");
-
-        let (lens, on_change, on_commit, spec) = (
-            Rc::clone(&self.lens),
-            self.on_change.clone(),
-            self.on_commit.clone(),
-            self.spec,
-        );
-        let read_only = self.read_only;
-        self.bind.focus_within_change(
-            e,
-            Rc::new(move |s: &mut Erased, within: bool, tx: &mut Tx| {
-                if !within {
-                    let effects = step(&mut lens(s).phase, EditEvent::FieldBlurred);
-                    if !read_only && !effects.is_empty() {
-                        let (changed, committed) = lens(s).commit(&spec);
-                        if let Some(v) = changed && let Some(cb) = &on_change {
-                            cb(s, v, tx);
-                        }
-                        if let Some(cb) = &on_commit {
-                            cb(s, committed, tx);
-                        }
-                    }
-                }
-                if let Some(cb) = &on_focus_change {
-                    cb(s, within, tx);
-                }
-            }),
-        )
-    }
-
-    fn bind_segment(&self, mut e: El, seg: TimeSegment) -> El {
-        let lens = Rc::clone(&self.lens);
-        e = self.bind.focus_change(
-            e,
-            Rc::new(move |s: &mut Erased, focused: bool, _tx: &mut Tx| {
-                let ev = if focused { EditEvent::SegmentFocused(seg) } else { EditEvent::SegmentBlurred(seg) };
-                let _ = step(&mut lens(s).phase, ev);
-            }),
-        );
-
-
-
-        let (lens, on_change, on_commit, on_key, spec, prefix, read_only) = (
-            Rc::clone(&self.lens),
-            self.on_change.clone(),
-            self.on_commit.clone(),
-            self.on_key.clone(),
-            self.spec,
-            Rc::clone(&self.prefix),
-            self.read_only,
-        );
-        e = self.bind.key(
-            e,
-            Rc::new(move |s: &mut Erased, ev: &KeyEvent, tx: &mut Tx| {
-                if let Some(hook) = &on_key && hook(s, ev, tx) {
-                    return true;
-                }
-                handle_time_key(s, ev, tx, seg, &lens, &on_change, &on_commit, &spec, &prefix, read_only)
-            }),
-        );
-
-        if !self.read_only {
-            let (lens, on_change, on_commit, spec) = (
-                Rc::clone(&self.lens),
-                self.on_change.clone(),
-                self.on_commit.clone(),
-                self.spec,
-            );
-            e = self.bind.step(
-                e,
-                Rc::new(move |s: &mut Erased, delta: i32, tx: &mut Tx| {
-                    let (changed, committed) = lens(s).apply_step_and_clamp(seg, delta, &spec);
-                    if let Some(v) = changed && let Some(cb) = &on_change {
-                        cb(s, v, tx);
-                    }
-                    if let Some(cb) = &on_commit {
-                        cb(s, committed, tx);
-                    }
-                }),
-            );
-
-            let (lens, on_change, on_commit, spec) = (
-                Rc::clone(&self.lens),
-                self.on_change.clone(),
-                self.on_commit.clone(),
-                self.spec,
-            );
-            e = self.bind.step_limit(
-                e,
-                Rc::new(move |s: &mut Erased, to_max: bool, tx: &mut Tx| {
-                    let (changed, committed) = lens(s).apply_limit_and_clamp(seg, to_max, &spec);
-                    if let Some(v) = changed && let Some(cb) = &on_change {
-                        cb(s, v, tx);
-                    }
-                    if let Some(cb) = &on_commit {
-                        cb(s, committed, tx);
-                    }
-                }),
-            );
-
-            if seg != TimeSegment::Period {
-                let (lens, on_change, on_commit, spec) = (
-                    Rc::clone(&self.lens),
-                    self.on_change.clone(),
-                    self.on_commit.clone(),
-                    self.spec,
-                );
-                e = self.bind.set_value(
-                    e,
-                    Rc::new(move |s: &mut Erased, target: f64, tx: &mut Tx| {
-                        if let Some((changed, committed)) = lens(s).apply_a11y_set(seg, target, &spec) {
-                            if let Some(v) = changed && let Some(cb) = &on_change {
-                                cb(s, v, tx);
-                            }
-                            if let Some(cb) = &on_commit {
-                                cb(s, committed, tx);
-                            }
-                        }
-                    }),
-                );
-            }
-        }
-
-        e
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn handle_time_key(
-    s: &mut Erased,
-    ev: &KeyEvent,
-    tx: &mut Tx,
-    seg: TimeSegment,
-    lens: &LensFn<TimeFieldState>,
-    on_change: &Option<ValueFn<TimeValue>>,
-    on_commit: &Option<ValueFn<TimeValue>>,
-    spec: &TimeSpec,
-    prefix: &str,
-    read_only: bool,
-) -> bool {
-    if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo {
-        return false;
-    }
-    let segs = time_segments(spec.cycle, spec.show_seconds);
-    let rtl = tx.key_direction() == Direction::Rtl;
-    match &ev.key {
-        Key::Left => {
-            let offset = if rtl { 1 } else { -1 };
-            if let Some(next) = neighbor(&segs, seg, offset) {
-                tx.focus(seg_key(prefix, next.key_suffix()), true);
-            }
-            true
-        }
-        Key::Right => {
-            let offset = if rtl { -1 } else { 1 };
-            if let Some(next) = neighbor(&segs, seg, offset) {
-                tx.focus(seg_key(prefix, next.key_suffix()), true);
-            }
-            true
-        }
-        Key::Up | Key::Down | Key::PageUp | Key::PageDown => {
-            if read_only {
-                return true;
-            }
-            let delta = match ev.key {
-                Key::Up => 1,
-                Key::Down => -1,
-                Key::PageUp => 10,
-                Key::PageDown => -10,
-                _ => 0,
-            };
-            let (changed, committed) = lens(s).apply_step_and_clamp(seg, delta, spec);
-            if let Some(v) = changed && let Some(cb) = on_change {
-                cb(s, v, tx);
-            }
-            if let Some(cb) = on_commit {
-                cb(s, committed, tx);
-            }
-            true
-        }
-        Key::Home | Key::End => {
-            if read_only {
-                return true;
-            }
-            let (changed, committed) = lens(s).apply_limit_and_clamp(seg, ev.key == Key::End, spec);
-            if let Some(v) = changed && let Some(cb) = on_change {
-                cb(s, v, tx);
-            }
-            if let Some(cb) = on_commit {
-                cb(s, committed, tx);
-            }
-            true
-        }
-        Key::Backspace | Key::Delete => {
-            if read_only {
-                return true;
-            }
-            let st = lens(s);
-            let _ = step(&mut st.phase, EditEvent::Settled(seg));
-            st.clear_segment(seg, spec.allow_empty, spec.cycle);
-            let changed = st.sync_after_edit(spec);
-            if let Some(v) = changed && let Some(cb) = on_change {
-                cb(s, v, tx);
-            }
-            true
-        }
-        Key::Enter => {
-            if read_only {
-                return false;
-            }
-            let (changed, committed) = lens(s).commit(spec);
-            if let Some(v) = changed && let Some(cb) = on_change {
-                cb(s, v, tx);
-            }
-            if let Some(cb) = on_commit {
-                cb(s, committed, tx);
-            }
-            true
-        }
-        Key::Text(txt) => {
-            if txt == ":" {
-                if let Some(next) = neighbor(&segs, seg, 1) {
-                    tx.focus(seg_key(prefix, next.key_suffix()), true);
-                }
-                return true;
-            }
-            if read_only {
-                return false;
-            }
-            if seg == TimeSegment::Period {
-                let ch = txt.chars().next();
-                let next_pm = match ch {
-                    Some('a' | 'A') => Some(false),
-                    Some('p' | 'P') => Some(true),
-                    Some(' ') => Some(!lens(s).pm.unwrap_or(false)),
-                    _ => None,
-                };
-                if let Some(pm) = next_pm {
-                    let st = lens(s);
-                    let _ = step(&mut st.phase, EditEvent::Settled(seg));
-                    st.set_period(pm);
-                    if spec.is_bounded() && let Some(t) = st.assembled(spec) {
-                        let clamped = spec.clamp(t);
-                        st.hour = Some(clamped.hour());
-                        st.minute = Some(clamped.minute());
-                        st.second = Some(clamped.second());
-                        st.pm = Some(clamped.is_pm());
-                    }
-                    let changed = st.sync_after_edit(spec);
-                    if let Some(v) = changed && let Some(cb) = on_change {
-                        cb(s, v, tx);
-                    }
-                    return true;
-                }
-                return false;
-            }
-            let Some(digit) = txt.chars().next().filter(|c| txt.len() == 1 && c.is_ascii_digit()).and_then(|c| c.to_digit(10)) else {
-                return false;
-            };
-            let (min, max, zero_to_max) = match (seg, spec.cycle) {
-                (TimeSegment::Hour, HourCycle::H24) => (0, 23, false),
-                (TimeSegment::Hour, HourCycle::H12) => (1, 12, true),
-                (TimeSegment::Minute | TimeSegment::Second, _) => (0, 59, false),
-                (TimeSegment::Period, _) => unreachable!(),
-            };
-            let effects = step(
-                &mut lens(s).phase,
-                EditEvent::Digit { segment: seg, digit, max_digits: 2, min, max, zero_to_max },
-            );
-            for eff in effects {
-                if let EditEffect::ApplyDigit { segment, value, advance } = eff {
-                    lens(s).apply_segment_number(segment, value, spec.cycle);
-                    let changed = lens(s).sync_after_edit(spec);
-                    if let Some(v) = changed && let Some(cb) = on_change {
-                        cb(s, v, tx);
-                    }
-                    if advance && let Some(next) = neighbor(&segs, segment, 1) {
-                        tx.focus(seg_key(prefix, next.key_suffix()), true);
-                    }
-                }
-            }
-            true
-        }
-        _ => false,
+        shell.finish(k, inner.build(), is_focused)
     }
 }
 

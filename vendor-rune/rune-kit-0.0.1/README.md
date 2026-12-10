@@ -49,20 +49,23 @@ rune_kit::root(body, layer)
 See rustdoc on each builder and `examples/kit-gallery` for every option and scene.
 
 - **Controls & indicators:** `Button` (10 variants × 5 `ControlSize`s, optional `.rolling(key)`
-  and inline `.shortcut(..)`), `IconButton`, `Switch` (compact, standard, `.flat()`),
-  `SegmentedControl` (icons, badges, `.as_tabs()`), `Checkbox`, `RadioGroup`/`RadioItem`,
-  `Slider`, `ColorPicker`, `TimeField`, `DateTimeField`, `TabStrip` (with `TabGroup` drag reorder
-  and tear-out), `LineChart`, `BarChart`, `Badge`, `Keybind`, `Divider`, `Card`, `Accordion`,
-  `Collapsible`, `Spinner`, `Loader`, `Progress`, `ProgressCircle`, and `ScrollBarStyle`
+  and inline `.shortcut(..)`), `IconButton`, `Link` (standalone inline `role("link")` with
+  `LinkVariant`, `LinkUnderline`, icons, `href`, and `on_press`), `Switch` (compact, standard, `.flat()`),
+  `SegmentedControl` (icons, badges, `.as_tabs()`, `.scrolls(..)`), `Checkbox`, `RadioGroup`/`RadioItem`,
+  `Slider`, `RangeSlider`, `ColorPicker`, `TimeField`, `DateTimeField`, `TabStrip` (with `TabGroup` drag reorder,
+  tear-out, and `TabStrip::title_floor` at large text), `ScrollOverflow` (edge chevrons that page a sideways
+  scroll viewport), `LineChart`, `BarChart`, `Badge`, `Keybind`, `Divider`, `Card`, `Callout`
+  (semantic `Info`/`Warning`/`Danger`/`Success`/`Neutral` banners), `Accordion`,
+  `Collapsible`, `Spinner`, `Loader`, `Progress`, `ProgressCircle`, `Skeleton`, and `ScrollBarStyle`
   (`.scroll_bar(&k)`, `.scroll_bars_xy(&k)`, `windows` preset, and `row_pitch` with zero view
   commits per scroll frame).
 - **Text inputs & forms:** `TextInput` and `TextArea` wrap `rune::TextEdit` (single-line,
   auto-growing, or scrolling; rich `Mark`s, `Mark::Pill` chips, line fills, `.plain()` composer
   mode, `.read_only(true)`, and `on_change` / `on_submit` / `on_blur` hooks; see
   [`crates/rune-kit/examples/rich_editor.rs`](examples/rich_editor.rs)). Wrap inputs or `Select` in `Field` for a
-  visible label and wrapped `.prefix()` / `.suffix()` help or validation text (passing `.label(..)`
+  visible label, wrapped `.prefix()` / `.suffix()` help text, and assertive `.error()` / `.error_opt()` validation messages (passing `.label(..)`
   on the inner editor for screen readers; prefer `Field` + `TextInput` over legacy `TextField`).
-- **Overlays & menus:** `Dialog`, `Popover`, `HoverCard` (all 12 Floating UI `Placement`s),
+- **Overlays & menus:** `Dialog` (modal or non-modal, pinned footer band, draggable header, and corner resizing), `Popover`, `HoverCard` (all 12 Floating UI `Placement`s),
   `Select`, `Combobox` / `PopupList` (virtualized fuzzy-filtered listboxes), `Menu` and
   `context_menu` (checkbox/radio items, nested `on_submenu` WAI-ARIA navigation, viewport-clamped
   scrolling, `Menu::from_popup_menu`), `Tooltip`, and `Toast` / `ToastRegion`.
@@ -82,8 +85,9 @@ See rustdoc on each builder and `examples/kit-gallery` for every option and scen
   sideways arrow keys, `frozen_columns`, and `virtual_columns` across 100k+ rows (`--example table`).
 - **Markdown (feature `markdown`):** streaming-friendly CommonMark + GFM tables (`Markdown::new`),
   cross-block `selectable(true)` copy, `markdown::find` byte-range highlights, `MissingImage`
-  fallback modes, `diff` fences, 80-language build-time syntax highlighting via `rune_kit::syntax`
-  (`rune-highlights`), and 17 native diagram types via `mermaid` fences (feature `mermaid`,
+  fallback modes, `diff` fences, optional 80-language build-time syntax highlighting via
+  `rune_kit::syntax` (default feature `syntax`, `rune-highlights`), and 17 native diagram types via
+  `mermaid` fences (feature `mermaid`,
   `rune-mermaid`).
 - **Diff (`rune_kit::diff`):** `diff::parse` and `FileDiff::from_texts` feed a virtualized
   `DiffView` supporting unified and split modes (wrapped via `set_wrap(true)` or unwrapped with

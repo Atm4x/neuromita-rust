@@ -21,7 +21,7 @@ use crate::window::state::{Cover, RestEvent, ResumeAction, resume_action};
 #[cfg(not(target_os = "macos"))]
 use crate::window::surface::RedrawEvent;
 use crate::window::surface::Win;
-use crate::window::{WakeEvent, gesture_phase, pointer_button};
+use crate::window::{WakeEvent, gesture_step, pointer_button};
 
 
 mod a11y;
@@ -29,8 +29,13 @@ mod files;
 mod paint;
 mod user;
 mod window;
+pub(in crate::window) use window::window_key_fallback;
 #[cfg(test)]
-pub(in crate::window) use window::clear_surface_cover_on_resize;
+pub(in crate::window) use paint::clear_quiet_on_expose;
+#[cfg(test)]
+pub(in crate::window) use user::{note_validated_macos_slot_wake, note_wake_pacing};
+#[cfg(test)]
+pub(in crate::window) use window::{clear_surface_cover_on_resize, is_windows_close_chord, resolve_window_key_fallback};
 
 impl Host {
     pub(in crate::window) fn resume(&mut self, event_loop: &ActiveEventLoop) {
@@ -40,7 +45,7 @@ impl Host {
         // Updates queued before launch (the link that launched the app) show in the first frame.
         self.app.drain_startup(&self.shortcuts, &mut self.menus);
         self.apply_tx_color_scheme();
-        self.apply_tx_window_backdrop();
+        self.apply_tx_window_appearance(event_loop);
         self.apply_tx_resize_anchor();
         self.apply_tx_size_limits();
         self.apply_tx_aspect_ratio();
@@ -91,7 +96,7 @@ impl Host {
         self.pointer_dispatch.effective().is_immediate() && self.run_immediate_dispatch(event_loop)
     }
 
-    fn run_immediate_dispatch(&mut self, event_loop: &ActiveEventLoop) -> bool {
+    pub(super) fn run_immediate_dispatch(&mut self, event_loop: &ActiveEventLoop) -> bool {
         if self.poll_gpu_loss() || !self.started || self.life.finished() {
             return false;
         }
@@ -110,7 +115,16 @@ impl Host {
         // cannot take quiet-timer, loop-only, macOS satisfied-paint, or stale handover skips.
         self.idle = false;
         if let Some(l) = self.win.as_mut() {
-            l.presented = None;
+            let rt = self.app.rt_mut();
+            if let Some(action) = rt.take_titlebar_action() {
+                l.run_titlebar_action(rt, action);
+            }
+            if let Some(edge) = rt.take_window_resize_drag()
+                && l.drag_resize_window(edge)
+            {
+                rt.cancel_pointer();
+            }
+            crate::window::Presented::invalidate(&mut l.presented);
             l.timer_frame.no_longer_quiet();
             l.loop_frame.touched();
             #[cfg(target_os = "windows")]
@@ -145,6 +159,7 @@ impl Host {
             self.clipboard.flush_core(self.app.rt_mut());
             crate::haptics::flush_live(self.app.rt_mut(), false);
         }
+        self.start_pending_drag_out();
         self.shell(event_loop);
         if !self.life.finished() && !event_loop.exiting() && !self.gpu_loss_failed() {
             let can_hold = can_hold && self.post_shell_can_hold(now);
@@ -181,4 +196,24 @@ pub(super) fn cursor_moved_core(
         loop_frame.touched();
     }
     (redraw, drag_out)
+}
+
+/// Maps a physical-pixel pointer move through the window app's pointer map (or default
+/// `input_scale`), leaving hover quietly when the point maps off-plane (`None`).
+pub(super) fn cursor_moved_physical_core(
+    app: &mut dyn WindowApp,
+    timer_frame: &mut crate::window::surface::TimerFrame,
+    loop_frame: &mut crate::window::surface::LoopFrame,
+    px: f64,
+    py: f64,
+) -> (bool, Option<crate::drag_out::DragOutStart>) {
+    let Some((x, y)) = app.map_physical_point(px, py) else {
+        let redraw = app.rt_mut().observe_pointer_leave();
+        if redraw {
+            timer_frame.no_longer_quiet();
+            loop_frame.touched();
+        }
+        return (redraw, None);
+    };
+    cursor_moved_core(app, timer_frame, loop_frame, x, y)
 }

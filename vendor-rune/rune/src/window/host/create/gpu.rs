@@ -64,6 +64,9 @@ pub(in crate::window::host) struct CreateStage {
     /// Windows hands a window over from the CPU renderer unless it is a launcher.
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub(in crate::window::host) launcher: bool,
+    /// Linux: whether this window opened with Rune's own frame (`titlebar::linux::choose`).
+    #[cfg(target_os = "linux")]
+    pub(in crate::window::host) own_frame: bool,
 }
 
 impl Host {
@@ -81,13 +84,16 @@ impl Host {
         crate::marks::mark("gpu.begin");
         #[cfg(target_os = "windows")]
         let CreateStage { built, visible, launcher } = stage;
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "linux")]
+        let CreateStage { built, visible, own_frame, .. } = stage;
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         let CreateStage { built, visible, .. } = stage;
         let phys = window.inner_size();
         let wide_color = self.wide_color;
+        let wide_color_blend = self.wide_color_blend;
         let vsync = self.vsync;
         let prewarm_effects = self.prewarm_effects;
-        let frame_latency = crate::window::frame_latency(self.frame_latency);
+        let frame_latency = crate::window::window_frame_latency(self.frame_latency, window);
         let frame_callback_paced = self.wayland;
         let features = self.app.compositor_features();
         let transparent = self.options.transparent;
@@ -138,7 +144,7 @@ impl Host {
             }
             instance.create_surface(window.clone()).map_err(|e| e.to_string())
         };
-        let params = SurfaceParams { srgb_blend, frame_callback_paced, wide_color, vsync, frame_latency, prewarm_effects };
+        let params = SurfaceParams { srgb_blend, frame_callback_paced, wide_color, wide_color_blend, vsync, frame_latency, prewarm_effects };
         let setup_surface = |gpu: &Gpu, surface: &wgpu::Surface<'_>, prewarmed: Option<Renderer>| -> Result<_, SurfaceSetupError> {
             let initial = drawable_size(None, (phys.width, phys.height), max_surface_dim(Some(gpu)));
             let (config, launch_drawables) = configure_surface(
@@ -160,11 +166,15 @@ impl Host {
         // A device that died while this window was closed draws nothing: release it and any
         // compositor resources on it before making another (D3D12 keeps a removed device alive per
         // adapter until every resource made on it is dropped).
+        self.recover_wake.disconnect();
         if self.gpu.as_ref().is_some_and(|(gpu, _)| gpu.is_lost()) {
+            let mut lost_epoch = None;
             let old_gpu = self.gpu.take().map(|(gpu, renderer)| {
+                lost_epoch = Some(renderer.device_key().as_u64());
                 drop(renderer);
                 gpu
             });
+            self.clear_gpu_residency(lost_epoch);
             evict_stale_gpu_pool(&self.gpu_pool, old_gpu.as_ref());
             self.app.release_compositor_gpu();
             drop(old_gpu);
@@ -305,7 +315,7 @@ impl Host {
                                     crate::gpu::pick::env_policy(),
                                     err.kind,
                                 )
-                                && self.open_on_cpu_fallback(event_loop, window.clone(), a11y.take(), wayland_transient.take(), built).is_ok()
+                                && self.open_on_cpu_fallback(event_loop, window.clone(), a11y.take(), wayland_transient.take(), crate::window::linux::cpu_frame::CpuOpen { built, own_frame }).is_ok()
                             {
                                 crate::marks::mark("cpu_first.transparent_fallback");
                                 return Ok(None);

@@ -19,14 +19,49 @@ use crate::platform::main_queue;
 #[cfg(feature = "accessibility")]
 use crate::platform::ios::accessibility::{self, PendingNotification};
 use crate::platform::ios::display_link::WakeSlot;
-use crate::platform::ios::files::{self, SecurityScopedGuard};
+use crate::platform::ios::files::{self, ActivePicker, SecurityScopedGuard};
 use crate::platform::ios::machine::{self, Effect, Event};
 use crate::platform::ios::pacing;
-use crate::platform::ios::picker::IosPickRequest;
+use crate::platform::ios::photos::{self, ActivePhotoPicker};
+use crate::platform::ios::picker::IosModalPick;
 use crate::platform::ios::text::input as text_input_host;
 use crate::platform::ios::text::session::SessionEffect;
 
-use super::{ViewCell, ViewInner, cell_ptr, lifecycle, retain_live_view, selection, uiview};
+use super::{ViewCell, ViewInner, cell_ptr, lifecycle, retain_live_view, selection, share, uiview};
+
+pub(super) enum ActiveModalPicker {
+    Document(ActivePicker),
+    Photos(ActivePhotoPicker),
+}
+
+impl ActiveModalPicker {
+    fn id(&self) -> u64 {
+        match self {
+            Self::Document(p) => p.id,
+            Self::Photos(p) => p.id,
+        }
+    }
+
+    fn is_pending(&self) -> bool {
+        match self {
+            Self::Document(p) => p.is_pending(),
+            Self::Photos(p) => p.is_pending(),
+        }
+    }
+
+    fn dismiss_and_cleanup(self) {
+        match self {
+            Self::Document(p) => p.dismiss_and_cleanup(),
+            Self::Photos(p) => p.dismiss_and_cleanup(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct PendingModal {
+    pick: Option<(Arc<WakeSlot>, IosModalPick)>,
+    share: Option<crate::share::Shown>,
+}
 
 fn schedule_wake_after(slot: Arc<WakeSlot>, attempt: Attempt, secs: f64) {
     if !slot.is_alive() {
@@ -77,13 +112,22 @@ pub(in crate::platform::ios) unsafe fn step_view_retained(
     }
     // SAFETY: `cell` stays alive for at least as long as `view` is retained, and `view`
     // outlives this entire call so `dealloc_view` cannot free `cell` while borrowed.
-    let pending_pick = unsafe { step_view_inner(&**view, &*cell, event) };
-    // Present any pending document picker after releasing both `cell.pump` and `cell.inner`
-    // so UIKit re-entrancy during modal presentation can never double-borrow or block.
-    if let Some((slot, req)) = pending_pick {
-        let id = req.id;
-        // SAFETY: `view` is strongly retained on the main thread and `cell.inner` is unborrowed.
-        match unsafe { files::present_picker(&**view, slot, req) } {
+    let pending = unsafe { step_view_inner(&**view, &*cell, event) };
+    // Present any pending document picker or share sheet after releasing both `cell.pump` and
+    // `cell.inner` so UIKit re-entrancy during modal presentation can never double-borrow or block.
+    if let Some((slot, req)) = pending.pick {
+        let id = req.id();
+        let presented = match req {
+            IosModalPick::Document(doc) => {
+                // SAFETY: `view` is strongly retained on the main thread and `cell.inner` is unborrowed.
+                unsafe { files::present_picker(&**view, slot, doc) }.map(ActiveModalPicker::Document)
+            }
+            IosModalPick::Photos(photo) => {
+                // SAFETY: `view` is strongly retained on the main thread and `cell.inner` is unborrowed.
+                unsafe { photos::present_photo_picker(&**view, slot, photo) }.map(ActiveModalPicker::Photos)
+            }
+        };
+        match presented {
             Ok(active) => {
                 if active.is_pending() {
                     // SAFETY: `cell` remains owned by `view` on the main thread.
@@ -106,6 +150,10 @@ pub(in crate::platform::ios) unsafe fn step_view_retained(
                 unsafe { deliver_file_dialog_answer(view, id, outcome, Vec::new()) };
             }
         }
+    }
+    if let Some(shown) = pending.share {
+        // SAFETY: `view` is strongly retained on the main thread and `cell.inner` is unborrowed.
+        unsafe { share::present(&**view, shown) };
     }
 }
 
@@ -130,7 +178,7 @@ pub(in crate::platform::ios) unsafe fn deliver_file_dialog_answer(
         let Some(inner) = guard.as_mut() else {
             return;
         };
-        if inner.active_picker.as_ref().is_some_and(|p| p.id == id) {
+        if inner.active_picker.as_ref().is_some_and(|p| p.id() == id) {
             inner.active_picker = None;
         }
         for scope in path_guards {
@@ -154,7 +202,7 @@ unsafe fn step_view_inner(
     view: &AnyObject,
     cell: &ViewCell,
     event: Event,
-) -> Option<(Arc<WakeSlot>, IosPickRequest)> {
+) -> PendingModal {
     if matches!(event, Event::Destroy) {
         // Close the wake gate immediately (even when `Destroy` is deferred behind an active outer
         // event) so async wakes and notification observers stop firing into teardown.
@@ -164,7 +212,7 @@ unsafe fn step_view_inner(
     let mut pending_notifications: Vec<PendingNotification> = Vec::new();
     let mut pending_text_effects: Vec<SessionEffect> = Vec::new();
     let mut pending_selection_ui = selection::PendingSelectionUi::default();
-    let mut pending_pick: Option<(Arc<WakeSlot>, IosPickRequest)> = None;
+    let mut pending = PendingModal::default();
     cell.pump.dispatch(event, |next_event| {
         let Ok(mut guard) = cell.inner.try_borrow_mut() else {
             return;
@@ -196,10 +244,15 @@ unsafe fn step_view_inner(
                 &mut pending_selection_ui,
             )
         };
-        if let Some(pick) = pick
-            && pending_pick.is_none()
+        if let Some(p) = pick.pick
+            && pending.pick.is_none()
         {
-            pending_pick = Some(pick);
+            pending.pick = Some(p);
+        }
+        if let Some(s) = pick.share
+            && pending.share.is_none()
+        {
+            pending.share = Some(s);
         }
     });
     if !pending_selection_ui.is_empty() {
@@ -234,9 +287,9 @@ unsafe fn step_view_inner(
         unsafe { accessibility::post_notifications(pending_notifications) };
     }
     if !cell.slot.is_alive() {
-        return None;
+        return PendingModal::default();
     }
-    pending_pick
+    pending
 }
 
 unsafe fn run_event(
@@ -247,8 +300,8 @@ unsafe fn run_event(
     text_effects: &mut Vec<SessionEffect>,
     selection_ui: &mut selection::PendingSelectionUi,
     #[cfg(feature = "accessibility")] notifications: &mut Vec<PendingNotification>,
-) -> Option<(Arc<WakeSlot>, IosPickRequest)> {
-    let mut pending_pick: Option<(Arc<WakeSlot>, IosPickRequest)> = None;
+) -> PendingModal {
+    let mut pending = PendingModal::default();
     let mut queue = VecDeque::from([initial]);
     while let Some(ev) = queue.pop_front() {
         if matches!(ev, Event::Backgrounded) {
@@ -265,7 +318,9 @@ unsafe fn run_event(
                 lifecycle::remove_observers(&mut inner.observers);
                 inner.scroll_top.teardown();
             }
+            inner.native_views.detach_all();
         }
+        let is_wake = matches!(ev, Event::Wake);
         let effects = machine::step(&mut inner.state, ev);
         for effect in effects {
             match effect {
@@ -311,14 +366,18 @@ unsafe fn run_event(
                     let _ = inner.app.take_haptics();
                     #[cfg(feature = "accessibility")]
                     inner.a11y.reset_throttle();
+                    inner.native_views.detach_all();
                     inner.app.detach_layer();
                 }
                 Effect::SetDark(dark) => inner.app.set_dark(dark),
                 Effect::SetAccent(accent) => inner.app.set_accent(accent),
                 Effect::SetReduceMotion(reduced) => inner.app.set_reduced_motion(reduced),
+                Effect::SetIncreasedContrast(on) => inner.app.set_increased_contrast(on),
+                Effect::SetReducedTransparency(reduced) => inner.app.set_reduced_transparency(reduced),
                 Effect::SetTextScale(scale) => inner.app.set_text_scale(scale),
                 Effect::SetSafeArea(insets) => inner.app.set_safe_area(insets),
                 Effect::SetKeyboardInset(points) => inner.app.set_keyboard_inset(points),
+                Effect::SetDisplayFeatures(features) => inner.app.set_display_features(features),
                 Effect::SetVisible(visible) => inner.app.set_visible(visible),
                 Effect::SetActive(active) => inner.app.set_active(active),
                 Effect::TrimMemory {
@@ -341,13 +400,14 @@ unsafe fn run_event(
                     x,
                     y,
                     time_secs,
+                    telemetry,
                 } => {
                     let now = crate::time::now();
                     let media_now = pacing::current_media_time();
                     let arrived = pacing::touch_instant(now, media_now, time_secs);
                     crate::input::time::record_last(now);
                     let _input = crate::input::time::scope(Some(arrived));
-                    inner.app.touch(id, phase, x, y, time_secs);
+                    inner.app.touch(id, phase, x, y, time_secs, telemetry);
                 }
                 Effect::StartDisplayLink => {
                     // SAFETY: main-thread display-link control.
@@ -380,6 +440,9 @@ unsafe fn run_event(
                 }
                 Effect::KeysLost => inner.app.keys_lost(),
                 Effect::DrawFrame { target_timestamp } => {
+                    // iOS has no headroom-change notification (WWDC22 10113); poll per frame.
+                    // SAFETY: `view` is a live `RuneView` on UIKit's main thread.
+                    inner.app.sync_edr_headroom(unsafe { uiview::read_edr_headroom(view) });
                     #[cfg(feature = "accessibility")]
                     if let Some((rt, name)) = inner.app.runtime_core_mut() {
                         let _ = inner.a11y.receive(rt, name);
@@ -389,10 +452,19 @@ unsafe fn run_event(
                         pacing::current_media_time(),
                         target_timestamp,
                     );
+                    let nv_events = inner.native_views.take_focus_events();
+                    if !nv_events.is_empty() {
+                        let _ = inner.app.apply_native_view_focus_events(nv_events);
+                    }
                     if let Some(frame) = inner.app.frame_at(paced.target) {
                         let haptics = inner.app.take_haptics();
                         // SAFETY: `view` is a live `RuneView` on UIKit's main thread.
                         unsafe { inner.haptics.flush(view, haptics, frame.drew) };
+                        let (nv_draws, nv_scale) = inner.app.native_view_draws();
+                        inner.native_views.sync(view, nv_draws, nv_scale);
+                        if let Some(cmd) = inner.app.take_native_view_focus_command() {
+                            inner.native_views.schedule_focus(view, cmd);
+                        }
                         #[cfg(feature = "accessibility")]
                         if let Some((rt, _)) = inner.app.runtime_core_mut() {
                             // SAFETY: `view` is a live `RuneView` on the main thread.
@@ -417,10 +489,15 @@ unsafe fn run_event(
                         }
                         selection::sync_after_frame(inner, selection_ui);
                         if inner.active_picker.is_none()
-                            && pending_pick.is_none()
+                            && pending.pick.is_none()
                             && let Some(req) = inner.app.take_file_dialog()
                         {
-                            pending_pick = Some((Arc::clone(slot), req));
+                            pending.pick = Some((Arc::clone(slot), req));
+                        }
+                        if pending.share.is_none()
+                            && let Some(shown) = inner.app.take_share(inner.waker.clone())
+                        {
+                            pending.share = Some(shown);
                         }
                         queue.push_back(Event::FrameDone {
                             animating: frame.animating,
@@ -447,7 +524,8 @@ unsafe fn run_event(
                     inner.haptics.clear();
                     #[cfg(feature = "accessibility")]
                     inner.a11y.deactivate();
-                    pending_pick = None;
+                    pending.pick = None;
+                    pending.share = None;
                     if let Some(active) = inner.active_picker.take() {
                         active.dismiss_and_cleanup();
                     }
@@ -462,6 +540,9 @@ unsafe fn run_event(
                 }
             }
         }
+        if is_wake && !inner.state.can_draw() && !inner.state.destroyed {
+            inner.app.drain_background_remote_notifications();
+        }
     }
-    pending_pick
+    pending
 }

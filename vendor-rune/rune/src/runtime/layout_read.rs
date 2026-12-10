@@ -31,7 +31,7 @@ use std::rc::Rc;
 use super::*;
 use super::key_index::{self, KeyIndex};
 
-mod reports;
+pub(in crate::runtime) mod reports;
 #[path = "selection/rects.rs"]
 mod selection_rects;
 pub(crate) use selection_rects::{
@@ -187,7 +187,7 @@ pub(crate) fn note_read_at(reads: &mut LayoutReads, key: &str, same: Option<Same
 #[derive(Clone, Default)]
 pub(crate) struct LayoutRects {
     rects: Rc<HashMap<String, Option<[f32; 4]>>>,
-    pub(crate) placements: HashMap<String, Option<(crate::Side, crate::Align)>>,
+    pub(crate) placements: Rc<HashMap<String, Option<(crate::Side, crate::Align)>>>,
     pub(crate) selection: Rc<[[f32; 4]]>,
     pub(crate) field_selection: FieldSelection,
 }
@@ -499,10 +499,15 @@ impl types::TreeState {
     /// `El::origin` and `El::rotate`.
     pub(super) fn static_layout(&self, i: usize) -> [f32; 4] {
         let t = self.nodes[i].target;
-        let (k, turn) = std::iter::successors(Some(i), |&p| self.nodes[p].parent)
+        let (k, turn) = std::iter::successors(Some(i), |&p| self.nodes[p].parent())
             .fold((1.0_f32, 0.0_f32), |(k, a), p| {
                 let [ox, oy] = self.nodes[p].vis.origin.unwrap_or([0.5, 0.5]);
-                (k * self.nodes[p].static_scale, a + self.nodes[p].vis.rotate + (ox - 0.5) + (oy - 0.5))
+                let af = self.nodes[p].vis.cold.get().and_then(|c| c.affine.as_deref()).map_or(0.0, |t| {
+                    let m = t.matrix.map_or(0.0, |m| m[0] + m[1] * 2.0 + m[2] * 3.0 + m[3] * 4.0 + m[4] * 5.0 + m[5] * 6.0);
+                    (t.scale_xy[0] - 1.0) * 7.0 + (t.scale_xy[1] - 1.0) * 11.0 + t.skew_xy[0] * 13.0 + t.skew_xy[1] * 17.0 + m
+                });
+                let persp = self.nodes[p].vis.rotate_y * 19.0 + self.nodes[p].vis.perspective * 0.001;
+                (k * self.nodes[p].static_scale * self.nodes[p].vis.uniform_scale_xy(), a + self.nodes[p].vis.rotate + af + persp + (ox - 0.5) + (oy - 0.5))
             });
         [t[0] * k + turn, t[1] * k + turn, (t[2] - t[0]) * k, (t[3] - t[1]) * k]
     }
@@ -516,20 +521,16 @@ impl RuntimeCore {
 
     /// [`Self::laid_out`], or when not `scrolled`, where it would be with every viewport
     /// scrolled to its origin, which only a commit moves.
-    fn placed(&self, nodes: &[Node], i: usize, scrolled: bool) -> [f32; 4] {
+    pub(in crate::runtime) fn placed(&self, nodes: &[Node], i: usize, scrolled: bool) -> [f32; 4] {
         let unscrolled;
         let scrolls = if scrolled { &self.scroll.scrolls } else { unscrolled = HashMap::default(); &unscrolled };
         let t = nodes[i].target;
-        let (mut dx, mut dy) = (0.0, 0.0);
-        let mut up = nodes[i].parent.filter(|_| nodes[i].above.is_none() && scrolled);
-        while let Some(p) = up {
-            if let Some(st) = scrolls.get(&nodes[p].id) {
-                dy += st.offset as f32;
-                dx += st.x.shift() as f32;
-            }
-            up = nodes[p].parent.filter(|_| nodes[p].above.is_none());
-        }
-        if let Some(anc) = std::iter::successors(Some(i), |&p| nodes[p].parent).find(|&p| nodes[p].above.is_some())
+        let [mut sx, mut sy] = if scrolled {
+            scrolled_delta_f64(nodes, scrolls, &self.commit.virtuals, i)
+        } else {
+            [0.0, virtual_layout_origin_between_in(nodes, &self.commit.virtuals, i, None)]
+        };
+        if let Some(anc) = std::iter::successors(Some(i), |&p| nodes[p].parent()).find(|&p| nodes[p].above.is_some())
             && let Some(a) = &nodes[anc].above
             && let Some(k) = anchor_index(nodes, anc, a)
         {
@@ -538,11 +539,11 @@ impl RuntimeCore {
             let bounds = anchor::anchor_bounds(nodes, scrolls, &self.commit.virtuals, b, self.viewport);
             let (w, h) = (nodes[anc].target[2] - nodes[anc].target[0], nodes[anc].target[3] - nodes[anc].target[1]);
             let (ax, ay, _, _) = anchor_position(a, at, (w, h), bounds);
-            dx -= ax - nodes[anc].target[0];
-            dy -= ay - nodes[anc].target[1];
+            sx += f64::from(ax - nodes[anc].target[0]);
+            sy += f64::from(ay - nodes[anc].target[1]);
         }
         // Layout's own size, not the edges' difference, which rounds differently where it sits.
-        [t[0] - dx, t[1] - dy, nodes[i].local.w, nodes[i].local.h]
+        [(f64::from(t[0]) + sx) as f32, (f64::from(t[1]) + sy) as f32, nodes[i].local.w, nodes[i].local.h]
     }
 
     pub(super) fn layout_of(&self, nodes: &[Node], index: Option<&KeyIndex>, key: &str) -> Option<[f32; 4]> {
@@ -653,9 +654,12 @@ impl RuntimeCore {
                 if field_selection_read_key(&r.key).is_some() { continue; }
                 if let Some(k) = r.key.strip_prefix(ANCHOR) {
                     let p = now_placements.as_ref().and_then(|v| v[idx]);
-                    match rects.placements.get_mut(k) {
-                        Some(seen) => *seen = p,
-                        None => { rects.placements.insert(k.to_owned(), p); }
+                    if rects.placements.get(k).copied() != Some(p) {
+                        let placements = Rc::make_mut(&mut rects.placements);
+                        match placements.get_mut(k) {
+                            Some(seen) => *seen = p,
+                            None => { placements.insert(k.to_owned(), p); }
+                        }
                     }
                 } else {
                     match rects.get_mut(&r.key) {
@@ -685,7 +689,9 @@ impl RuntimeCore {
                 let now_p: Vec<_> = self.commit.layout_seen.rects.placements.keys()
                     .map(|k| self.anchor_placement_of(&self.tree.nodes, index, k, true))
                     .collect();
-                for (seen, p) in self.commit.layout_seen.rects.placements.values_mut().zip(now_p) { *seen = p; }
+                if self.commit.layout_seen.rects.placements.values().zip(&now_p).any(|(seen, p)| seen != p) {
+                    for (seen, p) in Rc::make_mut(&mut self.commit.layout_seen.rects.placements).values_mut().zip(now_p) { *seen = p; }
+                }
             }
             if self.commit.layout_seen.rects.contains_key(SELECTION) { self.commit.layout_seen.rects.selection = self.selection_boxes().into(); }
         }
@@ -718,13 +724,15 @@ impl RuntimeCore {
                 settled = true;
                 break;
             }
-            self.discard_measured(measured);
+            self.discard_measured_for(measured, crate::memo::retained::RetainedFallbackReason::LayoutBoundsChanged);
             measured = self.measure(app, tx);
         }
         if !settled { self.layout_moved(Some(std::mem::take(&mut measured.layout_reads)), Some((&measured.nodes, &measured.selection)), true); }
         let LayoutSeen { rects, reads, .. } = &mut self.commit.layout_seen;
         rects.retain(|k, _| reads.iter().any(|r| r.key == *k));
-        rects.placements.retain(|k, _| reads.iter().any(|r| r.key.strip_prefix(ANCHOR) == Some(k.as_str())));
+        if rects.placements.keys().any(|k| !reads.iter().any(|r| r.key.strip_prefix(ANCHOR) == Some(k.as_str()))) {
+            Rc::make_mut(&mut rects.placements).retain(|k, _| reads.iter().any(|r| r.key.strip_prefix(ANCHOR) == Some(k.as_str())));
+        }
         if !rects.contains_key(SELECTION) { rects.selection = Rc::default(); }
         if !reads.iter().any(|r| field_selection_read_key(&r.key).is_some()) { rects.field_selection = None; }
         measured
@@ -751,7 +759,7 @@ impl RuntimeCore {
     /// pending direct scroll, momentum coast, glide, or wheel ease). Unlike [`Self::scrolling`],
     /// this does not stay true from the one-step `hand.scrolling` latch after a scroll finishes
     /// and no later frame steps it.
-    #[cfg_attr(not(any(target_arch = "wasm32", target_os = "android", all(feature = "accessibility", target_os = "ios"), test)), allow(dead_code))]
+    #[cfg_attr(not(any(target_arch = "wasm32", target_os = "android", target_os = "macos", all(feature = "accessibility", target_os = "ios"), test)), allow(dead_code))]
     pub(crate) fn a11y_scroll_active(&self) -> bool {
         self.pointer.touch_scroll().is_some()
             || self.scroll.scrolls.values().any(|st| {

@@ -36,7 +36,7 @@ impl Scene {
     pub(super) fn set_frame_drawn(&mut self, id: NodeId, frame: Rect, anim: LayoutAnim, drawn: [Vec2; 2]) {
         let Some(i) = self.slot(id) else { return };
         let old = self.nodes[i].frame;
-        if old == frame && self.nodes[i].path.is_none() && self.nodes[i].tracks[prop::FRAME.id.0 as usize].is_none() {
+        if old == frame && !self.nodes[i].has_path && self.nodes[i].tracks[prop::FRAME.id.0 as usize].is_none() {
             return;
         }
         if frame.w != old.w {
@@ -45,7 +45,7 @@ impl Scene {
         if frame.h != old.h {
             self.rebase_vertical(i, frame.h - old.h);
         }
-        let had_path = self.nodes[i].path.is_some();
+        let had_path = self.nodes[i].has_path;
         // An explicit landing also cancels motion toward an unchanged target. Comparing only
         // target frames here used to leave a spring running after Runtime::settle_all().
         if anim == LayoutAnim::INSTANT && !had_path && self.in_flight_to(id, prop::FRAME, frame) {
@@ -69,7 +69,7 @@ impl Scene {
         if anim.travel == Travel::Screen && !self.store.reduced_motion() {
             // A path restarts from where it was drawn: under the origin the last frame drew it
             // against, which an ancestor laid out elsewhere in this commit has already moved.
-            let (mut start, mut vel) = match self.nodes[i].path {
+            let (mut start, mut vel) = match self.node_path(i) {
                 Some(path) => {
                     let e = self.path_dual(i, path, path.origin);
                     (e.map(|d| d.x), e.map(|d| d.v))
@@ -122,23 +122,28 @@ impl Scene {
         let t = self.nodes[i].tracks[prop::FRAME.id.0 as usize].unwrap().index_usize();
         let mut cur = self.store.lane_targets_4(t);
         let e = frame.edges();
+        let token = if anim.y.token != 0 { anim.y.token } else { anim.x.token };
         if let Some((lead, trail)) = anim.lead {
+            let lead_anim = Anim { token: 0, ..lead };
+            let trail_anim = Anim { token: 0, ..trail };
             for axis in 0..2 {
                 let (a, b) = (axis, axis + 2);
-                let (sa, sb) = if e[a] + e[b] > cur[a] + cur[b] { (trail, lead) } else { (lead, trail) };
+                let (sa, sb) = if e[a] + e[b] > cur[a] + cur[b] { (trail_anim, lead_anim) } else { (lead_anim, trail_anim) };
                 let mut tg = cur;
                 tg[a] = e[a];
                 self.store.animate_raw(t, &tg, sa, None);
                 cur[a] = e[a];
                 let mut tg = cur;
                 tg[b] = e[b];
+                let sb = if axis == 1 { Anim { token, ..sb } } else { sb };
                 self.store.animate_raw(t, &tg, sb, None);
                 cur[b] = e[b];
             }
         } else {
             // X edges on the X curve, Y edges on the Y curve; unchanged lanes are skipped.
-            self.store.animate_raw(t, &[e[0], cur[1], e[2], cur[3]], anim.x, None);
-            self.store.animate_raw(t, &e, anim.y, None);
+            // Pass the completion token once on the final axis so a 4-lane frame never self-cancels.
+            self.store.animate_raw(t, &[e[0], cur[1], e[2], cur[3]], Anim { token: 0, ..anim.x }, None);
+            self.store.animate_raw(t, &e, Anim { token, ..anim.y }, None);
         }
         self.mark_dirty(i);
     }
@@ -209,8 +214,7 @@ impl Scene {
     }
 
     pub(super) fn world_dual(&self, i: usize) -> [D; 4] {
-        let n = &self.nodes[i];
-        if let Some(path) = n.path {
+        if let Some(path) = self.node_path(i) {
             return self.path_dual(i, path, self.parent_target_origin(i));
         }
         self.laid_dual(i)
@@ -236,7 +240,7 @@ impl Scene {
     pub(super) fn origin_dual(&self, i: usize) -> [D; 2] {
         let w = self.world_dual(i);
         let mut off = [D::c(0.0); 2];
-        if self.nodes[i].path.is_none() {
+        if !self.nodes[i].has_path {
             self.lanes_dual(i, prop::OFFSET.id, &mut off);
         }
         let mut p = [D::c(1.0)];

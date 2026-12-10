@@ -143,7 +143,7 @@ pub(super) fn view(s:&State,layer:&mut Vec<El>){
             let status=s.t(tr::models_showing().arg("shown",count.to_string()).arg("total",models.len().to_string()));
             content=content.child(controls).child(sk::hint(status)).child(table.style(style).build(s,&kit).h(410.0).min_h(0.0).shrink().fill(c(SETTINGS_FIELD)).border(1.0,c(SETTINGS_BORDER)))
                 .child(row().w_full().gap(8.0).child(sk::button_enabled("api-models-use",s.t(tr::api_model_use()),None,true,ui.selected(models).is_some()).on_press(|s:&mut State|s.api_ui.choose_checked_model()))
-                .child(sk::button_enabled("api-models-copy",s.t(tr::api_models_copy()),None,false,count>0).on_press_tx(|s:&mut State,tx|tx.copy(s.api_ui.models_ui.copy(s,data(s)))))
+                .child(sk::button_enabled("api-models-copy",s.t(tr::api_models_copy()),None,false,count>0).on_press(|s:&mut State,tx: &mut rune::Tx|tx.copy(s.api_ui.models_ui.copy(s,data(s)))))
                 .child(spacer()).child(sk::button("api-models-close",s.t(tr::api_close()),None,false).on_press(|s:&mut State|s.api_ui.close_probe())));
             s.t(tr::api_models_loaded())
         }

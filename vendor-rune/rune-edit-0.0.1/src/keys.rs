@@ -28,7 +28,7 @@ pub enum KeyPlatform {
 
 impl KeyPlatform {
     /// The platform this build runs on.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub const fn current() -> Self {
         if cfg!(any(target_os = "macos", target_os = "ios")) { return Self::Mac; }
         if cfg!(target_os = "windows") { return Self::Windows; }
@@ -38,7 +38,7 @@ impl KeyPlatform {
     /// The platform the browser runs on: `Mac` on Apple devices, `Windows` on Windows, else
     /// `Linux`, reading `navigator.userAgentData.platform` before falling back to
     /// `navigator.platform`.
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     pub fn current() -> Self {
         static PLATFORM: std::sync::OnceLock<KeyPlatform> = std::sync::OnceLock::new();
         *PLATFORM.get_or_init(|| {
@@ -50,7 +50,7 @@ impl KeyPlatform {
     /// Resolves a browser's `navigator.userAgentData.platform` (preferred) and
     /// `navigator.platform` (fallback) into a [`KeyPlatform`], following `rune-text`'s
     /// `browser_platform.js` / `coretext_match` convention.
-    #[cfg(any(target_arch = "wasm32", test))]
+    #[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
     pub(crate) fn from_browser_platform(
         user_agent_data_platform: Option<&str>,
         navigator_platform: Option<&str>,
@@ -75,7 +75,7 @@ impl KeyPlatform {
     fn mac(self) -> bool { matches!(self, Self::Mac) }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 fn browser_platform_strings() -> (Option<String>, Option<String>) {
     let Ok(navigator) = js_sys::Reflect::get(&js_sys::global(), &"navigator".into()) else {
         return (None, None);
@@ -221,7 +221,7 @@ pub fn fold(bits: u8, platform: KeyPlatform) -> u8 {
 #[doc(hidden)]
 pub fn held(m: Mods, platform: KeyPlatform) -> u8 {
     let bare = m.cmd && !m.ctrl && !m.logo;
-    let (ctrl, logo) = if bare || cfg!(target_arch = "wasm32") {
+    let (ctrl, logo) = if bare || cfg!(all(target_arch = "wasm32", target_os = "unknown")) {
         (m.ctrl, m.logo)
     } else if cfg!(any(target_os = "macos", target_os = "ios")) {
         (m.ctrl, m.logo || m.cmd)
@@ -312,7 +312,7 @@ pub enum Key {
     Modifier { modifier: Modifier, pressed: bool },
     /// A hardware media transport key (`PlayPause`, `Next`, `Previous`, ...), sent only where
     /// the app opts in with `App::media_keys` (or `WindowSpec::media_keys`,
-    /// `ConfiguredOverlay::media_keys`, `Runtime::set_media_keys`). Off by default so apps
+    /// `OverlaySpec::media_keys`, `Runtime::set_media_keys`). Off by default so apps
     /// written without it receive no new keys and never intercept system media keys on macOS.
     /// Text fields ignore it; apps can bind it in `on_key`, `El::on_key`, `El::on_key_preview`,
     /// `El::on_key_up`, and `Chord`.

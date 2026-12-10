@@ -154,8 +154,8 @@ fn linux_discrete_wheel_notches_glide_and_respect_reduced_motion() {
     let notch = line_delta_is_notch(delta, false, true);
     assert!(notch, "whole Linux LineDelta must be classified as a notch");
     wheel_core(rt.core_mut(), WheelInput {
-        dx: 0.0, dy: -120.0, ticks: Some(-1.0), mods: Mods::default(),
-        phase: GesturePhase::Moved, precise: false, notch, pinch: true,
+        dx: 0.0, dy: -120.0, ticks: Some(-1.0), unrouted_dy: None, page: false, mods: Mods::default(),
+        phase: GesturePhase::Moved, cancelled: false, precise: false, notch, pinch: true,
     });
     assert!(rt.frame(DT), "first frame after notch starts glide");
     assert_eq!(scroll_offset(&rt, "list").0, 0.0, "Chromium curve begins from rest on frame 0");
@@ -183,8 +183,8 @@ fn linux_discrete_wheel_notches_glide_and_respect_reduced_motion() {
     // Reduced motion jumps the full notch distance immediately.
     rt.set_system_reduced_motion(true);
     wheel_core(rt.core_mut(), WheelInput {
-        dx: 0.0, dy: -120.0, ticks: Some(-1.0), mods: Mods::default(),
-        phase: GesturePhase::Moved, precise: false, notch: true, pinch: true,
+        dx: 0.0, dy: -120.0, ticks: Some(-1.0), unrouted_dy: None, page: false, mods: Mods::default(),
+        phase: GesturePhase::Moved, cancelled: false, precise: false, notch: true, pinch: true,
     });
     assert!(!rt.frame(DT), "reduced motion must not animate wheel glide");
     assert!((scroll_offset(&rt, "list").0 - 360.0).abs() < 1e-3);
@@ -395,8 +395,8 @@ fn coasting_interrupts_immediately_on_next_trackpad_pointer_wheel_or_touch() {
     start_coast(&mut rt);
     let before_notch = scroll_offset(&rt, "list").0;
     wheel_core(rt.core_mut(), WheelInput {
-        dx: 0.0, dy: -120.0, ticks: Some(-1.0), mods: Mods::default(),
-        phase: GesturePhase::Moved, precise: false, notch: true, pinch: true,
+        dx: 0.0, dy: -120.0, ticks: Some(-1.0), unrouted_dy: None, page: false, mods: Mods::default(),
+        phase: GesturePhase::Moved, cancelled: false, precise: false, notch: true, pinch: true,
     });
     settle(&mut rt, 40);
     assert!((scroll_offset(&rt, "list").0 - (before_notch + 120.0)).abs() < 1.0,
@@ -449,6 +449,33 @@ fn reduced_motion_disables_trackpad_coast_rubber_band_and_snaps_mid_coast() {
     rt.set_system_reduced_motion(true);
     assert!(!rt.frame(DT), "reduced motion mid-bounce must settle immediately");
     assert_eq!(scroll_offset(&rt, "list").0, 0.0);
+
+    // Enabling reduced motion mid-pan or while holding a caught rebound clamps trackpad overscroll.
+    rt.set_system_reduced_motion(false);
+    rt.frame(DT);
+    rt.wheel_event(WheelEvent::new(0.0, 120.0).at(150.0, 150.0).phase(GesturePhase::Began).precise(true));
+    rt.frame(DT);
+    assert!(scroll_offset(&rt, "list").0 < -5.0);
+    rt.set_system_reduced_motion(true);
+    assert!(!rt.frame(DT), "reduced motion mid-pan must clamp immediately");
+    assert_eq!(scroll_offset(&rt, "list").0, 0.0);
+    rt.wheel_event(WheelEvent::new(0.0, 0.0).at(150.0, 150.0).phase(GesturePhase::Ended).precise(true));
+    assert!(!rt.frame(DT));
+
+    rt.set_system_reduced_motion(false);
+    rt.frame(DT);
+    rt.wheel_event(WheelEvent::new(0.0, 120.0).at(150.0, 150.0).phase(GesturePhase::Began).precise(true));
+    rt.frame(DT);
+    rt.wheel_event(WheelEvent::new(0.0, 0.0).at(150.0, 150.0).phase(GesturePhase::Ended).precise(true));
+    assert!(rt.frame(DT));
+    rt.wheel_event(WheelEvent::new(0.0, 0.0).at(150.0, 150.0).phase(GesturePhase::Began).precise(true));
+    rt.frame(DT);
+    assert!(scroll_offset(&rt, "list").0 < -5.0);
+    rt.set_system_reduced_motion(true);
+    assert!(!rt.frame(DT), "reduced motion during caught trackpad hold must clamp immediately");
+    assert_eq!(scroll_offset(&rt, "list").0, 0.0);
+    rt.wheel_event(WheelEvent::new(0.0, 0.0).at(150.0, 150.0).phase(GesturePhase::Ended).precise(true));
+    assert!(!rt.frame(DT));
 
     // App-side Cx::reduced_motion() also disables trackpad coasting and rubber-band.
     fn cx_reduced(_: &(), cx: &mut Cx<()>) -> El {

@@ -24,7 +24,7 @@ pub(crate) fn parse_visual_viewport(value: &serde_json::Value) -> Option<[f32; 3
         v.get(1)?.as_f64()? as f32,
         v.get(2)?.as_f64()? as f32,
     );
-    (layout_h > 0.0 && bottom > top).then_some([top, bottom, layout_h])
+    (top.is_finite() && bottom.is_finite() && layout_h.is_finite() && layout_h > 0.0 && bottom > top).then_some([top, bottom, layout_h])
 }
 
 /// Parses the 8 browser `forced-colors` system colour RGB triples:
@@ -63,6 +63,15 @@ pub(crate) fn apply_motion(rt: &mut RuntimeCore, event: &serde_json::Value) -> b
 
 pub(crate) fn apply_transparency(rt: &mut RuntimeCore, event: &serde_json::Value) -> bool {
     rt.set_system_reduced_transparency(event["reduced"].as_bool().unwrap_or(false))
+}
+
+pub(crate) fn apply_fullscreen(rt: &mut RuntimeCore, event: &serde_json::Value) -> bool {
+    let active = event["active"].as_bool().unwrap_or(false);
+    if rt.is_full_screen() == active {
+        return false;
+    }
+    rt.set_full_screen(active);
+    true
 }
 
 pub(crate) fn apply_contrast(rt: &mut RuntimeCore, event: &serde_json::Value) -> bool {

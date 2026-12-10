@@ -1,162 +1,203 @@
 //! Accessible range slider control (`role="slider"`) with pointer drag, track jump,
-//! Escape/cancel restore, keyboard stepping, and assistive technology actions.
+//! Escape/cancel restore, mixed multi-value state, keyboard stepping, and assistive
+//! technology actions.
+//!
+//! Range normalization, step/snap math, drag/cancel handling, RTL mirroring, and WAI-ARIA wiring
+//! are delegated to [`crate::headless::Slider`] as the single source of truth.
 
-use std::cell::Cell;
 use std::ops::RangeInclusive;
-use std::rc::Rc;
 
-use rune::{Direction, Drag, El, Phase, TextStyle, Tx, col, el, text};
+use rune::{El, GridTrack, TextStyle, Tx, col, el, text};
 
-use crate::{ControlSize, Kit, State};
+use crate::{ControlSize, Kit, State, headless};
 
-/// Normalized range, step and geometry values shared by the slider's input handlers.
-#[derive(Clone, Copy, Debug)]
-struct Binding {
-    value: f32,
-    min: f32,
-    max: f32,
-    explicit_step: Option<f64>,
-    kbd_step: f64,
-    knob: f32,
+pub(super) const DEFAULT_WIDTH: f32 = 180.0;
+
+pub(super) fn slider_metrics(size: ControlSize) -> (f32, f32, f32) {
+    match size {
+        ControlSize::Mini => (16.0, 12.0, 3.0),
+        ControlSize::Small => (20.0, 14.0, 4.0),
+        ControlSize::Regular => (24.0, 18.0, 4.0),
+        ControlSize::Large => (28.0, 20.0, 5.0),
+        ControlSize::ExtraLarge => (36.0, 24.0, 6.0),
+    }
 }
 
-impl Binding {
-    fn new(value: f32, range: RangeInclusive<f32>, step: f32, knob: f32) -> Binding {
-        let (raw_min, raw_max) = (*range.start(), *range.end());
-        let (min, max) = if !raw_min.is_finite() || !raw_max.is_finite() {
-            (0.0, 1.0)
-        } else if raw_min <= raw_max {
-            (raw_min, raw_max)
-        } else {
-            (raw_min, raw_min)
-        };
-        let span = f64::from(max) - f64::from(min);
-        let current = if value.is_nan() { min } else { value.clamp(min, max) };
-        let explicit_step = (step > 0.0 && step.is_finite()).then(|| f64::from(step));
-        let kbd_step = explicit_step.unwrap_or_else(|| if span > 0.0 { span / 20.0 } else { 0.0 });
-        Binding { value: current, min, max, explicit_step, kbd_step, knob }
-    }
+pub(super) fn slider_track(col_span: usize, bar_h: f32, track_y: f32, k: &Kit) -> El {
+    el().key("track")
+        .grid_place(0, col_span, 0, 1)
+        .h(bar_h)
+        .mt(track_y)
+        .radius(bar_h * 0.5)
+        .fill(k.c.layer_03)
+        .a11y_hidden()
+}
 
-    fn min64(self) -> f64 {
-        f64::from(self.min)
-    }
+pub(super) fn knob_visual(key: &'static str, knob_d: f32, knob_y: f32, state: State, k: &Kit) -> El {
+    let c = &k.c;
+    let disabled = state == State::Disabled;
+    let knob = el().key(key).size(knob_d, knob_d).mt(knob_y).radius(knob_d * 0.5).border(1.0, c.border_base);
+    let knob = k.surface_state(knob, state, c.knob, c.hover, c.pressed, !disabled);
+    let knob = k.elevate(knob, &k.elevation.knob);
+    k.focus_ring_state(knob, 2.0, 2.0, state == State::Focus).a11y_hidden()
+}
 
-    fn max64(self) -> f64 {
-        f64::from(self.max)
-    }
+pub(super) fn slider_label(label: String, disabled: bool, k: &Kit) -> El {
+    let c = &k.c;
+    text(label)
+        .key("label")
+        .font(TextStyle { line_height: k.text_size(16.0), ..k.ty.small })
+        .color(if disabled { c.text_muted } else { c.text_base })
+        .a11y_hidden()
+}
 
-    fn span64(self) -> f64 {
-        self.max64() - self.min64()
-    }
+/// Shared `Kit` presentation chrome for [`Slider`] and [`crate::RangeSlider`].
+pub(super) struct SliderChrome {
+    pub(super) label: Option<String>,
+    pub(super) hide_label: bool,
+    pub(super) size: ControlSize,
+    pub(super) width: f32,
+    pub(super) fill: bool,
+    pub(super) state: State,
+}
 
-    fn frac(self, v: f32) -> f32 {
-        let span = self.span64();
-        if span > 0.0 && span.is_finite() && !v.is_nan() {
-            ((f64::from(v) - self.min64()) / span).clamp(0.0, 1.0) as f32
-        } else {
-            0.0
+impl SliderChrome {
+    pub(super) fn new() -> Self {
+        Self {
+            label: None,
+            hide_label: false,
+            size: ControlSize::Regular,
+            width: DEFAULT_WIDTH,
+            fill: false,
+            state: State::Rest,
         }
     }
 
-    fn snap(self, target: f64) -> f32 {
-        let (min64, max64) = (self.min64(), self.max64());
-        let clamped = target.clamp(min64, max64);
-        let snapped = match self.explicit_step {
-            Some(step) if step > 0.0 => {
-                let n = ((clamped - min64) / step).round();
-                (min64 + n * step).clamp(min64, max64)
+    pub(super) fn is_disabled(&self) -> bool {
+        self.state == State::Disabled
+    }
+
+    pub(super) fn resolved_width(&self, knob_d: f32) -> f32 {
+        if self.width.is_finite() { self.width.max(knob_d) } else { DEFAULT_WIDTH }
+    }
+
+    pub(super) fn size_and_dim(&self, visual: El, w: f32, k: &Kit) -> El {
+        let visual = if self.fill { visual.w_full().shrink() } else { visual.w(w) };
+        k.disabled_dim(visual, self.is_disabled())
+    }
+
+    pub(super) fn wrap_labeled(self, key: &str, knob_d: f32, control: El, k: &Kit) -> El {
+        let disabled = self.is_disabled();
+        match (self.label, self.hide_label) {
+            (Some(l), false) => {
+                let mut field = col()
+                    .key(format!("{key}-field"))
+                    .gap(4.0)
+                    .items_start()
+                    .child(slider_label(l, disabled, k))
+                    .child(control);
+                if self.fill {
+                    field = field.w_full().min_w(knob_d).shrink();
+                }
+                field
             }
-            _ => clamped,
-        };
-        (snapped as f32).clamp(self.min, self.max)
-    }
-
-    fn value_from_frac(self, frac: f32) -> f32 {
-        let f = f64::from(frac.clamp(0.0, 1.0));
-        self.snap(self.min64() + f * self.span64())
-    }
-
-    fn step_by(self, current: f32, delta: i32) -> f32 {
-        if self.span64() <= 0.0 || self.kbd_step <= 0.0 {
-            return self.min;
+            _ => control,
         }
-        self.snap(f64::from(current) + f64::from(delta) * self.kbd_step)
-    }
-
-    fn value_from_a11y(self, current: f32, target: f64) -> f32 {
-        if !target.is_finite() {
-            return current;
-        }
-        self.snap(target)
     }
 }
 
-fn handle_drag(
-    b: Binding,
-    live: &Cell<f32>,
-    d: &mut Drag,
-    tx: &mut Tx,
-    mut emit: impl FnMut(f32, bool, &mut Tx),
-) {
-    let rtl = d.direction() == Direction::Rtl;
-    let logical = |x: f32| if rtl { d.w - x } else { x };
-    let w = d.w.max(b.knob);
-    let travel = (w - b.knob).max(0.0);
-    let to_value = |lx: f32| {
-        let frac = if travel > 0.0 { ((lx - b.knob * 0.5) / travel).clamp(0.0, 1.0) } else { 0.0 };
-        b.value_from_frac(frac)
+macro_rules! slider_common_setters {
+    ($Range:ident, $Size:ident, $State:ident, $Tx:ident) => {
+        /// Sets the inclusive minimum and maximum values (default `0.0..=1.0`).
+        pub fn range(mut self, range: $Range<f32>) -> Self {
+            self.inner = self.inner.range(range);
+            self
+        }
+
+        /// Sets the quantization step increment. Values `<= 0.0` (the default) drag continuously
+        /// and step by 1/20th of the range on keyboard and assistive increment/decrement.
+        pub fn step(mut self, step: f32) -> Self {
+            self.inner = self.inner.step(step);
+            self
+        }
+
+        /// Sets the slider's visible and accessible label.
+        pub fn label(mut self, label: impl Into<String>) -> Self {
+            self.chrome.label = Some(label.into());
+            self
+        }
+
+        /// Keeps [`Self::label`] for assistive technology without drawing visible label text.
+        pub fn hide_label(mut self) -> Self {
+            self.chrome.hide_label = true;
+            self
+        }
+
+        /// Sets the slider's track and knob scale (default [`ControlSize::Regular`]).
+        pub fn control_size(mut self, size: $Size) -> Self {
+            self.chrome.size = size;
+            self
+        }
+
+        /// Sets the slider track width in points (default `180.0`). Ignored when [`Self::fill`] is
+        /// set.
+        pub fn width(mut self, width: f32) -> Self {
+            self.chrome.width = width;
+            self
+        }
+
+        /// Fills the parent's width instead of using [`Self::width`] (taking precedence regardless
+        /// of call order), shrinking inside a horizontal row beside a label.
+        ///
+        /// ```
+        /// # use rune_kit::{Kit, Slider};
+        /// # let k = &Kit::neutral(true);
+        /// let el = Slider::new("volume", 0.5).label("Volume").fill().build(k);
+        /// # let _ = el;
+        /// ```
+        pub fn fill(mut self) -> Self {
+            self.chrome.fill = true;
+            self
+        }
+
+        /// Forces a visual state for galleries and stories (`State::Rest` uses live interaction).
+        pub fn state(mut self, state: $State) -> Self {
+            self.chrome.state = state;
+            self
+        }
+
+        /// Disables the slider, dimming it and stripping all pointer, keyboard, and assistive
+        /// handlers.
+        pub fn disabled(mut self, disabled: bool) -> Self {
+            if disabled {
+                self.chrome.state = $State::Disabled;
+            }
+            self
+        }
+
+        /// Called when an active pointer drag is cancelled (Escape or lost pointer), replacing the
+        /// default cancelled-drag restore callback.
+        pub fn on_cancel<S: 'static>(mut self, f: impl Fn(&mut S) + 'static) -> Self {
+            self.inner = self.inner.on_cancel(f);
+            self
+        }
+
+        /// [`Self::on_cancel`] with access to the commit transaction [`Tx`].
+        pub fn on_cancel_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut $Tx) + 'static) -> Self {
+            self.inner = self.inner.on_cancel_tx(f);
+            self
+        }
     };
-    let grab_offset = |pre_value: f32| {
-        let knob_center = b.knob * 0.5 + b.frac(pre_value) * travel;
-        let start_lx = logical(d.start_x);
-        if (start_lx - knob_center).abs() <= b.knob * 0.5 + 2.0 {
-            start_lx - knob_center
-        } else {
-            0.0
-        }
-    };
-    match d.phase {
-        Phase::Down => {
-            let pre = live.get();
-            d.data = pre;
-            let knob_center = b.knob * 0.5 + b.frac(pre) * travel;
-            let lx = logical(d.x);
-            if (lx - knob_center).abs() > b.knob * 0.5 + 2.0 {
-                // Clicked the track: jump to the press point and let the knob spring there.
-                let next = to_value(lx);
-                live.set(next);
-                emit(next, false, tx);
-            }
-        }
-        Phase::Move => {
-            let grab = grab_offset(d.data);
-            let next = to_value(logical(d.x) - grab);
-            live.set(next);
-            tx.instant();
-            emit(next, false, tx);
-        }
-        Phase::Up => {
-            if d.cancelled() {
-                live.set(d.data);
-                emit(d.data, true, tx);
-            } else {
-                let grab = grab_offset(d.data);
-                let next = to_value(logical(d.x) - grab);
-                live.set(next);
-                emit(next, true, tx);
-            }
-        }
-    }
 }
-
-type BindFn = Box<dyn FnOnce(El, Binding) -> El>;
+pub(super) use slider_common_setters;
 
 /// An accessible range slider control following the WAI-ARIA Slider pattern.
 ///
-/// Supports track click jump, smooth knob drag with grab offset, Escape or cancelled-drag
-/// value restore, keyboard stepping (Arrows by one step, PageUp/PageDown by ten steps,
-/// Home/End to bounds, mirrored in `Direction::Rtl`), AccessKit `Increment`/`Decrement`/`SetValue`,
-/// and disabled state.
+/// Supports track click jump, smooth knob drag with grab offset, knobless linear scrub-bar mode
+/// ([`Self::knobless`]), Escape or cancelled-drag value restore (or [`Self::on_cancel`]), mixed
+/// multi-value state ([`Self::mixed`]), keyboard stepping (Arrows by one step, PageUp/PageDown
+/// by ten steps, Home/End to bounds, mirrored in `Direction::Rtl`, with optional independent
+/// [`Self::keyboard_step`]), AccessKit `Increment`/`Decrement`/`SetValue`, and disabled state.
 ///
 /// ```
 /// # use rune_kit::{Kit, Slider};
@@ -176,17 +217,8 @@ type BindFn = Box<dyn FnOnce(El, Binding) -> El>;
 /// # let _ = el;
 /// ```
 pub struct Slider {
-    key: String,
-    value: f32,
-    range: RangeInclusive<f32>,
-    step: f32,
-    label: Option<String>,
-    hide_label: bool,
-    value_text: Option<String>,
-    size: ControlSize,
-    width: f32,
-    state: State,
-    bind: Option<BindFn>,
+    inner: headless::Slider,
+    chrome: SliderChrome,
 }
 
 impl Slider {
@@ -195,198 +227,139 @@ impl Slider {
     /// Defaults to range `0.0..=1.0`, continuous drag (`step = 0.0`, 1/20th keyboard step),
     /// `ControlSize::Regular`, and width `180.0` points.
     pub fn new(key: impl Into<String>, value: f32) -> Slider {
-        Slider {
-            key: key.into(),
-            value,
-            range: 0.0..=1.0,
-            step: 0.0,
-            label: None,
-            hide_label: false,
-            value_text: None,
-            size: ControlSize::Regular,
-            width: 180.0,
-            state: State::Rest,
-            bind: None,
-        }
+        Slider { inner: headless::Slider::new(key, value), chrome: SliderChrome::new() }
     }
 
-    /// Sets the inclusive minimum and maximum values (default `0.0..=1.0`).
-    pub fn range(mut self, range: RangeInclusive<f32>) -> Self {
-        self.range = range;
-        self
-    }
+    slider_common_setters!(RangeInclusive, ControlSize, State, Tx);
 
-    /// Sets the step increment. Values `<= 0.0` (the default) drag continuously and step by
-    /// 1/20th of the range on keyboard and assistive increment/decrement.
-    pub fn step(mut self, step: f32) -> Self {
-        self.step = step;
-        self
-    }
-
-    /// Sets the slider's visible and accessible label.
-    pub fn label(mut self, label: impl Into<String>) -> Self {
-        self.label = Some(label.into());
-        self
-    }
-
-    /// Keeps [`Self::label`] for assistive technology without drawing visible label text.
-    pub fn hide_label(mut self) -> Self {
-        self.hide_label = true;
+    /// Sets the step increment used for keyboard stepping (Arrows by one step, PageUp/PageDown
+    /// by ten steps) and assistive `Increment`/`Decrement` actions, without quantizing pointer
+    /// drags or assistive `SetValue`.
+    pub fn keyboard_step(mut self, step: f32) -> Self {
+        self.inner = self.inner.keyboard_step(step);
         self
     }
 
     /// Sets the human-readable value text exposed to assistive technology (`aria-valuetext`),
-    /// such as `"50%"` or `"1.00×"`.
+    /// such as `"50%"`, `"1.00×"`, or `"Mixed"`.
     pub fn value_text(mut self, text: impl Into<String>) -> Self {
-        self.value_text = Some(text.into());
+        self.inner = self.inner.value_text(text);
         self
     }
 
-    /// Sets the slider's track and knob scale (default [`ControlSize::Regular`]).
-    pub fn control_size(mut self, size: ControlSize) -> Self {
-        self.size = size;
+    /// Renders a knobless linear bar instead of a circular knob, mapping pointer coordinates
+    /// linearly over the full `0..width` track with zero grab offset.
+    ///
+    /// ```
+    /// # use rune_kit::{Kit, Slider};
+    /// # let k = &Kit::neutral(true);
+    /// let el = Slider::new("scrub", 30.0)
+    ///     .range(0.0..=120.0)
+    ///     .knobless()
+    ///     .keyboard_step(5.0)
+    ///     .fill()
+    ///     .build(k);
+    /// # let _ = el;
+    /// ```
+    pub fn knobless(mut self) -> Self {
+        self.inner = self.inner.knobless(true);
         self
     }
 
-    /// Sets the slider track width in points (default `180.0`).
-    pub fn width(mut self, width: f32) -> Self {
-        self.width = width;
+    /// Shows the slider in a mixed / multi-value state (default `false`), such as an inspector
+    /// row editing multiple items with different values.
+    pub fn mixed(mut self, mixed: bool) -> Self {
+        self.inner = self.inner.mixed(mixed);
         self
     }
 
-    crate::controls::state_setters!(
-        state;
-        /// Forces a visual state for galleries and stories (`State::Rest` uses live interaction).
-        ;
-        /// Disables the slider, dimming it and stripping all pointer, keyboard, and assistive
-        /// handlers.
-    );
-
-    /// Called when the slider's value changes: `done` is `false` during live pointer drags
-    /// and `true` on pointer release, cancelled-drag restore, keyboard steps, and assistive
+    /// Called when the slider's value changes. The reported value is always finite; `done` is
+    /// `false` during live pointer drags and `true` on pointer release, cancelled-drag restore
+    /// (for non-mixed sliders when [`Self::on_cancel`] is unset), keyboard steps, and assistive
     /// `SetValue`/`Increment`/`Decrement` actions.
-    pub fn on_change<S: 'static>(self, f: impl Fn(&mut S, f32, bool) + 'static) -> Self {
-        self.on_change_tx(move |s: &mut S, value, done, _| f(s, value, done))
+    pub fn on_change<S: 'static>(mut self, f: impl Fn(&mut S, f32, bool) + 'static) -> Self {
+        self.inner = self.inner.on_change(f);
+        self
     }
 
     /// [`Self::on_change`] with access to the commit transaction [`Tx`].
     pub fn on_change_tx<S: 'static>(mut self, f: impl Fn(&mut S, f32, bool, &mut Tx) + 'static) -> Self {
-        let f = Rc::new(f);
-        self.bind = Some(Box::new(move |el: El, b: Binding| {
-            let live = Rc::new(Cell::new(b.value));
-            let (f_drag, live_drag) = (Rc::clone(&f), Rc::clone(&live));
-            let el = el.on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
-                handle_drag(b, &live_drag, d, tx, |v, done, tx| f_drag(s, v, done, tx));
-            });
-            let (f_step, live_step) = (Rc::clone(&f), Rc::clone(&live));
-            let el = el.on_step(move |s: &mut S, delta: i32, tx: &mut Tx| {
-                let next = b.step_by(live_step.get(), delta);
-                live_step.set(next);
-                f_step(s, next, true, tx);
-            });
-            let (f_limit, live_limit) = (Rc::clone(&f), Rc::clone(&live));
-            let el = el.on_step_limit(move |s: &mut S, to_max: bool, tx: &mut Tx| {
-                let next = if to_max { b.max } else { b.min };
-                live_limit.set(next);
-                f_limit(s, next, true, tx);
-            });
-            let (f_set, live_set) = (Rc::clone(&f), Rc::clone(&live));
-            el.on_set_value(move |s: &mut S, target: f64, tx: &mut Tx| {
-                let next = b.value_from_a11y(live_set.get(), target);
-                live_set.set(next);
-                f_set(s, next, true, tx);
-            })
-        }));
+        self.inner = self.inner.on_change_tx(f);
         self
     }
 
     /// Builds the slider element using semantic tokens from `k`.
     pub fn build(self, k: &Kit) -> El {
-        let c = &k.c;
-        let disabled = self.state == State::Disabled;
-        let (hit_h, knob_d, bar_h) = match self.size {
-            ControlSize::Mini => (16.0, 12.0, 3.0),
-            ControlSize::Small => (20.0, 14.0, 4.0),
-            ControlSize::Regular => (24.0, 18.0, 4.0),
-            ControlSize::Large => (28.0, 20.0, 5.0),
-            ControlSize::ExtraLarge => (36.0, 24.0, 6.0),
-        };
-        let w = if self.width.is_finite() { self.width.max(knob_d) } else { 180.0 };
-        let travel = (w - knob_d).max(0.0);
-        let b = Binding::new(self.value, self.range, self.step, knob_d);
+        let disabled = self.chrome.is_disabled();
+        let knobless = self.inner.is_knobless();
+        let mixed = self.inner.is_mixed();
+        let (hit_h, raw_knob_d, bar_h) = slider_metrics(self.chrome.size);
+        let knob_d = if knobless { 0.0 } else { raw_knob_d };
+        let w = self.chrome.resolved_width(knob_d);
+        let key = self.inner.key().to_owned();
+
+        let mut h = self.inner.knob_size(knob_d).disabled(disabled);
+        let b = h.spec();
         let frac = b.frac(b.value);
-        let fill_w = (knob_d * 0.5 + frac * travel).min(w);
+        // Scale fractional shares above 1.0 so CSS Grid always distributes 100% of the
+        // travel width even under f32 rounding of `frac + (1.0 - frac)`.
+        let lead_share = frac * 2.0;
+        let trail_share = (1.0 - frac).max(0.0) * 2.0;
+        let track_y = (hit_h - bar_h) * 0.5;
+        let knob_y = (hit_h - knob_d) * 0.5;
 
-        let track = el()
-            .key("track")
-            .size(w, bar_h)
-            .absolute(0.0, (hit_h - bar_h) * 0.5)
-            .radius(bar_h * 0.5)
-            .fill(c.layer_03)
-            .a11y_hidden();
-        let fill = el()
-            .key("fill")
-            .size(fill_w, bar_h)
-            .absolute(0.0, (hit_h - bar_h) * 0.5)
-            .radius(bar_h * 0.5)
-            .fill(c.bg_accent)
-            .a11y_hidden();
-        let knob = el()
-            .key("knob")
-            .size(knob_d, knob_d)
-            .absolute(frac * travel, (hit_h - knob_d) * 0.5)
-            .radius(knob_d * 0.5)
-            .border(1.0, c.border_base);
-        let knob = k.surface_state(knob, self.state, c.knob, c.hover, c.pressed, !disabled);
-        let knob = k.elevate(knob, &k.elevation.knob);
-        let knob = k.focus_ring_state(knob, 2.0, 2.0, self.state == State::Focus).a11y_hidden();
+        let mut track = slider_track(if knobless { 2 } else { 3 }, bar_h, track_y, k);
+        if mixed || knobless {
+            track = k.focus_ring_state(track, 2.0, 2.0, self.chrome.state == State::Focus);
+        }
 
-        let mut control = el()
-            .key(self.key.clone())
-            .role("slider")
-            .range_value(f64::from(b.value), b.min64(), b.max64())
-            .size(w, hit_h)
-            .motion(k.motion.control)
-            .child(track)
-            .child(fill)
-            .child(knob);
-        if b.kbd_step > 0.0 {
-            control = control.range_step(b.kbd_step);
-        }
-        if let Some(l) = &self.label {
-            control = control.label(l.clone());
-        }
-        if let Some(vt) = self.value_text {
-            control = control.a11y_value(vt);
-        }
-        control = k.disabled_dim(control, disabled);
-        if disabled {
-            control = control.focusable(false).disabled(true);
+        let mut visual = el().min_w(knob_d).h(hit_h).motion(k.motion.control);
+        visual = if knobless {
+            visual.grid_columns(&[GridTrack::new(0.0, lead_share), GridTrack::new(0.0, trail_share)])
         } else {
-            control = control.focusable(true).disabled(false);
-            if let Some(bind) = self.bind {
-                control = bind(control, b);
+            visual.grid_columns(&[
+                GridTrack::new(0.0, lead_share),
+                GridTrack::fixed(knob_d),
+                GridTrack::new(0.0, trail_share),
+            ])
+        };
+        visual = visual.child(track);
+        if !mixed {
+            let mut fill = el()
+                .key("fill")
+                .grid_place(0, if knobless { 1 } else { 2 }, 0, 1)
+                .h(bar_h)
+                .mt(track_y)
+                .radius(bar_h * 0.5)
+                .fill(k.c.bg_accent)
+                .a11y_hidden();
+            if !knobless {
+                fill = fill.mr(knob_d * 0.5);
+            }
+            visual = visual.child(fill);
+            if !knobless {
+                let knob = knob_visual("knob", knob_d, knob_y, self.chrome.state, k).grid_place(1, 1, 0, 1);
+                visual = visual.child(knob);
             }
         }
+        visual = self.chrome.size_and_dim(visual, w, k);
 
-        match (self.label, self.hide_label) {
-            (Some(l), false) => col()
-                .key(format!("{}-field", self.key))
-                .gap(4.0)
-                .items_start()
-                .child(
-                    text(l)
-                        .key("label")
-                        .font(TextStyle { line_height: 16.0, ..k.ty.small })
-                        .color(if disabled { c.text_muted } else { c.text_base })
-                        .a11y_hidden(),
-                )
-                .child(control),
-            _ => control,
+        if let Some(l) = &self.chrome.label {
+            h = h.label(l.clone());
         }
+        let control = h.content(visual).build();
+        self.chrome.wrap_labeled(&key, knob_d, control, k)
     }
 }
 
 #[cfg(test)]
 #[path = "slider_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "slider_mixed_tests.rs"]
+mod mixed_tests;
+
+#[cfg(test)]
+#[path = "slider_scrub_tests.rs"]
+mod scrub_tests;

@@ -43,8 +43,8 @@ impl SelectionState {
 /// Post-frame synchronization instructions emitted by [`ImeWindow::sync_after_frame`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct WindowSync {
-    /// True when the paragraph window's byte origin (`ImeText::start`) moved while IME stayed
-    /// enabled (e.g. caret crossed a newline or slid past the 1 KiB window edge), so Android
+    /// True when the text window's byte origin (`ImeText::start`) moved while IME stayed
+    /// enabled (e.g. caret slid past the 4 KiB window margin on a long document), so Android
     /// must call `InputMethodManager.restartInput(view)` to reset its UTF-16 offset origin.
     pub restart_input: bool,
     /// Updated selection/composing offsets to deliver via `InputMethodManager.updateSelection`.
@@ -114,67 +114,23 @@ struct VisibleWindow {
     composing: Option<Range<usize>>,
 }
 
-/// Host-side Android IME paragraph-window state machine.
+/// Host-side Android IME text-window state machine.
 ///
-/// Tracks the focused field's current paragraph window (`ImeText`, up to 1 KiB either side of the
-/// selection), preserves the pre-composition window while a composition is open, applies
-/// optimistic shadow updates across synchronous `InputConnection` batch edits, and re-anchors to
-/// `RuntimeCore` after every drawn frame.
+/// Tracks the focused field's current bounded multi-line window (`ImeText`, up to 4 KiB around
+/// the selection with sticky origin hysteresis), preserves the pre-composition window while a
+/// composition is open, applies optimistic shadow updates across synchronous `InputConnection`
+/// batch edits, and re-anchors to `RuntimeCore` after every drawn frame.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct ImeWindow {
     phase: WindowPhase,
     last_reported: Option<SelectionState>,
 }
 
-/// Total UTF-16 code units in `s`.
-pub(crate) fn utf16_len(s: &str) -> usize {
-    s.encode_utf16().count()
-}
-
-/// Converts a UTF-8 byte offset in `s` (clamped and floored to a char boundary) into its
-/// UTF-16 code-unit offset.
-pub(crate) fn byte_to_utf16(s: &str, byte: usize) -> usize {
-    let mut b = byte.min(s.len());
-    while b > 0 && !s.is_char_boundary(b) {
-        b -= 1;
-    }
-    s[..b].encode_utf16().count()
-}
-
-/// Converts a UTF-16 code-unit offset into a UTF-8 byte offset in `s`, rounding DOWN to the
-/// start of any supplementary character whose surrogate pair would be split.
-pub(crate) fn utf16_to_byte_floor(s: &str, utf16: usize) -> usize {
-    let mut acc = 0usize;
-    for (idx, ch) in s.char_indices() {
-        let len16 = ch.len_utf16();
-        if acc + len16 > utf16 {
-            return idx;
-        }
-        acc += len16;
-    }
-    s.len()
-}
-
-/// Converts a UTF-16 code-unit offset into a UTF-8 byte offset in `s`, rounding UP to the
-/// end of any supplementary character whose surrogate pair would be split.
-pub(crate) fn utf16_to_byte_ceil(s: &str, utf16: usize) -> usize {
-    let mut acc = 0usize;
-    for (idx, ch) in s.char_indices() {
-        if acc >= utf16 {
-            return idx;
-        }
-        acc += ch.len_utf16();
-    }
-    s.len()
-}
-
-fn clamp_char_boundary(s: &str, byte: usize) -> usize {
-    let mut b = byte.min(s.len());
-    while b > 0 && !s.is_char_boundary(b) {
-        b -= 1;
-    }
-    b
-}
+// The same UTF-16 <-> UTF-8 conversions the Windows and iOS bridges use
+// (`platform::text_offsets`), re-exported so this module's tests keep their names.
+pub(crate) use crate::platform::text_offsets::{
+    byte_to_utf16, clamp_char_boundary, utf16_len, utf16_to_byte_ceil, utf16_to_byte_floor,
+};
 
 fn step_back_chars(s: &str, from: usize, count: usize) -> (usize, usize) {
     let mut pos = clamp_char_boundary(s, from);
@@ -215,6 +171,15 @@ fn normalize_utf16_bounds(s: &str, start_u16: i32, end_u16: i32) -> (usize, usiz
 }
 
 impl ImeWindow {
+    /// Byte origin (`ImeText::start`) of the cached window, or `None` when inactive.
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    pub(crate) fn origin(&self) -> Option<usize> {
+        match &self.phase {
+            WindowPhase::Inactive => None,
+            WindowPhase::Committed(base) | WindowPhase::Composing { base, .. } => Some(base.start),
+        }
+    }
+
     /// Clears all cached window and selection state (on blur, pause, or destroy).
     pub(crate) fn clear(&mut self) {
         self.phase = WindowPhase::Inactive;
@@ -473,7 +438,7 @@ impl ImeWindow {
             base.text.replace_range(a..b, "");
             base.selection = a..a;
             self.phase = WindowPhase::Committed(base);
-            vec![TextInputAction::KeyDown { event: KeyEvent::from(Key::Backspace), repeat: false }]
+            vec![TextInputAction::key_down(KeyEvent::from(Key::Backspace), false)]
         } else {
             base.selection = a..a;
             self.phase = WindowPhase::Committed(base);
@@ -681,10 +646,7 @@ impl ImeWindow {
             (ds, eb, de, ea)
         };
 
-        let backspace = || TextInputAction::KeyDown {
-            event: KeyEvent::from(Key::Backspace),
-            repeat: false,
-        };
+        let backspace = || TextInputAction::key_down(KeyEvent::from(Key::Backspace), false);
 
         if sel_start == sel_end {
             // Collapsed caret: merge before+after inside the window into one single range delete.

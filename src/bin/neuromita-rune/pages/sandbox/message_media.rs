@@ -60,7 +60,7 @@ pub(super) fn series_card(s:&State,snapshot:&ConversationSnapshot,message:&Proje
         .child(album_icon(keys.len(),None))
         .child(label(title,12.0,550.0,TEXT).grow(1.0).min_w(0.0).wrap())
         .child(sk::glyph(if expanded{'\u{f077}'}else{'\u{f078}'},10.0,MUTED))
-        .on_press_tx(move|s:&mut State,tx|{
+        .on_press(move|s:&mut State,tx: &mut rune::Tx|{
             if s.origin()==origin && s.conversation.as_ref().is_some_and(|v|v.selection==selection&&v.messages.iter().any(|m|m.event_id==id)) {
                 tx.keep_on_screen(&format!("sandbox-image-series-toggle-{}",id.0));
                 s.sandbox_ui.messages.toggle_series(id);

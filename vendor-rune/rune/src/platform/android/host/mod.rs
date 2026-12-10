@@ -39,6 +39,7 @@ pub use self::jni::jni_on_load;
 pub(super) use self::emit::schedule_a11y_wake;
 pub(super) use self::jni::{
     deliver_file_pick_from_jni, deliver_ime_edit, deliver_key_up, deliver_text_input,
+    deliver_user_presence_from_jni,
     query_ime_window,
 };
 pub(super) use self::selection::{
@@ -62,9 +63,11 @@ pub(super) struct ViewBridge {
     cancel_a11y_wake: jmethodID,
     api_level: i32,
     pub(super) start_document_pick: jmethodID,
+    pub(super) start_user_presence: jmethodID,
     pub(super) open_document_fd: jmethodID,
     pub(super) update_selection_ui: jmethodID,
     pub(super) set_surface_translucent: jmethodID,
+    pub(super) target_refresh_hz: jmethodID,
 }
 
 // SAFETY: JNI global references and `jmethodID`s are process-wide and safe to pass across threads
@@ -78,7 +81,9 @@ pub(super) struct Host {
     selection: super::selection::State,
     started_at: std::time::Instant,
     pub(super) stack: PageStack,
+    pub(super) has_initial: bool,
     surface: Option<AndroidSurface>,
+    perf_hint: super::perf_hint::AndroidPerfHint,
     surface_translucent: bool,
     native_window: *mut ndk_sys::ANativeWindow,
     bridge: Arc<Mutex<Option<ViewBridge>>>,
@@ -100,7 +105,9 @@ impl Host {
             selection: super::selection::State::default(),
             started_at: std::time::Instant::now(),
             stack,
+            has_initial: false,
             surface: None,
+            perf_hint: super::perf_hint::AndroidPerfHint::default(),
             surface_translucent: false,
             native_window: ptr::null_mut(),
             bridge,
@@ -155,6 +162,7 @@ impl Host {
     }
 
     fn take_bridge_for_shutdown(&mut self, env: *mut JNIEnv) -> Option<ViewBridge> {
+        self.perf_hint.on_suspend();
         if let Some(surface) = &mut self.surface {
             surface.detach_surface();
         }
@@ -177,6 +185,7 @@ impl Host {
 
 impl Drop for Host {
     fn drop(&mut self) {
+        self.perf_hint.on_suspend();
         if let Some(surface) = &mut self.surface { surface.detach_surface(); }
         self.stack.shutdown();
         self.surface = None;
@@ -195,25 +204,47 @@ pub(super) fn with_host_mut<R>(f: impl FnOnce(&mut Host) -> R) -> Option<R> {
 }
 
 fn install_initial_specs(specs: Vec<AnyWindowSpec>) {
-    HOST.with(|slot| {
+    let installed = HOST.with(|slot| {
         if let Some(host) = slot.borrow_mut().as_mut() {
             host.stack.set_initial(specs);
-            let _ = host.stack.pump();
+            host.has_initial = true;
+            host.stack.pump();
+            true
         } else {
             PENDING_SPECS.with(|pending| *pending.borrow_mut() = Some(specs));
+            false
         }
     });
+    if installed {
+        crate::open_url::incoming::settle();
+    }
 }
 
 /// Installs an `App<S>` (and any secondary windows added via `App::window`) into the Android
 /// UI-thread host slot and returns immediately. Called by `App::try_run` on `target_os = "android"`.
+///
+/// Starts `embed::prewarm()` before running `init` and waiting on `surfaceCreated` unless opted
+/// out via `CpuFirst::Only` / `RUNE_CPU_FIRST=only` or a caller-supplied `App::with_gpu`.
 pub(crate) fn run<S: 'static>(app: App<S>) -> Result<(), String> {
+    let env_cpu_first = crate::env::var("RUNE_CPU_FIRST");
+    if super::prewarm::should_auto_prewarm(
+        app.cpu_first,
+        env_cpu_first.as_deref(),
+        app.gpu.is_some(),
+    ) {
+        crate::platform::embed::prewarm();
+    }
     install_initial_specs(vec![WindowSpec::from_app("main", app).into()]);
     Ok(())
 }
 
 /// Installs windows built by a `run_windows` factory into the Android UI-thread host slot and
 /// returns immediately.
+///
+/// Starts `embed::prewarm()` once `factory` returns at least one window (so builder options such
+/// as `App::gpu_backend` have already been applied) and before running `init` / waiting on
+/// `surfaceCreated`, unless every initial window opts out via `CpuFirst::Only` /
+/// `RUNE_CPU_FIRST=only` or `App::with_gpu`.
 pub(crate) fn run_windows(
     factory: Box<dyn FnOnce(&[Display]) -> Vec<AnyWindowSpec>>,
 ) -> Result<(), String> {
@@ -228,6 +259,10 @@ pub(crate) fn run_windows(
     let specs = factory(&[display]);
     if specs.is_empty() {
         return Err("the app created no windows".into());
+    }
+    let env_cpu_first = crate::env::var("RUNE_CPU_FIRST");
+    if super::prewarm::should_auto_prewarm_specs(&specs, env_cpu_first.as_deref()) {
+        crate::platform::embed::prewarm();
     }
     install_initial_specs(specs);
     Ok(())

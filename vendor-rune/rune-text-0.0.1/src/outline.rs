@@ -5,6 +5,7 @@
 
 mod build;
 mod cover;
+mod diagram;
 mod fill;
 mod lanes;
 mod path;
@@ -15,7 +16,15 @@ pub use path::{Emit, PathEffect};
 pub(crate) use path::{Frame, Paths};
 // `coverage` is also the CPU renderer's, for glyphs it draws straight from outlines.
 #[doc(hidden)]
+pub use build::DiagramBuildStats;
+#[doc(hidden)]
 pub use cover::coverage;
+#[doc(hidden)]
+pub use diagram::{
+    CompiledDiagramPath, DEFAULT_DIAGRAM_CACHE_MAX_BYTES, DEFAULT_DIAGRAM_CACHE_MAX_ENTRIES,
+    DEFAULT_DIAGRAM_MAX_RESIDENTS, DEFAULT_MAX_DIAGRAM_STORE_TEXELS, DiagramPathCache,
+    DiagramPathResolution, ResolvedAnalyticPath, classify_diagram_path, compile_diagram_path,
+};
 pub use fill::Census;
 pub(crate) use fill::fill_mask;
 #[doc(hidden)]
@@ -24,7 +33,7 @@ pub use fill::{fill_shared, share_rows};
 pub use lanes::{F4, Lanes, Portable};
 pub(crate) use store::{Found, Glyph, Key};
 #[doc(hidden)]
-pub use store::{OutlineStore, Support, WIDTH};
+pub use store::{OutlineBacking, OutlineStore, Support, WIDTH};
 
 use skrifa::raw::TableProvider;
 use skrifa::MetadataProvider;
@@ -76,6 +85,20 @@ impl Hinting {
             Hinting::TrueType(ppem) => u64::from(ppem.to_bits()),
             Hinting::Auto(ppem) => 1 << 32 | u64::from(ppem.to_bits()),
             Hinting::Vertical(ppem) => 2 << 32 | u64::from(ppem.to_bits()),
+        }
+    }
+
+    /// Reconstructs the [`Hinting`] value previously encoded by [`Self::key`].
+    pub(crate) fn from_key(bits: u64) -> Self {
+        if bits == 0 {
+            return Hinting::None;
+        }
+        let ppem = f32::from_bits(bits as u32);
+        match bits >> 32 {
+            0 => Hinting::TrueType(ppem),
+            1 => Hinting::Auto(ppem),
+            2 => Hinting::Vertical(ppem),
+            _ => Hinting::None,
         }
     }
 }

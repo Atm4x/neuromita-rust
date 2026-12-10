@@ -63,7 +63,7 @@ pub(super) fn resolve_wayland_output(
 }
 
 impl OverlayCore {
-    /// An overlay that fits its content (`ConfiguredOverlay::fit_content_height`) about to
+    /// An overlay that fits its content (`OverlaySpec::fit_content_height`) about to
     /// show: when its state, input or width changed since its last commit, or it has none,
     /// measures its content at its width and takes that height, so the first frame shown
     /// draws at it. It measures without committing: the first visible frame builds as any
@@ -78,13 +78,15 @@ impl OverlayCore {
     /// hidden (or had no native handle yet) and so missed redraws or `WM_SETTINGCHANGE` broadcasts.
     pub(super) fn refresh_preferences_for_show(&mut self, rt: &mut RuntimeCore) {
         let was_dirty = rt.stale();
-        rt.set_system_dark(crate::platform::preferences::dark().unwrap_or(self.dark));
+        let dark = crate::platform::preferences::reread_dark().unwrap_or(self.dark);
+        self.dark = dark;
+        rt.set_system_dark(dark);
         crate::input::host_events::refresh_accessibility_preferences(rt);
         if !was_dirty && rt.stale() {
             self.dirty = true;
         }
-        self.accent_changed(rt, crate::system_accent());
-        self.scroll_bars_changed(rt, crate::platform::scroll_bars::current());
+        self.accent_changed(rt, crate::platform::accent::reread());
+        self.scroll_bars_changed(rt, crate::platform::scroll_bars::reread());
     }
 
     pub(super) fn show_fading(&mut self, app: &mut dyn OverlayApp, event_loop: &ActiveEventLoop, fade: Duration) {
@@ -119,7 +121,7 @@ impl OverlayCore {
             self.sync_layer_outside();
             self.hidden_pace.reset();
             self.backoff_step(crate::window::BackoffEvent::Revealed);
-            if !self.retained() { self.dirty = true; }
+            if !self.retained() || app.rt().has_pending_after_presented() { self.dirty = true; }
             self.idle &= !(app.rt().animating || app.compositor_animating());
             return;
         }
@@ -174,7 +176,7 @@ impl OverlayCore {
             self.sync_occlusion(app);
             if !self.presence.occluded() { self.ensure_pacing(); }
         }
-        if !self.retained() { self.dirty = true; }
+        if !self.retained() || app.rt().has_pending_after_presented() { self.dirty = true; }
         self.idle &= !(app.rt().animating || app.compositor_animating());
     }
 
@@ -201,7 +203,7 @@ impl OverlayCore {
         self.fit_for_show_in(app, Some(event_loop));
         self.resolve_size(event_loop);
         if wayland {
-            match self.start_layer(event_loop, showing) {
+            match self.start_layer(event_loop, showing, app.rt().has_secure_focus()) {
                 super::layer_configure::StartLayer::Started => {
                     // An earlier attempt's failure no longer holds while waiting for initial configure.
                     crate::sync::lock_unpoisoned(&self.shared.failure).take();
@@ -265,7 +267,7 @@ impl OverlayCore {
         }
     }
 
-    /// Updates availability via atomic swap and invokes `ConfiguredOverlay::on_availability`
+    /// Updates availability via atomic swap and invokes `OverlaySpec::on_availability`
     /// only when the value actually changed.
     pub(super) fn set_availability_notify(&mut self, app: &mut dyn OverlayApp, a: Availability) -> bool {
         let next = Self::availability_code(a);
@@ -282,7 +284,7 @@ impl OverlayCore {
     }
 
     /// Marks the overlay `Unavailable` and keeps why, for `OverlayHandle::failure`, then fires
-    /// `ConfiguredOverlay::on_availability` when availability changed.
+    /// `OverlaySpec::on_availability` when availability changed.
     pub(super) fn fail(&mut self, app: &mut dyn OverlayApp, reason: String) {
         self.reset_frame_hold();
         eprintln!("rune: overlay {} can't show: {reason}", self.name);
@@ -386,16 +388,24 @@ impl OverlayCore {
         self.start_queued_tokens(crate::time::now());
         // Only macOS and Windows fade the window; elsewhere it goes at once, and so does drawing.
         let fade = if cfg!(any(target_os = "macos", target_os = "windows")) { fade } else { Duration::ZERO };
+        let was_drawing = self.presence.drawing();
         let effects = self.presence.step(presence::Event::Hide { fade, now: crate::time::now() }, self.release);
         self.carry_out(app, effects);
+        if was_drawing && !self.presence.drawing() {
+            self.discard_after_presented_on_hide(app);
+        }
     }
 
     /// A fade-out's end, or a hidden surface's release, may be due. Ending the fade finishes
     /// native hiding too: AppKit's completion may stall while displays sleep. On Windows, steps
     /// a fading window's alpha until then.
     pub(super) fn presence_due(&mut self, app: &mut dyn OverlayApp, now: Instant) {
+        let was_drawing = self.presence.drawing();
         let effects = self.presence.step(presence::Event::Due { now }, self.release);
         self.carry_out(app, effects);
+        if was_drawing && !self.presence.drawing() {
+            self.discard_after_presented_on_hide(app);
+        }
         #[cfg(target_os = "windows")]
         if let Presence::FadingOut { until, length, .. } = self.presence {
             let alpha = fade_alpha(until, length, now);
@@ -463,10 +473,19 @@ impl OverlayCore {
     pub(super) fn rest_step(&mut self, app: &mut dyn OverlayApp, event: crate::window::RestEvent, now: Instant) {
         for effect in crate::window::rest::step(&mut self.rest, event) {
             match effect {
+                crate::window::RestEffect::TrimUnused => self.trim_unused(app),
                 crate::window::RestEffect::GiveBackUnused => self.give_back(app, false, now),
                 crate::window::RestEffect::GiveBackAll => self.give_back(app, true, now),
             }
         }
+    }
+
+    fn trim_unused(&mut self, app: &mut dyn OverlayApp) {
+        app.rt_mut().trim_unused();
+        if let (Some(gpu), Some(renderer)) = (&self.gpu, &mut self.renderer) {
+            self.retire.trim_unused(gpu, renderer, app.rt_mut());
+        }
+        crate::window::rest::maybe_trim_heap();
     }
 
     fn give_back(&mut self, app: &mut dyn OverlayApp, all: bool, now: Instant) {

@@ -1,5 +1,5 @@
 //! Opt-in permanent CPU presentation path for transparent overlays on Windows
-//! (`ConfiguredOverlay::renderer(RendererKind::Cpu)`).
+//! (`OverlaySpec::renderer(RendererKind::Cpu)`).
 //!
 //! Keeps the default `RendererKind::Gpu` overlay path untouched (`overlay/draw.rs` and
 //! `overlay/surface.rs` take zero new branches for GPU overlays). On Windows, a CPU overlay creates
@@ -106,7 +106,6 @@ pub(crate) const fn select_overlay_backend(
     cpu_layered_failed: bool,
 ) -> OverlayBackendChoice {
     match requested {
-        RendererKind::Gpu => OverlayBackendChoice::Gpu,
         RendererKind::Cpu => {
             if !matches!(target, OverlayTarget::Windows) {
                 OverlayBackendChoice::GpuPlatformUnsupported
@@ -118,6 +117,8 @@ pub(crate) const fn select_overlay_backend(
                 OverlayBackendChoice::WindowsCpuLayered
             }
         }
+        RendererKind::Gpu => OverlayBackendChoice::Gpu,
+        _ => OverlayBackendChoice::Gpu,
     }
 }
 
@@ -165,6 +166,10 @@ const fn needs_gpu_bit(reason: NeedsGpu) -> u16 {
         NeedsGpu::NativeSurface => 1 << 1,
         NeedsGpu::SlugText => 1 << 2,
         NeedsGpu::LayerBlur => 1 << 3,
+        NeedsGpu::ElementShader => 1 << 10,
+        NeedsGpu::LayerMask => 1 << 11,
+        NeedsGpu::LayerMotionBlur => 1 << 12,
+        NeedsGpu::ScrollFadeBlur => 1 << 13,
         NeedsGpu::TurnedLayer => 1 << 4,
         NeedsGpu::BackdropBlur => 1 << 5,
         NeedsGpu::Effect => 1 << 6,
@@ -332,6 +337,7 @@ impl<S: LayeredSeam> CpuPaintEngine<S> {
                 },
             };
             if res.is_ok() {
+                self.painter.sync_resident_caches(&mut rt.text.atlas.resident_caches);
                 let captures = rt.take_frame_captures();
                 if !captures.is_empty() {
                     crate::frame::capture::capture_cpu_buffer(
@@ -351,6 +357,9 @@ impl<S: LayeredSeam> CpuPaintEngine<S> {
             Err(reason) => return self.handle_non_degradable(name, reason),
         };
         self.active_degraded = degraded;
+        if rt.has_pending_after_presented() {
+            self.presenter.invalidate_full();
+        }
         match self.presenter.present_frame(hwnd, origin, size, alpha, &painted.rects) {
             Ok(true) => CpuPaintOutcome::Presented { degraded, newly_logged },
             Ok(false) => CpuPaintOutcome::Unchanged { degraded },

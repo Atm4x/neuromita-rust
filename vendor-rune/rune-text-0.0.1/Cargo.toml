@@ -34,6 +34,7 @@ embedded-fonts = []
 png = ["rune-image/png"]
 segmenter-dictionaries = ["parley/complex-scripts"]
 svg = ["rune-image/svg"]
+woff2 = ["dep:brotli-decompressor"]
 
 [lib]
 name = "rune_text"
@@ -78,8 +79,12 @@ default-features = false
 version = "0.12"
 default-features = false
 
+[dependencies.procwatch]
+path = '..\procwatch'
+
 [dependencies.rune-core]
 path = '..\rune-core'
+default-features = false
 
 [dependencies.rune-image]
 path = '..\rune-image'
@@ -113,12 +118,33 @@ version = "1.8"
 [dev-dependencies.serde_json]
 version = "1"
 
-[target.'cfg(all(not(target_arch = "wasm32"), not(target_os = "windows")))'.dependencies.parley]
+[target.'cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), not(target_os = "windows"), not(target_os = "macos")))'.dependencies.parley]
 version = "0.12"
 features = [
     "std",
     "complex-scripts",
 ]
+default-features = false
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.brotli-decompressor]
+version = "5"
+features = ["std"]
+default-features = false
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.parley_engine]
+version = "0.12"
+default-features = false
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.wasm-bindgen]
+version = "0.2"
+
+[target.'cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))'.dependencies.libc]
+version = "0.2"
+
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.brotli-decompressor]
+version = "5"
+features = ["std"]
+optional = true
 default-features = false
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies.fontique]
@@ -129,13 +155,6 @@ features = [
     "fontconfig-dlopen",
 ]
 default-features = false
-
-[target.'cfg(target_arch = "wasm32")'.dependencies.parley_engine]
-version = "0.12"
-default-features = false
-
-[target.'cfg(target_arch = "wasm32")'.dependencies.wasm-bindgen]
-version = "0.2"
 
 [target.'cfg(target_os = "ios")'.dependencies.objc2-core-graphics]
 version = "0.3"
@@ -162,6 +181,7 @@ features = [
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Gdi",
 ]
 
 [target.'cfg(target_os = "windows")'.dependencies.windows-core]
@@ -173,6 +193,7 @@ features = [
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_System_LibraryLoader",
+    "Win32_UI_WindowsAndMessaging",
 ]
 
 [target.'cfg(target_vendor = "apple")'.dependencies.objc2-core-foundation]
@@ -206,16 +227,35 @@ features = [
 default-features = false
 
 [lints.clippy]
+assertions_on_constants = "allow"
 await_holding_lock = "deny"
 await_holding_refcell_ref = "deny"
+chunks_exact_to_as_chunks = "allow"
+cloned_ref_to_slice_refs = "allow"
+collapsible_if = "allow"
+collapsible_match = "allow"
 dbg_macro = "deny"
 disallowed_methods = "deny"
 disallowed_types = "deny"
-expect_used = "warn"
+enum_variant_names = "allow"
+expect_used = "allow"
+field_reassign_with_default = "allow"
+large_enum_variant = "allow"
+len_zero = "allow"
 let_underscore_must_use = "deny"
+manual_is_multiple_of = "allow"
+manual_range_contains = "allow"
+needless_borrows_for_generic_args = "allow"
+needless_range_loop = "allow"
+ptr_arg = "allow"
+result_large_err = "allow"
+single_range_in_vec_init = "allow"
 todo = "warn"
+too_many_arguments = "allow"
+type_complexity = "allow"
 undocumented_unsafe_blocks = "deny"
-unwrap_used = "warn"
+unwrap_used = "allow"
+wrong_self_convention = "allow"
 
 [lints.rust]
 unsafe_code = "deny"

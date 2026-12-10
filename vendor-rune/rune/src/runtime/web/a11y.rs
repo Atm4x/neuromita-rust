@@ -54,7 +54,7 @@ pub(crate) struct A11yMirror {
     focus_json: String,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct A11yItem {
     pub kind: &'static str,
     pub path: String,
@@ -193,40 +193,7 @@ impl A11yItem {
     }
 
     fn to_json(&self) -> Value {
-        Value::Object(patch::item_json_fields(
-            self.kind,
-            &self.path,
-            self.rect,
-            self.font_size,
-            self.level,
-            self.expanded,
-            &self.text,
-            &self.runs,
-            self.tag,
-            self.role,
-            self.parent,
-            self.id.as_deref(),
-            self.href.as_deref(),
-            self.font.as_ref(),
-            self.selectable,
-            &self.description,
-            &self.value,
-            self.pressed,
-            self.selected,
-            self.checked,
-            self.set,
-            self.live,
-            self.range,
-            &self.value_text,
-            self.disabled,
-            self.busy,
-            self.scroll,
-            &self.aria,
-            self.dir,
-            self.custom_action.as_deref(),
-            self.test_id.as_deref(),
-            self.secure,
-        ))
+        Value::Object(patch::item_json_fields(self, self.parent))
     }
 }
 
@@ -282,9 +249,9 @@ pub(crate) fn takes_pointer(n: &Node) -> bool {
     h.on_press.is_some() || h.on_double_press.is_some() || h.on_secondary_press.is_some() || h.on_middle_press.is_some()
         || h.on_pointer_move.is_some() || h.on_drag.is_some() || h.drag_out.is_some() || h.on_drag_start.is_some()
         || h.gestures.as_ref().is_some_and(|g| g.takes_pointer_gestures())
-        || n.input.is_some() || matches!(n.window_drag, crate::el::WindowDrag::Drag | crate::el::WindowDrag::Resize(_))
+        || n.input.is_some() || matches!(n.window_drag(), crate::el::WindowDrag::Drag | crate::el::WindowDrag::Resize(_))
         || n.a11y.more.as_ref().is_some_and(|m| m.href.is_some())
-        || roles::takes_pointer(n.role)
+        || roles::takes_pointer(n.role())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -313,7 +280,7 @@ fn live_str(live: crate::LiveRegion) -> &'static str {
 }
 
 fn effective_live(n: &Node) -> Option<&'static str> {
-    n.a11y.live.or_else(|| roles::default_live(n.role)).map(live_str)
+    n.a11y.live.or_else(|| roles::default_live(n.role())).map(live_str)
 }
 
 fn finite_range(n: &Node) -> Option<[f64; 3]> {

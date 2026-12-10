@@ -15,7 +15,7 @@ use crate::el::Flow;
 pub(in crate::runtime) struct UnseenScratch {
     seen: Vec<bool>,
     olds: Vec<Option<usize>>,
-    inner: Vec<([f32; 4], [f32; 2], [f32; 2])>,
+    inner: Vec<([f32; 4], [f64; 2], [f64; 2])>,
     after: Vec<bool>,
     alpha: Vec<f32>,
     /// The answer's buffer, given back once the commit is done with it.
@@ -58,14 +58,19 @@ impl RuntimeCore {
     /// How tall growth row `id` can be, in its own points, before its bottom passes the bottom
     /// of its clip (a scroll's viewport, the window), from where and how big it last drew
     /// (`El::fold_glide`); unbounded before it draws.
-    pub(in crate::runtime) fn fold_limit(&self, id: NodeId) -> f32 {
+    pub(in crate::runtime) fn fold_limit(&self, id: NodeId, hint: usize, last: &mut paint_tracks::Finder) -> f32 {
         if !self.tree.built || self.paint.drawn.len() != self.tree.nodes.len() { return f32::INFINITY; }
-        let Some(i) = self.tree.nodes.iter().position(|n| n.id == id) else { return f32::INFINITY };
         let Some(h) = self.motion.grows.get(&id).map(|g| g.h).filter(|&h| h > 0.5) else { return f32::INFINITY };
+        // During `apply`, `self.tree.nodes` holds the previous commit (matching `paint.drawn`)
+        // while `self.tree.node_index` already indexes the incoming `nodes`. Probe `hint` first to
+        // stay O(1) without forcing `last`'s map build on in-step commits, then use `last`.
+        let Some(i) = self.tree.nodes.get(hint).filter(|n| n.id == id).map(|_| hint)
+            .or_else(|| last.find(&self.tree.nodes, id))
+        else { return f32::INFINITY };
         let d = self.paint.drawn[i];
         let k = d[3] / h;
         if k.is_nan() || k <= 0.01 { return f32::INFINITY; }
-        let bottom = (self.screen_clip_of_parent(self.tree.nodes[i].parent)[3] / self.env.scale).min(self.viewport.1);
+        let bottom = (self.screen_clip_of_parent(self.tree.nodes[i].parent())[3] / self.env.scale).min(self.viewport.1);
         h + (bottom - d[1] - d[3]) / k
     }
 
@@ -109,8 +114,8 @@ impl RuntimeCore {
     /// like the rows new to the view instead of appearing whole.
     pub(in crate::runtime) fn reenter_unseen_row(&mut self, nodes: &[Node], i: usize, unseen: &HashSet<NodeId>) {
         if !unseen.contains(&nodes[i].id) { return; }
-        let Some(p) = nodes[i].parent else { return };
-        let Some(v) = self.commit.virtuals.get_mut(&nodes[p].path) else { return };
+        let Some(p) = nodes[i].parent() else { return };
+        let Some(v) = self.commit.virtuals.get_mut(nodes[p].path.as_str()) else { return };
         let Some(key) = nodes[i].key.as_deref() else { return };
         if !v.replaced_view() { return; }
         v.entering.insert(key.to_owned());
@@ -127,24 +132,47 @@ impl RuntimeCore {
         let (w, h) = self.viewport;
         let mut land = Vec::new();
         for (path, v) in &mut self.commit.virtuals {
-            for key in v.entering.drain() {
-                let Some(&id) = self.tree.path_ids.get(&node_path(path, Some(&key), 0)) else { continue };
-                let Some(&i) = self.tree.node_index.get(&id) else { continue };
-                let Some(&[x, y, rw, rh]) = self.paint.drawn.get(i) else { continue };
-                let clip = screen_clip_of(self.tree.nodes[i].parent, &self.paint.inh_scratch, &self.paint.turn_scratch);
+            let grows = &self.motion.grows;
+            let path_ids = &self.tree.path_ids;
+            let node_index = &self.tree.node_index;
+            let nodes = &self.tree.nodes;
+            let drawn = &self.paint.drawn;
+            let inh = &self.paint.inh_scratch;
+            let turns = &self.paint.turn_scratch;
+            v.entering.retain(|key| {
+                let Some(&id) = path_ids.get(node_path(path, Some(key), 0).as_str()) else { return false };
+                let Some(&i) = node_index.get(&id) else { return false };
+                let Some(&[x, y, rw, rh]) = drawn.get(i) else { return false };
+                // A row mounting from zero height on a 0-dt poll/timer commit paints at `rh == 0`
+                // before `step_growth` advances `g.h`; wait only while `g.h` is still at zero so a
+                // zero-scale or singular-transform ancestor never traps the row in `entering`.
+                if rh <= 1e-4 && grows.get(&id).is_some_and(|g| g.h <= 1e-4 && g.target > 1e-4) {
+                    return true;
+                }
+                let clip = screen_clip_of(nodes[i].parent(), inh, turns);
                 let shows = (x + rw).min(clip[2] / s).min(w) > x.max(clip[0] / s).max(0.0)
                     && (y + rh).min(clip[3] / s).min(h) > y.max(clip[1] / s).max(0.0);
                 if !shows { land.push(id); }
-            }
+                false
+            });
         }
-        for id in land { self.scene.enter_now(id); }
+        if !land.is_empty() {
+            self.paint.fast.last_build_landed_entrance = true;
+            for id in land { self.scene.enter_now(id); }
+        }
     }
 
     /// Per node of the new tree `nodes`: neither it nor anything under it drew in the last
     /// build (out of sight or transparent), and none of its swept path lands in sight in this
     /// layout (in the window, inside its clips, not transparent). Empty when nothing non-skipped
     /// qualifies. Works in `scratch` and answers in its `unseen` buffer, taken.
-    pub(in crate::runtime) fn unseen_before_and_after(&self, nodes: &[Node], skip: &[memo_reuse::CleanApplySpan], scratch: &mut UnseenScratch) -> Vec<bool> {
+    pub(in crate::runtime) fn unseen_before_and_after(
+        &self,
+        nodes: &[Node],
+        skip: &[memo_reuse::CleanApplySpan],
+        scratch: &mut UnseenScratch,
+        last: &mut paint_tracks::Finder,
+    ) -> Vec<bool> {
         let UnseenScratch { seen, olds, inner, after, alpha, unseen } = scratch;
         unseen.clear();
         self.drew_nothing_into(seen);
@@ -159,13 +187,13 @@ impl RuntimeCore {
         });
         if !any_active_unseen && !mounts { return std::mem::take(unseen); }
         // Each new node's place in the last build, found walking both trees in step.
-        let mut last = paint_tracks::Finder::default();
+        last.rewind();
         olds.clear();
         olds.extend(nodes.iter().map(|n| last.find(&self.tree.nodes, n.id)));
         let window = [0.0, 0.0, self.viewport.0, self.viewport.1];
         // Per node: the swept clip and scroll-offset range its children are under, in points.
         inner.clear();
-        inner.resize(nodes.len(), (window, [0.0f32; 2], [0.0f32; 2]));
+        inner.resize(nodes.len(), (window, [0.0f64; 2], [0.0f64; 2]));
         after.clear();
         after.resize(nodes.len(), false);
         // Per node: the opacity it rests at, its ancestors' included. A live opacity or a loop
@@ -175,8 +203,8 @@ impl RuntimeCore {
         for (i, n) in nodes.iter().enumerate() {
             // A hover group's hidden actions (`El::group_opacity`) rest at their rest level.
             let own = if n.looping.is_some() || n.live.iter().any(|b| b.property == crate::live::Property::Opacity) { 1.0 } else { n.vis.opacity * n.vis.group_opacity.map_or(1.0, |g| g[0].max(0.0)) };
-            alpha[i] = own * n.parent.filter(|&p| p < i).map_or(1.0, |p| alpha[p]);
-            let (clip, shift_min, shift_max) = match n.parent {
+            alpha[i] = own * n.parent().filter(|&p| p < i).map_or(1.0, |p| alpha[p]);
+            let (clip, shift_min, shift_max) = match n.parent() {
                 Some(p) if n.above.is_none() && p < i => inner[p],
                 Some(_) if n.above.is_none() => { after[i] = true; (window, [0.0; 2], [0.0; 2]) }
                 _ => (window, [0.0; 2], [0.0; 2]),
@@ -184,18 +212,28 @@ impl RuntimeCore {
             // A stuck element draws where it's held, not where scrolling puts it: its shift last
             // frame brings it, and everything it holds, back into its viewport (a header's
             // ticking number mounts in sight there).
-            let (shift_min, shift_max) = match olds[i].filter(|_| self.tree.has_sticky).and_then(|o| self.scroll.stuck.get(o).filter(|s| **s != 0.0).map(|&s| (o, s))) {
-                Some((o, s)) => {
-                    let axis = usize::from(!matches!(self.sticky_of(o), Some((crate::el::StickyEdge::Left, ..))));
-                    let (mut lo, mut hi) = (shift_min, shift_max);
-                    lo[axis] -= s;
-                    hi[axis] -= s;
-                    (lo, hi)
-                }
+            let (shift_min, shift_max) = match olds[i].filter(|_| self.tree.has_sticky).and_then(|o| self.scroll.stuck.get(o).copied().filter(|&s| s != [0.0; 2])) {
+                Some([sx, sy]) => (
+                    [shift_min[0] - f64::from(sx), shift_min[1] - f64::from(sy)],
+                    [shift_max[0] - f64::from(sx), shift_max[1] - f64::from(sy)],
+                ),
                 None => (shift_min, shift_max),
             };
+            let (virtual_origin, virtual_extra) = if n.virtual_list() && !self.commit.virtuals.is_empty() {
+                self.commit.virtuals
+                    .get(n.path.as_str())
+                    .filter(|v| !v.horizontal)
+                    .map_or((0.0, 0.0), |v| (v.layout_origin, v.layout_extent_correction()))
+            } else {
+                (0.0, 0.0)
+            };
             let t = n.target;
-            let r = [t[0] - shift_max[0], t[1] - shift_max[1], t[2] - shift_min[0], t[3] - shift_min[1]];
+            let r = [
+                (f64::from(t[0]) - shift_max[0]) as f32,
+                (f64::from(t[1]) - shift_max[1]) as f32,
+                (f64::from(t[2]) - shift_min[0]) as f32,
+                (f64::from(t[3]) + virtual_extra - shift_min[1]) as f32,
+            ];
             let drew = olds[i].filter(|&o| { let t = self.tree.nodes[o].target; t[2] > t[0] || t[3] > t[1] });
             let swept = match drew.map(|o| self.drawn_edges(o)) {
                 Some(b) => [b[0].min(r[0]), b[1].min(r[1]), b[2].max(r[2]), b[3].max(r[3])],
@@ -209,22 +247,36 @@ impl RuntimeCore {
             after[i] |= alpha[i] >= 1.0 / 512.0 && clip[2] > clip[0] && clip[3] > clip[1]
                 && swept[2] > clip[0] - margin && swept[0] < clip[2] + margin
                 && swept[3] > clip[1] - margin && swept[1] < clip[3] + margin;
-            let clip = if n.vis.clip.is_some() || n.scroll.is_some() {
-                intersect(clip, swept)
-            } else { clip };
+            let clip = match n.clip_axes() {
+                Some(axes) => axes.intersect(clip, swept),
+                None => clip,
+            };
             let (shift_min, shift_max) = match (self.scroll.scrolls.get(&n.id), n.scroll) {
                 (Some(st), Some(sp)) => {
-                    let children = || (i + 1..nodes.len()).take_while(|&j| nodes[j].parent >= Some(i)).filter(|&j| nodes[j].parent == Some(i));
+                    let children = || (i + 1..nodes.len()).take_while(|&j| nodes[j].parent() >= Some(i)).filter(|&j| nodes[j].parent() == Some(i));
                     let max_x = match (n.scroll_axes.x(), st.x.flow) {
-                        (false, _) => 0.0,
-                        (true, Flow::Ltr) => children().fold(0.0_f32, |m, c| m.max(nodes[c].target[2] - n.target[2])),
-                        (true, Flow::Rtl) => children().fold(0.0_f32, |m, c| m.max(n.target[0] - nodes[c].target[0])),
+                        (false, _) => 0.0_f64,
+                        (true, Flow::Ltr) => children().fold(0.0_f64, |m, c| m.max(f64::from(nodes[c].target[2] - n.target[2]))),
+                        (true, Flow::Rtl) => children().fold(0.0_f64, |m, c| m.max(f64::from(n.target[0] - nodes[c].target[0]))),
                     };
-                    let max_y = if n.scroll_axes.y() { children().fold(0.0_f32, |m, c| m.max(nodes[c].target[3] - n.target[3])) } else { 0.0 };
-                    let ox0 = st.x.shift() as f32;
+                    let any_corr = any_virtual_extent_correction(&self.commit.virtuals);
+                    let max_y = if n.scroll_axes.y() {
+                        children().fold(0.0_f64, |m, c| {
+                            let extra = if any_corr {
+                                virtual_omitted_under_in(nodes, &self.commit.virtuals, c, &n.path)
+                            } else {
+                                0.0
+                            };
+                            m.max(f64::from(nodes[c].target[3] - n.target[3]) + extra)
+                        })
+                    } else {
+                        0.0
+                    };
+                    let ox0 = st.x.shift();
                     let ox1 = match st.x.flow { Flow::Ltr => ox0.clamp(0.0, max_x), Flow::Rtl => ox0.clamp(-max_x, 0.0) };
-                    let oy0 = (st.offset as f32 + st.slack.height()).max(0.0);
-                    let hi = (max_y + st.slack.height()).max(0.0);
+                    let slack = f64::from(st.slack.height());
+                    let oy0 = (st.offset + slack).max(0.0);
+                    let hi = (max_y + slack).max(0.0);
                     let oy1 = if st.pinned() && sp.stick_bottom { hi } else { oy0.clamp(0.0, hi) };
                     (
                         [shift_min[0] + ox0.min(ox1), shift_min[1] + oy0.min(oy1)],
@@ -232,6 +284,14 @@ impl RuntimeCore {
                     )
                 }
                 _ => (shift_min, shift_max),
+            };
+            let (shift_min, shift_max) = if virtual_origin != 0.0 {
+                (
+                    [shift_min[0], shift_min[1] - virtual_origin],
+                    [shift_max[0], shift_max[1] - virtual_origin],
+                )
+            } else {
+                (shift_min, shift_max)
             };
             inner[i] = (clip, shift_min, shift_max);
         }

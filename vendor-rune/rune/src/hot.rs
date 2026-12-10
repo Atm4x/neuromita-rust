@@ -128,10 +128,11 @@ pub(crate) use patched_or_original;
 /// `--snap-on-patch` for a window from `rune::run`, `App::run`, `run_windows*`,
 /// `WindowSpec::from_app` or `App::window`: the same typed `Runtime<S>` a native window
 /// builds, so its view and callbacks patch the way they do on screen.
-pub(crate) fn snap_window<S: 'static>(app: crate::App<S>, args: Args) {
+pub(crate) fn snap_window<S: 'static>(app: crate::App<S>, args: Args) -> Result<(), String> {
     crate::credentials::note_headless_runtime();
-    let (spec, state, _, runtime) = app.into_parts(args.scene.as_deref());
+    let (spec, state, _, runtime) = app.try_into_parts(args.scene.as_deref())?;
     headless(&spec, state, args, runtime);
+    Ok(())
 }
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -322,7 +323,7 @@ fn control_input_core(core: &mut RuntimeCore, app: &mut dyn AppDriver, command: 
 /// `{"id":3,"pause":true}`, `{"id":4,"step":0.05}`, or `{"id":5,"quit":true}`.
 /// Every request and patch publishes a PNG + JSON tree, then a flushed completion marker.
 #[inline]
-fn headless<S: 'static>(spec: &AppSpec<S>, state: S, args: Args, mut runtime: crate::app::RuntimeConfig<S>) {
+fn headless<S: 'static>(spec: &AppSpec<S>, state: Box<S>, args: Args, mut runtime: crate::app::RuntimeConfig<S>) {
     assert!(enabled(), "--snap-on-patch requires --hot or RUNE_HOT=1 (use scripts/rune-dev)");
     runtime.respect_user_font_smoothing = false;
     if let Some(mode) = args.font_smoothing { runtime.font_smoothing = mode; }
@@ -345,6 +346,7 @@ fn headless_core(
     sleep: std::sync::mpsc::Receiver<()>,
 ) {
     if let Some(bars) = args.scroll_bars { core.set_system_scroll_bars(bars); }
+    args.apply_accessibility_preferences(core);
     let srgb_blend = core.srgb_blend();
     let target_format = if srgb_blend { OFFSCREEN_FORMAT } else { OFFSCREEN_FORMAT_LINEAR };
     let (gpu, mut renderer) = Gpu::for_headless_setup(wgpu::Features::empty(), |gpu| {
@@ -403,6 +405,9 @@ fn headless_core(
             renderer.prepare_surfaces(&gpu.device, &gpu.queue, &core.surfaces, (w, h));
             renderer.set_fade_stops(core.fade_stops());
             renderer.set_element_shaders(core.element_shaders());
+            renderer.set_layer_masks(core.layer_masks());
+            renderer.set_layer_motion_blurs(core.layer_motion_blurs());
+            renderer.set_layer_scroll_fade_blurs(core.layer_scroll_fade_blurs());
             renderer.prepare_ui(&gpu.device, &gpu.queue, &mut core.text.atlas, &core.instances, (w, h));
             let mut enc = gpu.device.create_command_encoder(&Default::default());
             renderer.draw(&mut enc, &target.view, core.clear_color());
@@ -411,7 +416,7 @@ fn headless_core(
             let pixels = target.read(&gpu.device);
             let pixels_ns = crate::time::system_now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
             let mut tree = tree_json_core(core, core.clock);
-            tree["hot"] = json!({"generation": generation, "pid": std::process::id(), "state": state_addr, "request": command["id"], "pixels_ns": pixels_ns, "scrolls": core.hot_scrolls(), "motion": core.tree.hot_motion(&core.scene)});
+            tree["hot"] = json!({"generation": generation, "pid": std::process::id(), "state": state_addr, "request": command["id"], "pixels_ns": pixels_ns, "scrolls": core.hot_scrolls(), "motion": core.hot_motion()});
             crate::tooling::apply_tree_hook(&mut tree);
             match publish_snapshot(png, &pixels, &tree, (w, h)) {
                 Ok(()) => {

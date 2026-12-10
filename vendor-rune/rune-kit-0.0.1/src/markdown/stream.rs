@@ -17,45 +17,66 @@
 //! markers) mean the same in the parse. A finished document never comes here.
 
 use super::*;
-use super::parser::{ParsedDoc, Scope, Tail, parse_doc_tail};
+use super::parser::{ParsedDoc, Scope, Tail, parse_doc_tail, parse_doc_with_refs};
 
 /// [`parse_doc`] of `src` as a stream's current text.
 #[cfg(test)]
 pub(super) fn parse_streaming(src: &str, autolink: bool) -> ParsedDoc {
-    parse_streaming_with(src, autolink, false)
+    parse_streaming_with(src, Dialect { autolink, ..Dialect::default() })
 }
 
 /// [`parse_doc_with`] of `src` as a stream's current text.
-pub(super) fn parse_streaming_with(src: &str, autolink: bool, hard_breaks: bool) -> ParsedDoc {
-    let (raw, tail) = parse_doc_tail(src, autolink, hard_breaks);
+#[cfg(test)]
+pub(super) fn parse_streaming_with(src: &str, dialect: Dialect) -> ParsedDoc {
+    parse_streaming_with_refs(src, dialect).0
+}
+
+/// [`parse_doc_with`] of `src` as a stream's current text, plus whether `pulldown-cmark`
+/// registered any link reference definition and the starting byte offset in `src` when
+/// [`close_tail`] produced a streaming tail patch.
+pub(super) fn parse_streaming_with_refs(src: &str, dialect: Dialect) -> (ParsedDoc, bool, Option<usize>) {
+    let (raw, tail, raw_has_ref_def) = parse_doc_tail(src, dialect);
     let end = held_table(src, tail, raw.0.last()).unwrap_or(src.len());
-    let patch = match tail {
-        Tail::Inline(start, scope) if start < end => close_tail(&src[start..end], start, scope),
-        _ => None,
+    let (patch, patch_start) = match tail {
+        Tail::Inline(start, scope) if start < end => {
+            let p = close_tail(&src[start..end], start, scope);
+            let at = p.is_some().then_some(start);
+            (p, at)
+        }
+        _ => (None, None),
     };
     let Some(Patch { cut, closers, markers, code }) = patch else {
-        return if end == src.len() { raw } else { parse_doc_with(&src[..end], autolink, hard_breaks) };
+        return if end == src.len() {
+            (raw, raw_has_ref_def, None)
+        } else {
+            let (doc, has_ref, _) = parse_doc_with_refs(&src[..end], dialect);
+            (doc, raw_has_ref_def || has_ref, None)
+        };
     };
     if !closers.is_empty() {
         let kept = src[..cut].trim_end();
         let view = format!("{kept}{closers}");
-        let mut doc = parse_doc_with(&view, autolink, hard_breaks);
+        let (mut doc, has_ref, _) = parse_doc_with_refs(&view, dialect);
         let added = kept.len()..view.len();
         if !markers.iter().chain([&added]).any(|r| doc.5.iter().any(|m| shows(m, r))) {
             if code {
                 drop_closing_pad(&mut doc);
             }
-            return doc;
+            return (doc, raw_has_ref_def || has_ref, patch_start);
         }
     }
-    let doc = parse_doc_with(&src[..cut], autolink, hard_breaks);
+    let (doc, has_ref, _) = parse_doc_with_refs(&src[..cut], dialect);
     if columns(&doc) >= columns(&raw) {
-        return doc;
+        return (doc, raw_has_ref_def || has_ref, patch_start);
     }
     // Leaving markers out of a header's last cell (`| a | *`) left that cell out too: keep it,
     // empty, so the table keeps its columns.
-    let doc = parse_doc_with(&format!("{}|", &src[..cut]), autolink, hard_breaks);
-    if columns(&doc) >= columns(&raw) { doc } else { raw }
+    let (doc, pipe_has_ref, _) = parse_doc_with_refs(&format!("{}|", &src[..cut]), dialect);
+    if columns(&doc) >= columns(&raw) {
+        (doc, raw_has_ref_def || pipe_has_ref, patch_start)
+    } else {
+        (raw, raw_has_ref_def, patch_start)
+    }
 }
 
 /// How many columns the last block has, if it's a table.
@@ -328,13 +349,15 @@ fn drop_closing_pad(doc: &mut ParsedDoc) {
     let Some((inl, map)) = last_inline(b, m) else { return };
     let len = inl.text.len();
     let Some(k) = inl.spans.iter().position(|s| {
-        s.2 == Style::CodePad && s.1 == len && (s.0 + CLOSE.len() == len || s.0 + LINK_CLOSE.len() == len)
+        let (a, b) = (s.0 as usize, s.1 as usize);
+        s.2 == Style::CodePad && b == len && (a + CLOSE.len() == len || a + LINK_CLOSE.len() == len)
     }) else { return };
-    let cut = inl.spans[k].0;
+    let cut_u32 = inl.spans[k].0;
+    let cut = cut_u32 as usize;
     inl.spans.remove(k);
     inl.text.truncate(cut);
     inl.spans.retain_mut(|s| {
-        s.1 = s.1.min(cut);
+        s.1 = s.1.min(cut_u32);
         s.0 < s.1
     });
     inl.links.retain_mut(|s| {
@@ -360,13 +383,66 @@ fn last_inline<'a>(b: &'a mut Block, m: &'a mut BlockMap) -> Option<(&'a mut Inl
 
 /// Whether any of `map`'s text comes from source bytes `r`.
 fn shows(map: &BlockMap, r: &Range<usize>) -> bool {
-    let hit = |m: &SpanMap| m.0.iter().any(|(s, _)| s.start < r.end && r.start < s.end);
+    let hit = |m: &SpanMap| m.0.iter().any(|e| (e.src_start as usize) < r.end && r.start < (e.src_end as usize));
     match map {
         BlockMap::Inline(m) | BlockMap::Code(m) | BlockMap::Diff { map: m, .. } | BlockMap::DeepTail { map: m, .. } => hit(m),
         BlockMap::List(items) => items.iter().flatten().any(|b| shows(b, r)),
         BlockMap::Quote(inner) => inner.iter().any(|b| shows(b, r)),
         BlockMap::Table { head, rows } => head.iter().chain(rows.iter().flatten()).any(hit),
         BlockMap::None => false,
+    }
+}
+
+impl super::Markdown {
+    /// Controls streaming visual motion when [`Self::streaming`] is enabled (`true` by default).
+    ///
+    /// Setting `false` keeps structural streaming behaviour—holding open undrawable Mermaid
+    /// fences as placeholders, incremental open-tail parsing and syntax highlighting, open-table
+    /// column settling, and chunked block memoisation—while disabling streaming motion
+    /// (`growth_card` clamping, diagram fade/glide transitions, animated open-table column
+    /// springs, implicit text reveal tracking, and streaming block enter/layout transitions).
+    /// Order-independent with [`Self::streaming`]; explicit [`Self::reveal`] and
+    /// [`Self::reveal_lines`] still apply if set.
+    ///
+    /// ```
+    /// # use rune_kit::{Kit, Markdown};
+    /// # let kit = Kit::neutral(true);
+    /// let _view = Markdown::new("Hello **world").streaming(true).streaming_motion(false).build(&kit);
+    /// ```
+    pub fn streaming_motion(mut self, on: bool) -> Self {
+        self.streaming_motion = on;
+        self
+    }
+
+    pub(in crate::markdown) fn has_streaming_motion(&self) -> bool {
+        self.streaming && self.streaming_motion
+    }
+
+    /// Streaming word reveal in seconds (see [`rune::El::reveal`]); 0 shows words at once.
+    pub fn reveal(mut self, word_fade: f32) -> Self {
+        self.reveal = word_fade.max(0.0);
+        self
+    }
+    /// Selects whether [`Self::reveal`] schedules fade starts per word (default) or per Unicode
+    /// extended grapheme cluster ([`rune::RevealUnit::Grapheme`]). Order-independent with
+    /// [`Self::reveal`].
+    pub fn reveal_unit(mut self, unit: rune::RevealUnit) -> Self {
+        self.reveal_unit = unit;
+        self
+    }
+    /// Streaming grapheme-cluster reveal for Markdown prose (shorthand for
+    /// `.reveal(grapheme_fade).reveal_unit(rune::RevealUnit::Grapheme)`).
+    pub fn reveal_graphemes(mut self, grapheme_fade: f32) -> Self {
+        self.reveal = grapheme_fade.max(0.0);
+        self.reveal_unit = rune::RevealUnit::Grapheme;
+        self
+    }
+    /// Writes the trailing visual caret rect `[x, y, w, h]` of the last visible revealed grapheme
+    /// across this document's blocks into `rect` on every frame it moves (see
+    /// [`rune::El::reveal_caret_into`]).
+    pub fn reveal_caret_into(mut self, rect: &rune::Live<[f32; 4]>) -> Self {
+        self.reveal_caret = Some(rect.clone());
+        self
     }
 }
 

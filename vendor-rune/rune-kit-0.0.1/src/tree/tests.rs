@@ -16,7 +16,7 @@ fn label<'a>(t: &'a &'static str) -> &'a str {
 
 /// Types `text` at `now`, as a key handler would, and jumps to the row it selects.
 fn typed(m: &mut TreeModel<&'static str>, text: &str, now: f64) -> Option<usize> {
-    let prefix = m.meta.type_ahead.step(text, now);
+    let prefix = m.meta.type_ahead_mut().step(text, now);
     m.type_select(&prefix, label)
 }
 
@@ -39,6 +39,13 @@ fn natural_order_counts_digits_and_ignores_case() {
     let mut v = vec!["file10", "File2", "file1", "a", "B"];
     v.sort_by(|a, b| natural_cmp(a, b));
     assert_eq!(v, ["a", "B", "file1", "File2", "file10"]);
+}
+
+#[test]
+fn natural_order_places_accented_latin_before_z() {
+    let mut v = vec!["zebra", "école", "café", "file10", "file2"];
+    v.sort_by(|a, b| natural_cmp(a, b));
+    assert_eq!(v, ["café", "école", "file2", "file10", "zebra"]);
 }
 
 // on_menu & scroll_bar ---------------------------------------------------------------------

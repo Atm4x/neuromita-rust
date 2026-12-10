@@ -13,7 +13,7 @@ use super::selectable::virtual_selection::EndRef;
 
 /// Which handle of a touch selection is being manipulated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Handle {
+pub enum TouchSelectionHandle {
     /// Leading end of a non-empty selection (smaller offset / earlier in tree order).
     Start,
     /// Trailing end of a non-empty selection (larger offset / later in tree order).
@@ -22,25 +22,29 @@ pub(crate) enum Handle {
     Caret,
 }
 
+pub(crate) use self::TouchSelectionHandle as Handle;
+
 /// Where a caret stands at one end of a selection, in window points (after zoom), along with
 /// whether it lies inside its enclosing clip rect and viewport.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct HandleAnchor {
+pub struct TouchHandleAnchor {
     pub x: f32,
     pub top: f32,
     pub bottom: f32,
     pub visible: bool,
 }
 
-impl HandleAnchor {
+pub(crate) use self::TouchHandleAnchor as HandleAnchor;
+
+impl TouchHandleAnchor {
     pub(crate) const fn hidden() -> Self {
         Self { x: 0.0, top: 0.0, bottom: 0.0, visible: false }
     }
 }
 
-/// Active touch selection mode exposed to a native host (e.g. Android handles + floating toolbar).
+/// Active touch selection mode exposed to a native host (e.g. Android/iOS handles + toolbar).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TouchSelectionKind {
+pub enum TouchSelectionKind {
     /// Editable focused text field with a collapsed caret.
     FieldCaret,
     /// Focused text field (editable or read-only) with a non-empty range selection.
@@ -52,7 +56,7 @@ pub(crate) enum TouchSelectionKind {
 /// Snapshot of the active selection's clipped handle geometry and toolbar avoidance rect in
 /// window points (after zoom).
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct TouchSelectionSnapshot {
+pub struct TouchSelectionSnapshot {
     pub kind: TouchSelectionKind,
     /// Start handle for a range, or the caret anchor for `FieldCaret`.
     pub start: HandleAnchor,
@@ -86,39 +90,33 @@ pub(in crate::runtime) enum HandleDrag {
         pos: (f32, f32),
     },
     /// Dragging `Start` or `End` of an `El::selectable` selection.
-    Selectable {
-        handle: Handle,
-        /// Last drag point in view points (fed to `edge_scroll`).
-        pos: (f32, f32),
-    },
+    Selectable { handle: Handle, pos: (f32, f32) },
+    /// Host-driven handle drag inside `group_path`: pumps `edge_scroll` without mutating selection.
+    Host { group_path: String, pos: (f32, f32) },
 }
 
 impl HandleDrag {
     #[inline]
-    pub(in crate::runtime) fn is_active(&self) -> bool {
-        !matches!(self, Self::Idle)
-    }
-
+    pub(in crate::runtime) fn is_active(&self) -> bool { !matches!(self, Self::Idle) }
     #[inline]
     pub(in crate::runtime) fn pos(&self) -> Option<(f32, f32)> {
         match *self {
             Self::Idle => None,
-            Self::Field { pos, .. } | Self::Selectable { pos, .. } => Some(pos),
+            Self::Field { pos, .. } | Self::Selectable { pos, .. } | Self::Host { pos, .. } => Some(pos),
         }
     }
-
     #[inline]
     pub(in crate::runtime) fn field_path(&self) -> Option<&str> {
-        match self {
-            Self::Field { path, .. } => Some(path.as_str()),
-            Self::Idle | Self::Selectable { .. } => None,
-        }
+        match self { Self::Field { path, .. } => Some(path.as_str()), _ => None }
     }
-
     #[inline]
-    pub(in crate::runtime) fn is_selectable(&self) -> bool {
-        matches!(self, Self::Selectable { .. })
+    pub(in crate::runtime) fn host_group_path(&self) -> Option<&str> {
+        match self { Self::Host { group_path, .. } => Some(group_path.as_str()), _ => None }
     }
+    #[inline]
+    pub(in crate::runtime) fn is_host(&self) -> bool { matches!(self, Self::Host { .. }) }
+    #[inline]
+    pub(in crate::runtime) fn is_selectable(&self) -> bool { matches!(self, Self::Selectable { .. }) }
 }
 
 /// Next UTF-8 char boundary strictly after `byte` in `text`, or `None` at end.
@@ -186,7 +184,7 @@ impl RuntimeCore {
             return None;
         }
         let n = &self.tree.nodes[i];
-        let (inp, spec, laid) = (n.input.as_deref()?, n.text.as_deref()?, n.text_layout.as_ref()?);
+        let (inp, spec, laid) = (n.input.as_deref()?, n.text_spec()?, n.text_layout()?);
         if !inp.edit.focused || inp.edit.preedit().is_some() {
             return None;
         }
@@ -221,7 +219,7 @@ impl RuntimeCore {
         };
         let can_select_all = !inp.edit.text.is_empty();
         if a == b {
-            let byte = caret_index(&inp.edit, &spec.content);
+            let byte = caret_index(&inp.edit, spec.display_str(Some(inp)));
             let start = anchor_at(byte, inp.edit.affinity);
             let content_rect = if start.visible {
                 [start.x, start.top, start.x, start.bottom]
@@ -268,6 +266,7 @@ impl RuntimeCore {
     }
 
     fn selectable_touch_selection_snapshot(&self) -> Option<TouchSelectionSnapshot> {
+        if self.is_selection_ui_hidden() { return None; }
         let h = self.selection_holder_end()?;
         let f = self.focus_holder_end(h)?;
         let sel = self.edit.selectable.phase.selection()?;
@@ -315,7 +314,7 @@ impl RuntimeCore {
             return HandleAnchor::hidden();
         }
         let n = &self.tree.nodes[i];
-        let Some(spec) = n.text.as_deref() else {
+        let Some(spec) = n.text_spec() else {
             return HandleAnchor::hidden();
         };
         let valid = self.tree.built && self.paint.drawn.len() == self.tree.nodes.len();
@@ -337,13 +336,13 @@ impl RuntimeCore {
             let visible = Self::anchor_visible(x, top, bottom, clip);
             return HandleAnchor { x: x * zoom, top: top * zoom, bottom: bottom * zoom, visible };
         }
-        let Some(laid) = n.text_layout.as_ref() else {
+        let Some(laid) = n.text_layout() else {
             return HandleAnchor::hidden();
         };
         let flow = laid.view();
         let s = self.env.scale;
         let [ox, oy] = links::origin(n, spec, flow, rect, s, z);
-        let clamped = byte.min(spec.content.len());
+        let clamped = byte.min(spec.display_str(n.input.as_deref()).len());
         let drawn_byte = n.elided.map_or(clamped, |e| e.range(clamped, clamped).0);
         let bb = flow.caret(drawn_byte, affinity, 0.0);
         let x = ox + (bb.x0 as f32 / s) * z;
@@ -359,7 +358,7 @@ impl RuntimeCore {
 
     fn for_each_selectable_box(&self, i: usize, a: usize, b: usize, mut f: impl FnMut([f32; 4])) {
         let n = &self.tree.nodes[i];
-        let Some(spec) = n.text.as_deref() else { return };
+        let Some(spec) = n.text_spec() else { return };
         let valid = self.tree.built && self.paint.drawn.len() == self.tree.nodes.len();
         let rect = if valid { self.drawn_box(i) } else { n.target };
         let z = if valid { self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4) } else { 1.0 };
@@ -374,9 +373,9 @@ impl RuntimeCore {
             });
             return;
         }
-        let Some(laid) = n.text_layout.as_ref() else { return };
+        let Some(laid) = n.text_layout() else { return };
         let flow = laid.view();
-        let len = spec.content.len();
+        let len = spec.display_str(n.input.as_deref()).len();
         let (a, b) = (a.min(len), b.min(len));
         if a >= b { return; }
         let (a, b) = n.elided.map_or((a, b), |e| e.range(a, b));
@@ -392,10 +391,10 @@ impl RuntimeCore {
         }
     }
 
-    fn node_visible_clip(&self, i: usize, extra: Option<[f32; 4]>) -> [f32; 4] {
+    pub(super) fn node_visible_clip(&self, i: usize, extra: Option<[f32; 4]>) -> [f32; 4] {
         let viewport = [0.0, 0.0, self.viewport.0, self.viewport.1];
         let mut clip = if self.tree.built && self.paint.inh_scratch.len() == self.tree.nodes.len() {
-            intersect(self.screen_clip_of_parent(Some(i)).map(|v| v / self.env.scale), viewport)
+            intersect(self.presented_clip_for(i, self.screen_clip_of_parent(Some(i)).map(|v| v / self.env.scale), true), viewport)
         } else {
             viewport
         };
@@ -449,15 +448,15 @@ impl RuntimeCore {
             let path = self.tree.nodes[i].path.clone();
             match handle {
                 Handle::Caret if !read_only => {
-                    self.edit.handle_drag = HandleDrag::Field { path, handle: Handle::Caret, fixed: 0, pos };
+                    self.edit.handle_drag = HandleDrag::Field { path: path.to_string(), handle: Handle::Caret, fixed: 0, pos };
                     return true;
                 }
                 Handle::Start if a < b => {
-                    self.edit.handle_drag = HandleDrag::Field { path, handle: Handle::Start, fixed: b, pos };
+                    self.edit.handle_drag = HandleDrag::Field { path: path.to_string(), handle: Handle::Start, fixed: b, pos };
                     return true;
                 }
                 Handle::End if a < b => {
-                    self.edit.handle_drag = HandleDrag::Field { path, handle: Handle::End, fixed: a, pos };
+                    self.edit.handle_drag = HandleDrag::Field { path: path.to_string(), handle: Handle::End, fixed: a, pos };
                     return true;
                 }
                 _ => {}
@@ -520,7 +519,7 @@ impl RuntimeCore {
         let zoom = self.host.zoom.k.max(1e-4);
         let (x, y) = (window_x / zoom, window_y / zoom);
         match &mut self.edit.handle_drag {
-            HandleDrag::Idle => return false,
+            HandleDrag::Idle | HandleDrag::Host { .. } => return false,
             HandleDrag::Field { pos, .. } | HandleDrag::Selectable { pos, .. } => *pos = (x, y),
         }
         let changed = match &self.edit.handle_drag {
@@ -534,7 +533,7 @@ impl RuntimeCore {
                 }
                 changed
             }
-            HandleDrag::Idle => false,
+            HandleDrag::Idle | HandleDrag::Host { .. } => false,
         };
         self.edge_scroll_moved(x, y);
         changed
@@ -577,14 +576,17 @@ impl RuntimeCore {
                 self.touch_handle_release();
                 return false;
             };
-            (inp.selection_change.clone(), access, inp.single_line, n.text_layout.clone())
+            (inp.selection_change.clone(), access, inp.single_line, n.text_layout().cloned())
         };
         let (Some(laid), Some([tx, ty])) = (layout, self.input_text_point(i, x, y)) else {
             return false;
         };
         let s = self.env.scale;
         let changed = {
-            let e = access(app.states());
+            let Some(e) = access(app.states()) else {
+                self.touch_handle_release();
+                return false;
+            };
             e.set_single_line(single);
             if e.preedit().is_some() {
                 return false;
@@ -667,8 +669,11 @@ impl RuntimeCore {
                     j = hi;
                     at = min_end;
                 } else if j_ord > h_ord && at == 0 && fixed >= h_len
-                    && let Some(min_end) = next_char_boundary(self.content_of(j), 0)
+                    && !self.has_selectable_text_between(g, h, EndRef::Mounted(j))
                 {
+                    let Some(min_end) = next_char_boundary(self.content_of(j), 0) else {
+                        return false;
+                    };
                     at = min_end;
                 }
             }
@@ -681,8 +686,11 @@ impl RuntimeCore {
                     j = hi;
                     at = max_start;
                 } else if j_ord < h_ord && at >= self.content_of(j).len() && fixed == 0
-                    && let Some(max_start) = prev_char_boundary(self.content_of(j), self.content_of(j).len())
+                    && !self.has_selectable_text_between(g, EndRef::Mounted(j), h)
                 {
+                    let Some(max_start) = prev_char_boundary(self.content_of(j), self.content_of(j).len()) else {
+                        return false;
+                    };
                     at = max_start;
                 }
             }
@@ -698,7 +706,7 @@ impl RuntimeCore {
                     false
                 } else {
                     sel.focus = at;
-                    sel.far = Some(phase::Far::new(path, content));
+                    sel.far = Some(phase::Far::new(path.to_string(), content));
                     true
                 }
             } else {
@@ -715,6 +723,7 @@ impl RuntimeCore {
             false
         };
         if changed {
+            self.edit.selectable.bump_revision();
             self.seal_between();
         }
         changed
@@ -735,7 +744,7 @@ impl RuntimeCore {
             && self.tree.nodes[i].input.as_deref().is_some_and(|inp| inp.access.is_some() && inp.edit.preedit().is_none())
         {
             let path = self.tree.nodes[i].path.clone();
-            let Some((menu, field)) = self.build_field_menu(app, i, path, (0.0, 0.0), None) else {
+            let Some((menu, field)) = self.build_field_menu(app, i, path.to_string(), (0.0, 0.0), None) else {
                 return false;
             };
             self.host.popups.push_back(crate::popup_menu::Request {

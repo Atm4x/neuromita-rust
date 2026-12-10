@@ -26,9 +26,11 @@ pub(in crate::runtime) enum RectSnap {
 }
 
 /// Instances for a vector shape whose origin sits at `origin` (device px), with `k` device px per
-/// coordinate unit on each axis and `k_px` device px per point for stroke widths and corner radii.
-/// When `direct_turn` is `Some((angle, pivot))`, geometry and gradients rotate clockwise by
-/// `angle` radians about `pivot` (device px) directly without opening an offscreen layer.
+/// coordinate unit on each axis, `k_px` device px per point for filled-rect corner radii, and
+/// `stroke_k_px` device px per point for stroke widths (equals `s` under
+/// `El::non_scaling_strokes`, else `k_px`). When `direct_turn` is `Some((angle, pivot))`,
+/// geometry and gradients rotate clockwise by `angle` radians about `pivot` (device px) directly
+/// without opening an offscreen layer.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::runtime) fn push_shape(
     out: &mut Vec<Instance>,
@@ -36,12 +38,14 @@ pub(in crate::runtime) fn push_shape(
     origin: [f32; 2],
     k: [f32; 2],
     k_px: f32,
+    stroke_k_px: f32,
     rect_snap: RectSnap,
     direct_turn: Option<(f32, [f32; 2])>,
     opacity: f32,
     srgb: bool,
     clip: [f32; 4],
     fade: [f32; 4],
+    mut outlines: Option<&mut crate::text::outline::OutlineStore>,
 ) {
     let quantize = direct_turn.is_none() && !matches!(rect_snap, RectSnap::Exact { .. });
     let turn_sc = direct_turn.map(|(angle, pivot)| {
@@ -72,52 +76,104 @@ pub(in crate::runtime) fn push_shape(
         match op {
             Op::Stroke { points, closed, width, cap, color } => {
                 let fill = premul(*color, opacity, srgb);
-                if fill[3] <= 0.0005 {
+                if fill[3] <= 0.0005 || !width.is_finite() || *width <= 0.0 || points.len() < 2 {
                     continue;
                 }
-                let hw = width * k_px * 0.5;
-                let raw_pad = hw.max(0.5) + 1.0;
-                let pad = if quantize && raw_pad < 131_072.0 { (raw_pad * 64.0).ceil() / 64.0 } else { raw_pad };
                 let n = points.len();
                 let count = if *closed { n } else { n - 1 };
-                for i in 0..count {
-                    let (a, b) = (at(points[i]), at(points[(i + 1) % n]));
-                    let (x0, y0) = (a[0].min(b[0]) - pad, a[1].min(b[1]) - pad);
-                    out.push(Instance {
-                        rect: [x0, y0, a[0].max(b[0]) + pad - x0, a[1].max(b[1]) + pad - y0],
-                        radii: [a[0], a[1], b[0], b[1]],
-                        fill,
-                        border: [0.0; 4],
-                        params: [hw, KIND_SEGMENT, if *cap == LineCap::Round { 1.0 } else { 0.0 }, 1.0],
-                        uv: [0.0; 4],
-                        clip,
-                        fade: crate::render::pack_fade(fade, clip, clip),
-                    });
+                // Fast path: opaque or single-segment Butt/Round strokes stay on zero-triangulation KIND_SEGMENT.
+                if *cap != LineCap::Square && (fill[3] >= 0.9995 || count == 1) {
+                    push_stroke_segments(out, points, *closed, *width * stroke_k_px * 0.5, *cap == LineCap::Round, quantize, &at, fill, clip, fade);
+                } else {
+                    let join = if *cap == LineCap::Round { crate::shape::LineJoin::Round } else { crate::shape::LineJoin::Bevel };
+                    let style = crate::shape::StrokeStyle::new().with_cap(*cap).with_join(join);
+                    push_expanded_stroke(out, points, *closed, *width, &style, origin, k, stroke_k_px, quantize, turn_sc, fill, clip, fade);
                 }
             }
-            Op::Fill { points, color } => {
+            Op::StrokeStyled { points, closed, width, style, color } => {
+                let fill = premul(*color, opacity, srgb);
+                if fill[3] <= 0.0005 || !width.is_finite() || *width <= 0.0 || points.len() < 2 {
+                    continue;
+                }
+                let single_open = !*closed && points.len() == 2;
+                let round_solid = style.cap() == LineCap::Round && style.join() == crate::shape::LineJoin::Round;
+                if !style.is_dashed()
+                    && style.cap() != LineCap::Square
+                    && (single_open || (fill[3] >= 0.9995 && round_solid))
+                {
+                    push_stroke_segments(out, points, *closed, *width * stroke_k_px * 0.5, style.cap() == LineCap::Round, quantize, &at, fill, clip, fade);
+                } else {
+                    push_expanded_stroke(out, points, *closed, *width, style, origin, k, stroke_k_px, quantize, turn_sc, fill, clip, fade);
+                }
+            }
+            Op::Fill { points, color, anti_alias } => {
                 let fill = premul(*color, opacity, srgb);
                 if fill[3] <= 0.0005 {
                     continue;
                 }
                 let tris = crate::shape::triangulate(points);
-                push_triangles(out, points, &tris, at, |_| fill, clip, fade);
+                push_triangles(out, points, &tris, *anti_alias, at, |_| fill, clip, fade);
             }
-            Op::FillCompound { contours, rule, color } => {
+            Op::FillCompound { contours, rule, color, anti_alias } => {
                 let fill = premul(*color, opacity, srgb);
                 if fill[3] <= 0.0005 {
                     continue;
                 }
                 let (verts, tris) = crate::shape::triangulate_compound(contours, *rule);
-                push_triangles(out, &verts, &tris, at, |_| fill, clip, fade);
+                push_triangles(out, &verts, &tris, *anti_alias, at, |_| fill, clip, fade);
             }
-            Op::FillArea { area, color } => {
+            Op::FillArea { area, color, anti_alias } => {
                 let fill = premul(*color, opacity, srgb);
                 if fill[3] <= 0.0005 {
                     continue;
                 }
                 let (verts, tris) = area.triangles();
-                push_triangles(out, verts, tris, at, |_| fill, clip, fade);
+                push_triangles(out, verts, tris, *anti_alias, at, |_| fill, clip, fade);
+            }
+            Op::FillDiagram { spec, offset, color, budget } => {
+                let fill = premul(*color, opacity, srgb);
+                if fill[3] <= 0.0005
+                    || !offset[0].is_finite()
+                    || !offset[1].is_finite()
+                    || !origin[0].is_finite()
+                    || !origin[1].is_finite()
+                    || !k[0].is_finite()
+                    || !k[1].is_finite()
+                {
+                    continue;
+                }
+                let eff_budget = budget.as_deref().unwrap_or(&crate::shape::PathBudget::DEFAULT);
+                let transform = crate::shape::DiagramPathTransform::from_scale_and_turn(k, direct_turn.is_some());
+                if let Some(store) = outlines.as_deref_mut()
+                    && let crate::text::outline::DiagramPathResolution::Analytic(resolved) =
+                        store.resolve_diagram_path(spec, transform, eff_budget)
+                {
+                    let pen = [origin[0] + offset[0] * resolved.scale, origin[1] + offset[1] * resolved.scale];
+                    let (o, rect) = resolved.outline_and_rect(pen);
+                    if pen[0].is_finite() && pen[1].is_finite() && rect.iter().all(|v| v.is_finite()) {
+                        out.push(Instance {
+                            rect,
+                            radii: [o.pen[0], o.pen[1], o.scale, o.zoom],
+                            fill,
+                            border: [o.record as f32, o.hint as f32, o.radius, o.coverage as f32],
+                            params: [0.0, KIND_GLYPH, 0.0, 1.0],
+                            uv: [0.0; 4],
+                            clip,
+                            fade: crate::render::pack_fade(fade, clip, clip),
+                        });
+                    }
+                    continue;
+                }
+                let contours = spec.flatten_contours();
+                if contours.is_empty() {
+                    continue;
+                }
+                let (verts, tris) = crate::shape::triangulate_compound(&contours, spec.fill_rule());
+                let off = *offset;
+                if verts.iter().any(|p| !(p[0] + off[0]).is_finite() || !(p[1] + off[1]).is_finite()) {
+                    continue;
+                }
+                push_triangles(out, &verts, &tris, spec.anti_alias(), |p| at([p[0] + off[0], p[1] + off[1]]), |_| fill, clip, fade);
             }
             Op::Tris { points, colors } => {
                 if colors.is_empty() || points.len() < 3 {
@@ -128,7 +184,7 @@ pub(in crate::runtime) fn push_shape(
                     continue;
                 }
                 let (tris, fills) = ready_triangles(points, &palette);
-                push_triangles(out, points, &tris, at, |i| fills[i], clip, fade);
+                push_triangles(out, points, &tris, true, at, |i| fills[i], clip, fade);
             }
             Op::Rect { rect, radii, color } => {
                 let fill = premul(*color, opacity, srgb);
@@ -142,7 +198,7 @@ pub(in crate::runtime) fn push_shape(
                 if direct_turn.is_some() {
                     let pts = crate::shape::rounded_rect_points(*rect, *radii);
                     let tris = crate::shape::triangulate(&pts);
-                    push_triangles(out, &pts, &tris, at, |_| fill, clip, fade);
+                    push_triangles(out, &pts, &tris, true, at, |_| fill, clip, fade);
                     continue;
                 }
                 let [x0, y0, x1, y1] = resolve_rect_edges(rect, origin, k, rect_snap);
@@ -282,33 +338,397 @@ fn ready_triangles(
     (tris, fills)
 }
 
+const MAX_RETAINED_SOLID_VERTS: usize = 2048;
+
+thread_local! {
+    static SOLID_VERTS_SCRATCH: std::cell::RefCell<Vec<[f32; 2]>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn with_solid_verts_scratch<R>(f: impl FnOnce(&mut Vec<[f32; 2]>) -> R) -> R {
+    struct ScratchGuard<'a>(std::cell::RefMut<'a, Vec<[f32; 2]>>);
+    impl Drop for ScratchGuard<'_> {
+        fn drop(&mut self) {
+            self.0.clear();
+            if self.0.capacity() > MAX_RETAINED_SOLID_VERTS {
+                *self.0 = Vec::new();
+            }
+        }
+    }
+    SOLID_VERTS_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(guard) => {
+            let mut scoped = ScratchGuard(guard);
+            f(&mut scoped.0)
+        }
+        Err(_) => f(&mut Vec::new()),
+    })
+}
+
+/// Signed orientation matching the shader's canonicalized `owns` edge test.
+#[inline]
+fn owns_side(a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> f32 {
+    let swap = a[0] > b[0] || (a[0] == b[0] && a[1] > b[1]);
+    let (lo, hi) = if swap { (b, a) } else { (a, b) };
+    (hi[0] - lo[0]) * (c[1] - lo[1]) - (hi[1] - lo[1]) * (c[0] - lo[0])
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn emit_solid_tri(
+    out: &mut Vec<Instance>,
+    a: [f32; 2],
+    b: [f32; 2],
+    c: [f32; 2],
+    mask: u32,
+    ti: usize,
+    fill: &impl Fn(usize) -> [f32; 4],
+    clip: [f32; 4],
+    packed_fade: [u32; 4],
+) {
+    let nz = |s: f32| s.is_finite() && s != 0.0;
+    // In `owns`, `side == 0.0` takes the `v < 0.0` branch, so a collinear triangle whose
+    // edges are all hard (`mask == 0`) would fill the half-plane inside its 1 px padded quad.
+    if mask == 0 && !(nz(owns_side(a, b, c)) && nz(owns_side(b, c, a)) && nz(owns_side(c, a, b))) {
+        return;
+    }
+    let (x0, y0) = (a[0].min(b[0]).min(c[0]), a[1].min(b[1]).min(c[1]));
+    let (x1, y1) = (a[0].max(b[0]).max(c[0]), a[1].max(b[1]).max(c[1]));
+    out.push(Instance {
+        rect: [x0, y0, x1 - x0, y1 - y0],
+        radii: [a[0], a[1], b[0], b[1]],
+        fill: fill(ti),
+        border: [0.0; 4],
+        params: [mask as f32, KIND_TRIANGLE, 0.0, 1.0],
+        uv: [c[0], c[1], 0.0, 0.0],
+        clip,
+        fade: packed_fade,
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_triangles(
     out: &mut Vec<Instance>,
     verts: &[[f32; 2]],
     tris: &[([usize; 3], u32)],
+    anti_alias: bool,
     at: impl Fn([f32; 2]) -> [f32; 2],
     fill: impl Fn(usize) -> [f32; 4],
     clip: [f32; 4],
     fade: [f32; 4],
 ) {
-    for (ti, &([ia, ib, ic], aa)) in tris.iter().enumerate() {
-        let (a, b, c) = (at(verts[ia]), at(verts[ib]), at(verts[ic]));
-        let (x0, y0) = (a[0].min(b[0]).min(c[0]), a[1].min(b[1]).min(c[1]));
-        let (x1, y1) = (a[0].max(b[0]).max(c[0]), a[1].max(b[1]).max(c[1]));
-        out.push(Instance {
-            rect: [x0, y0, x1 - x0, y1 - y0],
-            radii: [a[0], a[1], b[0], b[1]],
-            fill: fill(ti),
-            border: [0.0; 4],
-            params: [aa as f32, KIND_TRIANGLE, 0.0, 1.0],
-            uv: [c[0], c[1], 0.0, 0.0],
-            clip,
-            fade: crate::render::pack_fade(fade, clip, clip),
-        });
+    if tris.is_empty() {
+        return;
     }
+    let packed_fade = crate::render::pack_fade(fade, clip, clip);
+    let aa_mask = if anti_alias { u32::MAX } else { 0 };
+    // Pre-transform shared vertices once when reuse beats scratch setup (`3 * tris > verts + 4`);
+    // single ears, small quads, and non-shared `Op::Tris` stay direct.
+    if tris.len().saturating_mul(3) > verts.len().saturating_add(4) {
+        with_solid_verts_scratch(|pts| {
+            pts.clear();
+            pts.reserve(verts.len());
+            pts.extend(verts.iter().map(|&p| at(p)));
+            for (ti, &([ia, ib, ic], aa)) in tris.iter().enumerate() {
+                emit_solid_tri(out, pts[ia], pts[ib], pts[ic], aa & aa_mask, ti, &fill, clip, packed_fade);
+            }
+        });
+    } else {
+        for (ti, &([ia, ib, ic], aa)) in tris.iter().enumerate() {
+            emit_solid_tri(
+                out,
+                at(verts[ia]),
+                at(verts[ib]),
+                at(verts[ic]),
+                aa & aa_mask,
+                ti,
+                &fill,
+                clip,
+                packed_fade,
+            );
+        }
+    }
+}
+
+/// Emits directly rotated geometry for a plain leaf box (`fill` and/or uniform solid `border`)
+/// in device pixels, rotating clockwise by `direct_turn.0` radians about `direct_turn.1` without
+/// opening an offscreen turned `Kind::Layer`.
+///
+/// Exact pills/circles and sharp rectangles of at least 1 device px emit a single analytical
+/// `KIND_SEGMENT` (identical SDF to `sd_rounded`); other rounded or per-corner radii emit
+/// anti-aliased `KIND_TRIANGLE` meshes whose corner clamping matches `sd_rounded`
+/// (`r.clamp(0.0, min(w, h) * 0.5)`). Solid borders emit an even-odd compound ring, shrinking the
+/// fill under an opaque border by `bw * 0.5` to prevent outer AA fringe bleed (`border_over`).
+#[allow(clippy::too_many_arguments)]
+pub(in crate::runtime) fn push_rotated_box(
+    out: &mut Vec<Instance>,
+    rect: [f32; 4],
+    radii: [f32; 4],
+    fill: [f32; 4],
+    border: [f32; 4],
+    bw: f32,
+    opacity: f32,
+    direct_turn: (f32, [f32; 2]),
+    clip: [f32; 4],
+    fade: [f32; 4],
+) {
+    let [x, y, w, h] = rect;
+    if !(w > 0.0 && h > 0.0 && x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite()) {
+        return;
+    }
+    let has_fill = fill[3] > 0.0005;
+    let has_border = bw > 0.0 && border[3] > 0.0005;
+    if !has_fill && !has_border {
+        return;
+    }
+    let (angle, pivot) = direct_turn;
+    let (sin, cos) = angle.sin_cos();
+    // Triangulate in box-local `[0, 0, w, h]` coordinates for full f32 precision far from the
+    // viewport origin, then translate and rotate each vertex around `pivot`.
+    let at = |p: [f32; 2]| {
+        let (dx, dy) = (x + p[0] - pivot[0], y + p[1] - pivot[1]);
+        [pivot[0] + cos * dx - sin * dy, pivot[1] + sin * dx + cos * dy]
+    };
+    let half_min = w.min(h) * 0.5;
+    let clamped = radii.map(|v| if v.is_finite() { v.clamp(0.0, half_min) } else { 0.0 });
+    let local = [0.0, 0.0, w, h];
+    let opaque_border = has_border && (border[3] / opacity.clamp(1e-6, 1.0)) > 0.999;
+    let (inner_rect, inner_radii) = if has_border {
+        super::border::inset_box(local, clamped, [bw; 4])
+    } else {
+        ([0.0; 4], [0.0; 4])
+    };
+    let border_has_hole = has_border && inner_rect[2] > 0.0 && inner_rect[3] > 0.0;
+
+    if has_fill && !(opaque_border && !border_has_hole) {
+        let (fill_rect, fill_radii) = if opaque_border {
+            super::border::inset_box(local, clamped, [bw * 0.5; 4])
+        } else {
+            (local, clamped)
+        };
+        if fill_rect[2] > 0.0 && fill_rect[3] > 0.0 {
+            let match_border_poly = has_border && (!opaque_border || bw < 1.0);
+            if match_border_poly || !try_push_rotated_segment(out, fill_rect, fill_radii, fill, &at, clip, fade) {
+                let pts = crate::shape::rounded_rect_points(fill_rect, fill_radii);
+                let tris = crate::shape::triangulate(&pts);
+                push_triangles(out, &pts, &tris, true, at, |_| fill, clip, fade);
+            }
+        }
+    }
+
+    if has_border {
+        if border_has_hole {
+            let outer = crate::shape::rounded_rect_points(local, clamped);
+            let inner = crate::shape::rounded_rect_points(inner_rect, inner_radii);
+            let (verts, tris) = crate::shape::triangulate_compound(&[outer, inner], crate::shape::FillRule::EvenOdd);
+            push_triangles(out, &verts, &tris, true, at, |_| border, clip, fade);
+        } else if !try_push_rotated_segment(out, local, clamped, border, &at, clip, fade) {
+            let pts = crate::shape::rounded_rect_points(local, clamped);
+            let tris = crate::shape::triangulate(&pts);
+            push_triangles(out, &pts, &tris, true, at, |_| border, clip, fade);
+        }
+    }
+}
+
+/// Emits one exact analytical `KIND_SEGMENT` for a rotated pill/circle or sharp rectangle whose
+/// minor axis is at least 1 device pixel (`radii` must already be clamped to `[0, min(w, h)/2]`).
+fn try_push_rotated_segment(
+    out: &mut Vec<Instance>,
+    rect: [f32; 4],
+    radii: [f32; 4],
+    fill: [f32; 4],
+    at: &impl Fn([f32; 2]) -> [f32; 2],
+    clip: [f32; 4],
+    fade: [f32; 4],
+) -> bool {
+    let [x, y, w, h] = rect;
+    let min_dim = w.min(h);
+    // Below 1 device px, `KIND_SEGMENT` clamps half-width to 0.5 and scales alpha by `min_dim`;
+    // fall back to triangles there to keep exact sub-pixel coverage.
+    if min_dim < 1.0 {
+        return false;
+    }
+    let hw = min_dim * 0.5;
+    let is_pill = radii.iter().all(|&r| r >= hw - 1e-4);
+    let is_sharp = radii == [0.0; 4];
+    if !is_pill && !is_sharp {
+        return false;
+    }
+    let (a, b, bounds) = if is_pill {
+        let (ua, ub) = if w >= h {
+            ([x + hw, y + hw], [x + w - hw, y + hw])
+        } else {
+            ([x + hw, y + hw], [x + hw, y + h - hw])
+        };
+        let (a, b) = (at(ua), at(ub));
+        let pad = hw + 1.0;
+        let (x0, y0) = (a[0].min(b[0]) - pad, a[1].min(b[1]) - pad);
+        (a, b, [x0, y0, a[0].max(b[0]) + pad - x0, a[1].max(b[1]) + pad - y0])
+    } else {
+        let (ua, ub) = if w >= h {
+            ([x, y + hw], [x + w, y + hw])
+        } else {
+            ([x + hw, y], [x + hw, y + h])
+        };
+        let (a, b) = (at(ua), at(ub));
+        let corners = [at([x, y]), at([x + w, y]), at([x + w, y + h]), at([x, y + h])];
+        let x0 = corners.iter().fold(f32::INFINITY, |m, p| m.min(p[0])) - 1.0;
+        let y0 = corners.iter().fold(f32::INFINITY, |m, p| m.min(p[1])) - 1.0;
+        let x1 = corners.iter().fold(f32::NEG_INFINITY, |m, p| m.max(p[0])) + 1.0;
+        let y1 = corners.iter().fold(f32::NEG_INFINITY, |m, p| m.max(p[1])) + 1.0;
+        (a, b, [x0, y0, x1 - x0, y1 - y0])
+    };
+    out.push(Instance {
+        rect: bounds,
+        radii: [a[0], a[1], b[0], b[1]],
+        fill,
+        border: [0.0; 4],
+        params: [hw, KIND_SEGMENT, if is_pill { 1.0 } else { 0.0 }, 1.0],
+        uv: [0.0; 4],
+        clip,
+        fade: crate::render::pack_fade(fade, clip, clip),
+    });
+    true
+}
+
+/// Emits one analytical `KIND_SEGMENT` capsule or flat box per polyline segment.
+#[allow(clippy::too_many_arguments)]
+fn push_stroke_segments(
+    out: &mut Vec<Instance>,
+    points: &[[f32; 2]],
+    closed: bool,
+    hw: f32,
+    round: bool,
+    quantize: bool,
+    at: &impl Fn([f32; 2]) -> [f32; 2],
+    fill: [f32; 4],
+    clip: [f32; 4],
+    fade: [f32; 4],
+) {
+    if !hw.is_finite() || hw <= 0.0 || points.is_empty() {
+        return;
+    }
+    let n = points.len();
+    let count = if closed { n } else { n - 1 };
+    if count == 0 {
+        return;
+    }
+    let raw_pad = hw.max(0.5) + 1.0;
+    let pad = if quantize && raw_pad < 131_072.0 { (raw_pad * 64.0).ceil() / 64.0 } else { raw_pad };
+    let cap_flag = if round { 1.0 } else { 0.0 };
+    let packed_fade = crate::render::pack_fade(fade, clip, clip);
+    out.reserve(count);
+    let mut push = |a: [f32; 2], b: [f32; 2]| {
+        let (x0, y0) = (a[0].min(b[0]) - pad, a[1].min(b[1]) - pad);
+        out.push(Instance {
+            rect: [x0, y0, a[0].max(b[0]) + pad - x0, a[1].max(b[1]) + pad - y0],
+            radii: [a[0], a[1], b[0], b[1]],
+            fill,
+            border: [0.0; 4],
+            params: [hw, KIND_SEGMENT, cap_flag, 1.0],
+            uv: [0.0; 4],
+            clip,
+            fade: packed_fade,
+        });
+    };
+    let first = at(points[0]);
+    let mut prev = first;
+    for &point in &points[1..] {
+        let next = at(point);
+        push(prev, next);
+        prev = next;
+    }
+    if closed {
+        push(prev, first);
+    }
+}
+
+/// Expands a styled or translucent stroke in origin-relative device pixels onto non-overlapping
+/// `KIND_TRIANGLE` instances, preserving uniform stroke width under `view_box` scaling and
+/// matching `KIND_SEGMENT` hairline coverage below 1 device px.
+#[allow(clippy::too_many_arguments)]
+fn push_expanded_stroke(
+    out: &mut Vec<Instance>,
+    points: &[[f32; 2]],
+    closed: bool,
+    width: f32,
+    style: &crate::shape::StrokeStyle,
+    origin: [f32; 2],
+    k: [f32; 2],
+    stroke_k_px: f32,
+    quantize: bool,
+    turn_sc: Option<(f32, f32, [f32; 2])>,
+    fill: [f32; 4],
+    clip: [f32; 4],
+    fade: [f32; 4],
+) {
+    let raw_width_px = width * stroke_k_px;
+    if !raw_width_px.is_finite()
+        || raw_width_px <= 0.0
+        || !origin[0].is_finite()
+        || !origin[1].is_finite()
+        || !k[0].is_finite()
+        || !k[1].is_finite()
+    {
+        return;
+    }
+    let width_px = raw_width_px.max(1.0);
+    let weight = raw_width_px.min(1.0);
+    let eff_fill = [fill[0] * weight, fill[1] * weight, fill[2] * weight, fill[3] * weight];
+    if eff_fill[3] <= 0.0005 {
+        return;
+    }
+    let local_px: Vec<[f32; 2]> = points
+        .iter()
+        .map(|&[px, py]| {
+            if quantize {
+                [pixel_snap::quantize_px(px * k[0]), pixel_snap::quantize_px(py * k[1])]
+            } else {
+                [px * k[0], py * k[1]]
+            }
+        })
+        .collect();
+    let dev_style = style.scaled(stroke_k_px);
+    let (verts, tris) = crate::shape::expand_stroke(&local_px, closed, width_px, &dev_style);
+    if tris.is_empty() {
+        return;
+    }
+    let to_window = |p: [f32; 2]| {
+        let q = [origin[0] + p[0], origin[1] + p[1]];
+        match turn_sc {
+            Some((sin, cos, pivot)) => {
+                let (dx, dy) = (q[0] - pivot[0], q[1] - pivot[1]);
+                [pivot[0] + cos * dx - sin * dy, pivot[1] + sin * dx + cos * dy]
+            }
+            None => q,
+        }
+    };
+    push_triangles(out, &verts, &tris, true, to_window, |_| eff_fill, clip, fade);
 }
 
 #[cfg(test)]
 #[path = "shape_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "shape_rev_tests.rs"]
+mod rev_tests;
+#[cfg(test)]
+#[path = "shape_live_tests.rs"]
+mod live_tests;
+#[cfg(test)]
+#[path = "shape_active_splice_tests.rs"]
+mod active_splice_tests;
+#[cfg(test)]
+#[path = "shape_active_splice_isolation_tests.rs"]
+mod active_splice_isolation_tests;
+#[cfg(test)]
+#[path = "shape/diagram_tests.rs"]
+mod diagram_tests;
+#[cfg(test)]
+#[path = "shape/rotate_box_tests.rs"]
+mod rotate_box_tests;
+#[cfg(test)]
+#[path = "shape/stroke_tests.rs"]
+mod stroke_tests;
+#[cfg(test)]
+#[path = "shape/fill_parity_tests.rs"]
+mod fill_parity_tests;

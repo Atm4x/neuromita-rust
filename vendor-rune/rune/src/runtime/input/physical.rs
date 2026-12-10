@@ -11,15 +11,50 @@ fn pair_text(event: &mut PhysicalInput, key: Option<&KeyEvent>) {
     }
 }
 
-pub(in crate::runtime) struct Fallback { key: KeyEvent, base: Option<char>, unhandled: Option<Unhandled> }
+pub(in crate::runtime) struct Fallback {
+    key: Option<KeyEvent>,
+    base: Option<char>,
+    unhandled: Option<Unhandled>,
+    commands: crate::edit::KeyCommands,
+}
+
+impl Fallback {
+    #[inline]
+    pub(in crate::runtime) fn key(&self) -> Option<&KeyEvent> {
+        self.key.as_ref()
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn has_commands(&self) -> bool {
+        !self.commands.is_empty()
+    }
+}
 
 /// What a window does with a logical key no handler took: close or minimize as its title-bar
-/// button would, or run a menu item. A standard ⌘W or ⌘M item, or an app's item marked
-/// `MenuItem::keys_first`, asks for it, so an app's own binding wins. On Windows, Alt+Space
-/// opens the window menu.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+/// button would, or run a menu item. A standard ⌘W or ⌘M item, Windows' Alt+F4 close chord, or an
+/// app's item marked `MenuItem::keys_first`, asks for it, so an app's own binding wins. On
+/// Windows and Linux, Alt+Space opens the window menu.
 #[derive(Clone)]
 pub(crate) enum Unhandled { Close, Minimize, Menu(std::sync::Arc<dyn Fn() + Send + Sync>), WindowMenu }
+
+impl Unhandled {
+    /// The public category reported through [`Tx::key_fallback`].
+    pub(in crate::runtime) fn kind(&self) -> crate::KeyFallback {
+        match self {
+            Self::Close => crate::KeyFallback::Close,
+            Self::Minimize => crate::KeyFallback::Minimize,
+            Self::Menu(_) => crate::KeyFallback::Menu,
+            Self::WindowMenu => crate::KeyFallback::WindowMenu,
+        }
+    }
+
+    /// Whether this fallback action fires when no handler consumes a key press with `repeat`.
+    /// A held key repeats a menu item, as AppKit's own equivalents do, but window actions
+    /// (`Close`, `Minimize`, `WindowMenu`) act only on the initial press.
+    pub(crate) fn fires_on(&self, repeat: bool) -> bool {
+        !repeat || matches!(self, Self::Menu(_))
+    }
+}
 
 impl std::fmt::Debug for Unhandled {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -114,6 +149,24 @@ impl RuntimeCore {
         self.observe_mods(&event);
         self.physical_then(app, event, Some(key), base, None);
     }
+    /// `physical_key_input` with a pending platform fallback action (`Tx::key_fallback`).
+    pub(crate) fn physical_key_input_with_fallback(
+        &mut self,
+        app: &mut dyn AppDriver,
+        event: PhysicalInput,
+        key: KeyEvent,
+        base: Option<char>,
+        fallback: crate::KeyFallback,
+    ) {
+        self.observe_mods(&event);
+        let unhandled = match fallback {
+            crate::KeyFallback::Close => Unhandled::Close,
+            crate::KeyFallback::Minimize => Unhandled::Minimize,
+            crate::KeyFallback::Menu => Unhandled::Menu(std::sync::Arc::new(|| {})),
+            crate::KeyFallback::WindowMenu => Unhandled::WindowMenu,
+        };
+        self.physical_then(app, event, Some(key), base, Some(unhandled));
+    }
     /// Return whether the native host needs to request a frame for this event.
     #[cfg_attr(any(target_os = "windows", target_os = "ios", target_os = "android", target_arch = "wasm32"), allow(dead_code))]
     pub(crate) fn physical_with_fallback(&mut self, app: &mut dyn AppDriver, event: PhysicalInput, key: Option<KeyEvent>) -> bool {
@@ -127,16 +180,23 @@ impl RuntimeCore {
     /// `physical_then`, carrying a layout-level logical modifier override (such as
     /// [`Modifier::AltGraph`](crate::Modifier::AltGraph) when physical `AltRight` is mapped to
     /// `ISO_Level3_Shift`).
-    pub(crate) fn physical_then_with_modifier(&mut self, app: &mut dyn AppDriver, mut event: PhysicalInput, key: Option<KeyEvent>, base: Option<char>, unhandled: Option<Unhandled>, logical_modifier: Option<crate::Modifier>) -> bool {
+    pub(crate) fn physical_then_with_modifier(&mut self, app: &mut dyn AppDriver, event: PhysicalInput, key: Option<KeyEvent>, base: Option<char>, unhandled: Option<Unhandled>, logical_modifier: Option<crate::Modifier>) -> bool {
+        self.physical_then_with_commands(app, event, key, base, unhandled, logical_modifier, crate::edit::KeyCommands::default())
+    }
+    /// [`Self::physical_then_with_modifier`], also carrying platform text-editing selector
+    /// commands (macOS AppKit `doCommandBySelector:`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn physical_then_with_commands(&mut self, app: &mut dyn AppDriver, mut event: PhysicalInput, key: Option<KeyEvent>, base: Option<char>, unhandled: Option<Unhandled>, logical_modifier: Option<crate::Modifier>, commands: crate::edit::KeyCommands) -> bool {
         pair_text(&mut event, key.as_ref());
         if self.cancel_drag_key(&event) { self.kbd.note_key_consumed(true); return true; }
         // A key ends a middle-click autoscroll, and does nothing else.
         if matches!(event, PhysicalInput::Key { pressed: true, .. }) && self.pointer.autoscroll_key() { self.kbd.note_key_consumed(true); return true; }
-        if key.is_none() && matches!(event, PhysicalInput::Modifiers(_) | PhysicalInput::Key { pressed: false, .. }) {
+        if key.is_none() && commands.is_empty() && matches!(event, PhysicalInput::Modifiers(_) | PhysicalInput::Key { pressed: false, .. }) {
             return self.physical_observation_with_modifier(app, event, logical_modifier);
         }
         if !matches!(event, PhysicalInput::Key { pressed: false, .. }) { self.dismiss_help(); }
-        self.frame.queue.push(Action::Physical(event, key.map(|key| Fallback { key, base, unhandled }), logical_modifier));
+        let fallback = (key.is_some() || !commands.is_empty()).then(|| Fallback { key, base, unhandled, commands });
+        self.frame.queue.push(Action::Physical(event, fallback, logical_modifier));
         true
     }
     /// Modifier/release events have no logical action. When input is already queued,
@@ -193,16 +253,18 @@ impl RuntimeCore {
             | Code::Hyper | Code::CapsLock | Code::Fn);
         match event {
             PhysicalInput::Key { key, pressed: true, repeat, .. } => {
-                if self.kbd.held_gate(Some(key), fallback.as_ref().map(|f| &f.key.key), repeat) {
+                let logical_key = fallback.as_ref().and_then(|f| f.key.as_ref()).map(|k| &k.key);
+                if self.kbd.held_gate(Some(key), logical_key, repeat) {
                     self.kbd.note_key_consumed(false);
                     return false;
                 }
-                if !is_mod(key) { self.note_key_down(app, repeat); }
+                if !is_mod(key) { self.note_key_down(app, Some(key), logical_key, repeat); }
             }
             PhysicalInput::Key { key, pressed: false, .. } => {
                 self.kbd.release_held(key);
-                if fallback.is_none() && !is_mod(key) && self.composing(app) {
-                    self.kbd.composing_release();
+                if fallback.as_ref().and_then(|f| f.key.as_ref()).is_none() && !is_mod(key) {
+                    let composing = self.composing(app);
+                    self.kbd.release_unrouted_key(composing, Some(key), None);
                 }
             }
             PhysicalInput::FocusLost => {
@@ -214,6 +276,11 @@ impl RuntimeCore {
         }
         let repeat = matches!(event, PhysicalInput::Key { repeat: true, .. });
         let code = match event { PhysicalInput::Key { key, .. } => Some(key), _ => None };
+        let pending_fallback = match (&event, &fallback) {
+            (PhysicalInput::Key { pressed: true, repeat, .. }, Some(Fallback { unhandled: Some(u), .. }))
+                if u.fires_on(*repeat) => Some(u.kind()),
+            _ => None,
+        };
         // Live-only when every handler that took the event said so (`Tx::live_only`);
         // local-only when every handler that took the event stayed local (`Tx::local_only` / `live_only`).
         let mut live = None;
@@ -227,16 +294,24 @@ impl RuntimeCore {
             fold_local(&mut local, true, &chord_tx);
         }
         merge(tx, chord_tx);
-        let consumed = self.offer_physical(app, &event, tx, &mut live, &mut local);
+        let consumed = self.offer_physical(app, &event, pending_fallback, tx, &mut live, &mut local);
         let observed = matches!(event, PhysicalInput::FocusLost) && self.observe_focus_lost(app, tx, &mut live, &mut local);
         let modifier = self.modifier_dispatch(app, &event, logical_modifier, consumed, tx, &mut live, &mut local);
+        let (access_consumed, access_cues) = self.handle_physical_access_keys(app, &event, logical_modifier, consumed || modifier, tx, &mut live, &mut local);
         let earlier = consumed || observed || chord;
         let (fallback_consumed, fallback_commits) = if earlier {
+            if let PhysicalInput::Key { key, pressed: false, .. } = event
+                && let Some(logical_key) = fallback.as_ref().and_then(|fb| fb.key.as_ref()).map(|k| &k.key)
+                && !is_mod(key)
+            {
+                let composing = self.composing(app);
+                self.kbd.release_unrouted_key(composing, Some(key), Some(logical_key));
+            }
             (false, false)
         } else {
             match fallback {
                 // A release's logical key, for `on_key_up`.
-                Some(Fallback { key, base, .. }) if matches!(event, PhysicalInput::Key { pressed: false, .. }) => {
+                Some(Fallback { key: Some(key), base, .. }) if matches!(event, PhysicalInput::Key { pressed: false, .. }) => {
                     let mut one = Tx { physical_key: code, key_base: base, ..self.transaction(app) };
                     let ran = self.route_key_up(app, &key, &mut one);
                     fold_live(&mut live, ran, &one);
@@ -244,12 +319,16 @@ impl RuntimeCore {
                     merge(tx, one);
                     (ran, ran)
                 }
-                Some(Fallback { key, base, unhandled }) => {
-                    let mut one = Tx { physical_key: code, key_base: base, ..self.transaction(app) };
-                    let outcome = self.route_key(app, &key, repeat, &mut one);
+                Some(Fallback { key: Some(key), base, unhandled, commands }) => {
+                    let mut one = Tx {
+                        physical_key: code,
+                        key_base: base,
+                        key_fallback: pending_fallback,
+                        ..self.transaction(app)
+                    };
+                    let outcome = self.route_key_with_commands(app, &key, repeat, &commands, &mut one);
                     let took = outcome.consumed();
-                    // A held key repeats a menu item, as AppKit's own equivalents do, but closes once.
-                    let unhandled = unhandled.filter(|u| !took && (!repeat || matches!(u, Unhandled::Menu(_))));
+                    let unhandled = unhandled.filter(|u| !took && u.fires_on(repeat));
                     let fell = unhandled.is_some();
                     match unhandled {
                         Some(Unhandled::Close) => one.request_user_close(),
@@ -264,11 +343,27 @@ impl RuntimeCore {
                     merge(tx, one);
                     (took || fell, commits)
                 }
-                None => (false, false),
+                Some(Fallback { key: None, base, commands, .. })
+                    if matches!(event, PhysicalInput::Key { pressed: true, .. }) && !commands.is_empty() =>
+                {
+                    let mut one = Tx {
+                        physical_key: code,
+                        key_base: base,
+                        key_repeat: repeat,
+                        ..self.transaction(app)
+                    };
+                    let outcome = self.route_commands_only(app, &commands, &mut one);
+                    let commits = outcome.commits();
+                    fold_live(&mut live, commits, &one);
+                    fold_local(&mut local, commits, &one);
+                    merge(tx, one);
+                    (outcome.consumed(), commits)
+                }
+                Some(Fallback { key: None, .. }) | None => (false, false),
             }
         };
-        let key_consumed = earlier || modifier || fallback_consumed;
-        let key_commits = earlier || modifier || fallback_commits;
+        let key_consumed = earlier || modifier || access_consumed || fallback_consumed;
+        let key_commits = earlier || modifier || access_consumed || access_cues || fallback_commits;
         if matches!(event, PhysicalInput::Key { pressed: true, .. }) {
             self.kbd.note_key_consumed(key_consumed);
         }
@@ -289,11 +384,15 @@ impl RuntimeCore {
         true
     }
     /// The focused element's `on_physical_input` handler; true if it consumed `event`.
-    fn offer_physical(&mut self, app: &mut dyn AppDriver, event: &PhysicalInput, tx: &mut Tx, live: &mut Option<bool>, local: &mut Option<bool>) -> bool {
+    fn offer_physical(&mut self, app: &mut dyn AppDriver, event: &PhysicalInput, key_fallback: Option<crate::KeyFallback>, tx: &mut Tx, live: &mut Option<bool>, local: &mut Option<bool>) -> bool {
         let Some(i) = self.kbd.focus.path().and_then(|p| self.node_index(p)) else { return false };
         let Some(handler) = self.tree.nodes[i].focus.physical.clone() else { return false };
         let node_local = self.is_node_local_only(i);
-        let mut one = Tx { key_repeat: matches!(event, PhysicalInput::Key { repeat: true, .. }), ..self.transaction(app) };
+        let mut one = Tx {
+            key_repeat: matches!(event, PhysicalInput::Key { repeat: true, .. }),
+            key_fallback,
+            ..self.transaction(app)
+        };
         let consumed = Tx::took(handler(app.states(), event, &mut one), &mut one);
         if consumed && node_local { one.local_only = true; }
         fold_live(live, consumed, &one);
@@ -325,7 +424,7 @@ impl RuntimeCore {
         let mut local = None;
         let (consumed, observed) = if self.panic_recovery_enabled() {
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let consumed = self.offer_physical(app, &PhysicalInput::FocusLost, &mut tx, &mut live, &mut local);
+                let consumed = self.offer_physical(app, &PhysicalInput::FocusLost, None, &mut tx, &mut live, &mut local);
                 let observed = self.observe_focus_lost(app, &mut tx, &mut live, &mut local);
                 (consumed, observed)
             })) {
@@ -338,7 +437,7 @@ impl RuntimeCore {
             }
         } else {
             (
-                self.offer_physical(app, &PhysicalInput::FocusLost, &mut tx, &mut live, &mut local),
+                self.offer_physical(app, &PhysicalInput::FocusLost, None, &mut tx, &mut live, &mut local),
                 self.observe_focus_lost(app, &mut tx, &mut live, &mut local),
             )
         };

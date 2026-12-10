@@ -2,7 +2,7 @@
 
 use super::{Gpu, Renderer, warm_machine::ShutdownOutcome, warmup::WarmRenderer};
 use crate::compose::GpuHandle;
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -10,7 +10,13 @@ use std::time::Duration;
 /// app turns that off, so the window renders with the pipeline compiled here.
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 
-struct Prewarmed(Gpu, WarmRenderer);
+/// Declared with `renderer` before `gpu` so `WarmRenderer` (`effect_warm`, `pinned_building`)
+/// cancels and joins background workers strictly before `Gpu` (`DevicePipelineGuard`,
+/// `wgpu::Device`) tears down.
+pub(super) struct Prewarmed {
+    pub(super) renderer: WarmRenderer,
+    pub(super) gpu: Gpu,
+}
 
 #[derive(Default)]
 enum State {
@@ -60,13 +66,14 @@ impl Slot {
                 let Ok(gpu) = Gpu::try_for_display(Gpu::instance(), wgpu::Features::empty()) else { failed(); return None };
                 #[cfg(test)]
                 let loads_before = super::metallib::thread_loads();
-                let Ok(renderer) = Renderer::try_new_warm(&gpu.device, FORMAT) else { failed(); return None };
-                if is_global { PREPARED.made(generation, gpu.handle(renderer.device_key)); }
+                let Ok(mut renderer) = Renderer::try_new_warm(&gpu.device, FORMAT) else { failed(); return None };
+                renderer.device_key = gpu.device_key();
+                if is_global { PREPARED.made(generation, gpu.handle(gpu.device_key())); }
                 #[cfg(test)]
                 if super::metallib::metallib_enabled() {
                     assert_eq!(super::metallib::thread_loads(), loads_before + 1, "prewarm_gpu loads the precompiled metallib");
                 }
-                Some(Prewarmed(gpu, renderer))
+                Some(Prewarmed { renderer, gpu })
             })
         });
         *state = match thread {
@@ -86,7 +93,7 @@ impl Slot {
     pub(super) fn take(&self) -> Option<(Gpu, Renderer)> {
         let state = std::mem::replace(&mut *self.state.lock().unwrap_or_else(|e| e.into_inner()), State::Done);
         let State::Running(thread) = state else { return None };
-        thread.join().ok().flatten().map(|Prewarmed(gpu, renderer)| (gpu, Renderer::from_warm(renderer)))
+        thread.join().ok().flatten().map(|Prewarmed { renderer, gpu }| (gpu, Renderer::from_warm(renderer)))
     }
 
     /// Starts a new thread if one is working; that one drops its result when it finishes.
@@ -206,6 +213,20 @@ fn run(prepare: Prepare, gpu: GpuHandle) {
 
 static GLOBAL: Slot = Slot::new();
 static PREPARED: Prepared = Prepared::new();
+/// The device a live window or overlay surface draws with on macOS, for shared-device children
+/// such as native `PopupHost` panels.
+static LIVE: Mutex<Weak<Gpu>> = Mutex::new(Weak::new());
+
+pub(super) fn surface_gpu(gpu: &Arc<Gpu>) {
+    *LIVE.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(gpu);
+}
+
+pub(super) fn live() -> Option<Arc<Gpu>> {
+    LIVE.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .upgrade()
+        .filter(|gpu| !gpu.is_lost())
+}
 
 pub(super) fn start() { GLOBAL.start(); }
 pub(super) fn take() -> Option<(Gpu, Renderer)> { GLOBAL.take() }

@@ -5,7 +5,6 @@
 
 use std::ops::Range;
 
-use objc2_metal::MTLTexture;
 use wgpu::{BufferUsages, Extent3d, Origin3d, TexelCopyBufferLayout, TextureAspect, TextureDimension, TextureFormat, TextureUsages};
 
 use super::resource::TextureRaw;
@@ -23,17 +22,10 @@ pub(super) struct Target {
 
 impl Target {
     pub(super) fn of(texture: &TextureRaw) -> Target {
-        let raw = &texture.raw;
-        let clamp = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
-        let three = texture.dimension == TextureDimension::D3;
         Target {
             format: texture.format,
             dimension: texture.dimension,
-            size: Extent3d {
-                width: clamp(raw.width()),
-                height: clamp(raw.height()),
-                depth_or_array_layers: if three { clamp(raw.depth()) } else { texture.layers },
-            },
+            size: texture.size,
             mips: texture.mips,
             samples: texture.sample_count,
         }
@@ -83,6 +75,9 @@ impl Span {
 
     /// The same bytes once copied out of the data on their own, so they start at zero.
     pub(super) fn rebased(self) -> Span { Span { offset: 0, end: self.end - self.offset, ..self } }
+
+    /// A zero-based span for tightly packed or adjusted-stride staging bytes.
+    pub(super) fn packed(len: usize, row: usize, image: usize) -> Span { Span { offset: 0, end: len, row, image } }
 }
 
 /// Why a write or copy was refused; wgpu-core reports each as a validation error.
@@ -219,6 +214,16 @@ pub(super) fn check_buffer_copy(src: BufferSide, from: u64, dst: BufferSide, to:
     if !(size.is_multiple_of(align) && from.is_multiple_of(align) && to.is_multiple_of(align)) { return Err(UnalignedBuffer) }
     if size > src.size - from || to > dst.size || size > dst.size - to { return Err(OutOfBounds) }
     Ok(size)
+}
+
+/// Checks a `Queue::write_buffer` of `len` bytes at `offset`, matching wgpu-core's
+/// `validate_write_buffer_impl` (`COPY_DST` usage, 4-byte offset/length alignment, and bounds).
+pub(super) fn check_write_buffer(buffer: BufferSide, offset: u64, len: u64) -> Result<(), WriteError> {
+    if !buffer.usage.contains(BufferUsages::COPY_DST) { return Err(Usage) }
+    let align = wgpu::COPY_BUFFER_ALIGNMENT;
+    if !(offset.is_multiple_of(align) && len.is_multiple_of(align)) { return Err(UnalignedBuffer) }
+    if offset.checked_add(len).is_none_or(|end| end > buffer.size) { return Err(OutOfBounds) }
+    Ok(())
 }
 
 /// Checks an encoder clear of `size` bytes (the rest of `buffer` when unset) at `offset`, as

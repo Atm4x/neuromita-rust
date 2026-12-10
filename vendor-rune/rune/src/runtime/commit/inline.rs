@@ -69,7 +69,7 @@ pub(in crate::runtime) fn trailing_layout(
 ) -> TrailingPlacement {
     let text_h = clamped_height(layout, spec, scale) / scale;
     let shown_lines = if spec.max_lines > 0 {
-        layout.len().min(spec.max_lines)
+        layout.len().min(spec.max_lines as usize)
     } else {
         layout.len()
     };
@@ -145,11 +145,11 @@ pub(in crate::runtime) fn trailing_size(sizes: &[(usize, [f32; 2])], idx: usize)
 fn nth_direct_child(nodes: &[Node], parent_idx: usize, ord: usize) -> Option<(usize, usize)> {
     let mut cur = 0usize;
     let mut scan = parent_idx + 1;
-    while scan < nodes.len() && nodes[scan].parent.is_some_and(|p| p >= parent_idx) {
-        if nodes[scan].parent == Some(parent_idx) {
+    while scan < nodes.len() && nodes[scan].parent().is_some_and(|p| p >= parent_idx) {
+        if nodes[scan].parent() == Some(parent_idx) {
             let start = scan;
             scan += 1;
-            while scan < nodes.len() && nodes[scan].parent.is_some_and(|p| p >= start) {
+            while scan < nodes.len() && nodes[scan].parent().is_some_and(|p| p >= start) {
                 scan += 1;
             }
             if cur == ord {
@@ -175,7 +175,7 @@ pub(in crate::runtime) fn measure_trailing_children(
 ) -> Vec<(usize, [f32; 2])> {
     let mut parents = Vec::new();
     for (i, n) in nodes.iter().enumerate() {
-        if n.text.as_deref().is_some_and(|t| t.cold.trailing_last_line.is_some()) {
+        if n.text_spec().is_some_and(|t| t.cold.trailing_last_line.is_some()) {
             parents.push(i);
         }
     }
@@ -187,7 +187,7 @@ pub(in crate::runtime) fn measure_trailing_children(
     // `&sizes[k + 1..]` strictly ascending by node index.
     for k in (0..parents.len()).rev() {
         let parent_idx = parents[k];
-        let trailing = nodes[parent_idx].text.as_deref().unwrap().cold.trailing_last_line.unwrap();
+        let trailing = nodes[parent_idx].text_spec().unwrap().cold.trailing_last_line.unwrap();
         let sz = if let Some((child_idx, _)) = nth_direct_child(nodes, parent_idx, trailing.child as usize) {
             let room = Size {
                 width: AvailableSpace::MaxContent,
@@ -212,6 +212,65 @@ pub(in crate::runtime) fn measure_trailing_children(
     sizes
 }
 
+/// Like [`measure_trailing_children`], releasing preserved text layouts on re-measured leaves.
+pub(in crate::runtime) fn measure_trailing_children_mut(
+    taffy: &mut LayoutEngine,
+    nodes: &mut [Node],
+    text: &mut TextSystem,
+    scale: f32,
+) -> Vec<(usize, [f32; 2])> {
+    measure_trailing_children_mut_inner(taffy, nodes, text, scale, None)
+}
+
+/// Like [`measure_trailing_children_mut`], recording released leaves for in-place `live_size`.
+pub(in crate::runtime) fn measure_trailing_children_recording(
+    taffy: &mut LayoutEngine,
+    nodes: &mut [Node],
+    text: &mut TextSystem,
+    scale: f32,
+    released: &mut super::text_layout::ReleasedTextMap,
+) -> Vec<(usize, [f32; 2])> {
+    measure_trailing_children_mut_inner(taffy, nodes, text, scale, Some(released))
+}
+
+fn measure_trailing_children_mut_inner(
+    taffy: &mut LayoutEngine,
+    nodes: &mut [Node],
+    text: &mut TextSystem,
+    scale: f32,
+    mut released: Option<&mut super::text_layout::ReleasedTextMap>,
+) -> Vec<(usize, [f32; 2])> {
+    let mut parents = Vec::new();
+    for (i, n) in nodes.iter().enumerate() {
+        if n.text_spec().is_some_and(|t| t.cold.trailing_last_line.is_some()) {
+            parents.push(i);
+        }
+    }
+    if parents.is_empty() {
+        return Vec::new();
+    }
+    let mut sizes = vec![(0usize, [0.0f32; 2]); parents.len()];
+    for k in (0..parents.len()).rev() {
+        let parent_idx = parents[k];
+        let trailing = nodes[parent_idx].text_spec().unwrap().cold.trailing_last_line.unwrap();
+        let sz = if let Some((child_idx, _)) = nth_direct_child(nodes, parent_idx, trailing.child as usize) {
+            let room = Size { width: AvailableSpace::MaxContent, height: AvailableSpace::MaxContent };
+            let child_taffy = nodes[child_idx].taffy;
+            if let Some(released) = released.as_deref_mut() {
+                super::text_layout::compute_layout_with_trailing_live(taffy, child_taffy, room, false, nodes, text, scale, &sizes[k + 1..], released);
+            } else {
+                super::text_layout::compute_layout_with_trailing_mut(taffy, child_taffy, room, nodes, text, scale, &sizes[k + 1..]);
+            }
+            let l = taffy.box_layout(child_taffy);
+            [l.w.max(0.0), l.h.max(0.0)]
+        } else {
+            [0.0, 0.0]
+        };
+        sizes[k] = (parent_idx, sz);
+    }
+    sizes
+}
+
 /// Whether node `i` is an elided inline child of a text node (zeroed out by
 /// [`place_inline_children`] when `truncate` or `max_lines` cut its box). Paint, hit testing,
 /// AccessKit, and the web mirror skip the child and its entire subtree while hidden; widening
@@ -222,9 +281,9 @@ pub(crate) fn is_elided_inline_child(nodes: &[Node], i: usize) -> bool {
     n.local.w <= 0.0
         && n.local.h <= 0.0
         && n.target == [0.0; 4]
-        && n.parent.is_some_and(|p| {
+        && n.parent().is_some_and(|p| {
             nodes[p]
-                .text
+                .text()
                 .as_ref()
                 .is_some_and(|t| !t.cold.inline_boxes.is_empty() || !t.cold.line_widgets.is_empty())
         })
@@ -240,7 +299,31 @@ pub(in crate::runtime) fn place_inline_children(
     parent_idx: usize,
     scale: f32,
 ) {
-    let Some(spec) = nodes[parent_idx].text.as_deref() else { return };
+    place_inline_children_inner(taffy, text, nodes, parent_idx, scale, None);
+}
+
+/// Like [`place_inline_children`], preserving prior layout identity on released child leaves
+/// during in-place `live_size` and `live_text_reflow` passes.
+pub(in crate::runtime) fn place_inline_children_recording(
+    taffy: &mut LayoutEngine,
+    text: &mut TextSystem,
+    nodes: &mut [Node],
+    parent_idx: usize,
+    scale: f32,
+    released: &mut super::text_layout::ReleasedTextMap,
+) {
+    place_inline_children_inner(taffy, text, nodes, parent_idx, scale, Some(released));
+}
+
+fn place_inline_children_inner(
+    taffy: &mut LayoutEngine,
+    text: &mut TextSystem,
+    nodes: &mut [Node],
+    parent_idx: usize,
+    scale: f32,
+    mut released: Option<&mut super::text_layout::ReleasedTextMap>,
+) {
+    let Some(spec) = nodes[parent_idx].text_spec() else { return };
     let has_inline = !spec.cold.inline_boxes.is_empty();
     let trailing = spec.cold.trailing_last_line;
     let has_widgets = !spec.cold.line_widgets.is_empty();
@@ -248,26 +331,28 @@ pub(in crate::runtime) fn place_inline_children(
         return;
     }
     if has_widgets {
-        place_line_widgets(taffy, text, nodes, parent_idx, scale);
+        place_line_widgets(taffy, text, nodes, parent_idx, scale, released);
         return;
     }
-    let Some(crate::text::TextLayout::Single(layout)) = nodes[parent_idx].text_layout.as_ref() else {
+    let Some(laid) = nodes[parent_idx].text_layout().cloned() else {
         return;
     };
-    let layout = layout.clone();
-    let flow = TextFlow::Single(&layout);
+    let Some(layout) = laid.single().or_else(|| laid.columns().map(|c| &c.layout)).cloned() else {
+        return;
+    };
+    let flow = laid.view();
     let x0 = nodes[parent_idx].inset[0];
     let x1 = (nodes[parent_idx].local.w - nodes[parent_idx].inset[2]).max(x0);
     let y0 = nodes[parent_idx].inset[1];
     let y1 = (nodes[parent_idx].local.h - nodes[parent_idx].inset[3]).max(y0);
-    let ox = text_x(spec, x0, x1, text_width(layout.full_width()) / scale, flow.flow());
+    let ox = text_x(spec, x0, x1, text_width(flow.full_width()) / scale, flow.flow());
     let oy = text_y(spec, y0, y1, text_height(spec, flow, scale) / scale);
     let parent_target = [nodes[parent_idx].target[0], nodes[parent_idx].target[1]];
 
     let runs: Cow<'_, [InlineBoxRun]> = if has_inline {
         match nodes[parent_idx].elided {
             None => Cow::Borrowed(&spec.cold.inline_boxes),
-            Some(elision) => Cow::Owned(elision.inline_boxes(&spec.cold.inline_boxes, spec.content.len())),
+            Some(elision) => Cow::Owned(elision.inline_boxes(&spec.cold.inline_boxes, spec.display_str(nodes[parent_idx].input.as_deref()).len())),
         }
     } else {
         Cow::Borrowed(&[])
@@ -276,11 +361,11 @@ pub(in crate::runtime) fn place_inline_children(
     // Collect direct children of `parent_idx` in tree order and each child's subtree end.
     let mut direct: Vec<(usize, usize)> = Vec::new();
     let mut scan = parent_idx + 1;
-    while scan < nodes.len() && nodes[scan].parent.is_some_and(|p| p >= parent_idx) {
-        if nodes[scan].parent == Some(parent_idx) {
+    while scan < nodes.len() && nodes[scan].parent().is_some_and(|p| p >= parent_idx) {
+        if nodes[scan].parent() == Some(parent_idx) {
             let start = scan;
             scan += 1;
-            while scan < nodes.len() && nodes[scan].parent.is_some_and(|p| p >= start) {
+            while scan < nodes.len() && nodes[scan].parent().is_some_and(|p| p >= start) {
                 scan += 1;
             }
             direct.push((start, scan));
@@ -295,22 +380,25 @@ pub(in crate::runtime) fn place_inline_children(
     // Map direct child ordinal -> placed `[x, y, w, h]` in parent-local points.
     let mut placed: Vec<Option<[f32; 4]>> = vec![None; direct.len()];
     if has_inline {
-        for line in layout.lines() {
-            for item in line.items() {
-                let PositionedLayoutItem::InlineBox(b) = item else { continue };
-                if b.id & INLINE_BOX == 0 {
-                    continue;
-                }
-                let run_idx = (b.id & !INLINE_BOX) as usize;
-                let Some(run) = runs.get(run_idx) else { continue };
-                let ord = run.child as usize;
-                if let Some(slot) = placed.get_mut(ord) {
-                    *slot = Some([
-                        ox + b.x / scale,
-                        oy + b.y / scale,
-                        b.width / scale,
-                        b.height / scale,
-                    ]);
+        for piece in flow.pieces() {
+            for li in piece.line_range() {
+                let Some(line) = piece.layout.get(li) else { continue };
+                for item in line.items() {
+                    let PositionedLayoutItem::InlineBox(b) = item else { continue };
+                    if b.id & INLINE_BOX == 0 {
+                        continue;
+                    }
+                    let run_idx = (b.id & !INLINE_BOX) as usize;
+                    let Some(run) = runs.get(run_idx) else { continue };
+                    let ord = run.child as usize;
+                    if let Some(slot) = placed.get_mut(ord) {
+                        *slot = Some([
+                            ox + (piece.x + b.x) / scale,
+                            oy + (piece.y + b.y) / scale,
+                            b.width / scale,
+                            b.height / scale,
+                        ]);
+                    }
                 }
             }
         }
@@ -321,18 +409,24 @@ pub(in crate::runtime) fn place_inline_children(
         && let Some(&(child_idx, _)) = direct.get(tr.child as usize)
     {
         let container_w = (x1 - x0).max(0.0);
-        let mut l = taffy.box_layout(nodes[child_idx].taffy);
+        let child_taffy = nodes[child_idx].taffy;
+        let mut l = taffy.box_layout(child_taffy);
         if l.w > container_w + 0.5 && container_w > 0.0 {
             let room = Size {
                 width: AvailableSpace::Definite(container_w),
                 height: AvailableSpace::MaxContent,
             };
-            compute_layout(taffy, nodes[child_idx].taffy, room, nodes, text, scale);
-            l = taffy.box_layout(nodes[child_idx].taffy);
+            if let Some(released) = released.as_deref_mut() {
+                super::text_layout::compute_layout_with_trailing_live(taffy, child_taffy, room, false, nodes, text, scale, &[], released);
+            } else {
+                super::text_layout::compute_layout_mut(taffy, child_taffy, room, nodes, text, scale);
+            }
+            l = taffy.box_layout(child_taffy);
         }
         let cw = l.w.max(0.0);
         let ch = l.h.max(0.0);
-        let content = nodes[parent_idx].elided.is_none().then_some(spec.content.as_str());
+        let spec = nodes[parent_idx].text_spec().unwrap();
+        let content = nodes[parent_idx].elided.is_none().then_some(spec.display_str(nodes[parent_idx].input.as_deref()));
         let tp = trailing_layout(&layout, spec, nodes[parent_idx].flow, content, tr.gap, cw, ch, Some(container_w), scale);
         let cy = if tp.on_last_line { oy + tp.y } else { y0 + tp.y };
         placed[tr.child as usize] = Some([x0 + tp.x, cy, cw, ch]);
@@ -349,7 +443,12 @@ pub(in crate::runtime) fn place_inline_children(
             width: AvailableSpace::Definite(w.max(0.0)),
             height: AvailableSpace::Definite(h.max(0.0)),
         };
-        compute_layout(taffy, nodes[child_idx].taffy, room, nodes, text, scale);
+        let child_taffy = nodes[child_idx].taffy;
+        if let Some(released) = released.as_deref_mut() {
+            super::text_layout::compute_layout_with_trailing_live(taffy, child_taffy, room, false, nodes, text, scale, &[], released);
+        } else {
+            super::text_layout::compute_layout_mut(taffy, child_taffy, room, nodes, text, scale);
+        }
     }
 
     // Write `local`, `target`, and `inset` for each child subtree (or zero if elided).
@@ -369,14 +468,14 @@ pub(in crate::runtime) fn place_inline_children(
 
             for d in child_idx + 1..sub_end {
                 let mut dl = taffy.box_layout(nodes[d].taffy);
-                if let Some(p) = nodes[d].parent.filter(|&p| nodes[p].flow == Flow::Rtl && nodes[d].pin == Pin::Flowing) {
+                if let Some(p) = nodes[d].parent().filter(|&p| nodes[p].flow == Flow::Rtl && nodes[d].pin() == Pin::Flowing) {
                     dl.x = nodes[p].local.w - dl.x - dl.w;
                 }
                 if nodes[d].flow == Flow::Rtl {
                     dl.inset.swap(0, 2);
                 }
                 nodes[d].local = MRect::new(dl.x, dl.y, dl.w, dl.h);
-                let (px, py) = nodes[d].parent.map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
+                let (px, py) = nodes[d].parent().map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
                 let dx = px + dl.x;
                 let dy = py + dl.y;
                 nodes[d].target = [dx, dy, dx + dl.w, dy + dl.h];
@@ -398,9 +497,10 @@ fn place_line_widgets(
     nodes: &mut [Node],
     parent_idx: usize,
     scale: f32,
+    mut released: Option<&mut super::text_layout::ReleasedTextMap>,
 ) {
-    let Some(spec) = nodes[parent_idx].text.as_deref() else { return };
-    let Some(crate::text::TextLayout::Paragraphs(pl)) = nodes[parent_idx].text_layout.as_ref() else {
+    let Some(spec) = nodes[parent_idx].text_spec() else { return };
+    let Some(crate::text::TextLayout::Paragraphs(pl)) = nodes[parent_idx].text_layout() else {
         return;
     };
     let pl = pl.clone();
@@ -414,11 +514,11 @@ fn place_line_widgets(
 
     let mut direct: Vec<(usize, usize)> = Vec::new();
     let mut scan = parent_idx + 1;
-    while scan < nodes.len() && nodes[scan].parent.is_some_and(|p| p >= parent_idx) {
-        if nodes[scan].parent == Some(parent_idx) {
+    while scan < nodes.len() && nodes[scan].parent().is_some_and(|p| p >= parent_idx) {
+        if nodes[scan].parent() == Some(parent_idx) {
             let start = scan;
             scan += 1;
-            while scan < nodes.len() && nodes[scan].parent.is_some_and(|p| p >= start) {
+            while scan < nodes.len() && nodes[scan].parent().is_some_and(|p| p >= start) {
                 scan += 1;
             }
             direct.push((start, scan));
@@ -443,7 +543,12 @@ fn place_line_widgets(
             width: AvailableSpace::Definite(w.max(0.0)),
             height: AvailableSpace::Definite(h.max(0.0)),
         };
-        compute_layout(taffy, nodes[child_idx].taffy, room, nodes, text, scale);
+        let child_taffy = nodes[child_idx].taffy;
+        if let Some(released) = released.as_deref_mut() {
+            super::text_layout::compute_layout_with_trailing_live(taffy, child_taffy, room, false, nodes, text, scale, &[], released);
+        } else {
+            super::text_layout::compute_layout_mut(taffy, child_taffy, room, nodes, text, scale);
+        }
     }
 
     for (&(child_idx, sub_end), rect) in direct.iter().zip(&placed) {
@@ -462,14 +567,14 @@ fn place_line_widgets(
 
             for d in child_idx + 1..sub_end {
                 let mut dl = taffy.box_layout(nodes[d].taffy);
-                if let Some(p) = nodes[d].parent.filter(|&p| nodes[p].flow == Flow::Rtl && nodes[d].pin == Pin::Flowing) {
+                if let Some(p) = nodes[d].parent().filter(|&p| nodes[p].flow == Flow::Rtl && nodes[d].pin() == Pin::Flowing) {
                     dl.x = nodes[p].local.w - dl.x - dl.w;
                 }
                 if nodes[d].flow == Flow::Rtl {
                     dl.inset.swap(0, 2);
                 }
                 nodes[d].local = MRect::new(dl.x, dl.y, dl.w, dl.h);
-                let (px, py) = nodes[d].parent.map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
+                let (px, py) = nodes[d].parent().map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
                 let dx = px + dl.x;
                 let dy = py + dl.y;
                 nodes[d].target = [dx, dy, dx + dl.w, dy + dl.h];
@@ -498,14 +603,14 @@ pub(in crate::runtime) fn place_inline_children_live(
 ) {
     place_inline_children(taffy, text, nodes, parent_idx, scale);
     let mut sub_end = parent_idx + 1;
-    while sub_end < nodes.len() && nodes[sub_end].parent.is_some_and(|p| p >= parent_idx) {
+    while sub_end < nodes.len() && nodes[sub_end].parent().is_some_and(|p| p >= parent_idx) {
         sub_end += 1;
     }
     for d in parent_idx + 1..sub_end {
-        if nodes[d].text.is_some() && (nodes[d].local.w > 0.0 || nodes[d].local.h > 0.0) {
+        if nodes[d].text().is_some() && (nodes[d].local.w > 0.0 || nodes[d].local.h > 0.0) {
             let w = (taffy.box_layout(nodes[d].taffy).w - nodes[d].inset[0] - nodes[d].inset[2]).max(0.0);
             super::relayout::lay_out_text(text, &mut nodes[d], w, scale);
-            if nodes[d].text.as_ref().is_some_and(|t| !t.cold.inline_boxes.is_empty()) {
+            if nodes[d].text().is_some_and(|t| !t.cold.inline_boxes.is_empty()) {
                 place_inline_children(taffy, text, nodes, d, scale);
             }
         }

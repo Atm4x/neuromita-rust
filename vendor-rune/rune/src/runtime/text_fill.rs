@@ -19,7 +19,7 @@ impl types::TreeState {
     pub(super) fn text_fill_due(&self, text_rows: &HashMap<NodeId, (f32, f32)>) -> bool {
         text_rows.iter().any(|(&id, &(r0, r1))| {
             let Some(n) = self.node_by_id(id) else { return false };
-            let Some(crate::text::TextLayout::Paragraphs(p)) = &n.text_layout else { return false };
+            let Some(crate::text::TextLayout::Paragraphs(p)) = &n.text_layout() else { return false };
             if !p.waiting() { return false; }
             if n.input.is_some() { return true; }
             let reach = (r1 - r0).max(0.0) + 1.0;
@@ -59,18 +59,23 @@ impl RuntimeCore {
         cover: Option<(f32, [f32; 2])>,
         scale_motion: ScaleMotion,
         rest: f32,
+        moving_to_one: bool,
         gliding: bool,
         shown: [f32; 2],
     ) {
         if self.tree.nodes[i].input.is_some() { return; }
-        let (Some(spec), Some(crate::text::TextLayout::Paragraphs(p))) = (&self.tree.nodes[i].text, &self.tree.nodes[i].text_layout) else { return };
+        let (Some(spec), Some(crate::text::TextLayout::Paragraphs(p))) = (&self.tree.nodes[i].text(), &self.tree.nodes[i].text_layout()) else { return };
         if !p.waiting() { return; }
         let s = self.env.scale;
         let tk = if cover.is_some() { 1.0 } else { sc };
         let zk = match cover { Some((k, _)) => k, None => sc };
         let raster = if cover.is_some() { 1.0 } else { scale_motion.raster(sc, rest) };
         let still = scale_motion == ScaleMotion::Still;
-        let exact_dy = if cover.is_none() && (sc - 1.0).abs() <= 1e-5 { exact_off[1] } else { 0.0 };
+        let exact_dy = if cover.is_none() && ((sc - 1.0).abs() <= 1e-5 || moving_to_one) {
+            exact_off[1]
+        } else {
+            0.0
+        };
         let (zr1, zr3) = match cover {
             Some((k, c)) => (r[1] + c[1] * s, r[1] + (c[1] + self.tree.nodes[i].local.h * k) * s),
             None => (r[1] + exact_dy, r[3] + exact_dy),
@@ -83,8 +88,9 @@ impl RuntimeCore {
         if !p.paragraphs.iter().any(|q| !q.shaped && q.y + q.height >= rows.0 && q.y <= rows.1) { return; }
         let p = p.clone();
         if let Some((built, moved)) = self.text.fill_paragraphs(&p, std::time::Duration::MAX, rows, 0.0) {
-            self.tree.nodes[i].text_layout = Some(crate::text::TextLayout::Paragraphs(built));
-            self.tree.nodes[i].text_epoch = self.text.text_epoch();
+            self.tree.nodes[i].set_text_layout(Some(crate::text::TextLayout::Paragraphs(built)));
+            self.tree.nodes[i].set_text_epoch(self.text.text_epoch());
+            self.tree.text_fill_gen = self.tree.text_fill_gen.wrapping_add(1);
             if moved { self.commit.dirty = true; }
         }
     }
@@ -93,7 +99,7 @@ impl RuntimeCore {
         let mut more = false;
         for i in 0..self.tree.nodes.len() {
             let is_input = self.tree.nodes[i].input.is_some();
-            let Some(crate::text::TextLayout::Paragraphs(p)) = &self.tree.nodes[i].text_layout else { continue };
+            let Some(crate::text::TextLayout::Paragraphs(p)) = &self.tree.nodes[i].text_layout() else { continue };
             if !p.waiting() { continue; }
             let id = self.tree.nodes[i].id;
             let rows = match (is_input, self.paint.text_rows.get(&id).copied()) {
@@ -113,9 +119,10 @@ impl RuntimeCore {
                 more |= built.paragraphs.iter().any(|q| !q.shaped && q.y + q.height >= rows.0 - eff_reach && q.y <= rows.1 + eff_reach);
             }
             let n = &mut self.tree.nodes[i];
-            n.text_layout = Some(crate::text::TextLayout::Paragraphs(built));
-            n.text_epoch = self.text.text_epoch();
+            n.set_text_layout(Some(crate::text::TextLayout::Paragraphs(built)));
+            n.set_text_epoch(self.text.text_epoch());
             n.epoch = paint_keep::next_epoch();
+            self.tree.text_fill_gen = self.tree.text_fill_gen.wrapping_add(1);
             // A waiting height is exact; should one not be, the field lays out again.
             if moved {
                 #[cfg(debug_assertions)]
@@ -126,7 +133,7 @@ impl RuntimeCore {
         let tree = &self.tree;
         self.paint.text_rows.retain(|&id, _| {
             tree.node_by_id(id)
-                .and_then(|n| n.text_layout.as_ref())
+                .and_then(|n| n.text_layout())
                 .is_some_and(|l| matches!(l, crate::text::TextLayout::Paragraphs(p) if p.waiting()))
         });
         more

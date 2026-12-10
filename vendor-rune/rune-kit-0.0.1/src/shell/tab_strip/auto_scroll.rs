@@ -18,8 +18,8 @@ const THRESHOLD: f32 = 0.05;
 const TOLERANCE: f32 = 10.0;
 /// One frame at 60 Hz, as a browser's animation frame schedules each step.
 const FRAME: Duration = Duration::from_micros(16_667);
-/// The most strips kept between views; past it they're all dropped, and come back on their next
-/// commit.
+/// The most strips kept between views; past it unreferenced entries are dropped first, clearing
+/// the map only if `KEPT` live strips are still held.
 const KEPT: usize = 64;
 
 /// Where one strip's scroll viewport is and how far it has scrolled. Found while the view builds,
@@ -29,19 +29,27 @@ pub(super) struct View {
     rect: Live<[f32; 4]>,
 }
 
-thread_local! {
-    static VIEWS: RefCell<HashMap<(u64, String), Rc<View>>> = RefCell::new(HashMap::new());
+#[derive(Default)]
+struct ViewMap(HashMap<String, Rc<View>>);
+
+fn view_map() -> Rc<RefCell<ViewMap>> {
+    rune::runtime_slot(ViewMap::default, None)
 }
 
 pub(super) fn view(key: &str) -> Rc<View> {
-    let id = (rune::current_runtime_id(), key.to_owned());
-    VIEWS.with(|views| {
-        let mut views = views.borrow_mut();
-        if views.len() >= KEPT && !views.contains_key(&id) {
+    let slot = view_map();
+    let mut guard = slot.borrow_mut();
+    let views = &mut guard.0;
+    if views.len() >= KEPT && !views.contains_key(key) {
+        views.retain(|_, view| Rc::strong_count(view) > 1);
+        if views.len() >= KEPT {
             views.clear();
         }
-        views.entry(id).or_insert_with(|| Rc::new(View { pos: Cell::new(ScrollPos::default()), rect: Live::new([0.0; 4]) })).clone()
-    })
+    }
+    views
+        .entry(key.to_owned())
+        .or_insert_with(|| Rc::new(View { pos: Cell::new(ScrollPos::default()), rect: Live::new([0.0; 4]) }))
+        .clone()
 }
 
 /// Has the strip's scroll viewport report where it is and how far it scrolled into `v`.
@@ -85,4 +93,37 @@ pub(super) fn step(v: &View, key: &str, vertical: bool, d: &Drag, tx: &mut Tx) {
     v.pos.set(moved);
     if vertical { tx.scroll_to_instant(key, 0.0, to) } else { tx.scroll_to_instant(key, to, 0.0) }
     tx.drag_repeat_after(FRAME);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn views_retains_live_handles_before_falling_back_to_clear() {
+        let map = view_map();
+        map.borrow_mut().0.clear();
+        let live = view("live-strip");
+        for i in 0..KEPT {
+            let stale = view(&format!("stale-{i}"));
+            drop(stale);
+        }
+        assert!(
+            Rc::ptr_eq(&view("live-strip"), &live),
+            "live watched View handle must survive stale eviction"
+        );
+        assert!(
+            map.borrow().0.len() < KEPT,
+            "stale unreferenced entries should be pruned"
+        );
+
+        // When KEPT live handles are held simultaneously, fall back to clear() to stay bounded.
+        map.borrow_mut().0.clear();
+        let held: Vec<Rc<View>> = (0..KEPT).map(|i| view(&format!("held-{i}"))).collect();
+        let overflow = view("overflow-strip");
+        assert_eq!(map.borrow().0.len(), 1);
+        assert!(Rc::ptr_eq(&view("overflow-strip"), &overflow));
+        assert!(!Rc::ptr_eq(&view("held-0"), &held[0]));
+        drop(held);
+    }
 }

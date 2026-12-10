@@ -77,7 +77,7 @@ fn releases(s: &State) -> El {
                 .focusable(true)
                 .child(label(&rec.title, 12.0, 600.0, TEXT).grow(1.0).truncate())
                 .child(label(&rec.date, 11.0, 450.0, SUBTLE))
-                .on_press_tx(move |_: &mut State, tx| {
+                .on_press(move |_: &mut State, tx: &mut rune::Tx| {
                     let _ = tx.open_url(&url);
                 }),
         );

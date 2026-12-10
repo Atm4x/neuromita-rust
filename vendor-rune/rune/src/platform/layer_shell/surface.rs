@@ -2,7 +2,7 @@
 
 use super::*;
 
-pub(super) fn wayland_input_rect(r: &[f32; 4]) -> Option<[i32; 4]> {
+pub(crate) fn wayland_input_rect(r: &[f32; 4]) -> Option<[i32; 4]> {
     if r.iter().any(|v| v.is_nan()) { return None; }
     let x0 = (r[0].floor() as i64).clamp(i64::from(i32::MIN), i64::from(i32::MAX));
     let y0 = (r[1].floor() as i64).clamp(i64::from(i32::MIN), i64::from(i32::MAX));
@@ -170,6 +170,7 @@ impl LayerSurface {
             seen_drain_gen,
             close_reason: None,
             wake: None,
+            secure_focus: false,
             key_watchdog: None,
             #[cfg(test)]
             key_watchdog_stall: key_watchdog::STALL_TIMEOUT,
@@ -189,11 +190,23 @@ impl LayerSurface {
     pub(crate) fn watch_exclusive_keys(&mut self, wake: Waker, hold_keys: bool) {
         self.state.dnd.set_wake(wake.clone());
         self.wake = Some(wake);
+        if !self.options.release_keys_on_stall {
+            return;
+        }
         let Some(layer) = self.role.layer() else { return };
         if keyboard::interactivity(self.options.keys, layer.version(), hold_keys)
             == keyboard::Interactivity::Exclusive
         {
             self.arm_key_watchdog(|| {});
+        }
+    }
+
+    /// Publishes whether keyboard focus is inside a secure (password) field so the watchdog never
+    /// releases exclusive keys while secrets may be typed.
+    pub(crate) fn set_secure_focus(&mut self, secure: bool) {
+        self.secure_focus = secure;
+        if let Some(watchdog) = &self.key_watchdog {
+            watchdog.set_secure_focus(secure);
         }
     }
 
@@ -204,8 +217,12 @@ impl LayerSurface {
     }
 
     /// Runs `send` and arms the exclusive-keyboard watchdog under its lock, lazily spawning the
-    /// watchdog thread on the first exclusive hold when a loop waker is attached.
+    /// watchdog thread on the first exclusive hold when enabled and a loop waker is attached.
     fn arm_key_watchdog(&mut self, send: impl FnOnce()) {
+        if !self.options.release_keys_on_stall {
+            send();
+            return;
+        }
         if self.key_watchdog.is_none()
             && !self.state.readiness.closed()
             && let Some(wake) = &self.wake
@@ -219,17 +236,24 @@ impl LayerSurface {
                 return;
             };
             let conn = self.globals.conn().clone();
+            let fd = std::os::fd::AsRawFd::as_raw_fd(&std::os::fd::AsFd::as_fd(&conn));
             let surface = self.surface.clone();
             let shortcuts_inhibit = Arc::clone(&self.state.shortcuts_inhibit);
-            self.key_watchdog = key_watchdog::KeyWatchdog::spawn(stall, wake.clone(), move || {
-                crate::sync::lock_unpoisoned(&shortcuts_inhibit).watchdog_release();
-                layer.set_keyboard_interactivity(KeyboardInteractivity::None);
-                surface.commit();
-                conn.flush().ok();
-                eprintln!(
-                    "rune: overlay event loop stalled for {stall:?} while holding exclusive keyboard; released keys"
-                );
-            });
+            self.key_watchdog = key_watchdog::KeyWatchdog::spawn_fd(
+                fd,
+                stall,
+                self.secure_focus,
+                wake.clone(),
+                move || {
+                    crate::sync::lock_unpoisoned(&shortcuts_inhibit).watchdog_release();
+                    layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+                    surface.commit();
+                    conn.flush().ok();
+                    eprintln!(
+                        "rune: overlay event loop stalled for {stall:?} while holding exclusive keyboard; released keys"
+                    );
+                },
+            );
         }
         match &self.key_watchdog {
             Some(watchdog) => watchdog.arm_with(send),
@@ -241,36 +265,6 @@ impl LayerSurface {
     /// across overlay hide/show cycles without retaining any per-surface resources.
     pub(crate) fn globals_handle(&self) -> SharedGlobalsHandle {
         self.globals.handle()
-    }
-
-    pub fn set_placement(&mut self, placement: Option<OverlayPlacement>) {
-        self.options.placement = placement;
-    }
-
-    /// True when the bound `zwlr_layer_surface_v1` supports live `set_layer` (protocol v2+).
-    pub fn supports_set_layer(&self) -> bool {
-        self.role.layer().is_some_and(|layer| placement_machine::supports_live_layer_change(layer.version()))
-    }
-
-    /// Updates layer choice, exclusive zone, and edge-spanning policy; sends `set_layer` on v2+
-    /// when the layer changed (caller commits with `place` + `commit`).
-    pub fn set_layer_config(&mut self, config: crate::overlay::wayland_layer::WaylandLayerConfig) {
-        if config.layer != self.layer_config.layer
-            && let Some(layer) = self.role.layer()
-            && placement_machine::supports_live_layer_change(layer.version())
-        {
-            let wl_layer = wayland_layer(config.layer);
-            layer.set_layer(wl_layer);
-            self.set_catcher_layer(wl_layer);
-        }
-        self.layer_config = config;
-    }
-
-    /// Updates the output logical area and display-local pointer anchor used by
-    /// `OverlayPlacement::AtPointer` and origin tracking on live placement updates.
-    pub fn set_pointer_context(&mut self, output_area: Option<(f32, f32)>, pointer_anchor: Option<(f32, f32)>) {
-        self.output_area = output_area;
-        self.pointer_anchor = pointer_anchor;
     }
 
     /// Registry-global `wl_output` name this surface is currently on, if known.
@@ -286,22 +280,6 @@ impl LayerSurface {
     /// True when this surface holds an `ext_session_lock_surface_v1` role.
     pub fn is_session_lock(&self) -> bool {
         self.role.is_session_lock()
-    }
-
-    pub fn place(&mut self, at: Placement) {
-        let Some(layer) = self.role.layer() else { return };
-        let geom = placement_machine::compute_with(
-            at,
-            self.options.placement,
-            self.layer_config,
-            self.output_area,
-            self.pointer_anchor,
-        );
-        self.state.surface_origin = geom.origin;
-        layer.set_exclusive_zone(geom.exclusive_zone);
-        layer.set_size(geom.size.0, geom.size.1);
-        layer.set_anchor(wayland_anchor(geom.anchor));
-        layer.set_margin(geom.margins.0, geom.margins.1, geom.margins.2, geom.margins.3);
     }
 
     /// True once the compositor has sent the initial `configure` and the surface is still open.
@@ -353,6 +331,18 @@ impl LayerSurface {
         }
         if let Some(seat) = &self.seat { self.state.update_seat(seat, &self.queue.handle()); }
         self.sync_data_device();
+    }
+
+    /// True when `request_keys` (`take == true`) or `release_keys` (`take == false`) will issue a
+    /// `wl_surface.commit()` on this surface.
+    pub fn will_commit_key_request(&self, take: bool) -> bool {
+        let Some(layer) = self.role.layer() else { return false };
+        if take {
+            keyboard::interactivity(self.options.keys, layer.version(), true)
+                != keyboard::Interactivity::None
+        } else {
+            keyboard::can_request_keys(self.options.keys, layer.version())
+        }
     }
 
     /// Asks for keyboard interactivity: exclusive for `KeyPolicy::Exclusive`, else on demand.
@@ -507,9 +497,11 @@ impl LayerSurface {
     }
 
     /// Requests a `wl_surface.frame` callback on this surface's private queue without committing,
-    /// so it commits alongside the buffer in the immediately following `queue.present`.
-    pub fn request_frame(&mut self) {
-        if self.state.readiness.closed() || self.state.readiness.closing() { return; }
+    /// so it commits alongside the buffer in the immediately following `queue.present`, returning
+    /// its callback id when requested.
+    pub fn request_frame(&mut self) -> Option<u64> {
+        if self.state.readiness.closed() || self.state.readiness.closing() { return None; }
+        let mut requested = None;
         for effect in frame_callback::step(&mut self.state.frame, frame_callback::Event::Request) {
             let frame_callback::Effect::Request(id) = effect;
             if let Some((_, prev)) = self.state.frame_callback.take() {
@@ -517,7 +509,9 @@ impl LayerSurface {
             }
             let cb = self.surface.frame(&self.queue.handle(), id);
             self.state.frame_callback = Some((id, cb));
+            requested = Some(id);
         }
+        requested
     }
 
     /// True when acquiring and presenting a buffer is still permitted on this surface.
@@ -544,6 +538,11 @@ impl LayerSurface {
     /// Refresh rate in millihertz of the `wl_output` this surface is currently on, if known.
     pub fn refresh_rate_millihertz(&self) -> Option<u32> {
         self.state.output.current().and_then(|id| self.globals.output_refresh_mhz(id))
+    }
+
+    /// True when `commit()` will issue a bufferless `wl_surface.commit()` for this role.
+    pub fn can_commit_bufferless(&self) -> bool {
+        self.role.can_commit_bufferless(self.is_configured())
     }
 
     /// Commit role state (placement) without a new buffer; wgpu's present commits buffers.
@@ -637,6 +636,7 @@ impl LayerSurface {
             input: std::mem::take(&mut self.state.input),
             scale: self.state.readiness.take_scale(),
             closed: self.state.readiness.close_kind(),
+            frame_done: std::mem::take(&mut self.state.frame_done),
         }
     }
 
@@ -654,6 +654,7 @@ impl LayerSurface {
             self.flush_checked();
         }
         self.state.input.clear();
+        self.state.frame_done.clear();
         self.state.readiness.close_kind()
     }
 
@@ -722,6 +723,7 @@ impl LayerSurface {
     }
 
     pub(super) fn fail_connection(&mut self, reason: Option<String>) {
+        self.globals.mark_dead();
         self.key_watchdog = None;
         let was_closed = self.state.readiness.closed();
         let _ = readiness::step(&mut self.state.readiness, readiness::Event::ConnectionFailed);
@@ -729,6 +731,7 @@ impl LayerSurface {
         if let Some((_, cb)) = self.state.frame_callback.take() {
             self.globals.conn().backend().destroy_object(&cb.id()).ok();
         }
+        self.state.frame_done.clear();
         if let CloseSyncState::Pending(cb) = std::mem::take(&mut self.state.close_sync) {
             self.globals.conn().backend().destroy_object(&cb.id()).ok();
         } else {
@@ -770,11 +773,17 @@ impl Drop for LayerSurface {
         self.state.want_catcher_pointer = false;
         self.state.want_keys = false;
         self.state.surface = None;
-        self.state.catcher.surface = None;
+        self.state.catcher.clear_surfaces();
         // Mark ended before draining so a queued `closed` does not send a new sync during teardown.
         let _ = readiness::step(&mut self.state.readiness, readiness::Event::ConnectionFailed);
         self.state.input_serial.step(activation_machine::InputEvent::Reset);
         self.state.reset_text_input_gone();
+        if self.globals.is_dead() {
+            self.state.dnd.abandon_dead_display();
+            std::mem::forget(self.state.frame_callback.take());
+            std::mem::forget(std::mem::take(&mut self.state.close_sync));
+            return;
+        }
         // Drain pending events before destroying proxies so any queued `wl_keyboard.keymap` fd is
         // received and closed via `OwnedFd` rather than dropped open by libwayland.
         self.globals.dispatch_inner_queue().ok();

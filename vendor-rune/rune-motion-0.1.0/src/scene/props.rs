@@ -32,7 +32,7 @@ impl Scene {
     pub fn land_frame(&mut self, id: NodeId, frame: Rect) {
         let Some(i) = self.slot(id) else { return };
         let old = self.nodes[i].frame;
-        if old == frame && self.nodes[i].path.is_none() && !self.store.is_animating(id, prop::FRAME) { return; }
+        if old == frame && !self.nodes[i].has_path && !self.store.is_animating(id, prop::FRAME) { return; }
         if frame.w != old.w { self.rebase_trailing(i, frame.w - old.w); }
         if frame.h != old.h { self.rebase_vertical(i, frame.h - old.h); }
         self.end_path(i);
@@ -53,6 +53,16 @@ impl Scene {
         }
     }
 
+    /// Sets a property immediately, cancelling any in-flight motion even when it is already
+    /// heading toward `value` (unlike [`Self::set`], which lets an in-flight track finish).
+    pub fn snap<T: Animatable>(&mut self, id: NodeId, prop: Prop<T>, value: T) {
+        if let Some(i) = self.slot(id)
+            && !self.at_base(i, prop, value)
+        {
+            self.track_set(i, prop, value);
+        }
+    }
+
     /// The property's presented value (last frame), falling back to the node's base value.
     pub fn get<T: Animatable>(&self, id: NodeId, prop: Prop<T>) -> Option<T> {
         let i = self.slot(id)?;
@@ -65,7 +75,7 @@ impl Scene {
         let Some(i) = self.slot(id) else { return false };
         let n = &self.nodes[i];
         n.presence.resting()
-            && n.path.is_none()
+            && !n.has_path
             && self.values(i, prop::FRAME.id).map_or(n.frame, Rect::read_lanes) == frame
             && (self.store.active_len() == 0 || !self.store.is_node_animating(id))
     }
@@ -78,8 +88,12 @@ impl Scene {
         }
     }
 
-    fn has_track<T: Animatable>(&self, i: usize, p: Prop<T>) -> bool {
-        self.nodes[i].tracks.get(p.id.0 as usize).copied().flatten().is_some() || self.store.has(self.nodes[i].id, p)
+    pub(super) fn has_track<T: Animatable>(&self, i: usize, p: Prop<T>) -> bool {
+        self.nodes[i].tracks.get(p.id.0 as usize).copied().flatten().is_some()
+            || (p.id == prop::PRESENCE_OPACITY.id
+                && !self.presence_opacity_tracks.is_empty()
+                && self.presence_opacity_tracks.contains_key(&self.nodes[i].id.0))
+            || self.store.has(self.nodes[i].id, p)
     }
 
     /// The property has no track and `value` is its base value: it shows `value` already, and
@@ -93,7 +107,7 @@ impl Scene {
         let mut l = [0.0; MAX_LANES];
         match p {
             x if x == prop::OPACITY.id => l[0] = n.opacity,
-            x if x == prop::SCALE.id || x == prop::PRESENCE.id => l[0] = 1.0,
+            x if x == prop::SCALE.id || x == prop::PRESENCE.id || x == prop::PRESENCE_OPACITY.id => l[0] = 1.0,
             x if x == prop::FRAME.id => l[..4].copy_from_slice(&n.frame.edges()),
             x if x == prop::RADIUS.id => l[..4].copy_from_slice(&n.radius.0),
             x if x == prop::FILL.id => l = lanes(&n.fill),
@@ -123,6 +137,8 @@ impl Scene {
     fn record_track(&mut self, i: usize, p: PropId, id: TrackId, changed: bool) {
         if let Some(slot) = self.nodes[i].tracks.get_mut(p.0 as usize) {
             *slot = Some(id);
+        } else if p == prop::PRESENCE_OPACITY.id {
+            self.presence_opacity_tracks.insert(self.nodes[i].id.0, id);
         }
         if changed {
             self.mark_changed(i, p);

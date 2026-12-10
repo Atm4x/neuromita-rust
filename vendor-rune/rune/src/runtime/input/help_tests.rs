@@ -83,7 +83,7 @@ fn a_link_shows_its_own_help_under_its_glyphs() {
     for k in [1.0, 1.6] {
         let mut rt = Runtime::new(k, linked, (400.0, 300.0), Env::new(true, 2.0));
         rt.frame(0.0);
-        let i = rt.tree.nodes.iter().position(|n| n.text.is_some()).unwrap();
+        let i = rt.tree.nodes.iter().position(|n| n.text().is_some()).unwrap();
         let boxes = rt.link_boxes(i, rt.drawn_box(i));
         let b = boxes.iter().find(|(j, _)| *j == 1).unwrap().1;
         let a = boxes.iter().find(|(j, _)| *j == 0).unwrap().1;
@@ -172,10 +172,10 @@ fn link_tooltip_lays_out_only_hovered_link() {
     let mut rt = Runtime::new(Doc { body, links }, view, (320.0, 500.0), Env::new(true, 1.0));
     rt.frame(0.0);
 
-    let i = rt.tree.nodes.iter().position(|n| n.text.is_some()).expect("text node");
+    let i = rt.tree.nodes.iter().position(|n| n.text().is_some()).expect("text node");
     let drawn_boxes = rt.link_boxes(i, rt.drawn_box(i));
     let link_index = |rt: &Runtime<Doc>, id: &str| {
-        rt.tree.nodes[i].text.as_ref().unwrap().cold.links.iter().position(|l| l.id == id).unwrap()
+        rt.tree.nodes[i].text().unwrap().cold.links.iter().position(|l| l.id == id).unwrap()
     };
     let wrapped_k = link_index(&rt, "wrapped");
     let wrapped_boxes = drawn_boxes.iter().filter(|(j, _)| *j == wrapped_k).count();
@@ -280,13 +280,13 @@ fn link_help_hits_lay_out_only_links_with_help() {
     let plain_rect = rt.drawn_box(plain_i);
     let all_boxes = rt.link_boxes(doc_i, doc_rect);
 
-    let wrapped_k = rt.tree.nodes[doc_i].text.as_ref().unwrap().cold.links.iter()
+    let wrapped_k = rt.tree.nodes[doc_i].text().unwrap().cold.links.iter()
         .position(|l| l.id == "wrapped").unwrap();
     let wrapped_boxes: Vec<[f32; 4]> = all_boxes.iter().filter(|(j, _)| *j == wrapped_k).map(|(_, r)| *r).collect();
     assert!(wrapped_boxes.len() >= 2, "expected wrapped link to span at least 2 line boxes, got {}", wrapped_boxes.len());
 
     // Expected help hits computed from laying out every link and filtering to those with help.
-    let has_help: Vec<bool> = rt.tree.nodes[doc_i].text.as_ref().unwrap().cold.links.iter()
+    let has_help: Vec<bool> = rt.tree.nodes[doc_i].text().unwrap().cold.links.iter()
         .map(|l| l.help.is_some())
         .collect();
     let expected_for_clip = |clip: [f32; 4], seq: usize| -> Vec<(super::NodeId, [f32; 4], usize, Option<usize>)> {
@@ -727,7 +727,7 @@ fn an_inline_icon_shows_its_own_help_under_its_square() {
     for k in [1.0, 1.6] {
         let mut rt = Runtime::new(k, iconed, (400.0, 300.0), Env::new(true, 2.0));
         rt.frame(0.0);
-        let i = rt.tree.nodes.iter().position(|n| n.text.is_some()).unwrap();
+        let i = rt.tree.nodes.iter().position(|n| n.text().is_some()).unwrap();
         let boxes = rt.core().inline_icon_boxes(i, rt.drawn_box(i));
         assert_eq!(boxes.len(), 1, "zoom {k}: one icon with help: {boxes:?}");
         let (pill, b) = boxes[0];
@@ -748,7 +748,7 @@ fn an_inline_icon_shows_its_own_help_under_its_square() {
 fn an_inline_icons_help_is_its_own_over_its_elements() {
     let mut rt = Runtime::new(-1.0, iconed, (400.0, 300.0), Env::new(true, 2.0));
     rt.frame(0.0);
-    let i = rt.tree.nodes.iter().position(|n| n.text.is_some()).unwrap();
+    let i = rt.tree.nodes.iter().position(|n| n.text().is_some()).unwrap();
     let (b, e) = (rt.core().inline_icon_boxes(i, rt.drawn_box(i))[0].1, rt.drawn_box(i));
     let (text, _) = rest(&mut rt, (b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5).expect("tip on the icon");
     assert_eq!(text, "From the terminal");
@@ -940,4 +940,45 @@ fn el_help_delay_updates_cleanly_across_memo_reuse() {
     assert!(rt.help_tooltip().is_none(), "clearing help_delay restores 0.5 s window delay");
     rt.frame(0.3);
     assert_eq!(rt.help_tooltip().map(|(t, _)| t), Some("Memo tip"));
+}
+
+#[test]
+fn system_tooltip_honors_color_scheme_when_root_has_no_opaque_fill_or_is_transparent() {
+    // View root has no fill; OS is dark; ColorScheme::Light must draw a light system tooltip.
+    let mut rt = runtime(S::default(), false);
+    assert_eq!(rt.backdrop_dark(), None);
+    rt.update(|_, tx| tx.set_color_scheme(crate::ColorScheme::Light));
+    rt.pointer_move(30.0, 30.0);
+    rt.frame(1.0 / 60.0);
+    rt.frame(rt.help_delay + 0.1);
+    assert_eq!(rt.help_tooltip().map(|(t, _)| t), Some("Copy"));
+    assert_eq!(rt.core().help_look(), crate::HelpLook::system(false));
+    let tip_fill = |rt: &Runtime<S>| -> [f32; 4] {
+        let (_, rect) = rt.help_tooltip().expect("tooltip open");
+        let s = rt.env.scale;
+        rt.instances
+            .iter()
+            .find(|i| (i.rect[0] - rect[0] * s).abs() < 2.0 && (i.rect[1] - rect[1] * s).abs() < 2.0 && i.fill[3] > 0.5)
+            .expect("tooltip background instance")
+            .fill
+    };
+    let expected_light = super::premul(crate::HelpLook::system(false).fill, 1.0, rt.srgb_blend());
+    let expected_dark = super::premul(crate::HelpLook::system(true).fill, 1.0, rt.srgb_blend());
+    let light_fill = tip_fill(&rt);
+    assert!(
+        (0..4).all(|k| (light_fill[k] - expected_light[k]).abs() < 1e-4),
+        "expected light tooltip fill {expected_light:?}, got {light_fill:?}",
+    );
+
+    // Transparent window on a light OS with ColorScheme::Dark must draw a dark system tooltip.
+    rt.set_system_dark(false);
+    rt.core_mut().transparent = true;
+    rt.update(|_, tx| tx.set_color_scheme(crate::ColorScheme::Dark));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().help_look(), crate::HelpLook::system(true));
+    let dark_fill = tip_fill(&rt);
+    assert!(
+        (0..4).all(|k| (dark_fill[k] - expected_dark[k]).abs() < 1e-4),
+        "expected dark tooltip fill {expected_dark:?}, got {dark_fill:?}",
+    );
 }

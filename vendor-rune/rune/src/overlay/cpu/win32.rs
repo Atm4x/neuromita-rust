@@ -96,9 +96,13 @@ impl OverlayCore {
             crate::window::displays::track,
             crate::platform::text_scale::follow,
         );
-        self.dark = window.theme().map_or_else(
-            || crate::platform::preferences::desktop_dark(&window).unwrap_or(true),
-            |t| t == winit::window::Theme::Dark,
+        crate::platform::accent::follow(&window);
+        crate::platform::scroll_bars::follow(&window);
+        crate::platform::preferences::follow_windows_dark(&window);
+        self.dark = crate::window::resolve_window_dark(
+            None,
+            crate::platform::preferences::reread_dark(),
+            window.theme(),
         );
         app.rt_mut().set_system_dark(self.dark);
         if self.cursor.is_none() {
@@ -121,6 +125,8 @@ impl OverlayCore {
                 return false;
             }
         };
+        // A new surface must build its first view without the previous adapter's tree.
+        app.rt_mut().a11y_deactivate();
         let a11y = wake.and_then(|w| crate::a11y::Adapter::new(&window, w));
         let scale = crate::window::backing_scale(&window);
         let size = layered::bounded_layered_size(self.at.size, scale);
@@ -256,6 +262,8 @@ impl OverlayCore {
         self.show_window(app, &window, fade);
         self.sync_window_backdrop(app.rt_mut(), true);
         frame::record_presented(false);
+        let after_ids = app.rt_mut().take_after_presented();
+        self.record_overlay_presented(app, after_ids, Some(crate::frame::after_presented::WaitKind::NextTurn { ready: false }));
         let effects = self.presence.step(presence::Event::Show, self.release);
         self.carry_out(app, effects);
         self.after_hidden_shown(app);
@@ -381,7 +389,7 @@ impl OverlayCore {
         self.tick_frame_hold(now);
         let gate = frame::Gate {
             prewarm: false, occluded: false, awaiting_frame: false,
-            dirty: self.dirty || app.rt().has_input_waiting(),
+            dirty: self.dirty || app.rt().has_input_waiting() || app.rt().has_pending_after_presented(),
             idle: self.idle, retry: self.backoff.deadline(),
             missed_this_turn: self.turn_frame.missed(),
             held: self.frame_hold.is_holding(),
@@ -441,6 +449,8 @@ impl OverlayCore {
         let submitted = crate::time::now();
         crate::haptics::flush_live(app.rt_mut(), true);
         if presented {
+            let after_ids = app.rt_mut().take_after_presented();
+            self.record_overlay_presented(app, after_ids, Some(crate::frame::after_presented::WaitKind::NextTurn { ready: false }));
             self.meter.presented();
             self.note_presented(submitted);
             if app.rt().has_pending_subtree_captures() {

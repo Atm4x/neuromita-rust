@@ -288,3 +288,458 @@ fn narrow_clamped_menu_keeps_shortcuts_aligned_when_labels_truncate() {
         "truncated plain shortcut ({plain_right}) must align with checked shortcut ({checked_right})"
     );
 }
+
+#[test]
+fn split_build_trigger_and_overlay_escape_clipped_memo_panel_and_close_submenus() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use rune::{Key, KeyEvent, Mods};
+    use serde_json::Value;
+    use crate::Button;
+
+    fn find_a11y<'a>(node: &'a Value, key: &str) -> Option<&'a Value> {
+        if node.get("key").and_then(Value::as_str) == Some(key) {
+            return Some(node);
+        }
+        node.get("children")
+            .and_then(Value::as_array)
+            .and_then(|kids| kids.iter().find_map(|k| find_a11y(k, key)))
+    }
+
+    fn a11y_list<'a>(node: &'a Value, field: &str) -> Vec<&'a str> {
+        node.get(field)
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default()
+    }
+
+    struct App {
+        open: bool,
+        sub_open: bool,
+        picked: Vec<String>,
+        memo_builds: Rc<Cell<usize>>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        let builds = s.memo_builds.clone();
+        let open = s.open;
+        let kit_memo = k.clone();
+
+        let panel = rune::memo("menu-panel", open, move || {
+            builds.set(builds.get() + 1);
+            let btn = Button::new("Actions")
+                .on_press(|s: &mut App| s.open = !s.open)
+                .build(&kit_memo)
+                .key("actions-btn");
+            let trigger = Menu::new("actions").trigger(btn).open(open).build_trigger(&kit_memo);
+            col().pt(12.0).pl(16.0).w(180.0).h(48.0).clip_soft(0.0).child(trigger)
+        });
+
+        let mut layer = Vec::new();
+        let sub = vec![MenuEntry::item(
+            MenuItem::new("Export PDF")
+                .key("export-pdf")
+                .on_select(|s: &mut App| {
+                    s.picked.push("pdf".into());
+                    s.open = false;
+                }),
+        )];
+        Menu::new("actions")
+            .label("Actions menu")
+            .open(s.open)
+            .on_close(|s: &mut App| s.open = false)
+            .item(MenuItem::new("Rename").key("rename").on_select(|s: &mut App| {
+                s.picked.push("rename".into());
+                s.open = false;
+            }))
+            .item(
+                MenuItem::new("Export")
+                    .key("export")
+                    .submenu(sub, s.sub_open)
+                    .on_submenu(|s: &mut App, o| s.sub_open = o),
+            )
+            .item(MenuItem::new("Delete").key("delete"))
+            .build_overlay(&k, &mut layer);
+
+        root(col().w_full().h_full().child(panel), layer)
+    }
+
+    let memo_builds = Rc::new(Cell::new(0));
+    let mut rt = Runtime::new(
+        App { open: false, sub_open: false, picked: Vec::new(), memo_builds: memo_builds.clone() },
+        view,
+        (480.0, 360.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(memo_builds.get(), 1);
+    assert!(rt.elements().iter().all(|e| e.key.as_deref() != Some("actions-menu")));
+
+    let closed_a11y = rt.accessibility_json();
+    let btn_a11y = find_a11y(&closed_a11y, "actions-btn").expect("trigger button in a11y");
+    assert_eq!(btn_a11y["hasPopup"].as_str(), Some("menu"));
+    assert!(a11y_list(btn_a11y, "controls").is_empty(), "closed overlay omits dangling controls ref");
+    assert!(a11y_list(btn_a11y, "states").contains(&"collapsed"));
+
+    // Click memoized trigger to open root-mounted menu escaping the 48 pt clipped panel.
+    let btn_rect = find_key(&rt, "actions-btn").rect;
+    rt.pointer_down(btn_rect[0] + 10.0, btn_rect[1] + 10.0);
+    rt.pointer_up(btn_rect[0] + 10.0, btn_rect[1] + 10.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.open);
+    let open_builds = memo_builds.get();
+
+    let menu_el = find_key(&rt, "actions-menu");
+    assert!(menu_el.rect[1] >= btn_rect[1] + btn_rect[3] - 0.5, "menu sits below trigger");
+    assert!(menu_el.rect[1] + menu_el.rect[3] > 48.0, "menu extends past clipped panel");
+    assert!((menu_el.visible[3] - menu_el.rect[3]).abs() < 0.5, "root menu must not be clipped");
+    let open_a11y = rt.accessibility_json();
+    let open_btn = find_a11y(&open_a11y, "actions-btn").expect("open trigger button in a11y");
+    assert_eq!(a11y_list(open_btn, "controls"), ["actions-menu"]);
+    assert!(a11y_list(open_btn, "states").contains(&"expanded"));
+
+    // Opening a controlled submenu inside the overlay does not rebuild the memoized trigger panel.
+    rt.update(|s, _| s.sub_open = true);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(memo_builds.get(), open_builds);
+    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("export-pdf") && !e.exiting));
+
+    // Picking a root item closes controlled submenus, closes menu, and returns focus to trigger.
+    let rename = find_key(&rt, "rename").rect;
+    rt.pointer_down(rename[0] + 10.0, rename[1] + 10.0);
+    rt.pointer_up(rename[0] + 10.0, rename[1] + 10.0);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.open);
+    assert!(!rt.state.sub_open, "selecting an item must close open controlled submenus");
+    assert_eq!(rt.state.picked, ["rename"]);
+    let focused = rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key);
+    assert_eq!(focused.as_deref(), Some("actions-btn"));
+
+    // Escape closes menu + controlled submenu and returns focus to trigger button.
+    rt.update(|s, _| {
+        s.open = true;
+        s.sub_open = true;
+    });
+    rt.frame(1.0 / 60.0);
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.open);
+    assert!(!rt.state.sub_open);
+    let focused = rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key);
+    assert_eq!(focused.as_deref(), Some("actions-btn"));
+
+    // Monolithic Menu::build and split build_trigger + build_overlay emit identical a11y trees.
+    fn pair_view(split: &bool, _: &mut Cx<bool>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let btn = Button::new("File").build(&k).key("file-btn");
+        let trigger = if *split {
+            let t = Menu::new("file").trigger(btn).open(true).build_trigger(&k);
+            Menu::new("file")
+                .label("File")
+                .open(true)
+                .item(MenuItem::new("New"))
+                .item(MenuItem::new("Revert").disabled(true))
+                .build_overlay(&k, &mut layer);
+            t
+        } else {
+            Menu::new("file")
+                .label("File")
+                .trigger(btn)
+                .open(true)
+                .item(MenuItem::new("New"))
+                .item(MenuItem::new("Revert").disabled(true))
+                .build(&k, &mut layer)
+        };
+        root(col().w_full().h_full().child(trigger), layer)
+    }
+    let mut mono = Runtime::new(false, pair_view, (400.0, 300.0), Env::new(true, 1.0));
+    mono.frame(0.0);
+    let mut split = Runtime::new(true, pair_view, (400.0, 300.0), Env::new(true, 1.0));
+    split.frame(0.0);
+    assert_eq!(split.accessibility_json(), mono.accessibility_json());
+}
+
+#[test]
+fn split_context_menu_leaves_trigger_unannotated_and_anchors_to_point() {
+    use serde_json::Value;
+
+    fn find_a11y<'a>(node: &'a Value, key: &str) -> Option<&'a Value> {
+        if node.get("key").and_then(Value::as_str) == Some(key) {
+            return Some(node);
+        }
+        node.get("children")
+            .and_then(Value::as_array)
+            .and_then(|kids| kids.iter().find_map(|k| find_a11y(k, key)))
+    }
+
+    fn view(point: &Option<PointerPress>, _: &mut Cx<Option<PointerPress>>) -> El {
+        let k = Kit::neutral(true);
+        let area = el().key("canvas-area").role("button").label("Canvas").size(240.0, 160.0);
+        let trigger = context_menu("ctx", area, *point).build_trigger(&k);
+        let bare = Menu::new("bare").build_trigger(&k);
+        let mut layer = Vec::new();
+        context_menu("ctx", el(), *point)
+            .item(MenuItem::new("Copy").key("ctx-copy"))
+            .on_close(|p: &mut Option<PointerPress>| *p = None)
+            .build_overlay(&k, &mut layer);
+        root(col().w_full().h_full().child(trigger).child(bare), layer)
+    }
+
+    let mut rt = Runtime::new(None, view, (480.0, 320.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("bare-trigger")));
+    assert!(rt.elements().iter().all(|e| e.key.as_deref() != Some("ctx-menu")));
+    let closed_tree = rt.accessibility_json();
+    let closed_area = find_a11y(&closed_tree, "canvas-area").expect("canvas in a11y");
+    assert!(closed_area.get("hasPopup").is_none());
+    assert!(closed_area.get("controls").is_none());
+
+    rt.update(|p, _| *p = Some(PointerPress { x: 140.0, y: 90.0 }));
+    rt.frame(1.0 / 60.0);
+    let open_tree = rt.accessibility_json();
+    // Point-anchored modal context menu prunes unrelated background nodes (unlike dropdown triggers).
+    assert!(find_a11y(&open_tree, "ctx-menu").is_some(), "context menu in a11y");
+    assert!(find_a11y(&open_tree, "canvas-area").is_none(), "background pruned behind point modal");
+    let menu_rect = find_key(&rt, "ctx-menu").rect;
+    assert!((menu_rect[0] - 140.0).abs() < 1.0 && (menu_rect[1] - 90.0).abs() < 1.0, "menu_rect={menu_rect:?}");
+
+    // Even when built with an active point (open == true), build_trigger leaves the trigger unannotated.
+    fn trigger_only(_: &(), _: &mut Cx<()>) -> El {
+        let k = Kit::neutral(true);
+        let area = el().key("canvas-area").role("button").label("Canvas").size(240.0, 160.0);
+        let trigger = context_menu("ctx", area, Some(PointerPress { x: 140.0, y: 90.0 })).build_trigger(&k);
+        root(col().w_full().h_full().child(trigger), Vec::new())
+    }
+    let mut trig_rt = Runtime::new((), trigger_only, (480.0, 320.0), Env::new(true, 1.0));
+    trig_rt.frame(0.0);
+    let trig_tree = trig_rt.accessibility_json();
+    let trig_area = find_a11y(&trig_tree, "canvas-area").expect("trigger-only canvas in a11y");
+    assert!(trig_area.get("hasPopup").is_none(), "context menu trigger must stay unannotated");
+    assert!(trig_area.get("controls").is_none(), "context menu trigger must have no controls");
+    assert!(
+        trig_area.get("states").and_then(Value::as_array).is_none_or(|s| {
+            !s.iter().any(|v| matches!(v.as_str(), Some("expanded" | "collapsed")))
+        }),
+        "context menu trigger must not report expanded/collapsed"
+    );
+}
+
+#[test]
+fn styled_menu_matches_headless_menu_roles_keys_and_disabled_skip() {
+    use rune::{HasPopup, Key, KeyEvent, Mods};
+    use serde_json::Value;
+
+    #[derive(Default)]
+    struct Local {
+        open: bool,
+        wrap: bool,
+        picked: Vec<String>,
+    }
+
+    fn find_a11y<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
+        if v["key"] == key {
+            return Some(v);
+        }
+        v["children"].as_array()?.iter().find_map(|c| find_a11y(c, key))
+    }
+
+    fn has_state(n: &Value, state: &str) -> bool {
+        n["states"].as_array().is_some_and(|a| a.iter().any(|s| s == state))
+    }
+
+    fn styled_view(s: &Local, _: &mut Cx<Local>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let trigger = Menu::new("edit")
+            .label("Edit actions")
+            .trigger(el().key("edit-btn").role("button").label("Edit").size(64.0, 24.0))
+            .open(s.open)
+            .build_trigger(&k);
+        Menu::new("edit")
+            .label("Edit actions")
+            .open(s.open)
+            .item(
+                MenuItem::new("Undo")
+                    .shortcut("Ctrl+Z")
+                    .on_select(|s: &mut Local| s.picked.push("undo".into())),
+            )
+            .item(MenuItem::new("Redo").disabled(true))
+            .item(
+                MenuItem::new("Word wrap")
+                    .checked(s.wrap)
+                    .on_select(|s: &mut Local| s.wrap = !s.wrap),
+            )
+            .item(
+                MenuItem::new("Export")
+                    .key("custom-export")
+                    .badge("Beta")
+                    .submenu(vec![MenuEntry::item(MenuItem::new("PDF"))], false),
+            )
+            .on_close(|s: &mut Local| s.open = false)
+            .build_overlay(&k, &mut layer);
+        root(col().size(360.0, 260.0).child(trigger), layer)
+    }
+
+    fn headless_view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .child(
+                crate::headless::Menu::new("h")
+                    .label("Edit actions")
+                    .item(crate::headless::MenuItem::new("undo", "Undo").shortcut("Ctrl+Z").help("Revert last edit"))
+                    .item(crate::headless::MenuItem::new("redo", "Redo").disabled(true))
+                    .item(crate::headless::MenuItem::new("wrap", "Word wrap").checked(true))
+                    .item(crate::headless::MenuItem::new("sort", "By name").radio(true))
+                    .item(
+                        crate::headless::MenuItem::new("export", "Export")
+                            .description("Beta")
+                            .expanded(false)
+                            .has_popup(HasPopup::Menu)
+                            .controls("export-sub"),
+                    )
+                    .render_item(|st| rune::row().size(120.0, 24.0).child(text(st.label)))
+                    .build(),
+            )
+            .child(el().key("export-sub").role("menu").label("Export submenu").size(10.0, 10.0))
+    }
+
+    // Verify new additive headless::MenuItem setters produce standard WAI-ARIA metadata.
+    let h_rt = settled((), headless_view, (360.0, 260.0));
+    let h_tree = h_rt.accessibility_json();
+    let h_menu = find_a11y(&h_tree, "h-menu").expect("headless menu");
+    assert_eq!((&h_menu["role"], &h_menu["name"]), (&Value::from("menu"), &Value::from("Edit actions")));
+    let h_undo = find_a11y(&h_tree, "h-menu-item-undo").expect("headless undo");
+    assert_eq!(h_undo["role"], "menu-item");
+    assert_eq!(h_undo["shortcut"], "Ctrl+Z");
+    assert_eq!(h_undo["description"], "Revert last edit");
+    assert!(has_state(find_a11y(&h_tree, "h-menu-item-redo").unwrap(), "disabled"));
+    let h_wrap = find_a11y(&h_tree, "h-menu-item-wrap").expect("headless checkbox");
+    assert_eq!(h_wrap["role"], "menu-item-check-box");
+    assert!(has_state(h_wrap, "checked"));
+    let h_sort = find_a11y(&h_tree, "h-menu-item-sort").expect("headless radio");
+    assert_eq!(h_sort["role"], "menu-item-radio");
+    assert!(has_state(h_sort, "checked"));
+    let h_export = find_a11y(&h_tree, "h-menu-item-export").expect("headless submenu item");
+    assert_eq!(h_export["description"], "Beta");
+    assert_eq!(h_export["hasPopup"], "menu");
+    assert_eq!(h_export["controls"], serde_json::json!(["export-sub"]));
+    assert!(has_state(h_export, "collapsed"));
+    assert_eq!(h_menu["activeDescendant"], "h-menu-item-wrap", "checked item wins default active focus");
+
+    // Verify styled Menu matches headless roles, keeps golden a11y shape and key paths,
+    // and skips disabled items during keyboard navigation.
+    let mut rt = settled(Local::default(), styled_view, (360.0, 260.0));
+    assert!(has_state(find_a11y(&rt.accessibility_json(), "edit-btn").unwrap(), "collapsed"));
+    rt.update(|s, _| s.open = true);
+    rt.frame(1.0 / 60.0);
+    let tree = rt.accessibility_json();
+    let btn = find_a11y(&tree, "edit-btn").expect("trigger visible");
+    assert_eq!(btn["hasPopup"], "menu");
+    assert_eq!(btn["controls"], serde_json::json!(["edit-menu"]));
+    assert!(has_state(btn, "expanded"));
+
+    let s_menu = find_a11y(&tree, "edit-menu").expect("styled menu");
+    assert_eq!((&s_menu["role"], &s_menu["name"]), (&h_menu["role"], &h_menu["name"]));
+    assert!(s_menu.get("orientation").is_none(), "preserve menu.json golden shape");
+    assert!(s_menu.get("activeDescendant").is_none(), "preserve menu.json golden shape");
+
+    let s_undo = find_a11y(&tree, "edit-item0").expect("positional key edit-item0");
+    assert_eq!(s_undo["role"], h_undo["role"]);
+    assert_eq!(s_undo["shortcut"], "Ctrl+Z");
+    assert!(s_undo.get("position").is_none(), "preserve menu.json golden shape");
+    assert!(has_state(find_a11y(&tree, "edit-item1").unwrap(), "disabled"));
+    let s_wrap = find_a11y(&tree, "edit-item2").expect("checkable item");
+    assert_eq!(s_wrap["role"], h_wrap["role"]);
+    assert!(has_state(s_wrap, "unchecked"));
+    let s_export = find_a11y(&tree, "custom-export").expect("custom item key preserved");
+    assert_eq!(s_export["description"], "Beta");
+    assert!(has_state(s_export, "collapsed"));
+
+    // First Down reveals the hidden focus highlight on edit-item0 after a non-keyboard open
+    // (matching NSMenu); second Down skips disabled edit-item1 -> edit-item2; Enter toggles wrap.
+    assert!(find_key(&rt, "edit-item0").focused);
+    assert!(!find_key(&rt, "edit-item0").focus_visible);
+    rt.key(KeyEvent { key: Key::Down, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert!(find_key(&rt, "edit-item0").focused);
+    assert!(find_key(&rt, "edit-item0").focus_visible, "first Down reveals focus highlight");
+    rt.key(KeyEvent { key: Key::Down, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert!(find_key(&rt, "edit-item2").focused, "Down must skip disabled edit-item1");
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.wrap, "Enter activates checkable menuitemcheckbox");
+
+    // Up skips back over disabled edit-item1 -> edit-item0; Enter invokes Undo; Escape closes.
+    rt.key(KeyEvent { key: Key::Up, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert!(find_key(&rt, "edit-item0").focused, "Up must skip disabled edit-item1");
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.picked, ["undo"]);
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.open, "Escape dismisses open menu");
+}
+
+#[test]
+fn boundary_keeps_open_menu_inside_keyed_area_and_empty_clears_it() {
+    #[derive(Clone, Copy)]
+    struct State {
+        boundary: Option<&'static str>,
+        clear_after: bool,
+        split: bool,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let mut menu = Menu::new("m").open(true).at(20.0, 150.0);
+        if let Some(b) = s.boundary {
+            menu = menu.boundary(b);
+        }
+        if s.clear_after {
+            menu = menu.boundary("");
+        }
+        for i in 0..6 {
+            menu = menu.item(MenuItem::new(format!("Item {i}")).key(format!("m-item-{i}")));
+        }
+        let mut body = el().key("body").w_full().h_full().child(el().key("free").w_full().h(180.0));
+        if s.split {
+            menu.build_overlay(&k, &mut layer);
+        } else {
+            body = body.child(menu.build(&k, &mut layer));
+        }
+        root(body, layer)
+    }
+
+    fn menu_rect(state: State) -> [f32; 4] {
+        let rt = settled(state, view, (300.0, 300.0));
+        rt.elements()
+            .into_iter()
+            .find(|e| e.role == "menu")
+            .expect("open menu")
+            .rect
+    }
+
+    // Default (unset boundary): 6-item menu opened at y = 150 reaches below the 180 px area.
+    let unbounded = menu_rect(State { boundary: None, clear_after: false, split: false });
+    assert!(unbounded[1] + unbounded[3] > 180.5, "unbounded menu should extend below 180 px, got {unbounded:?}");
+
+    // With boundary("free"): stays inside the [0, 180] keyed area (via both build and build_overlay).
+    let bounded = menu_rect(State { boundary: Some("free"), clear_after: false, split: false });
+    assert!(bounded[1] >= -0.5, "bounded menu top should stay within boundary, got {bounded:?}");
+    assert!(bounded[1] + bounded[3] <= 180.5, "bounded menu bottom should stay within 180 px, got {bounded:?}");
+
+    let bounded_split = menu_rect(State { boundary: Some("free"), clear_after: false, split: true });
+    assert_eq!(bounded_split, bounded, "split build_overlay should apply the same boundary as build");
+
+    // Passing an empty string clears a previously configured boundary, restoring default placement.
+    let cleared = menu_rect(State { boundary: Some("free"), clear_after: true, split: false });
+    assert_eq!(cleared, unbounded, "empty boundary should restore default window clamping");
+
+    // A missing boundary key falls back to full-window placement.
+    let missing = menu_rect(State { boundary: Some("no-such-area"), clear_after: false, split: false });
+    assert_eq!(missing, unbounded, "missing boundary key should fall back to window clamping");
+}

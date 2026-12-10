@@ -5,10 +5,18 @@ use super::*;
 #[allow(dead_code)]
 impl<S: 'static> Runtime<S> {
     #[inline(always)]
-    pub fn element_is_secure(&self, path: &str) -> bool { self.core().tree.element_is_secure(path) }
+    pub fn element_is_secure(&self, path: &str) -> bool { self.core().element_is_secure(path) }
 
     #[inline(always)]
     pub fn elements(&self) -> Vec<ElementInfo> { self.core().elements() }
+
+    /// Snapshot of the element paths rebuilt/repainted by the last commit and the damage
+    /// rectangles redrawn by the last presented window frame (in logical window points).
+    ///
+    /// Callable directly (including inside [`App::on_frame_drawn`](crate::App::on_frame_drawn));
+    /// from handlers and `poll`, use [`Tx::read_frame_damage`](crate::Tx::read_frame_damage).
+    #[inline(always)]
+    pub fn frame_damage(&self) -> FrameDamage { self.core().frame_damage() }
 
     #[inline(always)]
     pub fn matched_handovers(&self) -> Vec<MatchedHandover> { self.core().matched_handovers() }
@@ -16,8 +24,71 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn find(&self, key: &str) -> Option<(f32, f32)> { self.core().find(key) }
 
+    /// Finishes active animations ([`Self::settle_all`]), renders a frame (`1.0 / 60.0` s),
+    /// moves the primary pointer to and clicks the visible centre of the element (or inline link
+    /// or text highlight) named `key`, and renders the resulting frame.
+    ///
+    /// `key` accepts the same selectors as [`Self::find`]: an authored key, a full path, or a
+    /// `/`-separated keyed suffix such as `"slider/knob"`. When `key` is partially clipped by a
+    /// scroll viewport, clipping ancestor, or the window edge, the click lands at the centre of
+    /// its visible intersection.
+    ///
+    /// Returns [`Err(ClickError)`](ClickError) without sending pointer events when `key` matches
+    /// no live (mounted, non-exiting) target, has zero or non-finite drawn size, or is completely
+    /// clipped outside its ancestors' clips and the viewport.
+    pub fn try_click(&mut self, key: &str) -> Result<(), ClickError> {
+        const DT: f64 = 1.0 / 60.0;
+        self.settle_all();
+        self.frame(DT);
+        let (x, y) = self.core().find_click_point(key)?;
+        self.pointer_move(x, y);
+        self.pointer_down(x, y);
+        self.pointer_up(x, y);
+        self.frame(DT);
+        Ok(())
+    }
+
+    /// Calls [`Self::try_click`] and panics with its error message if `key` cannot be clicked.
+    ///
+    /// ```
+    /// use rune::{Cx, El, Env, Runtime, col, el};
+    ///
+    /// fn view(_: &u32, _: &mut Cx<u32>) -> El {
+    ///     col().size(200.0, 100.0).child(
+    ///         el().key("save").size(80.0, 32.0).on_press(|n: &mut u32| *n += 1),
+    ///     )
+    /// }
+    ///
+    /// let mut rt = Runtime::new(0u32, view, (200.0, 100.0), Env::new(true, 1.0));
+    /// rt.click("save");
+    /// assert_eq!(rt.state, 1);
+    /// ```
+    #[track_caller]
+    pub fn click(&mut self, key: &str) {
+        if let Err(err) = self.try_click(key) {
+            panic!("{err}");
+        }
+    }
+
     #[inline(always)]
     pub fn presented(&self, key: &str) -> Option<([f32; 4], f32)> { self.core().presented(key) }
+
+    /// Visible surfaces drawn strictly on top of `key`'s subtree on the last built frame, in
+    /// paint order (back-to-front) and view points (convertible with [`Self::to_window`]).
+    ///
+    /// Follows Rune's true paint order ([`El::raise`](crate::El::raise),
+    /// [`El::paint_order`](crate::El::paint_order), sticky headers, anchored overlays, and
+    /// matched flights), followed by any painted [`El::help`](crate::El::help) tooltips and any
+    /// active in-app drag preview. Reports filled surfaces (fills, gradients, images,
+    /// video/native surfaces, `backdrop_blur`, `system_material`, `effect`, custom shaders, and
+    /// terminal grids) while skipping transparent containers, glyphs, icons, borders, outlines,
+    /// and shadows, and omits surfaces wholly contained inside an earlier opaque occluder.
+    ///
+    /// Intended for cutting out opaque overlays and tinting under translucent scrims on host
+    /// views placed above the canvas (such as a web DOM `<iframe>` from
+    /// [`App::on_frame_drawn`](crate::App::on_frame_drawn) or a native web view).
+    #[inline(always)]
+    pub fn drawn_above(&self, key: &str) -> Vec<Occluder> { self.core().drawn_above(key) }
 
     #[inline(always)]
     pub fn element_at(&self, x: f32, y: f32) -> Option<Picked> { self.core().element_at(x, y) }
@@ -92,6 +163,17 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn text_offset_at(&self, key: &str, x: f32, y: f32) -> Option<usize> { self.core().text_offset_at(key, x, y) }
 
+    /// The trailing visual caret rect `[x, y, w, h]` in window points of the last grapheme that
+    /// has started to appear inside the mounted, non-exiting, non-secure text element or
+    /// container subtree named `key` (key or key path).
+    ///
+    /// Advances frame-by-frame while streaming reveal plays (even when no new text chunk arrives)
+    /// and settles at the end of the text once reveal completes or under reduced motion. Running
+    /// handlers can use [`Tx::read_reveal_caret`](crate::Tx::read_reveal_caret), and views can
+    /// bind a zero-commit live rect with [`El::reveal_caret_into`](crate::El::reveal_caret_into).
+    #[inline(always)]
+    pub fn reveal_caret(&self, key: &str) -> Option<[f32; 4]> { self.core().reveal_caret(key) }
+
     /// The visual line holding byte `byte` of the text field named `key`, focused or not, from
     /// the last layout: its box in window points and the first bytes of it and the lines
     /// beside it. `None` when `key` is missing, exiting, not a text field, or secure. Running
@@ -116,6 +198,21 @@ impl<S: 'static> Runtime<S> {
     /// ```
     #[inline(always)]
     pub fn text_line(&self, key: &str, byte: usize) -> Option<crate::TextLine> { self.core().text_line(key, byte) }
+
+    /// 0-based visual line `(line, total)` holding the caret of the text field named `key`
+    /// (focused or not), accounting for soft wrapping, explicit newlines, IME preedit, and
+    /// [`Affinity`](crate::text::parley::Affinity). Returns `None` when `key` is empty, missing,
+    /// exiting, unmounted, not a text field, secure, or not yet laid out. Inside key handlers,
+    /// call [`Tx::input_visual_line`](crate::Tx::input_visual_line) synchronously.
+    #[inline(always)]
+    pub fn input_visual_line(&self, key: &str) -> Option<(usize, usize)> { self.core().input_visual_line(key) }
+
+    /// Whether the caret of the text field named `key` (focused or not) sits on its first (`top`)
+    /// or last (`!top`) visual line. Returns `None` whenever [`Self::input_visual_line`] returns
+    /// `None`. Inside key handlers, call
+    /// [`Tx::input_at_visual_edge`](crate::Tx::input_at_visual_edge) synchronously.
+    #[inline(always)]
+    pub fn input_at_visual_edge(&self, key: &str, top: bool) -> Option<bool> { self.core().input_at_visual_edge(key, top) }
 
     #[inline(always)]
     pub fn contains(&self, key: &str, x: f32, y: f32) -> bool { self.core().contains(key, x, y) }
@@ -155,4 +252,8 @@ impl<S: 'static> Runtime<S> {
 
     #[inline(always)]
     pub(crate) fn backdrop_dark(&self) -> Option<bool> { self.core().backdrop_dark() }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline(always)]
+    pub(crate) fn surface_dark(&self) -> bool { self.core().surface_dark() }
 }

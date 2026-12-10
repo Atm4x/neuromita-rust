@@ -8,7 +8,7 @@ use std::ptr;
 use std::sync::Arc;
 
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
+use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
 use objc2::{MainThreadMarker, msg_send};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 
@@ -24,7 +24,7 @@ use super::driver::{BoxedApp, IosApp};
 use super::edit_actions::EditAction;
 use super::edit_menu::EditMenuState;
 use super::field_touch::FieldTouchState;
-use super::files::{ActivePicker, SecurityScopedGuard};
+use super::files::SecurityScopedGuard;
 use super::haptics::HapticEngine;
 use super::keyboard;
 use super::lifecycle::{EventPump, can_destroy_view_on_current_thread};
@@ -37,7 +37,11 @@ use super::text::session::{ActiveSession, SessionEffect, SessionId, SessionManag
 use super::text::undo::UndoGestureState;
 
 mod lifecycle;
+mod scale;
+#[cfg(test)]
+mod scale_tests;
 mod selection;
+mod share;
 mod step;
 mod tint;
 mod top;
@@ -48,6 +52,7 @@ pub(super) use selection::{
     handle_floating_cursor_end, handle_floating_cursor_update, handle_motion_ended,
     handle_shake_choice,
 };
+use step::ActiveModalPicker;
 pub(super) use step::{deliver_file_dialog_answer, step_view_retained};
 
 #[link(name = "UIKit", kind = "framework")]
@@ -62,9 +67,10 @@ pub(super) struct ViewInner {
     display_link: DisplayLink,
     pacer: TargetPacer,
     haptics: HapticEngine,
-    observers: Vec<Retained<AnyObject>>,
+    pub(super) native_views: crate::native_view::ios::NativeViews,
+    observers: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
     scroll_top: top::ScrollToTopSentinel,
-    active_picker: Option<ActivePicker>,
+    active_picker: Option<ActiveModalPicker>,
     security_scopes: SecurityScopeTracker<SecurityScopedGuard>,
     pub(super) text_sessions: SessionManager,
     pub(super) field_touch: FieldTouchState,
@@ -110,6 +116,7 @@ pub(super) unsafe fn retain_live_view(view: *mut AnyObject) -> Option<Retained<A
     // `initWithFrame:` or `dealloc` before `[super dealloc]`). Reading `_runeState` does not
     // touch its retain count.
     let cell = unsafe { cell_ptr(&*view) };
+    // SAFETY: `cell` is non-null and stays live while `this` is alive on the main thread.
     if cell.is_null() || !unsafe { (*cell).slot.can_retain() } {
         return None;
     }
@@ -118,6 +125,7 @@ pub(super) unsafe fn retain_live_view(view: *mut AnyObject) -> Option<Retained<A
 }
 
 pub(super) unsafe fn query_can_perform(this: *mut AnyObject, action: EditAction) -> bool {
+    // SAFETY: caller guarantees `this` is null or a live `RuneView *` on the main thread.
     let Some(view) = (unsafe { retain_live_view(this) }) else {
         return false;
     };
@@ -136,6 +144,7 @@ pub(super) unsafe fn query_can_perform(this: *mut AnyObject, action: EditAction)
 }
 
 pub(super) unsafe fn dispatch_edit_action(this: *mut AnyObject, action: EditAction) {
+    // SAFETY: caller guarantees `this` is null or a live `RuneView *` on the main thread.
     let Some(view) = (unsafe { retain_live_view(this) }) else {
         return;
     };
@@ -164,10 +173,12 @@ pub(super) unsafe fn query_text_session<R>(
     id: SessionId,
     f: impl FnOnce(&ActiveSession) -> R,
 ) -> Option<R> {
+    // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
     let cell = unsafe { cell_ptr(&**view) };
     if cell.is_null() {
         return None;
     }
+    // SAFETY: `cell` stays alive while `view` is retained on the main thread.
     let guard = unsafe { (*cell).inner.try_borrow().ok()? };
     let inner = guard.as_ref()?;
     inner.text_sessions.active_for(id).map(f)
@@ -178,12 +189,14 @@ pub(super) unsafe fn mutate_text_session(
     id: SessionId,
     f: impl FnOnce(&mut TextDoc) -> Vec<KeyboardEdit>,
 ) {
+    // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
     let cell = unsafe { cell_ptr(&**view) };
     if cell.is_null() {
         return;
     }
     let mut pending_ui = selection::PendingSelectionUi::default();
     let (needs_wake, reload_traits) = {
+        // SAFETY: `cell` stays alive while `view` is retained on the main thread.
         let Ok(mut guard) = (unsafe { (*cell).inner.try_borrow_mut() }) else {
             return;
         };
@@ -203,6 +216,7 @@ pub(super) unsafe fn mutate_text_session(
         (has_edits, outcome.reload_traits)
     };
     if !pending_ui.is_empty() {
+        // SAFETY: `cell` is live on the main thread and `cell.inner` borrow has ended.
         unsafe {
             selection::flush_ui(
                 &(*cell).selection_host,
@@ -214,6 +228,7 @@ pub(super) unsafe fn mutate_text_session(
         }
     }
     if let Some((reload_id, traits)) = reload_traits {
+        // SAFETY: `cell` is live on the main thread and `cell.inner` borrow has ended.
         unsafe {
             text_input_host::apply_effects(
                 &(*cell).text_host,
@@ -228,16 +243,19 @@ pub(super) unsafe fn mutate_text_session(
         }
     }
     if needs_wake {
+        // SAFETY: `view` is strongly retained on the main thread and `cell.inner` borrow has ended.
         unsafe { step_view_retained(view, Event::Wake) };
     }
 }
 
 pub(super) unsafe fn handle_text_resigned(view: &Retained<AnyObject>, id: SessionId) {
+    // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
     let cell = unsafe { cell_ptr(&**view) };
     if cell.is_null() {
         return;
     }
     let closed = {
+        // SAFETY: `cell` stays alive while `view` is retained on the main thread.
         let Ok(mut guard) = (unsafe { (*cell).inner.try_borrow_mut() }) else {
             return;
         };
@@ -251,6 +269,7 @@ pub(super) unsafe fn handle_text_resigned(view: &Retained<AnyObject>, id: Sessio
         true
     };
     if closed {
+        // SAFETY: `view` is strongly retained on the main thread and `cell.inner` borrow has ended.
         unsafe { step_view_retained(view, Event::Wake) };
     }
 }
@@ -284,6 +303,7 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
     app.connect_waker(waker.clone());
     // SAFETY: main-thread UIKit setup on the freshly created `RuneView`.
     let mut observers = unsafe { lifecycle::register_observers(Arc::clone(&slot)) };
+    // SAFETY: main-thread UIKit setup; returned observer tokens are removed on teardown.
     observers.extend(unsafe { keyboard::register_observers(Arc::clone(&slot)) });
     #[cfg(feature = "accessibility")]
     let a11y = {
@@ -295,8 +315,15 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
         }
         host
     };
+    // SAFETY: main-thread UIKit setup attaching the status-bar sentinel to the live `RuneView`.
     let scroll_top = unsafe {
         top::ScrollToTopSentinel::attach(&*view, Arc::clone(&slot), frame.size.width as f32)
+    };
+    let native_views = {
+        let nv = crate::native_view::ios::NativeViews::default();
+        let wake_nv = waker.clone();
+        nv.set_wake(std::rc::Rc::new(move || wake_nv()));
+        nv
     };
     let cell = Box::into_raw(Box::new(ViewCell {
         slot,
@@ -310,6 +337,7 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
             display_link: DisplayLink::default(),
             pacer: TargetPacer::default(),
             haptics: HapticEngine::default(),
+            native_views,
             observers,
             scroll_top,
             active_picker: None,
@@ -371,6 +399,7 @@ pub(super) unsafe fn dispatch_wake(view: *mut c_void) {
     if cell.is_null() {
         return;
     }
+    // SAFETY: `cell` stays live for the duration of this call; `slot` is an immutable `Arc`.
     let slot = Arc::clone(unsafe { &(*cell).slot });
     if !slot.is_alive() {
         return;
@@ -399,6 +428,26 @@ pub(super) unsafe fn dispatch_resume(view: *mut c_void) {
     }
     // SAFETY: main-thread call on a live `RuneView`.
     unsafe { step::step_view(view.cast::<AnyObject>(), Event::Foregrounded) };
+}
+
+/// Forwards foldable display features (in logical points, window coordinates) into
+/// `Cx::display_features()` for `view`, waking a frame when changed. Must be called on the UIKit
+/// main thread. Current iOS devices report an empty list by default; hosts can call this helper
+/// to supply features in tests or once Apple ships foldable hardware APIs.
+///
+/// # Safety
+/// `view` must be null or a live `RuneView *` returned by [`view`] / [`view_app`] on the main thread.
+pub unsafe fn set_display_features(view: *mut c_void, features: &[crate::DisplayFeature]) {
+    if view.is_null() || MainThreadMarker::new().is_none() {
+        return;
+    }
+    // SAFETY: main-thread call on a live `RuneView`.
+    unsafe {
+        step::step_view(
+            view.cast::<AnyObject>(),
+            Event::DisplayFeaturesChanged(features.to_vec()),
+        );
+    }
 }
 
 /// Forwards a bottom software-keyboard overlap inset in points into `Cx::keyboard_inset()`.

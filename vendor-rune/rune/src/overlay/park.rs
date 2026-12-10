@@ -57,12 +57,7 @@ impl OverlayCore {
         crate::window::displays::track(&window);
         #[cfg(target_os = "macos")]
         crate::native_menu::adopt_standard_view();
-        #[cfg(all(target_os = "linux", feature = "dbus"))]
-        crate::platform::portal_appearance::follow(&window);
-        #[cfg(all(target_os = "linux", not(feature = "dbus")))]
-        crate::platform::preferences::follow_fallback(&window);
-        crate::platform::text_scale::follow(&window);
-        self.dark = window.theme().map_or_else(|| crate::platform::preferences::desktop_dark(&window).unwrap_or(true), |t| t == winit::window::Theme::Dark);
+        self.dark = crate::platform::preferences::window_dark(&window, None);
         app.rt_mut().set_system_dark(self.dark);
         if self.cursor.is_none() { self.cursor = Some(crate::cursor::os::OsCursor::new()); }
         // The surface first: on macOS it binds winit's view and its layer, which then move
@@ -156,8 +151,14 @@ impl OverlayCore {
             self.release();
             #[cfg(not(any(target_os = "windows", target_os = "macos")))]
             {
-                let Some(Live { alpha, surface, backing, .. }) = self.surface.take_live() else { return };
+                let Some(Live {
+                    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                    wayland_present,
+                    alpha, surface, backing, ..
+                }) = self.surface.take_live() else { return };
                 // The surface goes before the device that made it and the window it draws into.
+                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                drop(wayland_present);
                 drop(alpha);
                 drop(surface);
                 self.surface.park(backing);

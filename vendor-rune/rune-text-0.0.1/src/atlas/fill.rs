@@ -65,7 +65,7 @@ impl Residency {
             }
             // The rows hold the CPU copy's zeros over its texels (and their one-texel border).
             (Residency::Filled(g, f), ResidencyEvent::RowsUploaded { page, rows: (y0, y1) })
-                if g.page == page && g.y < y1 + 1 && g.y + g.h + 1 > y0 => {
+                if u16::from(g.page) == page && u32::from(g.y) < y1 + 1 && u32::from(g.y) + u32::from(g.h) + 1 > y0 => {
                 *self = Residency::Pending(g, f);
                 Effects::one(ResidencyEffect::Queue)
             }
@@ -96,18 +96,21 @@ pub struct QueuedFill {
 }
 
 impl Atlas {
-    /// Room for a `w`×`h` mask the GPU fills, with zeros in the CPU copy under it so a later row
-    /// upload doesn't bring back an older mask; queued for the renderer.
+    /// Room for a `w`×`h` mask the GPU fills, zeroing any already-allocated CPU shadow rows
+    /// under it without growing `page.data` on GPU-filled glyphs; queued for the renderer.
     pub(crate) fn reserve(&mut self, key: GlyphKey, w: u32, h: u32, left: i32, top: i32, fill: Fill) -> Option<AtlasGlyph> {
-        let (page, ax, ay) = self.alloc(w, h)?;
+        let (page, ax, ay) = self.place(w, h)?;
         let data = if page == 0 { &mut self.data } else { &mut self.pages[page - 1].data };
-        for row in ay - 1..ay + h + 1 {
-            let line = row as usize * ATLAS_SIZE as usize;
-            data[line + ax as usize - 1..line + (ax + w + 1) as usize].fill(0);
+        if !data.is_empty() {
+            let max_row = (data.len() / ATLAS_SIZE as usize) as u32;
+            for row in (ay - 1)..(ay + h + 1).min(max_row) {
+                let line = row as usize * ATLAS_SIZE as usize;
+                data[line + ax as usize - 1..line + (ax + w + 1) as usize].fill(0);
+            }
         }
         self.rasterized += 1;
         self.touch(page as u16, w * h);
-        let g = AtlasGlyph { page: page as u16, x: ax, y: ay, w, h, left, top, lcd: fill.coverage == 3 };
+        let g = AtlasGlyph::new(page, ax, ay, w, h, left, top, fill.coverage == 3);
         self.map.insert(key, Residency::Pending(g, fill));
         self.outline_fills = true;
         self.queue(page, key);
@@ -122,11 +125,16 @@ impl Atlas {
         self.fills[page].push(key);
     }
 
+    #[inline]
+    pub(super) fn bump_upload_gen(&mut self) {
+        self.upload_gen = self.upload_gen.wrapping_add(1).max(1);
+    }
+
     /// Steps every entry on `page` with `event`, queueing those it asks to. Only a mask filled
     /// from its outline steps, so with none in the atlas the entries aren't visited.
     #[doc(hidden)]
     pub fn rows_uploaded(&mut self, page: usize, rows: (u32, u32)) {
-        self.upload_gen = self.upload_gen.wrapping_add(1).max(1);
+        self.bump_upload_gen();
         if !self.outline_fills { return; }
         let event = ResidencyEvent::RowsUploaded { page: page as u16, rows };
         let mut queued = Vec::new();
@@ -165,8 +173,8 @@ impl Atlas {
             for key in keys {
                 // A key whose page went since may live on another page now, queued there.
                 let Some(entry) = self.map.get_mut(&key) else { continue };
-                if let Residency::Pending(g, fill) = *entry && g.page as usize == page {
-                    fills.push(QueuedFill { rect: [g.x, g.y, g.w, g.h], fill });
+                if let Residency::Pending(g, fill) = *entry && usize::from(g.page) == page {
+                    fills.push(QueuedFill { rect: [u32::from(g.x), u32::from(g.y), u32::from(g.w), u32::from(g.h)], fill });
                     let _ = entry.step(ran);
                 }
             }
@@ -187,10 +195,19 @@ impl Atlas {
         for (key, entry) in self.map.iter_mut() {
             if let Residency::Filled(g, fill) = *entry {
                 *entry = Residency::Pending(g, fill);
-                queued.push((g.page as usize, *key));
+                queued.push((usize::from(g.page), *key));
             }
         }
         for (page, key) in queued { self.queue(page, key); }
+    }
+
+    /// Invalidates outline records for re-upload, forgetting GPU-filled outline masks if
+    /// GPU-backed storage had already dropped CPU texels and reset the store.
+    #[doc(hidden)]
+    pub fn invalidate_outlines(&mut self) {
+        if self.outlines.invalidate() {
+            self.forget_outline_masks();
+        }
     }
 
     /// Drops every mask an outline record filled: the outline store started again, so their
@@ -211,13 +228,7 @@ impl Atlas {
         self.clock
     }
 
-    /// Copies `quad`'s grayscale coverage mask (`w × h` bytes, `0..=255`, row-major) into `out`.
-    ///
-    /// Works for CPU-uploaded alpha and LCD masks (averaging 3-subpixel LCD masks to grayscale
-    /// coverage per pixel) as well as GPU-filled Windfoil masks (`Residency::Pending` /
-    /// `Residency::Filled`) and direct outline quads.
-    #[doc(hidden)]
-    pub fn copy_glyph_mask(&self, quad: &GlyphQuad, out: &mut Vec<u8>) -> Option<(u32, u32)> {
+    pub(crate) fn outline_fill_for_quad(&self, quad: &GlyphQuad) -> Option<(Fill, [u32; 2], u32, u32, bool, u32, usize)> {
         if quad.color != 0 {
             return None;
         }
@@ -237,7 +248,10 @@ impl Atlas {
                 pen: [if lcd { (o.pen[0] - quad.rect[0]) * 3.0 } else { o.pen[0] - quad.rect[0] }, o.pen[1] - quad.rect[1]],
                 coverage: o.coverage,
             };
-            return self.fill_grayscale_mask(&fill, [0, 0], if lcd { w * 3 } else { w }, h, lcd, w, need, out);
+            return Some((fill, [0, 0], if lcd { w * 3 } else { w }, h, lcd, w, need));
+        }
+        if !self.outline_fills {
+            return None;
         }
         let page = quad.atlas_page();
         let [uxf, uyf] = quad.atlas_uv();
@@ -245,37 +259,79 @@ impl Atlas {
             return None;
         }
         let (ux, uy) = (uxf as u32, uyf as u32);
-        if self.outline_fills
-            && let Some((g, fill)) = self.map.values().find_map(|r| match *r {
-                Residency::Pending(g, fill) | Residency::Filled(g, fill)
-                    if g.page as usize == page && g.x == ux && g.y == uy => Some((g, fill)),
-                _ => None,
-            })
-        {
-            return self.fill_grayscale_mask(&fill, [g.x, g.y], g.w, g.h, g.lcd, w, need, out);
+        let (g, fill) = self.map.values().find_map(|r| match *r {
+            Residency::Pending(g, fill) | Residency::Filled(g, fill)
+                if usize::from(g.page) == page && u32::from(g.x) == ux && u32::from(g.y) == uy => Some((g, fill)),
+            _ => None,
+        })?;
+        Some((fill, [u32::from(g.x), u32::from(g.y)], u32::from(g.w), u32::from(g.h), g.lcd, w, need))
+    }
+
+    /// Copies `quad`'s grayscale coverage mask (`w × h` bytes, `0..=255`, row-major) into `out`.
+    ///
+    /// Works for CPU-uploaded alpha and LCD masks (averaging 3-subpixel LCD masks to grayscale
+    /// coverage per pixel) as well as GPU-filled Windfoil masks (`Residency::Pending` /
+    /// `Residency::Filled`) and direct outline quads while their outline texels are retained on
+    /// the CPU. Returns `None` for outline quads whose texels were dropped in
+    /// [`crate::outline::OutlineBacking::Gpu`] (call [`crate::TextSystem::copy_glyph_mask`] to
+    /// re-extract on demand).
+    #[doc(hidden)]
+    pub fn copy_glyph_mask(&self, quad: &GlyphQuad, out: &mut Vec<u8>) -> Option<(u32, u32)> {
+        if quad.color != 0 {
+            return None;
         }
-        let data = self.page_data(page)?;
-        let stride = ATLAS_SIZE as usize;
+        if let Some((fill, at, raw_w, h, lcd, w, need)) = self.outline_fill_for_quad(quad) {
+            if !self.outlines.has_cpu_record(fill.record, fill.hint) {
+                return None;
+            }
+            return self.fill_grayscale_mask(&fill, at, raw_w, h, lcd, w, need, out);
+        }
+        let w = quad.rect[2].round() as u32;
+        let h = quad.rect[3].round() as u32;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let need = (w as usize).checked_mul(h as usize)?;
+        let page = quad.atlas_page();
+        let [uxf, uyf] = quad.atlas_uv();
+        if uxf < 0.0 || uyf < 0.0 {
+            return None;
+        }
+        let (ux, uy) = (uxf as u32, uyf as u32);
         let src_w = if quad.lcd { w.checked_mul(3)? } else { w };
         if ux.checked_add(src_w)? > ATLAS_SIZE {
             return None;
         }
-        let end_row = (uy.checked_add(h)? as usize).checked_mul(stride)?;
-        if end_row > data.len() {
-            return None;
+        if let Some(data) = self.page_data(page).filter(|d| !d.is_empty()) {
+            let stride = ATLAS_SIZE as usize;
+            let end_row = (uy.checked_add(h)? as usize).checked_mul(stride)?;
+            if end_row > data.len() {
+                return None;
+            }
+            out.clear();
+            out.reserve(need);
+            for row in 0..h {
+                let base = (uy + row) as usize * stride + ux as usize;
+                if quad.lcd {
+                    for x in 0..w as usize {
+                        let p = base + x * 3;
+                        out.push(((u16::from(data[p]) + u16::from(data[p + 1]) + u16::from(data[p + 2]) + 1) / 3) as u8);
+                    }
+                } else {
+                    out.extend_from_slice(&data[base..base + w as usize]);
+                }
+            }
+            return Some((w, h));
         }
+        let raw = self.sparse(page)?.find_mask(ux, uy, src_w, h)?;
         out.clear();
         out.reserve(need);
-        for row in 0..h {
-            let base = (uy + row) as usize * stride + ux as usize;
-            if quad.lcd {
-                for x in 0..w as usize {
-                    let p = base + x * 3;
-                    out.push(((u16::from(data[p]) + u16::from(data[p + 1]) + u16::from(data[p + 2]) + 1) / 3) as u8);
-                }
-            } else {
-                out.extend_from_slice(&data[base..base + w as usize]);
+        if quad.lcd {
+            for px in raw.as_chunks::<3>().0 {
+                out.push(((u16::from(px[0]) + u16::from(px[1]) + u16::from(px[2]) + 1) / 3) as u8);
             }
+        } else {
+            out.extend_from_slice(raw);
         }
         Some((w, h))
     }
@@ -320,9 +376,10 @@ impl Atlas {
     pub fn gpu_fills(&self) -> Vec<(u16, [u32; 4], Vec<u8>)> {
         self.map.values().filter_map(|r| match *r {
             Residency::Filled(g, fill) => {
-                let mut bytes = Vec::with_capacity((g.w * g.h) as usize);
-                crate::outline::fill_mask(&self.outlines, &fill, [g.x, g.y], g.w, g.h, &mut bytes);
-                Some((g.page, [g.x, g.y, g.w, g.h], bytes))
+                let (x, y, w, h) = (u32::from(g.x), u32::from(g.y), u32::from(g.w), u32::from(g.h));
+                let mut bytes = Vec::with_capacity(g.texels() as usize);
+                crate::outline::fill_mask(&self.outlines, &fill, [x, y], w, h, &mut bytes);
+                Some((u16::from(g.page), [x, y, w, h], bytes))
             }
             _ => None,
         }).collect()

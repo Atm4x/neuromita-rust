@@ -40,9 +40,9 @@ use probe::*;
 /// Maximum byte length eligible for tabular-digit templating.
 pub(crate) const MAX_TABULAR_LEN: usize = 64;
 /// Maximum cached masks (observed, verified, or ineligible) kept per `TextSystem`.
-pub(crate) const MAX_TABULAR_TEMPLATES: usize = 256;
+pub(crate) const MAX_TABULAR_TEMPLATES: usize = 128;
 /// Byte budget for cached tabular templates.
-const MAX_TABULAR_BYTES: usize = 2 << 20;
+const MAX_TABULAR_BYTES: usize = 1 << 20;
 
 /// 102-byte order-2 De Bruijn sequence over ASCII `'0'..='9'` with a leading `'0'` so all 100
 /// ordered digit pairs `(a, b)` occur strictly interior (at indices `0..101`, never depending on
@@ -243,12 +243,21 @@ pub(crate) struct TabularCache {
     entries: HashMap<TabularKey, CacheEntry>,
     bytes: usize,
     tick: u64,
+    gauge: crate::layout::cache::CacheLease,
 }
 
 impl TabularCache {
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
         self.bytes = 0;
+        self.gauge.set(0);
+    }
+
+    /// Drops every cached tabular-digit template and frees its map storage.
+    pub(crate) fn release(&mut self) {
+        self.entries = Default::default();
+        self.bytes = 0;
+        self.gauge.set(0);
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -257,6 +266,11 @@ impl TabularCache {
 
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gauge_bytes(&self) -> usize {
+        self.gauge.bytes()
     }
 
     fn bump_tick(&mut self) -> u64 {
@@ -272,6 +286,7 @@ impl TabularCache {
         }
         self.bytes = self.bytes.saturating_add(added);
         self.evict_if_over();
+        self.gauge.set(self.bytes);
     }
 
     fn evict_if_over(&mut self) {

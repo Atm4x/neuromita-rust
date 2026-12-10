@@ -29,7 +29,7 @@ pub fn set_face_weights(faces: &'static [FaceWeights]) {
 
 /// The range declared for the face of `family` with its own `weight` (a browser's page fonts
 /// declare it too).
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 #[doc(hidden)]
 pub fn declared(family: &str, weight: f32) -> Option<(f32, f32)> {
     range_in(*DECLARED.lock().ok()?, family, weight)
@@ -51,18 +51,41 @@ pub(crate) fn register(
     data: &'static [u8],
 ) -> Vec<FamilyId> {
     let faces = DECLARED.lock().map_or(&[][..], |d| *d);
-    register_with(collection, aliases, data, faces)
+    let Some(blob) = super::woff2::normalize_static_font(data) else {
+        return Vec::new();
+    };
+    register_blob_with(collection, aliases, blob, faces)
 }
 
-fn register_with(
+pub(crate) fn register_blob(
     collection: &mut Collection,
     aliases: &mut super::aliases::FamilyAliases,
-    data: &'static [u8],
+    blob: Blob<u8>,
+    data: &[u8],
+) -> Vec<FamilyId> {
+    let faces = DECLARED.lock().map_or(&[][..], |d| *d);
+    let blob = if super::woff2::is_woff2(data) {
+        let Some(decoded) = super::woff2::decode_woff2_for_registration(
+            data,
+            super::woff2::MAX_WOFF2_DECOMPRESSED_BYTES,
+        ) else {
+            return Vec::new();
+        };
+        Blob::new(Arc::new(Arc::<[u8]>::from(decoded)))
+    } else {
+        blob
+    };
+    register_blob_with(collection, aliases, blob, faces)
+}
+
+fn register_blob_with(
+    collection: &mut Collection,
+    aliases: &mut super::aliases::FamilyAliases,
+    blob: Blob<u8>,
     faces: &[FaceWeights],
 ) -> Vec<FamilyId> {
-    let blob = Blob::new(Arc::new(data));
     let added = collection.register_fonts(blob.clone(), None);
-    aliases.record_faces(collection, data, &added);
+    aliases.record_faces(collection, blob.as_ref(), &added);
     // An override applies to every face of the file, so a collection file stays as it is.
     if let [(id, fonts)] = added.as_slice()
         && let [font] = fonts.as_slice()

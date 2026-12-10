@@ -1,0 +1,288 @@
+//! Table column width solving and row-width caching.
+
+use super::*;
+
+/// Estimated bytes of column widths kept beyond the tables on screen.
+const WIDTHS_BYTES: usize = 512 << 10;
+const ROW_WIDTHS_BYTES: usize = 256 << 10;
+
+/// Per column: the content's width on one line and its longest word (capped, then whole),
+/// padding included.
+#[derive(Debug)]
+pub(super) struct Columns {
+    pub(super) natural: Vec<f32>,
+    pub(super) min: Vec<f32>,
+    pub(super) fit: Vec<f32>,
+}
+
+/// One row's unpadded `natural` and `fit` widths per column, cached so adding or editing a row
+/// measures only that row rather than every settled row in the table.
+struct RowWidths {
+    natural: Box<[f32]>,
+    fit: Box<[f32]>,
+}
+
+/// Water-filling widths for [`TableShrink::WidestFirst`]: finds the common cap `t` so each column
+/// gets `t.clamp(lo, hi)` summing to `avail` (CSS Flexbox §9.7 freeze loop).
+pub(in crate::markdown) fn widest_first_widths(natural: &[f32], fit: &[f32], avail: f32) -> Vec<f32> {
+    let n = natural.len();
+    let mut out = vec![0.0; n];
+    let mut frozen = vec![false; n];
+    let mut rem_avail = avail;
+    let mut rem_count = n;
+    while rem_count > 0 {
+        let share = rem_avail / rem_count as f32;
+        let (mut min_excess, mut max_excess) = (0.0f32, 0.0f32);
+        for j in 0..n {
+            if frozen[j] { continue; }
+            let (lo, hi) = (fit[j].min(natural[j]), natural[j]);
+            if share < lo {
+                min_excess += lo - share;
+            } else if share > hi {
+                max_excess += share - hi;
+            }
+        }
+        let net = min_excess - max_excess;
+        let mut changed = false;
+        for j in 0..n {
+            if frozen[j] { continue; }
+            let (lo, hi) = (fit[j].min(natural[j]), natural[j]);
+            let freeze = if net > 0.0 {
+                (share < lo).then_some(lo)
+            } else if net < 0.0 {
+                (share > hi).then_some(hi)
+            } else {
+                (share <= lo || share >= hi).then(|| share.clamp(lo, hi))
+            };
+            if let Some(w) = freeze {
+                out[j] = w;
+                frozen[j] = true;
+                rem_avail -= w;
+                rem_count -= 1;
+                changed = true;
+            }
+        }
+        if !changed {
+            for j in 0..n {
+                if !frozen[j] {
+                    out[j] = share.clamp(fit[j].min(natural[j]), natural[j]);
+                }
+            }
+            break;
+        }
+    }
+    out
+}
+
+/// A browser's automatic table layout (`table-layout: auto`) in `avail` points: columns in
+/// proportion to their widest content when it all fits (`full`, a `width: 100%` table) or at
+/// it (an auto-width one); between their narrowest and widest, by `shrink`, when only the
+/// narrowest fits; and at their narrowest otherwise, overflowing.
+pub(in crate::markdown) fn auto_layout(natural: &[f32], fit: &[f32], avail: f32, full: bool, shrink: TableShrink) -> Vec<f32> {
+    let (widest, narrowest): (f32, f32) = (natural.iter().sum(), fit.iter().sum());
+    if widest <= avail {
+        let k = if full && widest > 0.0 { avail / widest } else { 1.0 };
+        return natural.iter().map(|w| w * k).collect();
+    }
+    if narrowest >= avail || widest <= narrowest {
+        return fit.to_vec();
+    }
+    match shrink {
+        TableShrink::Proportional => {
+            let k = (avail - narrowest) / (widest - narrowest);
+            natural.iter().zip(fit).map(|(w, f)| f + (w - f).max(0.0) * k).collect()
+        }
+        TableShrink::WidestFirst => widest_first_widths(natural, fit, avail),
+    }
+}
+
+struct TableMetricCaches {
+    widths: Budget<(u64, u64), Rc<Columns>>,
+    row_widths: Budget<(u64, u64), Rc<RowWidths>>,
+}
+
+impl TableMetricCaches {
+    fn new() -> Self {
+        Self {
+            widths: Budget::per_runtime_with_gauge(WIDTHS_BYTES, &super::super::cache::MARKDOWN_GAUGE),
+            row_widths: Budget::per_runtime_with_gauge(ROW_WIDTHS_BYTES, &super::super::cache::MARKDOWN_GAUGE),
+        }
+    }
+
+    fn rest(&mut self, commit_gen: u64) {
+        self.widths.rest_at(commit_gen);
+        self.row_widths.rest_at(commit_gen);
+    }
+}
+
+fn table_caches_slot() -> Rc<RefCell<TableMetricCaches>> {
+    rune::runtime_slot(TableMetricCaches::new, Some(TableMetricCaches::rest))
+}
+
+fn font_key(f: TextStyle) -> (u32, u32, u32, u32, String) {
+    (f.size.to_bits(), f.weight.to_bits(), f.line_height.to_bits(), f.tracking.to_bits(), format!("{:?}{}{}{}", f.family, f.variations, f.features, f.italic))
+}
+
+impl Renderer<'_> {
+    /// Column widths from the header and every finished row, cached by content and font. A last
+    /// row without a newline is still arriving only while the text streams; otherwise the
+    /// document is whole and it counts too.
+    pub(super) fn columns(
+        &self,
+        t: &Table,
+        pre: Option<&super::memo::PreTable>,
+        head_maps: &[SpanMap],
+        row_maps: &[Vec<SpanMap>],
+        n: usize,
+    ) -> Rc<Columns> {
+        let (head, body) = (self.head_font(), self.body_font());
+        let settled = if t.open && self.streaming { t.rows.len().saturating_sub(1) } else { t.rows.len() };
+        let rows = &t.rows[..settled];
+        let cap = self.s.table_min_column;
+        let can_cache = self.can_memo_inline_text();
+        let caches = table_caches_slot();
+        let (key, head_rkey, body_rkeys) = if can_cache {
+            let epoch = rune::text::font_epoch();
+            let inline_code_key = (
+                self.s.inline_code_scale.to_bits(),
+                self.s.inline_code_weight.to_bits(),
+                self.s.inline_code_pad.to_bits(),
+                self.s.strong_weight.to_bits(),
+                self.s.shortcut_keycaps,
+                self.s.body.family,
+            );
+            let head_fkey = font_key(head);
+            let body_fkey = font_key(body);
+            let head_rkey = self.table_row_width_key(
+                &t.head,
+                pre.map(|p| &p.head),
+                (n, true, self.s.table_head_text),
+                &head_fkey,
+                inline_code_key,
+                epoch,
+            );
+            let body_rkeys: Vec<(u64, u64)> = rows
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    self.table_row_width_key(
+                        c,
+                        pre.and_then(|p| p.rows.get(i)),
+                        (n, false, self.s.text),
+                        &body_fkey,
+                        inline_code_key,
+                        epoch,
+                    )
+                })
+                .collect();
+            let mut kh = super::memo::PairHasher::new();
+            (
+                n,
+                head_rkey,
+                &body_rkeys,
+                cap.to_bits(),
+                self.s.table_pad.map(f32::to_bits),
+                self.head_pad().map(f32::to_bits),
+                self.s.table_flush_left,
+            )
+                .hash(&mut kh);
+            let key = kh.finish128();
+            if let Some(hit) = caches.borrow_mut().widths.get(&key).cloned().filter(|h| h.natural.len() == n && h.min.len() == n && h.fit.len() == n) {
+                return hit;
+            }
+            (key, head_rkey, body_rkeys)
+        } else {
+            ((0, 0), (0, 0), vec![(0, 0); rows.len()])
+        };
+        // Measure each row once per 128-bit `(cells, font)` key; adding or editing a row reuses
+        // the cached widths of every unchanged row.
+        let measure_row = |cells: &[Inline], maps: &[SpanMap], rkey: (u64, u64), font: TextStyle, kind: InlineBlockKind, color: Color| -> Rc<RowWidths> {
+            if can_cache
+                && let Some(hit) = caches.borrow_mut().row_widths.get(&rkey).cloned().filter(|h| h.natural.len() == n && h.fit.len() == n)
+            {
+                return hit;
+            }
+            let (mut natural, mut fit) = (vec![0.0f32; n], vec![0.0f32; n]);
+            for (j, inl) in cells.iter().take(n).enumerate() {
+                if inl.text.is_empty() && self.inline_text.is_none() {
+                    continue;
+                }
+                let resolved = self.resolve_links(inl);
+                let shortcuts = self.shortcut_hits(&resolved);
+                let link_pills = self.resolve_link_pills(&resolved);
+                let (mut spans, span_styles) = self.spans_resolved_with_shortcuts(&resolved, &shortcuts, &link_pills, font);
+                let images = maps.get(j).map_or(&[][..], |m| &*m.1);
+                let mut decor = self.inline_decorations(kind, &resolved, images, &shortcuts, font, color);
+                if inl.text.is_empty() && decor.as_ref().is_none_or(|d| d.boxes.is_empty()) {
+                    continue;
+                }
+                if let Some(d) = &mut decor {
+                    spans.append(&mut d.spans);
+                }
+                // Unrounded, as a browser's table layout sums them; a hair over, so a cell at
+                // its column's natural width never wraps its last word.
+                let raw_widths = if inl.text.is_empty() {
+                    (0.0, 0.0)
+                } else if span_styles.is_empty() {
+                    rune::text::content_widths(&inl.text, &spans, font)
+                } else {
+                    rune::text::content_widths_styled(&inl.text, &spans, &span_styles, font, rune::text::RichLayoutOptions::default())
+                };
+                let (min, max) = self.emoji_content_widths(inl, font, raw_widths);
+                let (min, max) = self.shortcut_content_widths(&resolved, &spans, &shortcuts, font, (min, max));
+                let (min, max) = self.inline_decorations_content_widths(&resolved, &spans, decor.as_ref(), font, (min, max));
+                let (min, max) = self.link_pill_content_widths(&resolved, &spans, &link_pills, font, (min, max));
+                // Closed code spans keep their non-hanging `CLOSE` padding in `inl.text`, so
+                // `content_widths` already counts it; only a streaming open code span whose
+                // closing pad was dropped by `stream::drop_closing_pad` still needs it added.
+                let in_link = |a: usize, b: usize| resolved.links.iter().any(|l| l.0 <= a && b <= l.1);
+                let open_end = resolved.spans.iter().any(|c| { let (a, b) = (c.0 as usize, c.1 as usize); c.2 == Style::Code && b >= resolved.text.len() && !in_link(a, b) && !shortcuts.iter().any(|h| h.code_range == (a..b)) });
+                let pad = if open_end { self.s.inline_code_pad } else { 0.0 };
+                natural[j] = max + pad + 0.01;
+                fit[j] = min + pad + 0.01;
+            }
+            let rw = Rc::new(RowWidths { natural: natural.into_boxed_slice(), fit: fit.into_boxed_slice() });
+            if can_cache {
+                caches.borrow_mut().row_widths.insert(rkey, rw.clone(), 8 * n + 48);
+            }
+            rw
+        };
+        type RowLine<'a, 'b> = ((u64, u64), &'a [Inline], &'b [SpanMap]);
+        let fold_rows = |lines: &[RowLine<'_, '_>], font: TextStyle, kind: InlineBlockKind, color: Color| {
+            let (mut natural, mut fit) = (vec![0.0f32; n], vec![0.0f32; n]);
+            for &(rkey, cells, maps) in lines {
+                let rw = measure_row(cells, maps, rkey, font, kind, color);
+                if rw.natural.len() == n && rw.fit.len() == n {
+                    for j in 0..n {
+                        natural[j] = natural[j].max(rw.natural[j]);
+                        fit[j] = fit[j].max(rw.fit[j]);
+                    }
+                }
+            }
+            let min = fit.iter().map(|w| w.min(cap)).collect::<Vec<_>>();
+            (natural, min, fit)
+        };
+        let (head_natural, head_min, head_fit) = fold_rows(&[(head_rkey, t.head.as_slice(), head_maps)], head, InlineBlockKind::TableHeader, self.s.table_head_text);
+        let body_pairs: Vec<RowLine<'_, '_>> = body_rkeys
+            .into_iter()
+            .enumerate()
+            .map(|(i, rkey)| (rkey, rows[i].as_slice(), row_maps.get(i).map_or(&[][..], Vec::as_slice)))
+            .collect();
+        let (body_natural, body_min, body_fit) = fold_rows(&body_pairs, body, InlineBlockKind::TableCell, self.s.text);
+        let [head_x, body_x] = [self.head_pad()[0], self.s.table_pad[0]];
+        let has_body = !rows.is_empty();
+        let padded = |h: &[f32], b: &[f32]| -> Vec<f32> {
+            (0..n)
+                .map(|j| {
+                    let head = h[j] + self.pad_left(j, head_x) + head_x;
+                    if has_body { head.max(b[j] + self.pad_left(j, body_x) + body_x) } else { head }
+                })
+                .collect()
+        };
+        let cols = Rc::new(Columns { natural: padded(&head_natural, &body_natural), min: padded(&head_min, &body_min), fit: padded(&head_fit, &body_fit) });
+        if can_cache {
+            caches.borrow_mut().widths.insert(key, cols.clone(), 12 * n + 64);
+        }
+        cols
+    }
+}

@@ -74,6 +74,9 @@ pub(crate) struct TextInputState {
     pub(crate) ime_purpose: crate::ImePurpose,
     /// The shell cancels native composition before enabling the new text focus.
     pub(crate) ime_reset: bool,
+    /// A pointer press landed since the last host IME sync, so XKB/host dead-key tracking clears
+    /// pending accents even when keyboard focus stayed on the same target.
+    pub(crate) dead_key_reset: bool,
     /// A finger tap landed on an editable text field since the host last polled it, so mobile
     /// hosts can re-show a soft keyboard hidden by Back while the field kept focus.
     pub(crate) field_tap: bool,
@@ -82,8 +85,8 @@ pub(crate) struct TextInputState {
     /// Linux's primary selection (`runtime/input/primary_selection.rs`).
     #[cfg(any(target_os = "linux", test))]
     pub(crate) primary: primary_selection::PrimarySelection,
-    // Outer None: no read; inner None: app-level paste rather than a focused editor.
-    pub(crate) paste_request: Option<Option<String>>,
+    /// Bounded FIFO paste queue and keystroke ordering barrier (`runtime/input/paste.rs`).
+    pub(crate) paste_queue: crate::runtime::input::paste::PasteQueue,
     /// `Tx::read_clipboard` reads for the shell to start, by id.
     pub(crate) read_requests: Vec<u64>,
     /// `Tx::clipboard_formats` requests for the shell to start, by id.
@@ -110,11 +113,21 @@ pub(crate) struct TextInputState {
     pub(in crate::runtime) pill_copy: Option<(zeroize::Zeroizing<String>, Vec<(std::ops::Range<usize>, String)>)>,
     pub(in crate::runtime) next_clipboard_read: u64,
     pub(crate) clear_secret_request: bool,
+    /// Per-runtime kill buffer populated by platform line/word kill commands (`Ctrl+K`, `Ctrl+W`,
+    /// `Option+D`, `deleteToEndOfLine:`, etc.) and inserted by `yank:` (`Ctrl+Y`). Yanking into a
+    /// secure field inserts the buffer (matching paste), while deletions in a secure field never
+    /// record into it; zeroized on drop.
+    pub(in crate::runtime) kill_buffer: zeroize::Zeroizing<String>,
     /// `Runtime::use_clipboard`: a test clipboard that replaces the OS one.
     clipboard: Option<crate::clipboard::MemoryClipboard>,
 }
 
 impl TextInputState {
+    pub(in crate::runtime) fn rest(&mut self) {
+        crate::runtime::rest::shrink_map(&mut self.input_scroll, 16);
+        self.sel_heard.rest();
+    }
+
     // Single-caller constructor for `RuntimeCore::new`; inlined so it stays in its caller's
     // codegen unit instead of shifting partitioning and dropping inlining in the paint walk.
     #[inline]
@@ -139,11 +152,12 @@ impl TextInputState {
             ime_option_as_alt: crate::OptionAsAlt::None,
             ime_purpose: crate::ImePurpose::Normal,
             ime_reset: false,
+            dead_key_reset: false,
             field_tap: false,
             spell_watch: None,
             #[cfg(any(target_os = "linux", test))]
             primary: Default::default(),
-            paste_request: None,
+            paste_queue: crate::runtime::input::paste::PasteQueue::default(),
             read_requests: Vec::new(),
             format_list_requests: Vec::new(),
             format_read_requests: Vec::new(),
@@ -157,6 +171,7 @@ impl TextInputState {
             pill_copy: None,
             next_clipboard_read: 0,
             clear_secret_request: false,
+            kill_buffer: zeroize::Zeroizing::new(String::new()),
             clipboard: None,
         }
     }
@@ -167,7 +182,7 @@ impl TextInputState {
     }
 
     #[inline]
-    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn app_preedit(&self) -> Option<&str> {
         self.app_ime_comp.preedit()
     }
@@ -277,8 +292,8 @@ impl RuntimeCore {
     pub(in crate::runtime) fn stack_row_dy(&self, nodes: &[Node], i: usize) -> f32 {
         let mut dy = 0.0;
         let applied = std::ptr::eq(nodes, self.tree.nodes.as_slice());
-        for r in std::iter::successors(Some(i), |&p| nodes[p].parent.filter(|_| nodes[p].above.is_none())) {
-            let Some(c) = nodes[r].parent.filter(|&c| nodes[c].growth.is_some()) else { continue };
+        for r in std::iter::successors(Some(i), |&p| nodes[p].parent().filter(|_| nodes[p].above.is_none())) {
+            let Some(c) = nodes[r].parent().filter(|&c| nodes[c].growth.is_some()) else { continue };
             let Some(stack) = self.motion.stacks.get(&nodes[c].id) else { continue };
             if applied && let Some(&top) = stack.tops.get(&nodes[r].id) {
                 let mut count = 0usize;
@@ -289,7 +304,7 @@ impl RuntimeCore {
                     .sum::<f32>() + stack.gap * count as f32;
                 dy += stack.pad_top + before_r - top;
             } else if stack.moving {
-                for j in (c + 1..r).filter(|&j| nodes[j].parent == Some(c)) {
+                for j in (c + 1..r).filter(|&j| nodes[j].parent() == Some(c)) {
                     if let Some(g) = self.motion.grows.get(&nodes[j].id) {
                         dy += g.h - nodes[j].local.h;
                     }
@@ -318,9 +333,9 @@ impl RuntimeCore {
         let (x0, x1) = (t[0] + n.inset[0], t[2] - n.inset[2]);
         let (y0, y1) = (y + n.inset[1], y + (t[3] - t[1]) - n.inset[3]);
         let mut x = text_x(spec, x0, x1, tw, layout.flow());
-        if inp.single_line && let Some(l) = laid.single() {
+        if inp.single_line && (laid.single().is_some() || laid.custom().is_some()) {
             let prev = self.edit.single_line_scroll(&n.path);
-            x -= single_line_offset(prev, inp, &spec.content, l, s, (x1 - x0) * s) / s;
+            x -= single_line_offset(prev, inp, spec.display_str(Some(inp)), layout, s, (x1 - x0) * s) / s;
         }
         [x, text_y(spec, y0, y1, text_height(spec, layout, s) / s)]
     }
@@ -332,25 +347,32 @@ impl RuntimeCore {
         let n = &nodes[i];
         if let Some(inp) = n.input.as_ref() {
             if !inp.edit.focused { return None; }
+            let style = inp.caret_style;
+            let width_pt = style.map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);
+            let half = crate::runtime::paint::helpers::caret_center_offset_px(style, width_pt);
             if let Some(g) = inp.geometry.as_deref() {
-                let spec = n.text.as_ref()?;
-                let [x, y, h] = crate::el::TextGeometryLine::caret(g, &spec.content, caret_index(&inp.edit, &spec.content))?;
+                let spec = n.text()?;
+                let content = spec.display_str(Some(inp));
+                let [x, y, h] = crate::el::TextGeometryLine::caret(g, content, caret_index(&inp.edit, content))?;
+                let lx = if half > 0.0 { (x - half).max(0.0) } else { x };
                 // From where the field is drawn (an ancestor's offset or live offset included), as
                 // its input method area and screen-reader runs are: the layout box leaves those
                 // out, and put the caret above the drawn line. The layout box before a first paint.
                 if let Some(r) = self.paint.drawn.get(i).copied().filter(|r| r[2] > 0.0 || r[3] > 0.0) {
+                    let r = self.offset_xywh_for_presented(i, r);
                     let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
-                    return Some([r[0] + x * z, r[1] + y * z, 1.5, h * z]);
+                    return Some([r[0] + lx * z, r[1] + y * z, width_pt, h * z]);
                 }
                 let t = sticky::anchored_target(nodes, &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport);
-                return Some([t[0] + x, t[1] + self.stack_row_dy(nodes, i) + y, 1.5, h]);
+                return Some([t[0] + lx, t[1] + self.stack_row_dy(nodes, i) + y, width_pt, h]);
             }
-            let (spec, laid) = (n.text.as_ref()?, n.text_layout.as_ref()?);
+            let (spec, laid) = (n.text()?, n.text_layout()?);
             let [x, y] = self.field_text_origin(nodes, i, inp, spec, laid);
             let s = self.env.scale;
-            let bb = laid.view().caret(caret_index(&inp.edit, &spec.content), inp.edit.affinity, 1.5 * s);
+            let bb = laid.view().caret(caret_index(&inp.edit, spec.display_str(Some(inp))), inp.edit.affinity, width_pt * s);
             let h = if bb.y1 > bb.y0 { (bb.y1 - bb.y0) as f32 / s } else { spec.style.line_px() };
-            return Some([x + bb.x0 as f32 / s, y + bb.y0 as f32 / s, 1.5, h]);
+            let lx = if half > 0.0 { (bb.x0 as f32 / s - half).max(0.0) } else { bb.x0 as f32 / s };
+            return Some([x + lx, y + bb.y0 as f32 / s, width_pt, h]);
         }
         let (fi, byte, affinity) = self.caret_browse_focus_in(nodes)?;
         if fi != i { return None; }
@@ -365,7 +387,7 @@ impl RuntimeCore {
         if self.focused_index().is_none()
             && let Some(path) = self.kbd.focus.owned().filter(|p| self.commit.virtual_inputs.contains_key(p))
         {
-            self.reveal_row(app, &ScrollReveal::into_view(None, path), true);
+            self.reveal_row(app, &ScrollReveal::into_view(None, path), true, &[]);
             self.step_scroll(0.0);
         }
         let follow_target = |rt: &Self| -> Option<(usize, [f32; 4])> {
@@ -384,43 +406,57 @@ impl RuntimeCore {
         let mut scrolled = false;
         for horizontal in [false, true] {
             let mut cur = Some(i);
-            while let Some(v) = cur.and_then(|p| self.tree.nodes[p].parent.filter(|_| self.tree.nodes[p].above.is_none())) {
+            while let Some(v) = cur.and_then(|p| self.tree.nodes[p].parent().filter(|_| self.tree.nodes[p].above.is_none())) {
                 cur = Some(v);
                 if !(self.tree.nodes[v].scroll.is_some() && self.tree.nodes[v].scroll_axes.has(horizontal)) {
                     continue;
                 }
                 let Some((_, r)) = follow_target(self) else { return };
                 let a = usize::from(!horizontal);
-                let mut start = scroll_offsets(&self.scroll.scrolls, &self.tree.nodes, v).fold(self.tree.nodes[v].target[a], |p, o| p - o[a]);
+                let sd = scrolled_delta_f64(&self.tree.nodes, &self.scroll.scrolls, &self.commit.virtuals, v);
+                let mut start = (f64::from(self.tree.nodes[v].target[a]) + sd[a]) as f32;
                 let mut end = start + (self.tree.nodes[v].target[a + 2] - self.tree.nodes[v].target[a]);
-                let visible_y = self.host.visual_viewport_y.or_else(|| {
-                    let kb = self.host.keyboard_inset();
-                    (kb > 0.0).then(|| (0.0, (self.viewport.1 - kb).max(0.0)))
-                });
-                if !horizontal && let Some((vis_top, vis_bottom)) = visible_y {
-                    let zoom = self.host.zoom().max(1e-3);
-                    let clipped_start = start.max(vis_top / zoom);
-                    let clipped_end = end.min(vis_bottom / zoom);
-                    if clipped_end > clipped_start {
-                        start = clipped_start;
-                        end = clipped_end;
-                    }
+                if !horizontal {
+                    let (clipped_start, clipped_end) = self.clip_visible_y(f64::from(start), f64::from(end));
+                    start = clipped_start as f32;
+                    end = clipped_end as f32;
                 }
                 let view = f64::from(end - start);
                 let (at, len) = (f64::from(r[a] - start), f64::from(r[a + 2]));
                 let margin = f64::from(self.tree.nodes[v].scroll_edges.margin);
                 let delta = scroll_edge::reveal(0.0, at, len, view, margin);
                 if delta == 0.0 { continue; }
+                let id = self.tree.nodes[v].id;
                 let stick = self.tree.nodes[v].scroll.is_some_and(|s| s.stick_bottom);
-                let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[v].id) else { continue };
+                let Some((cur, max, raw, rtl)) = self.scroll.scrolls.get(&id).map(|st| {
+                    if horizontal {
+                        let raw = (st.x.offset + st.x.toward(-delta)).clamp(0.0, st.x.max);
+                        (st.x.offset, st.x.max, raw, st.x.flow == crate::el::Flow::Rtl)
+                    } else {
+                        let raw = (st.offset + delta).clamp(0.0, st.max);
+                        (st.offset, st.max, raw, false)
+                    }
+                }) else { continue };
+                let target = if (raw - cur).abs() > 1e-6 {
+                    let eff_margin = margin.min(((view - len) / 2.0).max(0.0));
+                    let (vis_lo, vis_hi) = if horizontal && rtl {
+                        (cur - at + eff_margin, cur + view - at - len - eff_margin)
+                    } else {
+                        (cur + at + len + eff_margin - view, cur + at - eff_margin)
+                    };
+                    self.snap_reveal_target(v, horizontal, raw, (vis_lo, vis_hi), max)
+                } else {
+                    cur
+                };
+                let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
                 let moved = if horizontal {
                     let before = st.x.offset;
-                    st.x.offset = (st.x.offset + st.x.toward(-delta)).clamp(0.0, st.x.max);
+                    st.x.offset = target;
                     st.x.motion = XMotion::Rest;
                     (st.x.offset - before).abs() > 1e-6
                 } else {
                     let before = st.offset;
-                    st.offset = (st.offset + delta).clamp(0.0, st.max);
+                    st.offset = target;
                     st.land(stick);
                     let m = (st.offset - before).abs() > 1e-6;
                     scrolled |= m;
@@ -437,11 +473,16 @@ impl RuntimeCore {
     }
 
     /// Updates the visible vertical band of the host's visual viewport in window points (or `None`
-    /// when the full layout viewport is visible) so `follow_caret` reveals focused fields above an
-    /// on-screen keyboard without resizing the layout viewport.
-    #[cfg(any(target_arch = "wasm32", test))]
+    /// when the full layout viewport is visible) so `follow_caret` and scroll reveals keep targets
+    /// clear of an on-screen keyboard without resizing the layout viewport.
+    #[cfg(test)]
     pub(crate) fn set_visual_viewport_y(&mut self, band: Option<(f32, f32)>) {
-        self.host.visual_viewport_y = band;
+        if self.host.visual_viewport_y != band {
+            self.host.visual_viewport_y = band;
+            if self.commit.window_size_read() {
+                self.commit.dirty = true;
+            }
+        }
     }
 
     /// Requests `follow_caret` on the next frame so an already-focused field scrolls into the
@@ -473,6 +514,58 @@ impl RuntimeCore {
         let next = next.map(|(i, r)| (nodes[i].path.as_str(), r));
         self.edit.set_caret_if_moved(next)
     }
+
+    #[inline]
+    pub(crate) fn use_clipboard(&mut self, clipboard: &crate::clipboard::MemoryClipboard) {
+        self.edit.set_clipboard(clipboard.clone());
+    }
+
+    #[inline]
+    pub(crate) fn has_memory_clipboard(&self) -> bool {
+        self.edit.has_clipboard()
+    }
+
+    #[inline]
+    pub(crate) fn memory_clipboard(&self) -> Option<&crate::clipboard::MemoryClipboard> {
+        self.edit.clipboard()
+    }
+
+    /// Drains pending clipboard clear/read queues without copying or reallocating.
+    #[inline]
+    pub(crate) fn take_clipboard_requests(&mut self) -> PendingClipboardRequests {
+        PendingClipboardRequests {
+            clear_secret: std::mem::take(&mut self.edit.clear_secret_request),
+            pastes: self.edit.paste_queue.take_outbound(),
+            reads: std::mem::take(&mut self.edit.read_requests),
+            format_lists: std::mem::take(&mut self.edit.format_list_requests),
+            format_reads: std::mem::take(&mut self.edit.format_read_requests),
+            primary_reads: std::mem::take(&mut self.edit.primary_read_requests),
+            primary_format_reads: std::mem::take(&mut self.edit.primary_format_read_requests),
+        }
+    }
+
+    #[cfg(any(target_os = "linux", all(test, not(target_arch = "wasm32"))))]
+    #[inline]
+    pub(crate) fn primary_selection_wanted(&self) -> bool {
+        self.edit.primary.wanted
+    }
+
+    #[cfg(target_os = "linux")]
+    #[inline]
+    pub(crate) fn primary_selection_mut(&mut self) -> &mut primary_selection::PrimarySelection {
+        &mut self.edit.primary
+    }
+}
+
+/// Pending clipboard clear and read requests drained by a clipboard backend in one step.
+pub(crate) struct PendingClipboardRequests {
+    pub(crate) clear_secret: bool,
+    pub(crate) pastes: Vec<crate::runtime::input::paste::PasteRequest>,
+    pub(crate) reads: Vec<u64>,
+    pub(crate) format_lists: Vec<u64>,
+    pub(crate) format_reads: Vec<(u64, String)>,
+    pub(crate) primary_reads: Vec<u64>,
+    pub(crate) primary_format_reads: Vec<(u64, String)>,
 }
 
 #[cfg(test)]

@@ -18,7 +18,7 @@ impl types::TreeState {
             let n = &self.nodes[i];
             let [x0, y0, x1, y1] = n.target;
             if n.key.is_some() && (x1 - x0) * (y1 - y0) >= area { return Some(i); }
-            i = n.parent?;
+            i = n.parent()?;
         }
     }
 
@@ -36,16 +36,16 @@ impl types::TreeState {
             let mut at = Some(i);
             while let Some(j) = at {
                 if self.nodes[j].key.is_some() { count[j] += 1; }
-                at = self.nodes[j].parent;
+                at = self.nodes[j].parent();
             }
         }
         // The largest count among each keyed element's nearest keyed descendants.
         let mut inner = vec![0usize; n];
         for i in (0..n).filter(|&i| count[i] > 0 && self.nodes[i].key.is_some()) {
-            let mut at = self.nodes[i].parent;
+            let mut at = self.nodes[i].parent();
             while let Some(j) = at {
                 if self.nodes[j].key.is_some() { inner[j] = inner[j].max(count[i]); break; }
-                at = self.nodes[j].parent;
+                at = self.nodes[j].parent();
             }
         }
         let mut top: Vec<usize> = (0..n).filter(|&i| count[i] > 0 && self.nodes[i].key.is_some() && (inner[i] as f64) < 0.9 * count[i] as f64).collect();
@@ -72,17 +72,22 @@ impl RuntimeCore {
             Action::Link(p, ..) => ("on_link", 3, Some(p)),
             Action::LinkSecondary(p, ..) => ("on_link_secondary", 3, Some(p)),
             Action::Dismiss(p) | Action::ScrimWheelDismiss(p) => ("dismiss", 3, Some(p)),
-            Action::Key { .. } | Action::Physical(..) => (if editing() { "key_edit" } else { "key" }, 3, focused),
-            Action::Ime(_) | Action::FinishIme { .. } | Action::KeyboardEdit { .. } | Action::KeyboardClosed(_) => ("key_edit", 3, focused),
+            Action::Key { .. } | Action::Keymap(input::keymap::KeymapAction::Replay { .. }) | Action::Physical(..) => (if editing() { "key_edit" } else { "key" }, 3, focused),
+            Action::Keymap(input::keymap::KeymapAction::Dispatch(_)) => ("on_action", 3, focused),
+            Action::Ime(_) | Action::EditCommands(_) | Action::FinishIme { .. } | Action::KeyboardEdit { .. } | Action::KeyboardClosed(_) => ("key_edit", 3, focused),
             Action::Paste(..) => ("paste", 3, focused),
             Action::Files(_) => ("on_drop_files", 3, None),
             Action::DragStart(p) => ("on_drag_start", 2, Some(p)),
             Action::Drag(p, ..) | Action::DragRepeat(p, ..) => ("on_drag", 2, Some(p)),
             Action::DragEnd(p, _) => ("on_drag_end", 2, Some(p)),
+            Action::LongPress(p, _) => ("on_long_press", 3, Some(p)),
+            Action::LongPressDrag(p, _) => ("on_long_press_drag", 2, Some(p)),
             Action::EdgeDrag(p, _) => ("on_edge_drag", 2, Some(p)),
             Action::Wheel { chain, .. } => ("on_wheel", 2, chain.as_deref().and_then(|c| c.first()).map(String::as_str)),
             Action::WheelRepost(_) => ("on_wheel", 2, None),
             Action::Gesture(chain, _) => ("gesture", 2, chain.first().map(String::as_str)),
+            Action::Touch(ev) => ("on_touch", 2, ev.path()),
+            Action::GestureArena(ev) => ("on_gesture_arena", 2, Some(ev.path.as_str())),
             Action::Hover(p) => ("on_hover", 1, Some(p)),
             Action::HoverChange(p, _) => ("on_hover_change", 1, Some(p)),
             Action::LinkHover(p, ..) => ("on_link_hover", 1, Some(p)),

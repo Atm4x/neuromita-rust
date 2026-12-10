@@ -126,7 +126,7 @@ fn summary(s:&State,v:&DiagnosticView)->El {
     row().w_full().items_center().gap(12.0)
         .child(label(format!("{} · {} ms",if v.complete{local(s,"Завершён","Complete")}else{local(s,"В процессе","In progress")},v.timing.elapsed_ms),12.0,600.0,TEXT))
         .child(label(format!("{}: {actual} · {}: {estimated}",local(s,"Токены","Tokens"),local(s,"Оценка","Estimate")),12.0,500.0,MUTED).grow(1.0).truncate())
-        .child(sk::button("diagnostic-copy-all",local(s,"JSON целиком","Copy all JSON"),None,false).on_press_tx(|s:&mut State,tx|if let Some(v)=&s.sandbox_ui.diagnostics.view{tx.copy(json(&**v));}))
+        .child(sk::button("diagnostic-copy-all",local(s,"JSON целиком","Copy all JSON"),None,false).on_press(|s:&mut State,tx: &mut rune::Tx|if let Some(v)=&s.sandbox_ui.diagnostics.view{tx.copy(json(&**v));}))
 }
 fn viewer(s:&State,ui:&DiagnosticsUi,v:&DiagnosticView)->El {
     let blocks=blocks(s,ui,v);
@@ -148,7 +148,7 @@ fn viewer(s:&State,ui:&DiagnosticsUi,v:&DiagnosticView)->El {
     let body=if let Some(block)=current {
         let copy=block.text.clone();
         col().grow(1.0).min_w(0.0).min_h(0.0).gap(6.0)
-            .child(row().w_full().items_center().gap(8.0).child(label(&block.title,13.0,600.0,TEXT).grow(1.0).truncate()).child(sk::button("diagnostic-copy-block",local(s,"Копировать","Copy"),None,false).on_press_tx(move|_:&mut State,tx|tx.copy(copy.clone()))))
+            .child(row().w_full().items_center().gap(8.0).child(label(&block.title,13.0,600.0,TEXT).grow(1.0).truncate()).child(sk::button("diagnostic-copy-block",local(s,"Копировать","Copy"),None,false).on_press(move|_:&mut State,tx: &mut rune::Tx|tx.copy(copy.clone()))))
             .child(col().key(format!("diagnostic-text-{position}")).w_full().grow(1.0).min_h(0.0).padding(10.0).radius(8.0).fill(c(SETTINGS_FIELD)).scroll(ScrollSpec::default())
                 .child(highlighted(&block.text,&ui.search.text)))
     } else {col().grow(1.0).min_w(0.0).child(sk::hint(local(s,"Нет данных или совпадений.","No data or matches.")))};

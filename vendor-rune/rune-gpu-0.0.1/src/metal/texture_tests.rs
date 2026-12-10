@@ -231,7 +231,7 @@ fn idle_shared_texture_writes_in_place_and_reads_exact_pixels() {
 
     let shared_tex = make_texture(&device, (64, 64), U::TEXTURE_BINDING | U::COPY_DST);
     let mtl = shared_tex.as_custom::<MetalTexture>().unwrap();
-    assert_eq!(mtl.raw.raw.storageMode(), MTLStorageMode::Shared, "CPU-written sampled texture uses Shared");
+    assert_eq!(mtl.raw.raw.as_ref().unwrap().storageMode(), MTLStorageMode::Shared, "CPU-written sampled texture uses Shared");
     assert!(mtl.raw.is_shared());
 
     // Creating a Shared texture zeroes it on the CPU without queueing a zero_texture blit.
@@ -246,7 +246,7 @@ fn idle_shared_texture_writes_in_place_and_reads_exact_pixels() {
     ] {
         let priv_tex = make_texture(&device, (16, 16), usage);
         let raw = &priv_tex.as_custom::<MetalTexture>().unwrap().raw;
-        assert_eq!(raw.raw.storageMode(), MTLStorageMode::Private, "usage {usage:?} stays Private");
+        assert_eq!(raw.raw.as_ref().unwrap().storageMode(), MTLStorageMode::Private, "usage {usage:?} stays Private");
         assert!(!raw.is_shared());
     }
 
@@ -416,6 +416,7 @@ fn inflight_shared_texture_stress_loop_never_writes_in_place_while_gpu_reads() {
         [((i * 37 + 13) & 255) as u8, ((i * 73 + 59) & 255) as u8, (255 - ((i * 19) & 255)) as u8, 255]
     };
 
+    let blits_before = shared_of(&device).blit_encoders();
     for i in 0..FRAMES {
         let rows = fill_rgba(128, 128, color_for(i));
         staging.write_texture_rows(&tex, 0, &rows);
@@ -429,6 +430,16 @@ fn inflight_shared_texture_stress_loop_never_writes_in_place_while_gpu_reads() {
         queue.submit([enc.finish()]);
     }
 
+    assert_eq!(
+        shared_of(&device).blit_encoders(),
+        blits_before,
+        "committed in-flight shared texture uploads must wait and replaceRegion with zero blit encoders",
+    );
+    let stats = staging.stats();
+    assert_eq!(stats.writes, u64::from(FRAMES));
+    assert_eq!(stats.direct, u64::from(FRAMES), "every committed in-flight write went direct via replaceRegion");
+    assert_eq!(stats.chunks, 0, "no staging chunks allocated for Apple Silicon shared texture uploads");
+
     let pixels = read_texture(&device, &queue, &target);
     for i in 0..FRAMES {
         let x = (i % COLS) * TILE + TILE / 2;
@@ -438,14 +449,6 @@ fn inflight_shared_texture_stress_loop_never_writes_in_place_while_gpu_reads() {
         let want = color_for(i);
         assert_eq!(got, want, "frame {i}: expected {want:?}, got {got:?} (CPU/GPU race!)");
     }
-
-    let stats = staging.stats();
-    assert_eq!(stats.writes, u64::from(FRAMES));
-    assert!(
-        stats.direct < u64::from(FRAMES),
-        "stress loop should exercise the busy-texture blit fallback (direct={} of {FRAMES})",
-        stats.direct,
-    );
 }
 
 fn make_layered_texture(
@@ -545,7 +548,7 @@ fn private_render_target_skips_eager_zero_blit_and_texture_binding_only_uses_sha
 
     let rt = make_texture(&device, (64, 64), U::RENDER_ATTACHMENT | U::TEXTURE_BINDING | U::COPY_SRC);
     let rt_raw = &rt.as_custom::<MetalTexture>().unwrap().raw;
-    assert_eq!(rt_raw.raw.storageMode(), MTLStorageMode::Private, "render target stays Private");
+    assert_eq!(rt_raw.raw.as_ref().unwrap().storageMode(), MTLStorageMode::Private, "render target stays Private");
     assert!(rt_raw.is_lazy(), "2D color Private RENDER_ATTACHMENT uses lazy render-pass clearing");
     assert!(rt_raw.lazy_init.as_ref().unwrap().has_uninit());
 
@@ -557,7 +560,7 @@ fn private_render_target_skips_eager_zero_blit_and_texture_binding_only_uses_sha
         // + CPU zeroing with uses: None.
         let dummy = make_texture(&device, (1, 1), U::TEXTURE_BINDING);
         let dummy_raw = &dummy.as_custom::<MetalTexture>().unwrap().raw;
-        assert_eq!(dummy_raw.raw.storageMode(), MTLStorageMode::Shared, "TEXTURE_BINDING-only uses Shared on Apple Silicon");
+        assert_eq!(dummy_raw.raw.as_ref().unwrap().storageMode(), MTLStorageMode::Shared, "TEXTURE_BINDING-only uses Shared on Apple Silicon");
         assert!(dummy_raw.uses.is_none(), "read-only Shared texture tracks no in-flight uses");
         assert!(!dummy_raw.is_lazy());
         queue.submit([]);
@@ -967,13 +970,13 @@ fn non_shared_devices_use_private_storage_and_staged_uploads() {
 
     let sampled = make_texture(&device, (32, 32), U::TEXTURE_BINDING | U::COPY_DST);
     let raw = &sampled.as_custom::<MetalTexture>().unwrap().raw;
-    assert_eq!(raw.raw.storageMode(), MTLStorageMode::Private);
+    assert_eq!(raw.raw.as_ref().unwrap().storageMode(), MTLStorageMode::Private);
     assert!(!raw.is_shared());
     assert!(raw.uses.is_none());
 
     let dummy = make_texture(&device, (1, 1), U::TEXTURE_BINDING);
     let dummy_raw = &dummy.as_custom::<MetalTexture>().unwrap().raw;
-    assert_eq!(dummy_raw.raw.storageMode(), MTLStorageMode::Private);
+    assert_eq!(dummy_raw.raw.as_ref().unwrap().storageMode(), MTLStorageMode::Private);
     assert!(!dummy_raw.is_shared());
 
     let harness = SamplerHarness::new(&device);

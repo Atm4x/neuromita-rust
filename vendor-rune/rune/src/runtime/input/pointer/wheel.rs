@@ -35,7 +35,7 @@ impl RuntimeCore {
             let hand = (!handed).then(|| self.tree.nodes[i].wheel_scrolls.as_deref()).flatten()
                 .and_then(|key| self.wheel_scroll_viewport(i, key)).filter(|&j| j != i);
             handed |= hand.is_some();
-            at = hand.or_else(|| self.tree.nodes[i].parent);
+            at = hand.or_else(|| self.tree.nodes[i].parent());
         }
         None
     }
@@ -53,7 +53,7 @@ impl RuntimeCore {
             if let Some(i) = self.tree.nodes.iter().position(|n| n.named(key) && within(&n.path, scope)) {
                 return (!self.subtree_exiting(i) && self.allowed(i)).then_some(i);
             }
-            at = self.tree.nodes[a].parent;
+            at = self.tree.nodes[a].parent();
         }
         None
     }
@@ -76,6 +76,74 @@ impl RuntimeCore {
     pub(in crate::runtime) fn scroll_at_axis_from(&self, x: f32, y: f32, horizontal: bool, start: crate::runtime::gesture_dispatch::WheelStart) -> Option<NodeId> {
         let at = match start { crate::runtime::gesture_dispatch::WheelStart::At(s) => s, crate::runtime::gesture_dispatch::WheelStart::Unknown => self.chain_start(x, y) };
         self.scroll_in_chain(at, horizontal, |st| if horizontal { st.x.max } else { st.max } > 0.0)
+    }
+
+    /// Horizontal intent needs room in its direction; the caller resolves opening slop.
+    pub(in crate::runtime) fn wheel_x_target(&self, x: f32, y: f32, dx: f32, dy: f32, start: crate::runtime::gesture_dispatch::WheelStart) -> Option<NodeId> {
+        if dx.abs() <= dy.abs() { return None; }
+        let at = match start { crate::runtime::gesture_dispatch::WheelStart::At(s) => s, crate::runtime::gesture_dispatch::WheelStart::Unknown => self.chain_start(x, y) };
+        self.scroll_in_chain(at, true, |st| {
+            let cur = match st.x.motion { XMotion::Wheel(c) => c.target(), _ => st.x.offset };
+            st.x.max > 0.0 && if st.x.toward(f64::from(dx)) > 0.0 { cur + 0.5 < st.x.max } else { cur > 0.5 }
+        })
+    }
+
+    /// For an unconsumed, non-precise, purely vertical mouse wheel (`!precise`, no `Ctrl` or
+    /// `Shift`, `dx == 0`, `dy != 0`), returns the innermost live, reachable horizontal-only
+    /// viewport opted into [`crate::El::scroll_x_wheel`] that has logical room in `dy`'s direction,
+    /// together with the physical `dx` to pass to horizontal scrolling (inverted in `Flow::Rtl` so
+    /// wheel-down advances logically toward the end).
+    ///
+    /// Stops at any closer vertical scroller with room and defers to an active vertical wheel run
+    /// so an opted-in strip sliding under a stationary cursor cannot hijack page scrolling.
+    pub(in crate::runtime) fn wheel_x_from_vertical(
+        &mut self,
+        ev: crate::WheelEvent,
+        start: crate::runtime::gesture_dispatch::WheelStart,
+    ) -> Option<(NodeId, f32)> {
+        if ev.precise || ev.mods.ctrl || ev.mods.shift || ev.dx != 0.0 || ev.dy == 0.0 || !ev.dy.is_finite() {
+            return None;
+        }
+        let now = self.now_clock();
+        if self.scroll.wheel_vertical_run(now, ev.x, ev.y, ev.dy, ev.mods, false).is_some_and(|id| {
+            self.tree.node_index.get(&id).is_some_and(|&i| self.is_scroll_viewport(i, false))
+        }) {
+            return None;
+        }
+        let mut at = match start {
+            crate::runtime::gesture_dispatch::WheelStart::At(s) => s,
+            crate::runtime::gesture_dispatch::WheelStart::Unknown => self.chain_start(ev.x, ev.y),
+        };
+        let mut handed = false;
+        while let Some(i) = at {
+            let n = &self.tree.nodes[i];
+            if n.scroll.is_some() && !self.subtree_exiting(i) && self.allowed(i)
+                && let Some(st) = self.scroll.scrolls.get(&n.id)
+            {
+                if n.scroll_axes == crate::el::ScrollAxes::X && n.scroll_edges.x_wheel {
+                    let cur = match st.x.motion { XMotion::Wheel(c) => c.target(), _ => st.x.offset };
+                    let has_room = st.x.max > 0.0 && if ev.dy < 0.0 { cur + 0.5 < st.x.max } else { cur > 0.5 };
+                    if has_room {
+                        let mapped_dx = match st.x.flow {
+                            crate::el::Flow::Ltr => ev.dy,
+                            crate::el::Flow::Rtl => -ev.dy,
+                        };
+                        return Some((n.id, mapped_dx));
+                    }
+                } else if n.scroll_axes.y() {
+                    let cur = st.mode.wheel().map_or(st.offset, |c| c.target());
+                    let has_room = if ev.dy > 0.0 { cur > 0.0 } else { cur < st.max };
+                    if has_room {
+                        return None;
+                    }
+                }
+            }
+            let hand = (!handed).then(|| n.wheel_scrolls.as_deref()).flatten()
+                .and_then(|key| self.wheel_scroll_viewport(i, key)).filter(|&j| j != i);
+            handed |= hand.is_some();
+            at = hand.or(n.parent());
+        }
+        None
     }
 
     /// The vertical viewport a delta `dy` at (x, y) starts a run on: from where a gesture there
@@ -103,7 +171,7 @@ impl RuntimeCore {
         let phased = self.scroll.wheel_phased();
         let momentum = self.scroll.wheel_momentum();
         if dy != 0.0 {
-            let ev = crate::WheelEvent::new(0.0, dy).at(x, y).momentum(momentum);
+            let ev = crate::WheelEvent::new(0.0, dy).at(x, y).momentum(momentum).time(Some(self.event_time_for(false)));
             if self.dismiss_modal_on_wheel(self.scroll.wheel_gesture(), ev, phased) { return; }
         }
         self.wheel_from(x, y, dy, crate::Mods::default(), phased, momentum, crate::runtime::gesture_dispatch::WheelStart::Unknown);
@@ -113,7 +181,10 @@ impl RuntimeCore {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn wheel_from(&mut self, x: f32, y: f32, dy: f32, mods: crate::Mods, phased: bool, momentum: bool, start: crate::runtime::gesture_dispatch::WheelStart) {
         self.scroll_input_begins();
-        let Some(WheelPick { now, id, held, stick }) = self.wheel_run(x, y, dy, mods, phased, start) else { return };
+        let Some(WheelPick { now, id, held, stick }) = self.wheel_run(x, y, dy, mods, phased, start) else {
+            if dy < 0.0 { self.rearm_stick_bottom_on_wheel_down(x, y, start); }
+            return;
+        };
         self.interrupt_scroll_coast(Some((id, false)));
         let Some(st) = self.scroll.scrolls.get_mut(&id) else { return };
         st.fold_slack();
@@ -125,14 +196,44 @@ impl RuntimeCore {
             st.note_source(if momentum { crate::ScrollSource::Momentum } else { crate::ScrollSource::Direct });
         }
         st.land(stick);
+        self.note_wheel_direct_snap(id, false, before, -f64::from(dy), phased);
         log_event!(self, "wheel {dy:.1}");
+        let new_offset = self
+            .scroll
+            .scrolls
+            .get(&id)
+            .map_or(rune_motion::Vec2::ZERO, |s| rune_motion::Vec2::new(s.x.offset as f32, s.offset as f32));
         if moved { self.pointer.scroll_cancels_press(&self.tree, id); }
         self.scroll.ran_wheel_vertical(id, now, x, y, dy, mods, phased, moved, held);
+        if self.paint.has_active_retained_layers() {
+            let _ = self.route_wheel_to_retained_pose(id, new_offset, rune_motion::Vec2::new(0.0, -dy), moved);
+        }
+    }
+
+    /// When a downward wheel delta finds no viewport with room left to scroll (preserving outer
+    /// scroll chaining), re-arms `stick_bottom` follow on the innermost detached viewport sitting
+    /// at its bottom under `(x, y)`.
+    fn rearm_stick_bottom_on_wheel_down(&mut self, x: f32, y: f32, start: crate::runtime::gesture_dispatch::WheelStart) {
+        let at = match start {
+            crate::runtime::gesture_dispatch::WheelStart::At(s) => s,
+            crate::runtime::gesture_dispatch::WheelStart::Unknown => self.chain_start(x, y),
+        };
+        let Some(id) = self.scroll_in_chain(at, false, |st| {
+            st.let_down && !st.pinned() && st.offset >= st.max - 0.5
+        }) else { return };
+        if let Some(&i) = self.tree.node_index.get(&id)
+            && self.tree.nodes[i].scroll.is_some_and(|s| s.stick_bottom)
+        {
+            if let Some(st) = self.scroll.scrolls.get_mut(&id) {
+                st.pin();
+            }
+            self.disarm_stop_if_past(i);
+        }
     }
 
     /// A wheel, a notch, a hand glide or a fling lets go of the hover hold and scroll holds, and closes help.
     #[inline]
-    pub(in crate::runtime) fn scroll_input_begins(&mut self) { self.release_hover_hold(); self.drop_scroll_holds(); self.dismiss_help(); }
+    pub(in crate::runtime) fn scroll_input_begins(&mut self) { self.release_hover_hold(); self.drop_scroll_holds(); self.dismiss_help_on_scroll(); }
 
     /// The vertical viewport a delta `dy` at (x, y) scrolls now, and whether it continues the run
     /// (`WheelLock::vertical_run`) rather than starting one (`Self::wheel_target`). None ends the
@@ -191,6 +292,7 @@ impl RuntimeCore {
             return;
         }
         let Some(WheelPick { now, id, held, stick }) = self.wheel_run(x, y, dy, mods, phased, start) else {
+            if dy < 0.0 { self.rearm_stick_bottom_on_wheel_down(x, y, start); }
             self.scroll_input_begins();
             return;
         };
@@ -206,7 +308,13 @@ impl RuntimeCore {
         let easing = st.mode.wheel().is_some();
         let mut curve = st.mode.wheel().unwrap_or_else(|| scroll_wheel::WheelEase::still(st.offset, curve_cfg));
         curve.follow(st.offset);
-        let to = (curve.target() - f64::from(dy)).clamp(0.0, st.max);
+        let base = curve.target();
+        let raw_to = (base - f64::from(dy)).clamp(0.0, st.max);
+        let max = st.max;
+        let to = self.tree.node_index.get(&id).copied().map_or(raw_to, |vi| {
+            self.snap_step_target(vi, false, base, raw_to, max, (-f64::from(dy)).signum(), dy != 0.0)
+        });
+        let Some(st) = self.scroll.scrolls.get_mut(&id) else { self.scroll_input_begins(); return; };
         let moved = curve.retarget_with(to, scale, curve_cfg);
         curve.aimed_at_end(to >= st.max);
         if moved {
@@ -224,6 +332,9 @@ impl RuntimeCore {
             self.pointer.scroll_cancels_press(&self.tree, id);
         }
         self.scroll.ran_wheel_vertical(id, now, x, y, dy, mods, phased, moved, held);
+        if self.paint.has_active_retained_layers() {
+            self.note_wheel_rejected_for_pose(crate::present::PoseRejectReason::UnsupportedSubtree);
+        }
     }
 
     /// Releases a scroll with `velocity` (points per second, positive moves content down);
@@ -233,10 +344,16 @@ impl RuntimeCore {
         let Some(id) = self.scroll_at(x, y) else { return };
         if let Some(st) = self.scroll.scrolls.get_mut(&id) {
             st.fold_slack();
-            st.mode = st.mode.to_momentum(-velocity);
-            log_event!(self, "fling {velocity:.0}");
-            if velocity != 0.0 { self.pointer.scroll_cancels_press(&self.tree, id); }
+        } else {
+            return;
         }
+        if !self.start_snap_fling(id, false, -velocity)
+            && let Some(st) = self.scroll.scrolls.get_mut(&id)
+        {
+            st.mode = st.mode.to_momentum(-velocity);
+        }
+        log_event!(self, "fling {velocity:.0}");
+        if velocity != 0.0 { self.pointer.scroll_cancels_press(&self.tree, id); }
     }
 
     pub fn has_pending_input(&self) -> bool {

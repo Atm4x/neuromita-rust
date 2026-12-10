@@ -18,6 +18,7 @@ mod drop;
 mod file_dialog;
 mod frame;
 mod full_faces;
+mod fullscreen;
 mod gpu;
 mod handler;
 mod handover;
@@ -28,10 +29,13 @@ mod page;
 mod page_fonts;
 mod pipelines;
 pub(crate) mod platform;
+mod pointer_telemetry;
 mod readback;
 mod recovery;
 mod web_images;
+mod windows;
 pub(crate) use rune_text::segmenter;
+pub(crate) use windows::notify_opened;
 pub use crate::IslandHandle;
 pub use islands::mount_island;
 pub(crate) use islands::{PendingIsland, pending_from_app as pending_island_from_app};
@@ -162,7 +166,7 @@ pub(super) fn spawn_island_host(first: islands::PendingIsland) -> Result<(), Str
     page::occupy(quitting(&shared), None);
     let resize_redraw = frame::ResizeRedraw::new(proxy.clone());
     proxy.send_event(Wake::Islands).ok();
-    event_loop.spawn_app(Browser { app: None, shared, app_woken, proxy, resize_redraw, window: None, embedded: true, document: false, transparent: false, owns_canvas: false,
+    event_loop.spawn_app(Browser { app: None, shared, app_woken, proxy, resize_redraw, window: None, embedded: true, document: false, transparent: false, click_through_empty: false, preserve_host_focus: false, owns_canvas: false,
         borrowed: page::Borrowed::default(), start: Start::GpuFirst, fonts: Rc::default(), pending: Rc::default(), warmed: Rc::default(), running: Rc::default(),
         islands, shared_webgpu: None,
         gpu_loss_policy: crate::GpuLossPolicy::Recover, terminal: web_math::gpu_recovery::WebTerminal::Live,
@@ -212,10 +216,11 @@ fn spawn(mut app: PendingApp) -> Result<(), String> {
     for extra in std::mem::take(&mut app.initial_windows) {
         islands.enqueue(extra)?;
     }
+    windows::install_wake(&proxy);
     islands.install_page_host(&proxy);
     page::occupy(quitting(&shared), app.same_tab_router.take());
     let resize_redraw = frame::ResizeRedraw::new(proxy.clone());
-    event_loop.spawn_app(Browser { app: Some(app), shared, app_woken, proxy, resize_redraw, window: None, embedded: false, document: false, transparent: false, owns_canvas: true,
+    event_loop.spawn_app(Browser { app: Some(app), shared, app_woken, proxy, resize_redraw, window: None, embedded: false, document: false, transparent: false, click_through_empty: false, preserve_host_focus: false, owns_canvas: true,
         borrowed: page::Borrowed::default(), start: Start::GpuFirst, fonts: Rc::default(), pending: Rc::default(), warmed: Rc::default(), running: Rc::default(),
         islands, shared_webgpu: None,
         gpu_loss_policy: crate::GpuLossPolicy::Recover, terminal: web_math::gpu_recovery::WebTerminal::Live,
@@ -245,6 +250,10 @@ struct Browser {
     document: bool,
     /// `WindowOptions::transparent`: transparent canvas composited over the page.
     transparent: bool,
+    /// `App::click_through_empty`: pass pointer events over empty canvas regions through to host DOM.
+    click_through_empty: bool,
+    /// `App::preserve_host_focus`: keep host DOM keyboard focus until explicit focus entry into Rune.
+    preserve_host_focus: bool,
     /// Rune made the canvas (no `App::canvas_id`), so it removes it when the app ends.
     owns_canvas: bool,
     borrowed: page::Borrowed,
@@ -316,7 +325,6 @@ struct Running {
     /// `App::on_frame_encoded`'s reports: each drawn frame, numbered.
     frame_reports: crate::frame::encoded::FrameReports,
     observability: crate::frame::stage::HostObservability,
-    frame_seq: u64,
     /// `App::font_url_later`'s fonts, fetched once that first frame is presented.
     late_fonts: Vec<String>,
     /// The app's fonts, which the page takes as its own once that first frame is presented
@@ -329,18 +337,21 @@ struct Running {
     cursor: crate::cursor::os::OsCursor,
     #[cfg(debug_assertions)]
     _dev_state: Option<dev_state::Guard>,
+    _font_watch: page_fonts::FontWatch,
     _menus: crate::native_menu::MenuGuard,
     shortcuts: crate::shortcuts::Guard,
     input: input::Bridge,
     web_images: web_images::WebImagesSync,
     clipboard: crate::clipboard::Client,
     frame_capture: crate::frame::capture::CaptureClient,
+    in_canvas: windows::WebWindows,
 }
 
 impl Running {
     /// Ends the app: listeners off the page, then the GPU device, which the WebGPU backend
     /// doesn't destroy on drop.
-    fn close(self) {
+    fn close(mut self) {
+        self.in_canvas.shutdown();
         self.shared.set_visible(false);
         let device = self.owns_gpu_device.then(|| self.draw.gpu().map(|side| side.gpu.device.clone())).flatten();
         drop(self);
@@ -348,14 +359,40 @@ impl Running {
     }
 }
 
-/// Reports `message` to the console, and on screen unless the app is the page: a document's
-/// static HTML is a working page, and an opaque overlay would cover the page a reader can still
-/// read and scroll. Ending the app leaves that page as the browser found it.
+/// Reports `message` to the console, and on screen in a `<pre data-rune-error>` unless the app is
+/// a `web_document` with `--html` static HTML (`[data-rune-static]`). Fatal GPU fallback paths use
+/// [`error_with_options`] to also suppress the overlay when the host handles `runegpufallback` or
+/// `App::on_gpu_fallback`.
 fn error(message: &str, target: Option<&web_sys::HtmlCanvasElement>, embedded: bool, document: bool) {
+    error_with_options(message, target, embedded, document, false, false, false, false);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn error_with_options(
+    message: &str,
+    target: Option<&web_sys::HtmlCanvasElement>,
+    embedded: bool,
+    document: bool,
+    fallback_prevented: bool,
+    canvas_hidden_before: bool,
+    canvas_hidden_after: bool,
+    quitting: bool,
+) {
     web_sys::console::error_1(&message.into());
     let Some(doc) = web_sys::window().and_then(|w| w.document()) else { return };
-    if document && doc.query_selector("[data-rune-static]").ok().flatten().is_some() { return; }
+    let has_static_html = document && doc.query_selector("[data-rune-static]").ok().flatten().is_some();
+    if !web_math::gpu_recovery::should_show_error_overlay(web_math::gpu_recovery::ErrorOverlayContext {
+        document,
+        has_static_html,
+        fallback_prevented,
+        canvas_hidden_before,
+        canvas_hidden_after,
+        quitting,
+    }) {
+        return;
+    }
     if let Ok(label) = doc.create_element("pre") {
+        label.set_attribute("data-rune-error", "").ok();
         label.set_text_content(Some(message));
         if embedded && let Some(canvas) = target && let Some(parent) = canvas.parent_element() {
             label.set_attribute("style", "margin:0;padding:16px;white-space:pre-wrap;background:Canvas;color:CanvasText;border:1px solid #444;border-radius:8px").ok();
@@ -373,6 +410,7 @@ impl Browser {
     fn end(&self, event_loop: &ActiveEventLoop) {
         if let Some(r) = &mut *self.running.borrow_mut() {
             r.app.cancel_frame_captures(crate::CaptureError::WindowClosed);
+            r.app.cancel_after_presented();
         }
         self.shared.quitting.store(true, Ordering::Release);
         event_loop.exit();
@@ -391,6 +429,7 @@ impl Browser {
         }
         if let Some(mut r) = self.running.borrow_mut().take() {
             r.app.cancel_frame_captures(crate::CaptureError::WindowClosed);
+            r.app.cancel_after_presented();
             r.close();
         }
         if let Some(window) = self.window.take() && self.owns_canvas && let Some(canvas) = window.canvas() {
@@ -409,8 +448,7 @@ impl Browser {
         let Some(window) = self.window.as_ref() else { return };
         let should_end = if let Some(r) = &mut *self.running.borrow_mut() {
             r.app.covered_wake();
-            r.apply_frame_requests(window);
-            r.clipboard.flush_core(r.app.rt_mut());
+            r.commit_requests(window);
             r.app.rt_mut().shell_request.take().is_some()
         } else {
             false
@@ -437,10 +475,7 @@ impl Browser {
                         terminal_init_error = Some(e);
                         None
                     } else {
-                        self.shared.set_window_error(Some(e.clone()));
-                        self.notify_gpu_fallback(crate::GpuFallbackStage::Init, &e);
-                        error(&e, window.canvas().as_ref(), self.embedded, self.document);
-                        self.end(event_loop);
+                        self.fail_gpu_fatal(event_loop, crate::GpuFallbackStage::Init, &e, &e);
                         return;
                     }
                 }
@@ -456,8 +491,11 @@ impl Browser {
         let keep_awake = pending.keep_awake;
         let spec_size = pending.size;
         let on_ready = pending.on_ready.take();
-        let frame_reports = crate::frame::encoded::FrameReports::new(pending.on_frame_encoded.take(), None);
+        let on_frame_encoded = pending.on_frame_encoded.take();
         let late_fonts = std::mem::take(&mut pending.late_font_urls);
+        let initial_in_canvas = std::mem::take(&mut pending.initial_in_canvas);
+        let initial_overlays = std::mem::take(&mut pending.initial_overlays);
+        let overlay_defaults = pending.overlay_defaults.clone();
         let scale = window.scale_factor() as f32;
         let document = self.document;
         let max_dim = gpu.as_ref().map_or(frame::CPU_MAX_DIM, |ready| ready.gpu.device.limits().max_texture_dimension_2d.max(1));
@@ -487,7 +525,13 @@ impl Browser {
             (size.width as f32 / scale, size.height as f32 / scale),
             Env::new(dark, scale),
             wake.clone(),
-            live_wake,
+            live_wake.clone(),
+        );
+        let frame_reports = crate::frame::encoded::FrameReports::with_observability(
+            on_frame_encoded,
+            observability.wants_stages(),
+            observability.observation_slot(),
+            None,
         );
         // A page brings its own fonts for its mirror; an app's are the page's (`page_fonts`).
         let page_fonts = if document { &[][..] } else { spec_fonts };
@@ -522,7 +566,7 @@ impl Browser {
         let mut clipboard = crate::clipboard::Client::default();
         clipboard.connect(wake.clone());
         let mut frame_capture = crate::frame::capture::CaptureClient::default();
-        frame_capture.connect(wake);
+        frame_capture.connect(wake.clone());
         self.shared.set_visible(true);
         let physical = (size.width.clamp(1, max_dim), size.height.clamp(1, max_dim));
         let sync_proxy = self.proxy.clone();
@@ -551,10 +595,7 @@ impl Browser {
                             terminal_init_error = Some(e);
                             Draw::TerminalFailed
                         } else {
-                            self.shared.set_window_error(Some(e.clone()));
-                            self.notify_gpu_fallback(crate::GpuFallbackStage::Init, &e);
-                            error(&e, window.canvas().as_ref(), self.embedded, self.document);
-                            self.end(event_loop);
+                            self.fail_gpu_fatal(event_loop, crate::GpuFallbackStage::Init, &e, &e);
                             return;
                         }
                     }
@@ -576,16 +617,30 @@ impl Browser {
         };
         if started_webgl { self.ensure_webgl_watch(); }
         let cursor = crate::cursor::os::OsCursor::new();
-        app.rt_mut().set_touch_hold_policy(web_math::web_touch_hold_policy(input::live_touch_context_menu()));
+        input::configure_runtime_policies(app.rt_mut());
         let input = input::Bridge::new(&window.canvas().unwrap(), Rc::downgrade(&self.running), window.clone(),
-            input::Mode { embedded: self.embedded, fit_height, document, test_id_attr: app.rt().test_id_attribute(), automation: app.rt().host.web_automation });
+            input::Mode { embedded: self.embedded, fit_height, document, test_id_attr: app.rt().test_id_attribute(), automation: app.rt().host.web_automation, click_through_empty: self.click_through_empty, preserve_host_focus: self.preserve_host_focus });
         if keep_awake { input::sync_keep_awake(&input.handle, true); }
         #[cfg(debug_assertions)]
         let _dev_state = dev_state_key.map(|key| dev_state::install(key, Rc::downgrade(&self.running)));
-        *self.running.borrow_mut() = Some(Running { draw, app, shared: self.shared.clone(), input, web_images: Default::default(), clipboard, frame_capture,
+        let font_proxy = self.proxy.clone();
+        let _font_watch = page_fonts::FontWatch::start(move || { font_proxy.send_event(Wake::App).ok(); });
+        let in_canvas = windows::WebWindows::new(
+            "main",
+            (physical.0 as f32 / scale, physical.1 as f32 / scale),
+            scale,
+            dark,
+            wake,
+            live_wake,
+            overlay_defaults,
+            true,
+            initial_in_canvas,
+            initial_overlays,
+        );
+        *self.running.borrow_mut() = Some(Running { draw, app, shared: self.shared.clone(), input, web_images: Default::default(), clipboard, frame_capture, in_canvas,
             clock: crate::frame::clock::FrameClock::new(now), suspended: false, full_redraw: true, embedded: self.embedded,
-            document, presented: false, cpu_blocked_on_gpu: false, last_presented: None, window_key: "main".into(), owns_gpu_device, band: None, size: physical, on_ready, frame_reports, observability, frame_seq: 0,
-            late_fonts, fonts: page_fonts, cursor, #[cfg(debug_assertions)] _dev_state, _menus: menus, shortcuts });
+            document, presented: false, cpu_blocked_on_gpu: false, last_presented: None, window_key: "main".into(), owns_gpu_device, band: None, size: physical, on_ready, frame_reports, observability,
+            late_fonts, fonts: page_fonts, cursor, #[cfg(debug_assertions)] _dev_state, _font_watch, _menus: menus, shortcuts });
         if !queued_shared.is_empty() {
             for island in queued_shared {
                 if let Err(err) = self.islands.enqueue(island) {
@@ -597,7 +652,7 @@ impl Browser {
         crate::marks::mark("web.started");
         if let Some(reason) = terminal_init_error {
             self.enter_terminal_gpu_loss(reason.clone());
-            self.notify_gpu_fallback(crate::GpuFallbackStage::Init, &reason);
+            let _ = self.notify_gpu_fallback(crate::GpuFallbackStage::Init, &reason);
         } else {
             window.request_redraw();
         }

@@ -37,6 +37,8 @@ impl std::hash::Hash for MarkdownStyle {
             inline_code_scale,
             inline_code_weight,
             inline_code_pad,
+            shortcut_keycaps,
+            shortcut_border,
             code_block_pad,
             code_block_radius,
             list_indent,
@@ -82,6 +84,7 @@ impl std::hash::Hash for MarkdownStyle {
             diff_remove_text,
             diff_hues,
             diff_hunk,
+            text_floor,
             syntax,
             highlight,
             selection,
@@ -95,7 +98,7 @@ impl std::hash::Hash for MarkdownStyle {
             diagram,
         } = *self;
         (text, muted, accent, link_underline, code_bg, code_block_fill, code_block_border, quote_rule, rule).hash(state);
-        (body, headings, heading_color, code_block, (code_text, plain_code_text, inline_code_text, strong_color), shell, link_hover, list_outside, list_nested.map(|n| n.map(f32_bits)), table_align).hash(state);
+        (body, headings, heading_color, code_block, (code_text, plain_code_text, inline_code_text, strong_color), (shortcut_keycaps, shortcut_border), shell, link_hover, list_outside, list_nested.map(|n| n.map(f32_bits)), table_align).hash(state);
         (f32_bits(quote.width), f32_bits(quote.pad), quote.text).hash(state);
         [inline_code_scale, inline_code_weight, inline_code_pad, code_block_pad[0], code_block_pad[1], code_block_radius, list_indent, list_gap, strong_weight, table_min_column]
             .map(f32_bits)
@@ -114,7 +117,7 @@ impl std::hash::Hash for MarkdownStyle {
                 }
             }
         }
-        (diff_add, diff_remove, diff_add_text, diff_remove_text, diff_hues, diff_hunk, syntax, highlight, selection).hash(state);
+        (diff_add, diff_remove, diff_add_text, diff_remove_text, diff_hues, diff_hunk, f32_bits(text_floor), syntax, highlight, selection).hash(state);
         (
             highlight_bg,
             highlight_fg,

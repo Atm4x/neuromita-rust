@@ -41,7 +41,7 @@ impl TextEdit {
             return Vec::new();
         }
         if self.has_display_transforms() {
-            return self.display_map().map_range(s, e);
+            return self.display_map_cow().map_range(s, e);
         }
         let Some((p, _)) = self.preedit() else {
             return vec![(s as u32, e as u32)];
@@ -91,7 +91,7 @@ impl TextEdit {
         } else {
             &self.text
         };
-        let map = self.display_map();
+        let map = self.display_map_cow();
         let display_blocks = self.display_blocks(disp_text, &map);
         let bold_weight = (base_style.weight + 250.0).clamp(600.0, 900.0);
         let push_block_span = |line_idx: usize, start: usize, end: usize, spans: &mut Vec<Span>| {
@@ -275,7 +275,7 @@ impl TextEdit {
                 })
                 .collect();
         }
-        let map = self.display_map();
+        let map = self.display_map_cow();
         let t = &self.text;
         self.marks
             .iter()
@@ -306,23 +306,22 @@ impl TextEdit {
             for (i, b) in disp_text.bytes().enumerate() {
                 if b == b'\n' {
                     let ml = cursor.line_of_byte(map.display_to_model(line_start));
-                    out.push(self.blocks.get(ml).copied().unwrap_or(Block::Paragraph));
+                    out.push(self.blocks.get(ml));
                     line_start = i + 1;
                 }
             }
             let ml = cursor.line_of_byte(map.display_to_model(line_start));
-            out.push(self.blocks.get(ml).copied().unwrap_or(Block::Paragraph));
+            out.push(self.blocks.get(ml));
             return out;
         }
         if self.preedit().is_none() {
-            let mut out = self.blocks.clone();
-            out.resize(line_count, Block::Paragraph);
-            return out;
+            return self.blocks.to_dense(line_count);
         }
         let (a, b) = self.range();
         let line_a = self.line_of_byte(a);
         let line_b = self.line_of_byte(b);
-        let mut out = self.blocks.clone();
+        let model_lines = 1 + count_newlines(self.text.as_bytes());
+        let mut out = self.blocks.to_dense(model_lines);
         if line_b > line_a && line_b < out.len() {
             out.drain(line_a + 1..=line_b);
         }
@@ -330,14 +329,64 @@ impl TextEdit {
         out
     }
 
+    /// Remaps committed per-source-line entries onto `self.display().0` paragraphs across active
+    /// IME preedit (spanning or inserting newlines) and display transforms (`conceal` /
+    /// `replace_range`) without shifting later untouched lines onto wrong indices.
+    ///
+    /// Returns an empty `Vec` when `items` is empty or the field is secure.
+    #[doc(hidden)]
+    pub fn remap_lines<T: Copy>(&self, items: &[T], default: T) -> Vec<T> {
+        if items.is_empty() || self.secure {
+            return Vec::new();
+        }
+        if self.has_display_transforms() {
+            let (disp_text, _) = self.display();
+            let map = self.display_map_cow();
+            let line_count = 1 + count_newlines(disp_text.as_bytes());
+            let mut out = Vec::with_capacity(line_count);
+            let mut line_start = 0usize;
+            let mut cursor = LineCursor::new(&self.text);
+            for (i, b) in disp_text.bytes().enumerate() {
+                if b == b'\n' {
+                    let ml = cursor.line_of_byte(map.display_to_model(line_start));
+                    out.push(items.get(ml).copied().unwrap_or(default));
+                    line_start = i + 1;
+                }
+            }
+            let ml = cursor.line_of_byte(map.display_to_model(line_start));
+            out.push(items.get(ml).copied().unwrap_or(default));
+            return out;
+        }
+        let Some((pre, _)) = self.preedit() else {
+            return items.to_vec();
+        };
+        let (a, b) = self.range();
+        let line_a = self.line_of_byte(a);
+        let line_b = self.line_of_byte(b);
+        let pre_newlines = count_newlines(pre.as_bytes());
+        let removed = line_b.saturating_sub(line_a) + 1;
+        let inserted = 1 + pre_newlines;
+        if removed == inserted || line_a >= items.len() {
+            return items.to_vec();
+        }
+        let base = items[line_a];
+        let suffix_start = line_b + 1;
+        let suffix = items.get(suffix_start..).unwrap_or(&[]);
+        let mut out = Vec::with_capacity(line_a + inserted + suffix.len());
+        out.extend_from_slice(&items[..=line_a]);
+        out.resize(line_a + inserted, base);
+        out.extend_from_slice(suffix);
+        out
+    }
+
     /// Soft-break line indices mapped into `self.display().0` when whole lines are concealed.
     #[doc(hidden)]
     pub fn display_soft_breaks(&self) -> Vec<u32> {
         if self.soft_breaks.is_empty() || !self.has_display_transforms() {
-            return self.soft_breaks.clone();
+            return self.soft_breaks.to_vec();
         }
         let (disp_text, _) = self.display();
-        let map = self.display_map();
+        let map = self.display_map_cow();
         let mut out = Vec::new();
         let mut line_idx = 0u32;
         let mut cursor = LineCursor::new(&self.text);
@@ -383,6 +432,16 @@ impl TextEdit {
         if cur < end {
             out.push_str(&self.text[cur..end]);
         }
+    }
+
+    /// Whether [`Self::display`] returns a verbatim copy of `self.text` (non-secure, no active
+    /// display transforms, and no active IME preedit).
+    ///
+    /// Always `false` for secure fields (including revealed ones) so secrets stay on the
+    /// separately audited owned display path.
+    #[inline]
+    pub fn is_direct_display(&self) -> bool {
+        !self.secure && !self.has_display_transforms() && self.preedit().is_none()
     }
 
     /// The text to lay out: committed text with any concealed ranges omitted, replacement ranges

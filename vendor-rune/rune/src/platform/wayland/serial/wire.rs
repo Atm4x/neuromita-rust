@@ -177,6 +177,21 @@ pub(crate) fn latest_press(display_ptr: usize, surface: SurfaceId) -> Option<Cap
 }
 
 /// Dispatches already-read events sitting in the private serial queue (non-blocking
+/// `dispatch_pending`) and returns the latest press/down serial (pointer button press, touch-down,
+/// or keyboard key press) strictly scoped to `surface`, for `xdg_popup.grab`.
+pub(crate) fn latest_popup_grab(display_ptr: usize, surface: SurfaceId) -> Option<CapturedSerial> {
+    LISTENERS
+        .try_with(|map| {
+            let mut map = map.borrow_mut();
+            let listener = map.get_mut(&display_ptr)?;
+            listener.drain_pending();
+            listener.state.tracker.latest_popup_grab_for_surface(surface)
+        })
+        .ok()
+        .flatten()
+}
+
+/// Dispatches already-read events sitting in the private serial queue (non-blocking
 /// `dispatch_pending`) and returns the latest pointer, keyboard, or touch serial.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn latest_input(display_ptr: usize) -> Option<CapturedSerial> {
@@ -214,6 +229,16 @@ pub(crate) fn latest_activation_input(
     })
     .ok()
     .flatten()
+}
+
+/// Marks the serial listener for `display_ptr` dead so `Drop` skips `libwayland-client` teardown
+/// after a fatal display error or once winit has closed `wl_display`.
+pub(crate) fn mark_display_dead(display_ptr: usize) {
+    LISTENERS.try_with(|map| {
+        if let Some(listener) = map.borrow_mut().get_mut(&display_ptr) {
+            listener.dead = true;
+        }
+    }).ok();
 }
 
 /// Tears down all remaining serial listeners on event-loop exit.
@@ -498,6 +523,7 @@ struct SerialListener {
     live_surfaces: HashMap<SurfaceId, (ObjectId, usize)>,
     focused_surface: Option<SurfaceId>,
     refs: usize,
+    dead: bool,
 }
 
 impl SerialListener {
@@ -526,14 +552,24 @@ impl SerialListener {
             live_surfaces: HashMap::new(),
             focused_surface: None,
             refs: 0,
+            dead: false,
         })
     }
 
     fn drain_pending(&mut self) {
-        let _ = drain_queue(&mut self.queue, &mut self.state);
+        if self.dead || crate::platform::wayland::foreign_connection_is_dead(&self.conn) {
+            self.dead = true;
+            return;
+        }
+        if !drain_queue(&mut self.queue, &mut self.state) {
+            self.dead = true;
+            return;
+        }
         if self.state.needs_flush {
             self.state.needs_flush = false;
-            self.queue.flush().ok();
+            if self.queue.flush().is_err() && crate::platform::wayland::foreign_connection_is_dead(&self.conn) {
+                self.dead = true;
+            }
         }
     }
 }
@@ -541,6 +577,10 @@ impl SerialListener {
 impl Drop for SerialListener {
     fn drop(&mut self) {
         self.state.tearing_down = true;
+        if self.dead || crate::platform::wayland::foreign_connection_is_dead(&self.conn) {
+            crate::platform::wayland::forget_foreign_connection(&self.conn);
+            return;
+        }
         let _ = drain_queue(&mut self.queue, &mut self.state);
         let qh = self.queue.handle();
         let seat_names: Vec<u32> = self.state.seats.keys().copied().collect();

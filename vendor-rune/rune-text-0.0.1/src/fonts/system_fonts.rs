@@ -17,7 +17,7 @@ mod apple_names;
 #[cfg(test)]
 mod apple_names_tests;
 mod async_load;
-mod blobs;
+pub(crate) mod blobs;
 #[cfg(any(target_vendor = "apple", test))]
 mod chinese;
 #[cfg(test)]
@@ -33,9 +33,14 @@ mod dispatch;
 #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
 mod fontconfig;
 mod installed;
+mod keyboard;
+#[cfg(test)]
+mod keyboard_tests;
 mod loaded_files;
 mod switch;
 mod warm;
+#[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+mod windows_fast_path;
 #[cfg(not(target_arch = "wasm32"))]
 mod worker;
 #[cfg(target_os = "android")]
@@ -55,7 +60,7 @@ mod platform {
     pub(super) fn prewarm() {}
 }
 pub use dirs::system_font_files;
-pub use installed::{InstalledFamily, installed_families};
+pub use installed::{InstalledFamily, family_coverage, family_maps, installed_families};
 pub use switch::{set_system_fonts, system_fonts_enabled};
 
 #[cfg_attr(
@@ -66,7 +71,6 @@ pub(crate) use color_table::{first_color_emoji_family, reader_has_color_table};
 use color_table::family_has_color_table;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use dirs::font_file_name;
-
 
 /// Starts initializing the process-wide system font registry and preloading common fallback
 /// families (symbols, colour emoji, CJK, and system monospace) on a background thread so the
@@ -85,6 +89,12 @@ pub fn prewarm_system_fonts() {
         return;
     }
     platform::prewarm();
+}
+
+/// Releases process-wide idle platform font discovery state (e.g. Linux fontconfig `SYSTEM`).
+pub(crate) fn rest_platform() {
+    #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+    fontconfig::rest();
 }
 
 // Common-script symbols can inherit the script of adjacent letters. Put these families at
@@ -153,78 +163,41 @@ const SYSTEM_MONO_FAMILIES: &[&str] = &["Droid Sans Mono", "Roboto Mono", "Noto 
 #[cfg(not(any(target_vendor = "apple", windows, target_os = "android")))]
 const SYSTEM_MONO_FAMILIES: &[&str] = &["DejaVu Sans Mono", "Liberation Mono", "Noto Sans Mono", "Ubuntu Mono"];
 
-/// The installed `Family::SystemMono` families, most preferred first, loading their files.
-pub(crate) fn load_system_mono(
-    collection: &mut Collection,
-    aliases: &mut super::aliases::FamilyAliases,
-    loaded: &mut LoadedFiles,
-) -> Vec<String> {
-    let mut names: Vec<String> = Vec::new();
-    if !system_fonts_enabled() {
-        return names;
-    }
-    // fontconfig's own `monospace`, asked in process.
-    #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
-    if let Some((family, files)) = fontconfig::monospace() {
-        let added = load_files(collection, aliases, loaded, files);
-        aliases.record_requested(collection, &family, &added);
-        names.push(family);
-    }
-    // Android's own `monospace` family from `font_fallback.xml` / `fonts.xml`.
-    #[cfg(target_os = "android")]
-    for id in load_files(collection, aliases, loaded, android::monospace_files()) {
-        if let Some(name) = collection.family_name(id)
-            && !names.iter().any(|n| n == name)
-        {
-            names.push(name.to_owned());
-        }
-    }
-    load_files(collection, aliases, loaded, platform::family_files(SYSTEM_MONO_FAMILIES).into_iter().take(12));
-    for name in SYSTEM_MONO_FAMILIES {
-        if !names.iter().any(|n| n == name) { names.push((*name).to_owned()); }
-    }
-    names.retain(|name| aliases.resolve_id(collection, name).is_some());
-    names
-}
-
 /// Whether the CSS family list `list` names `ui-monospace`, which stands for `Family::SystemMono`'s
 /// families, so the mono slot can be SF Mono, whose family name is hidden.
 pub(crate) fn names_system_mono(list: &str) -> bool {
     FontFamilyName::parse_css_list(list).flatten().any(|f| f == FontFamilyName::Generic(parley::GenericFamily::UiMonospace))
 }
 
+/// Whether a `Family::Named` CSS list (containing a comma) names unquoted `ui-monospace`.
+pub(crate) fn named_list_uses_system_mono(list: &str) -> bool {
+    list.contains(',') && names_system_mono(list)
+}
+
+/// Parses `list`, replacing unquoted `ui-monospace` with `system_mono`, returning `(out, saw)`.
+fn expand_ui_monospace<'a>(list: &'a str, system_mono: &'a [String]) -> (Vec<FontFamilyName<'a>>, bool) {
+    let mut saw = false;
+    let mut out = Vec::new();
+    for f in FontFamilyName::parse_css_list(list).flatten() {
+        if f == FontFamilyName::Generic(parley::GenericFamily::UiMonospace) {
+            saw = true;
+            out.extend(system_mono.iter().map(|name| FontFamilyName::named(name)));
+        } else {
+            out.push(f);
+        }
+    }
+    (out, saw)
+}
+
 /// `list` parsed, with `ui-monospace` replaced by the installed `Family::SystemMono` families.
 /// When that leaves no named family (no monospace font installed, or the web), `sans` follows,
 /// so text still finds a font.
 pub(crate) fn family_list<'a>(list: &'a str, system_mono: &'a [String], sans: &'a str) -> Vec<FontFamilyName<'a>> {
-    let mut system = false;
-    let mut out: Vec<FontFamilyName<'a>> = FontFamilyName::parse_css_list(list)
-        .flatten()
-        .flat_map(|f| {
-            let ui_mono = f == FontFamilyName::Generic(parley::GenericFamily::UiMonospace);
-            system |= ui_mono;
-            let names = if ui_mono { system_mono } else { &[] };
-            names.iter().map(|name| FontFamilyName::named(name)).chain((!ui_mono).then_some(f)).collect::<Vec<_>>()
-        })
-        .collect();
+    let (mut out, system) = expand_ui_monospace(list, system_mono);
     if system && !out.iter().any(|f| matches!(f, FontFamilyName::Named(_))) {
         out.extend(FontFamilyName::parse_css_list(sans).flatten());
     }
     out
-}
-
-/// The installed families among `names`, loading their system font files.
-pub(crate) fn load_families(
-    collection: &mut Collection,
-    aliases: &mut super::aliases::FamilyAliases,
-    loaded: &mut LoadedFiles,
-    names: &[&'static str],
-) -> Vec<&'static str> {
-    if !system_fonts_enabled() {
-        return Vec::new();
-    }
-    load_files(collection, aliases, loaded, platform::family_files(names));
-    present_families(collection, aliases, names)
 }
 
 /// The families from `names` present in `collection`, in order.
@@ -358,9 +331,9 @@ pub(super) fn register_system_cjk_ids(
 #[derive(Default)]
 pub(crate) struct Fallbacks {
     /// The families registered from the app's initial font slices, deduplicated in registration order.
-    own_families: Vec<FamilyId>,
+    pub(crate) own_families: Vec<FamilyId>,
     /// Characters already looked up (Windows: each asked of DirectWrite once).
-    asked: std::collections::HashSet<char>,
+    asked: FxHashSet<char>,
     /// The locales the system's CJK fonts were looked up for (Windows), or whether they were
     /// loaded at all (elsewhere: `Some(None)`).
     cjk: Vec<Option<String>>,
@@ -377,8 +350,13 @@ pub(crate) struct Fallbacks {
     /// Segoe UI Symbol is loaded, for symbols with a text form (Windows).
     #[cfg_attr(not(windows), allow(dead_code))]
     text_symbols: bool,
+    /// Direct-path Windows CJK (`msyh.ttc`) and UI symbol (`segoeui.ttf`) fast-path state.
+    #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+    windows_fast: windows_fast_path::WindowsFastPathState,
     /// Cached colour-table check (`COLR`, `CBDT` or `sbix`) per registered `FamilyId`.
-    color_families: HashMap<FamilyId, bool>,
+    color_families: FxHashMap<FamilyId, bool>,
+    /// Cached fixed-pitch check (`post.isFixedPitch` / `OS/2` PANOSE) per registered `FamilyId`.
+    monospace_families: FxHashMap<FamilyId, bool>,
     /// Off-thread fallback loading state (live windows only; disabled in headless/test runs).
     async_load: async_load::AsyncFallbacks,
 }
@@ -396,6 +374,7 @@ impl Fallbacks {
 
     pub(crate) fn clear_color_family_cache(&mut self) {
         self.color_families.clear();
+        self.monospace_families.clear();
     }
 }
 
@@ -428,61 +407,45 @@ fn intern(name: &str) -> &'static str {
     n
 }
 
+/// Font paths (sync) or pre-mapped blobs (cached/async) to register into `TextSystem`.
+pub(super) enum FontSource { Paths(Vec<std::path::PathBuf>), Preloaded(Vec<async_load::PreloadedFont>) }
+
 impl TextSystem {
-    #[cfg(target_vendor = "apple")]
-    fn load_named_symbol_families(&mut self, query_names: &[&str], register_names: &[&'static str], is_emoji: bool) {
-        load_files(&mut self.font_cx.collection, &mut self.family_aliases, &mut self.font_files, core_text::family_files(query_names));
-        for name in present_families(&mut self.font_cx.collection, &self.family_aliases, register_names) {
-            self.push_symbol_family(name, is_emoji);
-        }
+    pub(super) fn load_font_files(&mut self, paths: impl IntoIterator<Item = std::path::PathBuf>) -> Vec<FamilyId> {
+        load_files(&mut self.font_cx.collection, &mut self.family_aliases, &mut self.font_files, paths)
+    }
+    pub(super) fn load_preloaded_fonts(&mut self, entries: impl IntoIterator<Item = async_load::PreloadedFont>) -> Vec<FamilyId> {
+        load_preloaded(&mut self.font_cx.collection, &mut self.family_aliases, &mut self.font_files, entries)
+    }
+    pub(super) fn load_font_source(&mut self, source: FontSource) -> Vec<FamilyId> {
+        match source { FontSource::Paths(p) => self.load_font_files(p), FontSource::Preloaded(e) => self.load_preloaded_fonts(e) }
+    }
+    pub(super) fn present_font_families(&mut self, names: &[&'static str]) -> Vec<&'static str> {
+        present_families(&mut self.font_cx.collection, &self.family_aliases, names)
     }
 
-    #[cfg(target_vendor = "apple")]
-    fn load_symbol_families(&mut self) {
-        self.fallbacks.symbols = true;
-        let to_load = if self.fallbacks.slot_fallback {
-            &SYMBOL_FAMILIES[SLOT_FALLBACK_FAMILIES.len()..]
-        } else {
-            SYMBOL_FAMILIES
-        };
-        self.load_named_symbol_families(to_load, SYMBOL_FAMILIES, false);
+    /// Runs `f`, dropping unresolved shaped layouts when `f` reports a change or registers new
+    /// font files, symbol families, or an emoji family.
+    pub(super) fn with_shape_invalidation(&mut self, f: impl FnOnce(&mut Self) -> bool) -> bool {
+        let before = (self.font_files.len(), self.symbol_families.len(), self.emoji);
+        let changed = f(self) || self.font_files.len() > before.0 || self.symbol_families.len() > before.1 || self.emoji != before.2;
+        if changed { self.drop_shaped_if_unresolved(); }
+        changed
     }
 
-    #[cfg(target_vendor = "apple")]
-    fn load_emoji_family(&mut self) {
-        self.load_named_symbol_families(EMOJI_FAMILIES, EMOJI_FAMILIES, true);
-    }
-
-    #[cfg(not(any(windows, target_vendor = "apple")))]
-    fn load_symbol_families(&mut self) {
-        self.fallbacks.symbols = true;
-        self.symbol_families = load_families(&mut self.font_cx.collection, &mut self.family_aliases, &mut self.font_files, SYMBOL_FAMILIES);
-        self.emoji = self.symbol_families.iter().copied().find(|f| f.contains("Emoji"));
-        #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
-        if self.emoji.is_none()
-            && let Some((family, files)) = fontconfig::emoji()
-        {
-            self.add_fallback_emoji(&family, files);
-        }
-        #[cfg(target_os = "android")]
-        if self.emoji.is_none() {
-            let files = android::emoji_files();
-            if !files.is_empty() {
-                self.add_fallback_emoji("", files);
-            }
-        }
-    }
-
-    /// Loads `files` and registers `family` (from fontconfig's generic `emoji`, or Android's
+    /// Loads `source` and registers `family` (from fontconfig's generic `emoji`, or Android's
     /// `und-Zsye` fallback) at the end of `symbol_families` as the colour emoji family when none
     /// is set yet.
     #[cfg_attr(not(all(unix, not(target_vendor = "apple"))), allow(dead_code))]
-    pub(crate) fn add_fallback_emoji(&mut self, family: &str, files: Vec<std::path::PathBuf>) {
-        if self.emoji.is_some() {
-            return;
-        }
-        let added = load_files(&mut self.font_cx.collection, &mut self.family_aliases, &mut self.font_files, files);
+    pub(super) fn add_fallback_emoji_source(&mut self, family: &str, source: FontSource) {
+        if self.emoji.is_some() { return; }
+        let added = self.load_font_source(source);
         self.finish_fallback_emoji(family, added);
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn add_fallback_emoji(&mut self, family: &str, files: Vec<std::path::PathBuf>) {
+        self.add_fallback_emoji_source(family, FontSource::Paths(files));
     }
 
     #[cfg_attr(not(all(unix, not(target_vendor = "apple"))), allow(dead_code))]
@@ -510,34 +473,25 @@ impl TextSystem {
         let aliases = &self.family_aliases;
         let sans_ids = slot_family_ids(collection, aliases, &self.families.0);
         let mono_ids = slot_family_ids(collection, aliases, &self.families.1);
+        fn push_unique(dst: &mut Vec<FamilyId>, id: FamilyId) {
+            if !dst.contains(&id) { dst.push(id); }
+        }
         let mut next: Vec<FamilyId> = Vec::new();
         for &id in &self.fallbacks.own_families {
-            if !sans_ids.contains(&id) && !mono_ids.contains(&id) && !next.contains(&id) {
-                next.push(id);
-            }
+            if !sans_ids.contains(&id) && !mono_ids.contains(&id) { push_unique(&mut next, id); }
         }
         for &id in &sans_ids {
-            if !mono_ids.contains(&id)
-                && !next.contains(&id)
-                && family_covers_cjk(collection, source_cache, id)
-            {
+            if !mono_ids.contains(&id) && !next.contains(&id) && family_covers_cjk(collection, source_cache, id) {
                 next.push(id);
             }
         }
         for &id in &self.fallbacks.system_cjk {
-            let in_both = sans_ids.contains(&id) && mono_ids.contains(&id);
-            if !in_both && !next.contains(&id) {
-                next.push(id);
-            }
+            if !(sans_ids.contains(&id) && mono_ids.contains(&id)) { push_unique(&mut next, id); }
         }
         if (!slot_resolves(collection, aliases, &self.sans) || !slot_resolves(collection, aliases, &self.mono))
             && !self.fallbacks.own_families.iter().any(|id| next.contains(id))
         {
-            for &id in &self.fallbacks.own_families {
-                if !next.contains(&id) {
-                    next.push(id);
-                }
-            }
+            for &id in &self.fallbacks.own_families { push_unique(&mut next, id); }
         }
         if next != self.fallbacks.cjk_families {
             self.register_cjk_fallbacks(&next);
@@ -549,7 +503,7 @@ impl TextSystem {
     /// its text falls back to, once, so a missing family draws in the system's font, not
     /// nothing (`load_fallbacks` loads nothing for Latin text). Run where the slots are set.
     pub(crate) fn load_slot_fallbacks(&mut self) {
-        if !system_fonts_enabled() {
+        if !self.allows_system_fonts() {
             return;
         }
         let collection = &mut self.font_cx.collection;
@@ -567,7 +521,10 @@ impl TextSystem {
         #[cfg(target_vendor = "apple")]
         if !self.fallbacks.slot_fallback && !self.fallbacks.symbols {
             self.fallbacks.slot_fallback = true;
-            self.load_named_symbol_families(SLOT_FALLBACK_FAMILIES, SLOT_FALLBACK_FAMILIES, false);
+            self.load_font_files(core_text::family_files(SLOT_FALLBACK_FAMILIES));
+            for name in self.present_font_families(SLOT_FALLBACK_FAMILIES) {
+                self.push_symbol_family(name, false);
+            }
         }
         #[cfg(not(any(windows, target_vendor = "apple")))]
         if !self.fallbacks.symbols {
@@ -598,8 +555,9 @@ impl TextSystem {
 
     /// The families in `files` at the end of every family stack, colour emoji last, so a symbol
     /// with a text form keeps it.
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     pub(crate) fn add_symbol_files(&mut self, files: Vec<std::path::PathBuf>) {
-        let added = load_files(&mut self.font_cx.collection, &mut self.family_aliases, &mut self.font_files, files);
+        let added = self.load_font_files(files);
         self.register_symbol_family_ids(added);
     }
 
@@ -619,7 +577,7 @@ impl TextSystem {
     pub(crate) fn load_symbol_fonts(&mut self) {
         let text = "\u{2318}\u{2713}\u{FE0F}\u{1F600}";
         let routes = fallback::routes(text);
-        self.load_fallbacks(text, rune_core::tok::TextStyle::new(14.0, 400.0), &crate::layout::span_map::SpanMap::empty(), &[], &routes, None);
+        self.load_fallbacks(text, rune_core::tok::TextStyle::new(14.0, 400.0), &[], &crate::layout::span_map::SpanMap::empty(), &[], &routes, None);
     }
 }
 
@@ -664,8 +622,6 @@ pub(crate) fn emoji_family_list(list: &str) -> Vec<FontFamilyName<'_>> {
     }
 }
 
-
-
 /// Whether the slot `list` names a family the collection has, or `ui-monospace`, whose
 /// families load with the text that asks for them (`family_list` then falls back to sans).
 fn slot_resolves(collection: &mut Collection, aliases: &super::aliases::FamilyAliases, list: &str) -> bool {
@@ -673,10 +629,11 @@ fn slot_resolves(collection: &mut Collection, aliases: &super::aliases::FamilyAl
         || css_or_named(list).iter().any(|f| matches!(f, FontFamilyName::Named(name) if aliases.resolve_id(collection, name).is_some()))
 }
 
-/// `Family::Named`'s families: one literal name, or a CSS list when it has a comma.
-pub(crate) fn named_list(list: &str) -> Vec<FontFamilyName<'_>> {
+/// `Family::Named`'s families: one literal name, or a CSS list when it has a comma (with unquoted
+/// `ui-monospace` replaced by `system_mono`, matching `family_list`).
+pub(crate) fn named_list<'a>(list: &'a str, system_mono: &'a [String]) -> Vec<FontFamilyName<'a>> {
     if list.contains(',') {
-        FontFamilyName::parse_css_list(list).flatten().collect()
+        expand_ui_monospace(list, system_mono).0
     } else {
         vec![FontFamilyName::named(list)]
     }
@@ -777,5 +734,7 @@ impl TextSystem {
 mod cjk_mono_tests;
 #[cfg(test)]
 mod emoji_family_tests;
+#[cfg(test)]
+mod named_list_tests;
 #[cfg(test)]
 pub(crate) mod tests;

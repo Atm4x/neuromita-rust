@@ -9,7 +9,7 @@ impl OverlayCore {
     /// without waiting for a drawn frame.
     #[cfg(any(test, target_os = "linux"))]
     pub(in crate::overlay) fn primary_due(&mut self, app: &mut dyn OverlayApp) {
-        if !app.rt().edit.primary.wanted { return; }
+        if !app.rt().primary_selection_wanted() { return; }
         app.driver(|rt, app| rt.serve_primary(app));
         self.clipboard.flush_core(app.rt_mut());
     }
@@ -22,7 +22,8 @@ impl OverlayCore {
         let sub = if !self.subtree_readbacks.is_empty() {
             let device = self.gpu.as_deref().map(|g| &g.device);
             let lost = self.gpu.as_deref().is_none_or(|g| g.is_lost());
-            self.subtree_readbacks.poll(device, lost, app.rt_mut())
+            let completed = self.subtree_readbacks.poll(device, lost);
+            app.rt_mut().resolve_subtree_captures(completed)
         } else {
             false
         };

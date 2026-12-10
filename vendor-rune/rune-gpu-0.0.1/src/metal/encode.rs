@@ -13,9 +13,8 @@ use objc2_foundation::NSRange;
 use objc2_foundation::NSString;
 #[cfg(debug_assertions)]
 use objc2_metal::MTLResource;
-use objc2_metal::{MTLBlitCommandEncoder, MTLBlitOption, MTLBuffer, MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLDevice, MTLEvent, MTLLoadAction, MTLOrigin, MTLRegion, MTLRenderPassDescriptor, MTLResourceOptions, MTLSize, MTLStoreAction, MTLTexture};
+use objc2_metal::{MTLBlitCommandEncoder, MTLBlitOption, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLDevice, MTLEvent, MTLOrigin, MTLRegion, MTLResourceOptions, MTLSize, MTLTexture};
 use rune_core::machine::Effects;
-use objc2::rc::autoreleasepool;
 use objc2::runtime::ProtocolObject;
 use parking_lot::Mutex;
 use wgpu::custom::*;
@@ -40,8 +39,14 @@ pub(super) struct Rec {
     pub(super) keep: Keep,
     /// Whether a pass drew into a drawable, so the buffer waits for its present.
     pub(super) drawable: bool,
+    /// Whether this encoder encoded an external `MTLEvent` wait (`encodeWaitForEvent`).
+    pub(super) has_external_wait: bool,
     /// Events set once the buffer's work finished (`super::signal_event_on_finish`).
     signals: Vec<(Obj<dyn MTLEvent>, u64)>,
+    /// Deduplicated BLAS allocations referenced indirectly by TLAS builds/passes on macOS 15+.
+    rt_dependencies: Vec<Arc<super::ray_query::BlasRaw>>,
+    /// Set when `poison` recorded the first device loss so callers dispatch outside `Rec`.
+    dispatch_lost: bool,
     #[cfg(debug_assertions)]
     label: Option<Box<str>>,
 }
@@ -60,13 +65,15 @@ enum Open {
     Buffer(Obj<dyn MTLCommandBuffer>),
     /// A blit encoder is open for copies, until a pass or `finish` ends it.
     Blit(Obj<dyn MTLCommandBuffer>, Obj<dyn MTLBlitCommandEncoder>),
+    /// Command-buffer or encoder creation returned `nil`; `recording` is already balanced.
+    Poisoned,
 }
 
 impl Open {
     /// The buffer, ending an open blit encoder.
     fn close(self) -> Option<Obj<dyn MTLCommandBuffer>> {
         match self {
-            Open::Empty => None,
+            Open::Empty | Open::Poisoned => None,
             Open::Buffer(cb) => Some(cb),
             Open::Blit(cb, blit) => {
                 blit.endEncoding();
@@ -90,18 +97,47 @@ pub(super) struct Recorded {
     pub(super) cb: Obj<dyn MTLCommandBuffer>,
     pub(super) keep: Keep,
     pub(super) drawable: bool,
+    pub(super) has_external_wait: bool,
     pub(super) shared: Arc<Shared>,
 }
 
 send_sync!(Rec, Recorded);
 
 impl Rec {
+    pub(super) fn is_poisoned(&self) -> bool { matches!(self.open, Open::Poisoned) }
+
+    /// Poisons the encoder after a `nil` command buffer or encoder, balancing `Shared::recording`
+    /// and recording device loss for dispatch once the caller drops the `Rec` lock.
+    pub(super) fn poison(&mut self, message: &str) {
+        let prev = std::mem::replace(&mut self.open, Open::Poisoned);
+        if let Some(cb) = prev.close() {
+            drop(cb);
+            self.shared.recording.fetch_sub(1, Ordering::AcqRel);
+        }
+        self.keep.clear();
+        self.drawable = false;
+        self.has_external_wait = false;
+        self.signals.clear();
+        self.rt_dependencies.clear();
+        let mut st = self.shared.state.lock();
+        if self.shared.record_lost(&mut st, wgpu::DeviceLostReason::Unknown, message.to_owned()) {
+            self.dispatch_lost = true;
+        }
+    }
+
+    pub(super) fn take_dispatch_lost(&mut self) -> Option<Arc<Shared>> {
+        std::mem::take(&mut self.dispatch_lost).then(|| self.shared.clone())
+    }
+
     /// The buffer, made on the first command: from then until it is submitted or dropped, the
     /// encoder counts in `Shared::recording`, so read buffer storage only after this.
-    fn cb(&mut self) -> &ProtocolObject<dyn MTLCommandBuffer> {
+    fn cb(&mut self) -> Option<&ProtocolObject<dyn MTLCommandBuffer>> {
         if let Open::Empty = self.open {
+            let Some(cb) = self.shared.command_buffer() else {
+                self.poison("Metal could not create a command buffer");
+                return None;
+            };
             self.shared.recording.fetch_add(1, Ordering::AcqRel);
-            let cb = self.shared.command_buffer();
             #[cfg(debug_assertions)]
             {
                 let label = self.label.as_deref().unwrap_or("rune metal encoder");
@@ -110,14 +146,14 @@ impl Rec {
             self.open = Open::Buffer(cb);
         }
         match &self.open {
-            Open::Buffer(cb) | Open::Blit(cb, _) => cb,
-            Open::Empty => unreachable!("opened above"),
+            Open::Buffer(cb) | Open::Blit(cb, _) => Some(cb),
+            Open::Empty | Open::Poisoned => None,
         }
     }
 
     /// The buffer for a render or compute pass: an open blit encoder ends first, as Metal
     /// allows one encoder at a time.
-    pub(super) fn pass_buffer(&mut self) -> &ProtocolObject<dyn MTLCommandBuffer> {
+    pub(super) fn pass_buffer(&mut self) -> Option<&ProtocolObject<dyn MTLCommandBuffer>> {
         if let Open::Blit(..) = self.open
             && let Some(cb) = std::mem::take(&mut self.open).close()
         {
@@ -126,22 +162,35 @@ impl Rec {
         self.cb()
     }
 
-    fn blit(&mut self) -> &ProtocolObject<dyn MTLBlitCommandEncoder> {
+    pub(super) fn blit(&mut self, reason: &'static str) -> Option<&ProtocolObject<dyn MTLBlitCommandEncoder>> {
         if !matches!(self.open, Open::Blit(..)) {
-            self.cb();
-            let Open::Buffer(cb) = std::mem::take(&mut self.open) else { unreachable!("opened above") };
-            let blit = autoreleasepool(|_| cb.blitCommandEncoder()).expect("a Metal blit encoder");
+            self.cb()?;
+            let Open::Buffer(cb) = &self.open else { return None };
+            let Some(blit) = self.shared.blit_encoder(cb, reason) else {
+                self.poison("Metal could not create a blit command encoder");
+                return None;
+            };
             #[cfg(debug_assertions)]
             blit.setLabel(Some(&NSString::from_str("rune metal blit")));
+            let Open::Buffer(cb) = std::mem::take(&mut self.open) else { unreachable!("checked above") };
             self.open = Open::Blit(cb, blit);
         }
         match &self.open {
-            Open::Blit(_, blit) => blit,
-            _ => unreachable!("opened above"),
+            Open::Blit(_, blit) => Some(blit),
+            _ => None,
         }
     }
 
     fn keep(&mut self, items: impl IntoIterator<Item = Arc<dyn Any + Send + Sync>>) { self.keep.extend(items); }
+    fn use_texture(&mut self, tex: &TextureRaw) { if let Some(uses) = &tex.uses { self.keep.use_texture(uses); } }
+
+    pub(super) fn add_rt_dependencies(&mut self, deps: &[Arc<super::ray_query::BlasRaw>]) {
+        for dep in deps {
+            if !self.rt_dependencies.iter().any(|existing| Arc::ptr_eq(existing, dep)) {
+                self.rt_dependencies.push(dep.clone());
+            }
+        }
+    }
 
     pub(super) fn shared(&self) -> &Shared { &self.shared }
 
@@ -168,24 +217,56 @@ impl MetalEncoder {
                 open: Open::Empty,
                 keep,
                 drawable: false,
+                has_external_wait: false,
                 signals: Vec::new(),
+                rt_dependencies: Vec::new(),
+                dispatch_lost: false,
                 #[cfg(debug_assertions)]
                 label: label.map(Box::from),
             })),
         }
     }
 
+    pub(super) fn shared_arc(&self) -> Arc<Shared> { self.rec.lock().shared_arc() }
+
+    pub(super) fn with_rec<R>(&self, f: impl FnOnce(&mut Rec) -> R) -> R {
+        let (out, dispatch) = {
+            let mut rec = self.rec.lock();
+            let out = f(&mut rec);
+            (out, rec.take_dispatch_lost())
+        };
+        if let Some(shared) = dispatch {
+            shared.dispatch();
+        }
+        out
+    }
+
     /// Before what this encoder records next, the GPU waits until `event` reaches `value`.
     pub(super) fn wait_for_event(&self, event: &ProtocolObject<dyn MTLEvent>, value: u64) {
         let event = retain(event);
-        let mut rec = self.rec.lock();
-        rec.pass_buffer().encodeWaitForEvent_value(&event, value);
-        rec.keep([Arc::new(KeptEvent(event)) as _]);
+        self.with_rec(|rec| {
+            let Some(cb) = rec.pass_buffer() else { return };
+            cb.encodeWaitForEvent_value(&event, value);
+            rec.has_external_wait = true;
+            rec.keep([Arc::new(KeptEvent(event)) as _]);
+        });
     }
 
     /// Once all this encoder's work finished, the GPU sets `event` to `value`.
     pub(super) fn signal_on_finish(&self, event: &ProtocolObject<dyn MTLEvent>, value: u64) {
         self.rec.lock().signals.push((retain(event), value));
+    }
+
+    #[track_caller]
+    fn prepare_texel_copy<'a>(&self, tex_info: &wgpu::TexelCopyTextureInfo<'_>, buf_info: &'a wgpu::TexelCopyBufferInfo<'_>, dir: Direction, call: &str, size: wgpu::Extent3d) -> Option<(Arc<TextureRaw>, &'a MetalBuffer, Span)> {
+        let tex = texture(tex_info);
+        let buf = buf_info.buffer.as_custom::<MetalBuffer>().expect("a Metal buffer");
+        if !tex.is_valid() || !buf.store.is_valid() { return None }
+        match check_texel_copy(place(tex_info, &tex), dir, buffer_side(buf_info), buf_info.layout, size) {
+            Ok(Some(span)) => Some((tex, buf, span)),
+            Ok(None) => None,
+            Err(err) => { refuse(&self.rec, call, "copy", err); None }
+        }
     }
 }
 
@@ -238,94 +319,78 @@ fn layers(t: &TextureRaw, at: wgpu::Origin3d, size: wgpu::Extent3d) -> impl Iter
 }
 
 /// Bytes of zeros a texture's first clear copies from: the widest row, 16384 texels of 16 bytes.
-const ZEROS: usize = 256 << 10;
+pub(super) const ZEROS: usize = 256 << 10;
 
 /// A buffer of `ZEROS` zeroed bytes, outside the live buffer count.
 #[derive(Debug)]
-pub(super) struct Zeros(Obj<dyn MTLBuffer>);
+pub(super) struct Zeros(pub(super) Obj<dyn MTLBuffer>);
 send_sync!(Zeros);
 
 impl Zeros {
-    pub(super) fn new(shared: &Shared) -> Self {
-        let raw = shared.device.newBufferWithLength_options(ZEROS, MTLResourceOptions::StorageModeShared).expect("a Metal buffer");
+    pub(super) fn new(shared: &Shared) -> Option<Self> {
+        #[cfg(test)]
+        if shared.take_fault(super::device::fault::ZEROS) { return None }
+        let raw = shared.device.newBufferWithLength_options(ZEROS, MTLResourceOptions::StorageModeShared)?;
         #[cfg(debug_assertions)]
         raw.setLabel(Some(&NSString::from_str("rune metal zeros")));
-        Zeros(raw)
+        Some(Zeros(raw))
+    }
+}
+
+/// Walks every `(mip, slice, y)` strip of `texture` that fits in `ZEROS` bytes.
+fn for_each_zero_strip(texture: &TextureRaw, mut f: impl FnMut(&ProtocolObject<dyn MTLTexture>, usize, usize, usize, usize, usize, usize, usize, usize, bool)) {
+    let (Some(raw), Some(block)) = (&texture.raw, texture.format.block_copy_size(None)) else { return };
+    let (bw, bh) = texture.format.block_dimensions();
+    let three = texture.dimension == wgpu::TextureDimension::D3;
+    for mip in 0..texture.mips as usize {
+        let (w, h) = ((raw.width() >> mip).max(1), (raw.height() >> mip).max(1));
+        let row = w.div_ceil(bw as usize) * block as usize;
+        let strip = (ZEROS / row).max(1) * bh as usize;
+        let slices = if three { (raw.depth() >> mip).max(1) } else { texture.layers as usize };
+        for s in 0..slices {
+            let (slice, z) = if three { (0, s) } else { (s, 0) };
+            for y in (0..h).step_by(strip) { f(raw, mip, slice, z, y, w, strip.min(h - y), row, bh as usize, three); }
+        }
     }
 }
 
 /// Zeroes every mip and layer of a new texture, which wgpu promises reads as zero until written.
 pub(super) fn zero_texture(blit: &ProtocolObject<dyn MTLBlitCommandEncoder>, zeros: &Zeros, texture: &TextureRaw) {
     if texture.sample_count > 1 { return }
-    let Some(block) = texture.format.block_copy_size(None) else { return };
-    let (bw, bh) = texture.format.block_dimensions();
-    let three = texture.dimension == wgpu::TextureDimension::D3;
-    let raw = &texture.raw;
-    for mip in 0..texture.mips as usize {
-        let (w, h) = ((raw.width() >> mip).max(1), (raw.height() >> mip).max(1));
-        let row = w.div_ceil(bw as usize) * block as usize;
-        let strip = (ZEROS / row).max(1) * bh as usize;
-        let slices = if three { (raw.depth() >> mip).max(1) } else { texture.layers as usize };
-        for s in 0..slices {
-            let (slice, z) = if three { (0, s) } else { (s, 0) };
-            for y in (0..h).step_by(strip) {
-                // SAFETY: each strip is within the mip and reads at most `ZEROS` bytes.
-                unsafe {
-                    blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
-                        &zeros.0, 0, row, 0, MTLSize { width: w, height: strip.min(h - y), depth: 1 },
-                        raw, slice, mip, MTLOrigin { x: 0, y, z })
-                }
-            }
+    for_each_zero_strip(texture, |raw, mip, slice, z, y, w, rows, row, _, _| {
+        // SAFETY: each strip is within the mip and reads at most `ZEROS` bytes.
+        unsafe {
+            blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                &zeros.0, 0, row, 0, MTLSize { width: w, height: rows, depth: 1 }, raw, slice, mip, MTLOrigin { x: 0, y, z })
         }
-    }
+    });
 }
 
 /// Zeroes every mip and layer of a new `MTLStorageMode::Shared` texture on the CPU, avoiding a
 /// `zero_texture` blit encoder.
 pub(super) fn zero_shared_texture(texture: &TextureRaw) {
     static ZERO_BYTES: [u8; ZEROS] = [0; ZEROS];
-    let Some(block) = texture.format.block_copy_size(None) else { return };
-    let (bw, bh) = texture.format.block_dimensions();
-    let three = texture.dimension == wgpu::TextureDimension::D3;
     let one_d = texture.dimension == wgpu::TextureDimension::D1;
-    let raw = &texture.raw;
-    for mip in 0..texture.mips as usize {
-        let (w, h) = ((raw.width() >> mip).max(1), (raw.height() >> mip).max(1));
-        let row = w.div_ceil(bw as usize) * block as usize;
-        let strip = (ZEROS / row).max(1) * bh as usize;
-        let slices = if three { (raw.depth() >> mip).max(1) } else { texture.layers as usize };
-        for s in 0..slices {
-            let (slice, z) = if three { (0, s) } else { (s, 0) };
-            for y in (0..h).step_by(strip) {
-                let rows = strip.min(h - y);
-                let region = MTLRegion {
-                    origin: MTLOrigin { x: 0, y, z },
-                    size: MTLSize { width: w, height: rows, depth: 1 },
-                };
-                let bpr = if one_d { 0 } else { row };
-                let bpi = if three { row * rows.div_ceil(bh as usize) } else { 0 };
-                // SAFETY: each strip is within the mip and reads at most `ZEROS` bytes.
-                unsafe {
-                    raw.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
-                        region, mip, slice, NonNull::from(&ZERO_BYTES[0]).cast(), bpr, bpi,
-                    );
-                }
-            }
-        }
-    }
+    for_each_zero_strip(texture, |raw, mip, slice, z, y, w, rows, row, bh, three| {
+        let region = MTLRegion { origin: MTLOrigin { x: 0, y, z }, size: MTLSize { width: w, height: rows, depth: 1 } };
+        let (bpr, bpi) = (if one_d { 0 } else { row }, if three { row * rows.div_ceil(bh) } else { 0 });
+        // SAFETY: each strip is within the mip and reads at most `ZEROS` bytes.
+        unsafe { raw.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(region, mip, slice, NonNull::from(&ZERO_BYTES[0]).cast(), bpr, bpi); }
+    });
 }
 
 /// Writes a tightly packed `width × height` rectangle of an idle shared texture at `(x, y)`.
 /// False, writing nothing, for a format without a block size, an empty rectangle, `data` too
 /// short, or a rectangle past the texture's mip 0.
 pub(super) fn replace_texture_rect(texture: &TextureRaw, x: u32, y: u32, width: u32, height: u32, data: &[u8]) -> bool {
+    let Some(raw) = &texture.raw else { return false };
     let Some(block) = texture.format.block_copy_size(None) else { return false };
     if width == 0 || height == 0 { return false }
     let row = width as usize * block as usize;
     let Some(need) = row.checked_mul(height as usize) else { return false };
     if data.len() < need { return false }
-    if (x as usize).checked_add(width as usize).is_none_or(|end| end > texture.raw.width())
-        || (y as usize).checked_add(height as usize).is_none_or(|end| end > texture.raw.height())
+    if (x as usize).checked_add(width as usize).is_none_or(|end| end > raw.width())
+        || (y as usize).checked_add(height as usize).is_none_or(|end| end > raw.height())
     {
         return false;
     }
@@ -336,7 +401,7 @@ pub(super) fn replace_texture_rect(texture: &TextureRaw, x: u32, y: u32, width: 
     let bpr = if texture.dimension == wgpu::TextureDimension::D1 { 0 } else { row };
     // SAFETY: `data` holds `width * height` tightly packed texels within mip 0, checked above.
     unsafe {
-        texture.raw.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
+        raw.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
             region, 0, 0, NonNull::from(&data[0]).cast(), bpr, 0,
         );
     }
@@ -345,35 +410,23 @@ pub(super) fn replace_texture_rect(texture: &TextureRaw, x: u32, y: u32, width: 
 
 /// Writes an arbitrary region of an idle shared texture on the CPU (`Queue::write_texture`).
 /// `span` is what `check_write` returned for this write of `data` into `texture`.
-pub(super) fn replace_texture(
-    texture: &TextureRaw,
-    mip: u32,
-    at: wgpu::Origin3d,
-    data: &[u8],
-    span: Span,
-    size: wgpu::Extent3d,
-) {
+pub(super) fn replace_texture(texture: &TextureRaw, mip: u32, at: wgpu::Origin3d, data: &[u8], span: Span, size: wgpu::Extent3d) {
+    let Some(raw) = &texture.raw else { return };
     let data = &data[span.bytes()];
     let one_d = texture.dimension == wgpu::TextureDimension::D1;
     for (slice, z, depth, i) in layers(texture, at, size) {
-        let offset = span.image() * i;
         let region = MTLRegion { origin: origin(at, z), size: extent(size.width, size.height, depth) };
-        let bpr = if one_d { 0 } else { span.row() };
-        let bpi = if depth > 1 { span.image() } else { 0 };
+        let (bpr, bpi) = (if one_d { 0 } else { span.row() }, if depth > 1 { span.image() } else { 0 });
         // SAFETY: `check_write` bounded `at`, `size`, and `mip` by `texture`, and the bytes the
         // region reads at `span`'s strides by `data`, sliced to `span` above.
-        unsafe {
-            texture.raw.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
-                region, mip as usize, slice, NonNull::from(&data[offset]).cast(), bpr, bpi,
-            );
-        }
+        unsafe { raw.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(region, mip as usize, slice, NonNull::from(&data[span.image() * i]).cast(), bpr, bpi); }
     }
 }
 
 /// Whether a 2D copy at `(at, size)` covers every texel of mip `mip` of `texture`.
 pub(super) fn is_full_mip(texture: &TextureRaw, mip: u32, at: wgpu::Origin3d, size: wgpu::Extent3d) -> bool {
-    let w = (texture.raw.width() >> mip).max(1) as u32;
-    let h = (texture.raw.height() >> mip).max(1) as u32;
+    let w = texture.size.width.checked_shr(mip).unwrap_or(0).max(1);
+    let h = texture.size.height.checked_shr(mip).unwrap_or(0).max(1);
     at.x == 0 && at.y == 0 && size.width >= w && size.height >= h
 }
 
@@ -381,56 +434,26 @@ fn copy_range(mip: u32, at: wgpu::Origin3d, size: wgpu::Extent3d) -> Subresource
     SubresourceRange { base_mip: mip, mips: 1, base_layer: at.z, layers: size.depth_or_array_layers }
 }
 
-/// Clears one `(mip, layer)` of a Private render-attachment texture (color, depth, stencil, or
-/// combined depth-stencil; single-sample or multisampled) to zero via a clear-only render pass,
-/// opening no blit encoder.
-pub(super) fn clear_subresource(cb: &ProtocolObject<dyn MTLCommandBuffer>, texture: &TextureRaw, mip: u32, layer: u32) {
-    let d = MTLRenderPassDescriptor::new();
-    if texture.format.is_depth_stencil_format() {
-        if texture.format.has_depth_aspect() {
-            let depth = d.depthAttachment();
-            depth.setTexture(Some(&texture.raw));
-            depth.setLevel(mip as usize);
-            depth.setSlice(layer as usize);
-            depth.setLoadAction(MTLLoadAction::Clear);
-            depth.setClearDepth(0.0);
-            depth.setStoreAction(MTLStoreAction::Store);
-        }
-        if texture.format.has_stencil_aspect() {
-            let stencil = d.stencilAttachment();
-            stencil.setTexture(Some(&texture.raw));
-            stencil.setLevel(mip as usize);
-            stencil.setSlice(layer as usize);
-            stencil.setLoadAction(MTLLoadAction::Clear);
-            stencil.setClearStencil(0);
-            stencil.setStoreAction(MTLStoreAction::Store);
-        }
-    } else {
-        // SAFETY: color attachment 0 always exists on a newly created render pass descriptor.
-        let color = unsafe { d.colorAttachments().objectAtIndexedSubscript(0) };
-        color.setTexture(Some(&texture.raw));
-        color.setLevel(mip as usize);
-        color.setSlice(layer as usize);
-        color.setLoadAction(MTLLoadAction::Clear);
-        color.setClearColor(MTLClearColor { red: 0.0, green: 0.0, blue: 0.0, alpha: 0.0 });
-        color.setStoreAction(MTLStoreAction::Store);
-    }
-    let pass = autoreleasepool(|_| cb.renderCommandEncoderWithDescriptor(&d)).expect("a Metal clear render encoder");
-    #[cfg(debug_assertions)]
-    pass.setLabel(Some(&NSString::from_str("rune metal lazy clear")));
-    pass.endEncoding();
+/// Clears one `(mip, layer)` of a Private render-attachment texture to zero via a clear-only render
+/// pass, opening no blit encoder. Returns `false` when Metal returned `nil` for the render encoder.
+pub(super) fn clear_subresource(shared: &Shared, cb: &ProtocolObject<dyn MTLCommandBuffer>, texture: &TextureRaw, mip: u32, layer: u32) -> bool {
+    super::clear::clear_subresource_aspect(shared, cb, texture, mip, layer, crate::texture_clear::ClearAspect::for_format_all(texture.format))
 }
 
 /// Executes any lazy-clear effects for `texture` directly on `rec.pass_buffer()` before a copy.
-fn clear_on_encoder(rec: &mut Rec, texture: &Arc<TextureRaw>, effects: Effects<Effect>) {
-    if effects.is_empty() { return }
-    let cb = rec.pass_buffer();
+/// Returns `false` if the command buffer or clear render encoder returned `nil`.
+pub(super) fn clear_on_encoder(rec: &mut Rec, texture: &Arc<TextureRaw>, effects: Effects<Effect>) -> bool {
+    if effects.is_empty() { return true }
+    let shared = rec.shared_arc();
+    let Some(cb) = rec.pass_buffer() else { return false };
     for effect in effects {
-        if let Effect::ClearSubresource(sub) = effect {
-            clear_subresource(cb, texture, sub.mip, sub.layer);
+        if let Effect::ClearSubresource(sub) = effect && !clear_subresource(&shared, cb, texture, sub.mip, sub.layer) {
+            rec.poison("Metal could not create a clear render encoder");
+            return false;
         }
     }
     rec.keep.push(texture.clone());
+    true
 }
 
 pub(super) struct TextureCopy<'a> {
@@ -440,40 +463,51 @@ pub(super) struct TextureCopy<'a> {
     pub(super) origin: wgpu::Origin3d,
 }
 
-/// Copies `size` of `buffer` at `span`'s offset and strides into `dst`. `span` is what
-/// `check_write` or `check_texel_copy` returned for this copy, rebased if the bytes moved.
-pub(super) fn buffer_to_texture(blit: &ProtocolObject<dyn MTLBlitCommandEncoder>, buffer: &ProtocolObject<dyn MTLBuffer>,
-    span: Span, dst: TextureCopy<'_>, size: wgpu::Extent3d) {
-    let (row, image) = (span.row(), span.image());
-    let options = blit_option(dst.texture.format, dst.aspect);
-    for (slice, z, depth, i) in layers(dst.texture, dst.origin, size) {
-        let per_image = if depth > 1 { image } else { 0 };
-        // SAFETY: the check that made `span` bounded the region by `dst` and the bytes it reads
-        // at these strides by `buffer`.
-        unsafe {
-            blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_options(
-                buffer, span.offset() + image * i, row, per_image, extent(size.width, size.height, depth),
-                &dst.texture.raw, slice, dst.mip as usize, origin(dst.origin, z), options)
-        }
+impl<'a> TextureCopy<'a> {
+    fn from_info(texture: &'a TextureRaw, info: &wgpu::TexelCopyTextureInfo<'_>) -> Self {
+        Self { texture, aspect: info.aspect, mip: info.mip_level, origin: info.origin }
     }
 }
 
-/// Copies `size` of `src` into `buffer` at `span`'s offset and strides, which
-/// `check_texel_copy` returned for this copy.
-fn texture_to_buffer(blit: &ProtocolObject<dyn MTLBlitCommandEncoder>, src: TextureCopy<'_>,
-    buffer: &ProtocolObject<dyn MTLBuffer>, span: Span, size: wgpu::Extent3d) {
+fn for_each_texel_slice(
+    copy: &TextureCopy<'_>, span: Span, size: wgpu::Extent3d,
+    mut f: impl FnMut(&ProtocolObject<dyn MTLTexture>, usize, MTLOrigin, MTLSize, usize, usize, usize, MTLBlitOption),
+) {
+    let Some(raw) = &copy.texture.raw else { return };
     let (row, image) = (span.row(), span.image());
-    let options = blit_option(src.texture.format, src.aspect);
-    for (slice, z, depth, i) in layers(src.texture, src.origin, size) {
-        let per_image = if depth > 1 { image } else { 0 };
-        // SAFETY: `check_texel_copy` bounded the region by `src` and the bytes it writes at
-        // these strides by `buffer`.
-        unsafe {
-            blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
-                &src.texture.raw, slice, src.mip as usize, origin(src.origin, z), extent(size.width, size.height, depth),
-                buffer, span.offset() + image * i, row, per_image, options)
-        }
+    // Metal expects virtual (unrounded) mip extents for buffer-texture copies.
+    let (copy_w, copy_h) = crate::features::clamp_copy_size_to_mip_virtual(copy.texture.size, copy.mip, copy.origin, size);
+    let options = blit_option(copy.texture.format, copy.aspect);
+    for (slice, z, depth, i) in layers(copy.texture, copy.origin, size) {
+        f(raw, slice, origin(copy.origin, z), extent(copy_w, copy_h, depth), span.offset() + image * i, row, if depth > 1 { image } else { 0 }, options);
     }
+}
+
+/// Copies `size` of `buffer` at `span`'s offset and strides into `dst`. `span` is what
+/// `check_write` or `check_texel_copy` returned for this copy, rebased if the bytes moved.
+pub(super) fn buffer_to_texture(blit: &ProtocolObject<dyn MTLBlitCommandEncoder>, buffer: &ProtocolObject<dyn MTLBuffer>, span: Span, dst: TextureCopy<'_>, size: wgpu::Extent3d) {
+    for_each_texel_slice(&dst, span, size, |dst_raw, slice, at, ext, offset, row, per_image, options| {
+        // SAFETY: the check that made `span` bounded the region by `dst` and the bytes it reads
+        // at these strides by `buffer`; `ext` clamps tail compressed blocks to the mip's virtual edge.
+        unsafe { blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_options(buffer, offset, row, per_image, ext, dst_raw, slice, dst.mip as usize, at, options) }
+    });
+}
+
+/// Copies `size` of `src` into `buffer` at `span`'s offset and strides, from `check_texel_copy`.
+fn texture_to_buffer(blit: &ProtocolObject<dyn MTLBlitCommandEncoder>, src: TextureCopy<'_>, buffer: &ProtocolObject<dyn MTLBuffer>, span: Span, size: wgpu::Extent3d) {
+    for_each_texel_slice(&src, span, size, |src_raw, slice, at, ext, offset, row, per_image, options| {
+        // SAFETY: `check_texel_copy` bounded the region by `src` and the bytes it writes at
+        // these strides by `buffer`; `ext` clamps tail compressed blocks to the mip's virtual edge.
+        unsafe { blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(src_raw, slice, src.mip as usize, at, ext, buffer, offset, row, per_image, options) }
+    });
+}
+
+fn lazy_clear_copy(rec: &mut Rec, tex: &Arc<TextureRaw>, info: &wgpu::TexelCopyTextureInfo<'_>, size: wgpu::Extent3d, is_write: bool) -> bool {
+    let Some(lazy) = &tex.lazy_init else { return true };
+    if !lazy.has_uninit() { return true }
+    let range = copy_range(info.mip_level, info.origin, size);
+    let event = if !is_write { Event::Read(range) } else if is_full_mip(tex, info.mip_level, info.origin, size) { Event::WriteFull(range) } else { Event::WritePartial(range) };
+    clear_on_encoder(rec, tex, lazy.step(event))
 }
 
 fn texture(info: &wgpu::TexelCopyTextureInfo<'_>) -> Arc<TextureRaw> {
@@ -487,12 +521,18 @@ pub(super) fn place(info: &wgpu::TexelCopyTextureInfo<'_>, texture: &TextureRaw)
 }
 
 fn buffer_side(info: &wgpu::TexelCopyBufferInfo<'_>) -> BufferSide { BufferSide { size: info.buffer.size(), usage: info.buffer.usage() } }
+fn metal_buffer_side(b: &MetalBuffer) -> BufferSide { BufferSide { size: b.store.size(), usage: b.usage } }
 
-/// An encoder copy, clear or resolve (`what`) wgpu-core's validation would refuse; refused
-/// before any blit is recorded.
+/// Reports an encoder copy, clear or resolve (`what`) wgpu-core's validation would refuse via
+/// `Shared::report` (capturing into active error scopes or `on_uncaptured_error`, and panicking
+/// by default when neither is installed). Must be called without holding `Rec`.
 #[track_caller]
-fn refuse(call: &str, what: &str, err: WriteError) -> ! {
-    panic!("CommandEncoder::{call}: invalid {what} ({err:?}), which wgpu reports as a validation error")
+fn refuse(rec: &Mutex<Rec>, call: &str, what: &str, err: WriteError) {
+    let shared = rec.lock().shared_arc();
+    shared.report(
+        wgpu::ErrorFilter::Validation,
+        format!("CommandEncoder::{call}: invalid {what} ({err:?}), which wgpu reports as a validation error"),
+    );
 }
 
 /// The `(slice, z)` of each side and the depth of the blits a texture-to-texture copy splits
@@ -511,94 +551,69 @@ impl CommandEncoderInterface for MetalEncoder {
     fn copy_buffer_to_buffer(&self, source: &DispatchBuffer, from: wgpu::BufferAddress, destination: &DispatchBuffer,
         to: wgpu::BufferAddress, size: Option<wgpu::BufferAddress>) {
         let (source, destination) = (buffer(source), buffer(destination));
-        let side = |b: &MetalBuffer| BufferSide { size: b.store.size(), usage: b.usage };
-        let size = match check_buffer_copy(side(source), from, side(destination), to, size, std::ptr::eq(source, destination)) {
+        if !source.store.is_valid() || !destination.store.is_valid() { return }
+        let size = match check_buffer_copy(metal_buffer_side(source), from, metal_buffer_side(destination), to, size, std::ptr::eq(source, destination)) {
             Ok(0) => return,
             Ok(size) => size,
-            Err(err) => refuse("copy_buffer_to_buffer", "copy", err),
+            Err(err) => return refuse(&self.rec, "copy_buffer_to_buffer", "copy", err),
         };
-        let mut rec = self.rec.lock();
-        rec.cb();
-        let (src, dst) = (source.raw(), destination.store.gpu_write());
-        // SAFETY: `check_buffer_copy` bounded both ranges by their buffers' sizes.
-        unsafe { rec.blit().copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&src.raw, from as usize, &dst.raw, to as usize, size as usize) };
-        rec.keep([src as _, dst as _]);
+        self.with_rec(|rec| {
+            if rec.cb().is_none() { return }
+            let (Some(src), Some(dst)) = (source.raw(), destination.store.gpu_write()) else { return };
+            let Some(blit) = rec.blit("copy_buffer_to_buffer") else { return };
+            // SAFETY: `check_buffer_copy` bounded both ranges by their buffers' sizes.
+            unsafe { blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&src.raw, from as usize, &dst.raw, to as usize, size as usize) };
+            rec.keep([src as _, dst as _]);
+        });
     }
     fn copy_buffer_to_texture(&self, source: wgpu::TexelCopyBufferInfo<'_>, destination: wgpu::TexelCopyTextureInfo<'_>, size: wgpu::Extent3d) {
-        let dst = texture(&destination);
-        let span = match check_texel_copy(place(&destination, &dst), Direction::BufferToTexture, buffer_side(&source), source.layout, size) {
-            Ok(Some(span)) => span,
-            Ok(None) => return,
-            Err(err) => refuse("copy_buffer_to_texture", "copy", err),
-        };
-        let mut rec = self.rec.lock();
-        rec.cb();
-        let src = source.buffer.as_custom::<MetalBuffer>().expect("a Metal buffer").raw();
-        if let Some(lazy) = &dst.lazy_init && lazy.has_uninit() {
-            let range = copy_range(destination.mip_level, destination.origin, size);
-            let event = if is_full_mip(&dst, destination.mip_level, destination.origin, size) {
-                Event::WriteFull(range)
-            } else {
-                Event::WritePartial(range)
-            };
-            clear_on_encoder(&mut rec, &dst, lazy.step(event));
-        }
-        buffer_to_texture(rec.blit(), &src.raw, span, TextureCopy { texture: &dst, aspect: destination.aspect, mip: destination.mip_level, origin: destination.origin }, size);
-        rec.drawable |= dst.drawable;
-        if let Some(uses) = &dst.uses { rec.keep.use_texture(uses); }
-        rec.keep([src as _, dst as _]);
+        let Some((dst, src_buf, span)) = self.prepare_texel_copy(&destination, &source, Direction::BufferToTexture, "copy_buffer_to_texture", size) else { return };
+        self.with_rec(|rec| {
+            if rec.cb().is_none() { return }
+            let Some(src) = src_buf.raw() else { return };
+            if !lazy_clear_copy(rec, &dst, &destination, size, true) { return }
+            let Some(blit) = rec.blit("copy_buffer_to_texture") else { return };
+            buffer_to_texture(blit, &src.raw, span, TextureCopy::from_info(&dst, &destination), size);
+            rec.drawable |= dst.drawable;
+            rec.use_texture(&dst);
+            rec.keep([src as _, dst as _]);
+        });
     }
     fn copy_texture_to_buffer(&self, source: wgpu::TexelCopyTextureInfo<'_>, destination: wgpu::TexelCopyBufferInfo<'_>, size: wgpu::Extent3d) {
-        let src = texture(&source);
-        let span = match check_texel_copy(place(&source, &src), Direction::TextureToBuffer, buffer_side(&destination), destination.layout, size) {
-            Ok(Some(span)) => span,
-            Ok(None) => return,
-            Err(err) => refuse("copy_texture_to_buffer", "copy", err),
-        };
-        let dst = destination.buffer.as_custom::<MetalBuffer>().expect("a Metal buffer").store.gpu_write();
-        let mut rec = self.rec.lock();
-        if let Some(lazy) = &src.lazy_init && lazy.has_uninit() {
-            let effects = lazy.step(Event::Read(copy_range(source.mip_level, source.origin, size)));
-            clear_on_encoder(&mut rec, &src, effects);
-        }
-        texture_to_buffer(rec.blit(), TextureCopy { texture: &src, aspect: source.aspect, mip: source.mip_level, origin: source.origin }, &dst.raw, span, size);
-        if let Some(uses) = &src.uses { rec.keep.use_texture(uses); }
-        rec.keep([src as _, dst as _]);
+        let Some((src, dst_buf, span)) = self.prepare_texel_copy(&source, &destination, Direction::TextureToBuffer, "copy_texture_to_buffer", size) else { return };
+        let Some(dst) = dst_buf.store.gpu_write() else { return };
+        self.with_rec(|rec| {
+            if !lazy_clear_copy(rec, &src, &source, size, false) { return }
+            let Some(blit) = rec.blit("copy_texture_to_buffer") else { return };
+            texture_to_buffer(blit, TextureCopy::from_info(&src, &source), &dst.raw, span, size);
+            rec.use_texture(&src);
+            rec.keep([src as _, dst as _]);
+        });
     }
     fn copy_texture_to_texture(&self, source: wgpu::TexelCopyTextureInfo<'_>, destination: wgpu::TexelCopyTextureInfo<'_>, size: wgpu::Extent3d) {
         let (src, dst) = (texture(&source), texture(&destination));
+        let (Some(src_raw), Some(dst_raw)) = (src.raw.as_ref(), dst.raw.as_ref()) else { return };
         match check_texture_copy(place(&source, &src), place(&destination, &dst), Arc::ptr_eq(&src, &dst), size) {
             Ok(true) => {}
             Ok(false) => return,
-            Err(err) => refuse("copy_texture_to_texture", "copy", err),
+            Err(err) => return refuse(&self.rec, "copy_texture_to_texture", "copy", err),
         }
-        let mut rec = self.rec.lock();
-        if let Some(lazy) = &src.lazy_init && lazy.has_uninit() {
-            let effects = lazy.step(Event::Read(copy_range(source.mip_level, source.origin, size)));
-            clear_on_encoder(&mut rec, &src, effects);
-        }
-        if let Some(lazy) = &dst.lazy_init && lazy.has_uninit() {
-            let range = copy_range(destination.mip_level, destination.origin, size);
-            let event = if is_full_mip(&dst, destination.mip_level, destination.origin, size) {
-                Event::WriteFull(range)
-            } else {
-                Event::WritePartial(range)
-            };
-            clear_on_encoder(&mut rec, &dst, lazy.step(event));
-        }
-        let blit = rec.blit();
-        for ((from_slice, from_z), (to_slice, to_z), depth) in slice_pairs(&src, source.origin, &dst, destination.origin, size) {
-            // SAFETY: `check_texture_copy` bounded the region by both textures.
-            unsafe {
-                blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
-                    &src.raw, from_slice, source.mip_level as usize, origin(source.origin, from_z), extent(size.width, size.height, depth),
-                    &dst.raw, to_slice, destination.mip_level as usize, origin(destination.origin, to_z))
+        self.with_rec(|rec| {
+            if !lazy_clear_copy(rec, &src, &source, size, false) || !lazy_clear_copy(rec, &dst, &destination, size, true) { return }
+            let Some(blit) = rec.blit("copy_texture_to_texture") else { return };
+            for ((from_slice, from_z), (to_slice, to_z), depth) in slice_pairs(&src, source.origin, &dst, destination.origin, size) {
+                // SAFETY: `check_texture_copy` bounded the region by both textures.
+                unsafe {
+                    blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                        src_raw, from_slice, source.mip_level as usize, origin(source.origin, from_z), extent(size.width, size.height, depth),
+                        dst_raw, to_slice, destination.mip_level as usize, origin(destination.origin, to_z))
+                }
             }
-        }
-        rec.drawable |= dst.drawable;
-        if let Some(uses) = &src.uses { rec.keep.use_texture(uses); }
-        if let Some(uses) = &dst.uses { rec.keep.use_texture(uses); }
-        rec.keep([src as _, dst as _]);
+            rec.drawable |= dst.drawable;
+            rec.use_texture(&src);
+            rec.use_texture(&dst);
+            rec.keep([src.clone() as _, dst.clone() as _]);
+        });
     }
     fn begin_compute_pass(&self, desc: &wgpu::ComputePassDescriptor<'_>) -> DispatchComputePass {
         DispatchComputePass::custom(MetalComputePass::begin(self.rec.clone(), desc))
@@ -607,58 +622,72 @@ impl CommandEncoderInterface for MetalEncoder {
         DispatchRenderPass::custom(MetalPass::begin(self.rec.clone(), desc))
     }
     fn finish(&mut self) -> DispatchCommandBuffer {
-        let mut rec = self.rec.lock();
-        let signals = std::mem::take(&mut rec.signals);
-        if !signals.is_empty() {
-            rec.cb();
-        }
-        let recorded = std::mem::take(&mut rec.open).close().map(|cb| {
-            for (event, value) in signals {
-                cb.encodeSignalEvent_value(&event, value);
-                rec.keep([Arc::new(KeptEvent(event)) as _]);
+        let recorded = self.with_rec(|rec| {
+            let signals = std::mem::take(&mut rec.signals);
+            if !signals.is_empty() && rec.cb().is_none() {
+                return None;
             }
-            Recorded { cb, keep: std::mem::take(&mut rec.keep), drawable: rec.drawable, shared: rec.shared.clone() }
+            std::mem::take(&mut rec.open).close().map(|cb| {
+                if !rec.rt_dependencies.is_empty() && rec.shared.use_residency_set() {
+                    let mut deps = std::mem::take(&mut rec.rt_dependencies);
+                    super::ray_query::attach_residency_set(&rec.shared, &cb, &mut deps, &mut rec.keep);
+                } else {
+                    rec.rt_dependencies.clear();
+                }
+                for (event, value) in signals {
+                    cb.encodeSignalEvent_value(&event, value);
+                    rec.keep([Arc::new(KeptEvent(event)) as _]);
+                }
+                Recorded { cb, keep: std::mem::take(&mut rec.keep), drawable: rec.drawable, has_external_wait: rec.has_external_wait, shared: rec.shared.clone() }
+            })
         });
         DispatchCommandBuffer::custom(MetalCommandBuffer(Mutex::new(recorded)))
     }
-    fn clear_texture(&self, _: &DispatchTexture, _: &wgpu::ImageSubresourceRange) {
-        super::unsupported_call!(self.rec.lock().shared_arc(), "CommandEncoder::clear_texture")
+    fn clear_texture(&self, target: &DispatchTexture, range: &wgpu::ImageSubresourceRange) {
+        super::clear::encode_clear_texture(self, target, range);
     }
     fn clear_buffer(&self, target: &DispatchBuffer, offset: wgpu::BufferAddress, size: Option<wgpu::BufferAddress>) {
         let target = buffer(target);
-        let size = match check_clear_buffer(BufferSide { size: target.store.size(), usage: target.usage }, offset, size) {
+        if !target.store.is_valid() { return }
+        let size = match check_clear_buffer(metal_buffer_side(target), offset, size) {
             Ok(size) => size,
-            Err(err) => refuse("clear_buffer", "clear", err),
+            Err(err) => return refuse(&self.rec, "clear_buffer", "clear", err),
         };
-        let raw = target.store.gpu_write();
+        let Some(raw) = target.store.gpu_write() else { return };
         if size == 0 { return }
-        let mut rec = self.rec.lock();
-        rec.blit().fillBuffer_range_value(&raw.raw, NSRange::new(offset as usize, size as usize), 0);
-        rec.keep([raw as _]);
+        self.with_rec(|rec| {
+            let Some(blit) = rec.blit("clear_buffer") else { return };
+            blit.fillBuffer_range_value(&raw.raw, NSRange::new(offset as usize, size as usize), 0);
+            rec.keep([raw as _]);
+        });
     }
     fn insert_debug_marker(&self, _: &str) {}
     fn push_debug_group(&self, _: &str) {}
     fn pop_debug_group(&self) {}
-    fn write_timestamp(&self, _: &DispatchQuerySet, _: u32) { super::unsupported_call!(self.rec.lock().shared_arc(), "timestamps between passes") }
+    fn write_timestamp(&self, set: &DispatchQuerySet, query_index: u32) {
+        super::query::encode_write_timestamp(self, set, query_index);
+    }
     fn resolve_query_set(&self, set: &DispatchQuerySet, first: u32, count: u32, destination: &DispatchBuffer, offset: wgpu::BufferAddress) {
-        let set = set.as_custom::<QuerySet>().expect("a Metal query set");
+        let Some(set) = set.as_custom::<QuerySet>() else { return };
         let destination = buffer(destination);
-        let side = BufferSide { size: destination.store.size(), usage: destination.usage };
-        if let Err(err) = check_resolve_query_set(set.count, first, count, side, offset) { refuse("resolve_query_set", "resolve", err) }
+        if !set.raw.is_valid() || !destination.store.is_valid() { return }
+        if let Err(err) = check_resolve_query_set(set.count, first, count, metal_buffer_side(destination), offset) {
+            return refuse(&self.rec, "resolve_query_set", "resolve", err);
+        }
         if count == 0 { return }
         let set = set.raw.clone();
-        let dst = destination.store.gpu_write();
-        let mut rec = self.rec.lock();
-        // SAFETY: `check_resolve_query_set` bounded the range by the set and its bytes by the
-        // destination.
-        unsafe { rec.blit().resolveCounters_inRange_destinationBuffer_destinationOffset(&set.0, NSRange::new(first as usize, count as usize), &dst.raw, offset as usize) };
-        rec.keep([set as _, dst as _]);
+        let Some(dst) = destination.store.gpu_write() else { return };
+        self.with_rec(|rec| {
+            let Some(blit) = rec.blit("resolve_query_set") else { return };
+            super::query::resolve_on_blit(blit, &set, first, count, &dst.raw, offset);
+            rec.keep([set as _, dst as _]);
+        });
     }
-    fn mark_acceleration_structures_built<'a>(&self, _: &mut dyn Iterator<Item = &'a wgpu::Blas>, _: &mut dyn Iterator<Item = &'a wgpu::Tlas>) {
-        super::unsupported_call!(self.rec.lock().shared_arc(), "ray tracing")
+    fn mark_acceleration_structures_built<'a>(&self, blas: &mut dyn Iterator<Item = &'a wgpu::Blas>, tlas: &mut dyn Iterator<Item = &'a wgpu::Tlas>) {
+        super::ray_query::mark_built(self, blas, tlas);
     }
-    fn build_acceleration_structures<'a>(&self, _: &mut dyn Iterator<Item = &'a wgpu::BlasBuildEntry<'a>>, _: &mut dyn Iterator<Item = &'a wgpu::Tlas>) {
-        super::unsupported_call!(self.rec.lock().shared_arc(), "ray tracing")
+    fn build_acceleration_structures<'a>(&self, blas: &mut dyn Iterator<Item = &'a wgpu::BlasBuildEntry<'a>>, tlas: &mut dyn Iterator<Item = &'a wgpu::Tlas>) {
+        super::ray_query::encode_build(self, blas, tlas);
     }
     fn transition_resources<'a>(&mut self, _: &mut dyn Iterator<Item = wgpu::wgt::BufferTransition<&'a DispatchBuffer>>,
         _: &mut dyn Iterator<Item = wgpu::wgt::TextureTransition<&'a DispatchTexture>>) {}

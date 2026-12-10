@@ -33,9 +33,55 @@ fn drm_driver_links_give_their_kernel_driver_name() {
     assert_eq!(driver_name(Path::new("../../../../bus/pci/drivers/xe")).as_deref(), Some("xe"));
     assert_eq!(driver_name(Path::new("../../../../bus/pci/drivers/amdgpu")).as_deref(), Some("amdgpu"));
     assert_eq!(driver_name(Path::new("../../../../bus/platform/drivers/panthor")).as_deref(), Some("panthor"));
+    assert_eq!(driver_name(Path::new("../../../../bus/platform/drivers/v3d")).as_deref(), Some("v3d"));
     assert_eq!(driver_name(Path::new("../../../../bus/virtio/drivers/virtio_gpu")).as_deref(), Some("virtio_gpu"));
     assert_eq!(driver_name(Path::new("")), None);
     assert_eq!(driver_name(Path::new("/")), None);
+}
+
+#[test]
+fn compositor_device_from_links_handles_pci_soc_and_missing_targets() {
+    use super::{CompositorDevice, compositor_device_from_links};
+
+    // Standard PCI GPU (both links resolve).
+    assert_eq!(
+        compositor_device_from_links(
+            Some(Path::new("../../../0000:01:00.0")),
+            Some(Path::new("../../../../bus/pci/drivers/amdgpu")),
+        ),
+        Some(CompositorDevice {
+            pci: Some("0000:01:00.0".to_owned()),
+            driver: Some("amdgpu".to_owned()),
+        })
+    );
+
+    // Non-PCI SoC (e.g. Raspberry Pi 5 X11 DRI3 renderD128 -> v3d): pci is None, driver is kept.
+    assert_eq!(
+        compositor_device_from_links(
+            Some(Path::new("../../../1002000000.v3d")),
+            Some(Path::new("../../../../bus/platform/drivers/v3d")),
+        ),
+        Some(CompositorDevice {
+            pci: None,
+            driver: Some("v3d".to_owned()),
+        })
+    );
+
+    // PCI-only without a driver symlink still yields a device record.
+    assert_eq!(
+        compositor_device_from_links(Some(Path::new("../../../0000:00:02.0")), None),
+        Some(CompositorDevice {
+            pci: Some("0000:00:02.0".to_owned()),
+            driver: None,
+        })
+    );
+
+    // Neither link resolves -> None (triggers graceful fallback).
+    assert_eq!(compositor_device_from_links(None, None), None);
+    assert_eq!(
+        compositor_device_from_links(Some(Path::new("../../../simple-framebuffer.0")), Some(Path::new("/"))),
+        None
+    );
 }
 
 #[test]
@@ -204,6 +250,7 @@ fn pick_with_enumerates_at_most_once_across_compositor_miss_and_display_probe() 
     let (picked, reason, count) = pick_with(
         None,
         None,
+        None,
         Some("0000:99:00.0"),
         || vec![(0x1002, 0x13c0)],
         true,
@@ -222,6 +269,7 @@ fn pick_with_enumerates_at_most_once_across_compositor_miss_and_display_probe() 
     let mut enum_calls = 0usize;
     let mut display_calls = 0usize;
     let (picked, reason, count) = pick_with(
+        None,
         None,
         None,
         Some("0000:01:00.0"),
@@ -246,6 +294,7 @@ fn pick_with_enumerates_at_most_once_across_compositor_miss_and_display_probe() 
     let (picked, reason, count) = pick_with(
         None,
         Some(wgpu::PowerPreference::HighPerformance),
+        None,
         Some("0000:01:00.0"),
         || unreachable!("env_power returns early"),
         false,
@@ -261,5 +310,339 @@ fn pick_with_enumerates_at_most_once_across_compositor_miss_and_display_probe() 
     )
     .unwrap();
     assert_eq!((enum_calls, picked, reason, count), (0, "perf", Reason::EnvPower, None));
+}
+
+#[test]
+fn app_power_preference_sits_between_env_and_compositor_or_display() {
+    use super::{Reason, explicit_power, pick_with};
+    use wgpu::DeviceType::*;
+    use wgpu::PowerPreference::{HighPerformance, LowPower, None as NoPref};
+
+    assert_eq!(explicit_power(None, None), None);
+    assert_eq!(explicit_power(None, Some(NoPref)), None);
+    assert_eq!(
+        explicit_power(None, Some(HighPerformance)),
+        Some((HighPerformance, Reason::AppPower(HighPerformance))),
+    );
+    assert_eq!(
+        explicit_power(None, Some(LowPower)),
+        Some((LowPower, Reason::AppPower(LowPower))),
+    );
+    assert_eq!(
+        explicit_power(Some(LowPower), Some(HighPerformance)),
+        Some((LowPower, Reason::EnvPower)),
+    );
+    assert_eq!(
+        explicit_power(Some(NoPref), Some(HighPerformance)),
+        Some((NoPref, Reason::EnvPower)),
+    );
+
+    let make_list = || {
+        let mut dgpu = gpu("NVIDIA RTX", DiscreteGpu, 0x10de, 0x2c05);
+        dgpu.backend = wgpu::Backend::Vulkan;
+        dgpu.device_pci_bus_id = "0000:01:00.0".into();
+        let mut igpu = gpu("AMD iGPU", IntegratedGpu, 0x1002, 0x13c0);
+        igpu.backend = wgpu::Backend::Vulkan;
+        igpu.device_pci_bus_id = "0000:0f:00.0".into();
+        (vec!["dgpu", "igpu"], vec![(dgpu, true), (igpu, true)])
+    };
+
+    // 1. `WGPU_ADAPTER_NAME` beats `WGPU_POWER_PREF` and app preference.
+    let (picked, reason, count) = pick_with(
+        Some("igpu"),
+        Some(HighPerformance),
+        Some(HighPerformance),
+        Some("0000:01:00.0"),
+        || vec![(0x10de, 0x2c05)],
+        true,
+        false,
+        make_list,
+        |_| unreachable!("WGPU_ADAPTER_NAME wins"),
+    )
+    .unwrap();
+    assert_eq!((picked, reason, count), ("igpu", Reason::EnvName, Some(2)));
+
+    // 2. `WGPU_POWER_PREF` beats app preference.
+    let (picked, reason, count) = pick_with(
+        None,
+        Some(LowPower),
+        Some(HighPerformance),
+        Some("0000:01:00.0"),
+        || unreachable!("env_power wins before display"),
+        true,
+        false,
+        || unreachable!("env_power skips enumeration"),
+        |p| {
+            assert_eq!(p, LowPower);
+            Ok("env-low")
+        },
+    )
+    .unwrap();
+    assert_eq!((picked, reason, count), ("env-low", Reason::EnvPower, None));
+
+    // 3. App preference beats compositor, display, and default `LowPower`, skipping enumeration.
+    for pref in [HighPerformance, LowPower] {
+        let mut enum_calls = 0usize;
+        let (picked, reason, count) = pick_with(
+            None,
+            None,
+            Some(pref),
+            Some("0000:0f:00.0"),
+            || unreachable!("app_power wins before display"),
+            true,
+            false,
+            || {
+                enum_calls += 1;
+                make_list()
+            },
+            |p| {
+                assert_eq!(p, pref);
+                Ok("app-pref")
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            (enum_calls, picked, reason, count),
+            (0, "app-pref", Reason::AppPower(pref), None),
+        );
+    }
+
+    // 4. `Some(PowerPreference::None)` behaves like no app preference and falls through to
+    //    compositor / display / default `LowPower`.
+    let (picked, reason, _) = pick_with(
+        None,
+        None,
+        Some(NoPref),
+        Some("0000:0f:00.0"),
+        || vec![(0x10de, 0x2c05)],
+        true,
+        false,
+        make_list,
+        |_| unreachable!("compositor matched when app_power is None"),
+    )
+    .unwrap();
+    assert_eq!((picked, reason), ("igpu", Reason::Compositor));
+
+    // 5. Without env, app preference, compositor, or displays, default remains `LowPower`.
+    let (picked, reason, count) = pick_with(
+        None,
+        None,
+        None,
+        None,
+        Vec::new,
+        false,
+        false,
+        || unreachable!("default LowPower skips enumeration"),
+        |p| {
+            assert_eq!(p, LowPower);
+            Ok("default-low")
+        },
+    )
+    .unwrap();
+    assert_eq!((picked, reason, count), ("default-low", Reason::LowPower, None));
+}
+
+#[test]
+fn app_power_reason_is_not_from_env_keeps_automatic_policy_and_describes_preference() {
+    use super::Reason;
+    use crate::fallback::Policy;
+    use wgpu::PowerPreference::{HighPerformance, LowPower, None as NoPref};
+
+    assert!(Reason::EnvName.is_from_env());
+    assert_eq!(Reason::EnvName.policy(), Policy::Pinned);
+    assert!(Reason::EnvPower.is_from_env());
+    assert_eq!(Reason::EnvPower.policy(), Policy::Automatic);
+
+    for pref in [HighPerformance, LowPower, NoPref] {
+        let reason = Reason::AppPower(pref);
+        assert!(!reason.is_from_env(), "AppPower must not count as from_env so translucency can move");
+        assert_eq!(reason.policy(), Policy::Automatic, "AppPower must keep Automatic fallback policy");
+    }
+    assert_eq!(
+        Reason::AppPower(HighPerformance).describe(),
+        "app power preference (HighPerformance)",
+    );
+    assert_eq!(
+        Reason::AppPower(LowPower).describe(),
+        "app power preference (LowPower)",
+    );
+}
+
+#[test]
+fn log_failure_emits_gpu_no_adapter_diagnostic() {
+    use rune_core::diagnostic::{DiagnosticCode, DiagnosticSeverity, DiagnosticSubsystem, tap_diagnostics};
+    use std::sync::{Arc, Mutex};
+
+    let tid = std::thread::current().id();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let _guard = tap_diagnostics(move |diag| {
+        if std::thread::current().id() == tid {
+            sink.lock().unwrap().push(diag.clone());
+        }
+    });
+
+    super::report_failure(r#"no GPU adapter matches WGPU_ADAPTER_NAME="Missing""#);
+
+    let list = seen.lock().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].subsystem(), DiagnosticSubsystem::Gpu);
+    assert_eq!(list[0].severity(), DiagnosticSeverity::Error);
+    assert_eq!(list[0].code(), DiagnosticCode::GpuNoAdapter);
+    assert_eq!(list[0].window(), None);
+    assert!(list[0].message().contains("no GPU: no GPU adapter matches"));
+}
+
+#[test]
+fn pick_and_pick_software_emit_gpu_no_adapter_on_ordinary_request_adapter_failure() {
+    use rune_core::diagnostic::{DiagnosticCode, DiagnosticSeverity, DiagnosticSubsystem, tap_diagnostics};
+    use std::sync::{Arc, Mutex};
+
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = wgpu::Backends::empty();
+    let instance = wgpu::Instance::new(desc);
+
+    let tid = std::thread::current().id();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let _guard = tap_diagnostics(move |diag| {
+        if std::thread::current().id() == tid {
+            sink.lock().unwrap().push(diag.clone());
+        }
+    });
+
+    assert!(super::pick(&instance, None, false).is_err());
+    assert!(super::pick_software(&instance, None).is_err());
+
+    let list = seen.lock().unwrap();
+    assert_eq!(list.len(), 2, "hardware and software pick failures must each emit GpuNoAdapter");
+    for diag in list.iter() {
+        assert_eq!(diag.subsystem(), DiagnosticSubsystem::Gpu);
+        assert_eq!(diag.severity(), DiagnosticSeverity::Error);
+        assert_eq!(diag.code(), DiagnosticCode::GpuNoAdapter);
+        assert_eq!(diag.window(), None);
+    }
+    if rune_core::env::var("WGPU_ADAPTER_NAME").is_none() {
+        assert!(list[0].message().contains("no GPU: no GPU adapter:"), "got {:?}", list[0].message());
+        assert!(list[1].message().contains("no GPU: no software GPU adapter:"), "got {:?}", list[1].message());
+    }
+}
+
+#[test]
+fn pick_quiet_defers_diagnostic_and_pick_with_propagates_ordinary_request_errors() {
+    use rune_core::diagnostic::tap_diagnostics;
+    use std::sync::{Arc, Mutex};
+
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = wgpu::Backends::empty();
+    let instance = wgpu::Instance::new(desc);
+
+    let tid = std::thread::current().id();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let _guard = tap_diagnostics(move |diag| {
+        if std::thread::current().id() == tid {
+            sink.lock().unwrap().push(diag.clone());
+        }
+    });
+
+    assert!(super::pick_quiet(&instance, None, false).is_err());
+    assert!(super::pick_software_quiet(&instance, None).is_err());
+    assert!(
+        super::pick_with::<&str, _, _, _>(
+            Some("Missing"),
+            None,
+            None,
+            None,
+            Vec::new,
+            false,
+            false,
+            || (Vec::new(), Vec::new()),
+            |_| Err("unexpected".into()),
+        )
+        .is_err()
+    );
+    assert!(
+        super::pick_with::<&str, _, _, _>(
+            None,
+            Some(wgpu::PowerPreference::HighPerformance),
+            None,
+            None,
+            Vec::new,
+            false,
+            false,
+            || (Vec::new(), Vec::new()),
+            |_| Err("no GPU adapter: none".into()),
+        )
+        .is_err()
+    );
+    assert!(
+        super::pick_with::<&str, _, _, _>(
+            None,
+            None,
+            None,
+            None,
+            Vec::new,
+            false,
+            false,
+            || (Vec::new(), Vec::new()),
+            |_| Err("no GPU adapter: none".into()),
+        )
+        .is_err()
+    );
+    assert!(super::check_software_device_type(wgpu::DeviceType::DiscreteGpu).is_err());
+    assert!(super::check_software_device_type(wgpu::DeviceType::Cpu).is_ok());
+
+    assert!(seen.lock().unwrap().is_empty(), "quiet helpers must not invoke diagnostic hooks");
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+#[allow(unsafe_code)]
+fn dxgi_pick_uses_instance_factory_snapshot_and_rejects_unknown_luid() {
+    use windows::Win32::Foundation::LUID;
+    use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_NOT_FOUND, IDXGIAdapter};
+
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = wgpu::Backends::DX12;
+    let instance = wgpu::Instance::new(desc);
+    // SAFETY: borrows the fresh DX12 HAL instance for the duration of this test.
+    let hal = unsafe { instance.as_hal::<wgpu::hal::api::Dx12>() }
+        .expect("Windows DX12 instance exposes DX12 HAL");
+    // SAFETY: borrows the instance's live IDXGIFactory4.
+    let factory = unsafe { hal.raw_factory4() };
+
+    let bogus = LUID { LowPart: 0xFFFF_FFFE, HighPart: 0x7FFF_FFFF };
+    // SAFETY: plain read-only LUID lookup on a live IDXGIFactory4.
+    let err = unsafe { factory.EnumAdapterByLuid::<IDXGIAdapter>(bogus) }
+        .expect_err("synthetic LUID must not exist in DXGI factory");
+    assert_eq!(err.code(), DXGI_ERROR_NOT_FOUND);
+    assert!(
+        matches!(
+            wgpu::hal::dx12::ensure_factory_has_adapter_luid(factory, bogus),
+            Err(wgpu::hal::SurfaceError::Other(_))
+        ),
+        "ensure_factory_has_adapter_luid must refuse unknown LUIDs before CreateSwapChain"
+    );
+
+    let picked = super::pick(&instance, None, false).expect("DX12 pick succeeds on Windows");
+    // SAFETY: borrows the DX12 HAL adapter returned by pick.
+    let adapter_hal = unsafe { picked.adapter.as_hal::<wgpu::hal::api::Dx12>() }
+        .expect("picked adapter is DX12");
+    // SAFETY: reads the live adapter's descriptor.
+    let adapter_desc = unsafe { adapter_hal.as_raw().GetDesc1() }.expect("GetDesc1");
+    // SAFETY: verifies the picked adapter's LUID exists in the exact instance factory.
+    unsafe { factory.EnumAdapterByLuid::<IDXGIAdapter>(adapter_desc.AdapterLuid) }
+        .expect("picked adapter LUID must exist in the instance's own IDXGIFactory4");
+
+    let sw = super::pick_software(&instance, None).expect("WARP software pick succeeds on Windows");
+    // SAFETY: borrows the DX12 HAL WARP adapter returned by pick_software.
+    let sw_hal = unsafe { sw.adapter.as_hal::<wgpu::hal::api::Dx12>() }
+        .expect("software adapter is DX12");
+    // SAFETY: reads the live software adapter's descriptor.
+    let sw_desc = unsafe { sw_hal.as_raw().GetDesc1() }.expect("GetDesc1");
+    // SAFETY: verifies the picked WARP adapter's LUID exists in the exact instance factory.
+    unsafe { factory.EnumAdapterByLuid::<IDXGIAdapter>(sw_desc.AdapterLuid) }
+        .expect("software adapter LUID must exist in the instance's own IDXGIFactory4");
 }
 

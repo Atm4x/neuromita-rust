@@ -85,7 +85,7 @@ fn record(case: Case) -> Recording {
         }
         if case == Case::InstantChild {
             let label = run.rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("label")).unwrap();
-            let group = run.rt.tree.nodes[label].parent.unwrap();
+            let group = run.rt.tree.nodes[label].parent().unwrap();
             assert!((run.rt.paint.drawn[label][1] - run.rt.paint.drawn[group][1] - 12.0).abs() < 0.01, "explicitly instant contents must land within the moving row");
         }
     } else if let Some(row) = row {
@@ -391,7 +391,7 @@ fn live_tail_motion_gate_resizing_in_place_carries_child_exits() {
     let badge = run.rt.tree.nodes.iter().find(|n| n.named("badge")).unwrap().id;
     let pending = run.rt.tree.nodes.iter().find(|n| n.named("pending")).unwrap().id;
     let order = |rt: &Runtime<bool>| rt.tree.nodes.iter()
-        .filter(|n| n.parent.is_some_and(|p| rt.tree.nodes[p].named("rows")))
+        .filter(|n| n.parent().is_some_and(|p| rt.tree.nodes[p].named("rows")))
         .map(|n| n.key.clone()).collect::<Vec<_>>();
     let before = order(&run.rt);
     while run.rt.state { assert!(run.rt.t < 0.6, "shrink did not poll"); run.step(); }
@@ -555,4 +555,79 @@ fn ride_bottom_clamps_at_min_top_and_skips_the_stack() {
         run.step();
     }
     assert!(clamped, "the row started under min_top's reach");
+}
+
+/// A newly mounted `virtual_rows` growth row delivered on an unprompted `0-dt` timer `poll`
+/// paints at zero height before `step_growth` advances `g.h`. Neither `land_unseen_entrances`
+/// nor `cut_for_enter` may snap its explicit entrance transition on frame 0, and its feather
+/// packs positive smoothstep width.
+#[test]
+fn live_tail_poll_mounted_virtual_row_keeps_entrance_transition_and_smoothstep_feather() {
+    fn row_count(mounted: bool) -> usize {
+        if mounted { 3 } else { 2 }
+    }
+    fn row_key(mounted: bool, i: usize) -> &'static str {
+        match (mounted, i) {
+            (_, 0) => "earlier",
+            (true, 1) => "cmd",
+            _ => "working",
+        }
+    }
+    fn view(mounted: &bool, _: &mut Cx<bool>) -> El {
+        let on = *mounted;
+        let rows = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                row_count(on),
+                30.0,
+                move |s: &bool, i| row_key(*s, i).into(),
+                move |s: &bool, i| match row_key(*s, i) {
+                    "earlier" => el().w_full().h(260.0).fill(Color::WHITE),
+                    "cmd" => el()
+                        .w_full()
+                        .h(30.0)
+                        .fill(Color::WHITE)
+                        .fold_glide(crate::Spring::new(0.26, 0.0))
+                        .fold_feather(10.0)
+                        .transition(crate::Transition::asymmetric(crate::Transition::opacity(), crate::Transition::identity())),
+                    _ => el().w_full().h(24.0).fill(Color::WHITE),
+                },
+            );
+        col().w_full().h_full().scroll(ScrollSpec { stick_bottom: true }).child(rows)
+    }
+    let mut rt = Runtime::new(false, view, (300.0, 180.0), Env::new(true, 2.0));
+    rt.motion.motion_needs_cause = true;
+    rt.poll = Some(|mounted, t, tx| {
+        if t < 0.304 {
+            if t == 0.0 {
+                tx.wake_after(std::time::Duration::from_millis(304));
+            }
+            return false;
+        }
+        if *mounted {
+            return false;
+        }
+        *mounted = true;
+        tx.grow_visible_tail("rows");
+        true
+    });
+    let mut run = Run::new(rt, 120.0);
+    run.idle(0.25);
+    while !run.rt.state {
+        assert!(run.rt.t < 0.4, "poll did not fire");
+        run.step();
+    }
+    let cmd_idx = run.rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("cmd")).expect("cmd mounted");
+    let cmd_id = run.rt.tree.nodes[cmd_idx].id;
+    let op = run.rt.scene.presented(cmd_id).expect("cmd presented").opacity;
+    assert!(op > 0.0 && op < 0.85, "explicit opacity entrance must survive poll mount on virtual growth row, got {op}");
+    let feather = run.rt.core().growth_feather(cmd_idx);
+    assert!(feather > 0.0, "live-tail growth feather must use positive smoothstep width, got {feather}");
+    for _ in 0..90 {
+        run.step();
+    }
+    let settled_op = run.rt.scene.presented(cmd_id).expect("cmd presented").opacity;
+    assert!((settled_op - 1.0).abs() < 1e-3, "entrance settles cleanly to full opacity, got {settled_op}");
 }

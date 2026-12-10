@@ -10,6 +10,9 @@ use crate::El;
 use crate::el::ElFlags;
 use crate::states::downcast;
 
+mod erased;
+mod estimates;
+
 impl El {
     /// Window keyed rows of a growth stack inside a vertical scroll viewport.
     /// Unvisited rows use an estimated height; measurement preserves the visible anchor.
@@ -95,18 +98,18 @@ impl El {
     /// )
     /// # ;
     /// ```
+    ///
+    /// Tracked values read by the lazy row builder invalidate any enclosing region, even
+    /// though rows build later during layout or a scroll-only remount.
     #[cfg_attr(debug_assertions, track_caller)]
     pub fn virtual_rows<S: 'static>(
-        mut self,
+        self,
         count: usize,
         estimated_row_height: f32,
         key: impl for<'a> Fn(&'a S, usize) -> Cow<'a, str> + 'static,
         build: impl Fn(&S, usize) -> El + 'static,
     ) -> Self {
-        let cold = self.cold_mut();
-        cold.virtual_axis = Some(crate::el::virtual_list::VirtualAxis::Vertical);
-        cold.virtual_rows = Some(Rc::new(RowSource::new(count, key, build)));
-        self.virtualize(estimated_row_height)
+        self.set_virtual_rows(RowSource::new(count, key, build), estimated_row_height)
     }
 
     /// Horizontal counterpart to [`El::virtual_rows`]: windows `count` items along the X axis
@@ -137,22 +140,13 @@ impl El {
     /// ```
     #[cfg_attr(debug_assertions, track_caller)]
     pub fn virtual_cols<S: 'static>(
-        mut self,
+        self,
         count: usize,
         estimated_col_width: f32,
         key: impl for<'a> Fn(&'a S, usize) -> Cow<'a, str> + 'static,
         build: impl Fn(&S, usize) -> El + 'static,
     ) -> Self {
-        if matches!(
-            self.style.flex_direction(),
-            taffy::style::FlexDirection::Column | taffy::style::FlexDirection::ColumnReverse
-        ) {
-            self.style.set_flex_direction(taffy::style::FlexDirection::Row);
-        }
-        let cold = self.cold_mut();
-        cold.virtual_axis = Some(crate::el::virtual_list::VirtualAxis::Horizontal);
-        cold.virtual_rows = Some(Rc::new(RowSource::new(count, key, build)));
-        self.virtualize(estimated_col_width)
+        self.set_virtual_cols(RowSource::new(count, key, build), estimated_col_width)
     }
 
     /// Virtualized 2D wrapped grid of `count` tiles inside a vertical [`scroll`](El::scroll) or
@@ -184,20 +178,13 @@ impl El {
     /// ```
     #[cfg_attr(debug_assertions, track_caller)]
     pub fn virtual_grid<S: 'static>(
-        mut self,
+        self,
         count: usize,
         cell_size: (f32, f32),
         key: impl for<'a> Fn(&'a S, usize) -> Cow<'a, str> + 'static,
         build: impl Fn(&S, usize) -> El + 'static,
     ) -> Self {
-        let cell_w = if cell_size.0.is_finite() { cell_size.0.max(1.0) } else { 1.0 };
-        let cell_h = if cell_size.1.is_finite() { cell_size.1.max(1.0) } else { 1.0 };
-        let prev_cols = self.cold.virtual_grid.and_then(|g| g.cols);
-        let cold = self.cold_mut();
-        cold.virtual_axis = Some(crate::el::virtual_list::VirtualAxis::Vertical);
-        cold.virtual_grid = Some(crate::el::virtual_list::VirtualGridSpec { cell_w, cell_h, cols: prev_cols });
-        cold.virtual_rows = Some(Rc::new(RowSource::new(count, key, build)));
-        self.virtualize(cell_h)
+        self.set_virtual_grid(RowSource::new(count, key, build), cell_size)
     }
 
     /// Locks an [`El::virtual_grid`] container to a fixed column count (`cols.max(1)`) instead
@@ -208,7 +195,7 @@ impl El {
         let cold = self.cold_mut();
         match &mut cold.virtual_grid {
             Some(g) => g.cols = cols,
-            None => cold.virtual_grid = Some(crate::el::virtual_list::VirtualGridSpec { cell_w: 0.0, cell_h: 0.0, cols }),
+            None => cold.virtual_grid = Some(crate::el::virtual_list::VirtualGridSpec { cell_w: 0.0, cols }),
         }
         self
     }
@@ -263,9 +250,9 @@ impl El {
     /// (viewport rows only); otherwise `edge` is clamped to `0.0..=(overscan - 0.05).min(overscan * 0.95).max(0.0)`
     /// so consecutive frames never oscillate. Non-finite inputs (`NaN`, `±∞`) are ignored.
     ///
-    /// Setting `virtual_overscan` also disables the default 32-row minimum mounted floor when the
-    /// list is pinned to its end inside a `stick_bottom` viewport, so small viewports mount only
-    /// what the viewport and `overscan` ask for.
+    /// Setting `virtual_overscan` also disables the default pixel-capped 32-row minimum mounted
+    /// floor when the list is pinned to its end inside a `stick_bottom` viewport, so small
+    /// viewports mount only what the viewport and `overscan` ask for.
     ///
     /// ```
     /// # use rune::{GrowthSpec, ScrollSpec, col, text};
@@ -288,6 +275,67 @@ impl El {
         if let Some(pair) = crate::el::virtual_list::clamp_virtual_overscan(overscan, edge) {
             self.cold_mut().virtual_overscan = Some(pair);
         }
+        self
+    }
+
+    /// Supplies a known main-axis extent for each item index `0..count` in a virtual list
+    /// ([`El::virtual_rows`], [`El::virtualize`], [`El::virtual_cols`], or [`El::virtual_grid`]),
+    /// used in place of the uniform estimate for rows not yet mounted.
+    ///
+    /// Return either an `f32` when every item has a known extent, or an `Option<f32>` (`Some(h)`
+    /// for known items, `None` to fall back to the uniform estimate). Non-finite values (`NaN`,
+    /// `±∞`) fall back to the uniform estimate; negative finite values clamp to `0.0`.
+    ///
+    /// - Before a row mounts, its known extent determines the total content extent (and scroll bar
+    ///   size), [`El::on_visible_rows`], and jump targets ([`Tx::scroll_key_to`](crate::Tx::scroll_key_to),
+    ///   [`Tx::scroll_into_view`](crate::Tx::scroll_into_view), [`Tx::scroll_center`](crate::Tx::scroll_center))
+    ///   from the first frame without laying out offscreen rows.
+    /// - Once a row mounts and lays out, its measured extent takes precedence while its known
+    ///   extent stays unchanged.
+    /// - When a row's known extent changes on a later commit (for example after a zoom change),
+    ///   its cached measurement is invalidated so both mounted and offscreen rows update together
+    ///   and scroll anchoring compensates accurately.
+    /// - For [`El::virtual_grid`], each wrapped grid row takes the maximum known height among the
+    ///   items in that row.
+    /// - For heuristic cold-open estimates that must never invalidate measured heights, use
+    ///   [`El::virtual_row_estimates`] instead.
+    ///
+    /// ```
+    /// # use rune::{El, GrowthSpec, ScrollSpec, col, el};
+    /// # struct Page { id: String, height: f32 }
+    /// # struct Pdf { pages: Vec<Page>, zoom: f32 }
+    /// # let s = Pdf { pages: vec![Page { id: "p0".into(), height: 842.0 }], zoom: 1.0 };
+    /// # let _ =
+    /// col().scroll(ScrollSpec { stick_bottom: false }).grow(1.0).child(
+    ///     col().key("pages").growth(GrowthSpec::default())
+    ///         .virtual_rows(
+    ///             s.pages.len(),
+    ///             842.0,
+    ///             |s: &Pdf, i| s.pages[i].id.as_str().into(),
+    ///             |s: &Pdf, i| el().w_full().h(s.pages[i].height * s.zoom),
+    ///         )
+    ///         .virtual_row_heights(|s: &Pdf, i| s.pages[i].height * s.zoom),
+    /// )
+    /// # ;
+    /// ```
+    pub fn virtual_row_heights<S: 'static, H: Into<Option<f32>>>(
+        mut self,
+        height: impl Fn(&S, usize) -> H + 'static,
+    ) -> Self {
+        self.cold_mut().virtual_row_heights = Some(RowHeights::new(height));
+        self
+    }
+
+    /// Tells [`El::virtual_row_heights`] its per-row extents are unchanged while `version`
+    /// (together with row count, keys, grid column count, display/text scale, zoom, languages,
+    /// icon swap size, cross-axis size and any `Tracked` values read by the callback) matches
+    /// the last scan, so steady frames skip the `0..count` scan. Hash every input the height
+    /// callback depends on (such as height-mark/recall generation, width bucket, zoom or row
+    /// expansion state); bump it whenever any existing row's known height changes. On non-grid
+    /// [`El::virtual_rows_append_only`] growth with an unchanged `version`, only the appended
+    /// suffix is queried.
+    pub fn virtual_row_heights_version(mut self, version: impl std::hash::Hash) -> Self {
+        self.cold_mut().virtual_row_heights_version = Some(crate::memo::hash_of(&version));
         self
     }
 
@@ -396,6 +444,55 @@ impl El {
         #[cfg(debug_assertions)]
         { self.handlers.sites.visible_rows = Some(std::panic::Location::caller()); }
         self
+    }
+}
+
+type RowHeightFn = dyn Fn(crate::states::StatesRef<'_>, usize) -> Option<f32>;
+
+static NEXT_ROW_HEIGHTS_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Callback from [`El::virtual_row_heights`](crate::El::virtual_row_heights), supplying an
+/// optional known main-axis extent per item index from window state.
+#[derive(Clone)]
+pub(crate) struct RowHeights {
+    id: std::num::NonZeroU64,
+    func: Rc<RowHeightFn>,
+}
+
+impl RowHeights {
+    pub(crate) fn new<S: 'static, H: Into<Option<f32>>>(
+        f: impl Fn(&S, usize) -> H + 'static,
+    ) -> Self {
+        Self::from_raw(Rc::new(move |s, i| f(state::<S>(s), i).into()))
+    }
+
+    fn from_raw(func: Rc<RowHeightFn>) -> Self {
+        let id = std::num::NonZeroU64::new(
+            NEXT_ROW_HEIGHTS_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        )
+        .expect("row heights id counter");
+        RowHeights { id, func }
+    }
+
+    #[inline]
+    pub(crate) fn id(&self) -> std::num::NonZeroU64 {
+        self.id
+    }
+
+    #[inline]
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        self.id == other.id && Rc::ptr_eq(&self.func, &other.func)
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, state: crate::states::StatesRef<'_>, index: usize) -> Option<f32> {
+        (self.func)(state, index)
+    }
+}
+
+impl std::fmt::Debug for RowHeights {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RowHeights(..)")
     }
 }
 
@@ -535,6 +632,9 @@ pub(crate) struct RowSource {
     pub(crate) count: usize,
     pub(crate) key: Box<KeyFn>,
     pub(crate) build: Box<BuildFn>,
+    pub(crate) deps: Option<crate::memo::deferred::Deferred>,
+    pub(crate) provided: Option<Rc<crate::runtime::ScopeNode>>,
+    tracked: bool,
 }
 
 fn key_fn<F: for<'a> Fn(crate::states::StatesRef<'a>, usize) -> Cow<'a, str>>(f: F) -> F {
@@ -546,11 +646,54 @@ fn state<S: 'static>(s: crate::states::StatesRef<'_>) -> &S {
 }
 
 impl RowSource {
+    /// A full mounted window replaces the live row set. Outside a memo, retain the existing
+    /// whole-list recorder; memo-owned sources record each row so remounts can evict its reads.
+    pub(crate) fn record<R>(&self, build: impl FnOnce() -> R) -> (R, crate::memo::Reads) {
+        let Some(deps) = &self.deps else { return crate::memo::recording(build) };
+        deps.retain(|_| false);
+        let out = build();
+        (out, deps.reads())
+    }
+
+    pub(crate) fn record_row<R>(&self, index: usize, build: impl FnOnce() -> R) -> R {
+        let Some(deps) = &self.deps else { return build() };
+        let (out, reads) = crate::memo::recording_with(self.tracked, build);
+        deps.insert(index, reads);
+        out
+    }
+
+    pub(crate) fn build_row(&self, state: crate::states::StatesRef<'_>, index: usize) -> El {
+        crate::runtime::with_provided(self.provided.as_ref(), || {
+            self.record_row(index, || (self.build)(state, index))
+        })
+    }
+
+    pub(crate) fn build_row_unrecorded(&self, state: crate::states::StatesRef<'_>, index: usize) -> El {
+        crate::runtime::with_provided(self.provided.as_ref(), || (self.build)(state, index))
+    }
+
+    pub(crate) fn retain_rows(&self, live: impl FnMut(usize) -> bool) {
+        if let Some(deps) = &self.deps { deps.retain(live); }
+    }
+
+    #[inline]
+    pub(crate) fn is_tracked(&self) -> bool {
+        self.tracked
+    }
+
     pub(crate) fn new<S: 'static>(
         count: usize,
         key: impl for<'a> Fn(&'a S, usize) -> Cow<'a, str> + 'static,
         build: impl Fn(&S, usize) -> El + 'static,
     ) -> Self {
+        Self::from_parts(
+            count,
+            Box::new(key_fn(move |s, i| key(state::<S>(s), i))),
+            Box::new(move |s, i| build(state::<S>(s), i)),
+        )
+    }
+
+    fn from_parts(count: usize, key: Box<KeyFn>, build: Box<BuildFn>) -> Self {
         let id = std::num::NonZeroU64::new(
             NEXT_ROW_SOURCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         )
@@ -558,8 +701,22 @@ impl RowSource {
         RowSource {
             id,
             count,
-            key: Box::new(key_fn(move |s, i| key(state::<S>(s), i))),
-            build: Box::new(move |s, i| build(state::<S>(s), i)),
+            key,
+            build,
+            deps: crate::memo::deferred::Deferred::capture(),
+            provided: crate::runtime::capture_provided(),
+            tracked: crate::tracked::is_recording(),
+        }
+    }
+}
+
+impl crate::el::virtual_list::VirtualList {
+    /// Selection changes can unpin a row without a layout pass.
+    pub(crate) fn retain_row_reads(&self) {
+        if let Some(rows) = self.selection.pins.source().and_then(|s| s.rebuild()) {
+            rows.retain_rows(|i| self.is_mounted(i) || self.keys.get(i).is_some_and(|key| {
+                self.focused_row.as_ref() == Some(key) || self.selection.pins.rows().contains(key)
+            }));
         }
     }
 }
@@ -586,9 +743,7 @@ pub(crate) fn note_selected_row(v: &mut crate::el::virtual_list::VirtualList, el
 /// `v.before` padding and flex gaps remain unchanged.
 pub(crate) fn prepare_sticky_row(row: &mut El, pinned_out_of_window: Option<(f32, f32, f32)>) {
     let sticky = row.cold_mut().sticky.get_or_insert_with(Default::default);
-    if sticky.edge.is_none() {
-        sticky.edge = Some(crate::el::StickyEdge::Top);
-    }
+    sticky.ensure_top();
     if let Some((top, pad_left, pad_right)) = pinned_out_of_window {
         row.set_pin(Some(pad_left), Some(top), Some(pad_right), None);
         if (pad_left > 0.0 || pad_right > 0.0)
@@ -608,9 +763,11 @@ mod tests;
 mod append_tests;
 
 #[cfg(test)]
-#[path = "virtual_rows_overscan_tests.rs"]
-mod overscan_tests;
+#[path = "virtual_rows_heights_tests.rs"]
+mod heights_tests;
+
+
 
 #[cfg(test)]
-#[path = "virtual_rows_reveal_tests.rs"]
-mod reveal_tests;
+#[path = "erased_virtual_tests.rs"]
+mod erased_virtual_tests;

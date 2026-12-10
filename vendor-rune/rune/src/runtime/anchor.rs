@@ -11,7 +11,7 @@ pub(crate) const MAX_ANCHOR_CHAIN: usize = 32;
 fn in_subtree(nodes: &[Node], mut candidate: usize, root: usize) -> bool {
     loop {
         if candidate == root { return true; }
-        let Some(p) = nodes[candidate].parent else { return false };
+        let Some(p) = nodes[candidate].parent() else { return false };
         candidate = p;
     }
 }
@@ -29,7 +29,7 @@ fn keyed<'a>(nodes: &'a [Node], index: Option<&'a KeyIndex>, key: &'a str) -> im
 fn pick(nodes: &[Node], overlay: usize, keyed: impl Iterator<Item = usize>, exiting: impl Fn(usize) -> bool) -> Option<usize> {
     let mut fallback = None;
     for idx in keyed {
-        if idx == overlay || (idx > overlay && in_subtree(nodes, idx, overlay)) { continue; }
+        if idx == overlay || (idx > overlay && in_subtree(nodes, idx, overlay)) || nodes[idx].hidden { continue; }
         if !exiting(idx) { return Some(idx); }
         fallback.get_or_insert(idx);
     }
@@ -69,9 +69,10 @@ pub(super) fn anchor_index_live_in(nodes: &[Node], index: Option<&KeyIndex>, ove
     pick_keyed(nodes, index, overlay, &a.key, exiting)
 }
 
-/// Where a walk from node `i` goes next: the node it is anchored above, else its parent.
+/// Where a walk from node `i` goes next: the node it is anchored above (excluding full-window
+/// `El::anchored_backdrop` layers that do not track their anchor's rect), else its parent.
 pub(super) fn step_up(nodes: &[Node], i: usize) -> Option<usize> {
-    nodes[i].above.as_ref().and_then(|a| anchor_index(nodes, i, a)).or(nodes[i].parent)
+    nodes[i].above.as_ref().filter(|a| !a.backdrop).and_then(|a| anchor_index(nodes, i, a)).or(nodes[i].parent())
 }
 
 /// Walks upward from `start` via [`step_up`], stopping before any cycle.
@@ -139,7 +140,7 @@ fn has_ancestor_scale(nodes: &[Node], mut at: Option<usize>) -> bool {
         if (n.static_scale - 1.0).abs() > 1e-5 || n.above.is_some() {
             return true;
         }
-        at = n.parent;
+        at = n.parent();
     }
     false
 }
@@ -148,7 +149,7 @@ fn has_ancestor_scale(nodes: &[Node], mut at: Option<usize>) -> bool {
 /// fast path when unscaled.
 fn node_zoomed_rect(nodes: &[Node], scrolls: &HashMap<NodeId, ScrollState>, virtuals: &Virtuals, idx: usize, t: [f32; 4], vp: (f32, f32)) -> [f32; 4] {
     let own = nodes[idx].static_scale;
-    if (own - 1.0).abs() <= 1e-5 && !has_ancestor_scale(nodes, nodes[idx].parent) {
+    if (own - 1.0).abs() <= 1e-5 && !has_ancestor_scale(nodes, nodes[idx].parent()) {
         return t;
     }
     let mut r = zoomed_rect(nodes, scrolls, virtuals, idx, t, vp);
@@ -168,19 +169,21 @@ fn anchor_bounds_zoomed(nodes: &[Node], scrolls: &HashMap<NodeId, ScrollState>, 
     intersect_window(node_zoomed_rect(nodes, scrolls, virtuals, b, t, vp), vp)
 }
 
-/// How far an anchored overlay stays inside its bounds (window or `El::anchored_in` boundary).
-const MARGIN: f32 = 8.0;
-
 /// Where an anchored overlay of `size` goes next to `t` (x0, y0, x1, y1) inside `bounds`
 /// (x0, y0, x1, y1), flipped to the opposite side and alignment when it doesn't fit, then kept
-/// 8 points inside `bounds`. Returns `(x, y, resolved_side, resolved_align)`.
+/// `a.margin` points (default 8) inside `bounds`. Returns `(x, y, resolved_side, resolved_align)`.
 pub(crate) fn anchor_position(a: &Anchor, t: [f32; 4], size: (f32, f32), bounds: [f32; 4]) -> (f32, f32, Side, Align) {
     debug_assert!(t.iter().all(|v| v.is_finite()), "anchor_position called with non-finite target {t:?}");
     debug_assert!(bounds.iter().all(|v| v.is_finite()), "anchor_position called with non-finite bounds {bounds:?}");
+    if a.backdrop {
+        return (bounds[0], bounds[1], a.side, a.align);
+    }
     let (w, h) = size;
-    let margin = MARGIN;
-    let (left_min, top_min) = (bounds[0] + margin, bounds[1] + margin);
-    let (right_max, bottom_max) = (bounds[2] - margin, bounds[3] - margin);
+    let margin = a.effective_margin();
+    let mx = margin.min((bounds[2] - bounds[0]).max(0.0) * 0.5);
+    let my = margin.min((bounds[3] - bounds[1]).max(0.0) * 0.5);
+    let (left_min, top_min) = (bounds[0] + mx, bounds[1] + my);
+    let (right_max, bottom_max) = (bounds[2] - mx, bounds[3] - my);
     let along = |lo: f32, hi: f32, len: f32| match a.align {
         Align::Start => lo,
         Align::Center => (lo + hi - len) * 0.5,
@@ -247,9 +250,10 @@ pub(crate) fn anchor_position(a: &Anchor, t: [f32; 4], size: (f32, f32), bounds:
 /// side's on a tie), a little short of it so [`anchor_position`] puts the bounded overlay on
 /// that side.
 fn fit_bound(a: &Anchor, t: [f32; 4], len: f32, bounds: [f32; 4]) -> Option<f32> {
+    let margin = a.effective_margin();
     let (before, after) = match a.side {
-        Side::Top | Side::Bottom => (t[1] - a.gap - (bounds[1] + MARGIN), bounds[3] - MARGIN - (t[3] + a.gap)),
-        Side::Left | Side::Right => (t[0] - a.gap - (bounds[0] + MARGIN), bounds[2] - MARGIN - (t[2] + a.gap)),
+        Side::Top | Side::Bottom => (t[1] - a.gap - (bounds[1] + margin), bounds[3] - margin - (t[3] + a.gap)),
+        Side::Left | Side::Right => (t[0] - a.gap - (bounds[0] + margin), bounds[2] - margin - (t[2] + a.gap)),
     };
     let (own, other) = if matches!(a.side, Side::Top | Side::Left) { (before, after) } else { (after, before) };
     if len <= own || len <= other {
@@ -259,11 +263,12 @@ fn fit_bound(a: &Anchor, t: [f32; 4], len: f32, bounds: [f32; 4]) -> Option<f32>
 }
 
 /// The longest an `anchored_fit` overlay `cross_len` long may be along the cross axis inside
-/// `bounds`, or `None` when it already fits with [`MARGIN`] on both ends.
+/// `bounds`, or `None` when it already fits with the anchor's margin on both ends.
 fn cross_fit_bound(a: &Anchor, cross_len: f32, bounds: [f32; 4]) -> Option<f32> {
+    let margin = a.effective_margin();
     let room = match a.side {
-        Side::Top | Side::Bottom => bounds[2] - bounds[0] - 2.0 * MARGIN,
-        Side::Left | Side::Right => bounds[3] - bounds[1] - 2.0 * MARGIN,
+        Side::Top | Side::Bottom => bounds[2] - bounds[0] - 2.0 * margin,
+        Side::Left | Side::Right => bounds[3] - bounds[1] - 2.0 * margin,
     };
     let room = room.max(0.0);
     if cross_len <= room {
@@ -326,9 +331,10 @@ impl Measurement<'_> {
     pub(super) fn place(&mut self, taffy: &LayoutEngine, nodes: &mut [Node]) {
         self.node_index.rebuild(nodes.len());
         let mut deferred = Vec::new();
+        let mut span_y = Vec::new();
         for i in 0..nodes.len() {
             let id = if nodes[i].id != NodeId(0) {
-                debug_assert_eq!(self.path_ids.get(&nodes[i].path).copied(), Some(nodes[i].id));
+                debug_assert_eq!(self.path_ids.get(nodes[i].path.as_str()).copied(), Some(nodes[i].id));
                 nodes[i].id
             } else {
                 self.node_id(&nodes[i].path)
@@ -337,14 +343,14 @@ impl Measurement<'_> {
             self.node_index.insert(id, i);
             let mut l = taffy.box_layout(nodes[i].taffy);
             // Right to left: laid out left to right, then mirrored inside the parent (`El::dir`).
-            if let Some(p) = nodes[i].parent.filter(|&p| nodes[p].flow == Flow::Rtl && nodes[i].pin == Pin::Flowing) {
+            if let Some(p) = nodes[i].parent().filter(|&p| nodes[p].flow == Flow::Rtl && nodes[i].pin() == Pin::Flowing) {
                 l.x = nodes[p].local.w - l.x - l.w;
             }
             if nodes[i].flow == Flow::Rtl {
                 l.inset.swap(0, 2);
             }
             nodes[i].local = MRect::new(l.x, l.y, l.w, l.h);
-            let (px, py) = nodes[i].parent.map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
+            let (px, py) = nodes[i].parent().map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
             let mut x = px + l.x;
             let mut y = py + l.y;
             let mut resolved = true;
@@ -366,7 +372,7 @@ impl Measurement<'_> {
                         (x, y) = (ax, ay);
                         nodes[i].local.x = x - px;
                         nodes[i].local.y = y - py;
-                        nodes[i].cold_mut().resolved_anchor = Some((side, align));
+                        nodes[i].cold_mut().rare_mut().resolved_anchor = Some((side, align));
                     } else {
                         deferred.push((i, j, b));
                     }
@@ -374,17 +380,56 @@ impl Measurement<'_> {
                     // Never leave an unresolved anchored overlay at (0, 0) of the window.
                     nodes[i].local.x = 0.0;
                     nodes[i].local.y = 0.0;
-                    if nodes[i].cold.get().is_some_and(|c| c.resolved_anchor.is_some()) {
-                        nodes[i].cold_mut().resolved_anchor = None;
+                    if let Some(rare) = nodes[i].cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some())
+                        && rare.resolved_anchor.is_some()
+                    {
+                        rare.resolved_anchor = None;
                     }
                     resolved = false;
                 }
             }
             nodes[i].target = if resolved { [x, y, x + l.w, y + l.h] } else { [0.0; 4] };
             nodes[i].inset = l.inset;
+            if nodes[i].cold.get().is_some_and(|c| c.span_y_of.is_some()) {
+                span_y.push(i);
+            }
         }
         if !deferred.is_empty() {
             self.place_deferred(nodes, &mut deferred);
+        }
+        for i in span_y {
+            self.place_span_y(nodes, i);
+        }
+    }
+
+    fn place_span_y(&self, nodes: &mut [Node], i: usize) {
+        let Some(parent) = nodes[i].parent() else { return };
+        let Some(key) = nodes[i].cold.get().and_then(|c| c.span_y_of.as_deref()) else { return };
+        let mut found = None;
+        let mut j = parent + 1;
+        while j < nodes.len() && nodes[j].parent().is_some_and(|p| p >= parent) {
+            if j != i && !in_subtree(nodes, j, i) && nodes[j].key.as_deref() == Some(key) {
+                found = Some(j);
+                break;
+            }
+            j += 1;
+        }
+        let Some(j) = found else { return };
+        let py = nodes[parent].target[1];
+        let y0 = nodes[j].target[1];
+        let h = (nodes[j].target[3] - y0).max(0.0);
+        let dy = y0 - nodes[i].target[1];
+        nodes[i].local.y = y0 - py;
+        nodes[i].local.h = h;
+        nodes[i].target[1] = y0;
+        nodes[i].target[3] = y0 + h;
+        if dy != 0.0 {
+            let mut k = i + 1;
+            while k < nodes.len() && nodes[k].parent().is_some_and(|p| p >= i) {
+                nodes[k].target[1] += dy;
+                nodes[k].target[3] += dy;
+                k += 1;
+            }
         }
     }
 
@@ -413,13 +458,13 @@ impl Measurement<'_> {
                     let za = zoomed_gap(&a, k);
                     (_, _, side, align) = anchor_position(&za, zt, (w * k, h * k), zb);
                 }
-                let (px, py) = nodes[i].parent.map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
+                let (px, py) = nodes[i].parent().map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
                 nodes[i].local.x = x - px;
                 nodes[i].local.y = y - py;
                 nodes[i].target = [x, y, x + w, y + h];
-                nodes[i].cold_mut().resolved_anchor = Some((side, align));
+                nodes[i].cold_mut().rare_mut().resolved_anchor = Some((side, align));
                 for c in i + 1..nodes.len() {
-                    let Some(p) = nodes[c].parent else { break };
+                    let Some(p) = nodes[c].parent() else { break };
                     if p < i { break; }
                     if nodes[c].above.is_some() { continue; }
                     let (cpx, cpy) = (nodes[p].target[0], nodes[p].target[1]);
@@ -434,8 +479,10 @@ impl Measurement<'_> {
                     nodes[i].local.x = 0.0;
                     nodes[i].local.y = 0.0;
                     nodes[i].target = [0.0; 4];
-                    if nodes[i].cold.get().is_some_and(|c| c.resolved_anchor.is_some()) {
-                        nodes[i].cold_mut().resolved_anchor = None;
+                    if let Some(rare) = nodes[i].cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some())
+                        && rare.resolved_anchor.is_some()
+                    {
+                        rare.resolved_anchor = None;
                     }
                 }
                 break;
@@ -485,7 +532,7 @@ impl Measurement<'_> {
             taffy.set_style_and_mark_ancestors(
                 n.taffy,
                 style,
-                std::iter::successors(n.parent, |&p| nodes[p].parent).map(|p| nodes[p].taffy),
+                std::iter::successors(n.parent(), |&p| nodes[p].parent()).map(|p| nodes[p].taffy),
             );
             changed = true;
         }
@@ -527,18 +574,18 @@ fn inherited_zoom_inner(nodes: &[Node], index: Option<&KeyIndex>, i: usize, own:
     if depth >= MAX_ANCHOR_CHAIN { return 1.0; }
     let n = &nodes[i];
     let Some(a) = n.above.as_ref().filter(|a| !a.unscaled) else { return 1.0 };
-    if n.scale_track || n.static_scale != 1.0 {
+    if n.scale_track() || n.static_scale != 1.0 {
         return 1.0;
     }
     let Some(j) = anchor_index_in(nodes, index, i, a) else { return 1.0 };
     let mut k = 1.0;
-    let mut at = nodes[j].parent;
+    let mut at = nodes[j].parent();
     while let Some(p) = at {
         k *= own(&nodes[p]);
         if nodes[p].above.is_some() {
             return k * inherited_zoom_inner(nodes, index, p, own, depth + 1);
         }
-        at = nodes[p].parent;
+        at = nodes[p].parent();
     }
     k
 }
@@ -546,7 +593,7 @@ fn inherited_zoom_inner(nodes: &[Node], index: Option<&KeyIndex>, i: usize, own:
 /// `t`, node `j`'s layout rect, where its ancestors' `El::scale`s draw it at rest. An anchored
 /// ancestor zooms about its own top-left corner.
 fn zoomed_rect(nodes: &[Node], scrolls: &HashMap<NodeId, ScrollState>, virtuals: &Virtuals, j: usize, t: [f32; 4], vp: (f32, f32)) -> [f32; 4] {
-    let chain: Vec<usize> = std::iter::successors(nodes[j].parent, |&p| nodes[p].parent).collect();
+    let chain: Vec<usize> = std::iter::successors(nodes[j].parent(), |&p| nodes[p].parent()).collect();
     // A point `x` draws at `to + (x - from) * k`, as `Inh` composes scales down the tree.
     let (mut k, mut from, mut to) = (1.0f32, [0.0f32; 2], [0.0f32; 2]);
     for &p in chain.iter().rev() {
@@ -635,7 +682,7 @@ impl RuntimeCore {
     /// `(target, zoom, bounds)` so an exiting overlay can hold its last valid position if its
     /// anchor unmounts.
     pub(super) fn anchored_inh(&self, i: usize, j: usize, a: &Anchor, p: &rune_motion::Presented, pinh: &mut Inh, pcold: &mut InhCold) -> ([f32; 4], f32, [f32; 4]) {
-        let tracked = |m: &Node| if m.scale_track { self.scene.get(m.id, P_SCALE).unwrap_or(m.static_scale) } else { m.static_scale };
+        let tracked = |m: &Node| if m.scale_track() { self.scene.get(m.id, P_SCALE).unwrap_or(m.static_scale) } else { m.static_scale };
         let k = inherited_zoom_inner(&self.tree.nodes, self.key_index_for(&self.tree.nodes), i, &tracked, 0).max(MIN_ZOOM);
         let d = self.paint.drawn[j];
         let target = if d != [0.0; 4] { [d[0], d[1], d[0] + d[2], d[1] + d[3]] } else {
@@ -647,9 +694,44 @@ impl RuntimeCore {
             r
         };
         let bounds = self.anchored_bounds_drawn(i);
-        let motion = self.tree.nodes[j].parent.and_then(|jp| self.paint.inh_scratch.get(jp)).map_or(ScaleMotion::Still, |h| h.scale_motion);
+        let motion = self.tree.nodes[j].parent().and_then(|jp| self.paint.inh_scratch.get(jp)).map_or(ScaleMotion::Still, |h| h.scale_motion);
         self.anchored_inh_at(i, a, target, k, bounds, motion, p, pinh, pcold);
         (target, k, bounds)
+    }
+
+    /// Variant of [`Self::anchored_inh`] for isolated scaled paint passes where `drawn` holds
+    /// geometry scaled by `scale_ratio = target_scale / self.env.scale`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn anchored_inh_scaled(&self, i: usize, j: usize, a: &Anchor, p: &rune_motion::Presented, scale_ratio: f32, pinh: &mut Inh, pcold: &mut InhCold) {
+        let tracked = |m: &Node| if m.scale_track() { self.scene.get(m.id, P_SCALE).unwrap_or(m.static_scale) } else { m.static_scale };
+        let base_k = inherited_zoom_inner(&self.tree.nodes, self.key_index_for(&self.tree.nodes), i, &tracked, 0).max(MIN_ZOOM);
+        let d = self.paint.drawn[j];
+        let target = if d != [0.0; 4] { [d[0], d[1], d[0] + d[2], d[1] + d[3]] } else {
+            let t = sticky::anchored_target(&self.tree.nodes, &self.scroll.scrolls, &self.commit.virtuals, j, self.viewport);
+            let mut r = if base_k == 1.0 { t } else { zoomed_rect(&self.tree.nodes, &self.scroll.scrolls, &self.commit.virtuals, j, t, self.viewport) };
+            let dy = self.root_y_offset();
+            r[1] += dy;
+            r[3] += dy;
+            r.map(|v| v * scale_ratio)
+        };
+        let vp = (self.viewport.0 * scale_ratio, self.viewport.1 * scale_ratio);
+        let bounds = match boundary_index_live(&self.tree.nodes, self.key_index_for(&self.tree.nodes), i, |idx| self.subtree_exiting(idx)) {
+            None => [0.0, 0.0, vp.0, vp.1],
+            Some(b) => {
+                let bd = self.paint.drawn[b];
+                let raw = if bd != [0.0; 4] { [bd[0], bd[1], bd[0] + bd[2], bd[1] + bd[3]] } else {
+                    let t = sticky::anchored_target(&self.tree.nodes, &self.scroll.scrolls, &self.commit.virtuals, b, self.viewport);
+                    let mut r = node_zoomed_rect(&self.tree.nodes, &self.scroll.scrolls, &self.commit.virtuals, b, t, self.viewport);
+                    let dy = self.root_y_offset();
+                    r[1] += dy;
+                    r[3] += dy;
+                    r.map(|v| v * scale_ratio)
+                };
+                intersect_window(raw, vp)
+            }
+        };
+        let k = (base_k * scale_ratio).max(MIN_ZOOM);
+        self.anchored_inh_at(i, a, target, k, bounds, ScaleMotion::Still, p, pinh, pcold);
     }
 
     /// Places anchored overlay `i` against a resolved `(target, k, bounds)` rect, zoom and bounds.
@@ -667,8 +749,8 @@ impl RuntimeCore {
         };
         let pivot = attach_point(a, target, [ax, ay, ax + w, ay + h]);
         let world = self.scene.world(self.tree.nodes[i].id).unwrap_or(p.rect);
-        (pinh.rigid, pcold.snap_steady, pcold.snap_contain, pcold.snap_offset, pcold.snap_phase, pcold.snap_layer) = ([0.0; 2], [0.0; 2], [0.0; 2], [0.0; 2], 0.0, 0);
-        pcold.snap_parent = None;
+        (pinh.rigid, pcold.snap_steady, pcold.snap_contain, pcold.snap_offset, pcold.snap_layer, pcold.snap_parent) = ([0.0; 2], [0.0; 2], [0.0; 2], [0.0; 2], 0, None);
+        pcold.clear_scroll_snap();
         // Snap the anchored overlay and its subtree as one rigid unit at (ax, ay) (for both k == 1
         // and scaled anchors) so its box, icons, shapes, and text baselines move by one shared
         // round([ax, ay] * s) shift across scroll, resize, zoom settle, and re-commits.
@@ -682,6 +764,7 @@ impl RuntimeCore {
             pcold.held = (1.0, [0.0; 2], [0.0; 2]);
             pinh.set_held_moving(false);
             pcold.scale_target = 1.0;
+            pcold.scale_lands_at_one = true;
             pinh.set_scale_tracked(false);
             return;
         }
@@ -694,6 +777,7 @@ impl RuntimeCore {
         pcold.held = if pinh.scale_motion != ScaleMotion::Moving { (k, pivot, pivot) } else { (1.0, [0.0; 2], [0.0; 2]) };
         pinh.set_held_moving(pinh.scale_motion == ScaleMotion::Moving);
         pcold.scale_target = k;
+        pcold.scale_lands_at_one = false;
         pinh.set_scale_tracked(false);
     }
 }

@@ -6,7 +6,7 @@ use std::hash::{Hash, Hasher};
 
 use serde_json::{Value, json};
 
-use super::text::link_description;
+use super::text::{clean_slice_for, link_description};
 use super::{A11yMirror, CheckedAttr, RuntimeCore, checked_attr, checked_str, clean_slice, finite_range};
 use crate::a11y::roles;
 
@@ -21,6 +21,7 @@ impl RuntimeCore {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         (
             self.tree.nodes[h].id.0,
+            self.a11y_caret_active_descendant(h).map(|r| self.tree.nodes[r].id.0),
             self.tree.nodes[ai].path.as_str(),
             a,
             self.tree.nodes[fi].path.as_str(),
@@ -44,7 +45,7 @@ impl RuntimeCore {
         // what a reader is told about, as the native trees hand it focus.
         let next = self.focused_index().map(|i| {
             // Secure inputs stay on the password focus proxy and never announce suggestion rows.
-            let in_secure = std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent)
+            let in_secure = std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent())
                 .any(|j| self.tree.nodes[j].is_secure());
             let active = (!in_secure).then(|| self.a11y_active_descendant(i)).flatten();
             match active {
@@ -57,11 +58,12 @@ impl RuntimeCore {
                         }
                         let host = &self.tree.nodes[i];
                         if host.input.is_some()
-                            && host.role != "combobox"
+                            && host.role() != "combobox"
                             && let Some(ti) = host.a11y.more.as_deref().and_then(|m| m.test_id.as_deref()).filter(|s| !s.is_empty())
                         {
                             o.insert("fti".into(), json!(ti));
                         }
+                        self.web_attach_caret_selection(i, o);
                     }
                     item.to_string()
                 }
@@ -77,7 +79,7 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         if self.focused_index() == Some(i) && !n.is_secure()
             && let Some(k) = self.link_focus()
-            && let Some(spec) = n.text.as_deref().filter(|t| !t.redacted)
+            && let Some(spec) = n.text_spec().filter(|t| !t.redacted)
             && let Some(link) = spec.cold.links.get(k)
         {
             let role = roles::map(link.role, &roles::RoleCtx {
@@ -85,7 +87,7 @@ impl RuntimeCore {
                 default_button: false, labelled: true, keyed: true, has_text: true, image: false,
             }).map_or("link", roles::focus_role);
             let name = link.label.as_deref().filter(|s| !s.trim().is_empty()).map(str::to_owned)
-                .unwrap_or_else(|| clean_slice(spec, link.start as usize, link.end as usize));
+                .unwrap_or_else(|| clean_slice_for(spec, n.input.as_deref(), link.start as usize, link.end as usize));
             let mut o = serde_json::Map::new();
             o.insert("o".into(), json!(role));
             o.insert("t".into(), json!(name));
@@ -117,7 +119,7 @@ impl RuntimeCore {
                 None => {}
             }
         }
-        let in_secure = std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent)
+        let in_secure = std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent())
             .any(|j| self.tree.nodes[j].is_secure());
         if let Some(s) = selected { o.insert("s".into(), json!(s)); }
         if !in_secure && let Some(open) = n.a11y.expanded { o.insert("x".into(), json!(open)); }
@@ -141,7 +143,7 @@ impl RuntimeCore {
         if let Some(rd) = aria.role_description.as_deref() { o.insert("rd".into(), json!(rd)); }
         if let Some(ph) = aria.placeholder.as_deref() { o.insert("ph".into(), json!(ph)); }
         if n.input.is_some() && in_secure { o.insert("sec".into(), json!(true)); }
-        if n.input.is_some() && n.role != "combobox" && focus_role == "textbox"
+        if n.input.is_some() && n.role() != "combobox" && focus_role == "textbox"
             && let Some(ti) = n.a11y.more.as_deref().and_then(|m| m.test_id.as_deref()).filter(|s| !s.is_empty())
         {
             o.insert("ti".into(), json!(ti));
@@ -156,22 +158,27 @@ impl RuntimeCore {
         if let Some(cc) = aria.column_count { o.insert("cc".into(), json!(cc)); }
         if let Some(ri) = aria.row_index { o.insert("ri".into(), json!(ri)); }
         if let Some(ci) = aria.column_index { o.insert("ci".into(), json!(ci)); }
+        self.web_attach_caret_selection(i, &mut o);
+        Value::Object(o)
+    }
+
+    fn web_attach_caret_selection(&self, host: usize, o: &mut serde_json::Map<String, Value>) {
+        let n = &self.tree.nodes[host];
         if n.input.is_none() && self.is_caret_browsing_node(n) {
             o.insert("ro".into(), json!(true));
             if let Some((h, ai, a_byte, fi, f_byte)) = self.caret_browse_endpoints()
-                && h == i
-                && let (Some(a_spec), Some(f_spec)) = (self.tree.nodes[ai].text.as_deref(), self.tree.nodes[fi].text.as_deref())
+                && h == host
+                && let (Some(a_spec), Some(f_spec)) = (self.tree.nodes[ai].text_spec(), self.tree.nodes[fi].text_spec())
             {
                 let a_u16 = clean_slice(a_spec, 0, a_byte).encode_utf16().count();
                 let f_u16 = clean_slice(f_spec, 0, f_byte).encode_utf16().count();
                 o.insert("sel".into(), json!({
-                    "ap": self.tree.nodes[ai].path,
+                    "ap": self.tree.nodes[ai].path.as_str(),
                     "a": a_u16,
-                    "fp": self.tree.nodes[fi].path,
+                    "fp": self.tree.nodes[fi].path.as_str(),
                     "f": f_u16,
                 }));
             }
         }
-        Value::Object(o)
     }
 }

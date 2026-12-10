@@ -178,6 +178,17 @@ test('viewport keeps GPU and CPU canvases at layout-viewport CSS bounds while re
     visualViewport.dispatchEvent({ type: 'resize' });
     assert.deepEqual(events.map(e => e.visual), [null]);
 
+    // Boundary check: scale <= 1.01 reports visual band; scale > 1.01 is ignored as pinch-zoom.
+    events.length = 0;
+    visualViewport.scale = 1.01;
+    visualViewport.dispatchEvent({ type: 'resize' });
+    assert.deepEqual(events.map(e => e.visual), [[24, 386, 699]]);
+
+    events.length = 0;
+    visualViewport.scale = 1.02;
+    visualViewport.dispatchEvent({ type: 'resize' });
+    assert.deepEqual(events.map(e => e.visual), [null]);
+
     // Unzoomed retraction restores full layout height band.
     events.length = 0;
     visualViewport.scale = 1;
@@ -539,6 +550,203 @@ test('viewport watchDpr falls back to -webkit-device-pixel-ratio when resolution
     assert.equal(second.listeners.get('change')?.length ?? 0, 0, 'dispose detaches DPR fallback listener');
 });
 
+test('viewport detects live devicePixelRatio changes on resize, visualViewport, and visibility without duplicate churn', async () => {
+    const { doc, win, body, visualViewport } = installDom({ width: 1100, height: 750 });
+    win.devicePixelRatio = 1;
+    const queries = new Map();
+    Object.defineProperty(globalThis, 'matchMedia', {
+        value: (query) => {
+            const target = Object.assign(new FakeEventTarget(), {
+                matches: query === `(resolution: ${win.devicePixelRatio}dppx)`,
+            });
+            queries.set(query, target);
+            return target;
+        },
+        configurable: true,
+    });
+    const canvas = doc.createElement('canvas');
+    body.append(canvas);
+    const events = [];
+    const dispose = platform.viewport(canvas, msg => events.push(JSON.parse(msg)), false);
+    await Promise.resolve();
+    events.length = 0;
+
+    const q1 = queries.get('(resolution: 1dppx)');
+    assert.equal(q1.listeners.get('change')?.length ?? 0, 1);
+
+    // Browser zoom / CDP DPR override followed by window resize without matchMedia firing.
+    win.devicePixelRatio = 2;
+    q1.matches = false;
+    win.dispatchEvent({ type: 'resize' });
+    assert.equal(events.length, 2);
+    assert.deepEqual(events[0], { kind: 'dpr', scale: 2 });
+    assert.equal(events[1].kind, 'viewport');
+    assert.equal(q1.listeners.get('change')?.length ?? 0, 0, 'old resolution query listener detached on resize re-arm');
+    const q2 = queries.get('(resolution: 2dppx)');
+    assert.equal(q2.listeners.get('change')?.length ?? 0, 1, 'resolution query re-armed on new DPR');
+
+    // Repeated resize at unchanged DPR must not re-emit dpr.
+    events.length = 0;
+    win.dispatchEvent({ type: 'resize' });
+    assert.deepEqual(events.map(e => e.kind), ['viewport']);
+
+    // Spurious change event at unchanged DPR must not emit dpr, and must keep the listener armed.
+    events.length = 0;
+    q2.dispatchEvent({ type: 'change' });
+    assert.deepEqual(events, []);
+    const q2Rearmed = queries.get('(resolution: 2dppx)');
+    assert.equal(q2Rearmed.listeners.get('change')?.length ?? 0, 1, 'one-shot listener re-armed after spurious change');
+
+    // matchMedia firing first followed by visualViewport resize emits dpr only once.
+    events.length = 0;
+    win.devicePixelRatio = 1.5;
+    q2Rearmed.matches = false;
+    q2Rearmed.dispatchEvent({ type: 'change' });
+    visualViewport.dispatchEvent({ type: 'resize' });
+    assert.equal(events.length, 2);
+    assert.deepEqual(events[0], { kind: 'dpr', scale: 1.5 });
+    assert.equal(events[1].kind, 'viewport');
+
+    // visualViewport resize alone also catches DPR changes and re-arms.
+    events.length = 0;
+    win.devicePixelRatio = 1.25;
+    visualViewport.dispatchEvent({ type: 'resize' });
+    assert.equal(events.length, 2);
+    assert.deepEqual(events[0], { kind: 'dpr', scale: 1.25 });
+    assert.equal(events[1].kind, 'viewport');
+    assert.equal(queries.get('(resolution: 1.25dppx)').listeners.get('change')?.length ?? 0, 1);
+
+    // DPR changed while hidden emits when the document becomes visible again, not on hide.
+    events.length = 0;
+    doc.hidden = true;
+    win.devicePixelRatio = 2.5;
+    doc.dispatchEvent({ type: 'visibilitychange' });
+    assert.deepEqual(events, [{ kind: 'visibility', visible: false, focused: true }]);
+    events.length = 0;
+    doc.hidden = false;
+    doc.dispatchEvent({ type: 'visibilitychange' });
+    assert.deepEqual(events, [
+        { kind: 'dpr', scale: 2.5 },
+        { kind: 'visibility', visible: true, focused: true },
+    ]);
+
+    const active = queries.get('(resolution: 2.5dppx)');
+    dispose();
+    assert.equal(active.listeners.get('change')?.length ?? 0, 0, 'dispose detaches active resolution listener');
+    events.length = 0;
+    win.devicePixelRatio = 3;
+    win.dispatchEvent({ type: 'resize' });
+    assert.deepEqual(events, []);
+});
+
+test('viewport watches canvas device-pixel-content-box for fractional DPR changes and degrades when unsupported', async () => {
+    const { doc, win, body } = installDom({ width: 800, height: 600 });
+    win.devicePixelRatio = 1;
+    const seen = [];
+    class SpyResizeObserver {
+        constructor(cb) {
+            this.cb = cb;
+            this.calls = [];
+            this.disconnected = false;
+            seen.push(this);
+        }
+        observe(target, options) { this.calls.push({ target, options }); }
+        disconnect() { this.disconnected = true; }
+        trigger() { if (!this.disconnected) this.cb([]); }
+    }
+    Object.defineProperty(globalThis, 'ResizeObserver', { value: SpyResizeObserver, configurable: true });
+    const canvas = doc.createElement('canvas');
+    body.append(canvas);
+    const events = [];
+    const dispose = platform.viewport(canvas, msg => events.push(JSON.parse(msg)), false);
+    await Promise.resolve();
+    events.length = 0;
+
+    const dprObs = seen.find(o => o.calls.some(c => c.target === canvas && c.options?.box === 'device-pixel-content-box'));
+    assert.ok(dprObs, 'canvas must be observed with device-pixel-content-box when supported');
+
+    // No event when DPR is unchanged.
+    dprObs.trigger();
+    assert.deepEqual(events, []);
+
+    // Fractional DPR update caught even without window resize or matchMedia change.
+    win.devicePixelRatio = 1.250000023841858;
+    dprObs.trigger();
+    assert.deepEqual(events, [{ kind: 'dpr', scale: 1.250000023841858 }]);
+
+    dispose();
+    assert.equal(dprObs.disconnected, true, 'dispose disconnects canvas device-pixel-content-box observer');
+
+    // Safari / older WebKit throws TypeError on box: 'device-pixel-content-box'.
+    const fallbackSeen = [];
+    class ThrowingDpcbObserver {
+        constructor(cb) {
+            this.cb = cb;
+            this.disconnected = false;
+            this.rejected = false;
+            fallbackSeen.push(this);
+        }
+        observe(_target, options) {
+            if (options?.box === 'device-pixel-content-box') {
+                this.rejected = true;
+                throw new TypeError('unsupported box');
+            }
+        }
+        disconnect() { this.disconnected = true; }
+    }
+    Object.defineProperty(globalThis, 'ResizeObserver', { value: ThrowingDpcbObserver, configurable: true });
+    win.devicePixelRatio = 1;
+    const fallbackEvents = [];
+    const disposeFallback = platform.viewport(canvas, msg => fallbackEvents.push(JSON.parse(msg)), false);
+    await Promise.resolve();
+    fallbackEvents.length = 0;
+
+    const rejected = fallbackSeen.find(o => o.rejected);
+    assert.ok(rejected && rejected.disconnected, 'rejected device-pixel-content-box observer is disconnected');
+    win.devicePixelRatio = 2;
+    win.dispatchEvent({ type: 'resize' });
+    assert.deepEqual(fallbackEvents[0], { kind: 'dpr', scale: 2 });
+    disposeFallback();
+});
+
+test('viewport normalizes invalid devicePixelRatio, catches pre-init DPR change, and stops after synchronous dispose', async () => {
+    const { doc, win, body } = installDom({ width: 640, height: 480 });
+    win.devicePixelRatio = 2;
+    const canvas = doc.createElement('canvas');
+    body.append(canvas);
+    const events = [];
+    let dispose = platform.viewport(canvas, msg => events.push(JSON.parse(msg)), false);
+    // Change DPR before the deferred startup microtask runs.
+    win.devicePixelRatio = 3;
+    await Promise.resolve();
+    assert.equal(events.length, 2);
+    assert.equal(events[0].kind, 'init');
+    assert.deepEqual(events[1], { kind: 'dpr', scale: 3 });
+
+    // Non-positive / non-finite ratios normalize to 1 once without churning.
+    events.length = 0;
+    for (const bad of [0, Number.NaN, -2, Number.POSITIVE_INFINITY, undefined]) {
+        win.devicePixelRatio = bad;
+        win.dispatchEvent({ type: 'resize' });
+    }
+    assert.deepEqual(events.filter(e => e.kind === 'dpr'), [{ kind: 'dpr', scale: 1 }]);
+    dispose();
+
+    // Disposing inside the dpr callback during update suppresses the trailing viewport event.
+    win.devicePixelRatio = 1;
+    const syncEvents = [];
+    dispose = platform.viewport(canvas, (msg) => {
+        const parsed = JSON.parse(msg);
+        syncEvents.push(parsed);
+        if (parsed.kind === 'dpr') dispose();
+    }, false);
+    await Promise.resolve();
+    syncEvents.length = 0;
+    win.devicePixelRatio = 2;
+    win.dispatchEvent({ type: 'resize' });
+    assert.deepEqual(syncEvents, [{ kind: 'dpr', scale: 2 }]);
+});
+
 test('viewport startup microtask emits one combined init snapshot, respects dispose, and keeps live events separate', async () => {
     const { doc, win, body } = installDom({ width: 390, height: 844 });
     const queries = new Map();
@@ -783,7 +991,7 @@ test('styleInlineCanvas sets AppSpec height when page gave none and preserves pa
         assert.equal(props.get('display'), 'block');
         assert.equal(props.get('width'), '100%');
         assert.equal(props.get('height'), '560px');
-        assert.equal(props.get('touch-action'), 'none');
+        assert.equal(props.get('touch-action'), 'pinch-zoom');
         assert.equal(props.get('outline'), 'none');
         assert.equal(props.get('user-select'), 'none');
         assert.equal(props.get('-webkit-user-select'), 'none');
@@ -878,7 +1086,7 @@ test('styleInlineCanvas sets AppSpec height when page gave none and preserves pa
     {
         const fit = makeInlineCanvas({ parentWidth: 478 });
         platform.styleInlineCanvas(fit.canvas, 560, true);
-        assert.equal(fit.props.get('touch-action'), 'pan-y');
+        assert.equal(fit.props.get('touch-action'), 'pan-y pinch-zoom');
         assert.equal(fit.props.has('height'), false);
 
         for (const bad of [0, -10, Number.NaN]) {
@@ -1409,6 +1617,7 @@ test('printPdf, printHtml, and printRgbaPages mount hidden iframe, invoke print,
         assert.equal(pagesOk, true);
         assert.equal(createdIframes.length, 3);
         const pagesFrame = createdIframes[2];
+        assert.match(pagesFrame.srcdoc, /<html lang="en">/);
         assert.match(pagesFrame.srcdoc, /<title>Pages<\/title>/);
         assert.equal((pagesFrame.srcdoc.match(/class="rune-print-page"/g) || []).length, 2);
         pagesFrame.fireLoad();
@@ -1423,4 +1632,360 @@ test('printPdf, printHtml, and printRgbaPages mount hidden iframe, invoke print,
         if (origSetTimeoutDesc) Object.defineProperty(globalThis, 'setTimeout', origSetTimeoutDesc);
         else delete globalThis.setTimeout;
     }
+});
+
+test('objectUrl and writeClipboard copy SharedArrayBuffer-backed views before constructing Blob', async () => {
+    const origBlobDesc = Object.getOwnPropertyDescriptor(globalThis, 'Blob');
+    const origURLDesc = Object.getOwnPropertyDescriptor(globalThis, 'URL');
+    const origNavDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    const origCIDesc = Object.getOwnPropertyDescriptor(globalThis, 'ClipboardItem');
+    const OrigBlob = globalThis.Blob;
+    // Node's built-in Blob accepts SharedArrayBuffer-backed views, whereas browsers enforce the
+    // WebIDL File API requirement and throw TypeError (threaded wasm linear memory).
+    class StrictBlob extends OrigBlob {
+        constructor(parts = [], options) {
+            for (const part of parts) {
+                if (
+                    part instanceof SharedArrayBuffer ||
+                    (ArrayBuffer.isView(part) && part.buffer instanceof SharedArrayBuffer)
+                ) {
+                    throw new TypeError(
+                        "Failed to construct 'Blob': The provided ArrayBufferView value must not be shared.",
+                    );
+                }
+            }
+            super(parts, options);
+        }
+    }
+    try {
+        Object.defineProperty(globalThis, 'Blob', { value: StrictBlob, configurable: true, writable: true });
+
+        // Non-zero byteOffset subview over SharedArrayBuffer, matching wasm-bindgen `&[u8]` views.
+        const sab = new SharedArrayBuffer(12);
+        const full = new Uint8Array(sab);
+        full.set([0xde, 0xad, 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xbe, 0xef]);
+        const pngView = new Uint8Array(sab, 2, 8);
+        const expected = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+
+        const createdBlobs = [];
+        Object.defineProperty(globalThis, 'URL', {
+            value: {
+                createObjectURL(blob) {
+                    createdBlobs.push(blob);
+                    return `blob:cursor-${createdBlobs.length}`;
+                },
+                revokeObjectURL() {},
+            },
+            configurable: true,
+            writable: true,
+        });
+
+        const url = platform.objectUrl(pngView, 'image/png');
+        assert.equal(url, 'blob:cursor-1');
+        assert.equal(createdBlobs.length, 1);
+        assert.equal(createdBlobs[0].type, 'image/png');
+        assert.deepEqual([...new Uint8Array(await createdBlobs[0].arrayBuffer())], expected);
+
+        let writtenItems = null;
+        class FakeClipboardItem {
+            constructor(forms) {
+                this.forms = forms;
+            }
+        }
+        Object.defineProperty(globalThis, 'ClipboardItem', {
+            value: FakeClipboardItem,
+            configurable: true,
+            writable: true,
+        });
+        Object.defineProperty(globalThis, 'navigator', {
+            value: {
+                clipboard: {
+                    write: async (items) => { writtenItems = items; },
+                },
+            },
+            configurable: true,
+            writable: true,
+        });
+
+        await platform.writeClipboard('', '', pngView);
+        assert.equal(writtenItems.length, 1);
+        assert.equal(writtenItems[0].forms['image/png'].type, 'image/png');
+        assert.deepEqual(
+            [...new Uint8Array(await writtenItems[0].forms['image/png'].arrayBuffer())],
+            expected,
+        );
+    } finally {
+        if (origBlobDesc) Object.defineProperty(globalThis, 'Blob', origBlobDesc);
+        else delete globalThis.Blob;
+        if (origURLDesc) Object.defineProperty(globalThis, 'URL', origURLDesc);
+        else delete globalThis.URL;
+        if (origNavDesc) Object.defineProperty(globalThis, 'navigator', origNavDesc);
+        else delete globalThis.navigator;
+        if (origCIDesc) Object.defineProperty(globalThis, 'ClipboardItem', origCIDesc);
+        else delete globalThis.ClipboardItem;
+    }
+});
+
+test('fetchBytes enforces Content-Length preflight, streaming byte cap, timeout, external abort, and normal streaming', async () => {
+    assert.equal(platform.DEFAULT_MAX_FETCH_BYTES, 64 * 1024 * 1024);
+    assert.equal(platform.DEFAULT_FETCH_TIMEOUT_MS, 30_000);
+
+    const origFetchDesc = Object.getOwnPropertyDescriptor(globalThis, 'fetch');
+    const origDocDesc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+    const makeStreamResp = ({ ok = true, status = 200, headers = {}, chunks = [], stallAfter = -1 } = {}) => {
+        const headerMap = new Map(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), String(v)]));
+        let getReaderCalls = 0;
+        let bodyCancelCalls = 0;
+        let readerCancelCalls = 0;
+        let pulledChunks = 0;
+        let lockReleased = false;
+        const body = {
+            async cancel() { bodyCancelCalls += 1; },
+            getReader() {
+                getReaderCalls += 1;
+                let i = 0;
+                let cancelled = false;
+                return {
+                    async read() {
+                        if (cancelled) return { done: true, value: undefined };
+                        if (stallAfter >= 0 && i === stallAfter) return new Promise(() => {});
+                        if (i >= chunks.length) return { done: true, value: undefined };
+                        const value = chunks[i++];
+                        pulledChunks += 1;
+                        return { done: false, value };
+                    },
+                    async cancel() { cancelled = true; readerCancelCalls += 1; },
+                    releaseLock() { lockReleased = true; },
+                };
+            },
+        };
+        return {
+            response: {
+                ok,
+                status,
+                headers: { get: (n) => headerMap.get(n.toLowerCase()) ?? null },
+                body,
+                async arrayBuffer() { throw new Error('arrayBuffer must not be called when body stream exists'); },
+            },
+            stats: () => ({ getReaderCalls, bodyCancelCalls, readerCancelCalls, pulledChunks, lockReleased }),
+        };
+    };
+
+    try {
+        Object.defineProperty(globalThis, 'document', {
+            value: { baseURI: 'https://example.test/app/' },
+            configurable: true,
+            writable: true,
+        });
+
+        // 1. Clean multi-chunk normal fetch.
+        Object.defineProperty(globalThis, 'fetch', {
+            value: async () => makeStreamResp({
+                headers: { 'content-length': '6' },
+                chunks: [new Uint8Array([10, 20]), new Uint8Array([30, 40, 50, 60])],
+            }).response,
+            configurable: true,
+            writable: true,
+        });
+        const okBytes = await platform.fetchBytes('fonts/ui.woff2', 6, 5000);
+        assert.deepEqual([...okBytes], [10, 20, 30, 40, 50, 60]);
+
+        // 2. Content-Length preflight rejection before reading body.
+        let clSignal = null;
+        const clMock = makeStreamResp({
+            headers: { 'content-length': '100' },
+            chunks: [new Uint8Array(100)],
+        });
+        Object.defineProperty(globalThis, 'fetch', {
+            value: async (_url, init) => { clSignal = init?.signal; return clMock.response; },
+            configurable: true,
+            writable: true,
+        });
+        await assert.rejects(
+            () => platform.fetchBytes('fonts/huge.woff2', 32, 5000),
+            (err) => err.runeLimit === true && /32 bytes/.test(err.message),
+        );
+        assert.equal(clMock.stats().getReaderCalls, 0);
+        assert.equal(clMock.stats().bodyCancelCalls, 1);
+        assert.equal(clSignal.aborted, true);
+
+        // 3. Chunked stream without Content-Length exceeding byte cap mid-stream.
+        let streamSignal = null;
+        const chunkMock = makeStreamResp({
+            chunks: [new Uint8Array(5), new Uint8Array(5), new Uint8Array(5), new Uint8Array(5)],
+        });
+        Object.defineProperty(globalThis, 'fetch', {
+            value: async (_url, init) => { streamSignal = init?.signal; return chunkMock.response; },
+            configurable: true,
+            writable: true,
+        });
+        await assert.rejects(
+            () => platform.fetchBytes('fonts/chunked.woff2', 12, 5000),
+            (err) => err.runeLimit === true && /12 bytes/.test(err.message),
+        );
+        assert.equal(chunkMock.stats().pulledChunks, 3);
+        assert.equal(chunkMock.stats().readerCancelCalls, 1);
+        assert.equal(chunkMock.stats().lockReleased, true);
+        assert.equal(streamSignal.aborted, true);
+
+        // 4. Timeout aborts stalled stream mid-body.
+        let timeoutSignal = null;
+        const stallMock = makeStreamResp({
+            chunks: [new Uint8Array(2), new Uint8Array(2)],
+            stallAfter: 1,
+        });
+        Object.defineProperty(globalThis, 'fetch', {
+            value: async (_url, init) => { timeoutSignal = init?.signal; return stallMock.response; },
+            configurable: true,
+            writable: true,
+        });
+        await assert.rejects(
+            () => platform.fetchBytes('fonts/stalled.woff2', 1024, 25),
+            (err) => err.name === 'TimeoutError' && /timed out/.test(err.message),
+        );
+        assert.equal(timeoutSignal.aborted, true);
+        assert.ok(stallMock.stats().readerCancelCalls >= 1);
+        assert.equal(stallMock.stats().lockReleased, true);
+
+        // 5. External AbortSignal cancels in-flight fetch.
+        let extSignalSeen = null;
+        const ext = new AbortController();
+        Object.defineProperty(globalThis, 'fetch', {
+            value: (_url, init) => { extSignalSeen = init?.signal; return new Promise(() => {}); },
+            configurable: true,
+            writable: true,
+        });
+        const pending = platform.fetchBytes('fonts/cancelled.woff2', 1024, 5000, ext.signal);
+        ext.abort();
+        await assert.rejects(() => pending, (err) => err.name === 'AbortError');
+        assert.equal(extSignalSeen.aborted, true);
+    } finally {
+        if (origFetchDesc) Object.defineProperty(globalThis, 'fetch', origFetchDesc);
+        else delete globalThis.fetch;
+        if (origDocDesc) Object.defineProperty(globalThis, 'document', origDocDesc);
+        else delete globalThis.document;
+    }
+});
+
+test('watchDocumentFonts notifies on external CSS font loads, ignores Rune addFontFace, and disposes cleanly', async () => {
+    const origDocDesc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+    const origFontFaceDesc = Object.getOwnPropertyDescriptor(globalThis, 'FontFace');
+    try {
+        const listeners = new Map();
+        const added = [];
+        let resolveReady;
+        const ready = new Promise((r) => { resolveReady = r; });
+
+        class MockFontFace {
+            constructor(family, source, descriptors) {
+                this.family = family;
+                this.source = source;
+                this.descriptors = descriptors;
+            }
+            load() { return Promise.resolve(this); }
+        }
+
+        const mockFonts = {
+            status: 'loading',
+            ready,
+            add(face) { added.push(face); },
+            addEventListener(type, fn) {
+                const set = listeners.get(type) ?? new Set();
+                set.add(fn);
+                listeners.set(type, set);
+            },
+            removeEventListener(type, fn) {
+                listeners.get(type)?.delete(fn);
+            },
+            emit(type, event) {
+                for (const fn of listeners.get(type) ?? []) fn(event);
+            },
+        };
+
+        Object.defineProperty(globalThis, 'FontFace', {
+            value: MockFontFace,
+            configurable: true,
+            writable: true,
+        });
+        Object.defineProperty(globalThis, 'document', {
+            value: { fonts: mockFonts },
+            configurable: true,
+            writable: true,
+        });
+
+        let changes = 0;
+        const dispose = platform.watchDocumentFonts(() => { changes += 1; });
+
+        // Rune's own addFontFace is tracked and must not cause a redraw loop.
+        platform.addFontFace('Geist', new Uint8Array([0x77, 0x4f, 0x46, 0x32]), '400', 'normal');
+        assert.equal(added.length, 1);
+        mockFonts.emit('loadingdone', { fontfaces: [added[0]] });
+        assert.equal(changes, 0);
+
+        // External host-page CSS @font-face completion notifies Rune.
+        const hostFace = new MockFontFace('SiteBrand', new Uint8Array(4), { weight: '400', style: 'normal' });
+        mockFonts.emit('loadingdone', { fontfaces: [hostFace] });
+        assert.equal(changes, 1);
+
+        // Initial in-flight document.fonts.ready completion notifies once.
+        resolveReady();
+        await ready;
+        assert.equal(changes, 2);
+
+        // Dispose detaches the listener cleanly.
+        dispose();
+        mockFonts.emit('loadingdone', { fontfaces: [hostFace] });
+        assert.equal(changes, 2);
+
+        // Missing document.fonts returns a safe no-op disposer.
+        Object.defineProperty(globalThis, 'document', {
+            value: {},
+            configurable: true,
+            writable: true,
+        });
+        const noop = platform.watchDocumentFonts(() => { changes += 1; });
+        assert.equal(typeof noop, 'function');
+        noop();
+        assert.equal(changes, 2);
+    } finally {
+        if (origDocDesc) Object.defineProperty(globalThis, 'document', origDocDesc);
+        else delete globalThis.document;
+        if (origFontFaceDesc) Object.defineProperty(globalThis, 'FontFace', origFontFaceDesc);
+        else delete globalThis.FontFace;
+    }
+});
+
+test('viewport propagates 200% root font-size changes on resize, visualViewport, and visibility return at 320px narrow width', async () => {
+    const { doc, win, body, visualViewport, rootStyle } = installDom({ width: 320, height: 568, rootFontSize: '16px' });
+    const canvas = doc.createElement('canvas');
+    body.append(canvas);
+    const events = [];
+    const dispose = platform.viewport(canvas, msg => events.push(JSON.parse(msg)), false);
+    await Promise.resolve();
+    assert.equal(events[0].kind, 'init');
+    assert.equal(events[0].textScale, 1);
+
+    // Browser root font-size raised to 32px (200% WCAG 1.4.4) caught on resize even if ResizeObserver lags.
+    events.length = 0;
+    rootStyle.fontSize = '32px';
+    win.dispatchEvent({ type: 'resize' });
+    assert.deepEqual(events.filter(e => e.kind === 'text_scale'), [{ kind: 'text_scale', scale: 2 }]);
+
+    // Pinch-zoom to 2x at 320px keeps visual band null (not a keyboard inset) and catches font-size changes.
+    events.length = 0;
+    rootStyle.fontSize = '24px';
+    visualViewport.scale = 2;
+    visualViewport.dispatchEvent({ type: 'resize' });
+    assert.deepEqual(events.filter(e => e.kind === 'text_scale'), [{ kind: 'text_scale', scale: 1.5 }]);
+    assert.deepEqual(events.filter(e => e.kind === 'viewport').map(e => e.visual), [null]);
+
+    // Returning from background tab catches root font-size changes made in browser settings.
+    events.length = 0;
+    doc.hidden = false;
+    rootStyle.fontSize = '20px';
+    doc.dispatchEvent({ type: 'visibilitychange' });
+    assert.deepEqual(events.filter(e => e.kind === 'text_scale'), [{ kind: 'text_scale', scale: 1.25 }]);
+    assert.equal(events.some(e => e.kind === 'visibility' && e.visible === true), true);
+
+    dispose();
 });

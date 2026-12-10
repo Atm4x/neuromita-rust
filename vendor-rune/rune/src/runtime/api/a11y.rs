@@ -8,6 +8,12 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub(crate) fn a11y_action(&mut self, request: &accesskit::ActionRequest) -> bool { self.core_mut().a11y_action(request) }
 
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) fn a11y_action_fenced(&mut self, request: &accesskit::ActionRequest, fence: crate::a11y::SemanticActionFence) -> Result<(), crate::a11y::SemanticActionRejection> {
+        self.core_mut().a11y_action_fenced(request, fence)
+    }
+
     #[inline(always)]
     pub fn accessibility_action(&mut self, key: &str, action: accesskit::Action, data: Option<accesskit::ActionData>) -> bool {
         self.core_mut().accessibility_action(key, action, data)
@@ -29,6 +35,10 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub(crate) fn a11y_update(&mut self) -> Option<accesskit::TreeUpdate> { self.core_mut().a11y_update() }
 
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) fn a11y_revision(&self) -> crate::a11y::SemanticRevision { self.core().a11y_revision() }
+
     #[inline(always)]
     pub fn accessibility_tree(&self) -> accesskit::TreeUpdate { self.core().accessibility_tree() }
 
@@ -44,7 +54,7 @@ impl<S: 'static> Runtime<S> {
 
     #[cfg(target_arch = "wasm32")]
     #[inline(always)]
-    pub(crate) fn page_scroll_x(&self) -> Vec<(String, f32)> { self.core().page_scroll_x() }
+    pub(crate) fn page_scroll_x(&self) -> Vec<(String, f32, bool)> { self.core().page_scroll_x() }
 
     #[cfg(any(test, target_arch = "wasm32"))]
     #[inline(always)]
@@ -103,15 +113,13 @@ impl<S: 'static> Runtime<S> {
     #[cfg(target_arch = "wasm32")]
     #[inline(always)]
     pub(crate) fn web_focus_field(&mut self) -> bool {
-        let (core, mut app) = self.split_mut();
-        core.web_focus_field(&mut app)
+        self.with_scoped_driver(|core, app| core.web_focus_field(app))
     }
 
     #[cfg(any(test, target_arch = "wasm32"))]
     #[inline(always)]
     pub(crate) fn web_edit_context(&mut self, mirror: &mut web_runtime::Mirror) -> Option<bool> {
-        let (core, mut app) = self.split_mut();
-        core.web_edit_context(&mut app, mirror)
+        self.with_scoped_driver(|core, app| core.web_edit_context(app, mirror))
     }
 
     #[cfg(any(test, target_arch = "wasm32"))]
@@ -121,8 +129,13 @@ impl<S: 'static> Runtime<S> {
     #[cfg(any(test, target_arch = "wasm32"))]
     #[inline(always)]
     pub(crate) fn web_key(&mut self, event: &serde_json::Value) -> bool {
-        let (core, mut app) = self.split_mut();
-        core.web_key(&mut app, event)
+        self.with_scoped_driver(|core, app| core.web_key(app, event))
+    }
+
+    #[cfg(any(test, target_arch = "wasm32"))]
+    #[inline(always)]
+    pub(crate) fn web_ime(&mut self, event: &serde_json::Value) -> bool {
+        self.with_scoped_driver(|core, app| core.web_ime(app, event))
     }
 
     #[cfg(any(test, target_arch = "wasm32"))]
@@ -132,21 +145,18 @@ impl<S: 'static> Runtime<S> {
     #[cfg(any(test, target_arch = "wasm32"))]
     #[inline(always)]
     pub(crate) fn web_secure_replace(&mut self, key: &str, text: String) {
-        let (core, mut app) = self.split_mut();
-        core.web_secure_replace(&mut app, key, text);
+        self.with_scoped_driver(|core, app| core.web_secure_replace(app, key, text));
     }
 
     #[cfg(any(test, target_arch = "wasm32"))]
     #[inline(always)]
     pub(crate) fn web_autofill(&mut self, key: &str, text: String, secure: bool) {
-        let (core, mut app) = self.split_mut();
-        core.web_autofill(&mut app, key, text, secure);
+        self.with_scoped_driver(|core, app| core.web_autofill(app, key, text, secure));
     }
 
     #[cfg(any(test, target_arch = "wasm32"))]
     #[inline(always)]
     pub(crate) fn web_edit(&mut self, event: &serde_json::Value, mirror: &mut web_runtime::Mirror) {
-        let (core, mut app) = self.split_mut();
-        core.web_edit(&mut app, event, mirror);
+        self.with_scoped_driver(|core, app| core.web_edit(app, event, mirror));
     }
 }

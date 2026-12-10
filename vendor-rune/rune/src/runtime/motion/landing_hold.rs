@@ -38,13 +38,14 @@ impl tracks::MotionState {
         animated: bool,
         reduced_motion: bool,
         held: &mut Vec<bool>,
+        last: &mut paint_tracks::Finder,
     ) -> Vec<(usize, f32)> {
         held.clear();
         let mut out = Vec::new();
         if !animated || reduced_motion {
             return out;
         }
-        let mut last = paint_tracks::Finder::default();
+        last.rewind();
         for (i, n) in nodes.iter().enumerate() {
             if !n.vis.cold.get().is_some_and(|c| c.hold_landing) || n.has_live_rect() || !scene.contains(n.id) {
                 continue;
@@ -58,7 +59,7 @@ impl tracks::MotionState {
             let present: Vec<usize> = (i + 1..end)
                 .filter(|&c| {
                     let cid = nodes[c].id;
-                    nodes[c].parent == Some(i)
+                    nodes[c].parent() == Some(i)
                         && !nodes[c].has_live_rect()
                         && scene.contains(cid)
                         && !matches!(scene.phase(cid), Some(PresencePhase::Exiting { .. }))
@@ -86,5 +87,5 @@ impl tracks::MotionState {
 
 /// One past the last node of `i`'s subtree.
 fn subtree_end(nodes: &[Node], i: usize) -> usize {
-    (i + 1..nodes.len()).find(|&j| nodes[j].parent < Some(i)).unwrap_or(nodes.len())
+    (i + 1..nodes.len()).find(|&j| nodes[j].parent() < Some(i)).unwrap_or(nodes.len())
 }

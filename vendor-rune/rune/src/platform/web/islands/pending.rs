@@ -19,6 +19,8 @@ pub(crate) struct PendingIsland {
     pub(super) size: (f32, f32),
     pub(super) fit_height: bool,
     pub(super) transparent: bool,
+    pub(super) click_through_empty: bool,
+    pub(super) preserve_host_focus: bool,
     pub(super) keep_awake: bool,
     pub(super) gpu_loss_policy: crate::GpuLossPolicy,
     pub(super) font_urls: Vec<String>,
@@ -26,6 +28,7 @@ pub(crate) struct PendingIsland {
     pub(super) on_ready: Option<OnWindow>,
     /// `App::on_frame_encoded` of an island made from its own `App`.
     pub(super) on_frame_encoded: Option<crate::frame::encoded::OnFrameEncoded>,
+    pub(super) on_gpu_fallback: Option<crate::app::OnGpuFallback>,
     pub(super) shared: Arc<SharedCore>,
     pub(super) independent_shared: bool,
     pub(super) independent_quit_unmounts: bool,
@@ -61,8 +64,10 @@ pub(crate) fn pending_from_app<S: 'static>(
     IslandRegistry::validate_canvas_id(&canvas_id)?;
     let shared_islands_unsupported = !app.web_islands.is_empty()
         && (app.compositor.is_some() || app.on_frame_drawn.is_some() || app.playground.is_some());
+    if !app.web_overlays.is_empty() {
+        return Err("web inline islands do not support overlays yet; attach overlays to the main App".into());
+    }
     super::super::app::PendingApp::check(
-        app.has_overlays,
         !app.open || app.on_window.is_some() || app.on_window_released.is_some(),
         shared_islands_unsupported,
     )?;
@@ -76,12 +81,15 @@ pub(crate) fn pending_from_app<S: 'static>(
     let size = app.spec.size;
     let fit_height = app.fit_content_height;
     let transparent = app.window_options.transparent;
+    let click_through_empty = app.click_through_empty;
+    let preserve_host_focus = app.preserve_host_focus;
     let keep_awake = app.keep_awake;
     let gpu_loss_policy = app.gpu_loss_policy;
     let font_urls = std::mem::take(&mut app.font_urls);
     let late_font_urls = std::mem::take(&mut app.late_font_urls);
     let on_ready = app.on_ready.take();
     let on_frame_encoded = app.on_frame_encoded.take();
+    let on_gpu_fallback = app.on_gpu_fallback.take();
     let shared = app.shared.core.clone();
     let compositor_features = app.compositor.as_ref().map_or(wgpu::Features::empty(), |c| c.features());
     #[cfg(debug_assertions)]
@@ -107,12 +115,15 @@ pub(crate) fn pending_from_app<S: 'static>(
         size,
         fit_height,
         transparent,
+        click_through_empty,
+        preserve_host_focus,
         keep_awake,
         gpu_loss_policy,
         font_urls,
         late_font_urls,
         on_ready,
         on_frame_encoded,
+        on_gpu_fallback,
         shared,
         independent_shared: true,
         independent_quit_unmounts,
@@ -137,6 +148,8 @@ pub(in crate::platform::web) fn pending_from_shared<S: 'static>(
     let size = island.size;
     let fit_height = island.fit_content_height;
     let transparent = island.transparent;
+    let click_through_empty = island.click_through_empty;
+    let preserve_host_focus = island.preserve_host_focus;
     let keep_awake = defaults.keep_awake;
     let on_ready: Option<OnWindow> = island.on_ready.take().map(|f| f as OnWindow);
     let shared_for_app = shared.clone();
@@ -155,7 +168,7 @@ pub(in crate::platform::web) fn pending_from_shared<S: 'static>(
             menus,
             shortcuts,
             fonts: spec_fonts,
-            observability: crate::frame::stage::HostObservability::new(Default::default(), None),
+            observability: crate::frame::stage::new_host_observability(Default::default(), None),
         }
     });
     PendingIsland {
@@ -166,12 +179,15 @@ pub(in crate::platform::web) fn pending_from_shared<S: 'static>(
         size,
         fit_height,
         transparent,
+        click_through_empty,
+        preserve_host_focus,
         keep_awake,
         gpu_loss_policy: crate::GpuLossPolicy::Recover,
         font_urls: Vec::new(),
         late_font_urls: Vec::new(),
         on_ready,
         on_frame_encoded: None,
+        on_gpu_fallback: None,
         shared,
         independent_shared: false,
         independent_quit_unmounts: false,

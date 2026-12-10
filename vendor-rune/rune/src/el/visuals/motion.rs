@@ -13,7 +13,7 @@ impl El {
     /// scales with its drawn rect—or the scaled subtree will paint over siblings and take their
     /// presses. A change springs on the element's layout
     /// spring (or [`Self::scale_motion`]); under Reduce Motion, and in an instant transaction, it
-    /// lands at once. Multiplies with transitions, `live_scale` and `press_scale`. Anything not
+    /// lands at once. Multiplies with transitions, `live_scale`, `hover_scale`, `group_scale` and `press_scale`. Anything not
     /// finite or below zero is `1.0`.
     pub fn scale(mut self, k: f32) -> Self {
         self.scale = if k.is_finite() && k >= 0.0 { k } else { 1.0 };
@@ -23,6 +23,99 @@ impl El {
     /// The curve [`Self::scale`] changes on.
     pub fn scale_motion(mut self, anim: impl Into<Anim>) -> Self {
         self.vis.cold_mut().scale_motion = Some(Box::new(anim.into()));
+        self
+    }
+
+    /// Scale this element and its entire subtree independently along X and Y by `(sx, sy)` about
+    /// its [`origin`](Self::origin) (default centre `(0.5, 0.5)`).
+    ///
+    /// Negative factors mirror/flip the subtree (for example `scale_xy(-1.0, 1.0)` flips
+    /// horizontally), while `0.0` collapses it cleanly to an empty, non-hittable rect. Strictly
+    /// positive uniform pairs (`sx > 0.0 && sx == sy`) with no [`Self::skew_xy`] or
+    /// [`Self::transform_matrix`] stay on the crisp vector/text [`Self::scale`] path without
+    /// allocating an offscreen layer; non-uniform or negative scales composite through an isolated
+    /// affine layer with exact inverse-matrix hit testing.
+    ///
+    /// Multiplies with [`Self::scale`] and composes in CSS order
+    /// (`translate * rotate * skew_xy * scale_xy * transform_matrix`) about [`Self::origin`].
+    /// Non-finite components default to `1.0`.
+    pub fn scale_xy(mut self, sx: f32, sy: f32) -> Self {
+        let clean = |v: f32| if v.is_finite() { if v == 0.0 { 0.0 } else { v } } else { 1.0 };
+        let next = [clean(sx), clean(sy)];
+        if next == [1.0, 1.0] && self.vis.cold.get().is_none_or(|c| c.affine.is_none()) {
+            return self;
+        }
+        let cold = self.vis.cold_mut();
+        let tr = cold.affine.get_or_insert_with(|| Box::new(crate::el::SubtreeTransform::IDENTITY));
+        tr.scale_xy = next;
+        if tr.is_identity() {
+            cold.affine = None;
+        }
+        self
+    }
+
+    /// Skew (shear) this element and its entire subtree by `(ax, ay)` radians about its
+    /// [`origin`](Self::origin), matching CSS `skew(ax, ay)`:
+    /// `(x, y) -> (x + tan(ax) * y, tan(ay) * x + y)` relative to `origin`.
+    ///
+    /// Unlike [`Self::slant`] (which leans only the element's own outer box while keeping children
+    /// upright), `skew_xy` isolates and transforms the entire subtree together with exact
+    /// inverse-matrix hit testing. Non-finite angles and `|angle| >= FRAC_PI_2` normalize to
+    /// `0.0`. Singular combinations (such as `skew_xy(FRAC_PI_4, FRAC_PI_4)` where
+    /// `tan(ax) * tan(ay) == 1.0`) collapse cleanly to an empty, non-hittable rect.
+    ///
+    /// Composes in CSS order (`translate * rotate * skew_xy * scale_xy * transform_matrix`) about
+    /// [`Self::origin`].
+    pub fn skew_xy(mut self, ax: f32, ay: f32) -> Self {
+        let clean = |rad: f32| {
+            if rad.is_finite() && rad.abs() < std::f32::consts::FRAC_PI_2 {
+                let t = rad.tan();
+                if t.is_finite() && t != 0.0 { t } else { 0.0 }
+            } else {
+                0.0
+            }
+        };
+        let next = [clean(ax), clean(ay)];
+        if next == [0.0, 0.0] && self.vis.cold.get().is_none_or(|c| c.affine.is_none()) {
+            return self;
+        }
+        let cold = self.vis.cold_mut();
+        let tr = cold.affine.get_or_insert_with(|| Box::new(crate::el::SubtreeTransform::IDENTITY));
+        tr.skew_xy = next;
+        if tr.is_identity() {
+            cold.affine = None;
+        }
+        self
+    }
+
+    /// Apply a general 2×3 affine transform `[a, b, c, d, tx, ty]` to this element and its entire
+    /// subtree about its [`origin`](Self::origin), in column-major CSS `matrix()` /
+    /// `rune_motion::Transform::to_affine` order:
+    /// `(x, y) -> (a * x + c * y + tx, b * x + d * y + ty)`, with `(x, y)` and `(tx, ty)` in
+    /// logical points relative to `origin`.
+    ///
+    /// Any matrix containing a non-finite value resets to identity. Singular or near-singular
+    /// finite matrices (zero determinant, e.g. `[1.0, 2.0, 2.0, 4.0, 0.0, 0.0]`) are preserved and
+    /// collapse the subtree cleanly to an empty, non-hittable rect without `NaN` or panics.
+    ///
+    /// Composes in CSS order (`translate * rotate * skew_xy * scale_xy * transform_matrix`) about
+    /// [`Self::origin`].
+    pub fn transform_matrix(mut self, matrix: [f32; 6]) -> Self {
+        let next = if matrix.iter().all(|v| v.is_finite()) {
+            let clean = matrix.map(|v| if v == 0.0 { 0.0 } else { v });
+            (clean != [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]).then_some(clean)
+        } else {
+            None
+        };
+        if next.is_none() && self.vis.cold.get().is_none_or(|c| c.affine.is_none()) {
+            return self;
+        }
+        let cold = self.vis.cold_mut();
+        let tr = cold.affine.get_or_insert_with(|| Box::new(crate::el::SubtreeTransform::IDENTITY));
+        tr.matrix = next;
+        if tr.is_identity() {
+            cold.affine = None;
+        }
         self
     }
 
@@ -54,10 +147,86 @@ impl El {
         self
     }
 
+    /// Turn this element and its entire subtree `radians` about the vertical axis through its
+    /// [`origin`](Self::origin) with perspective foreshortening (controlled by
+    /// [`Self::perspective`], defaulting to `1000.0` pt), like CSS
+    /// `transform: perspective(d) rotateY(a)` / SwiftUI `rotation3DEffect`.
+    ///
+    /// Uses right-handed screen orientation: positive angles turn the right edge away from the
+    /// viewer (shorter) and the left edge nearer (taller). Layout keeps the upright box so
+    /// siblings do not move; the subtree draws into an isolated layer composited as a
+    /// perspective-projected quad and hit testing follows the inverse homography. Composes in CSS
+    /// order (`perspective * rotate * rotate_y * skew_xy * scale_xy * transform_matrix`) about
+    /// [`Self::origin`]. Faces turned to or past ±90° (`cos(radians) <= 1e-6`) are culled and
+    /// neither draw nor receive pointer hits.
+    ///
+    /// A change springs on the element's layout spring (or [`Self::rotate_y_motion`]); under
+    /// Reduce Motion, and in an instant transaction, it lands at once. For scroll- or
+    /// gesture-driven updates without rebuilding views, use [`Self::live_rotate_y`]. Non-finite
+    /// values and `-0.0` normalize to `0.0`.
+    pub fn rotate_y(mut self, radians: f32) -> Self {
+        let r = if radians.is_finite() && radians != 0.0 { radians } else { 0.0 };
+        if r != 0.0 || !self.vis.cold.is_empty() {
+            self.vis.cold_mut().rotate_y = r;
+        }
+        self
+    }
+
+    /// The curve [`Self::rotate_y`] changes on.
+    pub fn rotate_y_motion(mut self, anim: impl Into<Anim>) -> Self {
+        self.vis.cold_mut().rotate_y_motion = Some(Box::new(anim.into()));
+        self
+    }
+
+    /// Set the perspective viewing distance in logical points for [`Self::rotate_y`] and
+    /// [`Self::live_rotate_y`] on this element, with the vanishing point at its
+    /// [`origin`](Self::origin) (default centre `(0.5, 0.5)`).
+    ///
+    /// Smaller positive values strengthen foreshortening; larger values approach orthographic
+    /// projection. Non-positive (`<= 0.0`) or non-finite values reset to the default `1000.0` pt.
+    /// Has zero overhead (no isolated layer) when the element's presented `rotate_y` is `0.0`.
+    pub fn perspective(mut self, distance: f32) -> Self {
+        let d = if distance.is_finite() && distance > 0.0 && distance != crate::el::DEFAULT_PERSPECTIVE_PT {
+            distance
+        } else {
+            0.0
+        };
+        if d != 0.0 || !self.vis.cold.is_empty() {
+            self.vis.cold_mut().perspective = d;
+        }
+        self
+    }
+
+    /// Lean this element's own box horizontally by `radians` inside its layout rect: a positive
+    /// angle moves the top edge to the right (like CSS `skewX(-radians)`), shortening each
+    /// horizontal edge by `|tan(radians)| * height` so the parallelogram stays inside its box.
+    ///
+    /// Leans the element's fill, uniform border, outline, focus ring, angled linear gradient,
+    /// hover/press/focus overlays, and direct [`Self::effect`] slot (`EffectSite::slant` /
+    /// `EffectSlot::slant`). Children, text, shadows, clips, vertical/radial/conic gradients,
+    /// per-side borders, and dashed borders stay upright. Pointer hit testing follows the
+    /// slanted parallelogram while upright children keep their own upright hit rects.
+    ///
+    /// Narrow boxes (`|tan(radians)| * height >= width`) clamp the lean to the box's width so
+    /// the shape stays inside its rect. `0.0`, non-finite angles, and `|radians| >= FRAC_PI_2`
+    /// draw upright and emit the same instances as no slant.
+    pub fn slant(mut self, radians: f32) -> Self {
+        let t = if radians.is_finite() && radians.abs() < std::f32::consts::FRAC_PI_2 {
+            let t = radians.tan();
+            if t.is_finite() && t != 0.0 { t } else { 0.0 }
+        } else {
+            0.0
+        };
+        if t != 0.0 || !self.vis.cold.is_empty() {
+            self.vis.cold_mut().slant = t;
+        }
+        self
+    }
+
     /// The point this element scales and rotates about, in units of its own size: `(0.5, 0.5)`
     /// (the default) is its centre, `(0.5, 1.0)` the middle of its bottom edge, which stays put
     /// while a keycap sinks. Like SwiftUI's `anchor:`. [`Self::scale`], [`Self::rotate`],
-    /// `live_scale`, `live_w_frac`, `live_h_frac`, `live_rotation`, `press_scale` and a transition's scale all pivot here once it's set;
+    /// [`Self::rotate_y`], [`Self::perspective`], `live_scale`, `live_w_frac`, `live_h_frac`, `live_rotation`, `live_rotate_y`, `hover_scale`, `group_scale`, `press_scale` and a transition's scale all pivot here once it's set;
     /// [`Self::offset`] ignores it. Values outside 0..1 pivot outside the element; anything not
     /// finite is the centre.
     pub fn origin(mut self, x: f32, y: f32) -> Self {
@@ -174,7 +343,8 @@ impl El {
         self.vis.hover_within.as_deref().copied()
     }
 
-    /// Curves of this element's own for its [`Self::group_opacity`] and [`Self::group_color`]:
+    /// Curves of this element's own for its [`Self::group_opacity`], [`Self::group_color`],
+    /// [`Self::group_fill`], [`Self::group_border`], and [`Self::group_scale`]:
     /// `enter` when its hover group lights or keyboard focus shows it, `exit` when neither
     /// does any more. Without it the element follows its group's hover track, so everything
     /// the group reveals moves on the group's curves ([`Self::hover_motion`]); with it, one

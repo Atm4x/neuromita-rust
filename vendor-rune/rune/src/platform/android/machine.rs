@@ -25,9 +25,10 @@ pub(crate) enum Surface {
 }
 
 /// Complete host lifecycle state for one `RuneView` instance.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct State {
     pub(crate) surface: Surface,
+    pub(crate) started: bool,
     pub(crate) resumed: bool,
     pub(crate) pending_wake: bool,
     pub(crate) dark: bool,
@@ -36,9 +37,19 @@ pub(crate) struct State {
     pub(crate) safe_area: [f32; 4],
     /// Software keyboard bottom overlap in logical dp, kept separate from `safe_area`.
     pub(crate) keyboard_inset: f32,
+    /// Foldable display creases/hinges in logical window dp from `androidx.window.extensions`.
+    pub(crate) display_features: Vec<crate::DisplayFeature>,
+    /// Whether the device exposes a primary touchscreen (`false` on Android TV / non-touch hosts).
+    pub(crate) touch_controls: bool,
     /// System long-press delay in seconds from `ViewConfiguration.getLongPressTimeout()`,
     /// when positive (`None` keeps Rune's 0.5 s default).
     pub(crate) long_press_secs: Option<f64>,
+    /// System theme accent and text selection highlight colours pushed from `RuneView`.
+    pub(crate) accent: Option<crate::SystemAccent>,
+    /// System reduced-transparency preference (`!WindowManager.isCrossWindowBlurEnabled`).
+    pub(crate) reduced_transparency: bool,
+    /// System font scale factor from `Configuration.fontScale` (default `1.0`).
+    pub(crate) text_scale: f32,
     /// Currently active `EditorInfo` configuration advertised by `RuneView` (`None` when disabled).
     pub(crate) ime_editor: Option<EditorConfig>,
     pub(crate) destroyed: bool,
@@ -48,12 +59,18 @@ impl Default for State {
     fn default() -> Self {
         Self {
             surface: Surface::Detached,
+            started: false,
             resumed: false,
             pending_wake: false,
             dark: true,
             safe_area: [0.0; 4],
             keyboard_inset: 0.0,
+            display_features: Vec::new(),
+            touch_controls: true,
             long_press_secs: None,
+            accent: None,
+            reduced_transparency: false,
+            text_scale: DEFAULT_TEXT_SCALE,
             ime_editor: None,
             destroyed: false,
         }
@@ -77,10 +94,12 @@ impl State {
 
 /// Input events delivered by `dev.rune.RuneView`, `dev.rune.RuneActivity`, Choreographer, and
 /// background wake handles.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Event {
+    Started,
     Resumed,
     Paused,
+    Stopped,
     SurfaceCreated {
         width_px: u32,
         height_px: u32,
@@ -112,13 +131,21 @@ pub(crate) enum Event {
         keyboard_px: i32,
         scale: f32,
     },
+    /// Foldable display features changed (`WindowLayoutInfo`).
+    DisplayFeaturesChanged(Vec<crate::DisplayFeature>),
     DarkModeChanged(bool),
+    AccentChanged(crate::SystemAccent),
+    ReducedTransparencyChanged(bool),
+    /// System font scale changed (`Configuration.fontScale`).
+    TextScaleChanged(f32),
     /// System Back button or gesture pressed.
     BackPressed,
     /// Outcome of [`Effect::DispatchBack`]: whether Rune consumed `Key::Escape`.
     BackDone {
         consumed: bool,
     },
+    /// Whether the device reports primary touch controls (`false` on Android TV / non-touch).
+    TouchControlsChanged(bool),
     /// System touch long-press timeout in milliseconds (`ViewConfiguration.getLongPressTimeout`).
     LongPressTimeoutChanged(i32),
     /// One Android `MotionEvent` touch sample (including batched historical samples).
@@ -129,13 +156,14 @@ pub(crate) enum Event {
         x_px: f32,
         y_px: f32,
         time_ms: i64,
+        telemetry: touch::RawAndroidTouchTelemetry,
     },
     /// Activity destroyed.
     Destroy,
 }
 
 /// Side effects the JNI host performs in response to [`step`].
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Effect {
     AttachSurface {
         viewport: (f32, f32),
@@ -148,7 +176,17 @@ pub(crate) enum Effect {
     DetachSurface,
     SetSafeArea([f32; 4]),
     SetKeyboardInset(f32),
+    SetDisplayFeatures(Vec<crate::DisplayFeature>),
     SetDark(bool),
+    SetAccent(crate::SystemAccent),
+    SetReducedTransparency(bool),
+    SetTextScale(f32),
+    /// Synchronize top-page visibility (`App::on_visibility` and live wake latch).
+    SetVisible(bool),
+    /// Synchronize top-page window focus (`App::on_focus` and `El::on_window_focus`).
+    SetActive(bool),
+    /// Update `Runtime::set_touch_controls` from the Android device configuration.
+    SetTouchControls(bool),
     /// Update `Runtime::set_touch_long_press` (`None` restores Rune's 0.5 s default).
     SetTouchLongPress(Option<f64>),
     /// Deliver one touch sample in logical dp and seconds to `Runtime::touch`.
@@ -158,7 +196,16 @@ pub(crate) enum Effect {
         x: f32,
         y: f32,
         time_secs: f64,
+        telemetry: crate::el::PointerTelemetry,
     },
+    /// Deliver a stylus/mouse hover move (`ACTION_HOVER_ENTER` / `ACTION_HOVER_MOVE`) in dp.
+    PointerHover {
+        x: f32,
+        y: f32,
+        telemetry: crate::el::PointerTelemetry,
+    },
+    /// Deliver a stylus/mouse hover exit (`ACTION_HOVER_EXIT`).
+    PointerLeave,
     /// Queue `Key::Escape`, run one synchronous zero-dt frame to route it, and feed
     /// [`Event::BackDone`] with whether Rune consumed the key (`Runtime::take_key_consumed`).
     DispatchBack,
@@ -174,6 +221,17 @@ pub(crate) enum Effect {
     ScheduleWakeAfter(f64),
     DrawFrame,
     Shutdown,
+}
+
+/// Default Android system text-size scale (`Configuration.fontScale == 1.0`).
+pub(crate) const DEFAULT_TEXT_SCALE: f32 = crate::platform::text_scale::DEFAULT;
+
+/// Sanitizes an Android `Configuration.fontScale` factor into Rune's safe finite bounds
+/// (`text_scale::MIN..=text_scale::MAX`, honoring `200%` / `2.0` scaling cleanly), falling back
+/// to `1.0` for non-finite, zero, or negative inputs.
+#[inline]
+pub(crate) fn sanitize_text_scale(scale: f32) -> f32 {
+    crate::platform::text_scale::sanitize(scale).unwrap_or(DEFAULT_TEXT_SCALE)
 }
 
 #[inline]
@@ -195,6 +253,55 @@ fn px_to_dp(px: i32, scale: f32) -> f32 {
     (px.max(0) as f32) / scale
 }
 
+#[cfg(any(target_os = "android", test))]
+/// Stride (number of `i32` slots) per feature in `RuneView.nativeDisplayFeatures`:
+/// `[left, top, right, bottom, type, state]`.
+pub(crate) const DISPLAY_FEATURE_STRIDE: usize = 6;
+
+#[cfg(any(target_os = "android", test))]
+pub(crate) const ANDROID_FOLD_TYPE_FOLD: i32 = 1;
+#[cfg(any(target_os = "android", test))]
+pub(crate) const ANDROID_FOLD_TYPE_HINGE: i32 = 2;
+#[cfg(any(target_os = "android", test))]
+pub(crate) const ANDROID_FOLD_STATE_FLAT: i32 = 1;
+#[cfg(any(target_os = "android", test))]
+pub(crate) const ANDROID_FOLD_STATE_HALF_OPENED: i32 = 2;
+
+/// Decodes packed physical-pixel `FoldingFeature` tuples (`[left, top, right, bottom, type, state]`)
+/// into logical-dp [`DisplayFeature`]s. Unknown types/states, inverted rects, and degenerate
+/// zero-area point rects (`width == 0 && height == 0`) are skipped; zero-width vertical folds and
+/// zero-height horizontal folds are preserved.
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn decode_display_features(packed: &[i32], scale: f32) -> Vec<crate::DisplayFeature> {
+    let scale = sanitize_scale(scale);
+    let mut out = Vec::new();
+    for chunk in packed.chunks_exact(DISPLAY_FEATURE_STRIDE) {
+        let kind = match chunk[4] {
+            ANDROID_FOLD_TYPE_FOLD => crate::DisplayFeatureKind::Fold,
+            ANDROID_FOLD_TYPE_HINGE => crate::DisplayFeatureKind::Hinge,
+            _ => continue,
+        };
+        let state = match chunk[5] {
+            ANDROID_FOLD_STATE_FLAT => crate::DisplayFeatureState::Flat,
+            ANDROID_FOLD_STATE_HALF_OPENED => crate::DisplayFeatureState::HalfOpened,
+            _ => continue,
+        };
+        let (left, top, right, bottom) = (chunk[0], chunk[1], chunk[2], chunk[3]);
+        if right < left || bottom < top {
+            continue;
+        }
+        let l = px_to_dp(left, scale);
+        let t = px_to_dp(top, scale);
+        let r = px_to_dp(right, scale);
+        let b = px_to_dp(bottom, scale);
+        if r <= l && b <= t {
+            continue;
+        }
+        out.push(crate::DisplayFeature::from_edges(l, t, r, b, kind, state));
+    }
+    out
+}
+
 /// Schedules a Choreographer frame when drawing is possible and no frame is already scheduled;
 /// otherwise remembers `pending_wake` so drawing starts once resumed with a live surface.
 fn request_frame(state: &mut State, effects: &mut Effects<Effect>) {
@@ -208,6 +315,30 @@ fn request_frame(state: &mut State, effects: &mut Effects<Effect>) {
         }
     } else if !state.destroyed {
         state.pending_wake = true;
+    }
+}
+
+/// Clears the resumed/focused state, cancelling any scheduled frame, finishing open IME
+/// composition, and emitting `Effect::SetActive(false)` only on a real `true -> false` transition.
+fn pause_activity(state: &mut State, effects: &mut Effects<Effect>) {
+    let was_resumed = state.resumed;
+    state.resumed = false;
+    if let Surface::Attached { frame_scheduled, .. } = &mut state.surface
+        && *frame_scheduled
+    {
+        *frame_scheduled = false;
+        state.pending_wake = true;
+        effects.push(Effect::CancelFrame);
+    }
+    if state.ime_editor.take().is_some() {
+        effects.push(Effect::FinishComposition);
+        effects.push(Effect::SetIme {
+            editor: None,
+            restart: true,
+        });
+    }
+    if was_resumed {
+        effects.push(Effect::SetActive(false));
     }
 }
 
@@ -245,8 +376,23 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             effects.push(Effect::SetDark(state.dark));
             effects.push(Effect::SetSafeArea(state.safe_area));
             effects.push(Effect::SetKeyboardInset(state.keyboard_inset));
+            if !state.display_features.is_empty() {
+                effects.push(Effect::SetDisplayFeatures(state.display_features.clone()));
+            }
+            if !state.touch_controls {
+                effects.push(Effect::SetTouchControls(false));
+            }
             if state.long_press_secs.is_some() {
                 effects.push(Effect::SetTouchLongPress(state.long_press_secs));
+            }
+            if let Some(accent) = state.accent {
+                effects.push(Effect::SetAccent(accent));
+            }
+            if state.reduced_transparency {
+                effects.push(Effect::SetReducedTransparency(true));
+            }
+            if state.text_scale.to_bits() != DEFAULT_TEXT_SCALE.to_bits() {
+                effects.push(Effect::SetTextScale(state.text_scale));
             }
             request_frame(state, &mut effects);
         }
@@ -297,28 +443,33 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 effects.push(Effect::DetachSurface);
             }
         }
+        Event::Started => {
+            if !state.started {
+                state.started = true;
+                effects.push(Effect::SetVisible(true));
+            }
+        }
         Event::Resumed => {
+            let was_started = state.started;
             let was_resumed = state.resumed;
+            state.started = true;
             state.resumed = true;
+            if !was_started {
+                effects.push(Effect::SetVisible(true));
+            }
+            if !was_resumed {
+                effects.push(Effect::SetActive(true));
+            }
             if !was_resumed || state.pending_wake {
                 request_frame(state, &mut effects);
             }
         }
-        Event::Paused => {
-            state.resumed = false;
-            if let Surface::Attached { frame_scheduled, .. } = &mut state.surface
-                && *frame_scheduled
-            {
-                *frame_scheduled = false;
-                state.pending_wake = true;
-                effects.push(Effect::CancelFrame);
-            }
-            if state.ime_editor.take().is_some() {
-                effects.push(Effect::FinishComposition);
-                effects.push(Effect::SetIme {
-                    editor: None,
-                    restart: true,
-                });
+        Event::Paused => pause_activity(state, &mut effects),
+        Event::Stopped => {
+            pause_activity(state, &mut effects);
+            if state.started {
+                state.started = false;
+                effects.push(Effect::SetVisible(false));
             }
         }
         Event::Frame => {
@@ -408,10 +559,40 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 request_frame(state, &mut effects);
             }
         }
+        Event::DisplayFeaturesChanged(raw) => {
+            let clean: Vec<_> = raw.into_iter().map(crate::DisplayFeature::sanitized).collect();
+            if clean != state.display_features {
+                state.display_features = clean.clone();
+                effects.push(Effect::SetDisplayFeatures(clean));
+                request_frame(state, &mut effects);
+            }
+        }
         Event::DarkModeChanged(dark) => {
             if dark != state.dark {
                 state.dark = dark;
                 effects.push(Effect::SetDark(dark));
+                request_frame(state, &mut effects);
+            }
+        }
+        Event::AccentChanged(accent) => {
+            if state.accent != Some(accent) {
+                state.accent = Some(accent);
+                effects.push(Effect::SetAccent(accent));
+                request_frame(state, &mut effects);
+            }
+        }
+        Event::ReducedTransparencyChanged(reduced) => {
+            if state.reduced_transparency != reduced {
+                state.reduced_transparency = reduced;
+                effects.push(Effect::SetReducedTransparency(reduced));
+                request_frame(state, &mut effects);
+            }
+        }
+        Event::TextScaleChanged(raw) => {
+            let scale = sanitize_text_scale(raw);
+            if state.text_scale.to_bits() != scale.to_bits() {
+                state.text_scale = scale;
+                effects.push(Effect::SetTextScale(scale));
                 request_frame(state, &mut effects);
             }
         }
@@ -420,6 +601,13 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
         }
         Event::BackDone { consumed } => {
             if consumed {
+                request_frame(state, &mut effects);
+            }
+        }
+        Event::TouchControlsChanged(touch) => {
+            if state.touch_controls != touch {
+                state.touch_controls = touch;
+                effects.push(Effect::SetTouchControls(touch));
                 request_frame(state, &mut effects);
             }
         }
@@ -432,17 +620,28 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 }
             }
         }
-        Event::Touch {
-            action,
-            flags,
-            pointer_id,
-            x_px,
-            y_px,
-            time_ms,
-        } => {
+        Event::Touch { action, flags, pointer_id, x_px, y_px, time_ms, telemetry } => {
             let Surface::Attached { scale, .. } = state.surface else {
                 return effects;
             };
+            let id = touch::pointer_id_to_u64(pointer_id);
+            let telemetry = touch::raw_telemetry_to_pointer(id, telemetry, scale);
+            if let Some(hover) = touch::action_to_hover(action) {
+                if telemetry.kind == crate::PointerKind::Touch {
+                    return effects;
+                }
+                match hover {
+                    touch::HoverAction::Move => {
+                        let Some((x, y)) = touch::px_to_dp_point(x_px, y_px, scale) else {
+                            return effects;
+                        };
+                        effects.push(Effect::PointerHover { x, y, telemetry });
+                    }
+                    touch::HoverAction::Exit => effects.push(Effect::PointerLeave),
+                }
+                request_frame(state, &mut effects);
+                return effects;
+            }
             let Some(phase) = touch::action_to_phase(action, flags) else {
                 return effects;
             };
@@ -450,16 +649,18 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 return effects;
             };
             effects.push(Effect::Touch {
-                id: touch::pointer_id_to_u64(pointer_id),
+                id,
                 phase,
                 x,
                 y,
                 time_secs: touch::event_time_ms_to_secs(time_ms),
+                telemetry,
             });
             request_frame(state, &mut effects);
         }
         Event::Destroy => {
             state.destroyed = true;
+            state.started = false;
             state.resumed = false;
             if state.ime_editor.take().is_some() {
                 effects.push(Effect::SetIme {
@@ -506,3 +707,7 @@ pub(crate) fn dispatch_back_escape<S: 'static>(rt: &mut crate::Runtime<S>) -> bo
     let (core, mut app) = rt.split_mut();
     dispatch_back_escape_core(core, &mut app)
 }
+
+#[cfg(test)]
+#[path = "text_scale_tests.rs"]
+mod text_scale_tests;

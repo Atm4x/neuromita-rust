@@ -1,16 +1,24 @@
 //! Unified and split diff line row builders, line-number cells, comment `+`, and code cells.
 
-use rune::{Color, Cursor, icon, rich, text};
+use rune::{Color, Cursor, TextHighlight, icon, rich, text};
 
-use super::spans::{layer, tabbed};
+use super::marks::RowHighlights;
+use super::spans::{LineSurface, layer, tabbed};
 use super::*;
+use crate::tokens::legible::opaque_over;
 
 impl View {
-    pub(super) fn unified(&self, st: &DiffState, i: usize, f: usize, c: Cell<'_>) -> El {
+    pub(super) fn unified(&self, st: &DiffState, i: usize, f: usize, c: Cell<'_>, hl: Vec<TextHighlight>, mk: bool) -> El {
         let l = &self.look;
         let selected = st.row_selected(i, None);
+        let lit = selected || mk;
+        let is_cursor = st.row_cursor(i).is_some();
         let tints = l.tints(c.kind);
-        let fill = if selected { l.selected } else { tints.map_or(l.bg, |t| t.line) };
+        let bg = Color { a: 1.0, ..l.bg };
+        let base_fill = opaque_over(if lit { l.selected } else { tints.map_or(l.bg, |t| t.line) }, bg);
+        let fill = if is_cursor { crate::over(l.hover, base_fill) } else { base_fill };
+        let base_gutter = opaque_over(l.gutter_fill(c.kind, lit), bg);
+        let gutter_fill = if is_cursor { crate::over(l.hover, base_gutter) } else { base_gutter };
         let digits = st.digits(f);
         let copy = match c.kind {
             LineKind::Context => true,
@@ -24,17 +32,17 @@ impl View {
             .key("gutter")
             .self_stretch()
             .items_stretch()
-            .fill(l.gutter_fill(c.kind, selected))
-            .child(self.bar(c.kind))
-            .child(self.number(st, i, f, c.old, Side::Old, c.kind, selected, digits).key("no"))
-            .child(self.number(st, i, f, c.new, Side::New, c.kind, selected, digits).key("nn"));
+            .fill(gutter_fill)
+            .child(self.bar(c.kind, mk))
+            .child(self.number(st, i, f, c.old, Side::Old, c.kind, lit, is_cursor, digits).key("no"))
+            .child(self.number(st, i, f, c.new, Side::New, c.kind, lit, is_cursor, digits).key("nn"));
         if let Some(at) = self.unified_comment_target(f, c) {
-            gutter = gutter.child(self.plus(f, at).absolute(BAR + 2.0 * l.number_w(digits) - 10.0, l.plus_y()));
+            gutter = gutter.child(self.plus(f, at, is_cursor).absolute(BAR + 2.0 * l.number_w(digits) - 10.0, l.plus_y()));
         }
         if !st.wraps() {
             gutter = gutter.sticky_left(0.0);
         }
-        l.apply_hover_motion(
+        let mut line = l.apply_hover_motion(
             row()
                 .w_full()
                 .min_h(l.line_h())
@@ -43,16 +51,31 @@ impl View {
                 .hover(l.hover)
                 .hover_group()
                 .role("listitem")
+                .focus_selected(selected)
                 .label(self.cell_label(&c))
                 .child(gutter)
-                .child(self.code(st, f, &c, copy, hover_side, &st.keys[i]).key("code")),
-        )
+                .child(self.code_or_field(st, f, &c, copy, hover_side, &st.keys[i], hl, fill).key("code")),
+        );
+        if is_cursor {
+            line = line.outline(1.0, -1.0, l.focus);
+        }
+        line
     }
 
-    pub(super) fn split<'a>(&self, st: &'a DiffState, i: usize, f: usize, old: Option<Cell<'a>>, new: Option<Cell<'a>>) -> El {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn split<'a>(
+        &self,
+        st: &'a DiffState,
+        i: usize,
+        f: usize,
+        old: Option<Cell<'a>>,
+        new: Option<Cell<'a>>,
+        highlights: RowHighlights,
+        marked: (bool, bool),
+    ) -> El {
         let digits = st.digits(f);
         let single = st.single_column(f);
-        let half = |side: Side, c: Option<Cell<'a>>| -> El {
+        let half = |side: Side, c: Option<Cell<'a>>, side_hl: Vec<TextHighlight>, side_marked: bool| -> El {
             let l = &self.look;
             let key = if side == Side::Old { "old" } else { "new" };
             let mut h = row().key(key).grow(1.0).min_w(0.0).min_h(l.line_h()).items_start().self_stretch();
@@ -61,8 +84,11 @@ impl View {
             };
             // An unchanged line shows on both sides as context.
             let kind = c.kind;
-            let selected = st.row_selected(i, Some(side));
-            let fill = if selected { l.selected } else { l.tints(kind).map_or(l.bg, |t| t.line) };
+            let (selected, lit) = (st.row_selected(i, Some(side)), st.row_selected(i, Some(side)) || side_marked);
+            let is_cursor = st.row_cursor(i) == Some(side);
+            let bg = Color { a: 1.0, ..l.bg };
+            let base_fill = opaque_over(if lit { l.selected } else { l.tints(kind).map_or(l.bg, |t| t.line) }, bg);
+            let fill = if is_cursor { crate::over(l.hover, base_fill) } else { base_fill };
             let n = if side == Side::Old { c.old } else { c.new };
             let mut cell = c;
             if kind == LineKind::Context
@@ -74,12 +100,16 @@ impl View {
             let number = n.unwrap_or_else(|| cell.source().1);
             h = l.apply_hover_motion(h.fill(fill).hover(l.hover).hover_group())
                 .role("listitem")
+                .focus_selected(selected)
                 .label(self.label(DiffLabel::Line { kind: cell.kind, number, text: cell.text }))
-                .child(self.bar(kind))
-                .child(self.number(st, i, f, n, side, kind, selected, digits).key("n"))
-                .child(self.code(st, f, &cell, copy, side, &st.keys[i]).key("code"));
+                .child(self.bar(kind, side_marked))
+                .child(self.number(st, i, f, n, side, kind, lit, is_cursor, digits).key("n"))
+                .child(self.code_or_field(st, f, &cell, copy, side, &st.keys[i], side_hl, fill).key("code"));
             if let Some(at) = n.map(|n| LineRef::new(side, n)).filter(|&at| self.bind.can_comment(f, at)) {
-                h = h.child(self.plus(f, at).absolute(BAR + l.number_w(digits) - 10.0, l.plus_y()));
+                h = h.child(self.plus(f, at, is_cursor).absolute(BAR + l.number_w(digits) - 10.0, l.plus_y()));
+            }
+            if is_cursor {
+                h = h.outline(1.0, -1.0, l.focus);
             }
             h
         };
@@ -89,19 +119,21 @@ impl View {
         }
         // An added or deleted file has one side: it takes the whole width, as one column.
         match single {
-            Some(Side::Old) => line.child(half(Side::Old, old)),
-            Some(Side::New) => line.child(half(Side::New, new)),
+            Some(Side::Old) => line.child(half(Side::Old, old, highlights.old, marked.0)),
+            Some(Side::New) => line.child(half(Side::New, new, highlights.new, marked.1)),
             None => {
                 let divider = col().key("divider").w(1.0).self_stretch().fill(self.look.border);
-                line.child(half(Side::Old, old)).child(divider).child(half(Side::New, new))
+                let (o, n) = (half(Side::Old, old, highlights.old, marked.0), half(Side::New, new, highlights.new, marked.1));
+                line.child(o).child(divider).child(n)
             }
         }
     }
 
-    fn bar(&self, kind: LineKind) -> El {
+    fn bar(&self, kind: LineKind, marked: bool) -> El {
         let b = col().key("bar").w(BAR).self_stretch().a11y_hidden();
         match self.look.tints(kind) {
             Some(t) => b.fill(t.bar),
+            None if marked => b.fill(self.look.accent),
             None => b,
         }
     }
@@ -109,12 +141,13 @@ impl View {
     /// A line-number cell: pressing it selects the line, shift-pressing extends the selection
     /// to it, and dragging down the numbers selects the lines passed.
     #[allow(clippy::too_many_arguments)]
-    fn number(&self, st: &DiffState, i: usize, f: usize, n: Option<u32>, side: Side, kind: LineKind, selected: bool, digits: u32) -> El {
+    fn number(&self, st: &DiffState, i: usize, f: usize, n: Option<u32>, side: Side, kind: LineKind, selected: bool, cursor: bool, digits: u32) -> El {
         let l = &self.look;
         let unified = st.mode() == DiffMode::Unified;
         let mut c = row().w(l.number_w(digits)).min_h(l.line_h()).self_stretch().px(8.0).justify_end().items_start().a11y_hidden();
         if !unified {
-            c = c.fill(l.gutter_fill(kind, selected));
+            let base = opaque_over(l.gutter_fill(kind, selected), Color { a: 1.0, ..l.bg });
+            c = c.fill(if cursor { crate::over(l.hover, base) } else { base });
         }
         if let Some(n) = n {
             let color = if selected { l.text } else { l.tints(kind).map_or(l.faint, |t| t.number) };
@@ -128,25 +161,38 @@ impl View {
         self.bind.bind_number_drag(c.cursor(Cursor::Pointer), GutterDrag { file: f, at, side, unified, row_at: i as u32 })
     }
 
-    /// The "+" that appears by the numbers of the hovered line.
-    fn plus(&self, f: usize, at: LineRef) -> El {
+    /// The "+" that appears by the numbers of the hovered or cursor line.
+    fn plus(&self, f: usize, at: LineRef, visible: bool) -> El {
         let l = &self.look;
-        let button = row()
+        let mut button = row()
             .key("plus")
-            .size(16.0, 16.0)
+            .size(l.glyph(16.0), l.glyph(16.0))
             .center()
             .radius(4.0)
             .fill(l.accent)
-            .group_opacity(0.0, 1.0)
             .cursor(Cursor::Pointer)
             .role("button")
             .label(self.label(DiffLabel::CommentLine))
-            .child(icon(&PLUS, 12.0).color(l.on_accent));
+            .child(icon(&PLUS, l.glyph(12.0)).color(l.on_accent));
+        if !visible {
+            button = button.group_opacity(0.0, 1.0);
+        }
         self.bind.bind_plus(button, f, at)
     }
 
     /// The code of a line: syntax colours under word changes, tabs padded to four columns.
-    fn code(&self, st: &DiffState, f: usize, c: &Cell<'_>, copy: bool, side: Side, row_key: &str) -> El {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn code(
+        &self,
+        st: &DiffState,
+        f: usize,
+        c: &Cell<'_>,
+        copy: bool,
+        side: Side,
+        row_key: &str,
+        highlights: Vec<TextHighlight>,
+        row_fill: Color,
+    ) -> El {
         let l = &self.look;
         let (src, n) = match (side, c.old, c.new) {
             (Side::Old, Some(n), _) => (Side::Old, n),
@@ -159,21 +205,33 @@ impl View {
             .map(|(r, p)| (r, l.syntax.paint(p)))
             .collect();
         let word = l.tints(c.kind).map(|t| t.word);
-        let spans = layer(c.text.len(), &syntax, word.map_or(&[][..], |_| c.changes), word);
+        let surface = LineSurface {
+            line_fill: row_fill,
+            base_ink: l.text,
+            word_fill: word,
+            contrast_floor: l.text_floor,
+        };
+        let (line_ink, spans) = layer(c.text.len(), &syntax, word.map_or(&[][..], |_| c.changes), surface);
         let split_unwrapped = !st.wraps() && st.mode() == DiffMode::Split;
-        let (shown, spans, pads) = tabbed(c.text, spans, st.wraps());
-        let mut t = rich(shown, spans).font(l.font).color(l.text).key("text");
+        let (shown, spans, highlights, pads) = tabbed(c.text, spans, highlights, st.wraps());
+        let mut t = rich(shown, spans).font(l.font).color(line_ink).key("text");
+        if !highlights.is_empty() {
+            t = t.text_highlights(highlights);
+        }
         t = if st.wraps() { t.w_full() } else { t.nowrap() };
         if split_unwrapped {
             t = t.live_offset(st.split_scroll_x());
         }
         if copy {
-            t = t.selectable(true).selection_color(l.selection);
+            t = t.selectable(true).trailing_space_on_double_click(self.trailing_space_on_double_click).selection_color(l.selection);
             t = pads.into_iter().fold(t, |t, r| t.uncopied(r));
         }
         let mut box_el = col().grow(1.0).min_w(0.0).pl(CODE_PAD.0).pr(CODE_PAD.1);
         if split_unwrapped {
             box_el = box_el.items_start().clip_soft(0.0);
+        }
+        if self.touch_select_code {
+            box_el = self.bind.bind_code_tap(box_el, f, LineRef::new(src, n));
         }
         let mut code = self.bind.bind_code_hover(
             box_el.child(t),
@@ -193,5 +251,18 @@ impl View {
     pub(super) fn gutter_w(&self, st: &DiffState, f: usize) -> f32 {
         let n = self.look.number_w(st.digits(f));
         BAR + if st.mode() == DiffMode::Unified { 2.0 * n } else { n }
+    }
+}
+impl<S: 'static> DiffView<S> {
+    /// Exact annotation gutter width in points (`BAR + 2 * number_w` unified, `BAR + number_w` split).
+    pub fn annotation_gutter_w(&self, st: &DiffState, file: usize) -> f32 {
+        let adv = self.look.code_font.map_or_else(|| st.resolved_mono_advance(), crate::diff::state::mono_advance);
+        let n = (st.digits(file) as f32 * adv + 16.0).ceil();
+        BAR + if st.mode() == DiffMode::Unified { 2.0 * n } else { n }
+    }
+    /// Clamps and sticks a full-width annotation to the viewport when unwrapped (`!st.wrap()`).
+    pub fn sticky_annotation(st: &DiffState, el: El) -> El {
+        let w = st.view_width();
+        if w > 0.0 && !st.wrap() { el.w(w).sticky_left(0.0) } else { el }
     }
 }

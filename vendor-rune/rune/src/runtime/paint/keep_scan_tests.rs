@@ -23,7 +23,7 @@ fn make(mark: bool) -> Runtime<State> {
     let mut rt = Runtime::new(State { mark: None }, view, (320.0, 320.0), Env::new(true, 2.0));
     rt.frame(0.0);
     if mark {
-        rt.state.mark = Some(rt.core().tree.nodes[idx(&rt, "t2")].path.clone());
+        rt.state.mark = Some(rt.core().tree.nodes[idx(&rt, "t2")].path.to_string());
         rt.invalidate();
         rt.frame(1.0 / 60.0);
     }
@@ -281,4 +281,246 @@ fn folded_layer_descendants_never_copy_independently_while_owner_stays_keepable(
         }
         assert_eq!(strict.paint_keep_mismatches(), 0, "virtual nested scale={scale}: strict mismatches");
     }
+}
+
+#[test]
+fn follow_keeps_preserves_paint_keep_and_matches_fresh_paint() {
+    use crate::{GrowthSpec, ScrollSpec, row};
+
+    fn layout_view(grow: &f32, _: &mut Cx<f32>) -> El {
+        let mut sidebar = col().key("sidebar").size(140.0, 220.0).gap(4.0);
+        for k in 0..10 {
+            sidebar = sidebar.child(
+                row()
+                    .key(format!("nav-{k}"))
+                    .size(120.0, 16.0)
+                    .child(el().key(format!("dot-{k}")).size(8.0, 8.0).fill(Color::WHITE))
+                    .child(text(format!("item {k}")).key(format!("lbl-{k}")).size(90.0, 14.0)),
+            );
+        }
+        let mut stack = col().key("stack").w_full().growth(GrowthSpec::default())
+            .child(el().key("lead").w_full().h(300.0).fill(Color { r: 0.1, g: 0.1, b: 0.12, a: 1.0 }))
+            .child(el().key("grow").w_full().h(*grow).fill(Color { r: 0.2, g: 0.3, b: 0.5, a: 1.0 }))
+            .child(el().key("anchor").w_full().h(24.0).fill(Color { r: 0.4, g: 0.6, b: 0.3, a: 1.0 }));
+        for k in 0..8 {
+            stack = stack.child(
+                el().key(format!("tail-{k}"))
+                    .w_full()
+                    .h(40.0)
+                    .fill(Color { r: 0.15, g: 0.15, b: 0.2, a: 1.0 }),
+            );
+        }
+        let pane = col()
+            .key("pane")
+            .size(260.0, 220.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(
+                col().w_full()
+                    .child(el().key("hdr").w_full().h(24.0).sticky_top(0.0).fill(Color { r: 0.25, g: 0.25, b: 0.3, a: 1.0 }))
+                    .child(stack),
+            );
+        row().key("root").size(400.0, 220.0).child(sidebar).child(pane)
+    }
+
+    let dt = 1.0 / 120.0;
+    let setup = || {
+        let mut rt = Runtime::new(0.0f32, layout_view, (400.0, 220.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.update(|_, tx| {
+            tx.instant();
+            tx.scroll_to_y("pane", 240.0);
+        });
+        rt.frame(dt);
+        rt.update(|grow, tx| {
+            *grow = 180.0;
+            tx.keep_on_screen("anchor");
+        });
+        rt
+    };
+
+    let mut strict = setup();
+    #[cfg(debug_assertions)]
+    strict.set_paint_keep_strict(true);
+    let mut copy = setup();
+    copy.core_mut().paint.keep.force_copy = true;
+    let mut fresh = setup();
+
+    let pane_id = strict.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("pane")).unwrap().id;
+    let mut kept_during_follow = 0usize;
+    let mut max_kept_on_follow = 0usize;
+
+    for f in 0..120 {
+        let before_y = strict.core().scroll.scrolls[&pane_id].offset;
+        strict.frame(dt);
+        copy.frame(dt);
+        fresh.core_mut().paint.keep.off_once = true;
+        fresh.frame(dt);
+
+        // `off_once = true` must stay fresh across any follow_keeps compensating rebuilds too.
+        assert!(!fresh.core().paint.keep.on, "frame {f}: off_once must force PaintKeep off for the full frame");
+
+        let after_y = strict.core().scroll.scrolls[&pane_id].offset;
+        if (after_y - before_y).abs() > 1e-3 {
+            assert!(copy.core().paint.keep.on, "frame {f}: PaintKeep must stay active across follow_keeps compensation");
+            kept_during_follow += 1;
+            max_kept_on_follow = max_kept_on_follow.max(copy.core().paint.keep.last_kept);
+        }
+
+        assert_eq!(
+            bytemuck::cast_slice::<Instance, u8>(&copy.core().instances),
+            bytemuck::cast_slice::<Instance, u8>(&fresh.core().instances),
+            "frame {f}: follow_keeps PaintKeep instances differ from fresh paint",
+        );
+        assert_eq!(copy.core().hit.hits, fresh.core().hit.hits, "frame {f}: hits differ");
+        assert_eq!(copy.core().paint.drawn, fresh.core().paint.drawn, "frame {f}: drawn rects differ");
+        assert_eq!(copy.core().scroll.stuck, fresh.core().scroll.stuck, "frame {f}: scroll.stuck differs");
+    }
+
+    assert!(kept_during_follow >= 10, "expected follow_keeps to compensate scroll across growth frames, got {kept_during_follow}");
+    // All 10 sidebar nav rows (3 nodes each = 30) plus sidebar wrapper stay reusable via PaintKeep.
+    assert!(max_kept_on_follow >= 30, "expected unchanged sidebar subtrees reused on follow_keeps frames, got {max_kept_on_follow}");
+    assert_eq!(strict.paint_keep_mismatches(), 0, "zero strict PaintKeep mismatches across follow_keeps");
+}
+
+#[test]
+fn set_paint_keep_copies_toggles_between_copy_and_verify_paths() {
+    use crate::{ScrollSpec, row};
+
+    struct ToggleState {
+        ticks: u32,
+    }
+
+    fn toggle_view(s: &ToggleState, _: &mut Cx<ToggleState>) -> El {
+        let rows = (0..16).map(|i| {
+            row().key(format!("row-{i}")).size(240.0, 28.0).gap(6.0).children([
+                el().key(format!("box-{i}")).size(16.0, 16.0).radius(4.0).fill(Color::WHITE),
+                text(format!("Row {i} static content")).key(format!("lbl-{i}")).size(180.0, 18.0),
+            ])
+        });
+        col().size(260.0, 200.0).children([
+            text(format!("tick {}", s.ticks)).key("counter").size(120.0, 20.0),
+            col()
+                .key("list")
+                .size(260.0, 180.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .children(rows),
+        ])
+    }
+
+    let make_rt = || Runtime::new(ToggleState { ticks: 0 }, toggle_view, (260.0, 200.0), Env::new(true, 2.0));
+    let dt = 1.0 / 60.0;
+    let assert_parity = |rt: &Runtime<ToggleState>, fresh: &Runtime<ToggleState>, label: &str| {
+        assert_eq!(
+            bytemuck::cast_slice::<Instance, u8>(&rt.core().instances),
+            bytemuck::cast_slice::<Instance, u8>(&fresh.core().instances),
+            "{label}: instances differ from fresh paint",
+        );
+        assert_eq!(rt.core().hit.hits, fresh.core().hit.hits, "{label}: hits differ");
+        assert_eq!(rt.core().paint.drawn, fresh.core().paint.drawn, "{label}: drawn rects differ");
+    };
+
+    let mut rt = make_rt();
+    let mut fresh = make_rt();
+    #[cfg(debug_assertions)]
+    assert!(!rt.core().paint.keep.force_copy, "copies mode must default to off in debug builds");
+
+    // Warm frame 0 on both runtimes.
+    rt.frame(0.0);
+    fresh.frame(0.0);
+
+    // 1. Default (disabled) path in debug builds: unshifted reuse runs debug verify pass.
+    rt.update(|s, _| s.ticks += 1);
+    rt.frame(dt);
+    fresh.update(|s, _| s.ticks += 1);
+    fresh.core_mut().paint.keep.off_once = true;
+    fresh.frame(dt);
+    assert!(rt.paint_keep_last_kept() >= 32, "expected static rows kept on unshifted verify frame");
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+    #[cfg(debug_assertions)]
+    {
+        assert!(rt.core().paint.keep.verify.iter().any(|&o| o != NONE), "debug verify pass must populate verify table when copies is false");
+        assert!(rt.core().paint.keep.verify_span.1 > rt.core().paint.keep.verify_span.0);
+    }
+    assert_parity(&rt, &fresh, "disabled unshifted");
+
+    // 2. Default (disabled) path in debug builds: scroll-shifted reuse runs shifted verify pass.
+    rt.update(|_, tx| tx.scroll_to_y("list", 24.0));
+    rt.frame(dt);
+    fresh.update(|_, tx| tx.scroll_to_y("list", 24.0));
+    fresh.core_mut().paint.keep.off_once = true;
+    fresh.frame(dt);
+    assert!(rt.paint_keep_last_kept() >= 16, "expected scrolled rows kept on shifted verify frame");
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+    #[cfg(debug_assertions)]
+    assert!(rt.core().paint.keep.verify_shift.iter().any(Option::is_some), "debug verify pass must populate verify_shift on scroll when copies is false");
+    assert_parity(&rt, &fresh, "disabled shifted");
+
+    // 3. Enabled path (`set_paint_keep_copies(true)`): copies both unshifted and scroll-shifted
+    //    subtrees directly without running the debug verify pass, matching fresh paint bit-for-bit.
+    rt.set_paint_keep_copies(true);
+    #[cfg(debug_assertions)]
+    assert!(rt.core().paint.keep.force_copy);
+
+    rt.update(|s, _| s.ticks += 1);
+    rt.frame(dt);
+    fresh.update(|s, _| s.ticks += 1);
+    fresh.core_mut().paint.keep.off_once = true;
+    fresh.frame(dt);
+    assert!(rt.paint_keep_last_kept() >= 32, "expected static rows copied when copies is true");
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+    #[cfg(debug_assertions)]
+    {
+        assert!(rt.core().paint.keep.verify.is_empty(), "verify table must stay empty when copies is true");
+        assert!(rt.core().paint.keep.verify_shift.is_empty(), "verify_shift must stay empty when copies is true");
+        assert_eq!(rt.core().paint.keep.verify_span, (0, 0));
+    }
+    assert_parity(&rt, &fresh, "enabled unshifted");
+
+    rt.update(|_, tx| tx.scroll_to_y("list", 48.0));
+    rt.frame(dt);
+    fresh.update(|_, tx| tx.scroll_to_y("list", 48.0));
+    fresh.core_mut().paint.keep.off_once = true;
+    fresh.frame(dt);
+    assert!(rt.paint_keep_last_kept() >= 16, "expected scrolled rows copied when copies is true");
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+    #[cfg(debug_assertions)]
+    {
+        assert!(rt.core().paint.keep.verify.is_empty());
+        assert!(rt.core().paint.keep.verify_shift.is_empty());
+    }
+    assert_parity(&rt, &fresh, "enabled shifted");
+
+    // 4. `release_hidden` preserves `set_paint_keep_copies(true)` so hidden/shown cycles stay in copy mode.
+    rt.core_mut().paint.keep.release_hidden();
+    #[cfg(debug_assertions)]
+    assert!(rt.core().paint.keep.force_copy, "release_hidden must preserve set_paint_keep_copies");
+    rt.update(|s, _| s.ticks += 1);
+    rt.frame(dt);
+    fresh.update(|s, _| s.ticks += 1);
+    fresh.core_mut().paint.keep.off_once = true;
+    fresh.frame(dt);
+    rt.update(|s, _| s.ticks += 1);
+    rt.frame(dt);
+    fresh.update(|s, _| s.ticks += 1);
+    fresh.core_mut().paint.keep.off_once = true;
+    fresh.frame(dt);
+    assert!(rt.paint_keep_last_kept() >= 32);
+    #[cfg(debug_assertions)]
+    assert!(rt.core().paint.keep.verify.is_empty());
+    assert_parity(&rt, &fresh, "post release_hidden enabled");
+
+    // 5. Toggling back off via `RuntimeCore::set_paint_keep_copies(false)` resumes debug verification.
+    rt.core_mut().set_paint_keep_copies(false);
+    #[cfg(debug_assertions)]
+    assert!(!rt.core().paint.keep.force_copy);
+    rt.update(|s, _| s.ticks += 1);
+    rt.frame(dt);
+    fresh.update(|s, _| s.ticks += 1);
+    fresh.core_mut().paint.keep.off_once = true;
+    fresh.frame(dt);
+    assert!(rt.paint_keep_last_kept() >= 32);
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+    #[cfg(debug_assertions)]
+    assert!(rt.core().paint.keep.verify.iter().any(|&o| o != NONE), "toggling copies back to false must resume debug verify pass");
+    assert_parity(&rt, &fresh, "re-disabled unshifted");
 }

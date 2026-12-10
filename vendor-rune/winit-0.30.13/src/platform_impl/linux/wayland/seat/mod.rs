@@ -25,9 +25,12 @@ mod pointer;
 mod text_input;
 mod touch;
 
+pub use pointer::axis_value120::HighResAxisState;
 pub use pointer::pointer_gestures::{PinchGestureData, PointerGesturesState};
 pub use pointer::relative_pointer::RelativePointerState;
-pub use pointer::{PointerConstraintsState, WinitPointerData, WinitPointerDataExt};
+pub use pointer::{
+    PointerConstraintsState, PointerWarpState, WinitPointerData, WinitPointerDataExt,
+};
 pub use text_input::{TextInputState, ZwpTextInputV3Ext};
 
 use keyboard::{KeyboardData, KeyboardState};
@@ -38,6 +41,9 @@ use touch::TouchPoint;
 pub struct WinitSeatState {
     /// The pointer bound on the seat.
     pointer: Option<Arc<ThemedPointer<WinitPointerData>>>,
+
+    /// Whether a companion `wl_seat` v8+ `wl_pointer` handles axis events for this seat.
+    pub(crate) has_high_res_pointer: bool,
 
     /// The touch bound on the seat.
     touch: Option<WlTouch>,
