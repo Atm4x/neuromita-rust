@@ -7,7 +7,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::{
-    identity::{ActorId, CharacterId, RequestId},
+    identity::{CharacterId, RequestId},
     interaction::TurnIntent,
 };
 
@@ -290,16 +290,19 @@ impl SessionTimeline {
         self.store.owners(self.session)
     }
 
-    pub(crate) fn bind_owner(
-        &mut self,
-        template: CharacterId,
-    ) -> Result<domain::CharacterOwner, domain::TimelineError> {
-        let owner = domain::CharacterOwner::bind(
-            domain::ActorKey::new(self.session, ActorId::new()),
-            template,
-        );
-        self.store.bind_owner(owner)?;
-        Ok(owner)
+    /// A session owns one primary instance of every template. Opening a session
+    /// that predates actor identity fails here instead of minting fresh keys.
+    fn require_primary_owners(&self) -> Result<(), domain::TimelineError> {
+        let owners = self.store.owners(self.session)?;
+        let missing = CharacterId::ALL
+            .into_iter()
+            .find(|template| !owners.iter().any(|owner| owner.is_primary() && owner.template() == *template));
+        match missing {
+            None => Ok(()),
+            Some(_) => Err(domain::TimelineError::Storage(
+                "session predates actor identity; open or import a session with primary actors".into(),
+            )),
+        }
     }
 
     pub(crate) fn new() -> Self {
@@ -369,7 +372,7 @@ impl SessionTimeline {
                     return Err(domain::TimelineError::Conflict);
                 }
                 let context_updates = Self::context_channels(&store, selection.branch_id)?;
-                Ok(Self {
+                let timeline = Self {
                     session,
                     branch: selection.branch_id,
                     store: Box::new(store),
@@ -379,7 +382,9 @@ impl SessionTimeline {
                     memory_updates: Self::memory_channels(),
                     context_summaries: RefCell::new(ContextSummaryCache::default()),
                     selection_repository: Some(selection_repository),
-                })
+                };
+                timeline.require_primary_owners()?;
+                Ok(timeline)
             }
         }
     }
@@ -3511,8 +3516,12 @@ mod tests {
     #[test]
     fn actor_binding_rejects_rebinding_an_actor_to_another_template() {
         let mut timeline = SessionTimeline::new();
-        let owner = timeline.bind_owner(CharacterId::Crazy).unwrap();
-        let conflicting = domain::CharacterOwner::bind(
+        let owner = domain::CharacterOwner::instance(
+            domain::ActorKey::new(timeline.session(), domain::ActorId::new()),
+            CharacterId::Crazy,
+        );
+        timeline.store.bind_owner(owner).unwrap();
+        let conflicting = domain::CharacterOwner::instance(
             domain::ActorKey::new(owner.session(), owner.actor()),
             CharacterId::Kind,
         );
@@ -3520,6 +3529,64 @@ mod tests {
             timeline.store.bind_owner(conflicting),
             Err(domain::TimelineError::Conflict)
         );
-        assert_eq!(timeline.owners().unwrap(), vec![owner]);
+        assert_eq!(timeline.owners().unwrap().last().copied(), Some(owner));
+    }
+
+    #[test]
+    fn a_session_owns_exactly_one_primary_actor_per_template() {
+        let mut timeline = SessionTimeline::new();
+        let session = timeline.session();
+        let primary = timeline
+            .store
+            .ensure_primary_owner(session, CharacterId::Crazy)
+            .unwrap();
+        assert!(primary.is_primary());
+        assert_eq!(
+            timeline
+                .store
+                .ensure_primary_owner(session, CharacterId::Crazy)
+                .unwrap(),
+            primary
+        );
+        let second_primary = domain::CharacterOwner::primary(
+            domain::ActorKey::new(session, domain::ActorId::new()),
+            CharacterId::Crazy,
+        );
+        assert_eq!(
+            timeline.store.bind_owner(second_primary),
+            Err(domain::TimelineError::Conflict)
+        );
+        let owners = timeline.owners().unwrap();
+        for template in CharacterId::ALL {
+            let primaries = owners
+                .iter()
+                .filter(|owner| owner.is_primary() && owner.template() == template)
+                .count();
+            assert_eq!(primaries, 1, "template {template:?}");
+        }
+    }
+
+    #[test]
+    fn one_actor_identity_cannot_belong_to_two_sessions() {
+        let mut timeline = SessionTimeline::new();
+        let first = timeline.owners().unwrap()[0];
+        let other_session = domain::SessionId::new();
+        let stolen = domain::CharacterOwner::instance(
+            domain::ActorKey::new(other_session, first.actor()),
+            first.template(),
+        );
+        assert_eq!(
+            timeline.store.bind_owner(stolen),
+            Err(domain::TimelineError::Conflict)
+        );
+        assert_eq!(
+            timeline
+                .owners()
+                .unwrap()
+                .iter()
+                .filter(|owner| owner.actor() == first.actor())
+                .count(),
+            1
+        );
     }
 }

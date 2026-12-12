@@ -18,6 +18,11 @@ pub trait TimelineRepository {
     ) -> Result<BranchInfo, TimelineError>;
     fn owners(&self, session: SessionId) -> Result<Vec<CharacterOwner>, TimelineError>;
     fn bind_owner(&mut self, owner: CharacterOwner) -> Result<(), TimelineError>;
+    fn ensure_primary_owner(
+        &mut self,
+        session: SessionId,
+        template: CharacterId,
+    ) -> Result<CharacterOwner, TimelineError>;
     fn branch(&self, id: BranchId) -> Result<BranchInfo, TimelineError>;
     fn world(&self, id: BranchId) -> Result<Vec<TimelineFact>, TimelineError>;
     /// Discover only fork markers for one session and recipient. Does not
@@ -320,6 +325,13 @@ impl TimelineRepository for TimelineStore {
     }
     fn bind_owner(&mut self, owner: CharacterOwner) -> Result<(), TimelineError> {
         TimelineStore::bind_owner(self, owner)
+    }
+    fn ensure_primary_owner(
+        &mut self,
+        session: SessionId,
+        template: CharacterId,
+    ) -> Result<CharacterOwner, TimelineError> {
+        TimelineStore::ensure_primary_owner(self, session, template)
     }
     fn branch(&self, id: BranchId) -> Result<BranchInfo, TimelineError> {
         TimelineStore::branch(self, id)

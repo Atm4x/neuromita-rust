@@ -15,9 +15,11 @@ use thiserror::Error;
 
 use crate::timeline::domain::{Branch, Receipt};
 use crate::timeline::domain::{
-    BranchId, BranchInfo, EventDraft, EventKind, SessionId, SessionProvenance, TimelineAssetRef,
-    TimelineError, TimelineFact, TimelineStore, canonical_message_content, parse_message_content,
+    ActorId, ActorKey, ActorRole, BranchId, BranchInfo, CharacterOwner, EventDraft, EventKind,
+    SessionId, SessionProvenance, TimelineAssetRef, TimelineError, TimelineFact, TimelineStore,
+    canonical_message_content, parse_message_content,
 };
+use crate::identity::CharacterId;
 
 #[cfg(feature = "sqlite-system")]
 use super::SqliteTimelineRepository;
@@ -29,7 +31,7 @@ mod cleanup;
 pub use cleanup::{ImageCleanupPlan, ImageCleanupReceipt, PinnedTimelineBackup, inspect_profile_images, cleanup_profile_images};
 
 const FORMAT: &str = "neuromita.timeline.session";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const MAX_ARCHIVE_BYTES: usize = 96 * 1024 * 1024;
 const MAX_ASSETS: usize = 256;
 const MAX_BRANCHES: usize = 256;
@@ -38,12 +40,15 @@ const MAX_SINGLE_BINARY: u64 = 16 * 1024 * 1024;
 const MAX_TOTAL_BINARY: u64 = 64 * 1024 * 1024;
 
 type ArchiveBinaries = Vec<(TimelineAssetRef, Vec<u8>)>;
-type PreparedImport = (
-    SessionId,
-    Vec<Branch>,
-    ArchiveBinaries,
-    Option<SessionProvenance>,
-);
+
+/// Everything one validated archive contributes to a destination session.
+struct PreparedArchive {
+    session: SessionId,
+    branches: Vec<Branch>,
+    binaries: ArchiveBinaries,
+    provenance: Option<SessionProvenance>,
+    owners: Vec<CharacterOwner>,
+}
 
 #[derive(Debug, Error)]
 pub enum SessionArchiveError {
@@ -74,9 +79,38 @@ struct Envelope {
     root: BranchId,
     created_at_utc: String,
     branches: Vec<ArchivedBranch>,
+    actors: Vec<ArchivedActor>,
     assets: Vec<ArchivedAsset>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     provenance: Option<SessionProvenance>,
+}
+
+/// One immutable instance binding. Archives carry identity so an import never
+/// mints replacement keys for an existing session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArchivedActor {
+    actor_id: ActorId,
+    template: CharacterId,
+    role: ActorRole,
+}
+
+impl ArchivedActor {
+    fn from_owner(owner: CharacterOwner) -> Self {
+        Self {
+            actor_id: owner.actor(),
+            template: owner.template(),
+            role: owner.role(),
+        }
+    }
+
+    fn to_owner(&self, session: SessionId) -> CharacterOwner {
+        let key = ActorKey::new(session, self.actor_id);
+        match self.role {
+            ActorRole::Primary => CharacterOwner::primary(key, self.template),
+            ActorRole::Instance => CharacterOwner::instance(key, self.template),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -317,12 +351,13 @@ fn validate_receipts(branch: &ArchivedBranch) -> Result<(), SessionArchiveError>
 
 fn validate_envelope(
     envelope: &Envelope,
-) -> Result<(Vec<Branch>, ArchiveBinaries), SessionArchiveError> {
+) -> Result<(Vec<Branch>, ArchiveBinaries, Vec<CharacterOwner>), SessionArchiveError> {
     if envelope.format != FORMAT || envelope.version != VERSION {
         return Err(SessionArchiveError::Invalid(
             "unknown archive format or version",
         ));
     }
+    let owners = archive_owners(envelope)?;
     let utc = DateTime::parse_from_rfc3339(&envelope.created_at_utc)
         .map_err(|_| SessionArchiveError::Invalid("timestamp not ISO 8601"))?;
     if utc.offset().local_minus_utc() != 0 || !envelope.created_at_utc.ends_with('Z') {
@@ -490,7 +525,31 @@ fn validate_envelope(
     }
     let refs = references(&envelope.branches)?;
     let binaries = checked_binaries(envelope, &refs)?;
-    Ok((ordered, binaries))
+    Ok((ordered, binaries, owners))
+}
+
+/// Every session owns exactly one primary instance per template, so an archive
+/// must carry that complete identity instead of letting an import mint keys.
+fn archive_owners(envelope: &Envelope) -> Result<Vec<CharacterOwner>, SessionArchiveError> {
+    let mut seen = HashSet::new();
+    let mut primaries = HashSet::new();
+    let mut owners = Vec::with_capacity(envelope.actors.len());
+    for actor in &envelope.actors {
+        if !seen.insert(actor.actor_id) {
+            return Err(SessionArchiveError::Invalid("duplicate actor identity"));
+        }
+        if actor.role == ActorRole::Primary && !primaries.insert(actor.template) {
+            return Err(SessionArchiveError::Invalid("duplicate primary actor"));
+        }
+        owners.push(actor.to_owner(envelope.session_id));
+    }
+    if CharacterId::ALL
+        .into_iter()
+        .any(|template| !primaries.contains(&template))
+    {
+        return Err(SessionArchiveError::Invalid("missing primary actor"));
+    }
+    Ok(owners)
 }
 
 /// Read-only retention manifest across every canonical session/branch and each
@@ -508,8 +567,7 @@ pub fn retention_manifest_memory(
         .collect::<Vec<_>>();
     let mut retained = collect_references(&local)?;
     for archive in retained_archives {
-        let (_, _, binaries, _) = prepare_import(archive)?;
-        for (reference, _) in binaries {
+        for (reference, _) in prepare_import(archive)?.binaries {
             if retained
                 .insert(reference.digest.clone(), reference.clone())
                 .is_some_and(|previous| previous != reference)
@@ -729,6 +787,13 @@ pub fn export_memory(
             data_base64: STANDARD.encode(bytes),
         });
     }
+    let mut actors = store
+        .owners(session)
+        .iter()
+        .copied()
+        .map(ArchivedActor::from_owner)
+        .collect::<Vec<_>>();
+    actors.sort_by_key(|actor| actor.actor_id.0);
     let envelope = Envelope {
         format: FORMAT.into(),
         version: VERSION,
@@ -736,6 +801,7 @@ pub fn export_memory(
         root,
         created_at_utc: timestamp,
         branches,
+        actors,
         assets: archive_assets,
         provenance: store.session_provenance(session).cloned(),
     };
@@ -748,14 +814,20 @@ pub fn export_memory(
     Ok(bytes)
 }
 
-fn prepare_import(bytes: &[u8]) -> Result<PreparedImport, SessionArchiveError> {
+fn prepare_import(bytes: &[u8]) -> Result<PreparedArchive, SessionArchiveError> {
     if bytes.len() > MAX_ARCHIVE_BYTES {
         return Err(SessionArchiveError::Invalid("archive byte limit"));
     }
     let archive = serde_json::from_slice::<Envelope>(bytes)
         .map_err(|_| SessionArchiveError::Invalid("archive JSON or unknown field"))?;
-    let (branches, assets) = validate_envelope(&archive)?;
-    Ok((archive.session_id, branches, assets, archive.provenance))
+    let (branches, assets, owners) = validate_envelope(&archive)?;
+    Ok(PreparedArchive {
+        session: archive.session_id,
+        branches,
+        binaries: assets,
+        provenance: archive.provenance,
+        owners,
+    })
 }
 
 fn import_assets(
@@ -779,7 +851,8 @@ pub fn import_memory(
     bytes: &[u8],
     assets: &TimelineAssetStore,
 ) -> Result<SessionId, SessionArchiveError> {
-    let (session, branches, binaries, provenance) = prepare_import(bytes)?;
+    let prepared = prepare_import(bytes)?;
+    let session = prepared.session;
     if store
         .persisted_branches()
         .iter()
@@ -787,8 +860,12 @@ pub fn import_memory(
     {
         return Err(SessionArchiveError::Conflict);
     }
-    import_assets(binaries, assets)?;
-    store.install_archive_branches_with_provenance(branches, provenance)?;
+    import_assets(prepared.binaries, assets)?;
+    store.install_archive_branches_with_provenance(
+        prepared.branches,
+        prepared.provenance,
+        prepared.owners,
+    )?;
     Ok(session)
 }
 
@@ -817,7 +894,8 @@ fn import_sqlite_with_selection(
     assets: &TimelineAssetStore,
     select_if_empty: bool,
 ) -> Result<SessionId, SessionArchiveError> {
-    let (session, branches, binaries, provenance) = prepare_import(bytes)?;
+    let prepared = prepare_import(bytes)?;
+    let session = prepared.session;
     if store
         .archive_snapshot()?
         .persisted_branches()
@@ -826,8 +904,13 @@ fn import_sqlite_with_selection(
     {
         return Err(SessionArchiveError::Conflict);
     }
-    import_assets(binaries, assets)?;
-    store.archive_install(branches, provenance, select_if_empty)?;
+    import_assets(prepared.binaries, assets)?;
+    store.archive_install(
+        prepared.branches,
+        prepared.provenance,
+        prepared.owners,
+        select_if_empty,
+    )?;
     Ok(session)
 }
 

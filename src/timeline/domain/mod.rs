@@ -31,9 +31,9 @@ pub use messages::{CharacterMessageProjection, MessageRole, ProjectedMessage, ch
 pub(crate) use messages::launcher_messages;
 pub use crate::identity::ActorId;
 pub use model::{
-    ActorKey, AppendGuard, AppliedEffect, BranchId, BranchInfo, CausalLink, CausalRelation,
-    CharacterBehavior, CharacterStateDelta, CharacterWorkingState, CharacterOwner, Event,
-    EventActor, EventDraft, EventKind, KnownEvent, SessionId, TimelineError, TimelineFact,
+    ActorKey, ActorRole, AppendGuard, AppliedEffect, BranchId, BranchInfo, CausalLink,
+    CausalRelation, CharacterBehavior, CharacterStateDelta, CharacterWorkingState, CharacterOwner,
+    Event, EventActor, EventDraft, EventKind, KnownEvent, SessionId, TimelineError, TimelineFact,
 };
 pub use projection::{character_view, knows, present_characters};
 pub use provenance::{ExternalEventProvenance, ExternalSessionSource, SessionProvenance};

@@ -25,6 +25,13 @@ impl TimelineRepository for Counted {
     fn bind_owner(&mut self, owner: CharacterOwner) -> Result<(), TimelineError> {
         TimelineStore::bind_owner(&mut self.inner, owner)
     }
+    fn ensure_primary_owner(
+        &mut self,
+        session: SessionId,
+        template: CharacterId,
+    ) -> Result<CharacterOwner, TimelineError> {
+        TimelineStore::ensure_primary_owner(&mut self.inner, session, template)
+    }
     fn branch(&self, id: BranchId) -> Result<BranchInfo, TimelineError> {
         TimelineStore::branch(&self.inner, id)
     }

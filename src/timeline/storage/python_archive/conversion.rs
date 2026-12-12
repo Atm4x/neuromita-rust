@@ -5,8 +5,8 @@ use serde_json::{Value, json};
 use super::{BoundPythonArchive, PythonArchiveError, PythonEvent};
 use crate::identity::{CharacterId, EventId};
 use crate::timeline::domain::{
-    Branch, BranchId, BranchInfo, CausalLink, CausalRelation, EventDraft, EventKind, Receipt,
-    SessionId, SessionProvenance, TimelineAssetRef, TimelineError, TimelineFact,
+    ActorKey, Branch, BranchId, BranchInfo, CausalLink, CausalRelation, CharacterOwner, EventDraft,
+    EventKind, Receipt, SessionId, SessionProvenance, TimelineAssetRef, TimelineError, TimelineFact,
     TimelineMessagePart, TimelineStore,
 };
 
@@ -44,6 +44,17 @@ impl PreparedPythonCanonical {
 }
 
 impl BoundPythonArchive<'_> {
+    /// A Python session predates native actor identity, so its one-time import
+    /// mints the primary instance each template needs. Nothing else reuses this.
+    fn legacy_primary_owners(session: SessionId) -> Vec<CharacterOwner> {
+        CharacterId::ALL
+            .into_iter()
+            .map(|template| {
+                CharacterOwner::primary(ActorKey::new(session, crate::identity::ActorId::new()), template)
+            })
+            .collect()
+    }
+
     /// Revalidate the current destination, stage verified binaries, and atomically
     /// install the complete canonical session with its exact Python provenance.
     /// If native publication fails, staged orphan blobs may remain, but no
@@ -55,10 +66,15 @@ impl BoundPythonArchive<'_> {
     ) -> Result<SessionId, PythonArchiveError> {
         let bound = self.source.bind_memory(destination, &self.observers)?;
         let prepared = bound.prepare_canonical()?;
+        let owners = Self::legacy_primary_owners(prepared.session);
         bound.stage_assets(assets)?;
         let session = prepared.session;
         destination
-            .install_archive_branches_with_provenance(prepared.branches, Some(prepared.provenance))
+            .install_archive_branches_with_provenance(
+                prepared.branches,
+                Some(prepared.provenance),
+                owners,
+            )
             .map_err(native_install_error)?;
         Ok(session)
     }
@@ -74,10 +90,11 @@ impl BoundPythonArchive<'_> {
     ) -> Result<SessionId, PythonArchiveError> {
         let bound = self.source.bind_sqlite(destination, &self.observers)?;
         let prepared = bound.prepare_canonical()?;
+        let owners = Self::legacy_primary_owners(prepared.session);
         bound.stage_assets(assets)?;
         let session = prepared.session;
         destination
-            .archive_install_with_provenance(prepared.branches, Some(prepared.provenance))
+            .archive_install_with_provenance(prepared.branches, Some(prepared.provenance), owners)
             .map_err(native_install_error)?;
         Ok(session)
     }

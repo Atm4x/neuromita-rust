@@ -488,14 +488,15 @@ impl CharacterRegistry {
                 .expect("memory expiration maintenance must commit at startup");
         }
         let owners = {
-            let mut timeline = timeline.lock().expect("timeline lock poisoned");
+            let timeline = timeline.lock().expect("timeline lock poisoned");
             let existing = timeline.owners().expect("actor bindings must load");
             let mut owners = HashMap::new();
             for id in CharacterId::ALL {
-                let owner = match existing.iter().find(|owner| owner.template() == id).copied() {
-                    Some(owner) => owner,
-                    None => timeline.bind_owner(id).expect("actor binding must persist"),
-                };
+                let owner = existing
+                    .iter()
+                    .find(|owner| owner.is_primary() && owner.template() == id)
+                    .copied()
+                    .expect("session must own a primary actor for every template");
                 owners.insert(id, owner);
             }
             owners
@@ -608,7 +609,7 @@ impl CharacterHandler {
         reminders: Option<ReminderBridge>,
     ) -> Self {
         let session = timeline.lock().expect("timeline lock poisoned").session();
-        let owner = CharacterOwner::bind(
+        let owner = CharacterOwner::instance(
             ActorKey::new(session, crate::identity::ActorId::new()),
             character.id,
         );
@@ -2323,7 +2324,7 @@ mod turn_tests {
         let (request, context) = prepare(&mut handler);
         let token = acceptance(&context);
         let before = handler.timeline.lock().unwrap().anchor();
-        handler.owner = CharacterOwner::bind(
+        handler.owner = CharacterOwner::instance(
             ActorKey::new(
                 crate::timeline::domain::SessionId::new(),
                 crate::identity::ActorId::new(),

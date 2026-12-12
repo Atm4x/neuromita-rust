@@ -12,7 +12,10 @@ use neuromita::timeline::storage::{
 use neuromita::{
     character::CharacterId,
     timeline::{
-        domain::{BranchId, EventDraft, EventKind, SessionId, TimelineRepository, TimelineStore},
+        domain::{
+            BranchId, CharacterOwner, EventDraft, EventKind, SessionId, TimelineRepository,
+            TimelineStore,
+        },
         storage::{
             archive::{
                 SessionArchiveError, export_memory, import_memory, retention_manifest_memory,
@@ -106,6 +109,54 @@ fn bytes_with_change(bytes: &[u8], change: impl FnOnce(&mut Value)) -> Vec<u8> {
     let mut value: Value = serde_json::from_slice(bytes).unwrap();
     change(&mut value);
     serde_json::to_vec(&value).unwrap()
+}
+
+fn sorted_owners(mut owners: Vec<CharacterOwner>) -> Vec<CharacterOwner> {
+    owners.sort_by_key(|owner| owner.actor().0);
+    owners
+}
+
+#[test]
+fn memory_archive_roundtrip_preserves_actor_identity() {
+    let temp = TestDir::new();
+    let origin_assets = TimelineAssetStore::new(temp.path().join("origin-assets"), 1024).unwrap();
+    let mut origin = TimelineStore::new();
+    let (session, ..) = build_session(&mut origin, &origin_assets);
+    let expected = sorted_owners(origin.owners(session).unwrap());
+    assert_eq!(
+        expected.iter().filter(|owner| owner.is_primary()).count(),
+        CharacterId::ALL.len()
+    );
+    let archive = export_memory(&origin, session, &origin_assets).unwrap();
+    let target_assets = TimelineAssetStore::new(temp.path().join("target-assets"), 1024).unwrap();
+    let mut target = TimelineStore::new();
+    import_memory(&mut target, &archive, &target_assets).unwrap();
+    assert_eq!(sorted_owners(target.owners(session).unwrap()), expected);
+}
+
+#[test]
+fn archive_rejects_duplicate_or_missing_primary_actors() {
+    let temp = TestDir::new();
+    let assets = TimelineAssetStore::new(temp.path().join("assets"), 1024).unwrap();
+    let mut origin = TimelineStore::new();
+    let (session, ..) = build_session(&mut origin, &assets);
+    let archive = export_memory(&origin, session, &assets).unwrap();
+    let duplicated = bytes_with_change(&archive, |value| {
+        let actors = value["actors"].as_array_mut().unwrap();
+        let duplicate = actors[0].clone();
+        actors.push(duplicate);
+    });
+    assert!(matches!(
+        import_memory(&mut TimelineStore::new(), &duplicated, &assets),
+        Err(SessionArchiveError::Invalid("duplicate actor identity"))
+    ));
+    let missing = bytes_with_change(&archive, |value| {
+        value["actors"].as_array_mut().unwrap().pop();
+    });
+    assert!(matches!(
+        import_memory(&mut TimelineStore::new(), &missing, &assets),
+        Err(SessionArchiveError::Invalid("missing primary actor"))
+    ));
 }
 
 #[test]

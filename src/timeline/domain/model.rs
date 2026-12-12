@@ -13,7 +13,7 @@ pub use crate::character::state::{CharacterBehavior, CharacterStateDelta, Charac
 use crate::identity::{ActorId, CharacterId, EventId};
 use crate::memory::MemoryChange;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct SessionId(pub Uuid);
 
 impl SessionId {
@@ -44,7 +44,7 @@ impl Default for BranchId {
 }
 
 /// Mutable-state key of one character instance inside a session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ActorKey {
     pub session: SessionId,
     pub actor: ActorId,
@@ -56,6 +56,19 @@ impl ActorKey {
     }
 }
 
+/// Why one instance exists in a session.
+///
+/// The primary instance is the one that template-addressed APIs, settings and
+/// the single-character interface resolve to. A session has at most one primary
+/// instance per template, while ordinary instances of the same template may
+/// coexist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActorRole {
+    Primary,
+    Instance,
+}
+
 /// Canonical binding of an instance key to its character template.
 ///
 /// The timeline resolves the binding before an owner exists, so the fields stay
@@ -64,11 +77,24 @@ impl ActorKey {
 pub struct CharacterOwner {
     key: ActorKey,
     template: CharacterId,
+    role: ActorRole,
 }
 
 impl CharacterOwner {
-    pub(crate) fn bind(key: ActorKey, template: CharacterId) -> Self {
-        Self { key, template }
+    pub(crate) fn primary(key: ActorKey, template: CharacterId) -> Self {
+        Self {
+            key,
+            template,
+            role: ActorRole::Primary,
+        }
+    }
+
+    pub(crate) fn instance(key: ActorKey, template: CharacterId) -> Self {
+        Self {
+            key,
+            template,
+            role: ActorRole::Instance,
+        }
     }
 
     pub fn key(&self) -> ActorKey {
@@ -85,6 +111,14 @@ impl CharacterOwner {
 
     pub fn template(&self) -> CharacterId {
         self.template
+    }
+
+    pub fn role(&self) -> ActorRole {
+        self.role
+    }
+
+    pub fn is_primary(&self) -> bool {
+        self.role == ActorRole::Primary
     }
 }
 

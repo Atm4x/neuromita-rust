@@ -5,9 +5,9 @@ use uuid::Uuid;
 
 use crate::identity::{CharacterId, EventId};
 use crate::timeline::domain::{
-    ActorId, ActorKey, AppendGuard, Branch, BranchId, BranchInfo, CharacterOwner, EventDraft,
-    EventKind, KnownEvent, Receipt, SessionId, SessionProvenance, TimelineError, TimelineFact,
-    TimelineRepository, TimelineStore, WorldLookup,
+    ActorId, ActorKey, ActorRole, AppendGuard, Branch, BranchId, BranchInfo, CharacterOwner,
+    EventDraft, EventKind, KnownEvent, Receipt, SessionId, SessionProvenance, TimelineError,
+    TimelineFact, TimelineRepository, TimelineStore, WorldLookup,
 };
 use crate::timeline::selection::{
     SessionWorkspace, TimelineSelection, TimelineSelectionRepository, TimelineTurn,
@@ -46,10 +46,13 @@ CREATE TABLE IF NOT EXISTS timeline_actors(
     ordinal INTEGER PRIMARY KEY,
     actor_id TEXT NOT NULL UNIQUE,
     session_id TEXT NOT NULL,
-    template TEXT NOT NULL
+    template TEXT NOT NULL,
+    role TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS timeline_actors_by_session
     ON timeline_actors(session_id, ordinal);
+CREATE UNIQUE INDEX IF NOT EXISTS timeline_primary_actor
+    ON timeline_actors(session_id, template) WHERE role = 'primary';
 CREATE TABLE IF NOT EXISTS timeline_branches(
     branch_id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,
@@ -231,6 +234,12 @@ impl SqliteTimelineRepository {
         conn.exec("BEGIN IMMEDIATE")?;
         let result = (|| {
             conn.exec(SCHEMA)?;
+            let actor_columns = conn.query("SELECT name FROM pragma_table_info('timeline_actors')", &[])?;
+            if !actor_columns.iter().any(|row| row[0] == "role") {
+                return Err(storage(
+                    "timeline_actors predates actor roles; open a new session instead",
+                ));
+            }
             let versions = conn.query("SELECT version FROM timeline_schema", &[])?;
             match versions.as_slice() {
                 [] => conn.write("INSERT INTO timeline_schema(version) VALUES('2')", &[]),
@@ -306,14 +315,16 @@ impl SqliteTimelineRepository {
         &mut self,
         branches: Vec<Branch>,
         provenance: Option<SessionProvenance>,
+        owners: Vec<CharacterOwner>,
     ) -> Result<(), TimelineError> {
-        self.archive_install(branches, provenance, false)
+        self.archive_install(branches, provenance, owners, false)
     }
 
     pub(crate) fn archive_install(
         &mut self,
         branches: Vec<Branch>,
         provenance: Option<SessionProvenance>,
+        owners: Vec<CharacterOwner>,
         select_if_empty: bool,
     ) -> Result<(), TimelineError> {
         let session = branches.first().map(|branch| branch.info.session_id);
@@ -323,9 +334,14 @@ impl SqliteTimelineRepository {
             .map(|branch| branch.info.id)
             .collect::<Vec<_>>();
         self.with_write(move |connection, store| {
-            store.install_archive_branches_with_provenance(branches, provenance)?;
+            store.install_archive_branches_with_provenance(branches, provenance, owners)?;
             for id in ids {
                 save_branch(connection, store, id)?;
+            }
+            if let Some(session) = session {
+                for owner in store.owners(session) {
+                    insert_actor(connection, *owner)?;
+                }
             }
             if let Some(session) = session
                 && let Some(provenance) = store.session_provenance(session)
@@ -628,6 +644,106 @@ impl SqliteTimelineRepository {
     }
 }
 
+fn actor_role_text(role: ActorRole) -> &'static str {
+    match role {
+        ActorRole::Primary => "primary",
+        ActorRole::Instance => "instance",
+    }
+}
+
+fn parse_actor_role(text: &str) -> Result<ActorRole, TimelineError> {
+    match text {
+        "primary" => Ok(ActorRole::Primary),
+        "instance" => Ok(ActorRole::Instance),
+        _ => Err(storage("unknown persisted actor role")),
+    }
+}
+
+fn actor_from_row(session: SessionId, row: &[String]) -> Result<CharacterOwner, TimelineError> {
+    let key = ActorKey::new(session, ActorId(parse_uuid(&row[0])?));
+    let template =
+        CharacterId::parse(&row[1]).ok_or_else(|| storage("unknown persisted actor template"))?;
+    Ok(match parse_actor_role(&row[2])? {
+        ActorRole::Primary => CharacterOwner::primary(key, template),
+        ActorRole::Instance => CharacterOwner::instance(key, template),
+    })
+}
+
+fn read_actors(
+    connection: &Connection,
+    session: SessionId,
+) -> Result<Vec<CharacterOwner>, TimelineError> {
+    let rows = connection.query(
+        "SELECT actor_id, template, role FROM timeline_actors WHERE session_id=? ORDER BY ordinal",
+        &[&session.0.to_string()],
+    )?;
+    rows.iter()
+        .map(|row| actor_from_row(session, row))
+        .collect()
+}
+
+fn read_actor(
+    connection: &Connection,
+    actor: ActorId,
+) -> Result<Option<CharacterOwner>, TimelineError> {
+    let rows = connection.query(
+        "SELECT actor_id, template, role, session_id FROM timeline_actors WHERE actor_id=?",
+        &[&actor.0.to_string()],
+    )?;
+    match rows.as_slice() {
+        [] => Ok(None),
+        [row] => {
+            let session = SessionId(parse_uuid(&row[3])?);
+            Ok(Some(actor_from_row(session, row)?))
+        }
+        _ => Err(TimelineError::Conflict),
+    }
+}
+
+fn read_primary_actor(
+    connection: &Connection,
+    session: SessionId,
+    template: CharacterId,
+) -> Result<Option<CharacterOwner>, TimelineError> {
+    let rows = connection.query(
+        "SELECT actor_id, template, role FROM timeline_actors
+         WHERE session_id=? AND template=? AND role='primary'",
+        &[&session.0.to_string(), template.as_str()],
+    )?;
+    match rows.as_slice() {
+        [] => Ok(None),
+        [row] => Ok(Some(actor_from_row(session, row)?)),
+        _ => Err(TimelineError::Conflict),
+    }
+}
+
+/// Writes one immutable binding. The partial unique index keeps a session at one
+/// primary instance per template, and the check below reports that as a conflict
+/// instead of a storage failure.
+fn insert_actor(connection: &Connection, owner: CharacterOwner) -> Result<(), TimelineError> {
+    if let Some(stored) = read_actor(connection, owner.actor())? {
+        return if stored == owner {
+            Ok(())
+        } else {
+            Err(TimelineError::Conflict)
+        };
+    }
+    if owner.is_primary() && read_primary_actor(connection, owner.session(), owner.template())?.is_some()
+    {
+        return Err(TimelineError::Conflict);
+    }
+    connection.write(
+        "INSERT INTO timeline_actors(actor_id, session_id, template, role) VALUES(?,?,?,?)",
+        &[
+            &owner.actor().0.to_string(),
+            &owner.session().0.to_string(),
+            owner.template().as_str(),
+            actor_role_text(owner.role()),
+        ],
+    )?;
+    Ok(())
+}
+
 fn revision(connection: &Connection) -> Result<u64, TimelineError> {
     let rows = connection.query("SELECT revision FROM timeline_revision WHERE slot=1", &[])?;
     let [row] = rows.as_slice() else {
@@ -717,7 +833,16 @@ fn load(connection: &Connection) -> Result<TimelineStore, TimelineError> {
             decode::<SessionProvenance>(&row[1])?,
         ));
     }
-    TimelineStore::load_persisted_with_provenance(branches, provenance)
+    let mut store = TimelineStore::load_persisted_with_provenance(branches, provenance)?;
+    for row in connection.query(
+        "SELECT actor_id, session_id, template, role FROM timeline_actors ORDER BY ordinal",
+        &[],
+    )? {
+        let session = SessionId(parse_uuid(&row[1])?);
+        let actor = actor_from_row(session, &[row[0].clone(), row[2].clone(), row[3].clone()])?;
+        store.bind_owner(actor)?;
+    }
+    Ok(store)
 }
 
 /// Materialized *facts*, not domain decisions. These indexes are derived from
@@ -1364,55 +1489,38 @@ impl TimelineRepository for SqliteTimelineRepository {
             let info = store.create_session(session, root)?;
             if !already_exists {
                 save_branch(connection, store, root)?;
+                for owner in store.owners(session) {
+                    insert_actor(connection, *owner)?;
+                }
             }
             Ok(info)
         })
     }
     fn owners(&self, session: SessionId) -> Result<Vec<CharacterOwner>, TimelineError> {
-        self.read_snapshot(|connection| {
-            let rows = connection.query(
-                "SELECT actor_id, template FROM timeline_actors WHERE session_id=? ORDER BY ordinal",
-                &[&session.0.to_string()],
-            )?;
-            rows.into_iter()
-                .map(|row| {
-                    let actor = ActorId(parse_uuid(&row[0])?);
-                    let template = CharacterId::parse(&row[1])
-                        .ok_or_else(|| storage("unknown persisted actor template"))?;
-                    Ok(CharacterOwner::bind(ActorKey::new(session, actor), template))
-                })
-                .collect()
-        })
+        self.read_snapshot(|connection| read_actors(connection, session))
     }
     fn bind_owner(&mut self, owner: CharacterOwner) -> Result<(), TimelineError> {
-        let connection = self.connection()?;
-        connection.exec("BEGIN IMMEDIATE")?;
-        let result = (|| {
-            let actor = owner.actor().0.to_string();
-            let session = owner.session().0.to_string();
-            let template = owner.template().as_str();
-            connection.write(
-                "INSERT INTO timeline_actors(actor_id, session_id, template) VALUES(?,?,?) ON CONFLICT(actor_id) DO NOTHING",
-                &[&actor, &session, template],
-            )?;
-            let rows = connection.query(
-                "SELECT session_id, template FROM timeline_actors WHERE actor_id=?",
-                &[&actor],
-            )?;
-            let [row] = rows.as_slice() else {
-                return Err(storage("actor binding was not persisted"));
-            };
-            if row[0] != session || row[1] != template {
-                return Err(TimelineError::Conflict);
+        self.with_write(|connection, _store| {
+            insert_actor(connection, owner)?;
+            match read_actor(connection, owner.actor())? {
+                Some(stored) if stored == owner => Ok(()),
+                _ => Err(TimelineError::Conflict),
             }
-            Ok(())
-        })();
-        if result.is_ok() {
-            connection.exec("COMMIT")?;
-        } else {
-            connection.exec("ROLLBACK")?;
-        }
-        result
+        })
+    }
+    fn ensure_primary_owner(
+        &mut self,
+        session: SessionId,
+        template: CharacterId,
+    ) -> Result<CharacterOwner, TimelineError> {
+        self.with_write(|connection, _store| {
+            if let Some(owner) = read_primary_actor(connection, session, template)? {
+                return Ok(owner);
+            }
+            let owner = CharacterOwner::primary(ActorKey::new(session, ActorId::new()), template);
+            insert_actor(connection, owner)?;
+            Ok(owner)
+        })
     }
     fn branch(&self, id: BranchId) -> Result<BranchInfo, TimelineError> {
         branch_info(&self.connection()?, id)
@@ -2885,6 +2993,60 @@ mod tests {
             Err(TimelineError::ConcurrentWrite),
         );
         assert_eq!(repo.world(branch).unwrap(), stored);
+    }
+
+    #[test]
+    fn persisted_actor_identity_is_global_across_sessions() {
+        let db = TestDb::new();
+        let mut repo = SqliteTimelineRepository::open(&db.0).unwrap();
+        let first = SessionId::new();
+        repo.create_session(first, BranchId::new()).unwrap();
+        let owners = repo.owners(first).unwrap();
+        assert_eq!(
+            owners.iter().filter(|owner| owner.is_primary()).count(),
+            CharacterId::ALL.len()
+        );
+        let second = SessionId::new();
+        repo.create_session(second, BranchId::new()).unwrap();
+        let stolen = CharacterOwner::instance(
+            ActorKey::new(second, owners[0].actor()),
+            owners[0].template(),
+        );
+        assert_eq!(repo.bind_owner(stolen), Err(TimelineError::Conflict));
+        drop(repo);
+        let reopened = SqliteTimelineRepository::open(&db.0).unwrap();
+        assert_eq!(reopened.owners(first).unwrap(), owners);
+        assert_eq!(
+            reopened.owners(second).unwrap().len(),
+            CharacterId::ALL.len()
+        );
+    }
+
+    #[test]
+    fn reopening_a_session_without_primary_actors_is_rejected() {
+        use crate::timeline::{SessionTimeline, TimelineConfig};
+        let db = TestDb::new();
+        let session = SessionId::new();
+        let root = BranchId::new();
+        SqliteTimelineRepository::open(&db.0)
+            .unwrap()
+            .create_session(session, root)
+            .unwrap();
+        Connection::open(&db.0)
+            .unwrap()
+            .write(
+                "DELETE FROM timeline_actors WHERE session_id=? AND role='primary'",
+                &[&session.0.to_string()],
+            )
+            .unwrap();
+        assert!(matches!(
+            SessionTimeline::from_config(TimelineConfig::Sqlite {
+                database: db.0.clone(),
+                session,
+                root,
+            }),
+            Err(TimelineError::Storage(_))
+        ));
     }
 }
 
