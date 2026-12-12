@@ -1,6 +1,6 @@
 use crate::identity::{CharacterId, EventId};
 
-use super::domain::{BranchId, TimelineError, TimelineRepository};
+use super::domain::{ActorKey, BranchId, SessionId, TimelineError, TimelineRepository};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TimelineSelection {
@@ -19,8 +19,33 @@ pub struct TimelineTurn {
     pub selection: TimelineSelection,
     pub context_head: u64,
     pub character: CharacterId,
+    /// Instance that captured this turn. The template alone cannot fence two
+    /// live instances of the same character apart.
+    pub owner: ActorKey,
     pub context_epoch: u64,
     pub trigger: Option<EventId>,
+}
+
+#[cfg(test)]
+impl TimelineTurn {
+    /// Fixture turn that belongs to no live session. Production turns always
+    /// come from a workspace capture and carry a bound instance key.
+    pub(crate) fn fixture(
+        selection: TimelineSelection,
+        character: CharacterId,
+        context_head: u64,
+        context_epoch: u64,
+        trigger: Option<EventId>,
+    ) -> Self {
+        Self {
+            selection,
+            context_head,
+            character,
+            owner: ActorKey::new(SessionId::new(), crate::identity::ActorId::new()),
+            context_epoch,
+            trigger,
+        }
+    }
 }
 
 /// Durable compare-and-set selection independent of the chosen storage engine.
@@ -114,6 +139,7 @@ impl SessionWorkspace {
             selection,
             context_head,
             character,
+            owner: Self::primary_actor(store, selection.branch_id, character)?,
             context_epoch: store.context_epoch_at(
                 selection.branch_id,
                 character,
@@ -121,6 +147,24 @@ impl SessionWorkspace {
             )?,
             trigger,
         })
+    }
+
+    /// A turn belongs to the primary instance of its template. Sessions created
+    /// without one are rejected at open, so this never invents a key.
+    fn primary_actor(
+        store: &dyn TimelineRepository,
+        branch: BranchId,
+        character: CharacterId,
+    ) -> Result<ActorKey, TimelineError> {
+        let session = store.branch(branch)?.session_id;
+        store
+            .owners(session)?
+            .into_iter()
+            .find(|owner| owner.is_primary() && owner.template() == character)
+            .map(|owner| owner.key())
+            .ok_or_else(|| {
+                TimelineError::Storage("session has no primary actor for the turn".into())
+            })
     }
 
     pub fn assert_current(

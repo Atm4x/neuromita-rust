@@ -608,11 +608,14 @@ impl CharacterHandler {
         game_start: Option<GameStartGate>,
         reminders: Option<ReminderBridge>,
     ) -> Self {
-        let session = timeline.lock().expect("timeline lock poisoned").session();
-        let owner = CharacterOwner::instance(
-            ActorKey::new(session, crate::identity::ActorId::new()),
-            character.id,
-        );
+        let owner = timeline
+            .lock()
+            .expect("timeline lock poisoned")
+            .owners()
+            .expect("actor bindings must load")
+            .into_iter()
+            .find(|owner| owner.is_primary() && owner.template() == character.id)
+            .expect("session must own a primary actor for every template");
         Self::new(owner, character, timeline, policy, game_start, reminders)
     }
 
@@ -630,7 +633,7 @@ impl CharacterHandler {
         turn: TimelineTurn,
     ) -> Result<(), CharacterError> {
         self.assert_owner(timeline)?;
-        if turn.character != self.owner.template() {
+        if turn.character != self.owner.template() || turn.owner != self.owner.key() {
             return Err(CharacterError::OwnerMismatch);
         }
         Ok(())
@@ -2310,6 +2313,24 @@ mod turn_tests {
         let before = handler.timeline.lock().unwrap().anchor();
         let mut token = acceptance(&context);
         token.turn.character = CharacterId::Kind;
+        assert!(matches!(
+            accept(&mut handler, request, token),
+            Err(CharacterError::OwnerMismatch)
+        ));
+        assert_eq!(handler.timeline.lock().unwrap().anchor(), before);
+        assert_eq!(handler.character.state.accepted_replies, 0);
+    }
+
+    #[test]
+    fn accept_rejects_a_turn_from_another_instance_of_the_same_template() {
+        let mut handler = handler();
+        let (request, context) = prepare(&mut handler);
+        let before = handler.timeline.lock().unwrap().anchor();
+        let mut token = acceptance(&context);
+        token.turn.owner = ActorKey::new(
+            handler.owner.session(),
+            crate::identity::ActorId::new(),
+        );
         assert!(matches!(
             accept(&mut handler, request, token),
             Err(CharacterError::OwnerMismatch)

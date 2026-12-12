@@ -883,10 +883,10 @@ mod tests {
     fn reply_focus_marks_old_target_without_dropping_newer_messages() {
         use crate::{
             character::{CharacterState, GenerationFocus},
-            identity::CharacterId,
+            identity::{ActorId, CharacterId},
             timeline::{
                 ContextAnchor, HistoryView,
-                domain::{BranchId, EventDraft, EventKind, SessionId, TimelineStore},
+                domain::{ActorKey, BranchId, EventDraft, EventKind, SessionId, TimelineStore},
                 selection::{TimelineSelection, TimelineTurn},
                 view::TimelineMessageQueries,
             },
@@ -954,6 +954,7 @@ mod tests {
                 },
                 context_head: 3,
                 character: CharacterId::Crazy,
+                owner: ActorKey::new(SessionId::new(), ActorId::new()),
                 context_epoch: 0,
                 trigger: Some(ids[1]),
             },
@@ -1054,10 +1055,10 @@ mod tests {
     fn reaction_focus_includes_non_message_cause_without_leaking_other_characters() {
         use crate::{
             character::{CharacterState, GenerationFocus, ReactionCause},
-            identity::CharacterId,
+            identity::{ActorId, CharacterId},
             timeline::{
                 ContextAnchor, HistoryView,
-                domain::{BranchId, EventDraft, EventKind, SessionId, TimelineStore},
+                domain::{ActorKey, BranchId, EventDraft, EventKind, SessionId, TimelineStore},
                 selection::{TimelineSelection, TimelineTurn},
                 view::TimelineMessageQueries,
             },
@@ -1139,6 +1140,7 @@ mod tests {
                 },
                 context_head: 3,
                 character: CharacterId::Crazy,
+                owner: ActorKey::new(SessionId::new(), ActorId::new()),
                 context_epoch: 0,
                 trigger: None,
             },
