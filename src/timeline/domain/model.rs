@@ -10,7 +10,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 pub use crate::character::state::{CharacterBehavior, CharacterStateDelta, CharacterWorkingState};
-use crate::identity::{CharacterId, EventId};
+use crate::identity::{ActorId, CharacterId, EventId};
 use crate::memory::MemoryChange;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -41,6 +41,50 @@ impl Default for BranchId {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Mutable-state key of one character instance inside a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ActorKey {
+    pub session: SessionId,
+    pub actor: ActorId,
+}
+
+/// Canonical binding of an instance key to its character template.
+///
+/// The timeline resolves the binding before an owner exists, so the fields stay
+/// private and callers read them through accessors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CharacterOwner {
+    key: ActorKey,
+    template: CharacterId,
+}
+
+impl CharacterOwner {
+    pub fn key(&self) -> ActorKey {
+        self.key
+    }
+
+    pub fn session(&self) -> SessionId {
+        self.key.session
+    }
+
+    pub fn actor(&self) -> ActorId {
+        self.key.actor
+    }
+
+    pub fn template(&self) -> CharacterId {
+        self.template
+    }
+}
+
+/// Who authored or is addressed by a timeline event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub enum EventActor {
+    Player,
+    Character(ActorId),
+    System,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

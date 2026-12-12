@@ -94,3 +94,28 @@ impl Default for EventId {
         Self::new()
     }
 }
+
+/// Stable identifier of one character instance inside a session.
+///
+/// The same template can back several actors, so mutable state belongs to the
+/// actor while CharacterId keeps naming the template.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ActorId(pub Uuid);
+
+impl ActorId {
+    pub fn new() -> Self {
+        Self(Uuid::new_v4())
+    }
+}
+
+impl Default for ActorId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Display for ActorId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
