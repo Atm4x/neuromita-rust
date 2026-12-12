@@ -257,6 +257,7 @@ impl KnowledgeDispatchLease {
 }
 
 pub(crate) struct SessionTimeline {
+    session: SessionId,
     branch: BranchId,
     store: Box<dyn TimelineRepository + Send>,
     workspace: SessionWorkspace,
@@ -280,11 +281,17 @@ impl SessionTimeline {
     pub(crate) fn dispatch_repository(&self) -> Option<storage::SqliteTimelineRepository> {
         self.selection_repository.clone()
     }
+
+    pub(crate) fn session(&self) -> SessionId {
+        self.session
+    }
+
     pub(crate) fn new() -> Self {
         let mut store = TimelineStore::new();
+        let session = SessionId::new();
         let branch = BranchId::new();
         store
-            .create_session(SessionId::new(), branch)
+            .create_session(session, branch)
             .expect("fresh session must create its branch");
         let mut workspace = SessionWorkspace::default();
         workspace
@@ -293,6 +300,7 @@ impl SessionTimeline {
         let context_updates =
             Self::context_channels(&store, branch).expect("fresh branch context epochs exist");
         Self {
+            session,
             branch,
             store: Box::new(store),
             selection_updates: watch::channel(workspace.selected().expect("selection set")).0,
@@ -346,6 +354,7 @@ impl SessionTimeline {
                 }
                 let context_updates = Self::context_channels(&store, selection.branch_id)?;
                 Ok(Self {
+                    session,
                     branch: selection.branch_id,
                     store: Box::new(store),
                     workspace: SessionWorkspace::from_selection(selection),
@@ -591,7 +600,7 @@ impl SessionTimeline {
         };
         if observed.selection != self.selection() {
             if self.store.branch(observed.selection.branch_id)?.session_id
-                != self.store.branch(self.branch)?.session_id
+                != self.session
             {
                 return Err(domain::TimelineError::Conflict);
             }
@@ -622,7 +631,7 @@ impl SessionTimeline {
         branch: BranchId,
         expected: TimelineSelection,
     ) -> Result<TimelineSelection, domain::TimelineError> {
-        if self.store.branch(branch)?.session_id != self.store.branch(self.branch)?.session_id {
+        if self.store.branch(branch)?.session_id != self.session {
             return Err(domain::TimelineError::Conflict);
         }
         if self.workspace.selected() != Some(expected) {
@@ -825,7 +834,7 @@ impl SessionTimeline {
                 "invalid regenerate page size",
             ));
         }
-        let session = self.store.branch(self.branch)?.session_id;
+        let session = self.session;
         let revision = self.store.enumeration_revision()?;
         #[cfg(feature = "sqlite-system")]
         let selection = if let Some(repository) = &self.selection_repository {
@@ -2133,7 +2142,7 @@ impl SessionTimeline {
         &self,
         branch: BranchId,
     ) -> Result<(u64, Vec<domain::TimelineFact>), domain::TimelineError> {
-        if self.store.branch(branch)?.session_id != self.store.branch(self.branch)?.session_id {
+        if self.store.branch(branch)?.session_id != self.session {
             return Err(domain::TimelineError::Invalid(
                 "branch belongs to another session",
             ));
@@ -2165,7 +2174,7 @@ impl SessionTimeline {
                 "only delivery transitions may target another branch",
             ));
         }
-        if self.store.branch(branch)?.session_id != self.store.branch(self.branch)?.session_id {
+        if self.store.branch(branch)?.session_id != self.session {
             return Err(domain::TimelineError::Invalid(
                 "branch belongs to another session",
             ));
@@ -2200,7 +2209,7 @@ impl SessionTimeline {
 
     fn inspection_branch(&self, at: ContextAnchor) -> Result<BranchId, domain::TimelineError> {
         let branch = BranchId(at.branch_id);
-        let active_session = self.store.branch(self.branch)?.session_id;
+        let active_session = self.session;
         let info = self.store.branch(branch)?;
         if info.session_id != active_session {
             return Err(domain::TimelineError::Invalid(

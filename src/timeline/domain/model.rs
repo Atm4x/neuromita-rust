@@ -50,6 +50,12 @@ pub struct ActorKey {
     pub actor: ActorId,
 }
 
+impl ActorKey {
+    pub fn new(session: SessionId, actor: ActorId) -> Self {
+        Self { session, actor }
+    }
+}
+
 /// Canonical binding of an instance key to its character template.
 ///
 /// The timeline resolves the binding before an owner exists, so the fields stay
@@ -61,6 +67,10 @@ pub struct CharacterOwner {
 }
 
 impl CharacterOwner {
+    pub(crate) fn bind(key: ActorKey, template: CharacterId) -> Self {
+        Self { key, template }
+    }
+
     pub fn key(&self) -> ActorKey {
         self.key
     }
