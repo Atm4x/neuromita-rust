@@ -7,7 +7,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::{
-    identity::{CharacterId, RequestId},
+    identity::{ActorId, CharacterId, RequestId},
     interaction::TurnIntent,
 };
 
@@ -284,6 +284,22 @@ impl SessionTimeline {
 
     pub(crate) fn session(&self) -> SessionId {
         self.session
+    }
+
+    pub(crate) fn owners(&self) -> Result<Vec<domain::CharacterOwner>, domain::TimelineError> {
+        self.store.owners(self.session)
+    }
+
+    pub(crate) fn bind_owner(
+        &mut self,
+        template: CharacterId,
+    ) -> Result<domain::CharacterOwner, domain::TimelineError> {
+        let owner = domain::CharacterOwner::bind(
+            domain::ActorKey::new(self.session, ActorId::new()),
+            template,
+        );
+        self.store.bind_owner(owner)?;
+        Ok(owner)
     }
 
     pub(crate) fn new() -> Self {
@@ -3490,5 +3506,20 @@ mod tests {
         assert_eq!(timeline.events().len(), 1);
         assert_eq!(timeline.history(CharacterId::Crazy).events.len(), 1);
         assert!(timeline.history(CharacterId::Kind).events.is_empty());
+    }
+
+    #[test]
+    fn actor_binding_rejects_rebinding_an_actor_to_another_template() {
+        let mut timeline = SessionTimeline::new();
+        let owner = timeline.bind_owner(CharacterId::Crazy).unwrap();
+        let conflicting = domain::CharacterOwner::bind(
+            domain::ActorKey::new(owner.session(), owner.actor()),
+            CharacterId::Kind,
+        );
+        assert_eq!(
+            timeline.store.bind_owner(conflicting),
+            Err(domain::TimelineError::Conflict)
+        );
+        assert_eq!(timeline.owners().unwrap(), vec![owner]);
     }
 }

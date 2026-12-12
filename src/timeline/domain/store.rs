@@ -10,8 +10,8 @@ use super::{
     index::{AppendIndex, WorldIndex, WorldLookup},
     messages::CharacterMessageProjection,
     model::{
-        BranchId, BranchInfo, CausalRelation, EventDraft, EventKind, KnownEvent, SessionId,
-        TimelineError, TimelineFact,
+        BranchId, BranchInfo, CausalRelation, CharacterOwner, EventDraft, EventKind, KnownEvent,
+        SessionId, TimelineError, TimelineFact,
     },
     projection::{character_view, present_characters},
     provenance::SessionProvenance,
@@ -38,6 +38,7 @@ pub struct TimelineStore {
     branches: HashMap<BranchId, Branch>,
     indexes: HashMap<BranchId, WorldIndex>,
     provenance: HashMap<SessionId, SessionProvenance>,
+    owners: HashMap<SessionId, Vec<CharacterOwner>>,
 }
 
 impl Receipt {
@@ -78,6 +79,23 @@ impl TimelineStore {
 
     pub fn session_provenance(&self, session: SessionId) -> Option<&SessionProvenance> {
         self.provenance.get(&session)
+    }
+
+    pub(crate) fn owners(&self, session: SessionId) -> &[CharacterOwner] {
+        self.owners.get(&session).map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn bind_owner(&mut self, owner: CharacterOwner) -> Result<(), TimelineError> {
+        let owners = self.owners.entry(owner.session()).or_default();
+        if let Some(existing) = owners.iter().find(|existing| existing.actor() == owner.actor()) {
+            return if *existing == owner {
+                Ok(())
+            } else {
+                Err(TimelineError::Conflict)
+            };
+        }
+        owners.push(owner);
+        Ok(())
     }
 
     pub(crate) fn load_persisted_with_provenance(
@@ -243,6 +261,7 @@ impl TimelineStore {
             branches: map,
             indexes: HashMap::new(),
             provenance: HashMap::new(),
+            owners: HashMap::new(),
         };
         for info in store.branches.values().map(|branch| branch.info) {
             let mut visited = HashSet::new();

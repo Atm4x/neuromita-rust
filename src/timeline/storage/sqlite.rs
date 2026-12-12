@@ -5,9 +5,9 @@ use uuid::Uuid;
 
 use crate::identity::{CharacterId, EventId};
 use crate::timeline::domain::{
-    AppendGuard, Branch, BranchId, BranchInfo, EventDraft, EventKind, KnownEvent, Receipt,
-    SessionId, SessionProvenance, TimelineError, TimelineFact, TimelineRepository, TimelineStore,
-    WorldLookup,
+    ActorId, ActorKey, AppendGuard, Branch, BranchId, BranchInfo, CharacterOwner, EventDraft,
+    EventKind, KnownEvent, Receipt, SessionId, SessionProvenance, TimelineError, TimelineFact,
+    TimelineRepository, TimelineStore, WorldLookup,
 };
 use crate::timeline::selection::{
     SessionWorkspace, TimelineSelection, TimelineSelectionRepository, TimelineTurn,
@@ -42,6 +42,14 @@ CREATE TABLE IF NOT EXISTS timeline_session_provenance(
     session_id TEXT PRIMARY KEY,
     metadata_json TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS timeline_actors(
+    ordinal INTEGER PRIMARY KEY,
+    actor_id TEXT NOT NULL UNIQUE,
+    session_id TEXT NOT NULL,
+    template TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS timeline_actors_by_session
+    ON timeline_actors(session_id, ordinal);
 CREATE TABLE IF NOT EXISTS timeline_branches(
     branch_id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,
@@ -1359,6 +1367,52 @@ impl TimelineRepository for SqliteTimelineRepository {
             }
             Ok(info)
         })
+    }
+    fn owners(&self, session: SessionId) -> Result<Vec<CharacterOwner>, TimelineError> {
+        self.read_snapshot(|connection| {
+            let rows = connection.query(
+                "SELECT actor_id, template FROM timeline_actors WHERE session_id=? ORDER BY ordinal",
+                &[&session.0.to_string()],
+            )?;
+            rows.into_iter()
+                .map(|row| {
+                    let actor = ActorId(parse_uuid(&row[0])?);
+                    let template = CharacterId::parse(&row[1])
+                        .ok_or_else(|| storage("unknown persisted actor template"))?;
+                    Ok(CharacterOwner::bind(ActorKey::new(session, actor), template))
+                })
+                .collect()
+        })
+    }
+    fn bind_owner(&mut self, owner: CharacterOwner) -> Result<(), TimelineError> {
+        let connection = self.connection()?;
+        connection.exec("BEGIN IMMEDIATE")?;
+        let result = (|| {
+            let actor = owner.actor().0.to_string();
+            let session = owner.session().0.to_string();
+            let template = owner.template().as_str();
+            connection.write(
+                "INSERT INTO timeline_actors(actor_id, session_id, template) VALUES(?,?,?) ON CONFLICT(actor_id) DO NOTHING",
+                &[&actor, &session, template],
+            )?;
+            let rows = connection.query(
+                "SELECT session_id, template FROM timeline_actors WHERE actor_id=?",
+                &[&actor],
+            )?;
+            let [row] = rows.as_slice() else {
+                return Err(storage("actor binding was not persisted"));
+            };
+            if row[0] != session || row[1] != template {
+                return Err(TimelineError::Conflict);
+            }
+            Ok(())
+        })();
+        if result.is_ok() {
+            connection.exec("COMMIT")?;
+        } else {
+            connection.exec("ROLLBACK")?;
+        }
+        result
     }
     fn branch(&self, id: BranchId) -> Result<BranchInfo, TimelineError> {
         branch_info(&self.connection()?, id)

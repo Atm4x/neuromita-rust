@@ -30,7 +30,7 @@ use crate::{
         GameError, GameExpectation, GameId, GamePolicy, GameReceipt, GameReply, GameSlot, GameStartGate, InviteCause, PendingInvite,
         ReactionInvite, UserGameCommand, seabattle::Side as GameSide,
     },
-    identity::{ActorId, RequestId},
+    identity::RequestId,
     interaction::{TurnIntent, UserInput},
     memory::MemoryCommand,
     reminders::{ReminderProjection, resolve_requests},
@@ -487,24 +487,38 @@ impl CharacterRegistry {
             Self::maintenance_pass(&mut locked, Self::now_unix_ms())
                 .expect("memory expiration maintenance must commit at startup");
         }
+        let owners = {
+            let mut timeline = timeline.lock().expect("timeline lock poisoned");
+            let existing = timeline.owners().expect("actor bindings must load");
+            let mut owners = HashMap::new();
+            for id in CharacterId::ALL {
+                let owner = match existing.iter().find(|owner| owner.template() == id).copied() {
+                    Some(owner) => owner,
+                    None => timeline.bind_owner(id).expect("actor binding must persist"),
+                };
+                owners.insert(id, owner);
+            }
+            owners
+        };
         let mut handles = HashMap::new();
         let mut primary = HashMap::new();
         let mut tasks = Vec::new();
         for id in CharacterId::ALL {
+            let owner = owners[&id];
             let (send, receive) = mpsc::channel(capacity);
             let mut character = Character::create(id);
             character.state = {
                 let timeline = timeline.lock().expect("timeline lock poisoned");
                 state_at(&timeline, id, timeline.anchor()).expect("owned timeline is readable")
             };
-            let handler = CharacterHandler::for_character(
+            let handler = CharacterHandler::new(
+                owner,
                 character,
                 Arc::clone(&timeline),
                 policy,
                 game_start.clone(),
                 reminders.clone(),
             );
-            let owner = handler.owner;
             let memory_updates = timeline
                 .lock()
                 .expect("timeline lock poisoned")
@@ -566,15 +580,15 @@ struct CharacterHandler {
 }
 
 impl CharacterHandler {
-    fn for_character(
+    fn new(
+        owner: CharacterOwner,
         character: Character,
         timeline: Arc<Mutex<SessionTimeline>>,
         policy: GamePolicy,
         game_start: Option<GameStartGate>,
         reminders: Option<ReminderBridge>,
     ) -> Self {
-        let session = timeline.lock().expect("timeline lock poisoned").session();
-        let owner = CharacterOwner::bind(ActorKey::new(session, ActorId::new()), character.id);
+        debug_assert_eq!(character.id, owner.template());
         Self {
             owner,
             character,
@@ -583,6 +597,22 @@ impl CharacterHandler {
             game_start,
             reminders,
         }
+    }
+
+    #[cfg(test)]
+    fn for_character(
+        character: Character,
+        timeline: Arc<Mutex<SessionTimeline>>,
+        policy: GamePolicy,
+        game_start: Option<GameStartGate>,
+        reminders: Option<ReminderBridge>,
+    ) -> Self {
+        let session = timeline.lock().expect("timeline lock poisoned").session();
+        let owner = CharacterOwner::bind(
+            ActorKey::new(session, crate::identity::ActorId::new()),
+            character.id,
+        );
+        Self::new(owner, character, timeline, policy, game_start, reminders)
     }
 
     fn assert_owner(&self, timeline: &SessionTimeline) -> Result<(), CharacterError> {
@@ -2294,7 +2324,10 @@ mod turn_tests {
         let token = acceptance(&context);
         let before = handler.timeline.lock().unwrap().anchor();
         handler.owner = CharacterOwner::bind(
-            ActorKey::new(crate::timeline::domain::SessionId::new(), ActorId::new()),
+            ActorKey::new(
+                crate::timeline::domain::SessionId::new(),
+                crate::identity::ActorId::new(),
+            ),
             CharacterId::Crazy,
         );
         assert!(matches!(
@@ -2302,5 +2335,56 @@ mod turn_tests {
             Err(CharacterError::OwnerMismatch)
         ));
         assert_eq!(handler.timeline.lock().unwrap().anchor(), before);
+    }
+
+    #[cfg(feature = "sqlite-system")]
+    #[tokio::test]
+    async fn registry_restores_actor_bindings_after_sqlite_reopen() {
+        use crate::timeline::{TimelineConfig, domain::SessionId};
+        let path =
+            std::env::temp_dir().join(format!("neuromita-actors-{}.db", uuid::Uuid::new_v4()));
+        let session = SessionId::new();
+        let root = BranchId::new();
+        let first = {
+            let timeline = SessionTimeline::from_config(TimelineConfig::Sqlite {
+                database: path.clone(),
+                session,
+                root,
+            })
+            .unwrap();
+            let stop = CancellationToken::new();
+            let (registry, tasks) =
+                CharacterRegistry::spawn(Arc::new(Mutex::new(timeline)), stop.clone(), 8);
+            let owners: Vec<_> = CharacterId::ALL
+                .into_iter()
+                .map(|id| registry.get(id).unwrap().owner())
+                .collect();
+            stop.cancel();
+            for task in tasks {
+                task.await.unwrap();
+            }
+            owners
+        };
+        {
+            let timeline = SessionTimeline::from_config(TimelineConfig::Sqlite {
+                database: path.clone(),
+                session,
+                root,
+            })
+            .unwrap();
+            let stop = CancellationToken::new();
+            let (registry, tasks) =
+                CharacterRegistry::spawn(Arc::new(Mutex::new(timeline)), stop.clone(), 8);
+            for (index, id) in CharacterId::ALL.into_iter().enumerate() {
+                assert_eq!(registry.get(id).unwrap().owner(), first[index]);
+            }
+            stop.cancel();
+            for task in tasks {
+                task.await.unwrap();
+            }
+        }
+        for suffix in ["", "-shm", "-wal"] {
+            let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
+        }
     }
 }

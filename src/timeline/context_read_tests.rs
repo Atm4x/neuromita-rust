@@ -1,5 +1,5 @@
 use super::*;
-use domain::{BranchInfo, KnownEvent, TimelineError, TimelineFact};
+use domain::{BranchInfo, CharacterOwner, KnownEvent, TimelineError, TimelineFact};
 use serde_json::Value;
 use std::sync::{
     Arc,
@@ -18,6 +18,12 @@ impl TimelineRepository for Counted {
         root: BranchId,
     ) -> Result<BranchInfo, TimelineError> {
         TimelineStore::create_session(&mut self.inner, session, root)
+    }
+    fn owners(&self, session: SessionId) -> Result<Vec<CharacterOwner>, TimelineError> {
+        Ok(TimelineStore::owners(&self.inner, session).to_vec())
+    }
+    fn bind_owner(&mut self, owner: CharacterOwner) -> Result<(), TimelineError> {
+        TimelineStore::bind_owner(&mut self.inner, owner)
     }
     fn branch(&self, id: BranchId) -> Result<BranchInfo, TimelineError> {
         TimelineStore::branch(&self.inner, id)
