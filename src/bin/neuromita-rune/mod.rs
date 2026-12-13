@@ -53,7 +53,8 @@ use theme::*;
 
 fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
     let home = pages::home::PlayMenu::tick(s, now, tx);
-    s.poll_resources(now, tx) || home
+    let portraits = s.cloud_voice_ui.tick_portraits(now, tx);
+    s.poll_resources(now, tx) || home || portraits
 }
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
@@ -66,7 +67,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let page = match s.page {
         Page::Home => pages::home::view(s, !cx.is_reduced_motion()),
         Page::About => pages::about::view(s),
-        Page::Settings => pages::settings::view(s),
+        Page::Settings => pages::settings::view(s, !cx.is_reduced_motion()),
         Page::Releases => pages::releases::view(s),
         Page::Gallery => pages::gallery::view(s),
         Page::Logs => pages::logs::view(s),

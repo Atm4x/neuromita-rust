@@ -525,7 +525,7 @@ fn voice_sets(s: &State, v: &AppSettings, layer: &mut Vec<El>) -> El {
             .build(&kit(), layer),
         )
 }
-fn voice(s: &State, v: &AppSettings, layer: &mut Vec<El>) -> El {
+fn voice(s: &State, v: &AppSettings, layer: &mut Vec<El>, animate: bool) -> El {
     let p = &v.speech.tts;
     let (wide_toolbar, two_columns) = rune::memo::layout_with("settings-scroll-voice", |r| {
         let width = r[2] - 12.0;
@@ -745,7 +745,7 @@ fn voice(s: &State, v: &AppSettings, layer: &mut Vec<El>) -> El {
     } else if p.backend == TtsBackend::Telegram {
         super::voice_forms::telegram(s, v)
     } else {
-        super::voice_forms::cloud(s, layer)
+        super::voice_forms::cloud(s, layer, animate)
     };
     let value = s.settings_ui.volume_draft.unwrap_or(v.voice.volume.get());
     let mut k = kit();
@@ -965,7 +965,7 @@ fn page_header(s: &State) -> El {
     })
 }
 
-pub fn view(s: &State) -> El {
+pub fn view(s: &State, animate: bool) -> El {
     let values = s.settings.as_ref().map(|s| &s.values);
     let active = if s.settings_ui.tab.visible(values) {
         s.settings_ui.tab
@@ -979,7 +979,7 @@ pub fn view(s: &State) -> El {
         (_, None) => sk::hint(s.t(tr::settings_waiting())),
         (Tab::General, Some(v)) => general(s, v),
         (Tab::Mcp, Some(_)) => super::standard::mcp(s),
-        (Tab::Section(SettingsArea::Voice), Some(v)) => voice(s, v, &mut layer),
+        (Tab::Section(SettingsArea::Voice), Some(v)) => voice(s, v, &mut layer, animate),
         (Tab::Section(SettingsArea::Asr), Some(v)) => super::asr::view(s, v, &mut layer),
         (Tab::Section(SettingsArea::Api), Some(_)) => super::api::view(s, &mut layer),
         (Tab::Section(SettingsArea::Characters), Some(_)) => super::characters::view(s, &mut layer),

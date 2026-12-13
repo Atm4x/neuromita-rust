@@ -294,7 +294,7 @@ fn portrait_scope_active(s: &State, scope: Option<(u64,u64)>) -> bool {
     s.cloud_editable(scope)
 }
 
-fn character_tabs(s: &State, enabled: bool) -> El {
+fn character_tabs(s: &State, enabled: bool, animate: bool) -> El {
     use rune_kit::headless::{aria_tab, aria_tab_list, RovingFocus, RovingOutcome};
     let characters: Vec<_> = std::iter::once(None)
         .chain(character_catalog().map(|d| Some(d.id)))
@@ -306,8 +306,12 @@ fn character_tabs(s: &State, enabled: bool) -> El {
         .iter()
         .position(|id| *id == s.cloud_voice_ui.character)
         .unwrap_or(0);
-    let active_x = (selected_index >= offset && selected_index < offset + slots)
-        .then(|| 16.0 + (selected_index - offset) as f32 * TAB_PITCH);
+    let position = s.cloud_voice_ui.portrait_position().min(count.saturating_sub(slots) as f32);
+    let first = position.floor() as usize;
+    let end = (position.ceil() as usize + slots).min(count);
+    let shift = (first as f32 - position) * TAB_PITCH;
+    let active_x = (first..end).contains(&selected_index)
+        .then(|| 16.0 + (selected_index as f32 - position) * TAB_PITCH);
     let scope = s.cloud_scope();
     let edited_character = s.cloud_voice_ui.character;
     let nav_scope = scope;
@@ -326,8 +330,8 @@ fn character_tabs(s: &State, enabled: bool) -> El {
                 .handle_key(e, tx.key_direction(), tx.clock(), count, |_| "", |_| false);
             match outcome {
                 RovingOutcome::Moved(index) => {
-                    s.cloud_voice_ui.character_offset = portrait_reveal(s.cloud_voice_ui.character_offset, index, slots, count);
-                    s.cloud_voice_ui.character_hover = None;
+                    let target = portrait_reveal(s.cloud_voice_ui.character_offset, index, slots, count);
+                    s.cloud_voice_ui.move_portraits(target, false, tx);
                     tx.focus(portrait_key(nav_characters[index]), true);
                     true
                 }
@@ -343,8 +347,8 @@ fn character_tabs(s: &State, enabled: bool) -> El {
                 .iter()
                 .copied()
                 .enumerate()
-                .skip(offset)
-                .take(slots)
+                .skip(first)
+                .take(end - first)
                 .map(|(index, id)| {
                     let title = char_name(s, id);
                     let selected = s.cloud_voice_ui.character == id;
@@ -418,7 +422,17 @@ fn character_tabs(s: &State, enabled: bool) -> El {
                     aria_tab(visual, index, count, selected, enabled)
                 }),
         );
-    let mut strip = row().gap(8.0).pl(16.0).h(STRIP_HEIGHT).items_start().pt(6.0).child(tabs);
+    let viewport = el()
+        .key("settings-cloud-portrait-viewport")
+        .size(slots as f32 * TAB_PITCH, 76.0)
+        .clip_rounded(0.0)
+        .child(tabs.absolute(shift, 0.0).size((end - first) as f32 * TAB_PITCH, 76.0));
+    let viewport = if s.cloud_voice_ui.portraits_moving() {
+        viewport.instant_changes()
+    } else {
+        viewport
+    };
+    let mut strip = row().gap(8.0).pl(16.0).h(STRIP_HEIGHT).items_start().pt(6.0).child(viewport);
     if slots < count {
         strip = strip.child(spacer()).child(
             row().w(72.0).h(68.0).gap(4.0).center().children(
@@ -443,13 +457,14 @@ fn character_tabs(s: &State, enabled: bool) -> El {
                         })
                         .size(28.0, 32.0)
                         .px(0.0))
-                        .on_press(move |s: &mut State| {
-                            s.cloud_voice_ui.character_offset = if next {
+                        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                            let offset = s.cloud_voice_ui.character_offset;
+                            let target = if next {
                                 (offset + 2).min(count.saturating_sub(slots))
                             } else {
                                 offset.saturating_sub(2)
                             };
-                            s.cloud_voice_ui.character_hover = None;
+                            s.cloud_voice_ui.move_portraits(target, animate, tx);
                         }).build()
                     }),
             ),
@@ -478,7 +493,8 @@ fn character_tabs(s: &State, enabled: bool) -> El {
                     }
                     s.cloud_voice_ui.character_slots = Some(new_slots);
                     let preferred = tx.focused().and_then(|k| layout_characters.iter().position(|&id| portrait_key(id) == k)).unwrap_or(selected_index);
-                    s.cloud_voice_ui.character_offset = portrait_reveal(s.cloud_voice_ui.character_offset, preferred, new_slots, count);
+                    let target = portrait_reveal(s.cloud_voice_ui.character_offset, preferred, new_slots, count);
+                    s.cloud_voice_ui.move_portraits(target, false, tx);
                 })
                 .child(
                     rune::canvas_with(move |[w, h], _| {
@@ -565,7 +581,7 @@ mod tests {
     }
 }
 
-pub fn cloud(s: &State, layer: &mut Vec<El>) -> (El, El) {
+pub fn cloud(s: &State, layer: &mut Vec<El>, animate: bool) -> (El, El) {
     let scope = s.cloud_scope();
     let enabled = s.cloud_editable(scope);
     let live = enabled && s.engine_live();
@@ -733,7 +749,7 @@ pub fn cloud(s: &State, layer: &mut Vec<El>) -> (El, El) {
             .w_full())
             .on_press(move |s: &mut State| s.save_remote(scope)).build(),
         )
-        .child(character_tabs(s, enabled));
+        .child(character_tabs(s, enabled, animate));
     let sample = TextArea::new(&s.cloud_voice_ui.sample)
         .label(s.t(tr::ref_voice_api_sample()))
         .placeholder(s.t(tr::ref_voice_api_sample()))

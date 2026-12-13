@@ -2349,8 +2349,7 @@ mod api_acceptance {
         assert_eq!(rt.presented("nav-home").unwrap().1, 1.0);
     }
 
-    #[test]
-    fn cloud_portrait_native_roving_reveals_unmounted_tabs_without_selecting() {
+    fn cloud_portrait_runtime() -> Runtime<State> {
         let mut state = State::fixture();
         let mut settings = super::super::settings_state::fixture();
         Arc::make_mut(&mut settings).values.speech.tts.backend = neuromita::settings::TtsBackend::Api;
@@ -2363,6 +2362,47 @@ mod api_acceptance {
         rt.add_font(include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
         let settle = |rt: &mut Runtime<State>| { rt.frame(0.016); rt.settle_all(); rt.frame(0.016); };
         settle(&mut rt);
+        rt.update_if(|_, tx| { tx.scroll_into_view("settings-cloud-characters"); true });
+        settle(&mut rt);
+        rt
+    }
+
+    #[test]
+    fn cloud_portrait_arrows_move_the_strip_together_and_reverse_in_place() {
+        let mut rt = cloud_portrait_runtime();
+        let keys: Vec<_> = neuromita::character::character_catalog().take(2)
+            .map(|c| format!("settings-cloud-character-{}", c.id.as_str())).collect();
+        let positions = |rt: &Runtime<State>| {
+            keys.iter().map(|key| rt.presented(key).unwrap().0[0]).collect::<Vec<_>>()
+        };
+        let tick = |rt: &mut Runtime<State>, dt| {
+            rt.frame(dt);
+            rt.update_if(|s, tx| super::super::poll(s, tx.clock(), tx));
+            rt.frame(0.0);
+        };
+        let click = |rt: &mut Runtime<State>, key| {
+            let (x, y) = rt.find(key).unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.0);
+        };
+        let start = positions(&rt);
+        click(&mut rt, "settings-cloud-characters-next");
+        for _ in 0..4 { tick(&mut rt, 0.016); }
+        let mid = positions(&rt);
+        assert!(mid[0] < start[0] && mid[0] > start[0] - 96.0, "{start:?} -> {mid:?}");
+        assert!((mid[1] - mid[0] - 96.0).abs() < 0.1);
+        click(&mut rt, "settings-cloud-characters-prev");
+        assert_eq!(positions(&rt), mid);
+        for _ in 0..14 { tick(&mut rt, 0.016); }
+        assert_eq!(positions(&rt), start);
+        assert!(!rt.state.cloud_voice_ui.portraits_moving());
+    }
+
+    #[test]
+    fn cloud_portrait_native_roving_reveals_unmounted_tabs_without_selecting() {
+        let mut rt = cloud_portrait_runtime();
+        let settle = |rt: &mut Runtime<State>| { rt.frame(0.016); rt.settle_all(); rt.frame(0.016); };
         let last = neuromita::character::character_catalog().last().unwrap().id;
         let key = format!("settings-cloud-character-{}", last.as_str());
         let slots = rt.state.cloud_voice_ui.character_slots.unwrap();

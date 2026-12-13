@@ -119,6 +119,7 @@ impl TelegramUi {
 /// One editor owns the observed revision, draft, pending command and provider operation status.
 /// A watch notification cannot settle a command. Only its matching receipt can.
 pub struct CloudVoiceUi {
+    portrait_slide: Option<PortraitSlide>,
     revision: Option<u64>,
     pub remote: Option<RemoteVoiceConfig>,
     pub preset: Option<RemoteVoicePreset>,
@@ -140,6 +141,7 @@ pub struct CloudVoiceUi {
 impl Default for CloudVoiceUi {
     fn default() -> Self {
         Self {
+            portrait_slide: None,
             revision: None, remote: None, preset: None,
             name: TextEdit::new(""), api_key: SecretInput::empty(), voice_id: TextEdit::new(""),
             busy: false, pending: None, status: String::new(), command_error: None,
@@ -149,7 +151,48 @@ impl Default for CloudVoiceUi {
         }
     }
 }
+struct PortraitSlide {
+    started: f64,
+    from: f32,
+    position: f32,
+}
+
 impl CloudVoiceUi {
+    pub fn portraits_moving(&self) -> bool {
+        self.portrait_slide.is_some()
+    }
+
+    pub fn portrait_position(&self) -> f32 {
+        self.portrait_slide.as_ref().map_or(self.character_offset as f32, |slide| slide.position)
+    }
+
+    pub fn move_portraits(&mut self, target: usize, animate: bool, tx: &mut rune::Tx) {
+        let from = self.portrait_position();
+        self.character_offset = target;
+        self.character_hover = None;
+        self.portrait_slide = if animate && from != target as f32 {
+            tx.wake_after(std::time::Duration::ZERO);
+            Some(PortraitSlide { started: tx.clock(), from, position: from })
+        } else {
+            None
+        };
+    }
+
+    pub fn tick_portraits(&mut self, now: f64, tx: &mut rune::Tx) -> bool {
+        let Some(slide) = &mut self.portrait_slide else { return false };
+        let target = self.character_offset as f32;
+        // Keep the final frame under the strip's motion before restoring hover springs.
+        if slide.position == target {
+            self.portrait_slide = None;
+            return true;
+        }
+        let t = ((now - slide.started) / 0.18).clamp(0.0, 1.0) as f32;
+        let eased = t * t * (3.0 - 2.0 * t);
+        slide.position = if t >= 1.0 { target } else { slide.from + (target - slide.from) * eased };
+        tx.wake_after(std::time::Duration::ZERO);
+        true
+    }
+
     pub fn busy(&self) -> bool { self.busy }
     pub fn pending(&self) -> bool { self.pending.is_some() }
     pub fn revision(&self) -> Option<u64> { self.revision }
@@ -157,6 +200,7 @@ impl CloudVoiceUi {
     pub fn close_popups(&mut self) {
         self.profile_combo.close();
         self.model_combo.close();
+        self.portrait_slide = None;
         self.api_key.set_revealed(false);
         self.character_hover = None;
     }

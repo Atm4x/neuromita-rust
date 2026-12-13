@@ -1727,3 +1727,7 @@ All four main candidate application compilation/link steps completed (Rune Headl
 ## Cycle 052 integration handoff (2026-12-13)
 
 The main Windows workspace now contains the Cycle 048 application patch, the local app overlay and Rune 3b47d286. The review worktree was removed after verified transfer. Use APPLY.md in the portable patch bundle for the exact order. The current report and validation status are in [RUNE_CUTOVER_HANDOFF.md](RUNE_CUTOVER_HANDOFF.md#cycle-052-integration-into-the-primary-windows-workspace-2026-12-13). Later retained-scroll work still needs deterministic notch parity and native rendering acceptance. The Cycle 053 source audit is under [docs/05-architecture/cycle053](docs/05-architecture/cycle053/).
+
+## API voice portrait navigation (2026-12-13)
+
+See the [Windows strip verification](RUNE_CUTOVER_HANDOFF.md#api-voice-portrait-strip-2026-12-13). Check rapid alternating arrows visually in Settings / Voice / API at fractional display scaling.
