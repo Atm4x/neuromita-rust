@@ -370,7 +370,7 @@ impl El {
         /// (width leads).
         [cold(lead)] lead(lead: Spring, trail: Spring) => Some((lead, trail));
         /// The X axis springs faster (`0.78×` duration) when this element resizes or travels.
-        [el_flag(WIDTH_LEADS)] width_leads();
+        [cold(width_leads)] width_leads() => true;
         /// Spring this subtree's horizontal layout (x and width) inside a growth-stack row, and
         /// fade in children it gains while the row is in place. A row's contents otherwise snap
         /// while the row's height carries the motion, so a label that changes width in place jumps
@@ -566,17 +566,20 @@ impl El {
         /// motion-lint pairs names by class too: use `("gpui", "pill")` to match a native Metal trace.
         /// The labels share the element's lazily allocated storage with its other rare fields.
         [cold(trace_namespace)] trace_namespace(class: &'static str, host: &'static str) => Some((class, host));
-        /// A renderer-owned periodic or finite presentation track, on the shared clock.
+        /// A renderer-owned periodic or finite presentation track, on the shared clock. Reduced
+        /// motion holds it at its calm pose unless the spec is
+        /// [`LoopSpec::essential`](rune_motion::LoopSpec::essential).
         [cold(looping)] looping(spec: rune_motion::LoopSpec) => Some(Box::new(spec));
-        /// Play a slide loop ([`LoopSpec::slide`](rune_motion::LoopSpec::slide)) `times` periods and
-        /// then rest at its end pose (`to`) instead of repeating forever, matching CSS
+        /// Play a slide ([`LoopSpec::slide`](rune_motion::LoopSpec::slide)), conic-angle
+        /// ([`LoopSpec::conic_angle`](rune_motion::LoopSpec::conic_angle)), or dash-phase
+        /// ([`LoopSpec::dash_phase`](rune_motion::LoopSpec::dash_phase)) loop `times` periods and
+        /// then rest at its end pose instead of repeating forever, matching CSS
         /// `animation-iteration-count` with `animation-fill-mode: forwards`.
         ///
-        /// Under Reduce Motion, a finite slide lands immediately at its end pose rather than holding
-        /// its midpoint; `0` rests immediately at `to` with no active frames. Use a new element
-        /// [`key`](Self::key) to replay it. Only slide loops take a count; other loop kinds ignore it
-        /// (matching [`LoopSpec::easing`](rune_motion::LoopSpec::easing)). May be called before or
-        /// after [`Self::looping`].
+        /// Under Reduce Motion, a finite slide lands immediately at `to` and finite conic-angle or
+        /// dash-phase loops hold their rest angle/phase (an essential one plays out); `0` rests
+        /// immediately with no active frames. Use a new element [`key`](Self::key) to replay it.
+        /// Other loop kinds ignore it. May be called before or after [`Self::looping`].
         ///
         /// ```
         /// use rune::{Easing, LoopSpec, el};
@@ -592,8 +595,8 @@ impl El {
         /// ```
         [cold(loop_times)] loop_times(times: u32) => Some(times);
         /// Removes any [`Self::motion_blur`] configuration without allocating cold storage if unset.
-        [el(e)] clear_motion_blur() => if let Some(cold) = e.vis.cold.get_mut_if_some() {
-            cold.motion_blur = None;
+        [el(e)] clear_motion_blur() => if let Some(rare) = e.vis.cold.rare_get_mut_if_some() {
+            rare.motion_blur = None;
         };
         /// Bind directional shutter motion blur (`[dx, dy]` logical points over the shutter) to a
         /// latest-wins [`Live`](crate::Live) value or [`Tween`](crate::Tween) without rebuilding or
@@ -645,8 +648,8 @@ impl El {
     /// without allocating cold storage.
     pub fn motion_blur(mut self, blur: MotionBlur) -> Self {
         if blur == MotionBlur::NONE {
-            if let Some(cold) = self.vis.cold.get_mut_if_some() {
-                cold.motion_blur = None;
+            if let Some(rare) = self.vis.cold.rare_get_mut_if_some() {
+                rare.motion_blur = None;
             }
             return self;
         }

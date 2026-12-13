@@ -1,7 +1,7 @@
 //! Bounded scroll-capture windows, per-leaf text/glyph/inline-image coverage proofs, virtual
 //! mounted-extent intersection, and fixed-viewport-box child activation for [`crate::El::retained_layer`].
 
-use std::ops::Range;
+mod text;
 
 use rune_motion::Vec2;
 use rune_paint::{Instance, Kind, NO_CLIP};
@@ -16,8 +16,14 @@ use crate::present::{
     slice_has_layers_or_effects,
 };
 use crate::runtime::RuntimeCore;
-use crate::runtime::paint::content::{TextLeaf, clip::band_line_range};
 use crate::runtime::rect::intersect;
+
+/// Minimum and maximum vertical overscan (in viewports) captured around a `virtual_rows` viewport.
+/// Clamping virtual lists to their mounted window prevents `POSE_MAX_CAPTURE_OVERSCAN_VP` (`8.0`)
+/// from rasterizing multi-screen off-screen content beyond the virtual window.
+const POSE_VIRTUAL_MIN_CAPTURE_OVERSCAN_VP: f32 = 0.5;
+const POSE_VIRTUAL_MAX_CAPTURE_OVERSCAN_VP: f32 = 1.0;
+const POSE_VIRTUAL_MIN_CAPTURE_OVERSCAN_PT: f32 = 64.0;
 
 impl PaintState {
     /// Returns the active device-pixel viewport window for node visibility and leaf text/image
@@ -70,6 +76,7 @@ impl PaintState {
             && cap.early_fallback.is_none()
         {
             cap.note_unpainted_px(clipped);
+            self.keep.retained.mark_node_unpainted();
         }
     }
 }
@@ -83,11 +90,35 @@ impl RuntimeCore {
     /// within `spec.scroll.populated` so huge multi-screen documents bound glyph rasterization and
     /// instance allocation up front while keeping `proven_interval` aligned to the exact capture
     /// window.
+    /// Returns `Some((overscan_vp, mounted_min_y, mounted_max_y))` when `node_index` owns a
+    /// vertical `virtual_rows` list so capture overscan stays bounded to the mounted virtual
+    /// window (`0.5..=1.0` vp) instead of `POSE_MAX_CAPTURE_OVERSCAN_VP` (`8.0` vp).
+    pub(super) fn virtual_capture_window_y(
+        &self,
+        node_index: usize,
+    ) -> Option<(f32, Option<f32>, Option<f32>)> {
+        let Ok(Some((_, v))) = self.structural_virtual_list_for_viewport(node_index) else {
+            return None;
+        };
+        let overscan_vp = v.overscan_vp().clamp(
+            POSE_VIRTUAL_MIN_CAPTURE_OVERSCAN_VP,
+            POSE_VIRTUAL_MAX_CAPTURE_OVERSCAN_VP,
+        );
+        let cur = v.mounted_row_range();
+        let rows = v.row_count();
+        let pad = v.pad_start_f64();
+        let top = f64::from(v.top);
+        let mounted_lo = (cur.start > 0).then(|| (top + pad + v.row_end(cur.start)) as f32);
+        let mounted_hi = (cur.end < rows).then(|| (top + pad + v.prefix(cur.end)) as f32);
+        Some((overscan_vp, mounted_lo, mounted_hi))
+    }
+
     pub(super) fn compute_bounded_capture_window(
         spec: &crate::present::RetainedLayerSpec,
         base_bounds: PresentRect,
         baked_offset: Vec2,
         scroll_axes: Option<crate::el::ScrollAxes>,
+        virtual_window_y: Option<(f32, Option<f32>, Option<f32>)>,
         scale: f32,
     ) -> (PopulatedRange, [f32; 4], u8) {
         let Some(sc) = spec.scroll else {
@@ -108,7 +139,10 @@ impl RuntimeCore {
         let vw = base_bounds.w.max(0.0);
         let vh = base_bounds.h.max(0.0);
         let overscan_x = (vw * POSE_MAX_CAPTURE_OVERSCAN_VP).max(POSE_MIN_CAPTURE_OVERSCAN_PT);
-        let overscan_y = (vh * POSE_MAX_CAPTURE_OVERSCAN_VP).max(POSE_MIN_CAPTURE_OVERSCAN_PT);
+        let overscan_y = match virtual_window_y {
+            Some((v_vp, _, _)) => (vh * v_vp).max(POSE_VIRTUAL_MIN_CAPTURE_OVERSCAN_PT),
+            None => (vh * POSE_MAX_CAPTURE_OVERSCAN_VP).max(POSE_MIN_CAPTURE_OVERSCAN_PT),
+        };
 
         let (win_min_x, win_max_x) = if pop_scrolls_x {
             let lo = sc.populated.min_x.max(baked_offset.x - overscan_x);
@@ -122,12 +156,24 @@ impl RuntimeCore {
             (sc.populated.min_x, sc.populated.max_x)
         };
         let (win_min_y, win_max_y) = if pop_scrolls_y {
-            let lo = sc.populated.min_y.max(baked_offset.y - overscan_y);
-            let hi = sc
+            let mut lo = sc.populated.min_y.max(baked_offset.y - overscan_y);
+            let mut hi = sc
                 .populated
                 .max_y
                 .min(baked_offset.y + vh + overscan_y)
                 .max(lo);
+            if let Some((_, mounted_lo, mounted_hi)) = virtual_window_y {
+                if let Some(mlo) = mounted_lo
+                    && mlo.is_finite()
+                {
+                    lo = lo.max(mlo.min(baked_offset.y));
+                }
+                if let Some(mhi) = mounted_hi
+                    && mhi.is_finite()
+                {
+                    hi = hi.min(mhi.max(baked_offset.y + vh)).max(lo);
+                }
+            }
             (lo, hi)
         } else {
             (sc.populated.min_y, sc.populated.max_y)
@@ -187,12 +233,14 @@ impl RuntimeCore {
         let scroll_axes = self.tree.nodes[node_index]
             .scroll
             .map(|_| self.tree.nodes[node_index].scroll_axes);
+        let virtual_window_y = self.virtual_capture_window_y(node_index);
         let (proven_interval, cull_rect_px, scroll_axes_mask) =
             Self::compute_bounded_capture_window(
                 &spec,
                 base_bounds,
                 baked_offset,
                 scroll_axes,
+                virtual_window_y,
                 dpi_scale,
             );
         let inst_len = self.instances.len();
@@ -233,185 +281,19 @@ impl RuntimeCore {
             return;
         };
         self.paint.keep.cycles.begin_retained_capture();
-        if open_child_clip && let Some(inh) = self.paint.inh_scratch.get_mut(node_index) {
-            inh.clip = NO_CLIP;
-            inh.paint_clip = NO_CLIP;
-        }
-    }
-
-    /// Verifies exact glyph-line and paragraph emission coverage for text node `leaf.i` inside an
-    /// active scrollable retained capture, shrinking `proven_interval` strictly away from any
-    /// omitted line bands, skipped off-window paragraphs, or unshaped waiting `Lazy` paragraphs.
-    pub(in crate::runtime::paint) fn record_captured_text_coverage(&mut self, leaf: &TextLeaf) {
-        let Some(cap) = self
-            .paint
-            .present
-            .as_deref_mut()
-            .and_then(|p| p.open_capture.as_mut())
-        else {
-            return;
-        };
-        if !cap.children_active || cap.spec.scroll.is_none() || cap.early_fallback.is_some() {
-            return;
-        }
-        let clip = leaf.clip;
-        if clip[2] <= clip[0] || clip[3] <= clip[1] {
-            return;
-        }
-        let n = &self.tree.nodes[leaf.i];
-        let (Some(spec), Some(laid)) = (n.text_spec(), n.text_layout()) else {
-            return;
-        };
-        let tk = leaf.tk;
-        let s = leaf.s;
-        let raster = leaf.raster;
-        let flow = laid.view();
-        let box_x0 = leaf.r[0].min(leaf.x0).min(leaf.rest_origin[0]);
-        let box_x1 = leaf.r[2]
-            .max(leaf.x1)
-            .max(leaf.rest_origin[0] + flow.full_width().max(1.0) * tk);
-
-        let mut note = |rect_px: [f32; 4]| {
-            let c = intersect(rect_px, clip);
-            if c[2] > c[0] && c[3] > c[1] {
-                cap.note_unpainted_px(c);
+        if open_child_clip && let Some(mut inh) = self.paint.inh_scratch.get(node_index).copied() {
+            self.paint.set_inh_clips(
+                &mut inh,
+                crate::runtime::paint::inh::CLIP_DEFAULT,
+                NO_CLIP,
+                NO_CLIP,
+            );
+            if self.paint.inh_cold_of(&inh).rounded.is_some() {
+                let mut cold = *self.paint.inh_cold_of(&inh);
+                cold.rounded = None;
+                inh.cold = self.paint.store_inh_cold(inh.cold, cold);
             }
-        };
-
-        let lands = self
-            .motion
-            .flights()
-            .iter()
-            .any(|f| f.lands(&n.path, n.key.as_deref()));
-        if lands && !spec.display_str(n.input.as_deref()).is_empty() {
-            let y0 = leaf.r[1].min(leaf.y0);
-            let y1 = leaf.r[3].max(leaf.y1).max(y0 + 1.0);
-            note([box_x0, y0, box_x1, y1]);
-            return;
-        }
-        if n.run_layout.is_some() && spec.cold.advance_in.is_some() {
-            return;
-        }
-
-        let fx_bleed_px = if spec.has_glyph_effects() {
-            spec.effect_bleed_pt() * s
-        } else {
-            0.0
-        };
-        let em = spec
-            .spans
-            .iter()
-            .filter_map(|sp| sp.size)
-            .fold(spec.style.size.max(spec.style.line_px()), f32::max);
-        let band_pad = 2.0 * em * s + fx_bleed_px + 2.0 / raster.max(1e-4);
-        let ink_pad_px = 2.0_f32.max(0.25 * em * s * tk) + fx_bleed_px;
-
-        match laid {
-            crate::text::TextLayout::Single(layout) => {
-                note_omitted_layout_lines(
-                    layout,
-                    0..layout.len(),
-                    leaf.rest_origin[1],
-                    leaf.shown,
-                    tk,
-                    band_pad,
-                    ink_pad_px,
-                    [box_x0, box_x1],
-                    &mut note,
-                );
-            }
-            crate::text::TextLayout::Columns(cl) => {
-                for col in &cl.columns {
-                    let cx0 = leaf.rest_origin[0] + col.x * tk - ink_pad_px;
-                    let cx1 = leaf.rest_origin[0]
-                        + (col.x + cl.col_width.max(col.col_width)) * tk
-                        + ink_pad_px;
-                    if col.height >= leaf.rows.start && 0.0 <= leaf.rows.end {
-                        note_omitted_layout_lines(
-                            &cl.layout,
-                            col.lines.clone(),
-                            leaf.rest_origin[1] + col.y_offset * tk,
-                            leaf.shown,
-                            tk,
-                            band_pad,
-                            ink_pad_px,
-                            [cx0, cx1],
-                            &mut note,
-                        );
-                    } else if (col.lines.start..col.lines.end)
-                        .any(|li| line_has_ink(&cl.layout, li))
-                    {
-                        let cy0 = leaf.rest_origin[1] - ink_pad_px;
-                        let cy1 =
-                            (leaf.rest_origin[1] + col.height * tk + ink_pad_px).max(cy0 + 1.0);
-                        note([cx0, cy0, cx1, cy1]);
-                    }
-                }
-            }
-            crate::text::TextLayout::Paragraphs(p) => {
-                let from = p
-                    .paragraphs
-                    .partition_point(|q| q.y + q.height < leaf.rows.start);
-                let to = p.paragraphs.partition_point(|q| q.y <= leaf.rows.end);
-                if let Some(last_q) = p.paragraphs[..from]
-                    .iter()
-                    .rev()
-                    .find(|q| !q.shaped || q.start < q.end)
-                {
-                    let first_y = p.paragraphs.first().map_or(last_q.y, |q| q.y);
-                    let y0 = leaf.rest_origin[1] + first_y * tk - ink_pad_px;
-                    let y1 = (leaf.rest_origin[1] + (last_q.y + last_q.height) * tk + ink_pad_px)
-                        .max(y0 + 1.0);
-                    note([box_x0, y0, box_x1, y1]);
-                }
-                if let Some(first_q) = p.paragraphs[to..]
-                    .iter()
-                    .find(|q| !q.shaped || q.start < q.end)
-                {
-                    let last_q = p.paragraphs.last().unwrap_or(first_q);
-                    let y0 = leaf.rest_origin[1] + first_q.y * tk - ink_pad_px;
-                    let y1 = (leaf.rest_origin[1] + (last_q.y + last_q.height) * tk + ink_pad_px)
-                        .max(y0 + 1.0);
-                    note([box_x0, y0, box_x1, y1]);
-                }
-                for q in &p.paragraphs[from..to.max(from)] {
-                    if !q.shaped {
-                        let y0 = leaf.rest_origin[1] + q.y * tk - ink_pad_px;
-                        let y1 =
-                            (leaf.rest_origin[1] + (q.y + q.height.max(1.0)) * tk + ink_pad_px)
-                                .max(y0 + 1.0);
-                        note([box_x0, y0, box_x1, y1]);
-                    } else {
-                        note_omitted_layout_lines(
-                            &q.layout,
-                            0..q.layout.len(),
-                            leaf.rest_origin[1] + q.y * tk,
-                            leaf.shown,
-                            tk,
-                            band_pad,
-                            ink_pad_px,
-                            [box_x0, box_x1],
-                            &mut note,
-                        );
-                    }
-                }
-            }
-            crate::text::TextLayout::Custom(c) => {
-                if n.input.is_some() && !c.measured.is_empty() && tk > 1e-4 {
-                    let top = (leaf.shown[0] - leaf.origin[1]) / tk;
-                    let bottom = (leaf.shown[1] - leaf.origin[1]) / tk;
-                    if top > 0.0 {
-                        let y0 = leaf.origin[1] - ink_pad_px;
-                        let y1 = (leaf.origin[1] + top * tk + ink_pad_px).max(y0 + 1.0);
-                        note([box_x0, y0, box_x1, y1]);
-                    }
-                    if bottom < c.height {
-                        let y0 = leaf.origin[1] + bottom * tk - ink_pad_px;
-                        let y1 = (leaf.origin[1] + c.height * tk + ink_pad_px).max(y0 + 1.0);
-                        note([box_x0, y0, box_x1, y1]);
-                    }
-                }
-            }
+            self.paint.inh_scratch[node_index] = inh;
         }
     }
 
@@ -437,7 +319,7 @@ impl RuntimeCore {
             if matches!(inst.kind(), Some(Kind::LayerEnd)) {
                 continue;
             }
-            if inst.fade != [0; 4] {
+            if !cap.children_active && inst.fade != [0; 4] {
                 clip_provenance = ClipProvenance::AmbiguousOuterClip;
             }
             let x0 = inst.rect[0] / s - cap.base_bounds.x + base_scroll_offset.x;
@@ -475,7 +357,7 @@ impl RuntimeCore {
                 break;
             }
             let node = &self.tree.nodes[j];
-            if node.hidden {
+            if node.hidden() {
                 continue;
             }
             // Strip unmounted virtual leading/trailing spacer padding so estimated document
@@ -546,12 +428,44 @@ impl RuntimeCore {
             let parent_clip = node
                 .parent()
                 .and_then(|p| self.paint.inh_scratch.get(p))
-                .map_or(NO_CLIP, |inh| inh.paint_clip);
+                .map_or(NO_CLIP, |inh| self.paint.inh_paint_clip_of(inh));
             let eff_px = intersect(rect_px, parent_clip);
             if eff_px[2] > eff_px[0] && eff_px[3] > eff_px[1] {
                 tracker.note_unpainted_px(eff_px);
             }
         }
+
+        let mut pose_blocked = cap.has_pose_blocking_descendants;
+        let threshold_bounds = if self
+            .tree
+            .nodes
+            .get(cap.node_index)
+            .is_some_and(|n| n.scroll.is_some())
+        {
+            match self
+                .scroll
+                .scrolls
+                .get(&cap.root_node)
+                .ok_or(())
+                .and_then(|st| {
+                    let b = self.compute_viewport_threshold_bounds(cap.node_index, st)?;
+                    Ok((st.max, b))
+                }) {
+                Ok((max_y, (lo, lo_inc, hi, hi_inc))) => crate::present::ScrollThresholdBounds {
+                    scroll_max_y_pt: max_y,
+                    min_pt: lo,
+                    max_pt: hi,
+                    min_inclusive: lo_inc,
+                    max_inclusive: hi_inc,
+                },
+                Err(()) => {
+                    pose_blocked = true;
+                    crate::present::ScrollThresholdBounds::UNCONSTRAINED
+                }
+            }
+        } else {
+            crate::present::ScrollThresholdBounds::UNCONSTRAINED
+        };
 
         PaintedCoverage {
             painted_interval: PopulatedRange::new(
@@ -564,87 +478,11 @@ impl RuntimeCore {
             culled_any: tracker.culled_any,
             enclosing_layer_depth: cap.layer_depth,
             has_inner_layers_or_effects,
-            has_pose_blocking_descendants: cap.has_pose_blocking_descendants,
+            has_pose_blocking_descendants: pose_blocked,
             clip_provenance,
             scroll_axes_mask: cap.scroll_axes_mask,
             fixed_viewport_box: cap.fixed_viewport_box,
-        }
-    }
-}
-
-#[inline]
-fn line_has_ink(layout: &parley::Layout<crate::text::Ink>, li: usize) -> bool {
-    let Some(line) = layout.get(li) else {
-        return false;
-    };
-    line.items().any(|item| match item {
-        parley::PositionedLayoutItem::GlyphRun(gr) => {
-            !crate::text::is_hidden_size(gr.run().font_size()) && gr.glyphs().next().is_some()
-        }
-        parley::PositionedLayoutItem::InlineBox(_) => true,
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn note_omitted_layout_lines(
-    layout: &parley::Layout<crate::text::Ink>,
-    line_range: Range<usize>,
-    piece_origin_y: f32,
-    shown: [f32; 2],
-    tk: f32,
-    band_pad: f32,
-    ink_pad_px: f32,
-    [x0, x1]: [f32; 2],
-    note: &mut impl FnMut([f32; 4]),
-) {
-    if line_range.is_empty() {
-        return;
-    }
-    let band = if tk > 1e-4 {
-        (shown[0] - piece_origin_y) / tk - band_pad..(shown[1] - piece_origin_y) / tk + band_pad
-    } else {
-        f32::NEG_INFINITY..f32::INFINITY
-    };
-    let (band_lo, band_hi) = band_line_range(layout, &band);
-    let vis_lo = band_lo.max(line_range.start).min(line_range.end);
-    let vis_hi = band_hi.min(line_range.end).max(vis_lo);
-
-    if vis_lo > line_range.start
-        && let Some(last_li) = (line_range.start..vis_lo)
-            .rev()
-            .find(|&li| line_has_ink(layout, li))
-    {
-        let first_li = (line_range.start..=last_li)
-            .find(|&li| line_has_ink(layout, li))
-            .unwrap_or(last_li);
-        if let (Some(l0), Some(l1)) = (layout.get(first_li), layout.get(last_li)) {
-            let (m0, m1) = (l0.metrics(), l1.metrics());
-            let y0 = piece_origin_y + m0.block_min_coord.min(m0.content_block_min_coord) * tk
-                - ink_pad_px;
-            let y1 = (piece_origin_y
-                + m1.block_max_coord.max(m1.content_block_max_coord) * tk
-                + ink_pad_px)
-                .max(y0 + 1.0);
-            note([x0, y0, x1, y1]);
-        }
-    }
-
-    if vis_hi < line_range.end
-        && let Some(first_li) = (vis_hi..line_range.end).find(|&li| line_has_ink(layout, li))
-    {
-        let last_li = (first_li..line_range.end)
-            .rev()
-            .find(|&li| line_has_ink(layout, li))
-            .unwrap_or(first_li);
-        if let (Some(l0), Some(l1)) = (layout.get(first_li), layout.get(last_li)) {
-            let (m0, m1) = (l0.metrics(), l1.metrics());
-            let y0 = piece_origin_y + m0.block_min_coord.min(m0.content_block_min_coord) * tk
-                - ink_pad_px;
-            let y1 = (piece_origin_y
-                + m1.block_max_coord.max(m1.content_block_max_coord) * tk
-                + ink_pad_px)
-                .max(y0 + 1.0);
-            note([x0, y0, x1, y1]);
+            threshold_bounds,
         }
     }
 }

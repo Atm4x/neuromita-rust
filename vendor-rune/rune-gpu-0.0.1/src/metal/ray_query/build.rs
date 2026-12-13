@@ -4,7 +4,6 @@
 #![allow(unsafe_code)]
 
 use std::any::Any;
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use objc2::rc::{Retained, autoreleasepool};
@@ -97,7 +96,8 @@ pub(in super::super) fn mark_built<'a>(
             return;
         }
         let mut deps = Vec::new();
-        let mut seen = HashSet::new();
+        // Trusted internal `Arc` addresses: Fx-hash instead of SipHash.
+        let mut seen = naga::FastHashSet::default();
         for inst in tlas.get().iter().flatten() {
             let Some(ib) = inst.blas_as_custom::<MetalBlas>() else {
                 shared.report(
@@ -113,7 +113,7 @@ pub(in super::super) fn mark_built<'a>(
                 );
                 return;
             }
-            if seen.insert(Arc::as_ptr(&ib.raw) as usize) {
+            if seen.insert(Arc::as_ptr(&ib.raw).addr()) {
                 deps.push(ib.raw.clone());
             }
         }
@@ -326,7 +326,7 @@ fn prepare_tlas_entry(
     shared: &Shared,
     tlas: &wgpu::Tlas,
     device_id: usize,
-    building_blases: &HashSet<usize>,
+    building_blases: &naga::FastHashSet<usize>,
     scratch_cursor: &mut u64,
 ) -> Result<PreparedTlas, String> {
     let mt = tlas.as_custom::<MetalTlas>().ok_or_else(|| {
@@ -339,7 +339,7 @@ fn prepare_tlas_entry(
     let mut bytes = Vec::new();
     let mut blas_ids = Vec::new();
     let mut dependencies = Vec::new();
-    let mut seen_deps = HashSet::new();
+    let mut seen_deps = naga::FastHashSet::default();
     let mut count: u32 = 0;
 
     for inst in tlas.get().iter().flatten() {
@@ -352,7 +352,7 @@ fn prepare_tlas_entry(
         if br.device_id != device_id || !br.is_valid() {
             return Err(format!("{}: TLAS references an invalid or foreign-device BLAS ({})", raw.label, br.label));
         }
-        let ptr = Arc::as_ptr(br) as usize;
+        let ptr = Arc::as_ptr(br).addr();
         if !building_blases.contains(&ptr) && !br.state.lock().built {
             return Err(format!("{}: TLAS references unbuilt BLAS {}", raw.label, br.label));
         }
@@ -421,11 +421,12 @@ pub(in super::super) fn encode_build<'a>(
         }
         let mut scratch_cursor = 0u64;
         let mut blas_plans = Vec::with_capacity(blas_list.len());
-        let mut building_blases = HashSet::with_capacity(blas_list.len());
+        let mut building_blases =
+            naga::FastHashSet::with_capacity_and_hasher(blas_list.len(), Default::default());
         for entry in &blas_list {
             match prepare_blas_entry(entry, device_id, &mut scratch_cursor) {
                 Ok(plan) => {
-                    building_blases.insert(Arc::as_ptr(&plan.blas) as usize);
+                    building_blases.insert(Arc::as_ptr(&plan.blas).addr());
                     blas_plans.push(plan);
                 }
                 Err(msg) => return Some((wgpu::ErrorFilter::Validation, msg)),
@@ -535,24 +536,28 @@ pub(in super::super) fn encode_build<'a>(
 
         rec.keep.push(scratch_keep);
         for plan in blas_plans {
-            {
+            let old_shape = {
                 let mut st = plan.blas.state.lock();
                 st.built = true;
                 st.generation = st.generation.wrapping_add(1);
-                st.last_shape = Some(plan.shape);
+                let old = st.last_shape.replace(plan.shape);
                 if !matches!(st.compact, CompactState::Compacted) {
                     st.compact = CompactState::Idle;
                 }
-            }
+                old
+            };
+            drop(old_shape);
             rec.keep.extend(plan.keep);
         }
         for plan in tlas_plans {
-            {
+            let (old_ids, old_deps) = {
                 let mut st = plan.tlas.state.lock();
                 st.built = true;
-                st.last_blas_ids = Some(plan.blas_ids);
-                st.dependencies = plan.dependencies;
-            }
+                let old_ids = st.last_blas_ids.replace(plan.blas_ids);
+                let old_deps = std::mem::replace(&mut st.dependencies, plan.dependencies);
+                (old_ids, old_deps)
+            };
+            drop((old_ids, old_deps));
             rec.keep.extend(plan.keep);
         }
         None

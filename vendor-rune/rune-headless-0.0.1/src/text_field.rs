@@ -173,8 +173,8 @@ pub fn join_description(description: Option<&str>, error: Option<&str>) -> Optio
         description.filter(|s| !s.is_empty()),
         error.filter(|s| !s.is_empty()),
     ) {
-        (Some(d), Some(e)) if d.ends_with(['.', '!', '?']) => Some(format!("{d} {e}")),
-        (Some(d), Some(e)) => Some(format!("{d}. {e}")),
+        (Some(d), Some(e)) if d.ends_with(['.', '!', '?']) => Some([d, " ", e].concat()),
+        (Some(d), Some(e)) => Some([d, ". ", e].concat()),
         (Some(d), None) => Some(d.to_owned()),
         (None, Some(e)) => Some(e.to_owned()),
         (None, None) => None,
@@ -318,6 +318,9 @@ impl TextField {
     }
 
     /// Creates a new headless multi-line field (`key("input")`) over `edit`.
+    ///
+    /// Multi-line layout does not imply newline insertion on `Return`; editors should call
+    /// [`.return_inserts_newline(true)`](Self::return_inserts_newline).
     pub fn area(edit: &TextEdit, style: TextStyle) -> Self {
         Self::wrap(text_input(edit, style).key("input"))
     }

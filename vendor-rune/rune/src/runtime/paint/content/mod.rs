@@ -27,8 +27,17 @@ pub(in crate::runtime) struct LeafBox {
     /// Direct clockwise rotation `(angle, pivot)` in device px for a pure shape leaf that bypassed
     /// `open_turned_layer`.
     pub direct_turn: Option<(f32, [f32; 2])>,
+    /// True when this leaf sits inside a non-axis-aligned turned/affine/perspective layer
+    /// (`El::rotate`, `El::rotate_y`, `El::skew_xy`, `El::transform_matrix`, excluding upright GPU
+    /// presence-scale layers whose `axis_aligned_scale` is `true`).
+    pub rotated: bool,
     /// Inherited rigid translation in device px (scrolls, sticky shifts, growth rows, containment).
     pub rigid: [f32; 2],
+    /// Effective rigid shift (device px): `rigid + rigid_corr` while gliding, `round(rigid)` at rest.
+    pub rigid_shift: [f32; 2],
+    /// Per-axis flag: true while an enclosing scroll viewport or growth stack is actively
+    /// rigid-gliding along that axis.
+    pub rigid_gliding: [bool; 2],
     /// Whether pixel snapping is active for this node.
     pub snaps: bool,
     pub radii: [f32; 4],
@@ -65,6 +74,9 @@ pub(in crate::runtime) struct LeafBox {
     pub rot_in_layer: bool,
     /// Eligible to record a `LoopKind::Rotation` leaf slot for `Runtime::loop_step`.
     pub rot_eligible: bool,
+    /// True during live window painting when the node is visible (`false` in `paint_at_scale` and
+    /// `drag_preview` so off-window passes never mutate live `CyclePaint` slots).
+    pub loop_vis: bool,
     pub caret: Option<[f32; 4]>,
     /// The rows of the screen, in pixels, where what it draws can show: its clip's, cut to the
     /// window's unless it draws into a layer turned or cached first. A long text draws its
@@ -79,10 +91,10 @@ pub(in crate::runtime) struct LeafBox {
 /// matching `pixel_snap::snap` so scrolled shapes and icons move by the same whole-pixel shift
 /// as their boxes. Quantising `v - c` onto the 1/64 px grid keeps half-pixel edges stable
 /// against floating-point drift at non-power-of-two scales.
-pub(super) fn on_grid(v: f32, c: f32) -> f32 {
+pub(super) fn on_grid(v: f32, c: f32, shift: f32) -> f32 {
     let round = |x: f32| (x + 0.5).floor();
     let grid = |x: f32| (x * 64.0).round() / 64.0;
-    round(grid(v - c)) + round(c)
+    round(grid(v - c)) + shift
 }
 
 pub(super) fn text_tint(n: &Node, c: Color, group: f32, press_to: Option<Color>, pressed: f32) -> Color {
@@ -107,7 +119,7 @@ impl RuntimeCore {
         // A terminal's cell grid paints its rows itself (`grid.rs`).
         if let Some(g) = self.tree.nodes[i].vis.grid.as_deref() {
             let grid_s = if b.sc == 1.0 { s } else { s * b.sc };
-            self.paint.paint_grid(node_id, self.tree.nodes[i].flow, grid_s, g, b.r, b.r_exact, b.clip, b.fade, b.o, glyph_count, &mut self.text, &mut self.images, &mut self.instances);
+            self.paint.paint_grid(node_id, self.tree.nodes[i].flow(), grid_s, g, b.r, b.r_exact, b.clip, b.fade, b.o, glyph_count, &mut self.text, &mut self.images, &mut self.instances);
         }
         self.fill_visible_by_line(i, b.r, b.exact_off, b.sc, b.cover, b.scale_motion, b.rest, b.moving_to_one, b.gliding, b.shown);
         let group = group_lit(&self.scene, &self.tree.nodes[i], b.group);
@@ -117,7 +129,7 @@ impl RuntimeCore {
             None
         } else if self.tree.nodes[i].text_spec().is_some_and(|t| t.positioned().is_some()) {
             let text_start = self.instances.len();
-            self.paint_positioned_text(i, &b, text_color, sel_ranges, mark_ranges);
+            self.paint_positioned_text(i, &b, text_color, link_fx.as_ref(), sel_ranges, mark_ranges);
             Some(text_start)
         } else if self.tree.nodes[i].text().is_some() && self.tree.nodes[i].text_layout().is_some() {
             let (Some(tc), Some(lfx)) = (text_color, link_fx) else { return None };

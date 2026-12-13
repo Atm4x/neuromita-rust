@@ -56,7 +56,10 @@
 ///
 /// # Where it does nothing
 ///
-/// Ignored on macOS, Linux, web (`wasm32`), iOS, headless runs, overlays, transparent windows
+/// On macOS, synchronous non-live-resize redraws (such as zoom / un-zoom frame animations) are
+/// enabled by default under [`ResizeSync::Auto`] and [`ResizeSync::On`], and [`ResizeSync::Off`]
+/// (or `RUNE_RESIZE_SYNC=0`) opts out to deferred redraws. On Linux, web (`wasm32`), iOS,
+/// headless runs, overlays, transparent windows
 /// (including `WindowBackdrop` and `El::system_material`), `WGPU_DX12_PRESENTATION_SYSTEM=hwnd`,
 /// software/WARP adapters, non-8-bit (HDR) surface formats, and windows still on CPU-first,
 /// handover, or rebinding modes.
@@ -117,7 +120,7 @@ impl ResizeSync {
     }
 
     /// Effective mode for this window, resolving `RUNE_RESIZE_SYNC` over `self`.
-    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "windows", target_os = "macos", test)), allow(dead_code))]
     pub(crate) fn effective(self) -> Self {
         self.resolve(crate::env::var(Self::ENV_VAR).as_deref())
     }
@@ -129,6 +132,14 @@ impl ResizeSync {
     #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
     pub(crate) const fn is_enabled(self) -> bool {
         matches!(self, Self::On)
+    }
+
+    /// Whether macOS synchronous non-live-resize redraws (such as zoom / un-zoom frame
+    /// animations) are enabled for this effective mode: on for [`Self::Auto`] and [`Self::On`],
+    /// and opted out only for [`Self::Off`].
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) const fn allows_macos_sync_redraw(self) -> bool {
+        !matches!(self, Self::Off)
     }
 }
 
@@ -211,7 +222,7 @@ pub(crate) fn wait_for_fence_value(
         }
         let remaining = timeout_ms.saturating_sub(elapsed_ms());
         if remaining == 0 {
-            return Err(format!("D3D11 present fence wait timed out or failed ({WAIT_TIMEOUT_CODE:#x})"));
+            return Err(fence_wait_err(WAIT_TIMEOUT_CODE));
         }
         match wait_event(remaining) {
             FenceWaitOutcome::Signaled => {
@@ -222,13 +233,22 @@ pub(crate) fn wait_for_fence_value(
                 if let Some(done) = check(completed()) {
                     return done;
                 }
-                return Err(format!("D3D11 present fence wait timed out or failed ({WAIT_TIMEOUT_CODE:#x})"));
+                return Err(fence_wait_err(WAIT_TIMEOUT_CODE));
             }
             FenceWaitOutcome::Failed(code) => {
-                return Err(format!("D3D11 present fence wait timed out or failed ({code:#x})"));
+                return Err(fence_wait_err(code));
             }
         }
     }
+}
+
+/// [`wait_for_fence_value`]'s timeout or failure message, outlined so each closure-generic copy of
+/// the wait loop doesn't carry its own formatting code.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[cold]
+#[inline(never)]
+fn fence_wait_err(code: u32) -> String {
+    format!("D3D11 present fence wait timed out or failed ({code:#x})")
 }
 
 /// Win32 `WM_SYSCOMMAND` low-4-bit mask documented on Microsoft Learn: bits `0..=3` carry

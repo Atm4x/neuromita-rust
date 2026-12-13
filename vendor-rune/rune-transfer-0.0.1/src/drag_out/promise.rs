@@ -3,22 +3,13 @@
 //! Lazy promised files carried by [`super::DragItem`]: filenames are sanitized immediately, while
 //! writer closures execute at most once after the user actually drops onto a target.
 
+mod name;
+
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 
-use rustc_hash::FxHashSet;
-
-/// Maximum leaf filename size enforced in both UTF-8 bytes (POSIX `NAME_MAX`) and UTF-16 code
-/// units (Windows `FILEDESCRIPTORW::cFileName` holds 260 units including the NUL terminator).
-const MAX_FILENAME_UNITS: usize = 255;
-
-/// Maximum extension length (in UTF-8 bytes, including the leading `.`) preserved during
-/// filename truncation so pathological all-extension names still keep room for a stem.
-const MAX_PRESERVED_EXT_BYTES: usize = 64;
-
-/// Default filename substituted when a caller supplies an empty, traversal-only, or invalid name.
-const FALLBACK_FILENAME: &str = "file";
+pub use self::name::{sanitize_promise_name, unique_sanitized_names};
 
 /// Name of the Rune-managed temporary staging root under `std::env::temp_dir()`.
 #[cfg(not(target_arch = "wasm32"))]
@@ -125,17 +116,22 @@ impl PartialEq for PromisedFile {
 impl PromisedFile {
     /// Promises a file named `name` (sanitized to a safe leaf filename) whose contents are written
     /// to the destination path supplied to `write` when the user drops the drag.
+    #[inline]
     pub fn new(
         name: impl AsRef<str>,
         write: impl FnOnce(&Path) -> io::Result<()> + Send + 'static,
     ) -> Self {
+        Self::new_owned(name.as_ref(), Box::new(write))
+    }
+
+    fn new_owned(name: &str, write: WriteFn) -> Self {
         Self {
-            name: sanitize_promise_name(name.as_ref()),
+            name: sanitize_promise_name(name),
             mime: None,
             size_hint: None,
             inner: Arc::new(PromiseInner {
                 slot: Mutex::new(PromiseSlot::Ready {
-                    write: Box::new(write),
+                    write,
                     on_error: None,
                 }),
                 ready: Condvar::new(),
@@ -198,7 +194,7 @@ impl PromisedFile {
     /// Fulfills this promise into `dest` at most once. Concurrent callers wait for the first
     /// execution to finish and reuse its outcome; if already written to a different path, copies
     /// from the previously written file rather than re-invoking the writer.
-    #[cfg_attr(not(any(test, target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    #[cfg_attr(not(any(test, target_os = "macos", target_os = "ios", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     pub fn fulfill_to(&self, dest: &Path) -> io::Result<()> {
         let (write, on_error) = {
             let mut guard = self.inner.slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -255,172 +251,16 @@ impl PromisedFile {
     }
 }
 
-/// Sanitizes a caller-provided promised filename into a single safe leaf filename across macOS,
-/// Windows, and Linux.
-///
-/// Strips NUL, control, and Unicode bidirectional override characters; discards directory prefixes
-/// separated by `/` or `\`; rejects empty, `.`, `..`, and dot-only names; replaces Windows-illegal
-/// characters (`< > : " | ? *`) with `_`; trims leading whitespace and trailing dots/spaces;
-/// prefixes Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`,
-/// `LPT1`..`LPT9`, `CONIN$`, `CONOUT$`) with `_`; and truncates cleanly within 255 UTF-8 bytes
-/// and 255 UTF-16 code units while preserving a reasonable extension.
-pub fn sanitize_promise_name(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .filter(|&c| !c.is_control() && !is_bidi_control(c))
-        .collect();
-    let trimmed_slashes = cleaned.trim_end_matches(['/', '\\']);
-    let leaf = trimmed_slashes.rsplit(['/', '\\']).next().unwrap_or("");
-    let replaced: String = leaf
-        .chars()
-        .map(|c| match c {
-            '<' | '>' | ':' | '"' | '|' | '?' | '*' => '_',
-            other => other,
-        })
-        .collect();
-    let trimmed = replaced
-        .trim_start()
-        .trim_end_matches(|c: char| c.is_whitespace() || c == '.');
-    if trimmed.is_empty() || trimmed == "." || trimmed == ".." || trimmed.chars().all(|c| c == '.') {
-        return FALLBACK_FILENAME.to_owned();
-    }
-    let mut name = if is_windows_reserved(trimmed) {
-        format!("_{trimmed}")
-    } else {
-        trimmed.to_owned()
-    };
-    name = truncate_filename(&name, MAX_FILENAME_UNITS);
-    let final_trimmed = name.trim_end_matches(|c: char| c.is_whitespace() || c == '.');
-    if final_trimmed.is_empty()
-        || final_trimmed == "."
-        || final_trimmed == ".."
-        || final_trimmed.chars().all(|c| c == '.')
-        || !is_single_normal_component(final_trimmed)
-    {
-        return FALLBACK_FILENAME.to_owned();
-    }
-    if final_trimmed.len() == name.len() { name } else { final_trimmed.to_owned() }
-}
-
-/// Returns collision-free leaf filenames (case-insensitively deduplicated with `" (2)"`, `" (3)"`,
-/// etc., preserving extensions and staying within `MAX_FILENAME_UNITS`) preserving input order.
-#[cfg_attr(not(any(test, target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
-pub fn unique_sanitized_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<String> {
-    let iter = names.into_iter();
-    let mut seen: FxHashSet<String> = FxHashSet::default();
-    let mut out = Vec::with_capacity(iter.size_hint().0);
-    for base in iter {
-        let key = base.to_lowercase();
-        if seen.insert(key) {
-            out.push(base.to_owned());
-            continue;
-        }
-        let (stem, ext) = split_stem_ext(base);
-        let mut n = 2usize;
-        loop {
-            let suffix = format!(" ({n})");
-            let candidate = format_with_suffix(stem, &suffix, ext, MAX_FILENAME_UNITS);
-            if seen.insert(candidate.to_lowercase()) {
-                out.push(candidate);
-                break;
-            }
-            n = n.saturating_add(1);
-        }
-    }
-    out
-}
-
 /// Returns collision-free leaf filenames matching `promises` order.
 #[cfg_attr(not(any(test, target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
 pub fn unique_promise_names(promises: &[PromisedFile]) -> Vec<String> {
     unique_sanitized_names(promises.iter().map(PromisedFile::name))
 }
 
-fn is_bidi_control(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-    )
-}
-
-fn is_windows_reserved(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or("").trim_end_matches(' ');
-    if stem.len() < 3 || stem.len() > 6 || !stem.is_ascii() {
-        return false;
-    }
-    let upper = stem.to_ascii_uppercase();
-    matches!(
-        upper.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
-            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
-    )
-}
-
-fn is_single_normal_component(name: &str) -> bool {
-    let mut comps = Path::new(name).components();
-    matches!((comps.next(), comps.next()), (Some(Component::Normal(_)), None))
-}
-
-fn split_stem_ext(name: &str) -> (&str, &str) {
-    if let Some(dot) = name.rfind('.')
-        && dot > 0
-    {
-        let ext = &name[dot..];
-        if ext.len() > 1 && ext.len() <= MAX_PRESERVED_EXT_BYTES {
-            return (&name[..dot], ext);
-        }
-    }
-    (name, "")
-}
-
-fn fits_limit(s: &str, max_units: usize) -> bool {
-    s.len() <= max_units && s.encode_utf16().count() <= max_units
-}
-
-fn truncate_prefix(s: &str, max_bytes: usize, max_utf16: usize) -> &str {
-    let mut bytes = 0usize;
-    let mut utf16 = 0usize;
-    for (idx, ch) in s.char_indices() {
-        let cb = ch.len_utf8();
-        let cu = ch.len_utf16();
-        if bytes + cb > max_bytes || utf16 + cu > max_utf16 {
-            return &s[..idx];
-        }
-        bytes += cb;
-        utf16 += cu;
-    }
-    s
-}
-
-fn truncate_filename(name: &str, max_units: usize) -> String {
-    if fits_limit(name, max_units) {
-        return name.to_owned();
-    }
-    let (stem, ext) = split_stem_ext(name);
-    let ext_utf16 = ext.encode_utf16().count();
-    if !ext.is_empty() && ext.len() < max_units && ext_utf16 < max_units {
-        let prefix = truncate_prefix(stem, max_units - ext.len(), max_units - ext_utf16);
-        if !prefix.is_empty() {
-            return format!("{prefix}{ext}");
-        }
-    }
-    truncate_prefix(name, max_units, max_units).to_owned()
-}
-
-fn format_with_suffix(stem: &str, suffix: &str, ext: &str, max_units: usize) -> String {
-    let tail_bytes = suffix.len().saturating_add(ext.len());
-    let tail_utf16 = suffix.encode_utf16().count().saturating_add(ext.encode_utf16().count());
-    let avail_bytes = max_units.saturating_sub(tail_bytes);
-    let avail_utf16 = max_units.saturating_sub(tail_utf16);
-    let prefix = truncate_prefix(stem, avail_bytes, avail_utf16);
-    format!("{prefix}{suffix}{ext}")
-}
-
 /// Creates a fresh private staging directory under `temp_dir()/rune-drag-promises/` for one drop,
 /// sweeping stale directories from previous runs (best-effort) on first use.
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(any(test, target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+#[cfg_attr(not(any(test, target_os = "ios", target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
 pub fn create_staging_dir() -> io::Result<PathBuf> {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -451,7 +291,7 @@ pub fn create_staging_dir() -> io::Result<PathBuf> {
 
 /// Removes subdirectories inside `root` whose modification time is older than `now - max_age`.
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(any(test, target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+#[cfg_attr(not(any(test, target_os = "ios", target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
 pub fn sweep_stale_staging_dirs_in(
     root: &Path,
     now: std::time::SystemTime,
@@ -459,7 +299,9 @@ pub fn sweep_stale_staging_dirs_in(
 ) {
     let Ok(entries) = std::fs::read_dir(root) else { return };
     for entry in entries.flatten() {
-        let path = entry.path();
+        if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            continue;
+        }
         let Ok(meta) = entry.metadata() else { continue };
         if !meta.is_dir() {
             continue;
@@ -467,7 +309,7 @@ pub fn sweep_stale_staging_dirs_in(
         let Ok(modified) = meta.modified() else { continue };
         let Ok(age) = now.duration_since(modified) else { continue };
         if age >= max_age {
-            std::fs::remove_dir_all(&path).ok();
+            std::fs::remove_dir_all(entry.path()).ok();
         }
     }
 }

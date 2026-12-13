@@ -51,7 +51,7 @@ fn doc_view(s: &RevealDoc, cx: &mut Cx<RevealDoc>) -> El {
 
 fn reveal_words(rt: &Runtime<RevealDoc>, key: &str) -> Vec<(u32, f64)> {
     let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().id;
-    rt.motion.reveals_map().get(&id).map_or_else(Vec::new, |p| p.words().to_vec())
+    rt.motion.reveals_map().get(&id).map_or_else(Vec::new, |p| p.words().iter().map(|w| (w.byte, w.start)).collect())
 }
 
 fn reveal_fading(rt: &Runtime<RevealDoc>, key: &str) -> bool {
@@ -61,7 +61,7 @@ fn reveal_fading(rt: &Runtime<RevealDoc>, key: &str) -> bool {
 
 #[test]
 fn size_invariants_hold_for_reveal_unit_and_caret() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
     assert_eq!(std::mem::size_of::<TextSpec>(), 112);
     assert!(std::mem::size_of::<TextCold>() <= 96);

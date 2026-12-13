@@ -6,3 +6,5 @@ mod bounded_copy;
 mod field_lines;
 mod observer_reports;
 mod headless_lifecycle;
+mod paste_requests;
+mod copy_requests;

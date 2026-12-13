@@ -29,7 +29,7 @@ impl paint_state::PaintState {
     /// layer marker (`instances.len() < before`).
     pub(in crate::runtime::paint) fn end_paint_layer(
         &mut self, nodes: &[Node], instances: &mut Vec<Instance>,
-        surfaces: &mut [crate::native_surface::SurfaceDraw], marks: &mut Vec<u32>,
+        surfaces: &mut [crate::render::PaintSurfaceDraw], marks: &mut Vec<u32>,
         start: usize, surface_start: usize,
     ) -> bool {
         let before = instances.len();
@@ -48,6 +48,9 @@ impl paint_state::PaintState {
             } else if p3 == crate::render::LAYER_SCROLL_FADE_BLUR_PARAM {
                 if self.layer_scroll_fade_blurs.last().is_some_and(|m| m.layer_instance as usize == start) { self.layer_scroll_fade_blurs.pop(); }
                 true
+            } else if p3 == crate::render::LAYER_DROP_SHADOW_PARAM {
+                if self.layer_drop_shadows.last().is_some_and(|m| m.layer_instance as usize == start) { self.layer_drop_shadows.pop(); }
+                true
             } else {
                 false
             };
@@ -64,15 +67,25 @@ impl paint_state::PaintState {
             draw.refresh_hash();
             instances[start].uv = crate::render::pack_u64_f32(draw.state_hash);
         }
-        let lone_unscaled = ((is_cycle || is_track) && primitives == 1).then(|| instances[start + 1]);
+        let unscaled = ((is_cycle || is_track) && (1..=8).contains(&primitives)).then(|| {
+            let mut buf: [Instance; 8] = [bytemuck::Zeroable::zeroed(); 8];
+            buf[..primitives].copy_from_slice(&instances[start + 1..start + 1 + primitives]);
+            (buf, primitives)
+        });
         crate::render::end_layer(instances, surfaces, marks, start, surface_start);
         let folded = instances.len() < before;
+        if folded {
+            self.shift_selection_rect_indices_signed(start + 1, -1);
+            if (is_cycle || is_track) && primitives > 1 {
+                self.keep.cycles.exclude_multi_fold_geometry_slots(start);
+            }
+        }
         if is_cycle {
-            self.finish_cycle_layer(nodes, instances, surfaces.len(), start, before, primitives, folded, lone_unscaled);
+            self.finish_cycle_layer(nodes, instances, surfaces.len(), start, before, primitives, folded, unscaled);
         } else if is_track {
-            self.finish_track_layer(nodes, instances, surfaces.len(), start, before, primitives, folded, lone_unscaled);
+            self.finish_track_layer(nodes, instances, surfaces.len(), start, before, primitives, folded, unscaled);
         } else if folded {
-            self.keep.cycles.layer_folded(start, opacity);
+            self.keep.cycles.layer_folded(start, primitives, opacity);
         }
         folded
     }
@@ -80,7 +93,7 @@ impl paint_state::PaintState {
     #[allow(clippy::too_many_arguments)]
     fn finish_cycle_layer(
         &mut self, nodes: &[Node], instances: &[Instance], surfaces_len: usize,
-        start: usize, before: usize, primitives: usize, folded: bool, lone_unscaled: Option<Instance>,
+        start: usize, before: usize, primitives: usize, folded: bool, unscaled: Option<([Instance; 8], usize)>,
     ) {
         let Some(oc) = self.keep.cycles.open_cycle.take() else { return };
         if let Some(why) = oc.disqualified {
@@ -93,11 +106,12 @@ impl paint_state::PaintState {
         }
         if surfaces_len != oc.surface_start
             || self.materials.len() != oc.material_start
-            || self.element_shaders.len() != oc.shader_start || self.layer_masks.len() != oc.mask_start || self.layer_motion_blurs.len() != oc.motion_blur_start || self.layer_scroll_fade_blurs.len() != oc.scroll_fade_blur_start
+            || self.element_shaders.len() != oc.shader_start || self.layer_masks.len() != oc.mask_start || self.layer_motion_blurs.len() != oc.motion_blur_start || self.layer_scroll_fade_blurs.len() != oc.scroll_fade_blur_start || self.layer_drop_shadows.len() != oc.drop_shadow_start || self.backdrop_filters.len() != oc.backdrop_filter_start
         {
             self.keep.cycles.note_missed("a cycle in a layer");
             return;
         }
+        let mut has_rewind_target = nodes[oc.node].key.is_some() || nodes[oc.node].trace_name.is_some();
         let mut descendants = Vec::with_capacity(oc.end.saturating_sub(oc.node + 1));
         for (j, m) in nodes.iter().enumerate().take(oc.end).skip(oc.node + 1) {
             if m.looping.is_some() || m.vis.cold.get().is_some_and(|c| c.dot_cycle.is_some()) {
@@ -128,13 +142,23 @@ impl paint_state::PaintState {
                     return;
                 }
             }
+            has_rewind_target |= m.key.is_some() || m.trace_name.is_some();
             descendants.push((j, op_scale, hit_scale));
         }
         let kind = if folded {
             if primitives == 0 {
                 SlotKind::Instances(Vec::new())
-            } else if let Some(unscaled) = lone_unscaled.and_then(|u| SavedInst::from_unscaled(start, &u)) {
-                SlotKind::Instances(vec![unscaled])
+            } else if let Some((buf, count)) = unscaled {
+                let Some(items) = buf[..count]
+                    .iter()
+                    .enumerate()
+                    .map(|(k, u)| SavedInst::from_unscaled(start + k, u))
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    self.keep.cycles.note_missed("a cycle in a layer");
+                    return;
+                };
+                SlotKind::Instances(items)
             } else {
                 self.keep.cycles.note_missed("a cycle in a layer");
                 return;
@@ -158,9 +182,16 @@ impl paint_state::PaintState {
         let root_inh = self.inh_scratch[oc.node];
         let hit_scale = if root_inh.hit_opacity == root_inh.opacity { oc.opacity_scale } else { root_inh.hit_opacity / oc.painted_v };
         if !hit_scale.is_finite() { return; }
+        let rewind_exact = !has_rewind_target
+            || (oc.opacity_scale == 1.0
+                && descendants.iter().all(|&(j, op_scale, _)| {
+                    !(nodes[j].key.is_some() || nodes[j].trace_name.is_some()) || op_scale == 1.0
+                }));
+        self.keep.cycles.has_keyed_cycle |= has_rewind_target;
+        self.keep.cycles.has_inexact_rewind_cycle |= !rewind_exact;
         self.keep.cycles.slots.push(Slot {
             node: oc.node, curve: oc.curve, scale: oc.scale, opacity_scale: oc.opacity_scale,
-            hit_scale, paint_scale: None, kind, descendants,
+            hit_scale, paint_scale: None, kind, descendants, has_rewind_target, rewind_exact,
         });
     }
 }
@@ -176,7 +207,7 @@ impl RuntimeCore {
             return;
         };
         if !self.paint.keep.cycles.check_cycle_nesting(info.node) { return; }
-        if self.reduced_motion || !n.a11y.hidden || !info.visible || !info.loop_vis || info.blocked_layer
+        if self.motion.loop_held(n.id, self.reduced_motion) || !n.a11y.hidden || !info.visible || !info.loop_vis || info.blocked_layer
             || self.paint.keep.cycles.open.is_some() || !self.motion.flying.is_empty()
             || n.vis.layer_opacity != 1.0 || n.vis.paint_alpha != 1.0
             || node_takes_input(n) || node_blocks_cycle(n)
@@ -196,7 +227,7 @@ impl RuntimeCore {
             icon_start: self.paint.keep.cycles.icons.len(), surface_start: self.surfaces.len(),
             material_start: self.paint.materials.len(), shader_start: self.paint.element_shaders.len(),
             mask_start: self.paint.layer_masks.len(), motion_blur_start: self.paint.layer_motion_blurs.len(),
-            scroll_fade_blur_start: self.paint.layer_scroll_fade_blurs.len(), rect: info.rect, disqualified: None,
+            scroll_fade_blur_start: self.paint.layer_scroll_fade_blurs.len(), drop_shadow_start: self.paint.layer_drop_shadows.len(), backdrop_filter_start: self.paint.backdrop_filters.len(), rect: info.rect, disqualified: None,
         });
     }
 
@@ -209,11 +240,11 @@ impl RuntimeCore {
             return;
         };
         if !self.paint.keep.cycles.check_cycle_nesting(info.node) { return; }
-        if !info.eligible || self.reduced_motion || !n.a11y.hidden
+        if !info.eligible || self.motion.loop_held(n.id, self.reduced_motion) || !n.a11y.hidden
             || self.paint.keep.cycles.open.is_some()
             || self.paint.node_animated_icon || self.paint.keep.cycles.icons.len() != info.icon_start
             || n.vis.layer_opacity != 1.0 || n.vis.paint_alpha != 1.0
-            || !n.vis.shadows.is_empty() || n.vis.outline.is_some()
+            || !n.vis.shadows.is_empty() || self.motion.has_retreating_shadows(n.id) || n.vis.outline.is_some()
             || n.vis.has_shape() || n.vis.grid.is_some()
             || node_takes_input(n) || node_blocks_cycle(n)
             || n.text_spec().is_some_and(|t| t.positioned().is_some())
@@ -244,9 +275,14 @@ impl RuntimeCore {
             let Some(saved) = SavedInst::from_scaled(idx, inst, info.o, scale_params_w, is_box_ring) else { return };
             items.push(saved);
         }
+        let has_rewind_target = n.key.is_some() || n.trace_name.is_some();
+        let rewind_exact = !has_rewind_target || info.base_opacity == 1.0;
+        self.paint.keep.cycles.has_keyed_cycle |= has_rewind_target;
+        self.paint.keep.cycles.has_inexact_rewind_cycle |= !rewind_exact;
         self.paint.keep.cycles.slots.push(Slot {
             node: info.node, curve, scale, opacity_scale: info.base_opacity, hit_scale: info.base_opacity,
             paint_scale: Some(paint_scale), kind: SlotKind::Instances(items), descendants: Vec::new(),
+            has_rewind_target, rewind_exact,
         });
     }
 }

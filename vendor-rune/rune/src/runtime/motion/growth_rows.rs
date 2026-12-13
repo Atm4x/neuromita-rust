@@ -22,19 +22,46 @@ pub(in crate::runtime) fn virtual_growth_origin_in(
 }
 
 impl RuntimeCore {
-    /// Top inset (in row `i`'s layout points) where a lifted fold row's top clip starts:
-    /// at its held header's top when `fold_headers` names one inside row `i`, else `0.0`.
-    /// Keeps lifted steps from peeking into the row's own top padding above the header.
-    pub(in crate::runtime) fn fold_lift_clip_top(&self, i: usize) -> f32 {
-        let Some(path) = self.motion.fold_headers.get(&self.tree.nodes[i].id) else { return 0.0 };
-        let Some(&h) = self.tree.path_ids.get(path.as_str()).and_then(|id| self.tree.node_index.get(id)) else { return 0.0 };
+    /// Device-pixel top clip edge for lifted fold row `i` (`GrowTrack::hide_above`), flush with
+    /// its held/sticky header's painted top edge (exact continuous `f32`, matching `r[3]`) so
+    /// lifted body content never peeks above the header and fractional `r[1]` never slices off
+    /// the top of the header itself.
+    pub(in crate::runtime) fn fold_lift_clip_top_px(&self, i: usize, r: [f32; 4], k: f32) -> f32 {
+        let Some(path) = self.motion.fold_headers.get(&self.tree.nodes[i].id) else {
+            return r[1];
+        };
+        let Some(&h) = self.tree.path_ids.get(path.as_str()).and_then(|id| self.tree.node_index.get(id)) else {
+            return r[1];
+        };
         let inside = std::iter::successors(self.tree.nodes[h].parent(), |&p| self.tree.nodes[p].parent()).any(|p| p == i);
-        if !inside { return 0.0; }
-        (self.tree.nodes[h].target[1] - self.tree.nodes[i].target[1]).max(0.0)
+        if !inside {
+            return r[1];
+        }
+        let inset = (self.tree.nodes[h].target[1] - self.tree.nodes[i].target[1]).max(0.0);
+        let mut top = r[1] + inset * k;
+        // When the header is stuck or held below the viewport's top edge (unscaled viewport),
+        // align the top clip to the header's stuck top (never past its bottom-clamped stop
+        // inside `r`) so lifted body text never leaks above a stuck nested header.
+        if (k - self.env.scale).abs() <= 1e-4
+            && self.tree.has_sticky
+            && let Some(sf) = self.scroll.sticky_frame.get(i)
+            && sf[0].is_finite()
+            && let Some((crate::el::StickyEdge::Top, st_inset, tail)) = self.scroll.sticky_y_of(&self.tree.nodes, h)
+        {
+            let hdr_h = (self.tree.nodes[h].target[3] - self.tree.nodes[h].target[1]).max(0.0);
+            let eff_inset = if tail { st_inset - hdr_h } else { st_inset };
+            let stuck_top = (sf[0] + eff_inset) * k;
+            let below_hdr = (self.tree.nodes[i].target[3] - self.tree.nodes[h].target[3]).max(0.0);
+            let max_top = r[3] - (hdr_h + below_hdr) * k;
+            if stuck_top > top {
+                top = stuck_top.min(max_top).max(top);
+            }
+        }
+        top
     }
 
     pub(in crate::runtime) fn growth_feather(&self, i: usize) -> f32 {
-        (self.paint.row_mask[i] * self.env.scale).clamp(0.0, 65504.0)
+        (self.paint.row_mask_at(i) * self.env.scale).clamp(0.0, 65504.0)
     }
 
     /// Exact wide `f64` origin `v.scene_origin()` restored on growth-row virtual list `i`
@@ -66,21 +93,40 @@ impl RuntimeCore {
         exact - f64::from(exact as f32)
     }
 
-    /// Fills `row_dy`, `row_h` and `row_mask` for this frame's nodes.
+    /// Fills `row_dy`, `row_h` and `row_mask` for this frame's nodes. Leaves all three
+    /// vectors empty (`len == 0`, never allocating until a `GrowthSpec` stack is active).
     pub(in crate::runtime) fn place_growth_rows(&mut self) {
         let n_nodes = self.tree.nodes.len();
         self.paint.row_dy.clear();
-        self.paint.row_dy.resize(n_nodes, 0.0);
         self.paint.row_h.clear();
-        self.paint.row_h.resize(n_nodes, -1.0);
         self.paint.row_mask.clear();
-        self.paint.row_mask.resize(n_nodes, -1.0);
         self.paint.clear_row_lifts();
+        self.motion.has_active_growth = false;
+        if self.motion.stacks.is_empty() {
+            if !self.scroll.fold_sections.is_empty() {
+                self.scroll.fold_sections.retain(|(row, section), _| {
+                    self.tree.node_index.contains_key(row) && self.tree.node_index.contains_key(section)
+                        && self.motion.grows.get(row).is_some_and(|g| g.shutting_fold())
+                });
+            }
+            if !self.motion.fold_headers.is_empty() {
+                self.motion.fold_headers.retain(|id, _| {
+                    self.tree.node_index.contains_key(id)
+                        && self.motion.grows.get(id).is_some_and(GrowTrack::has_lift)
+                });
+            }
+            self.apply_frozen_ride_dy(n_nodes, false);
+            return;
+        }
         let mut emptied = Vec::new();
         let mut any_row_unsettled = false;
         for (cid, stack) in &self.motion.stacks {
+            if stack.moving || stack.growing || stack.slides.shifts().next().is_some() {
+                self.motion.has_active_growth = true;
+            }
             let Some(&ci) = self.tree.node_index.get(cid) else { continue };
             let Some(spec) = self.tree.nodes[ci].growth.as_deref().copied() else { continue };
+            self.paint.ensure_growth_rows(n_nodes);
             // Rows live in the list's scene space: layout less `scene_before`.
             let (origin, scene_before) = self.commit.virtuals
                 .get(self.tree.nodes[ci].path.as_str())
@@ -117,7 +163,21 @@ impl RuntimeCore {
                     let folded = landed && self.holds_exiting(ri);
                     if landed && !folded { emptied.push(*id); }
                     if spec.edge.clip && !overflows && (g.h < g.target - 0.01 || g.mask > 0.01 || withheld > 0.01 || rewrap || g.shutting_fold() || folded) {
-                        let mut want = g.mask.max(withheld.min(spec.edge.floor)).max(if rewrap { spec.edge.floor } else { 0.0 });
+                        let grow_k = if g.moving() {
+                            ((g.target - g.h).max(0.0) * 0.25)
+                                .max(g.mask / spec.edge.mask_max.max(1.0))
+                                .clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let reveal_k = if withheld > 0.01 && grow_k < 1.0 {
+                            self.motion.subtree_reveal_remaining(&self.tree.nodes, &self.scene, self.time_scale, ri)
+                        } else {
+                            0.0
+                        };
+                        let motion_k = grow_k.max(reveal_k);
+                        let withheld_floor = spec.edge.floor + (spec.edge.mask_max * 0.5 - spec.edge.floor).max(0.0) * motion_k;
+                        let mut want = g.mask.max(withheld.min(withheld_floor)).max(if rewrap { spec.edge.floor } else { 0.0 });
                         if (g.streaming || g.paced()) && g.target >= g.h - 1e-3 {
                             if let Some(&top) = self.paint.edge_top.get(id) {
                                 want = want.min((g.h - top).max(0.0));
@@ -128,6 +188,9 @@ impl RuntimeCore {
                             self.paint.edge_top.remove(id);
                         }
                         self.paint.row_mask[ri] = want;
+                    } else if spec.edge.clip && !overflows && (g.streaming || g.paced()) && g.target >= g.h - 1e-3 {
+                        let top = self.paint.edge_top.entry(*id).or_insert(f32::NEG_INFINITY);
+                        *top = (*top).max(g.h);
                     } else {
                         self.paint.edge_top.remove(id);
                     }
@@ -167,11 +230,21 @@ impl RuntimeCore {
             if let Some(&h) = header.filter(|&&h| h > ri && h < k) { self.paint.row_dy[h] += lift; }
         }
         // `El::ride_bottom`: an element rides its growth row's presented bottom, never above
-        // `min_top` (unless its layout already puts it there). Rows at their layout move nothing.
+        // `min_top` (unless its layout already puts it there). Live rows at their layout move
+        // nothing; exiting elements preserve the `ride_bottom` offset they held before exit start
+        // so removing them mid-ride neither snaps them back nor pushes them with a shrinking row.
         if any_row_unsettled {
             for i in 0..n_nodes {
                 let Some(min_top) = self.tree.nodes[i].cold.get().and_then(|c| c.ride_bottom) else { continue };
+                let id = self.tree.nodes[i].id;
+                if self.subtree_exiting(i) {
+                    if let Some(&frozen) = self.motion.ride_dy.get(&id) {
+                        self.paint.row_dy[i] += frozen;
+                    }
+                    continue;
+                }
                 let mut cur = self.tree.nodes[i].parent();
+                let mut applied = 0.0f32;
                 while let Some(anc) = cur {
                     if self.tree.nodes[anc].scroll.is_some() { break; }
                     if self.paint.row_h[anc] >= 0.0 && self.tree.nodes[anc].growth.is_none() {
@@ -180,13 +253,20 @@ impl RuntimeCore {
                         let shift = (self.paint.row_h[anc] - layout_h).max((min_top - local_y).min(0.0));
                         if shift.abs() > 1e-4 {
                             self.paint.row_dy[i] += shift;
+                            applied = shift;
                         }
                         break;
                     }
                     cur = self.tree.nodes[anc].parent();
                 }
+                if applied != 0.0 {
+                    self.motion.ride_dy.insert(id, applied);
+                } else {
+                    self.motion.ride_dy.remove(&id);
+                }
             }
         }
+        self.apply_frozen_ride_dy(n_nodes, any_row_unsettled);
         // Joined seams read each row's final `row_dy`, `ride_bottom` included.
         self.place_joined_rows();
         if !self.motion.fold_headers.is_empty() {
@@ -196,6 +276,27 @@ impl RuntimeCore {
                     && (lifted.contains(id) || self.motion.grows.get(id).is_some_and(GrowTrack::has_lift))
             });
         }
+    }
+
+    /// Restores frozen `El::ride_bottom` offsets for exiting nodes (even once stacks settle or
+    /// disappear) and drops stale entries for unmounted or settled live nodes.
+    fn apply_frozen_ride_dy(&mut self, n_nodes: usize, keep_live: bool) {
+        if self.motion.ride_dy.is_empty() {
+            return;
+        }
+        let mut ride_dy = std::mem::take(&mut self.motion.ride_dy);
+        ride_dy.retain(|&id, &mut dy| {
+            let Some(&i) = self.tree.node_index.get(&id) else { return false };
+            if self.subtree_exiting(i) {
+                if !keep_live {
+                    self.paint.ensure_growth_rows(n_nodes);
+                    self.paint.row_dy[i] += dy;
+                }
+                return true;
+            }
+            keep_live && self.tree.nodes[i].cold.get().and_then(|c| c.ride_bottom).is_some()
+        });
+        self.motion.ride_dy = ride_dy;
     }
 
     /// Something inside row `ri` is leaving. Leaving nodes follow the ones that stay, so they

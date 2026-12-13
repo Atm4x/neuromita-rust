@@ -10,6 +10,7 @@ use rune::{
 
 use super::bind::{ValueFn, notify, notify_change};
 use super::keys::{SegmentKey, SegmentOps, handle_segment_key};
+use super::labels::DateLabels;
 use super::machine::{
     Change, DateSegment, DateTimeSegment, FormattedSegment, SegmentEditEvent, SegmentEditPhase,
     SegmentState, TimeSegment, apply_no_effect, decorate_segment, seg_key, step_segment_phase,
@@ -20,15 +21,21 @@ pub(super) type RenderSegmentFn<Seg> = Box<dyn Fn(SegmentState<'_, Seg>) -> El>;
 
 pub(super) trait FieldSegment: SegmentKey + 'static {
     fn seg_label(self) -> &'static str;
+    fn seg_label_with<'a>(self, labels: &'a DateLabels) -> &'a str;
 }
 
-macro_rules! impl_field_segment {
-    ($($T:ty),+ $(,)?) => {
-        $(impl FieldSegment for $T { fn seg_label(self) -> &'static str { <$T>::label(self) } })+
-    };
+impl FieldSegment for DateSegment {
+    fn seg_label(self) -> &'static str { self.label() }
+    fn seg_label_with<'a>(self, labels: &'a DateLabels) -> &'a str { labels.date_segment_label(self) }
 }
-
-impl_field_segment!(DateSegment, TimeSegment, DateTimeSegment);
+impl FieldSegment for TimeSegment {
+    fn seg_label(self) -> &'static str { self.label() }
+    fn seg_label_with<'a>(self, labels: &'a DateLabels) -> &'a str { labels.time_segment_label(self) }
+}
+impl FieldSegment for DateTimeSegment {
+    fn seg_label(self) -> &'static str { self.label() }
+    fn seg_label_with<'a>(self, labels: &'a DateLabels) -> &'a str { labels.date_time_segment_label(self) }
+}
 
 pub(super) struct FieldCommon<State, Value, Seg: Copy + Eq> {
     pub(super) state: State,
@@ -37,6 +44,7 @@ pub(super) struct FieldCommon<State, Value, Seg: Copy + Eq> {
     pub(super) max: Option<Value>,
     pub(super) allow_empty: bool,
     pub(super) label: Option<String>,
+    pub(super) labels: Option<DateLabels>,
     pub(super) description: Option<String>,
     pub(super) invalid: bool,
     pub(super) read_only: bool,
@@ -61,6 +69,7 @@ impl<State, Value, Seg: FieldSegment> FieldCommon<State, Value, Seg> {
             max: None,
             allow_empty: true,
             label: None,
+            labels: None,
             description: None,
             invalid: false,
             read_only: false,
@@ -88,7 +97,8 @@ impl<State, Value, Seg: FieldSegment> FieldCommon<State, Value, Seg> {
     ) -> El {
         let active = !self.disabled && active_seg == Some(seg);
         let key = seg_key(prefix, seg.key_suffix());
-        let label = seg.seg_label();
+        let label = self.labels.as_ref().map_or(seg.seg_label(), |l| seg.seg_label_with(l));
+        let (inv, ro, off) = (show_invalid, self.read_only, self.disabled);
         let visual = match &self.render_segment {
             Some(f) => f(SegmentState {
                 segment: seg,
@@ -97,32 +107,19 @@ impl<State, Value, Seg: FieldSegment> FieldCommon<State, Value, Seg> {
                 display: &fmt.display,
                 placeholder: fmt.placeholder,
                 active,
-                invalid: show_invalid,
-                read_only: self.read_only,
-                disabled: self.disabled,
+                invalid: inv,
+                read_only: ro,
+                disabled: off,
                 range: fmt.range,
                 a11y_value: &fmt.a11y_value,
             }),
             None => row().child(text(fmt.display).unselectable().a11y_hidden()),
         };
-        let seg_el = decorate_segment(
-            visual,
-            key,
-            label,
-            fmt.a11y_value,
-            fmt.range,
-            show_invalid,
-            self.read_only,
-            self.disabled,
-        );
-        if let Some(w) = wire {
-            w.bind_segment(seg_el, seg)
-        } else if !self.disabled
-            && let Some(hook) = &self.on_key
-        {
-            seg_el.on_key_handler(hook.clone())
-        } else {
-            seg_el
+        let seg_el = decorate_segment(visual, key, label, fmt.a11y_value, fmt.range, inv, ro, off);
+        match (wire, &self.on_key) {
+            (Some(w), _) => w.bind_segment(seg_el, seg),
+            (None, Some(hook)) if !off => seg_el.on_key_handler(hook.clone()),
+            _ => seg_el,
         }
     }
 
@@ -133,13 +130,8 @@ impl<State, Value, Seg: FieldSegment> FieldCommon<State, Value, Seg> {
         trailing: Option<El>,
         wire: Option<&SegmentFieldWiring<B>>,
     ) -> El {
-        let mut box_el = self
-            .container
-            .take()
-            .unwrap_or_else(row)
-            .role("group")
-            .invalid(show_invalid)
-            .disabled(self.disabled);
+        let (container, off) = (self.container.take().unwrap_or_else(row), self.disabled);
+        let mut box_el = container.role("group").invalid(show_invalid).disabled(off);
         if let Some(key) = self.key.take()
             && box_el.key_ref().is_none()
         {
@@ -151,13 +143,8 @@ impl<State, Value, Seg: FieldSegment> FieldCommon<State, Value, Seg> {
         if let Some(desc) = self.description.take() {
             box_el = box_el.description(desc);
         }
-        if let Some(leading) = self.leading.take() {
-            box_el = box_el.child(leading);
-        }
-        box_el = box_el.child(seg_row);
-        if let Some(trailing) = trailing {
-            box_el = box_el.child(trailing);
-        }
+        let leading = self.leading.take();
+        box_el = box_el.children(leading.into_iter().chain([seg_row]).chain(trailing));
         if let Some(w) = wire {
             box_el = w.bind_container(box_el, self.on_focus_change.take());
         } else if !self.disabled
@@ -182,15 +169,13 @@ macro_rules! impl_segmented_field_builders {
         /// Sets the inclusive maximum valid value.
         pub fn max(mut self, max: $Value) -> Self { self.common.max = Some(max); self }
         /// Sets both inclusive minimum and maximum bounds.
-        pub fn range(mut self, range: std::ops::RangeInclusive<$Value>) -> Self {
-            self.common.min = Some(*range.start());
-            self.common.max = Some(*range.end());
-            self
-        }
+        pub fn range(self, range: std::ops::RangeInclusive<$Value>) -> Self { self.min(*range.start()).max(*range.end()) }
         /// Whether clearing a segment produces `None` (default `true`).
         pub fn allow_empty(mut self, allow: bool) -> Self { self.common.allow_empty = allow; self }
         /// Accessible name for the `role="group"` container.
         pub fn label(mut self, label: impl Into<String>) -> Self { self.common.label = $crate::nonblank(label); self }
+        /// Supplies localized accessible labels and placeholder text for segments and the calendar popover.
+        pub fn labels(mut self, labels: $crate::date_time::DateLabels) -> Self { self.common.labels = Some(labels); self }
         /// Accessible description for the `role="group"` container.
         pub fn description(mut self, description: impl Into<String>) -> Self { self.common.description = $crate::nonblank(description); self }
         /// Marks the field invalid in addition to internal validation.
@@ -226,10 +211,7 @@ macro_rules! impl_segmented_field_builders {
         /// Optional leading decorative slot placed before the segments row.
         pub fn leading(mut self, leading: rune::El) -> Self { self.common.leading = Some(leading); self }
         #[doc = concat!("Render-prop slot invoked for every visible [`", stringify!($Seg), "`].")]
-        pub fn render_segment(mut self, render: impl Fn($crate::date_time::SegmentState<'_, $Seg>) -> rune::El + 'static) -> Self {
-            self.common.render_segment = Some(Box::new(render));
-            self
-        }
+        pub fn render_segment(mut self, render: impl Fn($crate::date_time::SegmentState<'_, $Seg>) -> rune::El + 'static) -> Self { self.common.render_segment = Some(Box::new(render)); self }
     };
 }
 
@@ -246,18 +228,13 @@ macro_rules! impl_common_backend_ops {
             &self,
             state: &mut $State,
             action: $crate::date_time::wiring::SegAction<$Seg>,
-        ) -> Option<($crate::date_time::machine::Change<$Value>, Option<$Value>)> {
+        ) -> $crate::date_time::wiring::Outcome<$Value> {
+            use $crate::date_time::wiring::SegAction as A;
             match action {
-                $crate::date_time::wiring::SegAction::Commit => Some(state.commit(&self.spec)),
-                $crate::date_time::wiring::SegAction::Step(seg, d) => {
-                    Some(state.apply_step_and_clamp(seg, d, &self.spec))
-                }
-                $crate::date_time::wiring::SegAction::Limit(seg, to_max) => {
-                    Some(state.apply_limit_and_clamp(seg, to_max, &self.spec))
-                }
-                $crate::date_time::wiring::SegAction::A11ySet(seg, target) => {
-                    state.apply_a11y_set(seg, target, &self.spec)
-                }
+                A::Commit => Some(state.commit(&self.spec)),
+                A::Step(seg, d) => Some(state.apply_step_and_clamp(seg, d, &self.spec)),
+                A::Limit(seg, max) => Some(state.apply_limit_and_clamp(seg, max, &self.spec)),
+                A::A11ySet(seg, target) => state.apply_a11y_set(seg, target, &self.spec),
             }
         }
     };
@@ -272,6 +249,9 @@ pub(super) fn segments_row(container: Option<El>) -> El {
     }
     seg_row
 }
+
+/// What a segment action changed, and the value it commits, if any.
+pub(super) type Outcome<V> = Option<(Change<V>, Option<V>)>;
 
 #[derive(Clone, Copy)]
 pub(super) enum SegAction<Seg> {
@@ -292,27 +272,12 @@ pub(super) trait FieldBackend: 'static {
     fn supports_a11y_set(_seg: Self::Seg) -> bool {
         true
     }
-    fn run_action(
-        &self,
-        state: &mut Self::State,
-        action: SegAction<Self::Seg>,
-    ) -> Option<(Change<Self::Value>, Option<Self::Value>)>;
+    fn run_action(&self, state: &mut Self::State, a: SegAction<Self::Seg>) -> Outcome<Self::Value>;
     fn clear_segment(&self, state: &mut Self::State, seg: Self::Seg) -> Change<Self::Value>;
-    fn apply_digit(
-        &self,
-        state: &mut Self::State,
-        seg: Self::Seg,
-        value: u32,
-    ) -> Change<Self::Value>;
+    fn apply_digit(&self, state: &mut Self::State, seg: Self::Seg, v: u32) -> Change<Self::Value>;
     fn is_separator(&self, seg: Self::Seg, text: &str) -> bool;
     fn digit_bounds(&self, state: &Self::State, seg: Self::Seg) -> Option<(u8, u32, u32, bool)>;
-    fn alt_down(
-        &self,
-        _s: StateAccess<'_>,
-        _lens: &Lens<Self::State>,
-        _read_only: bool,
-        _tx: &mut Tx,
-    ) -> bool {
+    fn alt_down(&self, _: StateAccess<'_>, _: &Lens<Self::State>, _: bool, _: &mut Tx) -> bool {
         false
     }
     fn period_text(
@@ -338,9 +303,8 @@ struct WiringInner<B: FieldBackend> {
 
 impl<B: FieldBackend> WiringInner<B> {
     fn dispatch_action(&self, mut s: StateAccess<'_>, action: SegAction<B::Seg>, tx: &mut Tx) {
-        if let Some((changed, committed)) =
-            self.backend.run_action((self.lens)(s.reborrow()), action)
-        {
+        let state = (self.lens)(s.reborrow());
+        if let Some((changed, committed)) = self.backend.run_action(state, action) {
             notify(s, tx, changed, committed, &self.on_change, &self.on_commit);
         }
     }
@@ -354,10 +318,7 @@ impl<B: FieldBackend> SegmentFieldWiring<B> {
         prefix: &str,
         backend: B,
     ) -> Option<Self> {
-        if common.disabled {
-            return None;
-        }
-        let lens = Rc::clone(common.lens.as_ref()?);
+        let lens = Rc::clone(common.lens.as_ref().filter(|_| !common.disabled)?);
         Some(Self(Rc::new(WiringInner {
             lens,
             on_change: common.on_change.clone(),
@@ -398,10 +359,8 @@ impl<B: FieldBackend> SegmentFieldWiring<B> {
         let w = Rc::clone(&self.0);
         e.on_focus_within_change_handler(BoolHandler::from_erased(move |mut s, within, tx| {
             if !within {
-                let effects = step_segment_phase(
-                    B::phase((w.lens)(s.reborrow())),
-                    SegmentEditEvent::FieldBlurred,
-                );
+                let phase = B::phase((w.lens)(s.reborrow()));
+                let effects = step_segment_phase(phase, SegmentEditEvent::FieldBlurred);
                 if !w.read_only && !effects.is_empty() {
                     w.dispatch_action(s.reborrow(), SegAction::Commit, tx);
                 }
@@ -503,26 +462,20 @@ impl<B: FieldBackend> SegmentOps for FieldOps<'_, '_, B> {
         self.w.backend.digit_bounds(state, seg)
     }
     fn apply_digit(&mut self, seg: B::Seg, value: u32, advance: bool, tx: &mut Tx) {
-        let changed = self
-            .w
-            .backend
-            .apply_digit((self.w.lens)(self.s.reborrow()), seg, value);
+        let state = (self.w.lens)(self.s.reborrow());
+        let changed = self.w.backend.apply_digit(state, seg, value);
         notify_change(self.s.reborrow(), tx, changed, &self.w.on_change);
         if advance {
             self.focus_neighbor(seg, 1, tx);
         }
     }
     fn alt_down(&mut self, tx: &mut Tx) -> bool {
-        self.w
-            .backend
-            .alt_down(self.s.reborrow(), &self.w.lens, self.w.read_only, tx)
+        let w = self.w;
+        B::alt_down(&w.backend, self.s.reborrow(), &w.lens, w.read_only, tx)
     }
     fn period_text(&mut self, seg: B::Seg, text: &str, tx: &mut Tx) -> bool {
-        let Some(changed) = self
-            .w
-            .backend
-            .period_text(self.s.reborrow(), &self.w.lens, seg, text)
-        else {
+        let w = self.w;
+        let Some(changed) = w.backend.period_text(self.s.reborrow(), &w.lens, seg, text) else {
             return false;
         };
         notify_change(self.s.reborrow(), tx, changed, &self.w.on_change);

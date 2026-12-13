@@ -130,6 +130,7 @@ fn shipped_shaders_translate_to_valid_webgl2_glsl_es_300() {
         ("uber_wgsl::windfoil".into(), uber_wgsl::windfoil().into(), Vec::new()),
         ("backdrop_blur.wgsl".into(), backdrop_blur::BLUR_WGSL.into(), Vec::new()),
         ("backdrop_composite.wgsl".into(), composite, Vec::new()),
+        ("backdrop_composite_filter.wgsl".into(), backdrop_blur::filter_composite_wgsl(), Vec::new()),
         ("surface_alpha.wgsl".into(), surface_alpha::WGSL.into(), Vec::new()),
         ("damaged_blit.wgsl".into(), damaged::BLIT_WGSL.into(), Vec::new()),
         ("backdrop_blit.wgsl".into(), pass::BACKDROP_BLIT_WGSL.into(), Vec::new()),
@@ -142,6 +143,10 @@ fn shipped_shaders_translate_to_valid_webgl2_glsl_es_300() {
         cases.push((format!("uber_pinned_classic_k{kind}"), csrc, Vec::new()));
     }
     cases.push(("image_fast.wgsl".into(), variant::image_fast_wgsl().into(), Vec::new()));
+    cases.push(("rect_opaque.wgsl".into(), variant::rect_opaque_wgsl().into(), Vec::new()));
+    cases.push(("rect_fast.wgsl".into(), variant::rect_fast_wgsl().into(), Vec::new()));
+    cases.push(("inline_cutout.wgsl".into(), layers::cutout::source(), Vec::new()));
+    cases.push(("glyph_compact.wgsl".into(), uber_wgsl::glyph_compact().into(), Vec::new()));
     for (i, &(mode, additive)) in layer_blur::MODES.iter().enumerate() {
         cases.push((
             format!("layer_blur.wgsl[{i}]"),
@@ -149,6 +154,16 @@ fn shipped_shaders_translate_to_valid_webgl2_glsl_es_300() {
             vec![("MODE", mode), ("ADDITIVE", additive)],
         ));
     }
+    let elem_single = format!(
+        "{}\n@fragment fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {{ return rune_sample(in.uv); }}",
+        ELEMENT_SHADER_PRELUDE_WGSL,
+    );
+    let elem_multi = format!(
+        "{}\n@fragment fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {{\n    let a = rune_sample(in.uv);\n    let b = rune_tex0(in.uv);\n    let c = rune_from_srgb(rune_tex1_srgb(in.uv));\n    let d = rune_tex2(in.uv) + rune_tex3(in.uv);\n    let s = rune_tex0_size() + rune_tex_size(2u);\n    let t = clamp(s.x * 0.0 + rune_param(0u), 0.0, 1.0);\n    return mix(mix(a, b, t), c + d * 0.0, 0.25);\n}}",
+        ELEMENT_SHADER_PRELUDE_WGSL,
+    );
+    cases.push(("element_shader_single".into(), elem_single, Vec::new()));
+    cases.push(("element_shader_multi_tex".into(), elem_multi, Vec::new()));
 
     for (label, source, constants) in &cases {
         check_webgl2_shader(label, source, constants).unwrap_or_else(|err| panic!("{err}"));
@@ -228,7 +243,11 @@ fn minified_wgsl_preserves_anchors_shrinks_sources_and_validates_for_webgl2() {
         ("minified windfoil".into(), windfoil.clone(), Vec::new()),
         ("minified backdrop_blur".into(), blur, Vec::new()),
         ("minified backdrop_composite".into(), format!("{clip}\n{comp}"), Vec::new()),
+        ("minified backdrop_composite_filter".into(), format!("{clip}\n{}", minify(backdrop_blur::FILTER_COMPOSITE_WGSL)), Vec::new()),
         ("minified surface_alpha".into(), salpha, Vec::new()),
+        ("minified glyph_compact".into(), format!("{clip}\n{}", minify(uber_wgsl::GLYPH_COMPACT)), Vec::new()),
+        ("minified rect_opaque".into(), minify(uber_wgsl::RECT_OPAQUE), Vec::new()),
+        ("minified rect_fast".into(), minify(uber_wgsl::RECT_FAST), Vec::new()),
     ];
     for &kind in &variant::PINNED {
         let pinned = windfoil.replacen(
@@ -248,4 +267,63 @@ fn minified_wgsl_preserves_anchors_shrinks_sources_and_validates_for_webgl2() {
     for (label, source, constants) in &cases {
         check_webgl2_shader(label, source, constants).unwrap_or_else(|err| panic!("{err}"));
     }
+}
+
+#[test]
+fn outline_rgb_subpixel_translates_to_valid_webgl2_glsl_and_naga() {
+    // Structural guard: fused `outline_rgb` must not regress to calling `outline_coverage` 3x.
+    let rgb_start = uber_wgsl::OUTLINE
+        .find("fn outline_rgb(")
+        .expect("outline.wgsl defines outline_rgb");
+    let rgb_tail = &uber_wgsl::OUTLINE[rgb_start..];
+    let rgb_end = rgb_tail.find("\nfn ").unwrap_or(rgb_tail.len());
+    let rgb_body = &rgb_tail[..rgb_end];
+    assert!(
+        !rgb_body.contains("outline_coverage("),
+        "outline_rgb must stay fused in a single curve loop instead of calling outline_coverage",
+    );
+
+    // Activate `OUTLINE_SUBPIXEL = true` without `dual_source_blending` so Naga's GLSL ES 3.00
+    // WebGL2 backend validates and emits `outline_rgb`, `outline_roots2`, and `outline_integrate_x`.
+    let subpixel_live = uber_wgsl::windfoil().replacen(
+        super::instance::shader_consts::OUTLINE_SUBPIXEL_OFF_DECL,
+        "const OUTLINE_SUBPIXEL: bool = true;",
+        1,
+    );
+    check_webgl2_shader("windfoil_subpixel_outline_rgb", &subpixel_live, &[])
+        .unwrap_or_else(|err| panic!("{err}"));
+
+    // Also validate all dual-source subpixel shaders through Naga (raw + minified).
+    let clip_min = super::wgsl_minify::minify(uber_wgsl::CLIP);
+    let compact_lcd_min = format!(
+        "enable dual_source_blending;\n{clip_min}\n{}",
+        super::wgsl_minify::minify(uber_wgsl::GLYPH_COMPACT_LCD),
+    );
+    let lcd_atlas_min = format!(
+        "enable dual_source_blending;\n{clip_min}\n{}",
+        super::wgsl_minify::minify(uber_wgsl::GLYPH_LCD_ATLAS),
+    );
+    let dual = variant::dual_wgsl().expect("dual_wgsl");
+    for (name, src) in [
+        ("dual_wgsl", dual.as_str()),
+        ("glyph_compact_lcd", uber_wgsl::glyph_compact_lcd()),
+        ("glyph_compact_lcd (minified)", compact_lcd_min.as_str()),
+        ("glyph_lcd_atlas", uber_wgsl::glyph_lcd_atlas()),
+        ("glyph_lcd_atlas (minified)", lcd_atlas_min.as_str()),
+    ] {
+        let module = wgsl::parse_str(src)
+            .unwrap_or_else(|e| panic!("{name} parse failed:\n{}", e.emit_to_string(src)));
+        Validator::new(ValidationFlags::all(), Capabilities::all())
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{name} Naga validation failed: {e}"));
+    }
+}
+
+#[test]
+fn blur_atlas_shaders_translate_to_valid_webgl2_glsl() {
+    check_webgl2_shader("blur_atlas_blur", layers::blur_atlas::wgsl::BLUR_WGSL, &[])
+        .unwrap_or_else(|err| panic!("{err}"));
+    let comp = layers::blur_atlas::wgsl::composite_source();
+    check_webgl2_shader("blur_atlas_composite", comp, &[])
+        .unwrap_or_else(|err| panic!("{err}"));
 }

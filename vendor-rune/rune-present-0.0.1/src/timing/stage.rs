@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::timing::encoded::FrameEncoded;
 use crate::timing::fast_paths::FrameFastPaths;
+use crate::timing::gpu::{CompletedGpuTime, GpuMeta};
 use rune_core::time::Instant;
 
 pub use super::scope::{
@@ -92,6 +93,10 @@ pub enum FrameObservation<'a> {
     FastPaths(&'a FrameFastPaths),
     /// A finished frame report (`Drawn`, `Unchanged`, or `Skipped`).
     Encoded(&'a FrameEncoded),
+    /// An asynchronously completed GPU render-pass timestamp sample correlated to `seq`.
+    GpuTime(CompletedGpuTime),
+    /// Hardware GPU adapter, driver, and swapchain metadata for this window.
+    GpuMeta(&'a GpuMeta),
     /// Another host entered a nested scope while this window's redraw scope was open,
     /// invalidating exclusive stage and UI-thread allocation attribution for the outer attempt.
     Interrupted,
@@ -153,6 +158,13 @@ pub enum FrameStage {
     /// On-demand system font fallback lookup (`load_fallbacks`, missing-slot fallback, or
     /// `system_mono`).
     SystemFontFallback,
+    /// Queued input and action dispatch (`run_action_queue`) inside `Runtime`.
+    Input,
+    /// Motion, spring, scroll, text-fill, and post-paint layout-report stepping (`step_motion`)
+    /// inside `Runtime`.
+    Motion,
+    /// Accessibility tree diffing and platform adapter dispatch (`Host::a11y_turn`).
+    A11y,
 }
 
 /// One stage boundary event delivered to `App::on_frame_stage`

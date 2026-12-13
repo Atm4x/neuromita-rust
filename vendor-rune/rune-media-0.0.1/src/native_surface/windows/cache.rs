@@ -4,6 +4,7 @@
 
 use super::Importer;
 use super::acquire;
+use super::copy::{self, CachedSourceTextures};
 use super::format;
 use super::shared::{SharedSource, SharedTexture};
 use crate::native_surface::Format;
@@ -18,11 +19,12 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use wgpu::hal::api::Dx12;
 
-/// How many opened textures and fences an importer keeps across active surfaces.
-const OPENED: usize = 16;
+/// How many opened textures and fences an importer keeps across active surfaces (matches 5-slot
+/// producer rings plus 1 spare slot without pinning 16 full-resolution WDDM shared commits).
+const OPENED: usize = 6;
 /// Imports on one surface without touching a cached shared texture before it is considered
 /// abandoned (e.g. a producer recreated handles at the same dimensions). Matches `OPENED` so
-/// producers cycling up to 16 ring textures stay cached without reopening every frame.
+/// producers cycling up to 6 ring textures stay cached without reopening every frame.
 pub(super) const STALE_IMPORTS: u64 = OPENED as u64;
 
 pub(super) enum TextureKey {
@@ -39,7 +41,8 @@ pub(super) struct CachedTexture {
     format: Format,
     array_size: u32,
     last_import: u64,
-    resource: ID3D12Resource,
+    _resource: ID3D12Resource,
+    source_textures: CachedSourceTextures,
 }
 
 impl CachedTexture {
@@ -56,7 +59,7 @@ impl CachedTexture {
         match (&self.key, source) {
             (TextureKey::Named(a), SharedSource::Named(b)) => a == b,
             (TextureKey::NtHandle(addr), SharedSource::NtHandle(h)) => {
-                *addr == Arc::as_ptr(h) as usize
+                *addr == Arc::as_ptr(h).addr()
                     && self.handle_live.as_ref().is_some_and(|w| {
                         w.strong_count() > 0 && std::ptr::eq(w.as_ptr(), Arc::as_ptr(h))
                     })
@@ -141,8 +144,9 @@ impl Importer {
                 && self.fences[i].role == role
                 && keep_name != Some(self.fences[i].name.as_str())
             {
-                let evicted = self.fences.remove(i);
-                if evicted.signaled {
+                if let Some(evicted) = self.fences.remove(i)
+                    && evicted.signaled
+                {
                     retired.push(self.wrap_retained(evicted.fence));
                 }
             } else {
@@ -157,7 +161,7 @@ impl Importer {
         surface: usize,
         import_gen: u64,
         frame: &SharedTexture,
-    ) -> Result<(ID3D12Resource, u32), String> {
+    ) -> Result<(CachedSourceTextures, u32), String> {
         let size = frame.size();
         let fmt = frame.format();
         let slice = frame.array_slice_index();
@@ -184,11 +188,14 @@ impl Importer {
                     "shared texture array slice {slice} out of bounds for array size {array_size}"
                 ));
             }
-            let mut entry = self.textures.remove(i);
-            entry.last_import = import_gen;
-            let resource = entry.resource.clone();
-            self.textures.push(entry);
-            return Ok((resource, array_size));
+            self.textures[i].last_import = import_gen;
+            let source_textures = self.textures[i].source_textures.clone();
+            if i + 1 < self.textures.len()
+                && let Some(entry) = self.textures.remove(i)
+            {
+                self.textures.push_back(entry);
+            }
+            return Ok((source_textures, array_size));
         }
         let (resource, key, handle_live, label): (
             ID3D12Resource,
@@ -204,7 +211,7 @@ impl Importer {
             ),
             SharedSource::NtHandle(handle) => (
                 self.open_handle(handle)?,
-                TextureKey::NtHandle(Arc::as_ptr(handle) as usize),
+                TextureKey::NtHandle(Arc::as_ptr(handle).addr()),
                 Some(Arc::downgrade(handle)),
                 "NT handle".to_owned(),
             ),
@@ -225,11 +232,17 @@ impl Importer {
             slice,
             &label,
         )?;
+        let source_textures =
+            copy::wrap_shared_resource(&self.device, &resource, size, fmt, array_size);
+        #[cfg(test)]
+        {
+            self.source_wraps += 1;
+        }
         if self.textures.len() >= OPENED {
-            self.textures.remove(0);
+            self.textures.pop_front();
             self.needs_poll = true;
         }
-        self.textures.push(CachedTexture {
+        self.textures.push_back(CachedTexture {
             surface,
             key,
             handle_live,
@@ -237,9 +250,10 @@ impl Importer {
             format: fmt,
             array_size,
             last_import: import_gen,
-            resource: resource.clone(),
+            _resource: resource,
+            source_textures: source_textures.clone(),
         });
-        Ok((resource, array_size))
+        Ok((source_textures, array_size))
     }
 
     pub(super) fn fence(
@@ -253,21 +267,24 @@ impl Importer {
             .iter()
             .position(|e| e.surface == surface && e.role == role && e.name == name)
         {
-            let entry = self.fences.remove(i);
-            let fence = entry.fence.clone();
-            self.fences.push(entry);
+            let fence = self.fences[i].fence.clone();
+            if i + 1 < self.fences.len()
+                && let Some(entry) = self.fences.remove(i)
+            {
+                self.fences.push_back(entry);
+            }
             return Ok(fence);
         }
         let fence: ID3D12Fence = self.open(name)?;
         let mut retired = self.take_surface_fences(surface, role, Some(name));
-        if self.fences.len() >= OPENED {
-            let evicted = self.fences.remove(0);
-            if evicted.signaled {
-                retired.push(self.wrap_retained(evicted.fence));
-            }
+        if self.fences.len() >= OPENED
+            && let Some(evicted) = self.fences.pop_front()
+            && evicted.signaled
+        {
+            retired.push(self.wrap_retained(evicted.fence));
         }
         self.pending_retire.extend(retired);
-        self.fences.push(CachedFence {
+        self.fences.push_back(CachedFence {
             surface,
             role,
             name: name.to_owned(),
@@ -286,14 +303,14 @@ impl Importer {
         // own reference.
         let handle: HANDLE =
             unsafe { device.OpenSharedHandleByName(&HSTRING::from(name), GENERIC_ALL.0) }
-                .map_err(|e| format!("open shared {name:?}: {e}"))?;
+                .map_err(|e| open_shared_err(name, &e))?;
         let mut object: Option<T> = None;
         // SAFETY: `handle` is the live handle opened above; `object` receives a new reference.
         let opened = unsafe { device.OpenSharedHandle(handle, &mut object) };
         // SAFETY: `handle` is ours and closed once; the opened object keeps the resource alive.
         unsafe { CloseHandle(handle) }.ok();
-        opened.map_err(|e| format!("open shared {name:?}: {e}"))?;
-        object.ok_or_else(|| format!("open shared {name:?}: no object"))
+        opened.map_err(|e| open_shared_err(name, &e))?;
+        object.ok_or_else(|| open_shared_err(name, &"no object"))
     }
 
     fn open_handle<T: Interface>(&self, handle: &OwnedHandle) -> Result<T, String> {
@@ -308,6 +325,13 @@ impl Importer {
             .map_err(|e| format!("open shared NT handle: {e}"))?;
         object.ok_or_else(|| "open shared NT handle: no object".into())
     }
+}
+
+/// Formats a failure to open the named shared object `name`; outlined off the import path.
+#[cold]
+#[inline(never)]
+fn open_shared_err(name: &str, why: &dyn std::fmt::Display) -> String {
+    format!("open shared {name:?}: {why}")
 }
 
 /// Keeps `retired` fences alive until an empty wgpu submission placed strictly after every

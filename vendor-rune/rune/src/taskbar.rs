@@ -9,8 +9,10 @@
 //! the taskbar's COM object. Explorer restarting gives every window a new button; each gets
 //! its state again.
 //!
-//! macOS shows the badge on the Dock icon, for the app as a whole: the sum of its windows'
-//! counts (`NSDockTile.badgeLabel`); the Dock has no progress bar, so progress shows nothing there.
+//! macOS shows the badge on the Dock icon, for the app as a whole: by default the saturating sum
+//! of its windows' counts (`NSDockTile.badgeLabel`), or an app-wide override set via
+//! [`set_app_badge`] that persists across window open and close (including after the last window
+//! closes); the Dock has no progress bar, so progress shows nothing there.
 //!
 //! Linux emits `com.canonical.Unity.LauncherEntry` `Update(app_uri, properties)` signals on the
 //! session D-Bus (when the `dbus` feature is enabled), supported by GNOME Dash-to-Dock / Ubuntu
@@ -27,8 +29,12 @@
 mod dbus;
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) mod linux;
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) mod macos;
 #[cfg(any(test, all(target_os = "linux", feature = "dbus")))]
 mod peer;
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(crate) mod web;
 
 /// The bar under a window's taskbar button.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -72,8 +78,11 @@ impl Taskbar {
 }
 
 /// Overrides the process-wide Linux `.desktop` entry ID used for `com.canonical.Unity.LauncherEntry`
-/// updates (`application://<desktop-id>.desktop`). Accepts bare IDs or names ending in `.desktop`.
-/// Passing an empty or whitespace-only string clears the override so windows fall back to
+/// updates (`application://<desktop-id>.desktop`). Accepts bare IDs or `.desktop` filenames (a
+/// single trailing `.desktop` suffix is stripped, so IDs that themselves end in `.desktop` — such
+/// as `ai.opencode.desktop` for `ai.opencode.desktop.desktop` — should pass the full filename
+/// `"ai.opencode.desktop.desktop"` here, or rely on [`crate::set_app_id`] which preserves the full
+/// app ID). Passing an empty or whitespace-only string clears the override so windows fall back to
 /// [`crate::set_app_id`]. Explicit per-window overrides (`App::app_id` / `WindowSpec::app_id`) take
 /// precedence over this value.
 ///
@@ -103,13 +112,78 @@ pub fn set_linux_multiprocess_aggregation(enabled: bool) {
     let _ = enabled;
 }
 
+/// Errors returned by [`set_app_badge`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AppBadgeError {
+    /// The current platform or browser does not support an app-wide badge.
+    Unsupported,
+    /// [`set_app_badge`] was called off the macOS main thread.
+    NotMainThread,
+    /// AppKit's shared `NSApplication` instance has not been initialized yet.
+    NoApplication,
+}
+
+impl std::fmt::Display for AppBadgeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unsupported => f.write_str("app-wide badge is unsupported on this platform"),
+            Self::NotMainThread => f.write_str("set_app_badge must be called on the main thread"),
+            Self::NoApplication => f.write_str("NSApplication has not been initialized yet"),
+        }
+    }
+}
+
+impl std::error::Error for AppBadgeError {}
+
+/// Sets or clears an app-wide icon badge without requiring a window handle.
+///
+/// - **macOS:** sets or clears an app-wide Dock badge override on the main thread:
+///   - `Some(n)` with `n > 0` displays `n` on the Dock icon and overrides per-window counts from
+///     [`crate::WindowHandle::set_taskbar`], persisting as windows open or close (including after
+///     the last window closes while the app keeps running).
+///   - `Some(0)` hides the Dock badge even while windows report non-zero taskbar counts.
+///   - `None` clears the app-wide override and immediately restores the live per-window aggregate.
+///   Requires the main thread ([`AppBadgeError::NotMainThread`]) and an already initialized
+///   `NSApplication` ([`AppBadgeError::NoApplication`]); it never creates a plain `NSApplication`
+///   ahead of Rune's event loop.
+/// - **Web (`wasm32`):** calls the browser Badging API (`navigator.setAppBadge(n)` for `Some(n)`
+///   with `n > 0`, `navigator.clearAppBadge()` for `None` and `Some(0)`), returning
+///   [`AppBadgeError::Unsupported`] when the browser does not expose the Badging API.
+/// - **Elsewhere:** returns [`AppBadgeError::Unsupported`].
+#[cfg_attr(not(any(target_os = "macos", target_arch = "wasm32")), allow(unused_variables))]
+pub fn set_app_badge(count: Option<u32>) -> Result<(), AppBadgeError> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::set_app_badge(count)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        web::set_app_badge(count)
+    }
+    #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+    {
+        Err(AppBadgeError::Unsupported)
+    }
+}
+
 /// Dispatches `WindowHandle::set_taskbar` to the active desktop platform backend.
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 pub(crate) fn apply_to_window(window: &winit::window::Window, state: Taskbar) {
     #[cfg(target_os = "windows")]
     crate::platform::win32::taskbar::set(window, state);
     #[cfg(target_os = "macos")]
-    crate::platform::macos::dock_badge(window, state.count());
+    macos::set_window_count(u64::from(window.id()), state.count());
     #[cfg(target_os = "linux")]
     linux::set(u64::from(window.id()), state);
+}
+
+/// Removes a closed or released window's badge contribution from the platform taskbar/Dock
+/// aggregator.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn remove_window(window: &winit::window::Window) {
+    #[cfg(target_os = "macos")]
+    macos::remove_window(u64::from(window.id()));
+    #[cfg(target_os = "linux")]
+    linux::remove(u64::from(window.id()));
 }

@@ -471,7 +471,6 @@ fn rest_shrinks_motion_and_paint_collections_and_prunes_dead_entries() {
     );
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn runtime_trim_unused_reclaims_caches_without_dirtying_view_or_stopping_loops() {
     use crate::pixels::{Backing, Pixels};
@@ -542,6 +541,12 @@ fn runtime_trim_unused_reclaims_caches_without_dirtying_view_or_stopping_loops()
     let commits_before = rt.stats.commits;
     let page0_height = rt.core().images.pages[0].height;
     let memo_before = rt.core().commit.memo_len();
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    assert_eq!(
+        memo_before, 400,
+        "desktop cold memos stay warm up to COLD_MAX_ENTRIES (2048) within COLD_GRACE_COMMITS: {memo_before}",
+    );
+    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
     assert!((200..=256).contains(&memo_before), "cold memos stay warm up to COLD_MAX_ENTRIES within COLD_GRACE_COMMITS before trim: {memo_before}");
     rt.core_mut().images.clear_page_uploads(0);
 
@@ -550,6 +555,13 @@ fn runtime_trim_unused_reclaims_caches_without_dirtying_view_or_stopping_loops()
     assert!(!rt.core().commit.dirty, "trim_unused must not mark the view dirty");
     assert_eq!(rt.stats.commits, commits_before, "trim_unused must not trigger a commit");
     assert_eq!(rt.core().commit.memo_len(), memo_before, "trim_unused preserves in-grace cold memos");
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    assert!(
+        rt.core().text.cached_layout_count() >= 400,
+        "desktop active trim keeps recent inactive-tab text layouts warm within STALE_BYTES: {}",
+        rt.core().text.cached_layout_count(),
+    );
+    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
     assert!(rt.core().text.cached_layout_count() <= 4, "stale text layouts dropped: {}", rt.core().text.cached_layout_count());
     assert!(rt.core().tree.path_ids.len() < 32, "exited paths pruned: {}", rt.core().tree.path_ids.len());
     assert_eq!(rt.core().images.pages.len(), 1, "only pinned image's page stays live");
@@ -753,11 +765,8 @@ fn runtime_rest_evicts_offscreen_text_quads_and_keeps_visible_text_warm() {
     assert!(quads_before >= 10, "expected top + scrolled paragraphs cached, got {quads_before}");
 
     // Active soft trim_unused() keeps off-screen mounted text quads warm while scrolling.
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        rt.core_mut().trim_unused();
-        assert_eq!(rt.paint.text_quads.len(), quads_before);
-    }
+    rt.core_mut().trim_unused();
+    assert_eq!(rt.paint.text_quads.len(), quads_before);
 
     let before_inst: Vec<u8> = bytemuck::cast_slice(&rt.instances).to_vec();
 
@@ -826,7 +835,7 @@ fn runtime_rest_preserves_visible_glyph_cache_after_paint_keep_and_text_quads_fr
     // Trigger an unrelated visual change so glyph_cache.frame advances while every visible
     // paragraph is served from PaintKeep / TextQuads without calling GlyphCache.
     let flat_before_tick = rt.text.glyph_cache.flattened;
-    rt.update(|s, _| s.badge = true);
+    rt.update(|s, tx| { s.badge = true; tx.instant(); });
     rt.frame(1.0 / 60.0);
     assert_eq!(
         rt.text.glyph_cache.flattened, flat_before_tick,

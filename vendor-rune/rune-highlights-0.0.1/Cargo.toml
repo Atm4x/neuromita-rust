@@ -19,7 +19,7 @@ autobins = false
 autoexamples = false
 autotests = false
 autobenches = false
-description = "Pierre's Highlights (the code highlighter OpenCode's desktop app draws with), translated from its WebAssembly to Rust at build time: 80 languages, the same tokens, no runtime."
+description = "Pierre's Highlights (the code highlighter OpenCode's desktop app draws with): translated from WebAssembly to Rust at build time on native targets and executed natively via browser WebAssembly on wasm32."
 readme = false
 license = "MIT AND Apache-2.0"
 
@@ -37,6 +37,27 @@ features = [
     "simd",
 ]
 default-features = false
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.js-sys]
+version = "0.3"
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.rustc-hash]
+version = "2"
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.wasm-bindgen]
+version = "0.2"
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.wasm-bindgen-futures]
+version = "0.4"
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.web-sys]
+version = "0.3"
+features = [
+    "RequestInit",
+    "RequestMode",
+    "Response",
+    "Window",
+]
 
 [lints.clippy]
 assertions_on_constants = "allow"

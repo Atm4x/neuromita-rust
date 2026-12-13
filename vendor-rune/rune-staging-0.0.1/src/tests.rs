@@ -203,15 +203,25 @@ fn mixed_size_return_displaces_smaller_free_chunk_for_steady_1mib_reuse() {
 }
 
 pub(crate) fn kept_normal_bytes(staging: &Staging) -> u64 {
-    let mut s = staging.lock();
-    s.receive(&staging.counters);
-    s.free.iter().map(|c| c.buffer.size()).sum()
+    let mut retired = Vec::new();
+    let sum = {
+        let mut s = staging.lock();
+        s.receive(&staging.shared.atomics, &staging.shared.returned, &mut retired);
+        s.free.iter().map(|c| c.buffer.size()).sum()
+    };
+    drop(retired);
+    sum
 }
 
 fn kept_oversized(staging: &Staging) -> (usize, u64) {
-    let mut s = staging.lock();
-    s.receive(&staging.counters);
-    (s.oversized_free.len(), s.oversized_bytes())
+    let mut retired = Vec::new();
+    let out = {
+        let mut s = staging.lock();
+        s.receive(&staging.shared.atomics, &staging.shared.returned, &mut retired);
+        (s.oversized_free.len(), s.oversized_bytes())
+    };
+    drop(retired);
+    out
 }
 
 /// First oversized upload (8 MiB or 1080x2400 = 10.44 MiB) is one-shot: it allocates at 64 KiB
@@ -463,11 +473,11 @@ fn oversized_evicts_after_idle_flushes_and_on_trim_oversized() {
     {
         let s = st.lock();
         assert!(s.oversized_free.is_empty(), "empty flushes clear oversized_free");
-        assert!(
-            matches!(s.returned.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
-            "empty-flush eviction drains already-returned oversized chunks immediately",
-        );
     }
+    assert!(
+        st.shared.returned.is_empty(),
+        "empty-flush eviction drains already-returned oversized chunks immediately",
+    );
     assert_eq!(kept_oversized(&st), (0, 0), "empty flushes also age out oversized chunks");
 
     // 2. trim_oversized + has_oversized_in_flight rest flow:
@@ -509,14 +519,11 @@ fn oversized_evicts_after_idle_flushes_and_on_trim_oversized() {
     device.poll(wgpu::PollType::Wait { submission_index: Some(sub), timeout: None }).unwrap();
     assert_eq!(st3.lost(), 0, "late return after eviction must not increment lost()");
     assert!(!st3.has_oversized_in_flight(), "in-flight clears after late completion");
-    {
-        let s = st3.lock();
-        assert!(s.oversized_free.is_empty());
-        assert!(
-            matches!(s.returned.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
-            "late-returned oversized chunk drops inside callback instead of queuing in returned",
-        );
-    }
+    assert!(st3.lock().oversized_free.is_empty());
+    assert!(
+        st3.shared.returned.is_empty(),
+        "late-returned oversized chunk drops inside callback instead of queuing in returned",
+    );
 
     // 4. Non-poolable (> OVERSIZED_KEEP_BYTES) one-shot uploads do NOT keep an older pool warm.
     let buf_big = device.create_buffer(&wgpu::BufferDescriptor {
@@ -672,7 +679,7 @@ fn grow_buffer_past_the_largest_power_of_two_saturates() {
 }
 
 /// `trim_oversized()` trims large 1-2 MiB normal free chunks down to `IDLE_KEEP_CHUNKS` /
-/// `IDLE_KEEP_BYTES` (2 chunks, 512 KiB total, keeping the smallest chunks first) so the next
+/// `IDLE_KEEP_BYTES` (1 chunk, 128 KiB total, keeping the smallest chunks first) so the next
 /// small frame still allocates zero chunks, even when a 2 MiB chunk was already sitting in `free`
 /// ahead of a returning 128 KiB chunk in `returned`.
 #[test]
@@ -711,7 +718,7 @@ fn trim_oversized_trims_normal_free_chunks_to_idle_floor_keeping_smallest() {
     assert_eq!(st.stats().chunks, before, "next small write reuses warm 128 KiB chunk with 0 allocs");
 
     // Case 2: three small/medium chunks (128 KiB + 256 KiB + 256 KiB = 640 KiB) trim to the
-    // two smallest (128 KiB + 256 KiB = 384 KiB <= IDLE_KEEP_BYTES, 2 <= IDLE_KEEP_CHUNKS).
+    // single smallest chunk (128 KiB <= IDLE_KEEP_BYTES, 1 <= IDLE_KEEP_CHUNKS).
     let st2 = Staging::new(&device, &queue);
     let mut e1 = device.create_command_encoder(&Default::default());
     st2.write_buffer(&buf, 0, &med_256k);
@@ -730,7 +737,7 @@ fn trim_oversized_trims_normal_free_chunks_to_idle_floor_keeping_smallest() {
         let s = st2.lock();
         (s.free.len(), s.free.iter().map(|c| c.buffer.size()).sum::<u64>())
     };
-    assert_eq!((count, bytes), (2, CHUNK + (256 << 10)));
+    assert_eq!((count, bytes), (1, CHUNK));
 
     // Case 3: oversized pool is `Pooled` while `free` holds a stale 2 MiB chunk and `returned`
     // holds a 128 KiB warm chunk; evicting oversized must drop the 2 MiB chunk and keep 128 KiB.
@@ -952,4 +959,28 @@ fn grow_buffer_shrink_if_oversized_recreates_at_4x_hysteresis() {
     assert!(buf.shrink_if_oversized(&device, 0, min_bytes));
     assert_eq!(buf.capacity(), 256);
     assert_eq!(buf.buffer().size(), min_bytes);
+}
+
+#[test]
+fn single_arc_handle_and_trim_drop_in_flight_after_staging_teardown() {
+    assert_eq!(std::mem::size_of::<Staging>(), std::mem::size_of::<usize>());
+    assert_eq!(std::mem::align_of::<StagingAtomics>(), 64);
+    let Some((device, queue)) = gpu() else { return };
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("staging teardown buf"),
+        size: 1 << 20,
+        usage: wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let st = Staging::new(&device, &queue);
+    let cloned = st.clone();
+    st.write_buffer(&buf, 0, &vec![0xABu8; 512 << 10]);
+    let mut enc = device.create_command_encoder(&Default::default());
+    st.flush(&mut enc);
+    let sub = queue.submit([enc.finish()]);
+    // Dropping all Staging handles while a submission is still in flight must release Inner
+    // immediately so the completion callback drops the returned buffer without leaking or panicking.
+    drop(st);
+    drop(cloned);
+    device.poll(wgpu::PollType::Wait { submission_index: Some(sub), timeout: None }).unwrap();
 }

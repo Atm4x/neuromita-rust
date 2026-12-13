@@ -247,6 +247,22 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub(crate) fn loop_step(&mut self, dt: f64) -> Result<Vec<u32>, &'static str> { self.core_mut().loop_step(dt) }
 
+    /// Headless tests: one loop-only step on the virtual clock, checked against the ordinary
+    /// frame of `dt` seconds that runs in its place (what `RUNE_LOOP_CHECK=1` does each frame).
+    /// `Ok` is how many instances the two drew differently and the largest difference
+    /// (`(0, 0.0)` when they agree). `Err` is why a step can't draw this frame; the ordinary
+    /// frame has run either way. An app's test uses it to hold an indicator to the loop-only path.
+    #[doc(hidden)]
+    pub fn loop_step_checked_headless(&mut self, dt: f64) -> Result<(usize, f32), &'static str> {
+        let asked = self.core_mut().loop_step_checked(dt);
+        self.frame(dt);
+        match (self.core_mut().loop_checked(), asked) {
+            (Some(found), _) => Ok(found),
+            (None, Err(why)) => Err(why),
+            (None, Ok(_)) => Err("the step ran unchecked"),
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn loop_check_on(&self) -> bool { self.core().loop_check_on() }
 
@@ -304,7 +320,14 @@ impl<S: 'static> Runtime<S> {
     }
 
     /// Takes and clears the pending clipboard write requested by a focused field or handler
-    /// (`Tx::copy`), leaving `copy_request` empty.
+    /// (`Tx::copy`, `Tx::copy_then`, `Tx::copy_rich`, `Tx::copy_formats`, `Tx::copy_image`, or
+    /// `Tx::copy_secret`), leaving `copy_request` empty.
+    ///
+    /// Custom and headless hosts without a built-in clipboard backend should drain this request
+    /// after each [`Self::frame`] or [`Self::update`]. When
+    /// [`ClipboardWrite::id`](crate::ClipboardWrite::id) returns `Some(id)`, settle its callback
+    /// with [`Self::complete_copy`] once the host finishes or rejects the write; native
+    /// desktop/web hosts and [`Self::use_clipboard`] drain and settle writes automatically.
     ///
     /// ```
     /// use rune::{Env, Runtime, el};
@@ -316,6 +339,99 @@ impl<S: 'static> Runtime<S> {
     /// ```
     #[inline(always)]
     pub fn take_copy_request(&mut self) -> Option<crate::ClipboardWrite> { self.core_mut().take_copy_request() }
+
+    /// Resolves a callback-bearing [`ClipboardWrite`](crate::ClipboardWrite) drained from
+    /// [`Self::take_copy_request`], queueing its [`Tx::copy_then`](crate::Tx::copy_then),
+    /// [`Tx::copy_rich_then`](crate::Tx::copy_rich_then),
+    /// [`Tx::copy_formats_then`](crate::Tx::copy_formats_then), or
+    /// [`Tx::copy_image_then`](crate::Tx::copy_image_then) callback (and their `*_erased`
+    /// variants) for the next [`Self::frame`].
+    ///
+    /// Pass `Ok(())` when the host clipboard accepted the write, or `Err(CopyError)` (for example
+    /// [`CopyError::Failed`](crate::CopyError::Failed) when OSC 52 or the host backend is
+    /// unavailable, or [`CopyError::Superseded`](crate::CopyError::Superseded) when a newer write
+    /// replaced it). Unknown, already-settled, superseded, or not-yet-taken `id`s are safely
+    /// ignored and return `false`. Returns `true` when a pending callback was queued for the next
+    /// [`Self::frame`].
+    ///
+    /// ```
+    /// use rune::{CopyError, Env, Runtime, el};
+    ///
+    /// let mut rt = Runtime::new(
+    ///     Vec::<Result<(), CopyError>>::new(),
+    ///     |_: &Vec<Result<(), CopyError>>, _| el(),
+    ///     (40.0, 40.0),
+    ///     Env::default(),
+    /// );
+    /// rt.frame(0.0);
+    /// rt.update(|_, tx| {
+    ///     tx.copy_then("hello", |s: &mut Vec<Result<(), CopyError>>, res, _| s.push(res));
+    /// });
+    /// let write = rt.take_copy_request().unwrap();
+    /// assert_eq!(write.content().text(), "hello");
+    /// assert!(rt.complete_copy(write.id().unwrap(), Ok(())));
+    /// assert!(!rt.complete_copy(write.id().unwrap(), Ok(())));
+    /// rt.frame(0.0);
+    /// assert_eq!(rt.state, vec![Ok(())]);
+    /// ```
+    #[inline(always)]
+    pub fn complete_copy(&mut self, id: u64, result: Result<(), crate::CopyError>) -> bool {
+        self.core_mut().complete_copy(id, result)
+    }
+
+    /// Takes and clears outbound interactive clipboard paste requests queued by `Cmd/Ctrl+V`,
+    /// `Shift+Insert` (off macOS), platform edit-menu paste, or
+    /// [`Tx::request_paste`](crate::Tx::request_paste), in FIFO order.
+    ///
+    /// Custom and headless hosts without a built-in clipboard backend should drain these requests
+    /// after each [`Self::frame`] or [`Self::update`] and answer each one with
+    /// [`Self::complete_paste`]; native desktop/web hosts and [`Self::use_clipboard`] drain them
+    /// automatically.
+    ///
+    /// ```
+    /// use rune::{ClipboardContent, Env, Runtime, el};
+    ///
+    /// let mut rt = Runtime::new(
+    ///     String::new(),
+    ///     |_: &String, _| el().on_paste(|s: &mut String, text, _| *s = text.to_owned()),
+    ///     (40.0, 40.0),
+    ///     Env::default(),
+    /// );
+    /// rt.frame(0.0);
+    /// rt.update(|_, tx| tx.request_paste());
+    /// let reqs = rt.take_paste_requests();
+    /// assert_eq!(reqs.len(), 1);
+    /// assert!(rt.take_paste_requests().is_empty());
+    /// assert!(rt.complete_paste(reqs[0].id, Some(ClipboardContent::new("hello"))));
+    /// rt.frame(0.0);
+    /// assert_eq!(rt.state, "hello");
+    /// ```
+    #[inline(always)]
+    pub fn take_paste_requests(&mut self) -> Vec<PasteRequest> { self.core_mut().take_paste_requests() }
+
+    /// Resolves an outbound [`PasteRequest`] drained from [`Self::take_paste_requests`],
+    /// delivering `content` (when `Some`) and flushing any buffered keyboard or IME input in FIFO
+    /// order ahead of later queued actions.
+    ///
+    /// Passing `None` cancels the wait immediately (for example when the clipboard is empty or
+    /// access is denied) and releases the keystroke ordering barrier without waiting for the
+    /// timeout. Any HTML in `content` is sanitised as external clipboard data, matching
+    /// [`Self::paste_content`]. Unknown, cancelled, evicted, or duplicate `id`s are safely
+    /// ignored. Returns `true` when any paste or buffered input was queued for the next
+    /// [`Self::frame`].
+    #[inline(always)]
+    pub fn complete_paste(&mut self, id: u64, content: Option<crate::ClipboardContent>) -> bool {
+        self.core_mut().complete_paste(id, content)
+    }
+
+    /// Whether any interactive paste request is still waiting for a clipboard reply behind the
+    /// keystroke ordering barrier.
+    ///
+    /// While `true`, [`Self::wake_deadline`] and [`Self::next_wake`] include the pending paste's
+    /// logical-clock timeout so custom hosts wake to release buffered keystrokes if a reply never
+    /// arrives.
+    #[inline(always)]
+    pub fn has_pending_paste(&self) -> bool { self.core().has_pending_paste() }
 
     /// Takes and clears the pending window-close, quit, or relaunch request
     /// ([`Tx::close_window`], [`Tx::quit`], [`Tx::relaunch`]), leaving `shell_request` empty.
@@ -334,6 +450,13 @@ impl<S: 'static> Runtime<S> {
     /// Takes the links handlers asked to open that this runtime didn't open.
     #[inline(always)]
     pub fn take_url_requests(&mut self) -> Vec<String> { self.core_mut().host.take_url_requests() }
+
+    /// Takes the browser history updates queued by [`Tx::push_url`] and [`Tx::replace_url`]
+    /// that this runtime recorded in headless runs and tests.
+    #[inline(always)]
+    pub fn take_history_requests(&mut self) -> Vec<crate::HistoryRequest> {
+        self.core_mut().host.take_history_requests()
+    }
 
     /// Takes the schemes [`AppHandle::register_url_scheme`](crate::AppHandle::register_url_scheme)
     /// asked to claim that this runtime didn't claim with the system (lowercased, in order): all

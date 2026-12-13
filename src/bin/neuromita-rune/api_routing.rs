@@ -2,7 +2,7 @@
 use super::{settings_kit as sk, state::State, strings as tr, theme::*};
 use neuromita::generation::openrouter_routing::{DataCollection, MaxPrice, OpenRouterRouting, ProviderSort};
 use rune::{El, TextEdit, col, el, row};
-use rune_kit::{Menu, MenuItem};
+use rune_kit::headless::{SelectOption, SelectState};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -19,11 +19,12 @@ enum Flag { Enabled, TailSystem, Fallbacks, RequireParameters, Zdr }
 pub(super) struct RoutingDraft {
     policy: OpenRouterRouting,
     fields: BTreeMap<Field, TextEdit>,
-    open: Option<Choice>,
+    sort_select: SelectState,
+    data_select: SelectState,
 }
 impl Default for RoutingDraft {
     fn default() -> Self {
-        let mut draft = Self { policy: Default::default(), fields: FIELDS.into_iter().map(|f| (f, TextEdit::new(""))).collect(), open: None };
+        let mut draft = Self { policy: Default::default(), fields: FIELDS.into_iter().map(|f| (f, TextEdit::new(""))).collect(), sort_select: Default::default(), data_select: Default::default() };
         draft.load(None);
         draft
     }
@@ -37,9 +38,11 @@ impl RoutingDraft {
             (Field::Prompt,value(p.max_price.prompt)),(Field::Completion,value(p.max_price.completion)),(Field::Request,value(p.max_price.request)),(Field::Image,value(p.max_price.image))] {
             self.fields.get_mut(&f).unwrap().replace_text(v);
         }
-        self.open = None;
+        self.close_popups();
     }
-    pub fn close_popups(&mut self) { self.open = None; }
+    pub fn close_popups(&mut self) { self.sort_select.close(); self.data_select.close(); }
+    fn picker(&self, choice: Choice) -> &SelectState { match choice { Choice::Sort => &self.sort_select, Choice::DataCollection => &self.data_select } }
+    fn picker_mut(&mut self, choice: Choice) -> &mut SelectState { match choice { Choice::Sort => &mut self.sort_select, Choice::DataCollection => &mut self.data_select } }
     pub fn edit(&self) -> Result<OpenRouterRouting, &'static str> {
         let mut p = self.policy.clone();
         let list = |f| OpenRouterRouting::parse_list(&self.fields[&f].text);
@@ -70,19 +73,20 @@ impl RoutingDraft {
             Choice::Sort => self.policy.sort = [None, Some(ProviderSort::Price), Some(ProviderSort::Latency), Some(ProviderSort::Throughput)][index],
             Choice::DataCollection => self.policy.data_collection = [None, Some(DataCollection::Allow), Some(DataCollection::Deny)][index],
         }
-        self.open = None;
+        self.close_popups();
     }
 }
 
 fn checkbox(s: &State, flag: Flag, key: &str, title: String, enabled: bool) -> El {
     let checked = s.api_ui.routing.flag(flag);
-    row().key(key).role("checkbox").label(&title).checked(checked).focusable(enabled).disabled(!enabled).min_h(26.0).gap(8.0).items_center()
+    let visual = row().key(key).min_h(26.0).gap(8.0).items_center()
         .child(el().size(18.0,18.0).radius(4.0).border(1.0,c(SETTINGS_FIELD_BORDER)).fill(c(if checked { ACCENT } else { SETTINGS_FIELD })).center().children(checked.then(|| sk::glyph('\u{f00c}',11.0,TEXT))))
-        .child(label(title,12.0,400.0,if enabled { TEXT } else { MUTED }).wrap())
-        .on_press(move |s: &mut State| s.api_ui.routing.toggle(flag))
+        .child(label(title.clone(),12.0,400.0,if enabled { TEXT } else { MUTED }).wrap());
+    rune_kit::headless::Checkbox::new(checked, visual).label(title)
+        .disabled(!enabled).on_toggle(move |s: &mut State| s.api_ui.routing.toggle(flag)).build()
 }
 fn field(s: &State, f: Field, title: &str, hint: &str, enabled: bool) -> El {
-    sk::line_edit(&s.api_ui.routing.fields[&f],&format!("api-routing-{}",f.id()),title,hint.into(),enabled,false,false,
+    sk::line_edit(&s.api_ui.routing.fields[&f],&format!("api-routing-{}",f.id()),title,hint.into(),enabled,
         move |s: &mut State| s.api_ui.routing.fields.get_mut(&f).expect("fixed routing fields"))
 }
 fn labeled_row(title: String, value: El) -> El {
@@ -92,13 +96,18 @@ fn labeled_row(title: String, value: El) -> El {
 }
 fn choice(s: &State, f: Choice, title: String, key: &'static str, choices: Vec<String>, enabled: bool, layer: &mut Vec<El>) -> El {
     let index = s.api_ui.routing.choice(f);
-    let trigger = sk::field_trigger(s,&format!("{key}-value"),choices[index].clone(),None).role("combobox").label(&title).focusable(enabled).disabled(!enabled)
-        .on_press(move |s: &mut State| { s.api_ui.routing.open = (s.api_ui.routing.open != Some(f)).then_some(f); });
-    let mut menu = Menu::new(key).trigger(trigger).min_width(180.0).open(s.api_ui.routing.open == Some(f)).on_close(|s: &mut State| s.api_ui.routing.open = None);
-    for (i,text) in choices.into_iter().enumerate() {
-        menu = menu.item(MenuItem::new(text).key(format!("{key}-{i}")).checked(index == i).on_select(move |s: &mut State| s.api_ui.routing.select(f,i)));
-    }
-    labeled_row(title,menu.build(&sk::form_kit(),layer))
+    let trigger = sk::field_trigger(s,&format!("{key}-value"),choices[index].clone(),None);
+    let len = choices.len();
+    let options = choices.into_iter().enumerate().map(|(i, label)| SelectOption::new(i.to_string(), label));
+    let selected = s.api_ui.selected;
+    let select = sk::form_select(key, trigger, title.clone(), Some(&index.to_string()), options, enabled, 180.0)
+        .open_state(s.api_ui.routing.picker(f), move |s: &mut State| s.api_ui.routing.picker_mut(f))
+        .on_choose(move |s: &mut State, id, _| {
+            if s.api_ui.selected == selected && !s.api_ui.busy() && let Ok(i) = id.parse::<usize>() && i < len {
+                s.api_ui.routing.select(f,i);
+            }
+        });
+    labeled_row(title,select.build(layer))
 }
 
 pub(super) fn view(s: &State, enabled: bool, layer: &mut Vec<El>) -> El {

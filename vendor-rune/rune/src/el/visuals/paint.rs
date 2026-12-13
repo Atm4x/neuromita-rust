@@ -17,9 +17,9 @@ impl El {
         /// with that spread.
         [fn(e)] border / set_border(width: f32, c: Color) => {
             e.vis.set_border(width, c);
-            if let Some(cold) = e.vis.cold.get_mut_if_some() {
-                cold.border_bottom = None;
-                cold.border_sides = None;
+            if let Some(rare) = e.vis.cold.rare_get_mut_if_some() {
+                rare.border_bottom = None;
+                rare.border_sides = None;
             }
         };
         [fn(e)] opacity / set_opacity(o: f32) => { e.vis.opacity = o; };
@@ -39,7 +39,7 @@ impl El {
         /// allocating an offscreen layer.
         [fn(e)] mask_linear / set_mask_linear(angle: f32, stops: impl AsRef<[(f32, f32)]>) => {
             let mask = normalize_alpha_mask_stops(angle, stops.as_ref()).map(Box::new);
-            if mask.is_some() || !e.vis.cold.is_empty() {
+            if mask.is_some() || e.vis.cold.mask.is_some() {
                 e.vis.cold_mut().mask = mask;
             }
         };
@@ -122,6 +122,21 @@ impl El {
         /// Translucent fills leave the interior clear; unfilled boxes keep the full rect for glows
         /// unless [`Self::shadow_outside`] is set.
         [el(e)] box_shadow(s: Shadow) => e.vis.cold_mut().shadows.push(s);
+        /// A drop shadow cast from this element and its subtree's rendered alpha (CSS
+        /// `filter: drop-shadow(x y blur color)`), rather than its bounding rounded rect.
+        /// `blur` is the CSS blur radius (`σ = blur / 2`). Lives in the element's shadow list
+        /// alongside [`Self::box_shadow`]: the first four shadows spring on the element's layout
+        /// and colour springs, loop through `ShadowSequence`, scale with the element, and fade in
+        /// and out when added or removed. Swapping a slot between box shadow and drop shadow lands
+        /// immediately.
+        [el(e)] drop_shadow(x: f32, y: f32, blur: f32, color: Color) => {
+            let cold = e.vis.cold_mut();
+            let slot = cold.shadows.len();
+            if slot < 16 {
+                cold.alpha_cast |= 1u16 << slot;
+                cold.shadows.push(Shadow { x, y, blur, spread: 0.0, color, inset: false });
+            }
+        };
         /// Clip outer shadows ([`Self::shadow`], [`Self::box_shadow`], [`Self::stuck_shadow`]) to
         /// outside the border box even when unfilled (`alpha == 0`), matching CSS `box-shadow` (inset
         /// shadows are unaffected; translucent and dimmed fills already leave the interior clear).
@@ -319,7 +334,7 @@ impl El {
             e.set_clip_with_axes([left, top, right, bottom].map(Self::neg_clip_fade), crate::el::ClipAxes::Both);
         /// Removes any linear alpha mask set by [`Self::mask_linear`], [`Self::mask_fade_x`], or
         /// [`Self::mask_fade_y`]. No-op without cold allocation when no mask is set.
-        [el(e)] clear_mask() => if let Some(cold) = e.vis.cold.get_mut_if_some() { cold.mask = None; };
+        [el(e)] clear_mask() => if let Some(rare) = e.vis.cold.rare_get_mut_if_some() { rare.mask = None; };
     }
 
     /// A border with its own width on each side, `[top, right, bottom, left]` points, in one
@@ -335,7 +350,7 @@ impl El {
         self.vis
             .set_border(widths.into_iter().fold(0.0, f32::max), c);
         let uniform = widths.iter().all(|&w| w == widths[0]);
-        if !uniform || self.vis.cold.get_mut_if_some().is_some() {
+        if !uniform || self.vis.cold.rare_get().is_some() {
             let cold = self.vis.cold_mut();
             cold.border_bottom = None;
             cold.border_sides = (!uniform).then_some(widths);
@@ -365,7 +380,7 @@ impl El {
     /// fill and under any text. It does not affect layout or hit testing.
     pub fn shape(mut self, shape: Shape) -> Self {
         let sh = (!shape.is_empty()).then(|| Rc::new(shape));
-        if sh.is_some() || !self.vis.cold.is_empty() {
+        if sh.is_some() || self.vis.cold.shape.is_some() || self.vis.cold.shape_builder.is_some() {
             let cold = self.vis.cold_mut();
             cold.shape = sh;
             cold.shape_builder = None;
@@ -380,16 +395,18 @@ impl El {
     /// Call after adding children. Useful for static disabled styling; animation and hit-test
     /// opacity still belong to `opacity` / `live_opacity`.
     pub fn dim(mut self, alpha: f32) -> Self {
+        if !alpha.is_finite() || alpha >= 1.0 {
+            return self;
+        }
+        let alpha = alpha.clamp(0.0, 1.0);
         fn apply(e: &mut El, alpha: f32) {
             e.expand_memo();
-            if alpha < 1.0 || !e.vis.cold.is_empty() {
-                e.vis.cold_mut().paint_alpha *= alpha;
-            }
+            e.vis.cold_mut().paint_alpha *= alpha;
             for child in &mut e.children {
                 apply(child, alpha);
             }
         }
-        apply(&mut self, alpha.clamp(0.0, 1.0));
+        apply(&mut self, alpha);
         self
     }
 
@@ -402,10 +419,11 @@ impl El {
     /// read the composed product via [`ElementInfo::layer_opacity`](crate::ElementInfo::layer_opacity)
     /// (and `layerOpacity` in `--tree` JSON).
     pub fn layer_opacity(mut self, alpha: f32) -> Self {
-        let alpha = alpha.clamp(0.0, 1.0);
-        if alpha < 1.0 || !self.vis.cold.is_empty() {
-            self.vis.cold_mut().layer_opacity *= alpha;
+        if !alpha.is_finite() || alpha >= 1.0 {
+            return self;
         }
+        let alpha = alpha.clamp(0.0, 1.0);
+        self.vis.cold_mut().layer_opacity *= alpha;
         self
     }
 
@@ -454,9 +472,10 @@ impl El {
     /// intersections use a layer. Hit testing uses the rectangular clip bounds, including visually
     /// clipped corner areas.
     pub fn clip_rounded(mut self, radius: f32) -> Self {
-        let cold = self.vis.cold_mut();
-        cold.clip_corners = None;
-        cold.clip_radius = Some(radius.max(0.0));
+        if let Some(rare) = self.vis.cold.rare_get_mut_if_some() {
+            rare.clip_corners = None;
+        }
+        self.vis.cold_mut().clip_radius = Some(radius.max(0.0));
         self
     }
 
@@ -477,8 +496,10 @@ impl El {
     /// outside it), whole from `outer` points, and ramping linearly between, as CSS
     /// `mask-image: radial-gradient(circle at x y, transparent inner, black outer)` does. Equal
     /// radii cut an anti-aliased edge. Room for a badge over an avatar's corner:
-    /// `.cutout_circle([16.0, 0.0], 4.0, 5.0)` under a 6 point dot at the corner. The subtree
-    /// draws in an isolated layer, whose composite cuts the hole; hit testing ignores it.
+    /// `.cutout_circle([16.0, 0.0], 4.0, 5.0)` under a 6 point dot at the corner. A single leaf
+    /// fill or image cuts the hole inline without an offscreen layer pass; subtrees with children
+    /// or multiple overlapping primitives draw in an isolated layer whose composite cuts the hole.
+    /// Hit testing ignores cutouts.
     /// Replaces any circular cutouts already on this element; use [`Self::cutout_circles`] to
     /// punch several holes.
     pub fn cutout_circle(mut self, center: [f32; 2], inner: f32, outer: f32) -> Self {
@@ -540,6 +561,31 @@ impl El {
             Some((stops, len)) => self.mask_linear(std::f32::consts::PI, &stops[..len]),
             None => self.clear_mask(),
         }
+    }
+
+    /// Bind a [`conic_gradient`](Self::conic_gradient)'s start angle in radians directly to a
+    /// latest-wins [`Live`](crate::Live) value, smoothed [`Live::smooth`](crate::Live::smooth)
+    /// binding, or [`Tween`](crate::Tween) without rebuilding or laying out the view.
+    ///
+    /// Overrides the static `from_angle` passed to [`Self::conic_gradient`] while bound (a
+    /// [`LoopKind::ConicAngle`](rune_motion::LoopKind::ConicAngle) loop adds on top). Non-finite
+    /// values normalize to `0.0`.
+    pub fn live_conic_angle(mut self, value: impl Into<crate::live::Binding<f32>>) -> Self {
+        self.bind_live(crate::live::Bound::new(value, crate::live::Property::ConicAngle));
+        self
+    }
+
+    /// Bind a dashed border's dash phase ([`border_dash`](Self::border_dash) /
+    /// [`border_dash_phase`](Self::border_dash_phase)), in logical points, directly to a latest-wins
+    /// [`Live`](crate::Live) value, smoothed [`Live::smooth`](crate::Live::smooth) binding, or
+    /// [`Tween`](crate::Tween) without rebuilding or laying out the view.
+    ///
+    /// Overrides [`Self::border_dash_phase`] while bound (a
+    /// [`LoopKind::DashPhase`](rune_motion::LoopKind::DashPhase) loop adds on top). Non-finite
+    /// values normalize to `0.0`.
+    pub fn live_dash_phase(mut self, value: impl Into<crate::live::Binding<f32>>) -> Self {
+        self.bind_live(crate::live::Bound::new(value, crate::live::Property::DashPhase));
+        self
     }
 
     /// Applies this element's soft clip fade ramps ([`Self::clip_fade`], [`Self::clip_fade_linear`])

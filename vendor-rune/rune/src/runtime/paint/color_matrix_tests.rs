@@ -52,9 +52,9 @@ fn assert_no_keep_mismatches<S: 'static>(_rt: &Runtime<S>) {
 fn struct_sizes_and_cold_allocation_invariants_hold() {
     #[cfg(target_pointer_width = "64")]
     {
-        assert_eq!(std::mem::size_of::<El>(), 192, "El must remain 192 bytes");
-        assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 192, "Node must remain 192 bytes");
-        assert_eq!(std::mem::size_of::<crate::el::Visual>(), 40, "Visual must remain 40 bytes");
+        assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
+        assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 144, "Node must remain 144 bytes");
+        assert_eq!(std::mem::size_of::<crate::el::Visual>(), 32, "Visual must remain 32 bytes");
         assert!(std::mem::size_of::<crate::Tx>() <= 400, "Tx grew past 400 bytes: {}", std::mem::size_of::<crate::Tx>());
         assert!(std::mem::size_of::<Inh>() <= 96, "Inh grew past 96 bytes: {}", std::mem::size_of::<Inh>());
     }
@@ -110,11 +110,12 @@ fn plain_tree_allocates_zero_inh_cold_and_inh_keys_track_color_matrix() {
     let inh = Inh::default();
     let mut a = InhCold::DEFAULT;
     let mut b = InhCold::DEFAULT;
-    let k_default = inh_keys(&inh, &InhCold::DEFAULT, true);
+    let no_clips = (crate::render::NO_CLIP, crate::render::NO_CLIP);
+    let k_default = inh_keys(&inh, &InhCold::DEFAULT, true, no_clips);
     a.color_matrix = Some(ColorMatrix::grayscale(1.0));
     b.color_matrix = Some(ColorMatrix::sepia(1.0));
-    let ka = inh_keys(&inh, &a, false);
-    let kb = inh_keys(&inh, &b, false);
+    let ka = inh_keys(&inh, &a, false, no_clips);
+    let kb = inh_keys(&inh, &b, false, no_clips);
     assert_ne!(k_default, ka);
     assert_ne!(ka, kb);
 }
@@ -466,4 +467,76 @@ fn ancestor_color_matrix_invalidates_cached_child_subtree() {
     let rect_after = rt.instances.iter().find(|i| i.params[1] == KIND_RECT).expect("rect").fill;
     assert_ne!(layer_before, layer_after, "cached layer hash changes when ancestor color_matrix changes");
     assert!(approx4(rect_after, ColorMatrix::invert(1.0).apply(base).premul_srgb(1.0), 1e-4));
+}
+
+#[test]
+fn color_matrix_opacity_keeps_offset_shadow_unbanded_while_alpha_preserving_matrix_bands() {
+    let sh = Shadow { x: 0.0, y: -0.5, blur: 0.0, spread: 0.0, color: Color::WHITE.alpha(0.5), inset: false };
+
+    // (a) Direct `ColorMatrix::opacity(0.5)` makes the black caster 50% translucent, exposing the
+    // shadow underneath; the crisp offset shadow must stay unbanded and bleed visibly at center.
+    let mut rt_direct = Runtime::new(
+        sh,
+        |&sh, _: &mut Cx<Shadow>| {
+            el().size(240.0, 200.0).fill(Color::BLACK).child(
+                el().absolute(30.0, 24.0)
+                    .size(180.0, 150.0)
+                    .radius(10.0)
+                    .fill(Color::BLACK)
+                    .box_shadow(sh)
+                    .color_matrix(ColorMatrix::opacity(0.5)),
+            )
+        },
+        (240.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt_direct.frame(0.0);
+    assert!(
+        rt_direct.instances.iter().all(|i| !(i.params[1] == KIND_RECT && i.uv[2] < 0.0)),
+        "ColorMatrix::opacity(0.5) must not band offset shadow under now-translucent caster",
+    );
+    let px = render_cpu(&rt_direct, 240, 200);
+    let center_idx = (100 * 240 + 120) * 4;
+    assert!(px[center_idx] > 0, "unbanded shadow must show through 50%-opacity filtered caster at center");
+
+    // (b) Inherited `ColorMatrix::opacity(0.5)` from an ancestor disables banding identically.
+    let mut rt_inherited = Runtime::new(
+        sh,
+        |&sh, _: &mut Cx<Shadow>| {
+            el().size(240.0, 200.0).color_matrix(ColorMatrix::opacity(0.5)).child(
+                el().absolute(30.0, 24.0)
+                    .size(180.0, 150.0)
+                    .radius(10.0)
+                    .fill(Color::BLACK)
+                    .box_shadow(sh),
+            )
+        },
+        (240.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt_inherited.frame(0.0);
+    assert!(
+        rt_inherited.instances.iter().all(|i| !(i.params[1] == KIND_RECT && i.uv[2] < 0.0)),
+        "inherited ColorMatrix::opacity(0.5) must keep offset shadow unbanded",
+    );
+
+    // (c) Alpha-preserving `ColorMatrix::grayscale(1.0)` keeps caster opaque and still bands.
+    let mut rt_gray = Runtime::new(
+        sh,
+        |&sh, _: &mut Cx<Shadow>| {
+            el().size(240.0, 200.0).child(
+                el().absolute(30.0, 24.0)
+                    .size(180.0, 150.0)
+                    .radius(10.0)
+                    .fill(Color::BLACK)
+                    .box_shadow(sh)
+                    .color_matrix(ColorMatrix::grayscale(1.0)),
+            )
+        },
+        (240.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt_gray.frame(0.0);
+    let banded = rt_gray.instances.iter().filter(|i| i.params[1] == KIND_RECT && i.uv[2] < 0.0).count();
+    assert_eq!(banded, 4, "alpha-preserving grayscale matrix must still band offset shadow");
 }

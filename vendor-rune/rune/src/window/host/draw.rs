@@ -16,8 +16,6 @@ use crate::frame::stage::{FrameStage, FrameStageScope, StageGuard};
 use crate::runtime::RuntimeCore;
 use crate::time::Instant;
 use crate::window::DriverBridge;
-#[cfg(target_os = "windows")]
-use crate::window::WakeEvent;
 use crate::window::chrome::sync_platform_core;
 use crate::window::handle::native_window_number;
 use crate::window::state::{Cover, RestEvent, rest};
@@ -35,9 +33,21 @@ use crate::window::surface::{
 use crate::window::win32::{covered_draw::CoveredDrawEvent, slot};
 
 mod frame;
+pub(super) mod gpu_telemetry;
+mod quiet;
 mod quiet_app;
 mod reacquire;
-mod settle;
+pub(super) mod settle;
+pub(in crate::window) mod settle_pace;
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "linux", target_os = "macos")),
+    allow(unused_imports)
+)]
+pub(in crate::window) use quiet::loop_step;
+#[cfg(test)]
+pub(in crate::window) use frame::macos_live_resize_transaction;
+#[cfg(test)]
+use quiet::{UnchangedPacing, quiet_tick_eligible, settle_unchanged_core};
 #[cfg(test)]
 use quiet_app::{
     allows_quiet_app_platform, latch_post_acquire_live_core, note_post_acquire_ready,
@@ -48,6 +58,8 @@ use quiet_app::{
     allow(unused_imports)
 )]
 pub(crate) use settle::emit_fast_paths_if_observed;
+#[cfg(test)]
+use settle::{evaluate_window_keep_active, window_frame_rests};
 pub(in crate::window) use settle::{poll_subtree_captures, submit_gpu_subtree_captures};
 
 /// The first frame's marks (`crate::marks`), for the first window to draw.
@@ -264,22 +276,34 @@ impl Host {
             self.frame_reports.skipped(crate::FrameSkip::Covered);
         }
         crate::haptics::flush_live(self.app.rt_mut(), false);
+        self.apply_post_frame_cold_trim();
     }
 
     pub(in crate::window) fn redraw(&mut self) {
         self.draw(false)
     }
 
+    /// Draws a frame woken by `WakeEvent::DisplayTick`: when no new input or dirty work arrived,
+    /// routes through step-before-acquire so 0-movement ticks never acquire or present a drawable.
+    pub(in crate::window) fn redraw_display_tick(&mut self) {
+        self.draw_with(false, true)
+    }
+
     /// Draws a frame. `resizing` draws one for a size the user just dragged the window to, at
     /// once: AppKit shows the new size when the event returns, with or without it.
     pub(in crate::window) fn draw(&mut self, resizing: bool) {
-        #[cfg(target_os = "macos")]
-        objc2::rc::autoreleasepool(|_| self.draw_inner(resizing));
-        #[cfg(not(target_os = "macos"))]
-        self.draw_inner(resizing);
+        self.draw_with(resizing, false);
     }
 
-    fn draw_inner(&mut self, resizing: bool) {
+    fn draw_with(&mut self, resizing: bool, from_display_tick: bool) {
+        let Some(mut guard) = frame::DrawGuard::enter(self) else { return };
+        #[cfg(target_os = "macos")]
+        objc2::rc::autoreleasepool(|_| guard.host.draw_inner(resizing, from_display_tick));
+        #[cfg(not(target_os = "macos"))]
+        guard.host.draw_inner(resizing, from_display_tick);
+    }
+
+    fn draw_inner(&mut self, resizing: bool, from_display_tick: bool) {
         self.reset_frame_hold();
         if self.poll_gpu_loss() {
             return;
@@ -311,12 +335,22 @@ impl Host {
         let mut frame = WindowFrame {
             host: self,
             resizing,
+            from_display_tick,
             state: FrameState {
                 frame_scope,
                 ..FrameState::default()
             },
         };
-        host_step::run(&mut frame);
+        let _outcome = host_step::run(&mut frame);
+        #[cfg(target_os = "windows")]
+        if _outcome == host_step::Outcome::Presented
+            && let Some(l) = self.win.as_ref()
+            && l.surface_ok
+            && self.gpu.as_ref().is_some_and(|(gpu, _)| !gpu.is_lost())
+            && let Some(hwnd) = crate::platform::win32::hwnd(&l.window)
+        {
+            crate::platform::win32::paint_wake::acknowledge_os_expose(hwnd);
+        }
         self.frame_reports.end_attempt(saved_attempt);
     }
 }
@@ -350,6 +384,7 @@ struct FrameState {
     frame_decision: crate::window::surface::FrameDecision,
     pose_plan: Option<crate::present::PosePlan>,
     encoded_present_frame_id: Option<crate::present::FrameId>,
+    quiet_tick: bool,
     ran_loop_step: bool,
     looped: Option<Vec<u32>>,
     profile: FrameProfile,
@@ -363,11 +398,36 @@ struct FrameState {
     urgent_admitted: bool,
     quiet_origin: Option<crate::window::surface::QuietOrigin>,
     post_acquire_live_checked: bool,
+    #[cfg(feature = "media")]
+    pre_prepare_surface_revs: Vec<u64>,
+    #[cfg(any(
+        target_os = "windows",
+        all(
+            unix,
+            not(target_os = "macos"),
+            not(target_os = "ios"),
+            not(target_os = "android")
+        ),
+    ))]
+    gate_now: Option<Instant>,
+    #[cfg(any(
+        target_os = "windows",
+        all(
+            unix,
+            not(target_os = "macos"),
+            not(target_os = "ios"),
+            not(target_os = "android")
+        ),
+    ))]
+    external_wake: bool,
+    #[cfg(target_os = "windows")]
+    win32_ime: reacquire::DeferredIme,
 }
 
 struct WindowFrame<'a> {
     host: &'a mut Host,
     resizing: bool,
+    from_display_tick: bool,
     state: FrameState,
 }
 
@@ -451,6 +511,7 @@ impl WindowFrame<'_> {
             renderer,
             &mut l.alpha,
             self.host.app.rt_mut(),
+            &mut self.host.wide_color_depth,
             Some(&mut self.host.meter),
         );
         if ok {
@@ -560,7 +621,15 @@ impl WindowFrame<'_> {
             }
             Ok(false) => true,
             Err(error) => {
-                eprintln!("rune: could not reconfigure a Metal surface for COPY_SRC: {error}");
+                let msg = format!("could not reconfigure a Metal surface for COPY_SRC: {error}");
+                eprintln!("rune: {msg}");
+                rune_core::diagnostic::emit(
+                    rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                    rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                    rune_core::diagnostic::DiagnosticCode::SurfaceFeatureFallback,
+                    Some(self.host.native_handle.key()),
+                    &msg,
+                );
                 l.surface_ok = false;
                 self.host
                     .meter
@@ -609,7 +678,15 @@ impl WindowFrame<'_> {
             }
             Ok(false) => true,
             Err(error) => {
-                eprintln!("rune: could not upgrade a Metal surface for COPY_SRC: {error}");
+                let msg = format!("could not upgrade a Metal surface for COPY_SRC: {error}");
+                eprintln!("rune: {msg}");
+                rune_core::diagnostic::emit(
+                    rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                    rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                    rune_core::diagnostic::DiagnosticCode::SurfaceFeatureFallback,
+                    Some(self.host.native_handle.key()),
+                    &msg,
+                );
                 l.surface_ok = false;
                 false
             }
@@ -676,67 +753,18 @@ pub(super) fn prepare_window_acquire(
     }
 }
 
-/// Computes `(update_ms, report_started)` for `FrameReports::drawn_with_present`.
-///
-/// On `Gate::QuietTimer` frames that draw, the runtime stepped before `on_quiet_will_draw`
-/// (`DisplayLink`) and `acquire`. Adding the recorded `quiet_step` duration to the post-acquire
-/// span and shifting `report_started` back by `quiet_step` keeps both `update_ms` and
-/// `encode_ms = (encoded - started) - update_ms` free of `DisplayLink` and `Acquire` waits.
-pub(super) fn quiet_adjusted_timing(
-    post_acquire: Instant,
-    sync_at: Instant,
-    quiet_step: Option<std::time::Duration>,
-) -> (f64, Instant) {
-    let post_acquire_dur = sync_at.saturating_duration_since(post_acquire);
-    match quiet_step {
-        Some(quiet) => {
-            let total_update = quiet.saturating_add(post_acquire_dur);
-            let report_started = post_acquire.checked_sub(quiet).unwrap_or(post_acquire);
-            (total_update.as_secs_f64() * 1000.0, report_started)
-        }
-        None => (post_acquire_dur.as_secs_f64() * 1000.0, post_acquire),
-    }
-}
-
-/// The window's display refresh: its display link's on macOS, else the monitor's.
+/// The window's display refresh: its display link's on macOS, else a 1 s TTL-cached monitor query.
 pub(in crate::window) fn display_hz(l: &Win) -> Option<f64> {
     #[cfg(target_os = "macos")]
     if let Some(pacing) = &l.native.pacing {
         return Some(pacing.refresh_hz());
     }
-    l.window
-        .current_monitor()
-        .and_then(|m| m.refresh_rate_millihertz())
-        .map(|hz| hz as f64 / 1000.0)
+    l.cached_display_hz()
 }
 
-/// Post-step `WindowFrame::is_unchanged` predicate: a quiet timer or resting producer-only app
-/// invalidation step can skip acquisition and presentation only when neither loop patching,
-/// compositor animation/custom drawing, uncomposited retained layers, nor a blend change occurred
-/// and the built frame still matches `presented` on the same swap-chain generation and surface.
-#[cfg_attr(not(test), allow(dead_code))]
-#[inline]
-pub(super) fn quiet_frame_unchanged(
-    app: &dyn super::WindowApp,
-    presented: Option<&Presented>,
-    config: &wgpu::SurfaceConfiguration,
-    renderer_srgb: bool,
-    looped: bool,
-    animating: bool,
-    next_tick: Option<Instant>,
-) -> bool {
-    quiet_app::quiet_frame_unchanged_with(
-        app,
-        presented,
-        config,
-        crate::window::surface::PresentedSurface::default(),
-        renderer_srgb,
-        looped,
-        animating,
-        next_tick,
-        crate::window::surface::QuietOrigin::Timer,
-    )
-}
+pub(in crate::window::host) use quiet::quiet_adjusted_timing;
+#[cfg(test)]
+pub(in crate::window::host) use quiet::quiet_frame_unchanged;
 
 /// Whether macOS native window presentation state currently blocks `only_loops` and
 /// `Gate::QuietTimer` (`PresumeShown` launch priming or unsettled/transactional native materials).
@@ -755,9 +783,16 @@ mod tests;
 mod material_gate_tests;
 
 #[cfg(test)]
+#[path = "draw/trackpad_pacing_tests.rs"]
+mod trackpad_pacing_tests;
+
+#[cfg(test)]
 #[path = "draw/quiet_compositor_tests.rs"]
 mod quiet_compositor_tests;
 
+#[cfg(test)]
+#[path = "draw/display_hz_tests.rs"]
+mod display_hz_tests;
 #[cfg(test)]
 #[path = "draw/skip_tests.rs"]
 mod skip_tests;

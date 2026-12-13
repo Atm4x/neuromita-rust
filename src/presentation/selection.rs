@@ -33,11 +33,21 @@ impl ChatRoster {
         ConversationAudience { targets:participants.iter().copied().filter(|id|*id!=speaker).collect(), participants, seen_by:self.members().collect() }
     }
     pub fn matches_message(self,message:&crate::timeline::domain::ProjectedMessage)->bool {
-        let Some(values)=message.fields.get("participants").and_then(serde_json::Value::as_array) else{return false;};
-        let actual:Option<std::collections::BTreeSet<_>>=values.iter().map(serde_json::Value::as_str).collect();
-        let expected:std::collections::BTreeSet<_>=std::iter::once("player").chain(self.members().map(CharacterId::as_str)).collect();
-        actual.is_some_and(|actual|actual==expected)
+        Self::from_message(message) == Some(self)
     }
+    pub(super) fn from_message(message: &crate::timeline::domain::ProjectedMessage) -> Option<Self> {
+        let values = message.fields.get("participants")?.as_array()?;
+        let mut player = false;
+        let mut bits = 0u16;
+        for value in values {
+            match value.as_str()? {
+                "player" => player = true,
+                character => bits |= 1 << CharacterId::parse(character)?.index(),
+            }
+        }
+        (player && bits != 0).then_some(Self(bits))
+    }
+
 }
 
 /// The roster and its CAS token are published atomically by the same owner.

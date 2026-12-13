@@ -1,5 +1,10 @@
 use super::content::ClipboardImage;
-use super::windows::{dib_allows_fallback, pack_dibv5, unpack_dib};
+use super::html::unpack_cf_html;
+use super::windows::{
+    WIN_FORMAT_HTML, WIN_FORMAT_PNG, WIN_FORMAT_RTF, WinClipboardTarget, WinFormatKind,
+    decode_utf16_nul, dib_allows_fallback, encode_cf_html, encode_drag_mime, mime_to_win_format,
+    pack_dibv5, unpack_dib,
+};
 
 const BI_RGB: u32 = 0;
 const BI_RLE8: u32 = 1;
@@ -469,4 +474,208 @@ fn dib_allows_fallback_only_for_size_valid_unsupported_formats() {
     assert!(!dib_allows_fallback(&make_header(124, 2, 2, 32, BI_BITFIELDS)));
     assert!(!dib_allows_fallback(&make_header(40, 2, 2, 24, BI_RGB)));
     assert!(!dib_allows_fallback(&[]));
+}
+
+fn parse_cf_html_offset(cf_html: &str, prefix: &str) -> usize {
+    cf_html
+        .lines()
+        .find_map(|line| line.strip_prefix(prefix))
+        .expect("CF_HTML header field")
+        .parse()
+        .expect("valid numeric CF_HTML byte offset")
+}
+
+#[test]
+fn mime_to_win_format_strips_parameters_and_ignores_case() {
+    for mime in [
+        "text/html",
+        "TEXT/HTML",
+        "text/html; charset=utf-8",
+        "text/html;charset=UTF-8",
+        "TEXT/HTML; charset=\"utf-8\"",
+    ] {
+        assert_eq!(mime_to_win_format(mime), WinFormatKind::HtmlFormat, "{mime}");
+    }
+
+    for mime in [
+        "text/rtf",
+        "TEXT/RTF",
+        "text/rtf; charset=utf-8",
+        "application/rtf",
+        "APPLICATION/RTF; charset=ascii",
+    ] {
+        assert_eq!(mime_to_win_format(mime), WinFormatKind::Rtf, "{mime}");
+    }
+
+    for mime in [
+        "text/plain",
+        "TEXT/PLAIN",
+        "text/plain;charset=utf-8",
+        "text/plain; charset=utf-8",
+        "TEXT/PLAIN; CHARSET=\"UTF-8\"",
+        "text/plain; format=flowed",
+    ] {
+        assert_eq!(mime_to_win_format(mime), WinFormatKind::UnicodeText, "{mime}");
+    }
+
+    // Semicolons inside quoted parameter values must not be split blindly.
+    for mime in [
+        r#"text/plain; note="a; charset=iso-8859-1; b""#,
+        r#"text/plain; note="a;b"; charset="utf-8""#,
+        r#"text/plain; note="a\"; charset=iso-8859-1"; charset=utf-8"#,
+    ] {
+        assert_eq!(mime_to_win_format(mime), WinFormatKind::UnicodeText, "{mime}");
+    }
+    assert_eq!(
+        mime_to_win_format(r#"text/html; note="a;b"; charset="utf-8""#),
+        WinFormatKind::HtmlFormat,
+    );
+
+    // Non-UTF-8 plain-text charsets stay registered verbatim instead of misdecoding as UTF-8,
+    // even when an earlier quoted parameter contains a fake `; charset=utf-8` substring.
+    for mime in [
+        "text/plain; charset=iso-8859-1",
+        r#"text/plain; note="a; charset=utf-8; b"; charset=iso-8859-1"#,
+        r#"text/plain; note="a\"; charset=utf-8"; charset=iso-8859-1"#,
+        r#"text/plain; note="a\\"; charset=iso-8859-1"#,
+        r#"text/plain; charset="utf-8;extra""#,
+    ] {
+        assert_eq!(mime_to_win_format(mime), WinFormatKind::Registered(mime), "{mime}");
+    }
+
+    assert_eq!(mime_to_win_format("image/png"), WinFormatKind::Png);
+    assert_eq!(mime_to_win_format("IMAGE/PNG"), WinFormatKind::Png);
+    assert_eq!(mime_to_win_format("text/uri-list"), WinFormatKind::HDrop);
+    assert_eq!(
+        mime_to_win_format("application/x-rune-custom"),
+        WinFormatKind::Registered("application/x-rune-custom"),
+    );
+}
+
+#[test]
+fn encode_drag_mime_maps_html_rtf_plain_and_preserves_custom_types() {
+    let html_fragment = "<p><b>Héllo</b> 🦀</p>";
+    for html_mime in ["text/html", "TEXT/HTML", "text/html; charset=utf-8"] {
+        let encoded = encode_drag_mime(html_mime, html_fragment.as_bytes(), false, false, false, false)
+            .expect("encoded HTML");
+        assert_eq!(encoded.target, WinClipboardTarget::HtmlFormat, "{html_mime}");
+        assert_eq!(encoded.target.registered_name(), Some(WIN_FORMAT_HTML));
+        assert_eq!(encoded.bytes.last(), Some(&0u8), "CF_HTML payload must be NUL-terminated");
+        let text = std::str::from_utf8(&encoded.bytes[..encoded.bytes.len() - 1]).expect("UTF-8 CF_HTML");
+        assert!(text.starts_with("Version:0.9\r\nStartHTML:"), "{text}");
+        let start_html = parse_cf_html_offset(text, "StartHTML:");
+        let end_html = parse_cf_html_offset(text, "EndHTML:");
+        let start_frag = parse_cf_html_offset(text, "StartFragment:");
+        let end_frag = parse_cf_html_offset(text, "EndFragment:");
+        assert_eq!(end_html, text.len());
+        assert_eq!(&text[start_frag..end_frag], html_fragment);
+        assert!(text[start_html..end_html].starts_with("<html>"));
+        assert!(text[start_html..end_html].ends_with("</html>"));
+        assert_eq!(unpack_cf_html(&encoded.bytes).as_deref(), Some(html_fragment));
+    }
+
+    // Already-wrapped CF_HTML must not be double-wrapped (with or without trailing NUL).
+    let pre_wrapped = encode_cf_html(html_fragment.as_bytes()).expect("pre-wrapped CF_HTML");
+    let without_nul = &pre_wrapped[..pre_wrapped.len() - 1];
+    for already in [pre_wrapped.as_slice(), without_nul] {
+        let re_encoded = encode_drag_mime("text/html", already, false, false, false, false)
+            .expect("re-encoded CF_HTML");
+        assert_eq!(re_encoded.bytes, pre_wrapped);
+        let text = std::str::from_utf8(&re_encoded.bytes[..re_encoded.bytes.len() - 1]).expect("UTF-8");
+        assert_eq!(text.matches("Version:0.9\r\nStartHTML:").count(), 1);
+        assert_eq!(unpack_cf_html(&re_encoded.bytes).as_deref(), Some(html_fragment));
+    }
+    assert_eq!(encode_drag_mime("text/html", html_fragment.as_bytes(), false, true, false, false), None);
+    assert_eq!(encode_drag_mime("text/html", &[0xFF, 0xFE], false, false, false, false), None);
+
+    // text/rtf and application/rtf -> "Rich Text Format" with raw bytes.
+    let rtf_bytes = br"{\rtf1\ansi\b Bold\b0}";
+    for rtf_mime in ["text/rtf", "TEXT/RTF", "application/rtf", "text/rtf; charset=utf-8"] {
+        let encoded = encode_drag_mime(rtf_mime, rtf_bytes, false, false, false, false).expect("encoded RTF");
+        assert_eq!(encoded.target, WinClipboardTarget::Rtf, "{rtf_mime}");
+        assert_eq!(encoded.target.registered_name(), Some(WIN_FORMAT_RTF));
+        assert_eq!(encoded.bytes.as_slice(), rtf_bytes.as_slice());
+    }
+    assert_eq!(encode_drag_mime("text/rtf", rtf_bytes, false, false, true, false), None);
+    assert_eq!(encode_drag_mime("text/rtf", b"", false, false, false, false), None);
+
+    // text/plain -> CF_UNICODETEXT (UTF-16LE NUL-terminated) only when not already provided.
+    let plain = encode_drag_mime("text/plain; charset=utf-8", "Hi café 🚀".as_bytes(), false, false, false, false)
+        .expect("encoded plain text");
+    assert_eq!(plain.target, WinClipboardTarget::UnicodeText);
+    assert_eq!(plain.target.registered_name(), None);
+    assert_eq!(decode_utf16_nul(&plain.bytes).as_deref(), Some("Hi café 🚀"));
+    assert_eq!(encode_drag_mime("text/plain", b"ignored", true, false, false, false), None);
+
+    // image/png -> "PNG" when not already provided.
+    let png = encode_drag_mime("image/png", b"\x89PNG", false, false, false, false).expect("encoded PNG");
+    assert_eq!(png.target, WinClipboardTarget::Png);
+    assert_eq!(png.target.registered_name(), Some(WIN_FORMAT_PNG));
+    assert_eq!(encode_drag_mime("image/png", b"\x89PNG", false, false, false, true), None);
+
+    // Custom non-standard MIME types stay registered verbatim under their custom name.
+    let custom = encode_drag_mime("application/x-rune-note", b"payload-1", false, false, false, false)
+        .expect("custom format");
+    assert_eq!(custom.target, WinClipboardTarget::Custom("application/x-rune-note"));
+    assert_eq!(custom.target.registered_name(), Some("application/x-rune-note"));
+    assert_eq!(custom.bytes.as_slice(), b"payload-1".as_slice());
+}
+
+#[test]
+fn windows_url_formats_encode_utf16le_ascii_fallback_and_round_trip() {
+    use super::offer::MIME_URI_LIST;
+    use super::windows::{
+        WIN_FORMAT_URL_A, WIN_FORMAT_URL_W, decode_url_a, decode_url_w, encode_drag_url,
+        encode_url_a, encode_url_w, win_format_name_to_mime,
+    };
+
+    assert_eq!(win_format_name_to_mime(WIN_FORMAT_URL_W), MIME_URI_LIST);
+    assert_eq!(win_format_name_to_mime(WIN_FORMAT_URL_A), MIME_URI_LIST);
+
+    // ASCII URL produces both UniformResourceLocatorW (UTF-16LE + NUL) and UniformResourceLocator (ASCII + NUL).
+    let ascii_url = "https://example.com/docs?q=1#top";
+    let wide = encode_url_w(ascii_url).expect("UTF-16LE URL");
+    let expected_wide: Vec<u8> = ascii_url
+        .encode_utf16()
+        .chain([0u16])
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    assert_eq!(wide, expected_wide);
+    assert_eq!(&wide[wide.len() - 2..], &[0u8, 0u8], "UniformResourceLocatorW must be UTF-16LE NUL-terminated");
+    assert_eq!(decode_url_w(&wide).as_deref(), Some(ascii_url));
+
+    let ansi = encode_url_a(ascii_url).expect("ASCII URL");
+    assert_eq!(ansi, b"https://example.com/docs?q=1#top\0");
+    assert_eq!(decode_url_a(&ansi).as_deref(), Some(ascii_url));
+
+    let ascii_drag = encode_drag_url(ascii_url);
+    assert_eq!(ascii_drag.len(), 2);
+    assert_eq!(ascii_drag[0].target, WinClipboardTarget::UrlW);
+    assert_eq!(ascii_drag[0].target.registered_name(), Some(WIN_FORMAT_URL_W));
+    assert_eq!(ascii_drag[0].bytes, expected_wide);
+    assert_eq!(ascii_drag[1].target, WinClipboardTarget::UrlA);
+    assert_eq!(ascii_drag[1].target.registered_name(), Some(WIN_FORMAT_URL_A));
+    assert_eq!(ascii_drag[1].bytes, ansi);
+
+    // Non-ASCII URL encodes UniformResourceLocatorW only (omitting ANSI UniformResourceLocator).
+    let unicode_url = "https://example.com/café";
+    let wide_u = encode_url_w(unicode_url).expect("unicode UTF-16LE URL");
+    assert_eq!(decode_url_w(&wide_u).as_deref(), Some(unicode_url));
+    assert_eq!(encode_url_a(unicode_url), None);
+    let unicode_drag = encode_drag_url(unicode_url);
+    assert_eq!(unicode_drag.len(), 1);
+    assert_eq!(unicode_drag[0].target, WinClipboardTarget::UrlW);
+    assert_eq!(unicode_drag[0].bytes, wide_u);
+
+    // Unsafe, local file://, or malformed URLs are rejected on encode and decode.
+    for bad in ["file:///C:/secret.txt", "javascript:alert(1)", "not a url", "https://a.com/\r\nb"] {
+        assert_eq!(encode_url_w(bad), None, "{bad:?}");
+        assert_eq!(encode_url_a(bad), None, "{bad:?}");
+        assert!(encode_drag_url(bad).is_empty(), "{bad:?}");
+        let bad_w: Vec<u8> = bad.encode_utf16().chain([0u16]).flat_map(u16::to_le_bytes).collect();
+        assert_eq!(decode_url_w(&bad_w), None, "{bad:?}");
+        let mut bad_a = bad.as_bytes().to_vec();
+        bad_a.push(0);
+        assert_eq!(decode_url_a(&bad_a), None, "{bad:?}");
+    }
 }

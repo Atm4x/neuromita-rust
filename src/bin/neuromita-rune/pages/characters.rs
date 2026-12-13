@@ -7,8 +7,8 @@ use neuromita::{
     settings::PresetSelection,
     timeline::domain::MessageRole,
 };
-use rune::{Cursor, El, Phase, ScrollSpec, TextStyle, col, el, row};
-use rune_kit::{Dialog, Menu, MenuItem, TextInput};
+use rune::{El, ScrollSpec, TextStyle, col, el, row};
+use rune_kit::{Dialog, TextInput, headless::{Select, SelectOption}};
 
 fn tr(s: &State, id: &str, source: &str) -> String {
     s.t(i18n(id, source))
@@ -25,14 +25,16 @@ fn portrait(s: &State, id: CharacterId, size: f32) -> El {
 fn editable(s: &State) -> bool {
     s.characters_ui.ready() && !s.characters_ui.pending() && (s.preview || s.characters_live())
 }
-fn library(s: &State, width: f32) -> El {
+fn library(s: &State) -> El {
     let ui = &s.characters_ui;
     let query = ui.search.text.trim().to_lowercase();
     let search = tr(s, "settings.characters.search", "Поиск персонажей…");
-    let cards = col()
-        .w_full()
-        .gap(6.0)
-        .children(CharacterId::ALL.into_iter().filter_map(|id| {
+    use rune_kit::headless::{RadioGroup, RadioItem};
+    let cards = RadioGroup::new("characters-choices")
+        .label(tr(s, "settings.characters.library", "Библиотека персонажей"))
+        .container(col().w_full().gap(6.0))
+        .disabled(ui.pending())
+        .items(CharacterId::ALL.into_iter().filter_map(|id| {
             let name = s.t(character_definition(id).name);
             if !query.is_empty()
                 && !name.to_lowercase().contains(&query)
@@ -42,14 +44,9 @@ fn library(s: &State, width: f32) -> El {
             }
             let current = ui.selected == id;
             let active = s.selection.is_some_and(|v| v.character == id);
-            Some(
+            Some(RadioItem::new(id.as_str(), name.clone()).checked(current).visual(
                 row()
                     .key(format!("characters-select-{}", id.as_str()))
-                    .role("radio")
-                    .label(&name)
-                    .checked(current)
-                    .focusable(!ui.pending())
-                    .disabled(ui.pending())
                     .w_full()
                     .h(48.0)
                     .radius(9.0)
@@ -82,12 +79,13 @@ fn library(s: &State, width: f32) -> El {
                             "Активна в чате",
                         ))
                     }))
-                    .on_press(move |s: &mut State| s.character_select(id)),
-            )
-        }));
+            ))
+        }))
+        .on_select(|s: &mut State, _, id| { if let Some(id) = CharacterId::parse(id) { s.character_select(id); } })
+        .build();
     col()
         .key("characters-library")
-        .w(width)
+        .w_full()
         .h_full()
         .min_h(0.0)
         .radius(12.0)
@@ -152,22 +150,24 @@ fn info(title: String, value: &str) -> El {
                 .wrap(),
         )
 }
-fn trigger(
-    s: &State,
-    choice: Choice,
-    key: &str,
-    title: String,
-    value: String,
-    enabled: bool,
-) -> El {
-    sk::field_trigger(s, key, value, None)
-        .h(40.0)
-        .role("combobox")
-        .label(title)
-        .focusable(enabled)
-        .disabled(!enabled)
-        .on_press(move |s: &mut State| {
-            s.characters_ui.menu = (s.characters_ui.menu != Some(choice)).then_some(choice)
+fn character_select(
+    s: &State, choice: Choice, key: &str, title: String, value: String,
+    current: Option<&str>, options: impl IntoIterator<Item = SelectOption>, enabled: bool,
+) -> Select {
+    let character = s.characters_ui.selected;
+    sk::form_select(key, sk::field_trigger(s, key, value.clone(), None).h(40.0), title,
+        current, options, enabled, 240.0)
+        .current_label(Some(value))
+        .open(s.characters_ui.menu == Some(choice))
+        .on_toggle(move |s: &mut State| {
+            if s.characters_ui.selected == character && editable(s) {
+                s.characters_ui.menu = (s.characters_ui.menu != Some(choice)).then_some(choice);
+            }
+        })
+        .on_close(move |s: &mut State| {
+            if s.characters_ui.selected == character && s.characters_ui.menu == Some(choice) {
+                s.characters_ui.menu = None;
+            }
         })
 }
 fn prompt(s: &State, layer: &mut Vec<El>) -> El {
@@ -185,54 +185,40 @@ fn prompt(s: &State, layer: &mut Vec<El>) -> El {
                 "Наборы промптов не найдены",
             )
         });
-    let mut menu = Menu::new("characters-prompt")
-        .trigger(trigger(
-            s,
-            Choice::Prompt,
-            "characters-prompt-value",
-            title.clone(),
-            value,
-            editable(s) && available,
-        ))
-        .min_width(240.0)
-        .open(ui.menu == Some(Choice::Prompt))
-        .on_close(|s: &mut State| s.characters_ui.menu = None);
-    for (i, p) in ui.available_sets().enumerate() {
-        let name = p.name.clone();
-        menu = menu.item(
-            MenuItem::new(name.clone())
-                .key(format!("characters-prompt-option-{i}"))
-                .checked(info_set.is_some_and(|set| set.name == name))
-                .on_select(move |s: &mut State| s.characters_ui.choose_prompt(name.clone())),
-        );
-    }
-    let mut body = col()
-        .w_full()
-        .gap(8.0)
-        .child(menu.build(&sk::form_kit(), layer));
+    let character = ui.selected;
+    let options = ui.available_sets().map(|p| SelectOption::new(&p.name, &p.name));
+    let current = info_set.map(|p| p.name.as_str()).or(ui.draft.prompt_set.as_deref());
+    let select = character_select(s, Choice::Prompt, "characters-prompt", title.clone(), value,
+        current, options, editable(s) && available)
+        .on_choose(move |s: &mut State, id, _| {
+            if s.characters_ui.selected == character && s.characters_ui.menu == Some(Choice::Prompt) && editable(s) {
+                s.characters_ui.choose_prompt(id.to_owned());
+            }
+        });
+    let mut body = col().w_full().gap(8.0).child(select.build(layer));
     if let Some(p) = info_set {
         body = body
             .child(info(
                 tr(s, "settings.characters.author", "Автор:"),
                 &p.author,
-            ))
+            ).key("characters-prompt-author"))
             .child(info(
                 tr(s, "settings.characters.version", "Версия:"),
                 &p.version,
-            ))
+            ).key("characters-prompt-version"))
             .child(label(
                 tr(s, "settings.characters.prompt-description", "Описание:"),
                 12.0,
                 600.0,
                 TEXT,
-            ))
+            ).key("characters-prompt-description-label"))
             .child(
                 sk::ink(if p.description.is_empty() {
                     "—"
                 } else {
                     &p.description
                 })
-                .wrap(),
+                .wrap().key("characters-prompt-description"),
             );
     } else if ui.draft.prompt_set.is_some() {
         body = body.child(
@@ -242,11 +228,12 @@ fn prompt(s: &State, layer: &mut Vec<El>) -> El {
                 400.0,
                 DANGER,
             )
-            .wrap(),
+            .wrap().key("characters-prompt-missing"),
         );
     }
     body = body.child(
         row()
+            .key("characters-prompt-actions")
             .w_full()
             .gap(6.0)
             .child(
@@ -259,14 +246,13 @@ fn prompt(s: &State, layer: &mut Vec<El>) -> El {
                     ),
                     Some('\u{f07c}'),
                     false,
-                    s.characters_live() && info_set.is_some() && !ui.dirty() && !ui.pending(),
-                )
+                    s.characters_live() && info_set.is_some() && !ui.dirty() && !ui.pending(), |visual| visual
                 .grow(1.0)
                 .min_w(0.0)
-                .h(34.0)
+                .h(34.0))
                 .on_press(|s: &mut State| {
                     s.dispatch(Command::OpenPromptFolder(s.characters_ui.selected));
-                }),
+                }).build(),
             )
             .child(
                 sk::button_enabled(
@@ -274,14 +260,13 @@ fn prompt(s: &State, layer: &mut Vec<El>) -> El {
                     tr(s, "settings.characters.reload", "Перезагрузить"),
                     Some('\u{f021}'),
                     false,
-                    s.characters_live(),
-                )
+                    s.characters_live(), |visual| visual
                 .grow(1.0)
                 .min_w(0.0)
-                .h(34.0)
+                .h(34.0))
                 .on_press(|s: &mut State| {
                     s.dispatch(Command::RefreshPromptCatalog);
-                }),
+                }).build(),
             ),
     );
     sk::collapsible(s, "characters-prompt", title, None, '\u{f15c}', true, body)
@@ -326,55 +311,34 @@ fn preset(s: &State, choice: Choice, title: String, layer: &mut Vec<El>) -> El {
         Choice::Initiate => "characters-initiate",
         _ => unreachable!(),
     };
-    let mut menu = Menu::new(key)
-        .trigger(trigger(
-            s,
-            choice,
-            &format!("{key}-value"),
-            title.clone(),
-            preset_text(s, selected),
-            editable(s),
-        ))
-        .min_width(240.0)
-        .open(ui.menu == Some(choice))
-        .on_close(|s: &mut State| s.characters_ui.menu = None)
-        .item(
-            MenuItem::new(tr(s, "settings.preset.active", "Активный пресет"))
-                .key(format!("{key}-active"))
-                .checked(selected == PresetSelection::Active)
-                .on_select(move |s: &mut State| {
-                    s.characters_ui
-                        .choose_preset(choice, PresetSelection::Active)
-                }),
-        );
+    let character = ui.selected;
+    let current = match selected {
+        PresetSelection::Active => "active".to_owned(),
+        PresetSelection::Specific(id) => id.0.to_string(),
+    };
+    let mut options = vec![SelectOption::new("active", tr(s, "settings.preset.active", "Активный пресет"))];
     if let Some(catalog) = &s.api_ui.catalog {
         for p in &catalog.records {
-            let value = PresetSelection::Specific(p.id);
-            let id = p.id;
-            let name = if p.configured {
-                p.name.clone()
-            } else {
-                format!(
-                    "{} · {}",
-                    p.name,
-                    tr(s, "settings.preset.provider-missing", "Провайдер не выбран")
-                )
+            let name = if p.configured { p.name.clone() } else {
+                format!("{} · {}", p.name, tr(s, "settings.preset.provider-missing", "Провайдер не выбран"))
             };
-            menu = menu.item(
-                MenuItem::new(name)
-                    .key(format!("{key}-{}", id.0))
-                    .checked(value == selected)
-                    .disabled(!p.configured)
-                    .on_select(move |s: &mut State| s.characters_ui.choose_preset(choice, value)),
-            );
+            options.push(SelectOption::new(p.id.0.to_string(), name).disabled(!p.configured));
         }
     }
-    col()
-        .w_full()
-        .gap(6.0)
-        .child(sk::ink(title).wrap())
-        .child(menu.build(&sk::form_kit(), layer))
+    let select = character_select(s, choice, key, title.clone(), preset_text(s, selected),
+        Some(&current), options, editable(s))
+        .on_choose(move |s: &mut State, id, _| {
+            if s.characters_ui.selected != character || s.characters_ui.menu != Some(choice) || !editable(s) { return; }
+            let value = if id == "active" { PresetSelection::Active } else {
+                let Ok(id) = id.parse::<u32>() else { return; };
+                let Some(p) = s.api_ui.catalog.as_ref().and_then(|c| c.records.iter().find(|p| p.id.0 == id && p.configured)) else { return; };
+                PresetSelection::Specific(p.id)
+            };
+            s.characters_ui.choose_preset(choice, value);
+        });
+    col().w_full().gap(6.0).child(sk::ink(title).wrap()).child(select.build(layer))
 }
+
 fn provider(s: &State, layer: &mut Vec<El>) -> El {
     let on = s.characters_ui.split;
     let enabled = editable(s);
@@ -392,13 +356,8 @@ fn provider(s: &State, layer: &mut Vec<El>) -> El {
             "Провайдер задаётся выбранным пресетом генерации.",
         )))
         .child(
-            row()
+            rune_kit::headless::Checkbox::new(on, row()
                 .key("characters-split")
-                .role("checkbox")
-                .label(&title)
-                .checked(on)
-                .disabled(!enabled)
-                .focusable(enabled)
                 .items_center()
                 .gap(8.0)
                 .child(
@@ -415,8 +374,9 @@ fn provider(s: &State, layer: &mut Vec<El>) -> El {
                             sk::glyph('\u{f00c}', 11.0, if enabled { TEXT } else { MUTED })
                         })),
                 )
-                .child(sk::ink(title).wrap().grow(1.0).min_w(0.0))
-                .on_press(|s: &mut State| s.characters_ui.toggle_split()),
+                .child(sk::ink(title.clone()).wrap().grow(1.0).min_w(0.0)))
+                .label(title).disabled(!enabled)
+                .on_toggle(|s: &mut State| s.characters_ui.toggle_split()).build(),
         );
     if on {
         for (choice, key, source) in [
@@ -535,11 +495,10 @@ fn history(s: &State) -> El {
                             title,
                             Some('\u{f0ce}'),
                             false,
-                            s.characters_live(),
-                        )
+                            s.characters_live(), |visual| visual
                         .w(180.0)
-                        .h(34.0)
-                        .on_press(|s: &mut State| s.character_history(0, true)),
+                        .h(34.0))
+                        .on_press(|s: &mut State| s.character_history(0, true)).build(),
                     ),
             )
             .child(super::super::character_memory::entry(s))
@@ -553,7 +512,7 @@ fn history_dialog(s: &State, layer: &mut Vec<El>) {
     };
     let busy = history.pending.is_some();
     let browse = !busy && history.actions.browse();
-    let mut content = col().w_full().gap(10.0).padding(16.0).child(super::super::character_inspector::tabs(s, super::super::character_inspector::Tab::History, browse));
+    let mut content = col().key("characters-history-body").w_full().gap(10.0).padding(16.0).child(super::super::character_inspector::tabs(s, super::super::character_inspector::Tab::History, browse));
     let feedback = history.error.as_ref().map(|error| (error.clone(), DANGER))
         .or_else(|| busy.then(|| (s.t(strings::characters_history_loading()), MUTED)));
     content = content.child(sk::operation_feedback("characters-history-feedback", feedback));
@@ -566,10 +525,10 @@ fn history_dialog(s: &State, layer: &mut Vec<El>) {
             if messages.is_empty() { 0 } else { start + 1 },
             end,
             page.total
-        )));
-        let mut rows = col().w_full().gap(0.0);
+        )).key("characters-history-count"));
+        let mut rows = col().key("characters-history-rows").w_full().gap(0.0);
         if messages.is_empty() {
-            rows = rows.child(sk::hint(s.t(strings::characters_history_empty())));
+            rows = rows.child(sk::hint(s.t(strings::characters_history_empty())).key("characters-history-empty"));
         }
         for (i, m) in messages.iter().enumerate() {
             let role = match m.role {
@@ -578,8 +537,11 @@ fn history_dialog(s: &State, layer: &mut Vec<El>) {
                 MessageRole::System => s.t(strings::characters_history_system()),
             };
             let id=m.event_id;
+            let navigation=s.navigation_epoch();
+            let ticket=s.characters_ui.history_ticket;
+            let (character,at,selection,offset)=(page.character,page.at,page.selection,page.offset);
             rows = rows.child(
-                row()
+                rune_kit::headless::Button::new(row()
                     .key(format!("characters-history-message-{}", m.event_id.0))
                     .w_full()
                     .min_h(34.0)
@@ -587,7 +549,6 @@ fn history_dialog(s: &State, layer: &mut Vec<El>) {
                     .py(7.0)
                     .gap(10.0)
                     .items_start()
-                    .role("button").label(&m.content).focusable(browse).disabled(!browse)
                     .fill(c(if history.actions.selected(id) { ACCENT_SOFT } else if i % 2 == 0 {
                         SETTINGS_FIELD
                     } else {
@@ -603,8 +564,11 @@ fn history_dialog(s: &State, layer: &mut Vec<El>) {
                             .w(112.0)
                             .wrap(),
                     )
-                    .child(sk::ink(&m.content).grow(1.0).min_w(0.0).wrap())
-                    .on_press(move|s:&mut State|s.character_history_select(id)),
+                    .child(sk::ink(&m.content).grow(1.0).min_w(0.0).wrap()))
+                    .label(&m.content).disabled(!browse)
+                    .on_press(move|s:&mut State|{
+                        if s.navigation_epoch()==navigation && s.characters_live() && s.characters_ui.history_ticket==ticket && s.characters_ui.history.as_ref().and_then(|h|h.page.as_ref()).is_some_and(|p|p.character==character && p.at==at && p.selection==selection && p.offset==offset) {s.character_history_select(id);}
+                    }).build(),
             );
         }
         content = content.child(
@@ -623,6 +587,7 @@ fn history_dialog(s: &State, layer: &mut Vec<El>) {
         let newer = page.offset.saturating_sub(200);
         content = content.child(
             row()
+                .key("characters-history-pagination")
                 .gap(8.0)
                 .child(
                     sk::button_enabled(
@@ -630,9 +595,8 @@ fn history_dialog(s: &State, layer: &mut Vec<El>) {
                         s.t(strings::characters_history_older()),
                         Some('\u{f053}'),
                         false,
-                        browse && older < page.total,
-                    )
-                    .on_press(move |s: &mut State| s.character_history(older, false)),
+                        browse && older < page.total, std::convert::identity)
+                    .on_press(move |s: &mut State| s.character_history(older, false)).build(),
                 )
                 .child(
                     sk::button_enabled(
@@ -640,15 +604,14 @@ fn history_dialog(s: &State, layer: &mut Vec<El>) {
                         s.t(strings::characters_history_newer()),
                         Some('\u{f054}'),
                         false,
-                        browse && page.offset > 0,
-                    )
-                    .on_press(move |s: &mut State| s.character_history(newer, false)),
+                        browse && page.offset > 0, std::convert::identity)
+                    .on_press(move |s: &mut State| s.character_history(newer, false)).build(),
                 )
                 .child(spacer()),
         );
         content=content.child(super::super::character_history_actions::view(s));
     }
-    let footer = row().w_full().padding(16.0)
+    let footer = row().key("characters-history-footer").w_full().padding(16.0)
             .gap(8.0)
             .child(
                 sk::button_enabled(
@@ -656,9 +619,8 @@ fn history_dialog(s: &State, layer: &mut Vec<El>) {
                     tr(s, "settings.characters.reload", "Перезагрузить"),
                     Some('\u{f021}'),
                     false,
-                    browse,
-                )
-                .on_press(|s: &mut State| s.character_history(0, true)),
+                    browse, std::convert::identity)
+                .on_press(|s: &mut State| s.character_history(0, true)).build(),
             )
             .child(spacer())
             .child(
@@ -667,9 +629,8 @@ fn history_dialog(s: &State, layer: &mut Vec<El>) {
                     tr(s, "rune.api.close", "Закрыть"),
                     None,
                     false,
-                    browse,
-                )
-                .on_press(|s: &mut State| if s.characters_ui.history.as_ref().is_some_and(|h|h.pending.is_none()&&h.actions.browse()){s.characters_ui.history=None;}),
+                    browse, std::convert::identity)
+                .on_press(|s: &mut State| if s.characters_ui.history.as_ref().is_some_and(|h|h.pending.is_none()&&h.actions.browse()){s.characters_ui.history=None;}).build(),
             );
     Dialog::new(
         "characters-history-dialog",
@@ -685,7 +646,7 @@ fn history_dialog(s: &State, layer: &mut Vec<El>) {
     .close_label(tr(s, "rune.api.close", "Закрыть"))
     .close_disabled(!browse)
     .on_close(|s: &mut State| s.characters_ui.history = None)
-    .child(col().w_full().shrink().min_h(0.0).scroll(ScrollSpec::default()).child(content))
+    .child(col().key("characters-history-scroll").w_full().shrink().min_h(0.0).scroll(ScrollSpec::default()).child(content))
     .child(footer)
     .build(&sk::form_kit(), layer);
 }
@@ -761,10 +722,9 @@ fn editor(s: &State, layer: &mut Vec<El>) -> El {
                 s.t(strings::api_cancel()),
                 None,
                 false,
-                ui.dirty() && !ui.pending(),
-            )
-            .h(34.0)
-            .on_press(|s: &mut State| s.character_discard()),
+                ui.dirty() && !ui.pending(), |visual| visual
+            .h(34.0))
+            .on_press(|s: &mut State| s.character_discard()).build(),
         )
         .child(
             sk::button_enabled(
@@ -778,10 +738,9 @@ fn editor(s: &State, layer: &mut Vec<El>) -> El {
                 true,
                 s.characters_live()
                     && (ui.retry
-                        || (!ui.pending() && ui.dirty() && !ui.conflict && !s.settings_locked())),
-            )
-            .h(34.0)
-            .on_press(|s: &mut State| s.character_save()),
+                        || (!ui.pending() && ui.dirty() && !ui.conflict && !s.settings_locked())), |visual| visual
+            .h(34.0))
+            .on_press(|s: &mut State| s.character_save()).build(),
         );
     let sections = col()
         .w_full()
@@ -846,49 +805,13 @@ fn editor(s: &State, layer: &mut Vec<El>) -> El {
         )
 }
 pub fn view(s: &State, layer: &mut Vec<El>) -> El {
-    let width = (s.characters_ui.workspace_width - 9.0).max(1.0);
-    let sidebar = (width * s.characters_ui.sidebar_ratio).clamp(240.0, (width - 350.0).max(240.0));
-    let page = row()
-        .key("characters-workspace")
-        .w_full()
-        .grow(1.0)
-        .min_w(0.0)
-        .min_h(0.0)
-        .gap(0.0)
-        .on_layout_tx(|s: &mut State, r, tx| {
-            if (s.characters_ui.workspace_width - r[2]).abs() > 0.5 {
-                s.characters_ui.workspace_width = r[2];
-            } else {
-                tx.live_only();
-            }
-        })
-        .child(library(s, sidebar))
-        .child(
-            el().key("characters-splitter")
-                .w(9.0)
-                .h_full()
-                .hit()
-                .cursor(Cursor::ResizeColumn)
-                .hover_fill(c(SETTINGS_BUTTON_HOVER))
-                .on_drag(|s: &mut State, d, _| {
-                    let width = (s.characters_ui.workspace_width - 9.0).max(1.0);
-                    let max = (width - 350.0).max(240.0);
-                    match d.phase {
-                        Phase::Down => {
-                            d.data = (width * s.characters_ui.sidebar_ratio).clamp(240.0, max)
-                        }
-                        Phase::Move => {
-                            s.characters_ui.sidebar_ratio =
-                                (d.data + d.dx).clamp(240.0, max) / width
-                        }
-                        Phase::Up if d.cancelled() => {
-                            s.characters_ui.sidebar_ratio = d.data / width
-                        }
-                        Phase::Up => {}
-                    }
-                }),
-        )
-        .child(editor(s, layer));
+    let page = rune_kit::SplitPane::horizontal(s.characters_ui.sidebar_ratio, library(s), editor(s, layer))
+        .key("characters-workspace").handle_key("characters-splitter")
+        .min_sizes(240.0,350.0).divider_width(9.0).handle_size(9.0)
+        .divider_color(rune::Color::TRANSPARENT).active_color(c(SETTINGS_BUTTON_HOVER))
+        .label(if s.locale.as_str()=="ru" { "Изменить ширину панелей" } else { "Resize panels" })
+        .tab_stop(true).on_change(|s: &mut State, ratio| s.characters_ui.sidebar_ratio = ratio)
+        .build(&sk::form_kit()).grow(1.0);
     history_dialog(s, layer);
     super::super::character_memory::view(s, layer);
     super::super::character_inspector::view(s, layer);

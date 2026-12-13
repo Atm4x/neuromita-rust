@@ -26,13 +26,21 @@ static OUTLINE_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.text.outli
 #[doc(hidden)]
 pub const WIDTH: u32 = 1024;
 /// Rows the store may fill (32 MiB of texels) before it starts again.
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_ROWS: u32 = 2048;
+/// Rows the store may fill on `wasm32` (512 rows = 8 MiB of texels) before it starts again.
+#[cfg(target_arch = "wasm32")]
+const MAX_ROWS: u32 = 512;
 /// Minimum bounded growth headroom (4 rows = 64 KiB) and maximum cap (64 rows = 1 MiB)
 /// so `texels` grows logarithmically without 2× geometric over-allocation.
 const OUTLINE_GROW_ROWS: usize = 4;
 const OUTLINE_MAX_GROW_ROWS: usize = 64;
 /// Hard cap on entries in `OutlineStore::glyphs` (both outlined glyphs and cached `None` misses).
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_GLYPHS: usize = 32_768;
+/// Hard cap on entries in `OutlineStore::glyphs` on `wasm32`.
+#[cfg(target_arch = "wasm32")]
+const MAX_GLYPHS: usize = 12_288;
 /// Cap on cached `None` (empty/failed) entries before pruning them in place without invalidating
 /// live GPU outline records.
 const MAX_EMPTY_GLYPHS: usize = 8_192;
@@ -59,17 +67,37 @@ pub(crate) struct Glyph {
 }
 
 /// What the renderer can do with outlines: its shader machine (render/variant.rs) as text sees
-/// it, set at each upload.
+/// it, set at each upload, or `MasksOnly` when the CPU painter fills queued atlas masks.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Support {
     /// No renderer has said: its shader may still become one that draws outlines.
     #[default]
     Untried,
-    /// The renderer draws outline glyphs.
+    /// The renderer fills queued outline masks in batch (`cpu_boot::fill_masks`) and samples
+    /// cached atlas masks for both resting and moving text instead of emitting per-pixel
+    /// `Emit::Outline` primitives.
+    MasksOnly,
+    /// The renderer draws outline glyphs directly and fills queued outline masks.
     Drawn,
     /// It can't: text draws from the atlas alone.
     Unavailable,
+}
+
+impl Support {
+    /// Whether moving text may emit per-pixel `Emit::Outline` primitives (the GPU Windfoil
+    /// shader is built, or untried so it may still adopt one).
+    #[inline]
+    pub const fn draws_outlines(self) -> bool {
+        matches!(self, Self::Untried | Self::Drawn)
+    }
+
+    /// Whether resting outline glyphs queue fills for a batch mask filler (GPU `atlas_fill` or
+    /// CPU `cpu_boot::fill_masks`) rather than filling one by one on the layout thread.
+    #[inline]
+    pub const fn queues_fills(self) -> bool {
+        matches!(self, Self::MasksOnly | Self::Drawn)
+    }
 }
 
 /// What [`OutlineStore::glyph`] found.
@@ -122,6 +150,14 @@ impl Default for OutlineStore {
 }
 
 impl OutlineStore {
+    /// Rows the GPU outline texture starts at and shrinks back to when settled (64 KiB).
+    #[doc(hidden)]
+    pub const MIN_ROWS: u32 = 4;
+    /// Active soft ceiling (256 rows = 4 MiB) enforced on unpinned frame boundaries so the store
+    /// never drifts toward [`MAX_ROWS`] (32 MiB) across long sessions while still permitting
+    /// single-frame bursts and pinned text flights up to [`MAX_ROWS`].
+    pub(crate) const ACTIVE_SOFT_ROWS: u32 = 256;
+
     /// An unallocated placeholder store, for [`crate::TextSystem::empty`].
     pub(crate) fn empty() -> Self {
         OutlineStore {
@@ -146,7 +182,7 @@ impl OutlineStore {
 
     #[inline]
     fn sync_gauge(&mut self) {
-        self.gauge.set(self.texels.capacity().saturating_mul(std::mem::size_of::<[u32; 4]>()));
+        self.gauge.set(self.cpu_heap_bytes());
     }
 
     fn prune_empty_glyphs(&mut self) {
@@ -162,15 +198,38 @@ impl OutlineStore {
             return g.map_or(Found::Empty, Found::Outline);
         }
         let Some(built) = build() else {
-            if self.empty_glyphs >= MAX_EMPTY_GLYPHS || self.glyphs.len() >= MAX_GLYPHS {
-                self.prune_empty_glyphs();
-            }
-            if self.glyphs.len() < MAX_GLYPHS {
-                self.glyphs.insert(key, None);
-                self.empty_glyphs += 1;
-            }
+            self.record_empty_glyph(key);
             return Found::Empty;
         };
+        self.insert_glyph_texels(key, &built.texels, built.bbox, built.upem)
+    }
+
+    /// Like [`Self::glyph`], reusing `scratch` for extracted `[u32; 4]` texels so repeated
+    /// re-extractions avoid temporary `Vec` ownership churn and clones.
+    pub(crate) fn glyph_with(
+        &mut self,
+        key: Key,
+        scratch: &mut Vec<[u32; 4]>,
+        build: impl FnOnce(&mut Vec<[u32; 4]>) -> Option<super::ExtractedMeta>,
+    ) -> Found {
+        if let Some(g) = self.glyphs.get(&key) {
+            return g.map_or(Found::Empty, Found::Outline);
+        }
+        let Some(meta) = build(scratch) else {
+            self.record_empty_glyph(key);
+            return Found::Empty;
+        };
+        self.insert_glyph_texels(key, scratch, meta.bbox, meta.upem)
+    }
+
+    /// Inserts an already-extracted `texels` slice under `key` without copying into a `Built`.
+    pub(crate) fn insert_glyph_texels(
+        &mut self,
+        key: Key,
+        texels: &[[u32; 4]],
+        bbox: [f32; 4],
+        upem: f32,
+    ) -> Found {
         if self.glyphs.len() >= MAX_GLYPHS {
             self.prune_empty_glyphs();
             if self.glyphs.len() >= MAX_GLYPHS {
@@ -178,10 +237,22 @@ impl OutlineStore {
                 return Found::Full;
             }
         }
-        let Some(record) = self.push(&built.texels, true) else { return Found::Full };
-        let g = Glyph { record, bbox: built.bbox, upem: built.upem };
+        let Some(record) = self.push(texels, true) else { return Found::Full };
+        let g = Glyph { record, bbox, upem };
         self.glyphs.insert(key, Some(g));
+        self.sync_gauge();
         Found::Outline(g)
+    }
+
+    fn record_empty_glyph(&mut self, key: Key) {
+        if self.empty_glyphs >= MAX_EMPTY_GLYPHS || self.glyphs.len() >= MAX_GLYPHS {
+            self.prune_empty_glyphs();
+        }
+        if self.glyphs.len() < MAX_GLYPHS {
+            self.glyphs.insert(key, None);
+            self.empty_glyphs += 1;
+            self.sync_gauge();
+        }
     }
 
     /// The record of a CoreGraphics hint transform (`HintTransform::values`), or 0 without room.
@@ -201,6 +272,7 @@ impl OutlineStore {
         ];
         let Some(at) = self.push(&texels, false) else { return 0 };
         self.hints.insert(bits, at);
+        self.sync_gauge();
         at
     }
 
@@ -212,7 +284,6 @@ impl OutlineStore {
             &mut self.texel_base,
             &mut self.used,
             &mut self.dirty_texels,
-            &mut self.gauge,
             self.max_rows,
             texels,
             relative,
@@ -221,6 +292,7 @@ impl OutlineStore {
         if record.is_none() {
             self.full = true;
         }
+        self.sync_gauge();
         record
     }
 
@@ -344,7 +416,6 @@ impl OutlineStore {
                 &mut self.texel_base,
                 &mut self.used,
                 &mut self.dirty_texels,
-                &mut self.gauge,
                 self.max_rows,
                 texels,
                 true,
@@ -352,6 +423,7 @@ impl OutlineStore {
             ) else {
                 return DiagramPathResolution::Fallback(PathFallbackReason::OutlineStoreCapacity);
             };
+            self.sync_gauge();
             Some((record, needed, bbox, stats))
         } else {
             None
@@ -391,7 +463,6 @@ impl OutlineStore {
             &mut self.texel_base,
             &mut self.used,
             &mut self.dirty_texels,
-            &mut self.gauge,
             self.max_rows,
             &compiled.texels,
             true,
@@ -399,6 +470,7 @@ impl OutlineStore {
         ) else {
             return DiagramPathResolution::Fallback(PathFallbackReason::OutlineStoreCapacity);
         };
+        self.sync_gauge();
         self.diagram_texels_used = self.diagram_texels_used.saturating_add(needed);
         let (bbox, stats) = (compiled.bbox, compiled.stats);
         self.diagrams.insert_compiled_and_resident(spec.clone(), compiled, generation, record);
@@ -438,6 +510,14 @@ impl OutlineStore {
         self.hints.iter().find_map(|(&bits, &at)| (at == record).then_some(bits))
     }
 
+    /// Whether live texels grew past [`Self::ACTIVE_SOFT_ROWS`] (4 MiB), signalling a GPU-backed
+    /// [`crate::Atlas`] to promote settled fills into `Residency::GpuMask` and compact the store
+    /// on an unpinned frame boundary without evicting warm masks.
+    #[inline]
+    pub(crate) fn exceeds_active_soft_rows(&self) -> bool {
+        (self.used as u32).div_ceil(WIDTH) > Self::ACTIVE_SOFT_ROWS.min(self.max_rows)
+    }
+
     /// Starts again when a record didn't fit last frame, unless glyphs drawn earlier must stay
     /// (`pinned`); whether it did. Records are valid until then.
     pub(crate) fn begin_frame(&mut self, pinned: bool) -> bool {
@@ -462,6 +542,7 @@ impl OutlineStore {
         self.generation = self.generation.wrapping_add(1);
         self.diagram_texels_used = 0;
         self.diagrams.clear_residents();
+        self.sync_gauge();
         true
     }
 
@@ -645,6 +726,32 @@ impl OutlineStore {
             }
         };
         (allocated, used, allocated.saturating_sub(evictable), evictable)
+    }
+
+    /// Whether any newly appended outline texels have not yet been uploaded to the GPU.
+    #[doc(hidden)]
+    #[inline]
+    pub fn has_dirty_texels(&self) -> bool {
+        self.dirty_texels.is_some()
+    }
+
+    /// Advances the outline generation counter (used when settled GPU-only masks are invalidated
+    /// after the outline store was already released).
+    #[inline]
+    pub(crate) fn bump_generation(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn glyph_entries(&self) -> usize {
+        self.glyphs.len()
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[inline]
+    pub(crate) fn hint_entries(&self) -> usize {
+        self.hints.len()
     }
 
     /// Discards pending dirty tracking without uploading (used when rows exceed a device limit).

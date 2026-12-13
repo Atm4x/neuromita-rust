@@ -109,12 +109,6 @@ pub fn home_external() -> LocalizedText {
 pub fn home_launch_settings() -> LocalizedText {
     i18n("rune.home.launch-settings", "Настройки запуска")
 }
-pub fn home_launcher_hint() -> LocalizedText {
-    i18n(
-        "rune.home.launcher-hint",
-        "Запуск игры и проверка обновлений",
-    )
-}
 pub fn home_more() -> LocalizedText {
     i18n("rune.home.more", "Дополнительно")
 }
@@ -1348,10 +1342,13 @@ pub fn ref_settings_language_custom_help() -> LocalizedText {
 pub fn ref_settings_language_folder() -> LocalizedText {
     i18n("settings.language.folder", "Открыть папку с языками")
 }
-pub fn ref_settings_language_folder_unavailable() -> LocalizedText {
+pub fn ref_settings_language_load_error() -> LocalizedText {
+    i18n("settings.language.folder.load-error", "Не удалось загрузить пользовательские переводы")
+}
+pub fn ref_settings_language_folder_error() -> LocalizedText {
     i18n(
-        "settings.language.folder.unavailable",
-        "Открытие внешней папки пока не подключено к presenter.",
+        "settings.language.folder.error",
+        "Не удалось открыть папку с языками",
     )
 }
 

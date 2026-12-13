@@ -28,7 +28,7 @@
 pub struct CsdCorners {
     pipeline: wgpu::RenderPipeline,
     format: wgpu::TextureFormat,
-    vertices: wgpu::Buffer,
+    vertices: rune_staging::OwnedBuffer,
     /// The radius, in device pixels, and target size `vertices` were written for.
     prepared: Option<(f32, (u32, u32))>,
 }
@@ -48,10 +48,10 @@ impl CsdCorners {
                     .as_ref()
                     .and_then(|c| c.get_csd_corners_shader())
                     .unwrap_or_else(|| {
-                        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                            label: Some("rounded corners"),
-                            source: wgpu::ShaderSource::Wgsl(
-                                r#"
+                        let shader = crate::dxbc::TrackedShader::from_wgsl(
+                            device,
+                            Some("rounded corners"),
+                            r#"
 // `centre` is the corner arc's centre in device pixels, flat across the corner's square, and
 // `radius` is the arc's radius in device pixels, so the fade is one pixel wide whatever the scale.
 // Measuring from `@builtin(position).xy` uses the rasterizer's exact pixel centre instead of an
@@ -77,24 +77,21 @@ struct Vertex {
     }
     return vec4(0.0, 0.0, 0.0, outside);
 }
-"#
-                                .into(),
-                            ),
-                        });
+"#,
+                        );
                         if let Some(c) = &cache {
                             c.put_csd_corners_shader(shader.clone());
                         }
                         shader
                     });
                 let pipeline_cache = super::pipelines::cache::borrow_pipeline_cache(device);
-                let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some("rounded corners"),
-                    layout: None,
-                    vertex: wgpu::VertexState {
-                        module: &shader,
-                        entry_point: Some("vs"),
-                        compilation_options: Default::default(),
-                        buffers: &[Some(wgpu::VertexBufferLayout {
+                let pipeline = shader.create_render_pipeline(
+                    device,
+                    &crate::dxbc::RenderPipelineSpec {
+                        label: Some("rounded corners"),
+                        layout: None,
+                        vertex_entry: Some("vs"),
+                        vertex_buffers: &[Some(wgpu::VertexBufferLayout {
                             array_stride: stride,
                             step_mode: wgpu::VertexStepMode::Vertex,
                             attributes: &[
@@ -103,14 +100,9 @@ struct Vertex {
                                 wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32, offset: 4 * vertex, shader_location: 2 },
                             ],
                         })],
-                    },
-                    primitive: Default::default(),
-                    depth_stencil: None,
-                    multisample: Default::default(),
-                    fragment: Some(wgpu::FragmentState {
-                        module: &shader,
-                        entry_point: Some("fs"),
-                        compilation_options: Default::default(),
+                        primitive: Default::default(),
+                        fragment_entry: Some("fs"),
+                        fragment_constants: &[],
                         targets: &[Some(wgpu::ColorTargetState {
                             format,
                             // The target's colour and alpha both times the arc's coverage: what the
@@ -129,23 +121,22 @@ struct Vertex {
                             }),
                             write_mask: wgpu::ColorWrites::ALL,
                         })],
-                    }),
-                    multiview_mask: None,
-                    cache: pipeline_cache.as_deref(),
-                });
+                        cache: pipeline_cache.as_deref(),
+                    },
+                );
                 super::pipelines::cache::note_pipeline_compiled(device);
                 if let Some(c) = &cache {
                     c.put_csd_corners(format, pipeline.clone());
                 }
                 pipeline
             });
-        let vertices = device.create_buffer(&wgpu::BufferDescriptor {
+        let vertices = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("rounded corners"),
             // Two corners, two triangles each, five values a vertex.
             size: 12 * stride,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
+        }));
         Self { pipeline, format, vertices, prepared: None }
     }
 
@@ -160,29 +151,49 @@ struct Vertex {
     pub fn prepare(&mut self, queue: &wgpu::Queue, size: (u32, u32), radius: f32) {
         if self.is_prepared_for(size, radius) || radius <= 0. { return; }
         let (width, height) = (size.0.max(1) as f32, size.1.max(1) as f32);
-        let mut vertices: Vec<f32> = Vec::with_capacity(12 * 5);
+        // Two corners, six vertices each, five values a vertex: a fixed stack array, no heap.
+        let mut vertices = [0.0f32; 12 * 5];
+        let mut slots = vertices.as_chunks_mut::<5>().0.iter_mut();
         // Each corner's square runs from the arc's centre out to the window's edges, a radius
         // either way; the bottom two sit a radius in from the foot's sides and off its edge, one
         // reaching left and the other right.
         for (centre, side) in [((radius, height - radius), -1.), ((width - radius, height - radius), 1.)] {
             for (u, v) in [(0., 0.), (1., 0.), (0., 1.), (1., 0.), (1., 1.), (0., 1.)] {
                 let (x, y) = (centre.0 + side * u * radius, centre.1 + v * radius);
-                vertices.extend_from_slice(&[
-                    x / width * 2.0 - 1.0,
-                    1.0 - y / height * 2.0,
-                    centre.0,
-                    centre.1,
-                    radius,
-                ]);
+                if let Some(slot) = slots.next() {
+                    *slot = [
+                        x / width * 2.0 - 1.0,
+                        1.0 - y / height * 2.0,
+                        centre.0,
+                        centre.1,
+                        radius,
+                    ];
+                }
             }
         }
-        queue.write_buffer(&self.vertices, 0, bytemuck::cast_slice(&vertices));
+        queue.write_buffer(&self.vertices, 0, bytemuck::cast_slice(vertices.as_slice()));
         self.prepared = Some((radius, size));
+    }
+
+    /// Whether `prepare` has populated vertex data so `draw` / `draw_timed` will open a pass.
+    #[inline]
+    pub fn is_prepared(&self) -> bool {
+        self.prepared.is_some()
     }
 
     /// Fades out what lies outside the arcs, leaving every other pixel of `target` as it was
     /// drawn: it is a premultiplied composition, before a straight-alpha surface converts it.
     pub fn draw(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView) {
+        self.draw_timed(encoder, target, None);
+    }
+
+    /// Like [`Self::draw`], attaching optional render-pass GPU timestamp writes.
+    pub fn draw_timed(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) {
         if self.prepared.is_none() {
             return;
         }
@@ -195,7 +206,7 @@ struct Vertex {
                 ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
             })],
             depth_stencil_attachment: None,
-            timestamp_writes: None,
+            timestamp_writes,
             occlusion_query_set: None,
             multiview_mask: None,
         });

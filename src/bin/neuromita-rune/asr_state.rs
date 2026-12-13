@@ -3,13 +3,14 @@ use super::{settings_state::Edit, state::State};
 use neuromita::{
     audio::{
         controller::SpeechSessionSnapshot, input_catalog::AudioInputDevice,
-        monitor::MonitorSnapshot,
     },
     settings::AsrPreferences,
 };
 use rune::TextEdit;
-use rune_kit::ComboboxState;
+use rune_kit::{ComboboxOption, ComboboxState};
 use std::collections::BTreeMap;
+mod monitor;
+use monitor::MonitorUi;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Number {
@@ -91,14 +92,10 @@ impl Number {
         }
     }
     pub fn parse(self, value: &str) -> Option<u32> {
-        let n = value.trim().replace(',', ".").parse::<f64>().ok()?;
-        let n = if self == Self::Chunk { n } else { n * 1000.0 };
+        let scale = if self == Self::Chunk { 0 } else { 3 };
+        let n = super::numeric_policy::parse_decimal(value, scale, true, true)?;
         let (min, max, _) = self.range();
-        (n.is_finite()
-            && n >= f64::from(min) - 0.00001
-            && n <= f64::from(max) + 0.00001
-            && (n - n.round()).abs() < 0.00001)
-            .then(|| n.round() as u32)
+        (min..=max).contains(&n).then_some(n)
     }
 }
 
@@ -108,15 +105,59 @@ pub struct ReviewEdit {
     pub pending: bool,
 }
 
+#[derive(PartialEq, Eq)]
+pub(super) struct AudioChoices {
+    pub devices: Vec<ComboboxOption>,
+    pub backends: Vec<ComboboxOption>,
+    pub selected_name: Option<String>,
+    pub inventory_empty: bool,
+}
+
+pub(super) fn device_key(backend: &str, id: &str) -> String {
+    format!("{}:{backend}{id}", backend.len())
+}
+
+impl AudioChoices {
+    pub(super) fn project(inventory: &[AudioInputDevice], p: &AsrPreferences) -> Self {
+        let mut labels = BTreeMap::<String, usize>::new();
+        let mut devices = Vec::new();
+        let mut selected_name = None;
+        for d in inventory.iter().filter(|d| p.audio_backend.is_empty() || d.backend == p.audio_backend) {
+            let base = if p.audio_backend.is_empty() {
+                format!("{} ({})", d.name, d.backend)
+            } else {
+                d.name.clone()
+            };
+            let count = labels.entry(base.clone()).or_default();
+            *count += 1;
+            let name = if *count > 1 { format!("{base} #{}", *count) } else { base };
+            if p.device_id == d.id && p.audio_backend == d.backend {
+                selected_name = Some(name.clone());
+            }
+            devices.push(ComboboxOption::new(device_key(&d.backend, &d.id), name));
+        }
+        let mut backends = inventory.iter().map(|d| d.backend.as_str()).collect::<Vec<_>>();
+        backends.sort_unstable();
+        backends.dedup();
+        Self {
+            devices,
+            backends: backends.into_iter().map(|b| ComboboxOption::new(b, b)).collect(),
+            selected_name,
+            inventory_empty: inventory.is_empty(),
+        }
+    }
+}
+
 pub struct AsrUi {
     pub devices: Vec<AudioInputDevice>,
-    pub monitor: MonitorSnapshot,
+    pub(super) monitor: MonitorUi,
     pub session: SpeechSessionSnapshot,
     pub device_combo: ComboboxState,
     pub backend_combo: ComboboxState,
     pub mode_combo: ComboboxState,
     pub recognition_combo: ComboboxState,
-    pub partial: Option<neuromita::audio::transcript_bridge::RoutedPartial>,
+    partial: Option<neuromita::audio::transcript_bridge::RoutedPartial>,
+    pub(super) partial_text: rune::LiveText,
     pub review: Option<ReviewEdit>,
     pub language_combo: ComboboxState,
     pub numbers: BTreeMap<Number, TextEdit>,
@@ -134,6 +175,7 @@ impl Default for AsrUi {
             mode_combo: Default::default(),
             recognition_combo: Default::default(),
             partial: None,
+            partial_text: rune::LiveText::new(""),
             review: None,
             language_combo: Default::default(),
             numbers: Number::ALL
@@ -145,6 +187,19 @@ impl Default for AsrUi {
     }
 }
 impl AsrUi {
+    pub(super) fn observe_session(&mut self, next: SpeechSessionSnapshot) -> bool {
+        if self.session == next { return false; }
+        if next.phase != neuromita::audio::controller::SpeechSessionPhase::Listening { self.set_partial(None); }
+        self.session = next;
+        true
+    }
+
+    pub(super) fn set_partial(&mut self, value: Option<neuromita::audio::transcript_bridge::RoutedPartial>) -> bool {
+        if self.partial == value { return false; }
+        self.partial_text.set_instant(value.as_ref().map_or("", |p| p.text.trim()));
+        self.partial = value;
+        true
+    }
     pub fn close_popups(&mut self) {
         self.device_combo.close();
         self.backend_combo.close();
@@ -194,15 +249,21 @@ impl State {
         self.live_speech_partial()
     }
 
-    pub fn can_confirm_speech_review(&self) -> bool {
-        self.sandbox_live()
-            && self.asr_ui.review.as_ref().is_some_and(|r| !r.pending && !r.text.text.trim().is_empty())
+    pub(super) fn speech_review_scope(&self) -> Option<(crate::desktop_common::runtime::ChatOrigin, u64, u64)> {
+        if self.page != super::state::Page::Sandbox { return None; }
+        let review = self.asr_ui.review.as_ref().filter(|r| !r.pending)?;
+        Some((self.origin()?, review.revision, self.navigation_epoch()))
     }
 
-    pub fn resolve_speech_review(&mut self, confirm: bool) {
+    pub fn can_confirm_speech_review(&self) -> bool {
+        self.sandbox_live() && self.speech_review_scope().is_some()
+            && self.asr_ui.review.as_ref().is_some_and(|r| !r.text.text.trim().is_empty())
+    }
+
+    pub(super) fn resolve_speech_review(&mut self, scope: Option<(crate::desktop_common::runtime::ChatOrigin, u64, u64)>, confirm: bool) {
         use crate::desktop_common::runtime::Command;
-        if confirm && !self.can_confirm_speech_review() { return; }
-        let Some(origin) = self.origin() else { return; };
+        if scope.is_none() || self.speech_review_scope() != scope || !self.sandbox_live() || (confirm && !self.can_confirm_speech_review()) { return; }
+        let Some((origin, _, _)) = scope else { return; };
         let Some(review) = self.asr_ui.review.as_ref().filter(|r| !r.pending) else { return; };
         let revision = review.revision;
         let text = confirm.then(|| review.text.text.clone());
@@ -211,7 +272,45 @@ impl State {
         }
     }
 
-    pub fn commit_asr_number(&mut self, n: Number, step: i32) {
+    pub(super) fn asr_model_ready(&self, v: &neuromita::settings::AppSettings) -> bool {
+        use neuromita::ai_runtime::AiService;
+        let Some(reference) = v.speech.model_for(AiService::Asr) else {
+            return false;
+        };
+        self.hub.speech_available(AiService::Asr, &reference)
+    }
+
+    pub(super) fn asr_number_enabled(&self, n: Number) -> bool {
+        self.standard_editable() && self.settings.as_ref().is_some_and(|snapshot| {
+            if n == Number::Delay { snapshot.values.speech.asr.delayed_send }
+            else { self.asr_model_ready(&snapshot.values) }
+        })
+    }
+
+    pub(super) fn asr_apply_enabled(&self) -> bool {
+        self.standard_editable() && self.settings.as_ref().is_some_and(|snapshot| self.asr_model_ready(&snapshot.values))
+    }
+
+    fn asr_number_scope(&self, epoch: u64) -> bool {
+        use super::{settings_state::Tab, state::Page};
+        self.page == Page::Settings
+            && self.settings_ui.tab == Tab::Section(neuromita::settings::SettingsArea::Asr)
+            && self.navigation_epoch() == epoch
+    }
+
+    pub(super) fn commit_asr_number_at(&mut self, epoch: u64, n: Number, step: i32) {
+        if self.asr_number_scope(epoch) && self.asr_number_enabled(n) {
+            self.commit_asr_number(n, step);
+        }
+    }
+
+    pub(super) fn apply_asr_numbers_at(&mut self, epoch: u64) {
+        if self.asr_number_scope(epoch) && self.asr_apply_enabled() {
+            self.apply_asr_numbers();
+        }
+    }
+
+    fn commit_asr_number(&mut self, n: Number, step: i32) {
         if self.settings_locked() || (step == 0 && !self.asr_ui.changed(n)) {
             return;
         }
@@ -222,14 +321,16 @@ impl State {
         let (min, max, delta) = n.range();
         let value = (i64::from(value) + i64::from(delta) * i64::from(step))
             .clamp(i64::from(min), i64::from(max)) as u32;
-        self.asr_ui
-            .numbers
-            .get_mut(&n)
-            .unwrap()
-            .replace_text(n.format(value));
-        self.edit_settings(Edit::AsrNumbers(vec![(n, value)]));
+        // The authoritative observation, not an optimistic rounded display, settles a write.
+        // A rejected step must not become a new editable value that a later Apply could save.
+        let Some(current) = self.settings.as_ref().map(|s| n.get(&s.values.speech.asr)) else { return; };
+        if current == value {
+            self.asr_ui.numbers.get_mut(&n).unwrap().replace_text(n.format(current));
+        } else {
+            self.edit_settings(Edit::AsrNumbers(vec![(n, value)]));
+        }
     }
-    pub fn apply_asr_numbers(&mut self) {
+    fn apply_asr_numbers(&mut self) {
         if self.settings_locked() {
             return;
         }

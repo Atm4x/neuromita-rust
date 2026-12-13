@@ -13,7 +13,11 @@ use crate::render::{EffectBackdropHook, Instance, Kind, Renderer};
 use crate::runtime::Runtime;
 pub use crate::runtime::{PaintBuffers, ScaledPaint};
 
+mod effect;
 mod paint;
+pub use effect::{
+    EffectCompositor, EffectPainter, EffectRegistry, PaintFrame, StatelessCompositor,
+};
 pub(crate) use paint::draw_default_ui;
 
 /// Draws a frame in place of Rune's default.
@@ -566,6 +570,7 @@ impl<S: 'static> Frame<'_, S> {
     ///     }
     /// }
     /// ```
+    #[cfg(feature = "media")]
     pub fn surface_texture(&mut self, surface: &crate::NativeSurface) -> Result<Option<crate::native_surface::ImportedSurface>, String> {
         let imported = self.ui.surface_texture(self.device, self.queue, surface)?;
         if let Some(s) = &imported { let _ = s.encode_wait(self.encoder); }
@@ -608,6 +613,16 @@ impl<S: 'static> Frame<'_, S> {
         self.rt.paint_at_scale(scale)
     }
 
+    /// Repaints the window-point rectangle `rect` (`[x, y, width, height]`) of the window's live
+    /// UI into an isolated, origin-translated [`ScaledPaint`] at `scale` device pixels per view
+    /// point without modifying the live frame.
+    ///
+    /// Capture limits apply only to `rect`'s scaled pixel size while preserving ancestor clips,
+    /// siblings, and overlays and culling elements outside `rect`.
+    pub fn paint_rect_at_scale(&mut self, rect: [f32; 4], scale: f32) -> Result<ScaledPaint, String> {
+        self.rt.paint_rect_at_scale(rect, scale)
+    }
+
     /// Repaints the mounted element subtree named `key` into an isolated, origin-translated
     /// [`ScaledPaint`] at `scale` device pixels per view point without modifying the live frame.
     pub fn paint_subtree_at_scale(&mut self, key: &str, scale: f32) -> Result<ScaledPaint, String> {
@@ -634,6 +649,24 @@ impl<S: 'static> Frame<'_, S> {
         Ok(size)
     }
 
+    /// Repaints the window-point rectangle `rect` (`[x, y, width, height]`) of the window's UI at
+    /// `scale` device pixels per view point and encodes it directly into `view` on this frame's
+    /// `encoder`, returning the painted `(width, height)` in device pixels.
+    pub fn draw_ui_rect_at_scale(
+        &mut self,
+        view: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        load: wgpu::LoadOp<wgpu::Color>,
+        rect: [f32; 4],
+        scale: f32,
+    ) -> Result<(u32, u32), String> {
+        let scaled = self.rt.paint_rect_at_scale(rect, scale)?;
+        let size = scaled.size;
+        let range = scaled.instance_range();
+        self.draw_scaled_range_with(&scaled, view, format, load, range, &mut |_, _| {});
+        Ok(size)
+    }
+
     /// Draws `range` of a [`ScaledPaint`] into an app-owned `view` on this frame's `encoder` with
     /// grayscale text blending (`lcd_frame = false`), calling `hook` at each `El::effect` slot.
     ///
@@ -649,7 +682,9 @@ impl<S: 'static> Frame<'_, S> {
         range: std::ops::Range<u32>,
         hook: &mut EffectBackdropHook<'_>,
     ) {
+        self.rt.core_mut().frame.clear_default_ui_prepared();
         let paint = self.rt.paint_buffers_mut();
+        #[cfg(feature = "media")]
         let had_live_surfaces = !paint.surfaces.is_empty();
         self.ui.draw_scaled_target_range_with(
             self.device,
@@ -664,6 +699,7 @@ impl<S: 'static> Frame<'_, S> {
             range,
             hook,
         );
+        #[cfg(feature = "media")]
         if had_live_surfaces || !scaled.surfaces.is_empty() {
             self.ui.prepare_surfaces(self.device, self.queue, paint.surfaces, self.size);
         }

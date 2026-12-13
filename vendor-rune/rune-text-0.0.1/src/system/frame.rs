@@ -128,6 +128,8 @@ impl TextSystem {
         self.tabular.release();
         self.primary_traks = Default::default();
         self.primary_axes = Default::default();
+        self.primary_family_features = Default::default();
+        self.family_feature_blobs = Default::default();
         self.layout_ids = Default::default();
         self.layout_cx.reset();
         parley_engine::trim_thread_caches();
@@ -136,9 +138,11 @@ impl TextSystem {
         self.ink_spans = Vec::new();
         self.coords_scratch = Vec::new();
         self.family_stacks.clear();
+        self.feature_cache.clear();
         self.paths = Default::default();
+        crate::outline::trim_thread_scratch(true);
         self.apple.release();
-        self.windows.trim(true);
+        self.windows.release();
         self.trim_masks(true);
         self.color_icons.trim();
         self.animated_icons.trim(false);
@@ -151,16 +155,29 @@ impl TextSystem {
         crate::measure::rest();
     }
 
-    /// [`Self::begin_frame`] keeping the pages in `pinned_mask`. Returns when the window should
-    /// wake for the glyph mask cache's first write (`mask_cache`).
+    /// [`Self::begin_frame`] keeping the pages in `pinned_mask` (and pinning outlines whenever
+    /// `pinned_mask != 0`). Returns when the window should wake for the glyph mask cache's first
+    /// write (`mask_cache`).
     #[doc(hidden)]
     pub fn begin_frame_pinned(&mut self, pinned_mask: u32) -> Option<std::time::Duration> {
+        self.begin_frame_with_pins(pinned_mask, pinned_mask != 0)
+    }
+
+    /// [`Self::begin_frame`] keeping atlas pages in `pinned_pages` alive and pinning
+    /// `OutlineStore` only when `pin_outlines` is true or a text node is actively drawing straight
+    /// from outlines (`Paths`), so retained glyph layers do not block settled outline compaction.
+    #[doc(hidden)]
+    pub fn begin_frame_with_pins(
+        &mut self,
+        pinned_pages: u32,
+        pin_outlines: bool,
+    ) -> Option<std::time::Duration> {
         // A subpixel mode draws grayscale until the renderer can blend by channel, and after it
         // says it can't.
         if self.requested.lcd() && self.requested.drawn(self.lcd_ok()) != self.smoothing {
             self.set_font_smoothing(self.requested);
         }
-        self.atlas.begin_frame(pinned_mask);
+        self.atlas.begin_frame_with_pins(pinned_pages, pin_outlines || !self.paths.is_empty());
         let wake = self.mask_cache_frame(true);
         self.paths.begin_frame();
         self.glyph_cache.begin_frame();

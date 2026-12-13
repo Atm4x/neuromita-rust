@@ -19,7 +19,6 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetMessageExtraInfo, GetSystemMetrics, NID_EXTERNAL_TOUCH, NID_INTEGRATED_TOUCH, NID_READY,
@@ -177,9 +176,11 @@ fn wm_setting_change_area(lparam: LPARAM) -> Option<String> {
     if lparam == 0 {
         return None;
     }
-    let ptr = lparam as *const u16;
+    let ptr = std::ptr::with_exposed_provenance::<u16>(lparam as usize);
     // SAFETY: on `WM_SETTINGCHANGE`, a non-zero `lParam` points to a NUL-terminated UTF-16
-    // setting-area string owned by the caller for the duration of the message.
+    // setting-area string owned by the caller for the duration of the message. The scan reads one
+    // `u16` at a time through the raw pointer and stops at the NUL or after 128 units, whichever
+    // comes first, so it never reads past either.
     let len = unsafe { (0..128usize).take_while(|&i| *ptr.add(i) != 0).count() };
     // SAFETY: `ptr` is valid for `len` `u16` elements (all non-NUL, bounded above).
     let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
@@ -472,14 +473,15 @@ unsafe extern "system" fn subclass(
         let area = wm_setting_change_area(lparam);
         if is_tablet_setting_change_area(area.as_deref()) {
             TABLET_SETTING_GEN.fetch_add(1, Ordering::Release);
-            // SAFETY: `hwnd` is a live window on this thread; passing null invalidates the client
-            // area so winit delivers a redraw to reconcile the updated tablet posture.
-            unsafe { InvalidateRect(hwnd, std::ptr::null(), 0); }
+            // Schedule an internal paint so winit delivers a redraw to reconcile the updated
+            // tablet posture without marking the OS update region dirty.
+            super::paint_wake::request_internal_paint(hwnd);
         } else if crate::platform::languages::is_locale_setting_change_area(area.as_deref()) {
             crate::platform::languages::notify_setting_change();
-            // SAFETY: `hwnd` is a live window on this thread; passing null invalidates the client
-            // area so winit delivers a redraw to reconcile the updated preferred languages.
-            unsafe { InvalidateRect(hwnd, std::ptr::null(), 0); }
+            crate::platform::hour_cycle::notify_setting_change();
+            // Schedule an internal paint so winit delivers a redraw to reconcile the updated
+            // preferred languages and time format without marking the OS update region dirty.
+            super::paint_wake::request_internal_paint(hwnd);
         }
     } else if message == WM_NCDESTROY {
         // SAFETY: removes this subclass from the window being destroyed.

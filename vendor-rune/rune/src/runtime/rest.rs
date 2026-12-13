@@ -1,321 +1,14 @@
 //! Rest-time memory release across the runtime's owning subsystems and companion thread-local caches.
 
-use std::cell::RefCell;
-
 use super::*;
 
-type RestCallback = std::rc::Rc<dyn Fn(&dyn std::any::Any, u64)>;
-
-struct CompanionSlot {
-    value: std::rc::Rc<dyn std::any::Any>,
-    rest: Option<RestCallback>,
-}
-
-#[derive(Default)]
-struct CompanionInner {
-    slots: std::collections::HashMap<std::any::TypeId, CompanionSlot>,
-    commit_gen: std::cell::Cell<u64>,
-}
-
-#[derive(Default)]
-struct ThreadRuntimes {
-    /// Live runtime IDs on this thread that have committed since their last `rest()`.
-    active: std::collections::HashSet<u64>,
-    /// Most recent global `commit_generation()` recorded by each live committed runtime.
-    last_commit: std::collections::HashMap<u64, u64>,
-}
-
-thread_local! {
-    /// Thread-shared font-independent rest callbacks; fired only once every live runtime rests.
-    static REST_HOOKS: RefCell<Vec<fn()>> = const { RefCell::new(Vec::new()) };
-    /// Scoped handle to the currently building runtime's per-runtime companion store.
-    static ACTIVE_COMPANION: RefCell<Option<std::rc::Rc<RefCell<CompanionInner>>>> = const { RefCell::new(None) };
-    /// Detached fallback store for standalone helper/unit-test calls outside any `Runtime` build.
-    static DETACHED_COMPANION: std::rc::Rc<RefCell<CompanionInner>> =
-        std::rc::Rc::new(RefCell::new(CompanionInner::default()));
-    /// Active/resting runtime membership and last commit stamps for thread-shared cache rest gating.
-    static THREAD_RUNTIMES: RefCell<ThreadRuntimes> = RefCell::new(ThreadRuntimes::default());
-}
-
-/// Restores the outer `ACTIVE_COMPANION` scope when a view build finishes or unwinds.
-#[must_use]
-pub(in crate::runtime) struct CompanionScope(Option<std::rc::Rc<RefCell<CompanionInner>>>);
-
-impl Drop for CompanionScope {
-    fn drop(&mut self) {
-        let prev = self.0.take();
-        ACTIVE_COMPANION
-            .try_with(|cell| {
-                if let Ok(mut slot) = cell.try_borrow_mut() {
-                    *slot = prev;
-                }
-            })
-            .ok();
-    }
-}
-
-/// Per-runtime type-indexed storage for companion crates (`rune-kit`, `rune-mermaid`).
-///
-/// Owned by `HostState` so normal field drop glue releases every slot when its `Runtime<S>`
-/// drops without implementing `Drop` on `RuntimeCore`.
-pub(in crate::runtime) struct CompanionStore {
-    runtime_id: u64,
-    inner: std::rc::Rc<RefCell<CompanionInner>>,
-    gpu_residency: std::cell::Cell<Option<crate::render::WindowResidency>>,
-    gpu_resources: std::cell::Cell<Option<crate::render::GpuResourceUsage>>,
-    gpu_resources_hosted: std::cell::Cell<bool>,
-    release_damage_copy: std::cell::Cell<bool>,
-    gpu_resource_reads: RefCell<Vec<crate::el::GpuResourcesRead>>,
-}
-
-impl CompanionStore {
-    pub(in crate::runtime) fn new(runtime_id: u64) -> Self {
-        Self {
-            runtime_id,
-            inner: std::rc::Rc::new(RefCell::new(CompanionInner::default())),
-            gpu_residency: std::cell::Cell::new(None),
-            gpu_resources: std::cell::Cell::new(None),
-            gpu_resources_hosted: std::cell::Cell::new(false),
-            release_damage_copy: std::cell::Cell::new(false),
-            gpu_resource_reads: RefCell::new(Vec::new()),
-        }
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn runtime_id(&self) -> u64 {
-        self.runtime_id
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn gpu_residency(&self) -> Option<crate::render::WindowResidency> {
-        self.gpu_residency.get()
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[inline]
-    pub(in crate::runtime) fn set_gpu_residency(&self, snapshot: Option<crate::render::WindowResidency>) {
-        self.gpu_residency.set(snapshot);
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn gpu_resources(&self) -> Option<crate::render::GpuResourceUsage> {
-        self.gpu_resources.get()
-    }
-
-    #[cfg(any(test, not(target_arch = "wasm32")))]
-    #[inline]
-    pub(in crate::runtime) fn set_gpu_resources(&self, usage: Option<crate::render::GpuResourceUsage>) {
-        self.gpu_resources.set(usage);
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn gpu_resources_hosted(&self) -> bool {
-        self.gpu_resources_hosted.get()
-    }
-
-    #[cfg(any(test, not(target_arch = "wasm32")))]
-    #[inline]
-    pub(in crate::runtime) fn set_gpu_resources_hosted(&self, hosted: bool) {
-        self.gpu_resources_hosted.set(hosted);
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn request_release_damage_copy(&self) {
-        self.release_damage_copy.set(true);
-    }
-
-    #[cfg(any(test, not(target_arch = "wasm32")))]
-    #[inline]
-    pub(in crate::runtime) fn take_release_damage_copy(&self) -> bool {
-        self.release_damage_copy.replace(false)
-    }
-
-    pub(in crate::runtime) fn push_gpu_resource_reads(&self, reads: Vec<crate::el::GpuResourcesRead>) {
-        self.gpu_resource_reads.borrow_mut().extend(reads);
-    }
-
-    #[cfg(any(test, not(target_arch = "wasm32")))]
-    #[inline]
-    pub(in crate::runtime) fn has_pending_gpu_resource_reads(&self) -> bool {
-        !self.gpu_resource_reads.borrow().is_empty()
-    }
-
-    #[cfg(any(test, not(target_arch = "wasm32")))]
-    pub(in crate::runtime) fn take_gpu_resource_reads(&self) -> Vec<crate::el::GpuResourcesRead> {
-        std::mem::take(&mut *self.gpu_resource_reads.borrow_mut())
-    }
-
-    pub(in crate::runtime) fn note_commit(&self, global_commit: u64) {
-        THREAD_RUNTIMES
-            .try_with(|tr| {
-                if let Ok(mut tr) = tr.try_borrow_mut() {
-                    tr.active.insert(self.runtime_id);
-                    tr.last_commit.insert(self.runtime_id, global_commit);
-                }
-            })
-            .ok();
-    }
-
-    pub(in crate::runtime) fn scope(&self, runtime_commit_gen: u64) -> CompanionScope {
-        self.inner.borrow().commit_gen.set(runtime_commit_gen);
-        let prev = ACTIVE_COMPANION
-            .try_with(|cell| cell.borrow_mut().replace(std::rc::Rc::clone(&self.inner)))
-            .ok()
-            .flatten();
-        CompanionScope(prev)
-    }
-
-    pub(in crate::runtime) fn rest(&mut self, runtime_commit_gen: u64) {
-        let callbacks: Vec<(std::rc::Rc<dyn std::any::Any>, RestCallback)> = {
-            let inner = self.inner.borrow();
-            inner.commit_gen.set(runtime_commit_gen);
-            inner
-                .slots
-                .values()
-                .filter_map(|s| {
-                    s.rest
-                        .as_ref()
-                        .map(|cb| (std::rc::Rc::clone(&s.value), std::rc::Rc::clone(cb)))
-                })
-                .collect()
-        };
-        for (value, cb) in callbacks {
-            cb(value.as_ref(), runtime_commit_gen);
-        }
-    }
-
-    pub(in crate::runtime) fn mark_at_rest(&self) -> bool {
-        THREAD_RUNTIMES
-            .try_with(|tr| {
-                if let Ok(mut tr) = tr.try_borrow_mut() {
-                    tr.active.remove(&self.runtime_id);
-                    tr.active.is_empty()
-                } else {
-                    false
-                }
-            })
-            .unwrap_or(false)
-    }
-}
-
-impl Drop for CompanionStore {
-    fn drop(&mut self) {
-        THREAD_RUNTIMES
-            .try_with(|tr| {
-                if let Ok(mut tr) = tr.try_borrow_mut() {
-                    tr.active.remove(&self.runtime_id);
-                    tr.last_commit.remove(&self.runtime_id);
-                }
-            })
-            .ok();
-        if let Ok(mut inner) = self.inner.try_borrow_mut() {
-            inner.slots.clear();
-        }
-    }
-}
-
-fn current_companion() -> std::rc::Rc<RefCell<CompanionInner>> {
-    ACTIVE_COMPANION
-        .try_with(|cell| cell.borrow().clone())
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| DETACHED_COMPANION.with(std::rc::Rc::clone))
-}
-
-/// Returns the active runtime's per-runtime slot of type `T`, creating it with `init` on first
-/// access and registering an optional per-runtime `rest(slot, runtime_commit_gen)` callback.
-/// Outside a `Runtime` view build, uses a detached thread-local store so standalone builders and
-/// unit tests never touch any live `Runtime`.
-#[doc(hidden)]
-pub fn runtime_slot<T: 'static>(
-    init: impl FnOnce() -> T,
-    rest: Option<fn(&mut T, u64)>,
-) -> std::rc::Rc<RefCell<T>> {
-    let store = current_companion();
-    let tid = std::any::TypeId::of::<T>();
-    if let Some(existing) = store.borrow().slots.get(&tid).map(|s| std::rc::Rc::clone(&s.value))
-        && let Ok(typed) = existing.downcast::<RefCell<T>>()
-    {
-        return typed;
-    }
-    let created = std::rc::Rc::new(RefCell::new(init()));
-    let rest_cb: Option<RestCallback> = rest.map(|f| {
-        std::rc::Rc::new(move |any: &dyn std::any::Any, commit_gen: u64| {
-            if let Some(cell) = any.downcast_ref::<RefCell<T>>()
-                && let Ok(mut guard) = cell.try_borrow_mut()
-            {
-                f(&mut guard, commit_gen);
-            }
-        }) as RestCallback
-    });
-    let mut guard = store.borrow_mut();
-    let entry = guard.slots.entry(tid).or_insert_with(|| CompanionSlot {
-        value: std::rc::Rc::clone(&created) as std::rc::Rc<dyn std::any::Any>,
-        rest: rest_cb,
-    });
-    std::rc::Rc::clone(&entry.value)
-        .downcast::<RefCell<T>>()
-        .unwrap_or(created)
-}
-
-/// Returns the active building runtime's own 1-based commit generation, or
-/// [`commit_generation`] when called outside a `Runtime` view build.
-#[doc(hidden)]
-pub fn runtime_commit_generation() -> u64 {
-    ACTIVE_COMPANION
-        .try_with(|cell| cell.borrow().as_ref().map(|s| s.borrow().commit_gen.get()))
-        .ok()
-        .flatten()
-        .unwrap_or_else(commit_generation)
-}
-
-/// Whether global `commit` matches the most recent commit of any live runtime on this thread
-/// (falling back to `commit == commit_generation()` when no committed runtime is live).
-#[doc(hidden)]
-pub fn is_live_commit(commit: u64) -> bool {
-    if commit == 0 {
-        return false;
-    }
-    THREAD_RUNTIMES
-        .try_with(|tr| {
-            tr.try_borrow().ok().map(|tr| {
-                if tr.last_commit.is_empty() {
-                    commit == commit_generation()
-                } else {
-                    tr.last_commit.values().any(|&c| c == commit)
-                }
-            })
-        })
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| commit == commit_generation())
-}
-
-/// Registers a thread-local cache rest callback (for companion crates such as `rune-kit`).
-/// Deduplicated by function pointer; runs once per window rest on this thread.
-#[doc(hidden)]
-pub fn register_thread_rest_hook(hook: fn()) {
-    REST_HOOKS.try_with(|hooks| {
-        if let Ok(mut list) = hooks.try_borrow_mut()
-            && !list.iter().any(|&f| std::ptr::fn_addr_eq(f, hook))
-        {
-            list.push(hook);
-        }
-    }).ok();
-}
-
-fn run_thread_rest_hooks() {
-    let mut i = 0;
-    loop {
-        let hook = REST_HOOKS
-            .try_with(|hooks| hooks.try_borrow().ok().and_then(|list| list.get(i).copied()))
-            .ok()
-            .flatten();
-        let Some(f) = hook else { break };
-        f();
-        i += 1;
-    }
-}
+mod companion;
+pub(in crate::runtime) use companion::CompanionStore;
+use companion::{run_thread_rest_hooks, run_thread_trim_hooks};
+pub use companion::{
+    is_live_commit, register_thread_rest_hook, register_thread_trim_hook,
+    runtime_commit_generation, runtime_slot, runtime_slot_with_trim,
+};
 
 pub(in crate::runtime) fn shrink_vec<T>(v: &mut Vec<T>, floor: usize) {
     let cap = (v.len().saturating_mul(2)).max(floor);
@@ -360,13 +53,14 @@ impl paint_state::PaintState {
 }
 
 impl types::TreeState {
-    pub(super) fn rest(&mut self, idle_rest: bool, memo_active: bool) {
+    pub(super) fn rest(&mut self, drop_spare: bool, memo_active: bool) {
         let live = self.nodes.len();
         let input_fresh = self.fresh_input_indices().is_some();
         shrink_vec(&mut self.nodes, 64);
-        // On periodic active trims keep spare_nodes large enough to ping-pong the current tree
-        // without reallocating on the next commit; on true idle rest release it completely.
-        if idle_rest {
+        // On periodic active trims with recent commits keep spare_nodes large enough to ping-pong
+        // the current tree without reallocating on the next commit; on true idle rest or after a
+        // 30 s sustained-trim window with zero commits release it completely.
+        if drop_spare {
             self.spare_nodes = Vec::new();
         } else {
             self.spare_nodes.clear();
@@ -395,10 +89,9 @@ impl types::TreeState {
 }
 
 impl hit::HitState {
-    pub(super) fn rest(&mut self, live_nodes: usize) {
-        let nf = (live_nodes.saturating_mul(2)).max(64);
-        shrink_vec(&mut self.hits, nf);
-        shrink_vec(&mut self.wheel_hits, nf);
+    pub(super) fn rest(&mut self) {
+        shrink_vec(&mut self.hits, 64);
+        shrink_vec(&mut self.wheel_hits, 32);
         shrink_vec(&mut self.overlay_hits, 32);
         shrink_vec(&mut self.help_hits, 32);
         shrink_vec(&mut self.drop_hits, 32);
@@ -406,7 +99,6 @@ impl hit::HitState {
         self.clear_grids();
     }
 
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(super) fn release_hidden(&mut self) {
         self.hits = Vec::new();
         self.wheel_hits = Vec::new();
@@ -420,9 +112,9 @@ impl hit::HitState {
 }
 
 impl requests::ScrollTables {
-    pub(super) fn rest(&mut self) {
+    pub(super) fn rest(&mut self, idle_rest: bool) {
         shrink_vec(&mut self.stuck, 32);
-        shrink_vec(&mut self.sticky_frame, 32);
+        self.sticky_frame.rest(32, idle_rest);
         shrink_vec(&mut self.sticky_bands, 32);
         shrink_map(&mut self.fold_sections, 16);
         shrink_map(&mut self.scrolls, 16);
@@ -509,7 +201,7 @@ impl RuntimeCore {
     /// Drops in-flight text flights, cached glyph and icon masks, outline records, cached glyph
     /// runs and cached text quads when a hidden non-prewarmed overlay gives its GPU surface back.
     /// The next visible frame places what it draws again.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn drop_hidden_masks(&mut self) {
         self.paint.fast.invalidate_idle();
         self.motion.clear_flights();
@@ -520,11 +212,12 @@ impl RuntimeCore {
 
     /// Releases CPU glyph/icon/image atlas backing stores and rest-retained text, layout, paint,
     /// and hit-test caches when a closed/hidden window drops its GPU (`Host::release`,
-    /// `release_gpu_when_closed`). Preserves node identities, focus, scroll offsets, editing
-    /// state, scene tracks, and background timers/wakes, and marks the view dirty so the next
-    /// `build_for_show()` or visible frame rebuilds and re-uploads cleanly on reopen.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    /// `release_gpu_when_closed`) or a browser tab hides (`platform/web/input/dom.rs::commit_hidden`).
+    /// Preserves node identities, focus, scroll offsets, editing state, scene tracks, and
+    /// background timers/wakes, and marks the view dirty so the next `build_for_show()` or visible
+    /// frame rebuilds and re-uploads cleanly on reopen.
     pub(crate) fn release_hidden(&mut self) {
+        self.host.companion.note_rest_commits(self.commit.commits);
         self.drop_images();
         for node in &mut self.tree.nodes {
             if node.has_text() {
@@ -534,12 +227,15 @@ impl RuntimeCore {
         }
         self.tree.spare_nodes = Vec::new();
         self.tree.built_ids = Vec::new();
+        self.tree.nodes_changed();
         self.tree.built = false;
         self.instances = Vec::new();
         self.marks = Vec::new();
         self.surfaces = Vec::new();
         self.motion.clear_flights();
+        self.motion.launches_mut().clear_recent_sources();
         self.text.release_hidden();
+        paint::shape::clear_stroke_cache();
         self.paint.release_hidden();
         self.hit.release_hidden();
         self.commit.clear_memo();
@@ -555,15 +251,37 @@ impl RuntimeCore {
     fn shrink_frame_tables(&mut self, idle_rest: bool) {
         let live_nodes = self.tree.nodes.len();
         let live_inst = self.instances.len();
-        shrink_vec(&mut self.instances, live_inst.max(128));
-        shrink_vec(&mut self.marks, live_inst.max(128));
+        let live_hits = [
+            self.hit.hits.len(),
+            self.hit.wheel_hits.len(),
+            self.hit.overlay_hits.len(),
+            self.hit.help_hits.len(),
+            self.hit.drop_hits.len(),
+        ];
+        paint_keep::shrink_live_vec(&mut self.instances, 64, idle_rest);
+        if self.track_marks && !self.marks.is_empty() {
+            paint_keep::shrink_live_vec(&mut self.marks, 64, idle_rest);
+        } else {
+            if !self.marks.is_empty() {
+                self.paint.keep.invalidate();
+                self.paint.fast.invalidate_idle();
+            }
+            self.marks = Vec::new();
+        }
+        let live_marks = self.marks.len();
         shrink_vec(&mut self.surfaces, 16);
-        self.hit.rest(live_nodes);
+        self.hit.rest();
         if let Some(scope) = self.kbd.modal_scope.as_mut() {
             scope.rest();
         }
-        self.scroll.rest();
-        self.paint.rest(live_nodes, live_inst, idle_rest, &self.tree);
+        self.scroll.rest(idle_rest);
+        if idle_rest {
+            paint::shape::clear_stroke_cache();
+        } else {
+            paint::shape::trim_stroke_cache();
+        }
+        let live_sticky_frames = self.scroll.sticky_frame.frames_len();
+        self.paint.rest(live_nodes, live_inst, live_hits, live_marks, live_sticky_frames, idle_rest, &self.tree);
         self.paint.sync_paint_gauge(self.instances.capacity(), self.marks.capacity());
         self.pointer.rest();
         self.edit.rest();
@@ -577,37 +295,10 @@ impl RuntimeCore {
         }
     }
 
-    /// Periodic soft trim during sustained continuous drawing (`RestEffect::TrimUnused`): releases
-    /// stale text layouts (keeping the last commit and every layout or elision still held by a
-    /// live node), unshown image atlas slots and empty pages (preserving `shown` slots, deferred
-    /// rects, and shared animated decoders, while shrinking 4x oversized shelf pages and flagging
-    /// movable sparse high-`y` slots for downward relocation), orphaned path IDs, oversized
-    /// node/commit/paint/motion/a11y scratch capacity (with 2x live headroom), and dormant scene
-    /// slots (when no spring, exit, or travel is running). Keeps in-grace cold memos and parked
-    /// virtual lists warm, skips companion thread-local rest hooks (which clear caches globally
-    /// across windows/overlays), rewind-tape compaction, and `App::on_rest`, never disturbs
-    /// active loops or springs, and never marks the view dirty.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn trim_unused(&mut self) {
-        // Release `spare_nodes` before trimming text/images so stale `Rc<Layout>` references from
-        // prior commits drop their strong counts on this pass.
-        self.prune_path_ids();
-        self.tree.rest(false, !self.commit.memo.is_empty());
-        self.commit.trim_unused();
-        self.text.trim_unused();
-        self.images.trim_unused();
-        self.motion.rest(&self.tree.node_index);
-        self.shrink_frame_tables(false);
-    }
-
-    /// Releases cached layouts, dormant scene slots, spare node/paint/memo capacity and companion
-    /// thread-local caches not needed to redraw the current view. Called once when a window or
-    /// overlay rests (`window::rest`). Callers resting an unseen/hidden surface call
-    /// [`Self::drop_images`] first so retained `Pixels` references and CPU image atlas pages go too.
-    pub(crate) fn rest(&mut self) {
-        self.prune_path_ids();
-        self.tree.rest(true, !self.commit.memo.is_empty());
-        self.commit.rest();
+    /// Refreshes `GlyphCache` recency for text nodes visible on the latest painted frame so
+    /// `PaintKeep` / `TextQuads`-reused visible layouts are not evicted as cold offscreen entries
+    /// during `trim_unused` or [`Self::rest`].
+    fn touch_visible_glyph_cache(&mut self) {
         if !self.text.glyph_cache.is_empty() {
             let seen = self.paint.seen();
             self.text.touch_glyph_cache_layouts(
@@ -619,8 +310,130 @@ impl RuntimeCore {
                     .filter_map(|(_, n)| n.text_layout()),
             );
         }
-        self.text.rest();
-        self.images.rest();
+    }
+
+    /// Periodic soft trim during sustained continuous drawing (`RestEffect::TrimUnused`): releases
+    /// stale text layouts (keeping the last commit and every layout or elision still held by a
+    /// live node), unshown image atlas slots and empty pages (preserving `shown` slots, deferred
+    /// rects, and shared animated decoders, while shrinking 4x oversized shelf pages and flagging
+    /// movable sparse high-`y` slots for downward relocation), orphaned path IDs, oversized
+    /// node/commit/paint/motion/a11y scratch capacity (with 2x live headroom), and dormant scene
+    /// slots (when no spring, exit, or travel is running), plus per-runtime companion soft-trim
+    /// callbacks and thread-local soft-trim hooks (which sweep stale entries while preserving live
+    /// sibling windows). Drops cold memos unmounted for `>= 15 s` of clock time (with their cold
+    /// parents; never live or live-reachable ones), keeps younger in-grace cold memos and parked
+    /// virtual lists warm, skips full companion thread-local rest hooks, O(words) rewind-tape
+    /// compaction (shrinking only slack rewind buffer capacities with 2× hysteresis), and
+    /// `App::on_rest`, never disturbs active loops or springs, and never marks the view dirty.
+    pub(crate) fn trim_unused(&mut self) {
+        // Release `spare_nodes` elements before trimming text/images so stale `Rc<Layout>`
+        // references from prior commits drop their strong counts on this pass; if zero view
+        // commits occurred in the last 30 s window, drop `spare_nodes`'s backing buffer too.
+        let drop_spare = self.host.companion.record_trim_commits(self.commit.commits);
+        self.prune_path_ids();
+        self.tree.rest(drop_spare, !self.commit.memo.is_empty());
+        let now_s = self.now_clock();
+        self.commit.trim_unused(now_s);
+        self.touch_visible_glyph_cache();
+        self.text.trim_unused();
+        self.images.trim_unused();
+        self.motion.rest(&self.tree.node_index);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.motion.trim_unused();
+        self.shrink_frame_tables(false);
+        if let Some(bridge) = self.paint.present.as_deref_mut() {
+            bridge.trim_unused();
+        }
+        self.host.companion.trim_unused(self.commit.commits);
+        run_thread_trim_hooks();
+    }
+
+    /// Post-close cold-cache trim requested via [`Tx::request_cold_trim`]: drops `spare_nodes`
+    /// elements so closed-view `Rc<Layout>` handles release immediately, flushes cold memos,
+    /// parked subtrees, and `recent_virtuals`, evicts unreferenced stale `TextSystem` layouts down
+    /// to `512 KiB` and resets oversized `LayoutContext` scratch, trims unshown images and frame
+    /// scratch tables, and runs registered companion `trim_unused` hooks without marking the view
+    /// dirty or disturbing mounted views or active loops.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn trim_after_view_close(&mut self) {
+        self.prune_path_ids();
+        self.tree.rest(false, !self.commit.memo.is_empty());
+        self.commit.trim_after_view_close();
+        self.touch_visible_glyph_cache();
+        if self.text.trim_after_view_close() {
+            self.paint.keep.cycles.bump_paint();
+            self.paint.keep.invalidate();
+            self.paint.fast.invalidate_idle();
+            self.invalidate();
+        }
+        self.images.trim_unused();
+        self.motion.rest(&self.tree.node_index);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.motion.trim_unused();
+        self.shrink_frame_tables(false);
+        if let Some(bridge) = self.paint.present.as_deref_mut() {
+            bridge.trim_unused();
+        }
+        self.host.companion.trim_unused(self.commit.commits);
+        run_thread_trim_hooks();
+    }
+
+    /// Executes [`Self::trim_after_view_close`] once if a handler requested [`Tx::request_cold_trim`].
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn apply_pending_cold_trim(&mut self) -> bool {
+        if !self.take_cold_trim() {
+            return false;
+        }
+        self.trim_after_view_close();
+        true
+    }
+
+    /// Releases cached layouts, dormant scene slots, spare node/paint/memo capacity and companion
+    /// thread-local caches not needed to redraw the current view. Called once when a window or
+    /// overlay rests (`window::rest`). Callers resting an unseen/hidden surface call
+    /// [`Self::drop_images`] first so retained `Pixels` references and CPU image atlas pages go too.
+    pub(crate) fn rest(&mut self) {
+        self.rest_inner(false);
+    }
+
+    /// Unseen rest (`GiveBackAll`) while a GPU image budget is active: demotes all image heads to
+    /// `Volatile` (keeping shared tails resident) instead of dropping every image handle and atlas
+    /// page, so re-showing the window draws visible images immediately with zero reload.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn rest_unseen(&mut self) {
+        self.rest_inner(true);
+    }
+
+    /// Trims budgeted GPU image residency in response to OS memory pressure (`Warning` demotes
+    /// offscreen heads to volatile; `Critical` frees volatile and offscreen heads immediately).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn on_memory_pressure(&mut self, critical: bool, unseen: bool) {
+        self.images.on_memory_pressure(critical, unseen);
+    }
+
+    fn rest_inner(&mut self, unseen_budgeted: bool) {
+        self.host.companion.note_rest_commits(self.commit.commits);
+        self.prune_path_ids();
+        self.tree.rest(true, !self.commit.memo.is_empty());
+        self.commit.rest();
+        self.touch_visible_glyph_cache();
+        if self.text.rest() {
+            self.paint.keep.cycles.bump_paint();
+            self.paint.keep.invalidate();
+            self.paint.fast.invalidate_idle();
+            self.invalidate();
+        }
+        if unseen_budgeted {
+            self.images.rest_unseen();
+        } else {
+            let moved = self.images.rest_with_moves();
+            if !moved.is_empty() {
+                self.remap_compacted_image_uvs(&moved);
+                self.paint.keep.cycles.bump_paint();
+                self.paint.keep.invalidate();
+                self.paint.fast.invalidate_idle();
+            }
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(rewind) = self.motion.rewind() {
             rewind.rest();
@@ -630,6 +443,26 @@ impl RuntimeCore {
         self.host.companion.rest(self.commit.commits);
         if self.host.companion.mark_at_rest() {
             run_thread_rest_hooks();
+        } else {
+            run_thread_trim_hooks();
+        }
+    }
+
+    /// Updates already-built `KIND_IMAGE` instance UVs in place — across both `self.instances` and
+    /// any saved retained-layer presenter streams — when [`ImageAtlas::rest_with_moves`] compacts
+    /// shelf pages to a smaller height, so wake/expose redraws and retained-layer recompositions
+    /// before the next `build()` sample the relocated atlas texels cleanly.
+    fn remap_compacted_image_uvs(&mut self, moved: &[crate::pixels::RelocatedSlot]) {
+        remap_image_uvs_slice(&mut self.instances, moved);
+        if let Some(bridge) = self.paint.present.as_deref_mut() {
+            bridge.remap_saved_instances(
+                |instances| {
+                    instances
+                        .iter()
+                        .any(|inst| relocated_image_uv_delta(inst, moved).is_some())
+                },
+                |instances| remap_image_uvs_slice(instances, moved),
+            );
         }
     }
 
@@ -691,11 +524,25 @@ impl RuntimeCore {
         self.host.companion.take_release_damage_copy()
     }
 
+    /// Returns `true` and clears the flag when a handler requested [`Tx::request_cold_trim`].
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub(crate) fn take_cold_trim(&self) -> bool {
+        self.host.companion.take_cold_trim()
+    }
+
     /// Whether any [`Tx::read_gpu_resources`] callback is queued for host fulfillment.
     #[cfg(any(test, not(target_arch = "wasm32")))]
     #[inline]
     pub(crate) fn has_pending_gpu_resource_reads(&self) -> bool {
         self.host.companion.has_pending_gpu_resource_reads()
+    }
+
+    /// Drains any custom [`ShaderSpec`](crate::ShaderSpec)s queued via [`Tx::prewarm_shader`] or
+    /// [`Tx::prewarm_shaders`].
+    #[inline]
+    pub(crate) fn take_prewarm_shaders(&self) -> Vec<crate::ShaderSpec> {
+        self.host.companion.take_prewarm_shaders()
     }
 
     /// On headless/non-hosted runtimes, fulfills queued [`Tx::read_gpu_resources`] callbacks in
@@ -757,6 +604,7 @@ impl RuntimeCore {
             let Some(f) = read.take() else { continue };
             let (mut one, stall) = self.begin_update(app);
             if self.panic_recovery_enabled() {
+                let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(self.panic_location_capture_enabled());
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     f(app.states(), usage, &mut one);
                 })) {
@@ -779,6 +627,62 @@ impl RuntimeCore {
     }
 }
 
+fn relocated_image_uv_delta(
+    inst: &Instance,
+    moved: &[crate::pixels::RelocatedSlot],
+) -> Option<[f32; 2]> {
+    if inst.params[1] != KIND_IMAGE {
+        return None;
+    }
+    let page_f = inst.params[0];
+    if !page_f.is_finite() || page_f < 0.0 || page_f.fract() != 0.0 {
+        return None;
+    }
+    let page = page_f as usize;
+    let [u0, v0, uw, vh] = inst.uv;
+    if !u0.is_finite() || !v0.is_finite() || uw <= 0.0 || vh <= 0.0 {
+        return None;
+    }
+    for mv in moved {
+        if mv.page != page {
+            continue;
+        }
+        let [ox, oy, ow, oh] = mv.old;
+        let [nx, ny, _, _] = mv.new;
+        if u0 >= ox as f32
+            && u0 < (ox + ow) as f32
+            && v0 >= oy as f32
+            && v0 < (oy + oh) as f32
+        {
+            return Some([nx as f32 - ox as f32, ny as f32 - oy as f32]);
+        }
+    }
+    None
+}
+
+fn remap_image_uvs_slice(
+    instances: &mut [Instance],
+    moved: &[crate::pixels::RelocatedSlot],
+) -> bool {
+    let mut changed = false;
+    for inst in instances {
+        if let Some([dx, dy]) = relocated_image_uv_delta(inst, moved) {
+            inst.uv[0] += dx;
+            inst.uv[1] += dy;
+            changed = true;
+        }
+    }
+    changed
+}
+
 #[cfg(test)]
 #[path = "rest_tests.rs"]
 mod tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "rest_glyph_trim_tests.rs"]
+mod glyph_trim_tests;
+
+#[cfg(test)]
+#[path = "rest_cold_trim_tests.rs"]
+mod cold_trim_tests;

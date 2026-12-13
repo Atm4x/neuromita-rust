@@ -36,7 +36,6 @@ use windows::Win32::System::Com::{
 };
 use windows::core::{Ref, implement};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DM_POINTERHITTEST, GetClientRect, PT_TOUCHPAD, WM_NCDESTROY,
@@ -241,9 +240,9 @@ impl IDirectManipulationViewportEventHandler_Impl for EventHandler_Impl {
                 reset_viewport_transform(&reset.viewport, reset.content.as_ref(), reset.size);
             }
             if let Some(hwnd) = wake_hwnd {
-                // SAFETY: `hwnd` is a live window owned by this thread (`com` was `Some` above);
-                // wakes the event loop if an async status transition started polling from `Idle`.
-                unsafe { InvalidateRect(hwnd, std::ptr::null(), 0); }
+                // Wakes the event loop if an async status transition started polling from `Idle`
+                // without marking the OS update region dirty.
+                crate::platform::win32::paint_wake::request_internal_paint(hwnd);
             }
         });
         Ok(())
@@ -298,9 +297,9 @@ impl IDirectManipulationInteractionEventHandler_Impl for EventHandler_Impl {
                 }
             };
             if let Some(hwnd) = wake_hwnd {
-                // SAFETY: `hwnd` is a live window owned by this thread (`com` was `Some` above);
-                // wakes the event loop when `OnInteraction` transitions `Idle -> Interacting`.
-                unsafe { InvalidateRect(hwnd, std::ptr::null(), 0); }
+                // Wakes the event loop when `OnInteraction` transitions `Idle -> Interacting`
+                // without marking the OS update region dirty.
+                crate::platform::win32::paint_wake::request_internal_paint(hwnd);
             }
         });
         Ok(())
@@ -433,7 +432,7 @@ impl DirectManipulation {
     /// Takes the one-shot wake flag raised when `DM_POINTERHITTEST` claimed a touchpad contact.
     pub(crate) fn take_wake(&self) -> bool {
         let Ok(mut s) = self.shared.try_borrow_mut() else { return false };
-        std::mem::replace(&mut s.wake_pending, false)
+        std::mem::take(&mut s.wake_pending)
     }
 
     /// Drives `IDirectManipulationUpdateManager::Update(None)` and returns `(steps, keep_polling)`.
@@ -496,7 +495,7 @@ impl Drop for DirectManipulation {
             s.wake_pending = false;
             let _reset = s.apply_event(Event::Cancel);
             s.pending.clear();
-            if std::mem::replace(&mut s.subclass_installed, false) {
+            if std::mem::take(&mut s.subclass_installed) {
                 Some(std::mem::replace(&mut s.subclass_ptr, std::ptr::null()))
             } else {
                 None
@@ -591,8 +590,8 @@ unsafe extern "system" fn subclass(
                             let _reset = s.apply_event(Event::ContactClaimed);
                             s.wake_pending = true;
                         }
-                        // SAFETY: `hwnd` is a live window on this thread; wakes loop for first poll.
-                        unsafe { InvalidateRect(hwnd, std::ptr::null(), 0); }
+                        // Wakes the loop for the first poll without marking the OS update region dirty.
+                        crate::platform::win32::paint_wake::request_internal_paint(hwnd);
                         handled = true;
                     }
                 }

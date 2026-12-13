@@ -579,7 +579,7 @@ fn counter_sliding_shimmer_keeps_loop_vis_consistent_across_sweep_bounds() {
             let d = rt.paint.drawn[idx];
             [d[0], d[1], d[0] + d[2], d[1] + d[3]]
         };
-        let outer_clip = rt.paint.inh_scratch[label].paint_clip;
+        let outer_clip = rt.paint.inh_paint_clip_of(&rt.paint.inh_scratch[label]);
         let sheen_vis = paint::build::pose::loop_visible(
             &rt.tree.nodes, &rt.scene, sheen, None, rect_px(sheen), outer_clip, outer_clip, vp, 0.0, 1.0, None, false,
         );
@@ -589,4 +589,82 @@ fn counter_sliding_shimmer_keeps_loop_vis_consistent_across_sweep_bounds() {
         assert!(sheen_vis, "step {step}: sheen must stay loop-visible across sweep bounds");
         assert_eq!(lit_vis, sheen_vis, "step {step}: lit loop_vis must match sheen across sweep bounds");
     }
+}
+
+#[test]
+fn finite_slide_with_mirror_in_rtl_reverses_only_in_rtl() {
+    #[derive(Clone, Copy)]
+    struct Cfg {
+        dir: crate::Direction,
+        mirror: bool,
+    }
+    fn view(s: &Cfg, _: &mut Cx<Cfg>) -> El {
+        let spec = rune_motion::LoopSpec::slide(1.0, [0.0, 0.0], [-1.0, 0.0])
+            .easing(rune_motion::Easing::LINEAR);
+        let mut bar = el()
+            .key("bar")
+            .w_frac(1.0)
+            .h_full()
+            .fill(Color::WHITE)
+            .looping(spec)
+            .loop_times(1);
+        if s.mirror {
+            bar = bar.mirror_in_rtl();
+        }
+        crate::row()
+            .size(100.0, 8.0)
+            .dir(s.dir)
+            .clip_soft(0.0)
+            .child(bar)
+    }
+    let bar = |rt: &Runtime<Cfg>| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("bar"))
+            .unwrap()
+    };
+
+    // LTR with mirror_in_rtl slides left (visible shrinks toward left edge x = 0).
+    let mut ltr = Runtime::new(
+        Cfg { dir: crate::Direction::Ltr, mirror: true },
+        view,
+        (100.0, 8.0),
+        Env::new(true, 1.0),
+    );
+    assert!(ltr.frame(0.0));
+    assert!((bar(&ltr).visible[0] - 0.0).abs() < 0.05);
+    assert!((bar(&ltr).visible[2] - 100.0).abs() < 0.05);
+    assert!(ltr.frame(0.5));
+    assert!((bar(&ltr).visible[0] - 0.0).abs() < 0.05);
+    assert!((bar(&ltr).visible[2] - 50.0).abs() < 0.05);
+    assert!(!ltr.frame(0.5));
+    assert!((bar(&ltr).visible[2] - 0.0).abs() < 0.05);
+
+    // RTL with mirror_in_rtl slides right (visible shrinks toward right start edge x = 100).
+    let mut rtl = Runtime::new(
+        Cfg { dir: crate::Direction::Rtl, mirror: true },
+        view,
+        (100.0, 8.0),
+        Env::new(true, 1.0),
+    );
+    assert!(rtl.frame(0.0));
+    assert!((bar(&rtl).visible[0] - 0.0).abs() < 0.05);
+    assert!((bar(&rtl).visible[2] - 100.0).abs() < 0.05);
+    assert!(rtl.frame(0.5));
+    assert!((bar(&rtl).rect[0] - 50.0).abs() < 0.05, "mirrored slide shifts right in RTL: {:?}", bar(&rtl).rect);
+    assert!((bar(&rtl).visible[0] - 50.0).abs() < 0.05);
+    assert!((bar(&rtl).visible[2] - 50.0).abs() < 0.05);
+    assert!(!rtl.frame(0.5));
+    assert!((bar(&rtl).visible[2] - 0.0).abs() < 0.05);
+
+    // RTL without mirror_in_rtl keeps physical X direction (slides left).
+    let mut unmirrored = Runtime::new(
+        Cfg { dir: crate::Direction::Rtl, mirror: false },
+        view,
+        (100.0, 8.0),
+        Env::new(true, 1.0),
+    );
+    assert!(unmirrored.frame(0.0));
+    assert!(unmirrored.frame(0.5));
+    assert!((bar(&unmirrored).rect[0] - (-50.0)).abs() < 0.05);
 }

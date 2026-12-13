@@ -225,8 +225,10 @@ impl RuntimeCore {
     /// Steps every scroll viewport `dt` seconds on: a frame's own step, or (`catch_up`) the time
     /// it charges to motion that was already running (`frame::clock::split`).
     pub(in crate::runtime) fn step_scroll_by(&mut self, dt: f32, catch_up: bool) -> bool {
-        let slack_dt = std::mem::take(&mut self.motion.slack_dt);
-        let scale = f64::from(self.env.scale * self.zoom());
+        let slack_dt = self.motion.slack_dt.take();
+        let (now, track_hand) = (self.clock, self.tracks_hand_scroll_hover());
+        // `self.env.scale` already equals `window_scale * zoom`.
+        let scale = f64::from(self.env.scale);
         // Motion reduced mid-ease: a wheel's ease lands where it was going, at once.
         let land_wheels = !self.wheel_glides();
         let mut moving = false;
@@ -235,7 +237,7 @@ impl RuntimeCore {
             let Some(sp) = self.tree.nodes[i].scroll else {
                 continue;
             };
-            if self.tree.nodes[i].hidden || self.subtree_exiting(i) {
+            if self.tree.nodes[i].hidden() || self.subtree_exiting(i) {
                 continue;
             }
             let id = self.tree.nodes[i].id;
@@ -252,26 +254,35 @@ impl RuntimeCore {
             if let Some(active) = self.step_touch_scroll(id, overflow, dt, false) {
                 let mut repinned = false;
                 if !active
-                    && sp.stick_bottom
-                    && self.pointer.touch_scroll().is_none()
                     && let Some(st) = self.scroll.scrolls.get_mut(&id)
                 {
-                    let was_pinned = st.pinned();
-                    st.land(true);
-                    repinned = !was_pinned && st.pinned();
+                    st.user_scrolling = st.user_direct || st.coast().abs() > 1.0;
+                    st.user_direct = false;
+                    if sp.stick_bottom && self.pointer.touch_scroll().is_none() {
+                        let was_pinned = st.pinned();
+                        st.land(true);
+                        repinned = !was_pinned && st.pinned();
+                    }
                 }
                 if repinned {
                     self.disarm_stop_if_past(i);
                 } else {
                     self.sync_stop_state(i, sp.stick_bottom);
                 }
+                if !active
+                    && self.pointer.touch_scroll().is_none()
+                    && sp.stick_bottom
+                    && axes.y()
+                    && let Some(slack_dt) = slack_dt
+                {
+                    moving |= self.step_slack(i, slack_dt);
+                }
                 moving |= active;
                 continue;
             }
-            let held = !self.scroll.requests.is_empty() && {
-                let path = &self.tree.nodes[i].path;
-                self.scroll.requests.owns(path) && self.viewport_growing(i)
-            };
+            let owned = !self.scroll.requests.is_empty()
+                && self.scroll.requests.owns(&self.tree.nodes[i].path);
+            let held = owned && self.viewport_growing(i);
             let laid = if axes.y() {
                 self.ease_to_shrunk_end(i, overflow)
             } else {
@@ -279,13 +290,16 @@ impl RuntimeCore {
             };
             let has_stop =
                 sp.stick_bottom && axes.y() && self.tree.nodes[i].stick_bottom_stop.is_some();
-            let Some((was_pinned, was_direct, handled_stop)) =
+            let Some((was_pinned, was_direct, prev_max, handled_stop)) =
                 self.scroll.scrolls.get_mut(&id).map(|st| {
                     let was_direct = st.mode.hand().direct;
                     let _ = scroll_mode::step(&mut st.mode, ModeEvent::Step { x_v: st.x.coast() });
+                    st.user_scrolling = st.user_direct || st.coast().abs() > 1.0;
+                    st.user_direct = false;
+                    let prev_max = st.max;
                     st.max = overflow.max(0.0);
                     let was_pinned = st.pinned();
-                    (was_pinned, was_direct, was_pinned && has_stop)
+                    (was_pinned, was_direct, prev_max, was_pinned && has_stop)
                 })
             else {
                 continue;
@@ -293,19 +307,23 @@ impl RuntimeCore {
             if handled_stop {
                 self.step_pinned_with_stop(i, laid, was_direct);
             }
+            let stack_growing = laid.is_some() && self.viewport_growing(i);
             let Some(st) = self.scroll.scrolls.get_mut(&id) else {
                 continue;
             };
+            let was_rest = matches!(st.mode, ScrollMode::Rest(_));
+            let mut hand_frame = false;
             match st.mode {
                 ScrollMode::Pinned(_) if sp.stick_bottom && !handled_stop => {
                     let before = st.offset;
                     // A reader stuck on a shrinking stack's end doesn't rise with its rows' last fraction.
                     st.offset = st
-                        .collapse_tail_end(laid)
+                        .collapse_tail_end(laid, stack_growing)
                         .map_or(st.max, |end| st.max.min(end));
                     note_offset_source(st, before, crate::ScrollSource::Programmatic);
                 }
                 ScrollMode::Glide { direct, to, .. } => {
+                    let snap_hand = !direct && matches!(to, GlideTo::Snap(_)) && st.hand_at(now);
                     let before = st.offset;
                     moving |= scroll_bottom::glide(st, dt);
                     if direct {
@@ -319,6 +337,9 @@ impl RuntimeCore {
                         crate::ScrollSource::Programmatic
                     };
                     note_offset_source(st, before, source);
+                    if track_hand && snap_hand && dt > 0.0 && (st.offset - before).abs() > 1e-6 {
+                        hand_frame = true;
+                    }
                 }
                 ScrollMode::Momentum { v, .. } if v.abs() > 1.0 => {
                     let before = st.offset;
@@ -328,12 +349,15 @@ impl RuntimeCore {
                     st.offset += f64::from(v * (1.0 - decay) / SCROLL_DECAY);
                     let edge = st.offset <= 0.0 || st.offset >= st.max;
                     st.mode = if edge {
-                        st.let_down = false;
+                        st.let_down = sp.stick_bottom && v < 0.0 && st.max <= 0.5;
                         st.mode.to_rest()
                     } else {
                         st.mode.to_momentum(v * decay)
                     };
                     note_offset_source(st, before, crate::ScrollSource::Momentum);
+                    if track_hand && dt > 0.0 && (st.offset.clamp(0.0, st.max) - before).abs() > 1e-6 {
+                        hand_frame = true;
+                    }
                     moving = true;
                 }
                 ScrollMode::Momentum { .. } => st.mode = st.mode.to_rest(),
@@ -353,10 +377,18 @@ impl RuntimeCore {
                     } else {
                         curve.advance(f64::from(dt), catch_up);
                     }
-                    // On whole device pixels, as Chromium's scroll offsets are: everything inside
-                    // moves by the same whole pixels each frame and draws as it did, rather than
-                    // landing at a new fraction of a pixel every frame.
-                    st.offset = scroll_wheel::on_grid_or_end(curve.value(), st.max, scale);
+                    // Keep `st.offset` continuous `f64` during active wheel glide so high-refresh
+                    // scrolling glides smoothly sub-pixel via `RigidGlide`; snap to the device
+                    // pixel grid (or exact end) on landing.
+                    let raw = curve.value().clamp(0.0, st.max);
+                    let at_end = sp.stick_bottom && curve.ends_at_end() && (st.max - raw) * scale <= 1.0 / 64.0;
+                    st.offset = if at_end {
+                        st.max
+                    } else if curve.done() {
+                        scroll_wheel::on_grid_or_end(raw, st.max, scale)
+                    } else {
+                        raw
+                    };
                     curve.applied(st.offset);
                     // The hand moved it: the app hears a wheel's ease as the wheel.
                     st.moved();
@@ -364,8 +396,21 @@ impl RuntimeCore {
                     // An ease sent to a following viewport's end pins the frame it gets there, though
                     // the end growing under it restarts its segment every frame a reply grows.
                     let pins = sp.stick_bottom && curve.ends_at_end() && st.offset == st.max;
+                    if track_hand && dt > 0.0 && ((st.offset - before).abs() > 1e-6 || !(curve.done() || pins)) {
+                        hand_frame = true;
+                    }
                     if curve.done() || pins {
-                        st.land(sp.stick_bottom);
+                        if sp.stick_bottom
+                            && !pins
+                            && !curve.ends_at_end()
+                            && st.offset <= before
+                            && st.offset >= st.max - 0.5
+                        {
+                            st.land(false);
+                            st.let_down = true;
+                        } else {
+                            st.land(sp.stick_bottom);
+                        }
                     } else {
                         st.mode = st.mode.to_wheel(curve);
                         moving = true;
@@ -382,6 +427,18 @@ impl RuntimeCore {
                 }
                 st.offset = clamped;
                 st.note_source(crate::ScrollSource::Programmatic);
+            } else if was_rest
+                && !was_pinned
+                && sp.stick_bottom
+                && !owned
+                && st.max < prev_max - 1e-6
+                && st.offset < prev_max - 0.5
+                && st.offset >= st.max - 0.5
+            {
+                // Content shrank down to meet a detached reader already at or below the new end
+                // (e.g. wheeled upward to offset 0 mid-collapse before `max` reached 0): stay
+                // detached rather than silently re-arming `stick_bottom`.
+                st.let_down = true;
             }
             if !matches!(st.mode, ScrollMode::Rest(_)) || st.offset < st.max - 0.5 {
                 st.let_down = false;
@@ -394,6 +451,7 @@ impl RuntimeCore {
                 && !held
                 && !shrinking
                 && !st.let_down
+                && self.scroll.requests.glide_reveal_viewport() != Some(id)
                 && st.glide().is_none()
                 && st.mode.wheel().is_none()
                 && st.offset >= st.max - 0.5
@@ -410,7 +468,10 @@ impl RuntimeCore {
             } else if !now_pinned {
                 self.sync_stop_state(i, sp.stick_bottom);
             }
-            if sp.stick_bottom && axes.y() && slack_dt > 0.0 {
+            if hand_frame {
+                self.note_hand_scroll_frame(id, now);
+            }
+            if sp.stick_bottom && axes.y() && let Some(slack_dt) = slack_dt {
                 moving |= self.step_slack(i, slack_dt);
             }
         }

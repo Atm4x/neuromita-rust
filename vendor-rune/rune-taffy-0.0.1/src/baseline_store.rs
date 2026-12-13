@@ -46,9 +46,7 @@ pub fn baseline_storage_stats<NodeContext>(
             if count > 0 {
                 let cap = count.max(4).next_power_of_two();
                 child_heap_bytes += cap * core::mem::size_of::<NodeId>();
-                for i in 0..count {
-                    stack.push(tree.get_child_id(id, i));
-                }
+                stack.extend((0..count).map(|i| tree.get_child_id(id, i)));
             }
         }
     }
@@ -333,6 +331,15 @@ impl BaselineLayoutStore {
         }
     }
 
+    #[inline]
+    pub fn needs_compact(&self) -> bool {
+        false
+    }
+
+    pub fn trim(&mut self, _idle_rest: bool, _root: Option<&mut SlotId>, _remap: impl FnMut(u32, SlotId)) {}
+
+    pub fn trim_in_place(&mut self, _idle_rest: bool) {}
+
     pub fn end_commit(&mut self, _root: &mut SlotId, _remap: impl FnMut(u32, SlotId)) {
         self.finish_flatten();
         for s in self.slots.iter_mut().flatten() {
@@ -385,6 +392,11 @@ impl BaselineLayoutStore {
         None
     }
 
+    /// Upstream `taffy::TaffyTree` does not expose cached container baselines; no-op under
+    /// `--features baseline-taffy`.
+    #[inline]
+    pub fn set_first_baseline(&mut self, _id: SlotId, _baseline: Option<f32>) {}
+
     #[inline]
     pub fn mounted_node_index(&self, key: u64) -> Option<usize> {
         let &s = self.by_key.get(&key)?;
@@ -407,6 +419,10 @@ impl BaselineLayoutStore {
         self.tree.set_style(slot.taffy_id, style.to_style()).unwrap();
         slot.style = style;
         slot.mutated = true;
+    }
+
+    pub fn restore_style_after_subtree(&mut self, id: SlotId, style: CompactStyle) {
+        self.set_style_and_mark_ancestors(id, style, core::iter::empty());
     }
 
     pub fn mark_dirty_and_ancestors(&mut self, id: SlotId, _ancestors: impl IntoIterator<Item = SlotId>) {
@@ -441,7 +457,7 @@ impl BaselineLayoutStore {
         self.last_computed = self.by_key.len();
         self.tree
             .compute_layout_with_measure(root_id, available_space, |inputs, _id, ctx, style| {
-                let cs = CompactStyle::from_style(style.clone());
+                let cs = CompactStyle::from_style_ref(style);
                 measure_leaf(inputs, ctx.copied(), &cs)
             })
             .unwrap();

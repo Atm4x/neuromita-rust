@@ -121,16 +121,17 @@ pub(super) fn view(s:&State,layer:&mut Vec<El>){
     let Some(result)=&s.api_ui.probe_result else{return;};
     let mut content=col().w_full().min_h(0.0).shrink().padding(16.0).gap(10.0);
     let title=match result {
-        Err(error)=>{content=content.child(label(error,12.0,400.0,DANGER).wrap()).child(sk::button("api-models-close",s.t(tr::api_close()),None,false).on_press(|s:&mut State|s.api_ui.close_probe()));s.t(tr::api_check_failed())}
+        Err(error)=>{content=content.child(label(error,12.0,400.0,DANGER).wrap()).child(sk::button("api-models-close",s.t(tr::api_close()),None,false, std::convert::identity).on_press(|s:&mut State|s.api_ui.close_probe()).build());s.t(tr::api_check_failed())}
         Ok(models)=>{
             let ui=&s.api_ui.models_ui;
             content=content.child(sk::ink(if s.preview {s.t(tr::models_preview())}else{format!("{} — {}",s.t(tr::api_check_success()),models.len())}));
             let search=TextInput::new(&ui.search).label(s.t(tr::models_search())).placeholder(s.t(tr::models_search())).height(40.0).width(None)
                 .leading_icon(&rune_kit::glyphs::SEARCH).on_edit(|s:&mut State|&mut s.api_ui.models_ui.search).on_change(|s:&mut State,_|s.api_ui.refresh_model_table()).build(&sk::form_kit()).key("api-models-search");
             let mut controls=row().w_full().gap(12.0).items_center().child(col().grow(1.0).min_w(0.0).child(search));
-            if ui.mixed {controls=controls.child(row().key("api-models-paid").gap(6.0).items_center().role("checkbox").checked(ui.include_paid).label(s.t(tr::api_include_paid())).focusable(true)
+            if ui.mixed {let visual = row().key("api-models-paid").gap(6.0).items_center()
                 .child(el().size(18.0,18.0).radius(4.0).border(1.0,c(SETTINGS_FIELD_BORDER)).fill(c(if ui.include_paid{ACCENT}else{SETTINGS_FIELD})).center().children(ui.include_paid.then(||sk::glyph('\u{f00c}',11.0,TEXT))))
-                .child(sk::ink(s.t(tr::api_include_paid()))).on_press(|s:&mut State|{s.api_ui.models_ui.include_paid=!s.api_ui.models_ui.include_paid;s.api_ui.refresh_model_table();}));}
+                .child(sk::ink(s.t(tr::api_include_paid())));
+                controls=controls.child(rune_kit::headless::Checkbox::new(ui.include_paid, visual).label(s.t(tr::api_include_paid())).on_toggle(|s:&mut State|{s.api_ui.models_ui.include_paid=!s.api_ui.models_ui.include_paid;s.api_ui.refresh_model_table();}).build());}
             let count=ui.indices.len();
             let mut table=Table::new(|s:&State|&s.api_ui.models_ui.table,|s:&mut State|&mut s.api_ui.models_ui.table,|s:&State|s.api_ui.models_ui.indices.len(),|s:&State,i|row_key(&s.api_ui.models_ui.model(data(s),i).id).into())
                 .name(s.t(tr::api_models_loaded())).scroll_wide(true).zebra(true)
@@ -142,9 +143,9 @@ pub(super) fn view(s:&State,layer:&mut Vec<El>){
             let style=TableStyle {row_height:30.0,header_height:32.0,cell_pad:8.0,font:TextStyle::new(12.0,400.0),header_font:TextStyle::new(12.0,600.0),header_text:c(TEXT),text:c(TEXT),selected:c(ACCENT_SOFT),stripe:c(SETTINGS_PANEL),rule:c(SETTINGS_BORDER),..TableStyle::from_kit(&kit)};
             let status=s.t(tr::models_showing().arg("shown",count.to_string()).arg("total",models.len().to_string()));
             content=content.child(controls).child(sk::hint(status)).child(table.style(style).build(s,&kit).h(410.0).min_h(0.0).shrink().fill(c(SETTINGS_FIELD)).border(1.0,c(SETTINGS_BORDER)))
-                .child(row().w_full().gap(8.0).child(sk::button_enabled("api-models-use",s.t(tr::api_model_use()),None,true,ui.selected(models).is_some()).on_press(|s:&mut State|s.api_ui.choose_checked_model()))
-                .child(sk::button_enabled("api-models-copy",s.t(tr::api_models_copy()),None,false,count>0).on_press(|s:&mut State,tx: &mut rune::Tx|tx.copy(s.api_ui.models_ui.copy(s,data(s)))))
-                .child(spacer()).child(sk::button("api-models-close",s.t(tr::api_close()),None,false).on_press(|s:&mut State|s.api_ui.close_probe())));
+                .child(row().w_full().gap(8.0).child(sk::button_enabled("api-models-use",s.t(tr::api_model_use()),None,true,ui.selected(models).is_some(), std::convert::identity).on_press(|s:&mut State|s.api_ui.choose_checked_model()).build())
+                .child(sk::button_enabled("api-models-copy",s.t(tr::api_models_copy()),None,false,count>0, std::convert::identity).on_press(|s:&mut State,tx: &mut rune::Tx|tx.copy(s.api_ui.models_ui.copy(s,data(s)))).build())
+                .child(spacer()).child(sk::button("api-models-close",s.t(tr::api_close()),None,false, std::convert::identity).on_press(|s:&mut State|s.api_ui.close_probe()).build()));
             s.t(tr::api_models_loaded())
         }
     };

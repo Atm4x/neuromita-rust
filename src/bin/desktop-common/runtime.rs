@@ -23,14 +23,15 @@ use neuromita::{
         ChatSelection, ConversationChange, ConversationChangePreview, ConversationSnapshot,
         GuiPresenter, NativeHubApi, PresetSlot, native_download::NativeDownloadPresenter,
     },
-    remote_voice::{RemoteVoiceCatalogAction, RemoteVoiceConfig, RemoteVoicePreset},
+    remote_voice::{RemoteVoiceCatalogAction, RemoteVoicePreset},
     request::{CancelResult, RequestId},
-    settings::{AsrPreferences, PresetId, PresetSelection, SpeechSettings, TtsPreferences, Volume},
+    settings::{AsrPreferences, PresetId, PresetSelection, TtsPreferences, Volume},
     telegram_admin::TelegramAdmin,
     telegram_voice::DynamicTelegramVoice,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+use super::receipt_task::{DatasetOperation, NativeUpdateOperation, ReceiptTask, LatestTask, PresetProbeOperation, WorkerOperation, VoiceSetOperation};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolOption {
@@ -114,6 +115,26 @@ pub enum InspectorOutcome {
     Image(Vec<u8>),
     Exported(neuromita::export_publication::ExportPublication),
 }
+#[cfg(feature = "rune-ui")]
+pub enum SettingsMutation {
+    Standard(u64, neuromita::presentation::StandardSettingsEdit),
+    Visibility(neuromita::settings::SettingsArea, bool),
+    HidePrivate(bool),
+    Structured(neuromita::settings::StructuredDisplayMode),
+    Tts(TtsPreferences),
+    VoiceInLauncher(bool),
+    VoiceInGame(bool),
+    Volume(u8),
+    AsrEnabled(bool),
+    Asr(AsrPreferences, Option<String>),
+}
+
+#[cfg(feature = "rune-ui")]
+pub enum ChatSubmission {
+    Text(String),
+    File(String, String),
+}
+
 pub enum Command {
     #[cfg(feature = "rune-ui")]
     CharacterInspector(uuid::Uuid, CharacterId, InspectorAction),
@@ -121,33 +142,52 @@ pub enum Command {
     CharacterHistoryAction(u64, CharacterId, CharacterHistoryAction),
     PresetEditor(u64, PresetEditorAction),
     CheckPreset(u64, PresetId, neuromita::generation::preset_probe::PresetProbe),
-    CancelPresetCheck,
+    CancelPresetCheck(u64),
     SaveMcp(neuromita::settings::McpSettings),
-    SaveStandard(u64, neuromita::presentation::StandardSettingsEdit),
+    #[cfg(feature = "rune-ui")]
+    SettingsEdit(uuid::Uuid, SettingsMutation),
     BeatCache(uuid::Uuid, bool),
     CancelBeatIndex(uuid::Uuid),
-    CheckNativeUpdate,
-    DownloadNativeUpdate,
+    CheckNativeUpdate(uuid::Uuid),
+    DownloadNativeUpdate(uuid::Uuid),
     #[cfg(feature = "rune-ui")]
     PrepareNativeUpdate(uuid::Uuid, neuromita::updater::check::NativeDownloadResult),
-    Dataset(super::dataset::Action, super::dataset::Query),
-    ExportDataset(neuromita::finetune::ExportFormat, PathBuf, PathBuf, neuromita::finetune::SampleFilters),
+    Dataset(uuid::Uuid, super::dataset::Action, super::dataset::Query),
+    ExportDataset(uuid::Uuid, neuromita::finetune::ExportFormat, PathBuf, PathBuf, neuromita::finetune::SampleFilters),
+    #[cfg(not(feature = "rune-ui"))]
     SelectSpeechModel(
         neuromita::ai_runtime::AiService,
         neuromita::settings::SpeechModelReference,
     ),
+    #[cfg(not(feature = "rune-ui"))]
     SelectRvcModel(neuromita::settings::InstalledWorkerReference),
+    #[cfg(feature = "rune-ui")]
+    SelectRvcModelAt(uuid::Uuid, neuromita::settings::InstalledWorkerReference),
+    #[cfg(not(feature = "rune-ui"))]
     SelectVoiceSet(neuromita::ai_runtime::voice_set::VoiceSetReference),
+    #[cfg(not(feature = "rune-ui"))]
     SetVoiceConversion(neuromita::settings::SpeechModelReference, bool),
+    #[cfg(not(feature = "rune-ui"))]
     RefreshVoiceSets,
+    #[cfg(not(feature = "rune-ui"))]
     ImportVoiceSet(PathBuf),
+    #[cfg(not(feature = "rune-ui"))]
     ExportVoiceSet(neuromita::ai_runtime::voice_set::VoiceSetReference, PathBuf),
+    #[cfg(not(feature = "rune-ui"))]
     PreviewVoiceSet(neuromita::ai_runtime::voice_set::VoiceSetReference),
+    #[cfg(not(feature = "rune-ui"))]
     InstallVoiceSet(neuromita::ai_runtime::voice_set::VoiceSetReference, String),
+    #[cfg(not(feature = "rune-ui"))]
     SelectKnowledgeModel(
         neuromita::ai_runtime::AiService,
         neuromita::settings::InstalledWorkerReference,
     ),
+    #[cfg(feature = "rune-ui")]
+    SpeechSelectAt(uuid::Uuid, SpeechSelector),
+    #[cfg(feature = "rune-ui")]
+    VoiceSetAt(uuid::Uuid, VoiceSetAction),
+    #[cfg(feature = "rune-ui")]
+    HubWorkerAt(uuid::Uuid, HubWorkerAction),
     RefreshReleases,
     MemorySelect(CharacterId),
     MemoryEdit(
@@ -166,7 +206,9 @@ pub enum Command {
     GraphAbort(uuid::Uuid),
     Preview(ChatOrigin, ConversationChange),
     #[cfg(feature = "rune-ui")]
-    PreviewAt(ChatOrigin, neuromita::request::TimelineFence, ConversationChange),
+    PreviewAt(uuid::Uuid, ChatOrigin, neuromita::request::TimelineFence, ConversationChange),
+    #[cfg(feature = "rune-ui")]
+    DecideChangeAt(uuid::Uuid, ChatOrigin, bool),
     #[cfg(feature = "rune-ui")]
     ReadMessageImage(ChatOrigin, neuromita::request::TimelineFence, neuromita::timeline::EventId, usize, uuid::Uuid),
     Confirm(ChatOrigin),
@@ -184,6 +226,10 @@ pub enum Command {
     DebugSelect(CharacterId),
     SaveCharacterProfile(CharacterId, u64, neuromita::settings::CharacterSettings),
     RetryCharacterProfileSave(CharacterId),
+    #[cfg(feature = "rune-ui")]
+    SaveCharacterProfileAt(uuid::Uuid, CharacterId, u64, neuromita::settings::CharacterSettings),
+    #[cfg(feature = "rune-ui")]
+    RetryCharacterProfileSaveAt(uuid::Uuid, CharacterId, u64, neuromita::settings::CharacterSettings),
     RefreshPromptCatalog,
     ReadCharacterHistory(u64, CharacterId, Option<(neuromita::timeline::ContextAnchor, neuromita::timeline::selection::TimelineSelection)>, usize),
     OpenPromptFolder(CharacterId),
@@ -202,12 +248,16 @@ pub enum Command {
     TelegramCode(String),
     TelegramPassword(String),
     TelegramDisconnect,
+    #[cfg(not(feature = "rune-ui"))]
     RemoteVoice(RemoteVoiceAction),
+    #[cfg(feature = "rune-ui")]
+    RemoteVoiceRequest(uuid::Uuid, u64, RemoteVoiceAction),
     SaveCharacterVoice(Option<CharacterId>, String),
     SaveAsr(AsrPreferences, Option<String>),
     RefreshSpeechInventory,
     RefreshNativeModels,
-    CheckWorkerUpdates { explicit: bool },
+    CheckWorkerUpdates(Option<uuid::Uuid>),
+    #[cfg(not(feature = "rune-ui"))]
     BrowseWorkers(WorkerBrowserCommand),
     CleanupNativeRuntime,
     SelectNativeRevision {
@@ -236,7 +286,7 @@ pub enum Command {
         backend: String,
     },
     CancelNativePackageInstall,
-    CancelWorkerRecipe,
+    CancelWorkerRecipe(uuid::Uuid),
     RefreshHardware,
     SectionVisibility(neuromita::settings::SettingsArea, bool),
     HidePrivate(bool),
@@ -258,7 +308,7 @@ pub enum Command {
     SetMemoryDedupThreshold(u16),
     Select(ChatOrigin, CharacterId),
     #[cfg(feature = "rune-ui")]
-    SelectRoster(ChatOrigin, neuromita::presentation::ChatRoster),
+    SelectRoster(uuid::Uuid, ChatOrigin, neuromita::presentation::ChatRoster),
     #[cfg(feature = "rune-ui")]
     CancelGroup(ChatOrigin),
     #[cfg(feature = "rune-ui")]
@@ -271,6 +321,10 @@ pub enum Command {
     ResolveSpeechReview(ChatOrigin, u64, Option<String>),
     AttachFile(ChatOrigin, String, String),
     Capture(ChatOrigin, super::capture::Action),
+    #[cfg(feature = "rune-ui")]
+    SubmitChat(uuid::Uuid, ChatOrigin, ChatSubmission),
+    #[cfg(feature = "rune-ui")]
+    CaptureAt(uuid::Uuid, ChatOrigin, super::capture::Action),
     Cancel(ChatOrigin, RequestId),
     Retry(ChatOrigin, RequestId),
     Refresh,
@@ -339,6 +393,27 @@ pub enum WorkerBrowserCommand {
     Stop(uuid::Uuid),
     StopService(neuromita::ai_runtime::AiService, neuromita::settings::InstalledWorkerReference),
     RemoveWorker { id: String, digest: String, model: Option<String> },
+}
+
+pub enum HubWorkerAction {
+    Browse(WorkerBrowserCommand),
+    SelectKnowledge(neuromita::ai_runtime::AiService, neuromita::settings::InstalledWorkerReference),
+}
+
+impl HubWorkerAction {
+    fn recipe_cancellable(&self) -> bool {
+        matches!(self, Self::Browse(WorkerBrowserCommand::PrepareRecipe { .. } | WorkerBrowserCommand::DiscoverRecipeRvc { .. } | WorkerBrowserCommand::ConfirmRecipe { .. }))
+    }
+
+    async fn run(self, selection: WorkerBrowserSelection, native: NativeHubApi, settings: Arc<neuromita::presentation::SettingsPresenter>, cancel: CancellationToken) -> Result<WorkerBrowserUpdate, String> {
+        match self {
+            Self::Browse(action) => selection.run(native, settings, action, cancel).await,
+            Self::SelectKnowledge(service, model) => {
+                settings.select_indexed_knowledge_model(&native, service, model).await?;
+                Ok(WorkerBrowserUpdate::KnowledgeSelected)
+            }
+        }
+    }
 }
 
 pub enum WorkerBrowserUpdate {
@@ -577,6 +652,28 @@ pub enum RemoteVoiceAction {
     Cancel,
 }
 
+pub enum VoiceSetAction {
+    Refresh,
+    Import(PathBuf),
+    #[cfg(not(feature = "rune-ui"))]
+    Export(neuromita::ai_runtime::voice_set::VoiceSetReference, PathBuf),
+    Preview(neuromita::ai_runtime::voice_set::VoiceSetReference),
+    Install(neuromita::ai_runtime::voice_set::VoiceSetReference, String),
+}
+
+impl VoiceSetAction {
+    async fn run(self, native: NativeHubApi) -> Result<VoiceSetUpdate, String> {
+        match self {
+            Self::Refresh => native.refresh_voice_sets().await.map(|_| VoiceSetUpdate::Refreshed),
+            Self::Import(path) => native.start_voice_set_import(path).await.map(|_| VoiceSetUpdate::Requested),
+            #[cfg(not(feature = "rune-ui"))]
+            Self::Export(selection, path) => native.export_voice_set(selection, path).await.map(|_| VoiceSetUpdate::Exported),
+            Self::Preview(selection) => native.voice_set_plan(&selection).await.map(VoiceSetUpdate::Plan),
+            Self::Install(selection, confirmation) => native.start_voice_set_install(&selection, &confirmation).await.map(|_| VoiceSetUpdate::Requested),
+        }
+    }
+}
+
 pub enum VoiceSetUpdate {
     Exported,
     Refreshed,
@@ -604,17 +701,23 @@ pub enum Update {
     CharacterInspector(uuid::Uuid, CharacterId, Result<InspectorOutcome, String>),
     BeatProgress(uuid::Uuid, neuromita::music::batch::BatchSummary),
     BeatFinished(uuid::Uuid, Option<Result<neuromita::music::batch::BatchSummary,String>>, Result<neuromita::game_link::BeatCacheView,String>),
-    NativeUpdateChecked(Result<neuromita::updater::check::NativeUpdateResult, String>),
-    NativeUpdateDownloaded(Result<neuromita::updater::check::NativeDownloadResult, String>),
+    NativeUpdateChecked(uuid::Uuid, Result<neuromita::updater::check::NativeUpdateResult, String>),
+    NativeUpdateDownloaded(uuid::Uuid, Result<neuromita::updater::check::NativeDownloadResult, String>),
     #[cfg(feature = "rune-ui")]
     NativeUpdatePrepared(uuid::Uuid, Result<neuromita::updater::install::PreparedNativeUpdate, String>),
-    Dataset(Result<Box<super::dataset::DatasetView>, String>),
-    DatasetExported(Result<neuromita::finetune::ExportReport, String>),
+    Dataset(uuid::Uuid, Result<Box<super::dataset::DatasetView>, String>),
+    DatasetExported(uuid::Uuid, Result<neuromita::finetune::ExportReport, String>),
     Mcp(neuromita::mcp::McpStatus),
     McpConfiguration(neuromita::settings::McpSettings),
     RuntimeStatus(RuntimeSnapshot),
-    RemoteVoices(RemoteVoiceConfig),
+    #[cfg(not(feature = "rune-ui"))]
+    RemoteVoices(neuromita::remote_voice::RemoteVoiceConfig),
+    #[cfg(not(feature = "rune-ui"))]
     RemoteVoiceState(String, bool),
+    #[cfg(feature = "rune-ui")]
+    RemoteVoiceObserved(neuromita::remote_voice::RemoteVoiceConfiguration),
+    #[cfg(feature = "rune-ui")]
+    RemoteVoiceReceipt(uuid::Uuid, Result<(), String>),
     SpeechSessionStatus(SpeechSessionSnapshot),
     MicrophoneTestStatus(MonitorSnapshot),
     SpeechDraft(neuromita::presentation::SpeechDraftSnapshot),
@@ -625,13 +728,22 @@ pub enum Update {
     SpeechReviewResolved(ChatOrigin, u64, Result<(), String>),
     #[cfg(feature = "rune-ui")]
     DraftEdited(ChatOrigin, u64, Result<neuromita::presentation::SpeechDraftSnapshot, String>),
-    SpeechSelection(SpeechSelector, Result<Box<SpeechSettings>, String>),
+    #[cfg(not(feature = "rune-ui"))]
+    SpeechSelection(SpeechSelector, Result<Box<neuromita::settings::SpeechSettings>, String>),
+    #[cfg(feature = "rune-ui")]
+    SpeechSelectionAt(uuid::Uuid, SpeechSelector, Result<(), String>),
     Hardware(neuromita::presentation::hardware::HardwareView),
     CharacterCatalog(Vec<neuromita::character::CharacterDefinition>),
     SpeechDevices(Vec<AudioInputDevice>),
     NativeModels(Box<NativeWorkflowSnapshot>),
+    #[cfg(not(feature = "rune-ui"))]
     WorkerBrowser(Result<WorkerBrowserUpdate, String>),
+    #[cfg(feature = "rune-ui")]
+    WorkerBrowserAt(uuid::Uuid, Result<WorkerBrowserUpdate, String>),
+    #[cfg(not(feature = "rune-ui"))]
     VoiceSet(Result<VoiceSetUpdate, String>),
+    #[cfg(feature = "rune-ui")]
+    VoiceSetAt(uuid::Uuid, Result<VoiceSetUpdate, String>),
     NativeReleaseCatalog(Vec<NativeAuthorizedRelease>, NativeRevisionOverview),
     IndexedCatalog(Box<neuromita::ai_runtime::native_worker_package::IndexedCatalog>),
     WorkerCatalogError(String),
@@ -657,6 +769,10 @@ pub enum Update {
     GraphPreviewResult(uuid::Uuid, Result<GraphPreviewReport, String>),
     GraphApplyResult(uuid::Uuid, Result<(), String>),
     Confirmation(ChatOrigin, Option<(ConversationChange, usize)>),
+    #[cfg(feature = "rune-ui")]
+    ChangePreviewReceipt(uuid::Uuid, ChatOrigin, Result<(ConversationChange, usize), String>),
+    #[cfg(feature = "rune-ui")]
+    ChangeDecisionReceipt(uuid::Uuid, ChatOrigin, Result<(), String>),
     Diagnostics(ChatOrigin, String),
     DiagnosticView(ChatOrigin, uuid::Uuid, Option<Arc<neuromita::request::DiagnosticView>>),
     Selection(ChatSelection),
@@ -672,6 +788,10 @@ pub enum Update {
     },
     PresetCreated(PresetId, PresetRecord),
     AdminSaved,
+    #[cfg(feature = "rune-ui")]
+    SettingsReceipt(uuid::Uuid, Result<u64, String>),
+    #[cfg(feature = "rune-ui")]
+    RvcSelected(uuid::Uuid, Result<(), String>),
     InterfaceLanguage(neuromita::settings::Language),
     InterfaceLanguageError(String),
     Chess(Result<Option<Box<neuromita::games::chess::ChessProjection>>, String>),
@@ -698,6 +818,8 @@ pub enum Update {
     PresetChecked(u64, Result<Vec<neuromita::generation::preset_probe::ProbeModel>, String>),
     AdminError(String),
     CharacterProfileError(CharacterId, String),
+    #[cfg(feature = "rune-ui")]
+    CharacterProfileReceipt(uuid::Uuid, CharacterId, Result<u64, String>),
     CharacterHistory(u64, CharacterId, Result<Box<neuromita::presentation::ConversationHistoryPage>, String>),
     CharacterHistoryAction(u64, CharacterId, Result<CharacterHistoryOutcome, String>),
     Stopped,
@@ -712,6 +834,12 @@ pub enum Update {
     Sent(ChatOrigin, String),
     FileAttached(ChatOrigin, String, String),
     VideoCapture(super::capture::View),
+    #[cfg(feature = "rune-ui")]
+    ChatReceipt(uuid::Uuid, ChatOrigin, Result<(), String>),
+    #[cfg(feature = "rune-ui")]
+    CaptureReceipt(uuid::Uuid, ChatOrigin, Result<(), String>),
+    #[cfg(feature = "rune-ui")]
+    RosterReceipt(uuid::Uuid, ChatOrigin, Result<ChatSelection, String>),
     #[cfg(feature = "rune-ui")]
     MessageImage(ChatOrigin, uuid::Uuid, Result<Vec<u8>, String>),
     Error(String),
@@ -735,6 +863,58 @@ impl SpeechSelector {
             _ => false,
         }
     }
+}
+
+struct SpeechTasks {
+    tasks: tokio::task::JoinSet<Result<(), String>>,
+    requests: HashMap<tokio::task::Id, (uuid::Uuid, SpeechSelector)>,
+}
+
+impl SpeechTasks {
+    fn new() -> Self { Self { tasks: tokio::task::JoinSet::new(), requests: HashMap::new() } }
+
+    fn start(&mut self, ticket: uuid::Uuid, selector: SpeechSelector, settings: Arc<neuromita::presentation::SettingsPresenter>, native: NativeHubApi) -> Option<(uuid::Uuid, SpeechSelector, Result<(), String>)> {
+        let requested = selector.clone();
+        self.start_work(ticket, selector, async move {
+            match requested {
+                SpeechSelector::Model(service, model) => settings.select_speech_model(Some(&native), service, Some(model)).await,
+                SpeechSelector::VoiceSet(selection) => settings.select_voice_set(&native, Some(selection)).await,
+            }
+        })
+    }
+
+    fn start_work(&mut self, ticket: uuid::Uuid, selector: SpeechSelector, work: impl std::future::Future<Output = Result<(), String>> + Send + 'static) -> Option<(uuid::Uuid, SpeechSelector, Result<(), String>)> {
+        if self.requests.values().any(|(active, _)| *active == ticket) { return None; }
+        if self.requests.values().any(|(_, pending)| selector.same_picker(pending)) {
+            return Some((ticket, selector, Err("A selection is already in progress for this picker".into())));
+        }
+        let task = self.tasks.spawn(work);
+        self.requests.insert(task.id(), (ticket, selector));
+        None
+    }
+
+    fn busy(&self) -> bool { !self.tasks.is_empty() }
+
+    async fn complete(&mut self) -> Option<(uuid::Uuid, SpeechSelector, Result<(), String>)> {
+        let (id, result) = match self.tasks.join_next_with_id().await? {
+            Ok((id, result)) => (id, result),
+            Err(error) => (error.id(), Err(error.to_string())),
+        };
+        let (ticket, selector) = self.requests.remove(&id)?;
+        Some((ticket, selector, result))
+    }
+}
+
+fn start_worker_operation(tasks: &mut ReceiptTask<WorkerOperation>, recipe_cancel: &mut Option<CancellationToken>, ticket: uuid::Uuid, action: HubWorkerAction, selection: WorkerBrowserSelection, native: NativeHubApi, settings: Arc<neuromita::presentation::SettingsPresenter>) -> Option<Update> {
+    let cancel = CancellationToken::new();
+    if !tasks.busy() { *recipe_cancel = action.recipe_cancellable().then(|| cancel.clone()); }
+    let operation = WorkerOperation(ticket);
+    tasks.start(operation, async move { operation.finish(action.run(selection, native, settings, cancel).await) })
+}
+
+fn start_voice_operation(tasks: &mut ReceiptTask<VoiceSetOperation>, ticket: uuid::Uuid, action: VoiceSetAction, native: NativeHubApi) -> Option<Update> {
+    let operation = VoiceSetOperation(ticket);
+    tasks.start(operation, async move { operation.finish(action.run(native).await) })
 }
 
 pub struct DesktopRuntime {
@@ -792,13 +972,21 @@ impl DesktopRuntime {
                     let failure = match &update {
                         Update::Error(_) => Some((0, "core")),
                         Update::AdminError(_) => Some((1, "administration")),
+                        #[cfg(feature = "rune-ui")]
+                        Update::SettingsReceipt(_, Err(_)) | Update::RvcSelected(_, Err(_)) => Some((1, "administration")),
                         Update::WorkerCatalogError(_) => Some((2, "worker_catalog")),
                         Update::NativeError(_) => Some((3, "native_model")),
                         Update::ReleaseError(_) => Some((4, "release")),
                         Update::MemoryError(_) | Update::MemoryEditError(..) => Some((5, "memory")),
                         Update::ConversationError(..) | Update::ChatError(..) => Some((6, "conversation")),
+                        #[cfg(feature = "rune-ui")]
+                        Update::ChatReceipt(_, _, Err(_)) | Update::CaptureReceipt(_, _, Err(_))
+                        | Update::RosterReceipt(_, _, Err(_)) | Update::ChangePreviewReceipt(_, _, Err(_))
+                        | Update::ChangeDecisionReceipt(_, _, Err(_)) => Some((6, "conversation")),
                         Update::InterfaceLanguageError(_) => Some((7, "localization")),
                         Update::CharacterProfileError(..) => Some((8, "character")),
+                        #[cfg(feature = "rune-ui")]
+                        Update::CharacterProfileReceipt(_, _, Err(_)) => Some((8, "character")),
                         Update::GuideRejected { .. } => Some((9, "guide")),
                         _ => None,
                     };
@@ -997,7 +1185,7 @@ pub(crate) fn native_backend(value: &str) -> Option<NativeBackend> {
     }
 }
 
-fn remote_message(phase: &str) -> &'static str {
+pub(crate) fn remote_message(phase: &str) -> &'static str {
     match phase {
         "previewing" => "Синтез и воспроизведение…",
         "completed" => "Голос воспроизведён",
@@ -1006,6 +1194,57 @@ fn remote_message(phase: &str) -> &'static str {
         "failed" => "Проверка не удалась",
         _ => "",
     }
+}
+
+fn execute_remote_voice(
+    owner: &neuromita::presentation::RemoteVoicePresenter,
+    action: RemoteVoiceAction,
+    revision: Option<u64>,
+) -> Result<neuromita::remote_voice::RemoteVoiceAdminSnapshot, String> {
+    let result = match action {
+        RemoteVoiceAction::Preview(text, character, preset) => owner.preview(text, character, preset, revision),
+        RemoteVoiceAction::Cancel => match revision {
+            Some(revision) => owner.cancel_at_revision(revision),
+            None => Ok(owner.cancel()),
+        },
+        RemoteVoiceAction::Add => owner.change(RemoteVoiceCatalogAction::Add, revision),
+        RemoteVoiceAction::Delete => owner.change(RemoteVoiceCatalogAction::Delete, revision),
+        RemoteVoiceAction::SelectWithSave(id, preset) => owner.change(RemoteVoiceCatalogAction::SelectWithSave(id, preset), revision),
+        RemoteVoiceAction::Save(preset) => owner.change(RemoteVoiceCatalogAction::Save(preset), revision),
+    };
+    result.map_err(|error| error.to_string())
+}
+
+#[cfg(feature = "rune-ui")]
+async fn execute_settings_mutation(
+    api: &GuiPresenter,
+    telegram: &neuromita::presentation::TelegramPresenter,
+    mutation: SettingsMutation,
+    publish: &impl Fn(Update),
+) -> Result<u64, String> {
+    use SettingsMutation as M;
+    use super::administration::execute;
+    match mutation {
+        M::Standard(revision, edit) => api.settings.save_standard(revision, edit).await.map_err(|e| e.to_string())?,
+        M::Visibility(area, on) => execute(api, Command::SectionVisibility(area, on))?,
+        M::HidePrivate(on) => execute(api, Command::HidePrivate(on))?,
+        M::Structured(mode) => execute(api, Command::StructuredDisplay(mode))?,
+        M::Tts(value) => {
+            execute(api, Command::SaveTts(value))?;
+            // Refreshing the voice provider is a separate effect, not a settings-write receipt.
+            if let Err(error) = telegram.refresh_voice().await { publish(Update::AdminError(error)); }
+            let status = telegram.snapshot();
+            publish(Update::TelegramAuth { phase: i32::from(status.phase), status: format!("Telegram: {}", status.status) });
+        }
+        M::VoiceInLauncher(on) => execute(api, Command::VoiceInLauncher(on))?,
+        M::VoiceInGame(on) => execute(api, Command::VoiceInGame(on))?,
+        M::Volume(value) => Volume::new(value).and_then(|v| api.conversation.set_volume(v)).map_err(|e| e.to_string())?,
+        M::AsrEnabled(on) => api.settings.set_asr_enabled(on).map_err(|e| e.to_string())?,
+        M::Asr(value, language) => execute(api, Command::SaveAsr(value, language))?,
+    }
+    // Observe at least this authoritative revision before unlocking the editor. A later external
+    // write may supersede the requested value, so value equality alone is not acknowledgement.
+    api.settings.snapshot().map(|snapshot| snapshot.revision).map_err(|e| e.to_string())
 }
 
 async fn observe(
@@ -1021,8 +1260,12 @@ async fn observe(
         .as_ref()
         .ok_or("Remote Voice administration was not initialized")?;
     let mut remote_updates = remote_admin.observe();
+    #[cfg(not(feature = "rune-ui"))]
     let mut remote_revision = remote_admin.snapshot().revision;
+    #[cfg(not(feature = "rune-ui"))]
     publish(Update::RemoteVoices(remote_admin.config()));
+    #[cfg(feature = "rune-ui")]
+    publish(Update::RemoteVoiceObserved(remote_admin.configuration_snapshot()));
     let telegram_admin = administration
         .telegram
         .as_ref()
@@ -1033,17 +1276,17 @@ async fn observe(
     let _ = administration.releases.refresh();
     let presenter = &administration.conversation;
     let mut media = super::capture::State::new(presenter.clone());
-    let mut preset_checks = tokio::task::JoinSet::new();
-    let mut update_tasks = tokio::task::JoinSet::<Update>::new();
-    let mut dataset_tasks = tokio::task::JoinSet::<Update>::new();
+    let mut preset_checks = LatestTask::new();
+    let mut update_tasks = ReceiptTask::new();
+    let mut dataset_tasks = ReceiptTask::new();
     let mut beat_tasks = tokio::task::JoinSet::<Update>::new();
-    let mut beat_job: Option<(uuid::Uuid, CancellationToken)> = None;
+    let mut beat_job: Option<(uuid::Uuid, bool, CancellationToken)> = None;
     let (beat_progress, mut beat_updates) = tokio::sync::watch::channel(None);
     publish(Update::VideoCapture(media.view()));
     let mut connections = administration.connections.observe();
     let mut memories = MemoryWatch::start(administration, CharacterId::Crazy)?;
     let (recall_updates, mut recall_results) = mpsc::unbounded_channel();
-    let mut pending: Option<(ChatOrigin, ConversationChangePreview)> = None;
+    let mut pending: Option<(Option<uuid::Uuid>, ChatOrigin, ConversationChangePreview)> = None;
     let telegram_status = telegram_admin.snapshot();
     publish(Update::TelegramAuth {
         phase: i32::from(telegram_status.phase),
@@ -1112,8 +1355,8 @@ async fn observe(
     let mut installed_inventory = native_owner.observe_inventory();
     let mut native_download_updates = native_owner.observe_download();
     let mut worker_index_checks = tokio::task::JoinSet::new();
-    let mut worker_index_explicit = false;
-    let mut report_worker_index = false;
+    let mut worker_index_explicit = None::<uuid::Uuid>;
+    let mut report_worker_index = None::<uuid::Uuid>;
     let mut indexed_catalog = tokio::task::JoinSet::new();
     let mut catalog_dirty = true;
     #[cfg(feature = "rune-ui")]
@@ -1130,14 +1373,13 @@ async fn observe(
     let mut native_discovery = tokio::task::JoinSet::new();
     let native = native_owner.clone();
     native_discovery.spawn(async move { native.refresh().await });
-    let mut worker_browser = tokio::task::JoinSet::new();
+    let mut worker_browser = ReceiptTask::new();
     let mut worker_recipe_cancel: Option<CancellationToken> = None;
-    let mut voice_set_tasks = tokio::task::JoinSet::new();
-    let mut speech_model_tasks = tokio::task::JoinSet::new();
-    let mut speech_model_requests = HashMap::new();
+    let mut voice_set_tasks = ReceiptTask::new();
+    let mut speech_model_tasks = SpeechTasks::new();
     let mut worker_selection = WorkerBrowserSelection::default();
     let mut refresh_views = true;
-    let publish_speech_selection = |selector, result: Result<(), String>| {
+    let publish_speech_selection = |ticket: uuid::Uuid, selector, result: Result<(), String>| {
         let snapshot = result.and_then(|()| {
             administration
                 .settings
@@ -1145,7 +1387,10 @@ async fn observe(
                 .map(|settings| Box::new(settings.values.speech.clone()))
                 .map_err(|error| error.to_string())
         });
-        publish(Update::SpeechSelection(selector, snapshot));
+        #[cfg(feature = "rune-ui")]
+        publish(Update::SpeechSelectionAt(ticket, selector, snapshot.map(|_| ())));
+        #[cfg(not(feature = "rune-ui"))]
+        { let _ = ticket; publish(Update::SpeechSelection(selector, snapshot)); }
     };
     loop {
         if refresh_views {
@@ -1244,7 +1489,7 @@ async fn observe(
         tokio::select! {
             biased;
             _ = stop.cancelled() => {
-                if let Some((_, cancel)) = beat_job.take() { cancel.cancel(); }
+                if let Some((_, _, cancel)) = beat_job.take() { cancel.cancel(); }
                 while beat_tasks.join_next().await.is_some() {}
                 return Ok(());
             },
@@ -1289,18 +1534,18 @@ async fn observe(
                 refresh_views = false;
                 publish(Update::VideoCapture(media.view()));
             }
-            checked = preset_checks.join_next(), if !preset_checks.is_empty() => {
-                if let Some(Ok((ticket, result))) = checked { publish(Update::PresetChecked(ticket, result)); }
+            checked = preset_checks.complete(), if preset_checks.busy() => {
+                if let Some(update) = checked { publish(update); }
                 refresh_views = false;
             }
-            result = update_tasks.join_next(), if !update_tasks.is_empty() => {
-                if let Some(Ok(update)) = result { publish(update); }
+            result = update_tasks.complete(), if update_tasks.busy() => {
+                if let Some(update) = result { publish(update); }
                 refresh_views = false;
             }
             changed = beat_updates.changed() => {
                 if changed.is_ok() {
                     if let Some((ticket,summary)) = *beat_updates.borrow_and_update() {
-                        if beat_job.as_ref().is_some_and(|(active,_)| *active == ticket) {
+                        if beat_job.as_ref().is_some_and(|(active,_,_)| *active == ticket) {
                             publish(Update::BeatProgress(ticket,summary));
                         }
                     }
@@ -1308,117 +1553,126 @@ async fn observe(
                 refresh_views = false;
             },
             result = beat_tasks.join_next(), if !beat_tasks.is_empty() => {
-                if let Some((ticket,_)) = beat_job.take() {
+                if let Some((ticket,index,_)) = beat_job.take() {
+                    let failed = |error: String| Update::BeatFinished(ticket, index.then(|| Err(error.clone())), Err(error));
                     match result {
                         Some(Ok(update)) => publish(update),
-                        Some(Err(e)) => publish(Update::BeatFinished(ticket,None,Err(e.to_string()))),
-                        None => publish(Update::BeatFinished(ticket,None,Err("Beat worker stopped".into()))),
+                        Some(Err(e)) => publish(failed(e.to_string())),
+                        None => publish(failed("Beat worker stopped".into())),
                     }
                 }
                 refresh_views = false;
             },
-            result = dataset_tasks.join_next(), if !dataset_tasks.is_empty() => {
-                if let Some(Ok(update)) = result { publish(update); }
+            result = dataset_tasks.complete(), if dataset_tasks.busy() => {
+                if let Some(update) = result { publish(update); }
                 refresh_views = false;
             }
             command = receive.recv() => match command {
-                Some(Command::SaveStandard(revision, edit)) => {
-                    match administration.settings.save_standard(revision, edit).await {
-                        Ok(()) => publish(Update::AdminSaved),
-                        Err(error) => publish(Update::AdminError(error.to_string())),
-                    }
+                #[cfg(feature = "rune-ui")]
+                Some(Command::SettingsEdit(ticket, edit)) => {
+                    let result = execute_settings_mutation(administration, telegram_admin, edit, publish).await;
+                    publish(Update::SettingsReceipt(ticket, result));
                 },
-                Some(Command::CheckNativeUpdate) => {
-                    if update_tasks.is_empty() {
-                        let repository = app.download_sources().active().application_repository.clone();
-                        update_tasks.spawn(async move {
-                            let result = tokio::time::timeout(Duration::from_secs(18), neuromita::updater::check::check_native_update(&repository)).await
-                                .map_err(|e|e.to_string()).and_then(|r|r.map_err(|e|e.to_string()));
-                            Update::NativeUpdateChecked(result)
-                        });
-                    }
+                Some(Command::CheckNativeUpdate(ticket)) => {
+                    let repository = app.download_sources().active().application_repository.clone();
+                    if let Some(rejection) = update_tasks.start(NativeUpdateOperation::Check(ticket), async move {
+                        let result = tokio::time::timeout(Duration::from_secs(18), neuromita::updater::check::check_native_update(&repository)).await
+                            .map_err(|e|e.to_string()).and_then(|r|r.map_err(|e|e.to_string()));
+                        Update::NativeUpdateChecked(ticket, result)
+                    }) { publish(rejection); }
                     refresh_views = false;
                 },
-                Some(Command::DownloadNativeUpdate) => {
-                    if update_tasks.is_empty() {
-                        let directory = directory.to_owned();
-                        let repository = app.download_sources().active().application_repository.clone();
-                        let cancel = stop.child_token();
-                        update_tasks.spawn(async move {
-                            let result = match neuromita::portable::PortableDataRoot::resolve(Some(&directory)) {
-                                Ok(root) => tokio::time::timeout(Duration::from_secs(180),neuromita::updater::check::download_native_update(&repository,&root,&cancel)).await.map_err(|e|e.to_string()).and_then(|r|r.map_err(|e|e.to_string())),
-                                Err(e) => Err(e.to_string()),
-                            };
-                            Update::NativeUpdateDownloaded(result)
-                        });
-                    }
+                Some(Command::DownloadNativeUpdate(ticket)) => {
+                    let directory = directory.to_owned();
+                    let repository = app.download_sources().active().application_repository.clone();
+                    let cancel = stop.child_token();
+                    if let Some(rejection) = update_tasks.start(NativeUpdateOperation::Download(ticket), async move {
+                        let result = match neuromita::portable::PortableDataRoot::resolve(Some(&directory)) {
+                            Ok(root) => tokio::time::timeout(Duration::from_secs(180),neuromita::updater::check::download_native_update(&repository,&root,&cancel)).await.map_err(|e|e.to_string()).and_then(|r|r.map_err(|e|e.to_string())),
+                            Err(e) => Err(e.to_string()),
+                        };
+                        Update::NativeUpdateDownloaded(ticket, result)
+                    }) { publish(rejection); }
                     refresh_views = false;
                 },
                 #[cfg(feature = "rune-ui")]
                 Some(Command::PrepareNativeUpdate(ticket, review)) => {
-                    if update_tasks.is_empty() {
-                        let directory = directory.to_owned();
-                        let repository = app.download_sources().active().application_repository.clone();
-                        let cancel = stop.child_token();
-                        update_tasks.spawn(async move {
-                            let result = match neuromita::portable::PortableDataRoot::resolve(Some(&directory)) {
-                                Ok(root) => tokio::time::timeout(Duration::from_secs(180),neuromita::updater::install::prepare_reviewed_native_update(&repository,&root,&review,&cancel)).await.map_err(|e|e.to_string()).and_then(|r|r.map_err(|e|e.to_string())),
-                                Err(e) => Err(e.to_string()),
-                            };
-                            Update::NativeUpdatePrepared(ticket, result)
-                        });
-                    } else {
-                        publish(Update::NativeUpdatePrepared(ticket,Err("Update operation already in progress".into())));
-                    }
+                    let directory = directory.to_owned();
+                    let repository = app.download_sources().active().application_repository.clone();
+                    let cancel = stop.child_token();
+                    if let Some(rejection) = update_tasks.start(NativeUpdateOperation::Prepare(ticket), async move {
+                        let result = match neuromita::portable::PortableDataRoot::resolve(Some(&directory)) {
+                            Ok(root) => tokio::time::timeout(Duration::from_secs(180),neuromita::updater::install::prepare_reviewed_native_update(&repository,&root,&review,&cancel)).await.map_err(|e|e.to_string()).and_then(|r|r.map_err(|e|e.to_string())),
+                            Err(e) => Err(e.to_string()),
+                        };
+                        Update::NativeUpdatePrepared(ticket, result)
+                    }) { publish(rejection); }
                     refresh_views = false;
                 },
                 Some(Command::BeatCache(ticket,index)) => {
-                    if beat_job.is_some() {
-                        publish(Update::BeatFinished(ticket,None,Err("Beat operation already in progress".into())));
+                    let failed = |error: String| Update::BeatFinished(ticket, index.then(|| Err(error.clone())), Err(error));
+                    if let Some((active,_,_)) = &beat_job {
+                        if *active != ticket { publish(failed("Beat operation already in progress".into())); }
                     } else if let Some(owner) = app.game_link().cloned() {
                         let cancel = stop.child_token();
-                        beat_job = Some((ticket,cancel.clone()));
+                        beat_job = Some((ticket,index,cancel.clone()));
                         let progress = beat_progress.clone();
                         beat_tasks.spawn_blocking(move || {
                             let result = index.then(|| owner.index_beats(&cancel, |summary| { progress.send_replace(Some((ticket,summary))); }));
                             Update::BeatFinished(ticket,result,owner.beat_cache_view())
                         });
-                    } else { publish(Update::BeatFinished(ticket,None,Err("GameLink is unavailable".into()))); }
+                    } else { publish(failed("GameLink is unavailable".into())); }
                     refresh_views = false;
                 },
                 Some(Command::CancelBeatIndex(ticket)) => {
-                    if let Some((active,cancel)) = &beat_job { if *active == ticket { cancel.cancel(); } }
+                    if let Some((active,_,cancel)) = &beat_job { if *active == ticket { cancel.cancel(); } }
                     refresh_views = false;
                 },
-                Some(Command::Dataset(action,query)) => {
-                    if dataset_tasks.is_empty() {
-                        let owner = app.finetune().cloned();let profile=directory.to_owned();
-                        dataset_tasks.spawn(async move {
-                            let result = tokio::task::spawn_blocking(move || super::dataset::execute(&profile,owner.as_ref(),action,query)).await.map_err(|e|e.to_string()).and_then(|r|r);
-                            Update::Dataset(result)
-                        });
-                    }
+                Some(Command::Dataset(ticket, action,query)) => {
+                    let owner = app.finetune().cloned();let profile=directory.to_owned();
+                    if let Some(rejection) = dataset_tasks.start(DatasetOperation::Query(ticket), async move {
+                        let result = tokio::task::spawn_blocking(move || super::dataset::execute(&profile,owner.as_ref(),action,query)).await.map_err(|e|e.to_string()).and_then(|r|r);
+                        Update::Dataset(ticket, result)
+                    }) { publish(rejection); }
                     refresh_views = false;
                 },
-                Some(Command::ExportDataset(format,path,directory,filters)) => {
-                    if dataset_tasks.is_empty() {
-                        let owner = app.finetune().cloned();
-                        dataset_tasks.spawn(async move {
-                            let result = tokio::task::spawn_blocking(move || {
-                                let owner = owner.filter(|o|o.data_dir()==directory).ok_or("The active collector changed")?;
-                                owner.store().export(&filters,format,&path).map_err(|e|e.to_string())
-                            }).await.map_err(|e|e.to_string()).and_then(|r|r);
-                            Update::DatasetExported(result)
-                        });
-                    }
+                Some(Command::ExportDataset(ticket,format,path,directory,filters)) => {
+                    let owner = app.finetune().cloned();
+                    if let Some(rejection) = dataset_tasks.start(DatasetOperation::Export(ticket), async move {
+                        let result = tokio::task::spawn_blocking(move || {
+                            let owner = owner.filter(|o|o.data_dir()==directory).ok_or("The active collector changed")?;
+                            owner.store().export(&filters,format,&path).map_err(|e|e.to_string())
+                        }).await.map_err(|e|e.to_string()).and_then(|r|r);
+                        Update::DatasetExported(ticket, result)
+                    }) { publish(rejection); }
                     refresh_views = false;
                 },
                 Some(Command::CheckPreset(ticket, id, probe)) => {
-                    preset_checks.abort_all();
                     let owner = administration.presets.clone();
-                    preset_checks.spawn(async move { (ticket, owner.check_connection(id, probe).await) });
+                    preset_checks.start(PresetProbeOperation(ticket), async move { Update::PresetChecked(ticket, owner.check_connection(id, probe).await) });
+                    refresh_views = false;
                 },
-                Some(Command::CancelPresetCheck) => { preset_checks.abort_all(); },
+                Some(Command::CancelPresetCheck(ticket)) => { preset_checks.cancel(PresetProbeOperation(ticket)); refresh_views = false; },
+                #[cfg(feature = "rune-ui")]
+                Some(Command::SaveCharacterProfileAt(ticket, character, revision, edited)) => {
+                    let result = super::administration::save_character_profile(administration, character, revision, edited);
+                    publish(Update::CharacterProfileReceipt(ticket, character, result));
+                },
+                #[cfg(feature = "rune-ui")]
+                Some(Command::RetryCharacterProfileSaveAt(ticket, character, revision, expected)) => {
+                    let result = administration.settings.snapshot().map_err(|e| e.to_string()).and_then(|snapshot| {
+                        if snapshot.values.characters.for_character(character) != &expected
+                            || snapshot.revision < revision {
+                            return Err("Character profile changed before retry".into());
+                        }
+                        if snapshot.persisted_revision.is_some_and(|r| r >= revision) {
+                            return Ok(revision);
+                        }
+                        administration.settings.retry_failed_save().map_err(|e| e.to_string())?;
+                        Ok(revision)
+                    });
+                    publish(Update::CharacterProfileReceipt(ticket, character, result));
+                },
                 Some(command @ Command::SaveCharacterProfile(character, ..)) |
                 Some(command @ Command::RetryCharacterProfileSave(character)) => {
                     match super::administration::execute(administration, command) {
@@ -1499,72 +1753,59 @@ async fn observe(
                         Err(error) => publish(Update::AdminError(error)),
                     }
                 },
-                Some(Command::SelectSpeechModel(service, model)) => {
-                    let selector = SpeechSelector::Model(service, model.clone());
-                    if speech_model_requests.values().any(|pending| selector.same_picker(pending)) {
-                        publish_speech_selection(selector, Err("A model selection is already in progress for this service".into()));
-                    } else {
-                        let presenter = administration.settings.clone();
-                        let native = native_owner.clone();
-                        let task = speech_model_tasks.spawn(async move {
-                            presenter.select_speech_model(Some(&native), service, Some(model)).await
-                        });
-                        speech_model_requests.insert(task.id(), selector);
-                    }
+                #[cfg(feature = "rune-ui")]
+                Some(Command::SpeechSelectAt(ticket, selector)) => {
+                    if let Some((ticket, selector, result)) = speech_model_tasks.start(ticket, selector, administration.settings.clone(), native_owner.clone()) { publish_speech_selection(ticket, selector, result); }
                     refresh_views = false;
                 },
+                #[cfg(not(feature = "rune-ui"))]
+                Some(Command::SelectSpeechModel(service, model)) => {
+                    if let Some((ticket, selector, result)) = speech_model_tasks.start(uuid::Uuid::new_v4(), SpeechSelector::Model(service, model), administration.settings.clone(), native_owner.clone()) { publish_speech_selection(ticket, selector, result); }
+                    refresh_views = false;
+                },
+                #[cfg(not(feature = "rune-ui"))]
                 Some(Command::SelectRvcModel(model)) => {
                     match administration.settings.select_rvc_model(native_owner, Some(model)).await { Ok(()) => publish(Update::AdminSaved), Err(error) => publish(Update::AdminError(error)) }
                     catalog_dirty = true;
                 },
+                #[cfg(feature = "rune-ui")]
+                Some(Command::SelectRvcModelAt(ticket, model)) => {
+                    let result = administration.settings.select_rvc_model(native_owner, Some(model)).await;
+                    publish(Update::RvcSelected(ticket, result));
+                    catalog_dirty = true;
+                },
+                #[cfg(not(feature = "rune-ui"))]
                 Some(Command::SelectVoiceSet(selection)) => {
-                    let selector = SpeechSelector::VoiceSet(selection.clone());
-                    if speech_model_requests.values().any(|pending| selector.same_picker(pending)) {
-                        publish_speech_selection(selector, Err("A VoiceSet selection is already in progress".into()));
-                    } else {
-                        let presenter = administration.settings.clone();
-                        let native = native_owner.clone();
-                        let task = speech_model_tasks.spawn(async move {
-                            presenter.select_voice_set(&native, Some(selection)).await
-                        });
-                        speech_model_requests.insert(task.id(), selector);
-                    }
+                    if let Some((ticket, selector, result)) = speech_model_tasks.start(uuid::Uuid::new_v4(), SpeechSelector::VoiceSet(selection), administration.settings.clone(), native_owner.clone()) { publish_speech_selection(ticket, selector, result); }
                     refresh_views = false;
                 },
+                #[cfg(feature = "rune-ui")]
+                Some(Command::VoiceSetAt(ticket, action)) => {
+                    if let Some(update) = start_voice_operation(&mut voice_set_tasks, ticket, action, native_owner.clone()) { publish(update); }
+                    refresh_views = false;
+                },
+                #[cfg(not(feature = "rune-ui"))]
                 Some(command @ (Command::RefreshVoiceSets | Command::PreviewVoiceSet(_) | Command::InstallVoiceSet(..) | Command::ImportVoiceSet(_) | Command::ExportVoiceSet(..))) => {
-                    if voice_set_tasks.is_empty() {
-                        let native = native_owner.clone();
-                        voice_set_tasks.spawn(async move {
-                            match command {
-                                Command::RefreshVoiceSets => native.refresh_voice_sets().await.map(|_| VoiceSetUpdate::Refreshed),
-                                Command::ImportVoiceSet(path) => native.start_voice_set_import(path).await.map(|_| VoiceSetUpdate::Requested),
-                                Command::ExportVoiceSet(selection, path) => native.export_voice_set(selection, path).await.map(|_| VoiceSetUpdate::Exported),
-                                Command::PreviewVoiceSet(selection) => native.voice_set_plan(&selection).await.map(VoiceSetUpdate::Plan),
-                                Command::InstallVoiceSet(selection, confirmation) => native.start_voice_set_install(&selection, &confirmation).await.map(|_| VoiceSetUpdate::Requested),
-                                _ => unreachable!(),
-                            }
-                        });
-                    } else {
-                        publish(Update::VoiceSet(Err("Другая операция набора озвучки уже выполняется".into())));
-                    }
+                    let action = match command {
+                        Command::RefreshVoiceSets => VoiceSetAction::Refresh,
+                        Command::ImportVoiceSet(path) => VoiceSetAction::Import(path),
+                        Command::ExportVoiceSet(selection, path) => VoiceSetAction::Export(selection, path),
+                        Command::PreviewVoiceSet(selection) => VoiceSetAction::Preview(selection),
+                        Command::InstallVoiceSet(selection, confirmation) => VoiceSetAction::Install(selection, confirmation),
+                        _ => unreachable!(),
+                    };
+                    if let Some(update) = start_voice_operation(&mut voice_set_tasks, uuid::Uuid::new_v4(), action, native_owner.clone()) { publish(update); }
                     refresh_views = false;
                 },
+                #[cfg(not(feature = "rune-ui"))]
                 Some(Command::SetVoiceConversion(model, enabled)) => {
                     let result = administration.settings.set_tts_voice_conversion(native_owner, &model, enabled).await.map(|_| WorkerBrowserUpdate::VoiceConversionSaved);
                     publish(Update::WorkerBrowser(result));
                     catalog_dirty = true;
                 },
+                #[cfg(not(feature = "rune-ui"))]
                 Some(Command::SelectKnowledgeModel(service, model)) => {
-                    if worker_browser.is_empty() {
-                        let settings = administration.settings.clone();
-                        let native = native_owner.clone();
-                        worker_browser.spawn(async move {
-                            settings.select_indexed_knowledge_model(&native, service, model).await?;
-                            Ok(WorkerBrowserUpdate::KnowledgeSelected)
-                        });
-                    } else {
-                        publish(Update::WorkerBrowser(Err("Другая операция AI Hub уже выполняется".into())));
-                    }
+                    if let Some(update) = start_worker_operation(&mut worker_browser, &mut worker_recipe_cancel, uuid::Uuid::new_v4(), HubWorkerAction::SelectKnowledge(service, model), worker_selection.clone(), native_owner.clone(), administration.settings.clone()) { publish(update); }
                     refresh_views = false;
                 },
                 Some(Command::StartLocalTts) => {
@@ -1624,35 +1865,24 @@ async fn observe(
                     let status = telegram_admin.disconnect().await;
                     publish(Update::TelegramAuth { phase: i32::from(status.phase), status: format!("Telegram: {}", status.status) });
                 },
+                #[cfg(not(feature = "rune-ui"))]
                 Some(Command::RemoteVoice(action)) => {
-                    let result = match action {
-                        RemoteVoiceAction::Preview(text, character, preset) => {
-                            remote_admin.preview(text, character, preset, Some(remote_revision))
-                                .map_err(|error| error.to_string())
-                        }
-                        RemoteVoiceAction::Cancel => Ok(remote_admin.cancel()),
-                        action => {
-                            let change = match action {
-                                RemoteVoiceAction::Add => RemoteVoiceCatalogAction::Add,
-                                RemoteVoiceAction::Delete => RemoteVoiceCatalogAction::Delete,
-                                RemoteVoiceAction::SelectWithSave(id, preset) =>
-                                    RemoteVoiceCatalogAction::SelectWithSave(id, preset),
-                                RemoteVoiceAction::Save(preset) => RemoteVoiceCatalogAction::Save(preset),
-                                RemoteVoiceAction::Preview(..) | RemoteVoiceAction::Cancel => unreachable!(),
-                            };
-                            remote_admin.change(change, Some(remote_revision)).map_err(|e| e.to_string())
-                        }
-                    };
-                    match result {
+                    let expected = (!matches!(&action, RemoteVoiceAction::Cancel)).then_some(remote_revision);
+                    match execute_remote_voice(remote_admin, action, expected) {
                         Ok(state) => {
                             remote_revision = state.revision;
                             publish(Update::RemoteVoices(remote_admin.config()));
                             publish(Update::RemoteVoiceState(remote_message(&state.phase).into(), state.busy));
                         }
-                        Err(error) => {
-                            publish(Update::RemoteVoiceState(error, remote_admin.snapshot().busy));
-                        }
+                        Err(error) => publish(Update::RemoteVoiceState(error, remote_admin.snapshot().busy)),
                     }
+                },
+                #[cfg(feature = "rune-ui")]
+                Some(Command::RemoteVoiceRequest(ticket, revision, action)) => {
+                    let result = execute_remote_voice(remote_admin, action, Some(revision)).map(|_| ());
+                    publish(Update::RemoteVoiceObserved(remote_admin.configuration_snapshot()));
+                    publish(Update::RemoteVoiceReceipt(ticket, result));
+                    refresh_views = false;
                 },
                 Some(Command::NewPreset) => match administration.presets.create_unconfigured() {
                     Ok((id, record)) => publish(Update::PresetCreated(id, record)),
@@ -1705,7 +1935,7 @@ async fn observe(
                     if let Err(error) = result { publish(Update::AdminError(error.to_string())); }
                 },
                 Some(Command::RefreshNativeModels) => {
-                    if worker_index_checks.is_empty() {
+                    if report_worker_index.is_none() && worker_index_checks.is_empty() {
                         let native = native_owner.clone();
                         worker_index_checks.spawn(async move { native.refresh_worker_index().await });
                     }
@@ -1716,24 +1946,29 @@ async fn observe(
                     catalog_dirty = true;
                     refresh_views = false;
                 },
-                Some(Command::CheckWorkerUpdates { explicit }) => {
-                    worker_index_explicit |= explicit;
-                    if worker_index_checks.is_empty()
-                        && (explicit || last_worker_index_check.is_none_or(|last| last.elapsed() >= worker_index_freshness))
+                Some(Command::CheckWorkerUpdates(explicit)) => {
+                    let active = worker_index_explicit.or(report_worker_index);
+                    if let Some(ticket) = explicit {
+                        if let Some(active) = active {
+                            if active != ticket { publish(WorkerOperation(ticket).finish(Err("Worker update check already in progress".into()))); }
+                        } else { worker_index_explicit = Some(ticket); }
+                    }
+                    if report_worker_index.is_none() && worker_index_checks.is_empty()
+                        && (worker_index_explicit.is_some() || last_worker_index_check.is_none_or(|last| last.elapsed() >= worker_index_freshness))
                     {
                         let owner = native_owner.clone();
                         worker_index_checks.spawn(async move { owner.refresh_worker_index().await });
                     }
                     refresh_views = false;
                 },
+                #[cfg(feature = "rune-ui")]
+                Some(Command::HubWorkerAt(ticket, action)) => {
+                    if let Some(update) = start_worker_operation(&mut worker_browser, &mut worker_recipe_cancel, ticket, action, worker_selection.clone(), native_owner.clone(), administration.settings.clone()) { publish(update); }
+                    refresh_views = false;
+                },
+                #[cfg(not(feature = "rune-ui"))]
                 Some(Command::BrowseWorkers(action)) => {
-                    if worker_browser.is_empty() {
-                        let cancel = CancellationToken::new();
-                        worker_recipe_cancel = matches!(&action, WorkerBrowserCommand::PrepareRecipe { .. } | WorkerBrowserCommand::DiscoverRecipeRvc { .. } | WorkerBrowserCommand::ConfirmRecipe { .. }).then(|| cancel.clone());
-                        worker_browser.spawn(worker_selection.clone().run(native_owner.clone(), administration.settings.clone(), action, cancel));
-                    } else {
-                        publish(Update::WorkerBrowser(Err("Another AI Hub operation is already running".into())));
-                    }
+                    if let Some(update) = start_worker_operation(&mut worker_browser, &mut worker_recipe_cancel, uuid::Uuid::new_v4(), HubWorkerAction::Browse(action), worker_selection.clone(), native_owner.clone(), administration.settings.clone()) { publish(update); }
                     refresh_views = false;
                 },
                 Some(Command::CleanupNativeRuntime) => {
@@ -1801,8 +2036,8 @@ async fn observe(
                     publish(Update::NativeInstallPlan(plan));
                     refresh_views = false;
                 },
-                Some(Command::CancelWorkerRecipe) => {
-                    if let Some(cancel) = &worker_recipe_cancel { cancel.cancel(); }
+                Some(Command::CancelWorkerRecipe(ticket)) => {
+                    if worker_browser.active() == Some(WorkerOperation(ticket)) && let Some(cancel) = &worker_recipe_cancel { cancel.cancel(); }
                     refresh_views = false;
                 },
                 Some(Command::CancelNativePackageInstall) => {
@@ -1856,7 +2091,7 @@ async fn observe(
                 },
                 Some(Command::RefreshReleases) => { if let Err(error) = administration.releases.refresh() { publish(Update::ReleaseError(error.to_string())); } },
                 None => {
-                    if let Some((_, cancel)) = beat_job.take() { cancel.cancel(); }
+                    if let Some((_, _, cancel)) = beat_job.take() { cancel.cancel(); }
                     while beat_tasks.join_next().await.is_some() {}
                     return Ok(());
                 },
@@ -1922,7 +2157,7 @@ async fn observe(
                         match result {
                             Ok(preview) => {
                                 publish(Update::Confirmation(origin, Some((preview.operation(), preview.message_count()))));
-                                pending = Some((origin, preview));
+                                pending = Some((None, origin, preview));
                             }
                             Err(error) => {
                                 publish(Update::Confirmation(origin, None));
@@ -1932,27 +2167,38 @@ async fn observe(
                     }
                 },
                 #[cfg(feature = "rune-ui")]
-                Some(Command::PreviewAt(origin, fence, operation)) => {
-                    if administration.speech_chat.group_snapshot().is_some_and(|turn| turn.scope==administration.selection.scope() && turn.busy()) {
-                        publish(Update::Confirmation(origin,None));publish(Update::ConversationError(origin,"Wait for the group turn to finish".into()));continue;
-                    }
+                Some(Command::PreviewAt(ticket, origin, fence, operation)) => {
                     let expected = ChatSelection { character: origin.character, revision: origin.selection_revision };
-                    if administration.selection.snapshot() == expected {
-                        pending = None;
-                        match presenter.preview_scope_change(administration.selection.scope(), fence, operation).await {
-                            Ok(preview) => {
-                                publish(Update::Confirmation(origin, Some((preview.operation(), preview.message_count()))));
-                                pending = Some((origin, preview));
-                            }
-                            Err(error) => {
-                                publish(Update::Confirmation(origin, None));
-                                publish(Update::ConversationError(origin, error.to_string()));
-                            }
-                        }
+                    let result = if administration.selection.snapshot() != expected {
+                        Err("Chat selection changed before message action".into())
+                    } else if administration.speech_chat.group_snapshot().is_some_and(|turn| turn.scope==administration.selection.scope() && turn.busy()) {
+                        Err("Wait for the group turn to finish".into())
+                    } else if pending.is_some() {
+                        Err("A conversation preview is already pending".into())
                     } else {
-                        publish(Update::Confirmation(origin, None));
-                        publish(Update::ConversationError(origin, "Chat selection changed before message action".into()));
-                    }
+                        match presenter.preview_scope_change(administration.selection.scope(), fence, operation).await {
+                            Ok(preview) if administration.selection.snapshot() == expected => {
+                                let summary = (preview.operation(), preview.message_count());
+                                pending = Some((Some(ticket), origin, preview));
+                                Ok(summary)
+                            }
+                            Ok(_) => Err("Chat selection changed during message action".into()),
+                            Err(error) => Err(error.to_string()),
+                        }
+                    };
+                    publish(Update::ChangePreviewReceipt(ticket, origin, result));
+                },
+                #[cfg(feature = "rune-ui")]
+                Some(Command::DecideChangeAt(ticket, origin, confirm)) => {
+                    let expected = ChatSelection { character: origin.character, revision: origin.selection_revision };
+                    let result = if pending.as_ref().is_some_and(|(id, owner, _)| *id == Some(ticket) && *owner == origin) {
+                        let (_, _, preview) = pending.take().expect("matching preview");
+                        if !confirm { Ok(()) }
+                        else if administration.selection.snapshot() != expected { Err("Chat selection changed before confirmation".into()) }
+                        else { presenter.apply_change(preview).map_err(|error| error.to_string()).map(|_| ()) }
+                    } else if !confirm { Ok(()) }
+                    else { Err("Conversation preview is no longer available".into()) };
+                    publish(Update::ChangeDecisionReceipt(ticket, origin, result));
                 },
                 #[cfg(feature = "rune-ui")]
                 Some(Command::ReadMessageImage(origin, fence, event, part, ticket)) => {
@@ -1971,8 +2217,8 @@ async fn observe(
                         character.index() as i32,
                         selection_revision,
                     ) && administration.selection.snapshot() == (ChatSelection { character: origin.character, revision: origin.selection_revision })
-                        && pending.as_ref().is_some_and(|(owner, _)| *owner == origin) {
-                        if let Some((_, preview)) = pending.take()
+                        && pending.as_ref().is_some_and(|(ticket, owner, _)| ticket.is_none() && *owner == origin) {
+                        if let Some((_, _, preview)) = pending.take()
                             && let Err(error) = presenter.apply_change(preview)
                         {
                             publish(Update::ConversationError(origin, error.to_string()));
@@ -1981,7 +2227,7 @@ async fn observe(
                     }
                 },
                 Some(Command::Abort(origin)) => {
-                    if pending.as_ref().is_some_and(|(owner, _)| *owner == origin) {
+                    if pending.as_ref().is_some_and(|(ticket, owner, _)| ticket.is_none() && *owner == origin) {
                         pending = None;
                         publish(Update::Confirmation(origin, None));
                     }
@@ -2017,9 +2263,10 @@ async fn observe(
                     }
                 },
                 #[cfg(feature = "rune-ui")]
-                Some(Command::SelectRoster(origin, roster)) => {
+                Some(Command::SelectRoster(ticket, origin, roster)) => {
                     let expected=ChatSelection{character:origin.character,revision:origin.selection_revision};
-                    if let Err(error)=administration.selection.select_roster(expected,roster).await{publish(Update::ChatError(origin,error));}
+                    let result=administration.selection.select_roster(expected,roster).await.map(|scope|scope.selection);
+                    publish(Update::RosterReceipt(ticket,origin,result));
                 },
                 #[cfg(feature = "rune-ui")]
                 Some(Command::CancelGroup(origin)) => {
@@ -2063,6 +2310,41 @@ async fn observe(
                     let expected = ChatSelection { character: origin.character, revision: origin.selection_revision };
                     let result = administration.speech_chat.resolve_review(expected, revision, text).await;
                     publish(Update::SpeechReviewResolved(origin, revision, result));
+                },
+                #[cfg(feature = "rune-ui")]
+                Some(Command::SubmitChat(ticket, origin, submission)) => {
+                    let expected = ChatSelection { character: origin.character, revision: origin.selection_revision };
+                    let result = if !chat_fence::accepts(origin.character.index() as i32, origin.selection_revision, character.index() as i32, selection_revision) {
+                        Err("Chat selection changed before submission".into())
+                    } else {
+                        match submission {
+                            ChatSubmission::Text(text) => administration.speech_chat.send(expected, text).await,
+                            ChatSubmission::File(text, source) => administration.speech_chat.attach_file(expected, text, std::path::Path::new(&source)).await.map(|_| ()),
+                        }
+                    };
+                    publish(Update::ChatReceipt(ticket, origin, result));
+                },
+                #[cfg(feature = "rune-ui")]
+                Some(Command::CaptureAt(ticket, origin, action)) => {
+                    let expected = ChatSelection { character: origin.character, revision: origin.selection_revision };
+                    let result = if !chat_fence::accepts(origin.character.index() as i32, origin.selection_revision, character.index() as i32, selection_revision)
+                        || administration.selection.snapshot() != expected {
+                        refresh_views = false;
+                        Err("Chat selection changed before capture".into())
+                    } else {
+                        let committing = matches!(action, super::capture::Action::Commit(..));
+                        let sent = media.action(origin, action, &administration.speech_chat).await;
+                        let view = media.view();
+                        let result = if !view.status.is_empty() {
+                            Err(view.status.clone())
+                        } else if committing && sent.is_none() {
+                            Err("Capture commit did not complete".into())
+                        } else { Ok(()) };
+                        if sent.is_none() { refresh_views = false; }
+                        publish(Update::VideoCapture(view));
+                        result
+                    };
+                    publish(Update::CaptureReceipt(ticket, origin, result));
                 },
                 Some(Command::Send(origin, text)) => {
                     if !chat_fence::accepts(
@@ -2180,10 +2462,18 @@ async fn observe(
             },
             changed = remote_updates.changed() => {
                 changed.map_err(|_| "Remote Voice observer closed")?;
-                let state = remote_updates.borrow_and_update().clone();
-                remote_revision = state.revision;
-                publish(Update::RemoteVoices(remote_admin.config()));
-                publish(Update::RemoteVoiceState(remote_message(&state.phase).into(), state.busy));
+                #[cfg(not(feature = "rune-ui"))]
+                {
+                    let state = remote_updates.borrow_and_update().clone();
+                    remote_revision = state.revision;
+                    publish(Update::RemoteVoices(remote_admin.config()));
+                    publish(Update::RemoteVoiceState(remote_message(&state.phase).into(), state.busy));
+                }
+                #[cfg(feature = "rune-ui")]
+                {
+                    drop(remote_updates.borrow_and_update());
+                    publish(Update::RemoteVoiceObserved(remote_admin.configuration_snapshot()));
+                }
                 refresh_views = false;
             },
             changed = partial_updates.changed() => {
@@ -2264,26 +2554,25 @@ async fn observe(
                 publish(Update::RuntimeStatus(administration.ai_runtime.snapshot()));
                 refresh_views = false;
             },
-            Some(result) = speech_model_tasks.join_next_with_id(), if !speech_model_tasks.is_empty() => {
-                let (id, result) = match result {
-                    Ok((id, result)) => (id, result),
-                    Err(error) => (error.id(), Err(error.to_string())),
-                };
-                if let Some(selector) = speech_model_requests.remove(&id) {
-                    if let Ok(settings) = administration.settings.snapshot() {
-                        publish(Update::Administration(Box::new(super::administration::AdministrationSnapshot {
-                            settings,
-                            presets: administration.presets.snapshot(),
-                            prompt_sets: administration.prompt_folder.inventory().sets,
-                        })));
-                    }
-                    publish_speech_selection(selector, result);
+            Some((ticket, selector, result)) = speech_model_tasks.complete(), if speech_model_tasks.busy() => {
+                if let Ok(settings) = administration.settings.snapshot() {
+                    publish(Update::Administration(Box::new(super::administration::AdministrationSnapshot {
+                        settings,
+                        presets: administration.presets.snapshot(),
+                        prompt_sets: administration.prompt_folder.inventory().sets,
+                    })));
                 }
+                publish_speech_selection(ticket, selector, result);
             },
-            Some(result) = voice_set_tasks.join_next(), if !voice_set_tasks.is_empty() => {
-                let result = result.map_err(|error| error.to_string()).and_then(|result| result);
-                let refreshed = matches!(&result, Ok(VoiceSetUpdate::Refreshed));
-                publish(Update::VoiceSet(result));
+            Some(update) = voice_set_tasks.complete(), if voice_set_tasks.busy() => {
+                let refreshed = match &update {
+                    #[cfg(feature = "rune-ui")]
+                    Update::VoiceSetAt(_, result) => matches!(result, Ok(VoiceSetUpdate::Refreshed)),
+                    #[cfg(not(feature = "rune-ui"))]
+                    Update::VoiceSet(result) => matches!(result, Ok(VoiceSetUpdate::Refreshed)),
+                    _ => false,
+                };
+                publish(update);
                 #[cfg(feature = "rune-ui")]
                 { voice_inventory_dirty |= refreshed; }
                 #[cfg(not(feature = "rune-ui"))]
@@ -2312,20 +2601,22 @@ async fn observe(
                     Ok(()) => {
                         last_worker_index_check = Some(tokio::time::Instant::now());
                         catalog_dirty = true;
-                        report_worker_index |= explicit;
+                        if let Some(ticket) = explicit { report_worker_index = Some(ticket); }
                     }
                     Err(error) => {
                         tracing::warn!(%error, "worker release check failed");
-                        if explicit { publish(Update::WorkerBrowser(Err(error))); }
+                        if let Some(ticket) = explicit { publish(WorkerOperation(ticket).finish(Err(error))); }
                     }
                 }
                 refresh_views = false;
             },
             Some(result) = indexed_catalog.join_next(), if !indexed_catalog.is_empty() => {
                 if !catalog_dirty {
-                    publish_indexed_catalog(result.map_err(|error| error.to_string()).and_then(|result| result), publish);
-                    if std::mem::take(&mut report_worker_index) {
-                        publish(Update::WorkerBrowser(Ok(WorkerBrowserUpdate::UpdatesChecked)));
+                    let result = result.map_err(|error| error.to_string()).and_then(|result| result);
+                    let outcome = result.as_ref().map(|_| WorkerBrowserUpdate::UpdatesChecked).map_err(Clone::clone);
+                    publish_indexed_catalog(result, publish);
+                    if let Some(ticket) = report_worker_index.take() {
+                        publish(WorkerOperation(ticket).finish(outcome));
                     }
                 }
                 refresh_views = false;
@@ -2343,16 +2634,22 @@ async fn observe(
                 }
                 refresh_views = false;
             },
-            Some(result) = worker_browser.join_next(), if !worker_browser.is_empty() => {
+            Some(update) = worker_browser.complete(), if worker_browser.busy() => {
                 worker_recipe_cancel = None;
-                let result = result.map_err(|error| error.to_string()).and_then(|result| result);
+                let result = match &update {
+                    #[cfg(feature = "rune-ui")]
+                    Update::WorkerBrowserAt(_, result) => result,
+                    #[cfg(not(feature = "rune-ui"))]
+                    Update::WorkerBrowser(result) => result,
+                    _ => unreachable!("worker receipt type"),
+                };
                 match &result {
                     Ok(WorkerBrowserUpdate::WeightsPlan(_, request)) => worker_selection.reviewed = Some(request.clone()),
                     _ => {}
                 }
                 let changed = matches!(&result, Ok(update) if !matches!(update, WorkerBrowserUpdate::Plan(_) | WorkerBrowserUpdate::RecipePlan(_) | WorkerBrowserUpdate::WeightsPlan(..)));
                 catalog_dirty |= changed;
-                publish(Update::WorkerBrowser(result));
+                publish(update);
                 refresh_views = false;
             },
             changed = native_download_updates.changed() => {
@@ -2476,4 +2773,37 @@ async fn hardware_snapshot() -> Update {
                 },
             );
     Update::Hardware(neuromita::presentation::hardware::HardwarePresenter::present(inventory))
+}
+
+#[cfg(test)]
+mod speech_task_tests {
+    use super::*;
+    use neuromita::{ai_runtime::AiService, settings::SpeechModelReference};
+
+    #[tokio::test]
+    async fn speech_picker_tasks_keep_identity_across_duplicates_conflicts_and_panic() {
+        let mut tasks = SpeechTasks::new();
+        let asr = SpeechSelector::Model(AiService::Asr, SpeechModelReference::rust("asr", "pkg"));
+        let other_asr = SpeechSelector::Model(AiService::Asr, SpeechModelReference::rust("other", "pkg"));
+        let tts = SpeechSelector::Model(AiService::Tts, SpeechModelReference::rust("tts", "pkg"));
+        let a = uuid::Uuid::new_v4();
+        let b = uuid::Uuid::new_v4();
+        let c = uuid::Uuid::new_v4();
+        let (send, receive) = tokio::sync::oneshot::channel();
+        assert!(tasks.start_work(a, asr.clone(), async move { receive.await.unwrap(); Ok(()) }).is_none());
+        assert!(tasks.start_work(a, asr.clone(), async { panic!("duplicate must not run") }).is_none());
+        let (ticket, selector, result) = tasks.start_work(b, other_asr.clone(), async { panic!("conflict must not run") }).unwrap();
+        assert_eq!(ticket, b);
+        assert!(selector == other_asr && result.is_err());
+        assert!(tasks.start_work(c, tts.clone(), async { panic!("fixture worker failure") }).is_none());
+        let (ticket, selector, result) = tasks.complete().await.unwrap();
+        assert_eq!(ticket, c);
+        assert!(selector == tts && result.is_err());
+        send.send(()).unwrap();
+        let (ticket, selector, result) = tasks.complete().await.unwrap();
+        assert_eq!(ticket, a);
+        assert!(selector == asr && result.is_ok());
+        assert!(!tasks.busy());
+        assert!(tasks.requests.is_empty());
+    }
 }

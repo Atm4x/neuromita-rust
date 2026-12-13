@@ -1,6 +1,7 @@
 //! Window, rendering, pacing, input, and platform option builders on [`App`].
 
 mod gpu;
+mod window_policy;
 
 use super::*;
 
@@ -43,124 +44,34 @@ impl<S: 'static> App<S> {
         /// backgrounds, as CoreText does. On by default. With a `Compositor`, `Frame::srgb_blend`
         /// says which encoding its passes must match.
         srgb_blend(enabled: bool) => runtime.srgb_blend;
-        /// Configure this window's frame. Overlays retain their own native behaviour.
-        chrome(chrome: crate::Chrome) => chrome;
         /// Tab and Shift-Tab visit every focusable control, buttons included, whatever the system's
         /// keyboard navigation setting. Off (the default), Tab follows macOS: with Keyboard
         /// navigation off it visits only text fields and lists (and Option-Tab every control, with
         /// [`Cx::option_tab`](crate::Cx::option_tab)).
         tab_visits_controls(on: bool) => runtime.tab_visits_controls;
-        /// Native window policy, also retained by a single-window App.
-        macos_window(options: crate::MacWindowOptions) => macos_window;
-        /// Win32 native window policy, retained across recreation and ignored on other platforms.
-        ///
-        /// ```no_run
-        /// use rune::{App, AppSpec, WindowsWindowOptions, el};
-        ///
-        /// App::new(AppSpec::new("Panel", (320.0, 200.0), || (), |_, _| el()))
-        ///     .windows_window(WindowsWindowOptions::default().no_activate(true).tool_window(true))
-        ///     .run();
-        /// ```
-        windows_window(options: crate::WindowsWindowOptions) => windows_window;
-        /// Requests that the platform keep the display awake while this window is shown (default
-        /// `false`). Toggle at runtime with [`Tx::set_keep_awake`](crate::Tx::set_keep_awake) or
-        /// [`WindowHandle::set_keep_awake`](crate::WindowHandle::set_keep_awake).
-        ///
-        /// Held while the window is shown and released cleanly on disable, hide, close, or drop:
-        /// macOS uses `IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep)`,
-        /// Windows uses refcounted `SetThreadExecutionState`, Linux Wayland binds
-        /// `zwp_idle_inhibit_manager_v1` on the window's `wl_surface`, Linux X11 uses D-Bus
-        /// `org.freedesktop.ScreenSaver` when `dbus` is enabled, and web uses the Screen Wake Lock
-        /// API (`navigator.wakeLock`). Fails soft if the platform manager is unavailable.
-        ///
-        /// To inhibit **system** sleep without keeping the display lit—or while windows are hidden,
-        /// minimized, or closed—use [`KeepAwakeGuard::system`](crate::KeepAwakeGuard::system).
-        ///
-        /// ```no_run
-        /// use rune::{App, AppSpec, el};
-        ///
-        /// App::new(AppSpec::new("Wall", (1280.0, 720.0), || (), |_, _| el()))
-        ///     .keep_awake(true)
-        ///     .run();
-        /// ```
-        keep_awake(keep_awake: bool) => keep_awake;
-        /// Preferred native light or dark chrome for this window, applied on creation and retained
-        /// across native recreation. Defaults to [`ColorScheme::System`](crate::ColorScheme::System).
-        ///
-        /// On Windows this controls the native titlebar (`DWMWA_USE_IMMERSIVE_DARK_MODE`), on macOS
-        /// `NSWindow.appearance`, on Wayland client-side decorations, and on X11
-        /// `_GTK_THEME_VARIANT`. Update at runtime with
-        /// [`Tx::set_color_scheme`](crate::Tx::set_color_scheme) or
-        /// [`WindowHandle::set_color_scheme`](crate::WindowHandle::set_color_scheme), or override
-        /// the whole app with [`AppHandle::set_color_scheme`](crate::AppHandle::set_color_scheme).
-        /// Ignored on web and headless.
-        ///
-        /// ```no_run
-        /// use rune::{App, AppSpec, ColorScheme, el};
-        ///
-        /// App::new(AppSpec::new("Notes", (480.0, 360.0), || (), |_, _| el()))
-        ///     .color_scheme(ColorScheme::Dark)
-        ///     .run();
-        /// ```
-        color_scheme(scheme: crate::ColorScheme) => color_scheme;
-        /// Opt-in whole-window system backdrop material ([`WindowBackdrop`](crate::WindowBackdrop)),
-        /// applied on creation and retained across native window recreation. Defaults to
-        /// [`WindowBackdrop::None`](crate::WindowBackdrop::None).
-        ///
-        /// On Windows 11 Build 22621+ transparent DirectComposition GPU windows
-        /// (`WindowOptions::default().transparent(true)`), this applies the documented
-        /// `DWMWA_SYSTEMBACKDROP_TYPE` attribute. Views read [`Cx::window_backdrop`](crate::Cx::window_backdrop)
-        /// to see whether the OS accepted the backdrop attribute.
-        ///
-        /// By Microsoft design, Windows draws Mica, Mica Alt, and Desktop Acrylic only while the window
-        /// is the foreground window and shows its own solid neutral fallback when unfocused (so a
-        /// non-activating window or overlay that never takes focus never shows the live material, even
-        /// while `cx.window_backdrop().is_active()` is `true`). Pair `cx.window_backdrop()` with
-        /// [`App::on_focus`](Self::on_focus) or [`El::on_window_focus`](crate::El::on_window_focus)
-        /// when a view needs to distinguish "backdrop active and focused" from "backdrop active".
-        /// Update at runtime with [`Tx::set_window_backdrop`](crate::Tx::set_window_backdrop) or
-        /// [`WindowHandle::set_window_backdrop`](crate::WindowHandle::set_window_backdrop).
-        ///
-        /// ```no_run
-        /// use rune::{App, AppSpec, Color, WindowBackdrop, WindowOptions, el};
-        ///
-        /// struct State { focused: bool }
-        ///
-        /// let opts = WindowOptions::default().transparent(true);
-        /// let spec = AppSpec::new("Notes", (800.0, 600.0), || State { focused: true }, |s, cx| {
-        ///     // Check `s.focused` as well if you want a custom fill instead of Windows' flat
-        ///     // unfocused fallback while the window is in the background.
-        ///     let bg = if cx.window_backdrop().is_active() && s.focused {
-        ///         Color::TRANSPARENT
-        ///     } else {
-        ///         rune::tok::theme(cx.system_dark()).bg
-        ///     };
-        ///     el().w_full().h_full().fill(bg)
-        /// });
-        /// App::new(spec)
-        ///     .window_options(opts)
-        ///     .window_backdrop(WindowBackdrop::Mica)
-        ///     .on_focus(|s, focused, _| s.focused = focused)
-        ///     .run();
-        /// ```
-        window_backdrop(backdrop: crate::WindowBackdrop) => window_backdrop;
         /// Controls CPU-first startup and GPU handover for this app's window ([`crate::CpuFirst`]).
         ///
         /// Defaults to [`crate::CpuFirst::Auto`], which opens opaque Windows/Linux windows and
-        /// full-window web pages on `CpuPainter` before handing over to the GPU in the background.
-        /// [`crate::CpuFirst::Only`] keeps opaque windows on `CpuPainter` without starting background
-        /// GPU handover on idle (on Windows and Linux, a frame that hits a GPU-only feature still
-        /// triggers GPU handover so it can render; on web, stays on the 2D canvas without requesting
-        /// WebGPU/WebGL2). [`crate::CpuFirst::Off`] skips CPU-first startup and opens directly on the
-        /// GPU without falling back to the CPU renderer. Transparent windows always open on the GPU
-        /// on Windows and whenever a GPU surface can be made on Linux; on Linux under `Auto` or `Only`
-        /// (with automatic adapter selection), a visible transparent window whose pre-swapchain GPU
-        /// startup fails falls back to `CpuPainter` with alpha buffers (or 24-bit opaque if X11 gives
-        /// no 32-bit visual). On macOS, opens on `CpuPainter` when no Metal device exists or under
+        /// full-window web pages on `CpuPainter` before handing over to the GPU in the background
+        /// (staying on `CpuPainter` at idle when only software GPU adapters exist).
+        /// [`crate::CpuFirst::Gpu`] also opens on `CpuPainter` first so startup never blocks on
+        /// synchronous GPU initialization, then always hands over to the GPU once ready in the
+        /// background—including software/fallback adapters (WARP, lavapipe/llvmpipe, software
+        /// WebGPU/WebGL2)—and stays gracefully on `CpuPainter` if no GPU device can be created at
+        /// all. [`crate::CpuFirst::Only`] keeps opaque windows on `CpuPainter` without starting
+        /// background GPU handover on idle (on Windows and Linux, a frame that hits a GPU-only
+        /// feature still triggers GPU handover so it can render; on web, stays on the 2D canvas
+        /// without requesting WebGPU/WebGL2). [`crate::CpuFirst::Off`] skips CPU-first startup and
+        /// opens directly on the GPU without falling back to the CPU renderer. Transparent windows
+        /// always open on the GPU on Windows and whenever a GPU surface can be made on Linux; on
+        /// Linux under `Auto`, `Gpu`, or `Only` (with automatic adapter selection), a visible
+        /// transparent window whose pre-swapchain GPU startup fails falls back to `CpuPainter` with
+        /// alpha buffers (or 24-bit opaque if X11 gives no 32-bit visual). On macOS, opens on
+        /// `CpuPainter` when no Metal device exists (under `Auto` or `Gpu`) or under
         /// `CpuFirst::Only`. Ignored on iOS, headless runs, and inline/document web pages.
         ///
         /// `RUNE_CPU_FIRST` (or `globalThis.RUNE_CPU_FIRST` on web) overrides this setting without a
-        /// rebuild (`0`/`off`, `only`, `auto`), matching `RUNE_GPU_BACKEND`.
+        /// rebuild (`0`/`off`, `only`, `auto`, `gpu`/`prefer-gpu`), matching `RUNE_GPU_BACKEND`.
         ///
         /// ```no_run
         /// use rune::{App, AppSpec, CpuFirst, el};
@@ -198,11 +109,6 @@ impl<S: 'static> App<S> {
     }
 
     app_setters! { @opt
-        /// Draw this window's titlebar in the view, `Titlebar::height` points tall, with the
-        /// window's own controls over it (see [`crate::Titlebar`]): macOS keeps its traffic lights,
-        /// Windows gets caption buttons Rune draws, and `Cx::chrome_insets` says what they take.
-        /// Mark the band `.window_drag()`.
-        titlebar(titlebar: crate::Titlebar) => titlebar;
         /// A window-wide keymap: hears every key going down before anything that has focus does (a
         /// field, a control's `El::on_key`, focus navigation, a modal's Escape), as a web page's
         /// capture-phase `keydown` on `window` or AppKit's key equivalents. Return true to take
@@ -228,23 +134,6 @@ impl<S: 'static> App<S> {
         /// # ;
         /// ```
         on_key_capture(f: fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool) => runtime.on_key_capture;
-        /// Excludes this window from screen captures on Windows (`WDA_EXCLUDEFROMCAPTURE`) and macOS
-        /// (`NSWindowSharingNone`), applied before the window first shows and reapplied on native
-        /// recreation. `false` explicitly restores normal capture visibility. Ignored on Linux and web.
-        ///
-        /// When set, this takes precedence over `WindowsWindowOptions::exclude_from_capture` and
-        /// `MacWindowOptions::exclude_from_capture`; when unset, those platform options still apply.
-        /// Toggle at runtime with [`WindowHandle::set_exclude_from_capture`](crate::WindowHandle::set_exclude_from_capture).
-        /// Capture exclusion is native best effort, not a security boundary.
-        ///
-        /// ```no_run
-        /// use rune::{App, AppSpec, el};
-        ///
-        /// App::new(AppSpec::new("Private Notes", (480.0, 360.0), || (), |_, _| el()))
-        ///     .exclude_from_capture(true)
-        ///     .run();
-        /// ```
-        exclude_from_capture(exclude: bool) => exclude_from_capture;
         /// Render on an app-owned [`Gpu`](crate::Gpu) (built via [`Gpu::try_from_wgpu`](crate::Gpu::try_from_wgpu))
         /// instead of opening a new wgpu device, so textures rendered by the app can be drawn live in
         /// a [`Compositor`](crate::Compositor) without CPU copies.
@@ -261,20 +150,6 @@ impl<S: 'static> App<S> {
     }
 
     app_setters! { @flag
-        /// Size the window's height to its content, as SwiftUI's `.windowResizability(.contentSize)`
-        /// does: the root lays out at its natural height for the window's width, the window opens
-        /// at that height and follows it when the content changes, on the change's spring like
-        /// `Tx::resize_window`. Give the root no fixed or `fill` height. Users still set the width.
-        fit_content_height => fit_content_height;
-        /// Ask a tiling window manager to float the window when it opens, with no window rule.
-        /// On Linux the window maps at a fixed size (its minimum equals its maximum), which
-        /// sway, Hyprland, niri and i3 float; once its first frame is shown, the window's own
-        /// minimum and maximum apply and the user can resize it. Ignored elsewhere.
-        float_on_open => float_on_open;
-        /// The window's first open shows it without taking focus or activating the app, so the
-        /// window the user works in keeps its keys and a press it holds. A later `open` or `focus`
-        /// activates it. macOS and Windows; elsewhere the window manager decides.
-        open_inactive => open_inactive;
         /// Send modifier keys pressed and released on their own (`Key::Modifier`, with the side)
         /// to `on_key` and the focused input's key handler, for hold-to-talk on Fn or Right Option,
         /// or a Shift or Alt tap. [`Tx::key_inferred`](crate::Tx::key_inferred) marks releases
@@ -307,35 +182,22 @@ impl<S: 'static> App<S> {
         /// App::new(spec).media_keys().run();
         /// ```
         media_keys => runtime.media_keys;
-        /// macOS: run as an accessory (menu-bar) app: no Dock icon, no default menu bar, and
-        /// launching doesn't activate the app or take focus. The app installs its own menu if it
-        /// wants one (`standard_menus` gives it Close, Minimize and Edit), and may change the
-        /// activation policy later. No effect on other platforms.
-        accessory => accessory;
-        /// macOS: add the standard menu items every Mac app has to the menu bar of this process
-        /// (hidden for an accessory app, whose key equivalents still work): an Edit menu (Undo ⌘Z,
-        /// Redo ⇧⌘Z, Cut, Copy, Paste, Select All) and Window › Minimize ⌘M and Close ⌘W, each
-        /// sent to the first responder. AppKit windows in the process (an open panel, an updater)
-        /// get their editing and close keys back. In a Rune window every one of these keys still
-        /// reaches focused [`El::on_physical_input`](crate::El::on_physical_input) handlers, text
-        /// fields, `on_key` and shortcuts first, once, exactly as without the menu; a ⌘W or ⌘M
-        /// nothing takes then closes or minimizes a window that has that title-bar button, as a
-        /// click on it would (`on_close` and `keep_running` apply). Elements that consume raw keys in
-        /// `on_physical_input` (VM consoles, terminals, remote desktops) can check
-        /// [`Tx::key_fallback`](crate::Tx::key_fallback) and return `false` when `Some(_)` so
-        /// handed-over Close/Minimize keys (including menu clicks and System Settings remaps) still
-        /// reach the window. No Quit item.
-        /// Existing menus and custom `MenuItem`s are kept; items go into menus of the same title.
-        /// Installed once per process when the first window of an app with it starts. A regular
-        /// (non-accessory) app whose menu bar is still winit's default gets these items without
-        /// asking. No effect on other platforms.
-        standard_menus => standard_menus;
     }
 
     app_setters! { @box
         /// Draw every frame of the app's window (and headless renders) through `compositor`
         /// instead of Rune's default pass (see `compose`).
         compositor(compositor: impl crate::compose::Compositor<S>) => compositor;
+    }
+
+    /// Draw every frame of the app's window (and headless renders) through a state-free
+    /// [`EffectCompositor`](crate::compose::EffectCompositor) instead of Rune's default pass.
+    ///
+    /// Unlike [`Self::compositor`], [`EffectCompositor`](crate::compose::EffectCompositor) is not
+    /// generic over the app state `S`, so a lazily loaded GPU effect or lighting chunk can return
+    /// `Box<dyn EffectCompositor>` behind a plain function pointer.
+    pub fn effect_compositor(self, compositor: impl crate::compose::EffectCompositor) -> Self {
+        self.compositor(crate::compose::StatelessCompositor::new(compositor))
     }
 
     app_setters! { @map
@@ -374,38 +236,23 @@ impl<S: 'static> App<S> {
         /// App::new(spec).reveal_fps(30.0).run();
         /// ```
         reveal_fps(fps: f32) => runtime.reveal_fps = RuntimeConfig::<S>::normalize_reveal_fps(fps);
-        /// Keep this window's content area at `ratio = (width, height)` while the user resizes it
-        /// (for example `(9.0, 19.5)` for a portrait device preview), composing with the window's
-        /// minimum and maximum content sizes. Retained across native window recreation; update or
-        /// clear at runtime with [`Tx::set_window_aspect_ratio`](crate::Tx::set_window_aspect_ratio)
-        /// or [`WindowHandle::set_aspect_ratio`](crate::WindowHandle::set_aspect_ratio).
-        ///
-        /// Enforced during user resizes on macOS (`NSWindow.contentAspectRatio`), Windows
-        /// (`WM_SIZING` content-area adjustment), and X11 (`WM_NORMAL_HINTS` `PAspect`); Wayland
-        /// exposes no toplevel aspect-ratio protocol for user drags. Programmatic resizes
-        /// ([`Tx::resize_window`](crate::Tx::resize_window),
-        /// [`WindowHandle::resize`](crate::WindowHandle::resize)) that overflow the screen's usable
-        /// area (or `max_size`) also scale their content area down proportionally at this ratio
-        /// without shrinking below `min_size`. Ignored on iOS, Android, and the web. Non-positive
-        /// or non-finite values clear the constraint.
-        ///
-        /// ```no_run
-        /// use rune::{App, AppSpec, el};
-        ///
-        /// App::new(AppSpec::new("Device", (360.0, 780.0), || (), |_, _| el()))
-        ///     .aspect_ratio((9.0, 19.5))
-        ///     .run();
-        /// ```
-        aspect_ratio(ratio: (f32, f32)) => aspect_ratio = crate::window::spec::sanitize_aspect_ratio(Some(ratio));
-        /// Cap the swap chain's frame latency on macOS (`1` = 2 drawables, `2` = 3 drawables; clamped
-        /// to `1..=2`; steady default `2` across all refresh rates, with explicit `.frame_latency(1)`
-        /// opt-in for auxiliary windows). Ignored on Windows, Linux, web.
+        /// Cap the swap chain's frame latency on macOS, iOS, Windows, and desktop Unix/Linux
+        /// (`1` = 2 drawables / swapchain buffers, `2` = 3; clamped to `1..=2`; steady default `2`
+        /// across all refresh rates, with explicit `.frame_latency(1)` opt-in for auxiliary or
+        /// rarely-presenting surfaces). On Apple platforms (`CAMetalLayer` on macOS and iOS),
+        /// `.frame_latency(1)` sets `maximumDrawableCount = 2` instead of `3`, saving one
+        /// full-resolution drawable (~12 MB at 3× on iOS) and persisting across resize, scale or
+        /// orientation changes, foreground resume, and surface reattach. On Wayland
+        /// frame-callback-paced surfaces with vsync enabled, explicit `.frame_latency(1)` also
+        /// pairs with `PresentMode::Fifo` instead of `Mailbox` so Vulkan drivers keep the minimum
+        /// swapchain image count. Ignored on Android and the web.
         ///
         /// With two drawables a frame that runs late waits instead of overlapping the next; at
         /// 120 Hz that can show as a dropped frame during fast animation, whereas for a rarely
-        /// animating window it is the right trade. Applied when the surface is created (and on
-        /// GPU surface reattach) rather than changed live (changing `CAMetalLayer.maximumDrawableCount`
-        /// while visible forces a synchronous reconfigure and can reallocate drawables or drop a frame).
+        /// animating window or iOS view it is the right trade. Applied when the surface is created
+        /// (and on GPU surface reattach) rather than changed live (changing
+        /// `CAMetalLayer.maximumDrawableCount` while visible forces a synchronous reconfigure and
+        /// can reallocate drawables or drop a frame).
         ///
         /// ```no_run
         /// use rune::{App, AppSpec, el};
@@ -488,56 +335,50 @@ impl<S: 'static> App<S> {
         self
     }
 
-    /// Portable and platform options for this app's window (transparency, size limits,
-    /// resizability, `.macos(...)`, `.windows(...)`, `WindowOptions::launcher_panel()`, ...).
-    /// Replaces prior `macos_window` / `windows_window` settings while preserving prior
-    /// `resize_edges` and `transient_for` / `modal` overrides unless `options` sets them
-    /// explicitly. `WindowSpec::from_app` starts from them, and `WindowSpec::options` replaces
-    /// them. On web
-    /// and Android, [`WindowOptions::transparent`](crate::WindowOptions::transparent) makes the
-    /// canvas or `RuneView` surface transparent so content behind it shows through; desktop-only
-    /// fields (size limits, resizability, placement) are ignored.
-    pub fn window_options(mut self, options: crate::WindowOptions) -> Self {
-        options.apply_to(&mut self.window_options, &mut self.macos_window, &mut self.windows_window, &mut self.resize_edges, &mut self.transient);
-        self.placement.override_from_options(&self.window_options);
+    /// Registers default OpenType features (CSS `font-feature-settings`, for example
+    /// `"'ss05' 1, 'zero' 1"`) for `family` at launch.
+    ///
+    /// Features apply **only** to runs shaped with a face of `family`, layered under explicit
+    /// `TextStyle::features`, `El::font_features`, and `SpanStyle` features, so stylistic sets
+    /// never leak onto fallback fonts or a user-selected system font. Passing an empty string
+    /// clears any earlier launch default for `family`. Switch or clear at runtime with
+    /// [`Tx::set_family_features`] or
+    /// [`Runtime::set_family_features`](crate::Runtime::set_family_features).
+    pub fn family_features(self, family: impl AsRef<str>, css: impl AsRef<str>) -> Self {
+        let feats = crate::text::parse_css_features(css.as_ref());
+        self.family_feature_list(family, feats)
+    }
+
+    /// Registers default OpenType `(tag, value)` features for `family` at launch (see
+    /// [`Self::family_features`]).
+    pub fn family_feature_list(
+        mut self,
+        family: impl AsRef<str>,
+        features: impl IntoIterator<Item = ([u8; 4], u16)>,
+    ) -> Self {
+        if let Some(key) = crate::text::normalize_family_feature_key(family.as_ref()) {
+            let feats = crate::text::normalize_feature_list(features);
+            if feats.is_empty() {
+                self.runtime.family_features.remove(&key);
+            } else {
+                self.runtime.family_features.insert(key, feats);
+            }
+        }
         self
     }
 
-    /// Override the desktop application id this window reports (Wayland `app_id`, X11 `WM_CLASS`,
-    /// and Wayland `xdg_activation_v1` token requests) so compositor window rules can match this
-    /// window independently of the process-wide [`crate::set_app_id`].
+    /// Defers static embedded Private Use Area (PUA) font slices (such as Nerd Font icon faces)
+    /// until text shaping first encounters a PUA codepoint (`U+E000..=U+F8FF`,
+    /// `U+F0000..=U+FFFFD`, or `U+100000..=U+10FFFD`).
     ///
-    /// Retained across native window recreation (such as Wayland hide/reopen and
-    /// [`App::release_gpu_when_closed`]). Passing an empty or whitespace-only string clears the
-    /// override so the window falls back to [`crate::set_app_id`]. Ignored on macOS, Windows,
-    /// iOS, Android, and the web.
-    ///
-    /// ```no_run
-    /// use rune::{App, AppSpec, WindowSpec, el};
-    ///
-    /// rune::set_app_id("io.example.Main");
-    /// let app = App::new(AppSpec::new("Chooser", (640.0, 480.0), || (), |_, _| el()))
-    ///     .app_id("io.example.Main.FileChooser");
-    /// let _spec = WindowSpec::from_app("chooser", app);
-    /// ```
-    pub fn app_id(mut self, id: impl Into<String>) -> Self {
-        let id = id.into();
-        self.app_id = crate::windows::normalize_app_id(Some(&id));
-        self
-    }
-
-    /// Open the window maximized, as a window saved maximized reopens. The size it opens at
-    /// stays what restoring it returns to.
-    pub fn maximized(mut self, maximized: bool) -> Self {
-        self.open_as = self.open_as.maximized(maximized);
-        self
-    }
-
-    /// Open the window full screen, as a window saved full screen reopens (Electron's
-    /// `setFullScreen(true)`): borderless over the display it opens on, on Windows and Linux.
-    /// Leaving full screen returns to the frame it opened at, maximized if `maximized` is on too.
-    pub fn full_screen(mut self, full_screen: bool) -> Self {
-        self.open_as = self.open_as.full_screen(full_screen);
+    /// Keeps deferred slices completely unloaded (zero fontique metadata and zero heap copies)
+    /// while no PUA glyph is shaped, then materializes them synchronously via zero-copy
+    /// [`crate::text::add_static_font`] before Parley shapes the first PUA run so frame 1 draws
+    /// without `.notdef`.
+    pub fn lazy_pua_fonts(mut self, fonts: &'static [&'static [u8]]) -> Self {
+        if !fonts.is_empty() {
+            self.runtime.lazy_pua_fonts.push(fonts);
+        }
         self
     }
 
@@ -564,6 +405,7 @@ impl<S: 'static> App<S> {
     /// ```
     pub fn prewarm_effects(mut self, effects: impl Into<crate::PrewarmEffects>) -> Self {
         self.prewarm_effects = effects.into();
+        self.prewarm_effects_explicit = true;
         #[cfg(not(target_arch = "wasm32"))]
         for overlay in &mut self.overlays {
             overlay.set_prewarm_effects(self.prewarm_effects);
@@ -571,13 +413,53 @@ impl<S: 'static> App<S> {
         self
     }
 
-    /// Sets how many idle worker threads Rune's shared native task pool keeps alive indefinitely
-    /// (default `2`).
+    /// Registers custom [`ShaderSpec`](crate::ShaderSpec)s to compile on a background thread once
+    /// the first frame completes (alongside [`Self::prewarm_effects`]), so their pipelines are
+    /// already cached before first display on this window and any overlays that inherit from it.
+    ///
+    /// Deduplicates by [`ShaderSpec::content_hash`](crate::ShaderSpec::content_hash) up to the
+    /// renderer's shader pipeline cache capacity. Overlays that set their own
+    /// [`OverlaySpec::prewarm_shaders`](crate::OverlaySpec::prewarm_shaders) keep their explicit
+    /// list instead of inheriting. Ignored on `wasm32`.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, ShaderSpec, el};
+    ///
+    /// let reveal = ShaderSpec::new(
+    ///     "@fragment fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> { return rune_sample(in.uv) * rune_param(0u); }",
+    /// );
+    /// App::new(AppSpec::new("Reveal", (640.0, 480.0), || (), |_, _| el()))
+    ///     .prewarm_shaders([reveal])
+    ///     .run();
+    /// ```
+    pub fn prewarm_shaders(mut self, specs: impl IntoIterator<Item = crate::ShaderSpec>) -> Self {
+        self.set_prewarm_shaders_inner(rune_render::element_shader::dedup_prewarm_specs(specs));
+        self
+    }
+
+    fn set_prewarm_shaders_inner(&mut self, specs: Vec<crate::ShaderSpec>) {
+        self.prewarm_shaders = specs;
+        #[cfg(not(target_arch = "wasm32"))]
+        for overlay in &mut self.overlays {
+            overlay.inherit_prewarm_shaders(&self.prewarm_shaders);
+        }
+    }
+
+    /// Sets an explicit idle-worker floor for Rune's shared native task pool (disabling default
+    /// deep-idle hibernation).
+    ///
+    /// By default (when this method is not called), up to `2` workers stay warm past the 10 s
+    /// overflow linger across bursts and hibernate back to `0` threads after 60 s with zero tasks,
+    /// returning committed stack pages and thread-local scratch to the OS; the next
+    /// [`crate::task::spawn`] lazily respawns a worker.
     ///
     /// Applies process-wide from here on, including to idle workers already waiting in the pool.
     /// Passing `0` lets every worker retire ten seconds after its last task (running
-    /// [`crate::task::on_idle`] on its way out whenever it ran work since its last tidy); the next
-    /// [`crate::task::spawn`] starts a worker on demand. Ignored on the web.
+    /// [`crate::task::on_idle`] on its way out whenever it ran work since its last tidy); passing
+    /// `keep > 0` (including `.task_pool_keep_threads(2)`) pins up to `keep` idle workers
+    /// indefinitely without 60 s hibernation. Ignored on the web.
     ///
     /// ```no_run
     /// use rune::{App, AppSpec, el};

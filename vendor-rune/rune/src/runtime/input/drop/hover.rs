@@ -179,20 +179,65 @@ impl RuntimeCore {
     pub(super) fn hover_files(&mut self, app: &mut dyn AppDriver, id: FileDragId, payload: &DragPayload, at: Option<(f32, f32)>, meta: DragMeta, force_move: bool, tx: &mut Tx) -> bool {
         let mut ran = self.notify_file_drag_enter(app, id, payload, meta, tx);
         let chain = self.drop_hit_chain(at);
-        let target_info = self.drop_target_in_chain(&chain, Some(app.states_ref()), payload);
+        let text_input_target = match payload {
+            DragPayload::Text => self.input_text_drop_target_in_chain(&chain),
+            DragPayload::PathsAndText(paths) => {
+                if self.path_target_in_chain(&chain, Some(app.states_ref()), paths).is_none() {
+                    self.input_text_drop_target_in_chain(&chain)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        let target_info = if text_input_target.is_some() {
+            None
+        } else {
+            self.drop_target_in_chain(&chain, Some(app.states_ref()), payload)
+        };
         let target = target_info.as_ref().map(|t| self.target_aim(t));
-        let base_feedback = self.evaluate_target_feedback(app.states_ref(), target_info.as_ref(), id, payload.paths_slice(), at, meta);
+        let base_feedback = if let Some(ji) = text_input_target {
+            let caret = at.and_then(|(x, y)| {
+                self.input_drop_caret_at(ji, x, y).map(|(byte, side)| {
+                    crate::runtime::selection::drag::DropCaret {
+                        path: self.tree.nodes[ji].path.to_string(),
+                        byte,
+                        side,
+                    }
+                })
+            });
+            self.edit.text_drag.set_external_caret(caret);
+            let op = if meta.allowed.contains(DragOperation::Copy) {
+                Some(DragOperation::Copy)
+            } else if meta.allowed.contains(DragOperation::Move) {
+                Some(DragOperation::Move)
+            } else {
+                None
+            };
+            DropFeedback::new(op)
+        } else {
+            self.edit.text_drag.set_external_caret(None);
+            self.evaluate_target_feedback(app.states_ref(), target_info.as_ref(), id, payload.paths_slice(), at, meta)
+        };
         let observes_within = self.payload_observes_within(&chain, payload);
         let within = if observes_within { self.chain_drop_cbs(&chain, |d| d.on_hover_within.clone()) } else { Vec::new() };
-        let within_paths: Vec<String> = within.iter().map(|(p, _)| p.clone()).collect();
-        let prev_target = self.pointer.file_drag.hovered.as_ref().map(|(aim, _)| aim.clone());
+        // Compare the previous aim by borrow: no `Aim` clone just to test for a change.
+        let target_changed = self.pointer.file_drag.hovered.as_ref().map(|(aim, _)| aim) != target.as_ref();
         let last_moved = self.pointer.file_drag.over.as_ref().and_then(|o| o.last_moved);
         let (prev_at, prev_meta) = (last_moved.and_then(|(at, _)| at), last_moved.map(|(_, meta)| meta));
-        let (moved, meta_changed, target_changed) = (force_move || prev_at != at, prev_meta != Some(meta), prev_target != target);
+        let (moved, meta_changed) = (force_move || prev_at != at, prev_meta != Some(meta));
 
         if let Some(over) = &mut self.pointer.file_drag.over {
             over.aimed = Some(target.clone());
-            over.within_aimed.clone_from(&within_paths);
+            // `Vec::clone_from` element-wise, straight from `within`: reuses the old path buffers
+            // without first copying every path into a temporary `Vec<String>`.
+            let aimed = &mut over.within_aimed;
+            aimed.truncate(within.len());
+            for (dst, (src, _)) in aimed.iter_mut().zip(&within) {
+                dst.clone_from(src);
+            }
+            let kept = aimed.len();
+            aimed.extend(within[kept..].iter().map(|(p, _)| p.clone()));
             if target_changed {
                 over.tx_op_override = None;
                 over.tx_desc_override = None;
@@ -256,7 +301,10 @@ impl RuntimeCore {
             return (false, None, None);
         }
         let old = self.pointer.file_drag.hovered.take();
-        let new = target.map(|aim| (aim.clone(), self.drop_hover_fn(&aim)));
+        let new = target.map(|aim| {
+            let f = self.drop_hover_fn(&aim);
+            (aim, f)
+        });
         self.pointer.file_drag.hovered.clone_from(&new);
         let (mut ran, mut op_set, mut desc_set) = (false, None, None);
         for (hover, over) in [(old, false), (new, true)] {

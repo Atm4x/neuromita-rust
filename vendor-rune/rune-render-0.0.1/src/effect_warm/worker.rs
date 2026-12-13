@@ -1,5 +1,20 @@
 use super::*;
 
+/// Whether `maybe_drop_startup_shader_modules` may fall back to the caller-supplied `device` to
+/// drain Windows DX12's `shader_cache` after `drop_shader_modules()` ran.
+///
+/// Only standalone renderers (`!has_host_hooks`) whose `uploads.device` has not yet been
+/// populated may use this fallback. When a host is attached, `drop_shader_modules()` already
+/// queried its weak device lease via `live_device_for_trim()`; a refused lease must never bypass
+/// the host guard and touch a potentially removed DX12 device.
+#[cfg(all(not(target_arch = "wasm32"), any(target_os = "windows", test)))]
+pub(super) const fn should_fallback_clear_dx12_shader_cache(
+    has_host_hooks: bool,
+    has_cached_upload_device: bool,
+) -> bool {
+    !has_host_hooks && !has_cached_upload_device
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn checked_build<T>(device: &wgpu::Device, build: impl FnOnce() -> T) -> Result<T, String> {
     let (value, errors) = rune_gpu::health::with_error_scopes(device, build);
@@ -10,6 +25,7 @@ fn checked_build<T>(device: &wgpu::Device, build: impl FnOnce() -> T) -> Result<
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
 fn build_isolation(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
@@ -48,7 +64,9 @@ fn build_isolation(
                 .as_ref()
                 .and_then(|c| c.get_uber_pipeline(main_key))
                 .unwrap_or_else(|| build(format, "vs"));
-            let mut list = vec![(format, main_comp)];
+            // Exact capacity for the main and (when distinct) layer composite: no regrow on push.
+            let mut list = Vec::with_capacity(1 + usize::from(format != layer_format));
+            list.push((format, main_comp));
             if format != layer_format {
                 let layer_key = cache::UberPipelineKey { uber: uber_key, format: target_format, vertex_entry: "vs", blend: Blend::SourceOver };
                 let layer_comp = device_cache
@@ -79,6 +97,48 @@ fn build_isolation(
         }
     }
     Ok(built)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn build_isolation_secondary(
+    device: &wgpu::Device,
+    bind_layout: &wgpu::BindGroupLayout,
+    format: wgpu::TextureFormat,
+    layer_format: wgpu::TextureFormat,
+    cancelled: &dyn Fn() -> bool,
+) -> (Option<layers::affine::AffinePipelines>, Option<layers::mask::MaskPipelines>) {
+    let affine = if !cancelled() {
+        checked_build(device, || {
+            let mut a = layers::affine::AffinePipelines::new(device, bind_layout);
+            a.ensure(device, format, BlendMode::Normal);
+            if layer_format != format && !cancelled() {
+                a.ensure(device, layer_format, BlendMode::Normal);
+            }
+            a.drop_shader_module();
+            a
+        })
+        .ok()
+    } else {
+        None
+    };
+    let mask = if !cancelled() {
+        checked_build(device, || {
+            let mut m = layers::mask::MaskPipelines::new(device, bind_layout);
+            m.ensure(device, format, BlendMode::Normal);
+            if layer_format != format && !cancelled() {
+                m.ensure(device, layer_format, BlendMode::Normal);
+            }
+            m.drop_shader_module();
+            m
+        })
+        .ok()
+    } else {
+        None
+    };
+    if affine.is_some() || mask.is_some() {
+        crate::pipelines::cache::flush_pipeline_cache_async(device);
+    }
+    (affine, mask)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -164,6 +224,56 @@ fn build_layer_blur(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn build_scroll_fade_blur(
+    device: &wgpu::Device,
+    bind_layout: &wgpu::BindGroupLayout,
+    format: wgpu::TextureFormat,
+    layer_format: wgpu::TextureFormat,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<layers::scroll_fade_blur::ScrollFadeBlurPipelines> {
+    let sfb = checked_build(device, || {
+        let mut sfb = layers::scroll_fade_blur::ScrollFadeBlurPipelines::new(device, bind_layout);
+        sfb.ensure_pass1(device, layer_format);
+        if cancelled() {
+            return None;
+        }
+        sfb.ensure_pass2(device, format, BlendMode::Normal);
+        if layer_format != format && !cancelled() {
+            sfb.ensure_pass2(device, layer_format, BlendMode::Normal);
+        }
+        sfb.drop_shader_modules();
+        Some(sfb)
+    })
+    .ok()
+    .flatten();
+    if sfb.is_some() {
+        crate::pipelines::cache::flush_pipeline_cache_async(device);
+    }
+    sfb
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn build_blur_atlas(
+    device: &wgpu::Device,
+    bind_layout: &wgpu::BindGroupLayout,
+    format: wgpu::TextureFormat,
+    layer_format: wgpu::TextureFormat,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<layers::blur_atlas::BlurAtlasPipelines> {
+    let ba = checked_build(device, || {
+        let mut ba = layers::blur_atlas::BlurAtlasPipelines::new(device, bind_layout);
+        ba.ensure_blur(device, layer_format);
+        if cancelled() { return None; }
+        ba.ensure_for_format(device, format);
+        if layer_format != format && !cancelled() { ba.ensure_for_format(device, layer_format); }
+        ba.drop_shader_modules();
+        Some(ba)
+    }).ok().flatten();
+    if ba.is_some() { crate::pipelines::cache::flush_pipeline_cache_async(device); }
+    ba
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn build_backdrop_blur(
     device: &wgpu::Device,
     bind_layout: &wgpu::BindGroupLayout,
@@ -239,21 +349,53 @@ fn run_worker(job: WarmJob) {
             ..WarmedEffects::default()
         };
         if effect == PrewarmEffects::ISOLATION {
-            part.isolation = Some(build_isolation(
+            let primary = build_isolation(
                 &device, &layout, &mut shader, uber_key, format, layer_format, vertex_entry,
                 #[cfg(any(test, feature = "test-hooks"))] refuse,
-            ));
+            );
+            let ok = primary.is_ok();
+            part.isolation = Some(primary);
+            // Publish primary Isolation immediately so an opacity frame waiting in `warmed_for`
+            // never stalls behind optional affine/mask shader compiles.
+            if cancelled() || sender.send(part).is_err() { break; }
+            if ok && !cancelled() {
+                let (affine, mask) = build_isolation_secondary(&device, &bind_layout, format, layer_format, &cancelled);
+                if !cancelled() && (affine.is_some() || mask.is_some()) {
+                    let secondary = WarmedEffects { affine, mask, ..WarmedEffects::default() };
+                    if sender.send(secondary).is_err() { break; }
+                }
+            }
+            continue;
         } else if effect == PrewarmEffects::PLUS_LIGHTER {
             part.plus_lighter = Some(build_plus_lighter(
                 &device, &layout, &mut shader, uber_key, layer_format, vertex_entry,
                 #[cfg(any(test, feature = "test-hooks"))] refuse,
             ));
         } else if effect == PrewarmEffects::LAYER_BLUR {
-            part.layer_blur = Some(build_layer_blur(
+            // Release cloned uber ShaderModule refcount before compiling standalone blur passes.
+            shader = None;
+            let primary = build_layer_blur(
                 &device, layer_format,
                 #[cfg(any(test, feature = "test-hooks"))] refuse,
-            ));
+            );
+            let ok = primary.is_ok();
+            part.layer_blur = Some(primary);
+            // Publish primary Gaussian layer blur immediately so a blurred frame waiting in
+            // `warmed_for` never stalls behind optional ScrollFade::blur compilation.
+            if cancelled() || sender.send(part).is_err() { break; }
+            if ok && !cancelled() {
+                let blur_atlas = build_blur_atlas(&device, &bind_layout, format, layer_format, &cancelled);
+                let scroll_fade_blur = if !cancelled() {
+                    build_scroll_fade_blur(&device, &bind_layout, format, layer_format, &cancelled)
+                } else { None };
+                if !cancelled() && (blur_atlas.is_some() || scroll_fade_blur.is_some()) {
+                    let secondary = WarmedEffects { blur_atlas, scroll_fade_blur, ..WarmedEffects::default() };
+                    if sender.send(secondary).is_err() { break; }
+                }
+            }
+            continue;
         } else {
+            shader = None;
             part.backdrop_blur = build_backdrop_blur(&device, &bind_layout, uber_key, format, layer_format, &cancelled);
         }
         // Handed over at once: a frame that waits for this effect waits no longer than its build.
@@ -289,6 +431,8 @@ impl Renderer {
         let plan = wanted.without(self.built_effects());
         let effects = step(&mut self.effect_warm.state, Event::FirstFrameFinished { has_work: !plan.is_empty() });
         if !self.effect_warm.apply_effects(effects) {
+            self.take_pinned();
+            self.maybe_drop_startup_shader_modules(device);
             return;
         }
         let cancel = Arc::new(AtomicBool::new(false));
@@ -298,7 +442,7 @@ impl Renderer {
             device: device.clone(),
             layout: self.layout.clone(),
             bind_layout: self.bind_layout.clone(),
-            shader: self.shader.clone(),
+            shader: plan.needs_uber_shader().then(|| self.shader.clone()).flatten(),
             uber_key: self.uber_key,
             format: self.format,
             layer_format: self.layer_format(),
@@ -332,6 +476,9 @@ impl Renderer {
         self.effect_warm.apply_effects(effects);
         if matches!(self.effect_warm.state, State::Warming { .. }) {
             self.effect_warm.link = Some(link);
+        } else {
+            self.take_pinned();
+            self.maybe_drop_startup_shader_modules(device);
         }
     }
 
@@ -357,9 +504,15 @@ impl Renderer {
         if let Some(link) = &self.effect_warm.link { link.frame(); }
         self.effect_warm.poll();
         let built = self.built_effects();
+        let (affine, mask, sfb, ba) = (
+            self.layers.affine.is_some(),
+            self.layers.mask.is_some(),
+            self.layers.scroll_fade_blur.pipelines.is_some(),
+            self.layers.blur_atlas.pipelines.is_some(),
+        );
         match &mut self.effect_warm.state {
-            State::Warming { .. } => self.effect_warm.partial.prune(built),
-            State::Ready(warmed) => warmed.prune(built),
+            State::Warming { .. } => self.effect_warm.partial.prune(built, affine, mask, sfb, ba),
+            State::Ready(warmed) => warmed.prune(built, affine, mask, sfb, ba),
             State::Idle | State::Consumed => {}
         }
         self.effect_warm.finish_if_empty();
@@ -387,7 +540,10 @@ impl Renderer {
         {
             self.drop_shader_modules();
             #[cfg(target_os = "windows")]
-            if self.host_hooks.is_none() && !self.is_host_lost_or_terminal_failed() {
+            if should_fallback_clear_dx12_shader_cache(
+                self.host_hooks.is_some(),
+                self.uploads.device.is_some(),
+            ) {
                 Self::clear_dx12_shader_cache(device);
             }
             #[cfg(not(target_os = "windows"))]
@@ -422,6 +578,8 @@ impl Renderer {
         let verdict = match feature {
             breaker::Feature::Isolation => {
                 let result = warmed.isolation.take()?;
+                let affine = warmed.affine.take();
+                let mask = warmed.mask.take();
                 let layer_fmt = self.layer_format();
                 match result {
                     Ok(iso) => {
@@ -432,6 +590,12 @@ impl Renderer {
                             if !self.layers.pipelines.iter().any(|(f, _)| *f == fmt) {
                                 self.layers.pipelines.push((fmt, pipe));
                             }
+                        }
+                        if self.layers.affine.is_none() {
+                            self.layers.affine = affine;
+                        }
+                        if self.layers.mask.is_none() {
+                            self.layers.mask = mask;
                         }
                         let formats: Vec<_> = [self.format]
                             .into_iter()
@@ -457,9 +621,13 @@ impl Renderer {
             }
             breaker::Feature::LayerBlur => {
                 let result = warmed.layer_blur.take()?;
+                let scroll_fade_blur = warmed.scroll_fade_blur.take();
                 match result {
                     Ok(pipe) => {
                         self.layers.blur = Some(pipe);
+                        if self.layers.scroll_fade_blur.pipelines.is_none() {
+                            self.layers.scroll_fade_blur.pipelines = scroll_fade_blur;
+                        }
                         breaker::Verdict::Now(None)
                     }
                     Err(why) => breaker::Verdict::Now(Some(why)),
@@ -477,6 +645,60 @@ impl Renderer {
         _feature: breaker::Feature,
     ) -> Option<breaker::Verdict> {
         None
+    }
+
+    /// Non-blockingly harvests pre-compiled affine layer pipelines delivered after primary
+    /// `PrewarmEffects::ISOLATION`, without blocking on an in-flight worker.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn harvest_warmed_affine(&mut self) -> Option<layers::affine::AffinePipelines> {
+        let affine = self.effect_warm.peek_warmed()?.affine.take();
+        self.effect_warm.finish_if_empty();
+        affine
+    }
+
+    /// Non-blockingly harvests pre-compiled linear-mask layer pipelines delivered after primary
+    /// `PrewarmEffects::ISOLATION`, without blocking on an in-flight worker.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn harvest_warmed_mask(&mut self) -> Option<layers::mask::MaskPipelines> {
+        let mask = self.effect_warm.peek_warmed()?.mask.take();
+        self.effect_warm.finish_if_empty();
+        mask
+    }
+
+    /// Non-blockingly harvests pre-compiled `ScrollFade::blur` pipelines delivered after primary
+    /// `PrewarmEffects::LAYER_BLUR`, without blocking on or claiming `layer_blur::Pipeline`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn harvest_warmed_scroll_fade_blur(
+        &mut self,
+    ) -> Option<layers::scroll_fade_blur::ScrollFadeBlurPipelines> {
+        let sfb = self.effect_warm.peek_warmed()?.scroll_fade_blur.take();
+        self.effect_warm.finish_if_empty();
+        sfb
+    }
+
+    /// Non-blockingly installs pre-compiled `BlurAtlasPipelines` (respecting `refuse_blur_atlas`)
+    /// and validates any extra active formats.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn try_harvest_warmed_blur_atlas(&mut self, device: &wgpu::Device) -> bool {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if self.breakers.refuse_blur_atlas {
+            if let Some(w) = self.effect_warm.peek_warmed() { w.blur_atlas = None; }
+            self.effect_warm.finish_if_empty();
+            return false;
+        }
+        let Some(ba) = self.effect_warm.peek_warmed().and_then(|w| w.blur_atlas.take()) else {
+            return false;
+        };
+        self.effect_warm.finish_if_empty();
+        let extra_fmts: Vec<_> = self.layers.explicit_formats.iter().copied()
+            .chain(self.extra.iter().map(|&(f, _)| f)).collect();
+        let mut ba = ba;
+        let ok = checked_build(device, || {
+            for fmt in &extra_fmts { ba.ensure_for_format(device, *fmt); }
+        }).is_ok();
+        if !ok { return false; }
+        self.layers.blur_atlas.pipelines = Some(ba);
+        true
     }
 
     /// Harvests pre-compiled `BackdropBlur` pipelines if the worker built them (waiting for the
@@ -515,13 +737,14 @@ impl Renderer {
     /// # Example
     ///
     /// ```no_run
-    /// use rune::PrewarmEffects;
-    /// use rune::render::{Gpu, OFFSCREEN_FORMAT, Renderer};
+    /// use rune_render::{OFFSCREEN_FORMAT, PrewarmEffects, Renderer};
     ///
-    /// let gpu = Gpu::headless();
-    /// let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-    /// renderer.set_prewarm_effects(PrewarmEffects::BACKDROP_BLUR);
-    /// assert_eq!(renderer.prewarm_effects(), PrewarmEffects::BACKDROP_BLUR);
+    /// fn renderer_with_blur(device: &wgpu::Device) -> Renderer {
+    ///     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    ///     renderer.set_prewarm_effects(PrewarmEffects::BACKDROP_BLUR);
+    ///     assert_eq!(renderer.prewarm_effects(), PrewarmEffects::BACKDROP_BLUR);
+    ///     renderer
+    /// }
     /// ```
     pub fn set_prewarm_effects(&mut self, effects: impl Into<PrewarmEffects>) {
         self.effect_warm.set_wanted(effects.into());

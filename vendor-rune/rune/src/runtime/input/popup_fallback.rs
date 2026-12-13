@@ -426,6 +426,7 @@ impl RuntimeCore {
                         let mut one = self.transaction(app);
                         one.cold_mut().popup_menu_opened = true;
                         if self.panic_recovery_enabled() {
+                            let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(self.panic_location_capture_enabled());
                             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| app.on_popup_menu(request.clone(), &mut one))) {
                                 Ok(()) => {
                                     if !one.stays_local() { app.notify_state_changed(); }
@@ -471,7 +472,7 @@ impl RuntimeCore {
                     self.frame.queue.push_queued(queued);
                     continue;
                 }
-                let res = self.run_action(app, queued.action, queued.press_activation, &mut post_tx);
+                let res = self.run_action(app, queued.action, queued.press_activation, queued.mods_snapshot, &mut post_tx);
                 if res.ran {
                     self.commit.dirty = true;
                 }

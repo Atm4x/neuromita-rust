@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use crate::native_surface::{ColorGamut, ColorInfo, Matrix, Transfer};
+use crate::image::{ColorGamut, ColorInfo, Matrix, Transfer};
 
 /// The container and default codec `--video` picks from the file extension.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,10 +17,10 @@ pub(crate) enum Container {
 
 impl Container {
     pub(crate) fn of(path: &Path) -> Result<Container, String> {
-        match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
-            Some("mp4") => Ok(Container::Mp4),
-            Some("mov") => Ok(Container::Mov),
-            Some("webm") => Ok(Container::Webm),
+        match path.extension().and_then(|e| e.to_str()) {
+            Some(ext) if ext.eq_ignore_ascii_case("mp4") => Ok(Container::Mp4),
+            Some(ext) if ext.eq_ignore_ascii_case("mov") => Ok(Container::Mov),
+            Some(ext) if ext.eq_ignore_ascii_case("webm") => Ok(Container::Webm),
             _ => Err(format!("--video {}: use a .mp4, .mov or .webm file", path.display())),
         }
     }
@@ -36,6 +36,7 @@ pub(crate) enum VideoCodec {
 }
 
 /// Apple ProRes profile override passed via `--prores` for `.mov` output.
+#[cfg_attr(all(target_arch = "wasm32", not(feature = "tooling")), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ProResProfile {
     /// ProRes 422 HQ (`-profile:v hq`, `yuv422p10le`).
@@ -47,37 +48,66 @@ pub(crate) enum ProResProfile {
 }
 
 /// Parses `--codec h264|hevc`.
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 pub(crate) fn parse_video_codec(v: &str) -> Result<VideoCodec, String> {
-    match v.trim().to_ascii_lowercase().as_str() {
-        "h264" => Ok(VideoCodec::H264),
-        "hevc" | "h265" => Ok(VideoCodec::Hevc),
-        _ => Err(format!("--codec is h264 or hevc: {v}")),
+    let s = v.trim();
+    if s.eq_ignore_ascii_case("h264") {
+        Ok(VideoCodec::H264)
+    } else if s.eq_ignore_ascii_case("hevc") || s.eq_ignore_ascii_case("h265") {
+        Ok(VideoCodec::Hevc)
+    } else {
+        Err(["--codec is h264 or hevc: ", v].concat())
     }
 }
 
 /// Parses `--prores 4444|4444xq|422hq`.
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 pub(crate) fn parse_prores_profile(v: &str) -> Result<ProResProfile, String> {
-    match v.trim().to_ascii_lowercase().as_str() {
-        "422hq" | "422-hq" => Ok(ProResProfile::Hq422),
-        "4444" => Ok(ProResProfile::ProRes4444),
-        "4444xq" | "4444-xq" => Ok(ProResProfile::ProRes4444Xq),
-        _ => Err(format!("--prores is 4444, 4444xq or 422hq: {v}")),
+    let s = v.trim();
+    if s.eq_ignore_ascii_case("422hq") || s.eq_ignore_ascii_case("422-hq") {
+        Ok(ProResProfile::Hq422)
+    } else if s.eq_ignore_ascii_case("4444") {
+        Ok(ProResProfile::ProRes4444)
+    } else if s.eq_ignore_ascii_case("4444xq") || s.eq_ignore_ascii_case("4444-xq") {
+        Ok(ProResProfile::ProRes4444Xq)
+    } else {
+        Err(["--prores is 4444, 4444xq or 422hq: ", v].concat())
     }
 }
 
 /// Parses `--crf N` as an integer in `0..=63` (codec-specific ceilings such as `51` for
 /// H.264/HEVC are enforced in [`VideoConfig::validate_for`]).
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 pub(crate) fn parse_crf(v: &str) -> Result<u8, String> {
     let s = v.trim();
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!("--crf must be an integer in 0..=63: {v}"));
+        return Err(bad_crf(v));
     }
     let n = s
         .parse::<u8>()
         .ok()
         .filter(|&n| n <= 63)
-        .ok_or_else(|| format!("--crf must be an integer in 0..=63: {v}"))?;
+        .ok_or_else(|| bad_crf(v))?;
     Ok(n)
+}
+
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
+#[cold]
+#[inline(never)]
+fn bad_crf(v: &str) -> String {
+    ["--crf must be an integer in 0..=63: ", v].concat()
+}
+
+#[cold]
+#[inline(never)]
+fn crf_out_of_range(target: &str, max: u8, crf: u8) -> String {
+    format!("--crf for {target} must be in 0..={max} (got {crf})")
+}
+
+#[cold]
+#[inline(never)]
+fn bad_bitrate(v: &str) -> String {
+    ["--bitrate must be a positive rate such as 20M or 8000k: ", v].concat()
 }
 
 /// Parses and canonicalizes `--bitrate RATE` (`<number>[k|K|m|M|g|G]`, strictly positive and
@@ -88,7 +118,7 @@ pub(crate) fn parse_crf(v: &str) -> Result<u8, String> {
 pub(crate) fn parse_bitrate(v: &str) -> Result<String, String> {
     let s = v.trim();
     if s.is_empty() || s.len() > 32 || !s.is_ascii() {
-        return Err(format!("--bitrate must be a positive rate such as 20M or 8000k: {v}"));
+        return Err(bad_bitrate(v));
     }
     let bytes = s.as_bytes();
     let (num, unit) = match *bytes.last().unwrap() {
@@ -103,13 +133,19 @@ pub(crate) fn parse_bitrate(v: &str) -> Result<String, String> {
         || num.bytes().filter(|&b| b == b'.').count() > 1
         || !num.bytes().all(|b| b.is_ascii_digit() || b == b'.')
     {
-        return Err(format!("--bitrate must be a positive rate such as 20M or 8000k: {v}"));
+        return Err(bad_bitrate(v));
     }
     if !num.parse::<f64>().is_ok_and(|n| n.is_finite() && n > 0.0) {
-        return Err(format!("--bitrate must be a positive rate such as 20M or 8000k: {v}"));
+        return Err(bad_bitrate(v));
     }
     Ok(match unit {
-        Some(u) => format!("{num}{u}"),
+        Some(u) => {
+            // `u` is one ASCII byte (`k`, `M` or `G`).
+            let mut rate = String::with_capacity(num.len() + 1);
+            rate.push_str(num);
+            rate.push(u);
+            rate
+        }
         None => num.to_owned(),
     })
 }
@@ -174,13 +210,13 @@ impl VideoConfig {
                     return Err("--prores requires a .mov output file".into());
                 }
                 if let Some(crf) = self.crf && crf > 51 {
-                    return Err(format!("--crf for .mp4 must be in 0..=51 (got {crf})"));
+                    return Err(crf_out_of_range(".mp4", 51, crf));
                 }
             }
             Container::Mov => {
                 if self.codec.is_some() {
                     if let Some(crf) = self.crf && crf > 51 {
-                        return Err(format!("--crf for H.264/HEVC must be in 0..=51 (got {crf})"));
+                        return Err(crf_out_of_range("H.264/HEVC", 51, crf));
                     }
                 } else {
                     if self.crf.is_some() {
@@ -205,7 +241,7 @@ impl VideoConfig {
                     return Err("--prores requires a .mov output file".into());
                 }
                 if let Some(crf) = self.crf && crf > 63 {
-                    return Err(format!("--crf for .webm must be in 0..=63 (got {crf})"));
+                    return Err(crf_out_of_range(".webm", 63, crf));
                 }
             }
         }
@@ -234,6 +270,16 @@ fn color_flags(
     };
     let range = is_hdr.then_some("tv");
     (scale_matrix, colorspace, primaries, trc, range)
+}
+
+/// Builds the `setparams` video filter that stamps per-frame color properties onto converted YUV
+/// frames.
+///
+/// In `ffmpeg` 9+, frame-level color properties emitted by `-vf` override output-side
+/// `-color_primaries` / `-color_trc` flags; `rawvideo` stdin leaves them unspecified, so stamping
+/// them explicitly keeps SDR and HDR tags intact across both current and older `ffmpeg` releases.
+fn setparams_filter(colorspace: &str, primaries: &str, trc: &str) -> String {
+    format!("setparams=range=tv:color_primaries={primaries}:color_trc={trc}:colorspace={colorspace}")
 }
 
 fn push_color_tags(
@@ -279,7 +325,8 @@ pub(crate) fn ffmpeg_args(
 /// The `ffmpeg` arguments for raw RGBA (`rgba` or `rgba64le`) frames on stdin using `config`.
 ///
 /// Arguments are returned as an argv vector for direct `Command::args` invocation (never a shell
-/// command string). Default 8-bit SDR options produce the exact historical argument sequence.
+/// command string). Frame-level `setparams` color tags are paired with output-side color flags so
+/// both `ffmpeg` 9+ and older releases preserve primaries, transfer, matrix, and range metadata.
 pub(crate) fn ffmpeg_args_with(
     path: &Path,
     size: (u32, u32),
@@ -367,9 +414,10 @@ pub(crate) fn ffmpeg_args_with(
                         args.extend(["-profile:v", "5"].map(String::from));
                     }
                 }
+                let setparams = setparams_filter(colorspace, primaries, trc);
                 args.extend([
                     "-vf".to_owned(),
-                    format!("scale=out_color_matrix={scale_matrix}:out_range=tv"),
+                    format!("scale=out_color_matrix={scale_matrix}:out_range=tv,{setparams}"),
                 ]);
                 args.extend(["-vendor", "apl0"].map(String::from));
                 push_color_tags(&mut args, colorspace, primaries, trc, color_range);
@@ -387,6 +435,7 @@ pub(crate) fn ffmpeg_args_with(
                 args.extend(["-crf".to_owned(), crf.to_string(), "-b:v".to_owned(), "0".to_owned()]);
             }
             let out_pix = if high_depth { "yuv420p10le" } else { "yuv420p" };
+            let setparams = setparams_filter(colorspace, primaries, trc);
             args.extend([
                 "-row-mt".to_owned(),
                 "1".to_owned(),
@@ -396,7 +445,7 @@ pub(crate) fn ffmpeg_args_with(
                 "4".to_owned(),
                 "-vf".to_owned(),
                 format!(
-                    "pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix={scale_matrix}:out_range=tv,format={out_pix}"
+                    "pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix={scale_matrix}:out_range=tv,format={out_pix},{setparams}"
                 ),
             ]);
             push_color_tags(&mut args, colorspace, primaries, trc, color_range);
@@ -425,6 +474,7 @@ fn push_h264_or_hevc(
     color_range: Option<&str>,
 ) {
     let preset = if seekable { "slow" } else { "medium" };
+    let setparams = setparams_filter(colorspace, primaries, trc);
     match codec {
         VideoCodec::H264 => {
             args.extend(["-c:v", "libx264", "-preset", preset].map(String::from));
@@ -442,7 +492,7 @@ fn push_h264_or_hevc(
             args.extend([
                 "-vf".to_owned(),
                 format!(
-                    "pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix={scale_matrix}:out_range=tv,format=yuv420p"
+                    "pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix={scale_matrix}:out_range=tv,format=yuv420p,{setparams}"
                 ),
             ]);
             push_color_tags(args, colorspace, primaries, trc, color_range);
@@ -466,7 +516,7 @@ fn push_h264_or_hevc(
             args.extend([
                 "-vf".to_owned(),
                 format!(
-                    "pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix={scale_matrix}:out_range=tv,format={out_pix}"
+                    "pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix={scale_matrix}:out_range=tv,format={out_pix},{setparams}"
                 ),
                 "-tag:v".to_owned(),
                 "hvc1".to_owned(),

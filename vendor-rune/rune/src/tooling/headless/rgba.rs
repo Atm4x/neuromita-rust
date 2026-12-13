@@ -192,8 +192,15 @@ pub struct HeadlessStepperConfig {
     pub settle_passes: usize,
     /// Whether to invoke `App::on_ready` once after frame 0 completes. Defaults to `false`.
     pub run_on_ready: bool,
-    /// Whether to record hardware GPU timestamp queries (`wgpu::Features::TIMESTAMP_QUERY`) when
-    /// supported by the device. Defaults to `true`.
+    /// Whether to record hardware GPU timestamp queries when supported by the device. Defaults
+    /// to `true`.
+    ///
+    /// Default UI frames use render-pass timestamps (`wgpu::Features::TIMESTAMP_QUERY`). Frames
+    /// drawn by a custom [`Compositor`](crate::Compositor) bracket `Compositor::render` with
+    /// encoder-level timestamps and require both `wgpu::Features::TIMESTAMP_QUERY` and
+    /// `wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS` (requested automatically by
+    /// [`HeadlessStepper::new`](super::HeadlessStepper::new) when supported by the adapter;
+    /// otherwise [`PassTimings::gpu_ms`](super::PassTimings::gpu_ms) degrades cleanly to `None`).
     pub gpu_timestamps: bool,
     /// Optional temporal supersampling (motion blur) shutter settings (`1..=64` subframes per
     /// captured frame, angle in `(0.0, 360.0]` degrees). `None` or `samples == 1` disables
@@ -274,7 +281,10 @@ impl HeadlessStepperConfig {
         self
     }
 
-    /// Enables or disables GPU hardware timestamp queries (when supported by the adapter).
+    /// Enables or disables GPU hardware timestamp queries (requiring
+    /// `wgpu::Features::TIMESTAMP_QUERY`, plus `wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS`
+    /// for custom [`Compositor`](crate::Compositor) frames; degrades cleanly to `None` when
+    /// unsupported).
     pub fn gpu_timestamps(mut self, enabled: bool) -> Self {
         self.gpu_timestamps = enabled;
         self
@@ -289,29 +299,29 @@ impl HeadlessStepperConfig {
     /// Validates that `fps`, `scale`, any explicit `size`, and any `shutter` are valid.
     pub fn validate(&self) -> Result<(), String> {
         if !self.fps.is_finite() || self.fps <= 0.0 {
-            return Err(format!(
-                "HeadlessStepperConfig::fps must be finite and positive, got {}",
-                self.fps
-            ));
+            return Err(not_finite_positive_err("fps", &self.fps));
         }
         if !self.scale.is_finite() || self.scale <= 0.0 {
-            return Err(format!(
-                "HeadlessStepperConfig::scale must be finite and positive, got {}",
-                self.scale
-            ));
+            return Err(not_finite_positive_err("scale", &self.scale));
         }
         if let Some((w, h)) = self.size
             && (!w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0)
         {
-            return Err(format!(
-                "HeadlessStepperConfig::size must be finite and positive, got ({w}, {h})"
-            ));
+            return Err(not_finite_positive_err("size", &format_args!("({w}, {h})")));
         }
         if let Some(shutter) = self.shutter {
             shutter.validate()?;
         }
         Ok(())
     }
+}
+
+/// One message for every `HeadlessStepperConfig::validate` range failure; `got` keeps each
+/// field's own `Display` (`f32` stays `f32`). Outlined off the validation path.
+#[cold]
+#[inline(never)]
+fn not_finite_positive_err(field: &str, got: &dyn std::fmt::Display) -> String {
+    format!("HeadlessStepperConfig::{field} must be finite and positive, got {got}")
 }
 
 /// Decodes raw offscreen readback bytes from `format` into linear-light `f32` RGBA channels.
@@ -324,6 +334,17 @@ pub(super) fn decode_raw_to_linear_f32(raw: &[u8], format: wgpu::TextureFormat) 
                 out.push(crate::render::f16_bits_to_f32(u16::from_le_bytes([px[2], px[3]])));
                 out.push(crate::render::f16_bits_to_f32(u16::from_le_bytes([px[4], px[5]])));
                 out.push(crate::render::f16_bits_to_f32(u16::from_le_bytes([px[6], px[7]])));
+            }
+            out
+        }
+        wgpu::TextureFormat::Rgb10a2Unorm => {
+            let mut out = Vec::with_capacity(raw.len());
+            for px in raw.as_chunks::<4>().0 {
+                let v = u32::from_le_bytes(*px);
+                out.push((v & 0x3ff) as f32 / 1023.0);
+                out.push(((v >> 10) & 0x3ff) as f32 / 1023.0);
+                out.push(((v >> 20) & 0x3ff) as f32 / 1023.0);
+                out.push(((v >> 30) & 0x3) as f32 / 3.0);
             }
             out
         }

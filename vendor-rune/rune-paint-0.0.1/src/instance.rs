@@ -331,6 +331,7 @@ pub mod word {
     };
 
     pub const RECT: usize = word_of(offset_of!(Instance, rect));
+    pub const RECT_X: usize = RECT;
     pub const RECT_Y: usize = RECT + 1;
     pub const RADII: usize = word_of(offset_of!(Instance, radii));
     pub const FILL: Range<usize> = word_of(offset_of!(Instance, fill))..word_of(offset_of!(Instance, fill)) + 4;
@@ -339,11 +340,20 @@ pub mod word {
     pub const PARAMS_W: usize = PARAMS + 3;
     pub const UV: usize = word_of(offset_of!(Instance, uv));
     pub const CLIP: usize = word_of(offset_of!(Instance, clip));
+    pub const CLIP_X0: usize = CLIP;
     pub const CLIP_Y0: usize = CLIP + 1;
+    pub const CLIP_X1: usize = CLIP + 2;
     pub const CLIP_Y1: usize = CLIP + 3;
 }
 
 pub const NO_CLIP: [f32; 4] = [-1e6, -1e6, 1e6, 1e6];
+
+/// Sentinel placed in `Instance::params[3]` on a `Kind::Layer` marker whose composite evaluates
+/// `clip_alpha_stops` with its own packed explicit stop curve (`fill[0..2]`) instead of the
+/// frame-wide `Globals::flags[2..4]` (distinct from `0.0` plain, `1.0` `El::cache`, `2.0`
+/// `El::shader`, `3.0` affine, `4.0` linear mask, `5.0` perspective, `6.0` motion blur,
+/// `7.0` scroll-fade blur, and `8.0` drop shadow).
+pub const LAYER_FADE_STOPS_PARAM: f32 = 9.0;
 
 impl Instance {
     /// Decodes the primitive kind stored in `params[1]`.
@@ -404,20 +414,76 @@ impl Instance {
         if self.layer_flags().is_some_and(|f| f & 1 != 0) { Blend::PlusLighter } else { Blend::SourceOver }
     }
 
-    /// Decodes the composite [`BlendMode`] (`params[0]` bits `1..`) from a `Kind::Layer` record.
+    /// Decodes the composite [`BlendMode`] (`params[0]` bits `1..=7`) from a `Kind::Layer` record.
     #[inline]
     pub fn layer_blend_mode(&self) -> BlendMode {
-        self.layer_flags().and_then(|f| BlendMode::from_u8((f >> 1) as u8)).unwrap_or(BlendMode::Normal)
+        self.layer_flags()
+            .and_then(|f| BlendMode::from_u8(((f >> 1) & LAYER_BLEND_MODE_MASK) as u8))
+            .unwrap_or(BlendMode::Normal)
     }
 
-    /// Attaches a composite [`BlendMode`] to a `Kind::Layer` record, preserving inner `PlusLighter`.
+    /// Attaches a composite [`BlendMode`] to a `Kind::Layer` record, preserving inner `PlusLighter`
+    /// and explicit isolation flags.
     #[inline]
     pub fn with_blend_mode(mut self, mode: BlendMode) -> Self {
         if matches!(self.kind(), Some(Kind::Layer)) {
-            let add = u32::from(self.layer_blend() == Blend::PlusLighter);
-            self.params[0] = (add | (u32::from(mode.as_u8()) << 1)) as f32;
+            let preserve = self.layer_flags().unwrap_or(0) & (1 | LAYER_ISOLATE_BIT);
+            self.params[0] = (preserve | (u32::from(mode.as_u8()) << 1)) as f32;
         }
         self
+    }
+
+    /// Returns `true` when this `Kind::Layer` record explicitly opts into offscreen isolation
+    /// (`params[0]` bit 8, equivalent to CSS `isolation: isolate`), preventing the planner from
+    /// flattening an otherwise integer-aligned opaque scope into its parent pass.
+    #[inline]
+    pub fn layer_isolated(&self) -> bool {
+        self.layer_flags().is_some_and(|f| f & LAYER_ISOLATE_BIT != 0)
+    }
+
+    /// Sets or clears explicit offscreen isolation (`params[0]` bit 8, CSS `isolation: isolate`)
+    /// on a `Kind::Layer` record, preserving inner `PlusLighter` and composite [`BlendMode`].
+    #[inline]
+    pub fn with_isolated(mut self, isolated: bool) -> Self {
+        if matches!(self.kind(), Some(Kind::Layer)) {
+            let flags = self.layer_flags().unwrap_or(0);
+            let next = if isolated { flags | LAYER_ISOLATE_BIT } else { flags & !LAYER_ISOLATE_BIT };
+            self.params[0] = next as f32;
+        }
+        self
+    }
+
+    /// Opts this `Kind::Layer` record into explicit offscreen isolation (shorthand for
+    /// [`Self::with_isolated(true)`](Self::with_isolated)).
+    #[inline]
+    pub fn isolated(self) -> Self {
+        self.with_isolated(true)
+    }
+
+    /// Attaches an explicit per-layer `ScrollFade::stops` curve (`fill[0..2]`) to a `Kind::Layer`
+    /// marker so its composite evaluates `clip_alpha_stops` against `stops` independently of the
+    /// frame-wide `Globals::flags[2..4]`.
+    #[inline]
+    pub fn with_fade_stops(mut self, stops: [f32; 2]) -> Self {
+        if matches!(self.kind(), Some(Kind::Layer)) {
+            self.params[3] = LAYER_FADE_STOPS_PARAM;
+            self.fill[0] = stops[0];
+            self.fill[1] = stops[1];
+        }
+        self
+    }
+
+    /// Per-layer explicit `ScrollFade::stops` curve carried by a `Kind::Layer` marker tagged with
+    /// [`LAYER_FADE_STOPS_PARAM`], or `None` for layers using the frame-wide curve.
+    #[inline]
+    pub const fn layer_fade_stops(&self) -> Option<[f32; 2]> {
+        if matches!(self.kind(), Some(Kind::Layer))
+            && self.params[3].to_bits() == LAYER_FADE_STOPS_PARAM.to_bits()
+        {
+            Some([self.fill[0], self.fill[1]])
+        } else {
+            None
+        }
     }
 
     /// The `El::effect` tag carried by a `Kind::Effect` record (`EffectSite::mark`), or `None`
@@ -551,7 +617,8 @@ impl Instance {
             return false;
         }
         if self.radii[3] > 0.0 {
-            (self.border[3] + 0.5) as u32 == shader_consts::OUTLINE_MODE_RGB
+            let mode = (self.border[3] + 0.5) as u32;
+            mode == shader_consts::OUTLINE_MODE_RGB || mode == shader_consts::OUTLINE_MODE_BGR
         } else {
             let filtered = self.uv[2] > 0.0 || self.params[0] != 0.0;
             self.radii[0] > shader_consts::FLAG_ON_THRESHOLD && !filtered
@@ -569,7 +636,7 @@ impl Instance {
         let Some(kind) = self.kind() else {
             return;
         };
-        if self.is_perspective_layer() {
+        if self.is_perspective_layer() || self.layer_fade_stops().is_some() {
             self.fill[3] *= opacity;
             return;
         }
@@ -580,6 +647,11 @@ impl Instance {
         if f.params_w { self.params[3] *= opacity; }
     }
 }
+
+/// Mask for the 7-bit [`BlendMode`] discriminant stored in `Kind::Layer` `params[0]` bits `1..=7`.
+const LAYER_BLEND_MODE_MASK: u32 = 0x7F;
+/// Bit 8 of `Kind::Layer` `params[0]` marking explicit offscreen isolation (CSS `isolation: isolate`).
+const LAYER_ISOLATE_BIT: u32 = 1 << 8;
 
 /// Sentinel tag in bits `16..24` of `fill[2]` on `KIND_EFFECT` records carrying a CPU fallback
 /// (`0x00A5_0000..=0x00A5_FFFF < 2^24`, exact in `f32`). Prevents normalized `0.0..=1.0` floats

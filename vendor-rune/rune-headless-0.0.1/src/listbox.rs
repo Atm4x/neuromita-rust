@@ -22,7 +22,7 @@ enum ActiveTarget {
 }
 
 fn item_key(list_key: &str, item_id: &str) -> String {
-    format!("{list_key}-item-{item_id}")
+    [list_key, "-item-", item_id].concat()
 }
 
 /// State passed to a [`Listbox::render_item`] or [`Menu::render_item`] render callback.
@@ -168,6 +168,19 @@ impl ListboxItem {
             default_role: "option",
             position: Some((index, count)),
             active,
+            ..ItemWire::default()
+        })
+    }
+
+    /// Like [`Self::build_virtual_option`], also emitting explicit `aria-selected` (`checked`)
+    /// from [`Self::selected`] so multi-select option rows expose checked/selected state
+    /// independently of the active keyboard highlight.
+    pub fn build_virtual_option_selected(self, index: usize, count: usize, active: bool) -> El {
+        self.build_with_wire(ItemWire {
+            default_role: "option",
+            position: Some((index, count)),
+            active,
+            emit_aria_selected: true,
             ..ItemWire::default()
         })
     }
@@ -493,7 +506,7 @@ impl Menu {
 
     fn new_inner(key: String) -> Self {
         Self {
-            listbox: Listbox::new_inner(format!("{key}-menu")).as_menu(),
+            listbox: Listbox::new_inner([key.as_str(), "-menu"].concat()).as_menu(),
             key,
             trigger: None,
             open: false,

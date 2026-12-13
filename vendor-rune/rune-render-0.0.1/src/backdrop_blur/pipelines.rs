@@ -16,7 +16,7 @@ const ERASE_BLEND: wgpu::BlendState = wgpu::BlendState {
 };
 
 /// Adds premultiplied `col * cov` onto a destination already scaled by `1 - cov`.
-const ADD_BLEND: wgpu::BlendState = wgpu::BlendState {
+pub(super) const ADD_BLEND: wgpu::BlendState = wgpu::BlendState {
     color: wgpu::BlendComponent {
         src_factor: wgpu::BlendFactor::One,
         dst_factor: wgpu::BlendFactor::One,
@@ -30,10 +30,7 @@ const ADD_BLEND: wgpu::BlendState = wgpu::BlendState {
 };
 
 fn composite_from_wgsl(device: &wgpu::Device, wgsl: &str) -> crate::dxbc::Shaders {
-    crate::dxbc::Shaders::one(device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("backdrop blur composite"),
-        source: wgpu::ShaderSource::Wgsl(wgsl.into()),
-    }))
+    crate::dxbc::Shaders::from_wgsl(device, Some("backdrop blur composite"), wgsl)
 }
 
 fn make_composite_shaders(device: &wgpu::Device) -> (crate::dxbc::Shaders, bool) {
@@ -139,11 +136,13 @@ impl WarmedBackdropBlur {
                 let precompiled = None;
                 #[allow(clippy::unnecessary_literal_unwrap, reason = "off Windows there is no precompiled bytecode, so the option is a literal None")]
                 let (down, up) = precompiled.unwrap_or_else(|| {
-                    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                        label: Some("backdrop blur"),
-                        source: wgpu::ShaderSource::Wgsl(BLUR_WGSL.into()),
-                    });
-                    (pass(&shader, &shader, "fs_down"), pass(&shader, &shader, "fs_up"))
+                    crate::dxbc::release_vulkan_ir_after(|| {
+                        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                            label: Some("backdrop blur"),
+                            source: wgpu::ShaderSource::Wgsl(BLUR_WGSL.into()),
+                        });
+                        (pass(&shader, &shader, "fs_down"), pass(&shader, &shader, "fs_up"))
+                    })
                 });
                 let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
                     label: Some("backdrop blur"),
@@ -193,7 +192,6 @@ impl WarmedBackdropBlur {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn drop_shader_module(&mut self) {
         self.composite = None;
     }
@@ -205,9 +203,10 @@ impl WarmedBackdropBlur {
         precompiled_flag: bool,
     ) {
         if self.composite.is_some() { return; }
-        let cached_base = device_cache.and_then(|c| c.get_backdrop_composite_base(self.uber_key, precompiled_flag));
-        if let Some(base) = &cached_base
-            && let Some(shaders) = base.composite.clone()
+        let mut cached_base = device_cache.and_then(|c| c.get_backdrop_composite_base(self.uber_key, precompiled_flag));
+        // `cached_base` is an owned copy: move its shaders out instead of cloning both modules.
+        if let Some(base) = &mut cached_base
+            && let Some(shaders) = base.composite.take()
         {
             self.composite = Some(shaders);
             #[cfg(target_os = "windows")]
@@ -256,8 +255,8 @@ impl WarmedBackdropBlur {
         let make_one = |shaders: &crate::dxbc::Shaders, label: &'static str, blend: wgpu::BlendState| {
             crate::pipelines::fullscreen::fullscreen_pipeline(
                 device,
-                crate::pipelines::fullscreen::FullscreenPipeline::new(
-                    label, composite_layout, &shaders.vertex, &shaders.fragment, format,
+                crate::pipelines::fullscreen::FullscreenPipeline::shaders(
+                    label, composite_layout, shaders, format,
                 )
                 .uber(&[Some(metallib::uber_vertex_layout())], metallib::uber_primitive())
                 .blend(blend),

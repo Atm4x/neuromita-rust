@@ -1,4 +1,4 @@
-//! HTML `inputmode` and `autocomplete` hints, captured model flags, line geometry, and [`InputSpec`].
+//! HTML `inputmode`, `enterkeyhint`, and `autocomplete` hints, captured model flags, line geometry, and [`InputSpec`].
 
 use super::*;
 
@@ -113,6 +113,37 @@ html_token_enum! {
         /// Postal or ZIP code (`autocomplete="postal-code"`).
         PostalCode => "postal-code",
     }
+
+    /// Action label hint for the virtual keyboard's Enter / Return key ([`El::enter_key_hint`]),
+    /// following HTML's `enterkeyhint` attribute.
+    ///
+    /// Defaults to `None`. On the web, [`InputMode::Search`] implies `enterkeyhint="search"` when
+    /// no explicit hint is set, while an explicit `enter_key_hint` overrides it (on both plain and
+    /// [`secure`](El::secure) fields).
+    ///
+    /// ```
+    /// # use rune::{EnterKeyHint, TextEdit, TextStyle, text_input};
+    /// # let edit = TextEdit::default();
+    /// let composer = text_input(&edit, TextStyle::new(14.0, 400.0))
+    ///     .enter_key_hint(EnterKeyHint::Send);
+    /// ```
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum EnterKeyHint ("The corresponding HTML `enterkeyhint` attribute value.") {
+        /// Inserts a new line (`enterkeyhint="enter"`).
+        Enter => "enter",
+        /// Finishes editing and closes the virtual keyboard (`enterkeyhint="done"`).
+        Done => "done",
+        /// Navigates to the entered target or URL (`enterkeyhint="go"`).
+        Go => "go",
+        /// Moves focus to the next field (`enterkeyhint="next"`).
+        Next => "next",
+        /// Moves focus to the previous field (`enterkeyhint="previous"`).
+        Previous => "previous",
+        /// Submits a search query (`enterkeyhint="search"`).
+        Search => "search",
+        /// Delivers the text to its target, such as a chat message (`enterkeyhint="send"`).
+        Send => "send",
+    }
 }
 
 /// Snapshot of the app-owned [`TextEdit`] flags that focus sync inspects or writes,
@@ -161,7 +192,7 @@ impl TextGeometryLine {
             .get(self.range.start..at.min(content.len()))?
             .chars()
             .count();
-        let x = *self.carets.get(k).or(self.carets.last())?;
+        let x = *self.carets.get(k).or_else(|| self.carets.last())?;
         Some([x, self.rect[1], self.rect[3]])
     }
 
@@ -287,6 +318,9 @@ pub struct InputSpec {
     pub(crate) decoration_overlines: Vec<(u32, u32, Option<Color>)>,
     /// [`El::text_decoration`] ranges over `edit.text`, mapped onto the drawn text with the spans.
     pub(crate) decoration_lines: Vec<crate::text::TextDecoration>,
+    /// [`El::text_highlight`] ranges and collapsed caret markers over `edit.text`, shifted across
+    /// concealed ranges and active IME preedit.
+    pub(crate) highlights: Vec<crate::text::TextHighlight>,
     /// [`El::line_fills`] ranges over `edit.text`, mapped onto the drawn text with the spans.
     pub(crate) line_fills: Vec<LineFill>,
     /// [`El::line_widget`] slots anchored at model bytes of `edit.text`, shifted across IME preedit.
@@ -295,6 +329,8 @@ pub struct InputSpec {
     pub(crate) line_layouts: Vec<crate::text::LineLayout>,
     /// [`El::no_wrap_range`] / [`El::no_wrap_ranges`] ranges over `edit.text`, mapped onto the drawn text.
     pub(crate) no_wrap_ranges: Vec<(u32, u32)>,
+    /// [`El::span_family`] / [`El::span_style`] overrides over `edit.text`, mapped onto the drawn text.
+    pub(crate) span_styles: Vec<crate::text::SpanStyle>,
     pub(crate) rich_style: crate::edit::RichStyle,
     pub(crate) code_block_style: crate::edit::CodeBlockStyle,
     pub(crate) pill_icon: Option<PillIconFn>,
@@ -317,10 +353,16 @@ pub struct InputSpec {
     pub(crate) field_menu_disabled: bool,
     /// `El::spellcheck`: the platform's checker marks misspelled words.
     pub(crate) spellcheck: bool,
+    /// [`El::spellcheck_skip`] / [`El::spellcheck_skip_range`]: sorted, disjoint UTF-8 byte ranges
+    /// in `edit.text` excluded from spellchecking (paint marks, context-menu suggestions, and
+    /// accessibility spelling-error runs).
+    pub(crate) spellcheck_skip: Vec<(u32, u32)>,
     /// [`El::reveal_caret_on_focus`]: scroll enclosing viewports to the caret when this field gains focus.
     pub(crate) reveal_caret_on_focus: bool,
     /// [`El::select_all_on_focus`]: select all text on keyboard, autofocus, or programmatic focus.
     pub(crate) select_all_on_focus: bool,
+    /// [`El::drag_selection`]: dragging a non-empty selection moves/copies text or starts an OS text drag.
+    pub(crate) drag_selection: bool,
     /// `El::read_only`: mirrors read-only state onto offscreen virtual inputs.
     pub(crate) read_only: bool,
     /// `El::local_only`: mirrors local-only state onto offscreen virtual inputs.
@@ -329,13 +371,34 @@ pub struct InputSpec {
     pub(crate) selection_style: Option<SelectionStyle>,
     /// [`El::input_mode`]: virtual keyboard / input mode hint (HTML `inputmode`).
     pub(crate) input_mode: InputMode,
+    /// [`El::enter_key_hint`]: virtual keyboard Enter/Return key action hint (HTML `enterkeyhint`).
+    pub(crate) enter_key_hint: Option<EnterKeyHint>,
     /// [`El::autofill`]: browser/OS autofill hint (HTML `autocomplete`).
     pub(crate) autofill: Option<Autofill>,
+    /// [`El::text_substitutions`] / [`El::smart_quotes`] / [`El::smart_dashes`] /
+    /// [`El::text_replacement`]: explicit text-substitution settings (`None` leaves the model's
+    /// own `TextEdit::substitutions` untouched, off by default).
+    pub(crate) substitutions_override: Option<crate::edit::TextSubstitutions>,
+    /// Optional per-field text replacement entries applied ahead of system text replacements.
+    pub(crate) text_replacements: Option<std::sync::Arc<[crate::edit::TextReplacement]>>,
     /// [`El::text_geometry`]: where the app draws the field's characters.
     pub(crate) geometry: Option<std::sync::Arc<[TextGeometryLine]>>,
 }
 
 impl InputSpec {
+    /// Effective text-substitution flags after enforcing automatic suppression on secure/password
+    /// fields and non-prose input modes (`Email`, `Url`, `Numeric`, `Decimal`, `Tel`, `None`).
+    #[inline]
+    pub(crate) fn effective_substitutions(
+        &self,
+        model: crate::edit::TextSubstitutions,
+    ) -> crate::edit::TextSubstitutions {
+        if self.edit.is_secure() || !matches!(self.input_mode, InputMode::Text | InputMode::Search) {
+            return crate::edit::TextSubstitutions::NONE;
+        }
+        self.substitutions_override.unwrap_or(model)
+    }
+
     #[inline]
     pub(crate) fn has_pixel_closures(&self) -> bool {
         self.pill_image.is_some() || self.pill_inline_image.is_some()
@@ -345,6 +408,70 @@ impl InputSpec {
     pub(crate) fn clear_pixel_closures(&mut self) {
         self.pill_image = None;
         self.pill_inline_image = None;
+    }
+
+    /// Whether model UTF-8 byte range `(a, b)` in `self.edit.text` overlaps any explicit
+    /// [`El::spellcheck_skip`] range or any atomic [`Mark::Pill`](crate::Mark::Pill) chip.
+    pub(crate) fn is_spellcheck_skipped(&self, a: usize, b: usize) -> bool {
+        if a >= b {
+            return true;
+        }
+        if self.is_spellcheck_explicitly_skipped(a, b) {
+            return true;
+        }
+        !self.edit.is_plain() && self.edit.pills().any(|(r, _)| r.start < b && a < r.end)
+    }
+
+    /// Whether model UTF-8 byte range `(a, b)` overlaps any explicit [`El::spellcheck_skip`] range.
+    pub(crate) fn is_spellcheck_explicitly_skipped(&self, a: usize, b: usize) -> bool {
+        if a >= b || self.spellcheck_skip.is_empty() {
+            return false;
+        }
+        let idx = self.spellcheck_skip.partition_point(|&(_, end)| (end as usize) <= a);
+        self.spellcheck_skip.get(idx).is_some_and(|&(start, _)| (start as usize) < b)
+    }
+
+    /// Whether the entire model slice `from..to` is covered by a single skipped range or pill,
+    /// avoiding a spell-checker query altogether.
+    pub(crate) fn is_spellcheck_slice_fully_skipped(&self, from: usize, to: usize) -> bool {
+        if from >= to {
+            return true;
+        }
+        let idx = self.spellcheck_skip.partition_point(|&(_, end)| (end as usize) < to);
+        if self
+            .spellcheck_skip
+            .get(idx)
+            .is_some_and(|&(start, end)| (start as usize) <= from && (end as usize) >= to)
+        {
+            return true;
+        }
+        !self.edit.is_plain() && self.edit.pills().any(|(r, _)| r.start <= from && r.end >= to)
+    }
+
+    /// Active misspelled model byte ranges in `self.edit.text`, filtered by
+    /// [`El::spellcheck_skip`], atomic [`Mark::Pill`](crate::Mark::Pill) ranges, and optional
+    /// typing-pause caret offset. Always empty when spellcheck is off, the field is secure,
+    /// read-only, or actively composing IME preedit.
+    pub(crate) fn active_misspelled_ranges(
+        &self,
+        read_only: bool,
+        wake: Option<&std::sync::Arc<crate::live::Wake>>,
+        pause_caret: Option<usize>,
+    ) -> Vec<(usize, usize)> {
+        let e = &self.edit;
+        if !self.spellcheck || e.is_secure() || read_only || e.preedit().is_some() {
+            return Vec::new();
+        }
+        if self.is_spellcheck_slice_fully_skipped(0, e.text.len()) {
+            return Vec::new();
+        }
+        crate::spell::misspelled(&e.text, wake)
+            .iter()
+            .copied()
+            .filter(|&(a, b)| {
+                !self.is_spellcheck_skipped(a, b) && pause_caret.is_none_or(|c| c < a || c > b)
+            })
+            .collect()
     }
 }
 

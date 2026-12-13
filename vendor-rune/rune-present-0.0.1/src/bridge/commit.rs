@@ -8,23 +8,21 @@ use rune_motion::Vec2;
 use rustc_hash::FxHashMap;
 
 use super::{CapturedLayer, CommittedLayerMeta, Executor, FallbackPose, PresentBridge};
-use crate::content::{
-    LayerContentKey, RetainedLayerContent, RetainedLayerSpec, RetainedTargetBinding,
-};
+use crate::content::{LayerContentKey, RetainedLayerContent, RetainedLayerSpec};
 use crate::feedback::{MAX_FEEDBACK_QUEUE, PresenterFeedback, push_feedback_bounded};
 use crate::frame::PresentedFrame;
 use crate::geom::PresentRect;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::patch::SnapshotReason;
-use crate::patch::{
-    FallbackRejection, PatchApplyError, PropertyUpdate, ScenePatch, SceneSnapshot, StructuralOp,
-};
+use crate::patch::{FallbackRejection, PatchApplyError, PropertyUpdate, ScenePatch, SceneSnapshot};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::threaded::SubmitError;
 use crate::types::{
     FallbackReason, HitRegion, LayerTraits, RetainedLayerDesc, RetainedLayerId, TargetGeneration,
     TargetId, sanitize_scale,
 };
+
+mod patch;
 
 type FallbackEntry = (
     RetainedLayerId,
@@ -35,10 +33,24 @@ type FallbackEntry = (
 );
 
 impl PresentBridge {
-    /// Looks up a previously captured `RetainedLayerContent` for zero-copy `Arc<[Instance]>` reuse.
+    /// Looks up a previously captured `RetainedLayerContent` for zero-copy `Arc<Vec<Instance>>` reuse.
     #[inline]
     pub fn prev_content(&self, id: RetainedLayerId) -> Option<&RetainedLayerContent> {
-        self.prev_contents.get(&id)
+        self.contents
+            .iter()
+            .find(|c| c.layer_id == id)
+            .or_else(|| self.prev_contents.get(&id))
+    }
+
+    /// Recomputes the aggregate pinned glyph-atlas page mask from live `contents` after an
+    /// in-place `loop_step` icon-slot mirror updates `content.glyph_pages_mask`.
+    #[inline]
+    pub fn refresh_glyph_pages(&mut self) {
+        let mut mask = 0u32;
+        for content in &self.contents {
+            mask |= content.glyph_pages_mask;
+        }
+        self.glyph_pages = mask;
     }
 
     /// Allocates a fresh monotonic non-zero [`LayerContentKey`].
@@ -90,14 +102,14 @@ impl PresentBridge {
     ) -> Option<Arc<PresentedFrame>> {
         let scale = sanitize_scale(dpi_scale);
         let captures = core::mem::take(&mut self.frame_captures);
-        let want_threaded = captures.iter().any(|c| match c {
-            CapturedLayer::Eligible { spec, .. } => spec.prefer_threaded,
-            CapturedLayer::Fallback { .. } => false,
-        });
-        let has_eligible = captures
-            .iter()
-            .any(|c| matches!(c, CapturedLayer::Eligible { .. }));
-        if has_eligible {
+        let (mut eligible_count, mut want_threaded) = (0usize, false);
+        for cap in &captures {
+            if let CapturedLayer::Eligible { spec, .. } = cap {
+                eligible_count += 1;
+                want_threaded |= spec.prefer_threaded;
+            }
+        }
+        if eligible_count > 0 {
             self.ensure_executor_mode(want_threaded);
         }
 
@@ -106,13 +118,14 @@ impl PresentBridge {
         self.viewport = viewport;
         self.dpi_scale = scale;
 
-        self.prev_contents.clear();
-        for old in self.contents.drain(..) {
-            self.prev_contents.insert(old.layer_id, old);
+        for (_, old) in self.prev_contents.drain() {
+            self.capture_pool.recycle_content(old);
         }
 
-        let mut eligible: Vec<(RetainedLayerSpec, RetainedLayerContent)> = Vec::new();
-        let mut fallbacks: Vec<FallbackEntry> = Vec::new();
+        let mut eligible: Vec<(RetainedLayerSpec, RetainedLayerContent)> =
+            Vec::with_capacity(eligible_count);
+        let mut fallbacks: Vec<FallbackEntry> =
+            Vec::with_capacity(captures.len().saturating_sub(eligible_count));
         let mut next_fallback_poses: FxHashMap<RetainedLayerId, FallbackPose> =
             FxHashMap::default();
         for cap in captures {
@@ -130,6 +143,23 @@ impl PresentBridge {
                     }
                     fallbacks.push((id, traits, reason, pose, duplicate_id));
                 }
+            }
+        }
+        let replaced_same_owner = self.contents.len() == 1
+            && eligible.len() == 1
+            && self.contents[0].painted_coverage.fixed_viewport_box
+            && eligible[0].1.painted_coverage.fixed_viewport_box;
+        for (owner_slot, old) in self.contents.drain(..).enumerate() {
+            let still_eligible = eligible.iter().any(|(s, _)| s.id == old.layer_id);
+            let same_root_replaced = eligible.iter().any(|(_, c)| c.root_node == old.root_node);
+            let displaced_timeline = owner_slot == 0
+                && (replaced_same_owner
+                    || (old.painted_coverage.fixed_viewport_box
+                        && !next_fallback_poses.contains_key(&old.layer_id)));
+            if still_eligible || same_root_replaced || displaced_timeline {
+                self.capture_pool.recycle_content(old);
+            } else {
+                self.prev_contents.insert(old.layer_id, old);
             }
         }
         self.last_fallback_poses = next_fallback_poses;
@@ -173,13 +203,6 @@ impl PresentBridge {
         }
     }
 
-    fn build_hit_regions(targets: &[RetainedTargetBinding]) -> Vec<HitRegion> {
-        targets
-            .iter()
-            .map(|t| HitRegion::new(t.target, t.generation, t.local_rect))
-            .collect()
-    }
-
     fn make_layer_desc(
         spec: &RetainedLayerSpec,
         content: &RetainedLayerContent,
@@ -198,10 +221,35 @@ impl PresentBridge {
         if let Some(scroll) = spec.scroll {
             desc = desc.with_scroll(scroll);
         }
-        for &fence in &spec.resource_fences {
-            desc = desc.with_resource_fence(fence);
+        if !spec.resource_fences.is_empty() {
+            desc.resource_fences.clone_from(&spec.resource_fences);
         }
         desc
+    }
+
+    /// The committed bookkeeping for a freshly inserted `spec` layer, shared by snapshot and
+    /// incremental patch commits.
+    fn committed_meta(
+        spec: RetainedLayerSpec,
+        content: &RetainedLayerContent,
+        generation: TargetGeneration,
+        hit_regions: Vec<HitRegion>,
+    ) -> CommittedLayerMeta {
+        CommittedLayerMeta {
+            generation,
+            content_key: content.key,
+            content_hash: content.content_hash,
+            base_bounds: content.base_bounds,
+            base_clip: content.base_clip,
+            translation: spec.translation,
+            opacity: spec.opacity,
+            force_isolated: spec.force_isolated,
+            pinned_for_composition: spec.pinned_for_composition,
+            scroll: spec.scroll,
+            last_scroll_impulse_seq: spec.scroll_impulse.map(|(s, _)| s),
+            resource_fences: spec.resource_fences,
+            hit_regions,
+        }
     }
 
     fn commit_as_snapshot(
@@ -214,71 +262,53 @@ impl PresentBridge {
     ) -> Option<Arc<PresentedFrame>> {
         self.scene_gen = self.scene_gen.next();
         let mut descs = Vec::with_capacity(eligible.len());
-        let mut next_committed = FxHashMap::default();
+        let mut old_committed = core::mem::take(&mut self.committed);
+        let mut next_committed =
+            FxHashMap::with_capacity_and_hasher(eligible.len(), Default::default());
         let mut pending_impulses: Vec<(RetainedLayerId, Vec2)> = Vec::new();
 
         for (spec, content) in eligible {
-            let prev = self
-                .committed
-                .get(&spec.id)
-                .map(|m| (m.generation, m.last_scroll_impulse_seq));
-            let generation = match prev {
-                Some((layer_gen, _)) => layer_gen,
-                None => self.layer_generation_for(spec.id, false),
-            };
-            let hit_regions = Self::build_hit_regions(&content.targets);
+            let (generation, prev_impulse_seq, mut hit_regions) =
+                match old_committed.remove(&spec.id) {
+                    Some(old) => (old.generation, old.last_scroll_impulse_seq, old.hit_regions),
+                    None => (
+                        self.layer_generation_for(spec.id, false),
+                        None,
+                        Vec::with_capacity(content.targets.len()),
+                    ),
+                };
+            super::pool::fill_hit_regions(&content.targets, &mut hit_regions);
             let desc = Self::make_layer_desc(&spec, &content, generation, hit_regions.clone());
             descs.push(desc);
             if let Some((seq, vel)) = spec.scroll_impulse
-                && prev.and_then(|(_, last_seq)| last_seq) != Some(seq)
+                && prev_impulse_seq != Some(seq)
                 && spec.scroll.is_some()
             {
                 pending_impulses.push((spec.id, vel));
             }
             next_committed.insert(
                 spec.id,
-                CommittedLayerMeta {
-                    generation,
-                    content_key: content.key,
-                    content_hash: content.content_hash,
-                    base_bounds: content.base_bounds,
-                    base_clip: content.base_clip,
-                    translation: spec.translation,
-                    opacity: spec.opacity,
-                    force_isolated: spec.force_isolated,
-                    pinned_for_composition: spec.pinned_for_composition,
-                    scroll: spec.scroll,
-                    last_scroll_impulse_seq: spec.scroll_impulse.map(|(s, _)| s),
-                    resource_fences: spec.resource_fences,
-                    hit_regions,
-                },
+                Self::committed_meta(spec, &content, generation, hit_regions),
             );
             self.contents.push(content);
         }
 
-        let removed_ids: Vec<RetainedLayerId> = self
-            .committed
-            .keys()
-            .copied()
-            .filter(|id| !next_committed.contains_key(id))
-            .collect();
-        for id in removed_ids {
-            if let Some(old) = self.committed.get(&id) {
-                let targets: Vec<TargetId> = old.hit_regions.iter().map(|r| r.target).collect();
-                for tid in targets {
-                    self.bump_target_generation(tid);
-                }
+        self.committed = next_committed;
+        for (id, old) in old_committed {
+            for r in &old.hit_regions {
+                self.bump_target_generation(r.target);
             }
             let _ = self.layer_generation_for(id, true);
         }
-        self.committed = next_committed;
 
-        for (id, _, reason, _, _) in fallbacks {
-            push_feedback_bounded(
-                &mut self.local_feedback,
-                PresenterFeedback::LayerFallback(FallbackRejection { layer: id, reason }),
-                MAX_FEEDBACK_QUEUE,
-            );
+        for (id, traits, reason, _, _) in fallbacks {
+            if !traits.is_eligible() {
+                push_feedback_bounded(
+                    &mut self.local_feedback,
+                    PresenterFeedback::LayerFallback(FallbackRejection { layer: id, reason }),
+                    MAX_FEEDBACK_QUEUE,
+                );
+            }
         }
 
         let snap = SceneSnapshot::new(
@@ -308,252 +338,6 @@ impl PresentBridge {
         frame
     }
 
-    fn commit_as_patch(
-        &mut self,
-        eligible: Vec<(RetainedLayerSpec, RetainedLayerContent)>,
-        fallbacks: Vec<FallbackEntry>,
-        viewport: PresentRect,
-        dpi_scale: f32,
-        viewport_changed: bool,
-        now_s: f64,
-    ) -> Option<Arc<PresentedFrame>> {
-        let mut ops_added = false;
-        let mut patch = ScenePatch::new(
-            self.next_seq,
-            self.scene_gen.next(),
-            self.surface_gen,
-            self.device_gen,
-        );
-
-        if viewport_changed {
-            patch = patch.with_structural(StructuralOp::SetViewport {
-                viewport,
-                dpi_scale,
-            });
-            ops_added = true;
-        }
-
-        // Non-duplicate fallback for a previously-retained layer routes through Insert with traits
-        // so the presenter removes the stale layer and emits LayerFallback (no double-draw).
-        let mut handled_removed: Vec<RetainedLayerId> = Vec::new();
-        for (id, traits, reason, _, duplicate_id) in fallbacks {
-            if !duplicate_id && let Some(old) = self.committed.remove(&id) {
-                for r in &old.hit_regions {
-                    self.bump_target_generation(r.target);
-                }
-                let generation = self.layer_generation_for(id, true);
-                let desc = RetainedLayerDesc::new(id, generation, old.base_bounds, old.base_clip)
-                    .with_traits(traits);
-                patch = patch.with_structural(StructuralOp::Insert {
-                    layer: Box::new(desc),
-                    index: None,
-                });
-                handled_removed.push(id);
-                ops_added = true;
-            } else {
-                push_feedback_bounded(
-                    &mut self.local_feedback,
-                    PresenterFeedback::LayerFallback(FallbackRejection { layer: id, reason }),
-                    MAX_FEEDBACK_QUEUE,
-                );
-            }
-        }
-
-        let live_ids: Vec<RetainedLayerId> = eligible.iter().map(|(s, _)| s.id).collect();
-        let gone: Vec<RetainedLayerId> = self
-            .committed
-            .keys()
-            .copied()
-            .filter(|id| !live_ids.contains(id) && !handled_removed.contains(id))
-            .collect();
-        for id in gone {
-            if let Some(old) = self.committed.remove(&id) {
-                for r in &old.hit_regions {
-                    self.bump_target_generation(r.target);
-                }
-            }
-            let _ = self.layer_generation_for(id, true);
-            patch = patch.with_structural(StructuralOp::Remove { id });
-            ops_added = true;
-        }
-
-        for (idx, (spec, content)) in eligible.into_iter().enumerate() {
-            let hit_regions = Self::build_hit_regions(&content.targets);
-            let existing = self.committed.get(&spec.id).cloned();
-            // Only re-insert when brand new or scrollability flips; bounds, clip, and
-            // force_isolated update in place so live springs and scroll offset are preserved.
-            let needs_reinsert = match &existing {
-                None => true,
-                Some(old) => old.scroll.is_some() != spec.scroll.is_some(),
-            };
-            if needs_reinsert {
-                let generation = self.layer_generation_for(spec.id, existing.is_some());
-                let desc = Self::make_layer_desc(&spec, &content, generation, hit_regions.clone());
-                patch = patch.with_structural(StructuralOp::Insert {
-                    layer: Box::new(desc),
-                    index: Some(idx),
-                });
-                if let Some((seq, velocity)) = spec.scroll_impulse
-                    && existing.as_ref().and_then(|m| m.last_scroll_impulse_seq) != Some(seq)
-                    && spec.scroll.is_some()
-                {
-                    patch = patch.with_property(PropertyUpdate::ScrollImpulse {
-                        id: spec.id,
-                        velocity,
-                        decay: spec.scroll.map(|s| s.decay),
-                    });
-                }
-                self.committed.insert(
-                    spec.id,
-                    CommittedLayerMeta {
-                        generation,
-                        content_key: content.key,
-                        content_hash: content.content_hash,
-                        base_bounds: content.base_bounds,
-                        base_clip: content.base_clip,
-                        translation: spec.translation,
-                        opacity: spec.opacity,
-                        force_isolated: spec.force_isolated,
-                        pinned_for_composition: spec.pinned_for_composition,
-                        scroll: spec.scroll,
-                        last_scroll_impulse_seq: spec.scroll_impulse.map(|(s, _)| s),
-                        resource_fences: spec.resource_fences,
-                        hit_regions,
-                    },
-                );
-                ops_added = true;
-            } else if let Some(mut meta) = existing {
-                if meta.base_bounds != content.base_bounds {
-                    patch = patch.with_structural(StructuralOp::UpdateBounds {
-                        id: spec.id,
-                        local_bounds: content.base_bounds,
-                        clip_rect: content.base_clip,
-                    });
-                    meta.base_bounds = content.base_bounds;
-                    meta.base_clip = content.base_clip;
-                    ops_added = true;
-                } else if meta.base_clip != content.base_clip {
-                    patch = patch.with_property(PropertyUpdate::SetClip {
-                        id: spec.id,
-                        clip_rect: content.base_clip,
-                    });
-                    meta.base_clip = content.base_clip;
-                    ops_added = true;
-                }
-                if meta.content_hash != content.content_hash || meta.content_key != content.key {
-                    patch = patch.with_structural(StructuralOp::MarkContentDirty {
-                        id: spec.id,
-                        content_id: Some(content.key.0),
-                    });
-                    meta.content_hash = content.content_hash;
-                    meta.content_key = content.key;
-                    ops_added = true;
-                }
-                if meta.resource_fences != spec.resource_fences {
-                    patch = patch.with_structural(StructuralOp::UpdateResourceFences {
-                        id: spec.id,
-                        fences: spec.resource_fences.clone(),
-                    });
-                    meta.resource_fences = spec.resource_fences;
-                    ops_added = true;
-                }
-                if meta.hit_regions != hit_regions {
-                    let generation = self.layer_generation_for(spec.id, true);
-                    patch = patch.with_structural(StructuralOp::ReplaceHitRegions {
-                        id: spec.id,
-                        generation,
-                        hit_regions: hit_regions.clone(),
-                    });
-                    meta.generation = generation;
-                    meta.hit_regions = hit_regions;
-                    ops_added = true;
-                }
-                if meta.translation.x.to_bits() != spec.translation.x.to_bits()
-                    || meta.translation.y.to_bits() != spec.translation.y.to_bits()
-                {
-                    patch = patch.with_property(PropertyUpdate::SetTranslation {
-                        id: spec.id,
-                        target: spec.translation,
-                        spring: spec.translation_spring,
-                    });
-                    meta.translation = spec.translation;
-                    ops_added = true;
-                }
-                if meta.opacity.to_bits() != spec.opacity.to_bits()
-                    || meta.force_isolated != spec.force_isolated
-                {
-                    patch = patch.with_property(PropertyUpdate::SetOpacity {
-                        id: spec.id,
-                        target: spec.opacity,
-                        spring: spec.opacity_spring,
-                        force_isolated: Some(spec.force_isolated),
-                    });
-                    meta.opacity = spec.opacity;
-                    meta.force_isolated = spec.force_isolated;
-                    ops_added = true;
-                }
-                if meta.pinned_for_composition != spec.pinned_for_composition {
-                    patch = patch.with_property(PropertyUpdate::SetPinnedForComposition {
-                        id: spec.id,
-                        pinned: spec.pinned_for_composition,
-                    });
-                    meta.pinned_for_composition = spec.pinned_for_composition;
-                    ops_added = true;
-                }
-                if let Some(sc) = spec.scroll {
-                    if meta.scroll.map(|m| m.populated) != Some(sc.populated) {
-                        patch = patch.with_property(PropertyUpdate::SetPopulatedRange {
-                            id: spec.id,
-                            populated: sc.populated,
-                        });
-                        ops_added = true;
-                    }
-                    meta.scroll = Some(sc);
-                }
-                if let Some((seq, velocity)) = spec.scroll_impulse
-                    && meta.last_scroll_impulse_seq != Some(seq)
-                    && spec.scroll.is_some()
-                {
-                    patch = patch.with_property(PropertyUpdate::ScrollImpulse {
-                        id: spec.id,
-                        velocity,
-                        decay: spec.scroll.map(|s| s.decay),
-                    });
-                    meta.last_scroll_impulse_seq = Some(seq);
-                    ops_added = true;
-                }
-                self.committed.insert(spec.id, meta);
-            }
-            self.contents.push(content);
-        }
-
-        if self.committed_order != live_ids && live_ids.len() > 1 {
-            for (new_index, &id) in live_ids.iter().enumerate() {
-                patch = patch.with_structural(StructuralOp::Reorder { id, new_index });
-            }
-            ops_added = true;
-        }
-
-        if !ops_added {
-            return self.sample_or_latest(now_s);
-        }
-        self.next_seq = self.next_seq.wrapping_add(1);
-        self.scene_gen = self.scene_gen.next();
-        match self.submit_patch_checked(patch, now_s) {
-            Ok(frame) => frame.or_else(|| self.latest_frame()),
-            Err(disconnected) => {
-                #[cfg(not(target_arch = "wasm32"))]
-                if disconnected {
-                    self.fallback_to_inline_executor();
-                }
-                #[cfg(target_arch = "wasm32")]
-                let _ = disconnected;
-                self.needs_snapshot = true;
-                self.rebuild_snapshot_from_live(now_s)
-            }
-        }
-    }
-
     fn rebuild_snapshot_from_live(&mut self, now_s: f64) -> Option<Arc<PresentedFrame>> {
         self.scene_gen = self.scene_gen.next();
         let mut descs = Vec::with_capacity(self.contents.len());
@@ -574,8 +358,8 @@ impl PresentBridge {
                 if let Some(sc) = meta.scroll {
                     desc = desc.with_scroll(sc);
                 }
-                for &f in &meta.resource_fences {
-                    desc = desc.with_resource_fence(f);
+                if !meta.resource_fences.is_empty() {
+                    desc.resource_fences.clone_from(&meta.resource_fences);
                 }
                 descs.push(desc);
             }

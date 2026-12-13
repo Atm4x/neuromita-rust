@@ -263,6 +263,7 @@ impl caret::TextInputState {
     pub(in crate::runtime) fn clear_input_click(&mut self) {
         if self.input_click.dragging_path().is_some() { self.stop_edge_scroll(); }
         self.input_click.clear();
+        self.text_drag.cancel();
     }
 
     /// Stops following a dragged text field and stops any edge scroll it was driving.
@@ -270,6 +271,7 @@ impl caret::TextInputState {
     pub(in crate::runtime) fn drop_input_drag(&mut self) {
         if self.input_click.dragging_path().is_some() { self.stop_edge_scroll(); }
         self.input_click.drop_drag();
+        self.text_drag.cancel();
     }
 
     /// Updates input-click and handle-drag state for a focus change and stops any edge scroll if
@@ -278,6 +280,7 @@ impl caret::TextInputState {
     pub(in crate::runtime) fn on_input_focus_change(&mut self, focused: Option<&str>) {
         let was = self.input_click.dragging_path().is_some();
         self.input_click.on_focus_change(focused);
+        self.text_drag.on_focus_change(focused);
         let dropped_handle = self.handle_drag.field_path().is_some_and(|p| Some(p) != focused);
         if dropped_handle {
             self.handle_drag = super::touch_ui::HandleDrag::Idle;
@@ -423,8 +426,9 @@ impl RuntimeCore {
             delta
         };
         if delta != 0.0 {
+            if !view.horizontal { self.cancel_glide_reveal_for(id); }
             self.note_continuous_scroll_snap(id, view.horizontal);
-            self.pointer.scroll_cancels_press(&self.tree, id);
+            self.scroll_cancels_press(id);
             if self.edit.handle_drag.is_host() {
                 self.edit.selectable.edge_scroll_rev = self.edit.selectable.edge_scroll_rev.wrapping_add(1);
                 if view.horizontal {

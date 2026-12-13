@@ -122,9 +122,10 @@ fn plan_of(scene: &[Spec], held: &[Held]) -> Vec<Layer> {
         Layer {
             begin: begin[index], end: end[index], parent: spec.parent,
             edges: spec.edges, vis: spec.vis, clip: spec.clip, limit: NO_CLIP,
-            fade: [0, 0, 0, spec.fade], opacity: spec.opacity, blend: spec.blend, blend_mode: BlendMode::Normal, blur: spec.blur,
-            shader: None, mask: None, motion_blur: None, motion_blur_reach: [0.0; 2], scroll_fade_blur: None, support: 0.0, cache: spec.cache, cached_hit: false, planned: planned[index], turn: spec.turn,
-            free: spec.turn.is_some(), frame: spec.edges, hole: spec.hole,
+            fade: [0, 0, 0, spec.fade], opacity: spec.opacity, blend: spec.blend, blend_mode: BlendMode::Normal, isolated: false, blur: spec.blur, blur_atlas: false,
+            shader: None, mask: None, motion_blur: None, motion_blur_reach: [0.0; 2], scroll_fade_blur: None, drop_shadow: None, drop_shadow_reach: [0.0; 4], fade_stops: None, support: 0.0, cache: spec.cache, cached_hit: false, planned: planned[index], turn: spec.turn,
+            free: spec.turn.is_some(), hw_bilinear: false, frame: spec.edges, hole: spec.hole,
+            inline_cutout: cutout::InlineCutout::None,
         }
     }).collect()
 }
@@ -412,7 +413,7 @@ fn finish(pools: &mut Old, plan: &[Layer], dispositions: &[Disposition], stamp: 
                 // The plan dropped a scratch the layer no longer wants (`Move::Unblur`).
                 if plan[index].blur > 0.0 { t.blur(plan[index].blur, [rect[2], rect[3]]); }
             }
-            Disposition::Skip | Disposition::Inline | Disposition::Tiled { .. } | Disposition::ScrollFadeBlur { .. } => {}
+            Disposition::Skip | Disposition::Inline | Disposition::InlineCutout(_) | Disposition::Tiled { .. } | Disposition::ScrollFadeBlur { .. } | Disposition::BlurAtlas { .. } => {}
         }
     }
 }
@@ -538,7 +539,7 @@ fn a_closed_cache_is_still_kept_when_its_layers_come_back() {
 #[test]
 fn a_pool_view_moves_its_targets_as_a_vec_does() {
     fn walk(view: &View, model: &[Source], fresh: usize, depth: u32) {
-        assert_eq!(view.len, model.len());
+        assert_eq!(view.len as usize, model.len());
         for (place, &source) in model.iter().enumerate() { assert_eq!(view.source(place), source, "{model:?}"); }
         if depth == 0 { return; }
         let (mut parked, mut pushed) = (view.clone(), model.to_vec());
@@ -552,7 +553,7 @@ fn a_pool_view_moves_its_targets_as_a_vec_does() {
         }
     }
     for len in 0..4 {
-        let mut view = View::new(Source::Spare);
+        let mut view = View::new(ViewOrigin::Spare);
         view.reset(len);
         let model: Vec<Source> = (0..len).map(Source::Spare).collect();
         walk(&view, &model, 0, 6);
@@ -602,44 +603,47 @@ fn isolated(w: f32, h: f32) -> Spec {
     Spec { opacity: 0.5, ..Spec::plain([0.0, 0.0, w, h], [0.0, 0.0, w, h]) }
 }
 
-/// Growing or shrinking a layer drops the target it outgrew (or outshrank) before creating the
-/// replacement, leaving `spare` empty; flattening or closing the layer still parks its target.
+/// Growing or shrinking a layer parks the replaced target in the bounded spare pool before
+/// acquiring the replacement, so returning to a previous bucket reuses it; flattening or closing
+/// still parks and reclaims its target.
 #[test]
-fn outgrown_and_shrunk_targets_drop_before_create_without_parking() {
+fn outgrown_and_shrunk_targets_park_before_create_within_spare_cap() {
     let (mut planner, mut pools) = (Planner::default(), Old::default());
     step_plan(&mut planner, &mut pools, &[isolated(400.0, 64.0)], 1);
     assert!(pools.spare.is_empty());
 
     let moves = step_plan(&mut planner, &mut pools, &[isolated(400.0, 128.0)], 2);
-    let drop_at = moves.iter().position(|&m| m == Move::DropSlot(0)).expect("outgrown target dropped");
+    let park_at = moves.iter().position(|&m| m == Move::Park(0)).expect("outgrown target parked");
     let create_at = moves.iter().position(|&m| m == Move::Create { slot: 0, size: [448, 128] }).expect("larger target created");
-    assert!(drop_at < create_at, "old target drops before the new one is created: {moves:?}");
-    assert!(pools.spare.is_empty(), "growing leaves no spare behind");
+    assert!(park_at < create_at, "old target parks before the new one is created: {moves:?}");
+    assert_eq!(pools.spare.len(), 1);
+    assert_eq!(pools.spare[0].size, [448, 64]);
 
     let moves = step_plan(&mut planner, &mut pools, &[isolated(400.0, 448.0)], 3);
-    assert!(moves.contains(&Move::DropSlot(0)));
-    assert!(pools.spare.is_empty());
+    assert!(moves.contains(&Move::Park(0)));
+    assert_eq!(pools.spare.len(), 2);
 
-    // Shrinking by more than 2x area also drops instead of parking.
+    // Shrinking by more than 2x area also parks the replaced target for later reuse.
     let moves = step_plan(&mut planner, &mut pools, &[isolated(64.0, 64.0)], 4);
-    let drop_at = moves.iter().position(|&m| m == Move::DropSlot(0)).expect("oversized target dropped");
+    let park_at = moves.iter().position(|&m| m == Move::Park(0)).expect("shrunk-past target parked");
     let create_at = moves.iter().position(|&m| m == Move::Create { slot: 0, size: [64, 64] }).expect("smaller target created");
-    assert!(drop_at < create_at, "oversized target drops before creating replacement: {moves:?}");
-    assert!(pools.spare.is_empty(), "shrinking leaves no spare behind");
+    assert!(park_at < create_at, "replaced target parks before creating replacement: {moves:?}");
+    assert_eq!(pools.spare.len(), 3);
 
     // Flattening (opacity -> 1.0) still parks its target and re-isolating takes it back.
     let flat = Spec::plain([0.0, 0.0, 64.0, 64.0], [0.0, 0.0, 64.0, 64.0]);
     let moves = step_plan(&mut planner, &mut pools, &[flat], 5);
     assert!(moves.contains(&Move::Park(0)), "flattening parks its target: {moves:?}");
-    assert_eq!(pools.spare.len(), 1);
+    assert_eq!(pools.spare.len(), 4);
     let moves = step_plan(&mut planner, &mut pools, &[isolated(64.0, 64.0)], 6);
-    assert!(moves.contains(&Move::Set { slot: 0, from: Kept::Spare(0) }), "re-isolating reuses the parked target: {moves:?}");
-    assert!(pools.spare.is_empty());
+    assert!(moves.iter().any(|m| matches!(m, Move::Set { slot: 0, from: Kept::Spare(_) })), "re-isolating reuses the parked target: {moves:?}");
+    assert!(!moves.iter().any(|m| matches!(m, Move::Create { .. })), "{moves:?}");
+    assert_eq!(pools.spare.len(), 3);
 
     // Closing the layer still parks its final target.
     step_plan(&mut planner, &mut pools, &[], 7);
-    assert_eq!(pools.spare.len(), 1);
-    assert_eq!(pools.spare[0].size, [64, 64]);
+    assert_eq!(pools.spare.len(), 4);
+    assert!(pools.spare.iter().any(|t| t.size == [64, 64]));
 }
 
 /// Swapping or shifting layers in the same frame hands displaced targets directly to the later
@@ -667,30 +671,33 @@ fn displaced_targets_hand_off_across_swaps_and_chains() {
     assert_eq!(pools.slots[2].unwrap().size, [512, 512]);
 }
 
-/// An outgrown target still drops when later layers either already hold a fitting target or flatten.
+/// An outgrown target parks (without swapping) when later layers already hold a fitting target or flatten.
 #[test]
-fn outgrown_target_drops_when_later_layers_already_fit_or_flatten() {
+fn outgrown_target_parks_when_later_layers_already_fit_or_flatten() {
     let (mut planner, mut pools) = (Planner::default(), Old::default());
     let flat = Spec::plain([0.0, 0.0, 128.0, 128.0], [0.0, 0.0, 128.0, 128.0]);
     step_plan(&mut planner, &mut pools, &[isolated(128.0, 128.0), isolated(128.0, 128.0), flat], 1);
     let moves = step_plan(&mut planner, &mut pools, &[isolated(256.0, 256.0), isolated(128.0, 128.0), flat], 2);
-    assert!(moves.contains(&Move::DropSlot(0)), "slot 0 drops instead of parking or swapping: {moves:?}");
-    assert!(!moves.iter().any(|m| matches!(m, Move::Swap(_, _) | Move::Park(_))), "{moves:?}");
-    assert!(pools.spare.is_empty());
+    assert!(moves.contains(&Move::Park(0)), "slot 0 parks instead of swapping: {moves:?}");
+    assert!(!moves.iter().any(|m| matches!(m, Move::Swap(_, _))), "{moves:?}");
+    assert_eq!(pools.spare.len(), 1);
+    assert_eq!(pools.spare[0].size, [128, 128]);
 }
 
-/// A cached layer that misses and grows drops its outgrown retained target instead of parking it.
+/// A cached layer that misses and grows parks its outgrown retained target (clearing its cache tag).
 #[test]
-fn a_growing_cached_layer_drops_its_outgrown_retained_target() {
+fn a_growing_cached_layer_parks_its_outgrown_retained_target() {
     let (mut planner, mut pools) = (Planner::default(), Old::default());
     let small = Spec::cached([0.0, 0.0, 64.0, 64.0], [0.0, 0.0, 64.0, 64.0], (7, 1));
     let large = Spec::cached([0.0, 0.0, 200.0, 200.0], [0.0, 0.0, 200.0, 200.0], (7, 2));
     step_plan(&mut planner, &mut pools, &[small], 1);
     let moves = step_plan(&mut planner, &mut pools, &[large], 2);
-    let drop_at = moves.iter().position(|&m| m == Move::DropSlot(0)).expect("outgrown retained target dropped");
+    let park_at = moves.iter().position(|&m| m == Move::Park(0)).expect("outgrown retained target parked");
     let create_at = moves.iter().position(|&m| m == Move::Create { slot: 0, size: [256, 256] }).expect("larger target created");
-    assert!(drop_at < create_at, "{moves:?}");
-    assert!(pools.spare.is_empty(), "growing cache parks nothing");
+    assert!(park_at < create_at, "{moves:?}");
+    assert_eq!(pools.spare.len(), 1);
+    assert_eq!(pools.spare[0].size, [64, 64]);
+    assert!(pools.spare[0].cache.is_none());
     assert!(pools.retained.is_empty());
 }
 
@@ -805,10 +812,73 @@ fn thin_shrinking_layer_keeps_target_within_floored_area_limit() {
         stamp += 1;
         let moves = step_plan(&mut planner, &mut pools, &[isolated(width as f32, 20.0)], stamp);
         creates += moves.iter().filter(|m| matches!(m, Move::Create { .. })).count();
-        assert!(pools.spare.is_empty(), "shrinking parks no target at width {width}");
+        assert!(pools.spare.iter().map(OldHeld::bytes).sum::<u64>() <= SPARE_BYTES, "spares stay bounded at width {width}");
     }
     // 640 -> 320 (at 319) -> 192 (at 159) -> 128 (at 95): 4 creates total (3 after initial).
     assert_eq!(creates, 4, "thin layer reallocates at halvings, not every 64 px step");
+    assert_eq!(pools.spare.len(), 3, "replaced halving targets stay parked within spare cap");
+}
+
+/// Cyclic bucket oscillation reuses parked targets with zero recreations after warm-up (including
+/// when the active and parked buckets together exceed `spare_cap`, while each fits individually),
+/// oversized resized targets drop directly, and tight cache budgets skip oversized spares.
+#[test]
+fn cyclic_oscillation_reclaims_before_trim_and_cache_budget_guards_spares() {
+    let (mut planner, mut pools) = (Planner::default(), Old::default());
+    let mut stamp = 0u64;
+    for h in [64.0, 128.0, 256.0] {
+        stamp += 1;
+        step_plan(&mut planner, &mut pools, &[isolated(400.0, h)], stamp);
+    }
+    for _ in 0..4 {
+        for h in [128.0, 64.0, 256.0] {
+            stamp += 1;
+            let moves = step_plan(&mut planner, &mut pools, &[isolated(400.0, h)], stamp);
+            assert!(!moves.iter().any(|m| matches!(m, Move::Create { .. })), "h={h}: {moves:?}");
+            assert!(moves.contains(&Move::Park(0)) && moves.iter().any(|m| matches!(m, Move::Set { slot: 0, from: Kept::Spare(_) })));
+            assert_eq!(pools.spare.len(), 2);
+            assert!(pools.spare.iter().map(OldHeld::bytes).sum::<u64>() <= SPARE_BYTES);
+        }
+    }
+    // Oversized target (2048x2048 @ 8 B/px = 32 MiB > 16 MiB) drops directly without evicting spares.
+    pools.slots = vec![Some(OldHeld::new([2048, 2048]))];
+    let moves = step_plan(&mut planner, &mut pools, &[isolated(64.0, 64.0)], stamp + 1);
+    let drop_at = moves.iter().position(|&m| m == Move::DropSlot(0)).expect("oversized dropped");
+    let create_at = moves.iter().position(|&m| m == Move::Create { slot: 0, size: [64, 64] }).expect("small created");
+    assert!(drop_at < create_at && !moves.iter().any(|m| matches!(m, Move::Park(_) | Move::Drop(_))));
+    assert_eq!(pools.spare.len(), 2);
+
+    // SDR two-bucket oscillation: 1536x1024 <-> 1024x1536 @ 4 B/px (6 MiB + 6 MiB > 8 MiB cap).
+    // Claiming the fitting spare before LRU-trimming `parked` avoids evicting it every frame.
+    #[derive(Clone, Copy)] struct Sdr(Held);
+    impl Describe for Sdr { fn held(&self) -> Held { self.0 } }
+    let (mut slots, mut spare) = (vec![None], Vec::<Sdr>::new());
+    for (i, (w, h)) in [(1536.0, 1024.0), (1024.0, 1536.0), (1536.0, 1024.0), (1024.0, 1536.0), (1536.0, 1024.0), (1024.0, 1536.0)].into_iter().enumerate() {
+        planner.decide(&plan_of(&[isolated(w, h)], &[]), &Pools { slots: &slots, retained: &[], spare: &spare, bpp: 4 }, default_cache_budget_for_bpp(4), true, 4096, 16384);
+        assert!(i < 2 || (!planner.moves.iter().any(|m| matches!(m, Move::Create { .. } | Move::Drop(_))) && planner.moves.contains(&Move::Set { slot: 0, from: Kept::Spare(0) })), "step {i}: {:?}", planner.moves);
+        for &m in &planner.moves {
+            match m {
+                Move::Park(s) => if let Some(t) = slots[s].take() { spare.push(t); }
+                Move::Set { slot, from: Kept::Spare(at) } => slots[slot] = Some(spare.swap_remove(at)),
+                Move::Create { slot, size } => slots[slot] = Some(Sdr(Held { size, bytes: u64::from(size[0]) * u64::from(size[1]) * 4, cache: None, last_used: i as u64 + 1, content: [0.0; 2] })),
+                Move::Drop(Kept::Spare(at)) => { spare.swap_remove(at); }
+                Move::DropSlot(s) => slots[s] = None,
+                _ => {}
+            }
+        }
+        if let Some(t) = slots[0].as_mut() { t.0.last_used = i as u64 + 1; }
+    }
+    assert_eq!(spare.len(), 1);
+
+    // Tight 32 KiB cache budget skips a 64 KiB (128x64) spare; 64 KiB budget claims it and trims retained.
+    let cached64 = [Spec::cached([0.0, 0.0, 64.0, 64.0], [0.0, 0.0, 64.0, 64.0], (9, 1))];
+    let tight = Old { slots: vec![None], retained: vec![], spare: vec![OldHeld::new([128, 64])] };
+    planner.decide(&plan_of(&cached64, &[]), &Pools { slots: &tight.slots, retained: &tight.retained, spare: &tight.spare, bpp: 8 }, 32 * 1024, true, 4096, 16384);
+    assert!(planner.moves.contains(&Move::Create { slot: 0, size: [64, 64] }) && !planner.moves.iter().any(|m| matches!(m, Move::Set { from: Kept::Spare(_), .. })), "{:?}", planner.moves);
+    let other = OldHeld { cache: Some((8, 1)), ..OldHeld::new([64, 64]) };
+    let roomy = Old { slots: vec![None], retained: vec![other], spare: vec![OldHeld::new([128, 64])] };
+    planner.decide(&plan_of(&cached64, &[Held::from(&other)]), &Pools { slots: &roomy.slots, retained: &roomy.retained, spare: &roomy.spare, bpp: 8 }, 64 * 1024, true, 4096, 16384);
+    assert!(planner.moves.contains(&Move::Set { slot: 0, from: Kept::Spare(0) }) && planner.moves.contains(&Move::Drop(Kept::Retained(0))), "{:?}", planner.moves);
 }
 
 /// Closing a layer target larger than `SPARE_BYTES` drops it directly instead of pushing it into
@@ -830,21 +900,20 @@ fn oversized_target_drops_without_evicting_smaller_spares() {
 
 #[test]
 fn bpp_scaled_budgets_match_pixel_capacity_and_target_caps() {
-    // SDR (4 B/px): 16 MiB cache / 8 MiB spare (-24 MiB combined vs 8 B/px HDR baseline).
-    assert_eq!(default_cache_budget_for_bpp(4), 16 * 1024 * 1024);
-    assert_eq!(spare_bytes_for_bpp(4), 8 * 1024 * 1024);
-    // HDR (8 B/px): 32 MiB cache / 16 MiB spare preserved.
+    // SDR (4 B/px) scales to exactly half of the 8 B/px HDR reference ceilings.
+    assert_eq!(default_cache_budget_for_bpp(4), DEFAULT_CACHE_BUDGET / 2);
+    assert_eq!(spare_bytes_for_bpp(4), SPARE_BYTES / 2);
+    // HDR (8 B/px) preserves DEFAULT_CACHE_BUDGET / SPARE_BYTES.
     assert_eq!(default_cache_budget_for_bpp(8), DEFAULT_CACHE_BUDGET);
     assert_eq!(spare_bytes_for_bpp(8), SPARE_BYTES);
-    // Exact 1:1 64x64 bucket parity with MAX_RETAINED_TARGETS (1,024) and MAX_SPARE_TARGETS (512).
+    // Exact 1:1 64x64 bucket parity with MAX_RETAINED_TARGETS and MAX_SPARE_TARGETS.
     for bpp in [4u64, 8] {
         let bucket = 64 * 64 * bpp;
         assert_eq!((default_cache_budget_for_bpp(bpp) / bucket) as usize, MAX_RETAINED_TARGETS);
         assert_eq!((spare_bytes_for_bpp(bpp) / bucket) as usize, MAX_SPARE_TARGETS);
     }
-    // Full-viewport 2780x1439 (2816x1472 bucket) fits inside SDR cache (15.8125 MiB <= 16 MiB)
-    // but drops directly instead of parking in spares (15.8125 MiB > 8 MiB).
-    let viewport_sdr = 2816u64 * 1472 * 4;
+    // Full-viewport SDR cache fits target viewport while dropping directly instead of parking in spares.
+    let viewport_sdr = if cfg!(target_arch = "wasm32") { 1280u64 * 2752 * 4 } else { 2816u64 * 1472 * 4 };
     assert!(viewport_sdr <= default_cache_budget_for_bpp(4));
     assert!(viewport_sdr > spare_bytes_for_bpp(4));
 }
@@ -877,11 +946,13 @@ fn sdr_spare_cap_drops_oversized_and_bounds_pool_to_8_mib() {
     assert!(planner.moves.contains(&Move::DropSlot(0)), "15.81 MiB SDR target must drop directly: {:?}", planner.moves);
     assert!(!planner.moves.iter().any(|m| matches!(m, Move::Park(_) | Move::Drop(_))));
 
-    // 2. Closing nine 512x512 layers parks at most 8 on BOTH SDR (8 MiB) and HDR (16 MiB).
+    // 2. Closing (max_512 + 1) 512x512 layers parks at most max_512 on BOTH SDR and HDR.
+    let max_512 = (SPARE_BYTES / (512 * 512 * 8)) as usize;
     for bpp in [4u64, 8] {
-        let slots: Vec<Option<TestHeld>> = (0..9).map(|i| Some(mk([512, 512], bpp, i as u64 + 1))).collect();
+        let count = max_512 + 1;
+        let slots: Vec<Option<TestHeld>> = (0..count).map(|i| Some(mk([512, 512], bpp, i as u64 + 1))).collect();
         let mut spare: Vec<TestHeld> = Vec::new();
-        let specs: Vec<Spec> = (0..9).map(|_| Spec::plain([0.0, 0.0, 64.0, 64.0], [0.0, 0.0, 64.0, 64.0])).collect();
+        let specs: Vec<Spec> = (0..count).map(|_| Spec::plain([0.0, 0.0, 64.0, 64.0], [0.0, 0.0, 64.0, 64.0])).collect();
         let view = Pools { slots: &slots, retained: &[], spare: &spare, bpp };
         planner.decide(&plan_of(&specs, &[]), &view, default_cache_budget_for_bpp(bpp), true, 4096, 16384);
         let mut live = slots;
@@ -893,7 +964,7 @@ fn sdr_spare_cap_drops_oversized_and_bounds_pool_to_8_mib() {
                 _ => {}
             }
         }
-        assert_eq!(spare.len(), 8, "bpp={bpp}: nine 512x512 layers must park 8 spares");
+        assert_eq!(spare.len(), max_512, "bpp={bpp}: {count} 512x512 layers must park {max_512} spares");
         let kept_bytes: u64 = spare.iter().map(|t| t.0.bytes).sum();
         assert_eq!(kept_bytes, spare_bytes_for_bpp(bpp));
         assert!(spare.iter().all(|t| t.0.last_used >= 2), "oldest spare (last_used=1) must be evicted first");
@@ -902,17 +973,15 @@ fn sdr_spare_cap_drops_oversized_and_bounds_pool_to_8_mib() {
 
 #[test]
 fn budget_sync_tracks_format_bpp_and_preserves_explicit_override() {
-    let mut sync = BudgetSync::Default(DEFAULT_CACHE_BUDGET);
-    let mut budget = DEFAULT_CACHE_BUDGET;
-    // Initial SDR frame scales 32 MiB -> 16 MiB.
-    assert_eq!(step_budget_sync(&mut sync, budget, 4), Some(16 * 1024 * 1024));
-    budget = 16 * 1024 * 1024;
-    // Switching SDR -> HDR -> SDR follows bpp when no override was set.
-    assert_eq!(step_budget_sync(&mut sync, budget, 8), Some(32 * 1024 * 1024));
-    budget = 32 * 1024 * 1024;
-    assert_eq!(step_budget_sync(&mut sync, budget, 4), Some(16 * 1024 * 1024));
-    // Caller sets explicit 24 MiB override -> preserved across all bpp switches.
-    budget = 24 * 1024 * 1024;
+    let (sdr, hdr) = (default_cache_budget_for_bpp(4), default_cache_budget_for_bpp(8));
+    let (mut sync, mut budget) = (BudgetSync::Default(DEFAULT_CACHE_BUDGET), DEFAULT_CACHE_BUDGET);
+    assert_eq!(step_budget_sync(&mut sync, budget, 4), Some(sdr));
+    budget = sdr;
+    assert_eq!(step_budget_sync(&mut sync, budget, 8), Some(hdr));
+    budget = hdr;
+    assert_eq!(step_budget_sync(&mut sync, budget, 4), Some(sdr));
+    // Caller sets an explicit override distinct from both defaults -> preserved across all bpp switches.
+    budget = sdr + 8 * 1024 * 1024;
     assert_eq!(step_budget_sync(&mut sync, budget, 4), None);
     assert_eq!(sync, BudgetSync::Explicit);
     assert_eq!(step_budget_sync(&mut sync, budget, 8), None);

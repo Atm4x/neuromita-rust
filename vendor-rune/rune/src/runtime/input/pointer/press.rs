@@ -25,7 +25,7 @@ impl RuntimeCore {
             clicks,
             cancelled: false,
             escaped: false,
-            rtl: n.flow == crate::el::Flow::Rtl,
+            rtl: n.flow() == crate::el::Flow::Rtl,
             touch,
             window: [x, y],
             screen: self.screen_at(x, y),
@@ -158,8 +158,10 @@ impl RuntimeCore {
         self.pointer.telemetry.last_metrics = self.pointer.telemetry.active.and_then(|t| t.metrics);
         self.sync_presented_scroll_chrome_for_input();
         let target = self.primary_target(x, y);
+        let modified_target = self.modified_press_target(x, y);
         if !touch {
-            let defer_ime_to_input_down = !self.edit.app_ime_composing()
+            let defer_ime_to_input_down = modified_target.is_none()
+                && !self.edit.app_ime_composing()
                 && self.modal_blocking_point(x, y).is_none()
                 && target.is_some_and(|ti| {
                     !self.bare_drag_region(ti)
@@ -183,7 +185,7 @@ impl RuntimeCore {
         // A press cancels the waits to report an enter; the next move after it starts them again.
         self.pointer.press_hover_delays();
         self.pointer.hover_paused = true;
-        if !touch && target.and_then(|t| self.textbox_input(t)).is_none() {
+        if !touch && (modified_target.is_some() || target.and_then(|t| self.textbox_input(t)).is_none()) {
             self.edit.clear_input_click();
         }
         if let Some(i) = self.modal_blocking_point(x, y) {
@@ -195,11 +197,39 @@ impl RuntimeCore {
             }
             return false;
         }
-        if target.is_none() && self.point_in_any_modal(x, y) {
+        if modified_target.is_none() && target.is_none() && self.point_in_any_modal(x, y) {
             if !touch { self.cancel_gesture_arena(); }
             self.pointer.clear_press_clicks();
             self.host.titlebar.other_press();
             return false;
+        }
+        if let Some(mi) = modified_target {
+            self.pointer.press.take_first();
+            self.pointer.clear_press_clicks();
+            self.host.titlebar.other_press();
+            let now = self.now_clock();
+            let d = self.down_drag(mi, x, y, 1, touch);
+            let path = self.tree.nodes[mi].path.clone();
+            let click_slop = self.tree.nodes[mi].handlers.click_slop.filter(|_| !touch);
+            let mut held = capture::Held::new(
+                path.to_string(),
+                d,
+                crate::PointerButton::Primary,
+                (x, y),
+                now,
+                false,
+                None,
+            )
+            .modified_press(Some(self.kbd.held_mods))
+            .activation(activation)
+            .velocity(self.start_drag_velocity(touch));
+            held.click_slop = click_slop;
+            held.touch = touch;
+            self.pointer.hold_press(held);
+            if !touch && prev_pos.is_some_and(|p| p != (x, y)) {
+                self.refresh_hover(x, y);
+            }
+            return true;
         }
         if !touch && !target.is_some_and(|ti| self.bare_resize_edge(ti).is_some()) {
             let now = self.input_clock();
@@ -295,6 +325,7 @@ impl RuntimeCore {
         held.click_slop = click_slop;
         held.touch = touch;
         self.pointer.hold_press(held);
+        self.begin_pressing_observer();
         if !touch && prev_pos.is_some_and(|p| p != (x, y)) {
             self.refresh_hover(x, y);
         }
@@ -452,9 +483,19 @@ impl RuntimeCore {
             let _ = super::claim::step_claim(&mut held.claim, super::claim::ClaimEvent::Settle);
         }
         let moved = self.pointer.pos != Some((x, y));
-        if moved || !self.pointer.left() {
+        let text_drag_engaged = self.edit.text_drag.is_engaged();
+        if text_drag_engaged {
+            self.pointer.pos = Some((x, y));
+            if self.in_viewport(x, y) {
+                self.pointer.set_left(false);
+            }
+            if moved || !self.pointer.left() {
+                self.step_text_drag_move(x, y, false);
+            }
+        } else if moved || !self.pointer.left() {
             self.move_pointer(app, x, y, moved, !self.pointer.is_touch_input());
         }
+        self.finish_text_drag_on_release(x, y);
         // A drag that selected text is a selection, not a press.
         let selected = self.selected_by_drag();
         self.select_step(selectable::phase::Event::Release);
@@ -468,11 +509,13 @@ impl RuntimeCore {
         // Only clicks pair: a press that dragged or was held past the interval is neither half.
         let first = (!input_capture && !h.hit.second() && h.inside() && !h.moved && now - h.down_at <= interval
             && h.button == crate::PointerButton::Primary
+            && h.modified_press.is_none()
             && self.live_index(&h.path).is_some_and(|i| self.tree.nodes[i].handlers.on_double_press.is_some()))
             .then(|| capture::FirstClick { path: h.path.clone(), at: h.down_at, point: h.at, touch: h.touch });
         let Some(held) = self.pointer.press.release(first) else { return false };
+        self.sync_pressing_observer(false);
         let (inside, double) = (held.inside(), held.hit.second());
-        let capture::Held { path, drag: d, button, at, down_at, moved, left, link, pressed_on_down, drag_handler, activation, vel, .. } = *held;
+        let capture::Held { path, drag: d, button, at, down_at, moved, left, link, pressed_on_down, drag_handler, modified_press, activation, vel, .. } = *held;
         if moved { self.pointer.clear_press_clicks(); }
         if input_capture {
             if input_following
@@ -505,6 +548,14 @@ impl RuntimeCore {
             if sync_hover && !left { self.refresh_hover(x, y); }
             return moved;
         };
+        if let Some(mods) = modified_press {
+            if inside && self.allowed(i) && !self.node_disabled(i) {
+                let point = Some(self.pointer_event(i, x, y).with_touch(held.touch));
+                self.frame.queue.push_press(Action::ModifiedPress(path, mods, held.touch, point), activation);
+            }
+            if sync_hover && !left { self.refresh_hover(x, y); }
+            return moved;
+        }
         let n = &self.tree.nodes[i];
         // A button the element didn't opt in to is the middle button's click on a link or on
         // `on_middle_press`: neither its `on_press` nor its `on_drag` hears it. Secondary
@@ -541,6 +592,166 @@ impl RuntimeCore {
         }
         if sync_hover && !left { self.refresh_hover(x, y); }
         moved
+    }
+
+    /// Starts passive `El::on_pressing_change` observation for the newly held press, ending any
+    /// previously observed press first (for example on ancestor drag claim).
+    pub(in crate::runtime) fn begin_pressing_observer(&mut self) {
+        self.end_pressing_observer(false);
+        let Some(held) = self.pointer.press.held() else { return };
+        if held.hit == capture::Hit::Cancelled {
+            return;
+        }
+        let Some(i) = self.node_index(&held.path) else { return };
+        if !self.allowed(i) || self.node_disabled(i) {
+            return;
+        }
+        let Some(handler) = self.tree.nodes[i].handlers.get().and_then(|h| h.on_pressing_change.clone()) else {
+            return;
+        };
+        let path = held.path.clone();
+        let activation = held.activation;
+        let id = self.pointer.next_pressing_id();
+        self.pointer.pressing_observer = Some(Box::new(capture::PressingObserver {
+            id,
+            path: path.clone(),
+            handler,
+            activation,
+            delivered: false,
+        }));
+        self.frame.queue.push_press(Action::PressingChange(path, true, id), activation);
+    }
+
+    /// Ends any active `El::on_pressing_change` observation, queuing a single `false` transition.
+    fn end_pressing_observer(&mut self, observed: bool) {
+        let Some(old) = self.pointer.pressing_observer.take() else { return };
+        let capture::PressingObserver { id, path, handler, activation, delivered } = *old;
+        self.pointer.push_pressing_gone(capture::PressingGone {
+            id,
+            path: path.clone(),
+            handler,
+            delivered,
+        });
+        let queued = self.frame.queue.len();
+        let activation = (!observed).then_some(activation).flatten();
+        self.frame.queue.push_press(Action::PressingChange(path, false, id), activation);
+        if observed {
+            self.frame.queue.observe_since(queued);
+        }
+    }
+
+    /// Follows a held press whose path shifted across an unkeyed ancestor's sibling change,
+    /// rebinding any pending `Action::PressingChange` queued for that press as well.
+    pub(in crate::runtime) fn rebind_press_path(&mut self, next: &str) {
+        if let Some(id) = self.pointer.rebind_press_path(next) {
+            self.frame.queue.rebind_pressing_change(id, next);
+        }
+    }
+
+    /// Delivers `false` to any already-notified `El::on_pressing_change` observer while the leaving
+    /// playground stage's state is still alive, and discards any un-notified observer so queued
+    /// `PressingChange` actions from the leaving stage cannot fire on the next stage.
+    pub(in crate::runtime) fn finish_pressing_for_stage(&mut self, app: &mut dyn AppDriver) {
+        let mut calls: Vec<(crate::el::WindowFocusFn, bool)> = Vec::new();
+        let gone_list = self.pointer.take_all_pressing_gone();
+        for gone in gone_list {
+            if gone.delivered {
+                let local = self.path_local_only(&gone.path);
+                let f = self.node(&gone.path)
+                    .and_then(|n| n.handlers.on_pressing_change.clone())
+                    .unwrap_or(gone.handler);
+                calls.push((f, local));
+            }
+        }
+        if let Some(obs) = self.pointer.pressing_observer.take() && obs.delivered {
+            let local = self.path_local_only(&obs.path);
+            let f = self.node(&obs.path)
+                .and_then(|n| n.handlers.on_pressing_change.clone())
+                .unwrap_or(obs.handler);
+            calls.push((f, local));
+        }
+        if calls.is_empty() {
+            return;
+        }
+        let mut out = Tx::default();
+        let mut dirty = false;
+        let mut shared_dirty = false;
+        for (f, node_local) in calls {
+            let mut one = self.transaction(app);
+            f(app.states(), false, &mut one);
+            if node_local { one.local_only = true; }
+            if std::mem::take(&mut one.live_only) {
+                one.commit = Commit::Animate;
+                one.motion = None;
+                one.follow_edge = false;
+                one.color_motion = None;
+            } else {
+                dirty = true;
+                if !one.local_only { shared_dirty = true; }
+            }
+            action::merge(&mut out, one);
+        }
+        if dirty { self.commit.dirty = true; }
+        if shared_dirty { app.notify_state_changed(); }
+        self.latch_requests(app, &mut out);
+        self.schedule_tx_wakes(&mut out);
+        action::merge(&mut self.frame.pending, out);
+    }
+
+    /// Clears transient pointer state when leaving a stage or recovering from a panic, queuing
+    /// `false` for any `El::on_pressing_change` observer that already delivered `true`.
+    pub(in crate::runtime) fn clear_pointer_for_stage(&mut self) {
+        let mut pending_false: Vec<capture::PressingGone> = self.pointer
+            .take_all_pressing_gone()
+            .into_iter()
+            .filter(|g| g.delivered)
+            .collect();
+        if let Some(obs) = self.pointer.pressing_observer.take() && obs.delivered {
+            let capture::PressingObserver { id, path, handler, delivered, .. } = *obs;
+            let gone = capture::PressingGone { id, path: path.clone(), handler, delivered };
+            let queued = self.frame.queue.len();
+            self.frame.queue.push_press(Action::PressingChange(path, false, id), None);
+            self.frame.queue.observe_since(queued);
+            pending_false.push(gone);
+        }
+        self.pointer.clear_for_stage();
+        for gone in pending_false {
+            self.pointer.push_pressing_gone(gone);
+        }
+    }
+
+    /// Verifies that any active `El::on_pressing_change` observer still owns a live, enabled,
+    /// non-cancelled press; refreshes its fallback closure or queues its single `false` transition.
+    pub(in crate::runtime) fn sync_pressing_observer(&mut self, observed: bool) {
+        let Some(obs_path) = self.pointer.pressing_observer.as_deref().map(|o| o.path.as_str()) else {
+            return;
+        };
+        let still_owns = self.pointer.press.held().is_some_and(|h| {
+            h.hit != capture::Hit::Cancelled && h.path == obs_path
+        });
+        if still_owns
+            && let Some(i) = self.node_index(obs_path)
+            && self.allowed(i)
+            && !self.node_disabled(i)
+        {
+            if let Some(fresh) = self.tree.nodes[i].handlers.get().and_then(|h| h.on_pressing_change.clone())
+                && let Some(obs) = self.pointer.pressing_observer.as_deref_mut()
+            {
+                obs.handler = fresh;
+            }
+            return;
+        }
+        self.end_pressing_observer(observed);
+    }
+
+    /// Cancels any non-drag held press inside scrolling viewport `id` and notifies its
+    /// `El::on_pressing_change` observer if ownership ended. Touch presses snap back to rest
+    /// immediately so even a same-frame pan-and-lift never plays a release spring while scrolling.
+    pub(in crate::runtime) fn scroll_cancels_press(&mut self, id: rune_motion::NodeId) {
+        if let Some(node_id) = self.pointer.scroll_cancels_press(&self.tree, id) {
+            self.snap_touch_press_tracks_to_rest(node_id);
+        }
+        self.sync_pressing_observer(false);
     }
 }
 

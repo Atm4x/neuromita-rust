@@ -9,7 +9,7 @@ impl state::PaintState {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn close_cached_layer(
         &mut self, nodes: &[Node], instances: &mut Vec<Instance>,
-        surfaces: &mut [crate::native_surface::SurfaceDraw], marks: &mut Vec<u32>,
+        surfaces: &mut [crate::render::PaintSurfaceDraw], marks: &mut Vec<u32>,
         track_marks: bool, text: &mut TextSystem, commit_gen: u64, ac: ActiveCache,
         start: usize, surface_start: usize, glyph_count: &mut usize,
     ) {
@@ -76,17 +76,21 @@ impl state::PaintState {
         let bw = (b2 - b0).max(0.0);
         let bh = (b3 - b1).max(0.0);
         let fits_mono = bw <= crate::render::MAX_CACHE_DIM as f32 && bh <= crate::render::MAX_CACHE_DIM as f32;
-        let is_additive = instances[start].params[0] == crate::render::shader_consts::LAYER_ADDITIVE_PARAM;
+        let is_additive = instances[start].layer_blend() == crate::render::Blend::PlusLighter;
         let tileable = ac.allow_tiled && layer_grow == 0.0 && !is_additive
             && instances[start].layer_blend_mode().is_normal()
             && ac.outer_turn.is_none() && crate::render::can_tile_cache_bounds([b0, b1, b2, b3]);
         let fits_tiled = !fits_mono && tileable;
-        if !fits_mono && !fits_tiled {
+        if (!fits_mono && !fits_tiled) || text.atlas.missed() != ac.atlas_missed {
             self.evict_cache(text, ac.node_id);
             let before = instances.len();
+            let primitives = before - start - 1;
             let opacity = instances[start].fill[3];
             crate::render::end_layer(instances, surfaces, marks, start, surface_start);
-            if instances.len() < before { self.keep.cycles.layer_folded(start, opacity); }
+            if instances.len() < before {
+                self.keep.cycles.layer_folded(start, primitives, opacity);
+                self.shift_selection_rect_indices_signed(start + 1, -1);
+            }
             return;
         }
         // Fold snapped-origin subpixel phase for every tile-eligible layer (including `<= 4096 px`
@@ -113,7 +117,10 @@ impl state::PaintState {
             phase: RasterPhase::Raster { paint_hash: ac.paint_hash }, rel_bounds, glyphs,
             commit_gen, has_screen_units: ac.has_screen_units, materials: cached_materials,
         });
-        if is_resident && surfaces.len() == surface_start { instances.truncate(start + 1); }
+        if is_resident && surfaces.len() == surface_start {
+            instances.truncate(start + 1);
+            self.truncate_selection_rects(start + 1);
+        }
         Self::seal_cache_marker(instances, marks, track_marks, start, [b0, b1, bw, bh], ac.node_id, sig);
     }
 

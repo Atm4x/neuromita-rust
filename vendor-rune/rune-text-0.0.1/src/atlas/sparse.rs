@@ -11,7 +11,10 @@
 
 use std::mem::size_of;
 
-use super::{ATLAS_SIZE, Atlas, AtlasGlyph};
+use super::{ATLAS_SIZE, Atlas};
+
+mod backing;
+pub(super) use backing::{clamp_rows, mark_dirty, union_rows};
 
 #[cfg(test)]
 #[path = "sparse_tests.rs"]
@@ -101,6 +104,9 @@ pub(super) struct SparsePage {
     /// True when an external caller populated `page.data` directly outside `Atlas`'s shelf APIs,
     /// so GPU upload keeps `page.data` intact instead of dropping it.
     pub(super) external_data: bool,
+    /// True when an existing sparse slot was overwritten in place (`update_bordered`) since the
+    /// last GPU drain, so the upload is not strictly append-only.
+    pub(super) in_place_overwrite: bool,
     /// Slot metadata recorded in [`AtlasBacking::Cpu`] so migrating to [`AtlasBacking::Gpu`]
     /// preserves every `put`, `put_bordered`, animated slot, and `write_cpu_fill` mask.
     cpu_slots: Vec<CpuSlot>,
@@ -129,11 +135,18 @@ impl SparsePage {
             .saturating_add(self.cpu_slots.len().saturating_mul(size_of::<CpuSlot>()))) as u64;
         let used = used.min(allocated);
         let evictable = if self.entries.is_empty() {
-            allocated.saturating_sub(self.cpu_slots.capacity().saturating_mul(size_of::<CpuSlot>()) as u64)
+            if self.cpu_slots.is_empty() {
+                allocated
+            } else {
+                allocated.saturating_sub(self.cpu_slots.capacity().saturating_mul(size_of::<CpuSlot>()) as u64)
+            }
         } else {
             let mut ev = 0u64;
             if self.pending.is_empty() {
                 ev = ev.saturating_add(self.pending.capacity().saturating_mul(size_of::<u32>()) as u64);
+            }
+            if self.cpu_slots.is_empty() {
+                ev = ev.saturating_add(self.cpu_slots.capacity().saturating_mul(size_of::<CpuSlot>()) as u64);
             }
             let slab_keep = self.slab.len().saturating_mul(2).max(4096);
             if self.slab.capacity() > slab_keep {
@@ -171,6 +184,22 @@ impl SparsePage {
         self.full_resend = false;
         self.resent_by_atlas = false;
         self.external_data = false;
+        self.in_place_overwrite = false;
+    }
+
+    /// Clears all entries and staged masks while retaining `entries`, `slab`, `pending`, and
+    /// `index` capacities so active page evictions refill with zero heap reallocations.
+    /// [`Self::trim_unused`] still releases empty buffers at rest.
+    pub(super) fn clear_keeping_capacity(&mut self) {
+        self.entries.clear();
+        self.slab.clear();
+        self.pending.clear();
+        self.index.clear();
+        self.cpu_slots.clear();
+        self.full_resend = false;
+        self.resent_by_atlas = false;
+        self.external_data = false;
+        self.in_place_overwrite = false;
     }
 
     pub(super) fn record_cpu_slot(&mut self, x: u32, y: u32, w: u32, h: u32, bordered: bool) {
@@ -272,6 +301,7 @@ impl SparsePage {
             if e.bordered && u32::from(e.x) == x && u32::from(e.y) == y && u32::from(e.w) == px && u32::from(e.h) == px {
                 let off = e.off as usize;
                 self.slab[off..off + len].copy_from_slice(&cov[..len]);
+                self.in_place_overwrite = true;
                 if !e.pending {
                     e.pending = true;
                     self.pending.push(idx);
@@ -282,30 +312,51 @@ impl SparsePage {
         self.push(x, y, px, px, true, cov);
     }
 
-    /// Drains pending or full-page uploads into `upload(x, y, w, h, bytes)`, releasing the
-    /// transient pending index queue immediately. Returns `true` when a full-page resend ran.
+    /// Drains pending or full-page uploads into `upload(x, y, w, h, bytes)`, coalescing
+    /// strictly adjacent same-shelf masks into `scratch` strips and releasing the transient
+    /// pending index queue immediately. Returns `(did_full, non_append_overwrite)`.
     pub(super) fn drain_uploads(
         &mut self,
         force_full: bool,
         scratch: &mut Vec<u8>,
         mut upload: impl FnMut(u32, u32, u32, u32, &[u8]),
-    ) -> bool {
+    ) -> (bool, bool) {
         let full = force_full || self.full_resend;
         self.full_resend = false;
-        let pending = std::mem::take(&mut self.pending);
+        let had_in_place = std::mem::take(&mut self.in_place_overwrite);
+        let mut pending = std::mem::take(&mut self.pending);
         if full {
             for entry in &mut self.entries {
                 entry.pending = false;
-                pack_and_upload(*entry, &self.slab, scratch, &mut upload);
             }
-            return true;
+            if self.entries.len() > 1 && !self.entries.is_sorted_by_key(|e| (e.y, e.x)) {
+                let mut order: Vec<u32> = (0..self.entries.len() as u32).collect();
+                order.sort_unstable_by_key(|&i| {
+                    let e = self.entries[i as usize];
+                    (e.y, e.x)
+                });
+                flush_coalesced_indices(&order, &self.entries, &self.slab, scratch, &mut upload);
+            } else {
+                flush_coalesced_slice(&self.entries, &self.slab, scratch, &mut upload);
+            }
+            return (true, true);
         }
-        for idx in pending {
-            let Some(entry) = self.entries.get_mut(idx as usize) else { continue };
-            entry.pending = false;
-            pack_and_upload(*entry, &self.slab, scratch, &mut upload);
+        if pending.is_empty() {
+            return (false, had_in_place);
         }
-        false
+        for &idx in &pending {
+            if let Some(entry) = self.entries.get_mut(idx as usize) {
+                entry.pending = false;
+            }
+        }
+        if pending.len() > 1 {
+            let entries = &self.entries;
+            pending.sort_unstable_by_key(|&i| {
+                entries.get(i as usize).map_or((u16::MAX, u16::MAX), |e| (e.y, e.x))
+            });
+        }
+        flush_coalesced_indices(&pending, &self.entries, &self.slab, scratch, &mut upload);
+        (false, had_in_place)
     }
 
     pub(super) fn find_mask(&self, x: u32, y: u32, w: u32, h: u32) -> Option<&[u8]> {
@@ -324,6 +375,7 @@ impl SparsePage {
         skip_rows: Option<(u32, u32)>,
     ) -> Option<(u32, u32)> {
         self.full_resend = false;
+        self.in_place_overwrite = false;
         self.pending = Vec::new();
         self.index = Default::default();
         let entries = std::mem::take(&mut self.entries);
@@ -394,10 +446,16 @@ impl SparsePage {
             if self.slab.capacity() > 0 { self.slab = Vec::new(); }
             if self.pending.capacity() > 0 { self.pending = Vec::new(); }
             if self.index.capacity() > 0 { self.index = Default::default(); }
+            if self.cpu_slots.is_empty() && self.cpu_slots.capacity() > 0 {
+                self.cpu_slots = Vec::new();
+            }
             return;
         }
         if self.pending.is_empty() && self.pending.capacity() > 0 {
             self.pending = Vec::new();
+        }
+        if self.cpu_slots.is_empty() && self.cpu_slots.capacity() > 0 {
+            self.cpu_slots = Vec::new();
         }
         let slab_keep = self.slab.len().saturating_mul(2).max(4096);
         if self.slab.capacity() > slab_keep {
@@ -414,359 +472,146 @@ impl SparsePage {
     }
 }
 
-fn pack_and_upload(
-    entry: SparseEntry,
+/// Maximum byte size of a coalesced same-shelf sparse upload strip (`256 KiB`), keeping
+/// `scratch` well under `RECT_GATHER_MAX` while collapsing sequential shelf placements.
+const SPARSE_BATCH_MAX_BYTES: usize = 256 * 1024;
+
+#[inline]
+fn entry_upload_rect(entry: SparseEntry) -> (u32, u32, u32, u32) {
+    let pad: u32 = if entry.bordered { 2 } else { 1 };
+    let x0 = u32::from(entry.x) - 1;
+    let y0 = u32::from(entry.y) - 1;
+    let x1 = x0 + u32::from(entry.w) + pad * 2;
+    let y1 = y0 + u32::from(entry.h) + pad * 2;
+    (x0, y0, x1, y1)
+}
+
+#[inline]
+fn can_coalesce(batch: (u32, u32, u32, u32), next: (u32, u32, u32, u32)) -> bool {
+    next.1 == batch.1
+        && next.0 <= batch.2
+        && ((batch.2.max(next.2) - batch.0) as usize)
+            .saturating_mul((batch.3.max(next.3) - batch.1) as usize)
+            <= SPARSE_BATCH_MAX_BYTES
+}
+
+fn emit_batch(
+    batch: (u32, u32, u32, u32),
+    slab: &[u8],
+    scratch: &mut Vec<u8>,
+    upload: &mut impl FnMut(u32, u32, u32, u32, &[u8]),
+    mut entries: impl Iterator<Item = SparseEntry>,
+) {
+    let (bx0, by0, bx1, by1) = batch;
+    let (bw, bh) = (bx1 - bx0, by1 - by0);
+    let bw_u = bw as usize;
+    let total = bw_u * (bh as usize);
+    if total > SPARSE_BATCH_MAX_BYTES {
+        // Multi-entry batches are already bounded by `can_coalesce`; only a single oversized
+        // mask exceeds `SPARSE_BATCH_MAX_BYTES`. Split it into `<= 256 KiB` row bands so
+        // `scratch` never spikes above the cap.
+        let Some(entry) = entries.next() else { return };
+        debug_assert!(entries.next().is_none());
+        let (ix, iy) = entry.inner_origin();
+        let dx = (u32::from(ix) - bx0) as usize;
+        let iy_u32 = u32::from(iy);
+        let (w_u, h_u32) = (usize::from(entry.w), u32::from(entry.h));
+        let src = entry.slice(slab);
+        let band_rows = (SPARSE_BATCH_MAX_BYTES / bw_u.max(1)).max(1) as u32;
+        let mut band_y = 0u32;
+        while band_y < bh {
+            let rows = band_rows.min(bh - band_y);
+            let band_bytes = bw_u * (rows as usize);
+            scratch.clear();
+            scratch.resize(band_bytes, 0);
+            for r in 0..rows {
+                let gy = by0 + band_y + r;
+                if gy >= iy_u32 && gy < iy_u32 + h_u32 {
+                    let src_row = (gy - iy_u32) as usize;
+                    let dst = (r as usize) * bw_u + dx;
+                    scratch[dst..dst + w_u]
+                        .copy_from_slice(&src[src_row * w_u..(src_row + 1) * w_u]);
+                }
+            }
+            upload(bx0, by0 + band_y, bw, rows, &scratch[..band_bytes]);
+            band_y += rows;
+        }
+        return;
+    }
+    scratch.clear();
+    scratch.resize(total, 0);
+    for entry in entries {
+        let (ix, iy) = entry.inner_origin();
+        let dx = (u32::from(ix) - bx0) as usize;
+        let dy = (u32::from(iy) - by0) as usize;
+        let (w_u, h_u) = (usize::from(entry.w), usize::from(entry.h));
+        let src = entry.slice(slab);
+        for row in 0..h_u {
+            let dst = (dy + row) * bw_u + dx;
+            scratch[dst..dst + w_u].copy_from_slice(&src[row * w_u..(row + 1) * w_u]);
+        }
+    }
+    upload(bx0, by0, bw, bh, &scratch[..total]);
+}
+
+fn flush_coalesced_slice(
+    entries: &[SparseEntry],
     slab: &[u8],
     scratch: &mut Vec<u8>,
     upload: &mut impl FnMut(u32, u32, u32, u32, &[u8]),
 ) {
-    let pad: u32 = if entry.bordered { 2 } else { 1 };
-    let (x0, y0) = (u32::from(entry.x) - 1, u32::from(entry.y) - 1);
-    let (w, h) = (u32::from(entry.w), u32::from(entry.h));
-    let (rw, rh) = (w + pad * 2, h + pad * 2);
-    let total = (rw as usize) * (rh as usize);
-    scratch.clear();
-    scratch.resize(total, 0);
-    let src = entry.slice(slab);
-    let (rw_u, w_u, pad_u) = (rw as usize, w as usize, pad as usize);
-    for row in 0..h as usize {
-        let dst = (row + pad_u) * rw_u + pad_u;
-        scratch[dst..dst + w_u].copy_from_slice(&src[row * w_u..(row + 1) * w_u]);
-    }
-    upload(x0, y0, rw, rh, &scratch[..total]);
-}
-
-impl Atlas {
-    /// Current CPU backing mode (`AtlasBacking::Cpu` or `AtlasBacking::Gpu`).
-    #[doc(hidden)]
-    #[inline]
-    pub fn backing(&self) -> AtlasBacking {
-        self.backing
-    }
-
-    /// Total CPU heap bytes currently retained in glyph atlas page shadows and sparse mask
-    /// storage across all pages.
-    #[doc(hidden)]
-    pub fn cpu_bytes(&self) -> usize {
-        let mut bytes = self.data.capacity().saturating_add(self.sparse.heap_bytes());
-        for page in &self.pages {
-            bytes = bytes
-                .saturating_add(page.data.capacity())
-                .saturating_add(page.sparse.heap_bytes());
-        }
-        bytes
-    }
-
-    /// Whether `page` holds any live CPU-uploaded masks in its sparse store.
-    #[doc(hidden)]
-    pub fn has_sparse_masks(&self, page: usize) -> bool {
-        self.sparse(page).is_some_and(SparsePage::has_masks)
-    }
-
-    /// Whether `page` has pending GPU uploads (either CPU dirty rows or staged sparse masks).
-    #[doc(hidden)]
-    pub fn page_needs_upload(&self, page: usize) -> bool {
-        if page == 0 {
-            self.dirty.is_some() || self.sparse.has_pending_work()
-        } else {
-            self.pages.get(page - 1).is_some_and(|p| p.dirty.is_some() || p.sparse.has_pending_work())
-        }
-    }
-
-    /// Ensures `page`'s flat CPU backing buffer covers at least `need_rows` rows (used by
-    /// `cpu_boot::fill_masks` when filling GPU-reserved masks on CPU).
-    #[doc(hidden)]
-    pub fn ensure_page_rows(&mut self, page: usize, need_rows: u32) {
-        let data = if page == 0 {
-            &mut self.data
-        } else if let Some(p) = self.pages.get_mut(page - 1) {
-            &mut p.data
-        } else {
-            return;
-        };
-        super::trim::ensure_rows(data, need_rows);
-        self.sync_gauge();
-    }
-
-    /// Writes a CPU-filled outline mask (`cpu_boot::fill_masks`) into `page` at `rect`
-    /// (`[x, y, w, h]`), staging into compact sparse storage when GPU-backed or into `page.data`
-    /// when CPU-backed.
-    #[doc(hidden)]
-    pub fn write_cpu_fill(&mut self, page: usize, rect: [u32; 4], mask: &[u8]) {
-        let [x, y, w, h] = rect;
-        if w == 0 || h == 0 {
-            return;
-        }
-        let use_sparse = self.backing == AtlasBacking::Gpu
-            && self.page_data(page).is_none_or(<[u8]>::is_empty);
-        if use_sparse {
-            let (sparse, dirty) = if page == 0 {
-                (&mut self.sparse, &mut self.dirty)
-            } else if let Some(p) = self.pages.get_mut(page - 1) {
-                (&mut p.sparse, &mut p.dirty)
-            } else {
-                return;
-            };
-            sparse.push(x, y, w, h, false, mask);
-            *dirty = union_rows(*dirty, Some((y - 1, y + h + 1)));
-            self.sync_gauge();
-            return;
-        }
-        self.ensure_page_rows(page, y + h + 1);
-        let (data, sparse) = if page == 0 {
-            (&mut self.data, &mut self.sparse)
-        } else if let Some(p) = self.pages.get_mut(page - 1) {
-            (&mut p.data, &mut p.sparse)
-        } else {
-            return;
-        };
-        let x0 = (x - 1) as usize;
-        let x1 = (x + w + 1) as usize;
-        let top = (y - 1) as usize * ATLAS_SIZE as usize;
-        data[top + x0..top + x1].fill(0);
-        for row in 0..h {
-            let line = (y + row) as usize * ATLAS_SIZE as usize;
-            data[line + x0] = 0;
-            data[line + x as usize..line + (x + w) as usize]
-                .copy_from_slice(&mask[(row * w) as usize..((row + 1) * w) as usize]);
-            data[line + (x + w) as usize] = 0;
-        }
-        let bot = (y + h) as usize * ATLAS_SIZE as usize;
-        data[bot + x0..bot + x1].fill(0);
-        sparse.record_cpu_slot(x, y, w, h, false);
-        self.sync_gauge();
-        self.mark_dirty_rect(page, (x - 1, y - 1, x + w + 1, y + h + 1));
-    }
-
-    /// Switches between flat CPU page shadows ([`AtlasBacking::Cpu`]) and compact GPU-backed
-    /// sparse storage ([`AtlasBacking::Gpu`]). Switching back to `Cpu` materializes any live
-    /// sparse masks into `page.data` so the CPU painter can borrow them directly.
-    #[doc(hidden)]
-    pub fn set_backing(&mut self, backing: AtlasBacking) {
-        match backing {
-            AtlasBacking::Gpu => self.release_cpu_pages(),
-            AtlasBacking::Cpu => {
-                self.backing = AtlasBacking::Cpu;
-                for page in 0..self.page_count() {
-                    self.merge_sparse_into_cpu_page(page);
-                }
-                if self.outlines.set_backing(crate::outline::OutlineBacking::Cpu) {
-                    self.forget_outline_masks();
-                }
-                self.sync_gauge();
+    let mut start = 0usize;
+    while start < entries.len() {
+        let mut batch = entry_upload_rect(entries[start]);
+        let mut end = start + 1;
+        while end < entries.len() {
+            let next = entry_upload_rect(entries[end]);
+            if !can_coalesce(batch, next) {
+                break;
             }
+            batch.2 = batch.2.max(next.2);
+            batch.3 = batch.3.max(next.3);
+            end += 1;
         }
-    }
-
-    /// Blits any live sparse masks on `page` into `page.data` (preserving pending external dirty
-    /// rows) and clears sparse storage so mixed external/CPU writes never lose resident masks or
-    /// leave stale `pending` uploads behind.
-    #[doc(hidden)]
-    pub fn merge_sparse_into_cpu_page(&mut self, page: usize) {
-        let (data, dirty, dirty_rect, sparse) = if page == 0 {
-            (&mut self.data, &mut self.dirty, &mut self.dirty_rect, &mut self.sparse)
-        } else if let Some(p) = self.pages.get_mut(page - 1) {
-            (&mut p.data, &mut p.dirty, &mut p.dirty_rect, &mut p.sparse)
-        } else {
-            return;
-        };
-        if !sparse.has_masks() && !sparse.has_pending_work() {
-            return;
-        }
-        let skip = (!data.is_empty()).then(|| clamp_rows(*dirty)).flatten();
-        if let Some(pending_rows) = sparse.merge_into_cpu_data(data, skip) {
-            *dirty = union_rows(*dirty, Some(pending_rows));
-            *dirty_rect = None;
-        }
-        self.sync_gauge();
-    }
-
-    /// Migrates all non-external pages to [`AtlasBacking::Gpu`] and drops their flat `2048 × H`
-    /// CPU backing buffers (`data`), retaining only tightly packed live CPU masks for recovery.
-    #[doc(hidden)]
-    pub fn release_cpu_pages(&mut self) {
-        self.backing = AtlasBacking::Gpu;
-        for page in 0..self.page_count() {
-            self.release_cpu_page(page);
-        }
-        self.sync_gauge();
-    }
-
-    pub(super) fn release_cpu_page(&mut self, page: usize) {
-        let (data, sparse) = if page == 0 {
-            (&mut self.data, &mut self.sparse)
-        } else if let Some(p) = self.pages.get_mut(page - 1) {
-            (&mut p.data, &mut p.sparse)
-        } else {
-            return;
-        };
-        if sparse.external_data {
-            return;
-        }
-        if !data.is_empty() {
-            sparse.migrate_from_cpu(data);
-            *data = Vec::new();
-        }
-    }
-
-    /// Drains GPU uploads for `page` when its flat `page.data` is empty (GPU-backed mode).
-    /// Calls `upload(x, y, w, h, bytes)` for each dirty or resent sparse mask, clears dirty
-    /// state, advances `upload_gen`, and re-queues Windfoil GPU fills if a full-page resend ran.
-    #[doc(hidden)]
-    pub fn drain_sparse_uploads(
-        &mut self,
-        page: usize,
-        force_full: bool,
-        scratch: &mut Vec<u8>,
-        mut upload: impl FnMut(u32, u32, u32, u32, &[u8]),
-    ) {
-        let (dirty, dirty_rect, shelf, sparse) = if page == 0 {
-            (&mut self.dirty, &mut self.dirty_rect, &mut self.shelf, &mut self.sparse)
-        } else if let Some(p) = self.pages.get_mut(page - 1) {
-            (&mut p.dirty, &mut p.dirty_rect, &mut p.shelf, &mut p.sparse)
-        } else {
-            return;
-        };
-        let raw_dirty = dirty.take();
-        let tracked = dirty_rect.take();
-        sparse.resent_by_atlas = false;
-        let clamped = clamp_rows(raw_dirty);
-        if tracked.is_none() && !shelf.non_empty() {
-            shelf.evicted = false;
-        }
-        let external_dirty = clamped.is_some() && !sparse.has_pending_work() && !force_full;
-        if !force_full && !sparse.has_pending_work() && clamped.is_none() {
-            return;
-        }
-        let resend = force_full || sparse.full_resend || external_dirty;
-        let full_rows = union_rows(clamped, shelf.used_rows());
-        let did_full = sparse.drain_uploads(resend, scratch, &mut upload);
-        if did_full {
-            if let Some(rows) = full_rows {
-                self.rows_uploaded(page, rows);
-            } else {
-                self.bump_upload_gen();
-            }
-        } else {
-            self.bump_upload_gen();
-        }
-        self.sync_gauge();
-    }
-
-    /// Copies tightly packed `w × h` coverage bytes for the mask at `(x, y)` on `page`, reading
-    /// from `page.data` in CPU mode or from the sparse store in GPU mode.
-    pub(super) fn copy_mask_bytes(&self, page: usize, x: u32, y: u32, w: u32, h: u32) -> Option<Vec<u8>> {
-        if w == 0 || h == 0 {
-            return Some(Vec::new());
-        }
-        if let Some(data) = self.page_data(page).filter(|d| !d.is_empty()) {
-            let stride = ATLAS_SIZE as usize;
-            let end_row = (y.checked_add(h)? as usize).checked_mul(stride)?;
-            if x.checked_add(w)? > ATLAS_SIZE || end_row > data.len() {
-                return None;
-            }
-            let mut out = Vec::with_capacity((w as usize) * (h as usize));
-            for row in 0..h {
-                let at = ((y + row) * ATLAS_SIZE + x) as usize;
-                out.extend_from_slice(&data[at..at + w as usize]);
-            }
-            return Some(out);
-        }
-        self.sparse(page)?.find_mask(x, y, w, h).map(|s| s.to_vec())
-    }
-
-    /// Reconstructs a flat `rows × ATLAS_SIZE` alpha buffer for `page` from its sparse masks
-    /// (or clones `page.data` if still present), for on-demand CPU painting (`cpu_boot::Scene`)
-    /// and GPU readback verification without retaining a permanent page shadow on [`Atlas`].
-    #[doc(hidden)]
-    pub fn read_page_alpha(&self, page: usize) -> Vec<u8> {
-        if let Some(data) = self.page_data(page).filter(|d| !d.is_empty()) {
-            return data.to_vec();
-        }
-        let rows = self.page_rows(page);
-        if rows == 0 {
-            return Vec::new();
-        }
-        let Some(sparse) = self.sparse(page) else { return Vec::new() };
-        let mut out = vec![0u8; rows as usize * ATLAS_SIZE as usize];
-        sparse.blit_into(&mut out);
-        out
-    }
-
-    pub(super) fn sparse(&self, page: usize) -> Option<&SparsePage> {
-        if page == 0 {
-            Some(&self.sparse)
-        } else {
-            self.pages.get(page - 1).map(|p| &p.sparse)
-        }
-    }
-
-    pub(super) fn write_bordered_pixels_inner(&mut self, slot: AtlasGlyph, px: u32, cov: &[u8]) {
-        let (page, ax, ay, side) = (usize::from(slot.page), u32::from(slot.x), u32::from(slot.y), px + 2);
-        let gpu = self.backing == AtlasBacking::Gpu;
-        let (data, dirty, dirty_rect, sparse) = if page == 0 {
-            (&mut self.data, &mut self.dirty, &mut self.dirty_rect, &mut self.sparse)
-        } else {
-            let p = &mut self.pages[page - 1];
-            (&mut p.data, &mut p.dirty, &mut p.dirty_rect, &mut p.sparse)
-        };
-        let (y0, y1) = (ay - 1, ay + side + 1);
-        if gpu && !sparse.external_data && data.is_empty() {
-            sparse.update_bordered(ax, ay, px, cov);
-            *dirty = union_rows(*dirty, Some((y0, y1)));
-            self.sync_gauge();
-            return;
-        }
-        let x0 = (ax - 1) as usize;
-        let x1 = (ax + side + 1) as usize;
-        for gy in [ay - 1, ay, ay + px + 1, ay + side] {
-            let row_start = gy as usize * ATLAS_SIZE as usize;
-            data[row_start + x0..row_start + x1].fill(0);
-        }
-        for row in 0..px {
-            let src = &cov[(row * px) as usize..((row + 1) * px) as usize];
-            let line = (ay + 1 + row) as usize * ATLAS_SIZE as usize;
-            data[line + x0] = 0;
-            data[line + ax as usize] = 0;
-            data[line + (ax + 1) as usize..line + (ax + 1 + px) as usize].copy_from_slice(src);
-            data[line + (ax + 1 + px) as usize] = 0;
-            data[line + (ax + side) as usize] = 0;
-        }
-        mark_dirty(dirty, dirty_rect, (x0 as u32, y0, x1 as u32, y1));
+        emit_batch(batch, slab, scratch, upload, entries[start..end].iter().copied());
+        start = end;
     }
 }
 
-/// Marks the rows `[y0, y1)` dirty, and unions the written rectangle into `rect` unless
-/// `dirty` was already set without a matching rectangle (a resend or an external caller editing
-/// `dirty` directly), in which case `rect` stays `None` so the upload remains full-width.
-pub(super) fn mark_dirty(
-    dirty: &mut Option<(u32, u32)>,
-    rect: &mut Option<(u32, u32, u32, u32)>,
-    (x0, y0, x1, y1): (u32, u32, u32, u32),
+fn flush_coalesced_indices(
+    indices: &[u32],
+    entries: &[SparseEntry],
+    slab: &[u8],
+    scratch: &mut Vec<u8>,
+    upload: &mut impl FnMut(u32, u32, u32, u32, &[u8]),
 ) {
-    let prev = *dirty;
-    let d = dirty.get_or_insert((y0, y1));
-    *d = (d.0.min(y0), d.1.max(y1));
-    *rect = match (prev, *rect) {
-        (None, _) => Some((x0, y0, x1, y1)),
-        (Some((py0, py1)), Some((a, b, c, d))) if (b, d) == (py0, py1) => {
-            Some((a.min(x0), b.min(y0), c.max(x1), d.max(y1)))
+    let mut start = 0usize;
+    while start < indices.len() {
+        let Some(&first) = entries.get(indices[start] as usize) else {
+            start += 1;
+            continue;
+        };
+        let mut batch = entry_upload_rect(first);
+        let mut end = start + 1;
+        while end < indices.len() {
+            let Some(&e) = entries.get(indices[end] as usize) else {
+                break;
+            };
+            let next = entry_upload_rect(e);
+            if !can_coalesce(batch, next) {
+                break;
+            }
+            batch.2 = batch.2.max(next.2);
+            batch.3 = batch.3.max(next.3);
+            end += 1;
         }
-        (Some(_), _) => None,
-    };
-}
-
-/// Clamps a dirty row band `[y0, y1)` to `0..=ATLAS_SIZE`, dropping empty or inverted bands.
-pub(super) fn clamp_rows(rows: Option<(u32, u32)>) -> Option<(u32, u32)> {
-    let (y0, y1) = rows?;
-    let (y0, y1) = (y0.min(ATLAS_SIZE), y1.min(ATLAS_SIZE));
-    (y1 > y0).then_some((y0, y1))
-}
-
-/// The rows either band covers, clamped to `0..=ATLAS_SIZE` with empty or inverted bands dropped.
-pub(super) fn union_rows(a: Option<(u32, u32)>, b: Option<(u32, u32)>) -> Option<(u32, u32)> {
-    match (clamp_rows(a), clamp_rows(b)) {
-        (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))),
-        (a, b) => a.or(b),
+        emit_batch(
+            batch,
+            slab,
+            scratch,
+            upload,
+            indices[start..end].iter().filter_map(|&i| entries.get(i as usize).copied()),
+        );
+        start = end;
     }
 }

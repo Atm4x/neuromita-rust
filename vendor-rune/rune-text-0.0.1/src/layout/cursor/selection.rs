@@ -46,6 +46,75 @@ pub(crate) fn for_each_pill_box_with_lookup(layout: &Layout<Ink>, line: &parley:
     }
 }
 
+/// Clamps vertical overlap between consecutive distinct visual line groups in `rects`.
+///
+/// Parley's `quantize = true` rounds `block_max_coord = (top + lh).round()` while advancing
+/// `line_y += lh` unrounded, so fractional line heights (`>= 0.5` fractional part, e.g. 34.5 px
+/// or 33.6 px) cause line `N`'s `block_max_coord` to overshoot line `N + 1`'s `block_min_coord`
+/// by 1 px. Negative half-leading or tall inline boxes can likewise push a line's highlight into
+/// its neighbour. Single-line selections and already-non-overlapping lines stay bit-identical.
+pub(crate) fn clamp_adjacent_line_overlaps_by(
+    rects: &mut [(parley::BoundingBox, usize)],
+    mut same_band: impl FnMut(usize, usize) -> bool,
+    mut seam: impl FnMut(usize, usize) -> Option<f64>,
+) {
+    if rects.len() < 2 {
+        return;
+    }
+    let mut prev_start = 0usize;
+    let mut prev_end = 1usize;
+    while prev_end < rects.len() && rects[prev_end].1 == rects[prev_start].1 {
+        prev_end += 1;
+    }
+    while prev_end < rects.len() {
+        let curr_start = prev_end;
+        let curr_li = rects[curr_start].1;
+        let mut curr_end = curr_start + 1;
+        while curr_end < rects.len() && rects[curr_end].1 == curr_li {
+            curr_end += 1;
+        }
+        let prev_li = rects[prev_start].1;
+        if curr_li > prev_li && same_band(prev_li, curr_li) {
+            let (mut prev_min_y0, mut prev_max_y1) = (f64::INFINITY, f64::NEG_INFINITY);
+            for (bb, _) in &rects[prev_start..prev_end] {
+                prev_min_y0 = prev_min_y0.min(bb.y0);
+                prev_max_y1 = prev_max_y1.max(bb.y1);
+            }
+            let (mut curr_min_y0, mut curr_max_y1) = (f64::INFINITY, f64::NEG_INFINITY);
+            for (bb, _) in &rects[curr_start..curr_end] {
+                curr_min_y0 = curr_min_y0.min(bb.y0);
+                curr_max_y1 = curr_max_y1.max(bb.y1);
+            }
+            if prev_max_y1 > curr_min_y0 {
+                let split = seam(prev_li, curr_li)
+                    .filter(|&y| y.is_finite() && y > prev_min_y0 && y < curr_max_y1)
+                    .unwrap_or_else(|| 0.5 * (prev_max_y1 + curr_min_y0));
+                for (bb, _) in &mut rects[prev_start..prev_end] {
+                    bb.y1 = bb.y1.min(split).max(bb.y0);
+                }
+                for (bb, _) in &mut rects[curr_start..curr_end] {
+                    bb.y0 = bb.y0.max(split).min(bb.y1);
+                }
+            }
+        }
+        prev_start = curr_start;
+        prev_end = curr_end;
+    }
+}
+
+/// Clamps vertical overlap between consecutive distinct lines of a single `layout`, preferring
+/// `curr_line.metrics().block_min_coord` as the seam.
+pub(crate) fn clamp_adjacent_line_overlaps(
+    layout: &Layout<Ink>,
+    rects: &mut [(parley::BoundingBox, usize)],
+) {
+    clamp_adjacent_line_overlaps_by(
+        rects,
+        |_, _| true,
+        |_, curr_li| layout.get(curr_li).map(|l| l.metrics().block_min_coord as f64),
+    );
+}
+
 /// Line boxes (`(BoundingBox, line_idx)`) covering bytes `a..b` of `layout`. When `pill_boxes`
 /// is true, a selected pill's leading and trailing chip boxes and replaced zero-advance
 /// `INLINE_BOX` items are included in the highlight; when false (highlights, underlines,
@@ -54,11 +123,19 @@ pub(crate) fn for_each_pill_box_with_lookup(layout: &Layout<Ink>, line: &parley:
 /// highlights and links cover the image instead of leaving a gap.
 #[doc(hidden)]
 pub fn range_boxes(layout: &Layout<Ink>, a: usize, b: usize, pill_boxes: bool) -> Vec<(parley::BoundingBox, usize)> {
+    let mut rects = range_boxes_unclamped(layout, a, b, pill_boxes);
+    clamp_adjacent_line_overlaps(layout, &mut rects);
+    rects
+}
+
+pub(crate) fn range_boxes_unclamped(layout: &Layout<Ink>, a: usize, b: usize, pill_boxes: bool) -> Vec<(parley::BoundingBox, usize)> {
     use parley::BreakReason;
     let n = layout.len();
     if a >= b || n == 0 { return Vec::new(); }
     let (range, plain, justified) = (a..b, layout.inline_boxes().next().is_none(), layout.alignment() == Some(Alignment::Justify));
     let (mut pill_lookup, mut inline_lookup, mut rects) = (None, None, Vec::new());
+    // One interval scratch for every line, merged in place, instead of two fresh `Vec`s per line.
+    let mut intervals: Vec<(f64, f64, f64, f64)> = Vec::new();
 
     // Binary-search the first line with `line.text_range().end > a` (probing past `usize::MAX..0` inline-only lines).
     let (mut lo, mut hi) = (0usize, n);
@@ -100,7 +177,7 @@ pub fn range_boxes(layout: &Layout<Ink>, a: usize, b: usize, pill_boxes: bool) -
         } else { (0.0, false) };
         let start = (m.inline_min_coord + m.offset) as f64;
         let end = if justified && plain { start + line.runs().map(|r| r.advance() as f64).sum::<f64>() } else { start + m.advance as f64 };
-        let mut intervals: Vec<(f64, f64, f64, f64)> = Vec::new();
+        intervals.clear();
         if plain && a <= lr.start && lr.end <= b {
             intervals.push((start, end, line_min, line_max));
         } else {
@@ -142,19 +219,20 @@ pub fn range_boxes(layout: &Layout<Ink>, a: usize, b: usize, pill_boxes: bool) -
         if newline_ws > 0.0 {
             intervals.push(if newline_rtl { (start - newline_ws, start, line_min, line_max) } else { (end, end + newline_ws, line_min, line_max) });
         }
-        intervals.sort_by(|p, q| p.0.total_cmp(&q.0));
-        let mut merged: Vec<(f64, f64, f64, f64)> = Vec::new();
-        for (x0, x1, y0, y1) in intervals {
-            match merged.last_mut() {
-                Some(last) if x0 <= last.1 + 0.5 => {
-                    last.1 = last.1.max(x1);
-                    last.2 = last.2.min(y0);
-                    last.3 = last.3.max(y1);
-                }
-                _ => merged.push((x0, x1, y0, y1)),
+        // Unstable is exact here: intervals with bit-equal `x0` merge into one by commutative
+        // max/min whichever comes first, so their relative order never changes the boxes.
+        intervals.sort_unstable_by(|p, q| p.0.total_cmp(&q.0));
+        // Merge in place: `dedup_by` hands each interval with the last one kept, which absorbs it.
+        intervals.dedup_by(|&mut (x0, x1, y0, y1), last| {
+            let touches = x0 <= last.1 + 0.5;
+            if touches {
+                last.1 = last.1.max(x1);
+                last.2 = last.2.min(y0);
+                last.3 = last.3.max(y1);
             }
-        }
-        for (x0, x1, y0, y1) in merged {
+            touches
+        });
+        for &(x0, x1, y0, y1) in &intervals {
             if x1 > x0 { rects.push((parley::BoundingBox::new(x0, y0, x1, y1), line_ix)); }
         }
     }

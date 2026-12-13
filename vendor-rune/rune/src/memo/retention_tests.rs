@@ -291,7 +291,7 @@ fn partial_scroll_remount_does_not_revive_cold_view_level_memos() {
     assert_eq!(TAB_A_BUILDS.get(), 3, "cold memo evicted after COLD_GRACE_COMMITS commits");
 }
 
-#[test]
+#[cfg(feature = "media")] #[test]
 fn native_surface_memos_evict_immediately_on_unmount_without_marking_has_pixels() {
     use crate::{NativeSurface, SurfaceFit};
 
@@ -411,8 +411,8 @@ fn cold_memos_evict_oldest_and_oversized_entries_under_byte_budget() {
     }));
     cache = g.finish().0;
     cache.keep_since_with_byte_budget(since, 32, 512, 64 * 1024);
-    let c0_weak = std::rc::Rc::downgrade(&cache.entries["tab/c0"].built);
-    let c1_weak = std::rc::Rc::downgrade(&cache.entries["tab/c1"].built);
+    let c0_weak = std::rc::Rc::downgrade(&cache.entries["tab/c0"].built.0);
+    let c1_weak = std::rc::Rc::downgrade(&cache.entries["tab/c1"].built.0);
 
     let since = cache.next_pass();
     let g = enter_cache(cache);
@@ -436,7 +436,7 @@ fn cold_memos_evict_oldest_and_oversized_entries_under_byte_budget() {
     }));
     cache = g.finish().0;
     cache.keep_since_with_byte_budget(since, 32, 512, 4096);
-    let big_weak = std::rc::Rc::downgrade(&cache.entries["shell/mid/big"].built);
+    let big_weak = std::rc::Rc::downgrade(&cache.entries["shell/mid/big"].built.0);
     let big_shared_weak = std::rc::Rc::downgrade(&cache.entries["shell/mid/big"].built.children);
 
     let since = cache.next_pass();
@@ -479,7 +479,7 @@ fn cold_memos_evict_oldest_and_oversized_entries_under_byte_budget() {
     }));
     cache = g.finish().0;
     cache.keep_since_with_byte_budget(since, 32, 512, 4096);
-    let tip_weak = std::rc::Rc::downgrade(&cache.entries["tip-heavy"].built);
+    let tip_weak = std::rc::Rc::downgrade(&cache.entries["tip-heavy"].built.0);
 
     let since = cache.next_pass();
     let g = enter_cache(cache);
@@ -523,7 +523,7 @@ fn memo_live_and_cold_gauges_track_lifecycle() {
     }
     assert_eq!(cache.gauges.cold_bytes(), 0);
 
-    cache.keep_since(since);
+    cache.keep_since(since, f64::NAN);
     let live_a = cache.gauges.live_bytes();
     if procwatch::gauges_enabled() {
         assert!(live_a > 0);
@@ -536,7 +536,7 @@ fn memo_live_and_cold_gauges_track_lifecycle() {
     let g = enter_cache(cache);
     drop(memo("tab-b", 0u32, || text("active tab")));
     cache = g.finish().0;
-    cache.keep_since(since);
+    cache.keep_since(since, f64::NAN);
     if procwatch::gauges_enabled() {
         assert!(cache.gauges.live_bytes() > 0);
         assert_eq!(cache.gauges.cold_bytes(), live_a);
@@ -564,7 +564,7 @@ fn memo_live_and_cold_gauges_track_lifecycle() {
         assert_eq!(cache.gauges.cold_bytes(), 0);
         assert!(mid_live > live_b + live_a);
     }
-    cache.keep_since(since);
+    cache.keep_since(since, f64::NAN);
     if procwatch::gauges_enabled() {
         assert_eq!(cache.gauges.live_bytes(), mid_live, "incremental insert_entry matches full keep_since sum");
     }
@@ -574,7 +574,7 @@ fn memo_live_and_cold_gauges_track_lifecycle() {
     let g = enter_cache(cache);
     drop(memo("tab-b", 0u32, || text("active tab")));
     cache = g.finish().0;
-    cache.keep_since(since);
+    cache.keep_since(since, f64::NAN);
     let live_b = cache.gauges.live_bytes();
     cache.rest();
     if procwatch::gauges_enabled() {
@@ -593,9 +593,10 @@ fn entry_cold_bytes_accounts_for_handlers_text_rare_virtual_rows_and_reads() {
     use super::built::CLOSURE_BOX_BYTES;
     use super::retention::{COLD_GRACE_COMMITS, COLD_MAX_BYTES, COLD_MAX_ENTRIES};
 
-    assert_eq!(COLD_GRACE_COMMITS, 16);
-    assert_eq!(COLD_MAX_ENTRIES, 256);
-    assert_eq!(COLD_MAX_BYTES, 6 << 20);
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    assert_eq!((COLD_GRACE_COMMITS, COLD_MAX_ENTRIES, COLD_MAX_BYTES), (128, 2048, 2 << 20));
+    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+    assert_eq!((COLD_GRACE_COMMITS, COLD_MAX_ENTRIES, COLD_MAX_BYTES), (16, 256, 2 << 20));
 
     let enter_cache = |cache: MemoCache| {
         enter(
@@ -620,13 +621,13 @@ fn entry_cold_bytes_accounts_for_handlers_text_rare_virtual_rows_and_reads() {
         let g = enter_cache(cache);
         drop(memo("probe", 0u32, build));
         cache = g.finish().0;
-        cache.keep_since(since);
+        cache.keep_since(since, f64::NAN);
 
         let since = cache.next_pass();
         let g = enter_cache(cache);
         drop(memo("other", 0u32, el));
         cache = g.finish().0;
-        cache.keep_since(since);
+        cache.keep_since(since, f64::NAN);
         cache.cold_bytes()
     };
 
@@ -636,7 +637,10 @@ fn entry_cold_bytes_accounts_for_handlers_text_rare_virtual_rows_and_reads() {
             .on_double_press(|_: &mut ()| {})
             .on_hover(|_: &mut ()| {})
     });
-    let expected_handlers = (std::mem::size_of::<crate::el::Handlers>() + 3 * CLOSURE_BOX_BYTES) as u64;
+    let expected_handlers = (std::mem::size_of::<crate::el::Handlers>()
+        + 2 * std::mem::size_of::<usize>()
+        + std::mem::size_of::<crate::el::HandlersRare>()
+        + 3 * CLOSURE_BOX_BYTES) as u64;
     assert_eq!(
         with_handlers - plain_el,
         expected_handlers,
@@ -669,7 +673,9 @@ fn entry_cold_bytes_accounts_for_handlers_text_rare_virtual_rows_and_reads() {
             |_: &(), _| el(),
         )
     });
-    let expected_virtual_rows = (std::mem::size_of::<crate::el::ElCold>()
+    let expected_virtual_rows = (std::mem::size_of::<crate::el::ElColdSlotInner>()
+        + 2 * std::mem::size_of::<usize>()
+        + std::mem::size_of::<crate::el::ElRare>()
         + std::mem::size_of::<crate::el::virtual_rows::RowSource>()
         + 2 * CLOSURE_BOX_BYTES) as u64;
     assert_eq!(
@@ -702,7 +708,7 @@ fn entry_cold_bytes_accounts_for_handlers_text_rare_virtual_rows_and_reads() {
         }))
     }));
     cache = g.finish().0;
-    cache.keep_since(since);
+    cache.keep_since(since, f64::NAN);
     let parent_shared = cache.entries["parent"].built.own_bytes;
     let child_own = cache.entries["parent/child"].built.own_bytes;
     assert!(child_own >= 4096, "child memo counts its own 4 KiB text + handler: {child_own}");
@@ -723,7 +729,7 @@ fn entry_cold_bytes_accounts_for_handlers_text_rare_virtual_rows_and_reads() {
         memo("inner2", 0u32, || text("z".repeat(4096))).on_press(|_: &mut ()| {})
     }));
     cache = g.finish().0;
-    cache.keep_since(since);
+    cache.keep_since(since, f64::NAN);
     let wrap_own = cache.entries["wrap"].built.own_bytes;
     let wrap_override_own = cache.entries["wrap-override"].built.own_bytes;
     assert!(wrap_own < 1024, "direct wrapper must not double-count inner TextSpec/Handlers: {wrap_own}");
@@ -732,4 +738,198 @@ fn entry_cold_bytes_accounts_for_handlers_text_rare_virtual_rows_and_reads() {
         std::mem::size_of::<crate::el::Handlers>() + CLOSURE_BOX_BYTES,
         "wrapper-owned handler override must be charged once on the wrapper",
     );
+}
+
+#[test]
+fn default_cold_max_bytes_enforces_target_ceiling() {
+    use super::retention::COLD_MAX_BYTES;
+
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    assert_eq!(COLD_MAX_BYTES, 2 << 20);
+    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+    assert_eq!(COLD_MAX_BYTES, 2 << 20);
+
+    let enter_cache = |cache: MemoCache| {
+        enter(
+            cache,
+            Env::new(true, 1.0),
+            crate::SystemAccent::DEFAULT,
+            false,
+            false,
+            false,
+            0,
+            true,
+            [0; 6],
+            (200.0, 200.0),
+            crate::runtime::ViewportMetrics::from_window_size((200.0, 200.0)),
+            None,
+            LayoutRects::default(),
+        )
+    };
+
+    // Four chunks of 30% of COLD_MAX_BYTES (~120% total) exceed the default cap while three (~90%)
+    // fit: oldest evicts so cold bytes stay <= COLD_MAX_BYTES.
+    let chunk = (COLD_MAX_BYTES as usize) * 3 / 10;
+    let mut cache = MemoCache::default();
+    for id in ["c0", "c1", "c2", "c3"] {
+        let since = cache.next_pass();
+        let g = enter_cache(cache);
+        drop(memo(id, 0u32, || text("x".repeat(chunk))));
+        cache = g.finish().0;
+        cache.keep_since(since, f64::NAN);
+    }
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    drop(memo("live", 0u32, el));
+    cache = g.finish().0;
+    cache.keep_since(since, f64::NAN);
+
+    assert!(
+        cache.cold_bytes() <= COLD_MAX_BYTES,
+        "default cold cap must hold cold bytes ({}) <= COLD_MAX_BYTES ({COLD_MAX_BYTES})",
+        cache.cold_bytes(),
+    );
+    assert!(!cache.entries.contains_key("c0"), "oldest cold memo evicted past COLD_MAX_BYTES");
+    assert!(cache.entries.contains_key("c1"), "three newest cold memos (~90% of cap) fit");
+    assert!(cache.entries.contains_key("c2"));
+    assert!(cache.entries.contains_key("c3"));
+    assert!(cache.entries.contains_key("live"));
+
+    // A single entry exceeding COLD_MAX_BYTES stays live while mounted and drops immediately on unmount.
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    drop(memo("oversized", 0u32, || text("y".repeat(COLD_MAX_BYTES as usize))));
+    cache = g.finish().0;
+    cache.keep_since(since, f64::NAN);
+    assert!(cache.entries.contains_key("oversized"), "live entry over COLD_MAX_BYTES stays cached");
+
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    drop(memo("live", 0u32, el));
+    cache = g.finish().0;
+    cache.keep_since(since, f64::NAN);
+    assert!(
+        !cache.entries.contains_key("oversized"),
+        "cold entry over COLD_MAX_BYTES drops immediately on unmount",
+    );
+    assert!(cache.cold_bytes() <= COLD_MAX_BYTES);
+}
+
+
+
+#[test]
+fn sealed_memo_reads_and_nested_have_zero_slack_and_tight_map_shrink() {
+    let enter_cache = |cache: MemoCache| {
+        enter(
+            cache,
+            Env::new(true, 1.0),
+            crate::SystemAccent::DEFAULT,
+            false,
+            false,
+            false,
+            0,
+            true,
+            [0; 6],
+            (200.0, 200.0),
+            crate::runtime::ViewportMetrics::from_window_size((200.0, 200.0)),
+            None,
+            LayoutRects::default(),
+        )
+    };
+
+    let tracked: Vec<Tracked<u32>> = (0..5u32).map(Tracked::new).collect();
+    let mut cache = MemoCache::default();
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    drop(region("parent", || {
+        // Read each tracked cell multiple times so dedup + shrink_to_fit drops all slack.
+        let mut sum = 0u32;
+        for _ in 0..3 {
+            for t in &tracked {
+                sum = sum.wrapping_add(**t);
+            }
+        }
+        // Record 5 Cx layout reads (past power-of-two Vec cap 4 -> 8) and 5 nested memos.
+        for i in 0..5 {
+            let _ = super::layout(&format!("box-key-{i}"));
+        }
+        let mut c = col();
+        for i in 0..5 {
+            c = c.child(memo(format!("child-{i}"), sum, el));
+        }
+        c
+    }));
+    let (recorded_val, recorded_reads) = super::reads::recording(|| {
+        let mut acc = 0u32;
+        for _ in 0..3 {
+            for t in &tracked {
+                acc = acc.wrapping_add(**t);
+            }
+        }
+        for i in 0..5 {
+            let _ = super::layout(&format!("rec-key-{i}"));
+        }
+        acc
+    });
+    assert_eq!(recorded_val, 30);
+    cache = g.finish().0;
+    cache.keep_since(since, f64::NAN);
+
+    let entry = &cache.entries["parent"];
+    assert_eq!(entry.reads.states.len(), 5);
+    assert_eq!(entry.reads.states.capacity(), entry.reads.states.len(), "sealed states must have zero slack");
+    assert_eq!(entry.reads.deps.capacity(), entry.reads.deps.len(), "sealed deps must have zero slack");
+    assert_eq!(entry.reads.cx.len(), 5);
+    assert_eq!(entry.reads.cx.capacity(), entry.reads.cx.len(), "sealed cx must have zero slack");
+    assert_eq!(entry.reads.deferred.capacity(), entry.reads.deferred.len(), "sealed deferred must have zero slack");
+    assert_eq!(entry.nested.len(), 5);
+    assert_eq!(entry.nested.capacity(), entry.nested.len(), "sealed Entry::nested must have zero slack");
+
+    assert_eq!(recorded_reads.states.len(), 5);
+    assert_eq!(recorded_reads.states.capacity(), recorded_reads.states.len(), "end_recording states must have zero slack");
+    assert_eq!(recorded_reads.deps.capacity(), recorded_reads.deps.len(), "end_recording deps must have zero slack");
+    assert_eq!(recorded_reads.cx.len(), 5);
+    assert_eq!(recorded_reads.cx.capacity(), recorded_reads.cx.len(), "end_recording cx must have zero slack");
+    assert_eq!(recorded_reads.deferred.capacity(), recorded_reads.deferred.len(), "end_recording deferred must have zero slack");
+
+    // Populate 260 live memos (512-bucket table, capacity 448), then drop to 150 and rest():
+    // old 2x target (300) stayed at 512 buckets (448), whereas 1.25x (187) shrinks to 256 buckets (<= 224).
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    for i in 0..260u32 {
+        drop(memo(format!("m-{i}"), 0u32, el));
+    }
+    cache = g.finish().0;
+    cache.keep_since(since, f64::NAN);
+    let peak_cap = cache.entries.capacity();
+    assert!(peak_cap >= 260);
+
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    for i in 0..150u32 {
+        drop(memo(format!("m-{i}"), 0u32, el));
+    }
+    cache = g.finish().0;
+    cache.keep_since(since, f64::NAN);
+    cache.rest();
+    assert_eq!(cache.entries.len(), 150);
+    assert!(
+        cache.entries.capacity() <= 224 && cache.entries.capacity() < peak_cap,
+        "1.25x shrink_sparse hysteresis must shrink 512 -> 256 buckets: {} (peak {peak_cap})",
+        cache.entries.capacity()
+    );
+
+    // At hashbrown boundary len = 113, repeated rest() stays idempotent.
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    for i in 0..113u32 {
+        drop(memo(format!("m-{i}"), 0u32, el));
+    }
+    cache = g.finish().0;
+    cache.keep_since(since, f64::NAN);
+    cache.rest();
+    let cap_once = cache.entries.capacity();
+    cache.rest();
+    assert_eq!(cache.entries.len(), 113);
+    assert_eq!(cache.entries.capacity(), cap_once, "repeated rest() at len=113 must be idempotent");
 }

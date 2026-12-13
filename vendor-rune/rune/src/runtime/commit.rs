@@ -8,6 +8,7 @@ macro_rules! measurement {
         Measurement {
             env: $core.env,
             window_key: $core.host.window_key.clone(),
+            current_url: $core.host.current_url.clone(),
             system_reduced_motion: $core.host.system_reduced_motion,
             pointer_locked: $core.pointer_locked(),
             pointer_mode: $core.pointer_mode(),
@@ -15,17 +16,27 @@ macro_rules! measurement {
             titlebar_inset: $core.host.titlebar_inset / $core.host.zoom.k,
             chrome: $core.host.titlebar.insets.zoomed($core.host.zoom.k),
             safe_area: $core.safe_area(),
-            keyboard_inset: $core.keyboard_inset(), keyboard_cues: $core.kbd.access_keys.show_cues(),
+            keyboard_inset: $core.keyboard_inset(), keyboard_inset_target: $core.keyboard_inset_target(), keyboard_inset_read: $core.host.keyboard_inset_read.clone(), keyboard_cues: $core.kbd.access_keys.show_cues(),
             popup_fallback_open: $core.host.popup_fallback_open.clone(),
             keymap: $core.kbd.keymap.cx_cell(),
             edr_headroom: $core.host.edr_headroom.clone(),
+            shader_statuses: $core.host.shader_statuses.clone(),
+            network_status: $core.host.network_status.clone(),
+            clock_generation: {
+                $core.host.wall_now_ns.set($core.frame.wall_now_ns($core.clock));
+                $core.host.clock_generation.clone()
+            },
+            wall_now_ns: $core.host.wall_now_ns.clone(),
             display_features: $core.host.display_features.clone(),
             maximized: $core.host.maximized,
             full_screen: $core.host.full_screen,
+            has_native_menubar: $core.host.has_native_menubar,
             keep_awake: $core.host.keep_awake,
+            system_chrome: $core.host.system_chrome_cell.clone(),
             window_backdrop: $core.host.window_backdrop,
             window_backdrop_supported: $core.host.window_backdrop_supported,
             renderer_kind: $core.host.renderer_kind,
+            render_tier: $core.host.render_tier,
             caption: $core.host.titlebar.caption,
             caption_dark: $core.caption_dark(),
             server_resize_edges: $core.host.titlebar.server_resize_edges,
@@ -33,9 +44,15 @@ macro_rules! measurement {
             system_contrast: $core.host.system_contrast,
             system_increased_contrast: $core.host.system_increased_contrast,
             system_text_scale: $core.host.system_text_scale,
+            large_content_viewer_enabled: $core.host.large_content_viewer_enabled,
             system_reduced_transparency: $core.host.system_reduced_transparency,
+            system_bold_text: $core.host.system_bold_text,
+            system_button_shapes: $core.host.system_button_shapes,
+            system_differentiate_without_color: $core.host.system_differentiate_without_color,
+            system_invert_colors: $core.host.system_invert_colors,
             system_scroll_bars: $core.host.scroll_bars.state,
             system_languages: $core.host.system_languages.clone(),
+            system_hour_cycle: $core.host.system_hour_cycle,
             languages_gen: $core.host.languages_gen,
             text_epoch: $core.text.text_epoch(),
             reduced_motion: $core.reduced_motion,
@@ -44,7 +61,7 @@ macro_rules! measurement {
             defaults: $core.commit.defaults.clone(),
             titlebar: $core.titlebar_set(),
             commits: $core.commit.commits,
-            clock: $core.clock, live_clock: &$core.frame.live_clock,
+            clock: $core.clock, live_clock: &$core.frame.live_clock, splice_undo: None,
             $($rest)*
         }
     };
@@ -54,6 +71,8 @@ mod prepare;
 pub(super) mod apply;
 pub(super) mod apply_scratch;
 mod device;
+mod fired;
+mod measurement;
 pub(super) mod flatten;
 pub(in crate::runtime) mod inline;
 #[cfg(debug_assertions)]
@@ -108,44 +127,6 @@ pub(in crate::runtime) struct RingOwners {
     pub(in crate::runtime) owners: Vec<bool>,
 }
 
-/// One commit's per-node report: what the last frame sent, and the emptied map the next frame
-/// fills. The pair swaps between frames, so a frame reuses the previous frame's allocations.
-#[derive(Default)]
-pub(in crate::runtime) struct Fired<V> {
-    last: HashMap<NodeId, V>,
-    spare: HashMap<NodeId, V>,
-}
-
-impl<V> Fired<V> {
-    #[inline]
-    pub(in crate::runtime) fn is_empty(&self) -> bool {
-        self.last.is_empty()
-    }
-
-    /// The map the last frame filled, and an empty map to fill now.
-    #[inline]
-    pub(in crate::runtime) fn take(&mut self) -> (HashMap<NodeId, V>, HashMap<NodeId, V>) {
-        let last = std::mem::take(&mut self.last);
-        let mut next = std::mem::take(&mut self.spare);
-        next.reserve(last.len());
-        (last, next)
-    }
-
-    /// Keeps `fired` as what was sent, and `last`, emptied, for the next frame to fill.
-    #[inline]
-    pub(in crate::runtime) fn set(&mut self, fired: HashMap<NodeId, V>, mut last: HashMap<NodeId, V>) {
-        self.last = fired;
-        last.clear();
-        self.spare = last;
-    }
-
-    #[inline]
-    fn rest(&mut self) {
-        crate::runtime::rest::shrink_map(&mut self.last, 32);
-        crate::runtime::rest::shrink_map(&mut self.spare, 32);
-    }
-}
-
 /// View commit, Taffy layout, memoization, virtual list windows and layout/visibility callback
 /// tracking owned by [`RuntimeCore`]. Ordered hot-first under `#[repr(C)]` so per-frame flags
 /// (`dirty`, `relayout`, `settle`) sit directly adjacent to [`FrameState`]'s `queue`/`live`.
@@ -161,6 +142,9 @@ pub(crate) struct CommitState {
     state_unchanged: bool,
     /// Why this frame committed, as [`commit_why::CommitWhy`] bits, until the frame log takes them.
     commit_why: u16,
+    /// Accumulated [`CommitWhy`] bits since the last desktop accessibility sync. Kept separate from
+    /// `commit_why` so `frame-profile` drains never erase the cause before `a11y_turn`.
+    a11y_commit_why: u16,
     /// Commit kind applied on this frame, drained by the trace writer (`"animate"`, `"unprompted"`, etc.).
     last_commit_kind: Option<&'static str>,
     pub(crate) commits: u64,
@@ -180,7 +164,7 @@ pub(crate) struct CommitState {
     /// The last view's `Cx::foreground` and `Cx::focus_ring`, for rows built after it and the
     /// rings painted until the next.
     pub(crate) defaults: cx::ViewDefaults,
-    reuse: relayout::Reuse,
+    pub(in crate::runtime) reuse: relayout::Reuse,
     pub(in crate::runtime) layout: LayoutEngine,
     gauges: parked_virtuals::CommitGauges,
     pub(in crate::runtime) memo: crate::memo::MemoCache,
@@ -248,6 +232,7 @@ impl CommitState {
             state_unchanged: false,
             reuse: Default::default(),
             commit_why: 0,
+            a11y_commit_why: 0,
             last_commit_kind: None,
             watch: Default::default(),
             key_diagnostics: Default::default(),
@@ -320,22 +305,6 @@ impl CommitState {
     }
 
     #[inline]
-    pub(crate) fn take_commit_why(&mut self) -> u16 {
-        std::mem::take(&mut self.commit_why)
-    }
-
-    #[inline]
-    pub(crate) fn clear_commit_why(&mut self) {
-        self.commit_why = 0;
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(in crate::runtime) fn commit_why(&self) -> u16 {
-        self.commit_why
-    }
-
-    #[inline]
     pub(in crate::runtime) fn commit_gen(&self) -> u64 {
         self.commit_gen
     }
@@ -358,10 +327,26 @@ impl CommitState {
         self.apply_scratch.prev_summary.invalidate();
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(in crate::runtime) fn trim_unused(&mut self) {
-        self.memo.trim_unused();
+    pub(in crate::runtime) fn trim_unused(&mut self, now_s: f64) {
+        self.memo.trim_unused(now_s);
         self.retained.trim_unused();
+        self.recent_virtuals.trim_unused(now_s);
+        self.layout_seen.trim_unused(now_s);
+        self.layout.trim_in_place(false);
+        self.shrink_tables();
+        self.sync_layout_gauge();
+    }
+
+    /// Immediately flushes cold memos, parked subtrees, and parked `recent_virtuals` tables
+    /// after closing a heavy view (`Tx::request_cold_trim`), keeping all currently mounted memos,
+    /// virtual lists, and layout state intact.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(in crate::runtime) fn trim_after_view_close(&mut self) {
+        self.memo.flush_cold_after_view_close();
+        self.retained.trim_unused();
+        self.recent_virtuals.clear();
+        self.layout_seen.flush_cold();
+        self.layout.trim_in_place(false);
         self.shrink_tables();
         self.sync_layout_gauge();
     }
@@ -370,6 +355,8 @@ impl CommitState {
         self.memo.rest();
         self.retained.rest();
         self.recent_virtuals.clear();
+        self.layout_seen.flush_cold();
+        self.layout.trim_in_place(true);
         self.shrink_tables();
         self.sync_layout_gauge();
     }
@@ -377,7 +364,15 @@ impl CommitState {
     /// Syncs `rune.runtime.layout` and `rune.runtime.virtuals` (exact on `trim_unused`/`rest`, commit-sampled otherwise).
     #[inline]
     pub(in crate::runtime) fn sync_layout_gauge(&mut self) {
-        if procwatch::gauges_enabled() { self.gauges.set_layout(self.layout.storage_stats().total_retained_bytes.saturating_add(self.apply_scratch.estimated_bytes())); }
+        if procwatch::gauges_enabled() {
+            self.gauges.set_layout(
+                self.layout
+                    .storage_stats()
+                    .total_retained_bytes
+                    .saturating_add(self.apply_scratch.estimated_bytes())
+                    .saturating_add(self.layout_seen.estimated_bytes()),
+            );
+        }
         self.sync_virtuals_gauge();
     }
 
@@ -404,11 +399,7 @@ impl CommitState {
     fn shrink_tables(&mut self) {
         use crate::runtime::rest::{shrink_map, shrink_set};
         self.apply_scratch.rest();
-        // Asked through `Deref` first: rects shared with the last view's memo are copied only to
-        // shrink them, never to find out whether they need it.
-        if self.layout_seen.rects.capacity() > (self.layout_seen.rects.len().saturating_mul(2)).max(32) { shrink_map(&mut self.layout_seen.rects, 32); }
-        let reads_cap = (self.layout_seen.reads.len().saturating_mul(2)).max(32);
-        if self.layout_seen.reads.capacity() > reads_cap { self.layout_seen.reads.shrink_to(reads_cap); }
+        self.layout_seen.shrink_tables();
         self.layout_fired.rest();
         self.screen_fired.rest();
         self.drawn_fired.rest();
@@ -441,12 +432,12 @@ impl CommitState {
     }
 
     #[inline]
-    pub(in crate::runtime) fn window_size_read(&self) -> bool {
-        self.reuse.window_size_read
+    pub(in crate::runtime) fn window_size_read(&self) -> cx::WindowSizeRead {
+        self.reuse.window_size_read.merge(self.retained.window_size_read())
     }
 
     #[inline]
-    pub(in crate::runtime) fn set_window_size_read(&mut self, read: bool) {
+    pub(in crate::runtime) fn set_window_size_read(&mut self, read: cx::WindowSizeRead) {
         self.reuse.window_size_read = read;
     }
 
@@ -456,7 +447,16 @@ impl CommitState {
         self.reuse.scale = scale;
     }
 
-    #[inline] pub(crate) fn clear_memo(&mut self) { self.memo.clear(); self.recent_virtuals.clear(); for v in self.virtuals.values_mut() { v.clear_heights_stamp(); } self.sync_virtuals_gauge(); }
+    #[inline]
+    pub(crate) fn clear_memo(&mut self) {
+        self.memo.clear();
+        self.recent_virtuals.clear();
+        self.layout_seen.flush_cold();
+        for v in self.virtuals.values_mut() {
+            v.clear_heights_stamp();
+        }
+        self.sync_layout_gauge();
+    }
     #[inline] pub(crate) fn memo_counts(&self) -> (u64, u64) { (self.memo.hits, self.memo.misses) }
     #[inline] pub(crate) fn memo_has_pixels(&self) -> bool { self.memo.has_pixels() }
     #[inline] pub(crate) fn evict_memo_prefix(&mut self, prefix: &str) { self.memo.evict_prefix(prefix); }
@@ -487,94 +487,6 @@ impl CommitState {
     }
 
     #[inline]
-    pub(in crate::runtime) fn layout_fired_empty(&self, screen: bool) -> bool {
-        if screen { self.screen_fired.is_empty() } else { self.layout_fired.is_empty() }
-    }
-
-    /// What `on_layout` (or `on_screen_layout`) was last sent, and an empty map to fill with
-    /// what it's sent now.
-    #[inline]
-    pub(in crate::runtime) fn take_layout_fired(&mut self, screen: bool) -> (HashMap<NodeId, ([f32; 4], u32)>, HashMap<NodeId, ([f32; 4], u32)>) {
-        if screen { self.screen_fired.take() } else { self.layout_fired.take() }
-    }
-
-    /// Keeps `fired` as what was sent, and `last`, emptied, for the next frame to fill.
-    #[inline]
-    pub(in crate::runtime) fn set_layout_fired(&mut self, screen: bool, fired: HashMap<NodeId, ([f32; 4], u32)>, last: HashMap<NodeId, ([f32; 4], u32)>) {
-        if screen { self.screen_fired.set(fired, last) } else { self.layout_fired.set(fired, last) }
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn drawn_fired_empty(&self) -> bool {
-        self.drawn_fired.is_empty()
-    }
-
-    /// What `on_drawn_layout` was last sent, and an empty map to fill with what it's sent now.
-    #[inline]
-    pub(in crate::runtime) fn take_drawn_fired(&mut self) -> (HashMap<NodeId, ([f32; 4], [f32; 4], u32)>, HashMap<NodeId, ([f32; 4], [f32; 4], u32)>) {
-        self.drawn_fired.take()
-    }
-
-    /// Keeps `fired` as what was sent, and `last`, emptied, for the next frame to fill.
-    #[inline]
-    pub(in crate::runtime) fn set_drawn_fired(&mut self, fired: HashMap<NodeId, ([f32; 4], [f32; 4], u32)>, last: HashMap<NodeId, ([f32; 4], [f32; 4], u32)>) {
-        self.drawn_fired.set(fired, last)
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn visible_fired_empty(&self) -> bool {
-        self.visible_fired.is_empty()
-    }
-
-    /// Whether each `on_visible` element was last on screen, and an empty map to fill now.
-    #[inline]
-    pub(in crate::runtime) fn take_visible_fired(&mut self) -> (HashMap<NodeId, visible::VisibleState>, HashMap<NodeId, visible::VisibleState>) {
-        self.visible_fired.take()
-    }
-
-    /// Keeps `seen` as what was last on screen, and `last`, emptied, for the next frame to fill.
-    #[inline]
-    pub(in crate::runtime) fn set_visible_fired(&mut self, seen: HashMap<NodeId, visible::VisibleState>, last: HashMap<NodeId, visible::VisibleState>) {
-        self.visible_fired.set(seen, last)
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn mounted_seen_empty(&self) -> bool {
-        self.mounted_seen.is_empty()
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn is_mount_seen(&self, id: NodeId) -> bool {
-        self.mounted_seen.contains(&id)
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn take_mounted_seen(&mut self) -> (HashSet<NodeId>, HashSet<NodeId>) {
-        let prev = std::mem::take(&mut self.mounted_seen);
-        let mut next = std::mem::take(&mut self.mounted_seen_spare);
-        next.clear();
-        next.reserve(prev.len());
-        (prev, next)
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn set_mounted_seen(&mut self, seen: HashSet<NodeId>, mut prev: HashSet<NodeId>) {
-        self.mounted_seen = seen;
-        prev.clear();
-        self.mounted_seen_spare = prev;
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn mounted_gen(&self) -> u64 {
-        self.mounted_gen
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn set_mounted_gen(&mut self, generation: u64) {
-        self.mounted_gen = generation;
-    }
-
-    #[inline]
     pub(in crate::runtime) fn feedback_open(&self) -> bool {
         self.feedback.open()
     }
@@ -586,10 +498,13 @@ impl CommitState {
 
     /// Restores any nodes moved out of `old_nodes` and recycles `measured`'s buffers before a
     /// commit pass re-measures.
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn discard_measured(
         &mut self,
         old_nodes: &mut [Node],
         spare_nodes: &mut Vec<Node>,
+        scrolls: &mut HashMap<NodeId, ScrollState>,
+        touch_scroll: &mut Option<scroll_touch::TouchScroll>,
         mut measured: Measured,
         retained_reason: crate::memo::retained::RetainedFallbackReason,
     ) {
@@ -602,124 +517,33 @@ impl CommitState {
         }
         measured.memo_reused.clear();
         self.memo.reused_scratch = measured.memo_reused;
+        if let Some(checkpoint) = measured.virtual_splice_rollback.take() {
+            checkpoint.rollback(
+                &mut self.virtuals,
+                &mut self.recent_virtuals,
+                &mut self.virtual_items,
+                scrolls,
+                touch_scroll,
+                &mut self.resize_proportions,
+                &mut self.virtual_inputs,
+                &mut self.virtual_culled,
+            );
+        }
         self.recent_virtuals.rollback_probes(&mut self.virtuals);
         self.virtual_items.clear_staged();
         self.retained.clear_staged();
         if measured.kind == relayout::CommitKind::Retained {
             self.retained.note_fallback(retained_reason);
         }
-        self.layout = measured.layout;
+        if measured.owns_layout {
+            self.layout = measured.layout;
+        }
     }
 }
 
-/// Measurement capabilities: text/layout caches and virtual geometry only. In particular this
-/// type has no Scene, growth tracks, reveal tracks, draw instances, or mutable app state.
-pub(super) struct Measurement<'a> {
-    pub(super) app: &'a dyn ViewDriver,
-    pub(super) a11y_active: bool,
-    pub(super) a11y_view: Option<&'a mut Option<bool>>,
-    pub(super) env: Env,
-    pub(super) window_key: Option<Rc<str>>,
-    pub(super) viewport: (f32, f32),
-    pub(super) window_size: (f32, f32),
-    pub(super) viewport_metrics: cx::viewport::ViewportMetrics,
-    pub(super) content_sizing: crate::ContentSizing,
-    pub(super) content_limits: crate::overlay::sizing::SizeLimits,
-    pub(super) system_reduced_motion: bool,
-    pub(super) pointer_locked: bool,
-    pub(super) pointer_mode: crate::PointerMode,
-    pub(super) titlebar_inset: f32,
-    pub(super) chrome: crate::ChromeInsets,
-    pub(super) safe_area: [f32; 4],
-    pub(super) keyboard_inset: f32,
-    pub(super) popup_fallback_open: Rc<std::cell::Cell<bool>>,
-    pub(super) keymap: Rc<input::keymap::KeymapCxCell>,
-    pub(super) edr_headroom: Rc<std::cell::Cell<crate::EdrHeadroom>>,
-    pub(super) display_features: Option<Rc<[crate::DisplayFeature]>>,
-    pub(super) maximized: bool,
-    pub(super) full_screen: bool,
-    pub(super) keep_awake: bool,
-    pub(super) window_backdrop: crate::WindowBackdrop,
-    pub(super) window_backdrop_supported: u8,
-    pub(super) renderer_kind: crate::RendererKind,
-    /// Caption buttons drawn over the view's root.
-    pub(super) caption: Option<crate::titlebar::Caption>,
-    /// Resolved dark/light polarity for default own-frame caption button symbols.
-    pub(super) caption_dark: bool,
-    /// Interior resize bands drawn over the view's root for Wayland `DecorationMode::Server`.
-    pub(super) server_resize_edges: Option<crate::titlebar::linux::Sides>,
-    pub(super) system_accent: crate::SystemAccent,
-    pub(super) system_contrast: Option<crate::SystemContrast>,
-    pub(super) system_increased_contrast: bool,
-    pub(super) system_text_scale: f32,
-    pub(super) system_reduced_transparency: bool,
-    pub(super) system_scroll_bars: crate::platform::scroll_bars::SystemScrollBars,
-    pub(super) system_languages: Option<Rc<[String]>>,
-    pub(super) languages_gen: u64,
-    pub(super) text_epoch: u64,
-    pub(super) reduced_motion: bool,
-    pub(super) time_scale: f32,
-    /// The window's zoom, then the one the view asked for (`Cx::zoom`) once it returns.
-    pub(super) zoom: f32,
-    /// `Cx::foreground` and `Cx::focus_ring`: the last view's, then this one's once it returns.
-    pub(super) defaults: cx::ViewDefaults,
-    /// `Cx::set_titlebar` and `Cx::titlebar_height`, as the view sets them.
-    pub(super) titlebar: crate::titlebar::TitlebarSet,
-    pub(super) commits: u64,
-    /// The last commit's nodes. A pass that commits drops the text layouts of the ones it keeps.
-    pub(super) nodes: &'a mut [Node],
-    pub(super) committing: bool,
-    pub(super) spare_nodes: &'a mut Vec<Node>,
-    pub(super) layout: &'a mut LayoutEngine,
-    pub(super) node_index: &'a mut NodeIndex,
-    pub(super) path_ids: &'a mut HashMap<types::NodePath, NodeId>,
-    pub(super) memo: &'a mut crate::memo::MemoCache,
-    pub(super) next_id: &'a mut u64,
-    pub(super) scrolls: &'a mut HashMap<NodeId, ScrollState>,
-    pub(super) scroll_requests: &'a scroll::requests::Requests,
-    pub(super) resize_proportions: &'a mut measure::ResizeProportions,
-    pub(super) touch_scroll: &'a mut Option<scroll_touch::TouchScroll>,
-    pub(super) virtuals: &'a mut HashMap<String, crate::el::virtual_list::VirtualList>,
-    pub(super) recent_virtuals: &'a mut parked_virtuals::RecentVirtuals,
-    pub(super) virtual_items: &'a mut virtual_items::VirtualItemsState,
-    pub(super) retained: &'a mut crate::memo::retained::RetainedRegistry,
-    pub(super) virtual_culled: &'a mut HashSet<String>,
-    pub(super) virtual_inputs: &'a mut HashMap<String, Box<InputSpec>>,
-    pub(super) stats: &'a mut FrameStats,
-    pub(super) key_diagnostics: &'a mut crate::input::key_diagnostics::KeyDiagnostics,
-    pub(super) portal_warnings: Option<&'a mut portal::PortalWarnings>,
-    /// The focused element's path, so an index-built row holding it is still built.
-    pub(super) focused: Option<&'a str>,
-    /// True when `self.state` was not mutated since the previous commit.
-    pub(super) state_unchanged: bool,
-    /// Which pass this is: the first, a retry after estimates left part of a viewport blank, or
-    /// the forced full measurement that ends a runaway retry.
-    pub(super) pass: measure::Pass,
-    /// This commit is a live-only check's: virtual lists keep the rows they mount now.
-    pub(super) hold_windows: bool,
-    /// Windows picked for lists in a memo that `keeps_windows` then expanded, by list path.
-    pub(super) windowed: HashMap<String, super::measure::Window>,
-    /// Lists kept with their memo this pass, and which of their mounted rows mount quietly.
-    pub(super) kept_lists: Vec<(String, Vec<bool>)>,
-    pub(super) caret: Option<(String, [f32; 4])>,
-    pub(super) caret_read: bool,
-    pub(super) window_size_read: bool,
-    pub(super) wm_state: crate::WindowManagerState,
-    pub(super) wm_state_read: bool,
-    pub(super) primary_pointer: cx::PrimaryPointer,
-    pub(super) primary_pointer_read: bool,
-    pub(super) edr_headroom_read: bool,
-    pub(super) app_drag_pointer: Option<[f32; 2]>,
-    pub(super) app_drag_read: u8,
-    pub(super) layout_seen: layout_read::LayoutRects,
-    pub(super) layout_reads: layout_read::LayoutReads,
-    pub(super) released_layouts: &'a mut Vec<Option<(NodeId, crate::text::LayoutId)>>,
-    pub(super) panic: &'a mut panic_recovery::PanicRecovery,
-    pub(super) frozen_texts: Option<&'a selectable::freeze::FrozenMap>,
-    pub(super) keyboard_cues: bool, pub(super) clock: f64, pub(super) live_clock: &'a Arc<()>,
-}
-
 pub(super) use measure::{Measured, unwrapped_width};
+pub(super) use measurement::Measurement;
+use fired::Fired;
 
 impl RuntimeCore {
     pub(super) fn commit(&mut self, app: &mut dyn AppDriver, tx: &Tx) {
@@ -739,7 +563,7 @@ impl RuntimeCore {
         }
         for r in self.scroll.requests.reveals() {
             if r.at_end && let Some(&id) = self.tree.path_ids.get(r.viewport.as_str())
-                && let Some(scroll) = self.scroll.scrolls.get_mut(&id)
+                && self.scroll.requests.glide_reveal_viewport() != Some(id) && let Some(scroll) = self.scroll.scrolls.get_mut(&id)
             {
                 scroll.pin();
             }
@@ -751,20 +575,23 @@ impl RuntimeCore {
         self.prepare_keymap_cx();
         let mut measured = self.measure_commit(app, tx);
         // A new zoom lays the view out again at the scale and size it gives, in this commit.
-        if self.apply_zoom(measured.zoom) {
+        // Mark the commit as a relayout so layout springs snap immediately to the new
+        // `window / zoom` space (matching a window resize), without affecting commits where
+        // zoom did not change.
+        let zoom_tx;
+        let tx = if self.apply_zoom(measured.zoom) {
             self.discard_measured_for(measured, crate::memo::retained::RetainedFallbackReason::EnvironmentChanged);
-            measured = self.measure_commit(app, tx);
-        }
+            let mut ztx = tx.clone();
+            ztx.relayout = true;
+            zoom_tx = ztx;
+            measured = self.measure_commit(app, &zoom_tx);
+            &zoom_tx
+        } else {
+            tx
+        };
         self.kbd.focus_before_commit = self.kbd.focus.owned();
         // Settle layout reads first so a field that mounts once a rect is known is in `nodes`.
-        measured = self.settle_layout_reads(app, measured, tx);
-        for _ in 0..4 {
-            if !self.sync_requested_focus(app, &mut measured.nodes, &measured.memo_reused, measured.defaults.no_focus_rescue) { break; }
-            self.discard_measured_for(measured, crate::memo::retained::RetainedFallbackReason::FocusOrIme);
-            measured = self.measure(app, tx);
-            measured = self.settle_layout_reads(app, measured, tx);
-            if self.kbd.focus_request.is_none() { break; }
-        }
+        measured = self.settle_reads_and_focus(app, measured, tx);
         if measured.caret_read && self.caret_moved(Some(&measured.nodes)) {
             self.discard_measured_for(measured, crate::memo::retained::RetainedFallbackReason::FocusOrIme);
             measured = self.measure(app, tx);
@@ -779,24 +606,31 @@ impl RuntimeCore {
                 pruned = true;
                 if !self.take_unfroze_dirty() { break; }
             }
-            let follow_tx = Tx { commit: Commit::Instant, ..Tx::default() };
+            let follow_tx = if focus_follow_up {
+                Tx { commit: Commit::Instant, preserve_scroll_slack: true, ..Tx::default() }
+            } else {
+                Tx { preserve_scroll_slack: true, ..Tx::default() }
+            };
             self.edit.selectable.unfroze_dirty = false;
             self.prepare_keymap_cx();
-            let mut next_measured = self.measure_commit(app, &follow_tx);
-            next_measured = self.settle_layout_reads(app, next_measured, &follow_tx);
-            for _ in 0..4 {
-                if !self.sync_requested_focus(app, &mut next_measured.nodes, &next_measured.memo_reused, next_measured.defaults.no_focus_rescue) { break; }
-                self.discard_measured_for(next_measured, crate::memo::retained::RetainedFallbackReason::FocusOrIme);
-                next_measured = self.measure(app, &follow_tx);
-                next_measured = self.settle_layout_reads(app, next_measured, &follow_tx);
-                if self.kbd.focus_request.is_none() { break; }
-            }
+            let next_measured = self.measure_commit(app, &follow_tx);
+            let next_measured = self.settle_reads_and_focus(app, next_measured, &follow_tx);
             focus_follow_up = self.apply(app, next_measured, &follow_tx) | self.sync_keymap_after_commit();
             pruned = false;
         }
         self.resolve_caret_follow();
         self.scene.keep_flights(false);
-        self.commit.memo.keep_since(self.commit.memo_since);
+        let cold_now_s = self.memo_cold_clock();
+        self.commit.memo.keep_since(self.commit.memo_since, cold_now_s);
+        self.commit.recent_virtuals.stamp_pending(cold_now_s);
+        self.commit.layout_seen.stamp_pending_cold(cold_now_s);
+        if self.commit.layout.needs_compact() {
+            let nodes = &mut self.tree.nodes;
+            self.commit.layout.trim(false, None, |me, slot| {
+                debug_assert!((me as usize) < nodes.len());
+                if let Some(n) = nodes.get_mut(me as usize) { n.taffy = slot; }
+            });
+        }
         if self.commit.commits <= 1 || self.commit.commits.is_multiple_of(16) { self.sync_arena_gauges(); self.commit.sync_scene_gauge(&self.scene); }
         self.track_focused_rows();
         #[cfg(debug_assertions)]
@@ -806,9 +640,23 @@ impl RuntimeCore {
         budget.end(self.commit.watch.cause);
     }
 
+    /// Settles `measured`'s layout reads, then re-measures (up to 4 times) while a requested
+    /// focus moves into a node the last pass hadn't mounted.
+    fn settle_reads_and_focus(&mut self, app: &mut dyn AppDriver, measured: Measured, tx: &Tx) -> Measured {
+        let mut measured = self.settle_layout_reads(app, measured, tx);
+        for _ in 0..4 {
+            if !self.sync_requested_focus(app, &mut measured.nodes, &measured.memo_reused, measured.defaults.no_focus_rescue) { break; }
+            self.discard_measured_for(measured, crate::memo::retained::RetainedFallbackReason::FocusOrIme);
+            measured = self.measure(app, tx);
+            measured = self.settle_layout_reads(app, measured, tx);
+            if self.kbd.focus_request.is_none() { break; }
+        }
+        measured
+    }
+
     /// A frame's commit for `why` (`CommitWhy` bits).
     pub(in crate::runtime) fn commit_for(&mut self, app: &mut dyn AppDriver, tx: &Tx, why: u16) {
-        self.commit.begin_watch(why);
+        self.carry_interaction(); self.commit.begin_watch(why);
         self.commit(app, tx);
         self.commit.end_watch();
     }
@@ -820,8 +668,12 @@ impl RuntimeCore {
         if self.settled && !tx.commit.lands() {
             let settled_tx = Tx { commit: tx.commit.merge(Commit::SettleKeepScroll), ..Tx::default() };
             self.commit_for(app, &settled_tx, CommitWhy::VIRTUAL);
-        } else {
+        } else if tx.preserve_scroll_slack {
             self.commit_for(app, tx, CommitWhy::VIRTUAL);
+        } else {
+            let mut virtual_tx = tx.clone();
+            virtual_tx.preserve_scroll_slack = true;
+            self.commit_for(app, &virtual_tx, CommitWhy::VIRTUAL);
         }
     }
 
@@ -836,7 +688,14 @@ impl RuntimeCore {
     pub(super) fn discard_measured_for(&mut self, measured: Measured, reason: crate::memo::retained::RetainedFallbackReason) {
         let was_retained = measured.kind == relayout::CommitKind::Retained;
         self.tree.nodes_changed();
-        self.commit.discard_measured(&mut self.tree.nodes, &mut self.tree.spare_nodes, measured, reason);
+        self.commit.discard_measured(
+            &mut self.tree.nodes,
+            &mut self.tree.spare_nodes,
+            &mut self.scroll.scrolls,
+            self.pointer.touch_scroll_mut(),
+            measured,
+            reason,
+        );
         if was_retained {
             self.tree.node_index.rebuild(self.tree.nodes.len());
             for (i, n) in self.tree.nodes.iter().enumerate() {

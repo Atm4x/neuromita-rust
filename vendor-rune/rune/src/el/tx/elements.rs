@@ -161,4 +161,69 @@ impl Tx {
     pub fn release_damage_copy(&mut self) {
         self.cold_mut().release_damage_copy = true;
     }
+
+    /// Requests a single post-frame cold-cache trim after closing a heavy view (such as a code
+    /// viewer, diff review, or tab) without waiting for the idle rest timeout (`REST_AFTER`) or
+    /// hitting the active stale text-layout ceiling (`STALE_BYTES`).
+    ///
+    /// Once the frame finishes committing and presenting, the host evicts unreferenced stale text
+    /// layouts down to `512 KiB` and shrinks oversized `LayoutContext` scratch, flushes cold memo
+    /// and parked virtual-list entries, runs registered companion `trim_unused` hooks, and trims
+    /// spare GPU layer targets down to the warm floor—without disturbing mounted views or active
+    /// animations.
+    pub fn request_cold_trim(&mut self) {
+        self.cold_mut().cold_trim = true;
+    }
+
+    /// Schedules a custom [`ShaderSpec`](crate::ShaderSpec) for immediate off-thread pipeline
+    /// compilation on this window's or overlay's GPU renderer so it is ready in the shared device
+    /// cache before first display.
+    ///
+    /// Deduplicated by content hash and remembered across renderer re-attachment (such as hidden
+    /// overlays that release their GPU). Ignored on `wasm32`.
+    pub fn prewarm_shader(&mut self, spec: impl Into<crate::ShaderSpec>) {
+        self.prewarm_shader_inner(spec.into());
+    }
+
+    fn prewarm_shader_inner(&mut self, spec: crate::ShaderSpec) {
+        self.cold_mut().prewarm_shaders.push(spec);
+    }
+
+    /// Schedules custom [`ShaderSpec`](crate::ShaderSpec)s for immediate off-thread pipeline
+    /// compilation on this window's or overlay's GPU renderer, like [`Self::prewarm_shader`].
+    /// Ignored on `wasm32`.
+    pub fn prewarm_shaders(&mut self, specs: impl IntoIterator<Item = crate::ShaderSpec>) {
+        self.cold_mut().prewarm_shaders.extend(specs);
+    }
+
+    /// Captures the last laid-out frame as a static `[data-rune-static]` HTML and CSS first-frame
+    /// snapshot matching [`Runtime::snapshot_static_html`](crate::Runtime::snapshot_static_html)
+    /// and CLI `--html` output, without mutating layout, scroll, or animations.
+    ///
+    /// Runs `f` synchronously right after this handler (including inside
+    /// [`App::on_quit`](crate::App::on_quit) / web `pagehide`), before its view commit. Call
+    /// [`Tx::live_only`] inside `f` when persisting the snapshot without changing view state so
+    /// no extra view rebuild is triggered.
+    pub fn snapshot_static_html<S: 'static>(
+        &mut self,
+        opts: crate::StaticHtmlOptions,
+        f: impl FnOnce(&mut S, Result<crate::StaticHtmlSnapshot, crate::StaticHtmlError>, &mut Tx) + 'static,
+    ) {
+        let f: crate::runtime::web_export::StaticHtmlReadFn = Box::new(move |s, snap, tx| {
+            if let Some(s) = s.cast::<S>() { f(s, snap, tx); }
+        });
+        self.cold_mut().pick_reads.push(PickRead::StaticHtml { opts, f: Rc::new(Cell::new(Some(f))) });
+    }
+
+    /// [`Self::snapshot_static_html`] delivering the active state via [`StateAccess`] so
+    /// non-generic handlers can capture a static HTML snapshot without naming `S`.
+    pub fn snapshot_static_html_erased(
+        &mut self,
+        opts: crate::StaticHtmlOptions,
+        f: impl FnOnce(StateAccess<'_>, Result<crate::StaticHtmlSnapshot, crate::StaticHtmlError>, &mut Tx) + 'static,
+    ) {
+        let f: crate::runtime::web_export::StaticHtmlReadFn =
+            Box::new(move |s, snap, tx| f(StateAccess::new(s), snap, tx));
+        self.cold_mut().pick_reads.push(PickRead::StaticHtml { opts, f: Rc::new(Cell::new(Some(f))) });
+    }
 }

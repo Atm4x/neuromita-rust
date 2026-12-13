@@ -2,7 +2,7 @@ use tokio::sync::watch;
 
 use crate::{
     character::{
-        CharacterDefinition, CharacterError, CharacterHandle, CharacterId, CharacterMemorySnapshot,
+        CharacterConversationView, CharacterDefinition, CharacterError, CharacterHandle, CharacterId, CharacterMemorySnapshot,
         CharacterRegistry, CharacterState, CharacterView, MemoryEditResult,
     },
     memory::{MemoryCapacityPlan, MemoryCommand, MemoryKind, MemoryRecord, MemoryState},
@@ -432,6 +432,9 @@ impl CharactersPresenter {
         at: ContextAnchor,
     ) -> Result<CharacterView, CharacterError> {
         self.get(id)?.get_context(at).await
+    }
+    pub(crate) async fn conversation_view(&self, id: CharacterId, at: ContextAnchor) -> Result<CharacterConversationView, CharacterError> {
+        self.get(id)?.conversation_view(at).await
     }
     pub async fn observe(
         &self,

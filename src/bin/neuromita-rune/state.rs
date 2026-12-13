@@ -8,8 +8,18 @@ use neuromita::{
     presentation::{ChatSelection, ConversationSnapshot, ReleasesSnapshot, SpeechDraftSnapshot},
     settings::{Language, SettingsSnapshot},
 };
-use rune::{AppHandle, TextEdit};
+use rune::AppHandle;
 use std::sync::Arc;
+
+#[path = "state/administration.rs"]
+mod administration;
+#[path = "state/observations.rs"]
+mod observations;
+#[path = "state/guide.rs"]
+mod guide;
+#[cfg(test)]
+#[path = "state/observation_tests.rs"]
+mod observation_tests;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
@@ -91,45 +101,47 @@ pub enum Connection {
 /// The UI only owns projections and input state; the owners remain in DesktopRuntime and LauncherController.
 pub struct State {
     pub page: Page,
+    pub(super) wiki_ui: super::pages::wiki::WikiUi,
     pub assets: Assets,
-    pub menu: bool,
+    pub play_menu: super::pages::home::PlayMenu,
     pub preview: bool,
     pub locale: LocaleId,
     pub catalog: Localizer,
+    pub(super) translations: super::translations::TranslationsFolder,
     pub pending_language: Option<LocaleId>,
     pub launcher: Option<LauncherUpdate>,
     pub connection: Connection,
-    pub releases: Arc<ReleasesSnapshot>,
-    pub(super) resources: super::resource_state::Resources,
+    pub(super) release_ui: super::release_state::ReleaseUi,
+    pub(super) gallery_ui: super::gallery_state::GalleryUi,
+    pub(super) log_ui: super::log_state::LogUi,
+    navigation_epoch: u64,
     pub settings: Option<Arc<SettingsSnapshot>>,
     // Rune's startup passes State by value through several frames on the main thread.
     pub settings_ui: Box<super::settings_state::SettingsUi>,
-    pub(super) standard_ui: Box<super::standard_state::StandardUi>,
+    pub(super) numeric_ui: Box<super::standard_state::NumberDrafts>,
+    pub(super) mcp_ui: Box<super::standard_state::McpUi>,
+    pub(super) web_ui: Box<super::standard_state::WebDraft>,
+    pub(super) knowledge_ui: Box<super::standard_state::KnowledgeUi>,
+    pub(super) reminders_ui: Box<super::standard_state::ReminderUi>,
+    pub(super) beat_ui: Box<super::standard_state::beat_cache::BeatCacheUi>,
+    pub(super) camera_combo: rune_kit::ComboboxState,
+    pub(super) dataset_ui: Box<super::standard_state::dataset::DatasetUi>,
+    pub(super) update_ui: Box<super::standard_state::native_update::NativeUpdateUi>,
+    pub(super) games_ui: super::game_windows::GameUi,
     pub(super) game_windows: Option<super::game_windows::Windows>,
-    pub voice_ui: Box<super::voice_state::VoiceUi>,
+    pub telegram_ui: Box<super::voice_state::TelegramUi>,
+    pub cloud_voice_ui: Box<super::voice_state::CloudVoiceUi>,
     pub asr_ui: Box<super::asr_state::AsrUi>,
     pub api_ui: Box<super::api_state::ApiUi>,
     pub characters_ui: Box<super::characters_state::CharactersUi>,
     pub engine_ui: super::engine_state::EngineUi,
-    pub inventory: Option<Box<IndexedCatalog>>,
-    pub worker_catalog_error: Option<String>,
-    pub voice_inventory: Option<Result<Box<neuromita::ai_runtime::voice_set::VoiceSetInventory>, String>>,
     pub hub: super::hub_state::Hub,
-    pub runtime_status: RuntimeSnapshot,
-    pub game_sessions: Option<usize>,
     pub selection: Option<ChatSelection>,
-    pub conversation: Option<Box<ConversationSnapshot>>,
-    pub draft: TextEdit,
     pub(super) sandbox_ui: super::sandbox_state::SandboxUi,
     pub notice: Option<LocalizedText>,
     pub error: Option<String>,
     pub onboarding: StartupState,
-    pub guide_pending: bool,
-    manual_guide_page: Option<u8>,
-    manual_guide_generation: u64,
-    pub(super) guide_window: Option<AppHandle<super::guide_window::GuideWindow>>,
-    guide_language: Option<bool>,
-    guide_request: u64,
+    guide: guide::GuideUi,
     explicit_language: bool,
     config: Option<LiveConfig>,
     handle: Option<AppHandle<State>>,
@@ -151,7 +163,7 @@ pub enum UiUpdate {
     Settings(Box<crate::desktop_common::administration::AdministrationSnapshot>),
     PresetEditor(u64, Result<Box<crate::desktop_common::runtime::PresetEditorOutcome>, String>),
     PresetChecked(u64, Result<Vec<neuromita::generation::preset_probe::ProbeModel>, String>),
-    CharacterProfileError(neuromita::character::CharacterId, String),
+    CharacterProfileReceipt(uuid::Uuid, neuromita::character::CharacterId, Result<u64, String>),
     CharacterDebug(neuromita::character::CharacterId, Vec<neuromita::presentation::CharacterDebugField>, Option<String>),
     CharacterMemory(uuid::Uuid, neuromita::character::CharacterId, Result<crate::desktop_common::runtime::CharacterMemoryOutcome,String>),
     CharacterInspector(uuid::Uuid, neuromita::character::CharacterId, Result<crate::desktop_common::runtime::InspectorOutcome,String>),
@@ -164,11 +176,11 @@ pub enum UiUpdate {
     SeaBattle(neuromita::character::CharacterId, bool, Result<(crate::desktop_common::runtime::SeaBattleView, Option<String>),String>),
     BeatProgress(uuid::Uuid,neuromita::music::batch::BatchSummary),
     BeatFinished(uuid::Uuid,Option<Result<neuromita::music::batch::BatchSummary,String>>,Result<neuromita::game_link::BeatCacheView,String>),
-    NativeUpdateChecked(Result<neuromita::updater::check::NativeUpdateResult,String>),
-    NativeUpdateDownloaded(Result<neuromita::updater::check::NativeDownloadResult,String>),
+    NativeUpdateChecked(uuid::Uuid,Result<neuromita::updater::check::NativeUpdateResult,String>),
+    NativeUpdateDownloaded(uuid::Uuid,Result<neuromita::updater::check::NativeDownloadResult,String>),
     NativeUpdatePrepared(uuid::Uuid,Result<neuromita::updater::install::PreparedNativeUpdate,String>),
-    Dataset(Result<Box<crate::desktop_common::dataset::DatasetView>,String>),
-    DatasetExported(Result<neuromita::finetune::ExportReport,String>),
+    Dataset(uuid::Uuid,Result<Box<crate::desktop_common::dataset::DatasetView>,String>),
+    DatasetExported(uuid::Uuid,Result<neuromita::finetune::ExportReport,String>),
     Language(Language),
     Releases(Arc<ReleasesSnapshot>),
     Error(String),
@@ -176,16 +188,19 @@ pub enum UiUpdate {
     Inventory(Box<IndexedCatalog>),
     WorkerCatalogError(String),
     VoiceInventory(Result<Box<neuromita::ai_runtime::voice_set::VoiceSetInventory>, String>),
-    HubWorker(Result<crate::desktop_common::runtime::WorkerBrowserUpdate, String>),
-    VoiceSet(Result<crate::desktop_common::runtime::VoiceSetUpdate, String>),
+    HubWorker(uuid::Uuid, Result<crate::desktop_common::runtime::WorkerBrowserUpdate, String>),
+    VoiceSet(uuid::Uuid, Result<crate::desktop_common::runtime::VoiceSetUpdate, String>),
     HubDownload(String, i32, bool),
     HubSpeech(
+        uuid::Uuid,
         crate::desktop_common::runtime::SpeechSelector,
         Result<(), String>,
     ),
     HubError(String),
     AdminSaved,
     AdminError(String),
+    SettingsReceipt(uuid::Uuid, Result<u64,String>),
+    RvcSelected(uuid::Uuid, Result<(),String>),
     RuntimeStatus(RuntimeSnapshot),
     GameLinkSessions(Option<usize>),
     Hardware(neuromita::presentation::hardware::HardwareView),
@@ -194,8 +209,8 @@ pub enum UiUpdate {
     SpeechSession(neuromita::audio::controller::SpeechSessionSnapshot),
     Microphone(neuromita::audio::monitor::MonitorSnapshot),
     TelegramAuth(i32, String),
-    RemoteVoices(neuromita::remote_voice::RemoteVoiceConfig),
-    RemoteVoiceState(String, bool),
+    RemoteVoiceObserved(neuromita::remote_voice::RemoteVoiceConfiguration),
+    RemoteVoiceReceipt(uuid::Uuid, Result<(),String>),
     Selection(ChatSelection),
     Conversation(ChatOrigin, Box<ConversationSnapshot>),
     Draft(SpeechDraftSnapshot),
@@ -203,10 +218,11 @@ pub enum UiUpdate {
     SpeechReview(Option<neuromita::presentation::SpeechReview>),
     SpeechReviewResolved(ChatOrigin, u64, Result<(), String>),
     DraftEdited(ChatOrigin, u64, Result<SpeechDraftSnapshot, String>),
-    Sent(ChatOrigin, String),
-    FileAttached(ChatOrigin, String, String),
-    ConversationError(ChatOrigin, String),
-    ConversationConfirmation(ChatOrigin, Option<(neuromita::presentation::ConversationChange, usize)>),
+    ChatReceipt(uuid::Uuid, ChatOrigin, Result<(), String>),
+    CaptureReceipt(uuid::Uuid, ChatOrigin, Result<(), String>),
+    RosterReceipt(uuid::Uuid, ChatOrigin, Result<ChatSelection, String>),
+    ChangePreviewReceipt(uuid::Uuid, ChatOrigin, Result<(neuromita::presentation::ConversationChange, usize), String>),
+    ChangeDecisionReceipt(uuid::Uuid, ChatOrigin, Result<(), String>),
     ConversationDiagnostics(ChatOrigin, uuid::Uuid, Option<Arc<neuromita::request::DiagnosticView>>),
     Capture(crate::desktop_common::capture::View),
     MessageImage(ChatOrigin, uuid::Uuid, Result<Vec<u8>, String>),
@@ -214,17 +230,49 @@ pub enum UiUpdate {
     GuideSaved(u64, GuideChange),
     GuideError(u64, String),
 }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum GameRefresh { None, All, Policy, Single(super::game_windows::Kind) }
 impl UiUpdate {
+    fn game_refresh(&self) -> GameRefresh {
+        match self {
+            Self::Connecting | Self::Connected(_) | Self::Stopped | Self::Failed(_)
+            | Self::Language(_)
+            | Self::GuideSaved(_, GuideChange::Language(_)) => GameRefresh::All,
+            Self::Settings(_) | Self::GameLinkSessions(_) => GameRefresh::Policy,
+            Self::Chess(_) => GameRefresh::Single(super::game_windows::Kind::Chess),
+            Self::SeaBattle(..) => GameRefresh::Single(super::game_windows::Kind::SeaBattle),
+            Self::GuideSaved(..) | Self::GuideError(..) | Self::PresetEditor(..)
+            | Self::PresetChecked(..) | Self::CharacterProfileReceipt(..)
+            | Self::CharacterDebug(..) | Self::CharacterMemory(..) | Self::CharacterInspector(..)
+            | Self::MemoryRecall(..) | Self::GraphCapability(_) | Self::CharacterHistoryAction(..)
+            | Self::CharacterHistory(..) | Self::Mcp(_) | Self::BeatProgress(..)
+            | Self::BeatFinished(..) | Self::NativeUpdateChecked(..) | Self::NativeUpdateDownloaded(..)
+            | Self::NativeUpdatePrepared(..) | Self::Dataset(..) | Self::DatasetExported(..)
+            | Self::Releases(_) | Self::Error(_) | Self::LanguageError(_) | Self::Inventory(_)
+            | Self::WorkerCatalogError(_) | Self::VoiceInventory(_) | Self::HubWorker(..)
+            | Self::VoiceSet(..) | Self::HubDownload(..) | Self::HubSpeech(..) | Self::HubError(_)
+            | Self::AdminSaved | Self::AdminError(_) | Self::SettingsReceipt(..) | Self::RvcSelected(..) | Self::RuntimeStatus(_) | Self::Hardware(_)
+            | Self::RuntimeCleaned(_) | Self::SpeechDevices(_) | Self::SpeechSession(_)
+            | Self::Microphone(_) | Self::TelegramAuth(..) | Self::RemoteVoiceObserved(_)
+            | Self::RemoteVoiceReceipt(..) | Self::Selection(_) | Self::Conversation(..)
+            | Self::Draft(_) | Self::SpeechPartial(_) | Self::SpeechReview(_)
+            | Self::SpeechReviewResolved(..) | Self::DraftEdited(..) | Self::ChatReceipt(..)
+            | Self::CaptureReceipt(..) | Self::RosterReceipt(..) | Self::ChangePreviewReceipt(..) | Self::ChangeDecisionReceipt(..)
+            | Self::ConversationDiagnostics(..) | Self::Capture(_) | Self::MessageImage(..)
+            | Self::ChatError(..) => GameRefresh::None,
+        }
+    }
+
     fn project(update: Update) -> Option<Self> {
         Some(match update {
             Update::Mcp(v) => Self::Mcp(v),
             Update::Chess(v) => Self::Chess(v),
             Update::SeaBattle(id, explicit, result) => Self::SeaBattle(id, explicit, result),
-            Update::NativeUpdateChecked(v) => Self::NativeUpdateChecked(v),
-            Update::NativeUpdateDownloaded(v) => Self::NativeUpdateDownloaded(v),
+            Update::NativeUpdateChecked(ticket,v) => Self::NativeUpdateChecked(ticket,v),
+            Update::NativeUpdateDownloaded(ticket,v) => Self::NativeUpdateDownloaded(ticket,v),
             Update::NativeUpdatePrepared(ticket,v) => Self::NativeUpdatePrepared(ticket,v),
-            Update::Dataset(v) => Self::Dataset(v),
-            Update::DatasetExported(v) => Self::DatasetExported(v),
+            Update::Dataset(ticket,v) => Self::Dataset(ticket,v),
+            Update::DatasetExported(ticket,v) => Self::DatasetExported(ticket,v),
             Update::Connecting => Self::Connecting,
             Update::Connected(addr) => Self::Connected(addr),
             Update::Stopped => Self::Stopped,
@@ -232,7 +280,7 @@ impl UiUpdate {
             Update::Administration(v) => Self::Settings(v),
             Update::PresetEditor(ticket, result) => Self::PresetEditor(ticket, result),
             Update::PresetChecked(ticket, result) => Self::PresetChecked(ticket, result),
-            Update::CharacterProfileError(character,error) => Self::CharacterProfileError(character,error),
+            Update::CharacterProfileReceipt(ticket,character,result) => Self::CharacterProfileReceipt(ticket,character,result),
             Update::CharacterDebug { character,fields,error } => Self::CharacterDebug(character,fields,error),
             Update::CharacterMemory(ticket,character,result) => Self::CharacterMemory(ticket,character,result),
             Update::CharacterInspector(ticket,character,result) => Self::CharacterInspector(ticket,character,result),
@@ -249,16 +297,16 @@ impl UiUpdate {
             Update::NativeError(e) => Self::HubError(e),
             Update::AdminSaved => Self::AdminSaved,
             Update::AdminError(e) => Self::AdminError(e),
-            Update::WorkerBrowser(v) => Self::HubWorker(v),
-            Update::VoiceSet(v) => Self::VoiceSet(v),
+            Update::SettingsReceipt(ticket,result) => Self::SettingsReceipt(ticket,result),
+            Update::RvcSelected(ticket,result) => Self::RvcSelected(ticket,result),
+            Update::WorkerBrowserAt(ticket, v) => Self::HubWorker(ticket, v),
+            Update::VoiceSetAt(ticket, v) => Self::VoiceSet(ticket, v),
             Update::NativeDownloadStatus {
                 summary,
                 percent,
                 active,
             } => Self::HubDownload(summary, percent, active),
-            Update::SpeechSelection(selector, result) => {
-                Self::HubSpeech(selector, result.map(|_| ()))
-            }
+            Update::SpeechSelectionAt(ticket, selector, result) => Self::HubSpeech(ticket, selector, result),
             Update::IndexedCatalog(v) => Self::Inventory(v),
             Update::WorkerCatalogError(error) => Self::WorkerCatalogError(error),
             Update::VoiceSetInventory(result) => Self::VoiceInventory(result),
@@ -270,8 +318,8 @@ impl UiUpdate {
             Update::SpeechSessionStatus(v) => Self::SpeechSession(v),
             Update::MicrophoneTestStatus(v) => Self::Microphone(v),
             Update::TelegramAuth { phase, status } => Self::TelegramAuth(phase, status),
-            Update::RemoteVoices(v) => Self::RemoteVoices(v),
-            Update::RemoteVoiceState(status, busy) => Self::RemoteVoiceState(status, busy),
+            Update::RemoteVoiceObserved(v) => Self::RemoteVoiceObserved(v),
+            Update::RemoteVoiceReceipt(ticket, result) => Self::RemoteVoiceReceipt(ticket, result),
             Update::Selection(v) => Self::Selection(v),
             Update::Snapshot(o, v) => Self::Conversation(o, v),
             Update::SpeechDraft(v) => Self::Draft(v),
@@ -279,13 +327,14 @@ impl UiUpdate {
             Update::SpeechReview(v) => Self::SpeechReview(v),
             Update::SpeechReviewResolved(o, revision, result) => Self::SpeechReviewResolved(o, revision, result),
             Update::DraftEdited(o, ticket, v) => Self::DraftEdited(o, ticket, v),
-            Update::Sent(o, v) => Self::Sent(o, v),
-            Update::FileAttached(o, text, path) => Self::FileAttached(o, text, path),
+            Update::ChatReceipt(ticket,o,result) => Self::ChatReceipt(ticket,o,result),
+            Update::CaptureReceipt(ticket,o,result) => Self::CaptureReceipt(ticket,o,result),
+            Update::RosterReceipt(ticket,o,result) => Self::RosterReceipt(ticket,o,result),
             Update::VideoCapture(v) => Self::Capture(v),
             Update::MessageImage(o,ticket,result) => Self::MessageImage(o,ticket,result),
             Update::ChatError(o, e) => Self::ChatError(o, e),
-            Update::ConversationError(o, e) => Self::ConversationError(o, e),
-            Update::Confirmation(o, value) => Self::ConversationConfirmation(o, value),
+            Update::ChangePreviewReceipt(ticket,o,result) => Self::ChangePreviewReceipt(ticket,o,result),
+            Update::ChangeDecisionReceipt(ticket,o,result) => Self::ChangeDecisionReceipt(ticket,o,result),
             Update::DiagnosticView(o, ticket, view) => Self::ConversationDiagnostics(o, ticket, view),
             Update::GuidePersisted { request_id, change } => Self::GuideSaved(request_id, change),
             Update::GuideFailed { request_id, error }
@@ -331,43 +380,45 @@ impl State {
         Self {
             page,
             assets,
-            menu: false,
+            play_menu: Default::default(),
+            wiki_ui: Default::default(),
             preview,
             locale,
             catalog,
             pending_language: None,
             launcher: None,
             connection: Connection::Connecting,
-            releases: Arc::default(),
-            resources: Default::default(),
+            release_ui: Default::default(),
+            gallery_ui: Default::default(),
+            log_ui: Default::default(),
+            navigation_epoch: 0,
             settings: None,
             settings_ui: Default::default(),
-            standard_ui: Default::default(),
+            numeric_ui: Default::default(),
+            mcp_ui: Default::default(),
+            web_ui: Default::default(),
+            knowledge_ui: Default::default(),
+            reminders_ui: Default::default(),
+            beat_ui: Default::default(),
+            camera_combo: Default::default(),
+            dataset_ui: Default::default(),
+            update_ui: Default::default(),
+            games_ui: Default::default(),
             game_windows: None,
-            voice_ui: Default::default(),
+            telegram_ui: Default::default(),
+            cloud_voice_ui: Default::default(),
             asr_ui: Default::default(),
             api_ui: Default::default(),
             characters_ui: Default::default(),
             engine_ui: Default::default(),
-            inventory: None,
-            worker_catalog_error: None,
-            voice_inventory: None,
             hub: super::hub_state::Hub::new(),
-            runtime_status: RuntimeSnapshot::default(),
-            game_sessions: None,
             selection: None,
-            conversation: None,
-            draft: TextEdit::new(""),
             sandbox_ui: Default::default(),
             notice: None,
             error: None,
             onboarding,
-            guide_pending: false,
-            manual_guide_page: None,
-            manual_guide_generation: 0,
-            guide_window: None,
-            guide_language: None,
-            guide_request: 0,
+            guide: Default::default(),
+            translations: Default::default(),
             explicit_language: false,
             config: None,
             handle: None,
@@ -395,6 +446,8 @@ impl State {
             onboarding,
         );
         state.explicit_language = options.explicit_language;
+        state.translations.directory = options.translations_dir;
+        state.translations.startup_error = options.translations_error;
         if let (Some(root), Some(launcher)) = (options.data, options.launcher) {
             state.config = Some(LiveConfig {
                 data: root.path().to_owned(),
@@ -409,7 +462,7 @@ impl State {
             state.engine_ui.observe_hardware(super::engine_state::preview_hardware());
             state.engine_ui.runtime_observed = true;
             state.settings = Some(super::settings_state::fixture());
-            state.standard_ui.observe(&state.settings.as_ref().unwrap().values);
+            state.observe_standard(&state.settings.as_ref().unwrap().clone().values);
             let catalog=neuromita::prompts::PromptCatalog::new(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Prompts"));
             let sets=neuromita::character::CharacterId::ALL.into_iter().flat_map(|id|catalog.list(id).unwrap_or_default()).collect();
             state.characters_ui.observe(state.settings.as_ref().unwrap(),sets);
@@ -423,16 +476,16 @@ impl State {
                 backend: "native".into(),
             }];
             state
-                .voice_ui
+                .telegram_ui
                 .observe(&state.settings.as_ref().unwrap().values.speech.tts);
             state
-                .voice_ui
+                .cloud_voice_ui
                 .observe_remote(neuromita::remote_voice::RemoteVoiceConfig::default());
             use neuromita::ai_runtime::{
                 AiService,
                 runtime_status::{LoadedModel, RuntimePhase, ServiceRuntimeStatus},
             };
-            state.runtime_status.services.insert(
+            state.engine_ui.runtime_status.services.insert(
                 AiService::Tts,
                 ServiceRuntimeStatus {
                     phase: RuntimePhase::ModelReady,
@@ -451,7 +504,7 @@ impl State {
                 error: None,
                 busy: false,
             });
-            state.releases = Arc::new(ReleasesSnapshot {
+            state.release_ui.observe(Arc::new(ReleasesSnapshot {
                 closed: false,
                 state: neuromita::presentation::ReleaseLoadState::Ready,
                 records: ["2026.11.01", "2026.10.22", "2026.10.15"]
@@ -467,7 +520,7 @@ impl State {
                     })
                     .collect::<Vec<_>>()
                     .into(),
-            });
+            }));
         }
         state
     }
@@ -479,7 +532,7 @@ impl State {
         self.edit_settings(super::settings_state::Edit::AsrDevice("native".into(), "preview-mic".into()));
         self.edit_settings(super::settings_state::Edit::AsrEnabled(true));
         self.edit_settings(super::settings_state::Edit::RecognitionMode(AsrRecognitionMode::Streaming));
-        self.runtime_status.services.insert(AiService::Asr, ServiceRuntimeStatus {
+        self.engine_ui.runtime_status.services.insert(AiService::Asr, ServiceRuntimeStatus {
             phase: RuntimePhase::ModelReady,
             active_model: Some(LoadedModel { plugin_id: model.model_id.clone(), asset_revision: model.source_key().map(str::to_owned) }),
             asr_capabilities: Some(AsrCapabilities { streaming: Some(AsrStreamingCapability { sample_rate_hz: 16000, max_packet_samples: 160000, max_utterance_samples: 4800000 }) }),
@@ -489,7 +542,7 @@ impl State {
             let selection = ChatSelection { character: neuromita::character::CharacterId::Crazy, revision: 1 };
             self.selection = Some(selection);
             self.asr_ui.session.phase = neuromita::audio::controller::SpeechSessionPhase::Listening;
-            self.asr_ui.partial = Some(neuromita::audio::transcript_bridge::RoutedPartial { ticket: uuid::Uuid::new_v4(), character: selection.character, selection_revision: selection.revision, text: "Привет, Мита! Сегодня я хотел рассказать тебе…".into() });
+            self.asr_ui.set_partial(Some(neuromita::audio::transcript_bridge::RoutedPartial { ticket: uuid::Uuid::new_v4(), character: selection.character, selection_revision: selection.revision, text: "Привет, Мита! Сегодня я хотел рассказать тебе…".into() }));
             self.navigate(Page::Sandbox);
         } else {
             self.navigate(Page::Settings);
@@ -521,10 +574,13 @@ impl State {
             Err(e) => self.error = Some(e.to_string()),
         }
     }
+    pub(super) fn navigation_epoch(&self) -> u64 { self.navigation_epoch }
+    fn navigation_changed(&mut self) { self.navigation_epoch = self.navigation_epoch.wrapping_add(1); }
     pub(super) fn resource_handle(&self)->Option<AppHandle<State>>{self.handle.clone()}
     pub(super) fn bind_resources(&mut self,log:std::path::PathBuf){
         if let (Some(config),Some(handle))=(&self.config,self.handle.clone()){
-            self.resources.bind(config.launcher.install_root.join("Gallery"),log,handle);
+            self.gallery_ui.bind(config.launcher.install_root.join("Gallery"), Some(handle));
+            self.log_ui.bind(log);
             self.refresh_resource(self.page);
         }
     }
@@ -537,22 +593,20 @@ impl State {
             })
     }
     fn close_settings_popups(&mut self) {
-        self.standard_ui.update_review=None;
-        self.standard_ui.dataset_clear=false;
-        self.standard_ui.dataset_browser=None;
-        self.standard_ui.camera_combo.close();
-        self.standard_ui.embedding_combo.close();
-        self.standard_ui.reranker_combo.close();
+        self.update_ui.close_review();
+        self.dataset_ui.close_popups();
+        self.camera_combo.close();
+        self.knowledge_ui.close();
         self.engine_ui.close_confirmation();
         self.api_cancel_check();
         self.asr_ui.close_popups();
         self.api_ui.close_popups();
         self.characters_ui.close_popups();
-        self.voice_ui.profile_combo.close();
-        self.voice_ui.model_combo.close();
-        self.voice_ui.character_hover = None;
+        self.cloud_voice_ui.close_popups();
+        self.telegram_ui.close_secret_fields();
     }
     pub fn select_settings_tab(&mut self, tab: super::settings_state::Tab) {
+        if self.settings_ui.tab != tab { self.navigation_changed(); }
         self.close_settings_popups();
         self.settings_ui.navigate(tab);
         if tab==super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Characters) {self.characters_enter();}
@@ -560,6 +614,11 @@ impl State {
         if tab==super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Games) {self.beat_cache(false);}
     }
     pub fn navigate(&mut self, page: Page) {
+        if self.page != page {
+            self.navigation_changed();
+            if self.page == Page::Gallery { self.gallery_ui.leave(); }
+            if page == Page::Gallery { self.gallery_ui.enter(); }
+        }
         if self.page == Page::AiHub && page != Page::AiHub {
             self.hub.detail_menu = None;
             self.hub.confirmation = None;
@@ -574,6 +633,8 @@ impl State {
             self.sandbox_ui.messages.edit = None;
             self.sandbox_ui.messages.image = None;
             self.sandbox_ui.messages.thumbnails = Default::default();
+            self.sandbox_ui.leave_media();
+            self.sandbox_ui.thumbnail_retry.reset();
             self.sandbox_decide_change(false);
             self.sandbox_ui.diagnostics = Default::default();
         }
@@ -583,13 +644,14 @@ impl State {
         }
         if self.page != Page::AiHub && page == Page::AiHub && !self.preview
             && let Some(runtime) = &self.runtime
-            && let Err(error) = runtime.commands.try_send(Command::CheckWorkerUpdates { explicit: false })
+            && let Err(error) = runtime.commands.try_send(Command::CheckWorkerUpdates(None))
         {
             tracing::warn!(%error, "could not queue worker release check");
         }
         let enter = self.page != Page::Settings && page == Page::Settings;
+        if self.page != Page::Sandbox && page == Page::Sandbox { self.sandbox_ui.enter_media(); }
         self.page = page;
-        self.menu = false;
+        self.play_menu = Default::default();
         self.refresh_resource(page);
         if enter && self.settings_ui.tab == super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Datasets) {self.refresh_dataset();}
         if enter && self.settings_ui.tab == super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Games) {self.beat_cache(false);}
@@ -616,16 +678,26 @@ impl State {
         }
     }
     pub(super) fn queue_thumbnail(&mut self) {
-        if self.page != Page::Sandbox || !self.sandbox_live() { return; }
-        let Some(snapshot) = &self.conversation else { return; };
+        if self.page != Page::Sandbox || !self.sandbox_live() || !self.sandbox_ui.thumbnail_retry.can_send() { return; }
+        let Some(snapshot) = self.sandbox_ui.conversation.snapshot() else { return; };
         let fence = neuromita::request::TimelineFence { at:snapshot.at, selection:snapshot.selection };
         let origin = self.origin().expect("live sandbox");
         let Some(key) = self.sandbox_ui.messages.thumbnails.next() else { return; };
+        let Some(owner) = &self.runtime else { return; };
         let ticket = uuid::Uuid::new_v4();
         let command = Command::ReadMessageImage(origin,fence,key.event,key.part,ticket);
-        if self.runtime.as_ref().is_some_and(|owner| owner.commands.try_send(command).is_ok()) {
+        if self.sandbox_ui.thumbnail_retry.record(owner.commands.try_send(command)) {
             self.sandbox_ui.messages.thumbnails.begin(ticket,fence,key);
+        } else if self.sandbox_ui.thumbnail_retry.waiting() {
+            if let Some(handle) = &self.handle { handle.wake(); }
         }
+    }
+
+    pub(super) fn poll_thumbnail_retry(&mut self, now: f64, tx: &mut rune::Tx) {
+        let active = self.page == Page::Sandbox && self.sandbox_live()
+            && (!self.sandbox_ui.thumbnail_retry.waiting() || self.sandbox_ui.messages.thumbnails.next().is_some());
+        if self.sandbox_ui.thumbnail_retry.due(active, now) { self.queue_thumbnail(); }
+        self.sandbox_ui.thumbnail_retry.sync_wake(now, tx);
     }
 
     pub fn change_language(&mut self, locale: LocaleId) {
@@ -666,91 +738,6 @@ impl State {
             Err(e) => self.error = Some(e.to_string()),
         }
     }
-    pub(super) fn guide_index(&self) -> usize {
-        usize::from(self.manual_guide_page.unwrap_or(self.onboarding.guide_page))
-    }
-    pub(super) fn guide_code(&self) -> &'static str {
-        if self.guide_language.unwrap_or(self.locale.as_str() == "ru") { "ru" } else { "en" }
-    }
-    pub(super) fn guide_select_language(&mut self, russian: bool) {
-        self.guide_language = Some(russian);
-    }
-    pub(super) fn open_guide(&mut self) {
-        if self.onboarding.requires_consent || self.onboarding.requires_guide || self.guide_pending || self.guide_window.is_none() { return; }
-        if let Some(window) = &self.guide_window {
-            if self.manual_guide_page.is_some() && window.is_visible() { window.focus(); return; }
-        }
-        if let Some(settings) = &self.settings {
-            self.onboarding.guide_level = settings.values.onboarding.guide_level;
-        }
-        self.manual_guide_generation = self.manual_guide_generation.wrapping_add(1);
-        self.manual_guide_page = Some(0);
-        self.guide_language = None;
-        self.sync_guide_window();
-        if let Some(window) = &self.guide_window { window.open(); }
-    }
-    pub(super) fn guide_select_page(&mut self, page: usize) {
-        if self.guide_pending || page >= onboarding::guide::count(self.onboarding.guide_level) { return; }
-        if self.manual_guide_page.is_some() {
-            self.manual_guide_page = Some(page as u8);
-        } else {
-            self.guide_change(GuideChange::Page(page as u8));
-        }
-    }
-    pub(super) fn guide_close(&mut self) {
-        if self.manual_guide_page.take().is_some() {
-            self.guide_language = None;
-            if let Some(window) = &self.guide_window { window.hide(); }
-        } else if self.onboarding.requires_guide && !self.guide_pending {
-            self.guide_change(GuideChange::Complete);
-        }
-    }
-    pub(super) fn guide_action(&mut self, action: super::pages::onboarding::GuideAction) {
-        use super::pages::onboarding::GuideAction;
-        match action {
-            GuideAction::Page(page) => self.guide_select_page(page),
-            GuideAction::Level(level) if level != self.onboarding.guide_level => self.guide_change(GuideChange::Level(level)),
-            GuideAction::Level(_) => {},
-            GuideAction::Language(russian) => self.guide_select_language(russian),
-            GuideAction::Close => self.guide_close(),
-            GuideAction::Open(target) => {
-                if self.manual_guide_page.is_some() && !self.guide_pending && target.available(self) {
-                    let (page, tab) = target.destination();
-                    self.navigate(page);
-                    if self.page == page {
-                        if let Some(tab) = tab { self.select_settings_tab(tab); }
-                        if let Some(main) = &self.handle { main.focus(); }
-                    }
-                }
-            }
-        }
-        self.sync_guide_window();
-    }
-    pub(super) fn guide_window_action(&mut self, generation: u64, action: super::pages::onboarding::GuideAction) {
-        if self.manual_guide_generation == generation && self.manual_guide_page.is_some() {
-            self.guide_action(action);
-        }
-    }
-    fn sync_guide_window(&self) {
-        let Some(window) = &self.guide_window else { return; };
-        if self.manual_guide_page.is_none() { return; }
-        let snapshot = super::pages::onboarding::GuideSnapshot::from_state(self, true);
-        let generation = self.manual_guide_generation;
-        let logo = self.assets.logo.clone();
-        window.update_if(move |window, _| window.project(generation, snapshot, logo));
-    }
-    pub fn guide_change(&mut self, change: GuideChange) {
-        if self.guide_pending {
-            return;
-        }
-        self.guide_request = self.guide_request.wrapping_add(1);
-        if self.dispatch(Command::ChangeGuide {
-            request_id: self.guide_request,
-            change,
-        }) {
-            self.guide_pending = true;
-        }
-    }
     pub fn play_enabled(&self) -> bool {
         self.preview
             || self.launcher.as_ref().is_some_and(|l| {
@@ -765,7 +752,6 @@ impl State {
             .is_some_and(|l| matches!(l.state, OwnedProcessState::Running { .. }))
     }
     pub fn launcher_command(&mut self, command: LauncherCommand) {
-        self.menu = false;
         if self.preview {
             self.notice = Some(strings::preview_no_action());
             return;
@@ -792,60 +778,108 @@ impl State {
     }
     pub fn draft_changed(&mut self) {
         if let Some(o) = self.origin() {
-            let ticket = self.sandbox_ui.draft_sync.begin();
-            if !self.dispatch(Command::EditDraft(o, ticket, self.draft.text.clone())) {
-                self.sandbox_ui.draft_sync.reject(ticket);
+            let (ticket, text) = self.sandbox_ui.composer.begin();
+            if !self.dispatch(Command::EditDraft(o, ticket, text)) {
+                self.sandbox_ui.composer.reject(ticket);
             }
         }
     }
     fn apply_rendered(&mut self, event: UiUpdate, tx: &mut rune::Tx) -> bool {
+        // Settings/Images shares the Sandbox capture gate even while Sandbox itself is hidden.
+        let camera_ready_before = self.camera_settings_mounted().then(|| self.camera_controls_ready());
         let event=match event {
             UiUpdate::NativeUpdatePrepared(ticket,result) => {
-                if self.standard_ui.update_ticket!=Some(ticket){return false;}
-                self.standard_ui.update_ticket=None;
+                if !self.update_ui.finish_prepare(ticket) { return false; }
                 match result {
                     Ok(prepared) if self.engine_live() => match prepared.schedule(){
                         Ok(_) => tx.quit(),
-                        Err(error) => self.standard_ui.update_error=Some(error.to_string()),
+                        Err(error) => self.update_ui.error=Some(error.to_string()),
                     },
-                    Ok(_) => self.standard_ui.update_error=Some("Core is no longer available".into()),
-                    Err(error) => self.standard_ui.update_error=Some(error),
+                    Ok(_) => self.update_ui.error=Some("Core is no longer available".into()),
+                    Err(error) => self.update_ui.error=Some(error),
+                }
+                return self.settings_observe(&[neuromita::settings::SettingsArea::Updates]);
+            },
+            UiUpdate::Microphone(snapshot) => {
+                if !self.asr_ui.monitor.observe(snapshot) { return false; }
+                if let Some(token) = self.asr_ui.monitor.region.mount_token() {
+                    tx.invalidate_region(token);
+                    return false;
+                }
+                // No other view reads the monitor projection. A later mount reads the latest status.
+                return false;
+            }
+            UiUpdate::Conversation(origin,snapshot)=>{
+                let Some(observation)=self.observe_conversation(origin,snapshot) else {return false;};
+                self.queue_thumbnail();
+                if self.page != Page::Sandbox { return camera_ready_before.is_some_and(|before| before != self.camera_controls_ready()); }
+                if !observation.changed { return false; }
+                if observation.animate {tx.animated();}
+                if observation.stream_text_only && let Some(token) = self.sandbox_ui.conversation.stream_region.mount_token() {
+                    tx.invalidate_region(token);
+                    return false;
                 }
                 return true;
-            },
+            }
             event=>event,
         };
-        let animate=match &event {
-            UiUpdate::Conversation(o,next) if self.page==Page::Sandbox && self.accepts(*o) => self.conversation.as_ref().is_some_and(|old| {
-                let before = super::pages::sandbox::streaming_content(old);
-                let after = super::pages::sandbox::streaming_content(next);
-                let roster_changed = old.character != next.character
-                    || old.group.as_ref().map(|group| group.roster) != next.group.as_ref().map(|group| group.roster);
-                let same_history = old.selection.branch_id == next.selection.branch_id
-                    && old.selection.generation == next.selection.generation;
-                (roster_changed && same_history && !old.messages.is_empty()) || (old.selection==next.selection && ((after.is_some() && before != after) || old.messages.last().map(|m|m.event_id)!=next.messages.last().map(|m|m.event_id) ||
-                    old.requests.requests.iter().rev().find(|r|r.metadata.character_id==old.character).map(|r|(r.metadata.id,r.snapshot.is_resolved()))!=next.requests.requests.iter().rev().find(|r|r.metadata.character_id==next.character).map(|r|(r.metadata.id,r.snapshot.is_resolved()))))
-            }),
-            _=>false,
-        };
+        let refresh_games = event.game_refresh();
+        let game_policy_before = (self.game_windows.is_some() && refresh_games == GameRefresh::Policy)
+            .then(|| super::game_windows::WindowPolicy::from_state(self));
         let refresh_guide = matches!(&event, UiUpdate::Settings(_) | UiUpdate::GuideSaved(..) | UiUpdate::GuideError(..));
-        let changed=self.apply(event);
-        if changed { self.sync_game_windows(); }
+        let hub_before = self.hub_settings_observation(&event);
+        let hidden_before = (!self.main_observes_update(&event) || hub_before.is_some())
+            .then(|| (self.locale.clone(), self.error.clone()));
+        let (changed, main_changed) = match event {
+            UiUpdate::Settings(update) => {
+                let change = self.observe_administration(*update);
+                (change.changed, change.visible)
+            }
+            event => { let changed = self.apply(event); (changed, changed) }
+        };
+        let camera_changed = camera_ready_before.is_some_and(|before| before != self.camera_controls_ready());
+        match refresh_games {
+            GameRefresh::Single(kind) => {
+                if changed { self.sync_game_window(kind); }
+                return false;
+            }
+            GameRefresh::All if changed => self.sync_game_windows(),
+            GameRefresh::Policy if changed && game_policy_before.is_none_or(|before| before != super::game_windows::WindowPolicy::from_state(self)) => self.sync_game_windows(),
+            _ => {}
+        }
         if changed && refresh_guide { self.sync_guide_window(); }
-        if changed&&animate {tx.animated();}
-        changed
+        if let Some((locale, error)) = hidden_before {
+            return camera_changed || (changed && (locale != self.locale || error != self.error
+                || hub_before.is_some_and(|before| before.changed(self))));
+        }
+        main_changed || camera_changed
     }
 
     fn apply(&mut self, update: UiUpdate) -> bool {
+        let advance_thumbnails = matches!(&update, UiUpdate::Connected(_) | UiUpdate::MessageImage(..) | UiUpdate::ChatError(..));
         match update {
-            UiUpdate::Connecting => self.connection = Connection::Connecting,
-            UiUpdate::Connected(addr) => self.connection = Connection::Connected(addr),
-            UiUpdate::GameLinkSessions(v) => { if self.game_sessions==v {return false;} self.game_sessions=v; },
+            UiUpdate::Connecting => {
+                if matches!(self.connection, Connection::Connecting) { return false; }
+                self.connection = Connection::Connecting;
+            }
+            UiUpdate::Connected(addr) => {
+                if matches!(&self.connection, Connection::Connected(previous) if previous == &addr) {
+                    self.queue_thumbnail();
+                    return false;
+                }
+                self.connection = Connection::Connected(addr);
+            }
+            UiUpdate::GameLinkSessions(v) => { if self.games_ui.link_sessions==v {return false;} self.games_ui.link_sessions=v; },
             UiUpdate::Stopped => {
-                self.game_sessions=None;
                 let error = self.t(strings::core_stopped());
-                self.standard_ui.interrupted(&error);
+                self.interrupt_standard();
+                self.telegram_ui.interrupted(&error);
+                self.cloud_voice_ui.interrupted(&error);
+                self.dataset_ui.interrupted(&error);
+                self.update_ui.interrupted(&error);
+                self.games_ui.interrupted(&error);
                 self.settings_ui.interrupted();
+                self.hub.interrupted(&error);
                 self.engine_ui.interrupted(&error);
                 self.api_ui.interrupted();
                 self.characters_ui.interrupted();
@@ -855,183 +889,113 @@ impl State {
                 }
             }
             UiUpdate::Failed(e) => {
-                self.game_sessions=None;
-                self.standard_ui.interrupted(&e);
+                self.interrupt_standard();
+                self.telegram_ui.interrupted(&e);
+                self.cloud_voice_ui.interrupted(&e);
+                self.dataset_ui.interrupted(&e);
+                self.update_ui.interrupted(&e);
+                self.games_ui.interrupted(&e);
                 self.engine_ui.interrupted(&e);
                 self.api_ui.interrupted();
                 self.characters_ui.interrupted();
                 self.sandbox_ui.interrupted();
                 self.settings_ui.interrupted();
+                self.hub.interrupted(&e);
                 self.connection = Connection::Failed(e);
             }
-            UiUpdate::Error(e) => self.error = Some(e),
+            UiUpdate::Error(e) | UiUpdate::AdminError(e) => {
+                if self.error.as_deref() == Some(e.as_str()) { return false; }
+                self.error = Some(e);
+            }
             UiUpdate::LanguageError(e) => {
+                let changed = self.error.as_deref() != Some(e.as_str()) || self.pending_language.is_some();
                 self.error = Some(e);
                 self.pending_language = None;
+                return changed;
             }
             UiUpdate::Language(v) => {
-                self.locale = v.locale();
+                let locale = v.locale();
+                let changed = self.locale != locale || self.pending_language.is_some();
+                self.locale = locale;
                 self.explicit_language = false;
                 self.pending_language = None;
+                return changed;
             }
-            UiUpdate::PresetChecked(ticket, result) => self.api_ui.finish_check(ticket, result),
-            UiUpdate::CharacterProfileError(character,error)=>self.characters_ui.failed(character,error),
+            UiUpdate::PresetChecked(ticket, result) => return self.api_ui.finish_check(ticket, result),
+            UiUpdate::CharacterProfileReceipt(ticket,character,result)=>return self.characters_ui.receipt(ticket,character,result,self.settings.as_deref()),
             UiUpdate::CharacterDebug(character,fields,error)=>return self.characters_ui.debug_result(character,fields,error),
             UiUpdate::CharacterMemory(ticket,character,result)=>return self.character_memory_result(ticket,character,result),
             UiUpdate::CharacterInspector(ticket,character,result)=>return self.inspector_result(ticket,character,result),
-            UiUpdate::BeatProgress(ticket,summary)=>{
-                if self.standard_ui.beat_ticket!=Some(ticket)||!self.standard_ui.beat_indexing{return false;}
-                self.standard_ui.beat_progress=Some(summary);
+            UiUpdate::BeatProgress(ticket, summary) => {
+                let first = self.beat_ui.observe_progress(ticket, summary);
+                return first && self.page == Page::Settings && self.settings_ui.tab == super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Games);
             },
-            UiUpdate::BeatFinished(ticket,result,view)=>{
-                if self.standard_ui.beat_ticket!=Some(ticket){return false;}
-                let ui=&mut self.standard_ui;
-                ui.beat_ticket=None;ui.beat_indexing=false;ui.beat_cancelling=false;
-                if let Some(result)=result {if let Ok(summary)=&result{ui.beat_progress=Some(*summary);}ui.beat_result=Some(result);}
-                ui.beat_view=Some(view);
-            },
+            UiUpdate::BeatFinished(ticket, result, view) => return self.beat_ui.finish(ticket, result, view),
             UiUpdate::MemoryRecall(ticket,result)=>return self.character_memory_recall_result(ticket,result),
-            UiUpdate::GraphCapability(available)=>self.characters_ui.graph_reindex=available,
+            UiUpdate::GraphCapability(available)=> {
+                if self.characters_ui.graph_reindex == available { return false; }
+                self.characters_ui.graph_reindex = available;
+            },
             UiUpdate::CharacterHistoryAction(ticket,character,result)=>return self.character_history_action_result(ticket,character,result),
             UiUpdate::CharacterHistory(ticket,character,result)=>return self.characters_ui.history_result(ticket,character,result),
             UiUpdate::PresetEditor(ticket, result) => {
-                let next = self.api_ui.complete(ticket, result);
-                if let Some(target) = next { self.api_request_target(target); }
+                let Some(completion) = self.api_ui.complete(ticket, result) else { return false; };
+                if let Some(target) = completion.follow_up { self.api_request_target(target); }
             }
-            UiUpdate::Settings(update) => {
-                let crate::desktop_common::administration::AdministrationSnapshot { settings: v, presets, prompt_sets } = *update;
-                let characters_changed = self.characters_ui.observe(&v,prompt_sets);
-                let preset_changed = self.api_ui.observe(presets, Some(v.values.presets.active));
-                if !self.explicit_language && self.pending_language.is_none() {
-                    let locale = v.values.interface.language.locale();
-                    if self.catalog.contains_locale(&locale) {
-                        self.locale = locale;
-                    }
-                }
-                if self.settings.as_ref().is_some_and(|s| {
-                    s.revision == v.revision
-                        && s.persisted_revision == v.persisted_revision
-                        && s.closed == v.closed
-                        && s.persistence == v.persistence
-                }) {
-                    return preset_changed || characters_changed;
-                }
-                let old_tab = self.settings_ui.tab;
-                let durable = v.persisted_revision.is_some_and(|r|r>=v.revision);
-                self.settings_ui.observe(&v.values,durable);
-                self.standard_ui.observe(&v.values);
-                if old_tab != self.settings_ui.tab {
-                    self.close_settings_popups();
-                }
-                self.voice_ui.observe(&v.values.speech.tts);
-                self.asr_ui.observe(&v.values.speech.asr);
-                self.settings = Some(v);
-            }
-            UiUpdate::Mcp(v)=>self.standard_ui.mcp_status=Some(v),
-            UiUpdate::SeaBattle(id, explicit, result) => {
-                let ui = &mut self.standard_ui.sea_battle;
-                if ui.character != Some(id) { return false; }
-                if explicit { ui.pending = false; }
-                match result {
-                    Ok((view, warning)) => {
-                        if !explicit && ui.view.as_ref() == Some(&view) { return false; }
-                        ui.view = Some(view);
-                        if explicit { ui.error = warning; }
-                    }
-                    Err(error) => { if explicit { ui.error = Some(error); } else { return false; } }
-                }
-            },
-            UiUpdate::Chess(v)=>{let ui=&mut self.standard_ui.chess;ui.pending=false;ui.selected=None;match v{Ok(game)=>{ui.game=game;ui.error=None;},Err(e)=>ui.error=Some(e)}},
-            UiUpdate::NativeUpdateChecked(v)=>{self.standard_ui.checking_update=false;self.standard_ui.update=Some(v);},
-            UiUpdate::NativeUpdateDownloaded(v)=>{self.standard_ui.downloading_update=false;self.standard_ui.update_review=None;self.standard_ui.download=Some(v);},
+            UiUpdate::Settings(update) => return self.observe_administration(*update).changed,
+            UiUpdate::Mcp(v)=>return self.mcp_ui.observe_status(v),
+            UiUpdate::SeaBattle(id, explicit, result) => return self.games_ui.observe_sea_battle(id, explicit, result),
+            UiUpdate::Chess(result) => return self.games_ui.observe_chess(result),
+            UiUpdate::NativeUpdateChecked(ticket,v) => return self.update_ui.observe_checked(ticket,v),
+            UiUpdate::NativeUpdateDownloaded(ticket,v) => return self.update_ui.observe_downloaded(ticket,v),
             UiUpdate::NativeUpdatePrepared(..)=>return false,
-            UiUpdate::Dataset(v)=>{self.standard_ui.dataset_busy=false;self.standard_ui.dataset_clear=false;if let Ok(view)=&v{self.standard_ui.dataset_draft.observe(view);}self.standard_ui.dataset=Some(v);},
-            UiUpdate::DatasetExported(v)=>{self.standard_ui.dataset_busy=false;self.standard_ui.dataset_export=Some(v);},
-            UiUpdate::Releases(v) => {
-                if Arc::ptr_eq(&self.releases, &v) {
-                    return false;
-                }
-                self.releases = v;
-            }
-            UiUpdate::Inventory(v) => {
-                self.hub.replace_catalog(&v);
-                self.inventory = Some(v);
-                self.worker_catalog_error = None;
-            }
-            UiUpdate::WorkerCatalogError(error) => {
-                self.worker_catalog_error = Some(error.clone());
-                self.hub.error = Some(error);
-            }
-            UiUpdate::VoiceInventory(result) => {
-                self.voice_inventory = Some(result);
-            }
-            UiUpdate::HubWorker(v) => self.hub_worker_result(v),
-            UiUpdate::VoiceSet(v) => self.hub.voice_set_result(v),
+            UiUpdate::Dataset(ticket,v) => return self.dataset_ui.observe_query(ticket,v),
+            UiUpdate::DatasetExported(ticket,v) => return self.dataset_ui.observe_export(ticket,v),
+            UiUpdate::Releases(v) => return self.release_ui.observe(v),
+            UiUpdate::Inventory(v) => return self.hub.replace_catalog(&v),
+            UiUpdate::WorkerCatalogError(error) => return self.hub.observe_catalog_error(error),
+            UiUpdate::VoiceInventory(result) => return self.hub.observe_voice_inventory(result),
+            UiUpdate::HubWorker(ticket, v) => return self.hub_worker_result(ticket, v),
+            UiUpdate::VoiceSet(ticket, v) => return self.hub.voice_set_result(ticket, v),
             UiUpdate::HubDownload(summary, percent, active) => {
-                self.hub.download = Some((summary, percent, active))
+                use super::hub_state::DownloadChange;
+                return match self.hub.download.set(Some((summary, percent, active))) {
+                    DownloadChange::Unchanged => false,
+                    // Busy/availability and known/unknown progress can affect other views.
+                    DownloadChange::Structural => true,
+                    // Generic and recipe consumers observe the same live transfer owner.
+                    DownloadChange::Visual => false,
+                };
             }
-            UiUpdate::HubSpeech(selector, result) => {
-                self.settings_ui.finish_speech_selection(&selector);
+            UiUpdate::HubSpeech(ticket, selector, result) => {
+                if !self.settings_ui.finish_speech_selection(ticket, &selector) { return false; }
                 if let Err(e) = &result {
                     self.error = Some(e.clone());
                 }
-                self.hub.speech_result(&selector, result);
+                self.hub.speech_result(ticket, result);
             }
             UiUpdate::HubError(e) => {
+                if self.hub.error.as_deref() == Some(e.as_str()) { return false; }
                 self.hub.error = Some(e);
             }
-            UiUpdate::AdminSaved => {
-                if self.hub.pending == Some(super::hub_state::Pending::RvcSelection) {
-                    self.hub.pending = None;
-                    self.hub.notice = Some(strings::hub_saved());
-                }
-            }
-            UiUpdate::AdminError(e) => {
-                self.settings_ui.failed();
-                if let Some(v)=&self.settings {self.standard_ui.reload_numbers(&v.values);}
-                if self.hub.pending == Some(super::hub_state::Pending::RvcSelection) {
-                    self.hub.pending = None;
-                    self.hub.error = Some(e.clone());
-                }
-                self.error = Some(e);
-            }
-            UiUpdate::TelegramAuth(phase, status) => {
-                self.voice_ui.telegram_phase = phase;
-                self.voice_ui.telegram_status = status;
-            }
-            UiUpdate::RemoteVoices(v) => self.voice_ui.observe_remote(v),
-            UiUpdate::RemoteVoiceState(status, busy) => {
-                self.voice_ui.remote_status = status;
-                self.voice_ui.remote_busy = busy;
-                self.voice_ui.remote_pending = false;
-            }
+            UiUpdate::AdminSaved => return false,
+            UiUpdate::SettingsReceipt(ticket,result) => return self.finish_settings_edit(ticket,result),
+            UiUpdate::RvcSelected(ticket,result) => return self.hub.finish_rvc_selection(ticket,result),
+            UiUpdate::TelegramAuth(phase, status) => return self.telegram_ui.observe_telegram_auth(phase, status),
+            UiUpdate::RemoteVoiceObserved(v) => return self.cloud_voice_ui.observe(v),
+            UiUpdate::RemoteVoiceReceipt(ticket,result) => return self.cloud_voice_ui.finish(ticket,result),
             UiUpdate::SpeechDevices(v) => {
                 if self.asr_ui.devices == v {
                     return false;
                 }
                 self.asr_ui.devices = v;
             }
-            UiUpdate::SpeechSession(v) => {
-                if self.asr_ui.session == v {
-                    return false;
-                }
-                if v.phase != neuromita::audio::controller::SpeechSessionPhase::Listening { self.asr_ui.partial = None; }
-                self.asr_ui.session = v;
-            }
+            UiUpdate::SpeechSession(v) => return self.asr_ui.observe_session(v),
             UiUpdate::Microphone(v) => {
-                if self.asr_ui.monitor == v {
-                    return false;
-                }
-                self.asr_ui.monitor = v;
+                if !self.asr_ui.monitor.observe(v) { return false; }
             }
-            UiUpdate::RuntimeStatus(v) => {
-                if v == self.runtime_status && self.engine_ui.runtime_observed {
-                    return false;
-                }
-                self.engine_ui.runtime_observed = true;
-                self.runtime_status = v;
-            }
-            UiUpdate::Hardware(v) => self.engine_ui.observe_hardware(v),
+            UiUpdate::RuntimeStatus(v) => return self.engine_ui.observe_runtime(v),
+            UiUpdate::Hardware(v) => return self.engine_ui.observe_hardware(v),
             UiUpdate::RuntimeCleaned(v) => {
                 if !matches!(self.engine_ui.maintenance, super::engine_state::Maintenance::Running) { return false; }
                 self.engine_ui.maintenance = super::engine_state::Maintenance::Finished(v);
@@ -1041,26 +1005,28 @@ impl State {
                     return false;
                 }
                 self.sandbox_ui.selection_changed();
-                self.asr_ui.partial = None;
+                self.asr_ui.set_partial(None);
                 self.asr_ui.review = None;
                 self.selection = Some(v);
-                self.draft.replace_text("");
+                self.sandbox_ui.composer.clear_selection_editor();
             }
-            UiUpdate::Conversation(o, v) => {
-                if !self.accepts(o) {
-                    return false;
-                }
-                let ui = &mut self.sandbox_ui;
-                ui.scope_pending=false;
-                let reset = ui.history.observe(v.selection,v.messages.len(),ui.chat_at_bottom);
-                if reset { ui.chat_at_bottom = true; }
-                ui.messages.observe(&v.messages, reset, neuromita::request::TimelineFence{at:v.at,selection:v.selection});
-                self.conversation = Some(v);
+            UiUpdate::Conversation(o,v)=>{
+                let Some(observation)=self.observe_conversation(o,v) else {return false;};
+                self.queue_thumbnail();
+                return self.page == Page::Sandbox && observation.changed;
             }
             UiUpdate::SpeechPartial(v) => {
-                let v = v.filter(|p| self.origin() == Some(ChatOrigin { character: p.character, selection_revision: p.selection_revision }));
-                if self.asr_ui.partial == v { return false; }
-                self.asr_ui.partial = v;
+                if v.as_ref().is_some_and(|p| self.origin() != Some(ChatOrigin { character: p.character, selection_revision: p.selection_revision })) {
+                    return false;
+                }
+                let visible_before = self.live_speech_partial().is_some();
+                if !self.asr_ui.set_partial(v) { return false; }
+                let visible_after = self.live_speech_partial().is_some();
+                // The review strip is a live, reflowing text binding; the inline editor
+                // preview still needs structural updates because Rune cannot bind editors.
+                return self.page == Page::Sandbox && (
+                    visible_before != visible_after || (visible_after && self.inline_speech_partial().is_some())
+                );
             }
             UiUpdate::SpeechReview(value) => {
                 if value.as_ref().is_some_and(|r| self.selection != Some(r.selection)) {
@@ -1075,7 +1041,7 @@ impl State {
             }
             UiUpdate::SpeechReviewResolved(origin, revision, result) => {
                 if !self.accepts(origin) { return false; }
-                let Some(review) = self.asr_ui.review.as_mut().filter(|r| r.revision == revision) else { return false; };
+                let Some(review) = self.asr_ui.review.as_mut().filter(|r| r.revision == revision && r.pending) else { return false; };
                 match result {
                     Ok(()) => self.asr_ui.review = None,
                     Err(error) => {
@@ -1086,101 +1052,87 @@ impl State {
             }
             UiUpdate::Draft(v) => {
                 if Some(v.selection) != self.selection { return false; }
-                let Some(text) = self.sandbox_ui.draft_sync.observe(v) else { return false; };
-                if self.draft.text == text { return false; }
-                self.draft.replace_text(text);
+                if !self.sandbox_ui.composer.observe(v) || self.page != Page::Sandbox { return false; }
             }
             UiUpdate::DraftEdited(o, ticket, result) => {
-                if !self.accepts(o) || !self.sandbox_ui.draft_sync.awaiting(ticket) { return false; }
+                if !self.accepts(o) || !self.sandbox_ui.composer.awaiting(ticket) { return false; }
                 match result {
                     Ok(v) if Some(v.selection) == self.selection => {
-                        if let Some(text) = self.sandbox_ui.draft_sync.acknowledge(ticket,v) {
-                            if self.draft.text != text { self.draft.replace_text(text); }
-                        }
+                        let changed = self.sandbox_ui.composer.acknowledge(ticket,v);
+                        return self.page == Page::Sandbox && changed;
                     }
                     Ok(_) => {
-                        self.sandbox_ui.draft_sync.reject(ticket);
+                        self.sandbox_ui.composer.reject(ticket);
                         self.error = Some("Draft acknowledgement belongs to another selection".into());
                     }
                     Err(error) => {
-                        self.sandbox_ui.draft_sync.reject(ticket);
+                        self.sandbox_ui.composer.reject(ticket);
                         self.error = Some(error);
                     }
                 }
             }
-            UiUpdate::Sent(o, v) => {
-                if !self.accepts(o) || !self.sandbox_ui.ack_sent(o, &v) {
-                    return false;
+            UiUpdate::ChatReceipt(ticket,o,result) => {
+                if !self.accepts(o) { return false; }
+                let Some(result) = self.sandbox_ui.finish_submission(ticket,o,false,result) else { return false; };
+                match result {
+                    Ok(text) => { self.sandbox_ui.composer.clear_sent(&text); return self.page == Page::Sandbox; }
+                    Err(error) => self.error = Some(error),
                 }
-                if self.draft.text == v { self.draft.replace_text(""); }
             }
-            UiUpdate::FileAttached(o, text, path) => {
-                if !self.accepts(o) || !self.sandbox_ui.ack_file(o, &text, &path) {
-                    return false;
+            UiUpdate::CaptureReceipt(ticket,o,result) => {
+                if !self.accepts(o) { return false; }
+                let Some(result) = self.sandbox_ui.finish_capture(ticket,o,result) else { return false; };
+                match result {
+                    Ok(Some(text)) => self.sandbox_ui.composer.clear_sent(&text),
+                    Ok(None) => {},
+                    Err(error) => { self.error = Some(error); return true; }
                 }
-                if self.draft.text == text { self.draft.replace_text(""); }
+                return self.page == Page::Sandbox || self.settings_observe(&[neuromita::settings::SettingsArea::Images]);
+            }
+            UiUpdate::RosterReceipt(ticket,o,result) => {
+                if !self.accepts(o) || !self.sandbox_ui.finish_roster(ticket,o,&result) { return false; }
+                if let Err(error) = result { self.error = Some(error); }
+                else { return self.page == Page::Sandbox; }
             }
             UiUpdate::MessageImage(o,ticket,result) => {
                 if !self.accepts(o) || !self.sandbox_image_result(ticket,result) { return false; }
             }
             UiUpdate::Capture(v) => {
                 let origin = self.origin();
-                self.sandbox_ui.observe_capture(v, origin);
+                if !self.sandbox_ui.observe_capture(v, origin, self.page == Page::Sandbox) {return false;}
             }
             UiUpdate::ChatError(o, e) => {
                 if !self.accepts(o) { return false; }
-                self.sandbox_ui.roster_pending=None;
-                self.sandbox_ui.message_failed(o);
+                if self.error.as_deref() == Some(e.as_str()) {
+                    self.queue_thumbnail();
+                    return false;
+                }
                 self.error = Some(e);
             }
-            UiUpdate::ConversationConfirmation(o, value) => {
+            UiUpdate::ChangePreviewReceipt(ticket,o,result) => {
                 if !self.accepts(o) { return false; }
-                self.sandbox_ui.observe_confirmation(o, value);
+                let Some(result) = self.sandbox_ui.finish_preview(ticket,o,result) else { return false; };
+                if let Err(error) = result { self.error = Some(error); return true; }
+                return self.page == Page::Sandbox;
+            }
+            UiUpdate::ChangeDecisionReceipt(ticket,o,result) => {
+                if !self.accepts(o) { return false; }
+                let Some(result) = self.sandbox_ui.finish_change(ticket,o,result) else { return false; };
+                if let Err(error) = result { self.error = Some(error); return true; }
+                return self.page == Page::Sandbox;
             }
             UiUpdate::ConversationDiagnostics(o, ticket, view) => {
                 if !self.accepts(o) || self.page != Page::Sandbox { return false; }
                 return self.sandbox_ui.diagnostics.observe(ticket, view);
             }
-            UiUpdate::ConversationError(o, e) => {
-                if !self.accepts(o) { return false; }
-                self.sandbox_ui.observe_change_error(o);
-                self.error = Some(e);
-            }
             UiUpdate::GuideSaved(id, change) => {
-                if id != self.guide_request {
-                    return false;
-                }
-                self.guide_pending = false;
-                match change {
-                    GuideChange::Page(p) => self.onboarding.guide_page = p,
-                    GuideChange::Level(l) => {
-                        if let Some(page) = self.manual_guide_page.as_mut() {
-                            *page = onboarding::guide::remap_index(self.onboarding.guide_level, usize::from(*page), l) as u8;
-                        }
-                        self.onboarding.guide_level = l;
-                        self.onboarding.guide_page = 0;
-                    }
-                    GuideChange::Complete => {
-                        self.onboarding.requires_guide = false;
-                        self.guide_language = None;
-                    }
-                    GuideChange::MarkIncomplete => {
-                        self.manual_guide_page = None;
-                        if let Some(window) = &self.guide_window { window.hide(); }
-                        self.onboarding.requires_guide = true;
-                    }
-                    GuideChange::Language(l) => self.locale = l.locale(),
-                }
+                if !self.observe_guide_saved(id, change) { return false; }
             }
             UiUpdate::GuideError(id, e) => {
-                if id != self.guide_request {
-                    return false;
-                }
-                self.guide_pending = false;
-                self.error = Some(e);
+                if !self.observe_guide_error(id, e) { return false; }
             }
         }
-        self.queue_thumbnail();
+        if advance_thumbnails { self.queue_thumbnail(); }
         true
     }
 }
@@ -1196,9 +1148,13 @@ impl Drop for State {
 }
 
 #[cfg(test)]
+#[path = "state/sandbox_reactivity.rs"]
+mod sandbox_reactivity;
+
+#[cfg(test)]
 mod api_acceptance {
     use super::*;
-    use crate::desktop_common::runtime::DesktopRuntime;
+    use crate::desktop_common::runtime::{DesktopRuntime, HubWorkerAction};
     use std::{io::{Read, Write}, net::TcpListener, sync::mpsc, time::{Duration, Instant}};
     use rune::{Env, Runtime};
 
@@ -1222,10 +1178,1062 @@ mod api_acceptance {
         rt.frame(0.016);
     }
 
+    fn wait_schema_file(rt: &mut Runtime<State>) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            rt.frame(0.016);
+            if !rt.state.api_ui.parameters.file_pending() { break; }
+            assert!(Instant::now() < deadline, "schema file task timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        rt.settle_all(); rt.frame(0.016);
+    }
+
     fn tap(rt: &mut Runtime<State>, key: &str) {
         let (x,y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
         rt.pointer_down(x,y); rt.pointer_up(x,y);
         rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+    }
+
+    fn tap_select_option(rt: &mut Runtime<State>, key: &str) {
+        rt.update_if(|_, tx| { tx.scroll_into_view(key); true });
+        rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+        tap(rt, key);
+    }
+
+    #[test]
+    fn rune_reactivity_meter_samples_do_not_commit_the_view() {
+        use neuromita::audio::monitor::MonitorSnapshot;
+        let mut state = State::fixture();
+        state.settings = Some(super::super::settings_state::fixture());
+        state.preview_asr_streaming(false);
+        let mut rt = Runtime::new(state, super::super::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.check_live_only(false);
+        rt.add_font(include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
+        let settle = |rt: &mut Runtime<State>| {
+            rt.frame(0.016);
+            rt.settle_all();
+            rt.frame(0.016);
+        };
+        let sample = |level, peak| MonitorSnapshot {
+            running: true, device: "fixture microphone".into(), level, peak, error: None,
+        };
+        let publish = |rt: &mut Runtime<State>, sample| {
+            let update = UiUpdate::project(Update::MicrophoneTestStatus(sample)).unwrap();
+            rt.update_if(|s, tx| s.apply_rendered(update, tx));
+        };
+        publish(&mut rt, sample(0, 0));
+        settle(&mut rt);
+        rt.update_if(|_, tx| { tx.scroll_into_view("settings-asr-meter"); true });
+        settle(&mut rt);
+        assert!(rt.find("settings-asr-meter").is_some());
+        let before = rt.stats.rebuilds;
+        let rev = rt.state.asr_ui.monitor.meter.revision().get();
+        let paint_before = format!("{:?}", rt.instances());
+        for (level, peak) in [(25, 30), (80, 90), (50, 90), (0, 90)] {
+            publish(&mut rt, sample(level, peak));
+            rt.frame(0.016);
+            assert_eq!(rt.state.asr_ui.monitor.meter.sample(), [level, peak]);
+            assert_eq!(rt.stats.rebuilds, before, "meter sample rebuilt root view");
+        }
+        assert_eq!(rt.state.asr_ui.monitor.meter.revision().get(), rev + 4);
+        assert_ne!(format!("{:?}", rt.instances()), paint_before, "meter did not repaint");
+        publish(&mut rt, sample(0, 90));
+        rt.frame(0.016);
+        assert_eq!(rt.state.asr_ui.monitor.meter.revision().get(), rev + 4);
+        assert_eq!(rt.stats.rebuilds, before);
+        let mut stopped = sample(0, 0);
+        stopped.running = false;
+        stopped.error = Some("fixture disconnected".into());
+        publish(&mut rt, stopped);
+        settle(&mut rt);
+        assert!(rt.stats.rebuilds > before || rt.retained_stats().splices > 0);
+        assert!(!rt.state.asr_ui.monitor.status.running);
+        assert_eq!(rt.state.asr_ui.monitor.status.error.as_deref(), Some("fixture disconnected"));
+        println!("meter: 4 distinct samples, 0 root rebuilds; identical sample ignored; status rebuilt");
+    }
+
+    #[test]
+    fn rune_reactivity_monitor_status_remounts_only_its_region_and_unmounts_cleanly() {
+        use neuromita::audio::monitor::MonitorSnapshot;
+        let mut state = State::fixture();
+        state.settings = Some(super::super::settings_state::fixture());
+        state.preview_asr_streaming(false);
+        let mut rt = Runtime::new(state, super::super::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.add_font(include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
+        let sample = |device: &str| MonitorSnapshot { running: true, device: device.into(), level: 0, peak: 0, error: None };
+        let publish = |rt: &mut Runtime<State>, device: &str| {
+            let event = UiUpdate::project(Update::MicrophoneTestStatus(sample(device))).unwrap();
+            rt.update_if(|s, tx| s.apply_rendered(event, tx));
+            for _ in 0..4 { rt.frame(0.016); }
+        };
+        publish(&mut rt, "Device A");
+        rt.settle_all(); rt.frame(0.016);
+        rt.update_if(|_, tx| { tx.scroll_into_view("settings-asr-meter"); true });
+        rt.settle_all(); rt.frame(0.016);
+        assert!(rt.state.asr_ui.monitor.region.is_mounted());
+        let generation = rt.state.asr_ui.monitor.region.generation();
+        let old_token = rt.state.asr_ui.monitor.region.mount_token().unwrap();
+        let before = rt.stats.rebuilds;
+        let before_splices = rt.retained_stats().splices;
+        publish(&mut rt, "Device B");
+        assert!(rt.elements().iter().any(|e| !e.exiting && e.text.as_deref() == Some("Device B")));
+        assert_eq!(rt.state.asr_ui.monitor.region.generation(), generation);
+        println!("monitor status: root rebuilds={}, isolated splices={}, fallback={:?}", rt.stats.rebuilds-before, rt.retained_stats().splices-before_splices, rt.retained_stats().last_fallback);
+        assert_eq!(rt.stats.rebuilds, before, "same-footprint monitor status rebuilt root");
+        assert_eq!(rt.retained_stats().splices - before_splices, 1);
+        assert_eq!(rt.retained_stats().last_fallback, None);
+        rt.update_if(|s, _| { s.navigate(Page::Home); true });
+        rt.settle_all(); rt.frame(0.016);
+        assert!(!rt.state.asr_ui.monitor.region.is_mounted());
+        assert!(!old_token.invalidate());
+        let before = rt.stats.rebuilds;
+        publish(&mut rt, "Device C");
+        assert_eq!(rt.stats.rebuilds, before, "hidden monitor rebuilt another page");
+        rt.update_if(|s, _| { s.navigate(Page::Settings); true });
+        rt.settle_all(); rt.frame(0.016);
+        assert!(rt.state.asr_ui.monitor.region.is_mounted());
+        assert_ne!(rt.state.asr_ui.monitor.region.generation(), generation);
+        assert!(rt.elements().iter().any(|e| !e.exiting && e.text.as_deref() == Some("Device C")));
+        assert!(!rune::memo::region_warnings().iter().any(|w| w.contains("settings-asr-monitor")));
+    }
+
+    #[test]
+    fn rune_reactivity_generic_hub_transfer_updates_live_and_preserves_busy_transitions() {
+        let mut state = State::fixture();
+        state.hub = super::super::hub_fixture::fixture();
+        state.navigate(Page::AiHub);
+        let mut rt = Runtime::new(state, super::super::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.add_font(include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
+        let publish = |rt: &mut Runtime<State>, summary: &str, percent, active| {
+            rt.update_if(|s, tx| s.apply_rendered(UiUpdate::HubDownload(summary.into(), percent, active), tx));
+            for _ in 0..3 { rt.frame(0.016); }
+        };
+        let text = |rt: &Runtime<State>, key: &str| rt.elements().into_iter().find(|e| !e.exiting && e.key.as_deref() == Some(key)).and_then(|e| e.text);
+        publish(&mut rt, "Received 9 MiB", 9, true);
+        rt.settle_all(); rt.frame(0.016);
+        assert!(rt.state.hub.busy());
+        assert!(rt.find("hub-transfer-bar").is_some());
+        assert_eq!(text(&rt, "hub-transfer-percent").as_deref(), Some("9%"));
+        let before = rt.stats.rebuilds;
+        let paint_before = format!("{:?}", rt.instances());
+        for (summary, percent) in [("Received 10 MiB", 10), ("Received 35 MiB", 35), ("Received 88 MiB", 88), ("Received 100 MiB", 100)] {
+            publish(&mut rt, summary, percent, true);
+            assert_eq!(text(&rt, "hub-transfer-summary").as_deref(), Some(summary));
+            assert_eq!(text(&rt, "hub-transfer-percent"), Some(format!("{percent}%")));
+            assert_eq!(rt.stats.rebuilds, before, "generic transfer tick rebuilt root");
+        }
+        assert_ne!(format!("{:?}", rt.instances()), paint_before);
+        let revision = rt.state.hub.download.paint().get();
+        publish(&mut rt, "Received 100 MiB", 100, true);
+        assert_eq!(rt.state.hub.download.paint().get(), revision);
+        assert_eq!(rt.stats.rebuilds, before);
+        // Busy is consumed by other pages, but percentage and summary are not.
+        rt.update_if(|s, _| { s.navigate(Page::Home); true });
+        rt.settle_all(); rt.frame(0.016);
+        let before = rt.stats.rebuilds;
+        publish(&mut rt, "Verifying", 100, true);
+        assert_eq!(rt.stats.rebuilds, before);
+        rt.update_if(|s, _| { s.navigate(Page::AiHub); true });
+        rt.settle_all(); rt.frame(0.016);
+        assert_eq!(text(&rt, "hub-transfer-summary").as_deref(), Some("Verifying"));
+        publish(&mut rt, "Finished", 100, false);
+        rt.settle_all(); rt.frame(0.016);
+        assert!(!rt.state.hub.busy());
+        assert!(rt.find("hub-transfer-bar").is_none());
+        println!("hub generic transfer: 4 live updates + duplicate + off-page tick, 0 root rebuilds; terminal transition removed bar");
+    }
+
+    #[test]
+    fn rune_reactivity_recipe_progress_updates_card_dialog_background_and_accessibility() {
+        use super::super::hub_state::{Category, Pending, RecipeSession, RecipeStage};
+        fn keyed<'a>(node: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+            if node["key"].as_str() == Some(key) { return Some(node); }
+            node["children"].as_array()?.iter().find_map(|child| keyed(child, key))
+        }
+        let mut state = State::fixture();
+        state.hub = super::super::hub_fixture::fixture();
+        state.navigate(Page::AiHub);
+        let key = state.hub.packages.iter().find(|p| p.key.package_id == "silero-tts").unwrap().key.clone();
+        let mut recipe = RecipeSession::new(key.clone());
+        recipe.transition(RecipeStage::Installing);
+        state.hub.recipe = Some(recipe);
+        state.hub.fixture_pending(Pending::RecipeInstall);
+        let mut rt = Runtime::new(state, super::super::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.add_font(include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
+        let publish = |rt: &mut Runtime<State>, summary: &str, percent, active| {
+            rt.update_if(|s, tx| s.apply_rendered(UiUpdate::HubDownload(summary.into(), percent, active), tx));
+            for _ in 0..3 { rt.frame(0.016); }
+        };
+        let text = |rt: &Runtime<State>, key: &str| rt.elements().into_iter().find(|e| !e.exiting && e.key.as_deref() == Some(key)).and_then(|e| e.text);
+        let a11y_name = |rt: &Runtime<State>, key: &str| {
+            let tree = rt.accessibility_tree();
+            let node = tree.nodes.iter().find(|(_, n)| n.author_id() == Some(key));
+            if node.is_none() {
+                eprintln!("missing a11y key {key}: {:?}", tree.nodes.iter().filter_map(|(_,n)| n.author_id()).collect::<Vec<_>>());
+            } else if node.as_ref().is_some_and(|(_,n)| n.label().is_none()) {
+                eprintln!("unlabelled a11y node {key}: {:?}", node);
+            }
+            node.and_then(|(_, n)| n.label()).map(str::to_owned)
+        };
+        publish(&mut rt, "Preparing", -1, true);
+        rt.settle_all(); rt.frame(0.016);
+        assert!(rt.find("hub-install-silero-tts").is_some());
+        assert!(text(&rt, "recipe-card-percent").is_none());
+        let before = rt.stats.rebuilds;
+        publish(&mut rt, "Resolving archive", -1, true);
+        assert_eq!(rt.stats.rebuilds, before);
+        publish(&mut rt, "Receiving weights", 9, true);
+        rt.settle_all(); rt.frame(0.016);
+        let card_name = a11y_name(&rt, "hub-install-silero-tts").expect("recipe trigger must have an accessible name");
+        assert!(card_name.ends_with("· 9%"), "unexpected recipe name: {card_name}");
+        let before = rt.stats.rebuilds;
+        for percent in [10, 55, 100] {
+            publish(&mut rt, "Receiving weights", percent, true);
+            assert_eq!(text(&rt, "recipe-card-percent"), Some(format!("{percent}%")));
+            assert!(a11y_name(&rt, "hub-install-silero-tts").unwrap().ends_with(&format!("· {percent}%")));
+            assert_eq!(rt.stats.rebuilds, before, "recipe card tick rebuilt root");
+        }
+        rt.update_if(|s, _| { s.hub_show_recipe(key.clone()); true });
+        rt.settle_all(); rt.frame(0.016);
+        assert!(rt.find("hub-recipe-bar").is_some());
+        let before = rt.stats.rebuilds;
+        for (summary, percent) in [("Checking model", 30), ("Validating archive", 70), ("Finished transfer", 100)] {
+            publish(&mut rt, summary, percent, true);
+            assert_eq!(text(&rt, "hub-recipe-summary").as_deref(), Some(summary));
+            assert_eq!(text(&rt, "hub-recipe-percent"), Some(format!("{percent}%")));
+            let tree = rt.accessibility_json();
+            let range = keyed(&tree, "hub-recipe-bar").expect("recipe progressbar accessible")["range"][0].as_f64().unwrap();
+            assert!((range - percent as f64 / 100.0).abs() < 1e-6, "wrong live accessible range {range}");
+            assert_eq!(rt.stats.rebuilds, before, "recipe dialog tick rebuilt root");
+        }
+        publish(&mut rt, "Verifying", -1, true);
+        rt.settle_all(); rt.frame(0.016);
+        assert!(text(&rt, "hub-recipe-percent").is_none());
+        let before = rt.stats.rebuilds;
+        publish(&mut rt, "Checking hashes", -1, true);
+        assert_eq!(text(&rt, "hub-recipe-summary").as_deref(), Some("Checking hashes"));
+        assert_eq!(rt.stats.rebuilds, before);
+        rt.update_if(|s, _| { s.hub_cancel_confirmation(); s.hub.category = Category::Asr; true });
+        rt.settle_all(); rt.frame(0.016);
+        assert!(rt.find("hub-session-open").is_some());
+        assert!(text(&rt, "hub-session-percent").is_none());
+        publish(&mut rt, "Downloading", 5, true);
+        rt.settle_all(); rt.frame(0.016);
+        let before = rt.stats.rebuilds;
+        publish(&mut rt, "Downloading", 6, true);
+        assert_eq!(text(&rt, "hub-session-percent").as_deref(), Some("6%"));
+        assert_eq!(rt.stats.rebuilds, before);
+        rt.update_if(|s, _| { s.navigate(Page::Home); true });
+        rt.settle_all(); rt.frame(0.016);
+        let before = rt.stats.rebuilds;
+        publish(&mut rt, "Downloading", 88, true);
+        assert_eq!(rt.stats.rebuilds, before);
+        rt.update_if(|s, _| { s.navigate(Page::AiHub); true });
+        rt.settle_all(); rt.frame(0.016);
+        assert_eq!(text(&rt, "hub-session-percent").as_deref(), Some("88%"));
+        publish(&mut rt, "Finished", 100, false);
+        rt.settle_all(); rt.frame(0.016);
+        assert!(text(&rt, "hub-session-percent").is_none());
+        println!("recipe progress: card 3, dialog 3, unknown 2, background 1, hidden 1 live ticks: no root rebuild; live button names and range values verified");
+    }
+
+    #[test]
+    fn rune_reactivity_beat_progress_keeps_ticket_fences_and_updates_text_live() {
+        use neuromita::{music::batch::BatchSummary, settings::SettingsArea};
+        let mut state = State::fixture();
+        state.settings = Some(super::super::settings_state::fixture());
+        state.navigate(Page::Settings);
+        state.select_settings_tab(super::super::settings_state::Tab::Section(SettingsArea::Games));
+        state.settings_ui.expanded.insert("game-beat", true);
+        let ticket = uuid::Uuid::new_v4();
+        state.beat_ui.begin(ticket, true);
+        let mut rt = Runtime::new(state, super::super::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.add_font(include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
+        let publish = |rt: &mut Runtime<State>, ticket, scanned| {
+            rt.update_if(|s, tx| s.apply_rendered(UiUpdate::BeatProgress(ticket, BatchSummary { scanned, cache_hits: scanned, generated: 0, failed: 0 }), tx));
+            for _ in 0..3 { rt.frame(0.016); }
+        };
+        let text = |rt: &Runtime<State>| rt.elements().into_iter().find(|e| !e.exiting && e.key.as_deref() == Some("beats-progress")).and_then(|e| e.text);
+        publish(&mut rt, ticket, 1);
+        rt.settle_all(); rt.frame(0.016);
+        assert_eq!(text(&rt).as_deref(), Some("1 / 1 / 0 / 0"));
+        let before = rt.stats.rebuilds;
+        for n in [2, 9, 100, 1000] {
+            publish(&mut rt, ticket, n);
+            assert_eq!(text(&rt), Some(format!("{n} / {n} / 0 / 0")));
+            assert_eq!(rt.stats.rebuilds, before);
+        }
+        publish(&mut rt, uuid::Uuid::new_v4(), 9999);
+        assert_eq!(text(&rt).as_deref(), Some("1000 / 1000 / 0 / 0"));
+        assert_eq!(rt.stats.rebuilds, before);
+        rt.update_if(|s, tx| s.apply_rendered(UiUpdate::BeatFinished(ticket, Some(Ok(BatchSummary { scanned: 1000, cache_hits: 1000, generated: 0, failed: 0 })), Err("fixture cache status".into())), tx));
+        rt.settle_all(); rt.frame(0.016);
+        assert!(rt.state.beat_ui.ticket().is_none());
+        assert!(rt.state.beat_ui.result.as_ref().unwrap().is_ok());
+        let before = rt.stats.rebuilds;
+        publish(&mut rt, ticket, 2000);
+        assert_eq!(text(&rt).as_deref(), Some("1000 / 1000 / 0 / 0"));
+        assert_eq!(rt.stats.rebuilds, before);
+        println!("beat indexing: 4 live updates, stale/finished ticket rejected, 0 root rebuilds");
+    }
+
+    #[test]
+    fn rune_reactivity_transfer_and_dsp_workload_two_dpi() {
+        use neuromita::{music::batch::BatchSummary, settings::SettingsArea};
+        let settle=|rt:&mut Runtime<State>|{rt.frame(0.016);rt.settle_all();rt.frame(0.016);};
+        let counters=|rt:&Runtime<State>|(rt.stats.rebuilds,rt.retained_stats().splices,rt.retained_stats().fallbacks);
+        let text=|rt:&Runtime<State>,key:&str|rt.elements().into_iter().find(|e|!e.exiting&&e.key.as_deref()==Some(key)).and_then(|e|e.text);
+        for (viewport,scale) in [((1440.0,900.0),1.0),((1120.0,680.0),1.25)] {
+            let mut state=State::fixture();state.settings=Some(super::super::settings_state::fixture());state.hub=super::super::hub_fixture::fixture();state.navigate(Page::AiHub);
+            let mut rt=Runtime::new(state,super::super::view,viewport,Env::new(true,scale));
+            rt.add_font(include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
+            let hub=|rt:&mut Runtime<State>,n:i32,active:bool|{rt.update_if(|s,tx|s.apply_rendered(UiUpdate::HubDownload(format!("Received {n}"),n,active),tx));rt.frame(0.016);};
+            hub(&mut rt,0,true);settle(&mut rt);
+            let before=counters(&rt);
+            for i in 1..=40 { for _ in 0..2 {hub(&mut rt,i,true);assert_eq!(text(&rt,"hub-transfer-percent"),Some(format!("{i}%")));assert_eq!(counters(&rt),before);} }
+            rt.update(|s,_|s.navigate(Page::Home));settle(&mut rt);let before=counters(&rt);
+            for i in 41..=80 {for _ in 0..2 {hub(&mut rt,i,true);assert_eq!(counters(&rt),before);}}
+            rt.update(|s,_|s.navigate(Page::AiHub));settle(&mut rt);assert_eq!(text(&rt,"hub-transfer-percent").as_deref(),Some("80%"));
+            hub(&mut rt,100,false);settle(&mut rt);assert!(!rt.state.hub.busy());assert!(rt.find("hub-transfer-bar").is_none());
+            let ticket=uuid::Uuid::new_v4();
+            rt.update(|s,_|{s.navigate(Page::Settings);s.select_settings_tab(super::super::settings_state::Tab::Section(SettingsArea::Games));s.settings_ui.expanded.insert("game-beat",true);s.beat_ui.begin(ticket,true);});settle(&mut rt);
+            let beat=|rt:&mut Runtime<State>,id,n|{rt.update_if(|s,tx|s.apply_rendered(UiUpdate::BeatProgress(id,BatchSummary{scanned:n,cache_hits:n,generated:0,failed:0}),tx));rt.frame(0.016);};
+            beat(&mut rt,ticket,1);settle(&mut rt);let before=counters(&rt);
+            for n in 2..=41 {for _ in 0..2 {beat(&mut rt,ticket,n);assert_eq!(text(&rt,"beats-progress"),Some(format!("{n} / {n} / 0 / 0")));assert_eq!(counters(&rt),before);}}
+            rt.update(|s,_|s.navigate(Page::Home));settle(&mut rt);let before=counters(&rt);
+            for n in 42..=81 {for _ in 0..2 {beat(&mut rt,ticket,n);assert_eq!(counters(&rt),before);}}
+            beat(&mut rt,uuid::Uuid::new_v4(),999);assert_eq!(counters(&rt),before);
+            rt.update(|s,_|s.navigate(Page::Settings));settle(&mut rt);assert_eq!(text(&rt,"beats-progress").as_deref(),Some("81 / 81 / 0 / 0"));
+            rt.update_if(|s,tx|s.apply_rendered(UiUpdate::BeatFinished(ticket,Some(Ok(BatchSummary{scanned:81,cache_hits:81,generated:0,failed:0})),Err("fixture cache status".into())),tx));settle(&mut rt);
+            assert!(rt.state.beat_ui.ticket().is_none());assert!(rt.state.beat_ui.result.as_ref().unwrap().is_ok());let before=counters(&rt);
+            beat(&mut rt,ticket,999);assert_eq!(counters(&rt),before);assert_eq!(text(&rt,"beats-progress").as_deref(),Some("81 / 81 / 0 / 0"));
+            println!("PROGRESS scale={scale} Hub 80 changed + 80 duplicates; DSP 80 changed + 80 duplicates; mounted and hidden batches 0 roots/splices/fallbacks; completion and late ticket verified");
+        }
+    }
+
+    #[test]
+    fn rune_reactivity_routes_only_game_projection_dependencies() {
+        use neuromita::{audio::monitor::MonitorSnapshot, presentation::ChatSelection};
+        use super::super::game_windows::Kind;
+        assert_eq!(UiUpdate::Microphone(MonitorSnapshot::default()).game_refresh(), GameRefresh::None);
+        assert_eq!(UiUpdate::SpeechPartial(None).game_refresh(), GameRefresh::None);
+        assert_eq!(UiUpdate::RuntimeStatus(RuntimeSnapshot::default()).game_refresh(), GameRefresh::None);
+        assert_eq!(UiUpdate::Selection(ChatSelection { character: neuromita::character::CharacterId::Crazy, revision: 1 }).game_refresh(), GameRefresh::None);
+        assert_eq!(UiUpdate::GameLinkSessions(Some(1)).game_refresh(), GameRefresh::Policy);
+        assert_eq!(UiUpdate::Connected("fixture".into()).game_refresh(), GameRefresh::All);
+        assert_eq!(UiUpdate::Stopped.game_refresh(), GameRefresh::All);
+        assert_eq!(UiUpdate::Failed("fixture".into()).game_refresh(), GameRefresh::All);
+        assert_eq!(UiUpdate::Chess(Ok(None)).game_refresh(), GameRefresh::Single(Kind::Chess));
+        assert_eq!(UiUpdate::SeaBattle(neuromita::character::CharacterId::Crazy, true, Err("fixture".into())).game_refresh(), GameRefresh::Single(Kind::SeaBattle));
+        assert_eq!(UiUpdate::GuideSaved(1, GuideChange::Language(Language::English)).game_refresh(), GameRefresh::All);
+    }
+
+    #[test]
+    fn rune_reactivity_game_receipts_do_not_rebuild_main_window() {
+        use super::super::game_windows::{Kind, Windows};
+        use crate::desktop_common::runtime::SeaBattleView;
+        use neuromita::character::CharacterId;
+        let mut state = State::fixture();
+        state.preview = false;
+        state.connection = Connection::Connected("fixture".into());
+        state.settings = Some(super::super::settings_state::fixture());
+        state.games_ui.sea_battle.character = Some(CharacterId::Crazy);
+        state.games_ui.chess.character = Some(CharacterId::Crazy);
+        Windows::attach_fixture(&mut state);
+        let mut rt = Runtime::new(state, super::super::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.add_font(include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
+        rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+        let baseline = rt.stats.rebuilds;
+        let initial_sea = rt.state.game_windows.as_ref().unwrap().revision(Kind::SeaBattle);
+        let initial_chess = rt.state.game_windows.as_ref().unwrap().revision(Kind::Chess);
+        for n in 0..4 {
+            rt.update_if(|s, tx| s.apply_rendered(UiUpdate::Chess(Err(format!("chess {n}"))), tx));
+            rt.frame(0.016);
+            assert_eq!(rt.state.game_windows.as_ref().unwrap().revision(Kind::Chess), initial_chess+n+1);
+            assert_eq!(rt.state.game_windows.as_ref().unwrap().revision(Kind::SeaBattle), initial_sea);
+            assert_eq!(rt.stats.rebuilds, baseline);
+        }
+        rt.update_if(|s, tx| s.apply_rendered(UiUpdate::SeaBattle(CharacterId::Crazy, true, Ok((SeaBattleView { key: None, board: None }, None))), tx));
+        rt.frame(0.016);
+        let sea = rt.state.game_windows.as_ref().unwrap().revision(Kind::SeaBattle);
+        assert_eq!(sea, initial_sea+1);
+        rt.update_if(|s, tx| s.apply_rendered(UiUpdate::SeaBattle(CharacterId::Crazy, true, Ok((SeaBattleView { key: None, board: None }, None))), tx));
+        rt.update_if(|s, tx| s.apply_rendered(UiUpdate::SeaBattle(CharacterId::Kind, true, Err("wrong character".into())), tx));
+        rt.frame(0.016);
+        assert_eq!(rt.state.game_windows.as_ref().unwrap().revision(Kind::SeaBattle), sea);
+        assert_eq!(rt.state.game_windows.as_ref().unwrap().revision(Kind::Chess), initial_chess+4);
+        assert_eq!(rt.stats.rebuilds, baseline);
+        assert_eq!(rt.state.games_ui.chess.error.as_deref(), Some("chess 3"));
+        assert!(rt.state.games_ui.sea_battle.view.is_some());
+        println!("game receipt routing: 7 observations (5 visible projection changes), main root rebuilds=0, independent revision deltas=4/1");
+    }
+
+    #[test]
+    fn rune_reactivity_online_settings_update_memo_dependencies() {
+        use crate::desktop_common::administration::AdministrationSnapshot;
+        use neuromita::presentation::PresetsView;
+
+        let mut rt = Runtime::new(State::fixture(), super::super::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.add_font(include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
+        rt.verify_memos(rune::memo::MemoVerifyMode::STRICT);
+        let settle = |rt: &mut Runtime<State>| {
+            rt.frame(0.016);
+            rt.settle_all();
+            rt.frame(0.016);
+        };
+        let publish = |rt: &mut Runtime<State>, settings: Arc<SettingsSnapshot>| {
+            let update = Update::Administration(Box::new(AdministrationSnapshot {
+                settings,
+                presets: PresetsView { revision: 1, records: vec![], providers: vec![], parameters: vec![] },
+                prompt_sets: vec![],
+            }));
+            rt.update_if(|s, tx| s.apply_rendered(UiUpdate::project(update).unwrap(), tx));
+        };
+        let shortcut = |rt: &Runtime<State>| {
+            rt.elements().into_iter().find(|e| e.key.as_deref() == Some("language-shortcut")).unwrap().label.unwrap()
+        };
+        let mut settings = (*super::super::settings_state::fixture()).clone();
+        settings.values.interface.language = Language::Russian;
+        publish(&mut rt, Arc::new(settings.clone()));
+        settle(&mut rt);
+        assert!(shortcut(&rt).ends_with("RU"));
+        settings.revision += 1;
+        settings.values.speech.asr.send_delay_ms = 2500;
+        publish(&mut rt, Arc::new(settings.clone()));
+        settle(&mut rt);
+        assert_eq!(rt.state.settings.as_ref().unwrap().values.speech.asr.send_delay_ms, 2500);
+        assert_eq!(rt.state.asr_ui.numbers[&super::super::asr_state::Number::Delay].text, "2.5");
+        assert!(shortcut(&rt).ends_with("RU"));
+        settings.revision += 1;
+        settings.values.interface.language = Language::English;
+        publish(&mut rt, Arc::new(settings));
+        settle(&mut rt);
+        assert!(shortcut(&rt).ends_with("EN"));
+        tap(&mut rt, "language-shortcut");
+        assert_eq!(rt.state.page, Page::Settings);
+        assert!(shortcut(&rt).ends_with("EN"));
+    }
+
+    #[test]
+    fn rune_reactivity_hidden_administration_preserves_latest_state_without_root_rebuilds() {
+        use crate::desktop_common::administration::AdministrationSnapshot;
+        use neuromita::{presentation::PresetsView, settings::{PersistenceState, SettingsArea}};
+        use super::super::{asr_state::Number, settings_state::Tab, game_windows::{Kind, Windows}};
+        let mut state = State::fixture();
+        state.preview = false;
+        state.connection = Connection::Connected("fixture".into());
+        Windows::attach_fixture(&mut state);
+        let mut rt = Runtime::new(state, super::super::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.add_font(include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
+        let mut settings = (*super::super::settings_state::fixture()).clone();
+        settings.values.interface.language = Language::Russian;
+        let settle = |rt: &mut Runtime<State>| {rt.frame(0.016); rt.settle_all(); rt.frame(0.016);};
+        let publish = |rt: &mut Runtime<State>, settings: &SettingsSnapshot| {
+            rt.update_if(|s, tx| s.apply_rendered(UiUpdate::Settings(Box::new(AdministrationSnapshot {
+                settings: Arc::new(settings.clone()), presets: PresetsView { revision: 1, records: vec![], providers: vec![], parameters: vec![] }, prompt_sets: vec![],
+            })), tx));
+            rt.frame(0.016);
+        };
+        publish(&mut rt, &settings); settle(&mut rt);
+        let initial_chess = rt.state.game_windows.as_ref().unwrap().revision(Kind::Chess);
+        let initial_sea = rt.state.game_windows.as_ref().unwrap().revision(Kind::SeaBattle);
+        for (i,page) in [Page::Home,Page::About,Page::Releases,Page::Gallery,Page::Logs,Page::Wiki,Page::AiHub].into_iter().enumerate() {
+            rt.update_if(|s,_| {s.navigate(page);true}); settle(&mut rt);
+            let baseline=rt.stats.rebuilds;
+            settings.revision+=1;
+            settings.values.speech.asr.send_delay_ms=2000+i as u32*100;
+            publish(&mut rt,&settings);
+            assert_eq!(rt.stats.rebuilds,baseline,"{page:?} rebuilt for hidden settings");
+            assert_eq!(rt.state.asr_ui.numbers[&Number::Delay].text,Number::Delay.format(settings.values.speech.asr.send_delay_ms));
+            settings.persisted_revision=Some(settings.revision);
+            settings.persistence=PersistenceState::Saved(settings.revision);
+            publish(&mut rt,&settings);
+            assert_eq!(rt.stats.rebuilds,baseline,"{page:?} rebuilt for hidden persistence receipt");
+        }
+        assert_eq!(rt.state.game_windows.as_ref().unwrap().revision(Kind::Chess),initial_chess);
+        assert_eq!(rt.state.game_windows.as_ref().unwrap().revision(Kind::SeaBattle),initial_sea);
+        let baseline=rt.stats.rebuilds;
+        settings.revision+=1; settings.values.minigames.chess=false;
+        publish(&mut rt,&settings);
+        assert_eq!(rt.stats.rebuilds,baseline);
+        assert_eq!(rt.state.game_windows.as_ref().unwrap().revision(Kind::Chess),initial_chess+1);
+        assert_eq!(rt.state.game_windows.as_ref().unwrap().revision(Kind::SeaBattle),initial_sea);
+        settings.revision+=1; settings.values.interface.language=Language::English;
+        publish(&mut rt,&settings); settle(&mut rt);
+        assert!(rt.stats.rebuilds>baseline);
+        assert!(rt.elements().iter().any(|e|e.key.as_deref()==Some("language-shortcut")&&e.label.as_deref().is_some_and(|l|l.ends_with("EN"))));
+        rt.update_if(|s,_|{s.navigate(Page::Settings);s.select_settings_tab(Tab::Section(SettingsArea::Asr));true});settle(&mut rt);
+        assert_eq!(rt.state.asr_ui.numbers[&Number::Delay].text,"2.6");
+        let baseline=rt.stats.rebuilds;
+        settings.revision+=1;settings.values.speech.asr.send_delay_ms=3100;
+        publish(&mut rt,&settings);settle(&mut rt);
+        assert!(rt.stats.rebuilds>baseline);
+        assert_eq!(rt.state.asr_ui.numbers[&Number::Delay].text,"3.1");
+        println!("hidden administration: 7 pages x (values + persistence) + single-game policy = 15 updates, 0 root rebuilds; locale and visible settings still invalidate");
+    }
+
+    #[test]
+    fn rune_reactivity_hidden_settings_navigation_does_not_cancel_gallery_folder() {
+        use crate::desktop_common::administration::AdministrationSnapshot;
+        use neuromita::{presentation::PresetsView, settings::SettingsArea};
+        use super::super::settings_state::Tab;
+        let profile=Profile(std::env::temp_dir().join(format!("rune-folder-admin-{}",uuid::Uuid::new_v4())));
+        std::fs::create_dir_all(&profile.0).unwrap();
+        let folder=profile.0.join("Gallery");
+        let mut state=State::fixture();
+        state.settings=Some(super::super::settings_state::fixture());
+        state.select_settings_tab(Tab::Section(SettingsArea::Asr));
+        state.navigate(Page::Gallery);
+        state.gallery_ui.directory=Some(folder.clone());
+        let mut rt=Runtime::new(state,super::super::view,(1120.0,680.0),Env::new(true,1.0));
+        rt.poll=Some(State::poll_resources);
+        rt.update_if(|s,tx|{
+            s.open_gallery_folder(tx);
+            assert!(s.gallery_ui.folder.pending());
+            let mut next=(*s.settings.as_ref().unwrap().as_ref()).clone();
+            next.revision+=1;
+            next.values.interface.visibility.set_visible(SettingsArea::Asr,false);
+            let changed=s.apply_rendered(UiUpdate::Settings(Box::new(AdministrationSnapshot {
+                settings:Arc::new(next),presets:PresetsView{revision:1,records:vec![],providers:vec![],parameters:vec![]},prompt_sets:vec![],
+            })),tx);
+            assert!(!changed);
+            assert_eq!(s.settings_ui.tab,Tab::General);
+            true
+        });
+        let deadline=Instant::now()+Duration::from_secs(5);
+        while rt.state.gallery_ui.folder.pending(){rt.frame(0.016);assert!(Instant::now()<deadline);std::thread::sleep(Duration::from_millis(1));}
+        rt.frame(0.016);
+        assert!(folder.is_dir());
+        assert_eq!(rt.take_path_requests(),vec![rune::PathRequest{path:folder,action:rune::PathAction::Open}]);
+    }
+
+    #[test]
+    fn rune_reactivity_persistence_acknowledgment_does_not_reset_unrelated_editors() {
+        use crate::desktop_common::administration::AdministrationSnapshot;
+        use neuromita::{presentation::PresetsView, settings::PersistenceState};
+        use super::super::voice_state::Field;
+        let mut s = State::fixture();
+        let publish = |s: &mut State, snapshot: &SettingsSnapshot| {
+            s.apply(UiUpdate::Settings(Box::new(AdministrationSnapshot {
+                settings: Arc::new(snapshot.clone()),
+                presets: PresetsView { revision: 1, records: vec![], providers: vec![], parameters: vec![] },
+                prompt_sets: vec![],
+            })))
+        };
+        let mut snapshot = (*super::super::settings_state::fixture()).clone();
+        assert!(publish(&mut s, &snapshot));
+        s.telegram_ui.field_mut(Field::Interval).replace_text("21");
+        s.characters_ui.menu = Some(super::super::characters_state::Choice::Prompt);
+        let ticket = uuid::Uuid::new_v4();
+        s.settings_ui.begin(ticket);
+        snapshot.revision += 1;
+        snapshot.values.interface.font_size = 18;
+        snapshot.persistence = PersistenceState::Pending;
+        assert!(publish(&mut s, &snapshot));
+        assert!(s.settings_ui.pending.is_some());
+        assert_eq!(s.characters_ui.menu, Some(super::super::characters_state::Choice::Prompt));
+        snapshot.persisted_revision = Some(snapshot.revision);
+        snapshot.persistence = PersistenceState::Saved(snapshot.revision);
+        assert!(publish(&mut s, &snapshot));
+        assert!(s.settings_ui.pending.is_some());
+        assert!(s.apply(UiUpdate::SettingsReceipt(ticket, Ok(snapshot.revision))));
+        assert!(s.settings_ui.pending.is_none());
+        assert_eq!(s.telegram_ui.field(Field::Interval).text, "21");
+        assert_eq!(s.characters_ui.menu, Some(super::super::characters_state::Choice::Prompt));
+        assert!(!publish(&mut s, &snapshot));
+    }
+
+    #[test]
+    fn rune_reactivity_game_policy_only_observes_actual_window_dependencies() {
+        use super::super::game_windows::WindowPolicy;
+        let mut s = State::fixture();
+        s.preview = false;
+        s.connection = Connection::Connected("fixture".into());
+        s.settings = Some(super::super::settings_state::fixture());
+        let before = WindowPolicy::from_state(&s);
+        Arc::make_mut(s.settings.as_mut().unwrap()).values.speech.asr.send_delay_ms = 2500;
+        assert!(before == WindowPolicy::from_state(&s));
+        Arc::make_mut(s.settings.as_mut().unwrap()).values.minigames.chess = false;
+        assert!(before != WindowPolicy::from_state(&s));
+    }
+
+    #[test]
+    fn rune_reactivity_external_settings_reach_the_presenter_without_erasing_other_drafts() {
+        let _exclusive = DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e| e.into_inner());
+        use neuromita::settings::{InterfaceSettings, SettingsApi, SettingsArea, SpeechSettings};
+        use super::super::{asr_state::Number, settings_state::Tab, voice_state::Field};
+        let profile = Profile(std::env::temp_dir().join(format!("rune-external-settings-{}", uuid::Uuid::new_v4())));
+        let (mut rt, rx) = open(&profile);
+        wait_for(&mut rt, &rx, |s| s.settings.as_ref().is_some_and(|v| v.persisted_revision.is_some_and(|r| r >= v.revision)));
+        rt.update_if(|s, _| {
+            s.select_settings_tab(Tab::Section(SettingsArea::Asr));
+            s.asr_ui.numbers.get_mut(&Number::Silence).unwrap().replace_text("0.77");
+            s.telegram_ui.field_mut(Field::Interval).replace_text("17");
+            s.telegram_ui.field_mut(Field::Service).replace_text("local draft");
+            true
+        });
+        let old = SettingsApi::snapshot::<SpeechSettings>().unwrap();
+        let delay = if old.value.asr.send_delay_ms == 2500 { 3500 } else { 2500 };
+        let wait = if old.value.tts.telegram_wait_seconds == 31 { 32 } else { 31 };
+        let changed = SettingsApi::edit::<SpeechSettings>(|s| {
+            s.asr.send_delay_ms = delay;
+            s.tts.telegram_wait_seconds = wait;
+        }).unwrap();
+        wait_for(&mut rt, &rx, |s| s.settings.as_ref().is_some_and(|v| v.revision >= changed.revision && v.persisted_revision.is_some_and(|r| r >= changed.revision)));
+        assert_eq!(rt.state.asr_ui.numbers[&Number::Delay].text, Number::Delay.format(delay));
+        assert_eq!(rt.state.asr_ui.numbers[&Number::Silence].text, "0.77");
+        assert_eq!(rt.state.telegram_ui.field(Field::Wait).text, wait.to_string());
+        assert_eq!(rt.state.telegram_ui.field(Field::Interval).text, "17");
+        assert_eq!(rt.state.telegram_ui.field(Field::Service).text, "local draft");
+        let changed = SettingsApi::edit::<InterfaceSettings>(|s| {
+            s.language = Language::English;
+            s.visibility.set_visible(SettingsArea::Asr, false);
+        }).unwrap();
+        wait_for(&mut rt, &rx, |s| s.settings.as_ref().is_some_and(|v| v.revision >= changed.revision));
+        assert_eq!(rt.state.locale.as_str(), "en");
+        assert_eq!(rt.state.settings_ui.tab, Tab::General);
+        assert!(rt.find("settings-tab-asr").is_none());
+        assert_eq!(rt.state.telegram_ui.field(Field::Interval).text, "17");
+    }
+
+    #[test]
+    fn rune_reactivity_partial_review_reflows_without_root_rebuilds() {
+        use neuromita::audio::{controller::SpeechSessionPhase, transcript_bridge::RoutedPartial};
+        let mut state = State::fixture();
+        let mut settings = super::super::settings_state::fixture();
+        Arc::make_mut(&mut settings).values.speech.asr.confirm_streamed_text = true;
+        state.settings = Some(settings);
+        let selection = ChatSelection { character: neuromita::character::CharacterId::Crazy, revision: 1 };
+        state.selection = Some(selection);
+        state.asr_ui.session.phase = SpeechSessionPhase::Listening;
+        state.navigate(Page::Sandbox);
+        let mut rt = Runtime::new(state, super::super::view, (1120.0, 680.0), Env::new(true, 1.0));
+        rt.add_font(include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
+        let ticket = uuid::Uuid::new_v4();
+        let publish = |rt: &mut Runtime<State>, text: &str| {
+            let partial = RoutedPartial { ticket, character: selection.character, selection_revision: selection.revision, text: text.into() };
+            rt.update_if(|s, tx| s.apply_rendered(UiUpdate::SpeechPartial(Some(partial)), tx));
+            for _ in 0..3 { rt.frame(0.016); }
+        };
+        publish(&mut rt, "Hello");
+        rt.settle_all(); rt.frame(0.016);
+        let baseline = rt.stats.rebuilds;
+        let initial_height = rt.presented("sandbox-asr-partial").unwrap().0[3];
+        let long = "Long wrapped speech transcript. ".repeat(12);
+        for text in ["Hello Mita", long.as_str(), "Done"] {
+            publish(&mut rt, text);
+            let shown = rt.elements().into_iter().find(|e| !e.exiting && e.key.as_deref() == Some("sandbox-asr-partial-text")).and_then(|e| e.text);
+            assert_eq!(shown.as_deref(), Some(text.trim()));
+            assert_eq!(rt.stats.rebuilds, baseline, "partial review rebuilt root");
+            if text == long { assert!(rt.presented("sandbox-asr-partial").unwrap().0[3] > initial_height); }
+        }
+        rt.update_if(|s, tx| s.apply_rendered(UiUpdate::SpeechPartial(Some(RoutedPartial {
+            ticket, character: selection.character, selection_revision: selection.revision + 1, text: "stale".into(),
+        })), tx));
+        rt.frame(0.016);
+        assert_eq!(rt.state.live_speech_partial(), Some("Done"));
+        assert_eq!(rt.stats.rebuilds, baseline);
+        rt.update_if(|s, tx| s.apply_rendered(UiUpdate::SpeechPartial(None), tx));
+        rt.settle_all(); rt.frame(0.016);
+        assert!(rt.find("sandbox-asr-partial").is_none());
+        println!("partial review: 3 live updates, no root rebuild, wrapping grew the strip");
+    }
+
+    #[test]
+    fn rune_reactivity_headless_switch_keeps_visual_size_and_disabled_activation() {
+        #[derive(Default)]
+        struct Model { enabled: bool, on: bool, count: u32 }
+        let mut rt = Runtime::new(Model { enabled: true, ..Default::default() }, |s, _| {
+            rune::el().center().child(super::super::settings_kit::switch_for("toggle", "Toggle".into(), s.on, s.enabled, |s: &mut Model| {
+                s.on = !s.on; s.count += 1;
+            }))
+        }, (160.0, 100.0), Env::new(true, 1.0));
+        rt.frame(0.016);
+        let rect = rt.presented("toggle").unwrap().0;
+        assert_eq!([rect[2], rect[3]], [42.0, 22.0]);
+        let toggle = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("toggle")).unwrap();
+        assert_eq!(toggle.role, "switch");
+        assert_eq!(toggle.label.as_deref(), Some("Toggle"));
+        let (x,y) = rt.find("toggle").unwrap();
+        rt.pointer_down(x,y); rt.pointer_up(x,y); rt.frame(0.016);
+        assert_eq!(rt.state.count, 1);
+        rt.update(|_, tx| tx.focus("toggle", true)); rt.frame(0.016);
+        rt.key(rune::KeyEvent { key: rune::Key::Text(" ".into()), mods: Default::default() }); rt.frame(0.016);
+        assert_eq!(rt.state.count, 2);
+        rt.update(|s, _| s.enabled = false); rt.frame(0.016);
+        rt.pointer_down(x,y); rt.pointer_up(x,y); rt.frame(0.016);
+        assert_eq!(rt.state.count, 2);
+        assert!(!rt.elements().into_iter().find(|e| e.key.as_deref() == Some("toggle")).unwrap().focusable);
+    }
+
+    #[test]
+    fn rune_reactivity_headless_checkbox_keeps_visual_size_and_disabled_activation() {
+        struct Model { enabled: bool, checked: bool, count: u32 }
+        let mut rt = Runtime::new(Model { enabled: true, checked: false, count: 0 }, |s, _| {
+            rune::el().center().child(super::super::settings_kit::checkbox_for("check", "Check".into(), s.checked, s.enabled, |s: &mut Model| {
+                s.checked = !s.checked; s.count += 1;
+            }))
+        }, (160.0, 100.0), Env::new(true, 1.0));
+        rt.frame(0.016);
+        let rect = rt.presented("check").unwrap().0;
+        assert_eq!([rect[2], rect[3]], [20.0, 20.0]);
+        let check = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("check")).unwrap();
+        assert_eq!(check.role, "checkbox");
+        assert_eq!(check.label.as_deref(), Some("Check"));
+        let (x,y) = rt.find("check").unwrap();
+        rt.pointer_down(x,y); rt.pointer_up(x,y); rt.frame(0.016);
+        assert!(rt.state.checked);
+        rt.update(|_, tx| tx.focus("check", true)); rt.frame(0.016);
+        rt.key(rune::KeyEvent { key: rune::Key::Text(" ".into()), mods: Default::default() }); rt.frame(0.016);
+        assert!(!rt.state.checked);
+        assert!(rt.accessibility_action("check", rune::accesskit::Action::Click, None)); rt.frame(0.016);
+        assert!(rt.state.checked);
+        assert_eq!(rt.state.count, 3);
+        rt.update(|s, _| s.enabled = false); rt.frame(0.016);
+        assert!(!rt.accessibility_action("check", rune::accesskit::Action::Click, None));
+        rt.pointer_down(x,y); rt.pointer_up(x,y); rt.frame(0.016);
+        assert_eq!(rt.state.count, 3);
+        assert!(!rt.elements().into_iter().find(|e| e.key.as_deref() == Some("check")).unwrap().focusable);
+    }
+
+    #[test]
+    fn rune_reactivity_shared_native_button_factories_preserve_geometry_and_activation() {
+        use super::super::{components as cmp, settings_kit as sk};
+        struct Model { enabled: bool, counts: [u32; 5] }
+        for dpi in [1.0, 1.25] {
+            let mut rt = Runtime::new(Model { enabled: true, counts: [0; 5] }, |s,_| {
+                rune::col().w_full().gap(4.0)
+                    .child(cmp::action("action", "Action", |visual| visual.child(rune::el().size(16.0,16.0))).disabled(!s.enabled).on_press(|s: &mut Model| s.counts[0] += 1).build())
+                    .child(cmp::button("button", "Button".into(), std::convert::identity).disabled(!s.enabled).on_press(|s: &mut Model| s.counts[1] += 1).build())
+                    .child(cmp::primary("primary", "Primary".into(), |visual| visual.w(128.0)).disabled(!s.enabled).on_press(|s: &mut Model| s.counts[2] += 1).build())
+                    .child(sk::button("settings", "Settings".into(), None, false, std::convert::identity).disabled(!s.enabled).on_press(|s: &mut Model| s.counts[3] += 1).build())
+                    .child(sk::button_enabled("enabled", "Enabled".into(), None, true, s.enabled, |visual| visual.w(128.0)).on_press(|s: &mut Model| s.counts[4] += 1).build())
+            }, (320.0, 320.0), Env::new(true, dpi));
+            rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+            for (i,(key,title,height)) in [("action","Action",40.0),("button","Button",40.0),("primary","Primary",40.0),("settings","Settings",38.0),("enabled","Enabled",38.0)].into_iter().enumerate() {
+                let element = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap();
+                assert_eq!(element.role,"button");
+                assert_eq!(element.label.as_deref(),Some(title));
+                assert!(element.focusable);
+                assert!((rt.presented(key).unwrap().0[3] - height).abs() < 0.01);
+                let (x,y) = rt.find(key).unwrap();
+                rt.pointer_down(x,y); rt.pointer_up(x,y); rt.frame(0.016);
+                assert_eq!(rt.state.counts[i],1, "pointer {key}");
+                rt.update(|_,tx|tx.focus(key,true)); rt.frame(0.016);
+                for key_event in [rune::Key::Text(" ".into()),rune::Key::Enter] {
+                    rt.key(rune::KeyEvent { key:key_event, mods:Default::default() }); rt.frame(0.016);
+                }
+                assert_eq!(rt.state.counts[i],3,"keyboard {key}");
+                assert!(rt.accessibility_action(key,rune::accesskit::Action::Click,None)); rt.frame(0.016);
+                assert_eq!(rt.state.counts[i],4,"a11y {key}");
+            }
+            rt.update(|s,_| s.enabled = false); rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+            for key in ["action","button","primary","settings","enabled"] {
+                assert!(!rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap().focusable);
+                let (x,y) = rt.find(key).unwrap();
+                rt.pointer_down(x,y); rt.pointer_up(x,y); rt.frame(0.016);
+                assert!(!rt.accessibility_action(key,rune::accesskit::Action::Click,None));
+            }
+            assert_eq!(rt.state.counts,[4;5]);
+        }
+    }
+
+    #[test]
+    fn rune_reactivity_secret_field_keeps_native_protection_and_form_geometry() {
+        use super::super::settings_kit::{secret_line, SecretFieldGeometry};
+        use rune::{Key, KeyEvent, Mods, SecretInput};
+        struct Model { enabled: bool, input: Option<SecretInput>, geometry: SecretFieldGeometry }
+        const VALUE: &str = "fixture-secret-value";
+        for (geometry, height) in [(SecretFieldGeometry::Api, 40.0), (SecretFieldGeometry::Voice, 38.0)] {
+            let mut rt = Runtime::new(Model { enabled: true, input: Some(SecretInput::empty()), geometry }, |s, _| {
+                let mut root = rune::col().w_full();
+                if let Some(input) = &s.input {
+                    root = root.child(secret_line(input, "secret-form", "Secret credential", "Enter key".into(), s.enabled, s.geometry, |s: &mut Model| s.input.as_mut()));
+                }
+                root
+            }, (320.0, 100.0), Env::new(true, 1.0));
+            rt.frame(0.016);
+            let field = rt.presented("secret-form").unwrap().0;
+            assert_eq!(field[3], height);
+            let key = "secret-form/value/input";
+            let (x,y) = rt.find(key).unwrap();
+            rt.pointer_down(x,y); rt.pointer_up(x,y); rt.frame(0.016);
+            assert!(rt.has_secure_focus());
+            let initial = rt.state.input.as_ref().unwrap().revision();
+            rt.paste(VALUE); rt.frame(0.016);
+            assert!(rt.state.input.as_ref().unwrap().expose_secret(|text| text == VALUE));
+            assert!(rt.state.input.as_ref().unwrap().revision() > initial);
+            let board = rune::clipboard::memory();
+            board.set_text("sentinel"); rt.use_clipboard(&board);
+            for reveal in [false, true] {
+                rt.update(|s, _| s.input.as_mut().unwrap().set_revealed(reveal));
+                rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+                assert!(rt.has_secure_focus());
+                assert!(!rt.a11y_json().contains(VALUE));
+                assert!(!format!("{:?}", rt.elements()).contains(VALUE));
+                let mods = Mods { cmd: true, ctrl: true, ..Default::default() };
+                for command in ['a', 'c', 'x', 'z'] {
+                    rt.key(KeyEvent { key: Key::Command(command), mods }); rt.frame(0.016);
+                }
+                rt.ime(rune::Ime::Commit("ignored".into())); rt.frame(0.016);
+                assert!(rt.state.input.as_ref().unwrap().expose_secret(|text| text == VALUE));
+                assert_eq!(board.text().as_deref().map(|text| text.as_str()), Some("sentinel"));
+            }
+            rt.update(|s, _| s.enabled = false); rt.frame(0.016);
+            rt.pointer_down(x,y); rt.pointer_up(x,y); rt.frame(0.016);
+            rt.paste("rejected"); rt.frame(0.016);
+            assert!(rt.state.input.as_ref().unwrap().expose_secret(|text| text == VALUE));
+            rt.update(|s, _| s.input = None); rt.frame(0.016);
+            assert!(!rt.a11y_json().contains(VALUE));
+        }
+    }
+
+    #[test]
+    fn presenter_wiring_translation_directory_matches_actual_loader_and_opener() {
+        use neuromita::launcher::{LauncherError, LocationOpener};
+        use std::{path::{Path, PathBuf}, sync::Mutex};
+
+        struct RecordedOpen {
+            paths: Mutex<Vec<PathBuf>>,
+            fail: bool,
+        }
+
+        impl LocationOpener for RecordedOpen {
+            fn open(&self, folder: &Path) -> Result<(), LauncherError> {
+                self.paths.lock().unwrap().push(folder.to_owned());
+                if self.fail {
+                    return Err(LauncherError::OpenLocation {
+                        path: folder.to_owned(),
+                        message: "synthetic opener failure".into(),
+                    });
+                }
+                Ok(())
+            }
+        }
+
+        let profile = Profile(std::env::temp_dir().join(format!("neuromita-lang-{}", uuid::Uuid::new_v4())));
+        let base_args = vec!["--data-dir".to_string(), profile.0.to_string_lossy().into_owned(), "--unity-dir".to_string(), profile.0.join("game").to_string_lossy().into_owned()];
+        let options = Options::parse(base_args.clone()).unwrap();
+        let directory = options.translations_dir.unwrap();
+        assert_eq!(directory, profile.0.join("translations"));
+        assert!(!directory.exists(), "must not create a folder until the user opens it");
+        assert!(Options::parse(vec!["--ui-preview".into()]).unwrap().translations_dir.is_none());
+
+        let opener = Arc::new(RecordedOpen { paths: Default::default(), fail: false });
+        let mut state = State::fixture();
+        state.catalog = options.catalog;
+        state.translations.directory = Some(directory.clone());
+        state.translations.set_test_opener(opener.clone());
+        state.navigate(Page::Settings);
+        state.select_settings_tab(super::super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Language));
+        let mut rt = Runtime::new(state, super::super::view, (1400.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+        tap(&mut rt, "settings-section-translations");
+        tap(&mut rt, "settings-language-folder");
+        assert!(directory.is_dir());
+        assert_eq!(*opener.paths.lock().unwrap(), [directory.clone()]);
+        assert!(rt.find("settings-language-folder-error").is_none());
+        assert!(rt.take_path_requests().is_empty(), "test opener must not launch anything");
+
+        std::fs::write(directory.join("zz.json"), r#"{"_name":"Synthetic language"}"#).unwrap();
+        let opts = Options::parse(base_args.clone()).unwrap();
+        assert!(opts.catalog.contains_locale(&LocaleId::new("zz").unwrap()));
+
+        std::fs::write(directory.join("zz.json"), b"broken json").unwrap();
+        let fallback = Options::parse(base_args.clone()).unwrap();
+        assert!(fallback.translations_error.is_some());
+        assert!(!fallback.catalog.contains_locale(&LocaleId::new("zz").unwrap()));
+        assert!(Options::parse(base_args.clone().into_iter()
+            .chain(["--translations-dir".into(), directory.to_string_lossy().into_owned()]).collect()).is_err(),
+            "explicit invalid overrides keep their existing strict behavior");
+
+        let other = profile.0.join("override");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(other.join("xx.json"), r#"{"_name":"Override language"}"#).unwrap();
+        let opts = Options::parse(base_args.into_iter().chain(["--translations-dir".into(), other.to_string_lossy().into_owned()]).collect()).unwrap();
+        assert_eq!(opts.translations_dir, Some(other.clone()));
+        assert!(opts.catalog.contains_locale(&LocaleId::new("xx").unwrap()));
+        assert!(!opts.catalog.contains_locale(&LocaleId::new("zz").unwrap()), "explicit override must replace the default");
+        let failure = Arc::new(RecordedOpen { paths: Default::default(), fail: true });
+        rt.update(|s, _| {
+            s.translations.directory = Some(other.clone());
+            s.translations.set_test_opener(failure.clone());
+        });
+        rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+        tap(&mut rt, "settings-language-folder");
+        assert_eq!(*failure.paths.lock().unwrap(), [other]);
+        assert!(rt.find("settings-language-folder-error").is_some());
+        assert!(rt.a11y_json().contains("synthetic opener failure"));
+    }
+
+    #[test]
+    fn presenter_wiring_wiki_routes_real_cards_and_validates_bundled_links() {
+        use super::super::{pages::wiki, settings_state::Tab};
+        use neuromita::settings::SettingsArea;
+        let mut state = State::fixture();
+        state.locale = LocaleId::english();
+        let mut rt = Runtime::new(state, super::super::view, (1400.0, 900.0), Env::new(true, 1.0));
+        let settle = |rt: &mut Runtime<State>| { rt.frame(0.016); rt.settle_all(); rt.frame(0.016); };
+        settle(&mut rt);
+        tap(&mut rt, "nav-wiki");
+        assert_eq!(rt.state.page, Page::Wiki);
+        assert!(rt.find("wiki-document-index.md").is_some());
+        tap(&mut rt, "wiki-card-0");
+        assert!(rt.find("wiki-document-getting-started.md").is_some());
+        rt.update(|s, tx| wiki::open(s, "./memory-data-ai-hub-and-debugging.md#ai-hub-and-local-components", tx));
+        settle(&mut rt);
+        assert!(rt.find("wiki-document-memory-data-ai-hub-and-debugging.md").is_some());
+        let target = rt.presented("wiki-anchor-ai-hub-and-local-components").unwrap().0;
+        let scroll = rt.presented("wiki-scroll").unwrap().0;
+        assert!(target[1] >= scroll[1]-1.0 && target[1]+target[3] <= scroll[1]+scroll[3]+1.0, "anchor not scrolled into view: {target:?} in {scroll:?}");
+        rt.update(|s, tx| wiki::open(s, "file:///synthetic", tx));
+        settle(&mut rt);
+        assert!(rt.find("wiki-link-error").is_some());
+        assert!(rt.take_path_requests().is_empty());
+        assert!(rt.take_url_requests().is_empty());
+        tap(&mut rt, "wiki-back");
+        assert!(rt.find("wiki-document-getting-started.md").is_some());
+        tap(&mut rt, "wiki-back");
+        assert!(rt.find("wiki-document-index.md").is_some());
+        tap(&mut rt, "wiki-card-4");
+        assert_eq!(rt.state.page, Page::Settings);
+        assert_eq!(rt.state.settings_ui.tab, Tab::Section(SettingsArea::Models));
+        assert_eq!(rt.state.settings_ui.expanded.get("models-rag"), Some(&true));
+        tap(&mut rt, "settings-wiki");
+        rt.update(|s, tx| wiki::open(s, "https://example.invalid/local-recorder", tx));
+        settle(&mut rt);
+        assert_eq!(rt.take_url_requests(), ["https://example.invalid/local-recorder"]);
+    }
+
+    #[test]
+    fn home_launch_panel_geometry_and_focus() {
+        let mut state = State::fixture();
+        state.preview = false;
+        let mut releases = (**state.release_ui.snapshot()).clone();
+        releases.records = (0..3)
+            .map(|i| neuromita::releases::ReleaseRecord {
+                id: i.to_string(),
+                title: format!("NeuroMita {i}.0"),
+                date: "25.10.2026".to_owned(),
+                summary: String::new(),
+                details: String::new(),
+                url: String::new(),
+                prerelease: false,
+            })
+            .collect();
+        state.release_ui.observe(std::sync::Arc::new(releases));
+        let mut rt = Runtime::new(state, super::super::view, (1560.0, 920.0), Env::new(true, 1.0));
+        let rect = |rt: &Runtime<State>, key: &str| rt.presented(key).unwrap_or_else(|| panic!("missing {key}")).0;
+        let settle = |rt: &mut Runtime<State>| { rt.frame(0.016); rt.settle_all(); rt.frame(0.016); };
+        let tick = |rt: &mut Runtime<State>| {
+            rt.frame(0.016);
+            rt.update_if(|s, tx| super::super::poll(s, tx.clock(), tx));
+            rt.frame(0.0);
+        };
+        let trigger = |rt: &mut Runtime<State>| {
+            let (x,y) = rt.find("play-more").unwrap();
+            rt.pointer_down(x,y);
+            rt.pointer_up(x,y);
+        };
+        settle(&mut rt);
+        let mut shots = Screenshots::new();
+        for (w, h, qt_width) in [(1120.0, 680.0, 280.0), (1560.0, 920.0, 357.0), (2560.0, 1440.0, 643.0)] {
+            rt.set_viewport((w,h), 1.0);
+            settle(&mut rt);
+            let cards = rect(&rt, "home-status-cards");
+            let play = rect(&rt, "play-controls");
+            let releases = rect(&rt, "releases-card");
+            let link = rect(&rt, "open-releases");
+            eprintln!("releases action {link:?}");
+            assert_eq!(link[3], 26.0);
+            assert!((38.0..70.0).contains(&link[2]));
+            assert!((releases[0]+releases[2]-link[0]-link[2]-16.0).abs() <= 0.6);
+            assert!((link[1]-releases[1]-8.5).abs() <= 0.6);
+            let art = rect(&rt, "hero-art");
+            eprintln!("Rune {w}x{h}: releases={releases:?} cards={cards:?} play={play:?} art={art:?}");
+            assert!((releases[2]-qt_width).abs() <= 1.0);
+            assert!((releases[3]-127.0).abs() <= 4.0);
+            assert!((play[1]+play[3]- (h-32.0)).abs() <= 1.0);
+            assert!((art[2]-(w-223.0)).abs() <= 1.0 && (art[3]-h).abs() <= 1.0);
+            assert!(rt.find("home-launcher-status").is_none());
+            shots.capture_current(&mut rt, &format!("home-closed-{w}x{h}"), w as u32, h as u32);
+            let check = |rt: &Runtime<State>| {
+                let current = rect(rt, "home-status-cards");
+                let clip = rect(rt, "play-menu-reveal");
+                assert!((current[1]+current[3]-clip[1]).abs() <= 0.5);
+                assert!((clip[1]+clip[3]-(play[1]-10.0)).abs() <= 0.5);
+                assert_eq!(rect(rt, "play-controls"), play);
+                if let Some((menu, _)) = rt.presented("play-menu") {
+                    let visible_bottom = (menu[1]+menu[3]).min(clip[1]+clip[3]);
+                    assert!(menu[1] >= current[1]+current[3]-0.5 && visible_bottom <= play[1]-9.5);
+                }
+                (current[1],clip[3])
+            };
+            trigger(&mut rt);
+            let mut last = (cards[1], 0.0);
+            let mut partial = false;
+            for step in 0..18 {
+                tick(&mut rt);
+                let current = check(&rt);
+                assert!(current.0 <= last.0+0.05 && current.0 >= cards[1]-156.5, "opening {last:?}->{current:?}");
+                if current.1 > 0.0 && current.1 < 155.0 {
+                    partial = true;
+                    assert_eq!(rt.presented_focus_key(), Some("play-more"));
+                }
+                if step == 5 {
+                    eprintln!("opening frame 6: y={}, reveal={}", current.0, current.1);
+                    shots.capture_current(&mut rt, &format!("home-animating-{w}x{h}"), w as u32, h as u32);
+                }
+                last = current;
+            }
+            assert!(partial && (last.1-156.0).abs() <= 0.5);
+            assert_eq!(rt.presented_focus_key(), Some("menu-settings"));
+            shots.capture_current(&mut rt, &format!("home-open-{w}x{h}"), w as u32, h as u32);
+            rt.key(rune::KeyEvent { key:rune::Key::Escape, mods: Default::default() });
+            for _ in 0..18 {
+                tick(&mut rt);
+                let current = check(&rt);
+                assert!(current.0 >= last.0-0.05 && current.0 <= cards[1]+0.5, "closing {last:?}->{current:?}");
+                last = current;
+            }
+            assert_eq!(rect(&rt, "home-status-cards"), cards);
+            assert!(rt.find("play-menu").is_none());
+            assert_eq!(rt.presented_focus_key(), Some("play-more"));
+            trigger(&mut rt);
+            for _ in 0..6 { tick(&mut rt); }
+            let at_reverse = check(&rt);
+            assert!(at_reverse.1 > 0.0 && at_reverse.1 < 156.0);
+            trigger(&mut rt);
+            let mut previous = at_reverse;
+            let mut reversed = false;
+            for _ in 0..18 {
+                tick(&mut rt);
+                let current = check(&rt);
+                assert!(current.1 <= previous.1 + 0.5, "reversal jumped open: {at_reverse:?} {previous:?}->{current:?} {:?}", rt.state.play_menu);
+                reversed |= current.1 > 0.0 && current.1 < at_reverse.1 - 0.5;
+                previous = current;
+            }
+            assert!(reversed);
+            assert_eq!(rect(&rt, "home-status-cards"), cards);
+        }
+        rt.update(|s, _| {
+            let mut releases = (**s.release_ui.snapshot()).clone();
+            releases.records = releases.records[..1].to_owned().into();
+            s.release_ui.observe(std::sync::Arc::new(releases));
+            s.notice = Some(super::super::strings::home_busy());
+        });
+        settle(&mut rt);
+        assert!((rect(&rt, "releases-card")[3]-77.0).abs() <= 1.0);
+        assert!(rt.find("home-launcher-status").is_some());
+        trigger(&mut rt);
+        for _ in 0..18 { tick(&mut rt); }
+        tap(&mut rt,"menu-settings");
+        assert_eq!(rt.state.page, Page::Settings);
+        rt.update(|s,_| s.navigate(Page::Home));
+        settle(&mut rt);
+        tap(&mut rt,"open-releases");
+        assert_eq!(rt.state.page, Page::Releases);
     }
 
     #[test]
@@ -1263,7 +2271,7 @@ mod api_acceptance {
         let settings = super::super::settings_state::fixture();
         state.preview = false;
         state.connection = Connection::Connected("fixture".into());
-        state.standard_ui.observe(&settings.values);
+        state.observe_standard(&settings.values);
         state.settings = Some(settings);
         state.page = Page::Settings;
         state.select_settings_tab(Tab::Section(SettingsArea::Voice));
@@ -1342,6 +2350,72 @@ mod api_acceptance {
     }
 
     #[test]
+    fn cloud_portrait_native_roving_reveals_unmounted_tabs_without_selecting() {
+        let mut state = State::fixture();
+        let mut settings = super::super::settings_state::fixture();
+        Arc::make_mut(&mut settings).values.speech.tts.backend = neuromita::settings::TtsBackend::Api;
+        state.settings = Some(settings);
+        state.cloud_voice_ui.observe_remote(neuromita::remote_voice::RemoteVoiceConfig::default());
+        state.cloud_voice_ui.select_character(None);
+        state.navigate(Page::Settings);
+        state.select_settings_tab(super::super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Voice));
+        let mut rt = Runtime::new(state, super::super::view, (1120.0, 680.0), Env::new(true, 1.0));
+        rt.add_font(include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
+        let settle = |rt: &mut Runtime<State>| { rt.frame(0.016); rt.settle_all(); rt.frame(0.016); };
+        settle(&mut rt);
+        let last = neuromita::character::character_catalog().last().unwrap().id;
+        let key = format!("settings-cloud-character-{}", last.as_str());
+        let slots = rt.state.cloud_voice_ui.character_slots.unwrap();
+        assert!(slots < neuromita::character::character_catalog().count() + 1);
+        rt.update_if(|_, tx| { tx.scroll_into_view("settings-cloud-characters"); tx.focus("settings-cloud-character-all", true); false });
+        settle(&mut rt);
+        assert_eq!(rt.presented_focus_key(), Some("settings-cloud-character-all"));
+        assert!(rt.find(&key).is_none());
+        let press = |rt: &mut Runtime<State>, key| {
+            rt.key(rune::KeyEvent { key, mods: Default::default() }); settle(rt);
+        };
+        press(&mut rt, rune::Key::End);
+        assert_eq!(rt.presented_focus_key(), Some(key.as_str()));
+        assert!(rt.state.cloud_voice_ui.character_offset > 0);
+        assert_eq!(rt.state.cloud_voice_ui.character, None);
+        assert!(rt.find("settings-cloud-character-all").is_none());
+        press(&mut rt, rune::Key::Enter);
+        assert_eq!(rt.state.cloud_voice_ui.character, Some(last));
+        press(&mut rt, rune::Key::Home);
+        assert_eq!(rt.presented_focus_key(), Some("settings-cloud-character-all"));
+        assert_eq!(rt.state.cloud_voice_ui.character, Some(last));
+        press(&mut rt, rune::Key::Text(" ".into()));
+        assert_eq!(rt.state.cloud_voice_ui.character, None);
+    }
+
+    #[test]
+    fn voice_backend_native_radio_selects_by_keyboard_and_observes_only_active_owner() {
+        use neuromita::settings::{SettingsArea,TtsBackend};
+        use super::super::settings_state::Tab;
+        let mut state=State::fixture();
+        state.settings=Some(super::super::settings_state::fixture());
+        Arc::make_mut(state.settings.as_mut().unwrap()).values.speech.tts.backend=TtsBackend::Telegram;
+        state.navigate(Page::Settings);state.select_settings_tab(Tab::Section(SettingsArea::Voice));
+        let mut rt=Runtime::new(state,super::super::view,(1440.,900.),Env::new(true,1.));
+        rt.add_font(include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
+        let settle=|rt:&mut Runtime<State>|{rt.frame(0.016);rt.settle_all();rt.frame(0.016);};
+        settle(&mut rt);
+        let before=rt.stats.rebuilds;
+        rt.update_if(|s,tx|s.apply_rendered(UiUpdate::RemoteVoiceObserved(neuromita::remote_voice::RemoteVoiceConfiguration{revision:42,config:Default::default(),phase:"saved".into(),busy:false}),tx));
+        rt.frame(0.016);
+        assert_eq!(rt.stats.rebuilds,before);
+        assert_eq!(rt.state.cloud_voice_ui.revision(),Some(42));
+        rt.update_if(|_,tx|{tx.focus("settings-backend-telegram",true);false});settle(&mut rt);
+        assert_eq!(rt.presented_focus_key(),Some("settings-backend-telegram"));
+        rt.key(rune::KeyEvent{key:rune::Key::Right,mods:Default::default()});settle(&mut rt);
+        assert_eq!(rt.state.settings.as_ref().unwrap().values.speech.tts.backend,TtsBackend::Local);
+        rt.key(rune::KeyEvent{key:rune::Key::Right,mods:Default::default()});settle(&mut rt);
+        assert_eq!(rt.state.settings.as_ref().unwrap().values.speech.tts.backend,TtsBackend::Api);
+        assert!(rt.find("settings-cloud-add").is_some());
+        println!("voice backend: native horizontal radio selection, hidden remote watch admitted without rebuild");
+    }
+
+    #[test]
     fn scrolling_cloud_voice_reuses_the_view_until_capacity_changes() {
         use std::cell::Cell;
         thread_local! { static VIEWS: Cell<usize> = const { Cell::new(0) }; }
@@ -1366,10 +2440,10 @@ mod api_acceptance {
         }
         assert!(rt.presented("settings-cloud-characters").unwrap().0[1] < initial_y);
         assert_eq!(VIEWS.get(), views, "scrolling vertically must reuse the view");
-        let previous_slots = rt.state.voice_ui.character_slots;
+        let previous_slots = rt.state.cloud_voice_ui.character_slots;
         rt.set_viewport((1920.0, 680.0), 1.0);
         for _ in 0..10 { rt.frame(1.0 / 120.0); }
-        assert_ne!(rt.state.voice_ui.character_slots, previous_slots);
+        assert_ne!(rt.state.cloud_voice_ui.character_slots, previous_slots);
     }
 
     #[test]
@@ -1413,6 +2487,7 @@ mod api_acceptance {
         state.navigate(Page::Settings);
         state.select_settings_tab(super::super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Api));
         let mut rt = Runtime::new(state, super::super::view, (1440.0,900.0), Env::new(true,1.0));
+        rt.poll = Some(State::poll_resources);
         rt.add_font(include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
         wait_for(&mut rt,&rx,|s| matches!(s.connection,Connection::Connected(_)) && s.api_ui.catalog.is_some());
         (rt,rx)
@@ -1434,6 +2509,13 @@ mod api_acceptance {
         fn capture<S: 'static>(&mut self, rt: &mut Runtime<S>, name: &str) {
             self.capture_at(rt,name,None);
         }
+        fn capture_current<S: 'static>(&mut self, rt: &mut Runtime<S>, name: &str, w: u32, h: u32) {
+            let Some((dir,gpu,renderer)) = &mut self.target else { return; };
+            let target = rune::render::Offscreen::new(&gpu.device, w, h);
+            renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, rt);
+            rune::render::write_png(&dir.join(format!("rune-{name}.png")), w, h, &target.read(&gpu.device)).unwrap();
+        }
+
         fn capture_at<S: 'static>(&mut self, rt: &mut Runtime<S>, name: &str, focus: Option<&str>) {
             let Some((dir,gpu,renderer)) = &mut self.target else { return; };
             use rune::render::{Offscreen,write_png};
@@ -1466,13 +2548,13 @@ mod api_acceptance {
         let main=host.handle();
         let fonts:&'static [&'static [u8]]=&[include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf")];
         let window=GuideWindow::register(&mut host,main,fonts);
-        rt.update_if(|s,_|{s.guide_window=Some(window);true});
+        rt.update_if(|s,_|{s.bind_guide_window(window);true});
         rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         tap(&mut rt,"settings-guide");
-        assert_eq!(rt.state.manual_guide_page,Some(0));
+        assert_eq!(rt.state.manual_guide_page(),Some(0));
         assert!(!rt.state.onboarding.requires_guide);
         assert!(rt.find("guide-page").is_none());
-        let ticket=rt.state.manual_guide_generation;
+        let ticket=rt.state.manual_guide_generation();
         let (sink,intents)=mpsc::channel();
         let mut guide=Runtime::new(GuideWindow::fixture(&rt.state,ticket,move|generation,action|{let _=sink.send((generation,action));}),super::super::guide_window::view,(1440.0,900.0),Env::new(true,1.0));
         guide.add_font(include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
@@ -1486,22 +2568,62 @@ mod api_acceptance {
         click(&mut guide,"guide-content-preset");
         let (generation,event)=intents.try_recv().unwrap();assert_eq!(event,GuideAction::Page(1));action(&mut rt,&mut guide,generation,event);
         click(&mut guide,"guide-level-2");let(generation,event)=intents.try_recv().unwrap();assert_eq!(event,GuideAction::Level(GuideLevel::Full));action(&mut rt,&mut guide,generation,event);
-        wait_for(&mut rt,&rx,|s|!s.guide_pending&&s.onboarding.guide_level==GuideLevel::Full);
+        wait_for(&mut rt,&rx,|s|!s.guide_pending()&&s.onboarding.guide_level==GuideLevel::Full);
         let snapshot=GuideSnapshot::from_state(&rt.state,true);let logo=rt.state.assets.logo.clone();guide.update_if(move|s,_|s.project(ticket,snapshot,logo));guide.frame(0.016);guide.settle_all();guide.frame(0.016);
-        assert_eq!(rt.state.manual_guide_page,Some(1));
+        assert_eq!(rt.state.manual_guide_page(),Some(1));
         let mut screenshots=Screenshots::new();screenshots.capture(&mut guide,"guide-corrected-preset");
         click(&mut guide,"guide-open-0");let(generation,event)=intents.try_recv().unwrap();assert_eq!(event,GuideAction::Open(GuideTarget::Api));action(&mut rt,&mut guide,generation,event);
         assert_eq!(rt.state.page,Page::Settings);assert_eq!(rt.state.settings_ui.tab,Tab::Section(SettingsArea::Api));
-        assert_eq!(rt.state.manual_guide_page,Some(1));assert!(!rt.state.onboarding.requires_guide);assert!(rt.find("guide-page").is_none());
+        assert_eq!(rt.state.manual_guide_page(),Some(1));assert!(!rt.state.onboarding.requires_guide);assert!(rt.find("guide-page").is_none());
         let locale=rt.state.locale.clone();click(&mut guide,"guide-language-en");let(generation,event)=intents.try_recv().unwrap();action(&mut rt,&mut guide,generation,event);
         assert_eq!(rt.state.guide_code(),"en");assert_eq!(rt.state.locale,locale);
         screenshots.capture(&mut guide,"guide-corrected-english");
         click(&mut guide,"guide-close");let(generation,event)=intents.try_recv().unwrap();action(&mut rt,&mut guide,generation,event);
-        assert!(rt.state.manual_guide_page.is_none());assert!(!rt.state.onboarding.requires_guide);
-        tap(&mut rt,"settings-guide");assert_eq!(rt.state.manual_guide_page,Some(0));assert_ne!(rt.state.manual_guide_generation,ticket);
-        rt.update_if(|s,_|{s.guide_window_action(ticket,GuideAction::Close);true});assert_eq!(rt.state.manual_guide_page,Some(0));
+        assert!(rt.state.manual_guide_page().is_none());assert!(!rt.state.onboarding.requires_guide);
+        tap(&mut rt,"settings-guide");assert_eq!(rt.state.manual_guide_page(),Some(0));assert_ne!(rt.state.manual_guide_generation(),ticket);
+        rt.update_if(|s,_|{s.guide_window_action(ticket,GuideAction::Close);true});assert_eq!(rt.state.manual_guide_page(),Some(0));
         drop(guide);drop(rt);drop(rx);drop(host);
         let persisted=onboarding::startup_state(&profile.0).unwrap();assert!(!persisted.requires_guide);assert_eq!(persisted.guide_level,GuideLevel::Full);assert_eq!(persisted.guide_page,0);
+    }
+
+    #[test]
+    fn cloud_voice_real_desktop_commands_use_observed_revision() {
+        let _exclusive=DESKTOP_ACCEPTANCE.lock().unwrap_or_else(|e|e.into_inner());
+        use neuromita::settings::{SettingsApi,SpeechSettings,SettingsArea,TtsBackend};
+        use super::super::settings_state::Tab;
+        use crate::desktop_common::runtime::RemoteVoiceAction;
+        let profile=Profile(std::env::temp_dir().join(format!("rune-cloud-revision-{}",uuid::Uuid::new_v4())));
+        let (mut rt,rx)=open(&profile);
+        let changed=SettingsApi::edit::<SpeechSettings>(|s|s.tts.backend=TtsBackend::Api).unwrap();
+        wait_for(&mut rt,&rx,|s|s.settings.as_ref().is_some_and(|v|v.revision>=changed.revision)&&s.cloud_voice_ui.revision().is_some()&&!s.settings_locked());
+        rt.update_if(|s,_|{s.select_settings_tab(Tab::Section(SettingsArea::Voice));true});
+        let initial=rt.state.cloud_voice_ui.revision().unwrap();
+        let count=rt.state.cloud_voice_ui.remote.as_ref().unwrap().presets.len();
+        let scope=rt.state.cloud_scope(); assert!(scope.is_some());
+        rt.update_if(|s,_|{s.remote_action(scope,RemoteVoiceAction::Add);true});
+        assert!(rt.state.cloud_voice_ui.pending());
+        wait_for(&mut rt,&rx,|s|!s.cloud_voice_ui.pending());
+        assert_eq!(rt.state.cloud_voice_ui.remote.as_ref().unwrap().presets.len(),count+1);
+        assert!(rt.state.cloud_voice_ui.revision().unwrap()>initial);
+        let revision=rt.state.cloud_voice_ui.revision().unwrap();
+        let ticket=uuid::Uuid::new_v4();
+        rt.update_if(|s,_|{assert!(s.dispatch(Command::RemoteVoiceRequest(ticket,initial,RemoteVoiceAction::Delete)));false});
+        let deadline=Instant::now()+Duration::from_secs(10);
+        loop {
+            let update=rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap();
+            if let Update::RemoteVoiceReceipt(t,result)=&update && *t==ticket {
+                assert!(result.as_ref().unwrap_err().contains("catalog revision changed"));break;
+            }
+            if let Some(update)=UiUpdate::project(update){rt.update_if(|s,tx|s.apply_rendered(update,tx));}
+        }
+        assert_eq!(rt.state.cloud_voice_ui.revision(),Some(revision));
+        assert_eq!(rt.state.cloud_voice_ui.remote.as_ref().unwrap().presets.len(),count+1);
+        let scope=rt.state.cloud_scope();
+        rt.update_if(|s,_|{s.cloud_voice_ui.name.replace_text("fixture revision accepted");s.save_remote(scope);true});
+        wait_for(&mut rt,&rx,|s|!s.cloud_voice_ui.pending());
+        assert_eq!(rt.state.cloud_voice_ui.remote.as_ref().unwrap().active().unwrap().name,"fixture revision accepted");
+        assert!(rt.state.cloud_voice_ui.revision().unwrap()>revision);
+        println!("actual DesktopRuntime: add/save accepted, stale delete rejected by Core revision fence");
     }
 
     #[test]
@@ -1574,6 +2696,17 @@ mod api_acceptance {
         rt.update_if(move |s, _| s.apply(UiUpdate::SpeechReviewResolved(origin, 23, Err("fixture rejection".into()))));
         assert_eq!(rt.state.asr_ui.review.as_ref().unwrap().text.text, "Исправленный текст");
         assert!(!rt.state.asr_ui.review.as_ref().unwrap().pending);
+        assert!(!rt.state.asr_ui.review.as_ref().unwrap().pending);
+        rt.update_if(move |s, _| s.apply(UiUpdate::SpeechReviewResolved(origin, 23, Ok(()))));
+        assert!(rt.state.asr_ui.review.is_some(), "unsolicited receipt must not remove review");
+        let stale_scope=rt.state.speech_review_scope();
+        rt.update_if(|s,_|{s.navigate(Page::Home);s.resolve_speech_review(stale_scope,false);true});
+        assert!(!std::iter::from_fn(||commands.try_recv().ok()).any(|cmd|matches!(cmd,Command::ResolveSpeechReview(..))));
+        rt.update_if(|s,_|{s.navigate(Page::Sandbox);s.resolve_speech_review(stale_scope,true);true});
+        assert!(!std::iter::from_fn(||commands.try_recv().ok()).any(|cmd|matches!(cmd,Command::ResolveSpeechReview(..))));
+        rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        tap(&mut rt,"sandbox-asr-confirm");
+        assert!(std::iter::from_fn(||commands.try_recv().ok()).any(|cmd|matches!(cmd,Command::ResolveSpeechReview(o,23,Some(_)) if o==origin)));
         rt.update_if(move |s, _| s.apply(UiUpdate::SpeechReviewResolved(origin, 23, Ok(()))));
         assert!(rt.state.asr_ui.review.is_none());
     }
@@ -1588,7 +2721,7 @@ mod api_acceptance {
         state.connection = Connection::Connected("fixture".into());
         state.selection = Some(selection);
         state.navigate(Page::Sandbox);
-        state.draft.replace_text("Черновик");
+        state.sandbox_ui.composer.editor.replace_text("Черновик");
         state.apply(UiUpdate::SpeechSession(SpeechSessionSnapshot { phase: SpeechSessionPhase::Listening, ..Default::default() }));
         let ticket = uuid::Uuid::new_v4();
         let partial = |text: &str| RoutedPartial {
@@ -1607,7 +2740,7 @@ mod api_acceptance {
         rt.update_if(|s, _| s.apply(UiUpdate::SpeechPartial(Some(partial("привет, Мита")))));
         rt.frame(0.016);
         assert_eq!(input(&rt), "Черновик привет, Мита");
-        assert_eq!(rt.state.draft.text, "Черновик");
+        assert_eq!(rt.state.sandbox_ui.composer.editor.text, "Черновик");
         rt.update_if(|s, _| { s.send_draft(); false });
         assert!(commands.try_recv().is_err());
 
@@ -1620,8 +2753,9 @@ mod api_acceptance {
         rt.frame(0.016);
         assert_eq!(input(&rt), "Черновик Привет, Мита!");
         assert!(commands.try_recv().is_err());
-        tap(&mut rt, "chat-send");
-        assert!(matches!(commands.try_recv().unwrap(), Command::Send(_, text) if text == "Черновик Привет, Мита!"));
+        rt.update(|_,tx|tx.focus("chat-send",true));rt.frame(0.016);assert_eq!(rt.presented_focus_key(),Some("chat-send"));
+        rt.key(rune::KeyEvent{key:rune::Key::Enter,mods:Default::default()});rt.frame(0.016);
+        assert!(matches!(commands.try_recv().unwrap(), Command::SubmitChat(_, _, crate::desktop_common::runtime::ChatSubmission::Text(text)) if text == "Черновик Привет, Мита!"));
     }
 
     #[test]
@@ -1685,13 +2819,13 @@ mod api_acceptance {
             }
         });
         let (mut rt,rx)=open(&profile);
-        wait_for(&mut rt,&rx,|s|s.selection.is_some()&&s.conversation.is_some());
+        wait_for(&mut rt,&rx,|s|s.selection.is_some()&&s.sandbox_ui.conversation.snapshot().is_some());
         tap(&mut rt,"api-add");wait_for(&mut rt,&rx,|s|s.api_ui.selected.is_some()&&!s.api_ui.busy());
         let preset=rt.state.api_ui.selected.unwrap();let who=rt.state.selection.unwrap().character;
         rt.update_if(|s,_|{s.api_ui.choose_template("ollama");s.api_ui.field_mut(Field::Endpoint).replace_text(&address);s.api_ui.field_mut(Field::Model).replace_text("stream-fixture");s.api_ui.model_changed();s.api_ui.field_mut(Field::Timeout).replace_text("240000");s.api_ui.field_mut(Field::Retries).replace_text("0");s.api_ui.stream=true;s.api_save();true});
         wait_for(&mut rt,&rx,|s|!s.api_ui.busy());assert!(rt.state.api_ui.record().is_some_and(|r|r.configured&&r.stream),"{:?}",rt.state.api_ui.error);
         rt.update_if(|s,_|{s.dispatch(Command::ActivePreset(preset));s.dispatch(Command::AssignAllPresets(who,neuromita::settings::PresetSelection::Specific(preset)));if group{s.dispatch(Command::AssignAllPresets(neuromita::character::CharacterId::Kind,neuromita::settings::PresetSelection::Specific(preset)));}s.dispatch(Command::VoiceInLauncher(false));true});
-        wait_for(&mut rt,&rx,|s|s.conversation.as_ref().is_some_and(|v|v.model.as_ref().is_ok_and(|m|m=="stream-fixture"))&&s.settings.as_ref().is_some_and(|v|!v.values.voice.in_launcher));
+        wait_for(&mut rt,&rx,|s|s.sandbox_ui.conversation.snapshot().is_some_and(|v|v.model.as_ref().is_ok_and(|m|m=="stream-fixture"))&&s.settings.as_ref().is_some_and(|v|!v.values.voice.in_launcher));
         rt.update_if(|s,_|{s.navigate(Page::Sandbox);true});rt.set_viewport((1120.0,680.0),1.0);rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         let mut video=std::env::var_os(if group{"NEUROMITA_TEST_GROUP_RGBA"}else if fail_first {"NEUROMITA_TEST_ERROR_RGBA"} else {"NEUROMITA_TEST_STREAM_RGBA"}).map(|path|{
             use rune::render::{Gpu,Renderer,Offscreen,OFFSCREEN_FORMAT};
@@ -1714,9 +2848,9 @@ mod api_acceptance {
             let event=neuromita::api::ChatApi::publish_message(who,neuromita::request::UserInput::new("Личный диалог".into()).unwrap()).unwrap();
             let other=neuromita::api::ChatApi::publish_message(neuromita::character::CharacterId::Kind,neuromita::request::UserInput::new("Только для доброй Миты".into()).unwrap()).unwrap();
             rt.update_if(|s,_|{s.dispatch(Command::Refresh);true});
-            wait_for(&mut rt,&rx,|s|s.conversation.as_ref().is_some_and(|v|v.messages.iter().any(|m|m.event_id==event)&&v.messages.iter().any(|m|m.event_id==other)));
-            assert!(rt.state.conversation.as_ref().unwrap().actionable_messages.contains(&event));
-            assert!(!rt.state.conversation.as_ref().unwrap().actionable_messages.contains(&other));
+            wait_for(&mut rt,&rx,|s|s.sandbox_ui.conversation.snapshot().is_some_and(|v|v.messages.iter().any(|m|m.event_id==event)&&v.messages.iter().any(|m|m.event_id==other)));
+            assert!(rt.state.sandbox_ui.conversation.snapshot().unwrap().actionable_messages.contains(&event));
+            assert!(!rt.state.sandbox_ui.conversation.snapshot().unwrap().actionable_messages.contains(&other));
             for _ in 0..8{frame(&mut rt,&mut video);}
             tap(&mut rt,"sandbox-character-trigger");for _ in 0..12{frame(&mut rt,&mut video);}
             assert!(rt.presented("sandbox-character-check-Kind").is_none());
@@ -1732,8 +2866,8 @@ mod api_acceptance {
             screenshots.capture(&mut rt,"sandbox-group-selector");
             rt.pointer_down(1000.0,590.0);rt.pointer_up(1000.0,590.0);rt.frame(0.016);rt.settle_all();rt.frame(0.016);
             assert!(!rt.state.sandbox_ui.character_menu);
-            wait_for(&mut rt,&rx,|s|s.conversation.as_ref().and_then(|v|v.group.as_ref()).is_some_and(|g|g.roster.len()==2));
-            assert_eq!(rt.state.conversation.as_ref().unwrap().messages.iter().map(|m|m.event_id).collect::<Vec<_>>(),vec![event,other]);
+            wait_for(&mut rt,&rx,|s|s.sandbox_ui.conversation.snapshot().and_then(|v|v.group.as_ref()).is_some_and(|g|g.roster.len()==2));
+            assert_eq!(rt.state.sandbox_ui.conversation.snapshot().unwrap().messages.iter().map(|m|m.event_id).collect::<Vec<_>>(),vec![event,other]);
             assert!(rt.presented("sandbox-participants-current").is_none());
             Some((event,other))
         }else{None};
@@ -1760,7 +2894,7 @@ mod api_acceptance {
         let pump=|rt:&mut Runtime<State>,video:&mut Option<Video>,ready:&dyn Fn(&State)->bool|{
             let deadline=Instant::now()+Duration::from_secs(90);
             while !ready(&rt.state){
-                assert!(Instant::now()<deadline,"stream fixture timed out: {:?}; {:?}",rt.state.error,rt.state.conversation.as_ref().map(|v|&v.requests));
+                assert!(Instant::now()<deadline,"stream fixture timed out: {:?}; {:?}",rt.state.error,rt.state.sandbox_ui.conversation.snapshot().map(|v|&v.requests));
                 if let Ok(update)=rx.recv_timeout(Duration::from_millis(15)) {
                     for update in std::iter::once(update).chain(rx.try_iter().take(512)) {
                         if let Some(event)=UiUpdate::project(update){rt.update_if(|s,tx|s.apply_rendered(event,tx));}
@@ -1769,8 +2903,8 @@ mod api_acceptance {
                 frame(rt,video);
             }
         };
-        let latest=|s:&State|->Option<Arc<neuromita::request::RequestSnapshot>>{s.conversation.as_ref()?.requests.requests.last().map(|r|r.snapshot.clone())};
-        pump(&mut rt,&mut video,&|s|latest(s).is_some_and(|r|matches!(r.state,RequestState::Processing(ProcessingStage::GeneratingText))&&(!group||s.conversation.as_ref().and_then(|v|v.group.as_ref()).and_then(|g|g.turn.as_ref()).is_some_and(|t|t.request==Some(r.metadata.id)))));
+        let latest=|s:&State|->Option<Arc<neuromita::request::RequestSnapshot>>{s.sandbox_ui.conversation.snapshot()?.requests.requests.last().map(|r|r.snapshot.clone())};
+        pump(&mut rt,&mut video,&|s|latest(s).is_some_and(|r|matches!(r.state,RequestState::Processing(ProcessingStage::GeneratingText))&&(!group||s.sandbox_ui.conversation.snapshot().and_then(|v|v.group.as_ref()).and_then(|g|g.turn.as_ref()).is_some_and(|t|t.request==Some(r.metadata.id)))));
         assert!(rt.presented("chat-progress").is_some());assert!(rt.presented("sandbox-streamed-text").is_none());
         for _ in 0..24 {frame(&mut rt,&mut video);}
         if fail_first {
@@ -1779,7 +2913,7 @@ mod api_acceptance {
             pump(&mut rt,&mut video,&|s|latest(s).is_some_and(|r|matches!(r.state,RequestState::Finished(RequestOutcome::TextGenerationFailed(_)))));
             assert!(rt.presented("sandbox-request-error").is_some());
             assert!(rt.presented("sandbox-streamed-text").is_none());
-            assert_eq!(rt.state.conversation.as_ref().unwrap().messages.len(),1);
+            assert_eq!(rt.state.sandbox_ui.conversation.snapshot().unwrap().messages.len(),1);
             for _ in 0..28 {frame(&mut rt,&mut video);}
             let (x,y)=rt.find("chat-input").unwrap();rt.pointer_down(x,y);rt.pointer_up(x,y);
             rt.paste("Ничего страшного, попробуем ещё раз.".to_owned());
@@ -1789,7 +2923,7 @@ mod api_acceptance {
             let second=latest(&rt.state).unwrap().metadata.id;
             for _ in 0..20 {frame(&mut rt,&mut video);}
             assert!(rt.presented("sandbox-request-error").is_none());
-            assert_eq!(rt.state.conversation.as_ref().unwrap().messages.len(),2);
+            assert_eq!(rt.state.sandbox_ui.conversation.snapshot().unwrap().messages.len(),2);
             let (x,y)=rt.find("chat-send").unwrap();rt.pointer_down(x,y);rt.pointer_up(x,y);
             pump(&mut rt,&mut video,&|s|latest(s).is_some_and(|r|matches!(r.state,RequestState::Cancelled)));
             advance.send(()).unwrap();
@@ -1800,40 +2934,77 @@ mod api_acceptance {
             pump(&mut rt,&mut video,&|s|latest(s).is_some_and(|r|r.metadata.id!=second&&matches!(r.state,RequestState::Processing(ProcessingStage::GeneratingText))));
             for _ in 0..20 {frame(&mut rt,&mut video);}
             assert!(rt.presented("sandbox-request-stopped").is_none());
-            assert_eq!(rt.state.conversation.as_ref().unwrap().messages.len(),2);
+            assert_eq!(rt.state.sandbox_ui.conversation.snapshot().unwrap().messages.len(),2);
         }
         let rounds=if group{2}else{1};
         for round in 0..rounds {
         let current=latest(&rt.state).unwrap().metadata.id;
+        let history = rt.state.sandbox_ui.conversation.snapshot().unwrap();
+        let mut at = history.at;
+        let mut messages = Arc::clone(&history.messages);
+        let mut actionable = Arc::clone(&history.actionable_messages);
+        let mut participants = Arc::clone(&history.participants);
+        let mut effects = Arc::clone(&history.accepted_replies);
+        let mut revision = history.requests.revision;
+        let mut shared_ticks = 0;
+        let mut advanced_ticks = 0;
         for text in ["Привет!","рада тебя видеть","прошёл твой день"] {
             advance.send(()).unwrap();pump(&mut rt,&mut video,&|s|latest(s).is_some_and(|r|r.streamed_text.as_deref().is_some_and(|v|v.contains(text))));
+            let observed = rt.state.sandbox_ui.conversation.snapshot().unwrap();
+            if observed.at == at {
+                assert!(Arc::ptr_eq(&messages, &observed.messages));
+                assert!(Arc::ptr_eq(&actionable, &observed.actionable_messages));
+                assert!(Arc::ptr_eq(&participants, &observed.participants));
+                assert!(Arc::ptr_eq(&effects, &observed.accepted_replies));
+                shared_ticks += 1;
+            } else {
+                // Independent canonical observations may advance the Timeline during generation.
+                // Never pin a durable history snapshot to a provisional request's lifetime.
+                println!("SSE durable fence advanced during progress: {} -> {}", at.through, observed.at.through);
+                assert!(!Arc::ptr_eq(&messages, &observed.messages));
+                assert!(!Arc::ptr_eq(&actionable, &observed.actionable_messages));
+                at = observed.at;
+                messages = Arc::clone(&observed.messages);
+                actionable = Arc::clone(&observed.actionable_messages);
+                participants = Arc::clone(&observed.participants);
+                effects = Arc::clone(&observed.accepted_replies);
+                advanced_ticks += 1;
+            }
+            assert!(observed.requests.revision > revision);
+            revision = observed.requests.revision;
             assert!(rt.presented("sandbox-streamed-text").is_some());
             let revealing = |rt: &Runtime<State>| rt.elements().iter().any(|e| e.key.as_deref()==Some("sandbox-streamed-label") && e.revealing);
             assert!(revealing(&rt), "new provider chunk should have a live word fade");
             for _ in 0..12{frame(&mut rt,&mut video);}
             assert!(!revealing(&rt), "word fade should settle between provider chunks");
         }
+        assert!(shared_ticks > 0, "fixture did not exercise unchanged-fence streaming");
         advance.send(()).unwrap();
-        pump(&mut rt,&mut video,&|s|s.conversation.as_ref().is_some_and(|v|v.messages.iter().any(|m|m.role==MessageRole::Assistant&&m.request_id==Some(current)&&m.content.contains("прошёл твой день"))));
+        pump(&mut rt,&mut video,&|s|s.sandbox_ui.conversation.snapshot().is_some_and(|v|v.messages.iter().any(|m|m.role==MessageRole::Assistant&&m.request_id==Some(current)&&m.content.contains("прошёл твой день"))));
+        let accepted = rt.state.sandbox_ui.conversation.snapshot().unwrap();
+        assert_ne!(accepted.at, at);
+        assert!(!Arc::ptr_eq(&messages, &accepted.messages));
+        assert!(!Arc::ptr_eq(&actionable, &accepted.actionable_messages));
+        println!("SSE round {round}: {shared_ticks} unchanged-fence observations reused all 4 history payloads, {advanced_ticks} changed-fence observations refreshed; durable acceptance invalidated projection");
         if group && round+1<rounds {
-            pump(&mut rt,&mut video,&|s|latest(s).is_some_and(|r|r.metadata.id!=current&&matches!(r.state,RequestState::Processing(ProcessingStage::GeneratingText)))&&s.conversation.as_ref().and_then(|v|v.group.as_ref()).and_then(|g|g.turn.as_ref()).is_some_and(|t|t.request.is_some_and(|id|id!=current)));
+            pump(&mut rt,&mut video,&|s|latest(s).is_some_and(|r|r.metadata.id!=current&&matches!(r.state,RequestState::Processing(ProcessingStage::GeneratingText)))&&s.sandbox_ui.conversation.snapshot().and_then(|v|v.group.as_ref()).and_then(|g|g.turn.as_ref()).is_some_and(|t|t.request.is_some_and(|id|id!=current)));
             for _ in 0..18{frame(&mut rt,&mut video);}
             if media_retry {
                 let failed_id=latest(&rt.state).unwrap().metadata.id;
                 advance.send(()).unwrap();
-                pump(&mut rt,&mut video,&|s|s.conversation.as_ref().and_then(|v|v.group.as_ref()).and_then(|g|g.turn.as_ref()).is_some_and(|t|t.retryable && !t.busy()));
+                pump(&mut rt,&mut video,&|s|s.sandbox_ui.conversation.snapshot().and_then(|v|v.group.as_ref()).and_then(|g|g.turn.as_ref()).is_some_and(|t|t.retryable && !t.busy()));
                 assert!(rt.presented("chat-group-retry").is_some());
-                assert_eq!(rt.state.conversation.as_ref().unwrap().messages.iter().filter(|m|m.role==MessageRole::Assistant).count(),1);
+                assert_eq!(rt.state.sandbox_ui.conversation.snapshot().unwrap().messages.iter().filter(|m|m.role==MessageRole::Assistant).count(),1);
                 tap(&mut rt,"chat-group-retry");
-                pump(&mut rt,&mut video,&|s|latest(s).is_some_and(|r|r.metadata.id!=failed_id&&matches!(r.state,RequestState::Processing(ProcessingStage::GeneratingText)))&&s.conversation.as_ref().and_then(|v|v.group.as_ref()).and_then(|g|g.turn.as_ref()).is_some_and(|t|t.request.is_some_and(|id|id!=failed_id)));
+                pump(&mut rt,&mut video,&|s|latest(s).is_some_and(|r|r.metadata.id!=failed_id&&matches!(r.state,RequestState::Processing(ProcessingStage::GeneratingText)))&&s.sandbox_ui.conversation.snapshot().and_then(|v|v.group.as_ref()).and_then(|g|g.turn.as_ref()).is_some_and(|t|t.request.is_some_and(|id|id!=failed_id)));
             }
         }
         }
-        pump(&mut rt,&mut video,&|s|latest(s).is_some_and(|r|matches!(r.state,RequestState::Finished(RequestOutcome::Success(_))))&&(!group||s.conversation.as_ref().and_then(|v|v.group.as_ref()).and_then(|g|g.turn.as_ref()).is_some_and(|t|matches!(t.phase,neuromita::presentation::GroupPhase::Completed))));
+        pump(&mut rt,&mut video,&|s|latest(s).is_some_and(|r|matches!(r.state,RequestState::Finished(RequestOutcome::Success(_))))&&(!group||s.sandbox_ui.conversation.snapshot().and_then(|v|v.group.as_ref()).and_then(|g|g.turn.as_ref()).is_some_and(|t|matches!(t.phase,neuromita::presentation::GroupPhase::Completed))));
         for _ in 0..30 {frame(&mut rt,&mut video);}
         assert!(rt.presented("chat-progress").is_none());
         assert!(rt.presented("sandbox-streamed-text").is_none());
-        let messages=&rt.state.conversation.as_ref().unwrap().messages;
+        let messages=&rt.state.sandbox_ui.conversation.snapshot().unwrap().messages;
         assert_eq!(messages.iter().filter(|m|m.role==MessageRole::Assistant).count(),if group{2}else{1});
         assert_eq!(messages.iter().filter(|m|m.role==MessageRole::User).count(),if group{3}else if fail_first{2}else{1});
         if image {
@@ -1867,11 +3038,11 @@ mod api_acceptance {
                 assert!(rt.presented(&format!("sandbox-participants-{}",message.event_id.0)).is_none());
             }
             screenshots.capture(&mut rt,"sandbox-unified-history");
-            tap(&mut rt,"sandbox-character-trigger");tap(&mut rt,"sandbox-group-toggle");tap(&mut rt,"sandbox-character-Kind");
-            wait_for(&mut rt,&rx,|s|s.conversation.as_ref().is_some_and(|v|v.group.is_none()&&v.character==neuromita::character::CharacterId::Kind));
-            assert_eq!(rt.state.conversation.as_ref().unwrap().messages.iter().map(|m|m.event_id).collect::<Vec<_>>(),ids);
-            assert!(!rt.state.conversation.as_ref().unwrap().actionable_messages.contains(&first));
-            assert!(rt.state.conversation.as_ref().unwrap().actionable_messages.contains(&other));
+            tap(&mut rt,"sandbox-character-trigger");tap(&mut rt,"sandbox-group-toggle");tap(&mut rt,"sandbox-character-choice-item-Kind");
+            wait_for(&mut rt,&rx,|s|s.sandbox_ui.conversation.snapshot().is_some_and(|v|v.group.is_none()&&v.character==neuromita::character::CharacterId::Kind));
+            assert_eq!(rt.state.sandbox_ui.conversation.snapshot().unwrap().messages.iter().map(|m|m.event_id).collect::<Vec<_>>(),ids);
+            assert!(!rt.state.sandbox_ui.conversation.snapshot().unwrap().actionable_messages.contains(&first));
+            assert!(rt.state.sandbox_ui.conversation.snapshot().unwrap().actionable_messages.contains(&other));
             screenshots.capture(&mut rt,"sandbox-switched-history");
         }
         if let Some((event, part)) = opened_image {
@@ -1888,7 +3059,7 @@ mod api_acceptance {
             rt.update_if(|s, _| { s.sandbox_ui.messages.image = None; true });
             rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
         }
-        assert!(rt.state.draft.text.is_empty());
+        assert!(rt.state.sandbox_ui.composer.editor.text.is_empty());
         if !group && !fail_first && !image {
             tap(&mut rt,"sandbox-inspector-toggle");tap(&mut rt,"sandbox-inspector-debug");tap(&mut rt,"sandbox-debug-request");
             wait_for(&mut rt,&rx,|s|s.sandbox_ui.diagnostics.ready());
@@ -1925,7 +3096,7 @@ mod api_acceptance {
         std::fs::create_dir(&profile.0).unwrap();
         let (mut rt,rx)=open(&profile);
         let mut screenshots=Screenshots::new();
-        wait_for(&mut rt,&rx,|s|s.selection.is_some()&&s.conversation.is_some()&&s.settings.is_some());
+        wait_for(&mut rt,&rx,|s|s.selection.is_some()&&s.sandbox_ui.conversation.snapshot().is_some()&&s.settings.is_some());
         rt.update_if(|s,_|{s.select_settings_tab(super::super::settings_state::Tab::General);s.settings_ui.expanded.insert("chat",true);true});
         rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         rt.update_if(|_,tx|{tx.scroll_into_view("chat-font-up");true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
@@ -1938,7 +3109,7 @@ mod api_acceptance {
         let who=rt.state.selection.unwrap().character;
         let event=ChatApi::publish_message(who,UserInput::new("Проверка оформления сообщения".into()).unwrap()).unwrap();
         rt.update_if(|s,_|{s.navigate(Page::Sandbox);s.dispatch(Command::Refresh);true});
-        wait_for(&mut rt,&rx,|s|s.conversation.as_ref().is_some_and(|v|v.messages.iter().any(|m|m.event_id==event)));
+        wait_for(&mut rt,&rx,|s|s.sandbox_ui.conversation.snapshot().is_some_and(|v|v.messages.iter().any(|m|m.event_id==event)));
         let key=format!("sandbox-bubble-{}-0",event.0);
         assert!(rt.presented(&key).unwrap().0[2]<=600.1);
         let (x,y)=rt.find(&key).unwrap();rt.secondary_down(x,y);rt.secondary_up(x,y);rt.frame(0.016);rt.settle_all();rt.frame(0.016);
@@ -1948,7 +3119,11 @@ mod api_acceptance {
         assert_eq!(clipboard.text().as_ref().map(|text|text.as_str()),Some("Проверка оформления сообщения"));
         let (x,y)=rt.find(&key).unwrap();rt.secondary_down(x,y);rt.secondary_up(x,y);rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         tap(&mut rt,"sandbox-message-edit");
-        rt.update_if(|s,_|{s.sandbox_ui.messages.edit.as_mut().unwrap().text.replace_text("Исправленное сообщение");true});
+        tap(&mut rt,"sandbox-message-edit-input");
+        rt.key(rune::KeyEvent {key:rune::Key::Command('a'),mods:rune::Mods{cmd:true,..Default::default()}});
+        rt.paste("Исправленное сообщение".to_owned());
+        rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        assert_eq!(rt.state.sandbox_ui.messages.edit.as_ref().unwrap().text.text,"Исправленное сообщение");
         tap(&mut rt,"sandbox-message-edit-save");
         wait_for(&mut rt,&rx,|s|s.sandbox_ui.change.is_some_and(|c|matches!(c.phase,ChangePhase::Confirm(_))));
         tap(&mut rt,"sandbox-change-abort");wait_for(&mut rt,&rx,|s|s.sandbox_ui.change.is_none());
@@ -1956,18 +3131,18 @@ mod api_acceptance {
         tap(&mut rt,"sandbox-message-edit-save");wait_for(&mut rt,&rx,|s|s.sandbox_ui.change.is_some_and(|c|matches!(c.phase,ChangePhase::Confirm(_))));
         let concurrent=ChatApi::publish_message(who,UserInput::new("Параллельное сообщение".into()).unwrap()).unwrap();
         tap(&mut rt,"sandbox-change-confirm");
-        wait_for(&mut rt,&rx,|s|s.sandbox_ui.change.is_none()&&s.conversation.as_ref().is_some_and(|v|v.messages.iter().any(|m|m.event_id==concurrent)));
+        wait_for(&mut rt,&rx,|s|s.sandbox_ui.change.is_none()&&s.sandbox_ui.conversation.snapshot().is_some_and(|v|v.messages.iter().any(|m|m.event_id==concurrent)));
         assert_eq!(rt.state.sandbox_ui.messages.edit.as_ref().unwrap().text.text,"Исправленное сообщение");
         assert!(rt.state.error.is_some());
         tap(&mut rt,"sandbox-message-edit-save");wait_for(&mut rt,&rx,|s|s.sandbox_ui.change.is_some_and(|c|matches!(c.phase,ChangePhase::Confirm(_))));
-        tap(&mut rt,"sandbox-change-confirm");wait_for(&mut rt,&rx,|s|s.sandbox_ui.change.is_none()&&s.conversation.as_ref().is_some_and(|v|v.messages.iter().any(|m|m.content=="Исправленное сообщение")));
+        tap(&mut rt,"sandbox-change-confirm");wait_for(&mut rt,&rx,|s|s.sandbox_ui.change.is_none()&&s.sandbox_ui.conversation.snapshot().is_some_and(|v|v.messages.iter().any(|m|m.content=="Исправленное сообщение")));
         assert!(rt.state.sandbox_ui.messages.edit.is_none());
-        let saved=rt.state.conversation.as_ref().unwrap().messages.clone();
-        let mut reply=saved[0].clone();reply.event_id=neuromita::timeline::EventId(uuid::Uuid::new_v4());reply.role=MessageRole::Assistant;reply.speaker=Some(CharacterId::Crazy.as_str().into());
+        let saved=rt.state.sandbox_ui.conversation.snapshot().unwrap().messages.clone();
+        let mut reply=(*saved[0]).clone();reply.event_id=neuromita::timeline::EventId(uuid::Uuid::new_v4());reply.role=MessageRole::Assistant;reply.speaker=Some(CharacterId::Crazy.as_str().into());
         let segments=vec![ResponseSegment{text:"Привет! Как твои дела?".into(),emotions:vec!["joy".into()],..Default::default()},ResponseSegment{text:"И тебе привет, Мила!".into(),target:Some("Mila".into()),..Default::default()}];
         reply.content=segments.iter().map(|s|s.text.as_str()).collect::<Vec<_>>().join(" ");reply.fields.insert("content".into(),serde_json::to_value(segments).unwrap());let reply_id=reply.event_id;
-        rt.update_if(move|s,tx|{let snapshot=s.conversation.as_mut().unwrap();snapshot.messages.push(reply);
-            snapshot.accepted_replies.insert(reply_id,neuromita::character::AcceptedReplyDetails {
+        rt.update_if(move|s,tx|{s.sandbox_ui.conversation.edit_snapshot(|snapshot| { Arc::make_mut(&mut snapshot.messages).push(Arc::new(reply));
+            Arc::make_mut(&mut snapshot.accepted_replies).insert(reply_id,neuromita::character::AcceptedReplyDetails {
                 state_change: Some(neuromita::character::state::CharacterStateDelta{attitude:2.5,boredom:-1.0,stress:0.0}),
                 effects: vec![
                     neuromita::character::AcceptedReplyEffect::Memory(neuromita::memory::MemoryChange::Upsert(neuromita::memory::MemoryRecord::fact(neuromita::memory::MemoryId::new(),neuromita::memory::MemoryPriority::Normal,"Принятая запись памяти"))),
@@ -1975,6 +3150,7 @@ mod api_acceptance {
                     neuromita::character::AcceptedReplyEffect::ReminderToolResult("Напоминание создано".into()),
                     neuromita::character::AcceptedReplyEffect::ReminderDeleted(neuromita::reminders::ReminderDeletion{reminder_id:neuromita::reminders::ReminderId(uuid::Uuid::new_v4()),number:3}),
                 ],
+            });
             });
             tx.scroll_to_bottom_instant("chat-scroll");true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         let disclosure=format!("sandbox-structured-{}",reply_id.0);let body=format!("sandbox-structured-body-{}",reply_id.0);
@@ -1984,7 +3160,7 @@ mod api_acceptance {
         screenshots.capture_at(&mut rt,"sandbox-messages-brief",Some(&disclosure));
         rt.update_if(|s,_|{std::sync::Arc::make_mut(s.settings.as_mut().unwrap()).values.interface.structured_display=StructuredDisplayMode::Json;true});
         screenshots.capture_at(&mut rt,"sandbox-messages-json",Some(&disclosure));
-        rt.update_if(move|s,_|{let snapshot=s.conversation.as_mut().unwrap();snapshot.messages=saved;snapshot.accepted_replies.remove(&reply_id);true});
+        rt.update_if(move|s,_|{s.sandbox_ui.conversation.edit_snapshot(|snapshot| { snapshot.messages=saved; Arc::make_mut(&mut snapshot.accepted_replies).remove(&reply_id); });true});
     }
 
     fn wait_thumbnail(rt:&mut Runtime<State>,rx:&mpsc::Receiver<Update>,key:&super::super::sandbox_thumbnails::ThumbnailKey) {
@@ -2045,7 +3221,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         std::fs::set_permissions(&executable,std::fs::Permissions::from_mode(0o700)).unwrap();
         let capture=VideoCapture::from_binary(executable.clone()).unwrap();
         let (mut rt,rx)=open_with_capture(&profile,Some(capture.clone()));
-        wait_for(&mut rt,&rx,|s|s.selection.is_some()&&s.settings.is_some()&&s.conversation.is_some()&&s.sandbox_ui.capture.as_ref().is_some_and(|v|v.available));
+        wait_for(&mut rt,&rx,|s|s.selection.is_some()&&s.settings.is_some()&&s.sandbox_ui.conversation.snapshot().is_some()&&s.sandbox_ui.capture.as_ref().is_some_and(|v|v.available));
         rt.update_if(|s,_|{s.select_settings_tab(super::super::settings_state::Tab::Section(SettingsArea::Images));true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         fn click(rt:&mut Runtime<State>,key:&str){let target=key.to_owned();rt.update_if(move|_,tx|{tx.scroll_into_view(&target);true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);tap(rt,key);}
         assert!(rt.state.sandbox_live()&&rt.state.sandbox_ui.media_idle());
@@ -2072,24 +3248,24 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         screenshots.capture_at(&mut rt,"capture-camera-settings",Some("capture-camera-value"));
         rt.update_if(|s,_|{s.navigate(Page::Sandbox);true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         tap(&mut rt,"sandbox-toggle-capture");
-        assert!(rt.find("sandbox-camera-grab").is_some());
+        assert!(rt.find("sandbox-attachment-menu-item-camera").is_some());
         assert!(rt.find("sandbox-list-cameras").is_none());
         screenshots.capture(&mut rt,"sandbox-attach-menu-webcam");
-        tap(&mut rt,"sandbox-camera-grab");
+        tap(&mut rt,"sandbox-attachment-menu-item-camera");
         wait_for(&mut rt,&rx,|s|s.sandbox_ui.has_preview()&&s.sandbox_ui.decoded());
         assert_eq!(rt.state.sandbox_ui.images[0].intrinsic_size(),Some([32.0,24.0]));
         tap(&mut rt,"sandbox-capture-discard");wait_for(&mut rt,&rx,|s|s.sandbox_ui.media_idle());
-        tap(&mut rt,"sandbox-toggle-capture");tap(&mut rt,"sandbox-screen-grab");
+        tap(&mut rt,"sandbox-toggle-capture");tap(&mut rt,"sandbox-attachment-menu-item-screen");
         wait_for(&mut rt,&rx,|s|s.sandbox_ui.has_preview()&&s.sandbox_ui.decoded());
         assert_eq!(rt.state.sandbox_ui.images[0].intrinsic_size(),Some([48.0,36.0]));
         tap(&mut rt,"sandbox-capture-discard");wait_for(&mut rt,&rx,|s|s.sandbox_ui.media_idle());
         std::fs::write(executable.with_extension("sh.reversed"),b"").unwrap();
-        tap(&mut rt,"sandbox-toggle-capture");tap(&mut rt,"sandbox-camera-grab");
+        tap(&mut rt,"sandbox-toggle-capture");tap(&mut rt,"sandbox-attachment-menu-item-camera");
         wait_for(&mut rt,&rx,|s|s.sandbox_ui.has_preview()&&s.sandbox_ui.decoded());
         assert_eq!(rt.state.sandbox_ui.images[0].intrinsic_size(),Some([32.0,24.0]));
         tap(&mut rt,"sandbox-capture-discard");wait_for(&mut rt,&rx,|s|s.sandbox_ui.media_idle());
         std::fs::write(executable.with_extension("sh.missing"),b"").unwrap();
-        tap(&mut rt,"sandbox-toggle-capture");tap(&mut rt,"sandbox-camera-grab");
+        tap(&mut rt,"sandbox-toggle-capture");tap(&mut rt,"sandbox-attachment-menu-item-camera");
         wait_for(&mut rt,&rx,|s|!s.sandbox_ui.capture_busy()&&s.sandbox_ui.capture.as_ref().is_some_and(|v|v.status.contains("Selected webcam is unavailable")));
         assert!(!rt.state.sandbox_ui.has_preview());
         assert!(rt.state.settings.as_ref().unwrap().values.capture.camera.device_id.is_some());
@@ -2171,7 +3347,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         }
         let (mut rt,rx)=open_with_capture(&profile,Some(capture.clone()));
         let mut screenshots=Screenshots::new();
-        wait_for(&mut rt,&rx,|s|s.selection.is_some() && s.settings.is_some() && s.conversation.is_some() && s.sandbox_ui.capture.as_ref().is_some_and(|v|v.available));
+        wait_for(&mut rt,&rx,|s|s.selection.is_some() && s.settings.is_some() && s.sandbox_ui.conversation.snapshot().is_some() && s.sandbox_ui.capture.as_ref().is_some_and(|v|v.available));
         if webcam {
             rt.update_if(|s,_|{
                 let mut cfg=s.settings.as_ref().unwrap().values.capture.clone();
@@ -2185,20 +3361,20 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         rt.update_if(|s,_|{s.api_ui.choose_template("ollama");s.api_ui.field_mut(Field::Endpoint).replace_text(&address);s.api_ui.field_mut(Field::Model).replace_text("capture-fixture");s.api_ui.model_changed();s.api_ui.field_mut(Field::Timeout).replace_text("30000");s.api_ui.field_mut(Field::Retries).replace_text("0");s.api_ui.stream=true;s.api_save();true});
         wait_for(&mut rt,&rx,|s|!s.api_ui.busy());assert!(rt.state.api_ui.record().is_some_and(|r|r.configured&&r.stream),"{:?}",rt.state.api_ui.error);
         rt.update_if(|s,_|{s.dispatch(Command::ActivePreset(preset));s.dispatch(Command::AssignAllPresets(who,neuromita::settings::PresetSelection::Specific(preset)));s.dispatch(Command::VoiceInLauncher(false));true});
-        wait_for(&mut rt,&rx,|s|s.conversation.as_ref().is_some_and(|v|v.model.as_ref().is_ok_and(|m|m=="capture-fixture"))&&s.settings.as_ref().is_some_and(|v|!v.values.voice.in_launcher));
-        let grab=if webcam{"sandbox-camera-grab"}else{"sandbox-screen-grab"};
+        wait_for(&mut rt,&rx,|s|s.sandbox_ui.conversation.snapshot().is_some_and(|v|v.model.as_ref().is_ok_and(|m|m=="capture-fixture"))&&s.settings.as_ref().is_some_and(|v|!v.values.voice.in_launcher));
+        let grab=if webcam{"sandbox-attachment-menu-item-camera"}else{"sandbox-attachment-menu-item-screen"};
         let expected_source=if webcam{"webcam"}else{"screen"};
         rt.update_if(|s,_|{s.navigate(Page::Sandbox);true});
         rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         let origin=rt.state.origin().unwrap();
-        let count=rt.state.conversation.as_ref().unwrap().messages.len();
+        let count=rt.state.sandbox_ui.conversation.snapshot().unwrap().messages.len();
         let before_menu=rt.presented("chat-composer").unwrap().0;
         screenshots.capture(&mut rt,"sandbox-composer-clean");
         tap(&mut rt,"sandbox-toggle-capture");
         assert_eq!(rt.presented("chat-composer").unwrap().0,before_menu);
         assert!(rt.find("sandbox-attachment-menu").is_some());
-        assert!(rt.find("sandbox-file-picker").is_some());
-        assert!(rt.find("sandbox-camera-grab").is_some());
+        assert!(rt.find("sandbox-attachment-menu-item-file").is_some());
+        assert!(rt.find("sandbox-attachment-menu-item-camera").is_some());
         assert!(rt.find("sandbox-capture-settings").is_none());
         assert!(rt.find("sandbox-media-scroll").is_none());
         screenshots.capture(&mut rt,"sandbox-attachment-popover");
@@ -2216,7 +3392,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         assert!(!rt.state.sandbox_ui.attach_menu_open);
         wait_for(&mut rt,&rx,|s|s.sandbox_ui.has_preview() && s.sandbox_ui.decoded());
         assert_eq!(rt.state.sandbox_ui.images.len(),1);
-        assert_eq!(rt.state.conversation.as_ref().unwrap().messages.len(),count);
+        assert_eq!(rt.state.sandbox_ui.conversation.snapshot().unwrap().messages.len(),count);
         assert!(rt.presented("sandbox-capture-preview-0").is_none());
         screenshots.capture(&mut rt,"sandbox-native-capture-collapsed");
         tap(&mut rt,"sandbox-capture-preview-toggle");assert!(rt.presented("sandbox-capture-preview-0").is_some());
@@ -2224,43 +3400,45 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         tap(&mut rt,"sandbox-capture-preview-toggle");assert!(rt.presented("sandbox-capture-preview-0").is_none());
         tap(&mut rt,"sandbox-capture-discard");
         wait_for(&mut rt,&rx,|s|!s.sandbox_ui.has_preview() && !s.sandbox_ui.capture_busy());
-        assert_eq!(rt.state.conversation.as_ref().unwrap().messages.len(),count);
+        assert_eq!(rt.state.sandbox_ui.conversation.snapshot().unwrap().messages.len(),count);
         tap(&mut rt,"sandbox-toggle-capture");
         tap(&mut rt,grab);
         wait_for(&mut rt,&rx,|s|s.sandbox_ui.has_preview() && s.sandbox_ui.decoded());
         let stale=rt.state.sandbox_ui.capture.as_ref().unwrap().preview_id.unwrap();
         let other=ChatApi::publish_message(origin.character,UserInput::new("Concurrent fixture".into()).unwrap()).unwrap();
-        rt.update_if(|s,_|{s.dispatch(Command::Refresh);s.draft.replace_text("Не терять черновик");s.draft_changed();true});
-        wait_for(&mut rt,&rx,|s|s.conversation.as_ref().is_some_and(|v|v.messages.iter().any(|m|m.event_id==other)));
+        rt.update_if(|s,_|{s.dispatch(Command::Refresh);s.sandbox_ui.composer.editor.replace_text("Не терять черновик");s.draft_changed();true});
+        wait_for(&mut rt,&rx,|s|s.sandbox_ui.conversation.snapshot().is_some_and(|v|v.messages.iter().any(|m|m.event_id==other)));
         tap(&mut rt,"chat-send");
         wait_for(&mut rt,&rx,|s|s.sandbox_ui.capture.as_ref().is_some_and(|v|!v.status.is_empty()) && !s.sandbox_ui.message_pending());
         assert_eq!(rt.state.sandbox_ui.capture.as_ref().unwrap().preview_id,Some(stale));
-        assert_eq!(rt.state.draft.text,"Не терять черновик");
+        assert_eq!(rt.state.sandbox_ui.composer.editor.text,"Не терять черновик");
         tap(&mut rt,"sandbox-capture-discard");
         wait_for(&mut rt,&rx,|s|!s.sandbox_ui.has_preview() && !s.sandbox_ui.capture_busy());
         tap(&mut rt,"sandbox-toggle-capture");
         tap(&mut rt,grab);
         wait_for(&mut rt,&rx,|s|s.sandbox_ui.has_preview() && s.sandbox_ui.decoded());
         rt.update_if(|s,_|{s.dispatch(Command::Select(origin,CharacterId::Kind));true});
-        wait_for(&mut rt,&rx,|s|s.selection.is_some_and(|v|v.character==CharacterId::Kind) && s.conversation.as_ref().is_some_and(|v|v.character==CharacterId::Kind) && !s.sandbox_ui.has_preview());
+        wait_for(&mut rt,&rx,|s|s.selection.is_some_and(|v|v.character==CharacterId::Kind) && s.sandbox_ui.conversation.snapshot().is_some_and(|v|v.character==CharacterId::Kind) && !s.sandbox_ui.has_preview());
         rt.update_if(|s,_|{let o=s.origin().unwrap();s.dispatch(Command::Select(o,origin.character));true});
-        wait_for(&mut rt,&rx,|s|s.selection.is_some_and(|v|v.character==origin.character) && s.conversation.as_ref().is_some_and(|v|v.character==origin.character));
+        wait_for(&mut rt,&rx,|s|s.selection.is_some_and(|v|v.character==origin.character) && s.sandbox_ui.conversation.snapshot().is_some_and(|v|v.character==origin.character));
         if !rt.state.sandbox_ui.attach_menu_open { tap(&mut rt,"sandbox-toggle-capture"); }
         tap(&mut rt,grab);
         wait_for(&mut rt,&rx,|s|s.sandbox_ui.has_preview() && s.sandbox_ui.decoded());
-        rt.update_if(|s,_|{s.draft.replace_text("Кадры для проверки");s.draft_changed();true});
+        rt.update_if(|s,_|{s.sandbox_ui.composer.editor.replace_text("Кадры для проверки");s.draft_changed();true});
+        rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         tap(&mut rt,"chat-send");
-        wait_for(&mut rt,&rx,|s|!s.sandbox_ui.has_preview()&&!s.sandbox_ui.message_pending()&&s.conversation.as_ref().is_some_and(|v|v.requests.requests.iter().any(|r|matches!(r.snapshot.state,RequestState::Finished(RequestOutcome::Success(_))))));
-        let message=rt.state.conversation.as_ref().unwrap().messages.iter().find(|m|m.role==MessageRole::User&&m.content=="Кадры для проверки").unwrap();
+        wait_for(&mut rt,&rx,|s|!s.sandbox_ui.has_preview()&&!s.sandbox_ui.message_pending()&&s.sandbox_ui.conversation.snapshot().is_some_and(|v|v.requests.requests.iter().any(|r|matches!(r.snapshot.state,RequestState::Finished(RequestOutcome::Success(_))))));
+        let message=rt.state.sandbox_ui.conversation.snapshot().unwrap().messages.iter().find(|m|m.role==MessageRole::User&&m.content=="Кадры для проверки").unwrap();
         assert_eq!(message.fields["provenance"],serde_json::json!({"source":expected_source,"perspective":"player","representation":"frame","trigger":"explicit_send"}));
         let id=message.event_id;let parts=parse_message_content(&message.fields["content"]).unwrap();
         assert_eq!(parts.iter().filter(|part|part.asset().is_some()).count(),1);
         assert_wire(requests.recv_timeout(Duration::from_secs(3)).unwrap(),"Кадры для проверки",&parts);
-        assert!(rt.state.draft.text.is_empty());
+        assert!(rt.state.sandbox_ui.composer.editor.text.is_empty());
         assert!(rt.find("sandbox-buffer-screen-start").is_none());
         assert!(rt.find("sandbox-auto-attach-indicator").is_none());
         std::fs::write(executable.with_extension("sh.fail"), b"").unwrap();
-        rt.update_if(|s,_|{s.draft.replace_text("Только текст");s.draft_changed();true});
+        rt.update_if(|s,_|{s.sandbox_ui.composer.editor.replace_text("Только текст");s.draft_changed();true});
+        rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         tap(&mut rt,"chat-send");
         let text_wire = requests.recv_timeout(Duration::from_secs(8)).expect("text send must not use capture");
         let text = text_wire["messages"].as_array().unwrap().iter().find(|m|m["role"]=="user"&&m["content"].as_str().is_some_and(|v|v.contains("Только текст")));
@@ -2270,9 +3448,9 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         server.join().unwrap();
         drop(rt);drop(rx);
         let (mut rt,rx)=open_with_capture(&profile,Some(capture));
-        wait_for(&mut rt,&rx,|s|s.conversation.as_ref().is_some_and(|v|v.messages.iter().any(|m|m.event_id==id)));
+        wait_for(&mut rt,&rx,|s|s.sandbox_ui.conversation.snapshot().is_some_and(|v|v.messages.iter().any(|m|m.event_id==id)));
         rt.update_if(|s,_|{s.navigate(Page::Sandbox);true});
-        let snapshot=rt.state.conversation.as_ref().unwrap();
+        let snapshot=rt.state.sandbox_ui.conversation.snapshot().unwrap();
         let message=snapshot.messages.iter().find(|m|m.event_id==id).unwrap();
         assert_eq!(parse_message_content(&message.fields["content"]).unwrap(),parts);
         assert_eq!(message.fields["provenance"]["source"],expected_source);
@@ -2290,7 +3468,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         let profile=Profile(std::env::temp_dir().join(format!("rune-series-{}",uuid::Uuid::new_v4())));
         std::fs::create_dir(&profile.0).unwrap();
         let (mut rt,rx)=open(&profile);let mut screenshots=Screenshots::new();
-        wait_for(&mut rt,&rx,|s|s.selection.is_some()&&s.conversation.is_some());
+        wait_for(&mut rt,&rx,|s|s.selection.is_some()&&s.sandbox_ui.conversation.snapshot().is_some());
         rt.update_if(|s,_|{s.navigate(Page::Sandbox);true});
         let origin=rt.state.origin().unwrap();let who=origin.character;
         let store=TimelineAssetStore::new(profile.0.join("TimelineAssets"),8*1024*1024).unwrap();
@@ -2299,9 +3477,19 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         let single=neuromita::timeline::file_attachments::compose_local_file_message(who,String::new(),TimelineMessagePart::Image{asset:assets[0].clone()}).unwrap();
         let single_id=ChatApi::publish_conversation_message(single).unwrap();
         rt.update_if(|s,_|{s.dispatch(Command::Refresh);true});
-        wait_for(&mut rt,&rx,|s|s.conversation.as_ref().is_some_and(|v|v.messages.iter().any(|m|m.event_id==single_id)));
+        wait_for(&mut rt,&rx,|s|s.sandbox_ui.conversation.snapshot().is_some_and(|v|v.messages.iter().any(|m|m.event_id==single_id)));
         let single_key=ThumbnailKey{event:single_id,part:0,asset:assets[0].clone()};
         wait_thumbnail(&mut rt,&rx,&single_key);
+        let image_size = |rt: &Runtime<State>| rt.state.sandbox_ui.messages.thumbnails.get(&single_key).unwrap().as_ref().unwrap().size().unwrap();
+        assert_eq!(image_size(&rt)[0], 128);
+        rt.set_viewport((1440.0, 900.0), 1.25);
+        rt.frame(0.016); rt.frame(0.016);
+        wait_thumbnail(&mut rt, &rx, &single_key);
+        assert_eq!(image_size(&rt)[0], 160);
+        rt.set_viewport((1440.0, 900.0), 1.0);
+        rt.frame(0.016); rt.frame(0.016);
+        wait_thumbnail(&mut rt, &rx, &single_key);
+        assert_eq!(image_size(&rt)[0], 128);
         let single_widget=format!("sandbox-attachment-{}-0",single_id.0);
         screenshots.capture_at(&mut rt,"sandbox-single-thumbnail",Some(&single_widget));
         let parts:Vec<_>=(0..6).map(|i|TimelineMessagePart::Image{asset:assets[i%3].clone()}).collect();
@@ -2309,7 +3497,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         message.audience=ConversationAudience::player_to(who);
         let event=ChatApi::publish_conversation_message(message).unwrap();
         rt.update_if(|s,_|{s.dispatch(Command::Refresh);true});
-        wait_for(&mut rt,&rx,|s|s.conversation.as_ref().is_some_and(|v|v.messages.iter().any(|m|m.event_id==event)));
+        wait_for(&mut rt,&rx,|s|s.sandbox_ui.conversation.snapshot().is_some_and(|v|v.messages.iter().any(|m|m.event_id==event)));
         let toggle=format!("sandbox-image-series-toggle-{}",event.0);
         let strip=format!("sandbox-image-series-strip-{}",event.0);
         let tile=|i|format!("sandbox-attachment-{}-{i}",event.0);
@@ -2334,22 +3522,22 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         wait_for(&mut rt,&rx,|s|s.sandbox_ui.messages.image.as_ref().is_some_and(|v|v.result.is_some()));
         let ticket=rt.state.sandbox_ui.messages.image.as_ref().unwrap().ticket;
         rt.update_if(|s,_|{s.dispatch(Command::Select(origin,CharacterId::Kind));true});
-        wait_for(&mut rt,&rx,|s|s.selection.is_some_and(|v|v.character==CharacterId::Kind)&&s.conversation.as_ref().is_some_and(|v|v.character==CharacterId::Kind));
+        wait_for(&mut rt,&rx,|s|s.selection.is_some_and(|v|v.character==CharacterId::Kind)&&s.sandbox_ui.conversation.snapshot().is_some_and(|v|v.character==CharacterId::Kind));
         assert!(rt.state.sandbox_ui.messages.image.is_none());assert!(rt.state.sandbox_ui.messages.thumbnails.get(&last_key).is_some());
-        assert!(rt.state.conversation.as_ref().unwrap().messages.iter().any(|m|m.event_id==event));
+        assert!(rt.state.sandbox_ui.conversation.snapshot().unwrap().messages.iter().any(|m|m.event_id==event));
         assert!(!rt.state.apply(UiUpdate::MessageImage(origin,ticket,Ok(source[2].to_vec()))));
         rt.update_if(|s,_|{s.sandbox_open_image(event,5);true});
         wait_for(&mut rt,&rx,|s|s.sandbox_ui.messages.image.as_ref().is_some_and(|v|v.result.as_ref().is_some_and(Result::is_ok)));
         rt.update_if(|s,_|{s.sandbox_ui.messages.image=None;true});
         let kind_origin=rt.state.origin().unwrap();rt.update_if(|s,_|{s.dispatch(Command::Select(kind_origin,who));true});
-        wait_for(&mut rt,&rx,|s|s.selection.is_some_and(|v|v.character==who)&&s.conversation.as_ref().is_some_and(|v|v.character==who));
+        wait_for(&mut rt,&rx,|s|s.selection.is_some_and(|v|v.character==who)&&s.sandbox_ui.conversation.snapshot().is_some_and(|v|v.character==who));
         let bubble=format!("sandbox-bubble-{}-0",event.0);
         rt.update_if(|_,tx|{tx.scroll_into_view(&bubble);true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         let (x,y)=rt.find(&bubble).unwrap();rt.secondary_down(x,y);rt.secondary_up(x,y);rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         tap(&mut rt,"sandbox-message-delete");
         wait_for(&mut rt,&rx,|s|s.sandbox_ui.change.is_some_and(|v|matches!(v.phase,ChangePhase::Confirm(_))));
         tap(&mut rt,"sandbox-change-confirm");
-        wait_for(&mut rt,&rx,|s|s.sandbox_ui.change.is_none()&&s.conversation.as_ref().is_some_and(|v|!v.messages.iter().any(|m|m.event_id==event)));
+        wait_for(&mut rt,&rx,|s|s.sandbox_ui.change.is_none()&&s.sandbox_ui.conversation.snapshot().is_some_and(|v|!v.messages.iter().any(|m|m.event_id==event)));
         assert!(rt.presented(&strip).is_none());assert!(rt.state.sandbox_ui.messages.thumbnails.get(&first_key).is_none());
         rt.update_if(|s,_|{s.sandbox_open_image(event,0);true});assert!(rt.state.sandbox_ui.messages.image.is_none());
     }
@@ -2370,7 +3558,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         values.game_link.ignore_requests = false;
         state.connection = Connection::Connected("fixture".into());
         state.selection = Some(ChatSelection { character: neuromita::character::CharacterId::Crazy, revision: 1 });
-        state.game_sessions = Some(0);
+        state.games_ui.link_sessions = Some(0);
         state.sandbox_ui.capture = Some(crate::desktop_common::capture::View {
             available: true, cameras: Vec::new(), camera_ids: Vec::new(),
             camera_inventory: uuid::Uuid::nil(), busy: false, frames: std::sync::Arc::from([]),
@@ -2383,6 +3571,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         let rect = |rt: &Runtime<State>, key: &str| rt.presented(key).unwrap_or_else(|| panic!("missing {key}")).0;
         let settle = |rt: &mut Runtime<State>| { rt.frame(0.016); rt.settle_all(); rt.frame(0.016); };
         settle(&mut rt);
+        let mut shots = Screenshots::new();
         for (w, h) in [(1440.0, 900.0), (1120.0, 680.0)] {
             rt.set_viewport((w,h), 1.0);
             for (tab, key) in [
@@ -2407,6 +3596,11 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
                         y = top;
                         assert!((rect(&rt, &format!("sandbox-{switch}-toggle"))[0]-x).abs() <= 0.6);
                         assert!(rt.find(&format!("sandbox-status-{row}-settings")).is_none());
+                        let tile = ["ready", "action", "off", "error", "unknown"].into_iter()
+                            .filter_map(|kind| rt.presented(&format!("sandbox-status-{row}-{kind}")))
+                            .map(|pair| pair.0).collect::<Vec<_>>();
+                        assert_eq!(tile.len(), 1, "{row} needs one state icon");
+                        assert_eq!([tile[0][2],tile[0][3]], [32.0,32.0]);
                     }
                     assert!(rt.find("sandbox-status-game-action").is_some());
                     assert!(rt.find("sandbox-status-mic-action").is_some());
@@ -2414,6 +3608,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
                     assert!(rt.find("sandbox-status-webcam-action").is_some());
                     assert!(rt.find("sandbox-mic-instant-row").is_none());
                     assert!(rt.find("sandbox-capability-observations-divider").is_none());
+                    shots.capture_current(&mut rt, &format!("sandbox-capability-icons-{w}x{h}"), w as u32, h as u32);
                 }
                 assert!(rt.find("sandbox-game-requests-toggle").is_none());
                 assert!(!rt.a11y_json().contains("Запросы из игры"));
@@ -2429,37 +3624,43 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
             }
         }
         rt.pointer_move(1.0, 1.0);
-        let mut images = Screenshots::new();
         for (tab, name) in [(InspectorTab::Session,"inspector-session"),(InspectorTab::State,"inspector-state"),(InspectorTab::Debug,"inspector-debug"),(InspectorTab::Actions,"inspector-more")] {
             rt.update(move |s, _| s.sandbox_ui.inspector = tab);
             settle(&mut rt);
-            images.capture(&mut rt, name);
+            shots.capture(&mut rt, name);
         }
         rt.update(|s, _| {
             s.sandbox_ui.inspector = InspectorTab::Session;
-            s.game_sessions = Some(2);
+            s.games_ui.link_sessions = Some(2);
             s.asr_ui.session = SpeechSessionSnapshot { phase: SpeechSessionPhase::Listening, ..Default::default() };
         });
         settle(&mut rt);
         assert!(rt.find("sandbox-status-game-ready").is_some() && rt.find("sandbox-status-mic-ready").is_some());
         rt.update(|s, _| s.asr_ui.session.phase = SpeechSessionPhase::Failed);
         settle(&mut rt);
-        assert!(rt.find("sandbox-status-mic-off").is_some());
+        assert!(rt.find("sandbox-status-mic-error").is_some());
+        assert!(rt.find("sandbox-status-mic-off").is_none());
+        shots.capture_current(&mut rt, "sandbox-capability-icons-error-1440x900", 1440, 900);
         assert!(rt.a11y_json().contains("Ошибка микрофона") || rt.a11y_json().contains("Не удалось открыть микрофон"));
         while commands.try_recv().is_ok() {}
         tap(&mut rt,"sandbox-game-toggle");
-        assert!(matches!(commands.try_recv().unwrap(), Command::SaveStandard(_, StandardSettingsEdit::GameLink(v)) if !v.enabled && !v.ignore_requests));
+        let Command::SettingsEdit(ticket, crate::desktop_common::runtime::SettingsMutation::Standard(_, StandardSettingsEdit::GameLink(v))) = commands.try_recv().unwrap() else { panic!("expected game link edit") };
+        assert!(!v.enabled && !v.ignore_requests);
         tap(&mut rt,"sandbox-mic-toggle");
         assert!(commands.try_recv().is_err(), "pending save should lock other toggles");
-        rt.update(|s,_| { s.apply(UiUpdate::AdminError("rejected".into())); });
+        rt.update(|s,_| { s.apply(UiUpdate::SettingsReceipt(ticket,Err("rejected".into()))); });
         settle(&mut rt);
         assert!(rt.find("sandbox-status-game-ready").is_some(), "rejection changed the observed permission");
         tap(&mut rt,"sandbox-screen-toggle");
-        assert!(matches!(commands.try_recv().unwrap(), Command::SaveStandard(_, StandardSettingsEdit::Capture(v)) if !v.screen_allowed && v.webcam_allowed));
+        let Command::SettingsEdit(ticket, crate::desktop_common::runtime::SettingsMutation::Standard(_, StandardSettingsEdit::Capture(v))) = commands.try_recv().unwrap() else { panic!("expected capture edit") };
+        assert!(!v.screen_allowed && v.webcam_allowed);
         rt.update(|s,_| {
             let snapshot = std::sync::Arc::make_mut(s.settings.as_mut().unwrap());
             snapshot.values.capture.screen_allowed = false;
-            s.settings_ui.observe(&snapshot.values,true);
+            snapshot.revision += 1;
+            let revision = snapshot.revision;
+            s.settings_ui.observe(&snapshot.values,revision);
+            s.apply(UiUpdate::SettingsReceipt(ticket,Ok(revision)));
         });
         settle(&mut rt);
         assert!(rt.find("sandbox-status-screen-off").is_some());
@@ -2468,11 +3669,11 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         assert_eq!(rt.presented_focus_key(),Some("sandbox-webcam-toggle"));
         rt.key(rune::KeyEvent { key:rune::Key::Text(" ".into()), mods:Default::default() });
         settle(&mut rt);
-        assert!(matches!(commands.try_recv().unwrap(), Command::SaveStandard(_, StandardSettingsEdit::Capture(v)) if !v.screen_allowed && !v.webcam_allowed));
+        assert!(matches!(commands.try_recv().unwrap(), Command::SettingsEdit(_, crate::desktop_common::runtime::SettingsMutation::Standard(_, StandardSettingsEdit::Capture(v))) if !v.screen_allowed && !v.webcam_allowed));
         rt.update(|s,_| s.settings_ui.failed());
         settle(&mut rt);
         tap(&mut rt,"sandbox-mic-toggle");
-        assert!(matches!(commands.try_recv().unwrap(), Command::AsrWorkerEnabled(false)));
+        assert!(matches!(commands.try_recv().unwrap(), Command::SettingsEdit(_, crate::desktop_common::runtime::SettingsMutation::AsrEnabled(false))));
         assert!(commands.try_recv().is_err());
         rt.update(|_,tx| tx.focus("sandbox-open-character-settings",true));
         settle(&mut rt);
@@ -2497,7 +3698,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         settle(&mut rt);
         while commands.try_recv().is_ok() {}
         tap(&mut rt,"game-ignore-requests");
-        assert!(matches!(commands.try_recv().unwrap(), Command::SaveStandard(_, StandardSettingsEdit::GameLink(v)) if v.enabled && v.ignore_requests));
+        assert!(matches!(commands.try_recv().unwrap(), Command::SettingsEdit(_, crate::desktop_common::runtime::SettingsMutation::Standard(_, StandardSettingsEdit::GameLink(v))) if v.enabled && v.ignore_requests));
         rt.update(|s,_| {
             s.settings_ui.failed();
             s.select_settings_tab(super::super::settings_state::Tab::Section(SettingsArea::Asr));
@@ -2515,7 +3716,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         std::fs::create_dir(&profile.0).unwrap();
         let (mut rt,rx)=open(&profile);
         let mut screenshots = Screenshots::new();
-        wait_for(&mut rt,&rx,|s|s.selection.is_some() && s.conversation.is_some());
+        wait_for(&mut rt,&rx,|s|s.selection.is_some() && s.sandbox_ui.conversation.snapshot().is_some());
         rt.update_if(|s,_|{s.navigate(Page::Sandbox);true});
         rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         assert_eq!(rt.state.sandbox_ui.inspector,InspectorTab::Session);
@@ -2536,7 +3737,8 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
             let composer=rt.presented("chat-composer").unwrap().0;
             assert!(composer[2] <= 780.1,"composer width: {composer:?}");
             assert!(composer[1]+composer[3] < h-60.0,"empty composer should sit near the greeting: {composer:?}");
-            tap(&mut rt,"sandbox-inspector-toggle");
+            rt.update(|_,tx|tx.focus("sandbox-inspector-toggle",true));rt.frame(0.016);assert_eq!(rt.presented_focus_key(),Some("sandbox-inspector-toggle"));
+            rt.key(rune::KeyEvent{key:rune::Key::Enter,mods:Default::default()});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
             let inspector=rt.presented("sandbox-inspector").unwrap().0;
             let trigger=rt.presented("sandbox-inspector-toggle").unwrap().0;
             assert!((inspector[2]-320.0).abs()<1.0,"inspector width: {inspector:?}");
@@ -2577,20 +3779,23 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         tap(&mut rt,"sandbox-inspector-session");
         tap(&mut rt,"sandbox-inspector-close");
         tap(&mut rt,"sandbox-character-trigger");
-        tap(&mut rt,"sandbox-character-Kind");
-        wait_for(&mut rt,&rx,|s|s.selection.is_some_and(|v|v.character==CharacterId::Kind) && s.conversation.as_ref().is_some_and(|v|v.character==CharacterId::Kind));
+        rt.update(|_,tx|tx.focus("sandbox-character-choice-item-Kind",true));rt.frame(0.016);
+        assert_eq!(rt.presented_focus_key(),Some("sandbox-character-choice-item-Kind"));
+        assert_eq!(rt.state.selection.unwrap().character,CharacterId::Crazy);
+        rt.key(rune::KeyEvent{key:rune::Key::Enter,mods:Default::default()});rt.frame(0.016);
+        wait_for(&mut rt,&rx,|s|s.selection.is_some_and(|v|v.character==CharacterId::Kind) && s.sandbox_ui.conversation.snapshot().is_some_and(|v|v.character==CharacterId::Kind));
         assert!(!rt.state.sandbox_ui.diagnostics.open);
-        tap(&mut rt,"sandbox-character-trigger");tap(&mut rt,"sandbox-character-Crazy");
-        wait_for(&mut rt,&rx,|s|s.origin().is_some_and(|o|o.character==CharacterId::Crazy && o.selection_revision!=first.selection_revision) && s.conversation.as_ref().is_some_and(|v|v.character==CharacterId::Crazy));
+        tap(&mut rt,"sandbox-character-trigger");tap(&mut rt,"sandbox-character-choice-item-Crazy");
+        wait_for(&mut rt,&rx,|s|s.origin().is_some_and(|o|o.character==CharacterId::Crazy && o.selection_revision!=first.selection_revision) && s.sandbox_ui.conversation.snapshot().is_some_and(|v|v.character==CharacterId::Crazy));
         let origin=rt.state.origin().unwrap();
         let path=profile.0.join("sandbox-attachment.txt");
-        let count=rt.state.conversation.as_ref().unwrap().messages.len();
+        let count=rt.state.sandbox_ui.conversation.snapshot().unwrap().messages.len();
         rt.update_if(|s,_|{s.stage_file(first,path.clone());true});
         assert!(rt.state.sandbox_ui.file.is_none());
-        rt.update_if(|s,_|{s.draft.replace_text("Проверка вложения");s.draft_changed();s.stage_file(origin,path.clone());s.commit_file();true});
+        rt.update_if(|s,_|{s.sandbox_ui.composer.editor.replace_text("Проверка вложения");s.draft_changed();s.stage_file(origin,path.clone());s.commit_file();true});
         wait_for(&mut rt,&rx,|s|!s.sandbox_ui.message_pending());
         assert!(rt.state.sandbox_ui.file.is_some());
-        assert_eq!(rt.state.draft.text,"Проверка вложения");
+        assert_eq!(rt.state.sandbox_ui.composer.editor.text,"Проверка вложения");
         assert!(rt.state.error.is_some());
         screenshots.capture(&mut rt,"sandbox-staged");
         rt.set_viewport((1120.0,680.0),1.0);rt.frame(0.016);rt.settle_all();rt.frame(0.016);
@@ -2601,11 +3806,11 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         rt.set_viewport((1440.0,900.0),1.0);rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         std::fs::write(&path,b"sandbox fixture").unwrap();
         rt.update_if(|s,_|{s.commit_file();true});
-        wait_for(&mut rt,&rx,|s|s.sandbox_ui.file.is_none() && s.conversation.as_ref().is_some_and(|v|v.messages.len()==count+1));
-        let message=rt.state.conversation.as_ref().unwrap().messages.last().unwrap();
+        wait_for(&mut rt,&rx,|s|s.sandbox_ui.file.is_none() && s.sandbox_ui.conversation.snapshot().is_some_and(|v|v.messages.len()==count+1));
+        let message=rt.state.sandbox_ui.conversation.snapshot().unwrap().messages.last().unwrap();
         assert_eq!(message.content,"Проверка вложения");
         assert_eq!(parse_message_content(&message.fields["content"]).unwrap().iter().filter(|part|part.asset().is_some()).count(),1);
-        assert!(rt.state.draft.text.is_empty());
+        assert!(rt.state.sandbox_ui.composer.editor.text.is_empty());
         let asset_key = format!("sandbox-attachment-{}-1",message.event_id.0);
         assert!(rt.find(&asset_key).is_some(), "committed attachment missing from history");
         assert!(rt.presented("sandbox-empty-state").is_none());
@@ -2622,63 +3827,84 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         wait_for(&mut rt,&rx,|s|s.sandbox_ui.change.is_some_and(|v|v.kind==ChangeKind::Clear && matches!(v.phase,ChangePhase::Confirm(_))));
         tap(&mut rt,"sandbox-change-abort");
         wait_for(&mut rt,&rx,|s|s.sandbox_ui.change.is_none());
-        assert_eq!(rt.state.conversation.as_ref().unwrap().messages.len(),count+1);
+        assert_eq!(rt.state.sandbox_ui.conversation.snapshot().unwrap().messages.len(),count+1);
         tap(&mut rt,"sandbox-inspector-toggle");
         tap(&mut rt,"sandbox-clear");
         wait_for(&mut rt,&rx,|s|s.sandbox_ui.change.is_some_and(|v|matches!(v.phase,ChangePhase::Confirm(_))));
         tap(&mut rt,"sandbox-change-confirm");
-        wait_for(&mut rt,&rx,|s|s.sandbox_ui.change.is_none() && s.conversation.as_ref().is_some_and(|v|v.messages.is_empty()));
+        wait_for(&mut rt,&rx,|s|s.sandbox_ui.change.is_none() && s.sandbox_ui.conversation.snapshot().is_some_and(|v|v.messages.is_empty()));
         tap(&mut rt,"nav-home");
         assert_eq!(rt.state.page,Page::Home);
     }
 
     fn check_history_navigation(rt: &mut Runtime<State>, screenshots: &mut Screenshots) {
-        let snapshot = rt.state.conversation.as_ref().unwrap();
-        let saved = snapshot.messages.clone();
-        let sample = saved.last().unwrap().clone();
-        let rows: Vec<_> = (0..250).map(|i| {
-            let mut row = sample.clone();
-            row.event_id = neuromita::timeline::EventId(uuid::Uuid::new_v4());
-            row.sequence = i;
-            row.content = format!("UI history fixture {i}");
-            row
+        let snapshot=rt.state.sandbox_ui.conversation.snapshot().unwrap();
+        let saved=snapshot.messages.clone();
+        let sample=saved.last().unwrap().as_ref().clone();
+        let rows:Vec<_>=(0..10_000).map(|i| {
+            let mut row=sample.clone();
+            row.event_id=neuromita::timeline::EventId(uuid::Uuid::new_v4());
+            row.sequence=i;
+            row.content=format!("UI history fixture {i}");
+            row.fields.insert("content".into(), serde_json::Value::String(row.content.clone()));
+            row.request_id=None;
+            Arc::new(row)
         }).collect();
-        let hidden = rows[100].event_id.0.to_string();
-        let first = rows[200].event_id.0.to_string();
-        let newest = rows[249].event_id.0.to_string();
+        let oldest=rows[0].event_id.0.to_string();
+        let middle=rows[5000].event_id.0.to_string();
+        let newest=rows[9999].event_id.0.to_string();
+        let original_ids:std::collections::HashSet<_>=rows.iter().map(|m|m.event_id.0.to_string()).collect();
         rt.update_if(move |s,tx| {
-            let snapshot = s.conversation.as_mut().unwrap();
-            snapshot.messages = rows;
-            s.sandbox_ui.history.observe(snapshot.selection,snapshot.messages.len(),true);
+            s.sandbox_ui.conversation.edit_snapshot(|snapshot| snapshot.messages=Arc::new(rows.into_iter().collect()));
             tx.scroll_to_bottom_instant("chat-scroll");
             true
         });
         rt.frame(0.016);rt.settle_all();rt.frame(0.016);
-        assert_eq!(rt.state.sandbox_ui.history.start(250),200);
+        assert_eq!(rt.state.sandbox_ui.conversation.history().len(true),10_000);
         assert!(rt.presented(&newest).is_some());
-        assert!(rt.presented(&hidden).is_none());
-        rt.update_if(|_,tx| {tx.scroll_to_y("chat-scroll",0.0);true});
-        rt.frame(0.016);rt.frame(0.016);
+        assert!(rt.presented(&oldest).is_none());
+        let mounted=|rt:&Runtime<State>|rt.elements().iter().filter(|e|e.path.rsplit('/').next().is_some_and(|key|original_ids.contains(key))).count();
+        assert!(mounted(rt)<250,"unbounded mounted history: {}",mounted(rt));
+        let target=middle.clone();
+        rt.update_if(move |_,tx| {tx.scroll_center_in_instant("chat-scroll",&target);true});
+        for _ in 0..8 {rt.frame(0.016);}
+        println!("virtual history mounted={} target={:?} viewport={:?}", mounted(rt), rt.presented(&middle),rt.presented("chat-scroll"));
         assert!(!rt.state.sandbox_ui.chat_at_bottom);
-        let before = rt.presented(&first).unwrap().0[1];
-        let (x,y) = rt.find("sandbox-older").unwrap();
-        rt.pointer_down(x,y);rt.pointer_up(x,y);
-        rt.frame(0.016);rt.frame(0.016);
-        assert_eq!(rt.state.sandbox_ui.history.start(250),150);
-        assert!((rt.presented(&first).unwrap().0[1]-before).abs()<2.0,"prepend moved the reader anchor");
+        assert!(rt.presented(&middle).is_some(),"unmounted row key could not be reached");
+        assert!(mounted(rt)<250);
+        assert!(rt.find("sandbox-older").is_none());
+        let before=rt.presented(&middle).unwrap().0[1];
+        rt.update_if(|s,_| {
+            s.sandbox_ui.conversation.edit_snapshot(|snapshot| {
+            let mut row=snapshot.messages.last().unwrap().as_ref().clone();
+            row.event_id=neuromita::timeline::EventId(uuid::Uuid::new_v4());
+            row.sequence+=1;
+            Arc::make_mut(&mut snapshot.messages).push(Arc::new(row));
+            });
+            true
+        });
+        // settle_all deliberately restores follow-the-end; emulate the actual host's frames.
+        for _ in 0..16 {rt.frame(0.016);}
+        let after=rt.presented(&middle).expect("append unmounted reader anchor").0[1];
+        println!("append reader anchor: {before} -> {after}");
+        assert!((after-before).abs()<2.0,"append moved reader anchor");
+        rt.set_viewport((1120.0,680.0),1.0);
+        for _ in 0..16 {rt.frame(0.016);}
+        println!("virtual history narrow viewport mounted={} target={:?}",mounted(rt),rt.presented(&middle));
+        assert!(mounted(rt)<250);
+        assert!(rt.presented(&middle).is_some());
+        rt.set_viewport((1440.0,900.0),1.0);
+        for _ in 0..16 {rt.frame(0.016);}
         assert!(rt.find("sandbox-jump-latest").is_some());
         tap(rt,"sandbox-jump-latest");
         for _ in 0..120 {
-            if rt.state.sandbox_ui.chat_at_bottom { break; }
+            if rt.state.sandbox_ui.chat_at_bottom {break;}
             rt.frame(0.016);
         }
         assert!(rt.state.sandbox_ui.chat_at_bottom);
         screenshots.capture(rt,"sandbox-scroll-fade");
         rt.update_if(move |s,tx| {
-            let snapshot = s.conversation.as_mut().unwrap();
-            snapshot.messages = saved;
-            s.sandbox_ui.history = Default::default();
-            s.sandbox_ui.history.observe(snapshot.selection,snapshot.messages.len(),true);
+            s.sandbox_ui.conversation.edit_snapshot(|snapshot| snapshot.messages=saved);
             tx.scroll_to_bottom_instant("chat-scroll");
             true
         });
@@ -2697,30 +3923,30 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         fn click(rt:&mut Runtime<State>,key:&str){let target=key.to_owned();rt.update_if(move|_,tx|{tx.scroll_into_view(&target);true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);tap(rt,key);}
         assert!(!rt.state.can_install_update());
-        click(&mut rt,"updates-install");assert!(rt.state.standard_ui.update_review.is_none());
+        click(&mut rt,"updates-install");assert!(rt.state.update_ui.review().is_none());
         let name=neuromita::updater::check::native_asset_name(std::env::consts::OS,std::env::consts::ARCH).unwrap().to_owned();
         let receipt=D::Verified{tag:"v9.0.0".into(),asset_name:name.clone(),size:1234,sha256:"a".repeat(64),reused:true};
-        rt.update_if(|s,_|{s.apply(UiUpdate::NativeUpdateChecked(Ok(U::Available{tag:"v9.0.0".into(),asset_name:name})));s.apply(UiUpdate::NativeUpdateDownloaded(Ok(receipt.clone())))});
+        rt.update_if(|s,_|{let check=uuid::Uuid::new_v4();s.update_ui.begin_check(check);s.apply(UiUpdate::NativeUpdateChecked(check,Ok(U::Available{tag:"v9.0.0".into(),asset_name:name})));let download=uuid::Uuid::new_v4();s.update_ui.begin_download(download);s.apply(UiUpdate::NativeUpdateDownloaded(download,Ok(receipt.clone())))});
         rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         assert!(rt.state.can_install_update());
-        click(&mut rt,"updates-install");assert_eq!(rt.state.standard_ui.update_review.as_ref(),Some(&receipt));
+        click(&mut rt,"updates-install");assert_eq!(rt.state.update_ui.review(),Some(&receipt));
         let mut screenshots=Screenshots::new();screenshots.capture_at(&mut rt,"native-update-review",Some("updates-install-confirm"));
-        click(&mut rt,"updates-install-cancel");assert!(rt.state.standard_ui.update_review.is_none());assert!(!rt.state.update_busy());
+        click(&mut rt,"updates-install-cancel");assert!(rt.state.update_ui.review().is_none());assert!(!rt.state.update_busy());
         click(&mut rt,"updates-install");rt.update_if(|s,_|{s.select_settings_tab(super::super::settings_state::Tab::General);true});
-        assert!(rt.state.standard_ui.update_review.is_none());
+        assert!(rt.state.update_ui.review().is_none());
         rt.update_if(|s,_|{s.select_settings_tab(super::super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Updates));true});
         rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         click(&mut rt,"updates-install");
         rt.update_if(|s,tx|{assert!(!s.apply_rendered(UiUpdate::NativeUpdatePrepared(uuid::Uuid::new_v4(),Err("stale".into())),tx));false});
-        assert!(rt.state.standard_ui.update_error.is_none());
-        rt.update_if(|s,_|{s.apply(UiUpdate::NativeUpdateDownloaded(Ok(D::NotEligible(U::NotPublished))));true});
-        assert!(rt.state.standard_ui.update_review.is_none());assert!(!rt.state.can_install_update());
-        rt.update_if(|s,_|s.apply(UiUpdate::NativeUpdateDownloaded(Ok(receipt))));
+        assert!(rt.state.update_ui.error.is_none());
+        rt.update_if(|s,_|{let ticket=uuid::Uuid::new_v4();s.update_ui.begin_download(ticket);s.apply(UiUpdate::NativeUpdateDownloaded(ticket,Ok(D::NotEligible(U::NotPublished))));true});
+        assert!(rt.state.update_ui.review().is_none());assert!(!rt.state.can_install_update());
+        rt.update_if(|s,_|{let ticket=uuid::Uuid::new_v4();s.update_ui.begin_download(ticket);s.apply(UiUpdate::NativeUpdateDownloaded(ticket,Ok(receipt)))});
         rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         click(&mut rt,"updates-install");click(&mut rt,"updates-install-confirm");
-        assert!(rt.state.standard_ui.update_ticket.is_some());assert!(rt.state.update_busy());
-        wait_for(&mut rt,&rx,|s|s.standard_ui.update_ticket.is_none());
-        assert!(rt.state.standard_ui.update_error.as_ref().is_some_and(|e|e.contains("installed GUI executable")));
+        assert!(matches!(rt.state.update_ui.pending(),Some(crate::desktop_common::receipt_task::NativeUpdateOperation::Prepare(_))));assert!(rt.state.update_busy());
+        wait_for(&mut rt,&rx,|s|!s.update_ui.busy());
+        assert!(rt.state.update_ui.error.as_ref().is_some_and(|e|e.contains("installed GUI executable")));
         assert!(rt.state.engine_live());
         assert!(!profile.0.join("updates/staged").exists());
     }
@@ -2742,29 +3968,39 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         fn click(rt:&mut Runtime<State>,key:&str){let target=key.to_owned();rt.update_if(move|_,tx|{tx.scroll_into_view(&target);true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);tap(rt,key);}
         fn enter(rt:&mut Runtime<State>){rt.update_if(|s,_|{s.select_settings_tab(super::super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Games));s.settings_ui.expanded.insert("game-beat",true);true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);}
         let (mut rt,rx)=open(&profile);wait_for(&mut rt,&rx,|s|s.standard_editable());enter(&mut rt);
-        wait_for(&mut rt,&rx,|s|s.standard_ui.beat_ticket.is_none()&&s.standard_ui.beat_view.is_some());
-        assert!(!rt.state.standard_ui.beat_view.as_ref().unwrap().as_ref().unwrap().ready);
+        wait_for(&mut rt,&rx,|s|s.beat_ui.ticket().is_none()&&s.beat_ui.view.is_some());
+        assert!(!rt.state.beat_ui.view.as_ref().unwrap().as_ref().unwrap().ready);
+        let cache_root=rt.state.beat_ui.view.as_ref().unwrap().as_ref().unwrap().cache_root.clone();
+        click(&mut rt,"beats-cache-open");
+        let deadline=std::time::Instant::now()+Duration::from_secs(5);
+        while rt.state.beat_ui.folder.pending() {
+            rt.frame(0.016);
+            assert!(std::time::Instant::now()<deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(cache_root.is_dir());
+        assert_eq!(rt.take_path_requests(),vec![rune::PathRequest{path:cache_root,action:rune::PathAction::Open}]);
         click(&mut rt,"beats-folder");assert_eq!(rt.file_dialog().unwrap().0,rune::FileDialogKind::Folder);
         rt.resolve_file_dialog(Some(music.clone())).unwrap();rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         wait_for(&mut rt,&rx,|s|s.standard_editable()&&s.settings.as_ref().unwrap().values.beats.media_root.as_ref()==Some(&music));
         click(&mut rt,"beats-enable");wait_for(&mut rt,&rx,|s|s.standard_editable()&&s.settings.as_ref().unwrap().values.beats.enabled);
-        click(&mut rt,"beats-index");assert!(rt.state.standard_ui.beat_indexing);
-        wait_for(&mut rt,&rx,|s|s.standard_ui.beat_ticket.is_none());
-        let summary=rt.state.standard_ui.beat_result.as_ref().unwrap().as_ref().unwrap();
+        click(&mut rt,"beats-index");assert!(rt.state.beat_ui.indexing());
+        wait_for(&mut rt,&rx,|s|s.beat_ui.ticket().is_none());
+        let summary=rt.state.beat_ui.result.as_ref().unwrap().as_ref().unwrap();
         assert_eq!((summary.scanned,summary.generated,summary.cache_hits,summary.failed),(2,1,1,0));
-        assert_eq!(rt.state.standard_ui.beat_view.as_ref().unwrap().as_ref().unwrap().stats.entries,1);
-        click(&mut rt,"beats-index");wait_for(&mut rt,&rx,|s|s.standard_ui.beat_ticket.is_none());
-        assert_eq!(rt.state.standard_ui.beat_result.as_ref().unwrap().as_ref().unwrap().cache_hits,2);
+        assert_eq!(rt.state.beat_ui.view.as_ref().unwrap().as_ref().unwrap().stats.entries,1);
+        click(&mut rt,"beats-index");wait_for(&mut rt,&rx,|s|s.beat_ui.ticket().is_none());
+        assert_eq!(rt.state.beat_ui.result.as_ref().unwrap().as_ref().unwrap().cache_hits,2);
         assert!(!rt.state.apply(UiUpdate::BeatProgress(uuid::Uuid::new_v4(),Default::default())));
         let mut screenshots=Screenshots::new();screenshots.capture_at(&mut rt,"beat-cache",Some("beats-index"));
         drop(rt);drop(rx);
         let (mut rt,rx)=open(&profile);wait_for(&mut rt,&rx,|s|s.standard_editable());enter(&mut rt);
         assert_eq!(rt.state.settings.as_ref().unwrap().values.beats,neuromita::settings::BeatSettings{enabled:true,media_root:Some(music.clone())});
-        wait_for(&mut rt,&rx,|s|s.standard_ui.beat_ticket.is_none()&&s.standard_ui.beat_view.is_some());
-        assert_eq!(rt.state.standard_ui.beat_view.as_ref().unwrap().as_ref().unwrap().stats.entries,1);
+        wait_for(&mut rt,&rx,|s|s.beat_ui.ticket().is_none()&&s.beat_ui.view.is_some());
+        assert_eq!(rt.state.beat_ui.view.as_ref().unwrap().as_ref().unwrap().stats.entries,1);
         click(&mut rt,"beats-clear");wait_for(&mut rt,&rx,|s|s.standard_editable()&&s.settings.as_ref().unwrap().values.beats==Default::default());
-        click(&mut rt,"beats-refresh");wait_for(&mut rt,&rx,|s|s.standard_ui.beat_ticket.is_none());
-        let view=rt.state.standard_ui.beat_view.as_ref().unwrap().as_ref().unwrap();assert!(!view.ready);assert_eq!(view.stats.entries,1);
+        click(&mut rt,"beats-refresh");wait_for(&mut rt,&rx,|s|s.beat_ui.ticket().is_none());
+        let view=rt.state.beat_ui.view.as_ref().unwrap().as_ref().unwrap();assert!(!view.ready);assert_eq!(view.stats.entries,1);
     }
 
     #[test]
@@ -2779,56 +4015,62 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         fn click(rt:&mut Runtime<State>,key:&str){
             let target=key.to_owned();rt.update_if(move|_,tx|{tx.scroll_into_view(&target);true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);tap(rt,key);
         }
-        use super::super::game_windows::{self, GameWindow, Kind, Intent, Snapshot};
-        fn game_runtime(s:&State,kind:Kind)->(Runtime<GameWindow>,mpsc::Receiver<(Kind,Intent)>) {
+        use super::super::game_windows::{self, GameWindow, Kind, Intent, Windows};
+        Windows::attach_fixture(&mut rt.state);
+        fn game_runtime(s:&State,kind:Kind)->(Runtime<GameWindow>,mpsc::Receiver<(Kind,u64,Intent)>) {
             let (send,recv)=mpsc::channel();
-            let mut game=Runtime::new(GameWindow::test(kind,s,move|kind,_,intent|{let _=send.send((kind,intent));}),game_windows::view,(800.0,730.0),Env::new(true,1.0));
+            let mut game=Runtime::new(GameWindow::test(kind,s,move|kind,revision,intent|{let _=send.send((kind,revision,intent));}),game_windows::view,(800.0,730.0),Env::new(true,1.0));
             game.add_font(include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
             game.frame(0.016);game.settle_all();game.frame(0.016);
             (game,recv)
         }
-        fn game_click(rt:&mut Runtime<State>,game:&mut Runtime<GameWindow>,recv:&mpsc::Receiver<(Kind,Intent)>,key:&str){
-            let snapshot=Snapshot::from_state(&rt.state);
-            game.update_if(move|s,tx|{s.observe(snapshot);tx.scroll_into_view(key);true});game.frame(0.016);game.settle_all();game.frame(0.016);
-            let (x,y)=game.find(key).unwrap_or_else(||panic!("missing game window control {key}"));
-            game.pointer_down(x,y);game.pointer_up(x,y);game.frame(0.016);game.settle_all();game.frame(0.016);
-            let (kind,intent)=recv.try_recv().unwrap_or_else(|e|panic!("game window control {key} must submit intent: {e}"));
-            rt.update_if(move|s,_|{s.game_intent(kind,intent);true});
+        fn game_click(rt:&mut Runtime<State>,game:&mut Runtime<GameWindow>,recv:&mpsc::Receiver<(Kind,u64,Intent)>,key:&str){
+            game.update_if(|s,tx|{let changed=s.observe_state(&rt.state);tx.scroll_into_view(key);changed});game.frame(0.016);game.settle_all();game.frame(0.016);
+            if key.starts_with("sea-own-") || key.starts_with("game-square-") {
+                game.update(|_,tx|tx.focus(key,true));game.frame(0.016);
+                assert_eq!(game.presented_focus_key(),Some(key));
+                game.key(rune::KeyEvent{key:if key.ends_with("A1") || key.ends_with("e2") {rune::Key::Enter} else {rune::Key::Text(" ".into())},mods:Default::default()});
+                game.frame(0.016);game.settle_all();game.frame(0.016);
+            } else {
+                let (x,y)=game.find(key).unwrap_or_else(||panic!("missing game window control {key}"));
+                game.pointer_down(x,y);game.pointer_up(x,y);game.frame(0.016);game.settle_all();game.frame(0.016);
+            }
+            let (kind,revision,intent)=recv.try_recv().unwrap_or_else(|e|panic!("game window control {key} must submit intent: {e}"));
+            rt.update_if(move|s,_|s.game_intent_fenced(kind,revision,intent));
         }
         fn game_capture(rt:&Runtime<State>,game:&mut Runtime<GameWindow>,screenshots:&mut Screenshots,name:&str,size:(u32,u32)) {
-            let snapshot=Snapshot::from_state(&rt.state);
-            game.update_if(move|s,_|{s.observe(snapshot);true});game.set_viewport((size.0 as f32,size.1 as f32),1.0);game.frame(0.016);game.settle_all();game.frame(0.016);
+            game.update_if(|s,_|s.observe_state(&rt.state));game.set_viewport((size.0 as f32,size.1 as f32),1.0);game.frame(0.016);game.settle_all();game.frame(0.016);
             if let Some((dir,gpu,renderer))=&mut screenshots.target {
                 let target=rune::render::Offscreen::new(&gpu.device,size.0,size.1);
                 renderer.render_runtime_to_offscreen(&gpu.device,&gpu.queue,&target,game);
                 rune::render::write_png(&dir.join(format!("rune-{name}.png")),size.0,size.1,&target.read(&gpu.device)).unwrap();
             }
         }
-        fn settled(rt:&mut Runtime<State>,rx:&mpsc::Receiver<Update>){wait_for(rt,rx,|s|!s.standard_ui.sea_battle.pending);}
-        fn board(rt:&Runtime<State>)->&neuromita::games::GameProjection{rt.state.standard_ui.sea_battle.view.as_ref().unwrap().board.as_ref().unwrap()}
+        fn settled(rt:&mut Runtime<State>,rx:&mpsc::Receiver<Update>){wait_for(rt,rx,|s|!s.games_ui.sea_battle.pending);}
+        fn board(rt:&Runtime<State>)->&neuromita::games::GameProjection{rt.state.games_ui.sea_battle.view.as_ref().unwrap().board.as_ref().unwrap()}
         tap(&mut rt,"settings-tab-home");click(&mut rt,"sea-open");settled(&mut rt,&rx);
-        assert!(rt.state.standard_ui.sea_battle.view.as_ref().unwrap().key.is_none());
+        assert!(rt.state.games_ui.sea_battle.view.as_ref().unwrap().key.is_none());
         assert!(rt.find("sea-start").is_none());
         let (mut game,game_rx)=game_runtime(&rt.state,Kind::SeaBattle);
-        game_click(&mut rt,&mut game,&game_rx,"sea-auto");assert!(!rt.state.standard_ui.sea_battle.auto_reactions);
+        game_click(&mut rt,&mut game,&game_rx,"sea-auto");assert!(!rt.state.games_ui.sea_battle.auto_reactions);
         game_click(&mut rt,&mut game,&game_rx,"sea-start");settled(&mut rt,&rx);assert_eq!(board(&rt).phase,Phase::Placement);
         assert!(board(&rt).opponent_board.iter().all(|r|r==".........."));
-        let initial=rt.state.standard_ui.sea_battle.view.as_ref().unwrap().key;
+        let initial=rt.state.games_ui.sea_battle.view.as_ref().unwrap().key;
         game_click(&mut rt,&mut game,&game_rx,"sea-own-A1");settled(&mut rt,&rx);
         assert!(board(&rt).own_board[0].starts_with("SSSS"));
-        let current=rt.state.standard_ui.sea_battle.view.as_ref().unwrap().clone();
+        let current=rt.state.games_ui.sea_battle.view.as_ref().unwrap().clone();
         assert_ne!(current.key,initial);
-        let character=rt.state.standard_ui.sea_battle.character.unwrap();
+        let character=rt.state.games_ui.sea_battle.character.unwrap();
         rt.update_if(|s,_|s.dispatch(Command::SeaBattle(character,Some((initial,UserGameCommand::Close)))));
-        wait_for(&mut rt,&rx,|s|s.standard_ui.sea_battle.error.is_some());
-        assert_eq!(rt.state.standard_ui.sea_battle.view.as_ref(),Some(&current));
+        wait_for(&mut rt,&rx,|s|s.games_ui.sea_battle.error.is_some());
+        assert_eq!(rt.state.games_ui.sea_battle.view.as_ref(),Some(&current));
         game_click(&mut rt,&mut game,&game_rx,"sea-length-3");game_click(&mut rt,&mut game,&game_rx,"sea-own-J10");settled(&mut rt,&rx);
-        assert!(rt.state.standard_ui.sea_battle.error.is_some());
-        assert_eq!(rt.state.standard_ui.sea_battle.view.as_ref(),Some(&current));
+        assert!(rt.state.games_ui.sea_battle.error.is_some());
+        assert_eq!(rt.state.games_ui.sea_battle.view.as_ref(),Some(&current));
         game_click(&mut rt,&mut game,&game_rx,"sea-random");settled(&mut rt,&rx);
-        assert!(board(&rt).remaining.is_empty(),"{:?}",rt.state.standard_ui.sea_battle.error);
+        assert!(board(&rt).remaining.is_empty(),"{:?}",rt.state.games_ui.sea_battle.error);
         assert_eq!(board(&rt).own_board.iter().map(|r|r.bytes().filter(|b|*b==b'S').count()).sum::<usize>(),20);
-        let saved=rt.state.standard_ui.sea_battle.view.as_ref().unwrap().clone();
+        let saved=rt.state.games_ui.sea_battle.view.as_ref().unwrap().clone();
         game_capture(&rt,&mut game,&mut screenshots,"sea-battle-window",(800,650));
         assert!(rt.find("sea-board-own").is_none());
         rt.update_if(|s,_|{s.select_settings_tab(super::super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Games));true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
@@ -2836,18 +4078,18 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         wait_for(&mut rt,&rx,|s|s.standard_editable()&&!s.settings.as_ref().unwrap().values.minigames.sea_battle);
         assert!(!rt.state.permits_game_start(neuromita::games::GameId::SeaBattle));
         assert!(rt.state.permits_game_start(neuromita::games::GameId::Chess));
-        assert_eq!(rt.state.standard_ui.sea_battle.view.as_ref(),Some(&saved));
+        assert_eq!(rt.state.games_ui.sea_battle.view.as_ref(),Some(&saved));
         screenshots.capture_at(&mut rt,"game-permissions",Some("minigames-sea"));
         drop(game);drop(game_rx);
         tap(&mut rt,"settings-tab-models");click(&mut rt,"settings-section-models-reminders");
-        rt.update_if(|s,_|{s.standard_ui.reminder_zone.replace_text("Europe/Berlin");true});rt.frame(0.016);rt.settle_all();
+        rt.update_if(|s,_|{s.reminders_ui.zone.replace_text("Europe/Berlin");true});rt.frame(0.016);rt.settle_all();
         click(&mut rt,"reminders-zone-save");wait_for(&mut rt,&rx,|s|s.standard_editable()&&s.settings.as_ref().unwrap().values.reminders.timezone.as_str()=="Europe/Berlin");
         click(&mut rt,"reminders-ambiguous-late");wait_for(&mut rt,&rx,|s|s.standard_editable()&&s.settings.as_ref().unwrap().values.reminders.policy.ambiguous==AmbiguousPolicy::Latest);
         click(&mut rt,"reminders-nonexistent-reject");wait_for(&mut rt,&rx,|s|s.standard_editable()&&s.settings.as_ref().unwrap().values.reminders.policy.nonexistent==NonexistentPolicy::Reject);
         let expected=rt.state.settings.as_ref().unwrap().values.reminders.clone();
         screenshots.capture_at(&mut rt,"standard-reminders",Some("reminders-zone"));
         click(&mut rt,"settings-section-models-web");
-        rt.update_if(|s,_|{s.standard_ui.web.endpoint.replace_text("https://search.example.org/search");s.standard_ui.web.hosts.replace_text("docs.example.org");true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        rt.update_if(|s,_|{s.web_ui.endpoint.replace_text("https://search.example.org/search");s.web_ui.hosts.replace_text("docs.example.org");true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         click(&mut rt,"web-config-save");wait_for(&mut rt,&rx,|s|s.standard_editable()&&s.settings.as_ref().unwrap().values.tools.web.search_endpoint.is_some());
         let web=rt.state.settings.as_ref().unwrap().values.tools.web.clone();
         screenshots.capture_at(&mut rt,"standard-web-tools",Some("web-search-endpoint"));
@@ -2857,26 +4099,26 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         assert_eq!(rt.state.settings.as_ref().unwrap().values.reminders,expected);
         assert_eq!(rt.state.settings.as_ref().unwrap().values.tools.web,web);
         assert!(!rt.state.settings.as_ref().unwrap().values.minigames.sea_battle);
+        Windows::attach_fixture(&mut rt.state);
         tap(&mut rt,"settings-tab-home");click(&mut rt,"sea-open");settled(&mut rt,&rx);
-        assert_eq!(rt.state.standard_ui.sea_battle.view.as_ref(),Some(&saved));
+        assert_eq!(rt.state.games_ui.sea_battle.view.as_ref(),Some(&saved));
         let (mut game,game_rx)=game_runtime(&rt.state,Kind::SeaBattle);
         game_click(&mut rt,&mut game,&game_rx,"sea-close");settled(&mut rt,&rx);
-        assert!(rt.state.standard_ui.sea_battle.view.as_ref().unwrap().board.is_none());
-        let snapshot=Snapshot::from_state(&rt.state);
-        game.update_if(move|s,tx|{s.observe(snapshot);tx.scroll_into_view("sea-start");true});game.frame(0.016);game.settle_all();game.frame(0.016);
+        assert!(rt.state.games_ui.sea_battle.view.as_ref().unwrap().board.is_none());
+        game.update_if(|s,tx|{let changed=s.observe_state(&rt.state);tx.scroll_into_view("sea-start");changed});game.frame(0.016);game.settle_all();game.frame(0.016);
         let (x,y)=game.find("sea-start").unwrap();game.pointer_down(x,y);game.pointer_up(x,y);game.frame(0.016);
         assert!(game_rx.try_recv().is_err(),"disabled match start dispatched");
         drop(game);drop(game_rx);
-        click(&mut rt,"game-chess-open");wait_for(&mut rt,&rx,|s|!s.standard_ui.chess.pending);
+        click(&mut rt,"game-chess-open");wait_for(&mut rt,&rx,|s|!s.games_ui.chess.pending);
         let (mut game,game_rx)=game_runtime(&rt.state,Kind::Chess);
-        game_click(&mut rt,&mut game,&game_rx,"game-chess-new");wait_for(&mut rt,&rx,|s|!s.standard_ui.chess.pending);
-        assert!(rt.state.standard_ui.chess.game.as_ref().is_some_and(|g|g.player_turn()));
-        game_click(&mut rt,&mut game,&game_rx,"game-square-e2");game_click(&mut rt,&mut game,&game_rx,"game-square-e4");wait_for(&mut rt,&rx,|s|!s.standard_ui.chess.pending);
-        assert!(rt.state.standard_ui.chess.game.as_ref().is_some_and(|g|g.moves.first().is_some_and(|m|m=="e2e4")&&g.moves.len()==2));
+        game_click(&mut rt,&mut game,&game_rx,"game-chess-new");wait_for(&mut rt,&rx,|s|!s.games_ui.chess.pending);
+        assert!(rt.state.games_ui.chess.game.as_ref().is_some_and(|g|g.player_turn()));
+        game_click(&mut rt,&mut game,&game_rx,"game-square-e2");game_click(&mut rt,&mut game,&game_rx,"game-square-e4");wait_for(&mut rt,&rx,|s|!s.games_ui.chess.pending);
+        assert!(rt.state.games_ui.chess.game.as_ref().is_some_and(|g|g.moves.first().is_some_and(|m|m=="e2e4")&&g.moves.len()==2));
         game_capture(&rt,&mut game,&mut screenshots,"chess-window",(620,730));
         assert!(rt.find("game-square-a8").is_none());
-        game_click(&mut rt,&mut game,&game_rx,"game-chess-close");wait_for(&mut rt,&rx,|s|!s.standard_ui.chess.pending);
-        assert!(rt.state.standard_ui.chess.game.is_none());
+        game_click(&mut rt,&mut game,&game_rx,"game-chess-close");wait_for(&mut rt,&rx,|s|!s.games_ui.chess.pending);
+        assert!(rt.state.games_ui.chess.game.is_none());
     }
 
     #[test]
@@ -2890,30 +4132,36 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         for i in 0..45 {let mut sample=FineTuneSample::new(UtcTimestamp::parse("2026-11-30T23:59:59.999999999Z").unwrap(),if i%2==0{"Crazy"}else{"Kind"},Some("fixture".into()),vec![SampleMessage::text(MessageRole::User,"input")],"output");sample.rating=Some(if i%2==0{Rating::Positive}else{Rating::Negative});store.append_sample(&sample,Retention::Unlimited).unwrap();if i%2==0{ids.push(sample.id);}}
         let (mut rt,rx)=open(&profile);
         rt.update_if(|s,_|{s.select_settings_tab(super::super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Datasets));true});
-        wait_for(&mut rt,&rx,|s|!s.standard_ui.dataset_busy&&s.dataset_active().is_some());
+        wait_for(&mut rt,&rx,|s|!s.dataset_ui.busy()&&s.dataset_active().is_some());
         fn click(rt:&mut Runtime<State>,key:&str){let target=key.to_owned();rt.update_if(move|_,tx|{tx.scroll_into_view(&target);true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);tap(rt,key);}
-        click(&mut rt,"dataset-browser-open");assert!(rt.state.standard_ui.dataset_browser.is_some());
+        click(&mut rt,"dataset-browser-open");assert!(rt.state.dataset_ui.browser.is_some());
         assert_eq!(rt.state.dataset_active().unwrap().samples.matched,45);
         click(&mut rt,"dataset-rating-value");tap(&mut rt,"dataset-rating-option-positive");
-        rt.update_if(|s,_|{let b=s.standard_ui.dataset_browser.as_mut().unwrap();b.start.replace_text("2026-11-30");b.end.replace_text("2026-11-30");true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
-        click(&mut rt,"dataset-filter-apply");wait_for(&mut rt,&rx,|s|!s.standard_ui.dataset_busy&&s.dataset_active().is_some_and(|v|v.query.filters.rating==RatingFilter::PositiveOnly));
+        rt.update_if(|s,_|{let b=s.dataset_ui.browser.as_mut().unwrap();b.start.replace_text("2026-11-30");b.end.replace_text("2026-11-30");true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        click(&mut rt,"dataset-filter-apply");wait_for(&mut rt,&rx,|s|!s.dataset_ui.busy()&&s.dataset_active().is_some_and(|v|v.query.filters.rating==RatingFilter::PositiveOnly));
         assert_eq!(rt.state.dataset_active().unwrap().samples.matched,23);
         let mut screenshots=Screenshots::new();screenshots.capture(&mut rt,"dataset-browser");
-        click(&mut rt,"dataset-page-next");wait_for(&mut rt,&rx,|s|!s.standard_ui.dataset_busy&&s.dataset_active().is_some_and(|v|v.query.offset==20));
+        click(&mut rt,"dataset-page-next");wait_for(&mut rt,&rx,|s|!s.dataset_ui.busy()&&s.dataset_active().is_some_and(|v|v.query.offset==20));
         assert_eq!(rt.state.dataset_active().unwrap().samples.rows.iter().map(|r|r.id).collect::<Vec<_>>(),ids[20..]);
+        rt.update(|_,tx|tx.focus("dataset-format-raw",true));rt.frame(0.016);
+        assert_eq!(rt.presented_focus_key(),Some("dataset-format-raw"));
+        rt.key(rune::KeyEvent{key:rune::Key::Down,mods:Default::default()});rt.frame(0.016);
+        assert_eq!(rt.state.dataset_ui.browser.as_ref().unwrap().format,neuromita::finetune::ExportFormat::ShareGpt);
+        rt.key(rune::KeyEvent{key:rune::Key::Up,mods:Default::default()});rt.frame(0.016);
+        assert_eq!(rt.state.dataset_ui.browser.as_ref().unwrap().format,neuromita::finetune::ExportFormat::RawJsonl);
         click(&mut rt,"dataset-export");assert_eq!(rt.file_dialog().unwrap().0,rune::FileDialogKind::Save);
         let output=profile.0.join("filtered.jsonl");rt.resolve_file_dialog(Some(output.clone())).unwrap();rt.frame(0.016);rt.settle_all();rt.frame(0.016);
-        wait_for(&mut rt,&rx,|s|!s.standard_ui.dataset_busy&&s.standard_ui.dataset_export.is_some());assert_eq!(rt.state.standard_ui.dataset_export.as_ref().unwrap().as_ref().unwrap().written,23);
+        wait_for(&mut rt,&rx,|s|!s.dataset_ui.busy()&&s.dataset_ui.export.is_some());assert_eq!(rt.state.dataset_ui.export.as_ref().unwrap().as_ref().unwrap().written,23);
         assert!(std::fs::read_to_string(&output).unwrap().lines().all(|line|serde_json::from_str::<serde_json::Value>(line).unwrap()["character_id"]=="Crazy"));
-        let id=ids[20];click(&mut rt,&format!("dataset-inspect-{id}"));wait_for(&mut rt,&rx,|s|!s.standard_ui.dataset_busy&&s.dataset_active().is_some_and(|v|v.preview.as_ref().is_some_and(|p|p.id==id)));
+        let id=ids[20];click(&mut rt,&format!("dataset-inspect-{id}"));wait_for(&mut rt,&rx,|s|!s.dataset_ui.busy()&&s.dataset_active().is_some_and(|v|v.preview.as_ref().is_some_and(|p|p.id==id)));
         let preview=rt.state.dataset_active().unwrap().preview.as_ref().unwrap();assert!(preview.text.contains("[user]\ninput")&&preview.text.contains("[response]\noutput"));
         screenshots.capture(&mut rt,"dataset-preview");click(&mut rt,"dataset-preview-back");
-        let key=format!("dataset-delete-{id}");click(&mut rt,&key);assert_eq!(rt.state.standard_ui.dataset_browser.as_ref().unwrap().delete,Some(id));
+        let key=format!("dataset-delete-{id}");click(&mut rt,&key);assert_eq!(rt.state.dataset_ui.browser.as_ref().unwrap().delete,Some(id));
         click(&mut rt,"dataset-delete-cancel");assert_eq!(store.stats().unwrap().total,45);
         click(&mut rt,&key);screenshots.capture(&mut rt,"dataset-delete");click(&mut rt,"dataset-delete-confirm");
-        wait_for(&mut rt,&rx,|s|!s.standard_ui.dataset_busy&&s.dataset_active().is_some_and(|v|v.samples.matched==22));
+        wait_for(&mut rt,&rx,|s|!s.dataset_ui.busy()&&s.dataset_active().is_some_and(|v|v.samples.matched==22));
         assert_eq!(store.list(&Default::default(),100).unwrap().matched,44);assert!(!rt.state.dataset_active().unwrap().samples.rows.iter().any(|r|r.id==id));
-        click(&mut rt,"dataset-browser-close");assert!(rt.state.standard_ui.dataset_browser.is_none());
+        click(&mut rt,"dataset-browser-close");assert!(rt.state.dataset_ui.browser.is_none());
     }
 
     #[test]
@@ -2929,11 +4177,11 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         click(&mut rt,"settings-chat-system");wait_for(&mut rt,&rx,|s|s.settings.as_ref().is_some_and(|v|!v.values.interface.chat_presentation.show_system_messages&&v.persisted_revision==Some(v.revision))&&!s.settings_locked());
         let mut screenshots=Screenshots::new();screenshots.capture_at(&mut rt,"chat-presentation-settings",Some("settings-structured-off"));
         let who=rt.state.selection.unwrap().character;let event=ChatApi::publish_message(who,UserInput::new("A sufficiently long message to test bubble width. ".repeat(12)).unwrap()).unwrap();
-        rt.update_if(|s,_|{s.navigate(Page::Sandbox);s.dispatch(Command::Refresh);true});wait_for(&mut rt,&rx,|s|s.conversation.as_ref().is_some_and(|v|v.messages.iter().any(|m|m.event_id==event)));
+        rt.update_if(|s,_|{s.navigate(Page::Sandbox);s.dispatch(Command::Refresh);true});wait_for(&mut rt,&rx,|s|s.sandbox_ui.conversation.snapshot().is_some_and(|v|v.messages.iter().any(|m|m.event_id==event)));
         let key=format!("sandbox-bubble-{}-0",event.0);let timestamp=format!("sandbox-message-timestamp-{}-0",event.0);
         assert!(rt.presented(&key).unwrap().0[2]<=550.1);assert!(rt.find(&timestamp).is_none());
         let system=neuromita::timeline::EventId(uuid::Uuid::new_v4());
-        rt.update_if(|s,tx|{let v=s.conversation.as_mut().unwrap();let mut message=v.messages.iter().find(|m|m.event_id==event).unwrap().clone();message.event_id=system;message.role=MessageRole::System;message.content="System fixture".into();v.messages.push(message);tx.scroll_to_bottom_instant("chat-scroll");true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        rt.update_if(|s,tx|{s.sandbox_ui.conversation.edit_snapshot(|v| {let mut message=v.messages.iter().find(|m|m.event_id==event).unwrap().as_ref().clone();message.event_id=system;message.role=MessageRole::System;message.content="System fixture".into();Arc::make_mut(&mut v.messages).push(Arc::new(message));});tx.scroll_to_bottom_instant("chat-scroll");true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         let system_key=format!("sandbox-bubble-{}-0",system.0);assert!(rt.find(&system_key).is_none());
         rt.update_if(|s,_|{std::sync::Arc::make_mut(s.settings.as_mut().unwrap()).values.interface.chat_presentation.show_system_messages=true;true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);assert!(rt.find(&system_key).is_some());
         rt.update_if(|s,_|{let p=&mut std::sync::Arc::make_mut(s.settings.as_mut().unwrap()).values.interface.chat_presentation;p.show_timestamps=true;p.max_bubble_width=0;true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);assert!(rt.find(&timestamp).is_some());assert!(rt.presented(&key).unwrap().0[2]>550.0);
@@ -2950,12 +4198,12 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         let mut screenshots=Screenshots::new();
         fn click(rt:&mut Runtime<State>,key:&str){let target=key.to_owned();rt.update_if(move|_,tx|{tx.scroll_into_view(&target);true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);tap(rt,key);}
         rt.update_if(|s,_|{s.select_settings_tab(super::super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Datasets));true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
-        wait_for(&mut rt,&rx,|s|!s.standard_ui.dataset_busy);
-        assert!(rt.state.standard_ui.dataset.as_ref().is_some_and(|v|v.is_ok()),"dataset refresh: {:?}",rt.state.standard_ui.dataset.as_ref().and_then(|v|v.as_ref().err()));
+        wait_for(&mut rt,&rx,|s|!s.dataset_ui.busy());
+        assert!(rt.state.dataset_ui.view.as_ref().is_some_and(|v|v.is_ok()),"dataset refresh: {:?}",rt.state.dataset_ui.view.as_ref().and_then(|v|v.as_ref().err()));
         click(&mut rt,"dataset-config-save");
-        assert!(rt.state.standard_ui.dataset_busy,"dataset save not dispatched: dirty={}, valid={:?}, conflict={}, error={:?}",rt.state.standard_ui.dataset_draft.dirty(),rt.state.standard_ui.dataset_draft.value(),rt.state.standard_ui.dataset_draft.conflict,rt.state.error);
-        wait_for(&mut rt,&rx,|s|!s.standard_ui.dataset_busy);
-        assert!(rt.state.standard_ui.dataset.as_ref().is_some_and(|v|v.as_ref().is_ok_and(|d|d.config.is_some())),"dataset save: {:?}",rt.state.standard_ui.dataset.as_ref().and_then(|v|v.as_ref().err()));
+        assert!(rt.state.dataset_ui.busy(),"dataset save not dispatched: dirty={}, valid={:?}, conflict={}, error={:?}",rt.state.dataset_ui.draft.dirty(),rt.state.dataset_ui.draft.value(),rt.state.dataset_ui.draft.conflict,rt.state.error);
+        wait_for(&mut rt,&rx,|s|!s.dataset_ui.busy());
+        assert!(rt.state.dataset_ui.view.as_ref().is_some_and(|v|v.as_ref().is_ok_and(|d|d.config.is_some())),"dataset save: {:?}",rt.state.dataset_ui.view.as_ref().and_then(|v|v.as_ref().err()));
         assert!(!neuromita::finetune::FineTuneSettings::load(&profile.0.join("finetune.json")).unwrap().enabled);
         screenshots.capture_at(&mut rt,"data-config",Some("dataset-config-save"));
         assert!(rt.find("mcp-enable").is_none());
@@ -2967,10 +4215,10 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         assert!(rt.find("dataset-config-save").is_none());
         assert!(rt.find("mcp-enable").is_some());
         let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();let address=listener.local_addr().unwrap();drop(listener);
-        rt.update_if(|s,_|{s.standard_ui.mcp.endpoint.replace_text(format!("http://{address}/mcp"));s.standard_ui.mcp.enabled=true;s.standard_ui.mcp.write=false;s.standard_ui.mcp.content=false;true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        rt.update_if(|s,_|{s.mcp_ui.draft.endpoint.replace_text(format!("http://{address}/mcp"));s.mcp_ui.draft.enabled=true;s.mcp_ui.draft.write=false;s.mcp_ui.draft.content=false;true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         click(&mut rt,"mcp-apply");
-        wait_for(&mut rt,&rx,|s|s.standard_ui.mcp_status.as_ref().is_some_and(|v|v.endpoint==format!("http://{address}/mcp")));
-        assert!(rt.state.standard_ui.mcp_status.as_ref().unwrap().active,"MCP: {:?}",rt.state.standard_ui.mcp_status);
+        wait_for(&mut rt,&rx,|s|s.mcp_ui.status.as_ref().is_some_and(|v|v.endpoint==format!("http://{address}/mcp")));
+        assert!(rt.state.mcp_ui.status.as_ref().unwrap().active,"MCP: {:?}",rt.state.mcp_ui.status);
         let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         runtime.block_on(async {
             use serde_json::{json,Value};
@@ -2988,7 +4236,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         wait_for(&mut rt,&rx,|s|s.standard_editable()&&s.settings.as_ref().is_some_and(|v|v.values.mcp.enabled));
         screenshots.capture_at(&mut rt,"mcp-active",Some("mcp-apply"));
         click(&mut rt,"mcp-enable");click(&mut rt,"mcp-apply");
-        wait_for(&mut rt,&rx,|s|s.standard_ui.mcp_status.as_ref().is_some_and(|v|!v.active));
+        wait_for(&mut rt,&rx,|s|s.mcp_ui.status.as_ref().is_some_and(|v|!v.active));
         assert!(std::net::TcpStream::connect_timeout(&address,Duration::from_secs(1)).is_err());
         wait_for(&mut rt,&rx,|s|s.standard_editable()&&!s.settings.as_ref().unwrap().values.mcp.enabled);
         rt.update_if(|s,_|{s.select_settings_tab(super::super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Games));true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
@@ -2997,17 +4245,19 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         wait_for(&mut rt,&rx,|s|s.standard_editable()&&s.settings.as_ref().unwrap().values.game_link.ignore_requests);
         drop(rt);drop(rx);
         let (mut rt,rx)=open(&profile);rt.update_if(|s,_|{s.select_settings_tab(super::super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Datasets));true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
-        wait_for(&mut rt,&rx,|s|s.standard_ui.dataset.as_ref().is_some_and(|v|v.as_ref().is_ok_and(|d|d.active.is_some())));
+        wait_for(&mut rt,&rx,|s|s.dataset_ui.view.as_ref().is_some_and(|v|v.as_ref().is_ok_and(|d|d.active.is_some())));
         screenshots.capture_at(&mut rt,"data-active",Some("dataset-clear"));
         assert!(rt.state.settings.as_ref().unwrap().values.game_link.ignore_requests);
         tap(&mut rt,"nav-sandbox");
         wait_for(&mut rt,&rx,|s|s.sandbox_live()&&s.standard_editable());
         tap(&mut rt,"sandbox-inspector-toggle");
-        let connections=rt.state.game_sessions;
-        click(&mut rt,"sandbox-game-requests-toggle");
+        let connections=rt.state.games_ui.link_sessions;
+        assert!(rt.find("sandbox-game-requests-toggle").is_none());
+        assert!(rt.state.settings.as_ref().unwrap().values.game_link.ignore_requests);
+        rt.update_if(|s,_|{s.navigate(Page::Settings);s.select_settings_tab(super::super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Games));true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        click(&mut rt,"game-ignore-requests");
         wait_for(&mut rt,&rx,|s|s.standard_editable()&&!s.settings.as_ref().unwrap().values.game_link.ignore_requests);
-        assert_eq!(rt.state.game_sessions,connections);
-        screenshots.capture_at(&mut rt,"sandbox-game-requests",Some("sandbox-game-requests-toggle"));
+        assert_eq!(rt.state.games_ui.link_sessions,connections);
     }
 
     #[test]
@@ -3080,7 +4330,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         let mut snapshot=RuntimeSnapshot::default();
         snapshot.services.insert(AiService::Embedding,ServiceRuntimeStatus{phase:RuntimePhase::Failed,last_error:Some("fixture worker failure".into()),..Default::default()});
         assert!(s.apply(UiUpdate::RuntimeStatus(snapshot)));
-        assert_eq!(s.runtime_status.service(AiService::Embedding).phase,RuntimePhase::Failed);
+        assert_eq!(s.engine_ui.runtime_status.service(AiService::Embedding).phase,RuntimePhase::Failed);
         s.engine_ui.refreshing=true;
         s.engine_ui.maintenance=Maintenance::Running;
         s.apply(UiUpdate::Failed("fixture disconnect".into()));
@@ -3105,7 +4355,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         tap(&mut rt,"api-add");
         wait_for(&mut rt,&rx,|s|s.api_ui.selected.is_some()&&!s.api_ui.busy());
         let preset=rt.state.api_ui.selected.unwrap();
-        tap(&mut rt,"api-provider-value");tap(&mut rt,"api-provider-ollama");tap(&mut rt,"api-save");
+        tap(&mut rt,"api-provider-trigger");tap_select_option(&mut rt,"api-provider-option-ollama");assert_eq!(rt.state.api_ui.template,"ollama");tap(&mut rt,"api-save");
         wait_for(&mut rt,&rx,|s|!s.api_ui.busy()&&s.api_ui.record().is_some_and(|r|r.configured));
         tap(&mut rt,"settings-tab-characters");
         tap(&mut rt,"characters-select-Kind");
@@ -3118,19 +4368,18 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         std::fs::write(fixture_set.join("info.json"),r#"{"author":"Fixture Author","version":"7","description":"Fixture description"}"#).unwrap();
         tap(&mut rt,"characters-reload");
         wait_for(&mut rt,&rx,|s|s.characters_ui.available_sets().any(|set|set.name=="FixturePack"));
-        let index=rt.state.characters_ui.available_sets().position(|set|set.name=="FixturePack").unwrap();
-        tap(&mut rt,"characters-prompt-value");tap(&mut rt,&format!("characters-prompt-option-{index}"));
+        tap(&mut rt,"characters-prompt-trigger");tap(&mut rt,"characters-prompt-option-FixturePack");
         assert_eq!(rt.state.characters_ui.effective_prompt().unwrap().author,"Fixture Author");
         assert!(rt.state.characters_ui.dirty());
         tap(&mut rt,"characters-select-Crazy");assert_eq!(rt.state.characters_ui.selected,CharacterId::Kind);
         assert_eq!(rt.state.settings.as_ref().unwrap().values.characters.kind.prompt_set,None);
         fn scroll(rt:&mut Runtime<State>,key:&'static str){rt.update_if(|_,tx|{tx.scroll_into_view(key);true});rt.frame(0.016);rt.settle_all();rt.frame(0.016);}
         scroll(&mut rt,"settings-section-characters-provider");tap(&mut rt,"settings-section-characters-provider");
-        scroll(&mut rt,"characters-common-value");tap(&mut rt,"characters-common-value");tap(&mut rt,&format!("characters-common-{}",preset.0));
+        scroll(&mut rt,"characters-common-trigger");tap(&mut rt,"characters-common-trigger");tap(&mut rt,&format!("characters-common-option-{}",preset.0));
         assert_eq!(rt.state.characters_ui.draft.presets.reply,PresetSelection::Specific(preset));
         assert_eq!(rt.state.characters_ui.draft.presets.initiate,PresetSelection::Specific(preset));
         scroll(&mut rt,"characters-split");tap(&mut rt,"characters-split");
-        scroll(&mut rt,"characters-react-value");tap(&mut rt,"characters-react-value");tap(&mut rt,"characters-react-active");
+        scroll(&mut rt,"characters-react-trigger");tap(&mut rt,"characters-react-trigger");tap(&mut rt,"characters-react-option-active");
         let expected=rt.state.characters_ui.draft.clone();
         assert_eq!(expected.presets.react,PresetSelection::Active);
         tap(&mut rt,"characters-save");assert!(rt.state.characters_ui.pending());
@@ -3236,14 +4485,25 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         let snapshot=rt.state.characters_ui.inspector.as_ref().unwrap().snapshot.as_ref().unwrap();
         assert_eq!(snapshot.rows(InspectorKind::Variables).len(),3);
         assert_eq!(snapshot.rows(InspectorKind::Images).len(),1);assert_eq!(snapshot.rows(InspectorKind::Images)[0].image.unwrap().event,event);
-        click(&mut rt,"inspector-extended");click(&mut rt,"inspector-row-0");screenshots.capture(&mut rt,"character-inspector-variables");
+        click(&mut rt,"inspector-extended");
+        rt.update(|_,tx|tx.focus("inspector-row-0",true));rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        rt.key(rune::KeyEvent{key:rune::Key::Enter,mods:Default::default()});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        assert!(rt.find("inspector-copy").is_some());screenshots.capture(&mut rt,"character-inspector-variables");
         click(&mut rt,"inspector-search");rt.paste("fixture".to_owned());rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         assert_eq!(rt.state.characters_ui.inspector.as_ref().unwrap().match_count(),1);
         click(&mut rt,"inspector-export");let file=profile.0.join("filtered.json");rt.resolve_file_dialog(Some(file.clone())).unwrap();rt.frame(0.016);rt.settle_all();rt.frame(0.016);ready(&mut rt,&rx);
         let report:serde_json::Value=serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();assert_eq!(report["rows"].as_array().unwrap().len(),1);assert_eq!(report["rows"][0]["name"],"alpha");
         click(&mut rt,"inspector-tab-images");click(&mut rt,"inspector-row-0");ready(&mut rt,&rx);
         for _ in 0..100 {if rt.state.characters_ui.inspector.as_ref().unwrap().preview_ready(){break;}std::thread::sleep(Duration::from_millis(10));rt.frame(0.016);}
-        assert!(rt.state.characters_ui.inspector.as_ref().unwrap().preview_ready());screenshots.capture(&mut rt,"character-inspector-images");
+        assert!(rt.state.characters_ui.inspector.as_ref().unwrap().preview_ready());
+        assert_eq!(rt.state.characters_ui.inspector.as_ref().unwrap().preview_size().unwrap()[1], 160);
+        rt.set_viewport((1440.0, 900.0), 1.25); rt.frame(0.016); rt.frame(0.016);
+        ready(&mut rt, &rx);
+        for _ in 0..100 { if rt.state.characters_ui.inspector.as_ref().unwrap().preview_size().is_some_and(|size| size[1] == 200) { break; } std::thread::sleep(Duration::from_millis(10)); rt.frame(0.016); }
+        assert_eq!(rt.state.characters_ui.inspector.as_ref().unwrap().preview_size().unwrap()[1], 200);
+        rt.set_viewport((1440.0, 900.0), 1.0); rt.frame(0.016); rt.frame(0.016);
+        ready(&mut rt, &rx);
+        screenshots.capture(&mut rt,"character-inspector-images");
         click(&mut rt,"inspector-tab-embeddings");screenshots.capture(&mut rt,"character-inspector-embeddings");
         click(&mut rt,"inspector-tab-history");wait_for(&mut rt,&rx,|s|s.characters_ui.history.as_ref().is_some_and(|h|h.pending.is_none()));assert!(rt.state.characters_ui.inspector.is_none());
         click(&mut rt,"inspector-tab-variables");ready(&mut rt,&rx);assert_eq!(rt.state.selection,Some(active));
@@ -3268,7 +4528,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         let key=format!("characters-history-message-{}",target.0);
         let page=|s:&State|s.characters_ui.history.as_ref().unwrap().page.as_ref().unwrap().messages.iter().map(|m|m.content.clone()).collect::<Vec<_>>();
         assert_eq!(page(&rt.state),["history-original"]);
-        tap(&mut rt,&key);scroll(&mut rt,"history-edit-content");tap(&mut rt,"history-edit-content");rt.key(rune::KeyEvent{key:rune::Key::Command('a'),mods:rune::Mods{cmd:true,..Default::default()}});rt.paste("history-revised".to_owned());rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        rt.update(|_,tx|tx.focus(&key,true));rt.frame(0.016);assert_eq!(rt.presented_focus_key(),Some(key.as_str()));rt.key(rune::KeyEvent{key:rune::Key::Enter,mods:Default::default()});rt.frame(0.016);rt.settle_all();rt.frame(0.016);scroll(&mut rt,"history-edit-content");tap(&mut rt,"history-edit-content");rt.key(rune::KeyEvent{key:rune::Key::Command('a'),mods:rune::Mods{cmd:true,..Default::default()}});rt.paste("history-revised".to_owned());rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         scroll(&mut rt,"history-edit-save");tap(&mut rt,"history-edit-save");ready(&mut rt,&rx);assert_eq!(page(&rt.state),["history-original"]);
         scroll(&mut rt,"history-cancel");tap(&mut rt,"history-cancel");assert_eq!(page(&rt.state),["history-original"]);
         scroll(&mut rt,"history-edit-save");tap(&mut rt,"history-edit-save");ready(&mut rt,&rx);scroll(&mut rt,"history-confirm");tap(&mut rt,"history-confirm");ready(&mut rt,&rx);assert_eq!(page(&rt.state),["history-revised"]);
@@ -3282,7 +4542,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         scroll(&mut rt,"history-clear");tap(&mut rt,"history-clear");ready(&mut rt,&rx);assert_eq!(page(&rt.state).len(),2);
         scroll(&mut rt,"history-confirm");tap(&mut rt,"history-confirm");ready(&mut rt,&rx);assert!(page(&rt.state).is_empty());
         // A committed response with a failed follow-up read must invalidate the old prefix.
-        rt.state.characters_ui.history.as_mut().unwrap().pending=Some(u64::MAX);
+        rt.state.characters_ui.history.as_mut().unwrap().pending=Some(super::super::characters_state::HistoryPending::Apply(u64::MAX));
         assert!(rt.state.character_history_action_result(u64::MAX,CharacterId::Kind,Ok(crate::desktop_common::runtime::CharacterHistoryOutcome::Applied(Err("fixture refresh failure".into())))));
         assert!(rt.state.characters_ui.history.as_ref().unwrap().page.is_none());
         assert!(rt.state.characters_ui.history.as_ref().unwrap().actions.browse());
@@ -3326,22 +4586,63 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         owner_edit(&mut rt,&rx,vec![MemoryCommand::LinkEntities(explicit.clone()),MemoryCommand::ReplaceExtractedRelations{source:ids[2],expected_revision:revision,relations:vec![extracted.clone()]}]);
         click(&mut rt,"memory-refresh");ready(&mut rt,&rx);assert_eq!(snapshot(&rt).extracted_relations().len(),1);
         click(&mut rt,"memory-graph-open");
+        let geometry_id = rt.state.characters_ui.memory.as_ref().unwrap().graph.as_ref().unwrap().geometry_id();
         assert_eq!(rt.state.characters_ui.memory.as_ref().unwrap().graph.as_ref().unwrap().page().total_edges,2);
         assert!(rt.find("memory-graph-canvas").is_some());assert!(rt.find("memory-graph-clear").is_none());
+        let before=rt.stats.rebuilds;
+        rt.update_if(|s,tx|s.apply_rendered(UiUpdate::GraphCapability(true),tx));rt.frame(0.016);
+        assert_eq!(rt.stats.rebuilds,before,"graph browser does not consume reindex capability");
+        assert!(rt.state.characters_ui.graph_reindex);
         screenshots.capture_at(&mut rt,"character-graph",Some("memory-graph-canvas"));
-        click(&mut rt,"memory-graph-edge-0");assert!(rt.find("memory-graph-edge-back").is_some());
+        let extracted_key=super::super::character_memory_graph::edge_key(&extracted);
+        click(&mut rt,&extracted_key);assert!(rt.find("memory-graph-edge-back").is_some());
         screenshots.capture_at(&mut rt,"character-graph-source",Some("memory-graph-details"));
-        click(&mut rt,"memory-graph-edge-back");click(&mut rt,"memory-graph-node-2");click(&mut rt,"memory-graph-focus");
+        click(&mut rt,"memory-graph-edge-back");
+        scroll(&mut rt,&extracted_key);
+        rt.update(|_,tx|tx.focus(&extracted_key,true));rt.frame(0.016);
+        assert_eq!(rt.presented_focus_key(),Some(extracted_key.as_str()));
+        rt.key(rune::KeyEvent{key:rune::Key::Enter,mods:Default::default()});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        assert_eq!(rt.state.characters_ui.memory.as_ref().unwrap().graph.as_ref().unwrap().selected_relation(),Some(&extracted));
+        click(&mut rt,"memory-graph-edge-back");click(&mut rt,&super::super::character_memory_graph::node_key("fixture"));click(&mut rt,"memory-graph-focus");
         assert_eq!(rt.state.characters_ui.memory.as_ref().unwrap().graph.as_ref().unwrap().page().matching_edges,2);
-        click(&mut rt,"memory-graph-zoom-in");click(&mut rt,"memory-graph-zoom-reset");click(&mut rt,"memory-graph-all");
+        for _ in 0..4 { click(&mut rt,"memory-graph-zoom-in"); }
+        assert!(rt.scroll_max_f64("memory-graph-canvas").unwrap().1>0.0);
+        scroll(&mut rt,"memory-graph-canvas");
+        let (x,y)=rt.find("memory-graph-canvas").expect("graph viewport");
+        let pan_before=rt.scroll_offset_f64("memory-graph-canvas").unwrap();
+        rt.set_wheel_glide(false);rt.wheel(x,y,-64.0);rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        let pan_after=rt.scroll_offset_f64("memory-graph-canvas").unwrap();
+        assert!(pan_after.1>pan_before.1,"zoomed graph did not pan: {pan_before:?} -> {pan_after:?}");
+        assert_eq!(rt.state.characters_ui.memory.as_ref().unwrap().graph.as_ref().unwrap().geometry_id(),geometry_id);
+        click(&mut rt,"memory-graph-zoom-reset");
+        assert_eq!(rt.state.characters_ui.memory.as_ref().unwrap().graph.as_ref().unwrap().geometry_id(), geometry_id);
+        click(&mut rt,"memory-graph-all");
+        assert_eq!(rt.state.characters_ui.memory.as_ref().unwrap().graph.as_ref().unwrap().geometry_id(), geometry_id);
+        let scope=|rt:&Runtime<State>|rt.state.characters_ui.memory.as_ref().unwrap().graph.as_ref().unwrap().scope(rt.state.navigation_epoch());
+        let old_scope=scope(&rt);
         click(&mut rt,"memory-graph-search");rt.paste("DERIVED".to_owned());rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         click(&mut rt,"memory-graph-submit");
         assert_eq!(rt.state.characters_ui.memory.as_ref().unwrap().graph.as_ref().unwrap().page().matching_edges,1);
+        let filtered_scope=scope(&rt);
+        rt.update(|s,_|{s.select_graph_edge_at(old_scope,&extracted);assert!(s.graph_query_at(old_scope).is_none());s.select_graph_edge_at(filtered_scope,&explicit);});
+        assert!(rt.state.characters_ui.memory.as_ref().unwrap().graph.as_ref().unwrap().selected_relation().is_none());
+        click(&mut rt,&extracted_key);
         click(&mut rt,"memory-refresh");ready(&mut rt,&rx);
         assert_eq!(rt.state.characters_ui.memory.as_ref().unwrap().graph.as_ref().unwrap().page().matching_edges,1);
+        assert_eq!(rt.state.characters_ui.memory.as_ref().unwrap().graph.as_ref().unwrap().selected_relation(),Some(&extracted));
         assert_eq!(snapshot(&rt).relations().len(),2);assert_eq!(rt.state.selection,Some(active));
+        let before_close=scope(&rt);
         click(&mut rt,"memory-graph-back");assert!(rt.state.characters_ui.memory.as_ref().unwrap().graph.is_none());
+        rt.update(|s,_|{assert!(s.graph_query_at(before_close).is_none());s.select_graph_edge_at(before_close,&extracted);});
         click(&mut rt,&format!("memory-record-{}",ids[2].0));
+        rt.update_if(|s,tx|s.apply_rendered(UiUpdate::GraphCapability(true),tx));rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        assert!(rt.state.characters_ui.graph_reindex);
+        let before=rt.stats.rebuilds;
+        rt.update_if(|s,tx|s.apply_rendered(UiUpdate::GraphCapability(false),tx));rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        assert!(rt.stats.rebuilds>before,"mounted maintenance consumes reindex capability");
+        let before=rt.stats.rebuilds;
+        rt.update_if(|s,tx|s.apply_rendered(UiUpdate::GraphCapability(false),tx));rt.frame(0.016);
+        assert_eq!(rt.stats.rebuilds,before);
         assert!(!rt.state.characters_ui.graph_reindex);click(&mut rt,"memory-graph-reindex");assert!(rt.state.characters_ui.memory.as_ref().unwrap().pending.is_none());
         click(&mut rt,"memory-graph-clear");ready(&mut rt,&rx);assert_eq!(snapshot(&rt).extracted_relations().len(),1);
         screenshots.capture_at(&mut rt,"character-graph-review",Some("memory-maintenance-confirm"));
@@ -3359,9 +4660,32 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         assert_eq!(rt.state.selection,Some(active));
         click(&mut rt,&format!("memory-record-{}",ids[2].0));
         click(&mut rt,"memory-recall-query/value/input");rt.paste("fixture graph source".to_owned());rt.frame(0.016);rt.settle_all();rt.frame(0.016);
-        click(&mut rt,"memory-recall");wait_for(&mut rt,&rx,|s|s.characters_ui.memory.as_ref().is_some_and(|d|d.recall_result().is_some()));
+        click(&mut rt,"memory-recall");
+        let recall=rt.state.characters_ui.memory.as_ref().unwrap().recall_ticket().unwrap();
+        let before=rt.stats.rebuilds;
+        rt.update_if(|s,tx|s.apply_rendered(UiUpdate::MemoryRecall(uuid::Uuid::new_v4(),Err("foreign recall".into())),tx));rt.frame(0.016);
+        assert_eq!(rt.stats.rebuilds,before);
+        assert_eq!(rt.state.characters_ui.memory.as_ref().unwrap().recall_ticket(),Some(recall));
+        wait_for(&mut rt,&rx,|s|s.characters_ui.memory.as_ref().is_some_and(|d|d.recall_result().is_some()));
         let result=rt.state.characters_ui.memory.as_ref().unwrap().recall_result().unwrap();
         assert!(matches!(result,Ok(Some(text)) if text.contains("fixture graph source")),"{result:?}");
+        let before=rt.stats.rebuilds;
+        rt.update_if(|s,tx|s.apply_rendered(UiUpdate::MemoryRecall(recall,Err("duplicate recall".into())),tx));rt.frame(0.016);
+        assert_eq!(rt.stats.rebuilds,before);
+        assert!(matches!(rt.state.characters_ui.memory.as_ref().unwrap().recall_result(),Some(Ok(Some(text))) if text.contains("fixture graph source")));
+        click(&mut rt,"memory-recall");
+        let retry=rt.state.characters_ui.memory.as_ref().unwrap().recall_ticket().unwrap();
+        let before=rt.stats.rebuilds;
+        rt.update_if(|s,tx|s.apply_rendered(UiUpdate::MemoryRecall(retry,Err("visible recall failure".into())),tx));rt.frame(0.016);
+        assert!(rt.stats.rebuilds>before);
+        assert!(matches!(rt.state.characters_ui.memory.as_ref().unwrap().recall_result(),Some(Err(e)) if e=="visible recall failure"));
+        click(&mut rt,"memory-recall");
+        let retired=rt.state.characters_ui.memory.as_ref().unwrap().recall_ticket().unwrap();
+        click(&mut rt,&format!("memory-record-{}",ids[0].0));
+        let before=rt.stats.rebuilds;
+        rt.update_if(|s,tx|s.apply_rendered(UiUpdate::MemoryRecall(retired,Ok(Some("retired recall".into()))),tx));rt.frame(0.016);
+        assert_eq!(rt.stats.rebuilds,before);
+        assert!(rt.state.characters_ui.memory.as_ref().unwrap().recall_result().is_none());
         click(&mut rt,"memory-refresh");ready(&mut rt,&rx);assert_eq!(snapshot(&rt).records().iter().find(|r|r.id==ids[2]).unwrap().state,MemoryState::Forgotten);
         click(&mut rt,&format!("memory-record-{}",ids[2].0));click(&mut rt,"memory-restore");ready(&mut rt,&rx);
         click(&mut rt,&format!("memory-record-{}",ids[2].0));click(&mut rt,"memory-content");rt.key(rune::KeyEvent{key:rune::Key::Command('a'),mods:rune::Mods{cmd:true,..Default::default()}});rt.paste("stale local edit".to_owned());rt.frame(0.016);rt.settle_all();rt.frame(0.016);
@@ -3424,10 +4748,68 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
     }
 
     #[test]
+    fn hub_native_backend_listbox_keeps_install_separate_and_fences_stale_choices() {
+        use super::super::hub_state::Confirm;
+        use neuromita::ai_runtime::{native_model::NativeBackend, native_worker_package::WorkerBackendDependency};
+        let mut state = State::fixture();
+        state.hub = super::super::hub_fixture::fixture();
+        state.page = Page::AiHub;
+        state.preview = false;
+        let (owner, mut commands) = DesktopRuntime::test_channel();
+        state.runtime = Some(owner);
+        let key = state.hub.packages.iter().find(|p| p.key.package_id == "f5-tts").unwrap().key.clone();
+        state.hub.select_package(key);
+        let mut rt = Runtime::new(state, super::super::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.add_font(include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
+        rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+        let press = |rt: &mut Runtime<State>, key| {
+            rt.key(rune::KeyEvent { key, mods: Default::default() }); rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+        };
+        tap(&mut rt, "hub-backend");
+        assert!(rt.find("hub-backend-options").is_some());
+        assert!(rt.find("hub-backend-install-trt").is_some());
+        rt.update_if(|_, tx| { tx.focus("hub-backend-options-item-cuda", true); false });
+        rt.frame(0.016);
+        press(&mut rt, rune::Key::Down);
+        assert_eq!(rt.presented_focus_key(), Some("hub-backend-options-item-wgpu"));
+        assert_eq!(rt.state.hub.backend, Some(NativeBackend::Cuda));
+        press(&mut rt, rune::Key::Down);
+        assert_eq!(rt.presented_focus_key(), Some("hub-backend-options-item-cuda"));
+        press(&mut rt, rune::Key::Down);
+        press(&mut rt, rune::Key::Enter);
+        assert_eq!(rt.state.hub.backend, Some(NativeBackend::Wgpu));
+        assert!(rt.state.hub.detail_menu.is_none());
+        assert_eq!(rt.presented_focus_key(), Some("hub-backend"));
+        assert!(commands.try_recv().is_err());
+        tap(&mut rt, "hub-backend");
+        tap_select_option(&mut rt, "hub-backend-install-trt");
+        assert!(matches!(rt.state.hub.confirmation, Some(Confirm::Runtime(WorkerBackendDependency::TensorRtRtx))));
+        assert_eq!(rt.state.hub.backend, Some(NativeBackend::Wgpu));
+        assert!(commands.try_recv().is_err());
+        tap(&mut rt, "hub-confirm-cancel");
+        let old_scope = rt.state.hub.detail_scope();
+        rt.update_if(|s, _| {
+            let gpu = s.hub.gpu.clone();
+            s.hub.choose_gpu("missing-adapter");
+            assert_eq!(s.hub.gpu, gpu);
+            let key = s.hub.packages.iter().find(|p| p.key.package_id == "silero-tts").unwrap().key.clone();
+            s.hub.select_package(key);
+            assert!(!s.hub.admits_detail(&old_scope));
+            s.hub.request_backend_install(NativeBackend::Trt, WorkerBackendDependency::TensorRtRtx);
+            assert!(s.hub.confirmation.is_none());
+            let speaker = s.hub.voice_speaker.clone();
+            s.hub.choose_speaker("missing-speaker");
+            assert_eq!(s.hub.voice_speaker, speaker);
+            true
+        });
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
     fn hub_model_parameters_preserve_core_commands_and_compact_choices() {
         use super::super::hub_state::{Confirm, DetailTab};
-        use crate::desktop_common::runtime::{Command, WorkerBrowserCommand, WorkerBrowserUpdate};
-        use neuromita::ai_runtime::{native_model::NativeBackend,native_worker_package::SavedWorkerExecution};
+        use crate::desktop_common::runtime::{Command, WorkerBrowserCommand};
+        use neuromita::ai_runtime::native_model::NativeBackend;
         use neuromita::settings::InferenceParameter;
         let mut state = State::fixture();
         state.hub = super::super::hub_fixture::fixture();
@@ -3448,8 +4830,8 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         assert!(rt.find("hub-save-steps").is_none());
         tap(&mut rt,"hub-gpu");
         shots.capture(&mut rt,"hub-parameters-gpu-choice");
-        assert!(rt.find("hub-gpu-option-").is_none());
-        tap(&mut rt,"hub-gpu-option-fixture-gpu2");
+        assert!(rt.find("hub-gpu-options-item-").is_none());
+        tap_select_option(&mut rt, "hub-gpu-options-item-fixture-gpu2");
         assert_eq!(rt.state.hub.gpu.as_deref(),Some("fixture-gpu2"));
         tap(&mut rt,"hub-backend");
         shots.capture(&mut rt,"hub-parameters-backend-choice");
@@ -3458,10 +4840,10 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         assert!(matches!(rt.state.hub.confirmation,Some(Confirm::Runtime(_))));
         assert!(commands.try_recv().is_err());
         tap(&mut rt,"hub-confirm-cancel");
-        tap(&mut rt,"hub-backend");tap(&mut rt,"hub-backend-option-wgpu");
+        tap(&mut rt,"hub-backend");tap_select_option(&mut rt, "hub-backend-options-item-wgpu");
         assert_eq!(rt.state.hub.backend,Some(NativeBackend::Wgpu));
         assert_eq!(rt.state.hub.gpu.as_deref(),Some("fixture-gpu"));
-        tap(&mut rt,"hub-model");tap(&mut rt,"hub-model-option-f5_tts_cross_lingual");
+        tap(&mut rt,"hub-model");tap_select_option(&mut rt, "hub-model-options-item-f5_tts_cross_lingual");
         assert!(matches!(rt.state.hub.confirmation,Some(Confirm::Model(_))));
         tap(&mut rt,"hub-confirm-cancel");
         assert_eq!(rt.state.hub.model.as_deref(),Some("f5_tts_ru"));
@@ -3474,7 +4856,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         tap(&mut rt,"hub-save-execution");assert!(matches!(rt.state.hub.confirmation,Some(Confirm::Execution)));
         tap(&mut rt,"hub-confirm-accept");
         match commands.try_recv().unwrap() {
-            Command::BrowseWorkers(WorkerBrowserCommand::SaveConfiguration{execution:Some((NativeBackend::Wgpu,Some(gpu))),edits,conversions,..}) => {
+            Command::HubWorkerAt(_, HubWorkerAction::Browse(WorkerBrowserCommand::SaveConfiguration{execution:Some((NativeBackend::Wgpu,Some(gpu))),edits,conversions,..})) => {
                 assert_eq!(gpu,"fixture-gpu");
                 assert_eq!(conversions, vec![neuromita::settings::WorkerVoiceConversionEdit { model: neuromita::settings::SpeechModelReference::rust("f5_tts_ru", "f5-tts"), enabled: true }]);
                 assert_eq!(edits,vec![neuromita::settings::WorkerInferenceEdit::Parameter(InferenceParameter::Steps,24),neuromita::settings::WorkerInferenceEdit::Parameter(InferenceParameter::Seed,123)]);
@@ -3496,25 +4878,25 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         rt.set_viewport((1440.0,900.0),1.0);rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         tap(&mut rt,"hub-character");
         shots.capture(&mut rt,"hub-parameters-character-choice");
-        tap(&mut rt,"hub-character-option-Kind");
+        tap_select_option(&mut rt, "hub-character-options-item-Kind");
         assert_eq!(rt.state.hub.voice_character,neuromita::character::CharacterId::Kind);
-        tap(&mut rt,"hub-speaker");tap(&mut rt,"hub-speaker-option-xenia");
+        tap(&mut rt,"hub-speaker");tap_select_option(&mut rt, "hub-speaker-options-item-xenia");
         assert_eq!(rt.state.hub.voice_speaker.as_deref(),Some("xenia"));
         assert!(rt.state.hub.has_draft_changes());
-        tap(&mut rt,"hub-model");tap(&mut rt,"hub-model-option-v3_en");
+        tap(&mut rt,"hub-model");tap_select_option(&mut rt, "hub-model-options-item-v3_en");
         assert!(matches!(rt.state.hub.confirmation,Some(Confirm::Model(_))));
         tap(&mut rt,"hub-confirm-accept");
         assert_eq!(rt.state.hub.model.as_deref(),Some("v3_en"));
         assert_eq!(rt.state.hub.detail_menu,None);
         tap(&mut rt,"hub-speaker");
-        assert!(rt.find("hub-speaker-option-en_0").is_some());
+        assert!(rt.find("hub-speaker-options-item-en_0").is_some());
         shots.capture(&mut rt,"hub-parameters-speaker-choice");
         rt.key(rune::KeyEvent {key:rune::Key::Escape,mods:Default::default()});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
         assert!(rt.state.hub.detail_menu.is_none());
         // Additional model install uses its exact ID, rather than the worker default.
         assert!(commands.try_recv().is_err());
         tap(&mut rt,"hub-model-install");
-        assert!(matches!(commands.try_recv().unwrap(),Command::BrowseWorkers(WorkerBrowserCommand::PrepareRecipe{model:Some(id),..}) if id=="v3_en"));
+        assert!(matches!(commands.try_recv().unwrap(),Command::HubWorkerAt(_, HubWorkerAction::Browse(WorkerBrowserCommand::PrepareRecipe{model:Some(id),..})) if id=="v3_en"));
     }
 
     #[test]
@@ -3531,7 +4913,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         let (owner, mut commands) = DesktopRuntime::test_channel();
         state.runtime = Some(owner);
         state.navigate(Page::AiHub);
-        assert!(matches!(commands.try_recv().unwrap(), Command::CheckWorkerUpdates { explicit: false }));
+        assert!(matches!(commands.try_recv().unwrap(), Command::CheckWorkerUpdates(None)));
         let pos = state.hub.packages.iter().position(|p| p.key.package_id == "silero-tts").unwrap();
         let mut package = state.hub.packages.remove(pos);
         package.verified = false;
@@ -3567,9 +4949,9 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         video.tap(&mut rt, "hub-confirm-cancel");
         video.tap(&mut rt, "hub-install-silero-tts");
         assert!(rt.state.hub.confirmation.is_none(), "direct install stays in card");
-        assert!(matches!(commands.try_recv().unwrap(), Command::BrowseWorkers(WorkerBrowserCommand::PrepareRecipe {..})));
+        assert!(matches!(commands.try_recv().unwrap(), Command::HubWorkerAt(_, HubWorkerAction::Browse(WorkerBrowserCommand::PrepareRecipe {..}))));
         for percent in [12,35,67] {
-            rt.update_if(|s,_| { s.hub.download = Some((format!("Получено {:.1} / 24 МиБ",24.0*percent as f32/100.0),percent,true)); true });
+            rt.update_if(|s,_| { s.hub.download.set(Some((format!("Получено {:.1} / 24 МиБ",24.0*percent as f32/100.0),percent,true))); true });
             video.frames(&mut rt,4);
         }
         video.frames(&mut rt,8);
@@ -3590,20 +4972,20 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         assert!(commands.try_recv().is_err());
         video.tap(&mut rt, "hub-cancel-silero-tts");
         video.tap(&mut rt, "hub-cancel-confirm");
-        assert!(matches!(commands.try_recv().unwrap(),Command::CancelWorkerRecipe));
+        assert!(matches!(commands.try_recv().unwrap(),Command::CancelWorkerRecipe(ticket) if Some(ticket)==rt.state.hub.pending_ticket()));
         assert_eq!(rt.state.hub.recipe.as_ref().unwrap().stage,RecipeStage::Cancelling);
-        rt.update_if(|s,_| { s.hub.download = None; s.hub.result(Err("fixture cancellation".into())); true });
+        rt.update_if(|s,_| { s.hub.download.set(None); s.hub.result(s.hub.pending_ticket().unwrap(), Err("fixture cancellation".into())); true });
         assert_eq!(rt.state.hub.recipe.as_ref().unwrap().stage,RecipeStage::Cancelled);
         assert_eq!(rt.presented("hub-card-silero-tts").unwrap().0[3],card_height);
         video.tap(&mut rt,"hub-install-silero-tts");
         video.capture(&mut rt,"install-cancelled");
         video.frames(&mut rt,9);
         video.tap(&mut rt,"hub-confirm-accept");
-        assert!(matches!(commands.try_recv().unwrap(), Command::BrowseWorkers(WorkerBrowserCommand::PrepareRecipe {..})));
+        assert!(matches!(commands.try_recv().unwrap(), Command::HubWorkerAt(_, HubWorkerAction::Browse(WorkerBrowserCommand::PrepareRecipe {..}))));
         video.tap(&mut rt,"hub-confirm-cancel");
         // Project a verified archive result while the modal is closed.
         package.verified = true;
-        rt.update_if(|s,_| { s.hub.packages.push(package); s.hub.cards.iter_mut().find(|c|c.key.as_ref()==Some(&key)).unwrap().status=SpeechHubResourceState::PackageOnly; s.hub.pending=None; s.hub.download=None; s.hub.recipe.as_mut().unwrap().prepared(selection.clone(),Ok(review(selection.clone()))); true });
+        rt.update_if(|s,_| { s.hub.packages.push(package); s.hub.cards.iter_mut().find(|c|c.key.as_ref()==Some(&key)).unwrap().status=SpeechHubResourceState::PackageOnly; s.hub.pending=None; s.hub.download.set(None); s.hub.recipe.as_mut().unwrap().prepared(selection.clone(),Ok(review(selection.clone()))); true });
         assert!(rt.state.hub.confirmation.is_none());
         assert_eq!(rt.state.hub.recipe.as_ref().unwrap().stage, RecipeStage::Review);
         assert!(commands.try_recv().is_err(), "model weights require confirmation");
@@ -3623,22 +5005,22 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         video.frames(&mut rt,7);
         video.capture(&mut rt,"install-models-checked");
         rt.key(rune::KeyEvent { key:rune::Key::Escape, mods:Default::default() }); rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
-        let selected = match commands.try_recv().unwrap() { Command::BrowseWorkers(WorkerBrowserCommand::PreviewRecipe(selection)) => selection, _ => panic!("expected review") };
+        let selected = match commands.try_recv().unwrap() { Command::HubWorkerAt(_, HubWorkerAction::Browse(WorkerBrowserCommand::PreviewRecipe(selection))) => selection, _ => panic!("expected review") };
         assert_eq!(selected.model_ids,vec!["v3_en","v5_ru"]);
-        rt.update_if(|s,_| { s.hub.result(Ok(WorkerBrowserUpdate::RecipePlan(review(selected.clone())))); true });
+        rt.update_if(|s,_| { s.hub.result(s.hub.pending_ticket().unwrap(), Ok(WorkerBrowserUpdate::RecipePlan(review(selected.clone())))); true });
         video.frames(&mut rt,6);
         // RVC archive discovery is its own consent boundary, never installs weights implicitly.
         video.tap(&mut rt,"hub-confirm-accept");
-        assert!(matches!(commands.try_recv().unwrap(),Command::BrowseWorkers(WorkerBrowserCommand::DiscoverRecipeRvc {..})));
+        assert!(matches!(commands.try_recv().unwrap(),Command::HubWorkerAt(_, HubWorkerAction::Browse(WorkerBrowserCommand::DiscoverRecipeRvc {..}))));
         video.tap(&mut rt,"hub-confirm-cancel");
-        rt.update_if(|s,_| { let mut plan=review(selected.clone()); plan.pending_rvc=None; s.hub.result(Ok(WorkerBrowserUpdate::RecipePlan(plan))); true });
+        rt.update_if(|s,_| { let mut plan=review(selected.clone()); plan.pending_rvc=None; s.hub.result(s.hub.pending_ticket().unwrap(), Ok(WorkerBrowserUpdate::RecipePlan(plan))); true });
         assert_eq!(rt.state.hub.recipe.as_ref().unwrap().stage,RecipeStage::Review);
         assert!(commands.try_recv().is_err());
         video.tap(&mut rt,"hub-install-silero-tts");
         video.tap(&mut rt,"hub-confirm-accept");
-        assert!(matches!(commands.try_recv().unwrap(),Command::BrowseWorkers(WorkerBrowserCommand::ConfirmRecipe {..})));
+        assert!(matches!(commands.try_recv().unwrap(),Command::HubWorkerAt(_, HubWorkerAction::Browse(WorkerBrowserCommand::ConfirmRecipe {..}))));
         for percent in [8,22,42] {
-            rt.update_if(|s,_| { s.hub.download=Some(("Загрузка весов Silero v5 Russian".into(),percent,true)); true });
+            rt.update_if(|s,_| { s.hub.download.set(Some(("Загрузка весов Silero v5 Russian".into(),percent,true))); true });
             video.frames(&mut rt,4);
         }
         video.capture(&mut rt,"install-resources");
@@ -3650,13 +5032,13 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         video.frames(&mut rt,10);
         video.capture(&mut rt,"install-card-resources");
         for percent in [57,78,95] {
-            rt.update_if(|s,_| { s.hub.download=Some(("Загрузка весов Silero v5 Russian".into(),percent,true)); true });
+            rt.update_if(|s,_| { s.hub.download.set(Some(("Загрузка весов Silero v5 Russian".into(),percent,true))); true });
             video.frames(&mut rt,4);
         }
-        assert_eq!(rt.state.hub.pending,Some(Pending::RecipeInstall));
+        assert_eq!(rt.state.hub.pending_kind(),Some(Pending::RecipeInstall));
         assert!(commands.try_recv().is_err());
         // Completion is independent of modal visibility, and readiness comes from inventory.
-        rt.update_if(|s,_| { s.hub.download=None; s.apply(UiUpdate::HubWorker(Ok(WorkerBrowserUpdate::Installed {reused:false,warning:None}))); s.hub.cards.iter_mut().find(|c|c.key.as_ref()==Some(&key)).unwrap().status=SpeechHubResourceState::PackageAndAssets; true });
+        rt.update_if(|s,_| { s.hub.download.set(None); s.apply(UiUpdate::HubWorker(s.hub.pending_ticket().unwrap(), Ok(WorkerBrowserUpdate::Installed {reused:false,warning:None}))); s.hub.cards.iter_mut().find(|c|c.key.as_ref()==Some(&key)).unwrap().status=SpeechHubResourceState::PackageAndAssets; true });
         assert_eq!(rt.state.hub.recipe.as_ref().unwrap().stage,RecipeStage::Complete);
         assert!(rt.state.hub.confirmation.is_none(), "background completion must not reopen the popup");
         video.frames(&mut rt,18);
@@ -3675,7 +5057,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         let (owner, mut commands) = DesktopRuntime::test_channel();
         state.runtime = Some(owner);
         state.navigate(Page::AiHub);
-        assert!(matches!(commands.try_recv().unwrap(), Command::CheckWorkerUpdates { explicit: false }));
+        assert!(matches!(commands.try_recv().unwrap(), Command::CheckWorkerUpdates(None)));
         let card = state.hub.cards.iter_mut().find(|card| card.id == "f5-tts").unwrap();
         let old = card.key.clone().unwrap();
         let mut next = old.clone();
@@ -3684,7 +5066,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         state.hub_update_worker(old.clone(), Some("f5_tts_ru".into()));
         assert!(state.hub.confirmation.is_none());
         assert!(matches!(commands.try_recv().unwrap(),
-            Command::BrowseWorkers(WorkerBrowserCommand::PrepareRecipe { digest, replace_archive: Some(source), .. })
+            Command::HubWorkerAt(_, HubWorkerAction::Browse(WorkerBrowserCommand::PrepareRecipe { digest, replace_archive: Some(source), .. }))
             if digest == next.archive_sha256 && source == old.archive_sha256));
     }
 
@@ -3696,7 +5078,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         let (owner, mut commands) = DesktopRuntime::test_channel();
         state.runtime = Some(owner);
         state.navigate(Page::AiHub);
-        assert!(matches!(commands.try_recv().unwrap(), Command::CheckWorkerUpdates { explicit: false }));
+        assert!(matches!(commands.try_recv().unwrap(), Command::CheckWorkerUpdates(None)));
         state.navigate(Page::AiHub);
         let key = state.hub.packages[0].key.clone();
         state.hub_open(key);
@@ -3706,7 +5088,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         let mut ui = Runtime::new(state, super::super::view, (1440.0, 900.0), Env::new(true, 1.0));
         ui.frame(0.016); ui.settle_all(); ui.frame(0.016);
         tap(&mut ui, "hub-detail-check-updates");
-        assert!(matches!(commands.try_recv().unwrap(), Command::CheckWorkerUpdates { explicit: true }));
+        assert!(matches!(commands.try_recv().unwrap(), Command::CheckWorkerUpdates(Some(_))));
     }
 
     #[test]
@@ -3719,7 +5101,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         let (owner, mut commands) = DesktopRuntime::test_channel();
         state.runtime = Some(owner);
         state.navigate(Page::AiHub);
-        assert!(matches!(commands.try_recv().unwrap(), Command::CheckWorkerUpdates { explicit: false }));
+        assert!(matches!(commands.try_recv().unwrap(), Command::CheckWorkerUpdates(None)));
         let key = state.hub.packages.iter().find(|p| p.key.package_id == "silero-tts").unwrap().key.clone();
         state.hub.select_package(key.clone());
         assert_eq!(state.hub.model.as_deref(),Some("v5_ru"));
@@ -3729,7 +5111,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
         assert!(rt.find("hub-model-install").is_none());
         tap(&mut rt,"hub-model");
-        tap(&mut rt,"hub-model-option-v3_en");
+        tap_select_option(&mut rt, "hub-model-options-item-v3_en");
         assert_eq!(rt.state.hub.model.as_deref(), Some("v3_en"));
         assert!(rt.find("hub-detail-resources").is_none());
         let model_row = rt.presented("hub-model-section").unwrap().0;
@@ -3737,16 +5119,16 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         assert!(rt.state.hub.confirmation.is_none());
         assert!(rt.find("hub-operation-status").is_some());
         assert_eq!(rt.presented("hub-model-section").unwrap().0, model_row);
-        assert_eq!(rt.state.hub.pending,Some(Pending::RecipePrepare));
+        assert_eq!(rt.state.hub.pending_kind(),Some(Pending::RecipePrepare));
         assert_eq!(rt.state.hub.recipe.as_ref().unwrap().stage,RecipeStage::Preparing);
-        assert!(matches!(commands.try_recv().unwrap(),Command::BrowseWorkers(WorkerBrowserCommand::PrepareRecipe { model:Some(id), .. }) if id == "v3_en"));
+        assert!(matches!(commands.try_recv().unwrap(),Command::HubWorkerAt(_, HubWorkerAction::Browse(WorkerBrowserCommand::PrepareRecipe { model:Some(id), .. })) if id == "v3_en"));
         assert!(commands.try_recv().is_err());
         tap(&mut rt,"hub-session-open");
         assert!(matches!(rt.state.hub.confirmation,Some(Confirm::Package(ref k)) if k == &key));
         tap(&mut rt,"hub-confirm-cancel");
         assert!(rt.state.hub.confirmation.is_none());
         assert!(!rt.state.hub.recipe.as_ref().unwrap().review_auto_open);
-        assert_eq!(rt.state.hub.pending,Some(Pending::RecipePrepare));
+        assert_eq!(rt.state.hub.pending_kind(),Some(Pending::RecipePrepare));
         assert!(commands.try_recv().is_err());
     }
 
@@ -3791,13 +5173,13 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
             let mut recipe = RecipeSession::new(key.clone());
             recipe.transition(RecipeStage::Installing);
             state.hub.recipe = Some(recipe);
-            state.hub.pending = Some(Pending::RecipeInstall);
+            state.hub.fixture_pending(Pending::RecipeInstall);
             if opened { state.hub_show_recipe(key.clone()); }
             if cancel_prompt { state.hub_request_cancel_recipe(); }
             if left_page { state.navigate(Page::Home); }
-            assert_eq!(state.hub.pending,Some(Pending::RecipeInstall));
+            assert_eq!(state.hub.pending_kind(),Some(Pending::RecipeInstall));
             assert_eq!(state.hub.recipe.as_ref().unwrap().stage,RecipeStage::Installing);
-            state.apply(UiUpdate::HubWorker(Ok(WorkerBrowserUpdate::Installed {reused:false,warning:None})));
+            state.apply(UiUpdate::HubWorker(state.hub.pending_ticket().unwrap(), Ok(WorkerBrowserUpdate::Installed {reused:false,warning:None})));
             if left_page { state.navigate(Page::AiHub); }
             assert_eq!(state.hub.recipe.as_ref().unwrap().stage,RecipeStage::Complete);
             assert_eq!(state.hub.confirmation.is_some(),opened && !left_page);
@@ -3825,9 +5207,9 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         recipe.transition(RecipeStage::Installing);
         recipe.transition(RecipeStage::Cancelling);
         state.hub.recipe = Some(recipe);
-        state.hub.pending = Some(Pending::RecipeInstall);
+        state.hub.fixture_pending(Pending::RecipeInstall);
         let warning = "TTS worker reinitialization failed".to_owned();
-        state.apply(UiUpdate::HubWorker(Ok(WorkerBrowserUpdate::Installed { reused: false, warning: Some(warning.clone()) })));
+        state.apply(UiUpdate::HubWorker(state.hub.pending_ticket().unwrap(), Ok(WorkerBrowserUpdate::Installed { reused: false, warning: Some(warning.clone()) })));
         let recipe = state.hub.recipe.as_ref().unwrap();
         assert_eq!(recipe.stage, RecipeStage::Complete);
         assert_eq!(recipe.error.as_ref(), Some(&warning));
@@ -3836,7 +5218,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
 
     #[test]
     fn gallery_preview_uses_native_zoom_metadata_and_resets_on_navigation() {
-        use super::super::resource_state::Photo;
+        use super::super::gallery_state::Photo;
         let profile=Profile(std::env::temp_dir().join(format!("rune-gallery-{}",uuid::Uuid::new_v4())));
         std::fs::create_dir(&profile.0).unwrap();
         let mut state=State::fixture();state.navigate(Page::Gallery);
@@ -3847,26 +5229,48 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
             rune::render::write_png(&path,w,h,&pixels).unwrap();let m=std::fs::metadata(&path).unwrap();
             photos.push(Photo{path,modified:m.modified().unwrap(),bytes:m.len()});
         }
-        state.resources.gallery=Ok(photos);state.resources.page_to(0);
-        for (_,image) in &state.resources.thumbs{image.wait().unwrap();}
-        let first=state.resources.thumbs[0].1.id();
+        let first_key=photos[0].key();
+        state.gallery_ui.photos=Ok(photos);state.gallery_ui.page_to(0);
+        for (_,image) in &state.gallery_ui.thumbs{image.wait().unwrap();}
+        let first=state.gallery_ui.thumbs[0].1.id();
         let mut rt=Runtime::new(state,super::super::view,(1440.0,900.0),Env::new(true,1.0));
+        rt.poll = Some(State::poll_resources);
         rt.add_font(include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
         rt.frame(0.016);rt.settle_all();rt.frame(0.016);
-        tap(&mut rt,"gallery-photo-0");
-        let image=&rt.state.resources.selected.as_ref().unwrap().1;
-        assert_eq!(image.id(),first);assert_eq!(image.size(),Some([960,540]));
+        assert_eq!(rt.state.gallery_ui.thumbs[0].1.size(), Some([240, 135]));
+        rt.set_viewport((1440.0, 900.0), 1.25);
+        rt.frame(0.016); rt.frame(0.016);
+        assert_eq!(rt.state.gallery_ui.thumbs[0].1.wait().unwrap(), [300, 169]);
+        rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+        rt.set_viewport((1440.0, 900.0), 1.0);
+        rt.frame(0.016); rt.frame(0.016);
+        assert_eq!(rt.state.gallery_ui.thumbs[0].1.wait().unwrap(), [240, 135]);
+        rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+        tap(&mut rt,&first_key);
+        let image=&rt.state.gallery_ui.selected.as_ref().unwrap().1;
+        image.wait().unwrap();
+        assert_ne!(image.id(),first);assert_eq!(image.size(),Some([960,540]));
+        assert!(rt.state.gallery_ui.thumbs.is_empty());
+        rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
         assert!(rt.find("gallery-metadata").is_some());assert!(rt.find("gallery-stage").is_some());
-        assert!(rt.state.resources.gallery_stage_size[0]>500.0);
+        assert!(rt.presented("gallery-stage-viewport").unwrap().0[2]>500.0);
         let (x,y)=rt.find("gallery-stage").unwrap();
         rt.wheel_event(rune::WheelEvent::new(0.0,160.0).at(x,y).mods(rune::Mods{ctrl:true,..Default::default()}));
-        rt.frame(0.016);rt.settle_all();rt.frame(0.016);assert!(rt.state.resources.gallery_zoom.zoomed());
+        rt.frame(0.016);rt.settle_all();rt.frame(0.016);assert!(rt.state.gallery_ui.zoom.zoomed());
         let mut screenshots=Screenshots::new();screenshots.capture(&mut rt,"gallery-zoom");
-        tap(&mut rt,"gallery-next");assert!(!rt.state.resources.gallery_zoom.zoomed());
-        assert_eq!(rt.state.resources.selected.as_ref().unwrap().1.size(),Some([320,240]));
+        tap(&mut rt,"gallery-next");assert!(!rt.state.gallery_ui.zoom.zoomed());
+        assert_eq!(rt.state.gallery_ui.selected.as_ref().unwrap().1.wait().unwrap(),[320,240]);
+        rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
         screenshots.capture(&mut rt,"gallery-fit");
-        tap(&mut rt,"gallery-prev");assert!(!rt.state.resources.gallery_zoom.zoomed());
-        tap(&mut rt,"gallery-back");assert!(rt.state.resources.selected.is_none());assert!(rt.find("gallery-photo-0").is_some());
+        tap(&mut rt,"gallery-prev");assert!(!rt.state.gallery_ui.zoom.zoomed());
+        tap(&mut rt,"gallery-back");assert!(rt.state.gallery_ui.selected.is_none());assert!(rt.find(&first_key).is_some());
+        rt.update_if(|s, _| { s.navigate(Page::Home); true });
+        rt.frame(0.016);
+        assert!(rt.state.gallery_ui.selected.is_none());
+        assert!(rt.state.gallery_ui.thumbs.is_empty());
+        rt.update_if(|s, _| { s.navigate(Page::Gallery); true });
+        rt.frame(0.016);
+        assert_eq!(rt.state.gallery_ui.thumbs.len(), 2);
     }
 
     #[test]
@@ -3874,7 +5278,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         use super::super::sandbox_state::InspectorTab;
         let mut state=State::fixture();
         state.navigate(Page::Logs);
-        state.resources.logs=Ok("INFO native logger fixture\nWARN retained line".into());
+        state.log_ui.observe(Ok(super::super::log_reader::LogDelta::fixture(false, "INFO native logger fixture\nWARN retained line")));
         let mut rt=Runtime::new(state,super::super::view,(1440.0,900.0),Env::new(true,1.0));
         rt.add_font(include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
         rt.frame(0.016);rt.settle_all();rt.frame(0.016);
@@ -3887,6 +5291,148 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         assert_eq!(rt.state.sandbox_ui.inspector,InspectorTab::Debug);
         assert!(rt.state.sandbox_ui.inspector_open);
         assert!(rt.find("sandbox-debug-session").is_some());
+    }
+
+    #[test]
+    fn logs_virtual_rows_preserve_append_identity_and_copy_current_tail() {
+        let mut state = State::fixture();
+        state.navigate(Page::Logs);
+        let raw = (0..499).map(|i| format!("INFO session line {i}")).collect::<Vec<_>>().join("\n");
+        state.log_ui.observe(Ok(super::super::log_reader::LogDelta::fixture(false, &raw)));
+        let mut rt = Runtime::new(state, super::super::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.add_font(include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
+        rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+        let mounted = |rt: &Runtime<State>| rt.elements().iter().filter(|e| e.path.contains("logs-document-") && e.path.rsplit('/').next().is_some_and(|key| key.starts_with("l-"))).count();
+        println!("virtual log mounted={} of 499", mounted(&rt));
+        let viewport = rt.presented("scroll").expect("log viewport").0;
+        let line = rt.presented("l-498").expect("last row").0;
+        // Native LogView uses Rune's default two-viewport overscan on each side.
+        let budget = (viewport[3] / line[3]).ceil() as usize * 5 + 32;
+        assert!(mounted(&rt)>0 && mounted(&rt)<=budget);
+        assert!(rt.find("l-498").is_some());
+        assert!(rt.find("l-0").is_none());
+        rt.update_if(|_, tx| { tx.scroll_center_in_instant("scroll", "l-250"); true });
+        for _ in 0..16 { rt.frame(0.016); }
+        let before = rt.presented("l-250").expect("reader row").0[1];
+        let next = format!("{raw}\nWARN final line");
+        rt.update_if(|s, _| s.log_ui.observe(Ok(super::super::log_reader::LogDelta::fixture(false, "WARN final line"))));
+        for _ in 0..16 { rt.frame(0.016); }
+        let after = rt.presented("l-250").expect("appended reader row").0[1];
+        println!("log append anchor={before} -> {after}; mounted={} of 500", mounted(&rt));
+        assert!((before-after).abs()<2.0);
+        assert!(mounted(&rt)<=budget);
+        assert!(rt.find("l-0").is_none() && rt.find("l-499").is_none());
+        let (x, y) = rt.find("logs-copy").unwrap();
+        rt.pointer_down(x, y); rt.pointer_up(x, y); rt.frame(0.016);
+        assert_eq!(rt.take_copy_request().as_deref(), Some(next.as_str()));
+        assert!(rt.find("l-250").is_some(), "copy must not move the reader");
+        rt.update_if(|s, _| s.log_ui.observe(Ok(super::super::log_reader::LogDelta::fixture(false, "ERROR after eviction"))));
+        for _ in 0..16 { rt.frame(0.016); }
+        assert_eq!(rt.state.log_ui.document.line(0).unwrap().seq(), 1);
+        let after_evict = rt.presented("l-250").expect("reader row after eviction").0[1];
+        println!("log eviction anchor={after} -> {after_evict}");
+        assert!((after-after_evict).abs()<2.0);
+        tap(&mut rt, "logs-copy");
+        let expected = format!("{}\nERROR after eviction", next.split_once('\n').unwrap().1);
+        assert_eq!(rt.take_copy_request().as_deref(), Some(expected.as_str()));
+        rt.update_if(|s, _| s.log_ui.observe(Ok(super::super::log_reader::LogDelta::fixture(true, "ERROR rotated fixture"))));
+        rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+        assert!(rt.find("logs-document-1").is_some());
+        assert!(rt.find("l-250").is_none());
+        tap(&mut rt, "logs-copy");
+        assert_eq!(rt.take_copy_request().as_deref(), Some("ERROR rotated fixture"));
+    }
+
+    #[test]
+    fn layout_asr_same_band_resizes_without_root_rebuild() {
+        let mut state = State::fixture();
+        state.hub = super::super::hub_fixture::fixture();
+        state.settings = Some(super::super::settings_state::fixture());
+        state.asr_ui.observe(&state.settings.as_ref().unwrap().values.speech.asr);
+        state.navigate(Page::Settings);
+        state.select_settings_tab(super::super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Asr));
+        let mut rt = Runtime::new(state, super::super::view, (1440.0,900.0), Env::new(true,1.0));
+        rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+        let baseline = rt.stats.rebuilds;
+        let original = rt.presented("settings-asr-behavior").unwrap().0;
+        for width in [1460.0,1500.0,1600.0,1550.0] {
+            rt.set_viewport((width,900.0),1.0);
+            for _ in 0..5 { rt.frame(0.016); }
+        }
+        let now = rt.presented("settings-asr-behavior").unwrap().0;
+        assert!(now[2] > original[2] + 30.0);
+        println!("ASR same-band rebuilds={}, width {} -> {}",rt.stats.rebuilds-baseline,original[2],now[2]);
+        assert_eq!(rt.stats.rebuilds, baseline);
+        rt.set_viewport((1120.0,680.0),1.25);
+        rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+        let behavior = rt.presented("settings-asr-behavior").unwrap().0;
+        let recognition = rt.presented("settings-asr-recognition").unwrap().0;
+        assert!((behavior[0]-recognition[0]).abs()<2.0);
+        assert!(recognition[1]>behavior[1]);
+        assert!(rt.stats.rebuilds>baseline);
+    }
+
+    #[test]
+    fn layout_voice_volume_fills_native_available_width() {
+        let mut state = State::fixture();
+        let mut settings = super::super::settings_state::fixture();
+        Arc::make_mut(&mut settings).values.speech.tts.backend = neuromita::settings::TtsBackend::Api;
+        state.settings = Some(settings);
+        state.navigate(Page::Settings);
+        state.select_settings_tab(super::super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Voice));
+        let mut rt = Runtime::new(state, super::super::view, (1600.0, 900.0), Env::new(true, 1.0));
+        for (width,scale) in [(1600.0,1.0),(1800.0,1.0),(1120.0,1.25),(1600.0,1.0)] {
+            rt.set_viewport((width,900.0),scale);
+            rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+            let card = rt.presented("settings-output").unwrap().0;
+            let slider = rt.presented("settings-volume").unwrap().0;
+            assert!(slider[2]>20.0);
+            assert!(slider[0] >= card[0]+140.0 && slider[0]+slider[2]<=card[0]+card[2]-44.0);
+            // Fixed 140pt label, 44pt value, 2x10pt gaps, 2x16pt padding.
+            assert!((slider[2]-(card[2]-236.0)).abs()<2.0,"card={card:?}, slider={slider:?}");
+            println!("voice volume: viewport={width}, DPI={scale}, card={}, slider={}",card[2],slider[2]);
+        }
+    }
+
+    #[test]
+    fn layout_native_split_panes_resize_cancel_and_keyboard() {
+        use neuromita::settings::SettingsArea;
+        let mut state=State::fixture();
+        state.settings=Some(super::super::settings_state::fixture());
+        state.api_ui.observe(super::super::api_state::fixture(),None);
+        state.api_ui.select(neuromita::generation::PresetId(1));
+        state.navigate(Page::Settings);
+        state.select_settings_tab(super::super::settings_state::Tab::Section(SettingsArea::Api));
+        let mut rt=Runtime::new(state,super::super::view,(1600.0,900.0),Env::new(true,1.0));
+        for (area,pane,sidebar,splitter,min_first,min_second) in [
+            (SettingsArea::Api,"api-workspace","api-sidebar","api-splitter",310.0,440.0),
+            (SettingsArea::Characters,"characters-workspace","characters-library","characters-splitter",240.0,350.0),
+        ] {
+            rt.update(|s,_|s.select_settings_tab(super::super::settings_state::Tab::Section(area)));
+            rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
+            let start=rt.presented(sidebar).unwrap().0[2];
+            let (x,y)=rt.find(splitter).unwrap();
+            rt.pointer_down(x,y);rt.pointer_move(x+75.0,y);rt.frame(0.016);rt.pointer_up(x+75.0,y);rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+            let after=rt.presented(sidebar).unwrap().0[2];
+            assert!(after>start+40.0,"{sidebar}: {start} -> {after}");
+            let (x,y)=rt.find(splitter).unwrap();
+            rt.pointer_down(x,y);rt.pointer_move(x-60.0,y);rt.frame(0.016);
+            rt.key(rune::KeyEvent{key:rune::Key::Escape,mods:Default::default()});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+            let restored=rt.presented(sidebar).unwrap().0[2];
+            assert!((restored-after).abs()<2.0,"{sidebar} cancel {after} -> {restored}");
+            rt.update(|_,tx|tx.focus(splitter,true));rt.frame(0.016);
+            rt.key(rune::KeyEvent{key:rune::Key::Right,mods:Default::default()});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+            let keyboard=rt.presented(sidebar).unwrap().0[2];
+            assert!(keyboard>restored);
+            for (width,scale) in [(1120.0,1.25),(920.0,1.25),(1600.0,1.0)] {
+                rt.set_viewport((width,900.0),scale);rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+                let available=rt.presented(pane).unwrap().0[2]-9.0;
+                let first=rt.presented(sidebar).unwrap().0[2];
+                assert!(first>0.0&&first<available);
+                if available>=min_first+min_second {assert!(first>=min_first-1.0&&available-first>=min_second-1.0);}
+            }
+            println!("{sidebar}: {start} -> {after}, cancel={restored}, keyboard={keyboard}");
+        }
     }
 
     #[test]
@@ -3990,12 +5536,22 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
             let entry = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key.as_str())).unwrap();
             assert_eq!(entry.label.as_deref(), Some(name));
         }
+        // Native Kit pointer hover is visual-only; keyboard highlight remains separate.
+        assert_eq!(rt.state.asr_ui.device_combo.active(), Some("6:Wasapilong"));
+        rt.key(rune::KeyEvent { key: rune::Key::Down, mods: Default::default() });
+        rt.frame(0.016);
+        assert_eq!(rt.state.asr_ui.device_combo.active(), Some("6:Wasapishort"));
         rt.key(rune::KeyEvent { key: rune::Key::Enter, mods: Default::default() });
         rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
         assert!(!rt.state.asr_ui.device_combo.is_open());
         assert_eq!(rt.state.settings.as_ref().unwrap().values.speech.asr.device_id, "short");
         hover(&mut rt, "settings-asr-device-value/text");
         assert!(rt.help_tooltip().is_none());
+
+        // Pointer selection is independent of the keyboard highlight.
+        tap(&mut rt, "settings-asr-device-value");
+        tap(&mut rt, "settings-asr-device-option-6:Wasapilong");
+        assert_eq!(rt.state.settings.as_ref().unwrap().values.speech.asr.device_id, "long");
 
         // With no backend selected, equally named cross-backend devices remain distinct.
         rt.update(|s, _| s.edit_settings(super::super::settings_state::Edit::AsrBackend(String::new())));
@@ -4039,7 +5595,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         state.navigate(Page::AiHub);
         state.hub.category = super::super::hub_state::Category::Voices;
         let id = neuromita::ai_runtime::voice_set::VoiceSetReference { id: "fixture-voice-set".into(), revision: "a".repeat(64) };
-        state.voice_inventory = Some(Ok(Box::new(VoiceSetInventory {
+        state.hub.voice_inventory = Some(Ok(Box::new(VoiceSetInventory {
             available: vec![VoiceSetSummary { identity: id.clone(), name: "Набор для Миты".into(), locale: "ru".into(), version: "1.0".into(), catalog_verified: true }],
             ..Default::default()
         })));
@@ -4157,6 +5713,16 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         rt.pointer_down(x,y); rt.pointer_up(x,y);
         rt.frame(0.016);
         assert_eq!(rt.state.steps, [1,-1,1,-1]);
+        rt.update(|s, tx| { s.edit.replace_text("0.345"); tx.focus("number-value", true); });
+        rt.frame(0.016);
+        assert_eq!(rt.presented_focus_key(), Some("input"));
+        rt.update(|_, tx| tx.focus("after", true)); rt.frame(0.016);
+        assert_eq!(rt.state.edit.text, "0.345");
+        assert_eq!(rt.state.steps, [1,-1,1,-1], "blur must not commit an unapplied draft");
+        rt.update(|_, tx| tx.focus("number-value", true)); rt.frame(0.016);
+        rt.key(key(rune::Key::Enter)); rt.frame(0.016);
+        assert_eq!(rt.state.steps, [1,-1,1,-1,0]);
+
     }
 
     #[test]
@@ -4194,6 +5760,9 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         let profile = Profile(std::env::temp_dir().join(format!("rune-asr-stable-status-{}", uuid::Uuid::new_v4())));
         std::fs::create_dir(&profile.0).unwrap();
         let (mut rt, rx) = open(&profile);
+        // Connected + catalog is not a persistence barrier on a newly created profile.
+        wait_for(&mut rt, &rx, |s| s.settings_ui.pending.is_none()
+            && s.settings.as_ref().is_some_and(|v| matches!(v.persistence, neuromita::settings::PersistenceState::Saved(_))));
         rt.update(|state, _| state.select_settings_tab(super::super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Asr)));
         rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
         let button = "settings-asr-confirm-streamed";
@@ -4255,7 +5824,7 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
         let hub = ["hub-header", "hub-search", "hub-catalog-scroll", "hub-operation-feedback"];
         let baseline = feedback_rects(&rt, &hub);
-        rt.update(|s, _| s.hub.pending = Some(super::super::hub_state::Pending::Refresh));
+        rt.update(|s, _| {s.hub.fixture_pending(super::super::hub_state::Pending::Refresh);});
         assert_feedback_geometry(&mut rt, &hub, &baseline);
         rt.update(|s, _| { s.hub.pending = None; s.hub.notice = Some(super::super::strings::hub_installed()); });
         assert_feedback_geometry(&mut rt, &hub, &baseline);
@@ -4274,14 +5843,14 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         tap(&mut rt,"api-add");
         wait_for(&mut rt,&rx,|s|s.api_ui.selected.is_some()&&!s.api_ui.busy());
         let id=rt.state.api_ui.selected.unwrap();
-        tap(&mut rt,"api-provider-value");
-        tap(&mut rt,"api-provider-ollama");
+        tap(&mut rt,"api-provider-trigger");
+        tap_select_option(&mut rt,"api-provider-option-ollama");assert_eq!(rt.state.api_ui.template,"ollama");
         tap(&mut rt,"api-tab-generation");
         tap(&mut rt,"api-export");
         assert_eq!(rt.file_dialog().unwrap().0,rune::FileDialogKind::Save);
         let exported=profile.0.join("exported.json");
         rt.resolve_file_dialog(Some(exported.clone())).unwrap();
-        rt.frame(0.016); rt.settle_all();rt.frame(0.016);
+        wait_schema_file(&mut rt);
         let mut schema=Schema::read(&std::fs::read(&exported).unwrap(),Dialect::OpenaiChatCompletions).unwrap();
         assert_eq!(schema.id,"local-openai");
         assert!(!std::fs::read_to_string(&exported).unwrap().contains("credential"));
@@ -4291,17 +5860,21 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         tap(&mut rt,"api-import");
         assert_eq!(rt.file_dialog().unwrap().0,rune::FileDialogKind::Open);
         rt.resolve_file_dialog(Some(import.clone())).unwrap();
-        rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        wait_schema_file(&mut rt);
         assert_eq!(rt.state.api_ui.parameters.document().unwrap().schema,schema);
         let mut bad=schema.clone();bad.fields.last_mut().unwrap().path=vec!["messages".into()];
         std::fs::write(&import,serde_json::to_vec(&bad).unwrap()).unwrap();
-        tap(&mut rt,"api-import");rt.resolve_file_dialog(Some(import)).unwrap();rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        tap(&mut rt,"api-import");rt.resolve_file_dialog(Some(import)).unwrap();wait_schema_file(&mut rt);
         assert!(rt.state.api_ui.error.is_some());
         assert_eq!(rt.state.api_ui.parameters.document().unwrap().schema,schema);
         tap(&mut rt,"api-customize");
         assert!(rt.state.api_ui.parameters.dialog.is_some());
         tap(&mut rt,"api-schema-tab-json");
         tap(&mut rt,"api-schema-tab-fields");
+        rt.update(|_,tx|{tx.scroll_into_view("api-schema-field-1");tx.focus("api-schema-field-1",true);});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        assert_eq!(rt.presented_focus_key(),Some("api-schema-field-1"));
+        rt.key(rune::KeyEvent{key:rune::Key::Enter,mods:Default::default()});rt.frame(0.016);rt.settle_all();rt.frame(0.016);
+        assert_eq!(rt.state.api_ui.parameters.dialog.as_ref().unwrap().selected_index(),Some(1));
         tap(&mut rt,"api-schema-add");
         tap(&mut rt,"api-schema-save");
         assert!(rt.state.api_ui.parameters.dialog.is_none());
@@ -4337,8 +5910,8 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         tap(&mut rt,"api-add");
         wait_for(&mut rt,&rx,|s| s.api_ui.selected.is_some() && !s.api_ui.busy());
         let id = rt.state.api_ui.selected.unwrap();
-        tap(&mut rt,"api-provider-value");
-        tap(&mut rt,"api-provider-openrouter");
+        tap(&mut rt,"api-provider-trigger");
+        tap_select_option(&mut rt,"api-provider-option-openrouter");assert_eq!(rt.state.api_ui.template,"openrouter");
         assert_eq!(rt.state.api_ui.template,"openrouter");
         fn scroll(rt: &mut Runtime<State>, key: &'static str) {
             rt.update_if(|_,tx| { tx.scroll_into_view(key); true });
@@ -4354,12 +5927,12 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         tap(&mut rt,"api-routing-order/value/input");
         rt.paste("groq, together, groq".to_owned());
         rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
-        scroll(&mut rt,"api-routing-sort-value");
-        tap(&mut rt,"api-routing-sort-value");
-        tap(&mut rt,"api-routing-sort-2");
-        scroll(&mut rt,"api-routing-data-value");
-        tap(&mut rt,"api-routing-data-value");
-        tap(&mut rt,"api-routing-data-2");
+        scroll(&mut rt,"api-routing-sort-trigger");
+        tap(&mut rt,"api-routing-sort-trigger");
+        tap(&mut rt,"api-routing-sort-option-2");
+        scroll(&mut rt,"api-routing-data-trigger");
+        tap(&mut rt,"api-routing-data-trigger");
+        tap(&mut rt,"api-routing-data-option-2");
         scroll(&mut rt,"api-routing-zdr");
         tap(&mut rt,"api-routing-zdr");
         scroll(&mut rt,"api-routing-prompt");
@@ -4407,15 +5980,15 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         tap(&mut rt,"api-add");
         wait_for(&mut rt,&rx,|s| s.api_ui.selected.is_some() && !s.api_ui.busy());
         let backup=rt.state.api_ui.selected.unwrap();
-        tap(&mut rt,"api-provider-value");
-        tap(&mut rt,"api-provider-ollama");
+        tap(&mut rt,"api-provider-trigger");
+        tap_select_option(&mut rt,"api-provider-option-ollama");assert_eq!(rt.state.api_ui.template,"ollama");
         tap(&mut rt,"api-save");
         wait_for(&mut rt,&rx,|s| !s.api_ui.busy() && s.api_ui.record().is_some_and(|r| r.configured));
         tap(&mut rt,"api-add");
         wait_for(&mut rt,&rx,|s| s.api_ui.selected.is_some_and(|id| id != backup) && !s.api_ui.busy());
         let id=rt.state.api_ui.selected.unwrap();
-        tap(&mut rt,"api-provider-value");
-        tap(&mut rt,"api-provider-ollama");
+        tap(&mut rt,"api-provider-trigger");
+        tap_select_option(&mut rt,"api-provider-option-ollama");assert_eq!(rt.state.api_ui.template,"ollama");
         assert_eq!(rt.state.api_ui.template,"ollama");
         tap(&mut rt,"api-url-address");
         rt.paste(format!("http://{address}/v1/chat/completions"));
@@ -4464,8 +6037,8 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         assert!(rt.state.api_ui.transforms.is_empty());
         tap(&mut rt,"api-pipeline");
         tap(&mut rt,"api-transform-add");
-        tap(&mut rt,"api-transform-choice-value");
-        tap(&mut rt,"api-transform-choice-ensure_alternating_roles");
+        tap(&mut rt,"api-transform-choice-trigger");
+        tap(&mut rt,"api-transform-choice-option-ensure_alternating_roles");
         tap(&mut rt,"api-transform-add");
         tap(&mut rt,"api-transform-up");
         tap(&mut rt,"api-transform-apply");

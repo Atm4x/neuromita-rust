@@ -44,7 +44,7 @@ struct Entry {
 }
 
 /// Per-commit pre-resize scroll proportions for viewports opted into `El::scroll_resize_proportion`.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(in crate::runtime) struct ResizeProportions {
     entries: Vec<Entry>,
 }
@@ -73,7 +73,8 @@ pub(super) fn finish_measured(
     input: ConfirmInput<'_>,
 ) -> bool {
     let scroll_id = input.nodes[input.scroll_idx].id;
-    let (held, owned) = (input.held, input.owned);
+    let overscroll = input.nodes[input.scroll_idx].scroll_edges.overscroll(v.horizontal);
+    let (held, anchor_owned) = (input.held, input.anchor_owned);
     let outcome = if proportions.is_empty() {
         AfterLayout::Inactive
     } else {
@@ -81,9 +82,9 @@ pub(super) fn finish_measured(
     };
     match outcome {
         AfterLayout::Inactive => {
-            if !held && !owned {
+            if !held && !anchor_owned {
                 let before = scrolls.get(&scroll_id).map_or(0.0, |st| st.offset);
-                scroll_offset::shift_scroll_anchor(scrolls, touch_scroll, scroll_id, v.horizontal, v.anchor_delta());
+                scroll_offset::shift_scroll_anchor(scrolls, touch_scroll, scroll_id, v.horizontal, v.anchor_delta(), overscroll);
                 if !v.horizontal && let Some(st) = scrolls.get(&scroll_id) {
                     proportions.note_anchor_shift(scroll_id, st.offset - before);
                 }
@@ -130,6 +131,7 @@ pub(super) struct ConfirmInput<'a> {
     pub list_path: &'a str,
     pub held: bool,
     pub owned: bool,
+    pub anchor_owned: bool,
     pub tx: Option<&'a Tx>,
     pub touch_scroll: Option<scroll_touch::TouchScroll>,
 }

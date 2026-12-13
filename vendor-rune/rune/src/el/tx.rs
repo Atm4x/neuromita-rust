@@ -109,6 +109,9 @@ pub struct Tx {
     pub(crate) polled_change: bool,
     pub(crate) color_motion: Option<Spring>,
     pub(crate) relayout: bool,
+    /// Internal bookkeeping commit (virtual-window remount, stale-extent pass, focus follow-up)
+    /// that snaps newly mounted layout without landing active stick-to-bottom scroll `Slack`.
+    pub(crate) preserve_scroll_slack: bool,
     /// The viewport moved only because the window's own resize animation stepped it.
     pub(crate) window_step: bool,
     pub(crate) wakes: Vec<std::time::Duration>,
@@ -140,6 +143,8 @@ pub struct Tx {
     pub(crate) mods: crate::Mods,
     /// Extended lock and modifier state as the handler runs (`Tx::key_modifier_state`).
     pub(crate) key_modifier_state: crate::KeyModifierState,
+    /// Per-runtime [`KeyPlatform`](crate::KeyPlatform) override (`Tx::key_platform`).
+    pub(crate) key_platform: Option<crate::KeyPlatform>,
     pub(crate) blur: bool,
     /// `Tx::focus_visible`.
     pub(crate) focus_visible: bool,
@@ -174,6 +179,9 @@ pub struct Tx {
     pub(crate) local_only: bool,
     /// `Tx::clock`.
     pub(crate) clock: f64,
+    /// Current wall-clock timestamp in nanoseconds since `UNIX_EPOCH` when constructed by a
+    /// runtime (`Tx::wall_time`, `Tx::unix_ms`). `None` falls back to `crate::time::system_now`.
+    pub(crate) wall_time_ns: Option<i128>,
     /// `Tx::t`.
     pub(crate) t: f64,
     /// `Tx::scale` (0 when unset on `Tx::default()`, which reads as 1.0).
@@ -381,6 +389,26 @@ impl Tx {
     /// 0 for a `Tx` no runtime made.
     pub fn clock(&self) -> f64 {
         self.clock
+    }
+
+    /// The current wall-clock time as this handler or `poll` runs (from the runtime's virtual
+    /// wall clock in headless tests when configured via
+    /// [`Runtime::set_wall_time`](crate::Runtime::set_wall_time), or
+    /// [`rune::time::system_now`](crate::time::system_now) live).
+    pub fn wall_time(&self) -> crate::time::SystemTime {
+        match self.wall_time_ns {
+            Some(ns) => crate::clock::unix_ns_to_system_time(ns),
+            None => crate::time::system_now(),
+        }
+    }
+
+    /// The current wall-clock time in milliseconds since `UNIX_EPOCH` (matching
+    /// [`LocalTime::at`](crate::time::LocalTime::at)).
+    pub fn unix_ms(&self) -> i64 {
+        let ns = self
+            .wall_time_ns
+            .unwrap_or_else(|| crate::clock::system_time_to_unix_ns(crate::time::system_now()));
+        crate::clock::unix_ns_to_unix_ms(ns)
     }
 
     /// The window's scaled animation time in seconds (`Runtime::t`) as this handler or `poll`

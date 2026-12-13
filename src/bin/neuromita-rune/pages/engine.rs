@@ -128,11 +128,10 @@ fn hardware(s: &State) -> El {
         String::new(),
         Some('\u{f2f1}'),
         false,
-        refresh,
-    )
+        refresh, |visual| visual
     .label(s.t(tr::engine_refresh()))
-    .size(32.0, 32.0)
-    .on_press(|s: &mut State| s.engine_refresh());
+    .size(32.0, 32.0))
+    .on_press(|s: &mut State| s.engine_refresh()).build();
     card(
         "engine-hardware",
         '\u{f108}',
@@ -151,17 +150,7 @@ fn components(s: &State) -> El {
         .child(title(s.t(tr::engine_components())))
         .child(subtitle(s.t(tr::engine_components_detail())));
     if s.hub.loaded {
-        let mut available = std::collections::BTreeMap::new();
-        for p in &s.hub.packages {
-            for b in &p.backends {
-                if b.available {
-                    available
-                        .entry(b.title())
-                        .and_modify(|ready| *ready |= b.missing.is_none())
-                        .or_insert(b.missing.is_none());
-                }
-            }
-        }
+        let available = s.hub.available_backends();
         if available.is_empty() {
             body = body.child(sk::hint(s.t(tr::engine_backend_none())));
         } else {
@@ -203,10 +192,9 @@ fn components(s: &State) -> El {
                     "engine-open-hub",
                     s.t(tr::engine_open_hub()),
                     Some('\u{f35d}'),
-                    true,
-                )
-                .h(38.0)
-                .on_press(|s: &mut State| s.navigate(Page::AiHub)),
+                    true, |visual| visual
+                .h(38.0))
+                .on_press(|s: &mut State| s.navigate(Page::AiHub)).build(),
             ),
         ),
     )
@@ -216,7 +204,7 @@ fn service(s: &State, name: &str, id: AiService) -> El {
     let status = s
         .engine_ui
         .runtime_observed
-        .then(|| s.runtime_status.services.get(&id))
+        .then(|| s.engine_ui.runtime_status.services.get(&id))
         .flatten();
     let phase = status.map(|v| v.phase);
     let (text, kind) = match phase {
@@ -256,7 +244,7 @@ fn service(s: &State, name: &str, id: AiService) -> El {
 fn processes(s: &State) -> El {
     let status = if s.engine_ui.runtime_observed {
         let n = s
-            .runtime_status
+            .engine_ui.runtime_status
             .services
             .values()
             .filter(|v| v.phase == RuntimePhase::ModelReady)
@@ -311,9 +299,8 @@ fn processes(s: &State) -> El {
                         s.t(tr::engine_unavailable()),
                         None,
                         false,
-                        false,
-                    )
-                    .w(128.0),
+                        false, |visual| visual
+                    .w(128.0)).build(),
                 ),
         )
         .child(subtitle(s.t(tr::engine_native_detail())))
@@ -362,14 +349,13 @@ fn maintenance(s: &State) -> El {
                                 s.t(tr::hub_confirm()),
                                 None,
                                 false,
-                                s.engine_can_clean(),
-                            )
-                            .fill(c("#DB4348"))
-                            .on_press(|s: &mut State| s.engine_cleanup()),
+                                s.engine_can_clean(), |visual| visual
+                            .fill(c("#DB4348")))
+                            .on_press(|s: &mut State| s.engine_cleanup()).build(),
                         )
                         .child(
-                            sk::button("engine-clean-cancel", s.t(tr::hub_cancel()), None, false)
-                                .on_press(|s: &mut State| s.engine_ui.close_confirmation()),
+                            sk::button("engine-clean-cancel", s.t(tr::hub_cancel()), None, false, std::convert::identity)
+                                .on_press(|s: &mut State| s.engine_ui.close_confirmation()).build(),
                         ),
                 );
         }
@@ -380,15 +366,14 @@ fn maintenance(s: &State) -> El {
                     clean,
                     Some('\u{f1f8}'),
                     false,
-                    s.engine_can_clean(),
-                )
+                    s.engine_can_clean(), |visual| visual
                 .w_full()
                 .fill(c(if s.engine_can_clean() {
                     "#DB4348"
                 } else {
                     SETTINGS_BUTTON
-                }))
-                .on_press(|s: &mut State| s.engine_review_cleanup()),
+                })))
+                .on_press(|s: &mut State| s.engine_review_cleanup()).build(),
             );
             let status = match other {
                 Maintenance::Running => Some((s.t(tr::engine_cleanup_running()), MUTED)),

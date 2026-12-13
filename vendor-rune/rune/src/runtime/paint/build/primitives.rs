@@ -2,6 +2,18 @@
 //! video/native surfaces, borders, effect slots, focus rings/outlines and leaf content.
 use super::*;
 
+/// Physical drawn pixel bounds for a video/native surface, or `None` when empty or non-finite.
+#[cfg(feature = "media")]
+#[inline]
+pub(super) fn drawn_pixel_size(w: f32, h: f32) -> Option<(u32, u32)> {
+    (w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0).then(|| {
+        (
+            w.ceil().clamp(1.0, 16384.0) as u32,
+            h.ceil().clamp(1.0, 16384.0) as u32,
+        )
+    })
+}
+
 /// Everything `RuntimeCore::paint_node_box` reads about one node's paint: its pose, clip,
 /// opacity, interaction tracks and the frame's shared ranges and counters.
 pub(super) struct NodePaint<'a> {
@@ -9,6 +21,7 @@ pub(super) struct NodePaint<'a> {
     pub(super) s: f32,
     pub(super) now: f64,
     pub(super) pinh: &'a Inh,
+    pub(super) pinh_clip: [f32; 4],
     pub(super) pcold: &'a InhCold,
     pub(super) r: [f32; 4],
     pub(super) r_exact: [f32; 4],
@@ -19,6 +32,7 @@ pub(super) struct NodePaint<'a> {
     pub(super) h: f32,
     pub(super) sc: f32,
     pub(super) scale_ratio: f32,
+    pub(super) baked_stroke_scale: f32,
     pub(super) o: f32,
     pub(super) base_own: f32,
     pub(super) hairline_alpha: f32,
@@ -30,6 +44,7 @@ pub(super) struct NodePaint<'a> {
     pub(super) hit_clip: [f32; 4],
     pub(super) fade: [f32; 4],
     pub(super) fade_origin: [f32; 4],
+    pub(super) rounded: Option<([f32; 4], [f32; 4])>,
     pub(super) vp: [f32; 4],
     pub(super) pressed: f32,
     pub(super) press_to: Option<Color>,
@@ -56,7 +71,7 @@ pub(super) struct NodePaint<'a> {
     pub(super) turn_index: u32,
     pub(super) direct_shape_turn: Option<(f32, [f32; 2])>,
     pub(super) caret: Option<[f32; 4]>,
-    pub(super) video_clock: crate::video::Clock,
+    pub(super) video_clock: super::finish::VideoClock,
     pub(super) sel_ranges: &'a [(usize, usize, usize)],
     pub(super) mark_ranges: &'a [(usize, usize, usize)],
     pub(super) video_signature: &'a mut u64,
@@ -66,8 +81,8 @@ pub(super) struct NodePaint<'a> {
 impl RuntimeCore {
     pub(super) fn paint_node_box(&mut self, node: NodePaint<'_>) -> (Option<usize>, Option<usize>) {
         let NodePaint {
-            i, s, now, pinh, pcold, r, r_exact, raw_edges, shape: (snaps, origin_pt, shape_size),
-            radii, w, h, sc, scale_ratio, o, base_own, hairline_alpha, effective_opacity, base_opacity, draw, m, clip, hit_clip, fade, fade_origin,
+            i, s, now, pinh, pinh_clip, pcold, r, r_exact, raw_edges, shape: (snaps, origin_pt, shape_size),
+            radii, w, h, sc, scale_ratio, baked_stroke_scale, o, base_own, hairline_alpha, effective_opacity, base_opacity, draw, m, clip, hit_clip, fade, fade_origin, rounded,
             vp, pressed, press_to, loop_value, blur_hole, effect_emitted, cover, scale_motion, scale_lands_at_one,
             snap_rest, next, default_ring, primitive_start, mark, isolate, in_cache, skip_paint, in_open_layer,
             loop_vis, gliding, pos_gliding, unscaled, un_snapped_offset, turn_index, direct_shape_turn, caret, video_clock, sel_ranges, mark_ranges,
@@ -82,19 +97,16 @@ impl RuntimeCore {
         let srgb = self.paint.srgb_blend;
         // Subtree blur runs once after rasterization, never on each primitive as well.
         let (blur, k_px, target_s) = (0.0, sc * s, s * scale_ratio);
-        let (stroke_sc, stroke_user_sc) = if n.vis.resolve_screen_units(pcold.screen_units).non_scaling_strokes && sc > 1e-6 * scale_ratio { (scale_ratio, 1.0) } else if scale_ratio == 1.0 { (sc, sc) } else { (sc, sc / scale_ratio) };
-        let material_cand = n.material.is_some().then(|| {
-            cold::record_node_material_cold(
-                &mut self.paint, n, effective_opacity, (r, w, h, radii), (clip, hit_clip, vp), turn_index, in_cache,
-            )
-        });
-        let native_material = material_cand.as_ref().and_then(|m| m.native_hole);
-        let stuck_k = self.stuck_shadow_alpha(i);
-        let stuck_shadows: (f32, &[crate::el::Shadow]) = match &n.sticky {
-            Some(s) if stuck_k > 0.0 => (stuck_k, &s.shadows),
-            _ => (0.0, &[]),
+        let (stroke_sc, stroke_user_sc) = if n.vis.resolve_screen_units(pcold.screen_units).non_scaling_strokes && sc > 1e-6 * scale_ratio {
+            (scale_ratio, 1.0)
+        } else if scale_ratio == 1.0 {
+            let ss = sc * baked_stroke_scale;
+            (ss, ss)
+        } else {
+            let ss = sc * baked_stroke_scale;
+            (ss, ss / scale_ratio)
         };
-        // `El::focus_within_flat`: focus inside drops its own shadows and hover fill.
+        // `El::focus_within_flat`: focus inside drops its own shadows and hover paint.
         let focus_flat = n.focus.flat_within && self.focus_within(i);
         let hov_v = if !focus_flat && (n.vis.tracks_hover_paint() || self.scene.store().is_animating(n.id, P_HOVER_C)) {
             self.scene.get(n.id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0)
@@ -106,10 +118,28 @@ impl RuntimeCore {
         } else {
             0.0
         };
-        let (group_fill, group_border) = n.vis.cold.get().map_or((None, None), |c| (c.group_fill, c.group_border));
-        let grp_v = if group_fill.is_some() || group_border.is_some() {
+        let (group_fill, group_border, group_radius, hover_radius) =
+            n.vis.cold.get().map_or((None, None, None, None), |c| (c.group_fill, c.group_border, c.group_radius, c.hover_radius));
+        let grp_v = if group_fill.is_some() || group_border.is_some() || group_radius.is_some() {
             group_paint_lit(&self.scene, self.kbd.focus.keyboard(), self.kbd.focus.path(), n, pinh.group)
         } else { 0.0 };
+        let radii = paint_tracks::resolve_radius(
+            radii,
+            (group_radius, grp_v),
+            (if focus_flat { None } else { hover_radius }, hov_v),
+            k_px,
+        );
+        let material_cand = n.material.is_some().then(|| {
+            cold::record_node_material_cold(
+                &mut self.paint, n, effective_opacity, (r, w, h, radii), (clip, hit_clip, vp), turn_index, in_cache,
+            )
+        });
+        let native_material = material_cand.as_ref().and_then(|m| m.native_hole);
+        let stuck_k = self.stuck_shadow_alpha(i);
+        let stuck_shadows: (f32, &[crate::el::Shadow]) = match &n.sticky {
+            Some(s) if stuck_k > 0.0 => (stuck_k, &s.shadows),
+            _ => (0.0, &[]),
+        };
         let fill_tracks = (
             (group_fill, grp_v),
             (if focus_flat { None } else { n.vis.hover_fill }, hov_v),
@@ -124,7 +154,9 @@ impl RuntimeCore {
             } else {
                 (paint_tracks::replace_color(self.color(n.id, P_FILL, n.vis.fill), fill_tracks.0, fill_tracks.1, fill_tracks.2), None, None)
             };
-        let has_shadows = !n.vis.shadows.is_empty() || (n.vis.shadow_outside && !stuck_shadows.1.is_empty());
+        let has_box_shadows = n.vis.shadows.iter().enumerate().any(|(k, sh)| !sh.inset && !n.vis.shadow_is_alpha_cast(k))
+            || self.motion.retreating_shadows_of(n.id).iter().any(|rs| !rs.shadow.inset && !rs.alpha_cast);
+        let has_shadows = has_box_shadows || (n.vis.shadow_outside && !stuck_shadows.1.is_empty());
         let casts = has_shadows && native_material.is_none() && wayland_blur_hole.is_none() && windows_blur_hole.is_none() && blur_hole.is_none() && (n.material.is_none() || n.vis.shadow_outside);
         let fill_a = if casts { resolved_fill.a } else { 0.0 };
         let solid = casts && fill_a >= 1.0;
@@ -133,26 +165,25 @@ impl RuntimeCore {
         // unfilled boxes keep the full rect so they can act as shadow-only glows (#596).
         let slant = n.vis.slant;
         let slant_uv = if slant != 0.0 { [slant, 0.0, 0.0, -1.0] } else { [0.0; 4] };
-        let opaque = solid && o >= 1.0 && slant == 0.0 && n.vis.gradient.is_none() && n.vis.radial.is_none() && n.vis.surface.is_none();
+        // `finish_node_paint` applies `ColorMatrix`, `fade`, and `pcold.rounded` after shadow
+        // emission; only mark the caster opaque when none of those can lower its interior alpha
+        // below 1.0 and expose a punched shadow hole.
+        let matrix_opaque = n.vis.resolve_color_matrix(pcold.color_matrix).is_none_or(|m| {
+            let c = m.as_slice();
+            c[15] == 0.0 && c[16] == 0.0 && c[17] == 0.0 && c[18].is_finite() && c[19].is_finite() && c[18] + c[19] >= 1.0
+        });
+        let box_rect = [r[0], r[1], w, h];
+        let box_shape = if n.vis_flags.continuous_corners() { radii.map(|v| -v) } else { radii };
+        let round_opaque = shadow_paint::own_round_preserves_opaque_caster(box_rect, box_shape, pcold.rounded, rounded);
+        let opaque = solid && o >= 1.0 && slant == 0.0 && n.vis.gradient.is_none() && n.vis.radial.is_none() && !n.vis.has_surface()
+            && fade == [0.0; 4] && round_opaque && matrix_opaque;
         let see_through = casts && fill_a < 1.0 && (fill_a > 0.0 || n.vis.shadow_outside);
         let dim_hole = (slant == 0.0 && ((solid && o < 1.0) || see_through)).then(|| crate::system_material::clamp_radius(radii, w, h) * if n.vis_flags.continuous_corners() { -1.0 } else { 1.0 });
         let cast = shadow_paint::Caster {
-            rect: [r[0], r[1], w, h], radii, shape: if n.vis_flags.continuous_corners() { radii.map(|v| -v) } else { radii },
+            rect: box_rect, radii, shape: box_shape,
             k_px, opacity: o, srgb, clip, fade, hole: native_material.or(wayland_blur_hole).or(windows_blur_hole).or(blur_hole).or(dim_hole), opaque,
         };
-        for (k, sh) in n.vis.shadows.iter().chain(stuck_shadows.1).enumerate() {
-            let mut c = if k >= n.vis.shadows.len() { sh.color.alpha(sh.color.a * stuck_shadows.0) }
-                else if k < P_SHADOWS.len() { self.color(n.id, P_SHADOWS[k], sh.color) } else { sh.color };
-            if k < n.vis.shadows.len() {
-                let la = self.shadow_loop_alpha(n.id, k);
-                if la != 1.0 { c = c.alpha(c.a * la); }
-            }
-            if c.a <= 0.0 || sh.inset || (focus_flat && k < n.vis.shadows.len()) {
-                continue;
-            }
-            let sh = &if k < n.vis.shadows.len() { self.shadow_at(n.id, k, sh) } else { *sh };
-            shadow_paint::push_shadow(&mut self.instances, sh, c, &cast);
-        }
+        shadow_paint::push_node_outer_shadows(&mut self.instances, &self.scene, &self.motion, self.reduced_motion, n, stuck_shadows, focus_flat, &cast);
         // Shadows keep circular corners; the element's own shapes take the sign, and
         // negative radii draw continuous corners (shader.wgsl `sd_rounded`).
         let radii = if n.vis_flags.continuous_corners() { radii.map(|v| -v) } else { radii };
@@ -169,7 +200,7 @@ impl RuntimeCore {
         if (n.vis.press().a > 0.0 || self.scene.store().is_animating(n.id, P_PRESS_C)) && prs_v > 0.0 {
             overlay = over(premul(self.color(n.id, P_PRESS_C, n.vis.press()), prs_v, srgb), overlay);
         }
-        let layered = n.vis.gradient.is_some() || n.vis.radial.is_some() || n.vis.surface.is_some();
+        let layered = n.vis.gradient.is_some() || n.vis.radial.is_some() || n.vis.has_surface();
         let base_color = |c: Color| blend::flat_base(c, srgb, !layered && n.vis.border_width() == 0.0 && c.a * o < 1.0);
         let base = if native_material.is_some() { [0.0; 4] } else { base_color(resolved_fill) };
         let fill = if layered { base } else { over(overlay, base) }.map(|c| c * o);
@@ -203,15 +234,27 @@ impl RuntimeCore {
         // `sd_rounded` shade a one-pixel line at up to half strength on fractional device pixels.
         let has_area = w > 0.0 && h > 0.0;
         // A dashed ring is its own instance over the fill, which then draws without a ring.
-        let dashed = n.vis.border_dash.filter(|_| has_area && bw > 0.0 && border_a > 0.0005).map(|[dash, gap]| Instance {
-            rect: [r[0], r[1], w, h],
-            radii,
-            fill: border,
-            border: border_bottom.unwrap_or(border),
-            params: [bw, KIND_DASHED, blur * s, 1.0],
-            uv: [dash * stroke_sc * s, gap * stroke_sc * s, n.vis.border_dash_phase * stroke_sc * s, 0.0],
-            clip,
-            fade: crate::render::pack_fade(fade, clip, clip),
+        let dashed = n.vis.border_dash.filter(|_| has_area && bw > 0.0 && border_a > 0.0005).map(|[dash, gap]| {
+            let base_phase = self.scene.get(n.id, P_DASH_PHASE).unwrap_or(n.vis.border_dash_phase);
+            let looped_phase = if matches!(
+                n.looping.as_ref().map(|l| l.kind),
+                Some(rune_motion::LoopKind::DashPhase | rune_motion::LoopKind::DashPhasePaced { .. })
+            ) {
+                let frac = loop_value.unwrap_or(0.0);
+                if frac >= 1.0 { 0.0 } else { frac * (dash + gap) }
+            } else {
+                0.0
+            };
+            Instance {
+                rect: [r[0], r[1], w, h],
+                radii,
+                fill: border,
+                border: border_bottom.unwrap_or(border),
+                params: [bw, KIND_DASHED, blur * s, 1.0],
+                uv: [dash * stroke_sc * s, gap * stroke_sc * s, (base_phase + looped_phase) * stroke_sc * s, 0.0],
+                clip,
+                fade: crate::render::pack_fade(fade, clip, clip),
+            }
         });
         // Per-side widths (`El::border_sides`), each snapped as `bw` is; the widest is `bw`.
         let sides = n.vis.border_sides.filter(|_| bw > 0.0).map(|ws| ws.map(|v| pixel_snap::line_width(v * target_s) * stroke_user_sc));
@@ -232,7 +275,7 @@ impl RuntimeCore {
             clip,
             fade: crate::render::pack_fade(fade, clip, clip),
         };
-        let apart = has_area && bw > 0.0 && border_a > 0.0005 && n.vis.shadows.iter().chain(stuck_shadows.1).any(|sh| sh.inset);
+        let apart = has_area && bw > 0.0 && border_a > 0.0005 && (n.vis.shadows.iter().chain(stuck_shadows.1).any(|sh| sh.inset) || self.motion.retreating_shadows_of(n.id).iter().any(|rs| rs.shadow.inset && !rs.alpha_cast));
         // Dimmed, an opaque fill and its gradient draw as one opaque gradient, so they fade
         // together as a layer at that opacity would (CSS `opacity`), not one through the other.
         let flat = layered && o < 1.0 && base[3] >= 1.0 && n.vis.gradient.is_some();
@@ -327,7 +370,17 @@ impl RuntimeCore {
                         crate::el::GradientGeometry::Conic { center, from_angle } => {
                             let cx = center[0] * w;
                             let cy = center[1] * h;
-                            let from = from_angle.rem_euclid(std::f32::consts::TAU);
+                            let base = self.scene.get(n.id, P_CONIC_ANGLE).unwrap_or(from_angle);
+                            let looped = if matches!(
+                                n.looping.as_ref().map(|l| l.kind),
+                                Some(rune_motion::LoopKind::ConicAngle | rune_motion::LoopKind::ConicAnglePaced { .. })
+                            ) {
+                                let rad = loop_value.unwrap_or(0.0);
+                                if rad >= std::f32::consts::TAU { 0.0 } else { rad }
+                            } else {
+                                0.0
+                            };
+                            let from = (base + looped).rem_euclid(std::f32::consts::TAU);
                             ([r[0], r[1], w, h], radii, [cx, cy, -1.0, from])
                         }
                     };
@@ -345,8 +398,11 @@ impl RuntimeCore {
                     });
                 }
             }
+            #[cfg(feature = "media")]
             if let Some((surface, fit)) = &n.vis.surface {
-                if let Some(pulled) = surface.pull_video(video_clock, self.frame.live.waker()) {
+                let drawn_px = drawn_pixel_size(w, h);
+                if let Some(pulled) = surface.pull_video(video_clock, self.frame.live.waker(), drawn_px) {
+                    self.paint.add_video_decode_ms(pulled.decode.as_secs_f64() * 1000.0);
                     // A clip whose next picture isn't due for a while wakes the window
                     // then, instead of drawing every refresh in between.
                     let wait = pulled.due.map(|due| due.saturating_duration_since(crate::time::now()).as_secs_f64());
@@ -360,11 +416,14 @@ impl RuntimeCore {
                     }
                     *video_signature = crate::video::fold(*video_signature, pulled.generation, surface.key());
                 }
+                let invert_surface = self.host.system_invert_colors && n.ignores_invert_colors();
                 self.surfaces.push(crate::native_surface::SurfaceDraw {
                     surface: surface.clone(), fit: *fit, place: n.vis.surface_place, filter: n.vis.image_filter, before_instance: self.instances.len() as u32,
                     rect: [r[0], r[1], w, h], radii, clip, fade: crate::render::pack_fade(fade, fade_origin, clip), opacity: o,
-                });
+                }.with_invert_colors(invert_surface));
             }
+            #[cfg(not(feature = "media"))]
+            let _ = (now, fade_origin, video_clock, video_signature);
             let ov = overlay.map(|c| c * o);
             if apart && ov[3] > 0.0005 {
                 let mut under = border_paint::fill_under(Instance { fill: ov, ..ring }, false);
@@ -392,18 +451,18 @@ impl RuntimeCore {
                 self.instances.push(ring);
             } else {
                 if let Some(rune_motion::LoopKind::OpacityCycle(curve)) = n.looping.as_ref().map(|l| l.kind)
-                    && !self.reduced_motion && n.a11y.hidden && !next.is_some_and(|j| self.tree.nodes[j].parent() == Some(i))
+                    && !self.motion.loop_held(n.id, self.reduced_motion) && n.a11y.hidden && !next.is_some_and(|j| self.tree.nodes[j].parent() == Some(i))
                     && !isolate && !in_cache && !skip_paint && loop_vis && base_opacity > 0.0
                     && self.paint.keep.cycles.open.is_none() && !self.paint.keep.cycles.has_open_cycle()
                     && pinh.paint_opacity > 0.0 && loop_value.is_some_and(|v| v > 0.0) && n.vis.layer_opacity == 1.0
                     && n.vis.paint_alpha == 1.0 && bw == 0.0 && raw_border_a == 0.0 && overlay == [0.0; 4]
-                    && !n.vis.tracks_hover_paint() && !n.vis.tracks_press() && group_fill.is_none() && group_border.is_none()
+                    && !n.vis.tracks_hover_paint() && !n.vis.tracks_press() && group_fill.is_none() && group_border.is_none() && group_radius.is_none()
                     && self.instances.len() == primitive_start && n.text().is_none() && n.vis.icon.is_none()
                     && n.vis.grid.is_none() && n.vis.outline.is_none() && n.input.is_none()
                     && !n.vis.has_shape() && n.vis.pixels.is_none() && n.vis.web_image.is_none() && n.vis.effect.is_none()
                     && n.vis.backdrop_blur == 0.0 && n.material.is_none() && n.native_view.is_none()
                     && n.vis.cold.get().is_none_or(|c| c.shader.is_none() && c.mask.is_none() && c.motion_blur.is_none()) && !n.vis_flags.cache()
-                    && n.vis.shadows.is_empty() && n.handlers.get().is_none() && n.focus.get().is_none()
+                    && n.vis.shadows.is_empty() && !self.motion.has_retreating_shadows(n.id) && n.handlers.get().is_none() && n.focus.get().is_none()
                     && !n.vis_flags.hit() && !turned && cover.is_none() && n.help.is_none()
                     && n.sticky.is_none() && n.scroll.is_none()
                     && let Some((min_stop, _)) = paint_keep::cycle::valid_stops(curve)
@@ -412,7 +471,9 @@ impl RuntimeCore {
                     && base[3] * (base_own * pinh.paint_opacity * hairline_alpha) * min_stop > 0.0005
                 {
                     let paint_scale = base_own * pinh.paint_opacity;
-                    self.paint.keep.cycles.record(i, self.instances.len(), curve, (base, paint_scale * hairline_alpha, base_opacity, paint_scale), ring.rect);
+                    let ink = blend::flat_base(resolved_fill, srgb, true);
+                    let ink_opaque = blend::flat_base(resolved_fill, srgb, false);
+                    self.paint.keep.cycles.record(i, self.instances.len(), curve, (ink, ink_opaque, paint_scale * hairline_alpha, base_opacity, paint_scale), ring.rect, n.key.is_some() || n.trace_name.is_some());
                     recorded_plain_rect = true;
                 }
                 self.instances.push(Instance { fill, ..ring });
@@ -421,22 +482,7 @@ impl RuntimeCore {
         // Inset shadows draw inside the border (CSS's padding box), under it.
         let (inner, inner_radii) = border_paint::inset_box([r[0], r[1], w, h], radii, padding);
         if inner[2] > 0.0 && inner[3] > 0.0 {
-            for (k, sh) in n.vis.shadows.iter().chain(stuck_shadows.1).enumerate() {
-                if !sh.inset || (focus_flat && k < n.vis.shadows.len()) {
-                    continue;
-                }
-                let mut c = if k >= n.vis.shadows.len() { sh.color.alpha(sh.color.a * stuck_shadows.0) }
-                    else if k < P_SHADOWS.len() { self.color(n.id, P_SHADOWS[k], sh.color) } else { sh.color };
-                if k < n.vis.shadows.len() {
-                    let la = self.shadow_loop_alpha(n.id, k);
-                    if la != 1.0 { c = c.alpha(c.a * la); }
-                }
-                if c.a <= 0.0 {
-                    continue;
-                }
-                let sh = &if k < n.vis.shadows.len() { self.shadow_at(n.id, k, sh) } else { *sh };
-                self.instances.push(border_paint::inset_shadow(sh, premul(c, o, srgb), (inner, inner_radii), k_px, clip, fade));
-            }
+            shadow_paint::push_node_inset_shadows(&mut self.instances, &self.scene, &self.motion, self.reduced_motion, n, stuck_shadows, focus_flat, (inner, inner_radii), o, srgb, k_px, clip, fade);
         }
         if apart {
             if sides.is_none() && border_kind == KIND_RECT { bands::push_ring(&mut self.instances, ring); } else { self.instances.push(ring); }
@@ -496,6 +542,7 @@ impl RuntimeCore {
             && n.handlers.get().is_none() && n.focus.get().is_none()
             && !n.vis_flags.hit() && n.help.is_none();
         let rigid = [pixel_snap::quantize_px(pinh.rigid[0] * s), scroll_pose::quantize_rigid_y(pinh.rigid[1], pcold.scroll_rigid_err, pcold.snap_phase, pcold.snap_phase_err, s)];
+        let eff_shift = pixel_snap::rigid_shift_px(rigid, pcold.rigid_corr, pcold.rigid_gliding);
         let snap_disabled = pinh.snap_off() || n.vis_flags.no_pixel_snap();
         let moving_to_one = scale_motion == ScaleMotion::Moving && scale_lands_at_one && (pcold.still.0 - 1.0).abs() <= 1e-5;
         let contain_px = pcold.snap_contain.map(|v| v * s);
@@ -503,7 +550,7 @@ impl RuntimeCore {
         let steady = pcold.snap_steady.map(|v| pixel_snap::quantize_px(v * s));
         let rigid_shift: [f32; 2] = core::array::from_fn(|a| {
             let (rg, st) = (rigid[a], steady[a]);
-            ((rg + 0.5).floor() - rg) - ((st + 0.5).floor() - st) + contain_shift[a]
+            (eff_shift[a] - rg) - ((st + 0.5).floor() - st) + contain_shift[a]
         });
         // A node's own `El::offset` stays unsnapped only while its ancestor scale differs from 1;
         // once `sc -> 1.0` lands, `build` snaps it by `offset_delta_px(target)` and clears
@@ -593,7 +640,7 @@ impl RuntimeCore {
             let still_snapped = if unscaled && snap_rest.is_some() && still_exact == r_exact {
                 r
             } else if snaps && !snap_disabled {
-                pixel_snap::snap(still_exact, [0.0; 4], rigid, pcold.snap_parent.map(|p| p.rest()), |_, c| c).0
+                pixel_snap::snap_with_shift(still_exact, [0.0; 4], rigid, eff_shift, pcold.snap_parent.map(|p| p.rest()), |_, c| c).0
             } else {
                 still_exact
             };
@@ -617,6 +664,10 @@ impl RuntimeCore {
         let leaf_cycle_eligible = !recorded_plain_rect && !rot_has_children && !isolate && !in_cache
             && !skip_paint && loop_vis && !turned && cover.is_none() && !layered && !apart
             && focus_ring.is_none() && overlay == [0.0; 4];
+        let rotated = turn_index
+            .checked_sub(1)
+            .and_then(|k| self.paint.turn_scratch.get(k as usize))
+            .is_some_and(|t| !t.axis_aligned_scale);
         let text_start = self.paint_content(
             i,
             paint_content::LeafBox {
@@ -632,7 +683,10 @@ impl RuntimeCore {
                 origin_pt,
                 shape_size,
                 direct_turn: direct_shape_turn,
+                rotated,
                 rigid,
+                rigid_shift: eff_shift,
+                rigid_gliding: pcold.rigid_gliding,
                 snaps,
                 radii,
                 sc, stroke_sc,
@@ -654,6 +708,7 @@ impl RuntimeCore {
                 pos_gliding,
                 rot_in_layer,
                 rot_eligible,
+                loop_vis,
                 caret,
                 shown: if !turned && !in_cache { [content_clip[1].max(vp[1] - m), content_clip[3].min(vp[3] + m)] } else { [content_clip[1], content_clip[3]] },
                 shown_x: if !turned && !in_cache { [content_clip[0].max(vp[0] - m), content_clip[2].min(vp[2] + m)] } else { [content_clip[0], content_clip[2]] },
@@ -684,11 +739,11 @@ impl RuntimeCore {
             self.paint_dot_cycle(paint_keep::cycle::dot_cycle::DotCyclePaint { i, r, w, h, sc, o, hairline_alpha, effective_opacity, base_opacity, pinh, pcold, content_clip, fade, vp, mark, isolate, in_cache, skip_paint, in_open_layer, loop_vis, turn_index, direct_shape_turn, cover });
         }
         if has_web_image {
-            self.record_web_image(i, r, radii, web_border_inset, effective_opacity, pinh.clip, content_clip, turn_index);
+            self.record_web_image(i, r, radii, web_border_inset, effective_opacity, pinh_clip, content_clip, turn_index);
         }
         if has_native_view {
             let turned_clip = turn_index.checked_sub(1).and_then(|k| self.paint.turn_scratch.get(k as usize)).map(|t| (t.bbox(r), t.outer_clip));
-            self.record_native_view_draw(i, r, radii, effective_opacity, pinh.clip, content_clip, vp, turned_clip);
+            self.record_native_view_draw(i, r, radii, effective_opacity, pinh_clip, content_clip, vp, turned_clip);
         }
         if self.paint.paint_rank.is_some() && !in_cache && !skip_paint && unscaled && (scale_motion == ScaleMotion::Still || moving_to_one) && !turned && cover.is_none() && self.tree.nodes[i].vis.cold.get().is_none_or(|c| c.growth_card.is_none()) { self.record_pixel_probe(i, raw_edges.map(|v| v * s), r, content_start); }
         (faded_slot, text_start)
@@ -710,3 +765,7 @@ mod slant_tests;
 #[cfg(test)]
 #[path = "shadow_outside_tests.rs"]
 mod shadow_outside_tests;
+
+#[cfg(test)]
+#[path = "hover_radius_tests.rs"]
+mod hover_radius_tests;

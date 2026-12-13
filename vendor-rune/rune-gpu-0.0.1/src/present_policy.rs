@@ -143,6 +143,177 @@ pub fn dx12_handover_swapchain_kind(
     }
 }
 
+/// Environment variable overriding [`outline_gliding_for_adapter`] (`"0"` / `"false"` / `"off"` /
+/// `"no"` disables fixed-scale outline glides; `"1"` / `"true"` / `"on"` / `"yes"` forces them on).
+pub const OUTLINE_GLIDE_ENV: &str = "RUNE_OUTLINE_GLIDE";
+
+/// Whether `text` contains `word` as an ASCII alphanumeric token (case-insensitive), so `"arc"`,
+/// `"xe2"`, `"xe3"`, and `"warp"` match whole tokens without matching substrings inside unrelated
+/// words.
+fn has_ascii_word_ignore_case(text: &str, word: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|token| token.eq_ignore_ascii_case(word))
+}
+
+/// Whether `device_id` (paired with [`INTEL_VENDOR_ID`]) is a legacy Intel Gen7–Gen11 integrated
+/// GPU (Ivy Bridge, Haswell, Broadwell/Cherryview, Skylake/Apollo Lake, Kaby/Coffee/Whiskey/Comet/
+/// Amber/Gemini Lake, or Ice/Elkhart/Jasper Lake).
+pub const fn is_legacy_intel_igpu_device_id(device_id: u32) -> bool {
+    is_intel_haswell_device_id(device_id)
+        || matches!(
+            device_id,
+            0x0150..=0x016F // Gen7 Ivy Bridge
+                | 0x1600..=0x16FF // Gen8 Broadwell
+                | 0x22B0..=0x22B3 // Gen8 Cherryview / Braswell
+                | 0x1900..=0x19FF // Gen9 Skylake
+                | 0x5A84..=0x5A85 // Gen9 Apollo Lake
+                | 0x5900..=0x59FF // Gen9.5 Kaby Lake / Amber Lake (HD 610/615/620/630, Iris Plus 640/650)
+                | 0x3E90..=0x3EFF // Gen9.5 Coffee Lake / Whiskey Lake (UHD 610/620/630, Iris Plus 655)
+                | 0x9B00..=0x9BFF // Gen9.5 Comet Lake (UHD 610/630)
+                | 0x3184..=0x3185 // Gen9.5 Gemini Lake (UHD 600/605)
+                | 0x87C0 | 0x87CA // Gen9.5 Amber Lake / Whiskey Lake
+                | 0x8A50..=0x8A7F // Gen11 Ice Lake (Iris Plus / UHD)
+                | 0x4540..=0x457F // Gen11 Elkhart Lake
+                | 0x4E50..=0x4E7F // Gen11 Jasper Lake
+        )
+}
+
+/// Case-insensitive ASCII substring search without allocation.
+fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+/// Whether `info` describes a low-fill-rate Intel integrated GPU (Gen7–Gen12 Xe-LP: HD,
+/// UHD 6xx/7xx, bare UHD Graphics, Iris Plus/Pro, Iris Xe, and non-Arc Intel Graphics) where
+/// per-pixel Windfoil outline evaluation during fixed-scale glides saturates fragment throughput.
+///
+/// High-tier Intel integrated GPUs (`Arc`, `Xe2`, `Xe3`), all discrete Intel GPUs (including
+/// discrete Arc), Apple Silicon, NVIDIA, and AMD adapters return `false`.
+pub fn is_low_fill_rate_intel_igpu(info: &wgpu::AdapterInfo) -> bool {
+    if info.vendor != INTEL_VENDOR_ID || info.device_type != wgpu::DeviceType::IntegratedGpu {
+        return false;
+    }
+    !(has_ascii_word_ignore_case(&info.name, "arc")
+        || has_ascii_word_ignore_case(&info.name, "xe2")
+        || has_ascii_word_ignore_case(&info.name, "xe3"))
+}
+
+/// Known software rasterizer name/driver substrings, including WebGL/ANGLE and headless
+/// `DeviceType::Other` adapter strings on native and wasm32.
+const SOFTWARE_RASTERIZER_SUBSTRINGS: &[&str] = &[
+    "swiftshader",
+    "llvmpipe",
+    "lavapipe",
+    "softpipe",
+    "swrast",
+    "microsoft basic render",
+    "mesa offscreen",
+    "software renderer",
+    "software rasterizer",
+];
+
+fn has_software_rasterizer_name(text: &str) -> bool {
+    !text.is_empty()
+        && (SOFTWARE_RASTERIZER_SUBSTRINGS
+            .iter()
+            .any(|token| contains_ascii_ignore_case(text, token))
+            || has_ascii_word_ignore_case(text, "warp"))
+}
+
+fn is_software_rasterizer(info: &wgpu::AdapterInfo) -> bool {
+    let named =
+        has_software_rasterizer_name(&info.name) || has_software_rasterizer_name(&info.driver);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        named || crate::pick::is_software_info(info)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        named || info.device_type == wgpu::DeviceType::Cpu || is_dx12_warp(info)
+    }
+}
+
+/// Parses an explicit [`OUTLINE_GLIDE_ENV`] (`RUNE_OUTLINE_GLIDE`) override value.
+pub fn parse_outline_glide_override(raw: Option<&str>) -> Option<bool> {
+    let trimmed = raw?.trim();
+    if trimmed.eq_ignore_ascii_case("1")
+        || trimmed.eq_ignore_ascii_case("true")
+        || trimmed.eq_ignore_ascii_case("on")
+        || trimmed.eq_ignore_ascii_case("yes")
+    {
+        Some(true)
+    } else if trimmed.eq_ignore_ascii_case("0")
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("no")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// PCI/Khronos vendor ID for Qualcomm Adreno mobile GPUs.
+pub const QUALCOMM_VENDOR_ID: u32 = 0x5143;
+
+/// PCI/Khronos vendor ID for ARM Mali / Immortalis mobile GPUs.
+pub const ARM_VENDOR_ID: u32 = 0x13B5;
+
+/// PCI/Khronos vendor ID for Imagination PowerVR mobile GPUs.
+pub const IMAGINATION_VENDOR_ID: u32 = 0x1010;
+
+/// Whether `info` describes a mobile tile-based GPU (Qualcomm Adreno, ARM Mali / Immortalis,
+/// Imagination PowerVR, or Samsung Xclipse) where per-pixel Windfoil outline evaluation during
+/// fixed-scale glides saturates fragment throughput and memory bandwidth.
+pub fn is_mobile_gpu(info: &wgpu::AdapterInfo) -> bool {
+    matches!(
+        info.vendor,
+        QUALCOMM_VENDOR_ID | ARM_VENDOR_ID | IMAGINATION_VENDOR_ID
+    ) || contains_ascii_ignore_case(&info.name, "adreno")
+        || has_ascii_word_ignore_case(&info.name, "mali")
+        || has_ascii_word_ignore_case(&info.name, "immortalis")
+        || contains_ascii_ignore_case(&info.name, "powervr")
+        || contains_ascii_ignore_case(&info.name, "xclipse")
+}
+
+/// Whether fixed-scale text glides (translation/scroll/`RigidGlide`) should evaluate per-pixel
+/// Windfoil outlines (`Emit::Outline`) on `info`, honoring an explicit `RUNE_OUTLINE_GLIDE`
+/// override (`env_override`).
+///
+/// Defaults to `true` on desktop Apple Silicon, discrete GPUs, high-tier Intel Arc/Xe2/Xe3
+/// integrated GPUs, and desktop AMD/NVIDIA adapters; returns `false` on mobile targets
+/// (Android / iOS), mobile GPUs (Qualcomm Adreno, ARM Mali / Immortalis, PowerVR, Xclipse),
+/// Gen7–Gen12 Xe-LP Intel integrated GPUs (HD, UHD 6xx/7xx, bare UHD, Iris Plus/Pro, Iris Xe,
+/// and non-Arc Intel Graphics), and software/CPU rasterizers so fixed-scale glides stay on cached
+/// atlas quads (`Emit::Atlas` / `TextQuads`) while actual scale motion still evaluates outlines.
+pub fn outline_gliding_for_adapter_with(
+    info: &wgpu::AdapterInfo,
+    env_override: Option<bool>,
+) -> bool {
+    if let Some(explicit) = env_override {
+        return explicit;
+    }
+    if cfg!(any(target_os = "android", target_os = "ios")) {
+        return false;
+    }
+    !is_software_rasterizer(info)
+        && !is_low_fill_rate_intel_igpu(info)
+        && !is_mobile_gpu(info)
+}
+
+/// Resolves [`outline_gliding_for_adapter_with`] using the process's [`OUTLINE_GLIDE_ENV`]
+/// (`RUNE_OUTLINE_GLIDE=0|1`) environment override, if set.
+pub fn outline_gliding_for_adapter(info: &wgpu::AdapterInfo) -> bool {
+    let env_val = rune_core::env::var(OUTLINE_GLIDE_ENV);
+    outline_gliding_for_adapter_with(info, parse_outline_glide_override(env_val.as_deref()))
+}
+
 #[cfg(test)]
 #[path = "present_policy_tests.rs"]
 mod tests;

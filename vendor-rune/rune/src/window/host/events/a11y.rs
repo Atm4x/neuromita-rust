@@ -19,8 +19,16 @@ impl Host {
         }
     }
 
-    /// Sends the tree's changes at the end of the turn, after its frames.
+    /// Sends the tree's changes at the end of the turn, after its frames. Linux first makes the
+    /// adapter the window opened without, in the turn after its first frame, so the tree is
+    /// ready the moment a client asks for it.
     pub(in crate::window) fn a11y_turn(&mut self) {
+        let _stages = self.observability.scope_stages(self.frame_reports.last_seq());
+        let _a11y = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::A11y);
+        #[cfg(target_os = "linux")]
+        self.a11y_after_frame();
+        let window_moving = self.window_motion_moving();
+        self.app.rt_mut().host.window_motion_moving = window_moving;
         let Some(adapter) = self.win.as_mut().and_then(|w| w.a11y.as_mut()) else { return };
         adapter.sync_core(self.app.rt_mut());
     }

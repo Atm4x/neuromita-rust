@@ -103,7 +103,7 @@ impl RuntimeCore {
         let _warm = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::TextWarm);
         let before = self.text.layout_keys();
         let (mut nodes, mut spare_nodes, mut layout) = (Vec::new(), Vec::new(), LayoutEngine::new());
-        let (mut node_index, mut path_ids, mut memo) = (NodeIndex::default(), HashMap::default(), crate::memo::MemoCache::default());
+        let (mut node_index, mut path_ids, mut tables, mut memo) = (NodeIndex::default(), HashMap::default(), types::NodeTables::default(), crate::memo::MemoCache::default());
         let (mut next_id, mut scrolls, mut virtuals) = (0u64, HashMap::default(), HashMap::default());
         let mut recent_virtuals = parked_virtuals::RecentVirtuals::default();
         let mut virtual_items = virtual_items::VirtualItemsState::default();
@@ -115,7 +115,7 @@ impl RuntimeCore {
         let mut released_layouts = Vec::new();
         let mut panic = panic_recovery::PanicRecovery::default();
         panic.set_enabled(self.commit.panic.enabled());
-        let m = measurement!(self, {
+        let mut m = measurement!(self, {
             app,
             a11y_active: false,
             a11y_view: None,
@@ -126,12 +126,15 @@ impl RuntimeCore {
             content_limits: (None, None),
             caret: None,
             caret_read: false,
-            window_size_read: false,
+            window_size_read: cx::WindowSizeRead::NONE,
             wm_state: self.host.wm_state,
             wm_state_read: false,
             primary_pointer: self.host.primary_pointer,
             primary_pointer_read: false,
             edr_headroom_read: false,
+            shader_status_reads: Vec::new(),
+            network_status_read: false,
+            view_wall_wake: None,
             app_drag_pointer: None,
             app_drag_read: 0,
             // The rects the window last laid out, as its next frame reads them, so a view that
@@ -144,6 +147,7 @@ impl RuntimeCore {
             layout: &mut layout,
             node_index: &mut node_index,
             path_ids: &mut path_ids,
+            tables: &mut tables,
             memo: &mut memo,
             next_id: &mut next_id,
             scrolls: &mut scrolls,
@@ -169,6 +173,7 @@ impl RuntimeCore {
             panic: &mut panic,
             frozen_texts: None,
         });
+        m.keyboard_inset_read = Rc::new(std::cell::Cell::new(false));
         drop(m.finish(&mut self.text, &Tx::default()));
         self.text.keep_prepared(&before, PREPARE_BYTES)
     }

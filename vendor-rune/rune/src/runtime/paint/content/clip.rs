@@ -7,7 +7,7 @@ use super::*;
 /// past its content origin (negative `first_line_x` / `wrap_x`). Returns `r_px` unchanged for all
 /// other nodes.
 #[inline]
-pub(in crate::runtime) fn expand_text_line_layout_x(n: &Node, r_px: [f32; 4], sc: f32, s: f32) -> [f32; 4] {
+pub(in crate::runtime) fn expand_text_line_layout_x(n: &Node, inset: [f32; 4], r_px: [f32; 4], sc: f32, s: f32) -> [f32; 4] {
     let Some(spec) = n.text_spec() else { return r_px };
     if spec.cold.line_layouts.is_empty() {
         return r_px;
@@ -19,8 +19,8 @@ pub(in crate::runtime) fn expand_text_line_layout_x(n: &Node, r_px: [f32; 4], sc
     }
     let Some(laid) = n.text_layout() else { return r_px };
     let flow = laid.view();
-    let ins_l = n.inset[0] * sc * s;
-    let ins_r = n.inset[2] * sc * s;
+    let ins_l = inset[0] * sc * s;
+    let ins_r = inset[2] * sc * s;
     let x0_base = r_px[0] + ins_l;
     let mut out = r_px;
     if has_nowrap {
@@ -43,8 +43,10 @@ pub(in crate::runtime) fn expand_text_line_layout_x(n: &Node, r_px: [f32; 4], sc
 /// short, and a box springing to a new layout (`animate_layout`, a flight) is short until it lands.
 /// When negative `text_indent` or negative `LineLayout` outdents past the start inset, the start
 /// edge stays at the outer box edge (`r[0]` LTR / `r[2]` RTL) while the end edge remains inset.
+#[allow(clippy::too_many_arguments)]
 fn text_overflow_x(
     n: &Node,
+    inset: [f32; 4],
     spec: &TextSpec,
     laid: &TextLayout,
     (r, r_exact): ([f32; 4], [f32; 4]),
@@ -54,7 +56,7 @@ fn text_overflow_x(
 ) -> Option<(f32, f32)> {
     let (x0, x1) = (r[0] + ins[0], r[2] - ins[2]);
     let exact = r_exact[2] - r_exact[0] - ins[0] - ins[2];
-    let laid_out = (n.local.w - n.inset[0] - n.inset[2]).max(0.0) * s;
+    let laid_out = (n.local.w - inset[0] - inset[2]).max(0.0) * s;
     let has_neg = spec.cold.text_indent < 0.0 || spec.cold.has_negative_line_layout();
     let (content_width, is_rtl) = match laid {
         TextLayout::Single(layout) => {
@@ -92,8 +94,9 @@ impl RuntimeCore {
         let (Some(spec), Some(laid)) = (&n.text(), n.text_layout()) else { return None };
         if !matches!(laid, TextLayout::Single(_) | TextLayout::Custom(_)) { return None; }
         if !(spec.truncate || n.elided.is_some()) { return None; }
-        let ins = n.inset.map(|v| v * sc * s);
-        text_overflow_x(n, spec, laid, (r, r_exact), ins, sc, s)
+        let raw_ins = self.tree.tables.node_inset(n);
+        let ins = raw_ins.map(|v| v * sc * s);
+        text_overflow_x(n, raw_ins, spec, laid, (r, r_exact), ins, sc, s)
             .map(|(cx0, cx1)| [clip[0].max(cx0), clip[1], clip[2].min(cx1), clip[3]])
     }
 
@@ -117,10 +120,11 @@ impl RuntimeCore {
         if !matches!(laid, TextLayout::Single(_) | TextLayout::Custom(_)) { return None; }
         let is_live = spec.cold.live.is_some();
         if !(spec.truncate_fade || is_live) { return None; }
-        let ins = n.inset.map(|v| v * sc * s);
-        let x_cut = text_overflow_x(n, spec, laid, (r, r_exact), ins, sc, s);
+        let raw_ins = self.tree.tables.node_inset(n);
+        let ins = raw_ins.map(|v| v * sc * s);
+        let x_cut = text_overflow_x(n, raw_ins, spec, laid, (r, r_exact), ins, sc, s);
         let (y0, y1) = (r[1] + ins[1], r[3] - ins[3]);
-        let laid_out_h = (n.local.h - n.inset[1] - n.inset[3]).max(0.0) * s;
+        let laid_out_h = (n.local.h - raw_ins[1] - raw_ins[3]).max(0.0) * s;
         let line_count = match laid {
             TextLayout::Single(l) => l.len(),
             TextLayout::Custom(c) => c.measured.lines.len(),
@@ -153,7 +157,7 @@ impl RuntimeCore {
         let (Some(spec), Some(layout)) = (&n.text(), n.text_layout().and_then(TextLayout::single)) else {
             return tc;
         };
-        let ins = n.inset.map(|v| v * sc * s);
+        let ins = self.tree.tables.node_inset(n).map(|v| v * sc * s);
         let fx_bleed = spec.paint_bleed_pt() * s * sc;
         // Covers ±0.5 px baseline pixel-snapping, AA skirts, ClearType aprons, and stacked diacritics/emoji.
         let font_size_px = spec.spans.iter().filter_map(|sp| sp.size).fold(spec.style.size, f32::max) * s * sc;
@@ -208,7 +212,7 @@ impl RuntimeCore {
         if inp.geometry.is_some() {
             return false;
         }
-        let ins = n.inset.map(|v| v * sc * s);
+        let ins = self.tree.tables.node_inset(n).map(|v| v * sc * s);
         let (rx0, rx1) = (r[0] + ins[0], r[2] - ins[2]);
         if rx0 <= clip[0] && rx1 >= clip[2] {
             return true;
@@ -233,6 +237,33 @@ impl RuntimeCore {
             ink[3] = ink[3].max(y1.max(oy_a.max(oy_b) + pl_h) + pl_pad).min(tc[3]);
         }
         inside_rounded(ink, mask, radii)
+    }
+
+    /// Whether text leaf `i`'s horizontal `truncate_fade` smoothstep ramp overlaps an active
+    /// ancestor soft fade with a different curve tag (linear or explicit stops).
+    pub(in crate::runtime) fn text_truncate_fade_mixed(
+        &self,
+        i: usize,
+        (r, r_exact): ([f32; 4], [f32; 4]),
+        sc: f32,
+        clip: [f32; 4],
+        fade: [f32; 4],
+        fade_origin: [f32; 4],
+    ) -> bool {
+        let Some(spec) = &self.tree.nodes[i].text() else { return false };
+        if !spec.truncate_fade { return false; }
+        let Some((text_clip, bounds, true)) = self.text_clip(i, (r, r_exact), sc, clip) else { return false };
+        let width = (spec.style.size * spec.cold.fade_em * sc * self.env.scale)
+            .min((bounds[2] - bounds[0]).max(0.0))
+            .clamp(0.0, 65504.0);
+        if width <= 0.0 { return false; }
+        let line = self.tree.nodes[i].text_layout().and_then(TextLayout::single).map_or(crate::el::Flow::Ltr, |l| crate::el::Flow::of_layout(l));
+        let own = if (spec.align == Align::End) != (line == crate::el::Flow::Rtl) {
+            [width, 0.0, 0.0, 0.0]
+        } else {
+            [0.0, 0.0, width, 0.0]
+        };
+        crate::runtime::paint::soft_edges::mixed_fade_overlap(fade, fade_origin, text_clip, bounds, own)
     }
 
     /// Text-only clipping leaves the box's fill/border and descendants untouched, while clipping
@@ -503,7 +534,7 @@ fn rounded_box_shape(inst: &Instance) -> Option<([f32; 4], [f32; 4])> {
 /// a 1 px border) with the same curve style (circular vs. continuous) and an equal or tighter
 /// clamped radius is already anti-aliased by the primitive's own `sd_rounded` and drops to `0.0`,
 /// preventing the clip mask from squaring edge alpha.
-fn residual_clip_radii(
+pub(in crate::runtime::paint) fn residual_clip_radii(
     shape_edges: [f32; 4],
     shape_radii: [f32; 4],
     clip_edges: [f32; 4],
@@ -595,7 +626,7 @@ pub(in crate::runtime::paint) fn apply_rounded_clip_to_instance(inst: &mut Insta
 /// that layer's `fade[3]`) once on composite.
 pub(in crate::runtime::paint) fn strip_layer_round_radii(
     instances: &mut [Instance],
-    surfaces: &mut [crate::native_surface::SurfaceDraw],
+    surfaces: &mut [crate::render::PaintSurfaceDraw],
     (layer_clip, layer_radii): ([f32; 4], [f32; 4]),
 ) {
     if !(layer_clip[2] > layer_clip[0]
@@ -634,9 +665,12 @@ pub(in crate::runtime::paint) fn strip_layer_round_radii(
             strip(inst.rect, &mut inst.radii);
         }
     }
+    #[cfg(feature = "media")]
     for surface in surfaces {
         strip(surface.rect, &mut surface.radii);
     }
+    #[cfg(not(feature = "media"))]
+    let _ = surfaces;
 }
 
 /// Applies direct rounded-clip corners (skipping corners already enforced by each primitive's own
@@ -645,7 +679,7 @@ pub(in crate::runtime::paint) fn strip_layer_round_radii(
 #[inline]
 pub(in crate::runtime::paint) fn apply_node_rounded_clip(
     instances: &mut [Instance],
-    surfaces: &mut [crate::native_surface::SurfaceDraw],
+    surfaces: &mut [crate::render::PaintSurfaceDraw],
     clip: [f32; 4],
     rounded: Option<([f32; 4], [f32; 4])>,
     layer_round: Option<([f32; 4], [f32; 4])>,
@@ -659,6 +693,7 @@ pub(in crate::runtime::paint) fn apply_node_rounded_clip(
             }
             apply_rounded_clip_to_instance(instance, radii);
         }
+        #[cfg(feature = "media")]
         for surface in surfaces {
             let [x, y, w, h] = surface.rect;
             let residual = if w > 0.0 && h > 0.0 {
@@ -670,6 +705,8 @@ pub(in crate::runtime::paint) fn apply_node_rounded_clip(
                 surface.fade[3] = crate::render::pack_clip_radii(clip, r);
             }
         }
+        #[cfg(not(feature = "media"))]
+        let _ = surfaces;
     } else if let Some(lr) = layer_round {
         strip_layer_round_radii(instances, surfaces, lr);
     }

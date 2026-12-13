@@ -66,8 +66,10 @@ pub(crate) mod anchor;
 mod api;
 pub use api::PaintBuffers;
 mod commit;
+mod core_prefix;
+use core_prefix::runtime_core_fields;
 mod cx;
-pub(crate) use cx::{PrimaryPointer, viewport::ViewportMetrics};
+pub(crate) use cx::{PrimaryPointer, WindowSizeRead, shader_status::{ShaderStatusCell, note_shader_read}, viewport::ViewportMetrics};
 mod drag_out_host;
 mod edge_pump;
 pub(crate) mod elements;
@@ -83,7 +85,11 @@ pub use input::arena as gesture_arena;
 pub(crate) use input::app_ime::{KeyboardEdit, KeyboardTarget};
 #[cfg(any(target_os = "ios", test))]
 pub(crate) use input::field_menu::EditAction;
-pub(crate) use input::paste::PasteRequest;
+pub use input::LargeContentItem;
+pub use input::paste::PasteRequest;
+pub use input::system_context_menu::SystemContextMenuTarget;
+#[cfg(any(target_os = "ios", test))]
+pub(crate) use input::PointerTarget;
 mod interaction;
 mod key_index;
 pub(crate) mod layout_read;
@@ -99,14 +105,17 @@ pub(crate) use paint::build::drag_preview::PreparedDragPreview;
 #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(unused_imports))]
 pub(crate) use paint::HostDotCycleDraw;
 pub use paint::ScaledPaint;
-pub use paint::{FrameSnapshot, PaintCluster, PaintCommand, PaintTextRun, RoundedBox, SnapshotFrame, UnsupportedPaint};
+pub use paint::{CaretKind, FrameSnapshot, PaintCluster, PaintCommand, PaintTextRun, RoundedBox, SnapshotFrame, UnsupportedPaint};
 mod paint_probe;
 pub(crate) mod panic_recovery;
 mod pick;
 mod playground;
 mod rect;
 mod rest;
-pub use rest::{is_live_commit, register_thread_rest_hook, runtime_commit_generation, runtime_slot};
+pub use rest::{
+    is_live_commit, register_thread_rest_hook, register_thread_trim_hook,
+    runtime_commit_generation, runtime_slot, runtime_slot_with_trim,
+};
 mod scroll;
 pub(crate) mod selection;
 pub(crate) mod semantic;
@@ -127,13 +136,13 @@ mod zoom;
 pub(crate) use commit::inline::is_elided_inline_child;
 pub(crate) use commit::memo_reuse;
 pub(crate) use commit::path as element_path;
-pub(crate) use commit::text_layout::{caret_index, text_width};
+pub(crate) use commit::text_layout::{Elision, caret_index, text_width};
 pub(crate) use commit::why::CommitWhy;
 #[cfg(all(test, debug_assertions))]
 use commit::layout_diagnostics;
 #[cfg(test)]
 use commit::{prune, relayout, text_layout};
-use commit::{Measured, Measurement, flatten, measure};
+use commit::{Measured, Measurement, flatten};
 use commit::flatten::*;
 use commit::text_layout::*;
 
@@ -169,6 +178,7 @@ use input::pointer::CLICK_SLOP;
 
 pub(crate) use motion::completion::AnimCompleteRequest;
 pub(crate) use motion::live_check::{fold_live, fold_local};
+pub(crate) use motion::timer_wake::PreparedUiConsume;
 pub use motion::motion_elements::MotionElement;
 #[cfg(test)]
 use motion::live_check;
@@ -195,7 +205,7 @@ pub(crate) use scroll::reveal::ScrollReveal;
 pub use commit::path::{child_path, path_segment};
 #[doc(hidden)]
 pub use scroll::watch::scroll_watch_state;
-#[cfg(not(target_os = "windows"))]
+#[cfg(any(not(target_os = "windows"), test))]
 pub(crate) use scroll::x::LINE_POINTS;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use scroll::trackpad::NATIVE_DEFAULT as NATIVE_TRACKPAD_MOMENTUM;
@@ -240,6 +250,9 @@ use selection::{caret, click as input_click, links, select_all, text_marks};
 use virtual_list::{fill as virtual_fill, row_reorder};
 
 pub(crate) use web::{a11y as web_a11y, export as web_export, page as web_page};
+pub use web::export::{
+    DEFAULT_STATIC_HTML_MAX_BYTES, StaticHtmlError, StaticHtmlOptions, StaticHtmlSnapshot,
+};
 #[cfg(any(test, target_arch = "wasm32"))]
 pub(crate) use web::runtime as web_runtime;
 
@@ -249,6 +262,9 @@ pub(crate) use cx::CxCore;
 pub use cx::{Cx, Env, Waker, commit_generation};
 pub use cx::display_features::{DISPLAY_FEATURES_ENV, DisplayFeature, DisplayFeatureKind, DisplayFeatureOcclusion, DisplayFeatureOrientation, DisplayFeatureState};
 pub use cx::edr_headroom::EdrHeadroom;
+pub use cx::keyboard_inset::KeyboardCurve;
+#[cfg(any(target_os = "ios", test))]
+pub(crate) use cx::keyboard_inset::sanitize_duration as sanitize_keyboard_anim_duration;
 pub use cx::provided::{Provided, provided};
 pub(crate) use cx::provided::{ScopeNode, capture_provided, with_provided};
 pub(crate) use cx::caret_of;
@@ -258,13 +274,13 @@ pub use input::focus::access_keys::keyboard_cues_visible;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use frame::scene_setup::downcast_scene_windows;
 pub(crate) use frame::scene_setup::{SceneSetup, with_scene_clock, with_scene_setup, with_scene_setup_windows};
-pub use elements::{ClickError, ElementInfo, FlexAlign, FlexInfo, FlexJustify, FrameDamage, MatchedHandover, Occluder, Pose, PresentedDamage, ResolvedTextStyle};
+pub use elements::{ClickError, ElementInfo, FlexAlign, FlexInfo, FlexJustify, FrameDamage, MatchedHandover, Occluder, Pose, PresentedDamage, ResolvedTextStyle, RoleQueryError};
 pub use panic_recovery::{PanicPhase, PanicReport};
 pub use pick::{Pick, Picked};
 #[cfg(debug_assertions)]
 pub(crate) use layout_read::{anchor_read_key, split_scoped_key, window_read_key};
 pub(crate) use rect::intersect;
-use turn::{Turn, compose_turn, is_rotate_y_culled, open_turned_layer, presented_rotate_y, resolve_own_turn, screen_clip_of};
+use turn::{Turn, compose_turn, compose_turn_scaled, gpu_presence_scale, has_presented_3d, is_3d_culled_or_singular, open_turned_layer, presented_rotate_x, presented_rotate_y, resolve_own_turn, resolve_presence_scale_turn, screen_clip_of};
 pub(crate) use types::{AnimSource, Node};
 #[cfg(test)]
 pub(crate) use commit::memo_reuse::same_visual;
@@ -339,11 +355,11 @@ mod layout_seed_tests;
 mod panic_recovery_tests;
 #[cfg(test)]
 mod pixel_snap_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "media"))]
 mod recorder_tests;
 #[cfg(test)]
 mod size_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "media"))]
 mod video_tests;
 
 /// Zero-sized alignment barrier terminating `RuntimeCore` and the identical `#[repr(C)]`
@@ -351,188 +367,6 @@ mod video_tests;
 /// `size_of::<RuntimeCore>()`.
 #[repr(align(16))]
 pub(crate) struct CoreEnd;
-
-macro_rules! runtime_core_fields {
-    (
-        $(
-            $(#[doc = $doc:expr])*
-            $(#[cfg($($cfg:tt)*)])*
-            $vis:vis $name:ident : $ty:ty
-        ),* $(,)?
-    ) => {
-        /// Non-generic retained tree, layout, scene, input, scroll, selection, and paint state
-        /// forming the exact `#[repr(C)]` prefix of [`Runtime<S>`].
-        #[repr(C)]
-        pub(crate) struct RuntimeCore {
-            $(
-                $(#[doc = $doc])*
-                $(#[cfg($($cfg)*)])*
-                $vis $name: $ty,
-            )*
-            pub(crate) _core_end: CoreEnd,
-        }
-
-        #[repr(C)]
-        pub struct Runtime<S: 'static> {
-            $(
-                $(#[doc = $doc])*
-                $(#[cfg($($cfg)*)])*
-                $vis $name: $ty,
-            )*
-            pub(crate) _core_end: CoreEnd,
-            pub state: S,
-            /// Called at the start of every frame with the clock (unless a resting timer's poll
-            /// already stood for it) so background data and timers can update the tree before
-            /// input routes. Queued input and event handlers then run; whenever a non-`live_only`
-            /// handler runs, `poll` runs again at the same frame clock before the view commits,
-            /// alternating with any input `poll` itself queues (`Tx::send_key`) up to 4 follow-up
-            /// rounds so work queued in a turn never waits for the next mouse move or wake. Idle
-            /// frames, animation-only frames, `Tx::live_only` handlers, layout observers, and apps
-            /// without `poll` run no extra poll; call `Tx::request_poll` from a `live_only` handler
-            /// or outside a frame when one is still needed. Return true when state changed.
-            pub poll: Option<fn(&mut S, f64, &mut Tx) -> bool>,
-            /// Called for keys unhandled by the focused control; return true to consume it.
-            pub on_key: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
-            pub(crate) hooks: RuntimeHooks<S>,
-        }
-
-        impl<S: 'static> Runtime<S> {
-            /// Builds a `Runtime<S>` from an initialized `RuntimeCore` and its `S`-dependent tail
-            /// fields. Generated from the shared field list as an exhaustive struct literal so
-            /// adding any field without initializing it is a compile error.
-            pub(crate) fn from_core(core: RuntimeCore, state: S, view: fn(&S, &mut Cx<S>) -> El) -> Self {
-                Self::from_parts(core, state, None, None, RuntimeHooks::new(view))
-            }
-
-            pub(crate) fn from_parts(
-                core: RuntimeCore,
-                state: S,
-                poll: Option<fn(&mut S, f64, &mut Tx) -> bool>,
-                on_key: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
-                hooks: RuntimeHooks<S>,
-            ) -> Self {
-                assert_prefix_layout::<S>();
-                Self {
-                    $(
-                        $(#[cfg($($cfg)*)])*
-                        $name: core.$name,
-                    )*
-                    _core_end: core._core_end,
-                    state,
-                    poll,
-                    on_key,
-                    hooks,
-                }
-            }
-
-            /// [`Self::from_parts`] built in its heap allocation, the state moved there from its
-            /// own box: neither `S` nor `Runtime<S>` passes through the stack, where an unoptimised
-            /// build gives every by-value move its own slot (a large state overflowed Windows' 1 MB
-            /// main-thread stack at launch).
-            #[allow(unsafe_code)]
-            pub(crate) fn boxed_from_parts(
-                core: RuntimeCore,
-                state: Box<S>,
-                poll: Option<fn(&mut S, f64, &mut Tx) -> bool>,
-                on_key: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
-                hooks: RuntimeHooks<S>,
-            ) -> Box<Self> {
-                assert_prefix_layout::<S>();
-                // Every field below is written: a field added to `Runtime<S>` fails this pattern.
-                #[allow(dead_code)]
-                fn every_field_is_written<S: 'static>(rt: Runtime<S>) {
-                    let Runtime {
-                        $(
-                            $(#[cfg($($cfg)*)])*
-                            $name: _,
-                        )*
-                        _core_end: _,
-                        state: _,
-                        poll: _,
-                        on_key: _,
-                        hooks: _,
-                    } = rt;
-                }
-                let mut rt = Box::<Self>::new_uninit();
-                let p = rt.as_mut_ptr();
-                let state = Box::into_raw(state);
-                // SAFETY: `p` is a fresh, aligned allocation for one `Runtime<S>`. Its `#[repr(C)]`
-                // prefix is laid out exactly as `RuntimeCore` up to `size_of::<RuntimeCore>()`, which
-                // every tail field starts at or past (`assert_prefix_layout`), so writing `core`
-                // through the cast initializes every core field and `_core_end`, and the tail
-                // writes initialize the rest without overlap. `state` came from `Box::into_raw`: its
-                // bytes are copied out once and its allocation freed as `MaybeUninit<S>`, without
-                // dropping the `S` now owned by the runtime. Nothing here can panic part-way.
-                unsafe {
-                    p.cast::<RuntimeCore>().write(core);
-                    std::ptr::addr_of_mut!((*p).state).copy_from_nonoverlapping(state, 1);
-                    drop(Box::from_raw(state.cast::<std::mem::MaybeUninit<S>>()));
-                    std::ptr::addr_of_mut!((*p).poll).write(poll);
-                    std::ptr::addr_of_mut!((*p).on_key).write(on_key);
-                    std::ptr::addr_of_mut!((*p).hooks).write(hooks);
-                    rt.assume_init()
-                }
-            }
-
-            #[allow(clippy::type_complexity)]
-            pub(crate) fn into_parts(
-                self,
-            ) -> (
-                RuntimeCore,
-                S,
-                Option<fn(&mut S, f64, &mut Tx) -> bool>,
-                Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
-                RuntimeHooks<S>,
-            ) {
-                let core = RuntimeCore {
-                    $(
-                        $(#[cfg($($cfg)*)])*
-                        $name: self.$name,
-                    )*
-                    _core_end: self._core_end,
-                };
-                (core, self.state, self.poll, self.on_key, self.hooks)
-            }
-
-            /// Swaps this runtime's non-state parts (`RuntimeCore` prefix, `poll`, `on_key`, and
-            /// `hooks`) with another window's parts while keeping `self.state` in place.
-            pub(crate) fn swap_parts(
-                &mut self,
-                core: &mut RuntimeCore,
-                poll: &mut Option<fn(&mut S, f64, &mut Tx) -> bool>,
-                on_key: &mut Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
-                hooks: &mut RuntimeHooks<S>,
-            ) {
-                $(
-                    $(#[cfg($($cfg)*)])*
-                    std::mem::swap(&mut self.$name, &mut core.$name);
-                )*
-                std::mem::swap(&mut self.poll, poll);
-                std::mem::swap(&mut self.on_key, on_key);
-                std::mem::swap(&mut self.hooks, hooks);
-            }
-        }
-
-        #[inline(always)]
-        const fn assert_prefix_layout<S: 'static>() {
-            const {
-                assert!(std::mem::size_of::<CoreEnd>() == 0);
-                assert!(std::mem::align_of::<RuntimeCore>() <= 16);
-                $(
-                    $(#[cfg($($cfg)*)])*
-                    assert!(std::mem::offset_of!(Runtime<S>, $name) == std::mem::offset_of!(RuntimeCore, $name));
-                )*
-                assert!(std::mem::offset_of!(Runtime<S>, _core_end) == std::mem::offset_of!(RuntimeCore, _core_end));
-                assert!(std::mem::size_of::<RuntimeCore>() == std::mem::offset_of!(RuntimeCore, _core_end));
-                assert!(std::mem::offset_of!(Runtime<S>, state) >= std::mem::size_of::<RuntimeCore>());
-                assert!(std::mem::offset_of!(Runtime<S>, poll) >= std::mem::size_of::<RuntimeCore>());
-                assert!(std::mem::offset_of!(Runtime<S>, on_key) >= std::mem::size_of::<RuntimeCore>());
-                assert!(std::mem::offset_of!(Runtime<S>, hooks) >= std::mem::size_of::<RuntimeCore>());
-                assert!(std::mem::align_of::<Runtime<S>>() >= std::mem::align_of::<RuntimeCore>());
-            }
-        }
-    };
-}
 
 // Field order is load-bearing under `#[repr(C)]`: the leading `Env`/clock scalars, `tree`,
 // `instances`/`marks`, `hit`, `paint`, `motion`, `scroll`, `scene`, `frame` and `commit` are read
@@ -604,7 +438,10 @@ runtime_core_fields! {
     /// Keyboard focus, modal focus/scope, type-select, held keys and modifier tracking.
     kbd: focus_machine::KeyboardState,
 
+    #[cfg(feature = "media")]
     pub surfaces: Vec<crate::native_surface::SurfaceDraw>,
+    #[cfg(not(feature = "media"))]
+    pub(crate) surfaces: Vec<crate::render::PaintSurfaceDraw>,
     /// RGBA images elements show (`El::pixels`), uploaded by the renderer.
     pub images: crate::pixels::ImageAtlas,
     pub text: TextSystem,
@@ -764,127 +601,7 @@ impl<S: 'static> Runtime<S> {
 }
 
 #[cfg(test)]
-mod prefix_layout_tests {
-    use std::cell::Cell;
-    use std::rc::Rc;
-
-    use super::*;
-
-    #[repr(align(64))]
-    struct OverAligned(u8);
-
-    struct ZeroSized;
-
-    struct DropCounter(Rc<Cell<usize>>);
-
-    impl Drop for DropCounter {
-        fn drop(&mut self) {
-            self.0.set(self.0.get() + 1);
-        }
-    }
-
-    fn empty_view<S: 'static>(_: &S, _: &mut Cx<S>) -> El {
-        crate::el()
-    }
-
-    fn verify_layout<S: 'static>(state: S, bump: impl FnOnce(&mut S), check: impl FnOnce(&S)) {
-        assert_prefix_layout::<S>();
-        assert_eq!(std::mem::size_of::<CoreEnd>(), 0);
-        assert_eq!(std::mem::offset_of!(Runtime<S>, tree), std::mem::offset_of!(RuntimeCore, tree));
-        assert_eq!(std::mem::offset_of!(Runtime<S>, hit), std::mem::offset_of!(RuntimeCore, hit));
-        assert_eq!(std::mem::offset_of!(Runtime<S>, motion), std::mem::offset_of!(RuntimeCore, motion));
-        assert_eq!(std::mem::offset_of!(Runtime<S>, scroll), std::mem::offset_of!(RuntimeCore, scroll));
-        assert_eq!(std::mem::offset_of!(Runtime<S>, paint), std::mem::offset_of!(RuntimeCore, paint));
-        assert_eq!(std::mem::offset_of!(Runtime<S>, pointer), std::mem::offset_of!(RuntimeCore, pointer));
-        assert_eq!(std::mem::offset_of!(Runtime<S>, kbd), std::mem::offset_of!(RuntimeCore, kbd));
-        assert_eq!(std::mem::offset_of!(Runtime<S>, commit), std::mem::offset_of!(RuntimeCore, commit));
-        assert_eq!(std::mem::offset_of!(Runtime<S>, edit), std::mem::offset_of!(RuntimeCore, edit));
-        assert_eq!(std::mem::offset_of!(Runtime<S>, frame), std::mem::offset_of!(RuntimeCore, frame));
-        assert_eq!(std::mem::offset_of!(Runtime<S>, host), std::mem::offset_of!(RuntimeCore, host));
-        assert!(std::mem::offset_of!(Runtime<S>, state) >= std::mem::size_of::<RuntimeCore>());
-        assert!(std::mem::offset_of!(Runtime<S>, poll) >= std::mem::size_of::<RuntimeCore>());
-        assert!(std::mem::offset_of!(Runtime<S>, on_key) >= std::mem::size_of::<RuntimeCore>());
-        assert!(std::mem::offset_of!(Runtime<S>, hooks) >= std::mem::size_of::<RuntimeCore>());
-        assert!(std::mem::align_of::<Runtime<S>>() >= std::mem::align_of::<RuntimeCore>());
-
-        let mut rt = Runtime::new(state, empty_view::<S>, (320.0, 240.0), Env::new(true, 2.0));
-        assert_eq!(rt.core().viewport, (320.0, 240.0));
-        assert_eq!(rt.core().env.scale, 2.0);
-        assert_eq!(rt.core().tree.next_id, 1);
-        assert!(rt.core().commit.dirty);
-
-        rt.core_mut().viewport = (400.0, 300.0);
-        assert_eq!(rt.viewport, (400.0, 300.0));
-        assert_eq!(rt.core().viewport, (400.0, 300.0));
-
-        {
-            let (core, app) = rt.split_mut();
-            core.viewport = (640.0, 480.0);
-            core.t = 1.5;
-            bump(app.state);
-        }
-        assert_eq!(rt.viewport, (640.0, 480.0));
-        assert_eq!(rt.t, 1.5);
-
-        {
-            let (core, app) = rt.split();
-            assert_eq!(core.viewport, (640.0, 480.0));
-            assert_eq!(core.t, 1.5);
-            check(app.state);
-        }
-
-        // Reading through `split()` while an interior `RefCell` field of the core is mutably
-        // borrowed must preserve `UnsafeCell` aliasing semantics.
-        {
-            let mut scratch = rt.motion.motion_scratch.borrow_mut();
-            scratch.push((7, 3, true));
-            let (core, app) = rt.split();
-            assert_eq!(core.viewport, (640.0, 480.0));
-            assert!(core.motion.motion_scratch.try_borrow().is_err());
-            let _ptr = std::ptr::from_ref(app.state);
-        }
-        assert_eq!(rt.core().motion.motion_scratch.borrow().as_slice(), &[(7, 3, true)]);
-    }
-
-    #[test]
-    fn shared_prefix_layout_holds_across_state_alignments() {
-        verify_layout((), |_| {}, |_| {});
-
-        let mut seen_u8 = 0u8;
-        verify_layout(
-            1u8,
-            |s| { *s = 7; seen_u8 = *s; },
-            |s| assert_eq!(*s, 7),
-        );
-        assert_eq!(seen_u8, 7);
-
-        let mut seen_u128 = 0u128;
-        verify_layout(
-            1u128,
-            |s| { *s = 0x1234_5678_9abc_def0; seen_u128 = *s; },
-            |s| assert_eq!(*s, 0x1234_5678_9abc_def0),
-        );
-        assert_eq!(seen_u128, 0x1234_5678_9abc_def0);
-
-        let mut seen_over = 0u8;
-        verify_layout(
-            OverAligned(3),
-            |s| { s.0 = 42; seen_over = s.0; },
-            |s| assert_eq!(s.0, 42),
-        );
-        assert_eq!(seen_over, 42);
-
-        verify_layout(ZeroSized, |_| {}, |_| {});
-
-        let drops = Rc::new(Cell::new(0));
-        verify_layout(
-            DropCounter(drops.clone()),
-            |s| assert_eq!(s.0.get(), 0),
-            |s| assert_eq!(s.0.get(), 0),
-        );
-        assert_eq!(drops.get(), 1, "state with Drop must drop exactly once");
-    }
-}
+mod prefix_layout_tests;
 
 #[cfg(test)]
 mod tests;

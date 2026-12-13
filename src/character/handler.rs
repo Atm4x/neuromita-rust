@@ -12,7 +12,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    CharacterContext, CharacterId, CharacterState, CharacterView,
+    CharacterContext, CharacterConversationView, CharacterId, CharacterState, CharacterView,
     model::{Character, GenerationFocus, ReactionCause},
 };
 use crate::{
@@ -151,6 +151,10 @@ enum Command {
     View {
         at: ContextAnchor,
         reply: oneshot::Sender<Result<CharacterView, CharacterError>>,
+    },
+    ConversationView {
+        at: ContextAnchor,
+        reply: oneshot::Sender<Result<CharacterConversationView, CharacterError>>,
     },
     Observe {
         input: UserInput,
@@ -310,6 +314,12 @@ impl CharacterHandle {
         self.commands
             .send(Command::View { at, reply })
             .await
+            .map_err(|_| CharacterError::Unavailable)?;
+        receive.await.map_err(|_| CharacterError::Unavailable)?
+    }
+    pub(crate) async fn conversation_view(&self, at: ContextAnchor) -> Result<CharacterConversationView, CharacterError> {
+        let (reply, receive) = oneshot::channel();
+        self.commands.send(Command::ConversationView { at, reply }).await
             .map_err(|_| CharacterError::Unavailable)?;
         receive.await.map_err(|_| CharacterError::Unavailable)?
     }
@@ -745,6 +755,12 @@ impl CharacterHandler {
                 }
                 Command::View { at, reply } => {
                     let _ = reply.send(self.view(at));
+                }
+                Command::ConversationView { at, reply } => {
+                    let result = self.timeline.lock()
+                        .map_err(|_| CharacterError::Internal("timeline lock poisoned".into()))
+                        .and_then(|timeline| timeline.inspect_conversation_at(self.character.id, at).map_err(CharacterError::Internal));
+                    let _ = reply.send(result);
                 }
                 Command::Observe { input, reply } => {
                     let result = self

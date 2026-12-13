@@ -1,6 +1,6 @@
 //! PyQt MessageWidget, BubbleFrame and StructuredOutputPanel presentation.
 use super::{local, message_media, structured_effects, character_avatar, letter_avatar};
-use crate::desktop::{sandbox_messages::{segments, speech_groups}, settings_kit as sk, state::State, strings, theme::*};
+use crate::desktop::{sandbox_messages::{MessageScope, segments, speech_groups}, settings_kit as sk, state::State, strings, theme::*};
 use neuromita::{character::{AcceptedReplyDetails, CharacterId, character_definition}, presentation::ConversationSnapshot, request::TimelineFence, settings::StructuredDisplayMode, timeline::domain::{MessageRole, ProjectedMessage, TimelineMessagePart, parse_message_content}, turn::ResponseSegment};
 use rune::{El, LineCap, Path, Shape, ScrollSpec, SurfaceFit, TextStyle, col, el, row, text_input};
 use rune_kit::{Dialog, MenuItem, context_menu};
@@ -102,7 +102,7 @@ fn attachments(s: &State, message: &ProjectedMessage) -> Vec<El> {
     }).collect()
 }
 
-fn bubble(s: &State, snapshot: &ConversationSnapshot, message: &ProjectedMessage, index: usize, last: bool, name: String, text: String, layer: &mut Vec<El>) -> El {
+fn bubble(s: &State, snapshot: &ConversationSnapshot, message: &ProjectedMessage, index: usize, last: bool, name: String, text: String) -> El {
     let colors = palette(message.role);
     let size = font(s);
     let id = message.event_id;
@@ -126,33 +126,14 @@ fn bubble(s: &State, snapshot: &ConversationSnapshot, message: &ProjectedMessage
         card = card.children(extras).children(timestamp(s,message).map(|(time,full)|
             row().key(format!("sandbox-message-timestamp-{key}-{index}")).w_full().justify_end().child(label(time,(size-3.0).max(7.0),400.0,colors.time).help(full))));
     }
-    let origin = s.origin();
+    let scope = MessageScope::new(s,snapshot);
     let menu_key = format!("sandbox-message-menu-{key}-{index}");
-    let point = s.sandbox_ui.messages.menu.filter(|(event,group,_)| *event==id && *group==index).map(|(_,_,point)|point);
     card = card.focusable(true).on_secondary_press(move |s: &mut State,point,_| {
-        if s.origin()==origin { s.sandbox_ui.messages.menu = Some((id,index,point)); }
+        if scope.message(s,id).is_some_and(|m| {
+            index < segments(m).as_deref().map(speech_groups).map_or(1,|g|g.len().max(1))
+        }) { s.sandbox_ui.messages.menu = Some((id,index,point)); }
     });
-    let copy_text = text.clone();
-    let mut menu = context_menu(menu_key,card,point).min_width(190.0)
-        .on_close(|s: &mut State|s.sandbox_ui.messages.menu=None)
-        .item(MenuItem::new(local(s,"Копировать всё","Copy all")).key("sandbox-message-copy").on_select_tx(move |s: &mut State,tx| {
-            s.sandbox_ui.messages.menu=None;
-            if s.origin()==origin {tx.copy(copy_text.clone());}
-        }));
-    if last && s.sandbox_live() && !s.group_busy() && s.sandbox_ui.media_idle() && s.sandbox_ui.file.is_none() && snapshot.actionable_messages.contains(&id) {
-        if role==MessageRole::User && message.speaker.as_deref()==Some("player") && message.fields.get("content").is_some_and(serde_json::Value::is_string) {
-            menu=menu.item(MenuItem::new(local(s,"Редактировать","Edit")).key("sandbox-message-edit").on_select(move |s: &mut State| {
-                s.sandbox_ui.messages.menu=None;
-                if s.origin()==origin {s.sandbox_message_edit(id);}
-            }));
-        }
-        let fence = TimelineFence{at:snapshot.at,selection:snapshot.selection};
-        menu=menu.item(MenuItem::new(local(s,"Удалить","Delete")).key("sandbox-message-delete").on_select(move |s: &mut State| {
-            s.sandbox_ui.messages.menu=None;
-            if s.origin()==origin {s.sandbox_hide_message(id,fence);}
-        }));
-    }
-    let card=bubble_limit(s,menu.build(&sk::form_kit(),layer).shrink().min_w(0.0),0.0);
+    let card=bubble_limit(s,context_menu(menu_key,card,None).build_trigger(&sk::form_kit()).shrink().min_w(0.0),0.0);
     let mut line=row().w_full().gap(8.0).items_end().py(4.0);
     match role {
         MessageRole::Assistant => {line=line.child(avatar(s,snapshot,message,&name,last)).child(card).child(spacer());}
@@ -162,7 +143,7 @@ fn bubble(s: &State, snapshot: &ConversationSnapshot, message: &ProjectedMessage
     line
 }
 
-pub(super) fn view(s: &State, snapshot: &ConversationSnapshot, message: &ProjectedMessage, layer: &mut Vec<El>) -> El {
+pub(super) fn view(s: &State, snapshot: &ConversationSnapshot, message: &ProjectedMessage) -> El {
     let name=sender(s,snapshot,message);
     let data=segments(message);
     let groups=data.as_deref().map(speech_groups).unwrap_or_default();
@@ -171,10 +152,10 @@ pub(super) fn view(s: &State, snapshot: &ConversationSnapshot, message: &Project
     if groups.len()>1 {
         for (i,group) in groups.iter().enumerate() {
             let speaker = if group.target.eq_ignore_ascii_case("player") || message.speaker.as_deref().is_some_and(|id|id.eq_ignore_ascii_case(&group.target)) { name.clone() } else { format!("{name} → {}",character_name(s,&group.target)) };
-            root=root.child(bubble(s,snapshot,message,i,i+1==groups.len(),speaker,group.text.clone(),layer));
+            root=root.child(bubble(s,snapshot,message,i,i+1==groups.len(),speaker,group.text.clone()));
         }
     } else {
-        root=root.child(bubble(s,snapshot,message,0,true,name,message.content.clone(),layer));
+        root=root.child(bubble(s,snapshot,message,0,true,name,message.content.clone()));
     }
     let images=message_media::images(message);
     if images.len()>1 && (groups.len()>1 || !message.content.is_empty() || !attachments(s,message).is_empty()) {
@@ -183,9 +164,79 @@ pub(super) fn view(s: &State, snapshot: &ConversationSnapshot, message: &Project
     let mode=s.settings.as_ref().map_or(StructuredDisplayMode::Off,|v|v.values.interface.structured_display);
     let details=snapshot.accepted_replies.get(&message.event_id);
     if mode!=StructuredDisplayMode::Off && (data.is_some() || details.is_some()) {
-        root=root.child(structured(s,message,data.as_deref().unwrap_or_default(),details,mode));
+        root=root.child(structured(s,snapshot,message,data.as_deref().unwrap_or_default(),details,mode));
     }
     root
+}
+
+/// The lazy row only owns the trigger. The one active context menu belongs to
+/// the window's overlay layer, outside the clipped virtual scrollport.
+pub(super) fn menu_overlay(s: &State, layer: &mut Vec<El>) {
+    let Some((id,index,point))=s.sandbox_ui.messages.menu else {return;};
+    let Some(snapshot)=s.sandbox_ui.conversation.snapshot() else {return;};
+    let Some(message)=s.sandbox_ui.conversation.history().message(snapshot,id) else {return;};
+    if message.role==MessageRole::System && !super::show_system(s) {return;}
+    let groups=segments(message).as_deref().map(speech_groups).unwrap_or_default();
+    let (copy_text,last)=if groups.len()>1 {
+        let Some(group)=groups.get(index) else {return;};
+        (group.text.clone(),index+1==groups.len())
+    } else if index==0 { (message.content.clone(),true) } else {return;};
+    let scope=MessageScope::new(s,snapshot);
+    let selection=snapshot.selection;
+    let owns_menu=move |s:&State| scope.current(s) && s.sandbox_ui.messages.menu==Some((id,index,point));
+    let still_current=move |s:&State| owns_menu(s) && scope.message(s,id).is_some();
+    let menu_key=format!("sandbox-message-menu-{}-{index}",id.0);
+    let mut menu=context_menu(menu_key,el(),Some(point)).min_width(190.0)
+        .on_close(move |s:&mut State|if owns_menu(s){s.sandbox_ui.messages.menu=None;})
+        .item(MenuItem::new(local(s,"Копировать всё","Copy all")).key("sandbox-message-copy").on_select_tx(move |s:&mut State,tx| {
+            if !still_current(s) {return;}
+            let current=scope.message(s,id).and_then(|m|{
+                let groups=segments(m).as_deref().map(speech_groups).unwrap_or_default();
+                if groups.len()>1 {groups.get(index).map(|g|g.text.clone())} else if index==0 {Some(m.content.clone())} else {None}
+            });
+            s.sandbox_ui.messages.menu=None;
+            if current.as_deref()==Some(copy_text.as_str()) {tx.copy(copy_text.clone());}
+        }));
+    if last && s.sandbox_live() && !s.group_busy() && s.sandbox_ui.media_idle() && s.sandbox_ui.file.is_none() && snapshot.actionable_messages.contains(&id) {
+        let fence=TimelineFence{at:snapshot.at,selection};
+        let current_fence=move |s:&State| still_current(s) && s.sandbox_ui.conversation.snapshot().is_some_and(|v|v.at==fence.at);
+        if message.role==MessageRole::User && message.speaker.as_deref()==Some("player") && message.fields.get("content").is_some_and(serde_json::Value::is_string) {
+            menu=menu.item(MenuItem::new(local(s,"Редактировать","Edit")).key("sandbox-message-edit").on_select(move |s:&mut State| {
+                if current_fence(s) {s.sandbox_ui.messages.menu=None;s.sandbox_message_edit(id);}
+            }));
+        }
+        menu=menu.item(MenuItem::new(local(s,"Удалить","Delete")).key("sandbox-message-delete").on_select(move |s:&mut State| {
+            if current_fence(s) {s.sandbox_ui.messages.menu=None;s.sandbox_hide_message(id,fence);}
+        }));
+    }
+    menu.build_overlay(&sk::form_kit(),layer);
+}
+
+/// Rows without decoded-image dependencies can reuse the complete native memo.
+/// Keep image handles out of memo storage: viewport visibility and the bounded
+/// thumbnail owner, not a retained tree, control the lifetime of those pixels.
+pub(super) fn lazy_view(s:&State,snapshot:&ConversationSnapshot,message:&ProjectedMessage)->El {
+    let raw=message.fields.get("content");
+    if raw.and_then(serde_json::Value::as_array).is_some_and(|parts|parts.iter().any(|part|part.get("type").and_then(serde_json::Value::as_str)==Some("image"))) {
+        return view(s,snapshot,message);
+    }
+    let settings=s.settings.as_ref().map(|v| &v.values.interface);
+    let mode=settings.map_or(StructuredDisplayMode::Off,|v|v.structured_display);
+    let expanded=s.sandbox_ui.messages.expanded(message.event_id);
+    let details_source=(mode!=StructuredDisplayMode::Off).then(||snapshot.accepted_replies.get(&message.event_id)).flatten();
+    let delta=details_source.and_then(|d|d.state_change).map(|d|(d.attitude.to_bits(),d.boredom.to_bits(),d.stress.to_bits()));
+    let details=if expanded {
+        match details_source.map(serde_json::to_value).transpose() {
+            Ok(value)=>value,
+            Err(_)=>return view(s,snapshot,message),
+        }
+    } else {None};
+    let style=(font(s).to_bits(),settings.map_or(600,|v|v.chat_presentation.max_bubble_width),
+        settings.is_none_or(|v|v.chat_presentation.show_timestamps),s.locale.as_str(),s.sandbox_ui.message_timezone,mode as u8);
+    let scope=(snapshot.character,snapshot.selection.branch_id.0,snapshot.selection.generation,
+        s.origin().map(|o|(o.character,o.selection_revision)),s.navigation_epoch());
+    let content=(message.role as u8,message.speaker.as_deref(),message.content.as_str(),message.occurred_at_unix_ms,raw.filter(|v|v.is_array()),details_source.is_some(),delta,details.as_ref(),expanded);
+    rune::memo(message.event_id.0.to_string(),(style,scope,content),||view(s,snapshot,message))
 }
 
 fn segment_card(index: usize, segment: &ResponseSegment, size: f32) -> El {
@@ -212,27 +263,29 @@ fn state_badge(name:&str,value:f64,name_color:&str,size:f32) -> El {
         .child(label(name,size,700.0,name_color)).child(label(text,size,700.0,if value>0.0{"#34D399"}else if value<0.0{"#F87171"}else{"#9CA3AF"}))
 }
 
-fn structured(s: &State, message: &ProjectedMessage, segments: &[ResponseSegment], details: Option<&AcceptedReplyDetails>, mode: StructuredDisplayMode) -> El {
+fn structured(s: &State, snapshot: &ConversationSnapshot, message: &ProjectedMessage, segments: &[ResponseSegment], details: Option<&AcceptedReplyDetails>, mode: StructuredDisplayMode) -> El {
     let id=message.event_id;
     let key=id.0;
     let expanded=s.sandbox_ui.messages.expanded(id);
-    let origin=s.origin();
+    let scope=MessageScope::new(s,snapshot);
     let title=local(s,"Принятый ответ","Accepted response");
     let delta=details.and_then(|details|details.state_change);
     let size=(font(s)-2.0).max(8.0);
-    let header=row().key(format!("sandbox-structured-{key}")).w_full().min_h(26.0).gap(6.0).items_center().focusable(true).role("button").label(&title).expanded(expanded)
+    let visual=row().key(format!("sandbox-structured-{key}")).w_full().min_h(26.0).gap(6.0).items_center()
         .focus_ring(2.0,1.0,c(ACCENT)).hover_fill(c(SETTINGS_HEADER_HOVER)).radius(6.0)
         .child(sk::glyph(if expanded {'\u{f0d7}'}else{'\u{f0da}'},11.0,"#9CA3AF"))
         .children(match delta {
             Some(delta)=>vec![state_badge("Attitude",delta.attitude,"#F472B6",(size-1.0).max(7.0)),state_badge("Boredom",delta.boredom,"#A78BFA",(size-1.0).max(7.0)),state_badge("Stress",delta.stress,"#FBBF24",(size-1.0).max(7.0))],
-            None=>vec![label(title,size,650.0,"#9CA3AF").wrap()],
-        })
+            None=>vec![label(&title,size,650.0,"#9CA3AF").wrap()],
+        });
+    let header=rune_kit::headless::Button::new(visual).label(title).expanded(expanded).controls(format!("sandbox-structured-body-{key}"))
         .on_press(move |s: &mut State,tx: &mut rune::Tx| {
-            if s.origin()==origin && s.conversation.as_ref().is_some_and(|v|v.messages.iter().any(|message|message.event_id==id)) {
+            if scope.message(s,id).is_some_and(|m|crate::desktop::sandbox_messages::segments(m).is_some() || s.sandbox_ui.conversation.snapshot().is_some_and(|v|v.accepted_replies.contains_key(&id)))
+                && s.settings.as_ref().is_some_and(|v|v.values.interface.structured_display!=StructuredDisplayMode::Off) {
                 tx.keep_on_screen(&format!("sandbox-structured-{key}"));
                 s.sandbox_ui.messages.toggle(id);
-            }
-        });
+            } else {tx.live_only();}
+        }).build();
     let mut content=bubble_limit(s,col().w_full().min_w(0.0).shrink().gap(4.0).child(header),TAIL);
     if expanded {
         let mut detail=col().key(format!("sandbox-structured-body-{key}")).w_full().min_w(0.0).gap(4.0);
@@ -254,14 +307,19 @@ pub(super) fn edit_dialog(s: &State, layer: &mut Vec<El>) {
     if s.sandbox_ui.change.is_some() { return; }
     let Some(edit)=&s.sandbox_ui.messages.edit else { return; };
     let can_save=!edit.text.text.trim().is_empty() && edit.original!=edit.text.text;
+    let Some(snapshot)=s.sandbox_ui.conversation.snapshot() else {return;};
+    let scope=MessageScope::new(s,snapshot);
+    let event=edit.event;
+    let fence=edit.fence;
+    let current=move |s:&State| scope.message(s,event).is_some() && s.sandbox_ui.messages.edit.as_ref().is_some_and(|e|e.event==event && e.fence==fence);
     Dialog::new("sandbox-edit-message",local(s,"Редактировать сообщение","Edit message")).open(true).fit().width(560.0)
-        .on_close(|s: &mut State|s.sandbox_ui.messages.edit=None)
+        .on_close(move |s: &mut State|if current(s){s.sandbox_ui.messages.edit=None;})
         .child(col().w_full().padding(12.0).gap(10.0)
             .child(col().w_full().max_h(220.0).min_h(64.0).padding(8.0).radius(8.0).fill(c(SETTINGS_FIELD)).border(1.0,c(SETTINGS_BORDER)).scroll(ScrollSpec::default())
-                .child(text_input(&edit.text,TextStyle::new(font(s),400.0)).key("sandbox-message-edit-input").label(local(s,"Текст сообщения","Message text")).w_full().wrap_anywhere().color(c(TEXT)).on_edit(|s:&mut State|&mut s.sandbox_ui.messages.edit.as_mut().expect("open edit dialog").text)))
+                .child(text_input(&edit.text,TextStyle::new(font(s),400.0)).key("sandbox-message-edit-input").label(local(s,"Текст сообщения","Message text")).w_full().wrap_anywhere().color(c(TEXT)).on_edit_opt(move |s:&mut State|if current(s){s.sandbox_ui.messages.edit.as_mut().map(|e|&mut e.text)}else{None})))
             .child(row().gap(8.0).child(spacer())
-                .child(sk::button("sandbox-message-edit-cancel",local(s,"Отмена","Cancel"),None,false).on_press(|s:&mut State|s.sandbox_ui.messages.edit=None))
-                .child(sk::button_enabled("sandbox-message-edit-save",local(s,"Сохранить","Save"),None,true,can_save).on_press(|s:&mut State|s.sandbox_save_message_edit()))))
+                .child(sk::button("sandbox-message-edit-cancel",local(s,"Отмена","Cancel"),None,false, std::convert::identity).on_press(move |s:&mut State|if current(s){s.sandbox_ui.messages.edit=None;}).build())
+                .child(sk::button_enabled("sandbox-message-edit-save",local(s,"Сохранить","Save"),None,true,can_save, std::convert::identity).on_press(move |s:&mut State|if current(s){s.sandbox_save_message_edit();}).build())))
         .build(&sk::form_kit(),layer);
 }
 

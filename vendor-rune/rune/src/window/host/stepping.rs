@@ -180,11 +180,15 @@ impl Host {
         self.run_on_ready();
     }
 
-    pub(in crate::window) fn run_on_ready(&mut self) {
+    /// Runs the app's `on_ready`; false when it panicked and the app recovered.
+    pub(in crate::window) fn run_on_ready(&mut self) -> bool {
+        let mut finished = true;
         if self.app.rt().panic_recovery_enabled() {
+            let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(self.app.rt().panic_location_capture_enabled());
             if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.hooks.run_ready(&self.native_handle);
             })) {
+                finished = false;
                 let mut caught = Some(payload);
                 self.app.with_driver(&mut |core, driver| {
                     if let Some(payload) = caught.take() {
@@ -205,6 +209,7 @@ impl Host {
         }
         #[cfg(not(target_arch = "wasm32"))]
         crate::platform::ready_signal::ready();
+        finished
     }
 
     /// Wayland: lazily binds the shared per-display backdrop controller after the first frame (and
@@ -304,10 +309,13 @@ impl Host {
 
     /// Wayland without data-control (GNOME): holds the display's `wl_data_device` for the clipboard
     /// (`clipboard::wayland`) from `announce_created`, before the first frame and focus, which
-    /// brings the selection. An `x11` build with `DISPLAY` keeps X11's clipboard.
+    /// brings the selection. Native Wayland windows bind this even when XWayland also sets
+    /// `DISPLAY` so GNOME Mutter uses the window's own `wl_data_device` instead of XWayland;
+    /// compositors with data-control return `None` from `hold_clipboard`, and X11 sessions
+    /// (`!self.wayland`) skip it immediately.
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     pub(in crate::window) fn hold_wayland_clipboard(&mut self) {
-        if !self.wayland || (cfg!(x11) && std::env::var_os("DISPLAY").is_some()) { return; }
+        if !should_hold_wayland_clipboard(self.wayland) { return; }
         let Some(w) = self.win.as_mut().filter(|w| w.native.clipboard_hold.is_none()) else { return };
         let handle = self.native_handle.clone();
         w.native.clipboard_hold = crate::platform::wayland::drop::hold_clipboard(
@@ -447,20 +455,58 @@ impl Host {
         }
     }
 
-    /// Windows: the hooks a shown window takes once it's ready.
+    /// Windows: the hooks a shown window takes once it's ready. With startup spans on
+    /// (`rune::marks::spans_on`), each is timed (`startup.hook.<name>`) and noted: installed,
+    /// failed, or already there.
     #[cfg(target_os = "windows")]
     pub(in crate::window) fn run_ready_hooks(&mut self) {
+        use crate::marks::{span_end, span_note, span_start};
+        const DROP_TARGET: (&str, &str) = (
+            "startup.hook.drop_target.begin",
+            "startup.hook.drop_target.end",
+        );
+        const DIRECT_MANIPULATION: (&str, &str) = (
+            "startup.hook.direct_manipulation.begin",
+            "startup.hook.direct_manipulation.end",
+        );
+        const SESSION_LOCK: (&str, &str) = (
+            "startup.hook.session_lock.begin",
+            "startup.hook.session_lock.end",
+        );
+        let installed = |ok: bool| if ok { "installed" } else { "failed" };
         // After the first frame: files can only be dragged onto a window a person has seen.
         if let Some(w) = &mut self.win {
             if w.native.drop_target.is_none() {
+                let begin = span_start();
                 w.native.drop_target = crate::platform::win32::drop_target::install(&w.window);
+                span_end(begin, DROP_TARGET);
+                if begin.is_some() {
+                    let ok = w.native.drop_target.is_some();
+                    span_note("startup.hook.drop_target", installed(ok));
+                }
+            } else {
+                span_note("startup.hook.drop_target", "present");
             }
             if w.native.direct_manipulation.is_none() {
+                let begin = span_start();
                 w.native.direct_manipulation = crate::platform::win32::direct_manipulation::install(&w.window);
+                span_end(begin, DIRECT_MANIPULATION);
+                if begin.is_some() {
+                    let ok = w.native.direct_manipulation.is_some();
+                    span_note("startup.hook.direct_manipulation", installed(ok));
+                }
+            } else {
+                span_note("startup.hook.direct_manipulation", "present");
             }
             // Win+L wipes a secret left on the clipboard.
-            crate::platform::win32::session_lock::install(&w.window);
+            let begin = span_start();
+            let session_lock = crate::platform::win32::session_lock::install(&w.window);
+            span_end(begin, SESSION_LOCK);
+            if begin.is_some() {
+                span_note("startup.hook.session_lock", session_lock.name());
+            }
         }
+        self.install_windows_input_pane();
     }
 
     pub(in crate::window) fn place(&mut self, event_loop: &ActiveEventLoop, request: crate::windows::PlaceRequest) {
@@ -683,5 +729,55 @@ impl Host {
         }
         #[cfg(not(target_os = "macos"))]
         let _ = moving;
+    }
+}
+
+/// Whether a window should attempt to bind the display's Wayland `wl_data_device` clipboard
+/// fallback for compositors without data-control (GNOME).
+///
+/// Native Wayland windows (`wayland == true`) always attempt it regardless of whether XWayland
+/// sets `DISPLAY`: `hold_clipboard` is a cached no-op when data-control is advertised, while X11
+/// sessions (`wayland == false`) skip it immediately.
+#[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+const fn should_hold_wayland_clipboard(wayland: bool) -> bool {
+    wayland
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_hold_wayland_clipboard;
+
+    #[test]
+    fn hold_wayland_clipboard_gates_only_on_wayland_window() {
+        assert!(should_hold_wayland_clipboard(true));
+        assert!(!should_hold_wayland_clipboard(false));
+    }
+
+    /// Structural seam guard: native Wayland windows on compositors without data-control (GNOME)
+    /// must still bind `hold_clipboard` even when XWayland also sets `DISPLAY` in an `x11` build.
+    #[test]
+    fn hold_wayland_clipboard_does_not_skip_when_xwayland_sets_display() {
+        let stepping_rs = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/window/host/stepping.rs"
+        ))
+        .expect("read src/window/host/stepping.rs");
+        let body = stepping_rs
+            .split("fn hold_wayland_clipboard(")
+            .nth(1)
+            .and_then(|s| s.split("fn wayland_serial_ready(").next())
+            .expect("Host::hold_wayland_clipboard body");
+        assert!(
+            body.contains("should_hold_wayland_clipboard(self.wayland)"),
+            "hold_wayland_clipboard must gate via should_hold_wayland_clipboard(self.wayland)",
+        );
+        assert!(
+            !body.contains("DISPLAY"),
+            "hold_wayland_clipboard must not skip Wayland windows when XWayland sets DISPLAY",
+        );
+        assert!(
+            !body.contains("cfg!(x11)"),
+            "hold_wayland_clipboard must not gate Wayland windows on cfg!(x11)",
+        );
     }
 }

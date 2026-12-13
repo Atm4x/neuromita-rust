@@ -47,6 +47,9 @@ path = "src/lib.rs"
 version = "1.25"
 features = ["derive"]
 
+[dependencies.procwatch]
+path = '..\procwatch'
+
 [dependencies.rune-core]
 path = '..\rune-core'
 default-features = false
@@ -91,6 +94,11 @@ features = [
     "staging",
 ]
 
+[target.'cfg(target_os = "linux")'.dependencies.wgpu]
+version = "~30.0.1"
+features = ["gles"]
+default-features = false
+
 [target.'cfg(target_os = "windows")'.dependencies.wgpu]
 version = "~30.0.1"
 features = ["dx12"]
@@ -118,7 +126,7 @@ version = "1"
 optional = true
 
 [target.'cfg(target_vendor = "apple")'.dependencies.libc]
-version = "0.2"
+version = "0.2.190"
 optional = true
 
 [target.'cfg(target_vendor = "apple")'.dependencies.objc2]

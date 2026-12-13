@@ -1,12 +1,12 @@
 //! AI Hub is a page in the desktop shell, not a second window.
 use super::super::{
     components::{action, button, primary},
-    hub_state::{Card, Category, Confirm, Pending, RecipeStage, RecipeSession, Key},
+    hub_state::{Card, Category, Confirm, RecipeStage, RecipeSession, Key},
     state::State,
     strings as tr,
     theme::*,
 };
-use crate::desktop_common::runtime::Command;
+use crate::desktop_common::runtime::{Command, VoiceSetAction};
 use neuromita::{
     ai_runtime::{
         native_worker_package::WorkerBackendDependency,
@@ -15,7 +15,7 @@ use neuromita::{
     presentation::ai_hub_catalog::{SpeechHubResourceState, worker_label},
 };
 use rune::{
-    Align, El, FileDialogOptions, ScrollSpec, Side, TextEdit, TextStyle, col, el, row, text_input,
+    Align, El, ScrollSpec, Side, TextEdit, TextStyle, col, el, row, text_input,
 };
 
 mod detail;
@@ -30,11 +30,11 @@ fn badge(title: impl Into<String>, color: &str) -> El {
         .border(1.0, c(BORDER))
         .child(label(title, 11.0, 650.0, color).align(Align::Center).align_y(Align::Center))
 }
-fn primary_enabled(key: &str, title: String, enabled: bool) -> El {
+fn primary_enabled(key: &str, title: String, enabled: bool, decorate: impl FnOnce(El) -> El) -> rune_kit::headless::Button {
     if enabled {
-        primary(key, title)
+        primary(key, title, decorate)
     } else {
-        button(key, title).opacity(0.55).disabled(true)
+        button(key, title, |visual| decorate(visual.opacity(0.55))).disabled(true)
     }
 }
 fn field(edit: &TextEdit, placeholder: String) -> El {
@@ -99,7 +99,7 @@ fn category_bar(s: &State) -> El {
         .children(Category::ALL.into_iter().map(|category| {
             let selected = s.hub.category == category;
             let count = if category == Category::Voices {
-                s.voice_inventory.as_ref().and_then(|result| result.as_ref().ok())
+                s.hub.voice_inventory.as_ref().and_then(|result| result.as_ref().ok())
                     .map_or(0, |c| c.installed.len() + c.available.iter().filter(|v| !c.installed.iter().any(|i| i.identity == v.identity)).count())
             } else { s.hub.cards.iter().filter(|c| category.accepts(&c.category)).count() };
             let name = match category {
@@ -111,7 +111,7 @@ fn category_bar(s: &State) -> El {
                 Category::Voices => "VoiceSet",
             };
             let subtitle = s.t(category.title());
-            action(&format!("hub-category-{}", category.key()), &subtitle)
+            action(&format!("hub-category-{}", category.key()), &subtitle, |visual| visual
                 .grow(1.0)
                 .min_w(0.0)
                 .h(50.0)
@@ -130,17 +130,17 @@ fn category_bar(s: &State) -> El {
                         .min_w(0.0)
                         .gap(2.0)
                         .child(label(name, 14.0, 700.0, TEXT))
-                        .child(label(subtitle, 10.0, 450.0, MUTED).truncate()),
+                        .child(label(&subtitle, 10.0, 450.0, MUTED).truncate()),
                 )
                 .child(badge(
                     count.to_string(),
                     if selected { TEXT } else { MUTED },
-                ))
+                )))
                 .on_press(move |s: &mut State| {
                     if s.hub.confirmation.is_none() {
                         s.hub.category = category;
                     }
-                })
+                }).build()
         }))
 }
 fn card_view(s: &State, card: &Card) -> El {
@@ -207,17 +207,22 @@ fn card_view(s: &State, card: &Card) -> El {
             let k = recipe.key.clone();
             let is_transfer = recipe.stage.transferring();
             let percent = if is_transfer { recipe_percent(s) } else { None };
-            let display = if let Some(p) = percent { format!("{caption} · {p}%") } else { caption.clone() };
-            let mut trigger = action(&format!("hub-install-{id}"), &display).w(176.0).h(36.0).px(6.0)
+            // Use an explicit naming relation to the live caption. No copied accessible
+            // string can become stale, and the decorative loader does not name the control.
+            let mut trigger = super::super::components::action_visual(&format!("hub-install-{id}")).labelled_by("recipe-caption").w(176.0).h(36.0).px(6.0)
                 .border(1.0, c(SETTINGS_FIELD_BORDER))
                 .fill(c(if is_transfer { SETTINGS_FIELD } else { ACCENT_SOFT }));
-            if is_transfer { trigger = trigger.child(rune_kit::Loader::new().size(13.0).color(c(ICON)).build(&super::super::theme::kit())); }
-            controls = controls.child(trigger.child(label(display, 11.0, 600.0, TEXT).truncate()).on_press(move |s: &mut State| s.hub_show_recipe(k.clone())));
+            if is_transfer { trigger = trigger.child(rune_kit::Loader::new().size(13.0).color(c(ICON)).build(&super::super::theme::kit()).key("recipe-loader").a11y_hidden()); }
+            let stage = if percent.is_some() { format!("{caption} ·") } else { caption };
+            let caption = row().key("recipe-caption").items_center().gap(3.0).min_w(0.0)
+                .child(label(stage, 11.0, 600.0, TEXT).key("stage").min_w(0.0).truncate())
+                .children(percent.map(|p| label(format!("{p}%"), 11.0, 600.0, TEXT).key("recipe-card-percent").live_text_reflow(s.hub.download.percent_text())));
+            controls = controls.child(rune_kit::headless::Button::new(trigger.child(caption)).on_press(move |s: &mut State| s.hub_show_recipe(k.clone())).build());
             if is_transfer {
-                controls = controls.child(action(&format!("hub-cancel-{id}"), &s.t(tr::hub_cancel_download())).size(36.0, 36.0).px(0.0)
-                    .fill(c(SETTINGS_BUTTON)).border(1.0,c(SETTINGS_BUTTON_BORDER)).hover_fill(c("#542B3D"))
-                    .disabled(recipe.stage == RecipeStage::Cancelling).child(super::super::settings_kit::glyph('\u{f00d}', 14.0, DANGER))
-                    .on_press(|s: &mut State| s.hub_request_cancel_recipe()));
+                controls = controls.child(action(&format!("hub-cancel-{id}"), &s.t(tr::hub_cancel_download()), |visual| visual.size(36.0, 36.0).px(0.0)
+                    .fill(c(SETTINGS_BUTTON)).border(1.0,c(SETTINGS_BUTTON_BORDER)).hover_fill(c("#542B3D")).child(super::super::settings_kit::glyph('\u{f00d}', 14.0, DANGER)))
+                    .disabled(recipe.stage == RecipeStage::Cancelling)
+                    .on_press(|s: &mut State| s.hub_request_cancel_recipe()).build());
             } else {
                 let k = key.clone();
                 controls = controls.child(info_button(s, &format!("hub-open-{id}"), k));
@@ -227,12 +232,12 @@ fn card_view(s: &State, card: &Card) -> El {
             let model = package.and_then(|p| p.preferred_model.clone());
             if let Some(recipe) = s.hub.recipe_for(target).filter(|r| r.stage != RecipeStage::Complete) {
                 let target = recipe.key.clone();
-                controls = controls.child(button(&format!("hub-update-{id}"), recipe_caption(s, recipe.stage))
-                    .w(176.0).h(36.0).on_press(move |s: &mut State| s.hub_show_recipe(target.clone())));
+                controls = controls.child(button(&format!("hub-update-{id}"), recipe_caption(s, recipe.stage), |visual| visual
+                    .w(176.0).h(36.0)).on_press(move |s: &mut State| s.hub_show_recipe(target.clone())).build());
             } else {
-                controls = controls.child(primary(&format!("hub-update-{id}"), s.t(tr::hub_recipe_update()))
-                    .w(176.0).h(36.0).disabled(s.hub.locked())
-                    .on_press(move |s: &mut State| s.hub_update_worker(old.clone(), model.clone())));
+                controls = controls.child(primary(&format!("hub-update-{id}"), s.t(tr::hub_recipe_update()), |visual| visual
+                    .w(176.0).h(36.0)).disabled(s.hub.locked())
+                    .on_press(move |s: &mut State| s.hub_update_worker(old.clone(), model.clone())).build());
             }
             controls = controls.child(info_button(s, &format!("hub-open-{id}"), key.clone()));
         } else if installed {
@@ -241,20 +246,20 @@ fn card_view(s: &State, card: &Card) -> El {
                 .child(el().size(22.0,22.0).radius(11.0).fill(c("#203A30")).center().child(s.assets.icon("check", 12.0, SUCCESS)))
                 .child(label(s.t(tr::hub_installed()), 12.0, 550.0, MUTED).truncate());
             controls = controls.child(status);
-            controls = controls.child(action(&format!("hub-open-{id}"), &s.t(tr::hub_open()))
-                .size(36.0, 36.0).px(0.0).disabled(s.hub.locked())
-                .child(s.assets.icon("settings", 16.0, ICON))
-                .on_press(move |s: &mut State, tx: &mut rune::Tx| { s.hub_open(k.clone()); tx.instant(); }));
+            controls = controls.child(action(&format!("hub-open-{id}"), &s.t(tr::hub_open()), |visual| visual
+                .size(36.0, 36.0).px(0.0)
+                .child(s.assets.icon("settings", 16.0, ICON))).disabled(s.hub.locked())
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| { s.hub_open(k.clone()); tx.instant(); }).build());
         } else {
             let k = key.clone();
             let prepared = card.status == SpeechHubResourceState::PackageOnly;
             let caption = s.t(if card.update_target.is_some() { tr::hub_recipe_update() } else if prepared { tr::hub_recipe_resources() } else { tr::hub_install() });
             let target = card.update_target.clone();
-            controls = controls.child(primary(&format!("hub-install-{id}"), caption)
-                .w(176.0).h(36.0).disabled(s.hub.locked())
+            controls = controls.child(primary(&format!("hub-install-{id}"), caption, |visual| visual
+                .w(176.0).h(36.0)).disabled(s.hub.locked())
                 .on_press(move |s: &mut State| {
                     if let Some(target) = &target { s.hub_open_recipe(target.clone()); } else if prepared { s.hub_open_recipe(k.clone()); } else { s.hub_start_recipe(k.clone()); }
-                }));
+                }).build());
             controls = controls.child(info_button(s, &format!("hub-open-{id}"), key.clone()));
         }
     } else if let Some(dependency) = card.dependency {
@@ -265,16 +270,15 @@ fn card_view(s: &State, card: &Card) -> El {
                     tr::hub_installed()
                 } else {
                     tr::hub_install()
-                }),
-            )
+                }), |visual| visual
             .w(132.0)
-            .h(36.0)
+            .h(36.0))
             .disabled(installed || s.hub.locked())
             .on_press(move |s: &mut State| {
                 if !s.hub.locked() {
                     s.hub.confirmation = Some(Confirm::Runtime(dependency));
                 }
-            }),
+            }).build(),
         );
     }
     panel().key(key).w_full().h(70.0).padding(10.0)
@@ -284,9 +288,9 @@ fn card_view(s: &State, card: &Card) -> El {
             .child(info).child(metadata).child(controls))
 }
 fn info_button(s: &State, id: &str, key: Key) -> El {
-    action(id, &s.t(tr::hub_recipe_info())).size(36.0, 36.0).px(0.0)
-        .child(super::super::settings_kit::glyph('\u{f05a}', 16.0, ICON))
-        .on_press(move |s: &mut State| s.hub_show_recipe(key.clone()))
+    action(id, &s.t(tr::hub_recipe_info()), |visual| visual.size(36.0, 36.0).px(0.0)
+        .child(super::super::settings_kit::glyph('\u{f05a}', 16.0, ICON)))
+        .on_press(move |s: &mut State| s.hub_show_recipe(key.clone())).build()
 }
 fn recipe_percent(s: &State) -> Option<i32> {
     s.hub.download.as_ref().filter(|(_, p, active)| *active && *p >= 0).map(|(_, p, _)| *p)
@@ -305,19 +309,20 @@ fn recipe_caption(s: &State, stage: RecipeStage) -> String {
 }
 
 fn voice_set_catalog(s: &State) -> El {
+    let epoch = s.navigation_epoch();
     let mut list = col().w_full().gap(10.0);
-    if let Some(Ok(inventory)) = &s.voice_inventory {
+    if let Some(Ok(inventory)) = &s.hub.voice_inventory {
         let installed = &inventory.installed;
         for set in installed.iter().chain(inventory.available.iter().filter(|v| !installed.iter().any(|i| i.identity == v.identity))) {
             let ready = installed.iter().any(|i| i.identity == set.identity);
             let identity = set.identity.clone();
             list = list.child(panel().w_full().padding(14.0).child(row().items_center().gap(10.0)
                 .child(col().grow(1.0).gap(4.0).child(label(&set.name, 16.0, 650.0, TEXT)).child(body(format!("{}, {}", set.locale, set.version))))
-                .child(if ready { badge(s.t(tr::hub_installed()), SUCCESS) } else { primary_enabled(&format!("hub-voice-set-{}-{}", identity.id, identity.revision), s.t(tr::hub_install()), !s.hub.locked()).on_press(move |s: &mut State| s.hub_submit(Pending::VoiceSet, Command::PreviewVoiceSet(identity.clone()))) })));
+                .child(if ready { badge(s.t(tr::hub_installed()), SUCCESS) } else { primary_enabled(&format!("hub-voice-set-{}-{}", identity.id, identity.revision), s.t(tr::hub_install()), !s.hub.locked(), std::convert::identity).on_press(move |s: &mut State| s.hub_voice_set(VoiceSetAction::Preview(identity.clone()))).build() })));
         }
         if installed.is_empty() && inventory.available.is_empty() { list = list.child(body(s.t(tr::hub_empty_filter()))); }
         for error in &inventory.issues { list = list.child(label(error, 12.0, 500.0, MUTED).wrap()); }
-    } else if let Some(Err(error)) = &s.voice_inventory {
+    } else if let Some(Err(error)) = &s.hub.voice_inventory {
         list = list.child(body(error.clone()).wrap());
     } else if !s.preview {
         list = list.child(row().gap(8.0).items_center()
@@ -326,13 +331,8 @@ fn voice_set_catalog(s: &State) -> El {
     }
     col().grow(1.0).min_h(0.0).gap(12.0).child(category_bar(s))
         .child(row().items_center().gap(9.0).child(heading(s.t(tr::hub_voice_sets())).grow(1.0))
-            .child(button("hub-voice-set-refresh", s.t(tr::refresh())).disabled(s.hub.locked()).on_press(|s: &mut State| s.hub_submit(Pending::VoiceSet, Command::RefreshVoiceSets)))
-            .child(button("hub-voice-set-import", s.t(tr::hub_voice_set_import())).disabled(s.hub.locked()).on_press(|s: &mut State, tx: &mut rune::Tx| {
-                tx.open_file(FileDialogOptions { title: s.t(tr::hub_voice_set_import()), ..Default::default() }, |s: &mut State, result, _| match result {
-                    Ok(Some(path)) => s.hub_submit(Pending::VoiceSet, Command::ImportVoiceSet(path)),
-                    Ok(None) => {}, Err(error) => s.hub.error = Some(error.to_string()),
-                });
-            })))
+            .child(button("hub-voice-set-refresh", s.t(tr::refresh()), std::convert::identity).disabled(s.hub.locked()).on_press(|s: &mut State| s.hub_voice_set(VoiceSetAction::Refresh)).build())
+            .child(button("hub-voice-set-import", s.t(tr::hub_voice_set_import()), std::convert::identity).disabled(s.hub.locked()).on_press(move |s: &mut State, tx: &mut rune::Tx| s.choose_hub_voice_import(epoch, tx)).build()))
         .child(col().grow(1.0).min_h(0.0).w_full().scroll(ScrollSpec::default()).child(list))
 }
 fn catalog(s: &State) -> El {
@@ -370,13 +370,11 @@ fn catalog(s: &State) -> El {
                         .on_edit(|s: &mut State| &mut s.hub.search),
                 )
                 .child(
-                    action("hub-installed-only", &s.t(tr::hub_installed_only()))
-                        .role("checkbox")
-                        .checked(s.hub.installed_only)
+                    rune_kit::headless::Checkbox::new(s.hub.installed_only,
+                        super::super::components::action_visual("hub-installed-only")
                         .h(38.0)
                         .fill(c(TRANSPARENT))
                         .border(1.0, c(TRANSPARENT))
-                        .disabled(s.hub.locked())
                         .child(
                             el().size(17.0, 17.0)
                                 .radius(4.0)
@@ -400,8 +398,9 @@ fn catalog(s: &State) -> El {
                                         .then(|| s.assets.icon("check", 12.0, TEXT)),
                                 ),
                         )
-                        .child(label(s.t(tr::hub_installed_only()), 12.0, 500.0, TEXT))
-                        .on_press(|s: &mut State| s.hub.installed_only = !s.hub.installed_only),
+                        .child(label(s.t(tr::hub_installed_only()), 12.0, 500.0, TEXT)))
+                        .label(s.t(tr::hub_installed_only())).disabled(s.hub.locked())
+                        .on_toggle(|s: &mut State| s.hub.installed_only = !s.hub.installed_only).build(),
                 ),
         )
         .child(
@@ -416,14 +415,41 @@ fn catalog(s: &State) -> El {
 }
 fn recipe_progress(s: &State) -> El {
     let progress = recipe_percent(s);
-    let result = col().w_full().gap(8.0)
-        .child(row().items_center().gap(8.0)
-            .child(rune_kit::Loader::new().size(17.0).color(c(ICON)).build(&super::super::theme::kit()))
-            .child(label(s.hub.download.as_ref().filter(|d| d.2).map(|d| d.0.clone()).unwrap_or_else(|| s.t(tr::hub_working())), 12.0, 500.0, MUTED).grow(1.0).wrap())
-            .children(progress.map(|p| label(format!("{p}%"), 14.0, 650.0, TEXT))))
-        .child(rune_kit::Progress::new(progress.map(|p| p as f32 / 100.0)).build(&super::super::theme::kit()));
-    result
+    let summary = if s.hub.download.active() {
+        label(s.hub.download.summary().get().as_ref(), 12.0, 500.0, MUTED)
+            .live_text_reflow(s.hub.download.summary())
+    } else {
+        label(s.t(tr::hub_working()), 12.0, 500.0, MUTED)
+    };
+    col().key("hub-recipe-progress").w_full().gap(8.0)
+        .child(row().key("summary").items_center().gap(8.0)
+            .child(rune_kit::Loader::new().size(17.0).color(c(ICON)).build(&super::super::theme::kit()).key("loader"))
+            .child(summary.key("hub-recipe-summary").grow(1.0).wrap())
+            .children(progress.map(|p| label(format!("{p}%"), 14.0, 650.0, TEXT).key("hub-recipe-percent").live_text_reflow(s.hub.download.percent_text()))))
+        .child(recipe_progress_bar(s, progress))
 }
+
+fn recipe_progress_bar(s: &State, progress: Option<i32>) -> El {
+    let kit = super::super::theme::kit();
+    let Some(percent) = progress else {
+        return rune_kit::Progress::new(None).build(&kit).key("hub-recipe-bar");
+    };
+    let m = kit.metrics.progress.unwrap_or_else(|| rune_kit::ProgressMetrics::kit(&kit));
+    let fraction = s.hub.download.fraction().clone();
+    let ink = kit.c.border_active;
+    let fill = rune::canvas_with_live(s.hub.download.paint(), move |[w, h], _, shape| {
+        let width = w * fraction.get();
+        if width > 0.0 { shape.rounded_rect([0.0, 0.0, width, h], m.fill_radius, ink) } else { shape }
+    }).key("fill").w_full().h_full().a11y_hidden();
+    let mut track = row().key("track").w_full().h(m.height).radius(999.0).fill(kit.c.surface_base);
+    if m.border_width > 0.0 { track = track.border(m.border_width, kit.c.border_weak); }
+    let track = if m.fill_radius < m.height * 0.5 { track.clip_rounded(999.0) } else { track.clip_soft(0.0) };
+    col().key("hub-recipe-bar").role("progressbar").w_full().gap(4.0)
+        .range_value((percent as f64 / 100.0).clamp(0.0, 1.0), 0.0, 1.0)
+        .live_range_value(s.hub.download.fraction())
+        .child(track.child(fill).a11y_hidden())
+}
+
 fn recipe_check(checked: bool) -> El {
     el().size(17.0,17.0).radius(4.0).center()
         .fill(c(if checked { ACCENT } else { SETTINGS_FIELD }))
@@ -442,27 +468,32 @@ fn recipe_review(s: &State, recipe: &RecipeSession, layer: &mut Vec<El>) -> El {
         1 => package.models.iter().find(|m| selection.model_ids.contains(&m.id)).map(|m| m.title.clone()).unwrap_or_default(),
         _ => format!("{}: {count}", s.t(tr::hub_recipe_selected())),
     };
-    let trigger = row().key("hub-recipe-model-trigger").role("button").label(&caption).expanded(recipe.model_menu).focusable(enabled).disabled(!enabled)
+    let key=recipe.key.clone();
+    let navigation=s.navigation_epoch();
+    let trigger = rune_kit::headless::Button::new(row().key("hub-recipe-model-trigger")
         .w_full().min_w(0.0).h(34.0).radius(8.0).px(10.0).gap(8.0).items_center()
         .fill(c(SETTINGS_FIELD)).border(1.0,c(SETTINGS_FIELD_BORDER)).hover_fill(c(SETTINGS_BUTTON_HOVER))
-        .child(label(caption,13.0,550.0,TEXT).grow(1.0).min_w(0.0).truncate())
-        .child(super::super::settings_kit::glyph('\u{f078}',10.0,MUTED))
-        .on_press(|s: &mut State| {
-            if s.hub.busy() { return; }
+        .child(label(&caption,13.0,550.0,TEXT).grow(1.0).min_w(0.0).truncate())
+        .child(super::super::settings_kit::glyph('\u{f078}',10.0,MUTED)))
+        .label(caption).expanded(recipe.model_menu).disabled(!enabled).has_popup(rune::HasPopup::Dialog)
+        .on_press(move |s: &mut State| {
+            if s.page!=super::super::state::Page::AiHub || s.navigation_epoch()!=navigation || s.hub.busy() { return; }
+            if !s.hub.recipe.as_ref().is_some_and(|r|r.key==key && r.stage==RecipeStage::Review && r.selection.as_ref().is_some_and(|v|v.replace_archive.is_none())) {return;}
+            if !s.hub.packages.iter().any(|p|p.key==key && p.allows_recipe_model_selection && p.models.iter().any(|m|m.recipe_installable())) {return;}
             if s.hub.recipe.as_ref().is_some_and(|r| r.model_menu) { s.hub_finish_recipe_models(); }
             else if let Some(r) = &mut s.hub.recipe { r.model_menu = true; }
-        });
+        }).build();
     if recipe.model_menu {
         let list = col().w_full().gap(2.0).children(package.models.iter().map(|model| {
             let checked = selection.model_ids.contains(&model.id);
             let enabled = !busy && model.recipe_installable();
             let id = model.id.clone();
-            row().key(format!("hub-recipe-models-option-{id}")).role("checkbox").label(&model.title).checked(checked).focusable(enabled).disabled(!enabled)
+            rune_kit::headless::Checkbox::new(checked, row().key(format!("hub-recipe-models-option-{id}"))
                 .w_full().h(34.0).gap(8.0).px(8.0).items_center().radius(6.0)
                 .fill(c(if checked { ACCENT_SOFT } else { TRANSPARENT })).hover_fill(c(SETTINGS_BUTTON_HOVER))
                 .child(label(&model.title,12.0,if checked {650.0} else {500.0},if checked {TEXT} else {MUTED}).grow(1.0).min_w(0.0).truncate())
-                .child(if model.readiness.weights_ready { label(s.t(tr::hub_installed()),11.0,500.0,SUCCESS) } else if !model.automatic_download { label(s.t(tr::hub_recipe_manual()),11.0,500.0,MUTED) } else { recipe_check(checked) })
-                .on_press(move |s: &mut State| s.hub_toggle_recipe_model(&id))
+                .child(if model.readiness.weights_ready { label(s.t(tr::hub_installed()),11.0,500.0,SUCCESS) } else if !model.automatic_download { label(s.t(tr::hub_recipe_manual()),11.0,500.0,MUTED) } else { recipe_check(checked) }))
+                .label(&model.title).disabled(!enabled).on_toggle(move |s: &mut State| s.hub_toggle_recipe_model(&id)).build()
         }));
         layer.push(col().key("hub-recipe-model-menu").role("dialog").label(s.t(tr::hub_models()))
             .w(420.0).max_h(280.0).padding(5.0).radius(10.0).fill(c(PANEL)).border(1.0,c(BORDER)).shadow(5.0,20.0,c("#00000066"))
@@ -481,8 +512,8 @@ fn recipe_review(s: &State, recipe: &RecipeSession, layer: &mut Vec<El>) -> El {
         result = if package.rvc_available {
             result.child(row().key("hub-recipe-rvc-installed").items_center().gap(8.0).h(30.0).child(label("RVC v2",13.0,500.0,TEXT).grow(1.0)).child(label(s.t(tr::hub_installed()),11.0,500.0,SUCCESS)))
         } else {
-            result.child(row().key("hub-recipe-rvc").role("checkbox").label(&title).checked(selection.include_rvc).focusable(!busy).disabled(busy).items_center().gap(8.0).h(30.0).radius(6.0).hover_fill(c(SETTINGS_BUTTON_HOVER))
-                .child(recipe_check(selection.include_rvc)).child(label(title,13.0,500.0,TEXT).wrap()).on_press(|s: &mut State| s.hub_toggle_recipe_rvc()))
+            result.child(rune_kit::headless::Checkbox::new(selection.include_rvc, row().key("hub-recipe-rvc").items_center().gap(8.0).h(30.0).radius(6.0).hover_fill(c(SETTINGS_BUTTON_HOVER))
+                .child(recipe_check(selection.include_rvc)).child(label(title.clone(),13.0,500.0,TEXT).wrap())).label(title).disabled(busy).on_toggle(|s: &mut State| s.hub_toggle_recipe_rvc()).build())
         };
     }
     if let Some(plan) = &recipe.plan {
@@ -507,9 +538,10 @@ fn recipe_review(s: &State, recipe: &RecipeSession, layer: &mut Vec<El>) -> El {
     else if let Some(error) = &recipe.error { result = result.child(label(error,12.0,500.0,DANGER).wrap()); }
     result
 }
-fn danger_button(key: &str, title: String, filled: bool) -> El {
-    action(key,&title).fill(c(if filled { "#713345" } else { TRANSPARENT })).border(1.0,c(TRANSPARENT)).hover_fill(c("#542B3D"))
-        .child(label(title,13.0,600.0,if filled { TEXT } else { DANGER }).align(Align::Center).align_y(Align::Center))
+fn danger_button(key: &str, title: String, filled: bool, decorate: impl FnOnce(El) -> El) -> rune_kit::headless::Button {
+    let visual=super::super::components::action_visual(key).label(&title).fill(c(if filled { "#713345" } else { TRANSPARENT })).border(1.0,c(TRANSPARENT)).hover_fill(c("#542B3D"))
+        .child(label(title,13.0,600.0,if filled { TEXT } else { DANGER }).align(Align::Center).align_y(Align::Center));
+    rune_kit::headless::Button::new(decorate(visual))
 }
 fn recipe_dialog(s: &State, key: &Key, layer: &mut Vec<El>) -> El {
     let recipe = s.hub.recipe_for(key);
@@ -520,59 +552,59 @@ fn recipe_dialog(s: &State, key: &Key, layer: &mut Vec<El>) -> El {
     let mut content = col().w_full().gap(12.0);
     match (stage, recipe) {
         (None, _) => {
-            content = content.child(body(card.map(|card| description(s, card)).unwrap_or_else(|| worker_label(&key.package_id).1.into())).wrap())
-                .child(body(s.t(tr::hub_recipe_info_hint())).wrap());
+            content = content.child(body(card.map(|card| description(s, card)).unwrap_or_else(|| worker_label(&key.package_id).1.into())).wrap().key("recipe-description"))
+                .child(body(s.t(tr::hub_recipe_info_hint())).wrap().key("recipe-info-hint"));
             if let Some(card) = card {
                 let details = [card.version.as_ref().map(|v| format!("v{v}")), card.bytes.map(mb)].into_iter().flatten().collect::<Vec<_>>().join(" · ");
-                if !details.is_empty() { content = content.child(label(details, 13.0, 550.0, MUTED)); }
+                if !details.is_empty() { content = content.child(label(details, 13.0, 550.0, MUTED).key("recipe-details")); }
             }
         }
-        (Some(RecipeStage::Review), Some(recipe)) => { content = content.child(recipe_review(s, recipe, layer)); }
+        (Some(RecipeStage::Review), Some(recipe)) => { content = content.child(recipe_review(s, recipe, layer).key("recipe-review")); }
         (Some(RecipeStage::Complete), _) => {
-            content = content.child(col().w_full().items_center().py(14.0).gap(12.0)
+            content = content.child(col().key("recipe-complete").w_full().items_center().py(14.0).gap(12.0)
                 .child(el().size(64.0,64.0).radius(32.0).fill(c("#203A30")).center().child(s.assets.icon("check",30.0,SUCCESS)))
                 .child(label(s.t(tr::hub_installed()),21.0,650.0,TEXT).align(Align::Center)));
             if let Some(warning) = recipe.and_then(|r| r.error.as_ref()) {
-                content = content.child(body(warning).wrap());
+                content = content.child(body(warning).wrap().key("recipe-warning"));
             }
         }
         (Some(RecipeStage::Failed | RecipeStage::Cancelled), Some(recipe)) => {
-            content = content.child(label(heading_text.clone(), 18.0, 650.0, if stage == Some(RecipeStage::Failed) { DANGER } else { MUTED }));
-            if let Some(error) = &recipe.error { content = content.child(body(error).wrap()); }
-            content = content.child(body(s.t(tr::hub_recipe_resume_hint())).wrap());
+            content = content.child(label(heading_text.clone(), 18.0, 650.0, if stage == Some(RecipeStage::Failed) { DANGER } else { MUTED }).key("recipe-failure-heading"));
+            if let Some(error) = &recipe.error { content = content.child(body(error).wrap().key("recipe-error")); }
+            content = content.child(body(s.t(tr::hub_recipe_resume_hint())).wrap().key("recipe-resume-hint"));
         }
-        (Some(_), _) => { content = content.child(label(heading_text.clone(),15.0,600.0,TEXT)).child(recipe_progress(s)).child(label(s.t(tr::hub_recipe_background_hint()),12.0,400.0,MUTED).wrap()); }
+        (Some(_), _) => { content = content.child(label(heading_text.clone(),15.0,600.0,TEXT).key("recipe-progress-heading")).child(recipe_progress(s).key("recipe-progress-content")).child(label(s.t(tr::hub_recipe_background_hint()),12.0,400.0,MUTED).wrap().key("recipe-background-hint")); }
     }
     let trt = recipe.and_then(|r| r.plan.as_ref()).is_some_and(|plan| plan.requires_license()) && stage == Some(RecipeStage::Review);
-    if trt { content = content.child(button("hub-runtime-license", s.t(tr::hub_license())).on_press(|_: &mut State, tx: &mut rune::Tx| { let _ = tx.open_url(TENSORRT_LICENSE_URL); })); }
+    if trt { content = content.child(button("hub-runtime-license", s.t(tr::hub_license()), std::convert::identity).on_press(|_: &mut State, tx: &mut rune::Tx| { let _ = tx.open_url(TENSORRT_LICENSE_URL); }).build()); }
     let mut footer = row().justify_end().items_center().gap(8.0);
     if stage != Some(RecipeStage::Review) {
-        footer = footer.child(super::super::settings_kit::button("hub-confirm-cancel", s.t(tr::hub_recipe_close()),None,false).on_press(|s: &mut State| s.hub_cancel_confirmation()));
+        footer = footer.child(super::super::settings_kit::button("hub-confirm-cancel", s.t(tr::hub_recipe_close()),None,false, std::convert::identity).on_press(|s: &mut State| s.hub_cancel_confirmation()).build());
     }
     if stage.is_some_and(RecipeStage::transferring) {
-        footer = footer.child(danger_button("hub-recipe-cancel-operation", s.t(tr::hub_recipe_cancel_action()),false).disabled(stage == Some(RecipeStage::Cancelling)).on_press(|s: &mut State| s.hub_request_cancel_recipe()));
+        footer = footer.child(danger_button("hub-recipe-cancel-operation", s.t(tr::hub_recipe_cancel_action()),false, std::convert::identity).disabled(stage == Some(RecipeStage::Cancelling)).on_press(|s: &mut State| s.hub_request_cancel_recipe()).build());
     } else if stage == Some(RecipeStage::Review) {
         let can_confirm = !s.hub.busy() && recipe.is_some_and(|r| !r.model_menu
             && r.plan.as_ref().is_none_or(|plan| plan.has_installation_targets()));
         if s.hub.packages.iter().find(|p| &p.key == key).is_some_and(|p| p.models.iter().any(|m| m.artifacts.iter().any(|(_, required)| *required))) {
             let key = key.clone();
-            footer = footer.child(button("hub-recipe-manual", s.t(tr::hub_recipe_manual())).disabled(s.hub.busy()).on_press(move |s: &mut State| {
+            footer = footer.child(button("hub-recipe-manual", s.t(tr::hub_recipe_manual()), std::convert::identity).disabled(s.hub.busy()).on_press(move |s: &mut State| {
                 s.hub_defer_recipe();
                 s.hub_open(key.clone());
-            }));
+            }).build());
         }
-        footer = footer.child(super::super::settings_kit::button("hub-recipe-defer", s.t(tr::hub_recipe_later()),None,false).disabled(s.hub.busy()).on_press(|s: &mut State| s.hub_defer_recipe()));
+        footer = footer.child(super::super::settings_kit::button("hub-recipe-defer", s.t(tr::hub_recipe_later()),None,false, std::convert::identity).disabled(s.hub.busy()).on_press(|s: &mut State| s.hub_defer_recipe()).build());
         let text = if recipe.and_then(|r| r.plan.as_ref()).is_some_and(|p| p.pending_rvc.is_some()) { tr::hub_recipe_discover() }
             else if recipe.is_some_and(|r| r.plan.is_none()) { tr::hub_recipe_retry() }
             else if trt { tr::hub_accept_install() } else { tr::hub_recipe_install_selected() };
-        footer = footer.child(super::super::settings_kit::button_enabled("hub-confirm-accept", s.t(text),None,true,can_confirm).on_press(|s: &mut State| s.hub_confirm()));
+        footer = footer.child(super::super::settings_kit::button_enabled("hub-confirm-accept", s.t(text),None,true,can_confirm, std::convert::identity).on_press(|s: &mut State| s.hub_confirm()).build());
     } else if stage != Some(RecipeStage::Complete) {
-        footer = footer.child(super::super::settings_kit::button_enabled("hub-confirm-accept", s.t(tr::hub_install()),None,true,!s.hub.busy() && !s.hub.recipe_reserved()).on_press(|s: &mut State| s.hub_confirm()));
+        footer = footer.child(super::super::settings_kit::button_enabled("hub-confirm-accept", s.t(tr::hub_install()),None,true,!s.hub.busy() && !s.hub.recipe_reserved(), std::convert::identity).on_press(|s: &mut State| s.hub_confirm()).build());
     }
     let subtitle = if stage == Some(RecipeStage::Review) { format!("{} · {}",title,s.t(tr::hub_confirm_install())) } else { title };
     panel().key("hub-confirmation").w_full().padding(20.0).gap(14.0).shadow(8.0,24.0,c("#00000066"))
         .child(row().items_center().gap(9.0).child(label(subtitle, 19.0, 650.0, TEXT).grow(1.0).truncate())
-            .child(action("hub-recipe-close", &s.t(tr::hub_recipe_close())).size(28.0,28.0).px(0.0).fill(c(TRANSPARENT)).border(1.0,c(TRANSPARENT)).child(super::super::settings_kit::glyph('\u{f00d}',12.0,MUTED)).on_press(|s: &mut State| s.hub_cancel_confirmation())))
+            .child(action("hub-recipe-close", &s.t(tr::hub_recipe_close()), |visual| visual.size(28.0,28.0).px(0.0).fill(c(TRANSPARENT)).border(1.0,c(TRANSPARENT)).child(super::super::settings_kit::glyph('\u{f00d}',12.0,MUTED))).on_press(|s: &mut State| s.hub_cancel_confirmation()).build()))
         .child(col().w_full().shrink().min_h(0.0).scroll(ScrollSpec::default()).child(content)).child(footer)
 }
 fn confirm(s: &State, confirm: &Confirm, layer: &mut Vec<El>) -> El {
@@ -589,8 +621,8 @@ fn confirm(s: &State, confirm: &Confirm, layer: &mut Vec<El>) -> El {
                 .child(label(title.clone(), 19.0, 650.0, TEXT))
                 .child(body(s.t(warning)).wrap())
                 .child(row().justify_end().gap(8.0)
-                    .child(button("hub-remove-cancel", s.t(tr::hub_cancel())).on_press(State::hub_cancel_confirmation))
-                    .child(danger_button("hub-remove-confirm", title, true).on_press(State::hub_confirm)));
+                    .child(button("hub-remove-cancel", s.t(tr::hub_cancel()), std::convert::identity).on_press(State::hub_cancel_confirmation).build())
+                    .child(danger_button("hub-remove-confirm", title, true, std::convert::identity).on_press(State::hub_confirm).build()));
         }
         Confirm::CancelRecipe { key, .. } => {
             let active = s.hub.recipe_for(key).is_some_and(|r| r.stage.transferring() && r.stage != RecipeStage::Cancelling);
@@ -598,11 +630,11 @@ fn confirm(s: &State, confirm: &Confirm, layer: &mut Vec<El>) -> El {
                 .child(label(s.t(tr::hub_recipe_cancel_question()),19.0,650.0,TEXT))
                 .child(body(s.t(tr::hub_recipe_cancel_warning())).wrap())
                 .child(row().justify_end().gap(8.0)
-                    .child(button("hub-cancel-keep",s.t(tr::hub_recipe_keep())).on_press(|s: &mut State| s.hub_cancel_confirmation()))
-                    .child(danger_button("hub-cancel-confirm",s.t(tr::hub_recipe_cancel_action()),true).disabled(!active).on_press(|s: &mut State| s.hub_confirm())));
+                    .child(button("hub-cancel-keep",s.t(tr::hub_recipe_keep()), std::convert::identity).on_press(|s: &mut State| s.hub_cancel_confirmation()).build())
+                    .child(danger_button("hub-cancel-confirm",s.t(tr::hub_recipe_cancel_action()),true, std::convert::identity).disabled(!active).on_press(|s: &mut State| s.hub_confirm()).build()));
         }
         Confirm::VoiceSet(plan) => {
-            let name = s.voice_inventory.as_ref().and_then(|inventory| inventory.as_ref().ok())
+            let name = s.hub.voice_inventory.as_ref().and_then(|inventory| inventory.as_ref().ok())
                 .and_then(|inventory| inventory.available.iter().chain(&inventory.installed)
                     .find(|set| set.identity == plan.identity))
                 .map_or(plan.identity.id.as_str(), |set| set.name.as_str());
@@ -640,11 +672,11 @@ fn confirm(s: &State, confirm: &Confirm, layer: &mut Vec<El>) -> El {
         .child(body(details).wrap());
     if trt {
         result = result.child(
-            button("hub-runtime-license", s.t(tr::hub_license())).on_press(
+            button("hub-runtime-license", s.t(tr::hub_license()), std::convert::identity).on_press(
                 |_: &mut State, tx: &mut rune::Tx| {
                     let _ = tx.open_url(TENSORRT_LICENSE_URL);
                 },
-            ),
+            ).build(),
         );
     }
     result.child(
@@ -652,16 +684,15 @@ fn confirm(s: &State, confirm: &Confirm, layer: &mut Vec<El>) -> El {
             .justify_end()
             .gap(9.0)
             .child(
-                button("hub-confirm-cancel", s.t(tr::hub_cancel()))
-                    .on_press(|s: &mut State| s.hub_cancel_confirmation()),
+                button("hub-confirm-cancel", s.t(tr::hub_cancel()), std::convert::identity)
+                    .on_press(|s: &mut State| s.hub_cancel_confirmation()).build(),
             )
             .child(
                 primary_enabled(
                     "hub-confirm-accept",
                     s.t(if trt { tr::hub_accept_install() } else { tr::hub_confirm() }),
-                    true,
-                )
-                .on_press(|s: &mut State| s.hub_confirm()),
+                    true, std::convert::identity)
+                .on_press(|s: &mut State| s.hub_confirm()).build(),
             ),
     )
 }
@@ -675,6 +706,18 @@ fn passive_feedback(s: &State) -> El {
     let color = if error.is_some() { DANGER } else if s.hub.notice.is_some() { SUCCESS } else { MUTED };
     super::super::settings_kit::operation_feedback("hub-operation-feedback",
         (!messages.is_empty()).then(|| (messages.join(" • "), color)))
+}
+
+fn transfer_bar(s: &State, percent: i32) -> El {
+    let fraction = s.hub.download.fraction().clone();
+    let bar = rune::canvas_with_live(s.hub.download.paint(), move |[w, h], _, shape| {
+        let width = w * fraction.get();
+        if width > 0.0 { shape.rounded_rect([0.0, 0.0, width, h], 3.0, c(ACCENT)) } else { shape }
+    }).key("hub-transfer-bar").w_full().h(5.0).radius(3.0).fill(c(CONTROL));
+    if percent >= 0 {
+        bar.role("progressbar").range_value((percent as f64 / 100.0).clamp(0.0, 1.0), 0.0, 1.0)
+            .live_range_value(s.hub.download.fraction())
+    } else { bar.a11y_hidden() }
 }
 
 fn operation_status(s: &State) -> Option<El> {
@@ -706,30 +749,25 @@ fn operation_status(s: &State) -> Option<El> {
                     row()
                         .items_center()
                         .gap(9.0)
-                        .child(label(summary, 12.0, 550.0, TEXT).grow(1.0).wrap())
-                        .child(label(format!("{percent}%"), 12.0, 650.0, TEXT))
+                        .child(label(summary, 12.0, 550.0, TEXT).key("hub-transfer-summary").grow(1.0).wrap().live_text_reflow(s.hub.download.summary()))
+                        .child(label(format!("{percent}%"), 12.0, 650.0, TEXT).key("hub-transfer-percent").live_text_reflow(s.hub.download.percent_text()))
                         .child(
-                            button("hub-cancel-download", s.t(tr::hub_cancel_download())).on_press(
+                            button("hub-cancel-download", s.t(tr::hub_cancel_download()), std::convert::identity).on_press(
                                 |s: &mut State| {
                                     s.dispatch(Command::CancelNativePackageInstall);
                                 },
-                            ),
+                            ).build(),
                         ),
                 )
                 .child(
-                    el().w_full().h(5.0).radius(3.0).fill(c(CONTROL)).child(
-                        el().h(5.0)
-                            .w_frac(*percent as f32 / 100.0)
-                            .radius(3.0)
-                            .fill(c(ACCENT)),
-                    ),
+                    transfer_bar(s, *percent),
                 ),
         );
     }
     if let Some(recipe) = active_recipe {
         let key = recipe.key.clone();
         let transferring = recipe.stage.transferring();
-        let progress = s.hub.download.as_ref().filter(|(_, _, active)| *active && transferring);
+        let progress = transferring.then(|| recipe_percent(s)).flatten();
         let caption = format!(
             "{} — {}",
             worker_label(&key.package_id).0,
@@ -747,17 +785,17 @@ fn operation_status(s: &State) -> Option<El> {
                             rune_kit::Loader::new().size(16.0).build(&super::super::theme::kit())
                         }))
                         .child(label(caption, 13.0, 600.0, TEXT).grow(1.0).truncate())
-                        .children(progress.map(|(_, percent, _)| {
-                            label(format!("{percent}%"), 12.0, 650.0, TEXT)
+                        .children(progress.map(|percent| {
+                            label(format!("{percent}%"), 12.0, 650.0, TEXT).key("hub-session-percent").live_text_reflow(s.hub.download.percent_text())
                         }))
                         .child(
-                            button("hub-session-open", s.t(tr::hub_recipe_info()))
-                                .on_press(move |s: &mut State| s.hub_show_recipe(key.clone())),
+                            button("hub-session-open", s.t(tr::hub_recipe_info()), std::convert::identity)
+                                .on_press(move |s: &mut State| s.hub_show_recipe(key.clone())).build(),
                         )
                         .children(transferring.then(|| {
-                            danger_button("hub-session-cancel", s.t(tr::hub_recipe_cancel_action()), false)
+                            danger_button("hub-session-cancel", s.t(tr::hub_recipe_cancel_action()), false, std::convert::identity)
                                 .disabled(recipe.stage == RecipeStage::Cancelling)
-                                .on_press(|s: &mut State| s.hub_request_cancel_recipe())
+                                .on_press(|s: &mut State| s.hub_request_cancel_recipe()).build()
                         })),
                 )
                 .children(recipe.error.as_ref().map(|message| {
@@ -803,8 +841,8 @@ pub fn view(s: &State) -> El {
                         MUTED,
                     )
                 })
-                .child(button("hub-refresh", s.t(tr::hub_check_updates())).h(38.0)
-                    .disabled(s.hub.locked()).on_press(State::hub_check_updates))
+                .child(button("hub-refresh", s.t(tr::hub_check_updates()), |visual| visual.h(38.0))
+                    .disabled(s.hub.locked()).on_press(State::hub_check_updates).build())
         ))
         .children(s.hub.selected.is_none().then(divider))
         .child(passive_feedback(s));

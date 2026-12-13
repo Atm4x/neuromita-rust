@@ -7,6 +7,7 @@ mod loops;
 mod reveals;
 mod scrolling;
 
+pub(in crate::runtime) use loops::{scene_color, shadow_at_in, shadow_loop_alpha_in};
 pub(in crate::runtime) use scrolling::{
     SCROLL_DECAY, any_virtual_extent_correction, mark_ancestors, scrolled_delta_f64,
     virtual_layout_origin_between_in, virtual_omitted_under_in,
@@ -25,25 +26,40 @@ pub(in crate::runtime) struct RecordedHandover {
 /// Retained render-side motion state: growth stacks, streaming word reveals, matched/launch/text
 /// flights, loops and rewind capture. Ordered hot-first under `#[repr(C)]` so `flying`, `flights`,
 /// frame flags and `loops` read during the paint walk sit together and first.
+/// One shadow removed from a staying element that is still fading out on `P_SHADOWS[slot]`.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::runtime) struct RetreatingShadow {
+    pub(in crate::runtime) slot: u8,
+    pub(in crate::runtime) alpha_cast: bool,
+    pub(in crate::runtime) shadow: crate::el::Shadow,
+}
+
 #[repr(C)]
 pub(crate) struct MotionState {
     /// Elements flying from a matched one, with their scene target. They paint last.
     pub(in crate::runtime) flying: Vec<(NodeId, MRect)>,
     pub(super) flights: Vec<TextFlight>,
     caught_up: f32,
-    slack_dt: f32,
+    slack_dt: Option<f32>,
     /// Opt-in wake-rate cap (Hz) when `El::reveal` word fades are the only active animation (`0.0` = display rate).
     reveal_fps: f32,
     /// Why the last frame was animating, as [`AnimSource`] bits, for traces.
     pub(in crate::runtime) anim_sources: u16,
     loops_active: bool,
+    /// At least one growth stack is moving, growing, or sliding this frame (`place_growth_rows`).
+    pub(in crate::runtime) has_active_growth: bool,
     /// Some node ran on a scaled clock (`El::time_scale`) at the last commit.
     time_scaled: bool,
     /// Motion has a cause (`Tx::unprompted`): a commit no input in this window caused mounts and
     /// unmounts at once. On for every window an app opens (`tooling::runtime_for`); a bare
     /// `Runtime` keeps every commit's motion.
     pub(in crate::runtime) motion_needs_cause: bool,
+    /// Cached from `TreeState::has_secure_nodes` in `apply_node_flags` so `record_rewind` skips
+    /// per-node security checks when the tree contains zero secure nodes.
+    pub(super) has_secure_nodes: bool,
     pub(super) loops: HashMap<NodeId, rune_motion::LoopTrack>,
+    /// Shadows removed from a staying element that are still fading out on `P_SHADOWS[slot]`.
+    pub(in crate::runtime) retreating_shadows: HashMap<NodeId, Vec<RetreatingShadow>>,
     /// Shared host deadline for non-image loops, caret blinks, animated icons, and delayed starts:
     /// unscaled wake time and corresponding animation time.
     loop_wake: Option<(f64, f64)>,
@@ -51,6 +67,10 @@ pub(crate) struct MotionState {
     /// separately so pausing animated images clears only image wakes without disturbing caret
     /// blinks, ambient loops, or animated icons.
     image_wake: Option<(f64, f64)>,
+    /// Earliest host deadline armed by scroll hover/nudge holds (`step_nudges`), tracked
+    /// separately so active `PoseOnly` wheel bursts slide the hold deadline forward without
+    /// disturbing caret blinks, ambient loops, or animated images.
+    scroll_hold_wake: Option<(f64, f64)>,
     /// `Tx::launch` flights, waiting for their commit or in the air.
     pub(super) launches: flights::Launches,
     /// Source-to-destination clip transitions for lifted `El::matched` flights.
@@ -58,9 +78,14 @@ pub(crate) struct MotionState {
     pub(in crate::runtime) grows: HashMap<NodeId, GrowTrack>,
     pub(in crate::runtime) stacks: HashMap<NodeId, Stack>,
     /// The header each lifted fold shuts under, by the fold's id, which draws where it's laid out.
-    pub(super) fold_headers: HashMap<NodeId, String>,
+    pub(in crate::runtime) fold_headers: HashMap<NodeId, String>,
+    /// Last `El::ride_bottom` vertical shift applied per node id, frozen across exit start so
+    /// an exiting child removed mid-ride keeps its offset instead of snapping back to `0.0`.
+    pub(super) ride_dy: HashMap<NodeId, f32>,
     /// What this frame's commits held at their landing width (`El::hold_landing_width`).
     pub(super) landing_holds: landing_hold::LandingHolds,
+    /// Intentional cuts landed on the current frame while tracing (`--trace`).
+    pub(in crate::runtime) landed: landed::Landed,
     pub(super) reveals: HashMap<NodeId, RevealPhase>,
     /// The reveal states `reveals` keeps for texts that have left the tree, newest first, at
     /// most `prune::REVEALS_KEPT` of them (see `prune_exited`).
@@ -76,6 +101,8 @@ pub(crate) struct MotionState {
     pub(in crate::runtime) motion_scratch: std::cell::RefCell<Vec<(u32, u16, bool)>>,
     /// The recorder `Tx::record_rewind` attached (`runtime/motion/rewind.rs`).
     pub(super) rewind: Option<crate::rewind::Rewind>,
+    /// Monotonic per-window writer ID for shared `Rewind` resync tracking.
+    rewind_writer_id: u64,
     /// One-shot `Tx::on_anim_complete` callbacks and drained `MotionEvent::Completed` events.
     pub(in crate::runtime) completions: completion::CompletionState,
     #[cfg(debug_assertions)]
@@ -90,25 +117,35 @@ impl MotionState {
     // codegen unit instead of shifting partitioning and dropping inlining in the paint walk.
     #[inline]
     pub(in crate::runtime) fn new() -> Self {
+        static NEXT_REWIND_WRITER_ID: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let rewind_writer_id =
+            NEXT_REWIND_WRITER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Self {
             flying: Vec::new(),
             flights: Vec::new(),
             caught_up: 0.0,
-            slack_dt: 0.0,
+            slack_dt: None,
             reveal_fps: 0.0,
             anim_sources: 0,
             loops_active: false,
+            has_active_growth: false,
             time_scaled: false,
             motion_needs_cause: false,
+            has_secure_nodes: false,
             loops: HashMap::default(),
+            retreating_shadows: HashMap::default(),
             loop_wake: None,
             image_wake: None,
+            scroll_hold_wake: None,
             launches: Default::default(),
             flight_clips: Default::default(),
             grows: HashMap::default(),
             stacks: HashMap::default(),
             fold_headers: HashMap::default(),
+            ride_dy: HashMap::default(),
             landing_holds: Default::default(),
+            landed: Default::default(),
             reveals: HashMap::default(),
             reveals_kept: Vec::new(),
             reveal_chain: RevealChain::default(),
@@ -117,6 +154,7 @@ impl MotionState {
             loop_clock: Default::default(),
             motion_scratch: Default::default(),
             rewind: None,
+            rewind_writer_id,
             completions: Default::default(),
             #[cfg(debug_assertions)]
             matched_warned: HashSet::default(),
@@ -130,6 +168,9 @@ impl MotionState {
         shrink_vec(&mut self.flying, 16);
         shrink_vec(&mut self.flights, 16);
         shrink_map(&mut self.loops, 16);
+        self.retreating_shadows
+            .retain(|id, _| node_index.contains_key(id));
+        shrink_map(&mut self.retreating_shadows, 16);
         self.launches.rest();
         self.flight_clips.rest();
         shrink_map(&mut self.grows, 32);
@@ -145,7 +186,10 @@ impl MotionState {
         self.fold_headers
             .retain(|id, _| node_index.contains_key(id));
         shrink_map(&mut self.fold_headers, 16);
+        self.ride_dy.retain(|id, _| node_index.contains_key(id));
+        shrink_map(&mut self.ride_dy, 16);
         self.landing_holds.rest();
+        self.landed.rest();
         shrink_map(&mut self.reveals, 32);
         shrink_vec(&mut self.reveals_kept, 16);
         shrink_vec(&mut self.matched, 16);
@@ -158,33 +202,63 @@ impl MotionState {
         crate::runtime::rest::shrink_set(&mut self.matched_warned, 16);
     }
 
+    /// Active soft trim: O(1) 2× hysteresis slack shrink for the attached `Rewind` tape.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::runtime) fn trim_unused(&mut self) {
+        if let Some(rewind) = &self.rewind {
+            rewind.trim_unused();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn rewind_writer_id(&self) -> u64 {
+        self.rewind_writer_id
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn set_has_secure_nodes(&mut self, on: bool) {
+        self.has_secure_nodes = on;
+    }
+
     /// Retained per-window heap bytes of motion tracks, flights, growth stacks, reveals, and
     /// handover buffers (measured by `.capacity()`). Deliberately excludes `rewind` because a
     /// `Rewind` tape (`Arc<Mutex<Tape>>`) can be shared across windows.
     pub(crate) fn retained_bytes(&self) -> usize {
-        #[inline(always)] fn vb<T>(v: &Vec<T>) -> usize { v.capacity().saturating_mul(size_of::<T>()) }
-        #[inline(always)] fn mb<K, V, S>(m: &std::collections::HashMap<K, V, S>) -> usize {
+        #[inline(always)]
+        fn vb<T>(v: &Vec<T>) -> usize {
+            v.capacity().saturating_mul(size_of::<T>())
+        }
+        #[inline(always)]
+        fn mb<K, V, S>(m: &std::collections::HashMap<K, V, S>) -> usize {
             m.capacity().saturating_mul(size_of::<(K, V)>() + 1)
         }
         #[cfg(debug_assertions)]
-        let dbg = self.matched_warned.capacity().saturating_mul(size_of::<Rc<str>>() + 1);
+        let dbg = self
+            .matched_warned
+            .capacity()
+            .saturating_mul(size_of::<Rc<str>>() + 1);
         #[cfg(not(debug_assertions))]
         let dbg = 0;
         let mut bytes = vb(&self.flying)
             .saturating_add(vb(&self.flights))
             .saturating_add(mb(&self.loops))
+            .saturating_add(mb(&self.retreating_shadows))
             .saturating_add(vb(&self.launches.launches))
             .saturating_add(vb(&self.launches.recent_sources))
             .saturating_add(self.flight_clips.retained_bytes())
             .saturating_add(mb(&self.grows))
             .saturating_add(mb(&self.stacks))
             .saturating_add(mb(&self.fold_headers))
+            .saturating_add(mb(&self.ride_dy))
             .saturating_add(mb(&self.reveals))
             .saturating_add(vb(&self.reveals_kept))
             .saturating_add(vb(&self.matched))
             .saturating_add(vb(&self.handovers))
             .saturating_add(self.motion_scratch.try_borrow().map_or(0, |v| vb(&v)))
             .saturating_add(dbg);
+        for list in self.retreating_shadows.values() {
+            bytes = bytes.saturating_add(vb(list));
+        }
         for header in self.fold_headers.values() {
             bytes = bytes.saturating_add(header.capacity());
         }
@@ -243,6 +317,20 @@ impl MotionState {
     }
 
     #[inline]
+    pub(in crate::runtime) fn retreating_shadows_of(&self, id: NodeId) -> &[RetreatingShadow] {
+        if self.retreating_shadows.is_empty() {
+            &[]
+        } else {
+            self.retreating_shadows.get(&id).map_or(&[], Vec::as_slice)
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn has_retreating_shadows(&self, id: NodeId) -> bool {
+        !self.retreating_shadows.is_empty() && self.retreating_shadows.contains_key(&id)
+    }
+
+    #[inline]
     pub(in crate::runtime) fn flights(&self) -> &[TextFlight] {
         &self.flights
     }
@@ -270,7 +358,7 @@ impl MotionState {
 
     #[inline]
     pub(in crate::runtime) fn begin_slack_step(&mut self, step: f32) {
-        self.slack_dt = std::mem::take(&mut self.caught_up) + step;
+        self.slack_dt = Some(std::mem::take(&mut self.caught_up) + step);
     }
 
     #[inline]
@@ -384,6 +472,14 @@ impl MotionState {
 
     #[inline]
     pub(in crate::runtime) fn set_rewind(&mut self, rewind: Option<crate::rewind::Rewind>) {
+        if let Some(next) = &rewind
+            && self
+                .rewind
+                .as_ref()
+                .is_none_or(|prev| !prev.same_tape(next))
+        {
+            next.mark_needs_resync();
+        }
         self.rewind = rewind;
     }
 
@@ -430,6 +526,10 @@ impl MotionState {
         if !self.loops.is_empty() {
             self.loops.retain(|id, _| scene.contains(*id));
         }
+        if !self.retreating_shadows.is_empty() {
+            self.retreating_shadows
+                .retain(|id, _| scene.contains(*id) && node_index.contains_key(id));
+        }
         self.cap_reveals(node_index, reveals_limit);
         // A growth stack whose container left the window (a closed tab) goes, and its rows'
         // tracks with it, so neither holds their paths' ids. One still drawing its exit stays.
@@ -448,6 +548,9 @@ impl MotionState {
                 }
                 keep
             });
+        }
+        if !self.ride_dy.is_empty() {
+            self.ride_dy.retain(|id, _| node_index.contains_key(id));
         }
         // A flight that left the tree stays lifted and covered while it exits, so it doesn't pop.
         self.flying.retain(|(id, _)| node_index.contains_key(id));

@@ -53,11 +53,7 @@ pub(crate) fn character_state_projection(
     let behavior = fold_character_behavior(facts,character,|fact,before,after| {
         let mut causes = fact.draft.links.iter().filter(|link| link.relation == CausalRelation::CausedBy);
         if causes.next().is_some() && causes.next().is_none() {
-            changes.insert(fact.draft.id, CharacterStateDelta {
-                attitude: after.attitude - before.attitude,
-                boredom: after.boredom - before.boredom,
-                stress: after.stress - before.stress,
-            });
+            changes.insert(fact.draft.id, behavior_delta(before, after));
         }
     })?;
     Ok((state_from_behavior(behavior,count),changes))
@@ -66,9 +62,17 @@ pub(crate) fn character_state_projection(
 fn fold_character_behavior(
     facts: &[TimelineFact],
     character: CharacterId,
+    observe: impl FnMut(&TimelineFact, CharacterBehavior, CharacterBehavior),
+) -> Result<CharacterBehavior, TimelineError> {
+    fold_character_behavior_from(CharacterBehavior::default(), facts, character, observe)
+}
+
+fn fold_character_behavior_from(
+    mut current: CharacterBehavior,
+    facts: &[TimelineFact],
+    character: CharacterId,
     mut observe: impl FnMut(&TimelineFact, CharacterBehavior, CharacterBehavior),
 ) -> Result<CharacterBehavior, TimelineError> {
-    let mut current = CharacterBehavior::default();
     for fact in facts.iter() {
         if fact.draft.kind != EventKind::CharacterStateChanged
             || fact
@@ -80,21 +84,51 @@ fn fold_character_behavior(
         {
             continue;
         }
-        let next: CharacterBehavior = serde_json::from_value(
-            fact.draft
-                .payload
-                .get("state")
-                .cloned()
-                .ok_or(TimelineError::Invalid("state change has no state"))?,
-        )
-        .map_err(|_| TimelineError::Invalid("invalid state change"))?;
-        if !next.is_valid() {
-            return Err(TimelineError::Invalid("invalid accepted character state"));
-        }
+        let next = committed_behavior(fact)?;
         observe(fact,current,next);
         current = next;
     }
     Ok(current)
+}
+
+pub(crate) fn committed_behavior(fact: &TimelineFact) -> Result<CharacterBehavior, TimelineError> {
+    let next: CharacterBehavior = serde_json::from_value(
+        fact.draft
+            .payload
+            .get("state")
+            .cloned()
+            .ok_or(TimelineError::Invalid("state change has no state"))?,
+    )
+    .map_err(|_| TimelineError::Invalid("invalid state change"))?;
+    if !next.is_valid() {
+        return Err(TimelineError::Invalid("invalid accepted character state"));
+    }
+    Ok(next)
+}
+
+pub(crate) fn behavior_delta(before: CharacterBehavior, after: CharacterBehavior) -> CharacterStateDelta {
+    CharacterStateDelta {
+        attitude: after.attitude - before.attitude,
+        boredom: after.boredom - before.boredom,
+        stress: after.stress - before.stress,
+    }
+}
+
+/// Advance the same canonical state projection from a certified committed
+/// prefix. The accepted reply count is independent of subjective knowledge.
+#[cfg(feature = "sqlite-system")]
+pub(crate) fn advance_character_state(
+    prior: Option<&CharacterState>,
+    facts: &[TimelineFact],
+    character: CharacterId,
+    appended_replies: u64,
+) -> Result<CharacterState, TimelineError> {
+    let behavior = prior.map(|state| CharacterBehavior {
+        attitude: state.attitude, boredom: state.boredom, stress: state.stress,
+    }).unwrap_or_default();
+    let count = prior.map_or(0, |state| state.accepted_replies).checked_add(appended_replies)
+        .ok_or(TimelineError::Invalid("reply count overflow"))?;
+    Ok(state_from_behavior(fold_character_behavior_from(behavior, facts, character, |_,_,_| {})?, count))
 }
 
 pub(crate) fn character_working_state_at(

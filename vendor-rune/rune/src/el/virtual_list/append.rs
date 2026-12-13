@@ -6,35 +6,36 @@ impl VirtualList {
     /// Attempts the `El::virtual_rows_append_only` fast path when `count > self.keys.len()` and
     /// `self.keys` is non-empty: checks the existing prefix with [`Self::mismatch_before_append`]
     /// (warning once in debug builds on a broken promise), reads only `self.keys.len()..count`,
-    /// and delegates to [`Self::append_keys`]. Returns `None` to fall back to the full path.
-    pub(crate) fn try_append_rows<'a>(
+    /// and delegates to [`Self::append_row_keys`]. Returns `None` to fall back to the full path.
+    pub(crate) fn try_append_rows(
         &mut self,
         path: &str,
-        count: usize,
+        rows: &crate::el::virtual_rows::RowSource,
+        state: crate::states::StatesRef<'_>,
         commit: u64,
         offset: Option<f64>,
-        mut key_at: impl FnMut(usize) -> std::borrow::Cow<'a, str>,
     ) -> Option<Option<(String, f64)>> {
-        if self.keys.is_empty() || count <= self.keys.len() {
+        if self.keys.is_empty() || rows.count <= self.keys.len() {
             return None;
         }
-        if let Some((i, got)) = self.mismatch_before_append(&mut key_at) {
+        if let Some((i, got)) = self.mismatch_before_append(rows, state) {
             #[cfg(debug_assertions)]
             crate::tooling::perf_warn::virtual_rows_append_broken(path, self.append_source, i, &self.keys[i], &got);
             let _ = (path, i, got);
             return None;
         }
-        let new = (self.keys.len()..count).map(|i| key_at(i).into_owned()).collect();
-        self.append_keys(new, commit, offset)
+        let new = rows.collect_keys_range(state, self.keys.len()..rows.count);
+        self.append_row_keys(new, commit, offset)
     }
 
-    /// Checks whether the existing rows still match `key_at` before taking the append-only fast
+    /// Checks whether the existing rows still match `rows` before taking the append-only fast
     /// path. Always probes the start, midpoint and end of `self.keys` (at most 3 calls, O(1));
     /// debug builds also check the currently mounted window (`self.range`). Returns the first
     /// mismatched `(index, actual_key)`, or `None` when every checked row matches.
-    pub(crate) fn mismatch_before_append<'a>(
+    pub(crate) fn mismatch_before_append(
         &self,
-        mut key_at: impl FnMut(usize) -> std::borrow::Cow<'a, str>,
+        rows: &crate::el::virtual_rows::RowSource,
+        state: crate::states::StatesRef<'_>,
     ) -> Option<(usize, String)> {
         let len = self.keys.len();
         if len == 0 {
@@ -44,9 +45,8 @@ impl VirtualList {
         for i in [0, len / 2, len - 1] {
             if i == prev { continue; }
             prev = i;
-            let got = key_at(i);
-            if got.as_ref() != self.keys[i] {
-                return Some((i, got.into_owned()));
+            if let Some(got) = rows.key_mismatch(state, i, self.keys[i].as_str()) {
+                return Some((i, got));
             }
         }
         #[cfg(debug_assertions)]
@@ -55,22 +55,31 @@ impl VirtualList {
             let end = self.range.end.min(len);
             for i in start..end {
                 if i == 0 || i == len / 2 || i == len - 1 { continue; }
-                let got = key_at(i);
-                if got.as_ref() != self.keys[i] {
-                    return Some((i, got.into_owned()));
+                if let Some(got) = rows.key_mismatch(state, i, self.keys[i].as_str()) {
+                    return Some((i, got));
                 }
             }
         }
         None
     }
 
-    /// Appends `new` rows after the current ones in O(`new.len()`), keeping every existing row's
-    /// index, measured height and birth commit. Returns `None`, changing nothing, when any new
-    /// key duplicates an existing row or another new key (the caller then falls back to
-    /// [`Self::set_keys`]). Otherwise returns `Some(anchor)`, matching [`Self::set_keys`].
+    #[cfg(test)]
     pub fn append_keys(
         &mut self,
         new: Vec<String>,
+        commit: u64,
+        offset: Option<f64>,
+    ) -> Option<Option<(String, f64)>> {
+        self.append_row_keys(new.into_iter().map(RowKey::from).collect(), commit, offset)
+    }
+
+    /// Appends `new` rows after the current ones in O(`new.len()`), keeping every existing row's
+    /// index, measured height and birth commit. Returns `None`, changing nothing, when any new
+    /// key duplicates an existing row or another new key (the caller then falls back to
+    /// [`Self::set_keys_deduping`]). Otherwise returns `Some(anchor)`.
+    pub(crate) fn append_row_keys(
+        &mut self,
+        new: Vec<RowKey>,
         commit: u64,
         offset: Option<f64>,
     ) -> Option<Option<(String, f64)>> {
@@ -101,8 +110,19 @@ impl VirtualList {
         let prev_len = self.keys.len();
         let prev_rows = self.measured.len();
         let added = new.len();
-        let partial_grid_row = self.grid_cols > 0 && prev_len % self.grid_cols != 0;
-        let added_rows = if self.grid_cols > 0 {
+        places::assert_row_count_fits_u32(prev_len.saturating_add(added));
+        let partial_grid_row = self.grid_cols > 0
+            && prev_rows > 0
+            && !self.is_grid_full_row(prev_len - 1)
+            && self.row_item_range(prev_rows - 1).len() < self.grid_cols;
+        let new_row_map = if self.grid_cols > 0 && self.grid_full_rows.is_some() {
+            Some(GridRowMap::build(prev_len + added, self.grid_cols, self.grid_full_rows.as_deref()))
+        } else {
+            None
+        };
+        let added_rows = if let Some(ref map) = new_row_map {
+            map.row_count(prev_len + added, self.grid_cols).saturating_sub(prev_rows)
+        } else if self.grid_cols > 0 {
             (prev_len + added).div_ceil(self.grid_cols).saturating_sub(prev_rows)
         } else {
             added
@@ -130,18 +150,28 @@ impl VirtualList {
             self.sync_row_extent(last_row);
             self.heights_cache.clear_stamp();
         }
-        self.measured.resize(prev_rows + added_rows, None);
-        if track_known { self.known.resize(prev_rows + added_rows, None); }
-        if track_estimates { self.estimates.resize(prev_rows + added_rows, None); }
+        self.measured.resize(prev_rows + added_rows, OptExtent::NONE);
+        if track_known { self.known.resize(prev_rows + added_rows, OptExtent::NONE); }
+        if track_estimates { self.estimates.resize(prev_rows + added_rows, OptExtent::NONE); }
+        if let Some(map) = new_row_map {
+            self.grid_row_map = map;
+        }
         if self.extents.has_stale() {
             self.extents.append_stale(added_rows);
         } else {
             self.extents.append_default(added_rows);
         }
+        if self.grid_row_map.is_active() {
+            for r in prev_rows..prev_rows + added_rows {
+                if let Some(h) = self.grid_full_row_height(r) {
+                    self.extents.set_extent(r, f64::from(h));
+                }
+            }
+        }
         self.keys_gen = self.keys_gen.wrapping_add(1);
         self.keys_fresh = true;
         self.held = held;
-        self.reported_visible = None;
+        self.clear_reported_visible();
         #[cfg(debug_assertions)]
         { self.append_only_fast = true; }
         Some(anchor)
@@ -150,20 +180,20 @@ impl VirtualList {
     /// Debug-only: warns once if a newly mounted existing row's key no longer matches what the
     /// list recorded before an `El::virtual_rows_append_only` fast path.
     #[cfg(debug_assertions)]
-    pub(crate) fn check_append_row_key<'a>(
+    pub(crate) fn check_append_row_key(
         &self,
         path: &str,
         i: usize,
         commit: u64,
-        key_at: impl FnOnce(usize) -> std::borrow::Cow<'a, str>,
+        rows: &crate::el::virtual_rows::RowSource,
+        state: crate::states::StatesRef<'_>,
     ) {
-        if !self.append_only_fast || self.born[i] >= commit || self.shown.contains(&self.keys[i]) {
+        if !self.append_only_fast || self.born[i] >= commit || self.shown.contains(self.keys[i].as_str()) {
             return;
         }
-        let actual = key_at(i);
-        if actual.as_ref() != self.keys[i] {
+        if let Some(actual) = rows.key_mismatch(state, i, self.keys[i].as_str()) {
             crate::tooling::perf_warn::virtual_rows_append_broken(
-                path, self.append_source, i, &self.keys[i], actual.as_ref(),
+                path, self.append_source, i, &self.keys[i], &actual,
             );
         }
     }

@@ -46,22 +46,42 @@ impl DecoPattern {
 pub struct PaintedDeco {
     pub deco: Deco,
     pub ring: Option<(Color, f32)>,
+    /// Optional per-side ring widths `[top, right, bottom, left]` in device px. When `Some`,
+    /// overrides the uniform `ring` width (`ring`'s width carries the widest side).
+    pub ring_sides: Option<[f32; 4]>,
     /// Optional per-corner radii `[tl, tr, br, bl]` in device px (takes precedence over `deco.radius`).
     pub corners: Option<[f32; 4]>,
     /// Optional analytic 1-quad line pattern (dotted/dashed/wavy) in device px.
     pub pattern: Option<DecoPattern>,
     pub byte: u32,
+    /// 0-based visual line index within the owning layout/piece (adjusted by paragraph offset for
+    /// multi-paragraph flows).
+    pub line_index: u32,
 }
 
 impl PaintedDeco {
     #[doc(hidden)]
     pub fn with_corners(deco: Deco, ring: Option<(Color, f32)>, corners: [f32; 4], byte: u32) -> Self {
-        Self { deco, ring, corners: Some(corners), pattern: None, byte }
+        Self { deco, ring, ring_sides: None, corners: Some(corners), pattern: None, byte, line_index: 0 }
     }
 
     #[doc(hidden)]
     pub fn with_pattern(deco: Deco, pattern: DecoPattern, byte: u32) -> Self {
-        Self { deco, ring: None, corners: None, pattern: Some(pattern), byte }
+        Self { deco, ring: None, ring_sides: None, corners: None, pattern: Some(pattern), byte, line_index: 0 }
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn with_ring_sides(mut self, sides: [f32; 4]) -> Self {
+        self.ring_sides = Some(sides);
+        self
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn with_line(mut self, line_index: u32) -> Self {
+        self.line_index = line_index;
+        self
     }
 }
 
@@ -75,6 +95,12 @@ impl std::ops::DerefMut for PaintedDeco {
 
 pub(crate) trait Decoration {
     fn new(deco: Deco, ring: Option<(Color, f32)>, byte: u32) -> Self;
+    fn new_on_line(deco: Deco, ring: Option<(Color, f32)>, byte: u32, line_index: u32) -> Self where Self: Sized {
+        let mut this = Self::new(deco, ring, byte);
+        this.set_line(line_index);
+        this
+    }
+    fn set_line(&mut self, _line_index: u32) {}
     fn paint(&mut self) -> (&mut Deco, Option<(Color, f32)>);
     fn extend_to(&mut self, _byte: u32) {}
 }
@@ -83,7 +109,8 @@ impl Decoration for Deco {
     fn paint(&mut self) -> (&mut Deco, Option<(Color, f32)>) { (self, None) }
 }
 impl Decoration for PaintedDeco {
-    fn new(deco: Deco, ring: Option<(Color, f32)>, byte: u32) -> Self { Self { deco, ring, corners: None, pattern: None, byte } }
+    fn new(deco: Deco, ring: Option<(Color, f32)>, byte: u32) -> Self { Self { deco, ring, ring_sides: None, corners: None, pattern: None, byte, line_index: 0 } }
+    fn set_line(&mut self, line_index: u32) { self.line_index = line_index; }
     fn paint(&mut self) -> (&mut Deco, Option<(Color, f32)>) { (&mut self.deco, self.ring) }
     fn extend_to(&mut self, byte: u32) { self.byte = self.byte.max(byte); }
 }
@@ -150,13 +177,13 @@ impl TextSystem {
         let layout_spans: Vec<&Span> = super::span::layout_spans(spans).collect();
         let mut ring_lookup = RingLookup::new(rings);
         let radius = radius * scale;
-        let mut last_bg: Option<(usize, f32)> = None;
         for li in lines.start..lines.end.min(layout.len()) {
             let Some(line) = layout.get(li) else { continue };
+            let mut last_bg: Option<(usize, f32, f32)> = None;
             let mut line_end = None;
             for item in line.items() {
                 let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
-                let ink = gr.style().brush.0 & !crate::raster::synthetic_bold::SYNTHETIC_BOLD;
+                let ink = super::mono_cells::ink_span_index(gr.style().brush.0);
                 if ink == 0 {
                     continue;
                 }
@@ -167,6 +194,11 @@ impl TextSystem {
                 if let Some(bg) = s.bg {
                     let ring = ring_lookup.get(ink, s.start, s.end, scale);
                     let pad = s.bg_pad * scale;
+                    let (pad_l, pad_r) = if pad > 0.0 {
+                        highlight::wrapped_edge_pads(&line, s.start as usize, s.end as usize, layout.is_rtl(), pad)
+                    } else {
+                        (pad, pad)
+                    };
                     // Inline code's box is its font's content area, as a browser paints an inline
                     // element's background: ascent over the baseline and descent under it, each
                     // rounded to device px. Other spans balance on the cap height. Whole device pixels.
@@ -178,21 +210,21 @@ impl TextSystem {
                     } else {
                         ((base - cap * 1.35).round(), (base + cap * 0.55).round())
                     };
-                    let (l, r) = ((x0 - pad).round(), (x0 + w + pad).round());
+                    let (l, r) = ((x0 - pad_l).round(), (x0 + w + pad_r).round());
                     let rect = [l, top, r - l, bot - top];
                     // Touching runs with the same background, ring and baseline on one line (a span
                     // split by style, or inline code and its padding spaces in the body font) share
                     // one rect, as tall as its widest run, so a thin run in another font doesn't
                     // poke out as a sliver.
                     let byte = (gr.run().text_range().end as u32).min(s.end).saturating_sub(1);
-                    let merge_idx = last_bg.and_then(|(i, last_base)| {
+                    let merge_idx = last_bg.and_then(|(i, last_base, prev_x1)| {
                         let (d, old_ring) = out[i].paint();
                         ((last_base - run_base).abs() < 0.5
                             && d.color == bg && old_ring == ring
                             && (d.radius - radius).abs() < 1e-3
                             && d.rect[1] < bot
                             && top < d.rect[1] + d.rect[3]
-                            && (d.rect[0] + d.rect[2] - rect[0] - 2.0 * pad).abs() < 1.5)
+                            && (prev_x1 - x0).abs() < 1.5)
                             .then_some(i)
                     });
                     if let Some(prev_idx) = merge_idx {
@@ -203,9 +235,10 @@ impl TextSystem {
                         }
                         d.rect[2] = rect[0] + rect[2] - d.rect[0];
                         painted.extend_to(byte);
+                        last_bg = Some((prev_idx, run_base, x0 + w));
                     } else {
-                        last_bg = Some((out.len(), run_base));
-                        out.push(D::new(Deco { rect, color: bg, radius }, ring, byte));
+                        last_bg = Some((out.len(), run_base, x0 + w));
+                        out.push(D::new_on_line(Deco { rect, color: bg, radius }, ring, byte, li as u32));
                     }
                 }
                 if let Some(uc) = s.underline.filter(|c| c.a > 0.0) {
@@ -213,7 +246,7 @@ impl TextSystem {
                     let end = *line_end.get_or_insert_with(|| super::underline::line_end(&line));
                     let (l, r) = super::underline::underline_edges_with_end(end, origin[0], gr.offset(), gr.offset() + w);
                     let byte = (gr.run().text_range().end as u32).min(s.end).saturating_sub(1);
-                    out.push(D::new(Deco { rect: [l, y, r - l, scale.max(1.0)], color: uc, radius: 0.0 }, None, byte));
+                    out.push(D::new_on_line(Deco { rect: [l, y, r - l, scale.max(1.0)], color: uc, radius: 0.0 }, None, byte, li as u32));
                 }
             }
         }
@@ -319,9 +352,9 @@ impl TextSystem {
                 let x0 = origin[0] + bb.x0 as f32;
                 let y = (origin[1] + base - off).round();
                 let byte = line.text_range().end.min(b).saturating_sub(1) as u32;
-                out.push(PaintedDeco::new(Deco { rect: [x0, y, w, h], color, radius: 0.0 }, None, byte));
+                out.push(PaintedDeco::new(Deco { rect: [x0, y, w, h], color, radius: 0.0 }, None, byte).with_line(line_idx as u32));
                 if gap > 0.0 {
-                    out.push(PaintedDeco::new(Deco { rect: [x0, y + h + gap, w, h], color, radius: 0.0 }, None, byte));
+                    out.push(PaintedDeco::new(Deco { rect: [x0, y + h + gap, w, h], color, radius: 0.0 }, None, byte).with_line(line_idx as u32));
                 }
             }
         }

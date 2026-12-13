@@ -1,45 +1,52 @@
 //! Selection-scoped UI projections. Timeline and speech draft contents remain owned by Core.
-use neuromita::{presentation::SpeechDraftSnapshot, timeline::selection::TimelineSelection};
+use neuromita::presentation::SpeechDraftSnapshot;
 
-pub(super) const HISTORY_BATCH: usize = 50;
+mod history;
+mod conversation;
+mod requests;
+pub(super) use conversation::{ConversationUi, Observation as ConversationObservation};
+pub(super) use requests::RequestPhase;
+pub(super) use history::{HistoryRowKind, HistoryRows};
 
-pub(super) struct HistoryWindow {
-    timeline: Option<TimelineSelection>,
-    total: usize,
-    limit: usize,
+pub(super) struct ComposerUi {
+    pub editor: rune::TextEdit,
+    sync: DraftSync,
 }
 
-impl Default for HistoryWindow {
-    fn default() -> Self {
-        Self { timeline: None, total: 0, limit: HISTORY_BATCH }
-    }
+impl Default for ComposerUi {
+    fn default() -> Self { Self { editor: rune::TextEdit::new(""), sync: DraftSync::default() } }
 }
 
-impl HistoryWindow {
-    pub fn observe(&mut self, timeline: TimelineSelection, total: usize, at_bottom: bool) -> bool {
-        let reset = self.timeline != Some(timeline) || total == 0;
-        if reset {
-            self.limit = HISTORY_BATCH;
-        } else if !at_bottom {
-            self.limit = self.limit.saturating_add(total.saturating_sub(self.total));
-        }
-        self.timeline = Some(timeline);
-        self.total = total;
-        self.limit = self.limit.min(total.max(HISTORY_BATCH));
-        reset
+impl ComposerUi {
+    pub fn reset_selection(&mut self) {
+        self.sync.reset_selection();
     }
-
-    pub fn start(&self, len: usize) -> usize {
-        len.saturating_sub(self.limit)
+    pub fn clear_selection_editor(&mut self) { self.editor.replace_text(""); }
+    pub fn begin(&mut self) -> (u64, String) { (self.sync.begin(), self.editor.text.clone()) }
+    pub fn awaiting(&self, ticket: u64) -> bool { self.sync.awaiting(ticket) }
+    pub fn rejected(&self) -> bool { self.sync.rejected() }
+    pub fn reject(&mut self, ticket: u64) { self.sync.reject(ticket); }
+    pub fn observe(&mut self, snapshot: SpeechDraftSnapshot) -> bool {
+        let text = self.sync.observe(snapshot);
+        self.replace_observed(text)
     }
-
-    pub fn reveal_older(&mut self) {
-        self.limit = self.limit.saturating_add(HISTORY_BATCH).min(self.total);
+    pub fn acknowledge(&mut self, ticket: u64, receipt: SpeechDraftSnapshot) -> bool {
+        let text = self.sync.acknowledge(ticket, receipt);
+        self.replace_observed(text)
+    }
+    fn replace_observed(&mut self, text: Option<String>) -> bool {
+        if let Some(text) = text.filter(|text| *text != self.editor.text) {
+            self.editor.replace_text(text);
+            true
+        } else { false }
+    }
+    pub fn clear_sent(&mut self, text: &str) {
+        if self.editor.text == text { self.editor.replace_text(""); }
     }
 }
 
 #[derive(Default)]
-pub(super) struct DraftSync {
+struct DraftSync {
     ticket: u64,
     pending: Option<u64>,
     revision: Option<u64>,
@@ -101,7 +108,7 @@ impl DraftSync {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neuromita::{character::CharacterId, presentation::ChatSelection, timeline::domain::BranchId};
+    use neuromita::{character::CharacterId, presentation::ChatSelection};
 
     fn draft(revision: u64, text: &str) -> SpeechDraftSnapshot {
         SpeechDraftSnapshot { selection: ChatSelection { character: CharacterId::Crazy, revision: 1 }, revision, draft: text.into() }
@@ -141,23 +148,4 @@ mod tests {
         assert_eq!(sync.acknowledge(old_selection,draft(4,"stale")),None);
     }
 
-    #[test]
-    fn history_window_is_bounded_and_resets_on_branch_or_clear() {
-        let mut history = HistoryWindow::default();
-        let timeline = TimelineSelection { branch_id: BranchId(uuid::Uuid::new_v4()), generation: 1 };
-        history.observe(timeline,350,true);
-        assert_eq!(history.start(350),300);
-        history.reveal_older();
-        assert_eq!(history.start(350),250);
-        history.observe(timeline,355,false);
-        assert_eq!(history.start(355),250);
-        history.observe(timeline,356,true);
-        assert_eq!(history.start(356),251);
-        history.observe(TimelineSelection{generation:2,..timeline},356,false);
-        assert_eq!(history.start(356),306);
-        history.reveal_older();
-        history.observe(TimelineSelection{generation:2,..timeline},0,false);
-        history.observe(TimelineSelection{generation:2,..timeline},180,true);
-        assert_eq!(history.start(180),130);
-    }
 }

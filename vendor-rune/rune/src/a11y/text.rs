@@ -13,11 +13,16 @@ use crate::runtime::semantic::SemanticView;
 use crate::runtime::{caret_index, text_origin};
 use crate::text::TextFlow;
 
+#[cfg(test)]
+mod custom_tests;
 mod long_field;
 #[cfg(test)]
 mod long_field_tests;
 mod positioned;
 pub(crate) mod runs;
+mod spelling;
+#[cfg(test)]
+mod spelling_tests;
 #[cfg(test)]
 mod tests;
 mod uncopied;
@@ -57,7 +62,7 @@ pub(super) fn spoken_slice(spec: &TextSpec, start: u32, end: u32) -> Cow<'_, str
     spoken_slice_with(spec, None, start, end)
 }
 
-pub(super) fn spoken_slice_with<'a>(spec: &'a TextSpec, input: Option<&'a crate::el::InputSpec>, start: u32, end: u32) -> Cow<'a, str> {
+pub(crate) fn spoken_slice_with<'a>(spec: &'a TextSpec, input: Option<&'a crate::el::InputSpec>, start: u32, end: u32) -> Cow<'a, str> {
     let content = spec.display_str(input);
     let end = end.min(content.len() as u32);
     let start = start.min(end);
@@ -122,6 +127,9 @@ pub(super) fn text_nodes(view: SemanticView<'_>, i: usize, w: &Walk, out: &mut V
             run.set_character_positions(positions);
             run.set_character_widths(l.widths.clone());
             run.set_word_starts(l.word_starts.clone());
+            if l.spelling_error {
+                run.set_is_spelling_error();
+            }
             (id, run, bounds)
         };
         if !spec.cold.blocks.iter().any(|b| b.is_heading()) {
@@ -255,7 +263,7 @@ pub(super) fn text_nodes(view: SemanticView<'_>, i: usize, w: &Walk, out: &mut V
             x1: round(f64::from(r[2]) + w.shift[0]), y1: round(f64::from(r[3]) + w.shift[1]),
         };
         if let Some(bounds) = w.clip_bounds(bounds, w.shift) { link.set_bounds(bounds); }
-        let disabled = view.node_disabled(i) || n.inert;
+        let disabled = view.node_disabled(i) || n.inert();
         if disabled { link.set_disabled(); }
         if view.allowed(i) {
             if !disabled && spec.cold.on_link.is_some() { link.add_action(Ak::Click); }
@@ -301,7 +309,13 @@ fn grid_rows(view: SemanticView<'_>, i: usize, g: &crate::el::grid::Grid, w: &Wa
     let r = view.drawn()[i];
     let [cw, ch] = g.cell;
     let shown = g.rows.len().min((r[3] / ch.max(1.0)).ceil() as usize);
+    let max_runs = LINK_BASE as usize - 2;
+    let mut run_idx = 0usize;
+    let mut row_lines = Vec::new();
     for (k, row) in g.rows.iter().take(shown).enumerate() {
+        if run_idx >= max_runs {
+            break;
+        }
         let (mut text, mut places) = row.reading();
         let read = places.len();
         let y = r[1] + k as f32 * ch;
@@ -319,32 +333,83 @@ fn grid_rows(view: SemanticView<'_>, i: usize, g: &crate::el::grid::Grid, w: &Wa
             text.extend((end..g.cols).map(|_| ' '));
             places.extend((end..g.cols).map(|col| (col, 1)));
         }
-        let mut run = AkNode::new(Role::TextRun);
-        let bounds = AkRect {
-            x0: round(f64::from(r[0]) + w.shift[0]), y0: round(f64::from(y) + w.shift[1]),
-            x1: round(f64::from(r[0] + f32::from(g.cols) * cw) + w.shift[0]), y1: round(f64::from(y + ch) + w.shift[1]),
-        };
-        let mut positions: Vec<_> = places.iter().map(|&(col, _)| f32::from(col) * cw).collect();
-        w.set_run_bounds(&mut run, bounds, &mut positions, false);
-        run.set_character_lengths(text.chars().map(|c| c.len_utf8() as u8).collect::<Vec<_>>());
-        run.set_character_positions(positions);
-        run.set_character_widths(places.iter().map(|&(_, span)| f32::from(span) * cw).collect::<Vec<_>>());
-        let chars: Vec<char> = text.chars().collect();
-        let starts: Vec<u8> = (0..chars.len())
-            .filter(|&c| !chars[c].is_whitespace() && (c == 0 || chars[c - 1].is_whitespace()))
-            .map(|c| c.min(255) as u8)
-            .collect();
-        run.set_word_starts(starts);
-        let id = line_id(n.id, k);
-        // The cursor's cell is the caret, so a reader follows typing and output.
-        if let Some((col, _)) = g.caret.filter(|c| usize::from(c.1) == k) {
-            // Past the text, the caret sits before the line break, at the row's end.
-            let at = TextPosition { node: id, character_index: crate::el::GridRow::char_at(&places[..read], col) };
-            out[me].1.set_text_selection(TextSelection { anchor: at, focus: at });
+        let lengths: Vec<u8> = text.chars().map(|ch| ch.len_utf8() as u8).collect();
+        let positions: Vec<f32> = places.iter().map(|&(col, _)| f32::from(col) * cw).collect();
+        let widths: Vec<f32> = places.iter().map(|&(_, span)| f32::from(span) * cw).collect();
+        let (vis_text, vis_lengths) = runs::strip_trailing_break(&text, &lengths);
+        let mut word_starts = rune_text::segmenter::word_starts_for_lengths(vis_text, vis_lengths);
+        if run_idx > 0
+            && vis_text.chars().next().is_some_and(|c| !c.is_whitespace())
+            && word_starts.first() != Some(&0)
+        {
+            word_starts.insert(0, 0);
         }
-        run.set_value(text);
-        out[me].1.push_child(id);
-        out.push((id, run));
+        let range = 0..text.len();
+        row_lines.clear();
+        runs::push_chunked_line(
+            Line {
+                range,
+                text: Some(text),
+                raw_offsets: None,
+                rect: [r[0], y, f32::from(g.cols) * cw, ch],
+                lengths,
+                positions,
+                widths,
+                word_starts,
+                rtl: false,
+                continues_line: false,
+                spelling_error: false,
+            },
+            "",
+            &mut row_lines,
+        );
+        let emit_len = row_lines.len().min(max_runs - run_idx);
+        let first_run = run_idx;
+        for (ci, l) in row_lines.drain(..emit_len).enumerate() {
+            let id = line_id(n.id, first_run + ci);
+            let mut run = AkNode::new(Role::TextRun);
+            run.set_text_direction(TextDirection::LeftToRight);
+            let bounds = AkRect {
+                x0: round(f64::from(l.rect[0]) + w.shift[0]),
+                y0: round(f64::from(l.rect[1]) + w.shift[1]),
+                x1: round(f64::from(l.rect[0] + l.rect[2]) + w.shift[0]),
+                y1: round(f64::from(l.rect[1] + l.rect[3]) + w.shift[1]),
+            };
+            if l.continues_line && ci > 0 {
+                run.set_previous_on_line(line_id(n.id, first_run + ci - 1));
+            }
+            if ci + 1 < emit_len {
+                run.set_next_on_line(line_id(n.id, first_run + ci + 1));
+            }
+            let mut positions = l.positions;
+            w.set_run_bounds(&mut run, bounds, &mut positions, false);
+            run.set_character_lengths(l.lengths);
+            run.set_character_positions(positions);
+            run.set_character_widths(l.widths);
+            run.set_word_starts(l.word_starts);
+            run.set_value(l.text.unwrap_or_default());
+            out[me].1.push_child(id);
+            out.push((id, run));
+        }
+        // The cursor's cell is the caret, so a reader follows typing and output.
+        if emit_len > 0 && let Some((col, _)) = g.caret.filter(|c| usize::from(c.1) == k) {
+            // Past the text, the caret sits before the line break, at the row's end.
+            let target = crate::el::GridRow::char_at(&places[..read], col);
+            let mut off = 0usize;
+            let caret_pos = out[out.len() - emit_len..].iter().enumerate().find_map(|(ci, (id, run))| {
+                let len = run.character_lengths().len();
+                if target < off + len || ci + 1 == emit_len {
+                    Some(TextPosition { node: *id, character_index: (target - off).min(len) })
+                } else {
+                    off += len;
+                    None
+                }
+            });
+            if let Some(at) = caret_pos {
+                out[me].1.set_text_selection(TextSelection { anchor: at, focus: at });
+            }
+        }
+        run_idx += emit_len;
     }
 }
 
@@ -385,7 +450,7 @@ pub(super) fn node_text_origin(view: SemanticView<'_>, i: usize, spec: &TextSpec
     let s = view.scale();
     let z = view.drawn_scale().get(i).copied().unwrap_or(1.0).max(1e-4);
     let r = view.drawn()[i];
-    let [mut x, y] = text_origin(n, spec, layout, [r[0], r[1], r[0] + r[2], r[1] + r[3]], s, z);
+    let [mut x, y] = text_origin(view.node_inset(n), spec, layout, [r[0], r[1], r[0] + r[2], r[1] + r[3]], s, z);
     if n.input.as_deref().is_some_and(|inp| inp.single_line) {
         x -= view.input_scroll(&n.path).unwrap_or(0.0) * z;
     }
@@ -403,7 +468,7 @@ pub(crate) fn node_lines<'a>(view: SemanticView<'a>, i: usize) -> Option<(Cow<'a
         let r = view.drawn()[i];
         let z = view.drawn_scale().get(i).copied().unwrap_or(1.0).max(1e-4);
         let tf = crate::runtime::selection::positioned::PositionedTransform::from_window_box(
-            n,
+            view.node_inset(n),
             pt,
             [r[0], r[1], r[0] + r[2], r[1] + r[3]],
             z,
@@ -412,6 +477,10 @@ pub(crate) fn node_lines<'a>(view: SemanticView<'a>, i: usize) -> Option<(Cow<'a
         if n.input.is_none() && (!spec.cold.uncopied.is_empty() || !spec.cold.a11y_replacements.is_empty()) {
             uncopied::strip_lines(pt.text(), spec, &mut lines);
         }
+        lines = runs::chunk_lines(pt.text(), lines);
+        if lines.len() > LINK_BASE as usize - 2 {
+            return None;
+        }
         return Some((Cow::Borrowed(pt.text()), lines));
     }
     let tl = n.text_layout()?;
@@ -419,12 +488,19 @@ pub(crate) fn node_lines<'a>(view: SemanticView<'a>, i: usize) -> Option<(Cow<'a
     if let Some(g) = n.input.as_deref().and_then(|inp| inp.geometry.as_deref()) {
         let content = drawn_text(view, i)?;
         let (r, z) = (view.drawn()[i], view.drawn_scale().get(i).copied().unwrap_or(1.0).max(1e-4));
-        let lines = runs::geometry_lines(g, &content, [r[0], r[1]], z);
+        let mut lines = runs::geometry_lines(g, &content, [r[0], r[1]], z);
         // In order, end to end, from the start to the end: anything else isn't the text.
         let covers = lines.first().is_some_and(|l| l.range.start == 0)
             && lines.last().is_some_and(|l| l.range.end == content.len())
             && lines.windows(2).all(|w| w[0].range.end == w[1].range.start);
-        return (covers && !lines.is_empty() && lines.len() <= LINK_BASE as usize - 2).then_some((content, lines));
+        if !covers || lines.is_empty() || lines.len() > LINK_BASE as usize - 2 {
+            return None;
+        }
+        let misspelled = spelling::field_display_misspelled(view, i, &content);
+        if !misspelled.is_empty() {
+            lines = spelling::split_lines_for_spelling(&content, lines, &misspelled, LINK_BASE as usize - 2);
+        }
+        return Some((content, lines));
     }
     if !spec.by_line && matches!(tl, crate::text::TextLayout::Paragraphs(p) if p.waiting()) {
         return None;
@@ -447,6 +523,15 @@ pub(crate) fn node_lines<'a>(view: SemanticView<'a>, i: usize) -> Option<(Cow<'a
     }
     if n.input.is_none() && (!spec.cold.uncopied.is_empty() || !spec.cold.a11y_replacements.is_empty()) {
         uncopied::strip_lines(&content, spec, &mut lines);
+    } else if n.input.is_some() && !n.is_secure() {
+        let misspelled = spelling::field_display_misspelled(view, i, &content);
+        if !misspelled.is_empty() {
+            lines = spelling::split_lines_for_spelling(&content, lines, &misspelled, LINK_BASE as usize - 2);
+        }
+    }
+    lines = runs::chunk_lines(&content, lines);
+    if lines.len() > (LINK_BASE as usize - 2) {
+        return None;
     }
     Some((content, lines))
 }

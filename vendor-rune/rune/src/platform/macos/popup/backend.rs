@@ -2,12 +2,12 @@
 //! Metal `CAMetalLayer` surfaces sharing the parent window's live [`Gpu`](crate::render::Gpu).
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use objc2::MainThreadMarker;
 use objc2::rc::{Retained, Weak};
 use objc2_app_kit::{NSApplication, NSEventType, NSWindow};
+use rustc_hash::FxHashMap;
 
 use super::geometry::{
     MacScreenMetrics, ResolvedMacPopupFrame, parent_local_to_screen_top_left,
@@ -47,7 +47,8 @@ pub(crate) struct MacPopupBackend {
     parent_observers: Option<ParentWindowObservers>,
     monitors: Option<MacPopupMonitors>,
     mailbox: Rc<RefCell<MacPopupMailbox>>,
-    entries: HashMap<PopupId, MacPopupEntry>,
+    /// Keyed by trusted internal `PopupId`s (`u64`), so Fx-hashed.
+    entries: FxHashMap<PopupId, MacPopupEntry>,
     order: Vec<PopupId>,
 }
 
@@ -61,7 +62,7 @@ impl MacPopupBackend {
             parent_observers: None,
             monitors: None,
             mailbox: Rc::new(RefCell::new(MacPopupMailbox::default())),
-            entries: HashMap::new(),
+            entries: FxHashMap::default(),
             order: Vec::new(),
         }
     }
@@ -154,37 +155,25 @@ impl MacPopupBackend {
 
         // Drive explicit `PanelLifecycle` teardown strictly in order:
         // `DropGpuSurface` -> `DetachChildWindow` (if attached) -> `OrderOutAndClosePanel`.
-        let mut effects: Vec<PanelEffect> =
-            lifecycle::step(&mut entry.lifecycle, PanelEvent::BeginClose)
-                .into_iter()
-                .collect();
-        while let Some(effect) = effects.pop() {
-            match effect {
+        let mut effects = lifecycle::step(&mut entry.lifecycle, PanelEvent::BeginClose);
+        while let Some(effect) = effects.into_iter().next() {
+            effects = match effect {
                 PanelEffect::DropGpuSurface => {
                     if let Some(mut surface) = entry.surface.take() {
                         surface.teardown();
                     }
-                    effects.extend(lifecycle::step(
-                        &mut entry.lifecycle,
-                        PanelEvent::SurfaceDropped,
-                    ));
+                    lifecycle::step(&mut entry.lifecycle, PanelEvent::SurfaceDropped)
                 }
                 PanelEffect::DetachChildWindow => {
                     entry.panel.detach_from_parent(&entry.parent_window);
-                    effects.extend(lifecycle::step(
-                        &mut entry.lifecycle,
-                        PanelEvent::ChildDetached,
-                    ));
+                    lifecycle::step(&mut entry.lifecycle, PanelEvent::ChildDetached)
                 }
                 PanelEffect::OrderOutAndClosePanel => {
                     entry.panel.order_out_and_close();
-                    effects.extend(lifecycle::step(
-                        &mut entry.lifecycle,
-                        PanelEvent::PanelClosed,
-                    ));
+                    lifecycle::step(&mut entry.lifecycle, PanelEvent::PanelClosed)
                 }
-                _ => {}
-            }
+                _ => crate::machine::Effects::none(),
+            };
         }
         debug_assert!(entry.surface.is_none());
         debug_assert!(entry.lifecycle.is_closed());
@@ -537,8 +526,7 @@ impl PopupBackend for MacPopupBackend {
     }
 
     fn shutdown(&mut self) {
-        let ids: Vec<PopupId> = self.order.iter().copied().rev().collect();
-        for id in ids {
+        while let Some(id) = self.order.pop() {
             self.run_close_lifecycle(id);
         }
         self.monitors = None;

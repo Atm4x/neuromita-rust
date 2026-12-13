@@ -26,7 +26,8 @@ pub(crate) use relations::{
 };
 #[cfg(debug_assertions)]
 pub(crate) use relations::warn_nameless;
-pub(super) use relations::{content_name, in_tree, in_tree_visible};
+pub(crate) use relations::in_tree_visible;
+pub(super) use relations::{content_name, in_tree};
 
 /// Explicit author accessible name: `El::label`, else the words of `El::labelled_by`.
 pub(crate) fn acc_author_name<'a>(n: &'a Node, lookup: impl FnOnce(&str) -> Option<String>) -> Option<Cow<'a, str>> {
@@ -43,6 +44,63 @@ pub(crate) fn resolve_acc_name<'a, 'b>(
 ) -> (Option<Cow<'b, str>>, bool) where 'a: 'b {
     if let Some(name) = author.or_else(|| content.filter(|s| !s.trim().is_empty())) { return (Some(name), false); }
     match help_name(view, i) { Some(w_help) => (Some(w_help), true), None => (None, false) }
+}
+
+/// Computed accessible name for node `i`, matching what AccessKit exposes (`El::label`,
+/// `El::labelled_by`, spoken text, descendant content for content-named roles, or
+/// non-truncation `El::help` fallback). Returns `None` for secure nodes and their
+/// descendants.
+pub(crate) fn accessible_name(
+    view: SemanticView<'_>,
+    i: usize,
+    rels: &Relations<'_>,
+) -> Option<String> {
+    if view.node_is_secure(i) {
+        return None;
+    }
+    let n = view.nodes().get(i)?;
+    let input = n.input.as_deref();
+    let text_spec = n.text_spec().filter(|_| input.is_none());
+    let resolved_role = role(view, i);
+    let lookup_words = |k: &str| rels.keyed(view, i, k).map(|j| words(view, j));
+    let author = acc_author_name(n, &lookup_words);
+    let has_author = author.is_some();
+    let spoken = text_spec.map(text::spoken_text);
+    let spoken_non_blank = spoken.as_deref().filter(|s| !s.trim().is_empty());
+    let named_from_children = resolved_role
+        .is_some_and(|r| roles::named_from_content(r) || roles::named_by_accesskit(r));
+    let cname = (!has_author && text_spec.is_none() && named_from_children)
+        .then(|| content_name(view, i))
+        .filter(|s| !s.is_empty());
+    let read_through =
+        resolved_role == Some(Role::ListItem) && !view.can_focus(i) && !n.focus.selected;
+    let (acc_name, help_as_name) = resolve_acc_name(
+        view,
+        i,
+        author,
+        spoken_non_blank.or(cname.as_deref()).map(Cow::Borrowed),
+    );
+    if read_through && !has_author && !help_as_name {
+        return None;
+    }
+    acc_name.map(Cow::into_owned)
+}
+
+/// Computed accessible name for an inline text link (`El::link`), matching AccessKit
+/// (`a11y/text.rs`): explicit `Link::label` as-is (including blank labels), else the spoken slice,
+/// never falling back to `Link::help`. Returns `None` for redacted text.
+pub(crate) fn inline_link_accessible_name(
+    spec: &crate::el::TextSpec,
+    input: Option<&crate::el::InputSpec>,
+    link: &crate::text::Link,
+) -> Option<String> {
+    if spec.redacted {
+        return None;
+    }
+    Some(match link.label.as_deref() {
+        Some(label) => label.to_owned(),
+        None => text::spoken_slice_with(spec, input, link.start, link.end).into_owned(),
+    })
 }
 
 /// WAI-ARIA AccName 1.2 accessible-description cascade shared by AccessKit and the web DOM mirror:
@@ -87,7 +145,7 @@ pub(crate) fn role(view: SemanticView<'_>, i: usize) -> Option<Role> {
         labelled: n.label.as_deref().is_some_and(|l| !l.trim().is_empty()),
         keyed: n.key.is_some(),
         has_text: text_spec.is_some_and(|t| !text::spoken_text(t).trim().is_empty() || t.redacted),
-        image: n.vis.pixels.is_some() || n.vis.surface.is_some(),
+        image: n.vis.pixels.is_some() || n.vis.has_surface(),
     };
     // A control the keyboard reaches, declares custom accessibility actions, is an explicit
     // `role("group")` with a role description, or clips/scrolls as an AccessKit proxy viewport
@@ -134,10 +192,10 @@ pub(super) fn print(view: SemanticView<'_>, i: usize, resolved_role: Role, w: &W
     (n.a11y.level, n.a11y.expanded, n.a11y.checked, view.node_disabled(i), view.has_image_menu(i),
         n.a11y.live, n.a11y.explicit_group).hash(&mut h);
     if let Some(m) = n.a11y.more.as_deref() {
-        (&m.description, &m.value, &m.set, &m.shortcut, m.invalid, m.read_only, m.sorted, m.busy,
+        (&m.description, &m.value, &m.set, &m.shortcut, m.flags, m.read_only, m.sorted, m.busy,
             m.row_count, m.column_count, m.row_index, m.column_index).hash(&mut h);
         (m.row_span, m.column_span).hash(&mut h);
-        (&m.role_description, m.multiselectable, m.required, m.has_popup, m.orientation, m.auto_complete, m.current, m.list_start).hash(&mut h);
+        (&m.role_description, m.has_popup, m.orientation, m.auto_complete, m.current, m.list_start).hash(&mut h);
         [m.labelled_by.as_deref(), m.described_by.as_deref()].map(|k| k.and_then(|k| rels.keyed(view, i, k)).map(|j| words(view, j))).hash(&mut h);
         (m.proxy.clip, m.proxy.scroll_y.map(|v| v.map(f64::to_bits)), m.proxy.selected,
             m.proxy.actions, m.proxy.omit_bounds, m.proxy.modal, m.proxy.actions.is_some() && w.delegated_a11y).hash(&mut h);
@@ -150,7 +208,7 @@ pub(super) fn print(view: SemanticView<'_>, i: usize, resolved_role: Role, w: &W
         }
     }
     rels.active_descendant(view, i).map(|j| nodes[j].id.0).hash(&mut h);
-    n.text_cut(view.scale()).hash(&mut h);
+    n.text_cut(view.node_tables(), view.scale()).hash(&mut h);
     let secure = n.is_secure();
     let long_field = text::uses_long_field(view, i);
     (secure, long_field).hash(&mut h);
@@ -164,7 +222,7 @@ pub(super) fn print(view: SemanticView<'_>, i: usize, resolved_role: Role, w: &W
                 (
                     pt.id(),
                     pt.view_box_size().map(|[w, h]| [w.to_bits(), h.to_bits()]),
-                    n.inset.map(f32::to_bits),
+                    view.node_inset(n).map(f32::to_bits),
                 ).hash(&mut h);
             } else {
                 match long_key {
@@ -224,6 +282,19 @@ pub(super) fn print(view: SemanticView<'_>, i: usize, resolved_role: Role, w: &W
             if !long_field {
                 view.input_scroll(&n.path).map(f32::to_bits).hash(&mut h);
             }
+            input.spellcheck.hash(&mut h);
+            if input.spellcheck && !long_field {
+                input.spellcheck_skip.hash(&mut h);
+                crate::spell::revision().hash(&mut h);
+                if e.focused {
+                    view.spell_pause_caret(&n.path, e.range()).hash(&mut h);
+                }
+                if !e.is_plain() {
+                    for (r, _) in e.pills() {
+                        (r.start, r.end).hash(&mut h);
+                    }
+                }
+            }
         }
         (e.focused, &input.placeholder, input.single_line, input.access.is_some(), view.is_node_read_only(i)).hash(&mut h);
     }
@@ -242,13 +313,13 @@ pub(super) fn print(view: SemanticView<'_>, i: usize, resolved_role: Role, w: &W
     // Selection scope and group host: `Node::selection_group` is private to `runtime`, so hash
     // the host flag it decides (`is_caret_browsing_node`, the one thing in this print the flag
     // changes) alongside the scope that turns it off.
-    (n.selection_off, view.is_caret_browsing_node(n)).hash(&mut h);
+    (n.selection_off(), view.is_caret_browsing_node(n)).hash(&mut h);
     if n.input.is_none() && view.is_caret_browsing_node(n) {
         text::caret_selection(view, i)
             .map(|s| (s.anchor.node.0, s.anchor.character_index, s.focus.node.0, s.focus.character_index))
             .hash(&mut h);
     }
-    (view.allowed(i), view.can_focus(i), n.inert, w.delegated_a11y && roles::composite_item(resolved_role)).hash(&mut h);
+    (view.allowed(i), view.can_focus(i), n.inert(), w.delegated_a11y && roles::composite_item(resolved_role)).hash(&mut h);
     if let Some(st) = view.scroll_state(n.id).filter(|_| n.scroll.is_some()) {
         [st.offset.to_bits(), st.max.to_bits(), st.x.offset.to_bits(), st.x.max.to_bits()].hash(&mut h);
         [f64::from(st.drawn_x), st.drawn.y()].map(f64::to_bits).hash(&mut h);
@@ -262,8 +333,8 @@ pub(super) fn print(view: SemanticView<'_>, i: usize, resolved_role: Role, w: &W
     w.hash_clip(&mut h);
     w.scrolled.hash(&mut h);
     view.scale().to_bits().hash(&mut h);
-    view.drawn_scale().get(i).map(|v| v.to_bits()).hash(&mut h);
-    (n.vis.pixels.is_some(), n.vis.surface.is_some()).hash(&mut h);
+    view.drawn_scale().get(i).copied().unwrap_or(1.0).to_bits().hash(&mut h);
+    (n.vis.pixels.is_some(), n.vis.has_surface()).hash(&mut h);
     // A grid's rows, each kept while unchanged.
     if let Some(g) = n.vis.grid.as_deref() {
         g.rows.iter().for_each(|row| (std::rc::Rc::as_ptr(row) as usize).hash(&mut h));
@@ -327,7 +398,7 @@ pub(super) fn build_node(view: SemanticView<'_>, i: usize, resolved_role: Role, 
     let mut node = AkNode::new(resolved_role);
     // Disabled is what the app says (or an inert subtree); an element that only contains an
     // open modal isn't. Actions go only where input may.
-    let enabled = !view.node_disabled(i) && !n.inert;
+    let enabled = !view.node_disabled(i) && !n.inert();
     let actionable = enabled && view.allowed(i);
     if let Some(key) = n.key.as_deref() { node.set_author_id(key); }
     let more = n.a11y.more.as_deref();
@@ -370,14 +441,14 @@ pub(super) fn build_node(view: SemanticView<'_>, i: usize, resolved_role: Role, 
     }
     if let Some(rd) = role_description(view, i) { node.set_role_description(rd); }
     if let Some(m) = more {
-        if m.invalid { node.set_invalid(accesskit::Invalid::True); }
+        if m.invalid() { node.set_invalid(accesskit::Invalid::True); }
         if m.read_only { node.set_read_only(); }
         if let Some(asc) = m.sorted {
             node.set_sort_direction(if asc { accesskit::SortDirection::Ascending } else { accesskit::SortDirection::Descending });
         }
         if m.busy { node.set_busy(); }
-        if m.multiselectable { node.set_multiselectable(); }
-        if m.required { node.set_required(); }
+        if m.multiselectable() { node.set_multiselectable(); }
+        if m.required() { node.set_required(); }
         set_ak_enum!(node, m.has_popup, set_has_popup, HasPopup => AkPopup { Menu, Listbox, Tree, Grid, Dialog });
         set_ak_enum!(node, m.orientation, set_orientation, Orientation => AkOrient { Horizontal, Vertical });
         set_ak_enum!(node, m.auto_complete, set_auto_complete, AutoComplete => AkAuto { Inline, List, Both });
@@ -394,12 +465,12 @@ pub(super) fn build_node(view: SemanticView<'_>, i: usize, resolved_role: Role, 
         }
         if let Some(keys) = m.shortcut.as_deref() { node.set_keyboard_shortcut(keys); }
         if let Some((pos, _)) = m.set { node.set_position_in_set(pos.saturating_sub(1)); }
-        if let Some(rows) = m.row_count { node.set_row_count(rows); }
-        if let Some(cols) = m.column_count { node.set_column_count(cols); }
-        if let Some(r) = m.row_index { node.set_row_index(r.saturating_sub(1)); }
-        if let Some(c) = m.column_index { node.set_column_index(c.saturating_sub(1)); }
-        if let Some(r) = m.row_span { node.set_row_span(r); }
-        if let Some(c) = m.column_span { node.set_column_span(c); }
+        if let Some(rows) = m.row_count { node.set_row_count(rows as usize); }
+        if let Some(cols) = m.column_count { node.set_column_count(cols as usize); }
+        if let Some(r) = m.row_index { node.set_row_index((r as usize).saturating_sub(1)); }
+        if let Some(c) = m.column_index { node.set_column_index((c as usize).saturating_sub(1)); }
+        if let Some(r) = m.row_span { node.set_row_span(r.get() as usize); }
+        if let Some(c) = m.column_span { node.set_column_span(c.get() as usize); }
     }
     let mut owns = Vec::new();
     if let Some(j) = more.and_then(|m| m.owns.as_deref()).and_then(|k| rels.related_target(view, i, k)) {
@@ -496,7 +567,7 @@ pub(super) fn build_node(view: SemanticView<'_>, i: usize, resolved_role: Role, 
     }
     // A disabled-but-focusable control (`El::aria_disabled`) can still take assistive focus
     // while activation actions stay gated behind `actionable`.
-    if focusable && !n.inert && view.allowed(i) { node.add_action(Ak::Focus); }
+    if focusable && !n.inert() && view.allowed(i) { node.add_action(Ak::Focus); }
     // What a pointer or keyboard user can do to it, routed to the same handlers.
     if actionable {
         if handlers.is_some_and(|h| h.on_press.is_some()) || input.is_some() || (w.delegated_a11y && roles::composite_item(resolved_role)) { node.add_action(Ak::Click); }

@@ -105,10 +105,13 @@ pub fn card(key: &str, padding: f32, gap: f32) -> El {
         .padding(padding)
         .gap(gap)
 }
-pub fn button(key: &str, title: String, icon: Option<char>, accent: bool) -> El {
-    button_enabled(key, title, icon, accent, true)
+pub fn button(key: &str, title: String, icon: Option<char>, accent: bool, decorate: impl FnOnce(El) -> El) -> rune_kit::headless::Button {
+    button_enabled(key, title, icon, accent, true, decorate)
 }
-pub fn button_enabled(
+pub fn button_enabled(key: &str, title: String, icon: Option<char>, accent: bool, enabled: bool, decorate: impl FnOnce(El) -> El) -> rune_kit::headless::Button {
+    rune_kit::headless::Button::new(decorate(button_visual(key, title, icon, accent, enabled))).disabled(!enabled)
+}
+pub fn button_visual(
     key: &str,
     title: String,
     icon: Option<char>,
@@ -118,10 +121,7 @@ pub fn button_enabled(
     let ink = if enabled { TEXT } else { MUTED };
     let mut b = row()
         .key(key)
-        .role("button")
         .label(&title)
-        .focusable(enabled)
-        .disabled(!enabled)
         .focus_ring(2.0, 1.0, c(ACCENT))
         .h(38.0)
         .px(if title.is_empty() { 0.0 } else { 12.0 })
@@ -152,12 +152,7 @@ pub fn switch(s: &State, key: &str, title: String, on: bool, edit: Edit, enabled
 }
 pub fn switch_control(key: &str,title: String,on: bool,enabled: bool,action: impl Fn(&mut State)+'static) -> El { switch_for(key,title,on,enabled,action) }
 pub fn switch_for<S: 'static>(key: &str,title: String,on: bool,enabled: bool,action: impl Fn(&mut S)+'static) -> El {
-    el().key(key)
-        .role("switch")
-        .label(title)
-        .checked(on)
-        .focusable(enabled)
-        .disabled(!enabled)
+    let visual = el().key(key)
         .focus_ring(2.0, 1.0, c(ACCENT))
         .size(42.0, 22.0)
         .radius(11.0)
@@ -186,8 +181,12 @@ pub fn switch_for<S: 'static>(key: &str,title: String,on: bool,enabled: bool,act
                 }))
                 .border(1.0, c(SETTINGS_SWITCH_KNOB_BORDER))
                 .motion(rune::Spring::new(0.14, 0.0)),
-        )
-        .on_press(move |s: &mut S| if enabled { action(s) })
+        );
+    rune_kit::headless::Switch::new(on, visual)
+        .label(title)
+        .disabled(!enabled)
+        .on_toggle(action)
+        .build()
 }
 pub fn toggle_row(
     s: &State,
@@ -252,7 +251,12 @@ pub fn busy_field_trigger(key: &str, value: String, badge: Option<String>) -> El
 }
 
 pub fn worker_choices_loading(s: &State) -> bool {
-    !s.preview && s.inventory.is_none() && s.worker_catalog_error.is_none()
+    !s.preview && s.hub.catalog_observation.awaiting()
+        && matches!(s.connection, super::state::Connection::Connecting | super::state::Connection::Connected(_))
+}
+
+pub fn voice_choices_loading(s: &State) -> bool {
+    !s.preview && s.hub.voice_inventory.is_none()
         && matches!(s.connection, super::state::Connection::Connecting | super::state::Connection::Connected(_))
 }
 
@@ -313,12 +317,8 @@ pub fn collapsible_trailing(s: &State, key: &'static str, title: String, subtitl
     if let Some(subtitle) = subtitle {
         copy = copy.child(hint(subtitle));
     }
-    let header = row()
+    let visual = row()
         .key(format!("settings-section-{key}"))
-        .role("button")
-        .label(title)
-        .expanded(open)
-        .focusable(true)
         .focus_ring(2.0, 1.0, c(ACCENT))
         .min_h(h)
         .px(16.0)
@@ -339,10 +339,17 @@ pub fn collapsible_trailing(s: &State, key: &'static str, title: String, subtitl
             if open { '\u{f078}' } else { '\u{f054}' },
             13.0,
             SETTINGS_ARROW,
-        ))
+        ));
+    let epoch = s.navigation_epoch();
+    let page = s.page;
+    let tab = s.settings_ui.tab;
+    let header = rune_kit::headless::Button::new(visual).label(title).expanded(open)
         .on_press(move |s: &mut State| {
-            s.settings_ui.expanded.insert(key, !open);
-        });
+            if s.navigation_epoch() == epoch && s.page == page && s.settings_ui.tab == tab {
+                let current = s.settings_ui.expanded.get(key).copied().unwrap_or(default_open);
+                s.settings_ui.expanded.insert(key, !current);
+            }
+        }).build();
     let root = col()
         .key(format!("settings-group-{key}"))
         .w_full()
@@ -393,18 +400,85 @@ pub fn form_kit() -> rune_kit::Kit {
     k
 }
 
-/// QLineEdit geometry used in editor forms. Keep the actual input on the centered text line.
-pub fn line_edit<S: 'static>(edit: &rune::TextEdit, key: &str, title: &str, placeholder: String, enabled: bool, secure: bool, revealed: bool, access: impl for<'a> Fn(&'a mut S) -> &'a mut rune::TextEdit + 'static) -> El {
-    line_edit_changed(edit,key,title,placeholder,enabled,secure,revealed,access,None)
+/// Native non-searchable select semantics, with the application's existing field chrome.
+pub fn form_select(key: &str, trigger: El, title: String, current: Option<&str>,
+    options: impl IntoIterator<Item = rune_kit::headless::SelectOption>, enabled: bool, width: f32,
+) -> rune_kit::headless::Select {
+    let kit = form_kit();
+    let metrics = rune_kit::PopupRowMetrics::kit(&kit);
+    let hover = kit.c.hover;
+    let check = kit.glyph.check_small;
+    let icon_color = kit.c.icon_base;
+    let font = kit.ty.ui_compact;
+    let ink = kit.c.text_base;
+    let surface = kit.elevate(col().min_w(width).max_w(600.0).min_h(0.0).radius(kit.radius.md)
+        .fill(kit.c.layer_01).border(1.0, kit.c.border_base), &kit.elevation.floating);
+    rune_kit::headless::Select::new(key).options(options).current(current).label(title)
+        .trigger(trigger).disabled(!enabled).gap(6.0).surface(surface)
+        .rows_container(col().key("rows").padding(4.0).items_stretch())
+        .wrap_rows(move |rows| kit.scroll_bar(col().key("select-scroll").max_h(320.0).min_h(0.0).shrink()
+            .scroll(rune::ScrollSpec::default()).child(rows)))
+        .render_option(move |opt| {
+            let item = row().h(metrics.height).pl(12.0).pr(6.0).gap(8.0).radius(metrics.radius).center_y()
+                .child(text(opt.label).font(font).color(ink).shrink().truncate().a11y_hidden())
+                .child(rune::spacer().a11y_hidden())
+                .child(el().key("indicator").size(16.0,16.0).center().a11y_hidden()
+                    .child(rune::icon(check,14.0).color(icon_color).opacity(if opt.selected {1.0}else{0.0})));
+            if opt.disabled { item.layer_opacity(0.5) } else { item.focus_highlight(hover) }
+        })
 }
-pub fn line_edit_changed<S: 'static>(edit: &rune::TextEdit, key: &str, title: &str, placeholder: String, enabled: bool, secure: bool, revealed: bool, access: impl for<'a> Fn(&'a mut S) -> &'a mut rune::TextEdit + 'static, change: Option<fn(&mut S,&mut rune::Tx)>) -> El {
+
+/// QLineEdit geometry used in editor forms. Keep the actual input on the centered text line.
+pub fn line_edit<S: 'static>(edit: &rune::TextEdit, key: &str, title: &str, placeholder: String, enabled: bool, access: impl for<'a> Fn(&'a mut S) -> &'a mut rune::TextEdit + 'static) -> El {
+    line_edit_changed(edit,key,title,placeholder,enabled,access,None)
+}
+fn line_edit_control(edit: &rune::TextEdit, title: &str, placeholder: String, enabled: bool) -> (rune_kit::Kit, rune_kit::TextInput) {
     let mut kit = form_kit();
     kit.metrics.field = Some(rune_kit::FieldMetrics { padding_x: 12.0, radius: 7.0, ..rune_kit::FieldMetrics::kit(&kit) });
-    let mut field = rune_kit::TextInput::new(edit).label(title).placeholder(placeholder).width(None).height(40.0)
-        .text_style(TextStyle::new(12.0,400.0).lh(18.0)).disabled(!enabled).on_edit(access);
-    if secure { field = field.secure().revealed(revealed); }
+    let field = rune_kit::TextInput::new(edit).label(title).placeholder(placeholder).width(None).height(40.0)
+        .text_style(TextStyle::new(12.0,400.0).lh(18.0)).disabled(!enabled);
+    (kit, field)
+}
+pub fn line_edit_changed<S: 'static>(edit: &rune::TextEdit, key: &str, title: &str, placeholder: String, enabled: bool, access: impl for<'a> Fn(&'a mut S) -> &'a mut rune::TextEdit + 'static, change: Option<fn(&mut S,&mut rune::Tx)>) -> El {
+    let (kit, field) = line_edit_control(edit, title, placeholder, enabled);
+    let mut field = field.on_edit(access);
     if let Some(change)=change {field=field.on_change(change);}
     field.build(&kit).key(key)
+}
+pub fn line_edit_opt<S: 'static>(edit: &rune::TextEdit, key: &str, title: &str, placeholder: String, enabled: bool, access: impl for<'a> Fn(&'a mut S) -> Option<&'a mut rune::TextEdit> + 'static) -> El {
+    let (kit, field) = line_edit_control(edit, title, placeholder, enabled);
+    field.on_edit_opt(access).build(&kit).key(key)
+}
+
+#[derive(Clone, Copy)]
+pub enum SecretFieldGeometry { Api, Voice }
+
+/// Native non-clone secret binding, preserving the existing form chrome and input key path.
+pub fn secret_line<S: 'static>(secret: &rune::SecretInput, key: &str, title: &str, placeholder: String, enabled: bool, geometry: SecretFieldGeometry,
+    access: impl for<'a> Fn(&'a mut S) -> Option<&'a mut rune::SecretInput> + 'static) -> El {
+    let kit = form_kit();
+    let mut metrics = rune_kit::FieldMetrics::kit(&kit);
+    let (height, style) = if matches!(geometry, SecretFieldGeometry::Api) {
+        metrics.padding_x = 12.0;
+        metrics.radius = 7.0;
+        (40.0, TextStyle::new(12.0, 400.0).lh(18.0))
+    } else { (38.0, TextStyle::new(12.0, 400.0)) };
+    let ink = kit.c.text_base;
+    let mut raw = rune::secret_input(secret, style).key("input")
+        .color(ink).placeholder(placeholder.clone(), kit.field_placeholder_color()).caret(ink, kit.selection())
+        .grow(1.0).shrink().min_w(0.0);
+    if enabled { raw = raw.on_secret_edit_opt(access); }
+    let field = rune_kit::headless::TextField::wrap(raw).single_line().label(title)
+        .placeholder_text(placeholder).disabled(!enabled).build();
+    let value = row().key("value").grow(1.0).shrink().min_w(0.0).gap(6.0).center_y().clip_rounded(0.0)
+        .child(el().w((metrics.padding_x - 6.0).max(0.0))).child(field);
+    let focused = enabled && secret.is_focused();
+    let shell = rune_kit::headless::TextField::textbox_container(row()).key(key).w_full().h(height)
+        .pr(metrics.padding_x).gap(8.0).child(value).radius(metrics.radius).token_motion(kit.motion.control);
+    let shell = kit.hover_surface(shell, kit.c.bg_base, kit.c.hover, false, enabled && !focused);
+    let shell = if focused { shell.outline(metrics.focus_width, metrics.focus_offset, kit.c.border_focus) }
+        else { kit.elevate(shell, kit.elevation.input()) };
+    kit.disabled_dim(shell, !enabled)
 }
 
 pub fn read_only_field(key: &str, title: &str, value: String, arrow: bool) -> El {
@@ -442,17 +516,17 @@ pub fn spinbox<S: 'static>(edit: &rune::TextEdit, key: &str, title: &str, enable
     row().w(110.0).h(36.0).radius(8.0).clip_rounded(8.0).fill(c(SETTINGS_FIELD)).border(1.0,c(SETTINGS_BORDER)).items_center()
         .child(col().grow(1.0).min_w(0.0).h(34.0).radius(7.0).fill(surface).child(input))
         .child(col().w(18.0).gap(0.0).fill(surface).children([(1, "up", '\u{f077}'), (-1, "down", '\u{f078}')].into_iter().map(|(step, dir, icon)| {
-            let arrow = el().key(format!("{key}-{dir}")).role("button")
-                .label(if step > 0 { "+" } else { "\u{2212}" })
-                .focusable(enabled).disabled(!enabled)
+            let visual = el().key(format!("{key}-{dir}"))
                 .size(18.0, 17.0).center()
                 .child(glyph(icon, 8.0, MUTED).layer_opacity(if enabled { 1.0 } else { 0.5 }));
-            if enabled {
-                let commit = commit.clone();
-                arrow.hover_fill(c(SETTINGS_BUTTON_HOVER)).on_press(move |s: &mut S| commit(s, step))
-            } else {
-                arrow
-            }
+            let visual = if enabled { visual.hover_fill(c(SETTINGS_BUTTON_HOVER)) } else { visual };
+            let commit = commit.clone();
+            rune_kit::headless::Button::new(visual)
+                .label(if step > 0 { "+" } else { "\u{2212}" })
+                .disabled(!enabled)
+                .press_on_return(false)
+                .on_press(move |s: &mut S| commit(s, step))
+                .build()
         })))
 }
 
@@ -500,19 +574,23 @@ pub fn checkbox(
     edit: Edit,
     enabled: bool,
 ) -> El {
-    let enabled = enabled && !s.settings_locked();
-    el().key(key)
-        .role("checkbox")
-        .label(title)
-        .checked(checked)
-        .focusable(enabled)
-        .disabled(!enabled)
+    checkbox_for(key, title, checked, enabled && !s.settings_locked(),
+        move |s: &mut State| s.edit_settings(edit.clone()))
+}
+
+pub fn checkbox_for<S: 'static>(key: &str, title: String, checked: bool, enabled: bool,
+    action: impl Fn(&mut S) + 'static) -> El {
+    let visual = el().key(key)
         .focus_ring(2.0, 1.0, c(ACCENT))
         .size(20.0, 20.0)
         .radius(5.0)
         .center()
         .border(1.0, c(if checked { ACCENT_HOVER } else { MUTED }))
         .fill(c(if checked { ACCENT } else { SETTINGS_FIELD }))
-        .children(checked.then(|| glyph('\u{f00c}', 11.0, TEXT)))
-        .on_press(move |s: &mut State| s.edit_settings(edit.clone()))
+        .children(checked.then(|| glyph('\u{f00c}', 11.0, TEXT)));
+    rune_kit::headless::Checkbox::new(checked, visual)
+        .label(title)
+        .disabled(!enabled)
+        .on_toggle(action)
+        .build()
 }

@@ -9,6 +9,10 @@ use crate::runtime::types::NodeRare;
 fn needs_node_rare_meta(meta: &ColdMeta) -> bool {
     meta.custom_role.is_some()
         || meta.trace_namespace.is_some()
+        || meta.window_drag != crate::el::WindowDrag::None
+        || meta.ime_purpose != crate::ImePurpose::Normal
+        || meta.motion_overflow.is_some()
+        || meta.hover_within_overflow.is_some()
         || meta.pixel_aspect.is_some()
         || meta.aspect_fit.is_some()
         || meta.input.is_some()
@@ -35,42 +39,48 @@ fn needs_node_cold_core(c: &crate::el::ElCold, meta: &ColdMeta) -> bool {
 
 #[inline]
 fn needs_node_rare(c: &crate::el::ElCold, meta: &ColdMeta) -> bool {
-    let base = needs_node_rare_meta(meta)
-        || c.trace_name.is_some()
-        || c.ride_bottom.is_some()
-        || !c.live.is_empty()
-        || c.looping.is_some()
-        || c.loop_times.is_some()
-        || c.frame_motion.is_some()
-        || c.opacity_motion.is_some()
-        || c.lead.is_some()
-        || c.transition_motion.is_some()
-        || c.transition_opacity_motion.is_some()
-        || c.enter_in_instant
-        || c.matched.is_some()
-        || c.matched_motion.is_some()
-        || c.above.is_some()
-        || c.above_boundary.is_some()
-        || c.portal.as_deref().is_some_and(|p| p.overlay_target.is_some() || p.meta.is_some() || p.escape_band.is_some() || p.owns_portal)
-        || c.span_y_of.is_some()
-        || c.scroll_edges != crate::el::ScrollEdges::default()
-        || c.wheel_scrolls.is_some()
-        || c.stick_bottom_stop.is_some()
-        || c.scroll_snap.is_some()
-        || c.sticky.is_some()
-        || c.growth.is_some()
-        || c.glide.is_some()
-        || c.material.is_some()
-        || c.native_view.is_some()
-        || !c.help_icons.is_empty()
-        || c.help_cut_target.is_some()
-        || c.help_cut_rest != 0
-        || c.help_delay.is_some()
-        || c.help_anchor.is_some()
-        || !c.data.is_empty()
-        || c.retained_layer.is_some();
+    if needs_node_rare_meta(meta) {
+        return true;
+    }
+    let Some(r) = c.rare.get() else {
+        return false;
+    };
+    let base = r.trace_name.is_some()
+        || r.ride_bottom.is_some()
+        || !r.live.is_empty()
+        || r.looping.is_some()
+        || r.loop_times.is_some()
+        || r.frame_motion.is_some()
+        || r.opacity_motion.is_some()
+        || r.lead.is_some()
+        || r.transition_motion.is_some()
+        || r.transition_opacity_motion.is_some()
+        || r.enter_in_instant
+        || r.matched.is_some()
+        || r.matched_motion.is_some()
+        || r.above.is_some()
+        || r.above_boundary.is_some()
+        || r.portal.as_deref().is_some_and(|p| p.overlay_target.is_some() || p.meta.is_some() || p.escape_band.is_some() || p.owns_portal)
+        || r.span_y_of.is_some()
+        || r.scroll_edges != crate::el::ScrollEdges::default()
+        || r.wheel_scrolls.is_some()
+        || r.stick_bottom_stop.is_some()
+        || r.scroll_snap.is_some()
+        || r.sticky.is_some()
+        || r.growth.is_some()
+        || r.glide.is_some()
+        || r.material.is_some()
+        || r.native_view.is_some()
+        || !r.help_icons.is_empty()
+        || r.help_cut_target.is_some()
+        || r.help_cut_rest != 0
+        || r.help_delay.is_some()
+        || r.help_anchor.is_some()
+        || r.large_content.is_some()
+        || !r.data.is_empty()
+        || r.retained_layer.is_some();
     #[cfg(debug_assertions)]
-    let base = base || c.scroll_source.is_some();
+    let base = base || r.scroll_source.is_some();
     base
 }
 
@@ -85,6 +95,7 @@ fn node_cold_meta_only(meta: ColdMeta) -> NodeCold {
             trace_namespace: meta.trace_namespace,
             ride_bottom: None,
             live: Vec::new(),
+            retired_size_frac: 0,
             run_layout: None,
             tabular_layout: None,
             live_text_seen: None,
@@ -120,8 +131,14 @@ fn node_cold_meta_only(meta: ColdMeta) -> NodeCold {
             help_cut_rest: 0,
             help_delay: None,
             help_anchor: None,
+            large_content: None,
             data: Vec::new(),
             retained_layer: None,
+            window_drag: meta.window_drag,
+            ime_purpose: meta.ime_purpose,
+            motion_overflow: meta.motion_overflow,
+            hover_within_overflow: meta.hover_within_overflow,
+            inset_overflow: None,
             scroll_chrome: meta.scroll_chrome,
             #[cfg(debug_assertions)]
             scroll_source: None,
@@ -164,60 +181,77 @@ macro_rules! take_portal {
     (clone, $e:expr) => { $e.as_deref().and_then(crate::el::ElPortalCold::to_node) };
 }
 
+macro_rules! take_rare {
+    (move, $e:expr) => { $e.into_owned() };
+    (clone, $e:expr) => { &*$e };
+}
+
 macro_rules! node_cold_from {
     ($mode:ident, $c:ident, $m:ident, $has_rare:ident) => {{
         let help_side = if $m.mirror { $c.help_side.map(crate::el::mirror_side) } else { $c.help_side };
         let rare = if $has_rare {
-            let mut above = take_field!($mode, $c.above);
+            let r = take_rare!($mode, $c.rare);
+            let mut above = take_field!($mode, r.above);
             if $m.mirror && let Some(a) = &mut above { crate::el::mirror_anchor(a); }
-            let matched = take_field!($mode, $c.matched).map(|id| (id, $c.motion));
+            let mut sticky = take_field!($mode, r.sticky);
+            if $m.mirror_shadows && let Some(st) = &mut sticky {
+                crate::el::mirror_shadows(&mut st.shadows);
+            }
+            let matched = take_field!($mode, r.matched).map(|id| (id, $c.motion));
             crate::cold::Cold::from_owned(NodeRare {
                 custom_role: $m.custom_role,
                 input: $m.input,
-                trace_name: $c.trace_name,
+                trace_name: r.trace_name,
                 trace_namespace: $m.trace_namespace,
-                ride_bottom: $c.ride_bottom,
-                live: take_field!($mode, $c.live),
+                ride_bottom: r.ride_bottom,
+                live: take_field!($mode, r.live),
+                retired_size_frac: 0,
                 run_layout: None,
                 tabular_layout: None,
                 live_text_seen: None,
                 live_placeholder: None,
-                looping: take_field!($mode, $c.looping),
-                loop_times: $c.loop_times,
-                frame_motion: take_field!($mode, $c.frame_motion),
-                opacity_motion: take_field!($mode, $c.opacity_motion),
-                lead: $c.lead,
-                transition_motion: take_field!($mode, $c.transition_motion),
-                transition_opacity_motion: take_field!($mode, $c.transition_opacity_motion),
-                enter_in_instant: $c.enter_in_instant,
+                looping: take_field!($mode, r.looping),
+                loop_times: r.loop_times,
+                frame_motion: take_field!($mode, r.frame_motion),
+                opacity_motion: take_field!($mode, r.opacity_motion),
+                lead: r.lead,
+                transition_motion: take_field!($mode, r.transition_motion),
+                transition_opacity_motion: take_field!($mode, r.transition_opacity_motion),
+                enter_in_instant: r.enter_in_instant,
                 matched,
-                matched_motion: take_field!($mode, $c.matched_motion),
+                matched_motion: take_field!($mode, r.matched_motion),
                 above,
-                above_boundary: take_field!($mode, $c.above_boundary),
-                portal: take_portal!($mode, $c.portal),
-                span_y_of: take_field!($mode, $c.span_y_of),
+                above_boundary: take_field!($mode, r.above_boundary),
+                portal: take_portal!($mode, r.portal),
+                span_y_of: take_field!($mode, r.span_y_of),
                 resolved_anchor: None,
-                scroll_edges: $c.scroll_edges,
-                wheel_scrolls: take_field!($mode, $c.wheel_scrolls),
-                stick_bottom_stop: take_field!($mode, $c.stick_bottom_stop),
-                scroll_snap: take_field!($mode, $c.scroll_snap),
-                sticky: take_field!($mode, $c.sticky),
-                growth: take_field!($mode, $c.growth),
-                glide: $c.glide,
+                scroll_edges: r.scroll_edges,
+                wheel_scrolls: take_field!($mode, r.wheel_scrolls),
+                stick_bottom_stop: take_field!($mode, r.stick_bottom_stop),
+                scroll_snap: take_field!($mode, r.scroll_snap),
+                sticky,
+                growth: take_field!($mode, r.growth),
+                glide: r.glide,
                 pixel_aspect: $m.pixel_aspect,
                 aspect_fit: $m.aspect_fit,
-                material: $c.material,
-                native_view: take_field!($mode, $c.native_view),
-                help_icons: take_field!($mode, $c.help_icons),
-                help_cut_target: take_field!($mode, $c.help_cut_target),
-                help_cut_rest: $c.help_cut_rest,
-                help_delay: $c.help_delay,
-                help_anchor: take_field!($mode, $c.help_anchor),
-                data: take_field!($mode, $c.data),
-                retained_layer: take_field!($mode, $c.retained_layer),
+                material: r.material,
+                native_view: take_field!($mode, r.native_view),
+                help_icons: take_field!($mode, r.help_icons),
+                help_cut_target: take_field!($mode, r.help_cut_target),
+                help_cut_rest: r.help_cut_rest,
+                help_delay: r.help_delay,
+                help_anchor: take_field!($mode, r.help_anchor),
+                large_content: take_field!($mode, r.large_content),
+                data: take_field!($mode, r.data),
+                retained_layer: take_field!($mode, r.retained_layer),
+                window_drag: $m.window_drag,
+                ime_purpose: $m.ime_purpose,
+                motion_overflow: $m.motion_overflow,
+                hover_within_overflow: $m.hover_within_overflow,
+                inset_overflow: None,
                 scroll_chrome: $m.scroll_chrome,
                 #[cfg(debug_assertions)]
-                scroll_source: $c.scroll_source,
+                scroll_source: r.scroll_source,
             })
         } else {
             crate::cold::Cold::NONE
@@ -245,7 +279,7 @@ macro_rules! node_cold_from {
 
 #[cold]
 #[inline(never)]
-pub(super) fn pack_cold_owned(cold: crate::cold::Cold<crate::el::ElCold>, meta: ColdMeta) -> crate::cold::Cold<NodeCold> {
+pub(super) fn pack_cold_owned(cold: crate::el::ElColdSlot, meta: ColdMeta) -> crate::cold::Cold<NodeCold> {
     let Some(c_ref) = cold.get() else { return crate::cold::Cold::from_owned(node_cold_meta_only(meta)); };
     let rare = needs_node_rare(c_ref, &meta);
     if !rare && !needs_node_cold_core(c_ref, &meta) { return crate::cold::Cold::default(); }

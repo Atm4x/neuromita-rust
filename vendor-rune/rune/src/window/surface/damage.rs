@@ -18,17 +18,22 @@
 
 use crate::pixels::DirtyAtlasRect;
 use crate::render::{Instance, Kind};
+pub(crate) use rune_render::damaged::RectList;
 
 mod diff;
 mod images;
 mod occlude;
+mod plan;
+#[cfg(not(target_arch = "wasm32"))]
+mod scroll;
+mod trim;
 
 use diff::{
-    Scratch, add, area_u64, bounds, bounds_from_quad, changed_with_occlude, checked_bounds,
+    Scratch, add, area_u64, bounds, bounds_from_quad, changed_with_occlude_inline, checked_bounds,
     clip_bounds, cluster_many, intersect_rect, join,
 };
 #[cfg(test)]
-use diff::{changed, changed_general, middle_union};
+use diff::{changed, changed_general, changed_with_prefix, middle_union};
 
 /// Above this share of the window, a frame draws all of it.
 const MOST: f32 = 0.6;
@@ -77,7 +82,13 @@ struct Shape {
 
 #[inline]
 fn fade_stops_bits(stops: [f32; 2]) -> [u32; 2] {
-    let bits = |v: f32| if v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() };
+    let bits = |v: f32| {
+        if v == 0.0 {
+            0.0f32.to_bits()
+        } else {
+            v.to_bits()
+        }
+    };
     [bits(stops[0]), bits(stops[1])]
 }
 
@@ -90,7 +101,12 @@ pub(crate) struct Damage {
     shape: Option<Shape>,
     /// `Atlas::rasterized()` as of the last planned frame.
     atlas_rasterized: u64,
+    /// The current window draw synthesized a one-pixel present for an empty diff.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::window) synthetic_present: bool,
     scratch: Scratch,
+    #[cfg(not(target_arch = "wasm32"))]
+    scroll: scroll::ScrollScratch,
     /// The last change seen, however much was drawn (frame-profile).
     #[cfg_attr(not(feature = "frame-profile"), allow(dead_code))]
     pub(crate) seen: Option<[u32; 4]>,
@@ -107,220 +123,115 @@ pub(super) enum Area {
     Rects(Vec<[u32; 4]>),
 }
 
+/// Stack-backed equivalent of [`Area`] carrying up to `RECTS` rectangles inline (zero heap
+/// allocations).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum InlineArea {
+    #[default]
+    All,
+    Many,
+    Rects(RectList<[u32; 4]>),
+}
+
+impl InlineArea {
+    #[inline]
+    pub(super) fn from_area(area: Area) -> Self {
+        match area {
+            Area::All => Self::All,
+            Area::Many => Self::Many,
+            Area::Rects(r) => RectList::try_from_slice(&r).map_or(Self::All, Self::Rects),
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn into_area(self) -> Area {
+        match self {
+            Self::All => Area::All,
+            Self::Many => Area::Many,
+            Self::Rects(r) => Area::Rects(r.to_vec()),
+        }
+    }
+}
+
 /// What a frame draws.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum Plan {
     /// Everything, and why.
     All(&'static str),
     /// Redraw `draw` (`[x, y, width, height]` each), present `present` (`[x0, y0, x1, y1]` each).
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    Part { draw: Vec<[u32; 4]>, present: Vec<[i32; 4]> },
+    Part {
+        draw: Vec<[u32; 4]>,
+        present: Vec<[i32; 4]>,
+    },
+    /// Shift retained pixels by `blit`, redraw narrow `draw` strips, and present `present`.
+    #[cfg(not(target_arch = "wasm32"))]
+    ScrollBlit {
+        blit: crate::render::ScrollBlit,
+        draw: Vec<[u32; 4]>,
+        present: Vec<[i32; 4]>,
+    },
+}
+
+/// Stack-backed equivalent of [`Plan`] (zero heap allocations on partial frames).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) enum InlinePlan {
+    /// Everything, and why.
+    All(&'static str),
+    /// Redraw `draw` (`[x, y, width, height]` each), present `present` (`[x0, y0, x1, y1]` each).
+    Part {
+        draw: RectList<[u32; 4]>,
+        present: RectList<[i32; 4]>,
+    },
+    /// Shift retained pixels by `blit`, redraw narrow `draw` strips, and present `present`.
+    #[cfg(not(target_arch = "wasm32"))]
+    ScrollBlit {
+        blit: crate::render::ScrollBlit,
+        draw: RectList<[u32; 4]>,
+        present: RectList<[i32; 4]>,
+    },
+}
+
+impl InlinePlan {
+    #[inline]
+    pub(crate) fn into_plan(self) -> Plan {
+        match self {
+            Self::All(why) => Plan::All(why),
+            Self::Part { draw, present } => Plan::Part {
+                draw: draw.to_vec(),
+                present: present.to_vec(),
+            },
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::ScrollBlit {
+                blit,
+                draw,
+                present,
+            } => Plan::ScrollBlit {
+                blit,
+                draw: draw.to_vec(),
+                present: present.to_vec(),
+            },
+        }
+    }
 }
 
 /// Outcome of [`Damage::plan_with_images`]: the damage [`Plan`] plus the smallest `KIND_IMAGE`
 /// instance index whose atlas texels updated in place, if any.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct ImagePlan {
     pub(crate) plan: Plan,
     pub(crate) first_dirty_image: Option<usize>,
 }
 
-impl Damage {
-    /// Whether a loop-only frame (`Renderer::arm_loop` / `Renderer::arm_cycle`) may patch only
-    /// `patched` instead of going through `plan`: the swap chain, size and clear colour still
-    /// match, and the glyph atlas has had no eviction, new rasterization, pending GPU fill or
-    /// dirty CPU rows since the last frame (dirty rows fall through to `plan`, where
-    /// coverage-aware damage handles in-place atlas overwrites safely).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn can_patch_loop(
-        &self,
-        prev: Option<&[Instance]>,
-        instances: &[Instance],
-        patched: &[u32],
-        size: (u32, u32),
-        clear: [f32; 4],
-        swap: u64,
-        atlas: GlyphAtlas,
-        fade_stops: [f32; 2],
-    ) -> Result<(), &'static str> {
-        self.can_patch_loop_with(prev, instances, patched, size, clear, swap, atlas, fade_stops, whole_frames())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn can_patch_loop_with(
-        &self,
-        prev: Option<&[Instance]>,
-        _instances: &[Instance],
-        _patched: &[u32],
-        size: (u32, u32),
-        clear: [f32; 4],
-        swap: u64,
-        atlas: GlyphAtlas,
-        fade_stops: [f32; 2],
-        whole_frames: bool,
-    ) -> Result<(), &'static str> {
-        if whole_frames {
-            return Err("whole frames");
-        }
-        if !self.current(size, clear, swap) {
-            return Err("a new swap chain");
-        }
-        if !self.shape.is_some_and(|s| s.fade_stops == fade_stops_bits(fade_stops)) {
-            return Err("fade stops");
-        }
-        if prev.is_none() {
-            return Err("no previous frame");
-        }
-        if !self.shape.is_some_and(|s| s.atlas_resets == atlas.resets)
-            || self.atlas_rasterized != atlas.rasterized
-            || atlas.pending_fills
-            || atlas.dirty_rows
-        {
-            return Err("glyph atlas");
-        }
-        Ok(())
-    }
-
-    /// The frame about to draw `instances` into a `size` target cleared to `clear`, on swap chain
-    /// `swap`, with glyph atlas state `atlas` and global scroll-fade curve `fade_stops`;
-    /// `in_place` when nothing but its instances draws there. `prev` is the previously uploaded
-    /// UI frame (`Renderer::last_instances`).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn plan(
-        &mut self,
-        prev: Option<&[Instance]>,
-        instances: &[Instance],
-        size: (u32, u32),
-        clear: [f32; 4],
-        swap: u64,
-        atlas: GlyphAtlas,
-        fade_stops: [f32; 2],
-        in_place: bool,
-    ) -> Plan {
-        self.plan_with(prev, instances, size, clear, swap, atlas, fade_stops, in_place, whole_frames())
-    }
-
-    /// Like [`Self::plan`], also incorporating in-place `DirtyAtlasRect` updates so same-slot
-    /// `Pixels` updates damage only the affected `KIND_IMAGE` rects (or sub-rects) instead of
-    /// redrawing the whole window.
-    #[allow(clippy::too_many_arguments)]
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn plan_with_images(
-        &mut self,
-        prev: Option<&[Instance]>,
-        instances: &[Instance],
-        size: (u32, u32),
-        clear: [f32; 4],
-        swap: u64,
-        atlas: GlyphAtlas,
-        fade_stops: [f32; 2],
-        in_place: bool,
-        dirty_images: &[DirtyAtlasRect],
-    ) -> ImagePlan {
-        self.plan_with_images_and_whole(prev, instances, size, clear, swap, atlas, fade_stops, in_place, whole_frames(), dirty_images)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn plan_with(
-        &mut self,
-        prev: Option<&[Instance]>,
-        instances: &[Instance],
-        size: (u32, u32),
-        clear: [f32; 4],
-        swap: u64,
-        atlas: GlyphAtlas,
-        fade_stops: [f32; 2],
-        in_place: bool,
-        whole_frames: bool,
-    ) -> Plan {
-        self.plan_with_images_and_whole(prev, instances, size, clear, swap, atlas, fade_stops, in_place, whole_frames, &[]).plan
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn plan_with_images_and_whole(
-        &mut self,
-        prev: Option<&[Instance]>,
-        instances: &[Instance],
-        size: (u32, u32),
-        clear: [f32; 4],
-        swap: u64,
-        atlas: GlyphAtlas,
-        fade_stops: [f32; 2],
-        in_place: bool,
-        whole_frames: bool,
-        dirty_images: &[DirtyAtlasRect],
-    ) -> ImagePlan {
-        if size.0 == 0 || size.1 == 0 {
-            self.shape = None;
-            return ImagePlan { plan: Plan::All("empty"), first_dirty_image: None };
-        }
-        let fade_bits = fade_stops_bits(fade_stops);
-        let shape = Shape { size, clear, swap, atlas_resets: atlas.resets, fade_stops: fade_bits };
-        let prev_shape = self.shape;
-        let prev_rasterized = self.atlas_rasterized;
-        // Pending GPU fills with no new rasterizations mean existing glyph slots were queued for
-        // refill (e.g. `rows_uploaded` or `refill_gpu_masks`) while their instance bytes stay put.
-        let glyph_refill = atlas.pending_fills && atlas.rasterized == prev_rasterized;
-        let mut first_dirty_image = None;
-        let (now, why) = match (
-            in_place && !whole_frames,
-            crate::render::supports_clear(clear),
-            prev_shape.is_some_and(|s| s.size == size && s.clear == clear && s.swap == swap),
-            prev_shape.is_some_and(|s| s.fade_stops == fade_bits),
-            prev_shape.is_some_and(|s| s.atlas_resets == atlas.resets),
-            !glyph_refill,
-            prev,
-        ) {
-            (false, _, _, _, _, _, _) => (Area::All, if whole_frames { "whole frames" } else { "not in place" }),
-            (_, false, _, _, _, _, _) => (Area::All, "translucent clear"),
-            (_, _, false, _, _, _, _) => (Area::All, "new size, colour or swap chain"),
-            (_, _, _, false, _, _, _) => (Area::All, "fade stops"),
-            (_, _, _, _, false, _, _) => (Area::All, "glyph atlas reset"),
-            (_, _, _, _, _, false, _) => (Area::All, "glyph atlas fill"),
-            (_, _, _, _, _, _, None) => (Area::All, "no previous frame"),
-            (_, _, _, _, _, _, Some(last)) => {
-                let (now, why, mut seen) = classify_changed(last, instances, size, atlas, prev_rasterized, &mut self.scratch);
-                let (now, why) = match now {
-                    Area::Rects(existing) if !dirty_images.is_empty() => {
-                        match images::collect_image_damage(instances, dirty_images, size, &mut self.scratch.clip_stack) {
-                            images::ImageDamage::Whole => { seen = None; (Area::All, "image") }
-                            images::ImageDamage::None => (Area::Rects(existing), why),
-                            images::ImageDamage::Rects { rects, first_idx } => {
-                                first_dirty_image = Some(first_idx);
-                                images::merge_image_rects(existing, rects, size, &mut seen)
-                            }
-                        }
-                    }
-                    other => (other, why),
-                };
-                self.seen = seen;
-                (now, why)
-            }
-        };
-        self.shape = Some(shape);
-        self.atlas_rasterized = atlas.rasterized;
-        let plan = match now {
-            Area::All | Area::Many => Plan::All(why),
-            // Nothing changed: one pixel keeps the present, which DWM/Wayland composes again as is.
-            Area::Rects(r) if r.is_empty() => Plan::Part { draw: vec![[0, 0, 1, 1]], present: vec![[0, 0, 1, 1]] },
-            Area::Rects(r) => Plan::Part {
-                draw: r.iter().map(|r| [r[0], r[1], r[2] - r[0], r[3] - r[1]]).collect(),
-                present: r.iter().map(|r| r.map(|v| v as i32)).collect(),
-            },
-        };
-        ImagePlan { plan, first_dirty_image }
-    }
-
-    /// A new swap chain: the next frame draws whole.
-    pub(crate) fn reset(&mut self) { self.shape = None; }
-
-    /// The last frame drew into swap chain `swap` at this size and clear colour: a frame may draw
-    /// and present only part of it. False after `reset` or a configure (a new swap chain), so its
-    /// first frame, loop-only or not, goes through `plan` and draws whole.
-    pub(crate) fn current(&self, size: (u32, u32), clear: [f32; 4], swap: u64) -> bool {
-        self.shape.is_some_and(|s| s.size == size && s.clear == clear && s.swap == swap)
-    }
+/// Stack-backed equivalent of [`ImagePlan`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) struct InlineImagePlan {
+    pub(crate) plan: InlinePlan,
+    pub(crate) first_dirty_image: Option<usize>,
 }
 
 /// True only when `instances` is plain-root (no layers, effects, blurs, or unknown kinds) and
@@ -335,15 +246,23 @@ fn all_glyphs_covered(instances: &[Instance], rects: &[[u32; 4]], size: (u32, u3
     let mut has_visible_glyph = false;
     for inst in instances {
         match inst.kind() {
-            Some(Kind::Layer | Kind::LayerEnd | Kind::Effect | Kind::BackdropBlur) | None => return false,
+            Some(Kind::Layer | Kind::LayerEnd | Kind::Effect | Kind::BackdropBlur) | None => {
+                return false;
+            }
             Some(Kind::Glyph) => {
-                if !inst.rect.iter().all(|v| v.is_finite()) || !inst.clip.iter().all(|v| v.is_finite()) {
+                if !inst.rect.iter().all(|v| v.is_finite())
+                    || !inst.clip.iter().all(|v| v.is_finite())
+                {
                     return false;
                 }
-                let Some(maybe_r) = checked_bounds(inst, size) else { return false; };
+                let Some(maybe_r) = checked_bounds(inst, size) else {
+                    return false;
+                };
                 if let Some(gb) = maybe_r {
                     has_visible_glyph = true;
-                    if !rects.iter().any(|&dr| dr[0] <= gb[0] && dr[1] <= gb[1] && dr[2] >= gb[2] && dr[3] >= gb[3]) {
+                    if !rects.iter().any(|&dr| {
+                        dr[0] <= gb[0] && dr[1] <= gb[1] && dr[2] >= gb[2] && dr[3] >= gb[3]
+                    }) {
                         return false;
                     }
                 }
@@ -354,6 +273,7 @@ fn all_glyphs_covered(instances: &[Instance], rects: &[[u32; 4]], size: (u32, u3
     has_visible_glyph
 }
 
+#[cfg(test)]
 fn classify_changed(
     last: &[Instance],
     instances: &[Instance],
@@ -362,21 +282,56 @@ fn classify_changed(
     prev_rasterized: u64,
     scratch: &mut Scratch,
 ) -> (Area, &'static str, Option<[u32; 4]>) {
+    let (area, why, seen) =
+        classify_changed_from_inline(last, instances, size, atlas, prev_rasterized, scratch, 0);
+    (area.into_area(), why, seen)
+}
+
+fn classify_changed_from_inline(
+    last: &[Instance],
+    instances: &[Instance],
+    size: (u32, u32),
+    atlas: GlyphAtlas,
+    prev_rasterized: u64,
+    scratch: &mut Scratch,
+    skip_prefix: usize,
+) -> (InlineArea, &'static str, Option<[u32; 4]>) {
     let inplace_atlas_overwrite = atlas.dirty_rows && atlas.rasterized == prev_rasterized;
-    let (now, raw_unchanged) = changed_with_occlude(last, instances, size, scratch, !inplace_atlas_overwrite);
-    let seen = match &now { Area::Rects(r) => r.iter().copied().reduce(join), Area::All | Area::Many => None };
+    let (now, raw_unchanged) = changed_with_occlude_inline(
+        last,
+        instances,
+        size,
+        scratch,
+        !inplace_atlas_overwrite,
+        skip_prefix,
+    );
+    let seen = match now {
+        InlineArea::Rects(r) => r.iter().copied().reduce(join),
+        InlineArea::All | InlineArea::Many => None,
+    };
     let (out, why) = match now {
-        Area::Rects(r) if r.is_empty() && raw_unchanged && (atlas.dirty_rows || atlas.pending_fills || atlas.rasterized != prev_rasterized) => {
-            (Area::All, "glyph atlas")
+        InlineArea::Rects(r)
+            if r.is_empty()
+                && raw_unchanged
+                && (atlas.dirty_rows
+                    || atlas.pending_fills
+                    || atlas.rasterized != prev_rasterized) =>
+        {
+            (InlineArea::All, "glyph atlas")
         }
-        Area::Rects(r) if inplace_atlas_overwrite && !all_glyphs_covered(instances, &r, size) => {
-            (Area::All, "glyph atlas")
+        InlineArea::Rects(r)
+            if inplace_atlas_overwrite && !all_glyphs_covered(instances, &r, size) =>
+        {
+            (InlineArea::All, "glyph atlas")
         }
-        Area::Rects(r) if r.iter().map(|r| area_u64(*r)).sum::<u64>() as f32 > MOST * (u64::from(size.0) * u64::from(size.1)) as f32 => {
-            (Area::All, "most of it changed")
+        InlineArea::Rects(r)
+            if r.iter().map(|r| area_u64(*r)).sum::<u64>() as f32
+                > MOST * (u64::from(size.0) * u64::from(size.1)) as f32 =>
+        {
+            (InlineArea::All, "most of it changed")
         }
-        Area::All => (Area::All, "reordered"),
-        Area::Many => (Area::All, "many changed"),
+        InlineArea::All => (InlineArea::All, "reordered"),
+        InlineArea::Many => (InlineArea::All, "many changed"),
         other => (other, ""),
     };
     (out, why, seen)
@@ -395,7 +350,13 @@ struct PresentShape {
 /// transparent Wayland layer-shell overlay) can present only changed rectangles.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug)]
-#[cfg_attr(not(any(test, all(unix, not(target_vendor = "apple"), not(target_os = "android")))), allow(dead_code))]
+#[cfg_attr(
+    not(any(
+        test,
+        all(unix, not(target_vendor = "apple"), not(target_os = "android"))
+    )),
+    allow(dead_code)
+)]
 pub(crate) struct PresentInput {
     pub(crate) size: (u32, u32),
     pub(crate) swap: u64,
@@ -411,7 +372,13 @@ pub(crate) struct PresentInput {
 /// against the last presented frame whose pixels were described purely by its instances.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
-#[cfg_attr(not(any(test, all(unix, not(target_vendor = "apple"), not(target_os = "android")))), allow(dead_code))]
+#[cfg_attr(
+    not(any(
+        test,
+        all(unix, not(target_vendor = "apple"), not(target_os = "android"))
+    )),
+    allow(dead_code)
+)]
 pub(crate) struct PresentDamage {
     last: Vec<Instance>,
     shape: Option<PresentShape>,
@@ -420,12 +387,25 @@ pub(crate) struct PresentDamage {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(any(test, all(unix, not(target_vendor = "apple"), not(target_os = "android")))), allow(dead_code))]
+#[cfg_attr(
+    not(any(
+        test,
+        all(unix, not(target_vendor = "apple"), not(target_os = "android"))
+    )),
+    allow(dead_code)
+)]
 impl PresentDamage {
     /// Plans the dirty rectangles (`[left, top, right, bottom]` each) for the frame about to
     /// present and records it as the new presented baseline. Returns `None` for a whole present.
-    #[cfg_attr(not(all(unix, not(target_vendor = "apple"), not(target_os = "android"))), allow(dead_code))]
-    pub(crate) fn plan_and_commit(&mut self, instances: &[Instance], input: PresentInput) -> Option<Vec<[i32; 4]>> {
+    #[cfg_attr(
+        not(all(unix, not(target_vendor = "apple"), not(target_os = "android"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn plan_and_commit(
+        &mut self,
+        instances: &[Instance],
+        input: PresentInput,
+    ) -> Option<Vec<[i32; 4]>> {
         self.plan_and_commit_with(instances, input, whole_frames())
     }
 
@@ -449,19 +429,28 @@ impl PresentDamage {
         let prev_rasterized = self.atlas_rasterized;
         let glyph_refill = input.atlas.pending_fills && input.atlas.rasterized == prev_rasterized;
         let now = if prev_shape.is_some_and(|s| s == shape) && !glyph_refill {
-            classify_changed(&self.last, instances, input.size, input.atlas, prev_rasterized, &mut self.scratch).0
+            classify_changed_from_inline(
+                &self.last,
+                instances,
+                input.size,
+                input.atlas,
+                prev_rasterized,
+                &mut self.scratch,
+                0,
+            )
+            .0
         } else {
-            Area::All
+            InlineArea::All
         };
         self.last.clear();
         self.last.extend_from_slice(instances);
         self.shape = Some(shape);
         self.atlas_rasterized = input.atlas.rasterized;
         match now {
-            Area::All | Area::Many => None,
+            InlineArea::All | InlineArea::Many => None,
             // Nothing changed: one pixel keeps the present narrow instead of an empty whole-frame hint.
-            Area::Rects(r) if r.is_empty() => Some(vec![[0, 0, 1, 1]]),
-            Area::Rects(r) => Some(r.iter().map(|r| r.map(|v| v as i32)).collect()),
+            InlineArea::Rects(r) if r.is_empty() => Some(vec![[0, 0, 1, 1]]),
+            InlineArea::Rects(r) => Some(r.iter().map(|r| r.map(|v| v as i32)).collect()),
         }
     }
 
@@ -475,13 +464,25 @@ impl PresentDamage {
 /// Automatically builds a [`PresentDamage`] planner for a Wayland layer-shell overlay when its
 /// swap chain advertises `VK_KHR_incremental_present` and `RUNE_WHOLE_FRAMES=1` is not set.
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(all(unix, not(target_vendor = "apple"), not(target_os = "android"))), allow(dead_code))]
-pub(crate) fn overlay_present_damage(is_layer: bool, surface_presents_rects: bool) -> Option<PresentDamage> {
+#[cfg_attr(
+    not(all(unix, not(target_vendor = "apple"), not(target_os = "android"))),
+    allow(dead_code)
+)]
+pub(crate) fn overlay_present_damage(
+    is_layer: bool,
+    surface_presents_rects: bool,
+) -> Option<PresentDamage> {
     overlay_present_damage_with(is_layer, surface_presents_rects, whole_frames())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(any(test, all(unix, not(target_vendor = "apple"), not(target_os = "android")))), allow(dead_code))]
+#[cfg_attr(
+    not(any(
+        test,
+        all(unix, not(target_vendor = "apple"), not(target_os = "android"))
+    )),
+    allow(dead_code)
+)]
 pub(crate) fn overlay_present_damage_with(
     is_layer: bool,
     surface_presents_rects: bool,
@@ -503,7 +504,9 @@ pub(crate) mod vulkan_present {
     mod without_patch {
         #[allow(dead_code)]
         pub(super) trait PresentRects {
-            fn presents_rects(&self) -> bool { false }
+            fn presents_rects(&self) -> bool {
+                false
+            }
             fn set_present_rects(&self, _rects: &[[i32; 4]]) {}
         }
 
@@ -527,6 +530,73 @@ pub(crate) mod vulkan_present {
     }
 }
 
+/// Bridge into the vendored `wgpu-hal` DX12 swap-chain back-buffer count hook
+/// (`wgpu_hal::dx12::Surface::buffer_count`), using the `without_patch` trait fallback so
+/// downstream workspaces without `[patch.crates-io]` still compile and fail closed to `Whole`.
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+mod dx12_copy_ring {
+    // Unused when the vendored wgpu-hal's inherent `buffer_count` takes the call.
+    #[allow(unused_imports)]
+    use without_patch::BufferCount as _;
+
+    mod without_patch {
+        #[allow(dead_code)]
+        pub(super) trait BufferCount {
+            fn buffer_count(&self) -> Option<u32> {
+                None
+            }
+        }
+
+        impl BufferCount for wgpu::hal::dx12::Surface {}
+    }
+
+    pub(super) fn buffer_count(surface: &wgpu::Surface<'_>) -> Option<u8> {
+        // SAFETY: borrows the DX12 HAL surface handle only to read the swap-chain buffer count.
+        let count = unsafe { surface.as_hal::<wgpu::hal::api::Dx12>() }.and_then(|hal| {
+            let hal: &wgpu::hal::dx12::Surface = &hal;
+            hal.buffer_count()
+        })?;
+        u8::try_from(count).ok().filter(|&n| n >= 2)
+    }
+}
+
+/// Resolves the fail-closed [`crate::render::CopyRingTarget`] for one window frame.
+///
+/// Only Windows DX12 `DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL` swap chains (with a patched `wgpu-hal`
+/// reporting `buffer_count >= 2`) guarantee back-buffer content preservation across flips; all
+/// other backends, unpatched builds, and ineligible frames return `NonPreserving`.
+#[cfg(target_os = "windows")]
+#[inline]
+pub(crate) fn copy_ring_target(
+    surface: Option<&wgpu::Surface<'_>>,
+    swap_generation: u64,
+    eligible: bool,
+) -> crate::render::CopyRingTarget {
+    if eligible
+        && swap_generation != 0
+        && let Some(surface) = surface
+        && let Some(buffer_count) = dx12_copy_ring::buffer_count(surface)
+    {
+        return crate::render::CopyRingTarget::Preserving {
+            generation: swap_generation,
+            buffer_count,
+        };
+    }
+    crate::render::CopyRingTarget::NonPreserving
+}
+
+/// Resolves the fail-closed [`crate::render::CopyRingTarget`] for one window frame.
+#[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
+#[inline]
+pub(crate) fn copy_ring_target(
+    _surface: Option<&wgpu::Surface<'_>>,
+    _swap_generation: u64,
+    _eligible: bool,
+) -> crate::render::CopyRingTarget {
+    crate::render::CopyRingTarget::NonPreserving
+}
+
 /// `RUNE_WHOLE_FRAMES=1`: every frame draws and presents whole, to check partial frames against.
 pub(crate) fn whole_frames() -> bool {
     static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -538,16 +608,25 @@ fn parse_whole_frames(val: Option<&std::ffi::OsStr>) -> bool {
 }
 
 #[cfg(test)]
-#[path = "damage_tests.rs"]
-mod tests;
-#[cfg(test)]
 #[path = "damage_fast_bail_tests.rs"]
 mod fast_bail_tests;
 #[cfg(test)]
 #[path = "damage_fast_diff_tests.rs"]
 mod fast_diff_tests;
 #[cfg(test)]
+#[path = "damage/flat_rect_tests.rs"]
+mod flat_rect_tests;
+#[cfg(test)]
 #[path = "damage_occlude_tests.rs"]
 mod occlude_tests;
 #[cfg(test)]
 mod primitive_clusters_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "damage/scroll_tests.rs"]
+mod scroll_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "damage/scroll_nested_tests.rs"]
+mod scroll_nested_tests;
+#[cfg(test)]
+#[path = "damage_tests.rs"]
+mod tests;

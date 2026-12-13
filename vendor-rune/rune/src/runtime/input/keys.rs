@@ -1,6 +1,7 @@
 //! Keyboard, IME, focused-field editing and clipboard paste routing.
 use super::*;
 mod focused;
+mod scroll;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CommandDispatch {
@@ -38,12 +39,14 @@ fn classify_command_dispatch(ev: &KeyEvent, commands: &crate::edit::KeyCommands)
     }
 }
 
-fn read_only_allows_key(ev: &KeyEvent) -> bool {
+fn read_only_allows_key(ev: &KeyEvent, platform: crate::KeyPlatform) -> bool {
+    if ev.edit_command_on(platform) == Some('a') {
+        return true;
+    }
     match &ev.key {
         crate::edit::Key::Left | crate::edit::Key::Right | crate::edit::Key::Up | crate::edit::Key::Down
         | crate::edit::Key::Home | crate::edit::Key::End | crate::edit::Key::Escape => true,
-        crate::edit::Key::Command(_) => ev.edit_command() == Some('a'),
-        _ => matches!(ev.control_binding(), Some('a' | 'e' | 'b' | 'f' | 'p' | 'n')),
+        _ => matches!(ev.control_binding_on(platform), Some('a' | 'e' | 'b' | 'f' | 'p' | 'n')),
     }
 }
 
@@ -127,6 +130,7 @@ impl RuntimeCore {
             self.cancel_pending_keymap();
             return Handled;
         }
+        if !repeat && !composing && !app.playground_typing() && self.dispatch_menu_shortcut(app, ev, one, false) { self.cancel_pending_keymap(); return Handled; }
         let active_layer = self.active_key_layer();
         let layer_scope = active_layer.filter(|&l| self.focus_inside_layer(l));
         if let Some(layer) = active_layer && layer_scope.is_none() && self.run_key_layer(app, layer, ev, one) {
@@ -134,10 +138,27 @@ impl RuntimeCore {
             return Handled;
         }
         if self.element_key_preview(app, ev, one, layer_scope) { self.cancel_pending_keymap(); return Handled; }
-        if !composing && !app.playground_typing() && let Some(outcome) = self.route_keymap_key(app, ev, repeat, one, layer_scope) {
+        let mut tried_actions = keymap::TriedKeymapHandlers::new();
+        if !composing
+            && !app.playground_typing()
+            && let Some(outcome) =
+                self.route_keymap_key(app, ev, repeat, one, layer_scope, &mut tried_actions)
+        {
             return outcome;
         }
-        self.route_key_after_keymap_with_commands(app, ev, repeat, commands, one, layer_scope, shown, app_first)
+        let allow_fallback = !composing && !app.playground_typing();
+        self.route_key_after_keymap_with_commands(
+            app,
+            ev,
+            repeat,
+            commands,
+            one,
+            layer_scope,
+            shown,
+            app_first,
+            allow_fallback,
+            &mut tried_actions,
+        )
     }
 
     /// Remainder of `route_key_inner` after the opt-in [`crate::Keymap`] engine, also called when
@@ -153,8 +174,38 @@ impl RuntimeCore {
         shown: bool,
         app_first: bool,
     ) -> input::KeyOutcome {
+        let mut tried = keymap::TriedKeymapHandlers::new();
+        self.route_key_after_keymap_with_fallback(
+            app, ev, repeat, one, layer_scope, shown, app_first, false, &mut tried,
+        )
+    }
+
+    /// Like [`Self::route_key_after_keymap`], controlling whether opt-in
+    /// [`crate::ActionScope::WindowFallback`] bindings may run if focus-local handlers decline.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime) fn route_key_after_keymap_with_fallback(
+        &mut self,
+        app: &mut dyn AppDriver,
+        ev: &KeyEvent,
+        repeat: bool,
+        one: &mut Tx,
+        layer_scope: Option<usize>,
+        shown: bool,
+        app_first: bool,
+        allow_window_fallback: bool,
+        tried_actions: &mut keymap::TriedKeymapHandlers,
+    ) -> input::KeyOutcome {
         self.route_key_after_keymap_with_commands(
-            app, ev, repeat, &crate::edit::KeyCommands::default(), one, layer_scope, shown, app_first,
+            app,
+            ev,
+            repeat,
+            &crate::edit::KeyCommands::default(),
+            one,
+            layer_scope,
+            shown,
+            app_first,
+            allow_window_fallback,
+            tried_actions,
         )
     }
 
@@ -169,8 +220,10 @@ impl RuntimeCore {
         layer_scope: Option<usize>,
         shown: bool,
         app_first: bool,
+        allow_window_fallback: bool,
+        tried_actions: &mut keymap::TriedKeymapHandlers,
     ) -> input::KeyOutcome {
-        use input::KeyOutcome::{Handled, Ignored, Local, Scrolled};
+        use input::KeyOutcome::Handled;
         let physical_key = one.physical_key;
         if self.element_key(app, ev, one, layer_scope) { return Handled; }
         one.physical_key = None;
@@ -195,6 +248,8 @@ impl RuntimeCore {
         }
         one.physical_key = None;
         let read_only = self.focused_input_read_only();
+        let key_platform = self.kbd.key_platform;
+        let mac = key_platform == crate::KeyPlatform::Mac;
         // Inside a list item or code block, Tab (and Shift+Tab in lists) edits the document by default.
         if ev.key == crate::edit::Key::Tab
             && !ev.mods.cmd
@@ -208,19 +263,23 @@ impl RuntimeCore {
             })
         {
             let layout = self.focused_layout();
-            if self.with_focused(app, |e| e.key_in(ev, layout.as_ref().map(TextLayout::view)), one) {
+            if self.with_focused(app, |e| e.key_in_on(ev, layout.as_ref().map(TextLayout::view), key_platform), one) {
                 return Handled;
             }
         }
-        if self.focus_key(app, ev, shown, layer_scope, one) { return Handled; }
-        if ev.edit_command() == Some('v') && let Some(target) = self.paste_target() {
+        match self.focus_key(app, ev, shown, layer_scope, one) {
+            focus::FocusKeyOutcome::Handled => return Handled,
+            focus::FocusKeyOutcome::FocusExited => return input::KeyOutcome::FocusExited,
+            focus::FocusKeyOutcome::Ignored => {}
+        }
+        if ev.edit_command_on(key_platform) == Some('v') && let Some(target) = self.paste_target() {
             // Capture the target in event order, before another queued click can
             // change focus. An empty/image clipboard still consumes the command.
             self.queue_paste_request(Some(target));
             one.local_only = true;
             return Handled;
         }
-        if let Some(cmd) = ev.edit_command().filter(|c| matches!(c, 'c' | 'x'))
+        if let Some(cmd) = ev.edit_command_on(key_platform).filter(|c| matches!(c, 'c' | 'x'))
             && self.copy_or_cut_focused(app, cmd == 'x', one)
         {
             if cmd == 'c' { one.local_only = true; }
@@ -234,27 +293,34 @@ impl RuntimeCore {
         }
         let input_handles = if cmd_dispatch == CommandDispatch::SuppressText {
             false
+        } else if matches!(&ev.key, crate::edit::Key::Text(_))
+            && (one.key_modifier_state.hyper() || one.key_modifier_state.xkb_meta())
+        {
+            false
+        } else if ev.control_binding_on(key_platform).is_some() {
+            true
+        } else if matches!(&ev.key, crate::edit::Key::Command(_))
+            || (matches!(&ev.key, crate::edit::Key::Text(_)) && ev.edit_command_on(key_platform).is_some())
+        {
+            match ev.edit_command_on(key_platform) {
+                Some('a') => true,
+                Some('z') => !read_only,
+                Some('y') => !read_only && !mac,
+                Some('b' | 'i' | 'u') => !read_only && self.focused_input().is_some_and(|i| i.edit.format_chord_on(ev, key_platform).is_some()),
+                _ => false,
+            }
         } else {
             match &ev.key {
                 crate::edit::Key::Function(_) | crate::edit::Key::ContextMenu | crate::edit::Key::Tab | crate::edit::Key::PageUp | crate::edit::Key::PageDown
                 | crate::edit::Key::Insert | crate::edit::Key::PrintScreen | crate::edit::Key::CapsLock | crate::edit::Key::NumLock | crate::edit::Key::ScrollLock | crate::edit::Key::ModeChange | crate::edit::Key::GroupNext | crate::edit::Key::Pause
                 | crate::edit::Key::Media(_) | crate::edit::Key::BrowserBack | crate::edit::Key::BrowserForward => false,
-                crate::edit::Key::Command(_) => match ev.edit_command() {
-                    Some('a') => true,
-                    Some('z') => !read_only,
-                    Some('y') => !read_only && !cfg!(any(target_os = "macos", target_os = "ios")),
-                    Some('b' | 'i' | 'u') => !read_only && self.focused_input().is_some_and(|i| i.edit.format_chord(ev).is_some()),
-                    _ => false,
-                },
-                // Hyper / distinct XKB Meta chords never insert text and reach app key handlers.
-                crate::edit::Key::Text(_) if one.key_modifier_state.hyper() || one.key_modifier_state.xkb_meta() => false,
                 // Alt+Space is the window menu's, so a field leaves it to the shell.
-                _ if ev.is_window_menu_chord() => false,
-                _ => !ev.is_command_chord() || ev.control_binding().is_some(),
+                _ if ev.is_window_menu_chord_on(key_platform) => false,
+                _ => !ev.is_command_chord_on(key_platform),
             }
         };
         if input_handles && (!read_only || self.focused_input().is_some_and(|i| i.access.is_some())) {
-            if read_only && !read_only_allows_key(ev) {
+            if read_only && !read_only_allows_key(ev, key_platform) {
                 one.live_only();
                 return Handled;
             }
@@ -263,12 +329,12 @@ impl RuntimeCore {
                 app,
                 |e| {
                     let view = layout.as_ref().map(TextLayout::view);
-                    if read_only { e.key_in_read_only(ev, view) } else { e.key_in(ev, view) }
+                    if read_only { e.key_in_read_only_on(ev, view, key_platform) } else { e.key_in_on(ev, view, key_platform) }
                 },
                 one,
             ) {
                 #[cfg(any(target_os = "linux", test))]
-                if ev.edit_command() == Some('a') {
+                if ev.edit_command_on(key_platform) == Some('a') {
                     self.primary_selection_changed();
                 }
                 return Handled;
@@ -281,12 +347,35 @@ impl RuntimeCore {
         if let Some(layer) = layer_scope && !layer_tried && self.run_key_layer(app, layer, ev, one) {
             return Handled;
         }
+        if allow_window_fallback
+            && let Some(outcome) =
+                self.route_keymap_window_fallback(app, ev, repeat, one, layer_scope, tried_actions)
+        {
+            return outcome;
+        }
+        self.route_key_after_window_fallback(app, ev, repeat, one, app_first)
+    }
+
+    /// Post-fallback tail of `route_key_after_keymap_with_commands`, also used when replaying a
+    /// buffered [`crate::ActionScope::WindowFallback`] prefix stroke that already passed through
+    /// focus-local handlers before buffering.
+    pub(in crate::runtime) fn route_key_after_window_fallback(
+        &mut self,
+        app: &mut dyn AppDriver,
+        ev: &KeyEvent,
+        repeat: bool,
+        one: &mut Tx,
+        app_first: bool,
+    ) -> input::KeyOutcome {
+        use input::KeyOutcome::{Handled, Ignored, Local, Scrolled};
+        let key_platform = self.kbd.key_platform;
         if !app_first && !app.playground_typing() && app.has_on_key() && Tx::took(app.on_key(ev, one), one) {
             if self.has_secure_focus() { log_event!(self, "key [redacted]"); } else { log_event!(self, "key {:?}", ev.key); }
             return Handled;
         }
+        if !repeat && !self.composing(app) && !app.playground_typing() && self.dispatch_menu_shortcut(app, ev, one, true) { return Handled; }
         one.physical_key = None;
-        if ev.edit_command() == Some('v') && self.app_paste_handler().is_some() {
+        if ev.edit_command_on(key_platform) == Some('v') && self.app_paste_handler().is_some() {
             self.queue_paste_request(None);
             one.local_only = true;
             return Handled;
@@ -416,95 +505,6 @@ impl RuntimeCore {
         true
     }
 
-    /// Page Up and Page Down scroll by most of a viewport, and Home and End to the top and
-    /// bottom, as an NSScrollView does, when nothing else took the key. The scroll view is the
-    /// nearest one around the focused element, else around the pointer, else the first in the
-    /// tree, skipping any whose content fits (nothing to scroll): a chat's short composer passes
-    /// the keys to the message list beside it. A view that overflows keeps them even at the edge
-    /// a key moves toward, where it does nothing, as an NSTextView does; an app that wants
-    /// another view paged there routes the key itself with `Tx::scroll_page`.
-    pub(in crate::runtime) fn page_scroll(&mut self, app: &dyn AppDriver, ev: &KeyEvent) -> bool {
-        use crate::Key::*;
-        if ev.mods.cmd || ev.mods.alt || ev.mods.ctrl { return false; }
-        // A focused field in a virtual row that scrolled out has no node: page its list.
-        let focused = self.kbd.focus.path().and_then(|path| {
-            std::iter::successors(Some(path), |p| p.rsplit_once('/').map(|(head, _)| head))
-                .find_map(|p| self.tree.find_path(p, |_| true))
-        });
-        if let Some(f) = focused && self.kbd.focus.is(&self.tree.nodes[f].path) && self.pageable(f) && self.scroller_key(f, ev) { return true; }
-        if !matches!(ev.key, PageUp | PageDown | Home | End) { return false; }
-        // A step's key (`Play::press`) pages only the stage, never the playground around it.
-        let staged = app.playground().is_some_and(|p| p.pressing());
-        let pageable = |i: usize| self.pageable(i) && (!staged || self.under(i, crate::playground::is_stage));
-        let around = |from: usize| std::iter::successors(Some(from), |&i| self.tree.nodes[i].parent()).find(|&i| pageable(i));
-        let i = focused.and_then(around)
-            .or_else(|| self.pointer.pos.and_then(|(x, y)| self.scroll_at(x, y)).and_then(|id| self.tree.node_index.get(&id).copied()).and_then(around))
-            .or_else(|| (0..self.tree.nodes.len()).find(|&i| pageable(i)));
-        let Some(i) = i else { return false };
-        let directional = matches!(ev.key, PageUp | PageDown);
-        if !self.page_to_dyn_mode(i, crate::ScrollSource::Direct, directional, &mut |offset, max, page| match ev.key { PageUp => offset - page, PageDown => offset + page, Home => 0.0, _ => max }) { return false; }
-        log_event!(self, "page {:?}", ev.key);
-        true
-    }
-
-    /// Up and Down by a line of 40 points, and Space (Shift+Space back) by a page, on a scroll
-    /// view that has focus itself, as a browser scrolls a focused scroller (`tabindex` on an
-    /// `overflow: auto` region) when nothing in it took the key.
-    fn scroller_key(&mut self, i: usize, ev: &KeyEvent) -> bool {
-        use crate::Key::*;
-        const LINE: f64 = 40.0;
-        let space = ev.key == Text(" ".into());
-        if ev.mods.shift && !space { return false; }
-        let moved = match ev.key {
-            Up => self.page_to(i, |offset, _, _| offset - LINE),
-            Down => self.page_to(i, |offset, _, _| offset + LINE),
-            _ if space && ev.mods.shift => self.page_to(i, |offset, _, page| offset - page),
-            _ if space => self.page_to(i, |offset, _, page| offset + page),
-            _ => return false,
-        };
-        if moved { log_event!(self, "scroll {:?}", ev.key); }
-        moved
-    }
-
-    /// A focused scroll view that presses nothing passes Space on to scroll itself.
-    pub(in crate::runtime) fn scrolls_on_space(&self, i: usize) -> bool {
-        self.tree.nodes[i].handlers.on_press.is_none() && self.pageable(i)
-    }
-
-    /// Whether node `i` is a live scroll view whose content overflows it.
-    pub(in crate::runtime) fn pageable(&self, i: usize) -> bool {
-        self.tree.nodes[i].scroll.is_some() && !self.subtree_exiting(i) && self.allowed(i)
-            && self.scroll.scrolls.get(&self.tree.nodes[i].id).is_some_and(|st| st.max > 0.5)
-    }
-
-    /// Moves scroll view `i` to `to(offset, max, page)`, clamped, a page being 90% of its
-    /// height. The hand moved it: any fling or glide stops, and a `stick_bottom` view that
-    /// lands on its end follows it again.
-    #[inline]
-    pub(in crate::runtime) fn page_to(&mut self, i: usize, to: impl FnOnce(f64, f64, f64) -> f64) -> bool {
-        self.page_to_with(i, crate::ScrollSource::Direct, to)
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn page_to_with(&mut self, i: usize, source: crate::ScrollSource, to: impl FnOnce(f64, f64, f64) -> f64) -> bool {
-        let mut to = Some(to);
-        self.page_to_dyn_mode(i, source, true, &mut |offset, max, page| to.take().expect("page_to runs once")(offset, max, page))
-    }
-
-    fn page_to_dyn_mode(&mut self, i: usize, source: crate::ScrollSource, directional: bool, to: &mut dyn FnMut(f64, f64, f64) -> f64) -> bool {
-        self.release_hover_hold();
-        self.drop_scroll_holds();
-        let (id, page, stick) = (self.tree.nodes[i].id, f64::from(self.tree.nodes[i].local.h * 0.9), self.tree.nodes[i].scroll.is_some_and(|s| s.stick_bottom));
-        let Some((before, max, raw)) = self.scroll.scrolls.get_mut(&id).map(|st| { st.fold_slack(); (st.offset, st.max, to(st.offset, st.max, page).clamp(0.0, st.max)) }) else { return false };
-        let snapped = self.snap_step_target(i, false, before, raw, max, (raw - before).signum(), directional && raw != before);
-        let Some(st) = self.scroll.scrolls.get_mut(&id) else { return false };
-        st.offset = snapped;
-        st.moved();
-        if (st.offset - before).abs() > 1e-6 { st.note_source(source); }
-        st.land(stick);
-        true
-    }
-
     fn focused_page_lines(&self, layout: Option<&TextLayout>) -> usize {
         const DEFAULT_PAGE_LINES: usize = 10;
         let Some(i) = self.focused_index() else { return DEFAULT_PAGE_LINES };
@@ -560,28 +560,6 @@ impl RuntimeCore {
             self.primary_selection_changed();
         }
         ok
-    }
-
-    pub(in crate::runtime) fn focused_layout(&mut self) -> Option<TextLayout> {
-        let path = self.kbd.focus.owned()?;
-        let s = self.env.scale;
-        let n = self.node(&path)?;
-        // The field shows its edit's display text: the layout it drew is that text's. A secret
-        // draws its mask, so the keys move through a layout of what it holds.
-        if let Some(l) = n.text_layout().cloned().filter(|_| n.text().is_some_and(|t| !t.redacted)) {
-            return Some(l);
-        }
-        let (mut spec, w) = (n.text().cloned()?, n.target[2] - n.target[0] - n.inset[0] - n.inset[2]);
-        spec.replace_content(n.input.as_ref()?.edit.display().0);
-        let input = spec.as_text_input(s, false);
-        if self.text.has_measurer() {
-            let tw = if spec.wrap { crate::text::TextWidth::AtMost(w.max(0.0)) } else { crate::text::TextWidth::MaxContent };
-            let pw = crate::runtime::commit::text_layout::plain_wrap(&spec);
-            if let Some(custom) = self.text.try_layout_custom(&input, tw, pw, line_alignment(&spec), spec.exact_lines, s) {
-                return Some(custom);
-            }
-        }
-        Some(TextLayout::Single(self.text.layout_for_spec(&input, s, spec.wrap.then_some(w * s), line_alignment(&spec))))
     }
 
     #[inline]
@@ -663,7 +641,11 @@ impl RuntimeCore {
             tx.copy(c);
         }
         if out.blur {
-            self.set_focus(app, None, self.kbd.focus.keyboard());
+            if self.kbd.preserve_host_focus {
+                let _ = self.exit_host_focus(app, crate::FocusExit::Escape, tx);
+            } else {
+                self.set_focus(app, None, self.kbd.focus.keyboard());
+            }
         }
         let mut delegated_default = false;
         if out.submit
@@ -699,3 +681,7 @@ mod key_preview_tests;
 #[cfg(test)]
 #[path = "key_scroll_tests.rs"]
 mod key_scroll_tests;
+
+#[cfg(test)]
+#[path = "key_platform_tests.rs"]
+mod key_platform_tests;

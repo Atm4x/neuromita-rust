@@ -13,6 +13,7 @@ mod motion;
 mod paint;
 mod screen_scale;
 pub(crate) mod shape_builder;
+pub(crate) mod slot;
 
 pub use dot_cycle::{DotCycle, DotCycleDot};
 pub use lottie::{lottie, lottie_fit, lottie_static};
@@ -55,16 +56,22 @@ pub(crate) enum GradientGeometry {
 pub(crate) struct RadialGradient {
     pub(crate) geometry: GradientGeometry,
     /// Sorted `(t, color)` stops in `0.0..=1.0`, capped at [`MAX_GRADIENT_STOPS`].
-    pub(crate) stops: Vec<(f32, Color)>,
+    pub(crate) stops: Box<[(f32, Color)]>,
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<RadialGradient>() <= 40);
+
 fn normalize_gradient_stops(geometry: GradientGeometry, raw: &[(f32, Color)]) -> Option<RadialGradient> {
-    let mut stops: Vec<(f32, Color)> = raw
-        .iter()
-        .copied()
-        .filter(|(t, _)| t.is_finite())
-        .map(|(t, c)| (t.clamp(0.0, 1.0), c))
-        .collect();
+    if raw.is_empty() {
+        return None;
+    }
+    let mut stops: Vec<(f32, Color)> = Vec::with_capacity(raw.len().max(2));
+    for &(t, c) in raw {
+        if t.is_finite() {
+            stops.push((t.clamp(0.0, 1.0), c));
+        }
+    }
     if stops.is_empty() {
         return None;
     }
@@ -72,9 +79,10 @@ fn normalize_gradient_stops(geometry: GradientGeometry, raw: &[(f32, Color)]) ->
     stops.truncate(MAX_GRADIENT_STOPS);
     if stops.len() == 1 {
         let c = stops[0].1;
-        stops = vec![(0.0, c), (1.0, c)];
+        stops[0].0 = 0.0;
+        stops.push((1.0, c));
     }
-    Some(RadialGradient { geometry, stops })
+    Some(RadialGradient { geometry, stops: stops.into_boxed_slice() })
 }
 
 /// A linear-gradient alpha mask over an element and its subtree (`El::mask_linear`,
@@ -84,8 +92,11 @@ pub(crate) struct LinearMask {
     /// CSS gradient angle in radians (`0.0` bottom-to-top, `FRAC_PI_2` left-to-right, `PI` top-to-bottom).
     pub(crate) angle: f32,
     /// Sorted `(position, alpha)` stops in `0.0..=1.0`, `2..=MAX_GRADIENT_STOPS`.
-    pub(crate) stops: Vec<(f32, f32)>,
+    pub(crate) stops: Box<[(f32, f32)]>,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<LinearMask>() <= 24);
 
 impl LinearMask {
     /// Returns `Some(alpha)` when every stop carries the exact same alpha value.
@@ -103,16 +114,16 @@ fn clamp_unit_zero(v: f32) -> f32 {
 }
 
 fn normalize_alpha_mask_stops(angle: f32, raw: &[(f32, f32)]) -> Option<LinearMask> {
-    if !angle.is_finite() {
+    if !angle.is_finite() || raw.is_empty() {
         return None;
     }
     let angle = if angle == 0.0 { 0.0 } else { angle };
-    let mut stops: Vec<(f32, f32)> = raw
-        .iter()
-        .copied()
-        .filter(|(t, a)| !t.is_nan() && !a.is_nan())
-        .map(|(t, a)| (clamp_unit_zero(t), clamp_unit_zero(a)))
-        .collect();
+    let mut stops: Vec<(f32, f32)> = Vec::with_capacity(raw.len().max(2));
+    for &(t, a) in raw {
+        if !t.is_nan() && !a.is_nan() {
+            stops.push((clamp_unit_zero(t), clamp_unit_zero(a)));
+        }
+    }
     if stops.is_empty() {
         return None;
     }
@@ -123,9 +134,10 @@ fn normalize_alpha_mask_stops(angle: f32, raw: &[(f32, f32)]) -> Option<LinearMa
     }
     if stops.len() == 1 {
         let a = stops[0].1;
-        stops = vec![(0.0, a), (1.0, a)];
+        stops[0].0 = 0.0;
+        stops.push((1.0, a));
     }
-    Some(LinearMask { angle, stops })
+    Some(LinearMask { angle, stops: stops.into_boxed_slice() })
 }
 
 fn edge_fade_stops(start: f32, end: f32) -> Option<([(f32, f32); 4], usize)> {

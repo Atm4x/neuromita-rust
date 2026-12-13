@@ -15,6 +15,11 @@ pub use crate::identity::EventId;
 #[cfg(test)]
 mod context_read_tests;
 mod context_summary;
+mod event_index;
+mod message_history;
+pub use message_history::MessageHistory;
+pub use event_index::{EventSet, SharedEventMap};
+pub(crate) mod prefix;
 pub mod conversation;
 pub mod domain;
 pub mod file_attachments;
@@ -1939,12 +1944,12 @@ impl SessionTimeline {
             .map_err(|error| error.to_string())
     }
 
-    fn read_context(
+    fn read_context_parts(
         &self,
         character: CharacterId,
         at: ContextAnchor,
         require_current_epoch: bool,
-    ) -> Result<TimelineContextSnapshot, ContextCaptureError> {
+    ) -> Result<context_summary::IndexedContext, ContextCaptureError> {
         let invalid =
             |error: domain::TimelineError| ContextCaptureError::Invalid(error.to_string());
         let branch = self.inspection_branch(at).map_err(invalid)?;
@@ -1996,6 +2001,36 @@ impl SessionTimeline {
                 domain::character_view(&facts, character),
             )
         };
+        Ok((read_version, summary, known))
+    }
+
+    pub(crate) fn inspect_conversation_at(
+        &self,
+        character: CharacterId,
+        at: ContextAnchor,
+    ) -> Result<crate::character::CharacterConversationView, String> {
+        #[cfg(feature = "sqlite-system")]
+        if let Some(repository) = &self.selection_repository {
+            self.inspection_branch(at).map_err(|error| error.to_string())?;
+            return repository.read_conversation_context(character, at, &mut self.context_summaries.borrow_mut())
+                .map_err(|error| error.to_string());
+        }
+        let (_, summary, known) = self.read_context_parts(character, at, false)
+            .map_err(|error| error.to_string())?;
+        Ok(crate::character::CharacterConversationView {
+            state: summary.state,
+            visible_messages: domain::character_visible_message_ids(character, &known),
+        })
+    }
+
+    fn read_context(
+        &self,
+        character: CharacterId,
+        at: ContextAnchor,
+        require_current_epoch: bool,
+    ) -> Result<TimelineContextSnapshot, ContextCaptureError> {
+        let (read_version, summary, known) = self.read_context_parts(character, at, require_current_epoch)?;
+        let branch = BranchId(at.branch_id);
         let history = HistoryView {
             at,
             events: known
@@ -2108,6 +2143,22 @@ impl SessionTimeline {
         let branch = self.inspection_branch(at)?;
         self.store
             .read(branch, 0, Some(at.through), i64::MAX as usize, None)
+    }
+
+    pub(crate) fn read_projection_prefix(
+        &self,
+        at: ContextAnchor,
+        previous: Option<prefix::CommittedPrefix>,
+    ) -> Result<prefix::ProjectionPrefixRead, domain::TimelineError> {
+        let branch = self.inspection_branch(at)?;
+        let session = self.store.branch(branch)?.session_id;
+        #[cfg(feature = "sqlite-system")]
+        if let Some(repository) = &self.selection_repository {
+            return repository.read_projection_prefix(session, at, previous);
+        }
+        prefix::read_projection_prefix(session, at, previous, |after, through, limit| {
+            self.store.read(branch, after, Some(through), limit, None)
+        })
     }
 
     pub(crate) fn reminder_facts_at(

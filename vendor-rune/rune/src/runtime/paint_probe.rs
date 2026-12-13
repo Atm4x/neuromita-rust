@@ -86,7 +86,7 @@ impl RuntimeCore {
                 }
             }
             let inherited_group = n.parent().and_then(|p| self.paint.inh_scratch.get(p)).map_or(0.0, |h| h.group);
-            let group_v = if v.group_fill.is_some() || v.group_border.is_some() {
+            let group_v = if v.group_fill.is_some() || v.group_border.is_some() || v.group_radius.is_some() {
                 group_paint_lit(&self.scene, self.kbd.focus.keyboard(), self.kbd.focus.path(), n, inherited_group)
             } else { 0.0 };
             let (base, fill_replace_w) = paint_tracks::replace_color(
@@ -117,19 +117,27 @@ impl RuntimeCore {
             if let Some(c) = paint_tracks::text_color(n) { colors[C_TEXT] = paint_tracks::group_tint(n, self.color(n.id, P_TEXT, c), group).alpha_times(k); }
             // A group's hover lands its colour as the pointer moves, as a hover fill does.
             if v.group_color.is_some() { pointer[0] = pointer[0].max(group); }
-            if v.group_fill.is_some() || v.group_border.is_some() { pointer[0] = pointer[0].max(group_v); }
+            if v.group_fill.is_some() || v.group_border.is_some() || v.group_radius.is_some() { pointer[0] = pointer[0].max(group_v); }
             // Corners as they show: scaled with the element and everything it sits in.
             let sc = self.paint.inh_scratch.get(i).map_or(p.transform.scale.x, |h| h.scale);
-            let corners = p.radius.0.map(|r| r * sc);
+            let corners = paint_tracks::resolve_radius(
+                p.radius.0.map(|r| r * sc),
+                (v.group_radius, group_v),
+                (if focus_flat { None } else { v.hover_radius }, hov_v),
+                sc,
+            );
             let mut sizes = [0.0; 5];
             sizes[S_RADIUS] = corners[0];
             sizes[S_BORDER] = v.border_width();
             sizes[S_BLUR] = self.paint.inh_scratch.get(i).map_or(p.blur, |h| self.paint.inh_cold_of(h).blur);
             sizes[S_BACKDROP] = v.backdrop_blur;
-            if let Some(sh) = v.shadows.iter().find(|s| !s.inset) {
-                let at = self.shadow_at(n.id, 0, sh);
-                let la = self.shadow_loop_alpha(n.id, 0);
-                colors[C_SHADOW] = self.color(n.id, P_SHADOWS[0], sh.color).alpha_times(k * la);
+            if let Some((slot, sh, is_retreat)) = v.shadows.iter().enumerate().find(|(_, s)| !s.inset).map(|(idx, s)| (idx, *s, false))
+                .or_else(|| self.motion.retreating_shadows_of(n.id).iter().find(|rs| !rs.shadow.inset).map(|rs| (rs.slot as usize, rs.shadow, true)))
+            {
+                let at = if is_retreat { sh } else { self.shadow_at(n.id, slot, &sh) };
+                let la = if is_retreat { 1.0 } else { self.shadow_loop_alpha(n.id, slot) };
+                let col = P_SHADOWS.get(slot).map_or(sh.color, |&p| self.color(n.id, p, sh.color));
+                colors[C_SHADOW] = col.alpha_times(k * la);
                 sizes[S_SHADOW] = at.blur + at.spread.abs() + at.x.abs().max(at.y.abs());
             }
             let gk = k * (1.0 - fill_replace_w).clamp(0.0, 1.0);

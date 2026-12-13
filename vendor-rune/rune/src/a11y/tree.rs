@@ -16,7 +16,7 @@ use super::key_index::{Relations, ResolvedRels};
 use super::node;
 use super::semantic::SemanticRevision;
 use super::text;
-use crate::runtime::HashMap;
+use crate::runtime::{AnimSource, CommitWhy, HashMap};
 use crate::runtime::semantic::{SemanticHost, SemanticView};
 
 mod cache;
@@ -25,6 +25,7 @@ mod cache_tests;
 mod scroll;
 mod sent;
 mod stamp;
+mod update;
 mod walk;
 
 use sent::Sent;
@@ -32,15 +33,16 @@ use stamp::{Stamp, StampKey};
 
 #[cfg(test)]
 pub(crate) use cache::A11yWalkStats;
+pub(super) use update::update_with_revision;
 pub(crate) use walk::virtual_set_pos;
 pub(super) use walk::own_content_print;
 
 /// The window or overlay itself.
-pub(super) const ROOT: AkId = AkId(1);
+pub(crate) const ROOT: AkId = AkId(1);
 /// The help tooltip Rune draws, when one shows.
-const TOOLTIP: AkId = AkId(2);
+pub(crate) const TOOLTIP: AkId = AkId(2);
 /// `Tx::announce`'s live region.
-pub(super) const ANNOUNCER: AkId = AkId(3);
+pub(crate) const ANNOUNCER: AkId = AkId(3);
 /// Bits under an element's id for the nodes it owns: its text's lines, links and named inline
 /// icons.
 const SUB: u32 = 16;
@@ -54,14 +56,14 @@ pub(crate) fn element_id(id: NodeId) -> AkId { AkId(id.0 << SUB) }
 pub(super) fn line_id(id: NodeId, line: usize) -> AkId { AkId((id.0 << SUB) | (1 + line as u64).min(LINK_BASE - 2)) }
 pub(super) fn lines_box_id(id: NodeId) -> AkId { AkId((id.0 << SUB) | (LINK_BASE - 1)) }
 pub(super) fn drawn_line_id(id: NodeId, line: usize) -> AkId { AkId((id.0 << SUB) | (1 + line as u64).min(LINK_BASE - 2)) }
-pub(super) fn link_id(id: NodeId, k: usize) -> AkId { AkId((id.0 << SUB) | (LINK_BASE + k as u64).min(BLOCK_BASE - 1)) }
+pub(crate) fn link_id(id: NodeId, k: usize) -> AkId { AkId((id.0 << SUB) | (LINK_BASE + k as u64).min(BLOCK_BASE - 1)) }
 /// A rich-text block container (such as a `Block::Heading` wrapper around its `TextRun`s).
 pub(super) fn block_id(id: NodeId, k: usize) -> AkId { AkId((id.0 << SUB) | (BLOCK_BASE + k as u64).min(ICON_BASE - 1)) }
 /// A named inline icon (`InlineIcon::label`), by its pill's index.
 pub(super) fn icon_id(id: NodeId, k: usize) -> AkId { AkId((id.0 << SUB) | (ICON_BASE + k as u64).min((1 << SUB) - 1)) }
 /// The runtime node an AccessKit id names, and which of its own nodes: 0 the element, a line
 /// `1..LINK_BASE`, a link `LINK_BASE..BLOCK_BASE`, a block `BLOCK_BASE..ICON_BASE`, a named inline icon from `ICON_BASE`.
-pub(super) fn split_id(id: AkId) -> (NodeId, u64) { (NodeId(id.0 >> SUB), id.0 & ((1 << SUB) - 1)) }
+pub(crate) fn split_id(id: AkId) -> (NodeId, u64) { (NodeId(id.0 >> SUB), id.0 & ((1 << SUB) - 1)) }
 pub(super) fn sub_link(sub: u64) -> Option<usize> { (LINK_BASE..BLOCK_BASE).contains(&sub).then(|| (sub - LINK_BASE) as usize) }
 
 /// An activated tree: what the platform adapter holds, to diff the next update against.
@@ -156,7 +158,7 @@ impl A11yTree {
         self.sent.contains_key(&id.0)
     }
 
-    pub(crate) fn rest(&mut self) {
+    fn shrink_buffers(&mut self) {
         let cap = (self.sent.len().saturating_mul(2)).max(64);
         if self.sent.capacity() > cap { self.sent.shrink_to(cap); }
         let sc = (self.scrollers.len().saturating_mul(2)).max(16);
@@ -176,6 +178,20 @@ impl A11yTree {
         self.changed_scratch.clear(); if self.changed_scratch.capacity() > ch { self.changed_scratch.shrink_to(ch); }
         self.kept_boxes_scratch.clear(); if self.kept_boxes_scratch.capacity() > 16 { self.kept_boxes_scratch.shrink_to(16); }
         self.sub_stack.clear(); if self.sub_stack.capacity() > 32 { self.sub_stack.shrink_to(32); }
+    }
+
+    /// Reclaims oversized `A11yTree` and `WalkCache` buffers with 4x capacity hysteresis
+    /// (shrinking down to 2x live length, never below a 256-slot floor) after returning from a
+    /// large view to a compact one.
+    pub(super) fn shrink_if_oversized(&mut self) {
+        let sent_thresh = self.sent.len().saturating_mul(4).max(256);
+        if self.sent.capacity() > sent_thresh || self.cache.is_oversized() {
+            self.shrink_buffers();
+        }
+    }
+
+    pub(crate) fn rest(&mut self) {
+        self.shrink_buffers();
         self.sync_gauge();
     }
 
@@ -417,9 +433,66 @@ pub(crate) fn view_changed(view: SemanticView<'_>) -> bool {
 #[inline]
 pub(crate) fn active(view: SemanticView<'_>) -> bool { view.a11y().is_some() }
 
+/// Commit causes eligible for streaming or background poll accessibility pacing when no input
+/// or layout reset ran.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+const PACED_COMMIT_WHY: u16 =
+    CommitWhy::POLL | CommitWhy::RETAINED | CommitWhy::VIRTUAL | CommitWhy::DIRTY;
+
+/// Animation sources identifying active streaming text growth or word reveal.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+const STREAMING_ANIM_SOURCES: u16 = AnimSource::GROWTH | AnimSource::REVEAL;
+
+/// Whether streaming text growth or reveal animation is currently active.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[inline]
+pub(crate) fn streaming_active(view: SemanticView<'_>) -> bool {
+    view.anim_sources() & STREAMING_ANIM_SOURCES != 0
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[inline]
+fn is_streaming_commit(view: SemanticView<'_>) -> bool {
+    let why = view.a11y_commit_why();
+    streaming_active(view)
+        && why != 0
+        && (why & CommitWhy::INPUT) == 0
+        && (why & !PACED_COMMIT_WHY) == 0
+}
+
+/// Whether the accumulated commit causes since the last accessibility sync came from an
+/// unprompted `poll()` or `RetainedRegion` update with no user input or layout reset.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[inline]
+pub(super) fn is_background_poll_commit(view: SemanticView<'_>) -> bool {
+    let why = view.a11y_commit_why();
+    let background_trigger = CommitWhy::POLL | CommitWhy::RETAINED;
+    (why & background_trigger) != 0
+        && (why & CommitWhy::INPUT) == 0
+        && (why & !PACED_COMMIT_WHY) == 0
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn urgent_non_commit(view: SemanticView<'_>, last: &Stamp) -> bool {
+    let ann = view.announcement();
+    if last.live_texts != view.live_text_gen()
+        || last.announced != ann.said()
+        || ann.has_queued()
+        || last.focus != stamp::focus_hash(view)
+        || last.modal != view.modal_signature()
+        || last.caret_sel != stamp::caret_sel_hash(view)
+        || last.input_edit != stamp::focused_input_hash(view)
+    {
+        return true;
+    }
+    last.commits != view.commits() && last.urgent_props != stamp::urgent_a11y_props_hash(view)
+}
+
 /// `O(1)` check for changes that must flush immediately to desktop AccessKit even while
-/// scroll or drag motion is active: activation, held announcement, commit, live-text change,
-/// focus or link-focus move, caret-browse selection change, or `Tx::announce`.
+/// scroll, drag, or streaming text-growth motion is active: activation, held announcement,
+/// non-streaming commit (or any input commit), live-text change, focus or link-focus move,
+/// modal toggle, caret-browse selection change, `Tx::announce`, or `El::a11y_focused` /
+/// `El::a11y_modal` / live-region change.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn urgent(view: SemanticView<'_>) -> bool {
     let Some(tree) = view.a11y() else { return false };
@@ -433,13 +506,33 @@ pub(crate) fn urgent(view: SemanticView<'_>) -> bool {
     let Some(last) = tree.stamp.as_ref() else {
         return true;
     };
-    let ann = view.announcement();
-    last.commits != view.commits()
-        || last.live_texts != view.live_text_gen()
-        || last.announced != ann.said()
-        || ann.has_queued()
-        || last.focus != stamp::focus_hash(view)
-        || last.caret_sel != stamp::caret_sel_hash(view)
+    if urgent_non_commit(view, last) {
+        return true;
+    }
+    if view.motion_active() {
+        return false;
+    }
+    last.commits != view.commits() && !is_streaming_commit(view)
+}
+
+/// Urgent check for unprompted `poll()` / `RetainedRegion` commits without `GROWTH | REVEAL`
+/// motion: flushes at 0 ms on activation, held announcements, focus/proxy-focus, modal /
+/// `a11y_modal`, live-text, live-region, caret-browse, or `Tx::announce` changes, while pacing
+/// ordinary background content commits to [`super::throttle::SYNC_INTERVAL`].
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(super) fn poll_commit_urgent(view: SemanticView<'_>) -> bool {
+    let Some(tree) = view.a11y() else { return false };
+    let nodes = view.nodes();
+    if view.drawn().len() != nodes.len() || nodes.is_empty() {
+        return false;
+    }
+    if tree.full || tree.held {
+        return true;
+    }
+    let Some(last) = tree.stamp.as_ref() else {
+        return true;
+    };
+    urgent_non_commit(view, last)
 }
 
 /// Whether live region `id` is temporarily muted after returning unchanged from behind a modal.
@@ -466,244 +559,6 @@ pub(crate) fn current_revision(view: SemanticView<'_>) -> SemanticRevision {
 #[cfg(test)]
 pub(crate) fn update(host: &mut SemanticHost<'_>) -> Option<TreeUpdate> {
     update_with_revision(host).map(|(upd, _)| upd)
-}
-
-/// Builds the incremental or full AccessKit [`TreeUpdate`] and returns it paired with the
-/// monotonic [`SemanticRevision`] assigned to this emission, or `None` on an unchanged turn
-/// (zero heap allocations).
-pub(super) fn update_with_revision(
-    host: &mut SemanticHost<'_>,
-) -> Option<(TreeUpdate, SemanticRevision)> {
-    {
-        let view = host.view();
-        let nodes = view.nodes();
-        if view.a11y().is_none() || view_changed(view) || view.drawn().len() != nodes.len() || nodes.is_empty() {
-            return None;
-        }
-    }
-    if !host.a11y().is_some_and(|t| t.held) {
-        host.announcement_mut().advance_if_delivered();
-    }
-    let stamp = stamp::compute(host);
-    let (scrolled_only, focus_only) = {
-        let view = host.view();
-        let tree = view.a11y()?;
-        if !tree.full && !tree.held && tree.stamp.as_ref() == Some(&stamp) {
-            return None;
-        }
-        // Only scrolled or lazily shaped waiting paragraphs: regular rows keep their bounds in
-        // their viewport's content space, so only scroll viewports, sticky subtrees, and long
-        // fields' drawn-line containers update, with zero work proportional to tree size.
-        let scrolled_only = !tree.full && !tree.held
-            && tree.stamp.as_ref().is_some_and(|s| Stamp { scrolls: stamp.scrolls, text_fills: stamp.text_fills, ..s.clone() } == stamp);
-        // Pure focus move when no watched input, descendant-targeted truncation tooltip, live
-        // geometry binding, or queued announcement changed: return the new focus id and skip
-        // the full walk.
-        let focus_only = !scrolled_only
-            && !tree.full
-            && !tree.held
-            && !stamp.animating
-            && tree.cache.matches_nodes_gen(view.nodes_gen())
-            && !view.announcement().has_queued()
-            && tree.stamp.as_ref().is_some_and(|s| !s.animating && Stamp { focus: stamp.focus, ..s.clone() } == stamp)
-            && view.link_focus().is_none_or(|k| {
-                view.focused_index().is_some_and(|i| tree.sent.contains_key(&link_id(view.nodes()[i].id, k).0))
-            })
-            && tree.cache.allows_focus_only(view);
-        (scrolled_only, focus_only)
-    };
-    let result = if scrolled_only {
-        #[cfg(test)]
-        if let Some(tree) = host.a11y_mut() { tree.last_stats = cache::A11yWalkStats::default(); }
-        scroll::scrolled(host, stamp)?
-    } else if focus_only {
-        let (focus, focused_idx) = {
-            let view = host.view();
-            (focus_now(view), view.focused_index())
-        };
-        let revision = host.next_semantic_revision();
-        let tree = host.a11y_mut()?;
-        tree.cache.note_focus_only(focused_idx);
-        tree.stamp = Some(stamp);
-        tree.changes = Changes::default();
-        tree.revision = revision;
-        #[cfg(test)]
-        { tree.last_stats = cache::A11yWalkStats { focus_only: true, ..Default::default() }; }
-        (
-            TreeUpdate {
-                nodes: Vec::new(),
-                tree: None,
-                tree_id: TreeId::ROOT,
-                focus,
-            },
-            revision,
-        )
-    } else {
-        let modal_mask = node::modal_mask(host.view());
-        let rels = Relations::with_modal_mask(modal_mask.as_ref());
-        let (full, held, mut cache, mut changed, mut kept_boxes, mut sub_stack, mut scroll_rels) = {
-            let tree = host.a11y_mut()?;
-            (
-                tree.full,
-                // Held words go out with the root, whose node carries the announcer.
-                tree.held,
-                std::mem::take(&mut tree.cache),
-                std::mem::take(&mut tree.changed_scratch),
-                std::mem::take(&mut tree.kept_boxes_scratch),
-                std::mem::take(&mut tree.sub_stack),
-                std::mem::take(&mut tree.scroll_rels),
-            )
-        };
-        let outcome = cache::walk_cached(host.view(), modal_mask.as_ref(), &rels, &mut cache, full, stamp.caret_sel);
-        let found = cache.as_view();
-        let hold = full && host.view().announcement().recent();
-        host.a11y_mut()?.sync_modal_live(found, full);
-        let nodes = {
-            let view = host.view();
-            let tree = view.a11y()?;
-            changed.clear();
-            changed.reserve(found.slots.len());
-            for (k, s) in found.slots.iter().enumerate() {
-                let print = if tree.is_live_muted(s.id) { mix(s.print, 1) } else { s.print };
-                changed.push(full || (held && k == 0) || tree.sent.get(&s.id.0).is_none_or(|old| old.print != print));
-            }
-            let mut built = walk::build(view, found, &changed, &tree.name, hold, &rels);
-            kept_boxes.clear();
-            let rt_nodes = view.nodes();
-            for &(i, w, box_print) in found.long_fields {
-                let box_id = lines_box_id(rt_nodes[i].id);
-                if full || tree.sent.get(&box_id.0).is_none_or(|old| old.print != box_print) {
-                    for (id, bnode) in text::build_lines_box(view, i, &w) {
-                        built.push((id, bnode, box_print));
-                    }
-                } else {
-                    kept_boxes.push(box_id);
-                }
-            }
-            if outcome.relations_dirty {
-                scroll_rels.clear();
-            }
-            for &i in found.scrollers.iter().map(|(i, _)| i).chain(found.sticky_nodes.iter().map(|(i, _)| i)) {
-                if outcome.relations_dirty || !scroll_rels.contains_key(&i) {
-                    if let Some(resolved) = Relations::resolve_node(view, i, &rels) {
-                        scroll_rels.insert(i, resolved);
-                    }
-                }
-            }
-            if !outcome.relations_dirty && !scroll_rels.is_empty() {
-                scroll_rels.retain(|&i, _| {
-                    found.scrollers.iter().any(|&(s, _)| s == i)
-                        || found.sticky_nodes.iter().any(|&(s, _)| s == i)
-                });
-            }
-            built
-        };
-        if hold {
-            host.mark_dirty();
-        } else {
-            host.announcement_mut().mark_delivered();
-            if host.view().announcement().has_queued() {
-                host.schedule_immediate_wake();
-            }
-        }
-        let focus = found.focus;
-        let revision = host.next_semantic_revision();
-        let tree = host.a11y_mut()?;
-        tree.stamp = Some(stamp);
-        tree.full = false;
-        tree.held = hold;
-        tree.pass = tree.pass.wrapping_add(1);
-        let pass = tree.pass;
-        for s in found.slots {
-            if let Some(old) = tree.sent.get_mut(&s.id.0) { old.pass = pass; }
-        }
-        let mut out = Vec::with_capacity(nodes.len());
-        let (mut structure, mut moved) = (false, false);
-        for (id, built_node, print) in nodes {
-            // A text's lines and links come and go with it, and carry its fingerprint.
-            match tree.sent.get_mut(&id.0) {
-                Some(old) => {
-                    structure |= old.children() != built_node.children();
-                    moved |= old.bounds() != built_node.bounds()
-                        || old.transform() != built_node.transform();
-                    old.update_from_node(print, pass, &built_node);
-                }
-                None => {
-                    structure = true;
-                    tree.sent.insert(id.0, Sent::from_node(print, pass, None, &built_node));
-                }
-            }
-            out.push((id, built_node));
-        }
-        for s in found.slots {
-            if let Some(old) = tree.sent.get_mut(&s.id.0) { old.set_live_sig(s.live_sig); }
-        }
-        // Lines, block wrappers and links of unchanged texts stay: mark them seen.
-        sub_stack.clear();
-        for (s, &is_changed) in found.slots.iter().zip(changed.iter()) {
-            if is_changed { continue; }
-            if let Some(o) = tree.sent.get(&s.id.0) {
-                sub_stack.extend(o.children().iter().map(|c| c.0).filter(|&k| split_id(AkId(k)).1 != 0));
-            }
-            while let Some(k) = sub_stack.pop() {
-                if let Some(old) = tree.sent.get_mut(&k) {
-                    old.pass = pass;
-                    sub_stack.extend(old.children().iter().map(|c| c.0).filter(|&c| split_id(AkId(c)).1 != 0));
-                }
-            }
-        }
-        for &box_id in &kept_boxes {
-            sub_stack.clear();
-            if let Some(o) = tree.sent.get_mut(&box_id.0) {
-                o.pass = pass;
-                sub_stack.extend(o.children().iter().map(|c| c.0));
-            }
-            for &k in &sub_stack {
-                if let Some(old) = tree.sent.get_mut(&k) { old.pass = pass; }
-            }
-        }
-        let before = tree.sent.len();
-        tree.sent.retain(|_, s| s.pass == pass);
-        structure |= tree.sent.len() != before;
-        tree.changes = Changes { structure, moved };
-        tree.revision = revision;
-        if full { tree.reset_revision = revision; }
-        tree.scrollers.clear();
-        tree.scrollers.extend_from_slice(found.scrollers);
-        tree.sticky_nodes.clear();
-        tree.sticky_nodes.extend_from_slice(found.sticky_nodes);
-        tree.proxy_focus = found.proxy_focus;
-        tree.long_fields.clear();
-        tree.long_fields.extend(found.long_fields.iter().map(|&(i, _, _)| i));
-        #[cfg(test)]
-        { tree.last_stats = outcome.stats; }
-        tree.cache = cache;
-        tree.scroll_rels = scroll_rels;
-        tree.changed_scratch = changed;
-        tree.kept_boxes_scratch = kept_boxes;
-        tree.sub_stack = sub_stack;
-        (TreeUpdate { nodes: out, tree: full.then(tree_info), tree_id: TreeId::ROOT, focus }, revision)
-    };
-    if !focus_only && !scrolled_only && let Some(tree) = host.a11y_mut() { tree.sync_gauge(); }
-    #[cfg(test)]
-    check_sent(host.view());
-    Some(result)
-}
-
-/// Tests: what was sent is what a whole build gives now.
-#[cfg(test)]
-fn check_sent(view: SemanticView<'_>) {
-    if !CHECK_SENT.get() { return; }
-    let Some(tree) = view.a11y() else { return };
-    let whole = accessibility_tree(view);
-    assert_eq!(whole.nodes.len(), tree.sent.len(), "the sent tree has the whole tree's nodes");
-    for (id, node) in &whole.nodes {
-        let sent = tree.sent.get(&id.0);
-        assert!(
-            sent.is_some_and(|s| s.matches_node(node)),
-            "node {id:?} changed without its fingerprint"
-        );
-    }
 }
 
 /// The accessibility focus in the sent tree.
@@ -759,6 +614,12 @@ pub(crate) fn walk_builds_key_index(view: SemanticView<'_>) -> bool {
 #[cfg(test)]
 pub(crate) fn last_walk_stats(view: SemanticView<'_>) -> cache::A11yWalkStats {
     view.a11y().map_or_else(Default::default, |t| t.last_stats)
+}
+
+#[cfg(test)]
+pub(crate) fn sent_and_cache_capacity(view: SemanticView<'_>) -> (usize, usize) {
+    view.a11y()
+        .map_or((0, 0), |t| (t.sent.capacity(), t.cache.nodes_capacity()))
 }
 
 #[cfg(test)]

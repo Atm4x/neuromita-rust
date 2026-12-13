@@ -56,6 +56,10 @@ path = "tests/no_system_fonts.rs"
 name = "no_user_font_smoothing_probe"
 path = "tests/no_user_font_smoothing_probe.rs"
 
+[[test]]
+name = "on_demand_fonts"
+path = "tests/on_demand_fonts.rs"
+
 [dependencies.bytemuck]
 version = "1.25"
 features = ["derive"]
@@ -101,6 +105,8 @@ version = "2"
 
 [dependencies.skrifa]
 version = "0.44"
+features = ["std"]
+default-features = false
 
 [dependencies.tiny-skia-path]
 path = "../../vendor/tiny-skia-path"
@@ -131,6 +137,9 @@ version = "5"
 features = ["std"]
 default-features = false
 
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.js-sys]
+version = "0.3"
+
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.parley_engine]
 version = "0.12"
 default-features = false
@@ -138,13 +147,37 @@ default-features = false
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.wasm-bindgen]
 version = "0.2"
 
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.web-sys]
+version = "0.3"
+features = [
+    "CanvasGradient",
+    "CanvasRenderingContext2d",
+    "CanvasWindingRule",
+    "Document",
+    "Element",
+    "HtmlCanvasElement",
+    "ImageData",
+    "OffscreenCanvas",
+    "OffscreenCanvasRenderingContext2d",
+    "Path2d",
+    "Window",
+]
+
 [target.'cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))'.dependencies.libc]
-version = "0.2"
+version = "0.2.190"
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.brotli-decompressor]
 version = "5"
 features = ["std"]
 optional = true
+default-features = false
+
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.skrifa]
+version = "0.44"
+features = [
+    "std",
+    "autohint_shaping",
+]
 default-features = false
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies.fontique]

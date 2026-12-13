@@ -4,6 +4,21 @@
 use super::*;
 use crate::text::FontSmoothing;
 
+impl state::PaintState {
+    /// Requested wide-color drawable depth (`App::wide_color_depth` / `Tx::set_wide_color_depth`).
+    #[inline]
+    pub(in crate::runtime) fn wide_color_depth(&self) -> crate::WideColorDepth {
+        self.wide_color_depth
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn set_wide_color_depth(&mut self, depth: crate::WideColorDepth) -> bool {
+        let changed = self.wide_color_depth != depth;
+        self.wide_color_depth = depth;
+        changed
+    }
+}
+
 impl RuntimeCore {
     /// Enable or disable gamma-space (sRGB) blending for translucent fills, shadows, blurs,
     /// images and video, as `App::srgb_blend` does for a window. On by default: every colour
@@ -19,6 +34,19 @@ impl RuntimeCore {
 
     pub fn srgb_blend(&self) -> bool {
         self.paint.srgb_blend()
+    }
+
+    /// Sets the requested wide-color drawable depth (`App::wide_color_depth` /
+    /// `Tx::set_wide_color_depth`).
+    pub fn set_wide_color_depth(&mut self, depth: crate::WideColorDepth) {
+        if self.paint.set_wide_color_depth(depth) {
+            self.commit.dirty = true;
+        }
+    }
+
+    /// Currently requested wide-color drawable depth (defaults to [`crate::WideColorDepth::Float16`]).
+    pub fn wide_color_depth(&self) -> crate::WideColorDepth {
+        self.paint.wide_color_depth()
     }
 
     /// Pauses (`true`) or resumes (`false`) every animated raster image (`GIF`, `WebP`, `APNG`)
@@ -94,7 +122,11 @@ impl RuntimeCore {
     }
 
     pub fn fade_stops(&self) -> [f32; 2] {
-        self.tree.fade_stops
+        if self.tree.has_fade_stops {
+            self.tree.fade_stops
+        } else {
+            self.motion.flight_clips().fade_stops().unwrap_or([0.0; 2])
+        }
     }
 
     /// Rasterise and place glyphs in `mode` from the next frame, as `App::font_smoothing` does
@@ -109,6 +141,21 @@ impl RuntimeCore {
 
     pub fn font_smoothing(&self) -> FontSmoothing {
         self.text.font_smoothing()
+    }
+
+    /// Controls whether fixed-scale translation/scroll glides may switch Windfoil text to
+    /// per-pixel outlines (`Emit::Outline`). Defaults to `true`; low-fill-rate GPU hosts set this
+    /// to `false` so fixed-scale glides stay on cached atlas quads (`Emit::Atlas` / `TextQuads`)
+    /// while actual scale animations still use outlines.
+    pub fn set_outline_gliding(&mut self, enabled: bool) {
+        if self.text.set_outline_gliding(enabled) {
+            self.commit.dirty = true;
+        }
+    }
+
+    /// Whether fixed-scale translation/scroll glides may use per-pixel Windfoil outlines.
+    pub fn outline_gliding(&self) -> bool {
+        self.text.outline_gliding()
     }
 
     /// Overrides the horizontal LCD subpixel order used by subpixel text smoothing modes
@@ -148,6 +195,13 @@ impl RuntimeCore {
     }
 
     pub fn clear_color(&self) -> [f32; 4] {
+        self.clear_color_for([self.viewport.0 * self.env.scale, self.viewport.1 * self.env.scale])
+    }
+
+    /// Like [`Self::clear_color`], but validates any ground-rect derivation against an explicit
+    /// render target size `[width, height]` in device pixels so drawing into a target larger than
+    /// `self.instances[0]` keeps uncovered pixels at the root clear colour.
+    pub(crate) fn clear_color_for(&self, target: [f32; 2]) -> [f32; 4] {
         if self.transparent {
             if !self.host.backdrop_opaque_fallback {
                 return [0.0; 4];
@@ -172,7 +226,11 @@ impl RuntimeCore {
         }
         self.tree.nodes.get(self.app_root()).map_or([0.0, 0.0, 0.0, 1.0], |n| {
             let c = self.color(n.id, P_FILL, n.vis.fill);
-            if self.paint.srgb_blend {
+            if c.a <= 0.0
+                && let Some(fill) = self.first_opaque_ground_fill(target)
+            {
+                fill
+            } else if self.paint.srgb_blend {
                 [
                     crate::color::extended_srgb_encode(c.r),
                     crate::color::extended_srgb_encode(c.g),
@@ -183,6 +241,26 @@ impl RuntimeCore {
                 [c.r, c.g, c.b, 1.0]
             }
         })
+    }
+
+    /// Derives the pass clear colour from `self.instances[0]` when it is a plain, opaque,
+    /// unclipped `KIND_RECT` covering all of `target` (device pixels) per
+    /// [`rune_render::draw::ground::ground_of`], so transparent-root shells (such as zoom wrappers
+    /// whose first child paints the window background) match `cleared_ground_range` and skip
+    /// shading `instances[0]`.
+    #[inline]
+    fn first_opaque_ground_fill(&self, target: [f32; 2]) -> Option<[f32; 4]> {
+        if self.paint.keep.built_srgb_blend != Some(self.paint.srgb_blend) {
+            return None;
+        }
+        let w = target[0].round();
+        let h = target[1].round();
+        if !(w.is_finite() && h.is_finite() && w >= 1.0 && h >= 1.0 && w <= 1e6 && h <= 1e6) {
+            return None;
+        }
+        let viewport = (w as u32, h as u32);
+        rune_render::draw::ground::ground_of(self.instances.first(), viewport, self.paint.srgb_blend)
+            .map(|g| g.fill)
     }
 }
 
@@ -291,6 +369,27 @@ pub(crate) fn apron_key(i: &Instance) -> [u32; 3] {
 
 pub(crate) fn premul(c: Color, opacity: f32, srgb: bool) -> [f32; 4] {
     if srgb { c.premul_srgb(opacity) } else { c.premul(opacity) }
+}
+
+/// Converts a premultiplied `[r, g, b, a]` quad colour back to straight-alpha linear sRGB.
+#[inline]
+pub(in crate::runtime) fn unpremul_to_color(p: [f32; 4], srgb: bool) -> Color {
+    let a = p[3].clamp(0.0, 1.0);
+    if a <= 0.0 {
+        return Color::TRANSPARENT;
+    }
+    let inv = 1.0 / a;
+    let (r, g, b) = (p[0] * inv, p[1] * inv, p[2] * inv);
+    if srgb {
+        Color {
+            r: crate::color::srgb_decode(r),
+            g: crate::color::srgb_decode(g),
+            b: crate::color::srgb_decode(b),
+            a,
+        }
+    } else {
+        Color { r, g, b, a }
+    }
 }
 
 /// The transfer curve maps linear 1 to encoded 1 exactly. The f32 power formula at that

@@ -146,7 +146,7 @@ fn pixels_only_same_size_update_skips_build_and_updates_cpu_and_gpu_uploads() {
     }
     let page = &rt.core().images.pages[stream_page];
     let off = (stream_slot[1] as usize * page.width as usize + stream_slot[0] as usize) * 4;
-    assert_eq!(&page.data[off..off + 4], &[0, 255, 0, 255]);
+    assert_eq!(&page.data()[off..off + 4], &[0, 255, 0, 255]);
     drain_all_uploads(&mut rt);
 
     // 2. GPU-backed `Pixels::update_rects`: skips full `build()` and uploads ONLY the 4x3 patch.
@@ -462,7 +462,7 @@ fn pixels_dimension_gamut_clear_or_other_state_dirty_falls_back_to_full_build() 
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.core().paint_count(), p6 + 1, "concurrent commit must trigger full build");
 
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 }
 

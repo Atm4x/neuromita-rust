@@ -1,6 +1,6 @@
 //! Settings navigation and typed user intents. Live settings stay owned by the Core.
 use super::{state::State, strings as tr};
-use crate::desktop_common::runtime::Command;
+use crate::desktop_common::runtime::{Command, SettingsMutation};
 use neuromita::{
     ai_runtime::{AiService, voice_set::VoiceSetReference},
     localization::LocalizedText,
@@ -180,12 +180,13 @@ impl Edit {
         v.validate().map_err(|e| e.to_string())?;
         Ok(v)
     }
-    fn command(&self, candidate: AppSettings, revision: u64) -> Command {
-        match self {
-            Self::Standard(edit) => Command::SaveStandard(revision,edit.clone()),
-            Self::Visibility(area, on) => Command::SectionVisibility(*area, *on),
-            Self::HidePrivate(on) => Command::HidePrivate(*on),
-            Self::Structured(mode) => Command::StructuredDisplay(*mode),
+    fn command(&self, candidate: AppSettings, revision: u64, ticket: uuid::Uuid) -> Command {
+        use SettingsMutation as M;
+        let mutation = match self {
+            Self::Standard(edit) => M::Standard(revision, edit.clone()),
+            Self::Visibility(area, on) => M::Visibility(*area, *on),
+            Self::HidePrivate(on) => M::HidePrivate(*on),
+            Self::Structured(mode) => M::Structured(*mode),
             Self::TtsEnabled(_)
             | Self::Backend(_)
             | Self::Preload(_)
@@ -193,15 +194,13 @@ impl Edit {
             | Self::TelegramAuto(_)
             | Self::TelegramService(_)
             | Self::TelegramWait(_)
-            | Self::TelegramInterval(_) => Command::SaveTts(candidate.speech.tts),
-            Self::VoiceInChat(on) => Command::VoiceInLauncher(*on),
-            Self::VoiceInGame(on) => Command::VoiceInGame(*on),
-            Self::Volume(n) => Command::Volume(*n),
-            Self::Model(service, reference) => {
-                Command::SelectSpeechModel(*service, reference.clone())
-            }
-            Self::VoiceSet(reference) => Command::SelectVoiceSet(reference.clone()),
-            Self::AsrEnabled(on) => Command::AsrWorkerEnabled(*on),
+            | Self::TelegramInterval(_) => M::Tts(candidate.speech.tts),
+            Self::VoiceInChat(on) => M::VoiceInLauncher(*on),
+            Self::VoiceInGame(on) => M::VoiceInGame(*on),
+            Self::Volume(n) => M::Volume(*n),
+            Self::Model(service, reference) => return Command::SpeechSelectAt(ticket, crate::desktop_common::runtime::SpeechSelector::Model(*service, reference.clone())),
+            Self::VoiceSet(reference) => return Command::SpeechSelectAt(ticket, crate::desktop_common::runtime::SpeechSelector::VoiceSet(reference.clone())),
+            Self::AsrEnabled(on) => M::AsrEnabled(*on),
             Self::InputMode(_)
             | Self::RecognitionMode(_)
             | Self::ConfirmStreamedText(_)
@@ -211,15 +210,20 @@ impl Edit {
             | Self::PauseSpeaking(_)
             | Self::AsrDevice(..)
             | Self::AsrBackend(_)
-            | Self::AsrNumbers(_) => Command::SaveAsr(candidate.speech.asr, None),
-            Self::AsrLanguage(language) => {
-                Command::SaveAsr(candidate.speech.asr, Some(language.clone()))
-            }
-        }
+            | Self::AsrNumbers(_) => M::Asr(candidate.speech.asr, None),
+            Self::AsrLanguage(language) => M::Asr(candidate.speech.asr, Some(language.clone())),
+        };
+        Command::SettingsEdit(ticket, mutation)
     }
+    #[cfg(test)]
     pub fn observed(&self, settings: &AppSettings) -> bool {
         self.candidate(settings).is_ok_and(|v| v == *settings)
     }
+}
+
+pub struct PendingEdit {
+    ticket: uuid::Uuid,
+    accepted_at: Option<u64>,
 }
 
 #[derive(Default)]
@@ -228,10 +232,9 @@ pub struct SettingsUi {
     pub tts_combo: ComboboxState,
     pub asr_combo: ComboboxState,
     pub voice_set_combo: ComboboxState,
-    pub pending: Option<Edit>,
-    pending_selectors: Vec<crate::desktop_common::runtime::SpeechSelector>,
+    pub pending: Option<PendingEdit>,
+    pending_selectors: Vec<(uuid::Uuid, crate::desktop_common::runtime::SpeechSelector)>,
     pub volume_draft: Option<u8>,
-    pub viewport_width: f32,
     pub tab_scroll: std::rc::Rc<std::cell::Cell<rune::ScrollPos>>,
     pub expanded: std::collections::BTreeMap<&'static str, bool>,
     pub language_combo: ComboboxState,
@@ -239,7 +242,7 @@ pub struct SettingsUi {
 impl SettingsUi {
     pub fn pending_speech_model(&self, service: AiService) -> Option<&SpeechModelReference> {
         use crate::desktop_common::runtime::SpeechSelector;
-        self.pending_selectors.iter().find_map(|selector| match selector {
+        self.pending_selectors.iter().find_map(|(_, selector)| match selector {
             SpeechSelector::Model(pending, model) if *pending == service => Some(model),
             _ => None,
         })
@@ -247,14 +250,21 @@ impl SettingsUi {
 
     pub fn pending_voice_set(&self) -> Option<&VoiceSetReference> {
         use crate::desktop_common::runtime::SpeechSelector;
-        self.pending_selectors.iter().find_map(|selector| match selector {
+        self.pending_selectors.iter().find_map(|(_, selector)| match selector {
             SpeechSelector::VoiceSet(reference) => Some(reference),
             _ => None,
         })
     }
 
-    pub fn finish_speech_selection(&mut self, selector: &crate::desktop_common::runtime::SpeechSelector) {
-        self.pending_selectors.retain(|pending| pending != selector);
+    pub fn begin_speech_selection(&mut self, ticket: uuid::Uuid, selector: crate::desktop_common::runtime::SpeechSelector) {
+        debug_assert!(!self.pending_selectors.iter().any(|(_, pending)| selector.same_picker(pending)));
+        self.pending_selectors.push((ticket, selector));
+    }
+
+    pub fn finish_speech_selection(&mut self, ticket: uuid::Uuid, selector: &crate::desktop_common::runtime::SpeechSelector) -> bool {
+        let Some(index) = self.pending_selectors.iter().position(|(id, pending)| *id == ticket && pending == selector) else { return false; };
+        self.pending_selectors.swap_remove(index);
+        true
     }
     pub fn navigate(&mut self, tab: Tab) {
         self.tab = tab;
@@ -264,11 +274,22 @@ impl SettingsUi {
         self.language_combo.close();
         self.volume_draft = None;
     }
-    pub fn observe(&mut self, values: &AppSettings, durable: bool) {
-        if self.pending.as_ref().is_some_and(|e| e.observed(values) && (durable || !matches!(e, Edit::Standard(_)))) {
+    pub(super) fn begin(&mut self, ticket: uuid::Uuid) {
+        debug_assert!(self.pending.is_none());
+        self.pending = Some(PendingEdit { ticket, accepted_at: None });
+    }
+
+    fn finish_observed(&mut self, revision: u64) -> bool {
+        if self.pending.as_ref().and_then(|p| p.accepted_at).is_some_and(|accepted| revision >= accepted) {
             self.pending = None;
             self.volume_draft = None;
+            return true;
         }
+        false
+    }
+
+    pub fn observe(&mut self, values: &AppSettings, revision: u64) {
+        self.finish_observed(revision);
         if !self.tab.visible(Some(values)) {
             self.navigate(Tab::General);
         }
@@ -284,6 +305,24 @@ impl SettingsUi {
     }
 }
 impl State {
+    pub(super) fn finish_settings_edit(&mut self, ticket: uuid::Uuid, result: Result<u64, String>) -> bool {
+        let Some(pending) = self.settings_ui.pending.as_mut().filter(|p| p.ticket == ticket && p.accepted_at.is_none()) else { return false; };
+        match result {
+            Ok(revision) => {
+                pending.accepted_at = Some(revision);
+                let settled = self.settings.as_ref().is_some_and(|s| self.settings_ui.finish_observed(s.revision));
+                if settled { self.numeric_ui.finish_if_idle(false); }
+                settled
+            }
+            Err(error) => {
+                self.settings_ui.failed();
+                self.numeric_ui.reject();
+                self.error = Some(error);
+                true
+            }
+        }
+    }
+
     pub fn settings_locked(&self) -> bool {
         self.settings_ui.pending.is_some()
             || self.pending_language.is_some()
@@ -298,7 +337,7 @@ impl State {
             _ => None,
         };
         if self.settings_locked() || selector.as_ref().is_some_and(|selector| {
-            self.settings_ui.pending_selectors.iter().any(|pending| selector.same_picker(pending))
+            self.settings_ui.pending_selectors.iter().any(|(_, pending)| selector.same_picker(pending))
         }) {
             return;
         }
@@ -319,9 +358,9 @@ impl State {
         };
         if self.preview {
             let revision = snapshot.revision + 1;
-            self.settings_ui.observe(&values,true);
-            self.standard_ui.observe(&values);
-            self.voice_ui.observe(&values.speech.tts);
+            self.settings_ui.observe(&values,revision);
+            self.observe_standard(&values);
+            self.telegram_ui.observe(&values.speech.tts);
             self.asr_ui.observe(&values.speech.asr);
             self.settings_ui.volume_draft = None;
             self.settings = Some(Arc::new(SettingsSnapshot {
@@ -333,11 +372,12 @@ impl State {
             }));
             return;
         }
-        if self.dispatch(edit.command(values, snapshot.revision)) {
+        let ticket = uuid::Uuid::new_v4();
+        if self.dispatch(edit.command(values, snapshot.revision, ticket)) {
             if let Some(selector) = selector {
-                self.settings_ui.pending_selectors.push(selector);
+                self.settings_ui.begin_speech_selection(ticket, selector);
             } else {
-                self.settings_ui.pending = Some(edit);
+                self.settings_ui.begin(ticket);
             }
         } else {
             self.settings_ui.failed();
@@ -395,12 +435,12 @@ mod tests {
         let voice = VoiceSetReference { id: "another-set".into(), revision: "a".repeat(64) };
         state.edit_settings(Edit::Model(AiService::Tts, speech.clone()));
         state.edit_settings(Edit::VoiceSet(voice.clone()));
-        assert!(matches!(commands.try_recv().unwrap(), Command::SelectSpeechModel(AiService::Tts, _)));
-        assert!(matches!(commands.try_recv().unwrap(), Command::SelectVoiceSet(_)));
+        assert!(matches!(commands.try_recv().unwrap(), Command::SpeechSelectAt(_, SpeechSelector::Model(AiService::Tts, _))));
+        let Command::SpeechSelectAt(ticket, SpeechSelector::VoiceSet(_)) = commands.try_recv().unwrap() else { panic!("expected VoiceSet selection") };
         assert!(!state.settings_locked());
         assert_eq!(state.settings_ui.pending_speech_model(AiService::Tts), Some(&speech));
         assert_eq!(state.settings_ui.pending_voice_set(), Some(&voice));
-        state.settings_ui.finish_speech_selection(&SpeechSelector::VoiceSet(voice));
+        assert!(state.settings_ui.finish_speech_selection(ticket, &SpeechSelector::VoiceSet(voice)));
         assert!(state.settings_ui.pending_voice_set().is_none());
         assert_eq!(state.settings_ui.pending_speech_model(AiService::Tts), Some(&speech));
     }
@@ -413,14 +453,18 @@ mod tests {
         assert!(edit.observed(&next));
         assert_eq!(next.speech.tts_model, initial.values.speech.tts_model);
         assert_eq!(next.voice, initial.values.voice);
-        let mut ui = SettingsUi {
-            pending: Some(edit),
-            ..Default::default()
-        };
-        ui.observe(&initial.values,true);
+        let mut ui = SettingsUi::default();
+        let ticket = uuid::Uuid::new_v4();
+        ui.begin(ticket);
+        ui.observe(&initial.values, initial.revision);
         assert!(ui.pending.is_some());
-        ui.observe(&next,true);
-        assert!(ui.pending.is_none());
+        ui.observe(&next, initial.revision + 1);
+        assert!(ui.pending.is_some(), "value observation is not a command receipt");
+        ui.pending.as_mut().unwrap().accepted_at = Some(initial.revision + 2);
+        ui.observe(&next, initial.revision + 1);
+        assert!(ui.pending.is_some());
+        ui.observe(&initial.values, initial.revision + 2);
+        assert!(ui.pending.is_none(), "superseding external observation must still settle the accepted command");
     }
     #[test]
     fn hiding_a_section_returns_to_general() {
@@ -431,7 +475,7 @@ mod tests {
         let next = Edit::Visibility(SettingsArea::Voice, false)
             .candidate(&fixture().values)
             .unwrap();
-        ui.observe(&next,true);
+        ui.observe(&next,2);
         assert_eq!(ui.tab, Tab::General);
     }
     #[test]

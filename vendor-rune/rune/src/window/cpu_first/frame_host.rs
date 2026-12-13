@@ -6,22 +6,25 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use winit::window::Window;
 
+use super::gate::{CpuLoopStepGuard, evaluate_cpu_gate, settle_cache_counts, try_cpu_loop_step};
 use crate::frame::after_presented::WaitKind;
 use crate::frame::capture::CaptureClient;
 use crate::frame::clock::FrameClock;
 use crate::frame::host_step::{self, Acquire, FrameHost, Gate, RenderPrep, StepInfo};
 use crate::frame::stage::{FrameStage, FrameStageScope, StageGuard};
-use crate::render::cpu_boot::{CpuPainter, NeedsGpu, Scene, Target};
+use crate::render::cpu_boot::{
+    CpuPainter, NeedsGpu, Painted, Scene, ScrollBlit, Target, UploadPlan,
+};
 use crate::runtime::RuntimeCore;
 use crate::time::Instant;
 use crate::window::DriverBridge;
 use crate::window::chrome::sync_platform_core;
 use crate::window::handle::native_window_number;
 use crate::window::host::Host;
-use crate::window::state::FirstFrame;
+use crate::window::state::{FirstFrame, Rest, RestEvent, rest};
 use crate::window::surface::{
-    Backoff, BackoffEvent, FRAME_LATENCY, HiddenPace, LoopFrame, Native, Presented, Redraw,
-    SurfaceRetries, TimerFrame, Win,
+    Backoff, BackoffEvent, FRAME_LATENCY, FrameDecision, HiddenPace, LoopFrame, Native, Presented,
+    Redraw, SurfaceRetries, TimerFrame, Win,
 };
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 use crate::window::sync_screen_origin_core;
@@ -33,6 +36,10 @@ pub(in crate::window) struct CpuFrameState {
     pub(in crate::window) resizing: bool,
     pub(in crate::window) owed: bool,
     pub(in crate::window) hidden: bool,
+    /// Set by [`CpuFrameBackend::render`] only when pixels actually reached the display.
+    pub(in crate::window) presented: bool,
+    pub(in crate::window) frame_decision: FrameDecision,
+    pub(in crate::window) ran_loop_step: bool,
     pub(in crate::window) frame_scope: FrameStageScope,
 }
 
@@ -49,6 +56,7 @@ impl CpuFrameState {
         hidden: bool,
         owed: bool,
         meter_paced: bool,
+        force_full: bool,
     ) -> Gate {
         let num = &host.native_handle.native.number;
         if let Some(l) = host.win.as_ref()
@@ -62,12 +70,89 @@ impl CpuFrameState {
         if !hidden {
             host.meter.redraw(meter_paced);
         }
+        self.frame_decision = evaluate_cpu_gate(host, hidden, self.resizing, owed, force_full);
+        self.ran_loop_step = false;
         (self.owed, self.hidden) = (owed, hidden);
         Gate::Draw
     }
 }
 
-pub(in crate::window) type PreparedRects = Option<Vec<[u32; 4]>>;
+/// Owned presentation plan for one painted CPU frame.
+///
+/// [`CpuPainter::paint`] has already moved any integer-scrolled rows in the retained CPU target
+/// buffer once; presenters must never re-run the buffer row-move. Presenters with a separate
+/// retained display surface can consume `blit` + `uploads` (Wave C3), while `present_rects`
+/// carries the conservative full changed footprint for non-scroll presenters, post-paint hooks,
+/// captures, and after-present damage tracking.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::window) struct CpuPresentPlan {
+    pub(in crate::window) blit: Option<ScrollBlit>,
+    pub(in crate::window) uploads: Vec<[u32; 4]>,
+    pub(in crate::window) present_rects: Vec<[u32; 4]>,
+    pub(in crate::window) size: (u32, u32),
+    pub(in crate::window) stride: usize,
+}
+
+impl CpuPresentPlan {
+    fn from_painted(
+        painter: &CpuPainter,
+        painted: Painted,
+        size: (u32, u32),
+        stride: usize,
+    ) -> Self {
+        let plan = painter.upload_plan_for(&painted, size, stride);
+        let blit = plan.blit;
+        let uploads = if blit.is_some() {
+            plan.uploads.to_vec()
+        } else {
+            Vec::new()
+        };
+        Self {
+            blit,
+            uploads,
+            present_rects: painted.rects,
+            size,
+            stride,
+        }
+    }
+
+    /// Borrowed [`UploadPlan`] re-validated against the presenter's current `(size, stride)`.
+    /// Falls back cleanly to no scroll-copy blit if dimensions or stride no longer match.
+    pub(in crate::window) fn upload_plan(&self, size: (u32, u32), stride: usize) -> UploadPlan<'_> {
+        if self.size == size
+            && self.stride == stride
+            && let Some(blit) = self.blit.filter(|b| b.is_valid_for(size))
+        {
+            UploadPlan {
+                blit: Some(blit),
+                uploads: &self.uploads,
+                present_rects: &self.present_rects,
+            }
+        } else {
+            UploadPlan {
+                blit: None,
+                uploads: &self.present_rects,
+                present_rects: &self.present_rects,
+            }
+        }
+    }
+
+    /// Whether this frame changed zero pixels.
+    #[cfg(target_os = "linux")]
+    pub(in crate::window) fn is_empty(&self) -> bool {
+        self.present_rects.is_empty()
+    }
+
+    /// Clears the scroll-copy blit hint when a post-paint hook (such as rounded CSD corner
+    /// clearing) alters pixels outside the painter's tile model, preserving `present_rects`.
+    #[cfg(target_os = "linux")]
+    pub(in crate::window) fn clear_scroll_blit(&mut self) {
+        self.blit = None;
+        self.uploads.clear();
+    }
+}
+
+pub(in crate::window) type PreparedFrame = Option<CpuPresentPlan>;
 
 /// Platform-specific hooks for the shared CPU-first [`FrameHost`] driver.
 pub(in crate::window) trait CpuFrameBackend {
@@ -81,10 +166,23 @@ pub(in crate::window) trait CpuFrameBackend {
     fn advance_runtime(&mut self, h: &mut Host, _s: &CpuFrameState, now: Instant) -> (bool, f64) {
         h.app.clock_advance(&mut h.clock, now, false)
     }
+    fn before_sync_platform(
+        &mut self,
+        _host: &mut Host,
+        _state: &mut CpuFrameState,
+        _info: &mut StepInfo,
+    ) {
+    }
     fn after_sync_platform(&mut self, _host: &mut Host, _info: &StepInfo) {}
-    fn prepare_render(&mut self, h: &mut Host, s: &mut CpuFrameState) -> RenderPrep<PreparedRects>;
-    fn render(&mut self, h: &mut Host, s: &mut CpuFrameState, p: &mut PreparedRects) -> bool;
+    fn prepare_render(&mut self, h: &mut Host, s: &mut CpuFrameState) -> RenderPrep<PreparedFrame>;
+    fn render(&mut self, h: &mut Host, s: &mut CpuFrameState, p: &mut PreparedFrame) -> bool;
     fn on_presented_win(&mut self, _win: &mut Win, _state: &CpuFrameState) {}
+    fn unchanged(&self) -> bool {
+        false
+    }
+    fn after_presented_ready(&self, _state: &CpuFrameState) -> bool {
+        true
+    }
     fn painter_of(win: &mut Win) -> Option<&mut CpuPainter>;
     fn after_submit(&mut self, _host: &mut Host, _info: &StepInfo) {}
     fn settle_flags(&self, host: &Host, state: &CpuFrameState, info: &StepInfo) -> (bool, bool);
@@ -104,6 +202,9 @@ pub(in crate::window) fn run_cpu_frame<B: CpuFrameBackend>(
         resizing,
         owed: false,
         hidden: false,
+        presented: false,
+        frame_decision: FrameDecision::Full,
+        ran_loop_step: false,
         frame_scope,
     };
     let mut frame = CpuFrame {
@@ -127,7 +228,7 @@ struct CpuFrame<'a, B> {
 
 impl<B: CpuFrameBackend> FrameHost for CpuFrame<'_, B> {
     type Drawable = ();
-    type Prepared = Option<Vec<[u32; 4]>>;
+    type Prepared = PreparedFrame;
 
     fn gate(&mut self) -> Gate {
         self.backend.gate(self.host, &mut self.state)
@@ -143,11 +244,7 @@ impl<B: CpuFrameBackend> FrameHost for CpuFrame<'_, B> {
         l.backoff_step(BackoffEvent::Lapsed);
         l.backoff_step(BackoffEvent::Presented);
         if self.host.frame_reports.wanted() {
-            let mon = l.window.current_monitor();
-            let hz = mon
-                .and_then(|m| m.refresh_rate_millihertz())
-                .map(|m| m as f64 / 1000.0);
-            self.host.frame_reports.set_refresh(hz);
+            self.host.frame_reports.set_refresh(l.cached_display_hz());
         }
     }
 
@@ -160,8 +257,35 @@ impl<B: CpuFrameBackend> FrameHost for CpuFrame<'_, B> {
         self.host.frame_reports.latch_input();
         let now = crate::time::now();
         self.now = Some(now);
-        let (animating, dt) = self.backend.advance_runtime(self.host, &self.state, now);
+        if self.host.flush_edr_for_frame() {
+            self.state.frame_decision = FrameDecision::Full;
+        }
+        let virtual_clock = self.host.virtual_clock_enabled() || self.host.has_pending_virtual_dt();
+        let app_wake_pending = self.host.app_woken.is_pending();
+        let (animating, dt) = if let Some(stepped) = try_cpu_loop_step(
+            self.state.frame_decision,
+            CpuLoopStepGuard {
+                hidden: self.state.hidden,
+                resizing: self.state.resizing,
+                virtual_clock,
+                app_wake_pending,
+            },
+            &mut self.host.clock,
+            self.host.app.rt_mut(),
+            now,
+        ) {
+            self.state.ran_loop_step = true;
+            stepped
+        } else {
+            self.state.frame_decision = FrameDecision::Full;
+            self.backend.advance_runtime(self.host, &self.state, now)
+        };
+        // `RUNE_LOOP_CHECK=1`: consume any loop-check prediction so `check_clock` / `check_t`
+        // never leak across frames after `loop_step` yields to `advance_runtime`.
+        let _ = self.host.app.rt_mut().loop_checked();
+        let _ = self.host.app.rt_mut().take_urgent_frame();
         let _ = self.host.app.rt_mut().take_hold_frame();
+        self.host.ensure_edr_observer();
         crate::marks::mark_once(&FIRST_LAYOUT, "frame.first.layout");
         StepInfo {
             runtime_animating: animating,
@@ -173,6 +297,8 @@ impl<B: CpuFrameBackend> FrameHost for CpuFrame<'_, B> {
     }
 
     fn sync_after_step(&mut self, info: &mut StepInfo) {
+        self.backend
+            .before_sync_platform(self.host, &mut self.state, info);
         let now = self.now.unwrap_or_else(crate::time::now);
         info.update_ms = now.elapsed().as_secs_f64() * 1000.0;
         let menu = self.host.effective_menu_scheme();
@@ -192,21 +318,23 @@ impl<B: CpuFrameBackend> FrameHost for CpuFrame<'_, B> {
         self.backend.after_sync_platform(self.host, info);
     }
 
-    fn prepare_render(&mut self, _: (), _: &mut StepInfo) -> RenderPrep<PreparedRects> {
+    fn prepare_render(&mut self, _: (), _: &mut StepInfo) -> RenderPrep<PreparedFrame> {
         self.backend.prepare_render(self.host, &mut self.state)
     }
 
-    fn render(&mut self, prepared: &mut PreparedRects, _: &StepInfo) -> bool {
+    fn render(&mut self, prepared: &mut PreparedFrame, _: &StepInfo) -> bool {
         self.backend.render(self.host, &mut self.state, prepared)
     }
 
-    fn submit_and_present(&mut self, prepared: Option<Vec<[u32; 4]>>, info: &StepInfo) -> Instant {
+    fn submit_and_present(&mut self, prepared: PreparedFrame, info: &StepInfo) -> Instant {
         self.encoded = self.host.frame_reports.stamp();
-        crate::window::frame_presented();
-        if let Some(rects) = prepared.as_deref() {
+        if !self.backend.unchanged() {
+            crate::window::frame_presented();
+        }
+        if let Some(plan) = prepared.as_ref() {
             let rt = self.host.app.rt_mut();
-            rt.record_presented_damage_u32(rects);
-            if B::RECORD_AFTER_PRESENTED {
+            rt.record_presented_damage_u32(&plan.present_rects);
+            if B::RECORD_AFTER_PRESENTED && self.backend.after_presented_ready(&self.state) {
                 let ids = rt.take_after_presented();
                 self.host
                     .record_window_presented(ids, Some(WaitKind::NextTurn { ready: false }));
@@ -244,51 +372,85 @@ impl<B: CpuFrameBackend> FrameHost for CpuFrame<'_, B> {
 
     fn settle(&mut self, submitted: Instant, info: &StepInfo) {
         let now = self.now.unwrap_or(submitted);
-        if B::METER_WHEN_HIDDEN || !self.state.hidden {
+        let unchanged = self.backend.unchanged();
+        if !unchanged && (B::METER_WHEN_HIDDEN || !self.state.hidden) {
             self.host.meter.presented();
         }
-        if !self.state.hidden {
+        if !unchanged && !self.state.hidden {
             self.host.note_desktop_frame_presented(now, submitted);
         }
         crate::haptics::flush_live(self.host.app.rt_mut(), false);
         self.state.frame_scope.end();
-        let counts = self.host.app.rt().cache_counts();
-        self.host.frame_reports.set_cache_counts(counts);
-        crate::window::host::draw::emit_fast_paths_if_observed(
-            &self.host.frame_reports,
-            self.encoded,
-            self.host.app.rt(),
-            None,
-        );
-        let hidden = B::REPORT_HIDDEN && self.state.hidden;
-        self.host.frame_reports.drawn_with_present(
-            self.encoded,
-            self.encoded,
-            None,
-            now,
-            info.update_ms,
-            hidden,
-        );
-        self.host.app.inspect_frame();
+        if unchanged {
+            self.host.frame_reports.unchanged(None);
+        } else {
+            let counts = settle_cache_counts(self.state.ran_loop_step, self.host.app.rt());
+            self.host.frame_reports.set_cache_counts(counts);
+            crate::window::host::draw::emit_fast_paths_if_observed(
+                &self.host.frame_reports,
+                self.encoded,
+                self.host.app.rt(),
+                None,
+            );
+            let hidden = B::REPORT_HIDDEN && self.state.hidden;
+            self.host.frame_reports.drawn_with_present(
+                self.encoded,
+                self.encoded,
+                None,
+                now,
+                info.update_ms,
+                hidden,
+            );
+            self.host.app.inspect_frame();
+        }
         let (animating, rests) = self.backend.settle_flags(self.host, &self.state, info);
         let Some(l) = self.host.win.as_mut() else {
             return;
         };
         let next_tick = l.next_tick(now).filter(|_| !self.state.hidden);
         let rt = self.host.app.rt();
-        self.host.idle = Presented::settle_core(
+        self.host.idle = Presented::settle_with_policy(
             &mut l.presented,
             rt,
             &l.config,
+            crate::window::surface::PresentedSurface::default(),
             animating,
             next_tick,
             rests,
             false,
+            cfg!(target_os = "macos"),
+        );
+        note_cpu_frame_rest(
+            &mut self.host.rest,
+            self.state.hidden,
+            self.state.presented,
+            now,
+            rest::low_memory(),
         );
         self.backend.after_settle(self.host, &self.state, now);
         if B::LATCH_POST_FRAME && !self.state.hidden && !self.state.resizing {
             self.host.latch_post_frame_requests(now);
         }
+        self.host.apply_post_frame_cold_trim();
+    }
+}
+
+/// Notifies the window's rest state machine once when a visible CPU frame actually presented
+/// pixels to the display, skipping hidden ticks, failed paints, blocked slots, and idle no-ops.
+pub(in crate::window) fn note_cpu_frame_rest(
+    rest_state: &mut Rest,
+    hidden: bool,
+    presented: bool,
+    now: Instant,
+    low: bool,
+) -> bool {
+    if !hidden && presented {
+        for _effect in rest::step(rest_state, RestEvent::Drew { now, low }) {
+            debug_assert!(false, "RestEvent::Drew must not emit rest effects");
+        }
+        true
+    } else {
+        false
     }
 }
 
@@ -303,12 +465,10 @@ pub(in crate::window) struct CpuPaintOpts {
 
 /// Outcome of painting one CPU frame into a target buffer.
 pub(in crate::window) enum CpuPaintOutcome {
-    Exact(Vec<[u32; 4]>),
+    Exact(CpuPresentPlan),
     Degraded {
-        rects: Vec<[u32; 4]>,
-        #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+        plan: CpuPresentPlan,
         why: NeedsGpu,
-        #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
         cause_idx: Option<usize>,
     },
     NeedsGpu {
@@ -317,13 +477,23 @@ pub(in crate::window) enum CpuPaintOutcome {
     },
 }
 
+/// Clears stale `El::cache()` residency entries when installing a fresh empty [`CpuPainter`]
+/// (for example when reopening a dropped hidden launcher window) and invalidates `rt` if any
+/// entries were present so cached subtrees never elide against an empty painter.
+pub(in crate::window) fn clear_stale_resident_caches(rt: &mut RuntimeCore) {
+    if !rt.text.atlas.resident_caches.is_empty() {
+        rt.text.atlas.resident_caches.clear();
+        rt.invalidate();
+    }
+}
+
 /// Fills queued CPU glyph/icon masks (timed under `GlyphAtlas` when pending) and marks
 /// `frame.first.masks` once.
 pub(in crate::window) fn fill_cpu_masks(painter: &mut CpuPainter, rt: &mut RuntimeCore) {
-    let atlas = rt.text.atlas.has_pending_fills();
-    let _guard = atlas.then(|| StageGuard::enter(FrameStage::GlyphAtlas));
-    painter.fill_masks(&mut rt.text.atlas);
-    drop(_guard);
+    if rt.text.atlas.has_pending_fills() {
+        let _guard = StageGuard::enter(FrameStage::GlyphAtlas);
+        painter.fill_masks(&mut rt.text.atlas);
+    }
     crate::marks::mark_once(&FIRST_MASKS, "frame.first.masks");
 }
 
@@ -347,24 +517,38 @@ pub(in crate::window) fn paint_cpu_buffer(
     let (w, h) = opts.size;
     let painted = {
         let (inst, atlas, imgs) = (&rt.instances, &rt.text.atlas, &rt.images);
-        let scene = Scene::new(inst, atlas, imgs, opts.size, rt.clear_color())
-            .srgb_blend(rt.srgb_blend())
-            .fade_stops(rt.fade_stops())
-            .native_surfaces(!rt.surfaces.is_empty())
-            .compositor(opts.has_comp)
-            .font_smoothing(rt.font_smoothing());
+        let scene = Scene::new(
+            inst,
+            atlas,
+            imgs,
+            opts.size,
+            rt.clear_color_for([w as f32, h as f32]),
+        )
+        .lcd(!rt.transparent && atlas.lcd)
+        .srgb_blend(rt.srgb_blend())
+        .fade_stops(rt.fade_stops())
+        .backdrop_filters(rt.backdrop_filters())
+        .native_surfaces(!rt.surfaces.is_empty())
+        .compositor(opts.has_comp)
+        .font_smoothing(rt.font_smoothing());
         let first = {
             let _encode = StageGuard::enter(FrameStage::Encode);
             painter.paint(&scene, &mut Target::with_stride(bytes, w, h, stride))
         };
         match first {
-            Ok(p) => Ok((p.rects, None)),
+            Ok(p) => Ok((p, None)),
             Err(why) => {
-                let mut report = (why, scene.needs_gpu_cause().and_then(|(_, i)| i));
-                if allow_degraded(why) {
+                let mut report = if why.is_cosmetic_modifier()
+                    && let Some(hard) = scene.hard_needs_gpu_cause()
+                {
+                    hard
+                } else {
+                    (why, scene.needs_gpu_cause().and_then(|(_, i)| i))
+                };
+                if allow_degraded(report.0) {
                     let deg = scene.degraded(true);
                     match painter.paint(&deg, &mut Target::with_stride(bytes, w, h, stride)) {
-                        Ok(p) => Ok((p.rects, Some(report))),
+                        Ok(p) => Ok((p, Some(report))),
                         Err(blk) => {
                             if opts.report_degraded_blocker {
                                 report = (blk, deg.blocking_needs_gpu_cause().and_then(|(_, i)| i));
@@ -378,14 +562,17 @@ pub(in crate::window) fn paint_cpu_buffer(
             }
         }
     };
-    let (rects, degraded) = match painted {
-        Ok(v) => v,
+    let (plan, degraded) = match painted {
+        Ok((p, deg)) => (
+            CpuPresentPlan::from_painted(painter, p, opts.size, stride),
+            deg,
+        ),
         Err((why, cause_idx)) => return CpuPaintOutcome::NeedsGpu { why, cause_idx },
     };
     if opts.sync_resident_caches {
         painter.sync_resident_caches(&mut rt.text.atlas.resident_caches);
     }
-    post_paint(bytes, stride, &rects);
+    post_paint(bytes, stride, &plan.present_rects);
     let captures = rt.take_frame_captures();
     if !captures.is_empty() {
         let send = &mut |id, res| frame_capture.send(id, res);
@@ -401,10 +588,10 @@ pub(in crate::window) fn paint_cpu_buffer(
     match degraded {
         None => {
             mark_first_paint();
-            CpuPaintOutcome::Exact(rects)
+            CpuPaintOutcome::Exact(plan)
         }
         Some((why, cause_idx)) => CpuPaintOutcome::Degraded {
-            rects,
+            plan,
             why,
             cause_idx,
         },
@@ -412,7 +599,7 @@ pub(in crate::window) fn paint_cpu_buffer(
 }
 
 /// Fills queued CPU masks, acquires a [`crate::platform::cpu_frames::Frames`] canvas, and paints
-/// into it via [`paint_cpu_buffer`]. Returns `Ok((rects, kept, degraded))`, `Err(None)` if no
+/// into it via [`paint_cpu_buffer`]. Returns `Ok((plan, kept, degraded))`, `Err(None)` if no
 /// buffer was available, or `Err(Some((why, cause_idx)))` on a blocking `NeedsGpu`.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(in crate::window) fn paint_cpu_frames(
@@ -423,7 +610,10 @@ pub(in crate::window) fn paint_cpu_frames(
     opts: CpuPaintOpts,
     allow_degraded: impl FnOnce(NeedsGpu) -> bool,
     post_paint: impl FnOnce(&mut [u8], usize, &[[u32; 4]]),
-) -> Result<(Vec<[u32; 4]>, bool, bool), Option<(NeedsGpu, Option<usize>)>> {
+) -> Result<
+    (CpuPresentPlan, bool, Option<(NeedsGpu, Option<usize>)>),
+    Option<(NeedsGpu, Option<usize>)>,
+> {
     fill_cpu_masks(painter, rt);
     let canvas = frames.begin(opts.size).ok_or(None)?;
     if !canvas.kept {
@@ -440,8 +630,12 @@ pub(in crate::window) fn paint_cpu_frames(
         allow_degraded,
         post_paint,
     ) {
-        CpuPaintOutcome::Exact(rects) => Ok((rects, kept, false)),
-        CpuPaintOutcome::Degraded { rects, .. } => Ok((rects, kept, true)),
+        CpuPaintOutcome::Exact(plan) => Ok((plan, kept, None)),
+        CpuPaintOutcome::Degraded {
+            plan,
+            why,
+            cause_idx,
+        } => Ok((plan, kept, Some((why, cause_idx)))),
         CpuPaintOutcome::NeedsGpu { why, cause_idx } => Err(Some((why, cause_idx))),
     }
 }
@@ -467,126 +661,34 @@ pub(in crate::window) fn backoff_to_refresh(win: &mut Win) {
     win.backoff_step(BackoffEvent::At(next));
 }
 
-/// Parameters for [`install_cpu_win`].
-pub(in crate::window) struct CpuWinInit {
-    pub(in crate::window) size: (u32, u32),
-    pub(in crate::window) scale: f32,
-    pub(in crate::window) usage: wgpu::TextureUsages,
-    pub(in crate::window) has_alpha: bool,
-    pub(in crate::window) visible: bool,
-    pub(in crate::window) settle_reveal: bool,
-    pub(in crate::window) launcher: bool,
-}
-
-/// Initializes runtime/host CPU-first state and installs `host.win` for a newly opened window.
-pub(in crate::window) fn install_cpu_win(
-    host: &mut Host,
-    window: Arc<Window>,
-    a11y: Option<crate::a11y::Adapter>,
-    native: Native,
-    init: CpuWinInit,
-) {
-    {
-        let rt = host.app.rt_mut();
-        let dark = crate::platform::preferences::window_dark(&window, host.args.theme.as_deref());
-        rt.set_system_dark(dark);
-        let (w, h) = (
-            init.size.0 as f32 / init.scale,
-            init.size.1 as f32 / init.scale,
-        );
-        rt.set_viewport((w, h), init.scale);
-        rt.set_renderer_kind(crate::RendererKind::Cpu);
-        if init.settle_reveal {
-            rt.settle_reveal();
-        }
-    }
-    host.shown = true;
-    if init.visible {
-        host.life.show();
-    }
-    host.idle = true;
-    host.app.set_live_visible(init.visible);
-    *crate::sync::lock_unpoisoned(&host.native_handle.native.window) = Arc::downgrade(&window);
-    #[cfg(target_os = "linux")]
-    if let Some(app_id) = host.app_id.as_deref() {
-        crate::taskbar::linux::register_window_app_id(u64::from(window.id()), app_id);
-    }
-    let nh = &host.native_handle.native;
-    nh.number.store(
-        native_window_number(&window).unwrap_or(0),
-        Ordering::Release,
-    );
-    nh.concealed.store(false, Ordering::Release);
-    let alpha_mode = if init.has_alpha {
-        wgpu::CompositeAlphaMode::PreMultiplied
+/// Initial window-scoped [`RenderTier`](crate::RenderTier) when opening a window on
+/// `CpuPainter`: settled [`RenderTier::SoftwareCpu`](crate::RenderTier::SoftwareCpu) when no
+/// background GPU handover will run (`!handover_possible`, `CpuFirst::Only`, or permanent GPU
+/// startup failure), and `None` (pending) while `CpuFirst::Auto` or `CpuFirst::Gpu` awaits its
+/// background GPU handover.
+#[inline]
+pub(in crate::window) const fn initial_cpu_render_tier(
+    mode: crate::CpuFirst,
+    gpu_failed: bool,
+    handover_possible: bool,
+) -> Option<crate::RenderTier> {
+    if !handover_possible || gpu_failed || matches!(mode, crate::CpuFirst::Only) {
+        Some(crate::RenderTier::SoftwareCpu)
     } else {
-        wgpu::CompositeAlphaMode::Opaque
-    };
-    let config = wgpu::SurfaceConfiguration {
-        usage: init.usage,
-        format: wgpu::TextureFormat::Bgra8Unorm,
-        width: init.size.0,
-        height: init.size.1,
-        present_mode: wgpu::PresentMode::AutoVsync,
-        desired_maximum_frame_latency: FRAME_LATENCY,
-        alpha_mode,
-        view_formats: vec![],
-        color_space: Default::default(),
-    };
-    let mut first_frame = FirstFrame::opened(crate::time::now());
-    if init.launcher {
-        first_frame.prepare(crate::time::now());
+        None
     }
-    host.win = Some(Win {
-        a11y,
-        native,
-        first_frame,
-        surface: None,
-        config,
-        surface_ok: true,
-        swap_generation: 0,
-        surface_retries: SurfaceRetries::default(),
-        window,
-        backoff: Backoff::default(),
-        hidden_pace: HiddenPace::default(),
-        cursor: crate::cursor::os::OsCursor::new(),
-        pointer_grab: Default::default(),
-        alpha: None,
-        corners: None,
-        timer_frame: TimerFrame::default(),
-        loop_frame: LoopFrame::default(),
-        damage: Default::default(),
-        presented: None,
-        #[cfg(target_os = "windows")]
-        covered_draw: CoveredDraw::Current,
-        redraw: std::cell::Cell::new(Redraw::Idle),
-    });
 }
 
-/// Syncs inner size, viewport, screen origin, and initial focus/frame-cap after `announce_created`
-/// on Windows and Linux CPU-first windows.
+mod setup;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
-pub(in crate::window) fn sync_cpu_win_after_create(host: &mut Host, notify_focus: bool) {
-    if let Some(w) = host.win.as_mut() {
-        let size = w.window.inner_size();
-        let scale = w.window.scale_factor() as f32;
-        let rt = host.app.rt_mut();
-        if size.width > 0 && size.height > 0 {
-            w.resize_surface(None, size, &mut host.meter);
-            let (cw, ch) = (w.config.width as f32, w.config.height as f32);
-            rt.set_viewport((cw / scale, ch / scale), scale);
-        }
-        sync_screen_origin_core(rt, &w.window);
-        let focused = w.window.has_focus();
-        host.pacing_config.focused = focused;
-        w.set_frame_cap(host.pacing_config.frame_cap());
-        if notify_focus && focused {
-            host.app.window_focus(true);
-        }
-    }
-}
+pub(in crate::window) use setup::sync_cpu_win_after_create;
+pub(in crate::window) use setup::{CpuWinInit, install_cpu_win};
 
 static FIRST_CPU: AtomicBool = AtomicBool::new(false);
 static FIRST_LAYOUT: AtomicBool = AtomicBool::new(false);
 static FIRST_MASKS: AtomicBool = AtomicBool::new(false);
 static FIRST_PAINT: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+#[path = "frame_host_tests.rs"]
+mod tests;

@@ -34,16 +34,16 @@ struct StripRenderSig {
 /// GPU textures, uniform buffers, and bind groups for one active blurred strip.
 pub struct StripTarget {
     pub src: Target,
-    pub tmp: wgpu::Texture,
+    pub tmp: rune_staging::OwnedTexture,
     pub tmp_view: wgpu::TextureView,
-    pass1_uniform: wgpu::Buffer,
+    pass1_uniform: rune_staging::OwnedBuffer,
     pub pass1_bind: wgpu::BindGroup,
-    pass2_uniform: wgpu::Buffer,
+    pass2_uniform: rune_staging::OwnedBuffer,
     pub pass2_bind: wgpu::BindGroup,
     pub composite: wgpu::BindGroup,
-    composite_parent: Option<u64>,
+    composite_parent: Option<(u64, u32)>,
     composite_slab_gen: u64,
-    pub quad: wgpu::Buffer,
+    pub quad: rune_staging::OwnedBuffer,
     pass1_cache: DescriptorSlot<SCROLL_FADE_BLUR_UNIFORM_BYTES>,
     pass2_cache: DescriptorSlot<SCROLL_FADE_BLUR_UNIFORM_BYTES>,
     quad_cache: DescriptorSlot<QUAD_BYTES>,
@@ -67,6 +67,13 @@ impl StripTarget {
         self.pass1_cache.invalidate();
         self.pass2_cache.invalidate();
         self.quad_cache.invalidate();
+    }
+
+    #[inline]
+    pub fn descriptors_confirmed(&self, ctx: super::super::descriptor::DescriptorCtx) -> bool {
+        self.pass1_cache.is_confirmed_for(ctx)
+            && self.pass2_cache.is_confirmed_for(ctx)
+            && self.quad_cache.is_confirmed_for(ctx)
     }
 
     fn src_bytes(&self) -> u64 {
@@ -284,34 +291,42 @@ impl Renderer {
         device: &wgpu::Device,
         plus_lighter: bool,
     ) {
-        let mut modes: Vec<BlendMode> = Vec::new();
-        let mut has_sfb = false;
+        const _: () = assert!(BlendMode::COUNT <= 16);
+        let mut mode_bits = 0u16;
         for l in &self.layers.plan {
             if l.planned != Planned::Hidden && l.scroll_fade_blur.is_some() {
-                has_sfb = true;
-                if !modes.contains(&l.blend_mode) {
-                    modes.push(l.blend_mode);
-                }
+                mode_bits |= 1u16 << l.blend_mode.as_u8();
             }
         }
-        if !has_sfb {
+        if mode_bits == 0 {
             return;
         }
-        if !modes.contains(&BlendMode::Normal) {
-            modes.push(BlendMode::Normal);
-        }
-        if plus_lighter && !modes.contains(&BlendMode::PlusLighter) {
-            modes.push(BlendMode::PlusLighter);
+        mode_bits |= 1u16 << BlendMode::Normal.as_u8();
+        if plus_lighter {
+            mode_bits |= 1u16 << BlendMode::PlusLighter.as_u8();
         }
         let layer_fmt = self.layer_format();
         let main_fmt = self.format;
+        #[cfg(not(target_arch = "wasm32"))]
+        let warmed = if self.layers.scroll_fade_blur.pipelines.is_none() {
+            self.harvest_warmed_scroll_fade_blur()
+        } else {
+            None
+        };
+        #[cfg(target_arch = "wasm32")]
+        let warmed: Option<ScrollFadeBlurPipelines> = None;
         let cache = self
             .layers
             .scroll_fade_blur
             .pipelines
-            .get_or_insert_with(|| ScrollFadeBlurPipelines::new(device, &self.bind_layout));
+            .get_or_insert_with(|| {
+                warmed.unwrap_or_else(|| ScrollFadeBlurPipelines::new(device, &self.bind_layout))
+            });
         cache.ensure_pass1(device, layer_fmt);
-        for &mode in &modes {
+        for mode in BlendMode::ALL {
+            if (mode_bits & (1u16 << mode.as_u8())) == 0 {
+                continue;
+            }
             cache.ensure_pass2(device, main_fmt, mode);
             cache.ensure_pass2(device, layer_fmt, mode);
             for fmt in self.layers.explicit_formats.iter().copied().chain(self.extra.iter().map(|&(f, _)| f)) {
@@ -329,7 +344,7 @@ impl Renderer {
     ) -> Option<StripTarget> {
         let src = self.make_target(device, cap_bucket);
         let fmt = self.layer_format();
-        let tmp = device.create_texture(&wgpu::TextureDescriptor {
+        let tmp = rune_staging::OwnedTexture::from(device.create_texture(&wgpu::TextureDescriptor {
             label: Some("scroll fade blur strip"),
             size: wgpu::Extent3d { width: tmp_bucket[0], height: tmp_bucket[1], depth_or_array_layers: 1 },
             mip_level_count: 1,
@@ -338,20 +353,20 @@ impl Renderer {
             format: fmt,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
-        });
+        }));
         let tmp_view = tmp.create_view(&Default::default());
-        let pass1_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+        let pass1_uniform = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("scroll fade blur pass1 uniforms"),
             size: std::mem::size_of::<ScrollFadeBlurUniforms>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
-        let pass2_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+        }));
+        let pass2_uniform = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("scroll fade blur pass2 uniforms"),
             size: std::mem::size_of::<ScrollFadeBlurUniforms>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
+        }));
         let pipelines = self.layers.scroll_fade_blur.pipelines.as_ref()?;
         let pass1_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("scroll fade blur pass1"),
@@ -377,7 +392,7 @@ impl Renderer {
             &self.image_sampler,
             None,
         );
-        let quad = Self::instance_buffer(device, 1);
+        let quad = rune_staging::OwnedBuffer::from(Self::instance_buffer(device, 1));
         let src_slab_gen = src.slab_gen;
         Some(StripTarget {
             src,
@@ -420,6 +435,7 @@ impl Renderer {
         if self.effects.get(ef).is_some_and(|(at, _)| *at < l.end) {
             return None;
         }
+        #[cfg(feature = "media")]
         if let Some(s) = &self.surfaces
             && (0..s.len()).any(|k| {
                 let before = s.before_instance(k);
@@ -445,6 +461,7 @@ impl Renderer {
             let (tag, dr) = match disp {
                 Disposition::Skip => (0u32, [0.0; 4]),
                 Disposition::Inline => (1u32, [0.0; 4]),
+                Disposition::InlineCutout(_) => (5u32, [0.0; 4]),
                 Disposition::Render { rect, cache: None } => (2u32, rect),
                 _ => return None,
             };
@@ -678,15 +695,14 @@ impl Renderer {
                     .as_ref()
                     .map(|t| (t.identity, t.slab_slot.index()))
             });
-            let parent_identity = parent_info.map(|(id, _)| id);
             let outlines = self.uber.outlines();
             let layers = &mut self.layers;
             let slabs = &layers.slabs;
             let targets = &layers.targets;
             let parent_proj = parent_info.and_then(|(_, slot)| slabs.projection_binding(slot));
             for st in layers.scroll_fade_blur.active[i].strips.iter_mut().flatten() {
-                if st.composite_parent != parent_identity
-                    || (parent_identity.is_some() && st.composite_slab_gen != slab_gen)
+                if st.composite_parent != parent_info
+                    || (parent_info.is_some() && st.composite_slab_gen != slab_gen)
                 {
                     st.composite = slab::bind_group(
                         device,
@@ -698,7 +714,7 @@ impl Renderer {
                         &self.image_sampler,
                         parent_proj,
                     );
-                    st.composite_parent = parent_identity;
+                    st.composite_parent = parent_info;
                     st.composite_slab_gen = slab_gen;
                 }
                 if st.child_composites_slab_gen != slab_gen {

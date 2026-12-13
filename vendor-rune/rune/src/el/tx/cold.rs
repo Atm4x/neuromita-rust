@@ -166,6 +166,9 @@ tx_cold_fields! {
             pick_reads: Vec<PickRead>,
             /// `Tx::read_gpu_resources`: on-demand renderer GPU byte breakdown callbacks.
             gpu_resource_reads: Vec<GpuResourcesRead>,
+            /// `Tx::prewarm_shader` / `Tx::prewarm_shaders`: custom element shaders to compile
+            /// asynchronously on the window's or overlay's GPU renderer.
+            prewarm_shaders: Vec<crate::ShaderSpec>,
             /// Batched post-layout highlight reads (`Tx::read_highlights_after_layout*`).
             highlight_reads: Vec<crate::runtime::HighlightReadRequest>,
             /// `Tx::capture_subtree`: isolated subtree pixel captures to run after the next painted frame.
@@ -194,6 +197,8 @@ tx_cold_fields! {
             dispatch_actions: Vec<String>,
             playground: Vec<crate::playground::Request>,
             open_urls: Vec<crate::open_url::Link>,
+            /// `Tx::push_url` / `Tx::replace_url`, in call order.
+            history_urls: Vec<crate::open_url::HistoryRequest>,
             /// `Tx::haptic`, in order.
             haptics: Vec<crate::Haptic>,
             open_paths: Vec<crate::open_path::PathRequest>,
@@ -207,6 +212,9 @@ tx_cold_fields! {
             recheck_held_drag: Vec<String>,
             /// `Tx::announce`: screen-reader announcements queued during this handler, in call order.
             announcements: Vec<(String, crate::LiveRegion)>,
+            /// Unkeyed wall-clock wake deadlines (nanoseconds since `UNIX_EPOCH`) queued via
+            /// `Tx::wake_at_wall_time` or `Tx::wake_at_unix`.
+            wall_wakes: Vec<i128>,
         }
 
         or {
@@ -232,6 +240,8 @@ tx_cold_fields! {
             recover_panic: bool,
             /// `Tx::release_damage_copy`: drops the retained full-window partial-damage texture.
             release_damage_copy: bool,
+            /// `Tx::request_cold_trim`: runs one post-frame cold-cache trim after closing a heavy view.
+            cold_trim: bool,
             /// `Tx::register_remote_notifications`: calls `UIApplication.registerForRemoteNotifications` on iOS.
             register_remote_notifications: bool,
         }
@@ -239,6 +249,8 @@ tx_cold_fields! {
         later {
             /// `Tx::set_srgb_blend`.
             srgb_blend: Option<bool>,
+            /// `Tx::set_wide_color_depth`.
+            wide_color_depth: Option<crate::WideColorDepth>,
             /// `Tx::set_animated_images_paused`.
             animated_images_paused: Option<bool>,
             /// `Tx::set_font_smoothing`.
@@ -269,17 +281,21 @@ tx_cold_fields! {
             window_aspect_ratio: Option<Option<(f32, f32)>>,
             /// `Tx::set_keep_awake`: requests keeping the display awake while this window is shown.
             keep_awake: Option<bool>,
+            /// `Tx::set_system_chrome`: updates mobile system chrome (orientations, status bar, home indicator).
+            system_chrome: Option<crate::SystemChrome>,
             /// `Tx::set_represented_file`: `Some(Some(path))` sets, `Some(None)` clears.
             represented_file: Option<Option<std::path::PathBuf>>,
             /// `Tx::set_document_edited`.
             document_edited: Option<bool>,
+            /// `Tx::set_confirm_leave`: opts in or out of the web `beforeunload` dirty guard.
+            confirm_leave: Option<bool>,
             font_families: Option<(String, String)>,
             /// `Tx::set_emoji_family`: `Some(Some(name))` sets, `Some(None)` clears to system fallback.
             emoji_family: Option<Option<String>>,
             /// `Tx::record_rewind`.
             rewind: Option<Option<crate::rewind::Rewind>>,
-            /// `Tx::focus` and `Tx::return_focus`: the key, whether its ring shows, and which asked.
-            focus_to: Option<(String, bool, FocusAsk)>,
+            /// `Tx::focus*` and `Tx::return_focus`: optional ancestor scope key, target key, whether its ring shows, and which asked.
+            focus_to: Option<(Option<String>, String, bool, FocusAsk)>,
             /// `Tx::set_keyboard_cues`: latch or clear menu access-key underline cues.
             keyboard_cues: Option<bool>,
             /// `Tx::save_menu_return_focus` / `restore_menu_return_focus` / `clear_menu_return_focus`.
@@ -327,6 +343,8 @@ tx_cold_fields! {
             script_fallbacks: Option<crate::text::ScriptFallbackMap>,
             /// `Tx::set_script_fallback`: pending `(script, Option<family>)` updates in order.
             script_fallback_updates: Vec<(crate::ScriptTag, Option<String>)>,
+            /// `Tx::set_family_features` / `clear_family_features`: pending `(family, features)` updates in order.
+            family_feature_updates: Vec<(String, Vec<([u8; 4], u16)>)>,
             /// `Tx::select_text`, `Tx::select_all_text` and `Tx::clear_text_selection`; the last wins.
             select: Option<SelectRequest>,
             /// `select` came from an `El::on_selection_change` handler, so applying it must not queue
@@ -341,6 +359,9 @@ tx_cold_fields! {
             drop_desc_set: Option<Option<crate::el::DropDescription>>,
             /// `Tx::drag_repeat_after`.
             drag_repeat_after: Option<std::time::Duration>,
+            /// `Tx::defer_hover_enter`: re-arms a delayed `on_hover_change(true)` enter while
+            /// the pointer stays inside the element.
+            defer_hover_enter: Option<std::time::Duration>,
             /// `Tx::forward_wheel_to` and `Tx::release_wheel_owner`: per-call routing override
             /// consumed immediately after the `on_wheel` handler returns.
             wheel_route: Option<crate::input::canvas_input::WheelRoute>,
@@ -388,6 +409,7 @@ impl TxCold {
             minimize_order,
             script_fallbacks,
             script_fallback_updates,
+            family_feature_updates,
             select,
             select_from_change,
         } = one;
@@ -432,6 +454,7 @@ impl TxCold {
             self.script_fallback_updates.clear();
         }
         self.script_fallback_updates.extend(script_fallback_updates);
+        self.family_feature_updates.extend(family_feature_updates);
         if select.is_some() {
             self.select = select;
             self.select_from_change = select_from_change;

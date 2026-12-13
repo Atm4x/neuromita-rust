@@ -2,13 +2,13 @@
 //! their selectable texts, and the source every unbuilt row is built from. They change together
 //! in [`Pins::sync`], so a commit and a selection change can't leave them disagreeing.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 use crate::el::{El, SelectionCopy, TextSpec};
 
 /// Where an offscreen row comes from: the view's row builder, or the row the view built itself
 /// and the list kept by index. One or the other, never both.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) enum Source {
     /// `El::virtual_rows`: a row is built when selection needs it.
     Rebuild(std::rc::Rc<crate::el::virtual_rows::RowSource>),
@@ -58,14 +58,14 @@ pub(crate) struct Scope {
 }
 
 /// Offscreen selection state retained on a [`crate::el::virtual_list::VirtualList`].
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct PinnedSelection {
     /// The pinned rows, their texts and the source every unbuilt row comes from.
     pub pins: Pins,
     /// The rows the view built, by index, while the pins' source is [`Source::Stored`]. Cleared
     /// in place at every commit, so its capacity carries over as dev's did, and kept beside the
     /// pins so a source change doesn't drop it.
-    pub stored: HashMap<usize, El>,
+    pub stored: FxHashMap<usize, El>,
     pub scope: Scope,
     /// Opt-in flag from `El::virtual_selection_skip_eager`: skip building unmounted rows when
     /// preparing `Tx::text_selection` and `El::on_selection_change` snapshots.
@@ -85,7 +85,7 @@ impl std::fmt::Debug for PinnedSelection {
 
 /// What a list keeps for text selection. One state, so the pinned rows, their texts and the row
 /// source are cleared and filled together.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) enum Pins {
     /// The list has not committed yet: nothing pinned and no source to build a row from.
     #[default]

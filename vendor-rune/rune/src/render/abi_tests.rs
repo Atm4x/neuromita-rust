@@ -534,16 +534,17 @@ fn pipeline_runs_matches_reference_across_valid_unknown_and_out_of_bounds_spans(
         out
     };
     let kinds = [
-        RunKind::Rect, RunKind::RectLarge, RunKind::AtlasGlyph, RunKind::OutlineGlyph, RunKind::LcdGlyph,
-        RunKind::Triangle, RunKind::Unknown, RunKind::Shadow, RunKind::Other, RunKind::Rect, RunKind::Unknown,
+        RunKind::Rect, RunKind::RectLarge, RunKind::RectFast, RunKind::RectOpaqueFlatLarge,
+        RunKind::AtlasGlyph, RunKind::OutlineGlyph, RunKind::LcdGlyph, RunKind::Triangle,
+        RunKind::Unknown, RunKind::Shadow, RunKind::Other, RunKind::RectOpaqueFlat, RunKind::Unknown,
     ];
     for lcd in [false, true] {
         for pinned in [
-            [true, true, true, true, true, true, false, true],
-            [true, true, true, true, true, false, false, false],
-            [true, true, false, true, false, true, false, true],
-            [true, false, false, false, false, false, false, false],
-            [false, false, false, false, false, false, false, false],
+            [true, true, true, true, true, true, false, true, true, true],
+            [true, true, true, true, true, false, false, false, false, true],
+            [true, true, false, true, false, true, false, true, true, false],
+            [true, false, false, false, false, false, false, false, false, false],
+            [false, false, false, false, false, false, false, false, false, false],
         ] {
             for span in [0..0, 0..1, 0..9, 2..7, 3..6, 7..13, 9..13, 11..11] {
                 let got: Vec<_> = pipeline_runs(&kinds, span.clone(), pinned, lcd).collect();
@@ -794,7 +795,7 @@ fn shader_consts_and_clip_radii_invariants() {
     assert_eq!(sc::IMAGE_FLAG_PREMULTIPLIED, 1);
     assert_eq!(sc::IMAGE_FLAG_TINT, 2);
     assert_eq!(sc::IMAGE_FLAG_NEAREST, 4);
-    assert_eq!(sc::IMAGE_FLAG_DISPLAY_P3, 8);
+    assert_eq!((sc::IMAGE_FLAG_DISPLAY_P3, sc::IMAGE_FLAG_LINEAR, sc::IMAGE_FLAG_BT2020, sc::IMAGE_FLAG_INVERT, sc::IMAGE_FLAG_OPAQUE), (8, 16, 32, 64, 128));
     assert_eq!(sc::IMAGE_WRAP_EXTEND, 2);
     assert_eq!(sc::IMAGE_WRAP_REPEAT, 3);
     assert_eq!(sc::IMAGE_WRAP_MIRROR, 4);
@@ -923,7 +924,7 @@ fn wgsl_generated_constants_match_naga_ir() {
     let img_fast = wgsl::parse_str(variant::image_fast_wgsl()).expect("parse image_fast.wgsl");
     check_locs("image_fast", &img_fast, &[
         ("rect", sc::ATTR_RECT_LOC), ("radii", sc::ATTR_RADII_LOC), ("fill", sc::ATTR_FILL_LOC),
-        ("uv", sc::ATTR_UV_LOC), ("clip", sc::ATTR_CLIP_LOC), ("fade", sc::ATTR_FADE_LOC),
+        ("params", sc::ATTR_PARAMS_LOC), ("uv", sc::ATTR_UV_LOC), ("clip", sc::ATTR_CLIP_LOC), ("fade", sc::ATTR_FADE_LOC),
     ]);
 }
 

@@ -29,21 +29,23 @@ alloc-sites = [
     "wgpu/counters",
 ]
 default = [
+    "media",
     "metal-backend",
     "rune-core/default",
     "rune-gpu/default",
     "rune-image/default",
-    "rune-media/default",
+    "rune-media?/default",
     "rune-text/default",
 ]
 frame-profile = []
+media = ["dep:rune-media"]
 metal-backend = [
     "rune-gpu/metal-backend",
-    "rune-media/metal-backend",
+    "rune-media?/metal-backend",
 ]
 test-gpu-counters = ["wgpu/counters"]
 test-gpu-noop = ["wgpu/noop"]
-test-hooks = []
+test-hooks = ["rune-image/test-hooks"]
 webgl = ["wgpu/webgl"]
 
 [lib]
@@ -74,6 +76,7 @@ default-features = false
 
 [dependencies.rune-media]
 path = '..\rune-media'
+optional = true
 default-features = false
 
 [dependencies.rune-motion]
@@ -120,6 +123,11 @@ version = "~30.0.1"
 features = ["vulkan"]
 default-features = false
 
+[target.'cfg(any(target_os = "android", target_os = "linux"))'.dependencies.wgpu]
+version = "~30.0.1"
+features = ["gles"]
+default-features = false
+
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies.pollster]
 version = "1"
 
@@ -130,11 +138,6 @@ features = ["console"]
 [target.'cfg(target_arch = "wasm32")'.dependencies.wgpu]
 version = "~30.0.1"
 features = ["webgpu"]
-default-features = false
-
-[target.'cfg(target_os = "android")'.dependencies.wgpu]
-version = "~30.0.1"
-features = ["gles"]
 default-features = false
 
 [target.'cfg(target_os = "windows")'.dependencies.wgpu]
@@ -158,7 +161,7 @@ features = ["metal"]
 default-features = false
 
 [target."cfg(unix)".dependencies.libc]
-version = "0.2"
+version = "0.2.190"
 
 [lints.clippy]
 assertions_on_constants = "allow"

@@ -62,14 +62,23 @@ impl std::fmt::Debug for Unhandled {
     }
 }
 
+pub(in crate::runtime) struct HeldActivation {
+    physical: Option<PhysicalKeyCode>,
+    key: Option<crate::Key>,
+    focus: Option<Box<str>>,
+}
+
 /// Whether an activation key (Enter, Escape, Space) is held down: its physical code (native and
 /// physical input) or logical key (`Runtime::key`), and the focus its first press landed on.
 #[derive(Default)]
 pub(in crate::runtime) enum Activation {
     #[default]
     Up,
-    Held { physical: Option<PhysicalKeyCode>, key: Option<crate::Key>, focus: Option<String> },
+    Held(Box<HeldActivation>),
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Activation>() == 8);
 
 impl focus_machine::KeyboardState {
     /// Remember an activation key's first press and the focus it landed on; true drops a
@@ -83,12 +92,20 @@ impl focus_machine::KeyboardState {
                 | Code::CapsLock | Code::Fn)) || key.is_some_and(|k| matches!(k, Key::Modifier { .. })) { return false; }
             let activation = physical.is_some_and(|c| matches!(c, Code::Enter | Code::NumpadEnter | Code::Escape | Code::Space))
                 || key.is_some_and(|k| matches!(k, Key::Enter | Key::Escape) || matches!(k, Key::Text(t) if t == " "));
-            self.held = if activation { Activation::Held { physical, key: key.cloned(), focus: self.focus.owned() } } else { Activation::Up };
+            self.held = if activation {
+                Activation::Held(Box::new(HeldActivation {
+                    physical,
+                    key: key.cloned(),
+                    focus: self.focus.owned().map(String::into_boxed_str),
+                }))
+            } else {
+                Activation::Up
+            };
             return false;
         }
-        let Activation::Held { physical: held, key: held_key, focus } = &self.held else { return false };
-        let same = match physical { Some(code) => *held == Some(code), None => held_key.as_ref() == key };
-        same && focus.as_deref() != self.focus.path()
+        let Activation::Held(held) = &self.held else { return false };
+        let same = match physical { Some(code) => held.physical == Some(code), None => held.key.as_ref() == key };
+        same && held.focus.as_deref() != self.focus.path()
     }
 
     #[inline]
@@ -98,7 +115,7 @@ impl focus_machine::KeyboardState {
 
     #[inline]
     pub(super) fn release_held(&mut self, key: PhysicalKeyCode) {
-        if matches!(&self.held, Activation::Held { physical, .. } if *physical == Some(key)) {
+        if matches!(&self.held, Activation::Held(held) if held.physical == Some(key)) {
             self.held = Activation::Up;
         }
     }
@@ -115,8 +132,18 @@ impl RuntimeCore {
     }
 
     #[inline]
+    fn snapshot_queued_modifiers(&mut self) {
+        if !self.frame.queue.is_empty() {
+            self.frame.queue.snapshot_modifiers(self.kbd.held_mods, self.kbd.key_modifier_state);
+        }
+    }
+
+    #[inline]
     pub(crate) fn set_key_modifier_state(&mut self, state: crate::KeyModifierState) {
-        self.kbd.key_modifier_state = state;
+        if self.kbd.key_modifier_state != state {
+            self.snapshot_queued_modifiers();
+            self.kbd.key_modifier_state = state;
+        }
     }
 
     #[inline]
@@ -129,18 +156,44 @@ impl RuntimeCore {
             && (self.escape_drag() || self.release_pointer_lock())
     }
     /// Shift held now decides whether the next press extends a text selection, ahead of the
-    /// queue the press itself skips. A key press hides a tooltip.
+    /// queue the press itself skips. A key press hides a tooltip. Earlier queued actions keep
+    /// their arrival-time `(held_mods, key_modifier_state)` snapshot before live state mutates.
     fn observe_mods(&mut self, event: &PhysicalInput) {
         match event {
-            PhysicalInput::Modifiers(m) => { self.edit.set_shift(m.shift); self.kbd.held_mods = *m; }
+            PhysicalInput::Modifiers(m) => {
+                self.edit.set_shift(m.shift);
+                if self.kbd.held_mods != *m {
+                    self.snapshot_queued_modifiers();
+                    self.kbd.held_mods = *m;
+                }
+            }
             PhysicalInput::FocusLost => {
                 self.edit.set_shift(false);
-                self.kbd.held_mods = Default::default();
-                self.kbd.key_modifier_state = self.kbd.key_modifier_state.with_alt_graph(false).with_hyper(false).with_xkb_meta(false);
+                let next_mods = crate::Mods::default();
+                let next_state = self.kbd.key_modifier_state
+                    .with_alt_graph(false)
+                    .with_hyper(false)
+                    .with_xkb_meta(false);
+                if self.kbd.held_mods != next_mods || self.kbd.key_modifier_state != next_state {
+                    self.snapshot_queued_modifiers();
+                    self.kbd.held_mods = next_mods;
+                    self.kbd.key_modifier_state = next_state;
+                }
                 self.dismiss_help();
             }
-            PhysicalInput::Key { pressed: true, mods, .. } => { self.kbd.held_mods = *mods; self.dismiss_help(); }
-            PhysicalInput::Key { mods, .. } => self.kbd.held_mods = *mods,
+            PhysicalInput::Key { pressed: true, mods, .. } => {
+                if self.kbd.held_mods != *mods {
+                    self.snapshot_queued_modifiers();
+                    self.kbd.held_mods = *mods;
+                }
+                self.dismiss_help();
+            }
+            PhysicalInput::Key { mods, .. } => {
+                if self.kbd.held_mods != *mods {
+                    self.snapshot_queued_modifiers();
+                    self.kbd.held_mods = *mods;
+                }
+            }
         }
     }
     /// Queue a key press with its physical code and logical key, as a native host sends them
@@ -194,7 +247,7 @@ impl RuntimeCore {
         if key.is_none() && commands.is_empty() && matches!(event, PhysicalInput::Modifiers(_) | PhysicalInput::Key { pressed: false, .. }) {
             return self.physical_observation_with_modifier(app, event, logical_modifier);
         }
-        if !matches!(event, PhysicalInput::Key { pressed: false, .. }) { self.dismiss_help(); }
+        self.observe_mods(&event);
         let fallback = (key.is_some() || !commands.is_empty()).then(|| Fallback { key, base, unhandled, commands });
         self.frame.queue.push(Action::Physical(event, fallback, logical_modifier));
         true
@@ -217,6 +270,7 @@ impl RuntimeCore {
         }
         let mut tx = Tx::default();
         let consumed = if self.panic_recovery_enabled() {
+            let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(self.panic_location_capture_enabled());
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.dispatch_physical(app, event, None, logical_modifier, &mut tx)
             })) {
@@ -423,6 +477,7 @@ impl RuntimeCore {
         let mut live = None;
         let mut local = None;
         let (consumed, observed) = if self.panic_recovery_enabled() {
+            let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(self.panic_location_capture_enabled());
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let consumed = self.offer_physical(app, &PhysicalInput::FocusLost, None, &mut tx, &mut live, &mut local);
                 let observed = self.observe_focus_lost(app, &mut tx, &mut live, &mut local);
@@ -454,3 +509,6 @@ impl RuntimeCore {
 #[cfg(test)]
 #[path = "physical_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "modifier_batch_tests.rs"]
+mod modifier_batch_tests;

@@ -40,10 +40,15 @@ mod win32 {
     use std::sync::mpsc;
     use std::time::Duration;
 
-    use windows_sys::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
     use windows_sys::Win32::System::Threading::{CreateEventW, CreateSemaphoreW, GetCurrentProcess, ReleaseSemaphore};
 
-    use super::super::{CameBack, Slot, Take, WAIT_SIGNALLED, WAIT_TIMED_OUT, WaitContext, came, timeout_budget};
+    use super::super::{
+        CameBack, Slot, Take, TpContext, WAIT_FAILED_OUTCOME, WAIT_SIGNALLED, WAIT_TIMED_OUT,
+        timeout_budget, tp_wait_callback, unpack_result,
+    };
 
     struct Event(HANDLE);
 
@@ -104,22 +109,25 @@ mod win32 {
     fn run_timeout_wait(slot: &mut Slot, handle: HANDLE, timeout_ms: u32) -> CameBack {
         let (tx, rx) = mpsc::channel();
         assert_eq!(slot.take_with_timeout(Some(handle), timeout_ms, move || { tx.send(()).ok(); }), Take::Later);
+        let ticket = slot.active_ticket().expect("waiting slot must carry a ticket");
         assert!(slot.waiting());
         assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok(), "registered wait must wake on timeout");
-        let outcome = slot.came_back();
+        let outcome = slot.came_back(ticket);
         assert!(!slot.waiting());
         outcome
     }
 
     #[test]
     fn came_contains_panicking_wake_closure_without_unwinding() {
-        for (timed_out, expected) in [(false, WAIT_SIGNALLED), (true, WAIT_TIMED_OUT)] {
-            let ptr = Box::into_raw(Box::new(WaitContext::new(Box::new(|| panic!("thread-pool wake panic")))));
-            // SAFETY: `ptr` points to a live `Box<WaitContext>`, matching `Wait::register`.
+        for (wait_result, expected) in [(WAIT_OBJECT_0, WAIT_SIGNALLED), (WAIT_TIMEOUT, WAIT_TIMED_OUT)] {
+            let ctx = TpContext::new(std::sync::Arc::new(|_| panic!("thread-pool wake panic")));
+            ctx.armed_ticket.store(7, Ordering::Release);
+            let ptr = Box::into_raw(Box::new(ctx));
+            // SAFETY: `ptr` points to a live `Box<TpContext>`, matching `ReusableTpWait::new`.
             unsafe {
-                came(ptr.cast(), timed_out);
+                tp_wait_callback(0, ptr.cast(), 0, wait_result);
                 let ctx = Box::from_raw(ptr);
-                assert_eq!(ctx.outcome.load(Ordering::Acquire), expected);
+                assert_eq!(unpack_result(ctx.completed.load(Ordering::Acquire)), (7, expected));
             }
         }
 
@@ -150,6 +158,7 @@ mod win32 {
         // A frame was presented and the swap chain is full: take registers a wait.
         slot.presented();
         assert_eq!(slot.take(Some(sem.0), move || { tx.send(()).ok(); }), Take::Later);
+        let ticket = slot.active_ticket().expect("waiting ticket");
         assert!(slot.waiting());
 
         // A resize calls `ResizeBuffers` on the same swap chain: `reconfigured(true)` keeps the
@@ -166,7 +175,7 @@ mod win32 {
         // When the swap chain retires the frame, the registered wait still fires.
         sem.release(1);
         assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok(), "the wait on the duplicated semaphore must still wake");
-        assert_eq!(slot.came_back(), CameBack::Ready);
+        assert_eq!(slot.came_back(ticket), CameBack::Ready);
         assert!(!slot.waiting());
         assert_eq!(slot.take(Some(resized_handle.0), || {}), Take::Draw);
 
@@ -182,23 +191,18 @@ mod win32 {
     }
 
     #[test]
-    fn slot_drains_surplus_semaphore_counts_on_owed_take() {
-        let sem = Semaphore::new(5, 64);
+    fn slot_preserves_multi_frame_permits_and_handles_manual_event() {
+        // Legitimate FRAME_LATENCY=2 permits (count 2) are NOT blindly drained on frame 1.
+        let sem = Semaphore::new(2, 64);
         let mut slot = Slot::default();
-
-        // Surplus semaphore counts (e.g. left after a reset or a fallback probe) are drained when
-        // `Slot::Owed` polls a signalled object, so later frames wait for the compositor again.
-        slot.presented();
         assert_eq!(slot.take(Some(sem.0), || {}), Take::Draw);
-        slot.presented();
-        assert_eq!(
-            slot.take(Some(sem.0), || {}),
-            Take::Later,
-            "surplus semaphore counts must be drained so the next frame waits for the compositor"
-        );
+        slot.presented_handle(Some(sem.0));
+        assert_eq!(slot.take(Some(sem.0), || {}), Take::Draw, "2nd in-flight permit must stay available");
+        slot.presented_handle(Some(sem.0));
+        assert_eq!(slot.take(Some(sem.0), || {}), Take::Later, "3rd frame must block until one retires");
         assert!(slot.waiting());
 
-        // The drain loop is bounded, so a manual-reset event that stays signalled terminates cleanly.
+        // A manual-reset event that stays signalled terminates cleanly without looping.
         let manual = Event::new(true);
         slot.reset();
         slot.presented();
@@ -248,9 +252,10 @@ mod win32 {
 
         slot.presented();
         assert_eq!(slot.take(Some(sem.0), move || { tx.send(()).ok(); }), Take::Later);
+        let ticket = slot.active_ticket().expect("waiting ticket");
         sem.release(1);
         assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok());
-        assert_eq!(slot.came_back(), CameBack::Ready);
+        assert_eq!(slot.came_back(ticket), CameBack::Ready);
         assert!(!slot.waiting());
         assert_eq!(slot.take(Some(sem.0), || {}), Take::Draw);
     }
@@ -262,9 +267,10 @@ mod win32 {
 
         slot.presented();
         assert_eq!(slot.take_with_timeout(Some(unsignalled.0), 5_000, || {}), Take::Later);
+        let ticket = slot.active_ticket().expect("waiting ticket");
         assert!(slot.waiting());
         // A stale `FrameSlot` event arriving before the current wait completes must not cancel it.
-        assert_eq!(slot.came_back(), CameBack::Stale);
+        assert_eq!(slot.came_back(ticket), CameBack::Stale);
         assert!(slot.waiting());
         assert_eq!(slot.take(Some(unsignalled.0), || {}), Take::Later);
         slot.reset();
@@ -280,10 +286,11 @@ mod win32 {
         // Present a frame on a full (unsignalled) swap chain using the real default `WAIT_MS`.
         slot.presented();
         assert_eq!(slot.take(Some(sem.0), move || { tx.send(()).ok(); }), Take::Later);
+        let ticket = slot.active_ticket().expect("waiting ticket");
         assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok(), "default wait must time out and wake");
 
         // A single timeout means the GPU/compositor is still busy: do NOT mark the slot Free.
-        assert_eq!(slot.came_back(), CameBack::TimedOut);
+        assert_eq!(slot.came_back(ticket), CameBack::TimedOut);
         assert!(!slot.waiting());
         assert_eq!(
             slot.take(Some(sem.0), || {}),
@@ -320,9 +327,10 @@ mod win32 {
         }
         let (tx, rx) = mpsc::channel();
         assert_eq!(slot.take_with_timeout(Some(sem.0), 5_000, move || { tx.send(()).ok(); }), Take::Later);
+        let ticket = slot.active_ticket().expect("waiting ticket");
         sem.release(1);
         assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok());
-        assert_eq!(slot.came_back(), CameBack::Ready);
+        assert_eq!(slot.came_back(ticket), CameBack::Ready);
         assert_eq!(slot.take(Some(sem.0), || {}), Take::Draw);
     }
 
@@ -347,9 +355,9 @@ mod win32 {
         assert_eq!(run_timeout_wait(&mut slot, sem.0, 0), CameBack::Probe);
         assert_eq!(slot.take(Some(sem.0), || {}), Take::Draw);
 
-        // Once the semaphore signals, the backoff resets back to `timeout_budget(0)`.
+        // Once the semaphore repays the 2 unpaid probe draws plus 1 permit, backoff resets to `timeout_budget(0)`.
         slot.presented();
-        sem.release(1);
+        sem.release(3);
         assert_eq!(slot.take(Some(sem.0), || {}), Take::Draw);
 
         slot.presented();
@@ -370,9 +378,10 @@ mod win32 {
 
     #[test]
     fn came_back_policy_drains_input_only_on_timeout_and_skips_stale_redraw() {
-        assert!(CameBack::Ready.should_redraw());
-        assert!(!CameBack::Ready.should_drain_input());
-        assert!(CameBack::Ready.preserves_quiet_timer());
+        assert!(CameBack::Ready.should_redraw() && CameBack::Ready.is_compositor_signal());
+        assert!(!CameBack::Ready.should_drain_input() && CameBack::Ready.preserves_quiet_timer());
+        assert!(CameBack::DebtPaid.should_redraw() && CameBack::DebtPaid.is_compositor_signal());
+        assert!(!CameBack::DebtPaid.should_drain_input() && CameBack::DebtPaid.preserves_quiet_timer());
 
         assert!(CameBack::TimedOut.should_redraw());
         assert!(CameBack::TimedOut.should_drain_input());
@@ -715,8 +724,9 @@ mod win32 {
                 }
             }
             fn deliver_slot(&mut self) -> CameBack {
-                note_wake_pacing(&WakeEvent::FrameSlot(0, 0), &mut self.timer, &mut self.loops);
-                let out = self.slot.came_back();
+                let ticket = self.slot.active_ticket().unwrap_or(0);
+                note_wake_pacing(&WakeEvent::FrameSlot(0, ticket), &mut self.timer, &mut self.loops);
+                let out = self.slot.came_back(ticket);
                 out.apply_quiet_timer(&mut self.timer);
                 out
             }
@@ -877,18 +887,19 @@ mod win32 {
         timer.drawn();
         let (tx, rx) = mpsc::channel();
         assert_eq!(slot.take_with_timeout(Some(sem.0), 5_000, move || { tx.send(()).ok(); }), Take::Later);
+        let ticket = slot.active_ticket().expect("waiting ticket");
         slot.reconfigured(true);
         assert_eq!(slot.take(Some(resized.0), || {}), Take::Later);
-        note_wake_pacing(&WakeEvent::FrameSlot(0, 0), &mut timer, &mut loops);
-        let stale = slot.came_back();
+        note_wake_pacing(&WakeEvent::FrameSlot(0, ticket), &mut timer, &mut loops);
+        let stale = slot.came_back(ticket);
         assert_eq!(stale, CameBack::Stale);
         assert!(!stale.should_redraw() && !stale.should_drain_input());
         stale.apply_quiet_timer(&mut timer);
         assert!(slot.waiting());
         sem.release(1);
         assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok());
-        note_wake_pacing(&WakeEvent::FrameSlot(0, 0), &mut timer, &mut loops);
-        let ready = slot.came_back();
+        note_wake_pacing(&WakeEvent::FrameSlot(0, ticket), &mut timer, &mut loops);
+        let ready = slot.came_back(ticket);
         assert_eq!(ready, CameBack::Ready);
         ready.apply_quiet_timer(&mut timer);
         assert!(timer.take_quiet() && loops.only_loops());
@@ -928,12 +939,10 @@ mod win32 {
         timer.asked_quiet(now);
         timer.drawn();
         assert_eq!(slot.take_with_timeout(Some(unsignalled.0), u32::MAX, || {}), Take::Later);
-        let Slot::Waiting { wait, .. } = &slot else { panic!("expected Slot::Waiting") };
-        // SAFETY: `wait.context` is live while owned by `Slot::Waiting`; an unsignalled manual
-        // event with `u32::MAX` (INFINITE) timeout cannot fire concurrently.
-        unsafe { (*wait.context).outcome.store(0xFF, Ordering::Release); }
-        note_wake_pacing(&WakeEvent::FrameSlot(0, 0), &mut timer, &mut loops);
-        let failed = slot.came_back();
+        let ticket = slot.active_ticket().expect("expected SlotState::Waiting");
+        slot.inject_test_outcome(WAIT_FAILED_OUTCOME);
+        note_wake_pacing(&WakeEvent::FrameSlot(0, ticket), &mut timer, &mut loops);
+        let failed = slot.came_back(ticket);
         assert_eq!(failed, CameBack::Failed);
         assert!(failed.should_redraw() && !failed.should_drain_input() && !failed.preserves_quiet_timer());
         failed.apply_quiet_timer(&mut timer);
@@ -961,7 +970,7 @@ mod win32 {
         // 5. Terminal GPU loss resets the slot cleanly and drops subsequent FrameSlot wakes.
         slot.reset();
         assert!(!slot.waiting());
-        assert_eq!(slot.came_back(), CameBack::Stale);
+        assert_eq!(slot.came_back(0), CameBack::Stale);
         assert_eq!(classify_latched_wake_event(&WakeEvent::FrameSlot(0, 0)), LatchedWakeAction::Drop);
     }
 

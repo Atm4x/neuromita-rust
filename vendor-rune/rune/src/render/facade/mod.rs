@@ -1,8 +1,17 @@
 //! Public and crate-internal method delegation on Rune's [`Renderer`] facade.
 
 mod damage_pose;
+mod residency;
 
 use super::*;
+
+/// [`Renderer::new`] and [`Renderer::new_classic`]'s shared failure, outlined so the panic
+/// formatting stays off their inlined paths.
+#[cold]
+#[inline(never)]
+fn renderer_init_panic(error: String) -> ! {
+    panic!("{error}")
+}
 
 struct AttachedHostHooks {
     callbacks: super::gpu_loss::GpuCallbacks,
@@ -40,6 +49,9 @@ impl Renderer {
         self.core.set_device_key(key);
         self.core
             .set_prefer_backdrop_blit(rune_render::should_prefer_backdrop_blit(Some(&gpu.adapter)));
+        self.core.set_retained_damage_policy(
+            rune_render::damaged::RetainedDamagePolicy::for_adapter(Some(&gpu.adapter)),
+        );
         self.core
             .set_host_hooks(Some(std::sync::Arc::new(AttachedHostHooks {
                 callbacks: gpu.callbacks.clone(),
@@ -55,6 +67,10 @@ impl Renderer {
 
     pub(crate) fn gpu_adapter(&self) -> Option<&wgpu::Adapter> {
         self.gpu_host.as_ref().map(|host| &host.adapter)
+    }
+
+    pub(crate) fn outline_gliding(&self) -> Option<bool> {
+        self.gpu_host.as_ref().map(|host| host.outline_gliding)
     }
 
     pub(crate) fn gpu_handle(&self) -> Option<crate::compose::GpuHandle> {
@@ -123,7 +139,7 @@ impl Renderer {
     }
 
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Renderer {
-        Self::try_new(device, format).unwrap_or_else(|error| panic!("{error}"))
+        Self::try_new(device, format).unwrap_or_else(|error| renderer_init_panic(error))
     }
 
     pub fn try_new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Result<Renderer, String> {
@@ -152,7 +168,7 @@ impl Renderer {
 
     #[doc(hidden)]
     pub fn new_classic(device: &wgpu::Device, format: wgpu::TextureFormat) -> Renderer {
-        Self::try_new_classic(device, format).unwrap_or_else(|error| panic!("{error}"))
+        Self::try_new_classic(device, format).unwrap_or_else(|error| renderer_init_panic(error))
     }
 
     #[doc(hidden)]
@@ -205,6 +221,21 @@ impl Renderer {
     #[inline]
     pub(crate) fn set_layer_scroll_fade_blurs(&mut self, blurs: &[LayerScrollFadeBlurDraw]) {
         self.core.set_layer_scroll_fade_blurs(blurs);
+    }
+
+    #[inline]
+    pub(crate) fn set_layer_drop_shadows(&mut self, shadows: &[LayerDropShadowDraw]) {
+        self.core.set_layer_drop_shadows(shadows);
+    }
+
+    #[inline]
+    pub(crate) fn set_backdrop_filters(&mut self, filters: &[BackdropFilterDraw]) {
+        self.core.set_backdrop_filters(filters);
+    }
+
+    #[inline]
+    pub(crate) fn set_presence_blur_cohort(&mut self, cohort: &[crate::render::BlurCohortSlot]) {
+        self.core.set_presence_blur_cohort(cohort);
     }
 
     #[inline]
@@ -399,8 +430,8 @@ impl Renderer {
 
     #[cfg(any(target_os = "macos", target_os = "android"))]
     #[inline]
-    pub(crate) fn note_plain_submit(&self) {
-        self.core.note_plain_submit();
+    pub(crate) fn note_plain_submit(&self) -> rune_render::PlainSubmitPinGuard {
+        self.core.note_plain_submit()
     }
 
     #[inline]
@@ -488,15 +519,14 @@ impl Renderer {
         self.core.clear_layer_cache_tags();
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     #[inline]
     pub(crate) fn give_back(
         &mut self,
         all: bool,
         resident: &mut std::collections::HashMap<u64, u64>,
         images: &ImageAtlas,
-    ) {
-        self.core.give_back(all, resident, images);
+    ) -> bool {
+        self.core.give_back(all, resident, images)
     }
 
     #[cfg(target_os = "windows")]
@@ -506,7 +536,6 @@ impl Renderer {
         rune_render::RendererCore::clear_dx12_shader_cache(device)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     #[allow(dead_code)]
     #[inline]
     pub(crate) fn drop_shader_modules(&mut self) {
@@ -520,7 +549,7 @@ impl Renderer {
         self.core.release_pipeline_cache();
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     pub(crate) fn trim_unused(
         &mut self,
@@ -530,15 +559,29 @@ impl Renderer {
         self.core.trim_unused(resident, images);
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub(crate) fn trim_spare_to_warm(&mut self) {
+        self.core.trim_spare_to_warm();
+    }
+
     #[inline]
     pub(crate) fn trim_uploads(&self) {
         self.core.trim_uploads();
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     pub(crate) fn has_oversized_uploads_in_flight(&self) -> bool {
         self.core.has_oversized_uploads_in_flight()
+    }
+
+    #[inline]
+    pub(crate) fn damage_skip_prefix(
+        &self,
+        proof: Option<UploadPrefixProof>,
+        instances: &[Instance],
+    ) -> usize {
+        self.core.damage_skip_prefix(proof, instances)
     }
 }

@@ -62,9 +62,16 @@ pub const RECOMMENDED_INTERACTIVE_WARN_BYTES: u64 = 2 * 1024 * 1024;
 /// Number of leading hex characters from the 256-bit `blake3` digest used in asset filenames.
 pub const HASH_PREFIX_LEN: usize = 16;
 
+/// Builds a parse error message off the success path.
+#[cold]
+#[inline(never)]
+fn invalid(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
+}
+
 /// Computes the canonical 64-character lowercase hex `blake3` digest of `bytes`.
 pub fn content_hash(bytes: &[u8]) -> String {
-    blake3::hash(bytes).to_hex().to_string()
+    blake3::hash(bytes).to_hex().as_str().to_owned()
 }
 
 /// Returns `true` when `digest` is a 64-character lowercase ASCII hexadecimal string.
@@ -78,7 +85,7 @@ pub fn is_valid_blake3_hex(digest: &str) -> bool {
 /// Converts arbitrary user/story text into a bounded lowercase ASCII kebab-case slug.
 pub fn sanitize_slug(raw: &str) -> String {
     const MAX_LEN: usize = 48;
-    let mut out = String::new();
+    let mut out = String::with_capacity(raw.len().min(MAX_LEN));
     let mut prev_dash = true;
     for ch in raw.chars() {
         if out.len() >= MAX_LEN {
@@ -92,9 +99,7 @@ pub fn sanitize_slug(raw: &str) -> String {
             prev_dash = true;
         }
     }
-    while out.ends_with('-') {
-        out.pop();
-    }
+    out.truncate(out.trim_end_matches('-').len());
     if out.is_empty() || is_windows_reserved_device_name(&out) {
         "item".to_owned()
     } else {
@@ -105,15 +110,12 @@ pub fn sanitize_slug(raw: &str) -> String {
 /// Sanitizes a file extension into lowercase ASCII alphanumerics (at most 12 chars).
 pub fn sanitize_ext(raw: &str) -> String {
     let trimmed = raw.trim().trim_start_matches('.');
-    let mut out = String::new();
-    for ch in trimmed.chars() {
-        if out.len() >= 12 {
-            break;
-        }
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-        }
-    }
+    let mut out: String = trimmed
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(12)
+        .collect();
+    out.make_ascii_lowercase();
     out
 }
 
@@ -121,44 +123,30 @@ pub fn sanitize_ext(raw: &str) -> String {
 /// (`con`, `prn`, `aux`, `nul`, `com1`..=`com9`, `lpt1`..=`lpt9`).
 pub fn is_windows_reserved_device_name(seg: &str) -> bool {
     let stem = seg.split('.').next().unwrap_or(seg);
-    let lower = stem.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "con"
-            | "prn"
-            | "aux"
-            | "nul"
-            | "com1"
-            | "com2"
-            | "com3"
-            | "com4"
-            | "com5"
-            | "com6"
-            | "com7"
-            | "com8"
-            | "com9"
-            | "lpt1"
-            | "lpt2"
-            | "lpt3"
-            | "lpt4"
-            | "lpt5"
-            | "lpt6"
-            | "lpt7"
-            | "lpt8"
-            | "lpt9"
-    )
+    let bytes = stem.as_bytes();
+    match bytes.len() {
+        3 => ["con", "prn", "aux", "nul"]
+            .iter()
+            .any(|name| stem.eq_ignore_ascii_case(name)),
+        4 => {
+            matches!(bytes[3], b'1'..=b'9')
+                && (bytes[..3].eq_ignore_ascii_case(b"com")
+                    || bytes[..3].eq_ignore_ascii_case(b"lpt"))
+        }
+        _ => false,
+    }
 }
 
 /// Validates a single relative path segment (rejects `.`, `..`, leading/trailing `.`, Windows
 /// reserved device names, separators, whitespace, and non-ASCII/special characters).
 pub fn is_safe_path_segment(seg: &str, allow_upper: bool) -> bool {
-    if seg.is_empty() || seg.len() > MAX_ASSET_FILENAME_BYTES {
-        return false;
-    }
-    if seg.starts_with('.') || seg.ends_with('.') || seg.contains("..") {
-        return false;
-    }
-    if is_windows_reserved_device_name(seg) {
+    if seg.is_empty()
+        || seg.len() > MAX_ASSET_FILENAME_BYTES
+        || seg.starts_with('.')
+        || seg.ends_with('.')
+        || seg.contains("..")
+        || is_windows_reserved_device_name(seg)
+    {
         return false;
     }
     seg.bytes().all(|b| {
@@ -172,8 +160,14 @@ pub fn is_safe_path_segment(seg: &str, allow_upper: bool) -> bool {
 /// Validates a normalized POSIX relative subpath (such as `snippets/rune-abc/bridge.js`)
 /// beneath a content-addressed directory under `assets/`.
 pub fn is_safe_relative_subpath(rel: &str, max_segments: usize) -> bool {
+    is_safe_segments(rel, rel.len(), max_segments, true)
+}
+
+/// Rejects empty, over-long (`total_len`), absolute, trailing-slash, backslash, and `//` paths,
+/// then checks at most `max_segments` segments (uppercase in the first only with `upper_first`).
+fn is_safe_segments(rel: &str, total_len: usize, max_segments: usize, upper_first: bool) -> bool {
     if rel.is_empty()
-        || rel.len() > MAX_ASSET_PATH_BYTES
+        || total_len > MAX_ASSET_PATH_BYTES
         || rel.starts_with('/')
         || rel.ends_with('/')
         || rel.contains('\\')
@@ -181,14 +175,8 @@ pub fn is_safe_relative_subpath(rel: &str, max_segments: usize) -> bool {
     {
         return false;
     }
-    let mut count = 0usize;
-    for seg in rel.split('/') {
-        count += 1;
-        if count > max_segments || !is_safe_path_segment(seg, true) {
-            return false;
-        }
-    }
-    count > 0
+    let mut segments = rel.split('/').enumerate();
+    segments.all(|(i, seg)| i < max_segments && is_safe_path_segment(seg, upper_first || i > 0))
 }
 
 /// Builds a content-addressed flat relative path under `assets/` from a `blake3` digest, slug,
@@ -198,26 +186,18 @@ pub fn hashed_asset_rel_path(digest: &str, slug: &str, ext: &str) -> String {
     let clean_slug = sanitize_slug(slug);
     let clean_ext = sanitize_ext(ext);
     if clean_ext.is_empty() {
-        format!("assets/{prefix}-{clean_slug}")
+        ["assets/", prefix.as_str(), "-", clean_slug.as_str()].concat()
     } else {
-        format!("assets/{prefix}-{clean_slug}.{clean_ext}")
+        ["assets/", prefix.as_str(), "-", clean_slug.as_str(), ".", clean_ext.as_str()].concat()
     }
 }
 
 /// Extracts a bounded lowercase hex prefix of length [`HASH_PREFIX_LEN`] from `digest`.
 pub fn hex_prefix(digest: &str) -> String {
-    let mut prefix = String::with_capacity(HASH_PREFIX_LEN);
-    for ch in digest.chars() {
-        if prefix.len() >= HASH_PREFIX_LEN {
-            break;
-        }
-        if ch.is_ascii_hexdigit() {
-            prefix.push(ch.to_ascii_lowercase());
-        }
-    }
-    while prefix.len() < HASH_PREFIX_LEN {
-        prefix.push('0');
-    }
+    let hex = digest.chars().filter(char::is_ascii_hexdigit);
+    let mut prefix: String = hex.take(HASH_PREFIX_LEN).collect();
+    prefix.make_ascii_lowercase();
+    prefix.extend(std::iter::repeat_n('0', HASH_PREFIX_LEN - prefix.len()));
     prefix
 }
 
@@ -228,28 +208,9 @@ pub fn hex_prefix(digest: &str) -> String {
 /// traversal (`..`), backslashes, URL schemes, Windows drive letters, leading/trailing dots,
 /// Windows reserved device names, whitespace, control characters, and excessive depth.
 pub fn is_safe_relative_asset_path(path: &str) -> bool {
-    let Some(rest) = path.strip_prefix("assets/") else {
-        return false;
-    };
-    if rest.is_empty()
-        || path.len() > MAX_ASSET_PATH_BYTES
-        || rest.starts_with('/')
-        || rest.ends_with('/')
-        || rest.contains('\\')
-        || rest.contains("//")
-    {
-        return false;
-    }
-    let segments: Vec<&str> = rest.split('/').collect();
-    if segments.is_empty() || segments.len() > MAX_ASSET_DEPTH {
-        return false;
-    }
-    if !is_safe_path_segment(segments[0], false) {
-        return false;
-    }
-    segments[1..]
-        .iter()
-        .all(|seg| is_safe_path_segment(seg, true))
+    // The leading content-addressed directory or file stays lowercase; nested segments may not.
+    let rest = path.strip_prefix("assets/");
+    rest.is_some_and(|rest| is_safe_segments(rest, path.len(), MAX_ASSET_DEPTH, false))
 }
 
 /// Builds the canonical CSP, iframe sandbox, referrer policy, and recommended HTTP isolation
@@ -261,50 +222,39 @@ pub fn is_safe_relative_asset_path(path: &str) -> bool {
 /// and `sandbox=""`). Recommended HTTP headers use `frame-ancestors 'self'` so same-origin
 /// embedded sandboxed snapshot frames are permitted to load.
 pub fn canonical_security_policy(has_interactive: bool) -> SecurityPolicy {
-    let frame_csp =
-        "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'"
-            .to_owned();
-    let meta_csp = if has_interactive {
-        "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; font-src 'self'; frame-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'"
-            .to_owned()
-    } else {
-        "default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'"
-            .to_owned()
-    };
-    let page_header_csp = format!("{meta_csp}; frame-ancestors 'none'");
-    let frame_header_csp = format!("{frame_csp}; frame-ancestors 'self'");
-    let recommended_headers = vec![
+    const FRAME: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'";
+    const LIVE: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; font-src 'self'; frame-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'";
+    const STATIC: &str = "default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'";
+    let meta = if has_interactive { LIVE } else { STATIC };
+    let page_header_csp = [meta, "; frame-ancestors 'none'"].concat();
+    let frame_header_csp = [FRAME, "; frame-ancestors 'self'"].concat();
+    let frame_csp = FRAME.to_owned();
+    let meta_csp = meta.to_owned();
+    let recommended_headers = [
         (
-            "Content-Security-Policy (index.html)".to_owned(),
-            page_header_csp,
+            "Content-Security-Policy (index.html)",
+            page_header_csp.as_str(),
         ),
         (
-            "Content-Security-Policy (assets/*-frame-*.html)".to_owned(),
-            frame_header_csp,
+            "Content-Security-Policy (assets/*-frame-*.html)",
+            frame_header_csp.as_str(),
         ),
-        ("Referrer-Policy".to_owned(), "no-referrer".to_owned()),
-        ("X-Content-Type-Options".to_owned(), "nosniff".to_owned()),
+        ("Referrer-Policy", "no-referrer"),
+        ("X-Content-Type-Options", "nosniff"),
+        ("Cross-Origin-Opener-Policy", "same-origin"),
+        ("Cross-Origin-Resource-Policy", "same-origin"),
         (
-            "Cross-Origin-Opener-Policy".to_owned(),
-            "same-origin".to_owned(),
-        ),
-        (
-            "Cross-Origin-Resource-Policy".to_owned(),
-            "same-origin".to_owned(),
+            "Permissions-Policy",
+            "camera=(), microphone=(), geolocation=()",
         ),
         (
-            "Permissions-Policy".to_owned(),
-            "camera=(), microphone=(), geolocation=()".to_owned(),
+            "Cache-Control (assets/*)",
+            "public, max-age=31536000, immutable",
         ),
-        (
-            "Cache-Control (assets/*)".to_owned(),
-            "public, max-age=31536000, immutable".to_owned(),
-        ),
-        (
-            "Cache-Control (index.html, manifest.json)".to_owned(),
-            "no-cache".to_owned(),
-        ),
-    ];
+        ("Cache-Control (index.html, manifest.json)", "no-cache"),
+    ]
+    .map(|(name, value)| (name.to_owned(), value.to_owned()))
+    .into();
     SecurityPolicy {
         meta_csp,
         frame_csp,
@@ -334,9 +284,9 @@ impl PreviewTheme {
         match raw {
             "dark" => Ok(Self::Dark),
             "light" => Ok(Self::Light),
-            other => Err(format!(
+            other => Err(invalid(format_args!(
                 "invalid theme '{other}'; expected 'dark' or 'light'"
-            )),
+            ))),
         }
     }
 }
@@ -358,37 +308,31 @@ pub enum AssetRole {
 }
 
 impl AssetRole {
+    /// Every role in declaration order with its stable wire name.
+    const NAMES: [(Self, &'static str); 11] = [
+        (Self::ChromeCss, "chrome_css"),
+        (Self::HeadHtml, "head_html"),
+        (Self::HeadCss, "head_css"),
+        (Self::BaselineHtml, "baseline_html"),
+        (Self::BaselineCss, "baseline_css"),
+        (Self::StillImage, "still_image"),
+        (Self::Font, "font"),
+        (Self::InteractiveLoader, "interactive_loader"),
+        (Self::InteractiveGlue, "interactive_glue"),
+        (Self::InteractiveWasm, "interactive_wasm"),
+        (Self::InteractiveSupport, "interactive_support"),
+    ];
+
     pub fn as_str(self) -> &'static str {
-        match self {
-            Self::ChromeCss => "chrome_css",
-            Self::HeadHtml => "head_html",
-            Self::HeadCss => "head_css",
-            Self::BaselineHtml => "baseline_html",
-            Self::BaselineCss => "baseline_css",
-            Self::StillImage => "still_image",
-            Self::Font => "font",
-            Self::InteractiveLoader => "interactive_loader",
-            Self::InteractiveGlue => "interactive_glue",
-            Self::InteractiveWasm => "interactive_wasm",
-            Self::InteractiveSupport => "interactive_support",
-        }
+        Self::NAMES[self as usize].1
     }
 
     pub fn parse(raw: &str) -> Result<Self, String> {
-        match raw {
-            "chrome_css" => Ok(Self::ChromeCss),
-            "head_html" => Ok(Self::HeadHtml),
-            "head_css" => Ok(Self::HeadCss),
-            "baseline_html" => Ok(Self::BaselineHtml),
-            "baseline_css" => Ok(Self::BaselineCss),
-            "still_image" => Ok(Self::StillImage),
-            "font" => Ok(Self::Font),
-            "interactive_loader" => Ok(Self::InteractiveLoader),
-            "interactive_glue" => Ok(Self::InteractiveGlue),
-            "interactive_wasm" => Ok(Self::InteractiveWasm),
-            "interactive_support" => Ok(Self::InteractiveSupport),
-            other => Err(format!("unknown asset role '{other}'")),
-        }
+        Self::NAMES
+            .iter()
+            .find(|&&(_, name)| name == raw)
+            .map(|&(role, _)| role)
+            .ok_or_else(|| invalid(format_args!("unknown asset role '{raw}'")))
     }
 
     /// Returns `true` when this asset is downloaded only after the reviewer clicks

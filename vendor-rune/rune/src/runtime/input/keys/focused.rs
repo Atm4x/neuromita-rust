@@ -45,6 +45,33 @@ impl RuntimeCore {
         self.input_at(self.kbd.focus.path()?)
     }
 
+    pub(in crate::runtime) fn focused_layout(&mut self) -> Option<TextLayout> {
+        let path = self.kbd.focus.owned()?;
+        let s = self.env.scale;
+        let n = self.node(&path)?;
+        // The field shows its edit's display text: the layout it drew is that text's. A secret
+        // draws its mask, so the keys move through a layout of what it holds.
+        if let Some(l) = n.text_layout().cloned().filter(|_| n.text().is_some_and(|t| !t.redacted)) {
+            return Some(l);
+        }
+        let allow_custom = !n.has_unmasked_secret();
+        let ins = self.tree.tables.node_inset(n);
+        let (mut spec, w) = (n.text().cloned()?, n.target[2] - n.target[0] - ins[0] - ins[2]);
+        let inp = n.input.as_ref()?;
+        let is_masked = inp.edit.is_masked();
+        spec.replace_content(inp.edit.display().0.into());
+        let mut input = spec.as_text_input(s, false);
+        input.masked_display = is_masked;
+        if allow_custom && self.text.has_measurer() && spec.spans.is_empty() {
+            let tw = if spec.wrap { crate::text::TextWidth::AtMost(w.max(0.0)) } else { crate::text::TextWidth::MaxContent };
+            let pw = crate::runtime::commit::text_layout::plain_wrap(&spec);
+            if let Some(custom) = self.text.try_layout_custom(&input, tw, pw, line_alignment(&spec), spec.exact_lines, s) {
+                return Some(custom);
+            }
+        }
+        Some(TextLayout::Single(self.text.layout_for_spec(&input, s, spec.wrap.then_some(w * s), line_alignment(&spec))))
+    }
+
     /// Whether the currently focused element (if mounted) is marked disabled (`El::disabled`
     /// or `El::aria_disabled`) on itself or any ancestor.
     pub(in crate::runtime) fn focused_input_disabled(&self) -> bool {
@@ -188,18 +215,52 @@ impl RuntimeCore {
         /// `InputConnection.finishComposingText`) without requesting a platform IME restart.
         #[cfg(any(target_os = "android", test))]
         pub(crate) fn finish_composition_from_ime() => Action::FinishIme { reset_ime: false };
-        pub fn paste(text: String) => Action::Paste(crate::ClipboardContent::new(text), None);
+        pub fn paste(text: String) => Action::Paste(crate::ClipboardContent::new(text), PasteTarget::Any);
         /// [`Runtime::paste`] with several forms, as from another app's clipboard: its HTML is
         /// sanitised as a real paste's is. For tests and scripts.
-        pub fn paste_content(content: crate::ClipboardContent) => Action::Paste(content.untrusted(), None);
-        pub(crate) fn paste_result(target: Option<String>, content: crate::ClipboardContent) => Action::Paste(content, Some(target));
+        pub fn paste_content(content: crate::ClipboardContent) => Action::Paste(content.untrusted(), PasteTarget::Any);
+        pub(crate) fn paste_result(target: Option<String>, content: crate::ClipboardContent) => Action::Paste(content, PasteTarget::Targeted(target));
+        /// Queues an Android `InputConnection.commitContent` payload bound to the originating
+        /// non-secure `target` so delivery re-verifies target identity and non-secure eligibility.
+        #[cfg(any(target_os = "android", test))]
+        pub(crate) fn commit_content_paste(target: Option<String>, content: crate::ClipboardContent) => Action::Paste(content.untrusted(), PasteTarget::CommitContent(target));
         pub(crate) fn read_result(id: u64, content: crate::ClipboardContent) => Action::ClipboardRead(id, content);
         pub(crate) fn primary_read_result(id: u64, text: Option<String>) => Action::PrimarySelectionRead(id, text);
         pub(crate) fn formats_result(id: u64, formats: Vec<String>) => Action::ClipboardFormats(id, formats);
         pub(crate) fn format_read_result(id: u64, data: Option<Vec<u8>>) => Action::ClipboardFormatRead(id, data);
-        pub(crate) fn copy_image_result(id: u64, result: Result<(), crate::CopyImageError>) => Action::CopyImageDone(id, result);
         /// Queues a `Tx::open_url_then` callback with what came of its open.
         pub(crate) fn url_opened(f: crate::open_url::OpenedFn, result: Result<(), crate::open_url::OpenUrlError>) => Action::UrlOpened(f, result);
+    }
+
+    /// Queues a `Tx::copy_then`, `Tx::copy_rich_then`, `Tx::copy_formats_then`, or
+    /// `Tx::copy_image_then` callback with its write outcome, removing the callback immediately so
+    /// unknown or duplicate `id`s are safe no-ops and return `false`.
+    pub(crate) fn copy_image_result(
+        &mut self,
+        id: u64,
+        result: Result<(), crate::CopyImageError>,
+    ) -> bool {
+        let Some(f) = self.edit.take_copy_image_callback(id) else {
+            return false;
+        };
+        self.frame.queue.push(Action::CopyImageDone(f, result));
+        true
+    }
+
+    /// Resolves a callback-bearing [`ClipboardWrite`](crate::ClipboardWrite) drained from
+    /// [`Self::take_copy_request`], queueing its completion callback for the next frame.
+    ///
+    /// Unknown, already-settled, superseded, or not-yet-taken `id`s are safely ignored and return
+    /// `false`. Returns `true` when a pending callback was queued for the next frame.
+    pub(crate) fn complete_copy(
+        &mut self,
+        id: u64,
+        result: Result<(), crate::CopyError>,
+    ) -> bool {
+        if self.copy_request.as_ref().and_then(crate::ClipboardWrite::id) == Some(id) {
+            return false;
+        }
+        self.copy_image_result(id, result.map_err(Into::into))
     }
 
     pub(in crate::runtime) fn app_paste_handler(&self) -> Option<crate::el::PasteFn> {
@@ -219,7 +280,7 @@ impl RuntimeCore {
     pub(crate) fn paste_target(&self) -> Option<String> {
         self.editable_focused_input()
             .filter(|i| i.access.is_some())
-            .and(self.kbd.focus.owned())
+            .and_then(|_| self.kbd.focus.owned())
     }
 
     /// What the paste target hears: every form, images too, for a field with
@@ -282,7 +343,7 @@ impl RuntimeCore {
     /// Returns `None` when no editable field is focused, or when the focused field is read-only,
     /// disabled, authored-hidden, or exiting.
     #[cfg_attr(
-        not(any(target_os = "android", target_os = "ios", test)),
+        not(any(target_os = "android", target_os = "ios", target_os = "windows", test)),
         allow(dead_code)
     )]
     pub(crate) fn focused_editable_input(&self) -> Option<(crate::InputMode, bool, bool)> {
@@ -318,7 +379,7 @@ impl RuntimeCore {
     /// kept focus.
     #[inline]
     #[cfg_attr(
-        not(any(target_os = "android", target_os = "ios", test)),
+        not(any(target_os = "android", target_os = "ios", target_os = "windows", test)),
         allow(dead_code)
     )]
     pub(crate) fn take_field_tap(&mut self) -> bool {
@@ -330,6 +391,45 @@ impl RuntimeCore {
         self.kbd.has_focus()
     }
 
+    /// Whether the currently focused editable text field accepts rich/image content from
+    /// Android `InputConnection.commitContent` (has an `on_input_paste` hook and is not secure).
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn focused_editable_accepts_content(&self) -> bool {
+        self.editable_focused_input().is_some_and(|i| {
+            i.access.is_some()
+                && !i.edit.is_secure()
+                && i.paste.is_some()
+                && self
+                    .focused_index()
+                    .is_none_or(|idx| self.can_focus(idx) && !self.tree.node_is_secure(idx))
+        })
+    }
+
+    /// Whether an active soft-keyboard target (a focused editable non-secure field with
+    /// `on_input_paste`, or an app-owned `El::ime_cursor` with root `on_paste_content`) accepts
+    /// rich/image payloads from Android `InputConnection.commitContent`.
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn accepts_commit_content(&self) -> bool {
+        if self.focused_input().is_some() {
+            return self.focused_editable_accepts_content();
+        }
+        self.ime_area.is_some() && self.app_paste_handler().is_some_and(|p| p.rich)
+    }
+
+    /// Clears the recorded acceptance flag before dispatching a synchronous paste.
+    #[inline]
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn clear_paste_accepted(&mut self) {
+        self.edit.last_paste_accepted = false;
+    }
+
+    /// Returns and clears whether the most recently dispatched `Action::Paste` was accepted.
+    #[inline]
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn take_paste_accepted(&mut self) -> bool {
+        std::mem::take(&mut self.edit.last_paste_accepted)
+    }
+
     /// Returns and clears whether the most recently dispatched key press was consumed by Rune.
     #[inline]
     #[cfg_attr(
@@ -338,5 +438,27 @@ impl RuntimeCore {
     )]
     pub(crate) fn take_key_consumed(&mut self) -> bool {
         self.kbd.take_key_consumed()
+    }
+
+    /// Configures whether Tab at a boundary exits Rune focus back to the host page
+    /// (`App::preserve_host_focus(true)` / `WebIsland::preserve_host_focus(true)`).
+    #[inline]
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn set_preserve_host_focus(&mut self, enabled: bool) {
+        self.kbd.preserve_host_focus = enabled;
+    }
+
+    /// Whether host-focus preservation (and Tab boundary exit) is active on this runtime.
+    #[inline]
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn preserve_host_focus(&self) -> bool {
+        self.kbd.preserve_host_focus
+    }
+
+    /// Returns and clears any pending Tab boundary exit recorded by the last key dispatch.
+    #[inline]
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn take_tab_exit(&mut self) -> Option<crate::FocusExit> {
+        self.kbd.take_tab_exit()
     }
 }

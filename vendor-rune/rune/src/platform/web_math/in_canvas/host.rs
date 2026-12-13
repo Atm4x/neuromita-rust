@@ -56,6 +56,7 @@ pub(crate) struct InCanvasManager {
     pub(super) cascade: u32,
     pub(super) dirty_composite: bool,
     pub(super) had_visible_last_draw: bool,
+    pub(super) pending_hidden_slots: Vec<usize>,
     pub(super) waker: Waker,
     pub(super) live_waker: Waker,
 }
@@ -101,6 +102,7 @@ impl InCanvasManager {
             cascade: 0,
             dirty_composite: false,
             had_visible_last_draw: false,
+            pending_hidden_slots: Vec::new(),
             waker,
             live_waker,
         }
@@ -127,6 +129,10 @@ impl InCanvasManager {
     #[inline]
     pub(crate) fn needs_composite_redraw(&self) -> bool {
         self.dirty_composite || self.has_visible() || self.had_visible_last_draw
+    }
+
+    pub(crate) fn take_hidden_slots(&mut self) -> Vec<usize> {
+        std::mem::take(&mut self.pending_hidden_slots)
     }
 
     #[inline]
@@ -450,7 +456,12 @@ impl InCanvasManager {
         }
         self.z_order.retain(|&s| s != idx);
         self.dirty_composite = true;
-        self.fallback_focus_after_hide(idx)
+        let focus_changed = self.fallback_focus_after_hide(idx);
+        let outcome = self.step_rest_slot(idx, crate::window::RestEvent::Unseen);
+        if !outcome.actions.is_empty() {
+            self.pending_hidden_slots.push(idx);
+        }
+        focus_changed
     }
 
     pub(super) fn close_window_slot(&mut self, idx: usize, user_requested: bool, removed: &mut Vec<usize>) -> bool {
@@ -547,6 +558,22 @@ impl InCanvasManager {
         }
     }
 
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) fn sync_programmatic_url(&mut self, href: &str) -> bool {
+        let mut changed = false;
+        for slot in self.slots.iter_mut().flatten() {
+            if let Some(rt) = slot.rt_mut()
+                && rt.sync_programmatic_url(href)
+            {
+                changed = true;
+            }
+        }
+        if changed && self.has_visible() {
+            self.dirty_composite = true;
+        }
+        changed
+    }
+
     /// Updates browser tab/canvas focus. Returns whether the primary canvas should change focus.
     pub(crate) fn set_host_focused(&mut self, focused: bool) -> bool {
         self.host_focused = focused;
@@ -565,11 +592,12 @@ impl InCanvasManager {
         }
     }
 
-    /// Steps every visible in-canvas window and overlay runtime by `dt` seconds.
+    /// Steps every visible in-canvas window and overlay runtime by `dt` seconds. Like the chrome and
+    /// present walks below, it borrows `z_order` beside the disjoint `slots` field rather than
+    /// cloning the order every frame.
     pub(crate) fn step_all(&mut self, dt: f64) -> StepSummary {
         let mut summary = StepSummary::default();
-        let order: Vec<usize> = self.z_order.clone();
-        for idx in order {
+        for &idx in &self.z_order {
             let Some(slot) = self.slots.get_mut(idx).and_then(Option::as_mut) else {
                 continue;
             };
@@ -611,8 +639,7 @@ impl InCanvasManager {
         let host_focused = self.host_focused;
         let close_hovered = self.close_hovered;
         let close_pressed = self.interaction.close_pressed_slot();
-        let order: Vec<usize> = self.z_order.clone();
-        for idx in order {
+        for &idx in &self.z_order {
             let Some(slot) = self.slots.get_mut(idx).and_then(Option::as_mut) else {
                 continue;
             };
@@ -651,8 +678,7 @@ impl InCanvasManager {
         let scale = self.scale;
         let mut ready = Vec::new();
         let mut any_visible = false;
-        let order: Vec<usize> = self.z_order.clone();
-        for idx in order {
+        for &idx in &self.z_order {
             let Some(slot) = self.slots.get_mut(idx).and_then(Option::as_mut) else {
                 continue;
             };
@@ -694,6 +720,15 @@ impl InCanvasManager {
         }
     }
 
+    /// Invokes `f` on every live slot's `(slot_index, &mut RuntimeCore)`.
+    pub(crate) fn for_each_slot_rt_mut(&mut self, mut f: impl FnMut(usize, &mut RuntimeCore)) {
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
+            if let Some(rt) = slot.as_mut().and_then(Slot::rt_mut) {
+                f(idx, rt);
+            }
+        }
+    }
+
     /// Permanently closes all live in-canvas windows and overlays during app teardown.
     pub(crate) fn shutdown(&mut self) {
         self.interaction = InteractionState::Idle;
@@ -702,6 +737,7 @@ impl InCanvasManager {
         self.pointer_capture = None;
         self.close_hovered = None;
         self.z_order.clear();
+        self.pending_hidden_slots.clear();
         for slot in self.slots.iter_mut() {
             match slot.take() {
                 Some(Slot::Window(mut w)) => {

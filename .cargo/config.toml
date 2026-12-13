@@ -7,9 +7,9 @@ directory = "vendor"
 [build]
 incremental = false
 
-[source."git+https://github.com/anomalyco/rune?rev=6efcb2210897bbeac44dcb50f72edeec2c490586"]
+[source."git+https://github.com/anomalyco/rune?rev=3b47d2867ec7d1c4d8f314da56cf63fac4e37896"]
 git = "https://github.com/anomalyco/rune"
-rev = "6efcb2210897bbeac44dcb50f72edeec2c490586"
+rev = "3b47d2867ec7d1c4d8f314da56cf63fac4e37896"
 replace-with = "vendored-rune"
 
 [source.vendored-rune]

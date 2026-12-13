@@ -8,8 +8,12 @@
 //! builds Windfoil the first time text asks for outlines. A Windfoil that can't be built leaves
 //! the renderer Classic for good (`Unavailable`), and text falls back to its other rasterisers.
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod coord;
+pub(crate) mod lcd;
 pub mod pinned;
 
+pub use lcd::Lcd;
 pub use pinned::PinnedState;
 
 use super::instance::shader_consts;
@@ -19,12 +23,14 @@ use rune_core::machine::Effects;
 const _: () = {
     assert!(shader_consts::PINNED_KIND < 0.0);
     assert!(!shader_consts::OUTLINE_SUBPIXEL);
-    // Keep `crates/rune/build.rs`'s `DXBC_PINNED_KINDS` table locked to `Kind` discriminants.
+    // Keep `crates/rune-render/build.rs`'s `DXBC_PINNED_SPECS` table locked to `Kind` discriminants.
     assert!(
         Kind::Rect.as_u8() == 0
             && Kind::Shadow.as_u8() == 1
             && Kind::Glyph.as_u8() == 2
             && Kind::Triangle.as_u8() == 6
+            && Kind::Image.as_u8() == 7
+            && Kind::Layer.as_u8() == 8
     );
 };
 
@@ -68,8 +74,9 @@ pub const PINNED: [u32; 3] = [Kind::Rect.as_u32(), Kind::Shadow.as_u32(), Kind::
 
 /// Runtime pinned pipeline slots: 0=Rect, 1=Shadow, 2=Glyph (Windfoil), 3=Image,
 /// 4=ImageFast, 5=GlyphAtlas (outline-free Classic), 6=Layer (outline-free Classic composite),
-/// 7=Triangle (Windfoil DX12).
-pub const PINNED_SLOTS: usize = 8;
+/// 7=Triangle (Windfoil DX12), 8=RectOpaque (write-only `blend: None`), 9=RectFast (blended
+/// plain/circular-rounded rect).
+pub const PINNED_SLOTS: usize = 10;
 pub const PINNED_SLOT_RECT: usize = 0;
 pub const PINNED_SLOT_SHADOW: usize = 1;
 pub const PINNED_SLOT_GLYPH: usize = 2;
@@ -78,32 +85,43 @@ pub const PINNED_SLOT_IMAGE_FAST: usize = 4;
 pub const PINNED_SLOT_GLYPH_ATLAS: usize = 5;
 pub const PINNED_SLOT_LAYER: usize = 6;
 pub const PINNED_SLOT_TRIANGLE: usize = 7;
+pub const PINNED_SLOT_RECT_OPAQUE: usize = 8;
+pub const PINNED_SLOT_RECT_FAST: usize = 9;
 
 /// DX12 precompiled pinned fragment entry pairing its runtime pipeline slot with its shader
-/// `Kind` discriminant. Keyed explicitly by slot rather than raw kind-as-index (`Kind::Triangle`
-/// is 6, whereas slot 6 is `PINNED_SLOT_LAYER` and slot 5 is `PINNED_SLOT_GLYPH_ATLAS`).
+/// `Kind` discriminant, whether it compiles from outline-free Classic WGSL, and its `.dxbc`
+/// filename tag. Keyed explicitly by slot rather than raw kind-as-index (`Kind::Triangle` is 6,
+/// whereas slot 6 is `PINNED_SLOT_LAYER` and slot 5 is `PINNED_SLOT_GLYPH_ATLAS`).
 #[cfg_attr(not(any(target_os = "windows", any(test, feature = "test-hooks"))), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DxbcPinnedSpec {
     pub slot: usize,
     pub kind: u32,
+    pub classic: bool,
+    pub tag: &'static str,
 }
 
-/// Internal DX12 pinned fragment table in `uber.fs-k*.dxbc` / `dxbc_pinned_hash.rs` order.
+/// Internal DX12 pinned fragment table in `uber.fs-*.dxbc` / `dxbc_pinned_hash.rs` order.
 #[cfg_attr(not(any(target_os = "windows", any(test, feature = "test-hooks"))), allow(dead_code))]
-pub const DXBC_PINNED: [DxbcPinnedSpec; 4] = [
-    DxbcPinnedSpec { slot: PINNED_SLOT_RECT, kind: Kind::Rect.as_u32() },
-    DxbcPinnedSpec { slot: PINNED_SLOT_SHADOW, kind: Kind::Shadow.as_u32() },
-    DxbcPinnedSpec { slot: PINNED_SLOT_GLYPH, kind: Kind::Glyph.as_u32() },
-    DxbcPinnedSpec { slot: PINNED_SLOT_TRIANGLE, kind: Kind::Triangle.as_u32() },
+pub const DXBC_PINNED: [DxbcPinnedSpec; 7] = [
+    DxbcPinnedSpec { slot: PINNED_SLOT_RECT, kind: Kind::Rect.as_u32(), classic: false, tag: "k0" },
+    DxbcPinnedSpec { slot: PINNED_SLOT_SHADOW, kind: Kind::Shadow.as_u32(), classic: false, tag: "k1" },
+    DxbcPinnedSpec { slot: PINNED_SLOT_GLYPH, kind: Kind::Glyph.as_u32(), classic: false, tag: "k2" },
+    DxbcPinnedSpec { slot: PINNED_SLOT_TRIANGLE, kind: Kind::Triangle.as_u32(), classic: false, tag: "k6" },
+    DxbcPinnedSpec { slot: PINNED_SLOT_GLYPH_ATLAS, kind: Kind::Glyph.as_u32(), classic: true, tag: "k2-atlas" },
+    DxbcPinnedSpec { slot: PINNED_SLOT_IMAGE, kind: Kind::Image.as_u32(), classic: true, tag: "k7" },
+    DxbcPinnedSpec { slot: PINNED_SLOT_LAYER, kind: Kind::Layer.as_u32(), classic: true, tag: "k8" },
 ];
 
 /// Primitive kinds compiled by `examples/regen_dxbc.rs`, in `DXBC_PINNED` order.
-pub const DXBC_PINNED_KINDS: [u32; 4] = [
+pub const DXBC_PINNED_KINDS: [u32; 7] = [
     DXBC_PINNED[0].kind,
     DXBC_PINNED[1].kind,
     DXBC_PINNED[2].kind,
     DXBC_PINNED[3].kind,
+    DXBC_PINNED[4].kind,
+    DXBC_PINNED[5].kind,
+    DXBC_PINNED[6].kind,
 ];
 
 const _: () = {
@@ -111,24 +129,33 @@ const _: () = {
     while i < DXBC_PINNED.len() {
         let slot = DXBC_PINNED[i].slot;
         assert!(slot < PINNED_SLOTS);
-        assert!(slot != PINNED_SLOT_IMAGE);
         assert!(slot != PINNED_SLOT_IMAGE_FAST);
-        assert!(slot != PINNED_SLOT_GLYPH_ATLAS);
-        assert!(slot != PINNED_SLOT_LAYER);
+        assert!(slot != PINNED_SLOT_RECT_OPAQUE);
+        assert!(slot != PINNED_SLOT_RECT_FAST);
         let mut j = i + 1;
         while j < DXBC_PINNED.len() {
             assert!(DXBC_PINNED[j].slot != slot);
-            assert!(DXBC_PINNED[j].kind != DXBC_PINNED[i].kind);
+            assert!(DXBC_PINNED[j].kind != DXBC_PINNED[i].kind || DXBC_PINNED[j].classic != DXBC_PINNED[i].classic);
             j += 1;
         }
         i += 1;
     }
     assert!(PINNED_SLOT_TRIANGLE != Kind::Triangle.as_u32() as usize);
+    assert!(PINNED_SLOT_IMAGE != Kind::Image.as_u32() as usize);
+    assert!(PINNED_SLOT_LAYER != Kind::Layer.as_u32() as usize);
 };
 
 /// Specialized fast-path `Kind::Image` WGSL (`src/shaders/image_fast.wgsl`).
 #[cfg(any(target_os = "android", target_os = "linux", any(test, feature = "test-hooks")))]
 pub fn image_fast_wgsl() -> &'static str { super::uber_wgsl::IMAGE_FAST }
+
+/// Write-only flat opaque `Kind::Rect` WGSL (`src/shaders/rect_opaque.wgsl`).
+#[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", any(test, feature = "test-hooks")))]
+pub fn rect_opaque_wgsl() -> &'static str { super::uber_wgsl::RECT_OPAQUE }
+
+/// Fast solid and circular-rounded `Kind::Rect` WGSL (`src/shaders/rect_fast.wgsl`).
+#[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", any(test, feature = "test-hooks")))]
+pub fn rect_fast_wgsl() -> &'static str { super::uber_wgsl::RECT_FAST }
 
 /// Whether Vulkan pinned pipelines compile asynchronously for this adapter (hardware Vulkan on
 /// Android/Linux backed by `wgpu::PipelineCache`; skipped on CPU rasterizers and non-Vulkan).
@@ -146,12 +173,19 @@ pub fn pinned_wgsl(kind: u32) -> Option<String> {
     (windfoil.matches(PINNED_OFF).count() == 1).then(|| windfoil.replacen(PINNED_OFF, &format!("const PINNED_KIND: f32 = {kind}.0;"), 1))
 }
 
-/// Classic's WGSL (without `outline.wgsl` or binding 5) pinned to `kind`, for outline-free Vulkan
-/// atlas glyphs and non-glyph pinned pipelines.
-#[cfg(any(target_os = "android", target_os = "linux", any(test, feature = "test-hooks")))]
+/// Classic's WGSL (without `outline.wgsl` or binding 5) pinned to `kind`, for outline-free
+/// atlas glyphs (DX12 and Vulkan) and non-glyph pinned pipelines.
 pub fn pinned_classic_wgsl(kind: u32) -> Option<String> {
     let classic = super::uber_wgsl::classic();
     (classic.matches(PINNED_OFF).count() == 1).then(|| classic.replacen(PINNED_OFF, &format!("const PINNED_KIND: f32 = {kind}.0;"), 1))
+}
+
+/// BLAKE3 of the WGSL for one [`DxbcPinnedSpec`] (`pinned_classic_wgsl` when `spec.classic`, else
+/// `pinned_wgsl`, with `\r\n` normalised to `\n`).
+pub fn pinned_spec_wgsl_blake3(spec: DxbcPinnedSpec) -> Option<String> {
+    let wgsl = if spec.classic { pinned_classic_wgsl(spec.kind) } else { pinned_wgsl(spec.kind) }?;
+    let lf = if wgsl.contains('\r') { wgsl.replace("\r\n", "\n") } else { wgsl };
+    Some(blake3::hash(lf.as_bytes()).to_hex().to_string())
 }
 
 /// outline.wgsl's switch for subpixel outline glyphs, off but in the subpixel variant.
@@ -165,33 +199,27 @@ pub fn dual_wgsl() -> Option<String> {
     marked.then(|| {
         let body = windfoil.replacen(FS_ENTRY, "fn fs_premul(i: Out) -> vec4<f32> {", 1)
             .replacen(SUBPIXEL_OFF, "const OUTLINE_SUBPIXEL: bool = true;", 1);
-        format!("enable dual_source_blending;\n{body}\n{DUAL_ENTRY}")
+        ["enable dual_source_blending;\n", body.as_str(), "\n", DUAL_ENTRY].concat()
     })
 }
 
-/// Windfoil's subpixel pipeline for the window, built the first frame text draws subpixel masks
-/// (`FontSmoothing::WindfoilRgb`, `ClearType`) on a Windfoil renderer whose device blends by a
-/// second output. Layers keep the plain pipeline, so text in them draws grayscale.
-pub enum Lcd {
-    Unbuilt,
-    /// No shipped bytecode takes it here, so its WGSL compiles on a thread of its own (FXC takes
-    /// about a minute for it on a Windows laptop) and subpixel text draws grayscale meanwhile.
-    #[cfg(not(target_arch = "wasm32"))]
-    Building(std::sync::mpsc::Receiver<Result<wgpu::RenderPipeline, String>>),
-    Built(wgpu::RenderPipeline),
-    /// It can't be built here: subpixel text draws grayscale from now on.
-    Refused,
-}
-
 /// Classic's bindings and the outline store's.
-pub const fn windfoil_bind_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
-    let [a, b, c, d, e] = metallib::uber_bind_entries();
+pub const fn windfoil_bind_entries() -> [wgpu::BindGroupLayoutEntry; 7] {
+    let [a, b, c, d, e, plain] = metallib::uber_bind_entries();
     let outlines = wgpu::BindingType::Texture {
         sample_type: wgpu::TextureSampleType::Uint,
         view_dimension: wgpu::TextureViewDimension::D2,
         multisampled: false,
     };
-    [a, b, c, d, e, wgpu::BindGroupLayoutEntry { binding: 5, visibility: wgpu::ShaderStages::FRAGMENT, ty: outlines, count: None }]
+    [
+        a,
+        b,
+        c,
+        d,
+        e,
+        wgpu::BindGroupLayoutEntry { binding: 5, visibility: wgpu::ShaderStages::FRAGMENT, ty: outlines, count: None },
+        plain,
+    ]
 }
 
 /// Windfoil's pipeline ABI, as `metallib::uber_abi_hash` hashes Classic's.
@@ -215,7 +243,7 @@ pub enum Uber {
     /// shader.wgsl alone, and no outline store.
     Classic,
     /// shader.wgsl and outline.wgsl, with the outline store's texture and the atlas fill pass.
-    Windfoil { source: Source, outlines: wgpu::Texture, fill: fill::FillPass },
+    Windfoil { source: Source, outlines: rune_staging::OwnedTexture, fill: fill::FillPass },
     /// Windfoil was asked for and couldn't be built: Classic from now on.
     Unavailable,
 }
@@ -225,7 +253,7 @@ pub enum Event {
     /// Text drew glyphs from outlines.
     OutlinesWanted,
     /// Windfoil's pipeline was built.
-    Built { source: Source, outlines: wgpu::Texture, fill: fill::FillPass },
+    Built { source: Source, outlines: rune_staging::OwnedTexture, fill: fill::FillPass },
     /// Windfoil's pipeline couldn't be built, and why.
     Refused(String),
 }
@@ -318,10 +346,17 @@ fn beside<T>(other: impl FnOnce() + Send, make: impl FnOnce() -> T) -> T {
     }
     // SAFETY: this thread's pseudo-handle.
     let priority = unsafe { GetThreadPriority(GetCurrentThread()) };
+    #[cfg(any(test, feature = "test-hooks"))]
+    let dxbc_force = dxbc::forced_override();
     std::thread::scope(|scope| {
         let thread = std::thread::Builder::new().name("rune-gpu-pipeline".into()).spawn_scoped(scope, || {
             // SAFETY: this thread's pseudo-handle; a priority another thread of this process has.
             unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+            #[cfg(any(test, feature = "test-hooks"))]
+            if let Some(enabled) = dxbc_force {
+                dxbc::with_dxbc_enabled(enabled, || if let Some(other) = take() { other(); });
+                return;
+            }
             if let Some(other) = take() { other(); }
         });
         let made = make();
@@ -358,7 +393,12 @@ impl Renderer {
     /// first draws, so the first frame's glyph masks are queued for the GPU fill rather than
     /// filled on the CPU. `prepare` tells it again every frame.
     pub fn attach_text(&self, atlas: &mut Atlas) {
-        atlas.outlines.set_support(self.uber.support());
+        if self.is_software_adapter {
+            atlas.ensure_cpu_outlines();
+        }
+        atlas
+            .outlines
+            .set_support(self.effective_outline_support(self.uploads.retain_cpu_for_handover));
         atlas.outlines.limit_rows(self.max_texture_dim);
     }
 
@@ -386,7 +426,7 @@ impl Renderer {
             match effect {
                 Effect::Build => {
                     use super::pipelines::cache;
-                    let outlines = Self::outline_texture(device, outlines::MIN_ROWS);
+                    let outlines = rune_staging::OwnedTexture::from(Self::outline_texture(device, outlines::MIN_ROWS));
 
                     #[cfg(any(test, feature = "test-hooks"))]
                     let refuse_windfoil = super::shader_check::refuse_windfoil();
@@ -489,7 +529,17 @@ impl Renderer {
                     };
                     queue.extend(state.step(next));
                 }
-                Effect::Fallback(why) => eprintln!("rune: glyphs can't draw from outlines here ({why}); text draws from the atlas alone"),
+                Effect::Fallback(why) => {
+                    let msg = format!("glyphs can't draw from outlines here ({why}); text draws from the atlas alone");
+                    eprintln!("rune: {msg}");
+                    rune_core::diagnostic::emit(
+                        rune_core::diagnostic::DiagnosticSubsystem::Shader,
+                        rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                        rune_core::diagnostic::DiagnosticCode::ShaderTextFallback,
+                        None,
+                        &msg,
+                    );
+                }
             }
         }
         built
@@ -542,22 +592,24 @@ impl Renderer {
             atlas_changed = true;
         }
         let page_height = |page: usize, cur: u32, ext: u32| {
+            let min_rows = if page == 0 { ATLAS_PAGE0_START_ROWS } else { ATLAS_START_ROWS };
             let rows = atlas.page_rows(page);
             if rows == 0 && ext == 0 {
-                ATLAS_START_ROWS
+                min_rows
             } else {
-                cur.max(rows.next_power_of_two().clamp(ATLAS_START_ROWS, ATLAS_SIZE))
+                cur.max(rows.next_power_of_two().clamp(min_rows, ATLAS_SIZE))
             }
         };
         let h0 = page_height(0, self.atlas.height(), self.uploads.external_atlas_rows(0));
-        self.atlas = Self::atlas_texture(device, true, h0);
+        self.atlas = Self::atlas_texture(device, true, h0).into();
         for (i, page) in self.atlas_pages.iter_mut().enumerate() {
             let hi = page_height(i + 1, page.0.height(), self.uploads.external_atlas_rows(i + 1));
-            page.0 = Self::atlas_texture(device, true, hi);
+            page.0 = Self::atlas_texture(device, true, hi).into();
         }
         if !self.atlas_pages.is_empty() {
             glyph_dropped_or_replaced = true;
         }
+        self.uploads.atlas_page_epochs.clear();
         self.layers.bump_all_glyph_versions(self.atlas_pages.len());
         self.rebind_all(device);
         atlas.invalidate();
@@ -598,149 +650,21 @@ impl Renderer {
         Ok(Built { bind_layout, layout, shader: Some(shader), pipeline, source: Source::Compiled })
     }
 
-    /// Whether this frame's subpixel text can blend by channel, starting the pipeline the first
-    /// time it's asked: from the shipped bytecode at once where it matches, else compiled on a
-    /// thread, which `frame_wake` tells when it's done. Until then subpixel text draws grayscale.
-    /// `want`: this frame's text draws subpixel masks. A compile already running is collected
-    /// either way, since text draws grayscale while it runs.
-    pub fn lcd_ready(&mut self, device: &wgpu::Device, want: bool) -> bool {
-        if want && matches!(self.lcd, Lcd::Unbuilt) && self.uber.outlines().is_some() {
-            self.lcd = match self.start_lcd(device) {
-                Ok(lcd) => lcd,
-                Err(why) => Self::refuse_lcd(&why),
-            };
-            if matches!(self.lcd, Lcd::Built(_)) { self.lcd_built(); }
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Lcd::Building(done) = &self.lcd {
-            match done.try_recv() {
-                Ok(Ok(pipeline)) => {
-                    self.lcd = Lcd::Built(pipeline);
-                    self.lcd_built();
-                }
-                Ok(Err(why)) => self.lcd = Self::refuse_lcd(&why),
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.lcd = Self::refuse_lcd("its compile ended without a pipeline"),
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            }
-        }
-        want && matches!(self.lcd, Lcd::Built(_))
-    }
-
-    /// Subpixel text can blend by channel from now on: it switches at its next frame, on the CPU
-    /// and the GPU together, which the window is asked for.
-    fn lcd_built(&self) {
-        rune_text::note_dual_source(true);
-        if let Some(wake) = &self.frame_wake { wake.notify(); }
-    }
-
-    fn refuse_lcd(why: &str) -> Lcd {
-        eprintln!("rune: subpixel text can't blend by channel here ({why}); it draws grayscale");
-        rune_text::note_dual_source(false);
-        Lcd::Refused
-    }
-
-    fn start_lcd(&self, device: &wgpu::Device) -> Result<Lcd, String> {
-        use super::pipelines::cache;
-        if !device.features().contains(wgpu::Features::DUAL_SOURCE_BLENDING) {
-            return Err("the device has no dual-source blending".into());
-        }
-        let precompiled = cache::windfoil_precompiled();
-        let lcd_key = cache::LcdPipelineKey {
-            uber: self.uber_key,
-            format: self.format,
-            vertex_entry: self.vertex_entry,
-            precompiled,
-        };
-        let device_cache = cache::for_device(device);
-        if let Some(pipeline) = device_cache.as_ref().and_then(|c| c.get_lcd_pipeline(lcd_key)) {
-            return Ok(Lcd::Built(pipeline));
-        }
-        let wgsl = dual_wgsl().ok_or("shader.wgsl's fragment entry moved")?;
-        let (layout, format, entry) = (self.layout.clone(), self.format, self.vertex_entry);
-        #[cfg(target_os = "windows")]
-        if let Some((shaders, pipeline)) = dxbc::uber_dual(device, |shader| lcd_pipeline(device, &layout, format, entry, shader)) {
-            if let Some(c) = &device_cache {
-                c.put_lcd_shader(true, shaders);
-                c.put_lcd_pipeline(lcd_key, pipeline.clone());
-            }
-            return Ok(Lcd::Built(pipeline));
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            let res = if let Some(shaders) = device_cache.as_ref().and_then(|c| c.get_lcd_shader(false)) {
-                super::shader_check::checked_sync(device, || lcd_pipeline(device, &layout, format, entry, &shaders))
-                    .map(|pipeline| (shaders, pipeline))
-                    .map_err(String::from)
-            } else {
-                compile(device, &wgsl, |shader| lcd_pipeline(device, &layout, format, entry, shader))
-            };
-            return res.map(|(shaders, pipeline)| {
-                if let Some(c) = &device_cache {
-                    c.put_lcd_shader(false, shaders);
-                    c.put_lcd_pipeline(lcd_key, pipeline.clone());
-                }
-                Lcd::Built(pipeline)
-            });
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let (sent, done) = std::sync::mpsc::channel();
-            let (device, wake) = (device.clone(), self.frame_wake.clone());
-            std::thread::Builder::new()
-                .name("rune-subpixel-shader".into())
-                .spawn(move || {
-                    let built = if let Some(shaders) = device_cache.as_ref().and_then(|c| c.get_lcd_shader(false)) {
-                        super::shader_check::checked_sync(&device, || lcd_pipeline(&device, &layout, format, entry, &shaders))
-                            .map(|pipeline| (shaders, pipeline))
-                            .map_err(String::from)
-                    } else {
-                        compile(&device, &wgsl, |shader| lcd_pipeline(&device, &layout, format, entry, shader))
-                    };
-                    let pipeline = built.map(|(shaders, pipeline)| {
-                        if let Some(c) = &device_cache {
-                            c.put_lcd_shader(false, shaders);
-                            c.put_lcd_pipeline(lcd_key, pipeline.clone());
-                        }
-                        pipeline
-                    });
-                    // A renderer dropped meanwhile has no receiver: nothing to tell.
-                    sent.send(pipeline).ok();
-                    if let Some(wake) = wake { wake.notify(); }
-                })
-                .map_err(|e| format!("no thread to compile it on: {e}"))?;
-            Ok(Lcd::Building(done))
-        }
-    }
-
-    /// The window's wake, which a subpixel pipeline compiled off this thread tells when it's
-    /// ready, so a window that rests meanwhile still draws its next frame with it.
-    pub fn set_frame_wake(&mut self, wake: &std::sync::Arc<rune_core::live::Wake>) {
-        if !self.frame_wake.as_ref().is_some_and(|w| std::sync::Arc::ptr_eq(w, wake)) {
-            self.frame_wake = Some(wake.clone());
-        }
-    }
-
-    #[cfg(any(test, feature = "test-hooks"))]
-    pub fn has_frame_wake(&self) -> bool {
-        self.frame_wake.is_some()
-    }
-
-    /// The subpixel pipeline compiled from WGSL now, on this thread, for the tools that capture
-    /// its HLSL (`regen_dxbc`): it bypasses the shipped bytecode.
-    #[doc(hidden)]
-    pub fn compile_subpixel_now(&mut self, device: &wgpu::Device) -> Result<(), String> {
-        let wgsl = dual_wgsl().ok_or("shader.wgsl's fragment entry moved")?;
-        let (layout, format, entry) = (self.layout.clone(), self.format, self.vertex_entry);
-        let (_, pipeline) = compile(device, &wgsl, |shader| lcd_pipeline(device, &layout, format, entry, shader))?;
-        self.lcd = Lcd::Built(pipeline);
-        Ok(())
-    }
-
     /// Compiles the pipeline pinned to `KIND_*` `kind` (`pinned_wgsl`) from WGSL now, so wgpu logs
     /// its HLSL (`regen_dxbc`): it bypasses the shipped bytecode.
     #[doc(hidden)]
     pub fn compile_pinned_now(&mut self, device: &wgpu::Device, kind: u32) -> Result<(), String> {
         let wgsl = pinned_wgsl(kind).ok_or("shader.wgsl's PINNED_KIND moved")?;
+        let (layout, format, entry) = (self.layout.clone(), self.format, self.vertex_entry);
+        compile(device, &wgsl, |shader| Self::pipeline(device, &layout, shader, format, entry, Blend::SourceOver))?;
+        Ok(())
+    }
+
+    /// Compiles the outline-free Classic pipeline pinned to `KIND_*` `kind` (`pinned_classic_wgsl`)
+    /// from WGSL against this renderer's layout now, so wgpu logs its HLSL (`regen_dxbc`).
+    #[doc(hidden)]
+    pub fn compile_pinned_classic_now(&mut self, device: &wgpu::Device, kind: u32) -> Result<(), String> {
+        let wgsl = pinned_classic_wgsl(kind).ok_or("shader.wgsl's PINNED_KIND moved")?;
         let (layout, format, entry) = (self.layout.clone(), self.format, self.vertex_entry);
         compile(device, &wgsl, |shader| Self::pipeline(device, &layout, shader, format, entry, Blend::SourceOver))?;
         Ok(())
@@ -765,27 +689,18 @@ impl Renderer {
         self.layers.blend_pipelines.clear();
         self.layers.affine = None;
         self.backdrop_blur = None;
-        self.lcd = Lcd::Unbuilt;
+        self.reset_lcd();
+        self.rebind_compact_glyphs_for_uber(device);
         // The pinned pipelines again from the new shader, on their thread: the general shader draws until they're in.
         self.pinned_extra.clear();
         self.start_pinned(device);
     }
 }
 
-/// The subpixel pipeline from `shader`'s stages: Windfoil's, blending each channel by the
-/// fragment's second output.
-fn lcd_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, format: wgpu::TextureFormat, vertex_entry: &'static str, shader: &dxbc::Shaders) -> wgpu::RenderPipeline {
-    let blend = wgpu::BlendState {
-        color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::OneMinusSrc1, operation: wgpu::BlendOperation::Add },
-        alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add },
-    };
-    Renderer::pipeline_with(device, layout, shader, format, vertex_entry, "uber subpixel", blend)
-}
-
 /// `wgsl`'s module and pipeline, compiled now, or the error the device reported.
 fn compile(device: &wgpu::Device, wgsl: &str, make_pipeline: impl FnOnce(&dxbc::Shaders) -> wgpu::RenderPipeline) -> Result<(dxbc::Shaders, wgpu::RenderPipeline), String> {
     super::shader_check::checked_sync(device, || {
-        let shader = dxbc::Shaders::one(device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("uber"), source: wgpu::ShaderSource::Wgsl(wgsl.into()) }));
+        let shader = dxbc::Shaders::from_wgsl(device, Some("uber"), wgsl);
         let pipeline = make_pipeline(&shader);
         (shader, pipeline)
     })

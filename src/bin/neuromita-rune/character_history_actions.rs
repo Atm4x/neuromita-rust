@@ -1,5 +1,5 @@
 //! Explicit confirmation of changes to the viewed, character-scoped Timeline prefix.
-use super::{settings_kit as sk, state::State, strings as tr, theme::*};
+use super::{characters_state::HistoryPending, settings_kit as sk, state::State, strings as tr, theme::*};
 use crate::desktop_common::runtime::{
     CharacterHistoryAction as Action, CharacterHistoryOutcome as Outcome, Command,
 };
@@ -91,9 +91,14 @@ impl State {
         let character = p.character;
         self.characters_ui.history_ticket = self.characters_ui.history_ticket.wrapping_add(1);
         let ticket = self.characters_ui.history_ticket;
+        let pending = match &action {
+            Action::Preview(..) => HistoryPending::Preview(ticket),
+            Action::Apply(..) => HistoryPending::Apply(ticket),
+            Action::Export(..) => HistoryPending::Export(ticket),
+        };
         let sent = self.dispatch(Command::CharacterHistoryAction(ticket, character, action));
         let h = self.characters_ui.history.as_mut().unwrap();
-        h.pending = sent.then_some(ticket);
+        h.pending = sent.then_some(pending);
         h.error = if sent { None } else { self.error.clone() };
         h.actions.exported = false;
     }
@@ -208,13 +213,13 @@ impl State {
             .characters_ui
             .history
             .as_mut()
-            .filter(|h| h.pending == Some(ticket))
+            .filter(|h| h.pending.and_then(HistoryPending::action_ticket) == Some(ticket))
         else {
             return false;
         };
-        h.pending = None;
-        match result {
-            Ok(Outcome::Preview(p))
+        let pending = h.pending.take().expect("admitted history action");
+        match (pending, result) {
+            (HistoryPending::Preview(_), Ok(Outcome::Preview(p)))
                 if p.character() == character
                     && h.page
                         .as_ref()
@@ -222,7 +227,7 @@ impl State {
             {
                 h.actions.preview = Some(p)
             }
-            Ok(Outcome::Applied(refresh)) => {
+            (HistoryPending::Apply(_), Ok(Outcome::Applied(refresh))) => {
                 h.actions.reset();
                 h.page = None;
                 match refresh {
@@ -231,14 +236,14 @@ impl State {
                     Err(e) => h.error = Some(format!("History change committed; refresh failed: {e}")),
                 }
             }
-            Ok(Outcome::Exported(publication)) => {
+            (HistoryPending::Export(_), Ok(Outcome::Exported(publication))) => {
                 h.actions.exported = true;
                 if let neuromita::export_publication::ExportPublication::PublishedDurabilityUnconfirmed(warning) = publication {
                     h.error = Some(format!("Export published; durability unconfirmed: {warning}"));
                 }
             }
-            Ok(_) => h.error = Some("History result identity mismatch".into()),
-            Err(e) => h.error = Some(e),
+            (_, Ok(_)) => h.error = Some("History result identity mismatch".into()),
+            (_, Err(e)) => h.error = Some(e),
         }
         true
     }
@@ -249,12 +254,13 @@ pub(super) fn view(s: &State) -> El {
     let a = &h.actions;
     let idle = h.pending.is_none() && s.characters_live();
     let browse = idle && a.browse();
-    let mut body = col().w_full().gap(8.0);
+    let mut body = col().key("characters-history-actions").w_full().gap(8.0);
     if let Some(d) = &a.draft {
         body = body
-            .child(sk::ink(s.t(tr::history_edit())))
+            .child(sk::ink(s.t(tr::history_edit())).key("history-edit-label"))
             .child(
                 col()
+                    .key("history-edit-scroll")
                     .w_full()
                     .h(84.0)
                     .padding(8.0)
@@ -288,6 +294,7 @@ pub(super) fn view(s: &State) -> El {
             )
             .child(
                 row()
+                    .key("history-edit-actions")
                     .gap(8.0)
                     .child(
                         sk::button_enabled(
@@ -298,9 +305,8 @@ pub(super) fn view(s: &State) -> El {
                             idle && d.can_revise
                                 && a.dirty()
                                 && a.preview.is_none()
-                                && !d.content.text.trim().is_empty(),
-                        )
-                        .on_press(|s: &mut State| s.history_revise()),
+                                && !d.content.text.trim().is_empty(), std::convert::identity)
+                        .on_press(|s: &mut State| s.history_revise()).build(),
                     )
                     .child(
                         sk::button_enabled(
@@ -308,9 +314,8 @@ pub(super) fn view(s: &State) -> El {
                             s.t(tr::history_hide()),
                             None,
                             false,
-                            browse,
-                        )
-                        .on_press(|s: &mut State| s.history_hide()),
+                            browse, std::convert::identity)
+                        .on_press(|s: &mut State| s.history_hide()).build(),
                     )
                     .child(
                         sk::button_enabled(
@@ -318,11 +323,10 @@ pub(super) fn view(s: &State) -> El {
                             s.t(tr::api_cancel()),
                             None,
                             false,
-                            idle && a.preview.is_none(),
-                        )
+                            idle && a.preview.is_none(), std::convert::identity)
                         .on_press(|s: &mut State| {
                             if let Some(h)=s.characters_ui.history.as_mut().filter(|h|h.pending.is_none()&&h.actions.preview.is_none()){h.actions.draft=None;}
-                        }),
+                        }).build(),
                     ),
             );
     }
@@ -330,6 +334,7 @@ pub(super) fn view(s: &State) -> El {
         let note=match p.operation(){ConversationChange::ClearMessages=>s.t(neuromita::localization::i18n("conversation.clear.body","Сообщения будут скрыты только для этого персонажа. Исходные события сохранятся.")),ConversationChange::HideMessage(_)=>s.t(tr::history_hide_note()),ConversationChange::ReviseMessage(_,_)=>s.t(tr::history_revise_note()),ConversationChange::ResetContext=>s.t(neuromita::localization::i18n("conversation.reset.body","Начнётся новый контекст персонажа. Прежние события сохранятся; запросы со старым контекстом потеряют актуальность."))};
         body = body.child(
             col()
+                .key("history-confirmation")
                 .w_full()
                 .gap(6.0)
                 .padding(10.0)
@@ -348,9 +353,8 @@ pub(super) fn view(s: &State) -> El {
                                 )),
                                 None,
                                 true,
-                                idle,
-                            )
-                            .on_press(|s: &mut State| s.history_confirm()),
+                                idle, std::convert::identity)
+                            .on_press(|s: &mut State| s.history_confirm()).build(),
                         )
                         .child(
                             sk::button_enabled(
@@ -358,17 +362,17 @@ pub(super) fn view(s: &State) -> El {
                                 s.t(tr::api_cancel()),
                                 None,
                                 false,
-                                idle,
-                            )
+                                idle, std::convert::identity)
                             .on_press(|s: &mut State| {
                                 s.characters_ui.history.as_mut().unwrap().actions.preview = None
-                            }),
+                            }).build(),
                         ),
                 ),
         );
     }
     body = body.child(
         row()
+            .key("history-page-actions")
             .gap(8.0)
             .child(
                 sk::button_enabled(
@@ -376,9 +380,8 @@ pub(super) fn view(s: &State) -> El {
                     s.t(tr::history_export()),
                     Some('\u{f56e}'),
                     false,
-                    browse,
-                )
-                .on_press(|s: &mut State, tx: &mut rune::Tx| s.history_export(tx)),
+                    browse, std::convert::identity)
+                .on_press(|s: &mut State, tx: &mut rune::Tx| s.history_export(tx)).build(),
             )
             .child(
                 sk::button_enabled(
@@ -386,8 +389,7 @@ pub(super) fn view(s: &State) -> El {
                     s.t(tr::history_clear()),
                     None,
                     false,
-                    browse && h.page.as_ref().is_some_and(|p| p.total > 0),
-                )
+                    browse && h.page.as_ref().is_some_and(|p| p.total > 0), std::convert::identity)
                 .on_press(|s: &mut State| {
                     if s.characters_ui
                         .history
@@ -396,11 +398,11 @@ pub(super) fn view(s: &State) -> El {
                     {
                         s.history_preview(ConversationChange::ClearMessages)
                     }
-                }),
+                }).build(),
             ),
     );
     if a.exported {
-        body = body.child(sk::hint(s.t(tr::history_exported())));
+        body = body.child(sk::hint(s.t(tr::history_exported())).key("history-exported"));
     }
     body
 }

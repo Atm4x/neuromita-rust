@@ -15,12 +15,16 @@ pub(crate) fn present_with_transaction(surface: &wgpu::Surface, on: bool) {
     crate::gpu::with_layer(surface, |layer| unsafe { let _: () = msg_send![layer, setPresentsWithTransaction: Bool::new(on)]; });
 }
 
-/// A first frame drawn before AppKit has finished launching (the first window is made in
-/// `applicationWillFinishLaunching:`): Core Animation's transaction, which holds the window's
-/// layers and the drawable presented in it, goes to the window server now. The run loop turn
-/// that would commit it comes only after AppKit's own launch work.
-pub(crate) fn flush_while_launching() {
-    if !launching() { return; }
+/// Flushes the current Core Animation transaction immediately after a window's first frame
+/// presents inside the launch transaction (`presentsWithTransaction = YES`), committing the
+/// window's order-in and first Metal drawable to WindowServer before deferred startup work
+/// (`sync_ime`, menu bar setup, `DisplayLink`, `a11y_adapter`, `drop::install`, and
+/// `App::on_ready`).
+///
+/// Runs unconditionally (including under `applicationDidFinishLaunching:`, where
+/// `NSRunningApplication.isFinishedLaunching` is already `true` and gating on `launching()`
+/// previously skipped the flush).
+pub(crate) fn flush_launch_transaction() {
     // SAFETY: a class method on the main thread.
     unsafe {
         if let Some(transaction) = objc2::runtime::AnyClass::get(c"CATransaction") {
@@ -176,9 +180,16 @@ unsafe fn set_wide_color_layer(
     // SAFETY: caller guarantees `layer` is a live `CAMetalLayer` on the main thread, and the
     // CoreGraphics color-space symbols are immutable static constants.
     unsafe {
-        let name = match color_space {
-            wgpu::SurfaceColorSpace::ExtendedSrgb => kCGColorSpaceExtendedSRGB,
-            _ => kCGColorSpaceExtendedLinearSRGB,
+        // Compact 10-bit extended-range formats (`MTLPixelFormatBGR10_XR` = 554 and
+        // `MTLPixelFormatBGR10_XR_sRGB` = 555) always store extended-sRGB gamma-encoded pixels.
+        const MTL_PIXEL_FORMAT_BGR10_XR: usize = 554;
+        const MTL_PIXEL_FORMAT_BGR10_XR_SRGB: usize = 555;
+        let pixel_format: usize = msg_send![layer, pixelFormat];
+        let is_xr = matches!(pixel_format, MTL_PIXEL_FORMAT_BGR10_XR | MTL_PIXEL_FORMAT_BGR10_XR_SRGB);
+        let name = if is_xr || color_space == wgpu::SurfaceColorSpace::ExtendedSrgb {
+            kCGColorSpaceExtendedSRGB
+        } else {
+            kCGColorSpaceExtendedLinearSRGB
         };
         let _: () = msg_send![layer, setWantsExtendedDynamicRangeContent: Bool::new(true)];
         if let Some(ext) = CGColorSpace::with_name(Some(name)) {

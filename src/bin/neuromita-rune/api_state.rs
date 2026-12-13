@@ -6,7 +6,7 @@ use neuromita::{
     presentation::{PresetView, PresetsPresenter, PresetsView, ProviderOption},
 };
 use neuromita::generation::preset_probe::{PresetProbe, ProbeModel, model_catalog_url};
-use rune::TextEdit;
+use rune::{SecretInput, TextEdit};
 use std::collections::BTreeMap;
 use super::api_parameters::ParametersDraft;
 
@@ -20,12 +20,14 @@ pub enum Target { Create, Select(PresetId) }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PendingKind { Save, Create, Other }
 
+pub(super) struct PresetCompletion { pub follow_up: Option<Target> }
+
 pub struct PipelineDialog {
     pub items: Vec<MessageTransform>,
     pub selected: Option<usize>,
     pub choice: Option<MessageTransformKind>,
     pub help: Option<MessageTransformKind>,
-    pub choice_open: bool,
+    pub choice_select: rune_kit::headless::SelectState,
 }
 impl PipelineDialog {
     pub fn available(&self) -> impl Iterator<Item = MessageTransformKind> + '_ {
@@ -38,7 +40,7 @@ impl PipelineDialog {
             self.choice = next;
         }
         self.help = self.selected.map(|i| self.items[i].kind()).or(self.choice);
-        self.choice_open = false;
+        self.choice_select.close();
     }
     pub fn select(&mut self, index: usize) {
         if let Some(item) = self.items.get(index) {
@@ -50,7 +52,7 @@ impl PipelineDialog {
         if self.available().any(|candidate| candidate == kind) {
             self.choice = Some(kind);
             self.help = Some(kind);
-            self.choice_open = false;
+            self.choice_select.close();
         }
     }
     pub fn add(&mut self) {
@@ -88,10 +90,9 @@ pub struct ApiUi {
     revision: u64,
     pub template: String,
     pub stream: bool,
-    pub revealed: bool,
+    pub key: SecretInput,
     pub generation: bool,
-    pub provider_open: bool,
-    pub workspace_width: f32,
+    pub provider_select: rune_kit::headless::SelectState,
     pub sidebar_ratio: f32,
     pub menu: Option<PresetId>,
     pub delete: Option<PresetId>,
@@ -107,11 +108,11 @@ impl Default for ApiUi {
     fn default() -> Self {
         Self {
             catalog: None, selected: None, search: TextEdit::new(""),
-            fields: FIELDS.into_iter().map(|f| (f, if f == Field::Key { TextEdit::new("").secure() } else { TextEdit::new("") })).collect(),
+            fields: FIELDS.into_iter().filter(|f| *f != Field::Key).map(|f| (f, TextEdit::new(""))).collect(),
             parameters: Default::default(),
             transforms: Vec::new(), pipeline_dialog: None, resilience: Default::default(), routing: Default::default(),
             baseline: None, revision: 0, template: String::new(), stream: false,
-            revealed: false, generation: false, provider_open: false, workspace_width: 1120.0, sidebar_ratio: 1.0 / 3.0, menu: None, delete: None, target: None,
+            key: SecretInput::empty(), generation: false, provider_select: Default::default(), sidebar_ratio: 1.0 / 3.0, menu: None, delete: None, target: None,
             error: None, ticket: 0, pending: None,
             checking: None, probe_result: None, models_ui: Default::default(),
         }
@@ -121,7 +122,9 @@ impl ApiUi {
     pub fn field(&self, f: Field) -> &TextEdit { &self.fields[&f] }
     pub fn field_mut(&mut self, f: Field) -> &mut TextEdit { self.fields.get_mut(&f).expect("fixed API fields") }
     fn value(&self, f: Field) -> &str { &self.field(f).text }
-    fn set(&mut self, f: Field, value: impl Into<String>) { self.field_mut(f).replace_text(value); }
+    fn set(&mut self, f: Field, value: impl Into<String>) {
+        if f == Field::Key { self.key.replace(value.into()); } else { self.field_mut(f).replace_text(value); }
+    }
     pub fn endpoint(&self) -> Option<String> {
         if PresetsPresenter::local_request_path(&self.template).is_some() {
             let scheme = self.value(Field::Scheme);
@@ -149,7 +152,7 @@ impl ApiUi {
         if !self.can_check() { return None; }
         let t = PresetsPresenter::template(&self.template).ok()?;
         let key = if self.field_dirty(Field::Key) || self.baseline.as_ref().is_none_or(|r| r.template_id != self.template || !r.configured) {
-            Some(SecretKey::new(self.value(Field::Key)))
+            Some(self.key.expose_secret(|value| SecretKey::new(value)))
         } else { None };
         Some(PresetProbe { protocol: t.protocol, endpoint: self.endpoint()?, key })
     }
@@ -165,20 +168,21 @@ impl ApiUi {
         self.error = None;
         self.ticket
     }
-    pub fn finish_check(&mut self, ticket: u64, result: Result<Vec<ProbeModel>, String>) {
-        if self.checking != Some(ticket) { return; }
+    pub fn finish_check(&mut self, ticket: u64, result: Result<Vec<ProbeModel>, String>) -> bool {
+        if self.checking != Some(ticket) { return false; }
         self.checking = None;
         if let Some(c) = &self.catalog {
             let current = c.records.iter().find(|r| Some(r.id) == self.selected);
             if self.baseline.as_ref() == current { self.revision = c.revision; }
             else if !self.dirty() {
                 self.load(current.cloned(), c.revision);
-                return;
+                return true;
             }
         }
         self.models_ui = Default::default();
         self.probe_result = Some(result);
         self.refresh_model_table();
+        true
     }
     pub fn refresh_model_table(&mut self) {
         if let Some(Ok(models)) = &self.probe_result { self.models_ui.rebuild(models); }
@@ -190,11 +194,11 @@ impl ApiUi {
             self.close_probe();
         }
     }
-    pub fn close_popups(&mut self) { self.resilience.close_popups(); self.routing.close_popups(); self.pipeline_dialog = None; self.provider_open = false; self.parameters.close_popups(); self.menu = None; self.revealed = false; }
+    pub fn close_popups(&mut self) { self.resilience.close_popups(); self.routing.close_popups(); self.pipeline_dialog = None; self.provider_select.close(); self.parameters.close_popups(); self.menu = None; self.key.set_revealed(false); }
     pub fn open_pipeline(&mut self) {
         if !self.busy() && self.selected.is_some() && PresetsPresenter::pipeline_editable(&self.template) {
             self.close_popups();
-            let mut dialog = PipelineDialog { items: self.transforms.clone(), selected: None, choice: None, help: None, choice_open: false };
+            let mut dialog = PipelineDialog { items: self.transforms.clone(), selected: None, choice: None, help: None, choice_select: Default::default() };
             dialog.reload(0);
             self.pipeline_dialog = Some(dialog);
         }
@@ -216,14 +220,14 @@ impl ApiUi {
             Field::Endpoint => PresetsPresenter::local_endpoint_parts(record.template_id, &record.endpoint).map(|(_, address)| address).unwrap_or_else(|| record.endpoint.clone()),
             Field::Scheme => PresetsPresenter::local_endpoint_parts(record.template_id, &record.endpoint).filter(|(secure, _)| *secure).map(|_| "s".into()).unwrap_or_default(),
             Field::Model => record.model.clone(),
-            Field::Key => record.api_key.as_ref().map(|k| k.expose().to_owned()).unwrap_or_default(),
+            Field::Key => unreachable!("secret values use SecretInput"),
             Field::Timeout if record.configured => record.timeout_ms.to_string(),
             Field::Retries => record.max_retries.to_string(), _ => String::new(),
         }
     }
     pub fn field_dirty(&self, f: Field) -> bool {
         self.baseline.as_ref().is_some_and(|r| if f == Field::Key {
-            self.value(f) != r.api_key.as_ref().map(|k| k.expose()).unwrap_or_default()
+            self.key.expose_secret(|value| value != r.api_key.as_ref().map(|k| k.expose()).unwrap_or_default())
         } else { self.value(f) != Self::baseline_value(r, f) })
     }
     pub fn conflict(&self) -> bool {
@@ -238,7 +242,10 @@ impl ApiUi {
         self.delete = None;
         self.selected = record.as_ref().map(|r| r.id);
         self.revision = revision;
-        for f in FIELDS { self.set(f, record.as_ref().map(|r| Self::baseline_value(r, f)).unwrap_or_default()); }
+        for f in FIELDS.into_iter().filter(|f| *f != Field::Key) {
+            self.set(f, record.as_ref().map(|r| Self::baseline_value(r, f)).unwrap_or_default());
+        }
+        self.key.replace_str(record.as_ref().and_then(|r| r.api_key.as_ref()).map(|k| k.expose()).unwrap_or_default());
         self.template = record.as_ref().map(|r| r.template_id.to_string()).unwrap_or_default();
         self.stream = record.as_ref().is_some_and(|r| r.stream);
         self.transforms = record.as_ref().map(|r| r.transforms.clone()).unwrap_or_default();
@@ -284,7 +291,7 @@ impl ApiUi {
             self.parameters.load(None);
             for f in FIELDS.into_iter().filter(|f| *f != Field::Name) { self.set(f, ""); }
             self.set(Field::Retries, "2"); self.stream = false;
-            self.revealed = false;
+            self.key.set_revealed(false);
             return;
         }
         let Ok(t) = PresetsPresenter::template(id) else { return; };
@@ -323,7 +330,7 @@ impl ApiUi {
         let model = self.value(Field::Model).trim();
         if endpoint.is_empty() || model.is_empty() { return Err("connection"); }
         let original = self.baseline.as_ref();
-        let key = if self.field_dirty(Field::Key) || original.is_none_or(|r| !r.configured) { Some(SecretKey::new(self.value(Field::Key))) } else { None };
+        let key = if self.field_dirty(Field::Key) || original.is_none_or(|r| !r.configured) { Some(self.key.expose_secret(|value| SecretKey::new(value))) } else { None };
         let credential = if key.is_none() { original.and_then(|r| CredentialReference::parse(&r.credential).ok()) } else { None };
         Ok(PresetConnectionEdit { resilience: Some(self.resilience.edit(self.selected, self.catalog.as_ref().map(|c| c.records.as_slice()))?), name: name.into(), key, connection: Some(PresetGenerationEdit {
             routing: if self.template == "openrouter" { Some(self.routing.edit()?) } else { None },
@@ -335,11 +342,11 @@ impl ApiUi {
     }
     fn begin(&mut self, kind: PendingKind) -> u64 { self.ticket = self.ticket.wrapping_add(1); self.pending = Some((self.ticket, kind)); self.error = None; self.close_popups(); self.ticket }
     pub fn interrupted(&mut self) { self.pending = None; self.checking = None; self.target = None; self.close_popups(); self.close_probe(); }
-    pub fn complete(&mut self, ticket: u64, result: Result<Box<PresetEditorOutcome>, String>) -> Option<Target> {
+    pub fn complete(&mut self, ticket: u64, result: Result<Box<PresetEditorOutcome>, String>) -> Option<PresetCompletion> {
         let Some((expected, kind)) = self.pending else { return None; };
         if expected != ticket { return None; }
         self.pending = None;
-        match result {
+        let follow_up = match result {
             Err(e) => { self.error = Some(e); None }
             Ok(out) => {
                 let target = if kind == PendingKind::Save { self.target.take() } else { None };
@@ -350,10 +357,20 @@ impl ApiUi {
                 self.delete = None; self.error = None;
                 target
             }
-        }
+        };
+        Some(PresetCompletion { follow_up })
     }
 }
 impl State {
+    pub(super) fn api_scope(&self, epoch: u64) -> bool {
+        self.page == super::state::Page::Settings
+            && self.settings_ui.tab == super::settings_state::Tab::Section(neuromita::settings::SettingsArea::Api)
+            && self.navigation_epoch() == epoch && !self.api_ui.busy()
+    }
+    pub(super) fn api_connection_scope(&self, epoch: u64, preset: Option<PresetId>) -> bool {
+        self.api_scope(epoch) && preset.is_some() && self.api_ui.selected == preset
+            && !self.api_ui.generation && !self.api_ui.template.is_empty()
+    }
     pub fn api_check(&mut self) {
         if self.preview || !matches!(self.connection, super::state::Connection::Connected(_)) { return; }
         let (Some(id), Some(probe)) = (self.api_ui.selected, self.api_ui.probe()) else { return; };
@@ -361,7 +378,7 @@ impl State {
         if !self.dispatch(Command::CheckPreset(ticket, id, probe)) { self.api_ui.checking = None; }
     }
     pub fn api_cancel_check(&mut self) {
-        if self.api_ui.checking.take().is_some() { self.dispatch(Command::CancelPresetCheck); }
+        if let Some(ticket) = self.api_ui.checking.take() { self.dispatch(Command::CancelPresetCheck(ticket)); }
         self.api_ui.close_probe();
     }
     pub fn api_mutate(&mut self, action: Action) {

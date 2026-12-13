@@ -36,6 +36,7 @@ pub mod recovery_inventory;
 pub mod recovery_snapshot;
 pub mod reminders;
 pub mod request;
+pub mod radix_index;
 mod runtime;
 pub mod server;
 pub mod settings;

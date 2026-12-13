@@ -1,11 +1,12 @@
 //! Drafts and operation states for the smaller native settings pages.
 use super::{settings_state::Edit, state::{Connection,State}};
-use crate::desktop_common::{runtime::Command,dataset::{Action as DatasetAction,DatasetView}};
-use neuromita::{character::CharacterId, games::chess::{ChessDifficulty,ChessProjection,ChessResult}, presentation::{ChessAction,StandardSettingsEdit as Section}, settings::{AppSettings,HistoryGenerationMode,McpSettings}, updater::check::{NativeUpdateResult,NativeDownloadResult}};
+use neuromita::{presentation::StandardSettingsEdit as Section, settings::{AppSettings,HistoryGenerationMode,McpSettings}};
 use rune::TextEdit;
-use neuromita::{games::{UserGameCommand, seabattle::Orientation}, reminders::{TimeZoneId}};
-use crate::desktop_common::runtime::SeaBattleView;
+use neuromita::reminders::TimeZoneId;
 use std::collections::BTreeMap;
+pub(super) mod beat_cache;
+pub(super) mod dataset;
+pub(super) mod native_update;
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq,Ord,PartialOrd)]
 pub(super) enum Number { ChatFont, BubbleWidth, ToolDepth, Dedup, Results, Content, Window }
@@ -20,7 +21,7 @@ impl Number {
         if !matches!(self,Self::Dedup) {return t.parse().ok();}
         let (whole,frac)=t.split_once('.').unwrap_or((t,""));
         if whole.is_empty()||!whole.bytes().all(|b|b.is_ascii_digit())||frac.len()>3||!frac.bytes().all(|b|b.is_ascii_digit()) {return None;}
-        whole.parse::<u32>().ok()?.checked_mul(1000)?.checked_add(if frac.is_empty(){0}else{frac.parse::<u32>().ok()?*10u32.pow(3-frac.len() as u32)})
+        super::numeric_policy::parse_decimal(t,3,false,false)
     }
     fn edit(self,v:&AppSettings,n:u32)->Section {match self {
         Self::ChatFont=>Section::InterfaceFontSize(n as u16),
@@ -47,12 +48,6 @@ impl McpDraft {
     fn observe(&mut self,v:&McpSettings){if self.base.as_ref()==Some(v){return;}if !self.dirty()||self.value()==*v{self.load(v)}else{self.conflict=true;}}
 }
 
-#[derive(Clone, PartialEq, Eq)]
-pub(super) struct ChessUi {
-    pub character:Option<CharacterId>, pub pending:bool, pub game:Option<Box<ChessProjection>>, pub error:Option<String>,
-    pub white:bool,pub difficulty:ChessDifficulty,pub selected:Option<String>,pub promotion:String,
-}
-impl Default for ChessUi {fn default()->Self{Self{character:None,pending:false,game:None,error:None,white:true,difficulty:ChessDifficulty::Medium,selected:None,promotion:"q".into()}}}
 #[derive(Default)]
 pub(super) struct WebDraft {
     base: Option<(Option<String>,Vec<String>)>,
@@ -74,9 +69,8 @@ impl WebDraft {
         self.base=Some(Self::configuration(v));self.endpoint.replace_text(v.search_endpoint.as_deref().unwrap_or(""));self.hosts.replace_text(v.reader_allowed_hosts.join(", "));self.conflict=false;
     }
     fn observe(&mut self,v:&neuromita::generation::WebToolSettings){
-        let config=Self::configuration(v);
-        if self.base.as_ref()==Some(&config){return;}
-        if !self.dirty()||self.candidate()==config{self.load(v)}else{self.conflict=true;}
+        if self.base.as_ref().is_some_and(|(endpoint, hosts)| endpoint == &v.search_endpoint && hosts == &v.reader_allowed_hosts) { return; }
+        if !self.dirty() || self.candidate() == Self::configuration(v) { self.load(v) } else { self.conflict = true; }
     }
     pub fn value(&self, current:&neuromita::generation::ToolSettings)->Result<neuromita::generation::ToolSettings,String>{
         let (endpoint,hosts)=self.candidate();
@@ -90,226 +84,180 @@ impl WebDraft {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
-pub(super) struct SeaBattleUi {
-    pub character: Option<CharacterId>,
-    pub view: Option<SeaBattleView>,
-    pub pending: bool,
-    pub error: Option<String>,
-    pub length: u8,
-    pub orientation: Orientation,
-    pub auto_reactions: bool,
-}
-impl Default for SeaBattleUi {
-    fn default() -> Self {
-        Self { character: None, view: None, pending: false, error: None, length: 4, orientation: Orientation::Horizontal, auto_reactions: true }
-    }
+struct NumberDraft {
+    observed: u32,
+    editor: TextEdit,
 }
 
-pub(super) struct DatasetDraft {
-    pub base:Option<Option<neuromita::finetune::FineTuneSettings>>,
-    pub directory:TextEdit,pub max_records:TextEdit,pub enabled:bool,pub limited:bool,pub conflict:bool,
+#[derive(Default)]
+pub(super) struct NumberDrafts {
+    fields: BTreeMap<Number, NumberDraft>,
+    pending: Option<Number>,
 }
-impl Default for DatasetDraft {fn default()->Self{Self{base:None,directory:TextEdit::new(""),max_records:TextEdit::new("10000"),enabled:false,limited:false,conflict:false}}}
-impl DatasetDraft {
-    pub fn value(&self)->Result<neuromita::finetune::FineTuneSettings,String>{
-        use neuromita::finetune::{FineTuneSettings,Retention};
-        let retention=if self.limited{Retention::limited(self.max_records.text.trim().parse().map_err(|_|"Invalid retention limit")?).map_err(|e|e.to_string())?}else{Retention::Unlimited};
-        FineTuneSettings::new(self.directory.text.trim().into(),self.enabled,retention).map_err(|e|e.to_string())
+impl NumberDrafts {
+    pub fn get(&self, field: Number) -> Option<&TextEdit> { self.fields.get(&field).map(|d| &d.editor) }
+    pub fn get_mut(&mut self, field: Number) -> Option<&mut TextEdit> { self.fields.get_mut(&field).map(|d| &mut d.editor) }
+    fn observe(&mut self, values: &AppSettings) {
+        for field in Number::ALL {
+            let value = field.value(values);
+            let draft = self.fields.entry(field).or_insert_with(|| NumberDraft {
+                observed: value, editor: TextEdit::new(field.display(value)),
+            });
+            if draft.observed != value {
+                draft.observed = value;
+                draft.editor.replace_text(field.display(value));
+            }
+        }
     }
-    pub fn dirty(&self)->bool{self.base.as_ref().is_some_and(|base|self.value().ok().as_ref()!=base.as_ref())}
-    pub fn load(&mut self,view:&DatasetView){self.base=Some(view.config.clone());let config=view.config.as_ref();self.enabled=config.is_some_and(|v|v.enabled);self.directory.replace_text(config.map_or(&view.default_directory,|v|&v.data_dir).to_string_lossy());let limit=config.and_then(|v|v.retention.max_records());self.limited=limit.is_some();self.max_records.replace_text(limit.unwrap_or(10000).to_string());self.conflict=false;}
-    pub fn observe(&mut self,view:&DatasetView){if self.base.as_ref()==Some(&view.config){return;}if self.base.is_none()||!self.dirty()||self.value().ok()==view.config{self.load(view)}else{self.conflict=true;}}
-}
-
-pub(super) struct DatasetBrowser {
-    pub session: uuid::Uuid,
-    pub start: TextEdit, pub end: TextEdit, pub model: TextEdit,
-    pub characters: std::collections::BTreeSet<String>,
-    pub rating: neuromita::finetune::RatingFilter, pub outcome: neuromita::finetune::OutcomeFilter,
-    pub format: neuromita::finetune::ExportFormat,
-    pub delete: Option<neuromita::finetune::SampleId>,
-    pub preview: Option<neuromita::finetune::SampleId>,
-    pub rating_combo: rune_kit::ComboboxState,
-}
-impl DatasetBrowser {
-    pub fn new(filters: &neuromita::finetune::SampleFilters) -> Self {
-        let date = |v: Option<neuromita::finetune::UtcTimestamp>| v.map(|v|v.to_rfc3339()[..10].to_owned()).unwrap_or_default();
-        Self {session:uuid::Uuid::new_v4(),start:TextEdit::new(date(filters.range.start)),end:TextEdit::new(date(filters.range.end)),model:TextEdit::new(filters.models.first().cloned().unwrap_or_default()),characters:filters.characters.iter().cloned().collect(),rating:filters.rating,outcome:filters.outcome,format:neuromita::finetune::ExportFormat::RawJsonl,delete:None,preview:None,rating_combo:Default::default()}
+    fn submit(&mut self, field: Number, value: u32, pending: bool) {
+        let Some(draft) = self.fields.get_mut(&field) else { return; };
+        draft.editor.replace_text(field.display(if pending { value } else { draft.observed }));
+        self.pending = pending.then_some(field);
     }
-    pub fn filters(&self) -> Result<neuromita::finetune::SampleFilters,String> {
-        use neuromita::finetune::{SampleFilters,TimeRange,UtcTimestamp};
-        let parse=|text:&str,end:bool|{let text=text.trim();if text.is_empty(){Ok(None)}else{UtcTimestamp::parse(&format!("{text}T{}Z",if end{"23:59:59.999999999"}else{"00:00:00"})).map(Some)}};
-        let range=TimeRange::new(parse(&self.start.text,false).map_err(|e|e.to_string())?,parse(&self.end.text,true).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
-        Ok(SampleFilters{range,characters:self.characters.iter().cloned().collect(),models:(!self.model.text.trim().is_empty()).then(||self.model.text.trim().to_owned()).into_iter().collect(),rating:self.rating,outcome:self.outcome})
+    pub(super) fn finish_if_idle(&mut self, locked: bool) { if !locked { self.reject(); } }
+    pub(super) fn reject(&mut self) {
+        if let Some(field) = self.pending.take() {
+            if let Some(draft) = self.fields.get_mut(&field) {
+                draft.editor.replace_text(field.display(draft.observed));
+            }
+        }
     }
 }
 
 #[derive(Default)]
-pub(super) struct StandardUi {
-    pub numbers:BTreeMap<Number,TextEdit>, last:BTreeMap<Number,u32>,
-    pub camera_combo:rune_kit::ComboboxState,
-    pub embedding_combo:rune_kit::ComboboxState,
-    pub reranker_combo:rune_kit::ComboboxState,
-    pub beat_ticket:Option<uuid::Uuid>,
-    pub beat_indexing:bool,
-    pub beat_cancelling:bool,
-    pub beat_view:Option<Result<neuromita::game_link::BeatCacheView,String>>,
-    pub beat_progress:Option<neuromita::music::batch::BatchSummary>,
-    pub beat_result:Option<Result<neuromita::music::batch::BatchSummary,String>>,
+pub(super) struct McpUi {
+    pub draft: McpDraft,
+    pub status: Option<neuromita::mcp::McpStatus>,
+}
+impl McpUi {
+    pub(super) fn observe_status(&mut self, status: neuromita::mcp::McpStatus) -> bool {
+        if self.status.as_ref().is_some_and(|s| s.active == status.active && s.endpoint == status.endpoint && s.error == status.error) { return false; }
+        self.status = Some(status);
+        true
+    }
+}
+
+#[derive(Default)]
+pub(super) struct KnowledgeUi {
+    pub embedding_combo: rune_kit::ComboboxState,
+    pub reranker_combo: rune_kit::ComboboxState,
     pub last_history_mode: Option<HistoryGenerationMode>,
-    pub web:WebDraft,
-    pub mcp:McpDraft, pub mcp_status:Option<neuromita::mcp::McpStatus>,
-    pub chess:ChessUi,
-    pub sea_battle: SeaBattleUi,
-    pub reminder_zone: TextEdit,
-    last_reminder_zone: Option<TimeZoneId>,
-    pub checking_update:bool,pub downloading_update:bool,pub update:Option<Result<NativeUpdateResult,String>>,pub download:Option<Result<NativeDownloadResult,String>>,
-    pub update_review:Option<NativeDownloadResult>,
-    pub update_ticket:Option<uuid::Uuid>,
-    pub update_error:Option<String>,
-    pub dataset_browser:Option<DatasetBrowser>,
-    pub dataset_busy:bool,pub dataset:Option<Result<Box<DatasetView>,String>>,pub dataset_draft:DatasetDraft,pub dataset_clear:bool,pub dataset_export:Option<Result<neuromita::finetune::ExportReport,String>>,
 }
-impl StandardUi {
-    pub fn observe(&mut self,v:&AppSettings){
-        for f in Number::ALL {let value=f.value(v);if self.last.insert(f,value)!=Some(value){self.numbers.entry(f).or_insert_with(||TextEdit::new("")).replace_text(f.display(value));}}
-        self.mcp.observe(&v.mcp);
-        self.web.observe(&v.tools.web);
-        if self.last_reminder_zone.as_ref() != Some(&v.reminders.timezone) {
-            self.reminder_zone.replace_text(v.reminders.timezone.as_str());
-            self.last_reminder_zone = Some(v.reminders.timezone.clone());
+impl KnowledgeUi {
+    fn observe(&mut self, mode: HistoryGenerationMode) {
+        if mode != HistoryGenerationMode::Off { self.last_history_mode = Some(mode); }
+    }
+    pub(super) fn close(&mut self) { self.embedding_combo.close(); self.reranker_combo.close(); }
+}
+
+#[derive(Default)]
+pub(super) struct ReminderUi {
+    pub zone: TextEdit,
+    observed: Option<TimeZoneId>,
+}
+impl ReminderUi {
+    fn observe(&mut self, zone: &TimeZoneId) {
+        if self.observed.as_ref() != Some(zone) {
+            self.zone.replace_text(zone.as_str());
+            self.observed = Some(zone.clone());
         }
-        if v.history_generation.mode!=HistoryGenerationMode::Off { self.last_history_mode=Some(v.history_generation.mode); }
-    }
-    pub fn reload_numbers(&mut self,v:&AppSettings){self.last.clear();self.last_reminder_zone=None;self.observe(v);}
-    pub fn interrupted(&mut self,error:&str){
-        self.last_history_mode=None;
-        self.mcp_status=None;
-        self.camera_combo.close();
-        self.beat_ticket=None;self.beat_indexing=false;self.beat_cancelling=false;self.beat_view=None;self.beat_progress=None;self.beat_result=None;
-        if self.chess.pending {self.chess.error=Some(error.into());} self.chess.pending=false;
-        self.sea_battle = SeaBattleUi::default();
-        if self.checking_update {self.update=Some(Err(error.into()));}self.checking_update=false;
-        if self.downloading_update {self.download=Some(Err(error.into()));}self.downloading_update=false;
-        self.update_review=None;
-        if self.update_ticket.take().is_some(){self.update_error=Some(error.into());}
-        if self.dataset_busy {self.dataset=Some(Err(error.into()));}self.dataset_busy=false;self.dataset_clear=false;self.dataset_browser=None;
     }
 }
+
 impl State {
+    pub(super) fn observe_standard(&mut self, values: &AppSettings) {
+        self.numeric_ui.observe(values);
+        self.mcp_ui.draft.observe(&values.mcp);
+        self.web_ui.observe(&values.tools.web);
+        self.reminders_ui.observe(&values.reminders.timezone);
+        self.knowledge_ui.observe(values.history_generation.mode);
+    }
+    pub(super) fn interrupt_standard(&mut self) {
+        self.numeric_ui.reject();
+        self.knowledge_ui.last_history_mode = None;
+        self.knowledge_ui.close();
+        self.mcp_ui.status = None;
+        self.camera_combo.close();
+        self.beat_ui.interrupt();
+    }
     pub fn standard_editable(&self)->bool { (self.preview||matches!(self.connection,Connection::Connected(_)))&&!self.settings_locked() }
     pub fn save_standard(&mut self,edit:Section){if self.standard_editable(){self.edit_settings(Edit::Standard(edit));}}
-    pub fn beat_cache(&mut self,index:bool){
-        if !self.engine_live() || self.standard_ui.beat_ticket.is_some(){return;}
-        let ticket=uuid::Uuid::new_v4();
-        if self.dispatch(Command::BeatCache(ticket,index)){
-            self.standard_ui.beat_ticket=Some(ticket);self.standard_ui.beat_indexing=index;self.standard_ui.beat_cancelling=false;
-            if index {self.standard_ui.beat_progress=None;self.standard_ui.beat_result=None;}
+    pub(super) fn standard_number_enabled(&self, f:Number) -> bool {
+        self.standard_editable() && self.settings.as_ref().is_some_and(|snapshot| {
+            let v=&snapshot.values;
+            match f {
+                Number::ToolDepth=>v.tools.enabled,
+                Number::Dedup=>v.memory.model_add_dedup_enabled,
+                Number::Results|Number::Content|Number::Window=>v.history_generation.mode!=HistoryGenerationMode::Off,
+                _=>true,
+            }
+        })
+    }
+    pub(super) fn standard_number_at(&mut self, epoch:u64, f:Number, step:i32) {
+        use super::{settings_state::Tab,state::Page};
+        let tab = if matches!(f,Number::ChatFont|Number::BubbleWidth) { Tab::General }
+            else { Tab::Section(neuromita::settings::SettingsArea::Models) };
+        if self.page == Page::Settings && self.settings_ui.tab == tab && self.navigation_epoch() == epoch {
+            self.standard_number(f,step);
         }
     }
-    pub fn cancel_beat_index(&mut self){
-        if self.standard_ui.beat_indexing&&!self.standard_ui.beat_cancelling {
-            if let Some(ticket)=self.standard_ui.beat_ticket {if self.dispatch(Command::CancelBeatIndex(ticket)){self.standard_ui.beat_cancelling=true;}}
-        }
-    }
-    pub fn standard_number(&mut self,f:Number,step:i32){
-        if !self.standard_editable(){return;}
+    pub(super) fn standard_number(&mut self,f:Number,step:i32){
+        if !self.standard_number_enabled(f){return;}
         let Some(v)=self.settings.as_ref().map(|s|&s.values)else{return;};
-        if (f==Number::ToolDepth&&!v.tools.enabled)||(f==Number::Dedup&&!v.memory.model_add_dedup_enabled)||(matches!(f,Number::Results|Number::Content|Number::Window)&&v.history_generation.mode==HistoryGenerationMode::Off){return;}
-        let Some(edit)=self.standard_ui.numbers.get_mut(&f)else{return;};let (min,max,inc)=f.bounds();let old=f.value(v);
+        let Some(edit)=self.numeric_ui.get_mut(f)else{return;};let (min,max,inc)=f.bounds();let old=f.value(v);
         let n=if step==0{f.parse(&edit.text).filter(|n|(min..=max).contains(n))}else{Some((i64::from(old)+i64::from(step)*i64::from(inc)).clamp(i64::from(min),i64::from(max)) as u32)};
-        let Some(n)=n else{edit.replace_text(f.display(old));self.error=Some(format!("{}: {}–{}",f.key(),f.display(min),f.display(max)));return;};
-        edit.replace_text(f.display(n));let action=f.edit(v,n);self.save_standard(action);
+        let Some(n)=n else{self.error=Some(format!("{}: {}–{}",f.key(),f.display(min),f.display(max)));return;};
+        let action=f.edit(v,n);self.save_standard(action);
+        self.numeric_ui.submit(f,n,self.settings_ui.pending.is_some());
     }
-    pub fn save_mcp_draft(&mut self){if !self.standard_editable()||self.standard_ui.mcp.conflict||!self.standard_ui.mcp.dirty(){return;}self.save_standard(Section::Mcp(self.standard_ui.mcp.value()));}
+    pub(super) fn choose_knowledge_model(&mut self, epoch: u64, service: neuromita::ai_runtime::AiService, reference: &neuromita::settings::InstalledWorkerReference) {
+        use neuromita::{ai_runtime::AiService, settings::SettingsArea};
+        use super::{settings_state::Tab, state::Page};
+        if self.page != Page::Settings || self.settings_ui.tab != Tab::Section(SettingsArea::Models)
+            || self.navigation_epoch() != epoch || !self.standard_editable() || self.hub.busy()
+            || super::settings_kit::worker_choices_loading(self)
+            || !matches!(service, AiService::Embedding | AiService::Reranker)
+            || (service == AiService::Reranker && self.settings.as_ref().is_none_or(|s| s.values.native_knowledge.0.is_none()))
+        { return; }
+        let receipt = self.hub.packages.iter().flat_map(|p| &p.models).flat_map(|m| &m.receipts)
+            .find(|r| r.service == service && r.selectable && &r.reference == reference).cloned();
+        if let Some(receipt) = receipt { self.hub_select(receipt); }
+    }
+    pub(super) fn choose_camera(&mut self, epoch: u64, inventory: uuid::Uuid, index: Option<usize>) {
+        use neuromita::settings::SettingsArea;
+        use super::{settings_state::Tab, state::Page};
+        if self.page != Page::Settings || self.settings_ui.tab != Tab::Section(SettingsArea::Images)
+            || self.navigation_epoch() != epoch || !self.standard_editable() || !self.camera_controls_ready()
+        { return; }
+        let Some(view) = self.sandbox_ui.capture.as_ref().filter(|v| v.camera_inventory == inventory) else { return; };
+        let device = match index {
+            None => None,
+            Some(i) => {
+                let Some(device) = view.camera_ids.get(i).filter(|_| i < view.cameras.len()) else { return; };
+                Some(device.clone())
+            }
+        };
+        let Some(values) = self.settings.as_ref() else { return; };
+        let mut next = values.values.capture.clone();
+        next.camera.device_id = device;
+        self.save_standard(Section::Capture(next));
+    }
+    pub fn save_mcp_draft(&mut self){if !self.standard_editable()||self.mcp_ui.draft.conflict||!self.mcp_ui.draft.dirty(){return;}self.save_standard(Section::Mcp(self.mcp_ui.draft.value()));}
     pub fn save_web_draft(&mut self){
-        if !self.standard_editable()||self.standard_ui.web.conflict||!self.standard_ui.web.dirty(){return;}
+        if !self.standard_editable()||self.web_ui.conflict||!self.web_ui.dirty(){return;}
         let Some(v)=self.settings.as_ref()else{return;};
-        match self.standard_ui.web.value(&v.values.tools){Ok(next)=>self.save_standard(Section::Tools(next)),Err(e)=>self.error=Some(e)}
+        match self.web_ui.value(&v.values.tools){Ok(next)=>self.save_standard(Section::Tools(next)),Err(e)=>self.error=Some(e)}
     }
     pub fn save_reminder_zone(&mut self) {
         if !self.standard_editable() { return; }
         let Some(v) = self.settings.as_ref() else { return; };
         let mut next = v.values.reminders.clone();
-        match TimeZoneId::parse(&self.standard_ui.reminder_zone.text) {
+        match TimeZoneId::parse(&self.reminders_ui.zone.text) {
             Ok(zone) => { next.timezone = zone; self.save_standard(Section::Reminders(next)); }
             Err(error) => self.error = Some(error.to_string()),
         }
     }
-    pub fn sea_battle_action(&mut self, command: Option<UserGameCommand>) {
-        if !self.engine_live() || self.standard_ui.sea_battle.pending { return; }
-        let id = if command.is_none() {
-            let Some(selection) = self.selection else { return; };
-            selection.character
-        } else {
-            let Some(id) = self.standard_ui.sea_battle.character else { return; };
-            id
-        };
-        let action = if let Some(command) = command {
-            let Some(view) = &self.standard_ui.sea_battle.view else { return; };
-            Some((view.key, command))
-        } else { None };
-        if self.dispatch(Command::SeaBattle(id, action)) {
-            let ui = &mut self.standard_ui.sea_battle;
-            if ui.character != Some(id) { ui.view = None; }
-            ui.character = Some(id);
-            ui.pending = true;
-            ui.error = None;
-        }
-    }
-    pub fn chess_action(&mut self,action:ChessAction){
-        if !self.engine_live()||self.standard_ui.chess.pending{return;}
-        if matches!(action,ChessAction::Inspect){let Some(selection)=self.selection else{return;};self.standard_ui.chess.character=Some(selection.character);self.standard_ui.chess.game=None;}
-        if self.standard_ui.chess.character.is_none(){return;}
-        if self.dispatch(Command::Chess(action)){self.standard_ui.chess.pending=true;self.standard_ui.chess.error=None;self.standard_ui.chess.selected=None;}
-    }
-    pub fn chess_square(&mut self,square:String){
-        let ui=&mut self.standard_ui.chess;if ui.pending{return;}
-        let Some(game)=&ui.game else{return;};if !game.player_turn()||game.view.result!=ChessResult::Ongoing{return;}
-        if ui.selected.as_ref()==Some(&square){ui.selected=None;return;}
-        if let Some(from)=ui.selected.clone(){let prefix=format!("{from}{square}");let promotion=ui.promotion.clone();if game.view.legal_uci.iter().any(|uci|uci==&prefix||uci==&format!("{prefix}{promotion}")){self.chess_action(ChessAction::Move{from,to:square,promotion});return;}}
-        if game.view.legal_uci.iter().any(|uci|uci.starts_with(&square)){ui.selected=Some(square);}
-    }
-    pub fn dataset_active(&self)->Option<&crate::desktop_common::dataset::ActiveDataset>{self.standard_ui.dataset.as_ref()?.as_ref().ok()?.active.as_ref()}
-    pub fn dataset_query(&mut self,action:DatasetAction,query:crate::desktop_common::dataset::Query){
-        if self.engine_live()&&!self.standard_ui.dataset_busy&&self.dispatch(Command::Dataset(action,query)){
-            self.standard_ui.dataset_busy=true;self.standard_ui.dataset_clear=false;
-            if let Some(browser)=&mut self.standard_ui.dataset_browser{browser.delete=None;browser.preview=None;}
-        }
-    }
-    pub fn dataset_action(&mut self,action:DatasetAction){let query=self.dataset_active().map(|v|v.query.clone()).unwrap_or_default();self.dataset_query(action,query);}
-    pub fn refresh_dataset(&mut self){self.dataset_action(DatasetAction::Refresh);}
-    pub fn save_dataset(&mut self){let draft=&self.standard_ui.dataset_draft;if draft.conflict{return;}if let (Some(expected),Ok(next))=(draft.base.clone(),draft.value()){self.dataset_action(DatasetAction::Save{expected,next});}}
-    pub fn open_dataset_browser(&mut self){if !self.engine_live()||self.standard_ui.dataset_busy{return;}if let Some(active)=self.dataset_active(){self.standard_ui.dataset_browser=Some(DatasetBrowser::new(&active.query.filters));self.standard_ui.dataset_clear=false;}}
-    pub fn inspect_dataset_sample(&mut self,id:neuromita::finetune::SampleId){
-        if self.standard_ui.dataset_busy||self.standard_ui.dataset_browser.is_none(){return;}
-        let Some(active)=self.dataset_active().filter(|v|v.samples.rows.iter().any(|r|r.id==id))else{return;};
-        self.dataset_action(DatasetAction::Inspect{directory:active.directory.clone(),id});
-        if self.standard_ui.dataset_busy{if let Some(b)=&mut self.standard_ui.dataset_browser{b.preview=Some(id);}}
-    }
-    pub fn apply_dataset_filters(&mut self){if let Some(filters)=self.standard_ui.dataset_browser.as_ref().and_then(|b|b.filters().ok()){self.dataset_query(DatasetAction::Refresh,crate::desktop_common::dataset::Query{filters,offset:0});}}
-    pub fn export_dataset(&mut self,format:neuromita::finetune::ExportFormat,path:std::path::PathBuf){
-        if !self.engine_live()||self.standard_ui.dataset_busy{return;}
-        let Some(active)=self.dataset_active()else{return;};
-        if self.dispatch(Command::ExportDataset(format,path,active.directory.clone(),active.query.filters.clone())){self.standard_ui.dataset_busy=true;self.standard_ui.dataset_export=None;}
-    }
-    pub fn update_busy(&self)->bool { let u=&self.standard_ui;u.checking_update||u.downloading_update||u.update_ticket.is_some() }
-    pub fn can_install_update(&self)->bool {
-        self.engine_live()&&!self.update_busy()&&matches!(self.standard_ui.download,Some(Ok(NativeDownloadResult::Verified{..})))
-    }
-    pub fn check_update(&mut self){if self.engine_live()&&!self.update_busy()&&self.dispatch(Command::CheckNativeUpdate){self.standard_ui.checking_update=true;self.standard_ui.download=None;self.standard_ui.update_review=None;self.standard_ui.update_error=None;}}
-    pub fn download_update(&mut self){if self.engine_live()&&!self.update_busy()&&matches!(self.standard_ui.update,Some(Ok(NativeUpdateResult::Available{..})))&&self.dispatch(Command::DownloadNativeUpdate){self.standard_ui.downloading_update=true;self.standard_ui.download=None;self.standard_ui.update_review=None;self.standard_ui.update_error=None;}}
-    pub fn review_update(&mut self){if self.can_install_update(){self.standard_ui.update_review=self.standard_ui.download.as_ref().and_then(|r|r.as_ref().ok()).cloned();self.standard_ui.update_error=None;}}
-    pub fn prepare_update(&mut self){
-        if !self.can_install_update(){return;}
-        let Some(review)=self.standard_ui.update_review.clone() else{return;};
-        if self.standard_ui.download.as_ref().and_then(|r|r.as_ref().ok())!=Some(&review){self.standard_ui.update_review=None;return;}
-        let ticket=uuid::Uuid::new_v4();
-        if self.dispatch(Command::PrepareNativeUpdate(ticket,review)){
-            self.standard_ui.update_ticket=Some(ticket);self.standard_ui.update_review=None;self.standard_ui.update_error=None;
-        }
-    }
+
 
 }
 
@@ -318,20 +266,39 @@ mod tests {
     use super::*;
     #[test]
     fn numeric_draft_roundtrip_and_external_mcp_conflict() {
-        let v=AppSettings::initial_profile();let mut ui=StandardUi::default();ui.observe(&v);
+        let v = AppSettings::initial_profile();
+        let mut numbers = NumberDrafts::default(); numbers.observe(&v);
         assert_eq!(Number::Dedup.parse("0.850"),Some(850));
         assert_eq!(Number::Dedup.parse("0.8501"),None);
-        ui.numbers.get_mut(&Number::ChatFont).unwrap().replace_text("invalid");ui.reload_numbers(&v);
-        assert_eq!(ui.numbers[&Number::ChatFont].text,Number::ChatFont.display(Number::ChatFont.value(&v)));
-        ui.mcp.enabled=!ui.mcp.enabled;
-        let mut next=v.clone();next.mcp.allow_content=!next.mcp.allow_content;ui.observe(&next);
-        assert!(ui.mcp.conflict);ui.mcp.load(&next.mcp);assert!(!ui.mcp.dirty()&&!ui.mcp.conflict);
-        ui.web.endpoint.replace_text("https://search.example.org/search");
-        ui.web.hosts.replace_text("Docs.Example.org");
-        let draft=ui.web.value(&v.tools).unwrap();assert_eq!(draft.web.reader_allowed_hosts,["docs.example.org"]);assert!(!draft.web.enabled);
-        ui.web.endpoint.replace_text("http://search.example.org/search");assert!(ui.web.value(&v.tools).is_err());
-        next.tools.web.search_endpoint=Some("https://other.example.org/search".into());ui.observe(&next);assert!(ui.web.conflict);
-        ui.web.load(&next.tools.web);assert!(!ui.web.dirty()&&!ui.web.conflict);
-
+        let mut mcp = McpDraft::default(); mcp.observe(&v.mcp);
+        let mut web = WebDraft::default(); web.observe(&v.tools.web);
+        mcp.enabled = !mcp.enabled;
+        let mut next = v.clone(); next.mcp.allow_content = !next.mcp.allow_content; mcp.observe(&next.mcp);
+        assert!(mcp.conflict); mcp.load(&next.mcp); assert!(!mcp.dirty() && !mcp.conflict);
+        web.endpoint.replace_text("https://search.example.org/search");
+        web.hosts.replace_text("Docs.Example.org");
+        let draft=web.value(&v.tools).unwrap(); assert_eq!(draft.web.reader_allowed_hosts,["docs.example.org"]); assert!(!draft.web.enabled);
+        web.endpoint.replace_text("http://search.example.org/search"); assert!(web.value(&v.tools).is_err());
+        next.tools.web.search_endpoint=Some("https://other.example.org/search".into()); web.observe(&next.tools.web); assert!(web.conflict);
+        web.load(&next.tools.web); assert!(!web.dirty() && !web.conflict);
+    }
+    #[test]
+    fn numeric_draft_rejection_preserves_other_and_unsubmitted_fields() {
+        let v = AppSettings::initial_profile();
+        let mut numbers = NumberDrafts::default(); numbers.observe(&v);
+        numbers.get_mut(Number::BubbleWidth).unwrap().replace_text("777");
+        numbers.get_mut(Number::ChatFont).unwrap().replace_text("18");
+        numbers.reject(); numbers.observe(&v);
+        assert_eq!(numbers.get(Number::ChatFont).unwrap().text,"18");
+        assert_eq!(numbers.get(Number::BubbleWidth).unwrap().text,"777");
+        numbers.submit(Number::ChatFont,18,true);
+        numbers.reject();
+        assert_eq!(numbers.get(Number::ChatFont).unwrap().text,Number::ChatFont.display(Number::ChatFont.value(&v)));
+        assert_eq!(numbers.get(Number::BubbleWidth).unwrap().text,"777");
+        let mut external = v.clone(); external.interface.font_size = 24;
+        numbers.submit(Number::ChatFont,20,true); numbers.observe(&external); numbers.finish_if_idle(false);
+        numbers.get_mut(Number::ChatFont).unwrap().replace_text("25"); numbers.reject();
+        assert_eq!(numbers.get(Number::ChatFont).unwrap().text,"25");
+        assert_eq!(numbers.get(Number::BubbleWidth).unwrap().text,"777");
     }
 }

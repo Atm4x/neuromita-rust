@@ -15,7 +15,7 @@ fn a_child_under_a_removed_parent_roots_instead_of_panicking() {
     let child = NodeId(8);
     scene.insert(child, spec(0.0, 0.0, 5.0, 5.0).parent(gone), Mount::Initial);
     let i = scene.slot(child).expect("the child still mounts");
-    assert!(scene.nodes[i].alive);
+    assert!(scene.nodes[i].is_alive());
     assert_eq!(scene.nodes[i].parent, NONE, "a stale parent id roots the node");
 }
 
@@ -237,4 +237,143 @@ fn reduced_motion_suppresses_child_spatial_entrance_without_doubling_fade() {
     scene.frame_at(0.25);
     assert_eq!(scene.phase(fade_parent), Some(Phase::Present));
     assert_eq!(scene.phase(slide_child), Some(Phase::Present));
+}
+
+#[test]
+fn presence_blur_never_drops_for_any_count_entrance_exit_or_swap() {
+    let tr = Transition::scale(0.96)
+        .combined(Transition::opacity())
+        .combined(Transition::blur(2.0));
+
+    // 1. Entrances for N in {1, 8, 9, 64, 100, 256}: every element keeps its blur (no cap).
+    for &n in &[1u64, 8, 9, 64, 100, 256] {
+        let mut scene = Scene::new();
+        for i in 0..n {
+            scene.insert_delayed(
+                NodeId(1 + i),
+                spec((i % 10) as f32 * 30.0, (i / 10) as f32 * 20.0, 24.0, 16.0).transition(tr),
+                Mount::Animated,
+                i as f32 * 0.008,
+            );
+        }
+        scene.frame_at(0.0);
+        for i in 0..n {
+            let p = scene.presented(NodeId(1 + i)).unwrap();
+            assert_eq!(p.phase, Phase::Entering);
+            assert!(p.blur > 1.5, "N={n} node {i} must start blurred, got {}", p.blur);
+        }
+        // Sample the last tile mid-entrance (delay + 50 ms) so even node N-1 blurs actively.
+        let last_mid = (n.saturating_sub(1) as f64) * 0.008 + 0.05;
+        scene.frame_at(last_mid);
+        let p_last = scene.presented(NodeId(n)).unwrap();
+        assert!(p_last.blur > 0.1, "N={n} last node must blur mid-entrance, got {}", p_last.blur);
+        scene.frame_at(last_mid + 6.0);
+        assert_eq!(scene.presences.live_len(), 0, "N={n}: settled nodes must drain PresenceSlab");
+    }
+
+    // 2. Bulk exits (256 tiles) + explicit prop::BLUR: every exit blurs; explicit blur stays intact.
+    let mut scene = Scene::new();
+    for i in 0..256u64 {
+        scene.insert(
+            NodeId(1 + i),
+            spec((i % 16) as f32 * 10.0, (i / 16) as f32 * 10.0, 10.0, 10.0).transition(tr),
+            Mount::Initial,
+        );
+    }
+    let explicit_id = NodeId(256);
+    scene.set(explicit_id, prop::BLUR, 3.0);
+    scene.frame_at(0.0);
+    for i in 0..256u64 {
+        scene.remove(NodeId(1 + i));
+    }
+    scene.frame_at(0.05);
+    for i in 0..255u64 {
+        let p = scene.presented(NodeId(1 + i)).unwrap();
+        assert!(p.blur > 0.0, "bulk exit tile {i} must stay blurred, got {}", p.blur);
+    }
+    assert!(scene.presented(explicit_id).unwrap().blur >= 3.0 - 1e-4);
+    scene.frame_at(4.0);
+    assert_eq!(scene.presences.live_len(), 0);
+
+    // 3. Swap: remove 50 and insert 50 in one build — all 100 in-flight nodes blur.
+    for i in 0..50u64 {
+        scene.insert(NodeId(10_000 + i), spec(i as f32 * 10.0, 0.0, 10.0, 10.0).transition(tr), Mount::Initial);
+    }
+    scene.frame_at(5.0);
+    for i in 0..50u64 {
+        scene.remove(NodeId(10_000 + i));
+        scene.insert(NodeId(20_000 + i), spec(i as f32 * 10.0, 20.0, 10.0, 10.0).transition(tr), Mount::Animated);
+    }
+    scene.frame_at(5.05);
+    for i in 0..50u64 {
+        assert!(scene.presented(NodeId(10_000 + i)).unwrap().blur > 0.0, "swap exiting {i} must blur");
+        assert!(scene.presented(NodeId(20_000 + i)).unwrap().blur > 0.0, "swap entering {i} must blur");
+    }
+    scene.frame_at(10.0);
+    assert_eq!(scene.presences.live_len(), 0);
+}
+
+#[test]
+fn reduced_motion_is_the_only_path_that_drops_presence_blur_and_compacts_slab() {
+    let mut scene = Scene::new();
+    let tr = Transition::opacity().combined(Transition::blur(2.0));
+    let travel = LayoutAnim::new(Spring::snappy(0.25, 0.0));
+    scene.set_reduced_motion(true);
+
+    // 1. Reduce Motion entrances drop transient blur.
+    for i in 0..16u64 {
+        scene.insert(NodeId(1 + i), spec(i as f32 * 24.0, 0.0, 20.0, 20.0).transition(tr), Mount::Animated);
+    }
+    scene.frame_at(0.05);
+    for i in 0..16u64 {
+        assert_eq!(scene.presented(NodeId(1 + i)).unwrap().blur, 0.0);
+    }
+
+    // 2. Reduce Motion matched geometry FadeIn strips blur and compacts cleanly after settling.
+    for i in 0..12u64 {
+        let from = NodeId(100 + i * 2);
+        let to = NodeId(101 + i * 2);
+        scene.insert(from, spec(0.0, 40.0, 32.0, 20.0).transition(tr), Mount::Initial);
+        scene.insert(to, spec(80.0, 40.0, 32.0, 20.0).transition(tr), Mount::Initial);
+        scene.match_geometry(from, to, travel);
+        assert_eq!(scene.phase(to), Some(Phase::Entering));
+    }
+    scene.frame_at(0.1);
+    for i in 0..12u64 {
+        assert_eq!(scene.presented(NodeId(101 + i * 2)).unwrap().blur, 0.0);
+    }
+    scene.frame_at(6.0);
+    assert_eq!(scene.presences.live_len(), 0);
+}
+
+#[test]
+fn scaled_child_under_fading_ancestor_compacts_presence_slab_after_landing() {
+    let mut scene = Scene::new();
+    scene.insert(NodeId(99_999), spec(0.0, 0.0, 1.0, 1.0), Mount::Initial);
+    scene.frame_at(0.0);
+
+    let parent = NodeId(1);
+    let child = NodeId(2);
+    scene.insert(parent, spec(0.0, 0.0, 200.0, 200.0), Mount::Animated);
+    scene.insert(
+        child,
+        spec(20.0, 20.0, 80.0, 80.0)
+            .parent(parent)
+            .transition(Transition::scale(0.96).combined(Transition::opacity())),
+        Mount::Animated,
+    );
+    scene.frame_at(0.0);
+    assert_eq!(scene.phase(child), Some(Phase::Entering));
+    assert_eq!(scene.presented(child).unwrap().opacity, 1.0);
+    assert!((scene.presented(child).unwrap().transform.scale.x - 0.96).abs() < 1e-4);
+
+    scene.frame_at(4.0);
+    assert_eq!(scene.phase(parent), Some(Phase::Present));
+    assert_eq!(scene.phase(child), Some(Phase::Present));
+    assert_eq!(
+        scene.nodes[scene.slot(child).unwrap()].presence,
+        PresenceSlot::LandedTransition,
+        "settled scaled child with suppressed opacity must compact to LandedTransition",
+    );
+    assert_eq!(scene.presences.live_len(), 0, "no PresenceSlab entry may leak after landing");
 }

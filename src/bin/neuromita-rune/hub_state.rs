@@ -1,7 +1,10 @@
 //! UI projection and pending commands for the indexed AI Hub. Core owns all admission and receipts.
+mod download;
+pub(super) mod choices;
+pub(super) use download::{DownloadUi, DownloadChange};
 use super::{state::State, strings};
 use crate::desktop_common::runtime::{
-    Command, SpeechSelector, WorkerBrowserCommand, WorkerBrowserUpdate,
+    Command, SpeechSelector, WorkerBrowserCommand, WorkerBrowserUpdate, VoiceSetAction, HubWorkerAction,
 };
 use neuromita::{
     ai_runtime::{
@@ -63,7 +66,7 @@ impl Category {
         self.key() == category
     }
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Card {
     pub key: Option<Key>,
     pub id: String,
@@ -78,7 +81,7 @@ pub struct Card {
     pub bytes: Option<u64>,
     pub update_target: Option<Key>,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Backend {
     pub id: NativeBackend,
     pub gpu: bool,
@@ -99,7 +102,7 @@ impl Backend {
         }
     }
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Receipt {
     pub reference: InstalledWorkerReference,
     pub service: AiService,
@@ -110,7 +113,7 @@ pub struct Receipt {
     pub rvc_required: bool,
     pub rvc_enabled: bool,
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Model {
     pub id: String,
     pub title: String,
@@ -127,7 +130,7 @@ impl Model {
         self.automatic_download && !self.readiness.weights_ready
     }
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Package {
     pub key: Key,
     pub title: String,
@@ -263,10 +266,23 @@ pub enum Pending {
     Weights,
     Execution,
     Inference,
-    Selection,
+    SpeechSelection,
+    KnowledgeSelection,
     Runtime,
     Refresh,
     RvcSelection,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PendingOperation {
+    pub kind: Pending,
+    pub ticket: uuid::Uuid,
+}
+
+impl Pending {
+    fn worker_receipt(self) -> bool {
+        !matches!(self, Self::VoiceSet | Self::SpeechSelection | Self::RvcSelection)
+    }
 }
 #[derive(Clone)]
 pub enum Confirm {
@@ -349,7 +365,32 @@ pub enum DetailMenu {
     Speaker,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct DetailScope {
+    package: Option<Key>,
+    model: Option<String>,
+    backend: Option<NativeBackend>,
+    character: CharacterId,
+    tab: DetailTab,
+}
+
+#[derive(Default, PartialEq, Eq)]
+pub(super) enum CatalogObservation {
+    #[default]
+    Awaiting,
+    Ready,
+    Failed(String),
+}
+impl CatalogObservation {
+    pub fn awaiting(&self) -> bool { matches!(self, Self::Awaiting) }
+    pub fn error(&self) -> Option<&str> {
+        match self { Self::Failed(error) => Some(error), _ => None }
+    }
+}
+
 pub struct Hub {
+    pub(super) catalog_observation: CatalogObservation,
+    pub voice_inventory: Option<Result<Box<neuromita::ai_runtime::voice_set::VoiceSetInventory>, String>>,
     pub cards: Vec<Card>,
     pub packages: Vec<Package>,
     pub loaded: bool,
@@ -360,7 +401,7 @@ pub struct Hub {
     pub model: Option<String>,
     pub backend: Option<NativeBackend>,
     pub gpu: Option<String>,
-    pub pending: Option<Pending>,
+    pub pending: Option<PendingOperation>,
     pub confirmation: Option<Confirm>,
     pub recipe: Option<RecipeSession>,
     pub error: Option<String>,
@@ -375,7 +416,7 @@ pub struct Hub {
     pub voice_character: CharacterId,
     pub voice_speaker: Option<String>,
     pub voice_pitch: TextEdit,
-    pub download: Option<(String, i32, bool)>,
+    pub download: DownloadUi,
     pub session: Option<NativeModelSnapshot>,
     pub discovery_errors: usize,
 }
@@ -385,6 +426,8 @@ impl Hub {
             cards: vec![],
             packages: vec![],
             loaded: false,
+            catalog_observation: CatalogObservation::Awaiting,
+            voice_inventory: None,
             category: Category::Tts,
             search: TextEdit::new(""),
             installed_only: false,
@@ -407,7 +450,7 @@ impl Hub {
             voice_character: CharacterId::Crazy,
             voice_speaker: None,
             voice_pitch: TextEdit::new("0"),
-            download: None,
+            download: DownloadUi::default(),
             session: None,
             discovery_errors: 0,
         }
@@ -636,6 +679,30 @@ impl Hub {
             }
         }
     }
+    pub(super) fn detail_scope(&self) -> DetailScope {
+        DetailScope { package: self.selected.clone(), model: self.model.clone(), backend: self.backend,
+            character: self.voice_character, tab: self.detail_tab }
+    }
+    pub(super) fn admits_detail(&self, scope: &DetailScope) -> bool {
+        !self.locked() && self.selected == scope.package && self.model == scope.model
+            && self.backend == scope.backend && self.voice_character == scope.character && self.detail_tab == scope.tab
+    }
+    pub(super) fn choose_gpu(&mut self, id: &str) {
+        if !self.locked() && self.backend().is_some_and(|b| b.available && b.gpu && b.adapters.iter().any(|(a, _)| a == id)) {
+            self.gpu = Some(id.to_owned());
+        }
+    }
+    pub(super) fn choose_speaker(&mut self, id: &str) {
+        if !self.locked() && self.model().is_some_and(|m| silero_speakers(&m.id).iter().any(|speaker| speaker == id)) {
+            self.voice_speaker = Some(id.to_owned());
+        }
+    }
+    pub(super) fn request_backend_install(&mut self, backend: NativeBackend, dependency: WorkerBackendDependency) {
+        if !self.locked() && self.package().is_some_and(|p| p.backends.iter().any(|b| b.id == backend && b.available && b.missing == Some(dependency))) {
+            self.detail_menu = None;
+            self.confirmation = Some(Confirm::Runtime(dependency));
+        }
+    }
     pub fn choose_backend(&mut self, id: NativeBackend) {
         if !self.locked()
             && self.backend != Some(id)
@@ -683,9 +750,9 @@ impl Hub {
             self.voice_pitch.replace_text(v.pitch.to_string());
         }
     }
-    pub fn replace_catalog(&mut self, catalog: &IndexedCatalog) {
+    pub fn replace_catalog(&mut self, catalog: &IndexedCatalog) -> bool {
         let projected = UnifiedHubCatalog::from_indexed(catalog);
-        self.cards = projected
+        let mut cards: Vec<Card> = projected
             .entries
             .into_iter()
             .map(|e| Card {
@@ -723,17 +790,26 @@ impl Hub {
         let metadata = catalog.packages.iter().map(|plan| &plan.package)
             .chain(catalog.discovered.iter()).chain(catalog.issues.iter().map(|issue| &issue.package))
             .collect::<Vec<_>>();
-        for card in &mut self.cards {
+        for card in &mut cards {
             let Some(key) = &card.key else { continue; };
             if let Some(package) = metadata.iter().find(|p| p.package_id == key.package_id && p.archive.sha256 == key.archive_sha256) {
                 card.version = Some(package.package_version.clone());
                 card.bytes = Some(package.archive.size_bytes);
             }
         }
-        self.cards = logical_cards(std::mem::take(&mut self.cards), &metadata, &catalog.published);
-        self.packages = catalog.packages.iter().map(Package::project).collect();
+        let cards = logical_cards(cards, &metadata, &catalog.published);
+        let packages: Vec<Package> = catalog.packages.iter().map(Package::project).collect();
+        if self.loaded && self.catalog_observation == CatalogObservation::Ready
+            && self.cards == cards && self.packages == packages
+            && self.discovery_errors == projected.discovery_error_count
+        {
+            return false;
+        }
+        self.cards = cards;
+        self.packages = packages;
         self.discovery_errors = projected.discovery_error_count;
         self.loaded = true;
+        self.catalog_observation = CatalogObservation::Ready;
         if let Some(key) = self.selected.clone() {
             if self.package().is_none() && !self.cards.iter().any(|c| c.key.as_ref() == Some(&key))
             {
@@ -743,9 +819,35 @@ impl Hub {
                 self.select_package(key);
             }
         }
-        if self.pending == Some(Pending::Refresh) {
-            self.pending = None;
+        true
+    }
+
+    pub fn observe_catalog_error(&mut self, error: String) -> bool {
+        let next = CatalogObservation::Failed(error.clone());
+        let changed = self.catalog_observation != next || self.error.as_deref() != Some(error.as_str());
+        self.catalog_observation = next;
+        self.error = Some(error);
+        changed
+    }
+
+    pub fn observe_voice_inventory(&mut self, result: Result<Box<neuromita::ai_runtime::voice_set::VoiceSetInventory>, String>) -> bool {
+        use neuromita::ai_runtime::voice_set::VoiceSetSummary;
+        fn summaries_equal(a: &[VoiceSetSummary], b: &[VoiceSetSummary]) -> bool {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| {
+                a.identity == b.identity && a.name == b.name && a.locale == b.locale
+                    && a.version == b.version && a.catalog_verified == b.catalog_verified
+            })
         }
+        let unchanged = match (&self.voice_inventory, &result) {
+            (Some(Ok(old)), Ok(next)) => old.issues == next.issues
+                && summaries_equal(&old.installed, &next.installed)
+                && summaries_equal(&old.available, &next.available),
+            (Some(Err(old)), Err(next)) => old == next,
+            _ => false,
+        };
+        if unchanged { return false; }
+        self.voice_inventory = Some(result);
+        true
     }
     fn replace_plan(&mut self, plan: &WorkerPackagePlan) {
         let p = Package::project(plan);
@@ -759,18 +861,39 @@ impl Hub {
             self.select_package(key);
         }
     }
-    pub fn voice_set_result(&mut self, result: Result<crate::desktop_common::runtime::VoiceSetUpdate, String>) {
+    pub fn pending_kind(&self) -> Option<Pending> { self.pending.map(|p| p.kind) }
+    pub fn pending_ticket(&self) -> Option<uuid::Uuid> { self.pending.map(|p| p.ticket) }
+
+    #[cfg(test)]
+    pub fn fixture_pending(&mut self, kind: Pending) -> uuid::Uuid {
+        let ticket = uuid::Uuid::new_v4();
+        self.pending = Some(PendingOperation { kind, ticket });
+        ticket
+    }
+
+    fn take_pending(&mut self, kind: Pending, ticket: uuid::Uuid) -> bool {
+        if self.pending != Some(PendingOperation { kind, ticket }) { return false; }
+        self.pending = None;
+        true
+    }
+
+    pub fn voice_set_result(&mut self, ticket: uuid::Uuid, result: Result<crate::desktop_common::runtime::VoiceSetUpdate, String>) -> bool {
         use crate::desktop_common::runtime::VoiceSetUpdate;
-        if self.pending == Some(Pending::VoiceSet) { self.pending = None; }
+        if !self.take_pending(Pending::VoiceSet, ticket) { return false; }
         match result {
             Ok(VoiceSetUpdate::Plan(plan)) => self.confirmation = Some(Confirm::VoiceSet(plan)),
             Ok(VoiceSetUpdate::Requested) => self.notice = Some(strings::hub_install_started()),
             Ok(VoiceSetUpdate::Refreshed | VoiceSetUpdate::Exported) => self.notice = None,
             Err(error) => self.error = Some(error),
         }
+        true
     }
-    pub fn result(&mut self, result: Result<WorkerBrowserUpdate, String>) {
-        let pending = self.pending.take();
+    pub fn result(&mut self, ticket: uuid::Uuid, result: Result<WorkerBrowserUpdate, String>) -> bool {
+        let Some(operation) = self.pending.filter(|p| p.ticket == ticket && p.kind.worker_receipt()) else { return false; };
+        if let Ok(update) = &result {
+            if (operation.kind == Pending::Refresh) != matches!(update, WorkerBrowserUpdate::UpdatesChecked) { return false; }
+        }
+        let pending = self.pending.take().map(|p| p.kind);
         match result {
             Err(e) => {
                 if matches!(pending, Some(Pending::RecipePrepare | Pending::RecipeReview | Pending::RecipeDiscover | Pending::RecipeInstall)) {
@@ -814,7 +937,7 @@ impl Hub {
                                 self.confirmation = None;
                             }
                             self.notice = Some(strings::hub_installed());
-                            return;
+                            return true;
                         }
                         if let Some(recipe) = &mut self.recipe { recipe.prepared(selection, review); }
                         None
@@ -897,41 +1020,109 @@ impl Hub {
                 };
             }
         }
+        true
     }
-    pub fn speech_result(&mut self, selector: &SpeechSelector, result: Result<(), String>) {
-        if self.pending == Some(Pending::Selection) && matches!(selector, SpeechSelector::Model(..))
-        {
-            self.pending = None;
-            match result {
-                Ok(()) => self.notice = Some(strings::hub_saved()),
-                Err(e) => self.error = Some(e),
-            }
+    pub(super) fn finish_rvc_selection(&mut self, ticket: uuid::Uuid, result: Result<(), String>) -> bool {
+        if !self.take_pending(Pending::RvcSelection, ticket) { return false; }
+        match result {
+            Ok(()) => self.notice = Some(strings::hub_saved()),
+            Err(error) => self.error = Some(error),
         }
+        true
+    }
+
+    pub(super) fn interrupted(&mut self, error: &str) {
+        if let Some(operation) = self.pending.take() {
+            if matches!(operation.kind, Pending::RecipePrepare | Pending::RecipeReview | Pending::RecipeDiscover | Pending::RecipeInstall) {
+                if let Some(recipe) = &mut self.recipe { recipe.fail(error.into()); }
+            } else { self.error = Some(error.into()); }
+        }
+        // Core reconnect will publish the authoritative transfer state.
+        self.download.set(None);
+    }
+
+    pub fn speech_result(&mut self, ticket: uuid::Uuid, result: Result<(), String>) -> bool {
+        if !self.take_pending(Pending::SpeechSelection, ticket) { return false; }
+        match result {
+            Ok(()) => self.notice = Some(strings::hub_saved()),
+            Err(e) => self.error = Some(e),
+        }
+        true
     }
 }
 impl State {
-    pub fn hub_submit(&mut self, pending: Pending, command: Command) {
-        if self.hub.busy() {
-            return;
-        }
-        self.hub_dispatch(pending, command);
+    fn hub_visible(&self, epoch: u64) -> bool {
+        self.navigation_epoch() == epoch && self.page == super::state::Page::AiHub
+            && !self.onboarding.requires_consent && !self.onboarding.requires_guide
     }
 
-    fn hub_dispatch(&mut self, pending: Pending, command: Command) {
+    fn hub_voice_import_current(&self, epoch: u64) -> bool {
+        self.hub_visible(epoch) && self.hub.selected.is_none() && self.hub.category == Category::Voices && !self.hub.locked()
+    }
+
+    pub(super) fn choose_hub_voice_import(&mut self, epoch: u64, tx: &mut rune::Tx) {
+        if !self.hub_voice_import_current(epoch) { tx.live_only(); return; }
+        tx.open_file(rune::FileDialogOptions { title: self.t(strings::hub_voice_set_import()), ..Default::default() }, move |s: &mut State, result, tx| {
+            if !s.hub_voice_import_current(epoch) { tx.live_only(); return; }
+            match result {
+                Ok(Some(path)) => s.hub_voice_set(VoiceSetAction::Import(path)),
+                Ok(None) => tx.live_only(),
+                Err(error) => s.hub.error = Some(error.to_string()),
+            }
+        });
+    }
+
+    fn hub_artifact_current(&self, epoch: u64, scope: &DetailScope, arg: &str, previous: Option<&PathBuf>) -> bool {
+        self.hub_visible(epoch) && self.hub.admits_detail(scope) && scope.tab == DetailTab::Resources
+            && self.hub.package().is_some_and(|p| p.verified)
+            && self.hub.model().is_some_and(|m| m.artifacts.iter().any(|(a, required)| a == arg && (*required || self.hub.show_files)))
+            && self.hub.paths.get(arg) == previous
+    }
+
+    pub(super) fn choose_hub_artifact(&mut self, epoch: u64, scope: DetailScope, arg: String, previous: Option<PathBuf>, tx: &mut rune::Tx) {
+        if !self.hub_artifact_current(epoch, &scope, &arg, previous.as_ref()) { tx.live_only(); return; }
+        tx.open_file(rune::FileDialogOptions { title: arg.clone(), ..Default::default() }, move |s: &mut State, result, tx| {
+            if !s.hub_artifact_current(epoch, &scope, &arg, previous.as_ref()) { tx.live_only(); return; }
+            match result {
+                Ok(Some(path)) => s.hub.change_artifact(scope.package.as_ref().unwrap(), scope.model.as_deref().unwrap(), arg, Some(path)),
+                Ok(None) => tx.live_only(),
+                Err(error) => s.hub.error = Some(error.to_string()),
+            }
+        });
+    }
+
+    pub(super) fn remove_hub_artifact(&mut self, epoch: u64, scope: &DetailScope, arg: &str, previous: Option<&PathBuf>, tx: &mut rune::Tx) {
+        if !self.hub_artifact_current(epoch, scope, arg, previous) || previous.is_none() { tx.live_only(); return; }
+        self.hub.change_artifact(scope.package.as_ref().unwrap(), scope.model.as_deref().unwrap(), arg.to_owned(), None);
+    }
+
+    fn hub_submit(&mut self, pending: Pending, ticket: uuid::Uuid, command: Command) -> bool {
+        if self.hub.busy() { return false; }
+        self.hub_dispatch(pending, ticket, command)
+    }
+
+    fn hub_dispatch(&mut self, kind: Pending, ticket: uuid::Uuid, command: Command) -> bool {
         self.hub.error = None;
         self.hub.notice = None;
         if self.preview {
             self.hub.notice = Some(strings::preview_no_action());
-            return;
+            return false;
         }
         if self.dispatch(command) {
-            self.hub.pending = Some(pending);
+            self.hub.pending = Some(PendingOperation { kind, ticket });
+            true
         } else {
             self.hub.error = self.error.take();
+            false
         }
     }
+    pub fn hub_voice_set(&mut self, action: VoiceSetAction) {
+        let ticket = uuid::Uuid::new_v4();
+        self.hub_submit(Pending::VoiceSet, ticket, Command::VoiceSetAt(ticket, action));
+    }
     pub fn hub_browse(&mut self, pending: Pending, command: WorkerBrowserCommand) {
-        self.hub_submit(pending, Command::BrowseWorkers(command));
+        let ticket = uuid::Uuid::new_v4();
+        self.hub_submit(pending, ticket, Command::HubWorkerAt(ticket, HubWorkerAction::Browse(command)));
     }
     pub fn hub_open(&mut self, key: Key) {
         if self.hub.busy() {
@@ -940,7 +1131,8 @@ impl State {
         self.hub.select_package(key);
     }
     pub fn hub_check_updates(&mut self) {
-        self.hub_submit(Pending::Refresh, Command::CheckWorkerUpdates { explicit: true });
+        let ticket = uuid::Uuid::new_v4();
+        self.hub_submit(Pending::Refresh, ticket, Command::CheckWorkerUpdates(Some(ticket)));
     }
 
     pub fn hub_stop_worker(&mut self, service: AiService, model: InstalledWorkerReference) {
@@ -1026,11 +1218,11 @@ impl State {
         recipe.replaces.clone_from(&replaces);
         self.hub.recipe = Some(recipe);
         self.hub_browse(Pending::RecipePrepare, WorkerBrowserCommand::PrepareRecipe { id: key.package_id, digest: key.archive_sha256, model, replace_archive: replaces.map(|old| old.archive_sha256) });
-        if self.hub.pending != Some(Pending::RecipePrepare) {
+        if self.hub.pending_kind() != Some(Pending::RecipePrepare) {
             if let Some(recipe) = &mut self.hub.recipe { recipe.fail(self.hub.error.take().unwrap_or_else(|| "Could not start installation".into())); }
         }
     }
-    pub fn hub_worker_result(&mut self, result: Result<WorkerBrowserUpdate, String>) {
+    pub fn hub_worker_result(&mut self, ticket: uuid::Uuid, result: Result<WorkerBrowserUpdate, String>) -> bool {
         let prepared = match &result {
             Ok(WorkerBrowserUpdate::RecipePrepared { selection, .. }) => Some(Key {
                 package_id: selection.package_id.clone(),
@@ -1038,11 +1230,9 @@ impl State {
             }),
             _ => None,
         };
-        self.hub.result(result);
-        let Some(key) = prepared else {
-            return;
-        };
-        self.hub_resume_prepared_recipe(key);
+        if !self.hub.result(ticket, result) { return false; }
+        if let Some(key) = prepared { self.hub_resume_prepared_recipe(key); }
+        true
     }
 
     fn hub_resume_prepared_recipe(&mut self, key: Key) {
@@ -1132,8 +1322,9 @@ impl State {
         };
         recipe.transition(stage);
         recipe.error = None;
-        self.hub_dispatch(pending, Command::BrowseWorkers(command));
-        if self.hub.pending != Some(pending)
+        let ticket = uuid::Uuid::new_v4();
+        self.hub_dispatch(pending, ticket, Command::HubWorkerAt(ticket, HubWorkerAction::Browse(command)));
+        if self.hub.pending_kind() != Some(pending)
             && let Some(recipe) = &mut self.hub.recipe
         {
             recipe.fail(
@@ -1157,7 +1348,8 @@ impl State {
     }
     fn hub_cancel_recipe(&mut self, key: &Key) {
         if !self.hub.recipe_for(key).is_some_and(|r| r.stage.transferring() && r.stage != RecipeStage::Cancelling) { return; }
-        if self.dispatch(Command::CancelWorkerRecipe) {
+        let Some(ticket) = self.hub.pending_ticket() else { return; };
+        if self.dispatch(Command::CancelWorkerRecipe(ticket)) {
             if let Some(recipe) = &mut self.hub.recipe { recipe.transition(RecipeStage::Cancelling); }
         }
     }
@@ -1201,7 +1393,7 @@ impl State {
             }
             Confirm::VoiceSet(plan) => {
                 let confirmation = plan.confirmation();
-                self.hub_submit(Pending::VoiceSet, Command::InstallVoiceSet(plan.identity, confirmation));
+                self.hub_voice_set(VoiceSetAction::Install(plan.identity, confirmation));
             }
             Confirm::Runtime(dep) => {
                 self.hub_browse(Pending::Runtime, WorkerBrowserCommand::InstallRuntime(dep))
@@ -1265,19 +1457,20 @@ impl State {
         match receipt.service {
             AiService::Tts | AiService::Asr
                 if self.settings_ui.pending_speech_model(receipt.service).is_some() => {}
-            AiService::Tts | AiService::Asr => self.hub_submit(
-                Pending::Selection,
-                Command::SelectSpeechModel(
-                    receipt.service,
-                    SpeechModelReference::rust(r.model_id, r.package_id),
-                ),
-            ),
-            AiService::Embedding | AiService::Reranker => self.hub_submit(
-                Pending::Selection,
-                Command::SelectKnowledgeModel(receipt.service, r),
-            ),
+            AiService::Tts | AiService::Asr => {
+                let selector = SpeechSelector::Model(receipt.service, SpeechModelReference::rust(r.model_id, r.package_id));
+                let ticket = uuid::Uuid::new_v4();
+                if self.hub_submit(Pending::SpeechSelection, ticket, Command::SpeechSelectAt(ticket, selector.clone())) {
+                    self.settings_ui.begin_speech_selection(ticket, selector);
+                }
+            }
+            AiService::Embedding | AiService::Reranker => {
+                let ticket = uuid::Uuid::new_v4();
+                self.hub_submit(Pending::KnowledgeSelection, ticket, Command::HubWorkerAt(ticket, HubWorkerAction::SelectKnowledge(receipt.service, r)));
+            }
             AiService::VoiceConversion => {
-                self.hub_submit(Pending::RvcSelection, Command::SelectRvcModel(r))
+                let ticket = uuid::Uuid::new_v4();
+                self.hub_submit(Pending::RvcSelection, ticket, Command::SelectRvcModelAt(ticket,r));
             }
             _ => {}
         }
@@ -1364,14 +1557,14 @@ mod tests {
         recipe.review_auto_open = true;
         recipe.prepared(selection.clone(), Ok(Box::new(plan)));
         state.hub.recipe = Some(recipe);
-        state.hub.download = Some(("Previous archive is publishing".into(), 100, true));
+        state.hub.download.set(Some(("Previous archive is publishing".into(), 100, true)));
 
         state.hub_resume_prepared_recipe(next);
 
         assert!(state.hub.confirmation.is_none());
-        assert_eq!(state.hub.pending, Some(Pending::RecipeInstall));
+        assert_eq!(state.hub.pending_kind(), Some(Pending::RecipeInstall));
         assert!(matches!(commands.try_recv().unwrap(),
-            Command::BrowseWorkers(WorkerBrowserCommand::ConfirmRecipe { selection: sent, .. })
+            Command::HubWorkerAt(_, HubWorkerAction::Browse(WorkerBrowserCommand::ConfirmRecipe { selection: sent, .. }))
             if sent == selection));
     }
 

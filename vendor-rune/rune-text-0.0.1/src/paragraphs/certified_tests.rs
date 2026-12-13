@@ -34,7 +34,7 @@ fn by_line_input<'a>(content: &'a str, spans: &'a [Span], style: TextStyle) -> T
         wrap_anywhere: true,
         pretty: false,
         total_fit: false,
-        redacted: false,
+        redacted: false, masked_display: false,
         by_line: true,
         by_paragraph: true,
         dir: TextDir::Fixed(Flow::Ltr),
@@ -111,10 +111,24 @@ fn assert_flows_identical(
     {
         assert_eq!(
             (
-                gp.start, gp.end, gp.y, gp.height, gp.widths, gp.flow, gp.shaped, gp.lines
+                gp.start,
+                gp.end,
+                gp.y,
+                gp.height,
+                gp.widths,
+                gp.flow(),
+                gp.is_shaped(),
+                gp.lines,
             ),
             (
-                wp.start, wp.end, wp.y, wp.height, wp.widths, wp.flow, wp.shaped, wp.lines
+                wp.start,
+                wp.end,
+                wp.y,
+                wp.height,
+                wp.widths,
+                wp.flow(),
+                wp.is_shaped(),
+                wp.lines,
             ),
             "paragraph {i} geometry mismatch",
         );
@@ -186,6 +200,7 @@ fn assert_flows_identical(
 fn span_proof_packs_into_paragraph_layout_padding_with_zero_size_growth() {
     #[allow(dead_code)]
     struct ParagraphLayoutWithoutProof {
+        id: types::ParagraphLayoutId,
         paragraphs: Vec<Paragraph>,
         line_widgets: Vec<PlacedLineWidget>,
         width: f32,

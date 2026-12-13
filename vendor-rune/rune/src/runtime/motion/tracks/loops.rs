@@ -70,6 +70,22 @@ impl MotionState {
         self.loops.get(&id).is_some_and(|l| l.active(node_time))
     }
 
+    /// Whether reduced motion holds node `id`'s loop at its calm pose (`LoopTrack::held`). Read
+    /// from the track, not the node: a node that dropped its loop keeps a cooling track with the
+    /// spec it had. A node without a track is held whenever motion is reduced.
+    #[inline]
+    pub(in crate::runtime) fn loop_held(&self, id: NodeId, reduced_motion: bool) -> bool {
+        reduced_motion && self.loops.get(&id).is_none_or(|l| l.held(true))
+    }
+
+    /// Whether node `id`'s loop changes what paint draws from frame to frame: it plays and
+    /// reduced motion doesn't hold it, or reduced motion holds it and its held pose is still
+    /// easing to rest (`LoopTrack::held_still`: its element dropped the loop, or took it back).
+    #[inline]
+    pub(in crate::runtime) fn loop_runs(&self, id: NodeId, node_time: f64, reduced_motion: bool) -> bool {
+        self.loops.get(&id).is_some_and(|l| if l.held(reduced_motion) { !l.held_still(node_time, reduced_motion) } else { l.active(node_time) })
+    }
+
     #[inline]
     pub(in crate::runtime) fn loop_offset(
         &self,
@@ -82,16 +98,22 @@ impl MotionState {
 
     #[inline]
     pub(in crate::runtime) fn loop_wake(&self) -> Option<(f64, f64)> {
-        match (self.loop_wake, self.image_wake) {
-            (Some(a), Some(b)) => Some(if b.0 < a.0 { b } else { a }),
-            (a, b) => a.or(b),
-        }
+        [self.loop_wake, self.image_wake, self.scroll_hold_wake]
+            .into_iter()
+            .flatten()
+            .min_by(|a, b| a.0.total_cmp(&b.0))
     }
 
     #[inline]
     pub(in crate::runtime) fn clear_loop_wake(&mut self) {
         self.loop_wake = None;
         self.image_wake = None;
+        self.scroll_hold_wake = None;
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn set_scroll_hold_wake(&mut self, wake: Option<(f64, f64)>) {
+        self.scroll_hold_wake = wake;
     }
 
     #[inline]
@@ -115,6 +137,10 @@ impl MotionState {
     }
 
     /// Reconciles loop tracks after a commit, catching running loops up on the app clock first.
+    /// `lands` (an explicit `tx.commit.lands()`) finishes every finite track and snaps every
+    /// track's envelope; `reduced_motion` does both only for the tracks it holds, so an essential
+    /// one plays out and eases in and out as it does without it. Periodic loops keep their phase
+    /// either way (`LoopTrack::finish`).
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn sync_loops(
         &mut self,
@@ -125,7 +151,8 @@ impl MotionState {
         time_scale: f32,
         time_scaled: bool,
         any_loop: bool,
-        land_loops: bool,
+        lands: bool,
+        reduced_motion: bool,
     ) {
         self.catch_loops_up(scene, t, clock, time_scale);
         if any_loop || !self.loops.is_empty() {
@@ -135,7 +162,7 @@ impl MotionState {
                 } else {
                     t
                 };
-                if !n.hidden
+                if !n.hidden()
                     && let Some(&spec) = n.looping.as_deref()
                 {
                     let times = n.cold.get().and_then(|c| c.loop_times);
@@ -144,18 +171,18 @@ impl MotionState {
                         .loops
                         .entry(n.id)
                         .and_modify(|l| {
-                            l.retime_with_times(spec, times, t);
-                            l.enabled(true, t);
+                            l.retime_with_times_at(spec, times, t, start);
+                            l.set_enabled(true, t, lands || l.held(reduced_motion));
                         })
                         .or_insert_with(|| match times {
                             Some(count) => rune_motion::LoopTrack::with_times(spec, count, start),
                             None => rune_motion::LoopTrack::new(spec, start),
                         });
-                    if land_loops {
+                    if lands || track.held(reduced_motion) {
                         track.finish();
                     }
                 } else if let Some(l) = self.loops.get_mut(&n.id) {
-                    l.enabled(false, t);
+                    l.set_enabled(false, t, lands || l.held(reduced_motion));
                 }
             }
         }
@@ -182,11 +209,12 @@ impl MotionState {
             let Some(n) = node_index.get(id).map(|&i| &nodes[i]) else {
                 continue;
             };
-            if n.hidden {
+            if n.hidden() {
                 continue;
             }
             let now = scene.store().node_time(*id);
             if let Some([x, y]) = track.offset(now, reduced_motion) {
+                let x = if x != 0.0 && n.flow() == crate::el::Flow::Rtl && n.vis.mirror_rtl { -x } else { x };
                 let offset = rune_motion::Vec2::new(x * n.local.w, y * n.local.h);
                 if scene.get(*id, prop::OFFSET) != Some(offset) {
                     scene.set(*id, prop::OFFSET, offset);
@@ -223,21 +251,7 @@ impl RuntimeCore {
     }
 
     pub(in crate::runtime) fn color(&self, id: NodeId, prop: Prop<Color>, rest: Color) -> Color {
-        if self.scene.store().is_animating(id, prop) {
-            self.scene.get(id, prop).unwrap_or(rest)
-        } else {
-            rest
-        }
-    }
-
-    #[inline]
-    fn shadow_loop_pose(&self, id: NodeId, k: usize) -> Option<(rune_motion::ShadowBeat, f32)> {
-        if k != 0 {
-            return None;
-        }
-        self.motion
-            .loop_track(id)?
-            .shadow_pose(self.scene.store().node_time(id), self.reduced_motion)
+        scene_color(&self.scene, id, prop, rest)
     }
 
     /// Shadow `k` of node `id` with its geometry where its spring and any `ShadowSequence` loop have it.
@@ -247,41 +261,117 @@ impl RuntimeCore {
         k: usize,
         sh: &crate::el::Shadow,
     ) -> crate::el::Shadow {
-        let base = match P_SHADOW_GEO.get(k) {
-            Some(&prop)
-                if self.scene.store().active_len() > 0
-                    && self.scene.store().is_animating(id, prop) =>
-            {
-                match self.scene.get(id, prop) {
-                    Some(g) => crate::el::Shadow {
-                        x: g.x,
-                        y: g.y,
-                        blur: g.w.max(0.0),
-                        spread: g.h,
-                        ..*sh
-                    },
-                    None => *sh,
-                }
-            }
-            _ => *sh,
-        };
-        if let Some((beat, w)) = self.shadow_loop_pose(id, k) {
-            let lerp = |a: f32, b: f32| a + (b - a) * w;
-            return crate::el::Shadow {
-                x: lerp(base.x, beat.x),
-                y: lerp(base.y, beat.y),
-                blur: lerp(base.blur, beat.blur).max(0.0),
-                spread: lerp(base.spread, beat.spread),
-                ..base
-            };
-        }
-        base
+        shadow_at_in(&self.scene, &self.motion, self.reduced_motion, id, k, sh)
     }
 
     /// Alpha multiplier applied to shadow `k` of node `id` by a `ShadowSequence` loop (`1.0` otherwise).
     pub(in crate::runtime) fn shadow_loop_alpha(&self, id: NodeId, k: usize) -> f32 {
-        self.shadow_loop_pose(id, k).map_or(1.0, |(beat, w)| {
-            (1.0 + (beat.alpha - 1.0) * w).clamp(0.0, 1.0)
-        })
+        shadow_loop_alpha_in(&self.scene, &self.motion, self.reduced_motion, id, k)
     }
+
+    /// Maximum outward shadow bleed in pixels for node `id`, covering both authored and retreating shadows.
+    #[inline]
+    pub(in crate::runtime) fn shadow_bleed_px(
+        &self,
+        id: NodeId,
+        shadows: &[crate::el::Shadow],
+        blur_mul: f32,
+        include_inset: bool,
+        scale: f32,
+    ) -> f32 {
+        let retreating = self.motion.retreating_shadows_of(id);
+        if shadows.is_empty() && retreating.is_empty() {
+            return 0.0;
+        }
+        let mut acc = 0.0f32;
+        for (k, sh) in shadows.iter().enumerate() {
+            if include_inset || !sh.inset {
+                let at = self.shadow_at(id, k, sh);
+                acc = acc.max((at.x.abs() + at.y.abs() + at.spread.max(0.0) + at.blur * blur_mul) * scale);
+            }
+        }
+        for rs in retreating {
+            let sh = rs.shadow;
+            if include_inset || !sh.inset {
+                acc = acc.max((sh.x.abs() + sh.y.abs() + sh.spread.max(0.0) + sh.blur * blur_mul) * scale);
+            }
+        }
+        acc
+    }
+}
+
+#[inline]
+pub(in crate::runtime) fn scene_color(scene: &Scene, id: NodeId, prop: Prop<Color>, rest: Color) -> Color {
+    if scene.store().is_animating(id, prop) {
+        scene.get(id, prop).unwrap_or(rest)
+    } else {
+        rest
+    }
+}
+
+#[inline]
+fn shadow_loop_pose_in(
+    scene: &Scene,
+    motion: &MotionState,
+    reduced_motion: bool,
+    id: NodeId,
+    k: usize,
+) -> Option<(rune_motion::ShadowBeat, f32)> {
+    if k != 0 {
+        return None;
+    }
+    motion
+        .loop_track(id)?
+        .shadow_pose(scene.store().node_time(id), reduced_motion)
+}
+
+pub(in crate::runtime) fn shadow_at_in(
+    scene: &Scene,
+    motion: &MotionState,
+    reduced_motion: bool,
+    id: NodeId,
+    k: usize,
+    sh: &crate::el::Shadow,
+) -> crate::el::Shadow {
+    let base = match P_SHADOW_GEO.get(k) {
+        Some(&prop)
+            if scene.store().active_len() > 0
+                && scene.store().is_animating(id, prop) =>
+        {
+            match scene.get(id, prop) {
+                Some(g) => crate::el::Shadow {
+                    x: g.x,
+                    y: g.y,
+                    blur: g.w.max(0.0),
+                    spread: g.h,
+                    ..*sh
+                },
+                None => *sh,
+            }
+        }
+        _ => *sh,
+    };
+    if let Some((beat, w)) = shadow_loop_pose_in(scene, motion, reduced_motion, id, k) {
+        let lerp = |a: f32, b: f32| a + (b - a) * w;
+        return crate::el::Shadow {
+            x: lerp(base.x, beat.x),
+            y: lerp(base.y, beat.y),
+            blur: lerp(base.blur, beat.blur).max(0.0),
+            spread: lerp(base.spread, beat.spread),
+            ..base
+        };
+    }
+    base
+}
+
+pub(in crate::runtime) fn shadow_loop_alpha_in(
+    scene: &Scene,
+    motion: &MotionState,
+    reduced_motion: bool,
+    id: NodeId,
+    k: usize,
+) -> f32 {
+    shadow_loop_pose_in(scene, motion, reduced_motion, id, k).map_or(1.0, |(beat, w)| {
+        (1.0 + (beat.alpha - 1.0) * w).clamp(0.0, 1.0)
+    })
 }

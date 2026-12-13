@@ -19,7 +19,7 @@ autobins = false
 autoexamples = false
 autotests = false
 autobenches = false
-description = "Content-addressed image decoding, linear-light mip generation, shelf pixel atlas, SVG/AVIF/JXL codecs, and OS app icon rasterization for Rune."
+description = "Content-addressed image decoding, linear-light mip generation, shelf pixel atlas, SVG/AVIF/JXL/EXR/HEIF codecs, and OS app icon rasterization for Rune."
 readme = false
 license = "MIT"
 
@@ -31,16 +31,21 @@ avif = [
     "dep:yuv",
 ]
 default = [
+    "pdf-preview",
     "png",
     "svg",
 ]
+exr = ["image?/exr"]
+heif = ["dep:libc"]
 jxl = ["dep:jxl-oxide"]
+pdf-preview = []
 png = [
     "dep:image",
     "dep:moxcms",
     "dep:png",
 ]
 svg = ["dep:resvg"]
+test-hooks = []
 
 [lib]
 name = "rune_image"
@@ -48,6 +53,9 @@ path = "src/lib.rs"
 
 [dependencies.blake3]
 version = "1"
+
+[dependencies.procwatch]
+path = '..\procwatch'
 
 [dependencies.resvg]
 version = "0.50"
@@ -108,7 +116,7 @@ optional = true
 default-features = false
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.libc]
-version = "0.2"
+version = "0.2.190"
 optional = true
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.moxcms]

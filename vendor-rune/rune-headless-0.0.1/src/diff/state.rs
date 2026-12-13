@@ -35,13 +35,8 @@ impl DiffState {
         let mut s = Self {
             files,
             mode: DiffMode::Unified,
-            collapsed_files: BTreeSet::new(),
-            expanded_gaps: BTreeMap::new(),
-            cursor: None,
             preferred_side: Side::New,
-            selection: None,
-            highlights: Vec::new(),
-            rows: Vec::new(),
+            ..Self::default()
         };
         s.rebuild_rows();
         s
@@ -399,38 +394,21 @@ impl DiffState {
                 hunk,
                 old,
                 new,
-            } => match preferred {
-                Side::Old => old
-                    .map(|l| DiffLineRef {
+            } => {
+                let at = |line: Option<usize>, side| {
+                    line.map(|line| DiffLineRef {
                         file,
                         hunk,
-                        line: l,
-                        side: Side::Old,
+                        line,
+                        side,
                     })
-                    .or_else(|| {
-                        new.map(|l| DiffLineRef {
-                            file,
-                            hunk,
-                            line: l,
-                            side: Side::New,
-                        })
-                    }),
-                Side::New => new
-                    .map(|l| DiffLineRef {
-                        file,
-                        hunk,
-                        line: l,
-                        side: Side::New,
-                    })
-                    .or_else(|| {
-                        old.map(|l| DiffLineRef {
-                            file,
-                            hunk,
-                            line: l,
-                            side: Side::Old,
-                        })
-                    }),
-            },
+                };
+                let (old, new) = (at(old, Side::Old), at(new, Side::New));
+                match preferred {
+                    Side::Old => old.or(new),
+                    Side::New => new.or(old),
+                }
+            }
             _ => None,
         }
     }
@@ -513,19 +491,20 @@ impl DiffState {
     /// Jumps to the first line of the previous visible hunk before the cursor.
     pub fn prev_hunk(&mut self) -> Option<(usize, usize)> {
         let cur = self.cursor.map(|c| (c.file, c.hunk));
-        let mut hunks: Vec<(usize, usize, DiffLineRef)> = Vec::new();
+        let mut last_loc = None;
+        let mut target = None;
         for ri in 0..self.rows.len() {
             if let Some(lr) = self.line_ref_for_row(ri, self.preferred_side) {
                 let loc = (lr.file, lr.hunk);
-                if hunks.last().is_none_or(|(f, h, _)| (*f, *h) != loc) {
-                    hunks.push((loc.0, loc.1, lr));
+                if last_loc != Some(loc) {
+                    last_loc = Some(loc);
+                    if cur.is_none_or(|c| loc < c) {
+                        target = Some((loc.0, loc.1, lr));
+                    }
                 }
             }
         }
-        let target = match cur {
-            Some(c) => hunks.into_iter().rev().find(|(f, h, _)| (*f, *h) < c),
-            None => hunks.into_iter().last(),
-        }?;
+        let target = target?;
         self.cursor = Some(target.2);
         Some((target.0, target.1))
     }
@@ -558,7 +537,8 @@ impl DiffState {
         let side_filter =
             (self.mode == DiffMode::Split && start.side == end.side).then_some(start.side);
 
-        let mut lines: Vec<&str> = Vec::new();
+        let mut out = String::new();
+        let mut any = false;
         for fi in start.file..=end.file.min(self.files.len().saturating_sub(1)) {
             let file = &self.files[fi];
             let h_lo = if fi == start.file { start.hunk } else { 0 };
@@ -595,11 +575,15 @@ impl DiffState {
                             continue;
                         }
                     }
-                    lines.push(line.text.as_str());
+                    if any {
+                        out.push('\n');
+                    }
+                    any = true;
+                    out.push_str(&line.text);
                 }
             }
         }
-        (!lines.is_empty()).then(|| lines.join("\n"))
+        any.then_some(out)
     }
 
     // ---- Range highlights ----
@@ -652,48 +636,17 @@ impl DiffState {
                     DiffKeyAction::Ignored
                 }
             }
-            Key::Up if plain || extend => {
-                self.step_line(-1, extend);
-                if extend {
-                    DiffKeyAction::SelectionChanged(self.selection)
-                } else {
-                    DiffKeyAction::Handled
-                }
-            }
-            Key::Down if plain || extend => {
-                self.step_line(1, extend);
-                if extend {
-                    DiffKeyAction::SelectionChanged(self.selection)
-                } else {
-                    DiffKeyAction::Handled
-                }
-            }
-            Key::PageUp if plain || extend => {
-                self.step_line(-page, extend);
-                if extend {
-                    DiffKeyAction::SelectionChanged(self.selection)
-                } else {
-                    DiffKeyAction::Handled
-                }
-            }
-            Key::PageDown if plain || extend => {
-                self.step_line(page, extend);
-                if extend {
-                    DiffKeyAction::SelectionChanged(self.selection)
-                } else {
-                    DiffKeyAction::Handled
-                }
-            }
-            Key::Home if plain || extend => {
-                self.move_cursor_to_nav_pos(0, extend);
-                if extend {
-                    DiffKeyAction::SelectionChanged(self.selection)
-                } else {
-                    DiffKeyAction::Handled
-                }
-            }
-            Key::End if plain || extend => {
-                self.move_cursor_to_nav_pos(usize::MAX, extend);
+            Key::Up | Key::Down | Key::PageUp | Key::PageDown | Key::Home | Key::End
+                if plain || extend =>
+            {
+                match ev.key {
+                    Key::Up => self.step_line(-1, extend),
+                    Key::Down => self.step_line(1, extend),
+                    Key::PageUp => self.step_line(-page, extend),
+                    Key::PageDown => self.step_line(page, extend),
+                    Key::Home => self.move_cursor_to_nav_pos(0, extend),
+                    _ => self.move_cursor_to_nav_pos(usize::MAX, extend),
+                };
                 if extend {
                     DiffKeyAction::SelectionChanged(self.selection)
                 } else {

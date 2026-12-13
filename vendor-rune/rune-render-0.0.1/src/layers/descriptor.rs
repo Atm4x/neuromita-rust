@@ -13,19 +13,19 @@
 //! rejected submissions, detached renderers, device loss, rebinds, `give_back`, and spare/tile
 //! recycling all fail closed and upload unconditionally.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+mod slot;
+
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use super::super::{Instance, LayerSpec, Renderer};
-use super::{Layers, Target};
+use super::super::{Instance, LayerSpec, LayerTransform, Renderer};
+use super::{CompositeGlobalsState, Layers, Target};
+
+pub use slot::{DescriptorSlot, SlotMeta, SlotSync};
 
 pub const PROJECTION_BYTES: usize = 16;
 pub const QUAD_BYTES: usize = 128;
 pub const SCROLL_FADE_BLUR_UNIFORM_BYTES: usize = 64;
-
-const STATE_EMPTY: u8 = 0;
-const STATE_INVALIDATED: u8 = 1;
-const STATE_VALID: u8 = 2;
 
 const _: () = {
     assert!(std::mem::size_of::<[f32; 4]>() == PROJECTION_BYTES);
@@ -68,7 +68,11 @@ impl DescriptorCtx {
     #[inline]
     pub fn from_renderer(renderer: &Renderer, staging: &rune_staging::Staging) -> Self {
         let Some(hooks) = &renderer.host_hooks else {
-            return Self { lost_gen: staging.lost(), error_gen: 0, device_lost: true };
+            return Self {
+                lost_gen: staging.lost(),
+                error_gen: 0,
+                device_lost: true,
+            };
         };
         Self {
             lost_gen: staging.lost(),
@@ -78,190 +82,22 @@ impl DescriptorCtx {
     }
 }
 
-/// Lock-free per-physical-slot synchronization shared between one [`SlotMeta`] and the
-/// `on_submitted_work_done` guards of encoders that wrote to that physical GPU buffer slot.
-///
-/// Allocated lazily once per physical GPU slot and retained across invalidation and target
-/// recycling so held encoders targeting the same physical GPU memory are never forgotten.
-#[derive(Default)]
-pub struct SlotSync {
-    /// Total staged writes to this physical slot whose flushing encoder has neither completed on
-    /// the GPU nor dropped unsubmitted.
-    total_outstanding: AtomicU32,
-    /// Monotonic non-zero submission sequence counter stamped synchronously at attach/submit time.
-    /// Saturates to `0` (fail-closed) at `u32::MAX`.
-    next_submit_seq: AtomicU32,
-    /// Packed `(current_value_epoch << 32) | same_epoch_outstanding`.
-    epoch_and_same: AtomicU64,
-    /// Packed `(required_submit_seq << 32) | last_submitted_epoch`, stamped synchronously in
-    /// `on_submit` (before any completion callback can run). Consecutive same-epoch submissions
-    /// preserve `required_submit_seq` at the start of the uninterrupted run so pipelined frames
-    /// converge once the earliest same-epoch encoder completes; any epoch switch overwrites both
-    /// fields synchronously. `last_submitted_epoch == 0` means cleared/invalidated (fail closed).
-    last_submitted: AtomicU64,
-    /// Highest `submit_seq` whose `on_submitted_work_done` callback has completed on the GPU.
-    completed_submit_seq: AtomicU32,
-}
-
-impl SlotSync {
-    #[inline]
-    fn pack(hi: u32, lo: u32) -> u64 {
-        (u64::from(hi) << 32) | u64::from(lo)
-    }
-
-    #[inline]
-    fn current_epoch(&self) -> u32 {
-        (self.epoch_and_same.load(Ordering::Acquire) >> 32) as u32
-    }
-
-    /// True iff:
-    /// 1. Zero conflicting unsubmitted or in-flight writers remain (`total == same` at `epoch`),
-    /// 2. The most recent submission on this slot actually wrote `epoch` (`last_submitted_epoch == epoch`), AND
-    /// 3. A submission at or after the latest transition to `epoch` has completed on the GPU
-    ///    (`completed_submit_seq >= required_submit_seq`).
-    #[inline]
-    fn is_confirmed(&self, epoch: u32) -> bool {
-        if epoch == 0 {
-            return false;
-        }
-        // Acquire `total_outstanding` first (paired with `on_complete`/`on_drop`'s final Release
-        // fetch_sub): observing zero conflicting writers guarantees `last_submitted` and
-        // `completed_submit_seq` reflect every prior completion.
-        let total = self.total_outstanding.load(Ordering::Acquire);
-        let packed = self.epoch_and_same.load(Ordering::Acquire);
-        let same = packed as u32;
-        let submitted = self.last_submitted.load(Ordering::Acquire);
-        let req_seq = (submitted >> 32) as u32;
-        let last_sub_epoch = submitted as u32;
-        let completed = self.completed_submit_seq.load(Ordering::Acquire);
-        total == same
-            && (packed >> 32) as u32 == epoch
-            && req_seq != 0
-            && last_sub_epoch == epoch
-            && completed >= req_seq
-    }
-
-    #[inline]
-    fn begin_same_epoch(&self, epoch: u32) {
-        self.total_outstanding.fetch_add(1, Ordering::AcqRel);
-        let mut cur = self.epoch_and_same.load(Ordering::Acquire);
-        loop {
-            debug_assert_eq!((cur >> 32) as u32, epoch);
-            let next = Self::pack(epoch, (cur as u32).saturating_add(1));
-            match self.epoch_and_same.compare_exchange_weak(
-                cur, next, Ordering::AcqRel, Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(actual) => cur = actual,
-            }
-        }
-    }
-
-    #[inline]
-    fn begin_new_epoch(&self, new_epoch: u32) {
-        self.total_outstanding.fetch_add(1, Ordering::AcqRel);
-        self.epoch_and_same.store(Self::pack(new_epoch, 1), Ordering::Release);
-    }
-
-    #[inline]
-    fn clear_confirmed(&self) {
-        self.last_submitted.store(0, Ordering::Release);
-    }
-
-    /// Stamps queue submission order synchronously when the batch is attached to an encoder.
-    #[inline]
-    fn on_submit(&self, batch_epoch: u32) -> u32 {
-        let seq = loop {
-            let cur = self.next_submit_seq.load(Ordering::Relaxed);
-            if cur == u32::MAX {
-                self.last_submitted.store(0, Ordering::Release);
-                return 0;
-            }
-            let next = cur + 1;
-            if self
-                .next_submit_seq
-                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-            {
-                break next;
-            }
-        };
-        let mut cur = self.last_submitted.load(Ordering::Acquire);
-        loop {
-            let cur_seq = (cur >> 32) as u32;
-            let cur_epoch = cur as u32;
-            if cur_epoch == batch_epoch && cur_seq != 0 {
-                break;
-            }
-            let next = Self::pack(seq, batch_epoch);
-            match self.last_submitted.compare_exchange_weak(
-                cur, next, Ordering::AcqRel, Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(actual) => cur = actual,
-            }
-        }
-        seq
-    }
-
-    #[inline]
-    fn decrement_same_if_matching(&self, batch_epoch: u32) {
-        let mut cur = self.epoch_and_same.load(Ordering::Acquire);
-        while (cur >> 32) as u32 == batch_epoch {
-            let same = cur as u32;
-            if same == 0 {
-                break;
-            }
-            let next = Self::pack(batch_epoch, same - 1);
-            match self.epoch_and_same.compare_exchange_weak(
-                cur, next, Ordering::AcqRel, Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(actual) => cur = actual,
-            }
-        }
-    }
-
-    #[inline]
-    fn on_complete(&self, batch_epoch: u32, submit_seq: u32) {
-        if submit_seq != 0 {
-            let cur = self.last_submitted.load(Ordering::Acquire);
-            let cur_epoch = cur as u32;
-            if cur_epoch == batch_epoch {
-                self.completed_submit_seq.fetch_max(submit_seq, Ordering::Release);
-            } else if cur_epoch != 0 {
-                // A conflicting epoch completed while another epoch was last submitted (for
-                // example a held encoder submitted late out of attach order): fail closed so the
-                // overwritten epoch re-uploads unconditionally.
-                let _cleared = self.last_submitted.compare_exchange(
-                    cur, 0, Ordering::AcqRel, Ordering::Acquire,
-                );
-            }
-        }
-        self.decrement_same_if_matching(batch_epoch);
-        self.total_outstanding.fetch_sub(1, Ordering::Release);
-    }
-
-    #[inline]
-    fn on_drop(&self, batch_epoch: u32) {
-        self.decrement_same_if_matching(batch_epoch);
-        self.total_outstanding.fetch_sub(1, Ordering::Release);
-    }
-}
-
 /// Completion/drop guard attached to one `CommandEncoder::on_submitted_work_done` callback.
 pub struct BatchGuard {
+    /// Pending submissions `(sync, epoch, submit_seq)`; drained in place by `complete` (making
+    /// subsequent `complete` calls and `Drop` no-ops without a separate `completed: bool` flag).
     entries: Vec<(Arc<SlotSync>, u32, u32)>,
-    completed: bool,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<BatchGuard>() <= 24);
+    assert!(std::mem::size_of::<Option<BatchGuard>>() <= 24);
+};
 
 impl BatchGuard {
     #[inline]
     pub fn complete(&mut self) {
-        if self.completed {
-            return;
-        }
-        self.completed = true;
         for (sync, epoch, submit_seq) in self.entries.drain(..) {
             sync.on_complete(epoch, submit_seq);
         }
@@ -270,9 +106,6 @@ impl BatchGuard {
 
 impl Drop for BatchGuard {
     fn drop(&mut self) {
-        if self.completed {
-            return;
-        }
         for (sync, epoch, _) in self.entries.drain(..) {
             sync.on_drop(epoch);
         }
@@ -281,38 +114,80 @@ impl Drop for BatchGuard {
 
 #[derive(Default)]
 struct PendingBatch {
-    entries: Vec<(Arc<SlotSync>, u32)>,
+    /// Staged `(sync, epoch, submit_seq)` entries (`submit_seq == 0` until stamped in place by
+    /// `DescriptorCommit::take_pending`, avoiding a second `Vec` allocation on flush).
+    entries: Vec<(Arc<SlotSync>, u32, u32)>,
 }
 
 impl Drop for PendingBatch {
     fn drop(&mut self) {
-        for (sync, epoch) in self.entries.drain(..) {
+        for (sync, epoch, _) in self.entries.drain(..) {
             sync.on_drop(epoch);
         }
     }
 }
+
+static NEXT_RENDERER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) type TrackedDescriptorTable =
+    Arc<Mutex<TrackedDescriptorRegistry<super::encode::EncoderKey>>>;
 
 /// Per-renderer batch tracker for staged layer descriptor writes.
 ///
 /// Pending entries stay intact across trims and invalidations while `Staging` still retains their
 /// copies, and drain only when flushed onto a `CommandEncoder` (via [`Self::attach_to_encoder`])
 /// or when the owning `Renderer` drops.
-#[derive(Default)]
 pub struct DescriptorCommit {
+    renderer_id: u64,
     has_pending: AtomicBool,
     pending: Mutex<PendingBatch>,
+    #[cfg(not(target_arch = "wasm32"))]
+    tracked: std::sync::OnceLock<TrackedDescriptorTable>,
     #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
     pub writes: u64,
     #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
     pub skips: u64,
 }
 
+impl Default for DescriptorCommit {
+    fn default() -> Self {
+        Self {
+            renderer_id: NEXT_RENDERER_ID.fetch_add(1, Ordering::Relaxed),
+            has_pending: AtomicBool::new(false),
+            pending: Mutex::new(PendingBatch::default()),
+            #[cfg(not(target_arch = "wasm32"))]
+            tracked: std::sync::OnceLock::new(),
+            #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
+            writes: 0,
+            #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
+            skips: 0,
+        }
+    }
+}
+
 impl DescriptorCommit {
+    /// Process-unique monotonic identity of the `Renderer` owning this descriptor commit tracker.
+    #[inline]
+    pub(crate) fn renderer_id(&self) -> u64 {
+        self.renderer_id
+    }
+
+    /// Returns this renderer's isolated tracked-encoder descriptor table, creating it lazily on
+    /// first use so independent `wgpu::Instance`s / renderers can never collide on `EncoderKey`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn tracked_table(&self) -> TrackedDescriptorTable {
+        Arc::clone(
+            self.tracked
+                .get_or_init(|| Arc::new(Mutex::new(TrackedDescriptorRegistry::default()))),
+        )
+    }
     /// Records one staged slot write into the current unflushed batch without locking (`&mut self`).
     #[inline]
     pub fn record_write(&mut self, sync: &Arc<SlotSync>, epoch: u32) {
         let batch = self.pending.get_mut().unwrap_or_else(|e| e.into_inner());
-        batch.entries.push((Arc::clone(sync), epoch));
+        batch.entries.push((Arc::clone(sync), epoch, 0));
         self.has_pending.store(true, Ordering::Release);
     }
 
@@ -350,15 +225,53 @@ impl DescriptorCommit {
         wrote
     }
 
+    /// Synchronously drains and confirms any staged descriptor batch without attaching an
+    /// `encoder.on_submitted_work_done` callback.
+    ///
+    /// Sound on `wasm32` (where `Staging::write_buffer` dispatches straight to
+    /// `GPUQueue.writeBuffer` in submission order ahead of `submit_tracked`) and whenever
+    /// synchronous queue submission order already guarantees write visibility.
+    #[inline]
+    pub fn confirm_pending(&self) -> bool {
+        if let Some(mut guard) = self.take_pending() {
+            guard.complete();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Drains any staged descriptor batch, stamps monotonic `submit_seq` + `last_submitted_epoch`
-    /// synchronously, and attaches a [`BatchGuard`] to `encoder.on_submitted_work_done`.
+    /// synchronously, and settles it without redundant completion callbacks:
+    /// - On `wasm32`, confirms synchronously (writes already landed in queue order via
+    ///   `GPUQueue.writeBuffer`), emitting zero `GPUQueue.onSubmittedWorkDone` JS Promises.
+    /// - On native, parks the [`BatchGuard`] on the active `TrackedEncoder` so
+    ///   `Renderer::submit_tracked` confirms it synchronously after `Queue::submit` (and
+    ///   `TrackedEncoder::drop` aborts it if dropped unsubmitted), avoiding per-frame
+    ///   `on_submitted_work_done` callbacks for `clear_quad` and layer slab writes. External
+    ///   raw `wgpu::CommandEncoder`s fall back to `encoder.on_submitted_work_done`.
     /// Steady frames with zero staged descriptor writes return after one atomic load.
     #[inline]
     pub fn attach_to_encoder(&self, encoder: &mut wgpu::CommandEncoder) {
-        if let Some(mut guard) = self.take_pending() {
-            encoder.on_submitted_work_done(move || {
-                guard.complete();
-            });
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = encoder;
+            self.confirm_pending();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(guard) = self.take_pending() {
+            let parked = if let Some(table) = self.tracked.get() {
+                let key = super::encode::EncoderKey::from_encoder(encoder);
+                let mut reg = table.lock().unwrap_or_else(|e| e.into_inner());
+                reg.try_park(&key, guard)
+            } else {
+                Err(guard)
+            };
+            if let Err(mut guard) = parked {
+                encoder.on_submitted_work_done(move || {
+                    guard.complete();
+                });
+            }
         }
     }
 
@@ -367,22 +280,18 @@ impl DescriptorCommit {
         if !self.has_pending.load(Ordering::Acquire) {
             return None;
         }
-        let raw = {
+        let mut entries = {
             let mut batch = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             self.has_pending.store(false, Ordering::Release);
             std::mem::take(&mut batch.entries)
         };
-        if raw.is_empty() {
+        if entries.is_empty() {
             return None;
         }
-        let entries = raw
-            .into_iter()
-            .map(|(sync, epoch)| {
-                let seq = sync.on_submit(epoch);
-                (sync, epoch, seq)
-            })
-            .collect();
-        Some(BatchGuard { entries, completed: false })
+        for (sync, epoch, seq) in &mut entries {
+            *seq = sync.on_submit(*epoch);
+        }
+        Some(BatchGuard { entries })
     }
 
     #[inline]
@@ -391,196 +300,19 @@ impl DescriptorCommit {
     }
 }
 
-/// Shared fail-closed confirmation metadata for one physical descriptor slot (either inline in
-/// [`DescriptorSlot`] or parallel to contiguous CPU mirrors in `LayerSlabs`).
-#[derive(Default)]
-pub struct SlotMeta {
-    lost_gen: u64,
-    error_gen: u64,
-    epoch: u32,
-    state: u8,
-    sync: Option<Arc<SlotSync>>,
-}
-
-impl SlotMeta {
-    #[inline]
-    pub const fn new() -> Self {
-        Self { lost_gen: 0, error_gen: 0, epoch: 0, state: STATE_EMPTY, sync: None }
-    }
-
-    #[inline]
-    pub fn has_bytes(&self) -> bool {
-        self.state != STATE_EMPTY
-    }
-
-    #[inline]
-    pub fn is_valid_for(&self, ctx: DescriptorCtx) -> bool {
-        !ctx.device_lost
-            && self.state == STATE_VALID
-            && self.lost_gen == ctx.lost_gen
-            && self.error_gen == ctx.error_gen
-    }
-
-    #[inline]
-    pub fn is_confirmed_for(&self, ctx: DescriptorCtx) -> bool {
-        self.is_valid_for(ctx)
-            && self.sync.as_ref().is_some_and(|s| s.is_confirmed(self.epoch))
-    }
-
-    /// Invalidates confirmation while retaining cached bytes and `sync` (for held encoders).
-    #[inline]
-    pub fn invalidate(&mut self) {
-        if self.state == STATE_VALID {
-            self.state = STATE_INVALIDATED;
-        }
-        if let Some(sync) = &self.sync {
-            sync.clear_confirmed();
-        }
-    }
-
-    /// Marks that this slot holds staged bytes while forcing it unconfirmed (`STATE_INVALIDATED`)
-    /// so slab growth still re-uploads it and `is_confirmed_for` remains `false`.
-    #[inline]
-    pub fn mark_unconfirmed_bytes(&mut self) {
-        self.state = STATE_INVALIDATED;
-        if let Some(sync) = &self.sync {
-            sync.clear_confirmed();
-        }
-    }
-
-    /// Resets cached identity when recycling a physical target/slot while retaining `sync` and
-    /// monotonic `epoch` so held encoders targeting the same physical GPU slot still invalidate it.
-    #[inline]
-    pub fn reset(&mut self) {
-        self.state = STATE_EMPTY;
-        if let Some(sync) = &self.sync {
-            sync.clear_confirmed();
-        }
-    }
-
-    /// Detaches the old physical buffer's `SlotSync` after slab growth allocates a fresh GPU buffer.
-    #[inline]
-    pub fn on_new_buffer(&mut self) {
-        self.sync = None;
-    }
-
-    #[inline]
-    fn next_epoch(&mut self) -> u32 {
-        let mut next = self.epoch.wrapping_add(1);
-        if next == 0 {
-            next = 1;
-        }
-        self.epoch = next;
-        next
-    }
-
-    /// Advances this slot to a fresh valid epoch for newly staged bytes.
-    #[inline]
-    pub fn stage_new_value(&mut self, ctx: DescriptorCtx) -> u32 {
-        self.lost_gen = ctx.lost_gen;
-        self.error_gen = ctx.error_gen;
-        self.state = STATE_VALID;
-        self.next_epoch()
-    }
-
-    /// Records a physical GPU write flushed into `staging` for this slot (including coalesced
-    /// neighbor or gap slots inside a slab dirty range).
-    #[inline]
-    pub fn record_flushed_write(
-        &mut self,
-        ctx: DescriptorCtx,
-        commit: &mut DescriptorCommit,
-    ) {
-        if self.is_valid_for(ctx) {
-            let sync = self.sync.get_or_insert_with(|| Arc::new(SlotSync::default()));
-            if sync.current_epoch() == self.epoch {
-                sync.begin_same_epoch(self.epoch);
-            } else {
-                sync.begin_new_epoch(self.epoch);
-            }
-            commit.record_write(sync, self.epoch);
-        } else {
-            let gap_epoch = self.next_epoch();
-            let sync = self.sync.get_or_insert_with(|| Arc::new(SlotSync::default()));
-            sync.begin_new_epoch(gap_epoch);
-            commit.record_write(sync, gap_epoch);
-        }
-    }
-}
-
-/// Exact-byte upload cache for one fixed-size physical GPU descriptor buffer (`N` bytes).
-pub struct DescriptorSlot<const N: usize> {
-    bytes: [u8; N],
-    meta: SlotMeta,
-}
-
-impl<const N: usize> Default for DescriptorSlot<N> {
-    #[inline]
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<const N: usize> DescriptorSlot<N> {
-    #[inline]
-    pub const fn new() -> Self {
-        Self { bytes: [0u8; N], meta: SlotMeta::new() }
-    }
-
-    /// Invalidates confirmation while retaining `sync` for held encoders targeting this buffer.
-    #[inline]
-    pub fn invalidate(&mut self) {
-        self.meta.invalidate();
-    }
-
-    #[inline]
-    pub fn is_confirmed_for(&self, ctx: DescriptorCtx) -> bool {
-        self.meta.is_confirmed_for(ctx)
-    }
-
-    /// Returns `true` when `next` (`N` exact raw bytes) must be uploaded to the GPU buffer.
-    #[inline]
-    pub fn needs_upload(
-        &mut self,
-        next: &[u8],
-        ctx: DescriptorCtx,
-        commit: &mut DescriptorCommit,
-    ) -> bool {
-        if ctx.device_lost || next.len() != N {
-            self.meta.invalidate();
-            return true;
-        }
-        let same_value = self.meta.is_valid_for(ctx) && self.bytes.as_slice() == next;
-        if same_value {
-            if self.meta.is_confirmed_for(ctx) {
-                return false;
-            }
-            let sync = self.meta.sync.get_or_insert_with(|| Arc::new(SlotSync::default()));
-            if sync.current_epoch() == self.meta.epoch {
-                sync.begin_same_epoch(self.meta.epoch);
-            } else {
-                sync.begin_new_epoch(self.meta.epoch);
-            }
-            commit.record_write(sync, self.meta.epoch);
-            return true;
-        }
-        self.bytes.copy_from_slice(next);
-        let epoch = self.meta.stage_new_value(ctx);
-        let sync = self.meta.sync.get_or_insert_with(|| Arc::new(SlotSync::default()));
-        sync.begin_new_epoch(epoch);
-        commit.record_write(sync, epoch);
-        true
-    }
-}
-
 impl Target {
-    /// Resets cached identity, render-reuse, and page bindings before recycling this physical
-    /// target into `spare` or `recycled`.
+    /// Resets cached identity, render-reuse, blur scratch, and page bindings before recycling
+    /// this physical target into `spare` or `recycled`.
     #[inline]
     pub fn recycle(&mut self) {
         self.cache = None;
+        self.cached_images.clear();
         self.invalidate_render_reuse();
         self.clear_page_bindings();
+        self.blur = None;
+        if self.composite_globals.take().is_some() {
+            self.composite_globals_state = CompositeGlobalsState::Stale;
+        }
     }
 }
 
@@ -591,12 +323,23 @@ impl Layers {
     pub fn forget_descriptors(&mut self) {
         self.slabs.invalidate_all();
         self.scroll_fade_blur.forget_descriptors();
+        if let Some(m) = &mut self.mask {
+            m.forget_descriptors();
+        }
+        if let Some(c) = &mut self.cutout {
+            c.forget_descriptors();
+        }
+        for t in self.targets.iter_mut().flatten().chain(&mut self.retained).chain(&mut self.spare) {
+            if let Some((_, cached)) = &mut t.composite_globals {
+                *cached = [u32::MAX; 8];
+            }
+        }
     }
 
     /// Resets all layer content, reuse, blur-uniform, and descriptor caches after `Staging::lost()` grows.
     pub fn on_upload_loss(&mut self) {
-        self.bump_atlas_content_gen();
-        self.bump_image_content_gen();
+        self.bump_atlas_structural_gen();
+        self.bump_image_structural_gen();
         self.invalidate_all_render_reuse();
         self.forget_blur_uniforms();
         self.forget_descriptors();
@@ -638,19 +381,133 @@ impl Renderer {
     ) {
         let layers = &mut self.layers;
         let l = layers.plan[index];
-        let Some(t) = layers.targets[index].as_ref() else { return };
-        let mut quad = Instance::begin_layer(rect, l.clip, LayerSpec {
-            opacity: l.opacity, blend: l.blend, ..Default::default()
-        });
+        let Some(t) = layers.targets[index].as_ref() else {
+            return;
+        };
+        let mut quad = Instance::begin_layer(
+            rect,
+            l.clip,
+            LayerSpec {
+                opacity: l.opacity,
+                blend: l.blend,
+                ..Default::default()
+            },
+        );
         quad.fade = l.fade;
         if cached_uv {
-            if (t.content_size[0] - rect[2]).abs() > 0.5 || (t.content_size[1] - rect[3]).abs() > 0.5 {
+            if (t.content_size[0] - rect[2]).abs() > 0.5
+                || (t.content_size[1] - rect[3]).abs() > 0.5
+            {
                 quad.uv = [0.0, 0.0, t.content_size[0], t.content_size[1]];
             }
         } else {
             quad.radii = l.hole;
         }
-        if let Some(lt) = l.turn { quad = quad.with_layer_transform(lt); }
-        layers.slabs.write_quad_cached(t.slab_slot.index(), &quad, ctx, &mut layers.descriptor_commit);
+        if let Some(lt) = l.turn {
+            quad = quad.with_layer_transform(lt);
+            if l.hw_bilinear && matches!(lt, LayerTransform::Affine(_)) {
+                quad.fill[0] = 1.0;
+            }
+        }
+        layers.slabs.write_quad_cached(
+            t.slab_slot.index(),
+            &quad,
+            ctx,
+            &mut layers.descriptor_commit,
+        );
     }
 }
+
+/// Per-encoder table parking native [`BatchGuard`]s for live `TrackedEncoder` instances so
+/// `Renderer::submit_tracked` confirms them synchronously after `Queue::submit` (and
+/// `TrackedEncoder::drop` drops them unconfirmed on unwind or abandonment) without spawning
+/// `encoder.on_submitted_work_done` callbacks.
+#[cfg(any(not(target_arch = "wasm32"), test))]
+pub(crate) struct TrackedDescriptorRegistry<K> {
+    entries: Vec<(K, Vec<BatchGuard>)>,
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+impl<K> Default for TrackedDescriptorRegistry<K> {
+    #[inline]
+    fn default() -> Self {
+        Self { entries: Vec::new() }
+    }
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+impl<K: Eq> TrackedDescriptorRegistry<K> {
+    #[inline]
+    pub(crate) fn register(&mut self, key: K) {
+        if !self.entries.iter().any(|(k, _)| *k == key) {
+            self.entries.push((key, Vec::new()));
+        }
+    }
+
+    #[inline]
+    pub(crate) fn try_park(&mut self, key: &K, guard: BatchGuard) -> Result<(), BatchGuard> {
+        if let Some((_, guards)) = self.entries.iter_mut().find(|(k, _)| k == key) {
+            guards.push(guard);
+            Ok(())
+        } else {
+            Err(guard)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn take(&mut self, key: &K) -> Vec<BatchGuard> {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == key) {
+            self.entries.swap_remove(pos).1
+        } else {
+            Vec::new()
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+pub(crate) fn register_tracked_encoder(
+    table: &TrackedDescriptorTable,
+    key: super::encode::EncoderKey,
+) {
+    let mut reg = table.lock().unwrap_or_else(|e| e.into_inner());
+    reg.register(key);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+pub(crate) fn confirm_tracked_encoder(
+    table: &TrackedDescriptorTable,
+    key: &super::encode::EncoderKey,
+) {
+    let guards = {
+        let mut reg = table.lock().unwrap_or_else(|e| e.into_inner());
+        reg.take(key)
+    };
+    for mut guard in guards {
+        guard.complete();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+pub(crate) fn drop_tracked_encoder(
+    table: &TrackedDescriptorTable,
+    key: &super::encode::EncoderKey,
+) {
+    let guards = {
+        let mut reg = table.lock().unwrap_or_else(|e| e.into_inner());
+        reg.take(key)
+    };
+    drop(guards);
+}
+
+#[cfg(test)]
+#[path = "descriptor_tests.rs"]
+mod descriptor_tests;

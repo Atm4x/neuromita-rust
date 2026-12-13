@@ -38,7 +38,7 @@ pub struct Check {
     device: wgpu::Device,
     size: (u32, u32),
     format: wgpu::TextureFormat,
-    texture: wgpu::Texture,
+    texture: rune_staging::OwnedTexture,
     view: wgpu::TextureView,
     kept: rune_staging::Readback,
     whole: rune_staging::Readback,
@@ -51,7 +51,7 @@ pub struct Check {
 
 impl Check {
     fn new(device: &wgpu::Device, size: (u32, u32), format: wgpu::TextureFormat, view_format: wgpu::TextureFormat) -> Check {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        let texture = rune_staging::OwnedTexture::from(device.create_texture(&wgpu::TextureDescriptor {
             label: Some("loop pixel check"),
             size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
             mip_level_count: 1,
@@ -60,7 +60,7 @@ impl Check {
             format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[view_format],
-        });
+        }));
         let view = texture.create_view(&wgpu::TextureViewDescriptor { format: Some(view_format), ..Default::default() });
         let kept = rune_staging::Readback::new(device, "loop pixel check: kept", size.0, size.1, 4);
         let whole = rune_staging::Readback::new(device, "loop pixel check: whole", size.0, size.1, 4);
@@ -77,6 +77,7 @@ impl Check {
         if rune_gpu::health::poll(&device, wgpu::PollType::wait_indefinitely()).is_err() { return; }
         let row = self.kept.padded_row();
         let row_bytes = self.kept.row_bytes();
+        let width_bytes = self.size.0 as usize * 4;
         let (mut any, mut far, mut bounds) = (0u64, 0u64, [u32::MAX, u32::MAX, 0, 0]);
         {
             let (Ok(ka), Ok(wb)) = (a.get_mapped_range(), b.get_mapped_range()) else {
@@ -88,8 +89,10 @@ impl Check {
                 let at = (y * row) as usize;
                 let (kr, wr) = (&ka[at..at + row_bytes], &wb[at..at + row_bytes]);
                 if kr == wr { continue; }
-                for x in 0..self.size.0 as usize {
-                    let (p, q) = (&kr[x * 4..x * 4 + 4], &wr[x * 4..x * 4 + 4]);
+                // Whole `[u8; 4]` pixels: no per-channel slice bounds checks in the per-pixel loop.
+                let kp = kr[..width_bytes].as_chunks::<4>().0;
+                let wp = wr[..width_bytes].as_chunks::<4>().0;
+                for (x, (p, q)) in kp.iter().zip(wp).enumerate() {
                     if p == q { continue; }
                     any += 1;
                     if p.iter().zip(q).any(|(u, v)| u.abs_diff(*v) > 2) {

@@ -10,9 +10,11 @@ use bytemuck::{Pod, Zeroable};
 use super::*;
 
 mod draw;
+pub mod filter;
 pub mod pipelines;
 pub mod plan;
 
+pub use filter::{BACKDROP_FILTER_PARAM, BackdropCompositeUniform, BackdropFilterDraw, FILTER_COMPOSITE_WGSL, filter_composite_wgsl};
 pub use pipelines::WarmedBackdropBlur;
 pub use plan::{LayerStep, Plan, level_scissor, plan_region};
 #[cfg(any(test, feature = "test-hooks"))]
@@ -65,7 +67,7 @@ pub fn jimenez_down13(taps: [[f32; 4]; 13]) -> [f32; 4] {
 pub const BLUR_WGSL: &str = super::uber_wgsl::BACKDROP_BLUR;
 
 /// The composite's shader: the clip helpers, then `backdrop_composite.wgsl`.
-pub fn composite_wgsl() -> String { format!("{CLIP_WGSL}\n{}", super::uber_wgsl::BACKDROP_COMPOSITE) }
+pub fn composite_wgsl() -> String { [CLIP_WGSL, "\n", super::uber_wgsl::BACKDROP_COMPOSITE].concat() }
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -90,6 +92,7 @@ const _: () = {
 };
 
 static NEXT_PYRAMID_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static NEXT_PYRAMID_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// One record's pyramid run, prepared with its uniforms and batch placement.
 #[derive(Clone, Copy)]
@@ -114,6 +117,10 @@ pub struct Record {
     pub tile_size: [u32; 2],
     /// Whether this record shares its pyramid with at least one sibling in its batch.
     pub batched: bool,
+    /// Optional dynamic uniform slot inside `BackdropFilterGpu::uniforms` for non-identity filters.
+    pub filter_slot: Option<usize>,
+    /// Whether the active colour matrix leaves alpha unchanged (`a' == a`).
+    pub filter_preserves_alpha: bool,
 }
 
 impl Record {
@@ -145,14 +152,20 @@ pub struct EncodedBatch {
 }
 
 pub struct Pyramid {
+    /// Monotonic rebuild generation so lazy filter bind groups track `up[0]` lifetime.
+    pub generation: u64,
     /// Level 0 in texels; level m is `size >> m`.
     pub size: [u32; 2],
-    pub down: Vec<wgpu::TextureView>,
-    pub up: Vec<wgpu::TextureView>,
+    /// Backing multi-mip textures kept so `wasm32` destroys them immediately when rebuilt/dropped.
+    pub _down_texture: rune_staging::OwnedTexture,
+    pub _up_texture: rune_staging::OwnedTexture,
+    /// Frozen at build: `MIPS` views per chain, so each is one exact-size allocation.
+    pub down: Box<[wgpu::TextureView]>,
+    pub up: Box<[wgpu::TextureView]>,
     /// The down pass into level m + 1 reads level m.
-    pub down_binds: Vec<wgpu::BindGroup>,
+    pub down_binds: Box<[wgpu::BindGroup]>,
     /// The up pass into level m reads down level m + 1 (where the chain starts) or up level m + 1.
-    pub up_binds: Vec<(wgpu::BindGroup, Option<wgpu::BindGroup>)>,
+    pub up_binds: Box<[(wgpu::BindGroup, Option<wgpu::BindGroup>)]>,
     /// Up level 0, what the composite samples.
     pub result: wgpu::BindGroup,
     /// 1x1 opaque white texture bound with `result_layout` so the composite shader emits
@@ -164,11 +177,12 @@ pub struct Pyramid {
 
 pub struct BackdropBlur {
     pub warmed: WarmedBackdropBlur,
+    pub _dummy_texture: rune_staging::OwnedTexture,
     pub dummy: wgpu::TextureView,
-    pub white: wgpu::Texture,
+    pub white: rune_staging::OwnedTexture,
     pub white_view: wgpu::TextureView,
     pub white_uploaded: bool,
-    pub uniforms: wgpu::Buffer,
+    pub uniforms: rune_staging::OwnedBuffer,
     pub capacity: usize,
     pub pyramid: Option<Pyramid>,
     /// Releases `pyramid` after `BACKDROP_IDLE_FRAMES` consecutive prepared frames with no blur.
@@ -184,13 +198,15 @@ pub struct BackdropBlur {
     pub inputs: Vec<plan::PreparedInput>,
     pub surface_positions: Vec<u32>,
     pub levels: Vec<u8>,
+    /// Lazily allocated colour-matrix composite pipelines and uniforms (none on plain blurs).
+    pub filter: Option<filter::BackdropFilterGpu>,
     #[cfg(any(test, feature = "test-hooks"))]
     pub encoded_passes: std::sync::atomic::AtomicU64,
 }
 
 impl BackdropBlur {
     pub fn from_warmed(device: &wgpu::Device, warmed: WarmedBackdropBlur) -> Self {
-        let dummy = device.create_texture(&wgpu::TextureDescriptor {
+        let _dummy_texture = rune_staging::OwnedTexture::from(device.create_texture(&wgpu::TextureDescriptor {
             label: Some("backdrop blur stand-in"),
             size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
             mip_level_count: 1,
@@ -199,8 +215,9 @@ impl BackdropBlur {
             format: warmed.format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
-        }).create_view(&Default::default());
-        let white = device.create_texture(&wgpu::TextureDescriptor {
+        }));
+        let dummy = _dummy_texture.create_view(&Default::default());
+        let white = rune_staging::OwnedTexture::from(device.create_texture(&wgpu::TextureDescriptor {
             label: Some("backdrop blur mask white"),
             size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
             mip_level_count: 1,
@@ -209,17 +226,18 @@ impl BackdropBlur {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
-        });
+        }));
         let white_view = white.create_view(&Default::default());
         let capacity = MAX_BACKDROP_BLURS;
-        let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+        let uniforms = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("backdrop blur levels"),
             size: (capacity * SLOTS) as u64 * SLOT,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
+        }));
         BackdropBlur {
             warmed,
+            _dummy_texture,
             dummy,
             white,
             white_view,
@@ -236,6 +254,7 @@ impl BackdropBlur {
             inputs: Vec::new(),
             surface_positions: Vec::new(),
             levels: Vec::new(),
+            filter: None,
             #[cfg(any(test, feature = "test-hooks"))]
             encoded_passes: std::sync::atomic::AtomicU64::new(0),
         }
@@ -270,6 +289,7 @@ impl BackdropBlur {
     /// bindings intact.
     pub fn drop_pyramid(&mut self) {
         self.pyramid = None;
+        if let Some(f) = &mut self.filter { f.drop_result(); }
         self.pyramid_retention = pass::BackdropRetention::Active;
         self.records = Vec::new();
         self.inputs = Vec::new();
@@ -326,7 +346,6 @@ impl BackdropBlur {
 
     /// Drops the pyramid and the bindings of the pooled backdrops, which `Renderer::give_back`
     /// drops; the next blurred frame makes them again.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn give_back(&mut self) {
         self.drop_pyramid();
         self.first.clear();
@@ -334,29 +353,31 @@ impl BackdropBlur {
 
     /// Returns `(pyramid_bytes, pyramid_allocs, persistent_bytes, persistent_used_bytes, persistent_allocs)`.
     pub fn residency_bytes(&self) -> (u64, u32, u64, u64, u32) {
-        let (pyr_bytes, pyr_allocs, stand_ins, uniforms) = self.gpu_parts();
-        let uniforms_used = ((self.records.len().saturating_mul(SLOTS)) as u64).saturating_mul(SLOT).min(uniforms);
-        (pyr_bytes, pyr_allocs, uniforms.saturating_add(stand_ins), uniforms_used.saturating_add(stand_ins), 3)
+        let (pyr_bytes, pyr_allocs, stand_ins, uniforms, filter_allocs) = self.gpu_parts();
+        let filter_used = (self.records.iter().filter(|r| r.filter_slot.is_some()).count() as u64).saturating_mul(SLOT);
+        let uniforms_used = ((self.records.len().saturating_mul(SLOTS)) as u64).saturating_mul(SLOT).saturating_add(filter_used).min(uniforms);
+        (pyr_bytes, pyr_allocs, uniforms.saturating_add(stand_ins), uniforms_used.saturating_add(stand_ins), 3 + filter_allocs)
     }
 
     /// Returns `(texture_bytes, texture_count, uniform_buffer_bytes, uniform_buffer_count)`.
     pub fn gpu_resource_bytes(&self) -> (u64, u32, u64, u32) {
-        let (pyr_bytes, pyr_allocs, stand_ins, uniforms) = self.gpu_parts();
-        (pyr_bytes.saturating_add(stand_ins), pyr_allocs.saturating_add(2), uniforms, 1)
+        let (pyr_bytes, pyr_allocs, stand_ins, uniforms, filter_allocs) = self.gpu_parts();
+        (pyr_bytes.saturating_add(stand_ins), pyr_allocs.saturating_add(2), uniforms, 1 + filter_allocs)
     }
 
-    fn gpu_parts(&self) -> (u64, u32, u64, u64) {
+    fn gpu_parts(&self) -> (u64, u32, u64, u64, u32) {
         let bpp = u64::from(self.warmed.format.block_copy_size(None).unwrap_or(4));
         let (pyr_bytes, pyr_allocs) = self.pyramid.as_ref().map_or((0, 0), |p| {
             (super::residency::mip_chain_bytes(p.size[0], p.size[1], p.down.len() as u32, 1, bpp).saturating_mul(2), 2)
         });
-        (pyr_bytes, pyr_allocs, super::residency::texture_logical_bytes(&self.white).saturating_add(bpp), self.uniforms.size())
+        let (filter_bytes, filter_allocs) = self.filter.as_ref().map_or((0, 0), |f| (f.uniforms.size(), 1));
+        (pyr_bytes, pyr_allocs, super::residency::texture_logical_bytes(&self.white).saturating_add(bpp), self.uniforms.size().saturating_add(filter_bytes), filter_allocs)
     }
 
     /// Drops the retained composite `ShaderModule` while keeping compiled composite pipelines.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn drop_shader_module(&mut self) {
         self.warmed.drop_shader_module();
+        if let Some(f) = &mut self.filter { f.shader = None; }
     }
 
     /// Points the first down pass at the pooled backdrop of `format` (new or resized).
@@ -370,6 +391,7 @@ impl BackdropBlur {
 
     pub fn ensure_composite(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
         self.warmed.ensure_composite(device, format);
+        if let Some(f) = &mut self.filter { f.ensure_composite(device, format); }
     }
 
     /// Grows the level uniform buffer when a frame holds more than `self.capacity` blur records,
@@ -395,7 +417,7 @@ impl BackdropBlur {
             size: target as u64 * stride,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
+        }).into();
         self.capacity = target;
         // Pyramid and backdrop bind groups reference `self.uniforms`; drop the pyramid so
         // `ensure_pyramid` recreates it, and rebind every pooled backdrop against the new buffer.
@@ -424,7 +446,7 @@ impl BackdropBlur {
     fn rebuild_pyramid_cold(&mut self, device: &wgpu::Device, size: [u32; 2]) {
         let mips = MIPS;
         let chain = |label| {
-            let t = device.create_texture(&wgpu::TextureDescriptor {
+            let t = rune_staging::OwnedTexture::from(device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
                 size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
                 mip_level_count: mips,
@@ -433,12 +455,13 @@ impl BackdropBlur {
                 format: self.warmed.format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
-            });
-            (0..mips)
+            }));
+            let views = (0..mips)
                 .map(|m| t.create_view(&wgpu::TextureViewDescriptor { base_mip_level: m, mip_level_count: Some(1), ..Default::default() }))
-                .collect::<Vec<_>>()
+                .collect::<Box<[_]>>();
+            (t, views)
         };
-        let (down, up) = (chain("backdrop blur down"), chain("backdrop blur up"));
+        let ((_down_texture, down), (_up_texture, up)) = (chain("backdrop blur down"), chain("backdrop blur up"));
         let m = down.len();
         let down_binds = (1..m).map(|k| self.level_bind(device, &down[k - 1], &self.dummy)).collect();
         let up_binds = (0..m.saturating_sub(1))
@@ -455,7 +478,9 @@ impl BackdropBlur {
         });
         let result = result_bind("backdrop blur result", &up[0]);
         let mask = result_bind("backdrop blur mask", &self.white_view);
-        self.pyramid = Some(Pyramid { size, down, up, down_binds, up_binds, result, mask, encoded: std::sync::Mutex::new(None) });
+        let generation = NEXT_PYRAMID_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(f) = &mut self.filter { f.drop_result(); }
+        self.pyramid = Some(Pyramid { generation, size, _down_texture, _up_texture, down, up, down_binds, up_binds, result, mask, encoded: std::sync::Mutex::new(None) });
     }
 
     fn record_matches_pyramid(&self, record: &Record, format: wgpu::TextureFormat, expected_epoch: u64) -> bool {
@@ -470,9 +495,26 @@ impl BackdropBlur {
 
     /// Records one down pass and one up pass per mip level across all `members` of a batch,
     /// scissoring each member to its disjoint tile inside the shared pyramid texture.
-    fn encode_batch(&self, encoder: &mut wgpu::CommandEncoder, format: wgpu::TextureFormat, in_layer: bool, members: &[u32]) {
-        let (Some(pyramid), Some((_, first))) = (&self.pyramid, self.first.iter().find(|(f, _)| *f == format)) else { return };
-        let Some(max_n) = members.iter().map(|&idx| self.records[idx as usize].levels).max() else { return };
+    /// Returns `true` when the batch was encoded, or `false` when encoding was skipped.
+    fn encode_batch(&self, encoder: &mut wgpu::CommandEncoder, format: wgpu::TextureFormat, in_layer: bool, members: &[u32]) -> bool {
+        let Some(pyramid) = &self.pyramid else {
+            if crate::gpu_log_enabled() {
+                log_encode_batch_fallback("missing pyramid", format, in_layer, &self.first, members.len());
+            }
+            return false;
+        };
+        let Some((_, first)) = self.first.iter().find(|(f, _)| *f == format) else {
+            if crate::gpu_log_enabled() {
+                log_encode_batch_fallback("missing first backdrop bind", format, in_layer, &self.first, members.len());
+            }
+            return false;
+        };
+        let Some(max_n) = members.iter().map(|&idx| self.records[idx as usize].levels).max() else {
+            if crate::gpu_log_enabled() {
+                log_encode_batch_fallback("empty batch members", format, in_layer, &self.first, 0);
+            }
+            return false;
+        };
         fn open_pass<'e>(encoder: &'e mut wgpu::CommandEncoder, dst: &wgpu::TextureView) -> wgpu::RenderPass<'e> {
             encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("backdrop blur"),
@@ -526,13 +568,50 @@ impl BackdropBlur {
         #[cfg(any(test, feature = "test-hooks"))]
         self.encoded_passes.fetch_add(plan::batch_pyramid_passes(max_n) as u64, std::sync::atomic::Ordering::Relaxed);
         let epoch = NEXT_PYRAMID_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let records = members.iter().map(|&idx| self.records[idx as usize].cache_key()).collect();
-        *pyramid.encoded.lock().unwrap_or_else(|e| e.into_inner()) = Some(EncodedBatch { epoch, format, in_layer, records });
+        let keys = members
+            .iter()
+            .map(|&idx| self.records[idx as usize].cache_key());
+        let mut encoded = pyramid.encoded.lock().unwrap_or_else(|e| e.into_inner());
+        // Reuse the previous batch's record buffer: a blurred frame re-encodes every frame.
+        match encoded.as_mut() {
+            Some(enc) => {
+                (enc.epoch, enc.format, enc.in_layer) = (epoch, format, in_layer);
+                enc.records.clear();
+                enc.records.extend(keys);
+            }
+            None => {
+                *encoded = Some(EncodedBatch {
+                    epoch,
+                    format,
+                    in_layer,
+                    records: keys.collect(),
+                })
+            }
+        }
+        true
     }
 }
 
-/// Writes the `SLOTS` dynamic uniform entries for `record` into `dst`.
-pub(crate) fn write_record_uniforms(dst: &mut [u8], record: &Record, share: f32, pyramid_size: [u32; 2], corner: [f32; 2], held: [f32; 2]) {
+#[cold]
+#[inline(never)]
+fn log_encode_batch_fallback(
+    reason: &'static str,
+    format: wgpu::TextureFormat,
+    in_layer: bool,
+    first: &[(wgpu::TextureFormat, wgpu::BindGroup)],
+    members: usize,
+) {
+    crate::gpu_log_fallback_once(("backdrop_blur::encode_batch", reason, format, in_layer), || {
+        let bound: Vec<wgpu::TextureFormat> = first.iter().map(|(f, _)| *f).collect();
+        format!(
+            "rune: backdrop_blur encode_batch skipped ({reason}: format={format:?}, in_layer={in_layer}, members={members}, bound_formats={bound:?})"
+        )
+    });
+}
+
+/// Writes the `SLOTS` dynamic uniform entries for `record` into `dst` and returns the record's
+/// `place` vector (`[virt_origin.x, virt_origin.y, extent.x, extent.y]`).
+pub(crate) fn write_record_uniforms(dst: &mut [u8], record: &Record, share: f32, pyramid_size: [u32; 2], corner: [f32; 2], held: [f32; 2]) -> [f32; 4] {
     let extent = [pyramid_size[0] as f32 * 2.0, pyramid_size[1] as f32 * 2.0];
     let virt_origin = [
         record.origin[0] - record.tile_origin[0] as f32 * 2.0,
@@ -577,4 +656,5 @@ pub(crate) fn write_record_uniforms(dst: &mut [u8], record: &Record, share: f32,
         let at = (record.slot * SLOTS + m) * SLOT as usize;
         dst[at..at + std::mem::size_of::<Level>()].copy_from_slice(bytemuck::bytes_of(&level));
     }
+    place
 }

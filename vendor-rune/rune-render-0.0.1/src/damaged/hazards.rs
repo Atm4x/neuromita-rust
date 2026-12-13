@@ -1,18 +1,31 @@
 //! Spatial disjointness checks and previous-frame hazard snapshots for GPU partial damage.
 //!
-//! A frame with a `BackdropBlur` or a turned/blurred `Layer` can still take retained partial
-//! damage when:
-//! 1. No active `El::shader` layer is present (custom fragment shaders remain globally whole-frame
-//!    per #4369).
-//! 2. Every active `BackdropBlur` and non-in-place `Layer` has finite geometry matching the
-//!    previous kept frame identically (so additions, removals, moves, resizes, angle/blur/clip/
-//!    opacity/ancestor changes, and content edits inside turned/blurred layers always trigger a
-//!    full redraw).
-//! 3. Every armed dirty rectangle is strictly disjoint from both old and new expanded footprints:
-//!    each `BackdropBlur`'s `+3σ + 2` sample region plus a 1 px bilinear border (unioned with its
-//!    composite quad bounds and transformed through any enclosing isolated layer turns/blurs), and
-//!    each turned/blurred `Layer`'s unrotated local bounds and ancestor-transformed screen bounds
-//!    plus a 1 px AA/bilinear border. A `BackdropBlur`'s `+3σ` source halo may still be overlapped
+//! A frame with a `BackdropBlur` or a non-in-place `Layer` (turned, blurred, element shader,
+//! linear alpha mask, motion blur, drop shadow, scroll-fade blur, or per-layer `fade_stops`) can
+//! still take retained partial damage when:
+//! 1. No unsettled/pending `El::shader` compile or `Isolation` breaker check is in flight, and
+//!    every active hazard has finite geometry and parameters.
+//! 2. Every active `BackdropBlur` matches the previous kept frame identically and every armed
+//!    dirty rectangle stays strictly disjoint from its expanded footprint (with prefix-proven halo
+//!    and cached-pyramid exemptions below).
+//! 3. Every active non-in-place `Layer` satisfies its [`LayerPartialMode`] soundness contract:
+//!    - `DisjointOnly` (turned, `free`, blurred, motion-blurred, drop-shadowed, scroll-fade-blurred,
+//!      or enclosed in any non-pointwise ancestor): matches the previous kept frame identically and
+//!      is strictly disjoint from every dirty rectangle (in both local and transformed screen
+//!      bounds).
+//!    - `SelfContained` (axis-aligned `El::shader` with no spatial spread beyond its bounds and no
+//!      non-pointwise ancestor): when unchanged, may be disjoint or overlapped (its full offscreen
+//!      shader pass encodes before scissored composite); when added, removed, or modified, every
+//!      pixel of both old and new bounds must be completely covered by `rects` (so non-local reads
+//!      like #4369 never leave stale pixels outside `rects`).
+//!    - `Pointwise` (axis-aligned `El::mask_*` or per-layer `fade_stops` with no spatial spread
+//!      and no non-pointwise ancestor): may stay partial when unchanged, when only rendered
+//!      children inside it change, or when added, removed, or parameter-modified if `rects`
+//!      completely covers both old and new bounds.
+//!    When a GPU `ScrollBlit` shift is armed (`!mode.allow_layer_redraw`), all layers fall back to
+//!    `DisjointOnly` because copied scroll regions are not redrawn.
+//!
+//! A `BackdropBlur`'s `+3σ` source halo may still be overlapped
 //!    when global `fade_stops` are unchanged and the retained frame shares a byte-identical
 //!    instance prefix through `blur.at` (so only instances painted strictly after the blur
 //!    changed). Its composite quad (`rect ∩ clip + 1 px`) may also be overlapped under the same
@@ -22,9 +35,10 @@
 //!    blur passes. Every blur painted at or after the first changed index, or without a valid
 //!    cached tile, still falls back to whole-frame redraw.
 
-use super::cull::{effect_pixel_bounds, rect_empty, rect_union, u32_rect_to_i32};
-use super::{DamageState, INSTANCE_WORDS, Instance, Kind, LAYER_MASK_PARAM, LAYER_MOTION_BLUR_PARAM, LAYER_SCROLL_FADE_BLUR_PARAM, LAYER_SHADER_PARAM, MAX_RECTS, Renderer};
-use crate::backdrop_blur;
+use super::cull::rect_empty;
+use super::{DamageState, INSTANCE_WORDS, Instance, Kind, LAYER_DROP_SHADOW_PARAM, LAYER_MASK_PARAM, LAYER_MOTION_BLUR_PARAM, LAYER_SCROLL_FADE_BLUR_PARAM, LAYER_SHADER_PARAM};
+
+mod in_place;
 
 /// Canonical IEEE-754 `f32` bit pattern with `-0.0` normalized to `+0.0`.
 #[inline]
@@ -93,6 +107,16 @@ pub fn rect_intersects(a: &[i32; 4], b: &[i32; 4]) -> bool {
     !rect_empty(a) && !rect_empty(b) && a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
 }
 
+/// Whether every pixel in half-open `b` is contained within at least one rectangle in `rects`
+/// (empty `b` is trivially covered).
+#[inline]
+pub fn rect_covers(rects: &[[i32; 4]], b: &[i32; 4]) -> bool {
+    rect_empty(b)
+        || rects.iter().any(|r| {
+            !rect_empty(r) && r[0] <= b[0] && r[1] <= b[1] && r[2] >= b[2] && r[3] >= b[3]
+        })
+}
+
 /// Folded signature of every enclosing inline clip and isolated ancestor layer (`parent` chain).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EnclosingLayerSig {
@@ -159,14 +183,35 @@ pub enum LayerContentSig {
     Cached { target_identity: u64, cache: Option<(u64, u64)>, content_size: [u32; 2] },
 }
 
-/// Snapshot of one active non-in-place (`turn`, `free`, or `blur > 0`) isolated `Layer`.
+/// How an active non-in-place [`LayerHazard`] interacts with retained partial-damage rectangles.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LayerPartialMode {
+    /// Spatial spread or coordinate transform (`turn`, `free`, `blur`, `motion_blur`,
+    /// `drop_shadow`, `scroll_fade_blur`, or enclosed in any non-pointwise ancestor): must stay
+    /// unchanged and strictly disjoint from every dirty rectangle.
+    #[default]
+    DisjointOnly = 0,
+    /// Axis-aligned offscreen pass with non-local intra-layer reads (`El::shader`, no spatial
+    /// spread beyond its bounds and no non-pointwise ancestor): may stay partial when unchanged
+    /// (disjoint or overlapped) or when added, removed, or changed if `rects` completely covers
+    /// both old and new bounds (preserving #4369 soundness).
+    SelfContained = 1,
+    /// Axis-aligned pointwise 1:1 layer (`El::mask_*` or per-layer `fade_stops`, no spatial
+    /// spread and no non-pointwise ancestor): may stay partial when unchanged, when only rendered
+    /// children inside it change, or when added, removed, or modified if `rects` completely covers
+    /// both old and new bounds.
+    Pointwise = 2,
+}
+
+/// Snapshot of one active non-in-place isolated `Layer`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LayerHazard {
     /// Unrotated (local-space) bounds `[x0, y0, x1, y1)` + 1 px pad, catching unrotated child
     /// bounds reported by `Damage::plan` or `arm_loop`.
     pub local_bounds: [i32; 4],
     /// Window/screen-space bounds `[x0, y0, x1, y1)` transformed through this layer's and every
-    /// active ancestor's `turn` and `+3σ` `blur` growth + 1 px AA/bilinear pad.
+    /// active ancestor's `turn`, `+3σ` `blur`, motion-blur, and drop-shadow reach + 1 px pad.
     pub screen_bounds: [i32; 4],
     pub rect_bits: [u32; 4],
     pub clip_bits: [u32; 4],
@@ -178,17 +223,46 @@ pub struct LayerHazard {
     pub free: bool,
     pub fade: [u32; 4],
     pub hole_bits: [u32; 4],
+    /// Dual 64-bit hash of effect-specific parameters (shader spec/uniforms/time/bound textures,
+    /// linear mask stops/box/angle, motion blur, drop shadow, scroll-fade blur, or per-layer
+    /// `fade_stops`); `(0, 0)` when none of those effects are attached.
+    pub effect_sig: (u64, u64),
+    /// Partial-damage soundness class for this layer.
+    pub partial_mode: LayerPartialMode,
     pub content: LayerContentSig,
+}
+
+impl LayerHazard {
+    /// Whether `self` and `other` have identical bounds, clip, enclosing chain, compositing
+    /// parameters, effect signature, and partial mode (differing at most in `content`).
+    #[inline]
+    pub fn same_envelope_and_effect(&self, other: &Self) -> bool {
+        self.local_bounds == other.local_bounds
+            && self.screen_bounds == other.screen_bounds
+            && self.rect_bits == other.rect_bits
+            && self.clip_bits == other.clip_bits
+            && self.enclosing == other.enclosing
+            && self.opacity_bits == other.opacity_bits
+            && self.blur_bits == other.blur_bits
+            && self.blend == other.blend
+            && self.turn_bits == other.turn_bits
+            && self.free == other.free
+            && self.fade == other.fade
+            && self.hole_bits == other.hole_bits
+            && self.effect_sig == other.effect_sig
+            && self.partial_mode == other.partial_mode
+    }
 }
 
 /// Non-in-place layer hazards recorded at the end of `prepare_layers`.
 #[derive(Clone, Debug, Default)]
 pub struct LayerHazards {
-    /// True when any active `Render`/`Cached` layer has a custom `El::shader` (#4369).
+    /// True when an unsettled/pending `El::shader` compile or `Isolation` breaker check is in
+    /// flight, forcing whole-frame redraws until compilation and isolation settle.
     pub has_shader: bool,
     /// True when any active non-in-place layer had non-finite geometry, transform, or clip inputs.
     pub non_finite: bool,
-    /// Index-independent snapshot of active turned/free/blurred isolated layers.
+    /// Index-independent snapshot of active non-in-place isolated layers.
     pub entries: Vec<LayerHazard>,
     /// Inclusive `(begin, end)` instance index spans for fast `arm_loop` / `arm_cycle` slot checks.
     pub scopes: Vec<(u32, u32)>,
@@ -210,6 +284,9 @@ pub struct FrameRenderMode {
     pub dst_copy_src: bool,
     pub srgb_blend: bool,
     pub fade_stops: [u32; 2],
+    /// Whether `rects` are redrawn by the partial render pass (false while a GPU `ScrollBlit`
+    /// shift is armed, since copied scroll regions must stay strictly disjoint from every layer).
+    pub allow_layer_redraw: bool,
 }
 
 /// Painter-order prefix knowledge for exempting a `BackdropBlur`'s `+3σ` source halo (never its
@@ -275,6 +352,17 @@ impl HazardScratch {
         self.state = ArmedPrefixState::None;
     }
 
+    #[inline]
+    pub fn heap_bytes(&self) -> usize {
+        self.blurs.capacity().saturating_mul(std::mem::size_of::<BlurHazard>())
+            .saturating_add(self.pending_prefix.capacity().saturating_mul(std::mem::size_of::<Instance>()))
+    }
+
+    pub fn trim_unused(&mut self) {
+        super::trim::shrink_vec_hysteresis(&mut self.blurs, 16);
+        super::trim::shrink_vec_hysteresis(&mut self.pending_prefix, 64);
+    }
+
     fn copy_blur_prefix(&mut self, instances: &[Instance]) {
         self.pending_prefix.clear();
         if let Some(last) = instances.iter().rposition(|i| i.kind() == Some(Kind::BackdropBlur)) {
@@ -318,6 +406,7 @@ impl DamageState {
             self.hazard_scratch.copy_blur_prefix(instances);
             self.hazard_scratch.state = ArmedPrefixState::Seed { count };
         }
+        self.sync_gauge();
     }
 }
 
@@ -448,32 +537,124 @@ pub fn check_hazards_for_rects(
     {
         return Err("backdrop blur");
     }
-    if curr_layers.has_shader || curr_layers.non_finite {
-        return Err("layer");
-    }
-    let layer_hit = |l: &LayerHazard| {
-        rects.iter().any(|r| rect_intersects(r, &l.local_bounds) || rect_intersects(r, &l.screen_bounds))
-    };
+    check_layer_hazards(prev.map(|p| p.layers.as_slice()), curr_layers, rects, mode)?;
     if let Some(prev) = prev
-        && (prev.layers != curr_layers.entries || prev.layers.iter().any(layer_hit))
-    {
-        return Err("layer");
-    }
-    if !curr_layers.entries.is_empty() && (!mode.viewport_matches || curr_layers.entries.iter().any(layer_hit)) {
-        return Err("layer");
-    }
-    if let Some(prev) = prev
-        && (!curr_blurs.is_empty() || !curr_layers.entries.is_empty())
+        && (!curr_blurs.is_empty() || !curr_layers.entries.is_empty() || !prev.layers.is_empty())
     {
         let why = if !curr_blurs.is_empty() { "backdrop blur" } else { "layer" };
         if prev.srgb_blend != mode.srgb_blend {
             return Err(why);
         }
         let uses_fade = curr_blurs.iter().any(|b| b.has_fade)
-            || curr_layers.entries.iter().any(|l| l.fade != [0; 4]);
+            || curr_layers.entries.iter().any(|l| l.fade != [0; 4])
+            || prev.layers.iter().any(|l| l.fade != [0; 4]);
         if uses_fade && prev.fade_stops != mode.fade_stops {
             return Err(why);
         }
+    }
+    Ok(())
+}
+
+fn check_layer_hazards(
+    prev: Option<&[LayerHazard]>,
+    curr: &LayerHazards,
+    rects: &[[i32; 4]],
+    mode: FrameRenderMode,
+) -> Result<(), &'static str> {
+    if curr.has_shader || curr.non_finite {
+        return Err("layer");
+    }
+    if !curr.entries.is_empty() && !mode.viewport_matches {
+        return Err("layer");
+    }
+    let eff_mode = |l: &LayerHazard| {
+        if mode.allow_layer_redraw {
+            l.partial_mode
+        } else {
+            LayerPartialMode::DisjointOnly
+        }
+    };
+    let layer_hit = |l: &LayerHazard| {
+        rects
+            .iter()
+            .any(|r| rect_intersects(r, &l.local_bounds) || rect_intersects(r, &l.screen_bounds))
+    };
+    let layer_covered = |l: &LayerHazard| {
+        rect_covers(rects, &l.local_bounds) && rect_covers(rects, &l.screen_bounds)
+    };
+    let unchanged_ok = |l: &LayerHazard| match eff_mode(l) {
+        LayerPartialMode::DisjointOnly => !layer_hit(l),
+        LayerPartialMode::SelfContained | LayerPartialMode::Pointwise => true,
+    };
+    let changed_ok = |l: &LayerHazard| match eff_mode(l) {
+        LayerPartialMode::DisjointOnly => false,
+        LayerPartialMode::SelfContained | LayerPartialMode::Pointwise => layer_covered(l),
+    };
+    let Some(prev) = prev else {
+        for l in &curr.entries {
+            match eff_mode(l) {
+                LayerPartialMode::DisjointOnly => {
+                    if layer_hit(l) {
+                        return Err("layer");
+                    }
+                }
+                LayerPartialMode::SelfContained => {
+                    if layer_hit(l) && !layer_covered(l) {
+                        return Err("layer");
+                    }
+                }
+                LayerPartialMode::Pointwise => {}
+            }
+        }
+        return Ok(());
+    };
+    if prev == curr.entries.as_slice() {
+        return if curr.entries.iter().all(unchanged_ok) { Ok(()) } else { Err("layer") };
+    }
+    let mut start = 0;
+    while start < prev.len() && start < curr.entries.len() && prev[start] == curr.entries[start] {
+        if !unchanged_ok(&curr.entries[start]) {
+            return Err("layer");
+        }
+        start += 1;
+    }
+    let mut p_end = prev.len();
+    let mut c_end = curr.entries.len();
+    while p_end > start && c_end > start && prev[p_end - 1] == curr.entries[c_end - 1] {
+        if !unchanged_ok(&curr.entries[c_end - 1]) {
+            return Err("layer");
+        }
+        p_end -= 1;
+        c_end -= 1;
+    }
+    let prev_mid = &prev[start..p_end];
+    let curr_mid = &curr.entries[start..c_end];
+    let mut c_cursor = 0usize;
+    for p in prev_mid {
+        if let Some(rel) = curr_mid[c_cursor..].iter().position(|c| c == p) {
+            let k = c_cursor + rel;
+            if !curr_mid[c_cursor..k].iter().all(changed_ok) || !unchanged_ok(&curr_mid[k]) {
+                return Err("layer");
+            }
+            c_cursor = k + 1;
+        } else if eff_mode(p) == LayerPartialMode::Pointwise
+            && matches!(p.content, LayerContentSig::Rendered { .. })
+            && let Some(rel) = curr_mid[c_cursor..].iter().position(|c| {
+                p.same_envelope_and_effect(c)
+                    && matches!(c.content, LayerContentSig::Rendered { .. })
+            })
+        {
+            let k = c_cursor + rel;
+            if !curr_mid[c_cursor..k].iter().all(changed_ok) {
+                return Err("layer");
+            }
+            c_cursor = k + 1;
+        } else if !changed_ok(p) {
+            return Err("layer");
+        }
+    }
+    if !curr_mid[c_cursor..].iter().all(changed_ok) {
+        return Err("layer");
     }
     Ok(())
 }
@@ -500,8 +681,10 @@ pub fn check_patched_slots(
                 || inst.params[3] == LAYER_MASK_PARAM
                 || inst.params[3] == LAYER_MOTION_BLUR_PARAM
                 || inst.params[3] == LAYER_SCROLL_FADE_BLUR_PARAM
+                || inst.params[3] == LAYER_DROP_SHADOW_PARAM
                 || inst.is_affine_layer()
-                || inst.is_perspective_layer())
+                || inst.is_perspective_layer()
+                || inst.layer_fade_stops().is_some())
     };
     for &slot in slots {
         let idx = slot as usize;
@@ -518,253 +701,4 @@ pub fn check_patched_slots(
         }
     }
     Ok(())
-}
-
-impl Renderer {
-    /// Clamps the armed `BackdropBlur` prefix check at `first_dirty_image` so an in-place
-    /// `Pixels` update painted at or before a blur forces a whole-frame redraw when its rect
-    /// overlaps that blur's `+3σ` sample region.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub fn note_armed_dirty_image(&self, instances: &[Instance], first_dirty_image: Option<usize>) {
-        if first_dirty_image.is_some() {
-            super::lock(&self.damage).record_armed_prefix_with_dirty_image(instances, first_dirty_image);
-        }
-    }
-
-    fn hazard_render_mode(&self, size: (u32, u32), dst_copy_src: bool) -> FrameRenderMode {
-        FrameRenderMode {
-            viewport_matches: self.layers.viewport == size,
-            dst_copy_src,
-            srgb_blend: self.srgb_blend,
-            fade_stops: [f32_bits(self.fade_stops[0]), f32_bits(self.fade_stops[1])],
-        }
-    }
-
-    /// Non-spatial blockers that always disallow retained partial redraw regardless of dirty rects.
-    pub fn non_spatial_in_place(&self, slots: bool) -> Result<(), &'static str> {
-        let blocked_effect = self.effects.iter().any(|(_, i)| {
-            i.kind() != Some(Kind::BackdropBlur) && (!slots || i.params[0] != 0.0)
-        });
-        if blocked_effect {
-            return Err("effect");
-        }
-        if self.surfaces.as_ref().is_some_and(|s| !s.draws_nothing()) {
-            return Err("surface");
-        }
-        Ok(())
-    }
-
-    /// Checks non-spatial blockers and `slots` against `instances` and active non-in-place layers.
-    pub fn check_cycle_slots(
-        &self,
-        slots_ok: bool,
-        slots: &[u32],
-        instances: &[Instance],
-    ) -> Result<(), &'static str> {
-        self.non_spatial_in_place(slots_ok)?;
-        check_patched_slots(slots, instances, None, &self.layers.hazards)
-    }
-
-    fn collect_blur_hazards(
-        &self,
-        size: (u32, u32),
-        prev_pyramid: Option<(Option<u64>, usize)>,
-        out: &mut Vec<BlurHazard>,
-    ) -> Result<(), &'static str> {
-        out.clear();
-        let mut any_blur = false;
-        let single_batch = self.is_backdrop_blur_single_batch();
-        let w = size.0.min(i32::MAX as u32) as i32;
-        let h = size.1.min(i32::MAX as u32) as i32;
-        for &(at, ref inst) in &self.effects {
-            if inst.kind() != Some(Kind::BackdropBlur) {
-                continue;
-            }
-            let Some((target, _inline_clip)) = self.effect_target(at) else {
-                continue;
-            };
-            any_blur = true;
-            if !inst.rect.iter().all(|v| v.is_finite())
-                || !inst.clip.iter().all(|v| v.is_finite())
-                || !inst.params[0].is_finite()
-                || inst.params[0] < 0.0
-            {
-                return Err("backdrop blur");
-            }
-            let enclosing = self.layers.enclosing_layer_sig_for_instance(at).ok_or("backdrop blur")?;
-            let Some(plan) = backdrop_blur::plan_region(inst, self.layers.viewport) else {
-                continue;
-            };
-            let clipped_rect = [
-                inst.rect[0].max(inst.clip[0]),
-                inst.rect[1].max(inst.clip[1]),
-                (inst.rect[0] + inst.rect[2]).min(inst.clip[2]),
-                (inst.rect[1] + inst.rect[3]).min(inst.clip[3]),
-            ];
-            let mut rect_bounds = padded_edges_to_i32(clipped_rect, 1.0, size).ok_or("backdrop blur")?;
-            let mut bounds = padded_edges_to_i32(plan.region, 1.0, size).ok_or("backdrop blur")?;
-            bounds = rect_union(bounds, effect_pixel_bounds(inst, w, h));
-            if let Some(layer_idx) = target {
-                let screen_rect = self
-                    .layers
-                    .transform_edges_to_screen(layer_idx, clipped_rect, true)
-                    .ok_or("backdrop blur")?;
-                rect_bounds = rect_union(
-                    rect_bounds,
-                    padded_edges_to_i32(screen_rect, 1.0, size).ok_or("backdrop blur")?,
-                );
-                let screen_edges = self
-                    .layers
-                    .transform_edges_to_screen(layer_idx, plan.region, true)
-                    .ok_or("backdrop blur")?;
-                let screen_bounds = padded_edges_to_i32(screen_edges, 1.0, size).ok_or("backdrop blur")?;
-                bounds = rect_union(bounds, screen_bounds);
-            }
-            let mut instance_words = [0u32; INSTANCE_WORDS];
-            instance_words.copy_from_slice(bytemuck::cast_slice(std::slice::from_ref(inst)));
-            let prepared = self.has_backdrop_blur_at(at);
-            let cache_eligible = target.is_none() && single_batch && prepared;
-            let pyramid_cached = cache_eligible
-                && prev_pyramid.is_some_and(|(epoch, dirty_from)| {
-                    (at as usize) < dirty_from
-                        && epoch.is_some_and(|e| self.has_cached_backdrop_blur(at, self.format, e))
-                });
-            out.push(BlurHazard {
-                at,
-                rect_bounds,
-                bounds,
-                instance_words,
-                region_bits: f32x4_bits(plan.region),
-                has_fade: inst.fade != [0; 4],
-                prepared,
-                is_root: target.is_none(),
-                enclosing,
-                cache_eligible,
-                pyramid_cached,
-            });
-        }
-        if (any_blur && self.layers.viewport != size) || (!any_blur && self.has_backdrop_blur()) {
-            return Err("backdrop blur");
-        }
-        Ok(())
-    }
-
-    pub fn check_i32_rects_in_place(
-        &self,
-        slots: bool,
-        rects: &[[i32; 4]],
-        size: (u32, u32),
-        first_changed: Option<usize>,
-    ) -> Result<(), &'static str> {
-        self.non_spatial_in_place(slots)?;
-        let mut d = super::lock(&self.damage);
-        let mut curr_blurs = std::mem::take(&mut d.hazard_scratch.blurs);
-        let mode = self.hazard_render_mode(size, true);
-        let hint = BlurPrefix { first_changed, allow_seed_halo: false };
-        let prev = d.retained.as_current().map(|k| &k.hazards);
-        let prev_pyramid = prev.map(|p| (p.pyramid_epoch, p.pyramid_dirty_from));
-        let res = self.collect_blur_hazards(size, prev_pyramid, &mut curr_blurs).and_then(|()| {
-            check_hazards_for_rects(prev, &curr_blurs, &self.layers.hazards, rects, mode, hint)
-        });
-        curr_blurs.clear();
-        d.hazard_scratch.blurs = curr_blurs;
-        res
-    }
-
-    pub fn check_u32_rects_in_place(
-        &self,
-        slots: bool,
-        rects: &[[u32; 4]],
-        size: (u32, u32),
-        first_changed: Option<usize>,
-    ) -> Result<(), &'static str> {
-        let count = rects.len().min(MAX_RECTS);
-        let mut buf = [[0i32; 4]; MAX_RECTS];
-        for (dst, &src) in buf[..count].iter_mut().zip(&rects[..count]) {
-            *dst = u32_rect_to_i32(src);
-        }
-        self.check_i32_rects_in_place(slots, &buf[..count], size, first_changed)
-    }
-
-    /// Validates `d.armed` against non-spatial blockers, current frame hazards, and (when the
-    /// retained texture is current) previous frame hazards. Snapshots hazards and the active blur
-    /// instance prefix on catch-up whole frames, and updates the stored prefix when a partial
-    /// frame changes instances before the last active blur.
-    pub fn check_armed_in_place(
-        &self,
-        d: &mut DamageState,
-        slots: bool,
-        dst: &wgpu::Texture,
-    ) -> Result<(), &'static str> {
-        self.non_spatial_in_place(slots)?;
-        let dst_size = (dst.width(), dst.height());
-        let dst_copy_src = dst.usage().contains(wgpu::TextureUsages::COPY_SRC);
-        let count = d.armed.len().min(MAX_RECTS);
-        let mut buf = [[0i32; 4]; MAX_RECTS];
-        for (dst, &src) in buf[..count].iter_mut().zip(&d.armed[..count]) {
-            *dst = u32_rect_to_i32(src);
-        }
-        let mut scratch = std::mem::take(&mut d.hazard_scratch);
-        let mode = self.hazard_render_mode(dst_size, dst_copy_src);
-        let mut verified_prefix = false;
-        let prev_pyramid = d.retained.as_current().map(|k| (k.hazards.pyramid_epoch, k.hazards.pyramid_dirty_from));
-        let res = self.collect_blur_hazards(dst_size, prev_pyramid, &mut scratch.blurs).and_then(|()| {
-            let prev = d.retained.as_current().map(|k| &k.hazards);
-            let hint = match (prev, scratch.state) {
-                (Some(p), ArmedPrefixState::Unchanged { common, count })
-                    if count == self.count && prefix_matches_blurs(&p.prefix, &scratch.blurs) =>
-                {
-                    verified_prefix = true;
-                    BlurPrefix { first_changed: Some(common), allow_seed_halo: false }
-                }
-                (Some(_), ArmedPrefixState::Changed { common, count })
-                    if count == self.count
-                        && prefix_matches_blurs(&scratch.pending_prefix, &scratch.blurs) =>
-                {
-                    verified_prefix = true;
-                    BlurPrefix { first_changed: Some(common), allow_seed_halo: false }
-                }
-                (None, ArmedPrefixState::Seed { count })
-                    if count == self.count
-                        && prefix_matches_blurs(&scratch.pending_prefix, &scratch.blurs) =>
-                {
-                    verified_prefix = true;
-                    BlurPrefix { first_changed: None, allow_seed_halo: true }
-                }
-                _ => BlurPrefix::NONE,
-            };
-            check_hazards_for_rects(prev, &scratch.blurs, &self.layers.hazards, &buf[..count], mode, hint)
-        });
-        if res.is_ok()
-            && let Some((k, is_current)) = d.retained.as_allocated_mut()
-        {
-            let keep_len = max_blur_prefix_len(&scratch.blurs);
-            if !is_current {
-                k.hazards.replace_from(&mut scratch.blurs, &self.layers.hazards.entries, mode);
-                if verified_prefix {
-                    std::mem::swap(&mut k.hazards.prefix, &mut scratch.pending_prefix);
-                    k.hazards.prefix.truncate(keep_len);
-                } else {
-                    k.hazards.prefix.clear();
-                }
-            } else if let ArmedPrefixState::Changed { common, .. } = scratch.state {
-                std::mem::swap(&mut k.hazards.blurs, &mut scratch.blurs);
-                k.hazards.pyramid_dirty_from = k.hazards.pyramid_dirty_from.min(common);
-                if verified_prefix {
-                    std::mem::swap(&mut k.hazards.prefix, &mut scratch.pending_prefix);
-                    k.hazards.prefix.truncate(keep_len);
-                } else {
-                    k.hazards.prefix.clear();
-                    k.hazards.pyramid_epoch = None;
-                }
-            } else if !verified_prefix {
-                k.hazards.prefix.clear();
-                k.hazards.pyramid_epoch = None;
-            }
-        }
-        scratch.blurs.clear();
-        scratch.reset_armed();
-        d.hazard_scratch = scratch;
-        res
-    }
 }

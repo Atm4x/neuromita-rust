@@ -3,105 +3,18 @@
 //! barriers, and full [`SceneSnapshot`] recovery payloads.
 
 use rune_motion::{Decay, Spring, Vec2};
-use rustc_hash::FxHashMap;
 
-use super::geom::{ClampedEdges, PopulatedRange, PresentRect};
+use super::geom::{PopulatedRange, PresentRect};
 use super::types::{
     DeviceGeneration, FallbackReason, HitRegion, ResourceFence, RetainedLayerDesc, RetainedLayerId,
-    SceneGeneration, SurfaceGeneration, TargetGeneration, sanitize_vec2,
+    SceneGeneration, SurfaceGeneration, TargetGeneration,
 };
 
-#[inline]
-fn is_instant_spring(spring: Option<Spring>) -> bool {
-    match spring {
-        None => true,
-        Some(s) => s == Spring::NONE,
-    }
-}
+mod batch;
+mod scroll;
 
-/// How an app-committed scroll offset merges with in-flight presenter scroll deltas.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum ScrollCommitMode {
-    /// Preserve unacknowledged presenter scroll delta (`presenter_delta_total - acked_delta`)
-    /// on top of `committed_offset` so layout anchor adjustments apply without double-scrolling.
-    #[default]
-    Reconcile,
-    /// Authoritative programmatic jump: discard momentum, rebase cumulative delta to zero,
-    /// advance `scroll_epoch`, and snap to `committed_offset` (still clamped to [`PopulatedRange`]).
-    AuthoritativeJump,
-}
-
-/// App-thread scroll commit correction sent inside a [`PropertyUpdate::ScrollCommit`].
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ScrollCommitCorrection {
-    /// Scroll offset committed by the app (including any anchor correction).
-    pub committed_offset: Vec2,
-    /// Cumulative presenter scroll delta already folded into `committed_offset`, copied from
-    /// the latest [`ScrollReport::cumulative_presenter_delta`] processed by the app.
-    pub acked_presenter_delta: [f64; 2],
-    /// Monotonic scroll epoch fencing out pre-snapshot and pre-jump acknowledgements.
-    /// For [`ScrollCommitMode::AuthoritativeJump`], `0` applies unconditionally.
-    pub scroll_epoch: u64,
-    /// Monotonic [`ScrollReport::seq`] acknowledged by this commit.
-    pub acked_seq: u64,
-    pub mode: ScrollCommitMode,
-}
-
-impl ScrollCommitCorrection {
-    /// Builds a reconciling correction from the last [`ScrollReport`] folded into `committed_offset`.
-    #[inline]
-    pub fn reconcile_from(report: &ScrollReport, committed_offset: Vec2) -> Self {
-        Self {
-            committed_offset,
-            acked_presenter_delta: report.cumulative_presenter_delta,
-            scroll_epoch: report.scroll_epoch,
-            acked_seq: report.seq,
-            mode: ScrollCommitMode::Reconcile,
-        }
-    }
-
-    /// Builds an unconditional authoritative jump canceling active momentum and rebasing delta.
-    #[inline]
-    pub fn authoritative_jump(committed_offset: Vec2, acked_seq: u64) -> Self {
-        Self {
-            committed_offset,
-            acked_presenter_delta: [0.0, 0.0],
-            scroll_epoch: 0,
-            acked_seq,
-            mode: ScrollCommitMode::AuthoritativeJump,
-        }
-    }
-
-    /// Builds an epoch-fenced authoritative jump rejected if `scroll_epoch` predates the live epoch.
-    #[inline]
-    pub fn authoritative_jump_in_epoch(
-        committed_offset: Vec2,
-        scroll_epoch: u64,
-        acked_seq: u64,
-    ) -> Self {
-        Self {
-            committed_offset,
-            acked_presenter_delta: [0.0, 0.0],
-            scroll_epoch,
-            acked_seq,
-            mode: ScrollCommitMode::AuthoritativeJump,
-        }
-    }
-}
-
-/// Scroll progress emitted by the presenter so the app can reconcile commits without double-applying
-/// already-presented scroll deltas or mixing pre/post-recovery epochs.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ScrollReport {
-    pub layer: RetainedLayerId,
-    /// Monotonic epoch of the scroll track that produced this report.
-    pub scroll_epoch: u64,
-    pub seq: u64,
-    pub presented_offset: Vec2,
-    pub cumulative_presenter_delta: [f64; 2],
-    pub velocity: Vec2,
-    pub clamped_edges: ClampedEdges,
-}
+pub use batch::PatchBatch;
+pub use scroll::{ScrollCommitCorrection, ScrollCommitMode, ScrollReport};
 
 /// Ordered structural scene delta.
 ///
@@ -315,7 +228,11 @@ impl ScenePatch {
     /// Structural operations remain in their exact authored order. Returns the number of newly
     /// folded property updates.
     pub fn coalesce_in_place(&mut self) -> u64 {
-        let mut batch = PatchBatch::default();
+        // Coalescing never adds ops, so the input count bounds the output.
+        let mut batch = PatchBatch {
+            ops: Vec::with_capacity(self.ops.len()),
+            ..PatchBatch::default()
+        };
         for op in self.ops.drain(..) {
             match op {
                 PatchOp::Structural(s) => batch.push_structural(s),
@@ -348,216 +265,6 @@ impl ScenePatch {
         self.coalesced_count = self.coalesced_count.saturating_add(newer.coalesced_count);
         self.ops.extend(newer.ops);
         Ok(self.coalesce_in_place())
-    }
-}
-
-/// Incremental builder that coalesces superseded [`PropertyUpdate`]s between structural and phase
-/// barriers while preserving strict ordering of every [`StructuralOp`], FLIP/fade-in starts,
-/// `PopulatedRange` updates, and composition-pin boundaries.
-#[derive(Clone, Debug, Default)]
-pub struct PatchBatch {
-    ops: Vec<PatchOp>,
-    pending: Vec<Option<PropertyUpdate>>,
-    index: FxHashMap<(RetainedLayerId, PropSlot), usize>,
-    coalesced: u64,
-}
-
-impl PatchBatch {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Appends a non-droppable [`StructuralOp`], flushing pending property updates first.
-    ///
-    /// When `op` is [`StructuralOp::Remove`], superseded pending properties for that removed layer
-    /// in the current segment are discarded because the layer is about to disappear.
-    pub fn push_structural(&mut self, op: StructuralOp) {
-        if let StructuralOp::Remove { id } = &op {
-            let removed_id = *id;
-            for slot in &mut self.pending {
-                if let Some(prop) = slot
-                    && prop.layer_id() == removed_id
-                {
-                    *slot = None;
-                    self.coalesced = self.coalesced.saturating_add(1);
-                }
-            }
-            self.index
-                .retain(|&(layer_id, _), _| layer_id != removed_id);
-        }
-        self.flush_pending();
-        self.ops.push(PatchOp::Structural(op));
-    }
-
-    /// Appends a [`PropertyUpdate`], coalescing with a compatible pending update of the same slot
-    /// since the last structural or phase barrier.
-    pub fn push_property(&mut self, prop: PropertyUpdate) {
-        let layer_id = prop.layer_id();
-        let slot = prop.slot();
-        let key = (layer_id, slot);
-
-        if let Some(&idx) = self.index.get(&key)
-            && let Some(existing) = self.pending.get_mut(idx).and_then(Option::as_mut)
-        {
-            match (*existing, prop) {
-                (
-                    PropertyUpdate::SetTranslation { spring: old_sp, .. },
-                    PropertyUpdate::SetTranslation { spring: new_sp, .. },
-                ) if is_instant_spring(old_sp) && !is_instant_spring(new_sp) => {
-                    // Preserve instant FLIP origin ahead of a subsequent spring animation.
-                }
-                (
-                    PropertyUpdate::SetOpacity { spring: old_sp, .. },
-                    PropertyUpdate::SetOpacity { spring: new_sp, .. },
-                ) if is_instant_spring(old_sp) && !is_instant_spring(new_sp) => {
-                    // Preserve instant fade-in origin ahead of a subsequent spring animation.
-                }
-                (
-                    PropertyUpdate::ScrollDelta { id, delta: a },
-                    PropertyUpdate::ScrollDelta { delta: b, .. },
-                ) => {
-                    let sa = sanitize_vec2(a);
-                    let sb = sanitize_vec2(b);
-                    *existing = PropertyUpdate::ScrollDelta {
-                        id,
-                        delta: Vec2::new(sa.x + sb.x, sa.y + sb.y),
-                    };
-                    self.coalesced = self.coalesced.saturating_add(1);
-                    return;
-                }
-                (
-                    PropertyUpdate::SetOpacity {
-                        force_isolated: old_iso,
-                        ..
-                    },
-                    PropertyUpdate::SetOpacity {
-                        id,
-                        target,
-                        spring,
-                        force_isolated: new_iso,
-                    },
-                ) => {
-                    *existing = PropertyUpdate::SetOpacity {
-                        id,
-                        target,
-                        spring,
-                        force_isolated: new_iso.or(old_iso),
-                    };
-                    self.coalesced = self.coalesced.saturating_add(1);
-                    return;
-                }
-                (
-                    PropertyUpdate::ScrollCommit {
-                        correction: old, ..
-                    },
-                    PropertyUpdate::ScrollCommit {
-                        correction: new, ..
-                    },
-                ) => {
-                    if old.mode == ScrollCommitMode::Reconcile
-                        && new.mode == ScrollCommitMode::Reconcile
-                        && old.scroll_epoch == new.scroll_epoch
-                    {
-                        if new.acked_seq >= old.acked_seq {
-                            *existing = prop;
-                        }
-                        self.coalesced = self.coalesced.saturating_add(1);
-                        return;
-                    }
-                    // Preserve ordering across authoritative jumps or epoch changes.
-                }
-                _ => {
-                    *existing = prop;
-                    self.coalesced = self.coalesced.saturating_add(1);
-                    return;
-                }
-            }
-        }
-
-        self.clear_barrier_slots(layer_id, slot);
-        let idx = self.pending.len();
-        self.pending.push(Some(prop));
-        self.index.insert(key, idx);
-    }
-
-    fn clear_barrier_slots(&mut self, layer_id: RetainedLayerId, slot: PropSlot) {
-        match slot {
-            PropSlot::PopulatedRange => {
-                self.index.remove(&(layer_id, PropSlot::ScrollDelta));
-                self.index.remove(&(layer_id, PropSlot::ScrollMotion));
-                self.index.remove(&(layer_id, PropSlot::ScrollCommit));
-            }
-            PropSlot::Pinned => {
-                self.index.remove(&(layer_id, PropSlot::Translation));
-                self.index.remove(&(layer_id, PropSlot::ScrollDelta));
-                self.index.remove(&(layer_id, PropSlot::ScrollMotion));
-                self.index.remove(&(layer_id, PropSlot::ScrollCommit));
-            }
-            PropSlot::Translation => {
-                self.index.remove(&(layer_id, PropSlot::Pinned));
-            }
-            PropSlot::ScrollCommit => {
-                self.index.remove(&(layer_id, PropSlot::ScrollDelta));
-                self.index.remove(&(layer_id, PropSlot::ScrollMotion));
-                self.index.remove(&(layer_id, PropSlot::PopulatedRange));
-                self.index.remove(&(layer_id, PropSlot::Pinned));
-            }
-            PropSlot::ScrollDelta => {
-                self.index.remove(&(layer_id, PropSlot::ScrollMotion));
-                self.index.remove(&(layer_id, PropSlot::ScrollCommit));
-                self.index.remove(&(layer_id, PropSlot::PopulatedRange));
-                self.index.remove(&(layer_id, PropSlot::Pinned));
-            }
-            PropSlot::ScrollMotion => {
-                self.index.remove(&(layer_id, PropSlot::ScrollDelta));
-                self.index.remove(&(layer_id, PropSlot::ScrollCommit));
-                self.index.remove(&(layer_id, PropSlot::PopulatedRange));
-                self.index.remove(&(layer_id, PropSlot::Pinned));
-            }
-            PropSlot::Opacity | PropSlot::Clip => {}
-        }
-    }
-
-    #[inline]
-    pub fn coalesced_count(&self) -> u64 {
-        self.coalesced
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.ops.is_empty() && self.pending.iter().all(Option::is_none)
-    }
-
-    fn flush_pending(&mut self) {
-        for prop in self.pending.drain(..).flatten() {
-            self.ops.push(PatchOp::Property(prop));
-        }
-        self.index.clear();
-    }
-
-    fn into_ops(mut self) -> Vec<PatchOp> {
-        self.flush_pending();
-        self.ops
-    }
-
-    /// Seals this batch into a versioned [`ScenePatch`].
-    pub fn finish(
-        mut self,
-        seq: u64,
-        scene_gen: SceneGeneration,
-        surface_gen: SurfaceGeneration,
-        device_gen: DeviceGeneration,
-    ) -> ScenePatch {
-        self.flush_pending();
-        ScenePatch {
-            seq,
-            end_seq: seq,
-            scene_gen,
-            surface_gen,
-            device_gen,
-            ops: self.ops,
-            coalesced_count: self.coalesced,
-        }
     }
 }
 

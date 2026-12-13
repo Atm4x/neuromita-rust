@@ -7,7 +7,7 @@
 //! adding the layout's base.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
+use super::submit::TextureUses;
 
 use objc2_metal::{MTLBuffer, MTLSamplerState, MTLTexture};
 use wgpu::custom::*;
@@ -117,8 +117,9 @@ pub(crate) struct GroupRaw {
     #[allow(dead_code, reason = "held to keep samplers referenced via gpuResourceID alive")]
     pub(super) retained_samplers: Vec<Obj<dyn MTLSamplerState>>,
     /// In-flight usage counters of shared textures bound by this group.
-    pub(super) texture_uses: Vec<Arc<AtomicUsize>>,
-    /// Lazy-cleared Private render-target views bound by this group (empty for Classic/image groups).
+    pub(super) texture_uses: Vec<Arc<TextureUses>>,
+    /// Lazy-initialized texture views (Private render targets and uninitialized Shared textures)
+    /// bound by this group.
     pub(super) lazy_views: Vec<(Arc<TextureRaw>, SubresourceRange)>,
     /// Owners of the textures it binds that this backend didn't make.
     #[allow(dead_code, reason = "held, never read")]
@@ -222,6 +223,7 @@ pub(super) fn track_view(group: &mut GroupRaw, view: &ViewRaw) {
         group.texture_uses.push(uses.clone());
     }
     if let Some(tex) = &view.texture
+        && tex.needs_lazy_view()
         && !group.lazy_views.iter().any(|(t, r)| Arc::ptr_eq(t, tex) && *r == view.range)
     {
         group.lazy_views.push((tex.clone(), view.range));
@@ -245,7 +247,7 @@ impl BindGroupLayout {
     ) -> Self {
         let label = desc.label.unwrap_or("bind group layout");
         let mut entries = desc.entries.to_vec();
-        entries.sort_by_key(|e| e.binding);
+        entries.sort_unstable_by_key(|e| e.binding);
         for entry in &entries {
             if let Err(msg) = crate::external_texture::validate_bind_group_layout_entry(device_features, entry, label)
                 .and_then(|()| crate::ray_query::validate_bind_group_layout_entry(device_features, entry, label))
@@ -270,7 +272,7 @@ impl BindGroupLayout {
     /// dev-only `render_msl` translator).
     pub(super) fn from_entries_unchecked(entries: &[wgpu::BindGroupLayoutEntry]) -> Self {
         let mut sorted = entries.to_vec();
-        sorted.sort_by_key(|e| e.binding);
+        sorted.sort_unstable_by_key(|e| e.binding);
         BindGroupLayout { entries: sorted.into(), valid: true }
     }
 }

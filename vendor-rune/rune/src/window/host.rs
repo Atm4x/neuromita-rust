@@ -107,12 +107,14 @@ pub(crate) struct Host {
     /// `WindowHandle::set_aspect_ratio`), retained across native window recreation.
     #[cfg_attr(not(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     pub(in crate::window) aspect_ratio: Option<(f32, f32)>,
-    /// Optional macOS swap-chain frame latency (`App::frame_latency`).
+    /// Optional swap-chain frame latency (`App::frame_latency`, honoured on macOS, Windows, and desktop Unix/Linux).
     pub(in crate::window) frame_latency: Option<u32>,
     /// Opt-in wide-color extended-range sRGB surface (`App::wide_color`).
     pub(in crate::window) wide_color: bool,
     /// Blending transfer space for wide-color surfaces (`App::wide_color_blend`).
     pub(in crate::window) wide_color_blend: crate::WideColorBlend,
+    /// Drawable storage format for wide-color surfaces (`App::wide_color_depth`).
+    pub(in crate::window) wide_color_depth: crate::WideColorDepth,
     /// Swap-chain vsync on desktop platforms (`App::vsync`, default `true`).
     pub(in crate::window) vsync: bool,
     /// Last winit theme applied to the live `self.win`, avoiding redundant `set_theme` calls.
@@ -121,6 +123,7 @@ pub(crate) struct Host {
     pub(in crate::window) hooks: super::geometry::WindowHooks,
     pub(in crate::window) frame_reports: crate::frame::encoded::FrameReports,
     pub(in crate::window) observability: crate::frame::stage::HostObservability,
+    pub(in crate::window) gpu_telemetry: Option<Box<draw::gpu_telemetry::WindowGpuTelemetry>>,
     pub(in crate::window) frame_presented: crate::frame::presented::FramePresentReports,
     pub(in crate::window) after_presented: crate::frame::after_presented::AfterPresentedTracker,
     pub(in crate::window) wake: Waker,
@@ -159,13 +162,14 @@ pub(crate) struct Host {
     pub(in crate::window) cpu_first: crate::CpuFirst,
     pub(in crate::window) keyboard_dispatch: crate::KeyboardDispatch,
     pub(in crate::window) pointer_dispatch: crate::PointerDispatch,
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub(in crate::window) resize_sync: crate::ResizeSync,
     /// Per-window terminal GPU-loss state (`App::gpu_loss_policy`).
     pub(in crate::window) terminal_loss: crate::render::loss_latch::TerminalLoss,
     /// Per-window one-shot device-loss wake guard under `GpuLossPolicy::Recover` (drops before `gpu`).
     pub(in crate::window) recover_wake: gpu_loss::RecoverLossWake,
     pub(in crate::window) prewarm_effects: crate::PrewarmEffects,
+    pub(in crate::window) prewarm_shaders: Vec<crate::ShaderSpec>,
     pub(in crate::window) open_at_start: bool,
     /// `App::float_on_open`: each window maps at a fixed size, then takes its own limits.
     #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]
@@ -223,6 +227,11 @@ pub(crate) struct Host {
     pub(in crate::window) started: bool,
     pub(in crate::window) clock: FrameClock,
     pub(in crate::window) idle: bool,
+    /// Re-entrancy guard held across `Host::draw_with`.
+    pub(in crate::window) in_draw: bool,
+    /// Re-entrancy guard held across macOS synchronous non-live-resize transaction draws.
+    #[cfg(target_os = "macos")]
+    pub(in crate::window) in_sync_resize_draw: bool,
     /// Non-blocking redraw hold armed by `Tx::hold_frame` while waiting for an off-thread reply.
     pub(in crate::window) frame_hold: super::state::FrameHoldState,
     /// Whether the renderer holds what it gives back at rest (`rest`).
@@ -386,10 +395,11 @@ impl Host {
         self.resize_sync.effective().is_enabled()
     }
 
-    /// Publishes what `AppHandle::is_visible` reports.
+    /// Publishes what `AppHandle::is_visible` and `is_minimized` report.
     pub(in crate::window) fn publish(&self) {
         let visible = self.life.shown() && self.win.is_some();
         self.shared.set_visible(visible);
+        self.native_handle.set_shown(visible);
     }
 
     /// Whether this host currently holds a parked `(Arc<Gpu>, Renderer)` ready for reopen.

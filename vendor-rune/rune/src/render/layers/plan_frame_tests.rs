@@ -181,38 +181,47 @@ fn a_frame_never_holds_more_layer_textures_than_dev() {
     assert_eq!(renderer.layers.peak_bytes(), two_targets, "two textures, with the scratch already gone");
 }
 
-/// A growing isolated layer drops every intermediate target it outgrows instead of parking them as
-/// spares, and drops the old target before making the larger one. Closing the settled layer still
-/// parks its target so reopening it allocates nothing.
+/// A growing isolated layer parks replaced targets within the format's bounded spare cap so
+/// oscillating back across prior buckets reuses them with zero new allocations. Closing the
+/// settled layer still parks its target so reopening it allocates nothing.
 #[test]
-fn a_growing_layer_parks_no_outgrown_targets() {
+fn a_growing_layer_parks_bounded_targets_and_reuses_on_oscillation() {
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let mut atlas = crate::text::TextSystem::default().atlas;
     let width = 400.0;
-    let bucket_w = 448u64;
     let bpp = u64::from(renderer.layer_format().block_copy_size(None).unwrap());
+    let spare_cap = spare_bytes_for_bpp(bpp);
     for height in (60..=700).step_by(64) {
         let bucket_h = ((height + 1) as u32).div_ceil(64) * 64;
         let instances = group([0.0, 0.0, width, height as f32], 0.0);
         renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &instances, (512, 768));
-        assert_eq!(renderer.spare_layers(), 0, "outgrown target parked at height {height}");
         assert_eq!(renderer.layer_stats().targets, 1, "only the active target stays live at height {height}");
-        assert_eq!(
-            renderer.layers.peak_bytes(),
-            bucket_w * u64::from(bucket_h) * bpp,
-            "old target drops before the larger one is allocated at height {height}",
+        let spare_bytes: u64 = renderer.layers.spare.iter().map(Renderer::target_bytes).sum();
+        assert!(spare_bytes <= spare_cap, "parked spares stay within spare_cap at height {height}");
+        assert!(
+            renderer.layers.peak_bytes() <= 448 * u64::from(bucket_h) * bpp + spare_cap,
+            "peak bytes stay bounded by active target plus spare_cap at height {height}",
         );
     }
 
-    // Closing the layer still parks its settled target for the next opening.
+    // Oscillating back between settled and small heights reuses parked spares with zero allocations.
+    let small = group([0.0, 0.0, width, 60.0], 0.0);
     let settled = group([0.0, 0.0, width, 700.0], 0.0);
     let allocations = renderer.layer_stats().allocations;
+    for _ in 0..4 {
+        renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &small, (512, 768));
+        renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &settled, (512, 768));
+        assert_eq!(renderer.layer_stats().allocations, allocations, "oscillation must reuse parked spares");
+    }
+
+    // Closing the layer still parks its settled target for the next opening.
+    let spares_before_close = renderer.spare_layers();
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], (512, 768));
-    assert_eq!(renderer.spare_layers(), 1, "closing the layer parks its final target");
+    assert_eq!(renderer.spare_layers(), spares_before_close + 1, "closing the layer parks its final target");
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &settled, (512, 768));
     assert_eq!(renderer.layer_stats().allocations, allocations, "reopening reuses the parked target");
-    assert_eq!(renderer.spare_layers(), 0);
+    assert_eq!(renderer.spare_layers(), spares_before_close);
 }
 
 /// When a smaller layer is inserted before a larger one in the same frame, the displaced target
@@ -442,20 +451,23 @@ fn in_place_rejects_active_element_shader_layers() {
         opacity: 1.0,
         blend: Blend::SourceOver,
         blend_mode: BlendMode::Normal,
+        isolated: false,
         blur: 0.0,
+        blur_atlas: false,
         shader,
         mask: None,
-        motion_blur: None,
-        motion_blur_reach: [0.0; 2],
-        scroll_fade_blur: None,
+        motion_blur: None, motion_blur_reach: [0.0; 2],
+        drop_shadow: None, drop_shadow_reach: [0.0; 4],
+        scroll_fade_blur: None, fade_stops: None,
         support: 0.0,
         cache: None,
         cached_hit: false,
         planned: Planned::Inline,
         turn: None,
-        free: false,
+        free: false, hw_bilinear: false,
         frame: [0.0; 4],
         hole: [0.0; 4],
+        inline_cutout: cutout::InlineCutout::None,
     };
     let rect = [0.0, 0.0, 32.0, 32.0];
     let cases = [
@@ -539,8 +551,10 @@ fn layer_format_matrix_and_viewport_bucket_budget() {
         assert_eq!(got.block_copy_size(None), Some(4));
     }
     assert_eq!(F::Rgba16Float.block_copy_size(None), Some(8));
-    // A 2048x2048 cached layer uses 16 MiB (50% of DEFAULT_CACHE_BUDGET) at 4 B/px vs 32 MiB at 8 B/px.
+    // A 2048x2048 cached layer uses 16 MiB at 4 B/px vs 32 MiB at 8 B/px (desktop DEFAULT_CACHE_BUDGET).
+    #[cfg(not(target_arch = "wasm32"))]
     assert_eq!(2048u64 * 2048 * 4 * 2, DEFAULT_CACHE_BUDGET);
+    assert_eq!(default_cache_budget_for_bpp(4) * 2, default_cache_budget_for_bpp(8));
     // Full-viewport 2780x1439 rounds to 2816x1472 bucket: 15.8125 MiB @ 4 B/px fits within 16 MiB.
     let (w, h) = (2780u32.next_multiple_of(64), 1439u32.next_multiple_of(64));
     assert_eq!((w, h), (2816, 1472));
@@ -611,8 +625,8 @@ fn sdr_layer_opacity_gamma_and_sdr_hdr_format_switch() {
             assert_eq!(renderer.layer_format(), want_layer_fmt);
             assert!(!renderer.layers.has_targets(), "old-format targets invalidated on switch to {surface_fmt:?}");
             renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &blur_scene, (w, h));
-            let t = renderer.layers.targets[0].as_ref().unwrap();
-            assert_eq!(t.texture.format(), want_layer_fmt);
+            let page_fmt = renderer.layers.blur_atlas.active_pages()[0].texture.format();
+            assert_eq!(page_fmt, want_layer_fmt);
             assert_eq!(renderer.layer_stats().bytes, 2 * 64 * 64 * want_bpp);
             let out = crate::render::Offscreen::with_format(&gpu.device, w, h, surface_fmt);
             let mut enc = gpu.device.create_command_encoder(&Default::default());
@@ -893,22 +907,29 @@ fn sdr_and_hdr_default_layer_budgets_scale_with_bpp_and_preserve_override() {
         (0..count).flat_map(|_| group([0.0, 0.0, 512.0, 512.0], 0.0)).collect()
     };
 
-    // 1. SDR Bgra8Unorm (4 B/px): 16 MiB cache (16 x 512x512) and 8 MiB spare (8 x 512x512).
+    let sdr_budget = default_cache_budget_for_bpp(4);
+    let hdr_budget = default_cache_budget_for_bpp(8);
+    let sdr_spare = spare_bytes_for_bpp(4);
+    let hdr_spare = spare_bytes_for_bpp(8);
+    let max_cached_512 = (sdr_budget / (512 * 512 * 4)) as usize;
+    let max_spare_512 = (sdr_spare / (512 * 512 * 4)) as usize;
+
+    // 1. SDR Bgra8Unorm (4 B/px): scales cache and spare caps proportionally to 4 B/px.
     let mut renderer = Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
-    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &cached_512(18), (512, 512));
-    assert_eq!(renderer.cache_budget(), 16 * 1024 * 1024);
-    assert_eq!(renderer.layer_stats().targets, 16);
-    assert_eq!(renderer.layer_stats().bytes, 16 * 1024 * 1024);
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &cached_512(max_cached_512 as u64 + 2), (512, 512));
+    assert_eq!(renderer.cache_budget(), sdr_budget);
+    assert_eq!(renderer.layer_stats().targets, max_cached_512);
+    assert_eq!(renderer.layer_stats().bytes, sdr_budget);
 
-    // Tail-shrink spare parking on SDR caps at 8 MiB (8 x 512x512 @ 1 MiB).
-    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &opacity_512(10), (512, 512));
+    // Tail-shrink spare parking on SDR caps at sdr_spare (max_spare_512 x 512x512 @ 1 MiB).
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &opacity_512(max_spare_512 + 2), (512, 512));
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], (512, 512));
-    assert_eq!(renderer.layers.spare.len(), 8);
+    assert_eq!(renderer.layers.spare.len(), max_spare_512);
     let sdr_spare_bytes: u64 = renderer.layers.spare.iter().map(Renderer::target_bytes).sum();
-    assert_eq!(sdr_spare_bytes, 8 * 1024 * 1024);
+    assert_eq!(sdr_spare_bytes, sdr_spare);
 
-    // Oversized 2780x1439 (2816x1472 bucket = 15.8125 MiB @ 4 B/px > 8 MiB) drops on close without
-    // evicting smaller warm spares.
+    // Oversized 2780x1439 (2816x1472 bucket = 15.8125 MiB @ 4 B/px > sdr_spare) drops on close
+    // without evicting smaller warm spares.
     renderer.layers.spare.clear();
     let warm_small = group([0.0, 0.0, 64.0, 64.0], 0.0);
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &warm_small, (64, 64));
@@ -920,45 +941,45 @@ fn sdr_and_hdr_default_layer_budgets_scale_with_bpp_and_preserve_override() {
     assert_eq!(renderer.layers.spare.len(), 1, "15.81 MiB SDR target must drop instead of evicting small warm spare");
     assert_eq!(Renderer::target_bytes(&renderer.layers.spare[0]), 64 * 64 * 4);
 
-    // Toggling srgb_blend on SDR keeps 4 B/px -> 16 MiB.
+    // Toggling srgb_blend on SDR keeps 4 B/px -> sdr_budget.
     renderer.set_srgb_blend(false);
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], (64, 64));
-    assert_eq!(renderer.cache_budget(), 16 * 1024 * 1024);
+    assert_eq!(renderer.cache_budget(), sdr_budget);
 
-    // 2. Switching to HDR Rgba16Float (8 B/px): 32 MiB cache (16 x 512x512) and 16 MiB spare (8 x 512x512).
+    // 2. Switching to HDR Rgba16Float (8 B/px): hdr_budget cache and hdr_spare spare pool.
     renderer.set_format(&gpu.device, wgpu::TextureFormat::Rgba16Float);
-    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &cached_512(18), (512, 512));
-    assert_eq!(renderer.cache_budget(), 32 * 1024 * 1024);
-    assert_eq!(renderer.layer_stats().targets, 16);
-    assert_eq!(renderer.layer_stats().bytes, 32 * 1024 * 1024);
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &cached_512(max_cached_512 as u64 + 2), (512, 512));
+    assert_eq!(renderer.cache_budget(), hdr_budget);
+    assert_eq!(renderer.layer_stats().targets, max_cached_512);
+    assert_eq!(renderer.layer_stats().bytes, hdr_budget);
 
-    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &opacity_512(10), (512, 512));
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &opacity_512(max_spare_512 + 2), (512, 512));
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], (512, 512));
-    assert_eq!(renderer.layers.spare.len(), 8);
+    assert_eq!(renderer.layers.spare.len(), max_spare_512);
     let hdr_spare_bytes: u64 = renderer.layers.spare.iter().map(Renderer::target_bytes).sum();
-    assert_eq!(hdr_spare_bytes, 16 * 1024 * 1024);
+    assert_eq!(hdr_spare_bytes, hdr_spare);
 
-    // 3. Switching back to SDR drops budget to 16 MiB; promoting via secondary HDR add_format restores 32 MiB.
+    // 3. Switching back to SDR drops budget to sdr_budget; promoting via secondary HDR add_format restores hdr_budget.
     renderer.set_format(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], (64, 64));
-    assert_eq!(renderer.cache_budget(), 16 * 1024 * 1024);
+    assert_eq!(renderer.cache_budget(), sdr_budget);
     renderer.add_format(&gpu.device, wgpu::TextureFormat::Rgb10a2Unorm);
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], (64, 64));
-    assert_eq!(renderer.cache_budget(), 32 * 1024 * 1024);
+    assert_eq!(renderer.cache_budget(), hdr_budget);
 
     // 4. Default budget is accurate immediately on construction and format switches before prepare().
     let mut custom = Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
-    assert_eq!(custom.cache_budget(), 16 * 1024 * 1024);
-    // Explicit override equal to DEFAULT_CACHE_BUDGET (32 MiB) before first SDR prepare must stick.
+    assert_eq!(custom.cache_budget(), sdr_budget);
+    // Explicit override equal to DEFAULT_CACHE_BUDGET before first SDR prepare must stick.
     custom.set_cache_budget(DEFAULT_CACHE_BUDGET);
     custom.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], (64, 64));
     assert_eq!(custom.cache_budget(), DEFAULT_CACHE_BUDGET);
-    // Explicit override equal to SDR default (16 MiB) must stick across SDR -> HDR switch.
+    // Explicit override equal to SDR default must stick across SDR -> HDR switch.
     let mut pinned = Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
     pinned.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], (64, 64));
-    pinned.set_cache_budget(16 * 1024 * 1024);
+    pinned.set_cache_budget(sdr_budget);
     pinned.set_format(&gpu.device, wgpu::TextureFormat::Rgba16Float);
-    assert_eq!(pinned.cache_budget(), 16 * 1024 * 1024);
+    assert_eq!(pinned.cache_budget(), sdr_budget);
     pinned.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], (64, 64));
-    assert_eq!(pinned.cache_budget(), 16 * 1024 * 1024);
+    assert_eq!(pinned.cache_budget(), sdr_budget);
 }

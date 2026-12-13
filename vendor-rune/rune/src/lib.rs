@@ -23,7 +23,6 @@ mod open_url;
 mod overlay;
 mod platform;
 mod popup_menu;
-mod power;
 mod quit;
 mod session_lock;
 mod shortcuts;
@@ -37,8 +36,10 @@ mod window;
 pub mod a11y;
 pub mod app_drag;
 pub mod clipboard;
+pub mod clock;
 pub mod compose;
 pub mod credentials;
+pub mod desktop_pointer;
 pub mod drag_out;
 pub mod el;
 pub mod file_dialog;
@@ -46,6 +47,7 @@ pub mod file_dialog;
 pub mod hot;
 pub mod jump_list;
 pub mod labels;
+pub mod lazy;
 pub mod login_item;
 pub mod memo;
 pub mod message_dialog;
@@ -53,6 +55,7 @@ pub mod motion_gate;
 pub mod native_view;
 pub mod playground;
 pub mod popup;
+pub mod power;
 pub mod present;
 pub mod print;
 pub mod render;
@@ -72,6 +75,7 @@ pub(crate) use quit::relaunch;
 pub(crate) use rune_core::cold;
 pub(crate) use rune_gpu as gpu;
 pub(crate) use rune_image::pixels;
+#[cfg(feature = "media")]
 pub(crate) use rune_media::{audio, recorder, video};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use runtime::downcast_scene_windows;
@@ -85,34 +89,34 @@ pub(crate) use window::titlebar;
 pub use a11y::AccessibilityLink;
 pub use accesskit;
 pub use app::{
-    App, AppHandle, CloseResponse, GpuFallback, GpuFallbackStage, IslandHandle, QuitResponse,
-    RemoteNotificationCompletion, RemoteNotificationFetchResult, ServiceInput, WebIsland,
+    App, AppHandle, CloseResponse, FocusExit, GpuFallback, GpuFallbackStage, IslandHandle,
+    MAX_SAVED_STATE_BYTES, QuitResponse, RemoteNotificationCompletion,
+    RemoteNotificationFetchResult, SavedState, SavedStateRuntime, ServiceInput, WebIsland,
 };
 pub use app_drag::{
     ActiveAppDragInfo, AppDragId, AppDragPreview, DEFAULT_DRAG_PREVIEW_OPACITY, DragPayload,
     PayloadDragOutcome, PayloadHover, PayloadHoverPhase,
 };
-pub use audio::{
-    AudioBackend, AudioClip, AudioClipError, AudioClipPlayer, AudioEvent, AudioInputCallback,
-    AudioInputConfig, AudioInputDevice, AudioInputError, AudioInputFeeder, AudioInputState,
-    AudioInputStream, AudioLoopBounds, AudioOutput, AudioOutputError, AudioOutputSpec,
-    AudioOutputState, AudioPosition, AudioPushError, AudioRenderCallback, AudioRenderInfo,
-    AudioTrim, SampleFormat, list_audio_input_devices,
-};
 pub use clipboard::{
     ClipboardContent, ClipboardImage, ClipboardOffer, ClipboardSubscription, ClipboardWrite,
     CopyError, CopyImageError, SecretCopy, SecretState, WebFile,
 };
-pub use color::{Color, oklch, oklch_mapped, oklch_wide, oklcha, oklcha_mapped, oklcha_wide};
+pub use clock::ClockChangeKind;
+pub use color::{Color, hex, oklch, oklch_mapped, oklch_wide, oklcha, oklcha_mapped, oklcha_wide};
 pub use compose::{
-    Compositor, EffectSlot, Frame, GpuHandle, OffscreenUpdate, PaintBuffers, ScaledPaint,
+    Compositor, EffectCompositor, EffectPainter, EffectRegistry, EffectSlot, Frame, GpuHandle,
+    OffscreenUpdate, PaintBuffers, PaintFrame, ScaledPaint, StatelessCompositor,
+};
+pub use desktop_pointer::{
+    DesktopPointerError, DesktopPointerEvent, DesktopPointerKind, DesktopPointerSubscription,
+    desktop_pointer_supported, observe_desktop_pointer,
 };
 pub use drag_out::{DragImage, DragItem, DragOperation, DragOperations, DragOutcome, PromisedFile};
 pub use edit::{
     Block, BudgetScope, Caret, Clause, CodeBlockStyle, DisplayMap, DisplaySpan, Ime, InputBudget,
     Key, KeyEvent, KeyModifierState, KeySide, LengthUnit, MAX_HEADING_LEVEL, MAX_LIST_LEVEL, Mark,
-    MarkRange, MediaKey, Modifier, Mods, ParagraphInfo, RichStyle, SecretInput, SecretString,
-    SecretVisibility, TextEdit,
+    MarkRange, MediaKey, Modifier, Mods, ParagraphInfo, QuoteStyle, RichStyle, SecretInput,
+    SecretString, SecretVisibility, TextEdit, TextReplacement, TextSubstitutions,
 };
 #[doc(hidden)]
 pub use el::PathBind;
@@ -120,30 +124,34 @@ pub use el::layout_watch::{IntersectionEntry, IntersectionSpec, ScrollPos, Scrol
 pub use el::motion::{MAX_MOTION_BLUR_RADIUS, MotionBlur, MotionIntent};
 pub use el::{
     A11yActionHandler, AcceptsDragHandler, AcceptsPayloadHandler, ActionHandler, Align,
-    AlignContent, Anchor, AnyPressHandler, AutoComplete, Autofill, BoolHandler, ButtonHandler,
-    CaretStyle, Current, Cursor, CursorImage, Cycle, Direction, DotCycle, DotCycleDot, Drag,
-    DragAutoScroll, DragEndHandler, DragHandler, DragPayloadHandler, DragPreviewHandler,
-    DropDescription, DropDescriptionKind, DropFeedback, DropFileHandlesHandler, DropFilesHandler,
-    DropInfo, DropTextHandler, EditLens, El, ElementShader, EscapeBand, FieldMenuBuildHandler,
-    FieldMenuPickHandler, FileDragId, GestureArenaHandler, GridAutoFlow, GridRow, GridTrack,
-    GrowthSpec, HasPopup, HelpKey, ImePurpose, InlineIcon, InlineImage, InputCopyHandler,
-    InputMode, InputPasteHandler, InputPress, InputPressHandler, IntoPressHandler, JustifyItems,
-    JustifySelf, KeyHandler, LayoutHandler, LineFill, LinkHandler, LinkHoverHandler,
-    LinkSecondaryHandler, LiveRegion, MAX_SHADER_UNIFORM_BYTES, MAX_SHADER_UNIFORM_FLOATS,
-    MagnifyHandler, OptionAsAlt, Orientation, Outline, OverlayTarget, PasteContentHandler,
+    AlignContent, Anchor, AnyPressHandler, AutoComplete, Autofill, BackdropBlur, BoolHandler,
+    ButtonHandler, CaretStyle, Current, Cursor, CursorImage, Cycle, Direction, DotCycle,
+    DotCycleDot, Drag, DragAutoScroll, DragEndHandler, DragHandler, DragPayloadHandler,
+    DragPreviewHandler, DropDescription, DropDescriptionKind, DropFeedback, DropFileHandlesHandler,
+    DropFilesHandler, DropInfo, DropTextHandler, EditLens, El, ElementShader, EnterKeyHint,
+    EscapeBand, FieldMenuBuildHandler, FieldMenuPickHandler, FileDragId, GestureArenaHandler,
+    GridAutoFlow, GridRow, GridSection, GridSectionItem, GridTrack, GrowthSpec, HasPopup, HelpKey,
+    ImePurpose, InlineIcon, InlineImage, InlineTextStr, InputCopyHandler, InputMode,
+    InputPasteHandler, InputPress, InputPressHandler, IntoPressHandler, IntoTextStr, JustifyItems,
+    JustifySelf, KeyHandler, KeyboardDismissMode, LargeContentSpec, LayoutHandler, LineFill,
+    LinkFocusHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler, LiveRegion,
+    MAX_SHADER_TEXTURES, MAX_SHADER_UNIFORM_BYTES, MAX_SHADER_UNIFORM_FLOATS, MagnifyHandler,
+    OptionAsAlt, Orientation, Outline, OverlayTarget, OverscrollBehavior, PasteContentHandler,
     PasteHandler, PayloadDragEndHandler, PayloadDragStartHandler, PayloadDropHandler,
     PayloadHoverHandler, Phase, PhysicalInputHandler, PillPressHandler, PillStyle, PointerEvent,
     PointerHandler, PointerKind, PointerMetrics, PointerPress, PressActivation, RadialRadius,
     RevealUnit, RotateHandler, ScaleMode, ScreenScale, ScrollAnchor, ScrollBoolHandler, ScrollFade,
     ScrollGlide, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapHandler, ScrollSnapStop,
-    ScrollSnapType, ScrollSpec, SelectionChangeHandler, SelectionStyle, ShaderSpec, ShaderUniforms,
-    Shadow, Shell, Side, SmartMagnifyHandler, SpellcheckLanguagesHandler, StepHandler, SwipeEdge,
-    TextGeometryLine, TextHelp, TextShadow, TextStroke, TouchHandler, Tx, TxHandler, ValueHandler,
-    VirtualItems, VisibleRowsHandler, WakeKey, WheelHandler, anchor_rect, anchor_rect_in,
-    auto_grow, canvas, canvas_live, canvas_vector, canvas_vector_fit, canvas_with,
+    ScrollSnapType, ScrollSpec, SelectionChangeHandler, SelectionStyle, ShaderPending, ShaderSpec,
+    ShaderStatus, ShaderUniforms, Shadow, SharedSpans, Shell, Side, SmartMagnifyHandler,
+    SpellcheckLanguagesHandler, StepHandler, SwipeEdge, SystemContextMenuActionHandler,
+    SystemContextMenuBuildHandler, TextAnchor, TextGeometryLine, TextHelp, TextPath, TextShadow,
+    TextStr, TextStroke, TouchHandler, Tx, TxHandler, ValueHandler, VirtualItems, VisibleRows,
+    VisibleRowsDetailHandler, VisibleRowsHandler, WakeKey, WheelHandler, anchor_rect,
+    anchor_rect_in, auto_grow, canvas, canvas_live, canvas_vector, canvas_vector_fit, canvas_with,
     canvas_with_live, col, edit_access, edit_access_opt, effect, el, grid, hairline, icon, lottie,
-    lottie_fit, lottie_static, positioned_text, rich, row, rule, secret_edit_access,
-    secret_edit_access_opt, secret_input, spacer, text, text_input,
+    lottie_fit, lottie_static, positioned_text, rich, rich_shared, row, rule, secret_edit_access,
+    secret_edit_access_opt, secret_input, spacer, text, text_input, text_static,
 };
 #[cfg(feature = "test-support")]
 pub use el::{FocusKind, FocusRequest, KeyedWakeKind, KeyedWakeRequest, Requested, RevealRequest};
@@ -161,11 +169,25 @@ pub use frame::presented::FramePresented;
 #[doc(hidden)]
 pub use frame::profile::{PHASES, take_frame_allocations, take_frame_phases, thread_cpu_ms};
 pub use frame::profile::{ThreadCpuMark, thread_cpu_mark, thread_cpu_ns, thread_cpu_since};
-pub use frame::stage::{
-    FrameFastPaths, FrameGate, FrameObservation, FrameStage, FrameStageEvent, RemountBlockerCounts,
-    RemountFastPathSnapshot, StageBoundary, UploadFastPathSnapshot, UploadRejectCounts,
-    WindowFocusEvent, WindowKeyEvent,
-};
+pub use frame::stage::CompletedGpuTime;
+pub use frame::stage::CrossBoundaryCounts;
+pub use frame::stage::DamageFastPathSnapshot;
+pub use frame::stage::DamageWholeReasons;
+pub use frame::stage::FrameFastPaths;
+pub use frame::stage::FrameGate;
+pub use frame::stage::FrameGpuStats;
+pub use frame::stage::FrameObservation;
+pub use frame::stage::FrameStage;
+pub use frame::stage::FrameStageEvent;
+pub use frame::stage::GpuMeta;
+pub use frame::stage::RemountBlockerCounts;
+pub use frame::stage::RemountFastPathSnapshot;
+pub use frame::stage::StageBoundary;
+pub use frame::stage::UploadFastPathSnapshot;
+pub use frame::stage::UploadRejectCounts;
+pub use frame::stage::WindowFocusEvent;
+pub use frame::stage::WindowKeyEvent;
+pub use frame::stage::damage_area_pct;
 pub use frame::surface_stats::{Pacing, SurfaceCounts, SurfaceStats};
 pub use gpu::backend::{GpuBackend, describe as describe_gpu};
 #[cfg(target_os = "windows")]
@@ -178,10 +200,12 @@ pub use gradient::Gradient;
 pub use growth::{GROWTH, StreamEdge, edge};
 pub use haptics::{Haptic, HapticOutcome, ImpactStrength};
 pub use image::{
-    AnimationControl, ColorGamut, FrameRgba, Image, ImageCache, ImageError, ImageFilter, ImageId,
+    AnimationControl, BUDGET_HEAD_THRESHOLD, BlockFormat, Blocks, ColorGamut, ColorInfo, FrameRgba,
+    GpuBudget, GpuStats, HeifError, Image, ImageCache, ImageError, ImageFilter, ImageId,
     ImageLimits, Lottie, LottieCache, LottieCacheConfig, LottieCacheStats, LottieId, LottieStatus,
-    LottieUrlPolicy, PixelsWrap, RgbaError, SanitizedSvg, SvgDiagnostic, SvgDiagnosticKind,
-    SvgLimits, admit_icon_svg, sanitize_svg,
+    LottieUrlPolicy, PageImage, PdfPreview, PdfPreviewError, PixelsWrap, RasterFormat, RasterInfo,
+    RgbaError, SanitizedSvg, SurfaceFit, SurfacePlace, SvgDiagnostic, SvgDiagnosticKind, SvgLimits,
+    admit_icon_svg, probe_raster, probe_raster_with_format, raster_rgba_cover, sanitize_svg,
 };
 pub use input::canvas_input::{
     GesturePhase, MagnifyEvent, PointerButton, RotateEvent, TouchEvent, WheelEvent,
@@ -189,10 +213,10 @@ pub use input::canvas_input::{
 pub use input::chord::{Chord, ChordError, ChordKey, ChordMod, KeyPlatform, Keybind};
 pub use input::key_table::{dom_code, dom_key, key_from_dom, physical_key_from_dom};
 pub use input::keymap::{
-    Action, BufferedKey, ChordContinuation, ChordEffect, ChordEvent, ChordMachine, ChordState,
-    DEFAULT_CHORD_TIMEOUT_SECS, KeyBinding, KeyBindings, KeyConflict, KeyConflictKind, KeyContext,
-    KeyPredicate, KeySequence, Keymap, KeymapError, MAX_PENDING_STROKES, PendingScope, StrokeMatch,
-    StrokeRef, fold_ctrl_char, fold_ctrl_char_on, types_character,
+    Action, ActionScope, BufferedKey, ChordContinuation, ChordEffect, ChordEvent, ChordMachine,
+    ChordState, DEFAULT_CHORD_TIMEOUT_SECS, KeyBinding, KeyBindings, KeyConflict, KeyConflictKind,
+    KeyContext, KeyPredicate, KeySequence, Keymap, KeymapError, MAX_PENDING_STROKES, PendingScope,
+    StrokeMatch, StrokeRef, fold_ctrl_char, fold_ctrl_char_on, types_character,
 };
 pub use input::physical_input::{KeyFallback, PhysicalInput};
 pub use input::pointer_input::{
@@ -205,34 +229,41 @@ pub use input::window_event::{
 pub use jump_list::{JumpItem, JumpList, set_jump_list};
 pub use labels::{Label, set_labels};
 pub use latest::Latest;
+pub use lazy::{
+    LazyCompleter, LazyEffect, LazyError, LazyOptions, LazySlot, LazyState, LazyStep, LazyView,
+    lazy_el, lazy_state_el,
+};
 pub use live::{Live, LiveRev, LiveShape, LiveText, Tween};
 pub use login_item::{
     LoginItemError, LoginItemOptions, LoginItemStatus, login_item_status, set_login_item,
 };
 pub use memo::{
-    RegionSubscription, RegionToken, RetainedFallbackReason, RetainedKey, RetainedRegion,
-    RetainedStats, memo, region, region_with,
+    IntoMemoKey, RegionSubscription, RegionToken, RetainedFallbackReason, RetainedKey,
+    RetainedRegion, RetainedStats, memo, region, region_with,
 };
 pub use message_dialog::{
     MessageButton, MessageButtonRole, MessageDialog, MessageKind, MessageResult,
 };
-pub use native_menu::{AboutPanel, MenuError, MenuItem};
-pub use native_surface::{ColorInfo, NativeSurface, SurfaceFit, SurfacePlace};
+pub use native_menu::{
+    AboutPanel, MenuError, MenuItem, MenuItemAction, MenuLocation, StandardEditAction,
+};
 pub use native_view::{NativeView, NativeViewDraw, NativeViewId};
 pub use open_path::{OpenPathError, PathAction, PathRequest, open_path, reveal_path};
-pub use open_url::OpenUrlError;
 pub use open_url::instance::{LaunchArgs, release_instance, single_instance, url_schemes};
 pub use open_url::scheme::{RegisterUrlScheme, UrlSchemeError};
+pub use open_url::{HistoryAction, HistoryRequest, OpenUrlError};
 pub use overlay::options::{
     DisplayId, DisplayTarget, KeyPolicy, NativeDisplayId, OutsideArea, OutsideHoleFrame,
     OverlayCapabilities, OverlayCreated, OverlayInput, OverlayLevel, OverlayOptions,
-    OverlayPlacement, OverlaySupport, WaylandSurface,
+    OverlayPlacement, OverlaySupport, PointerEdgePolicy, WaylandSurface,
 };
 pub use overlay::sizing::ContentSizing;
 pub use overlay::wayland_layer::{ExclusiveZone, WaylandLayer};
 pub use overlay::{Availability, OverlayHandle, OverlaySpec, ScreenEdge};
 pub use pixels::Pixels;
 pub use platform::accent::{SystemAccent, system_accent};
+#[cfg(target_os = "android")]
+pub use platform::android;
 #[cfg(target_os = "android")]
 #[doc(hidden)]
 pub use platform::android as __android;
@@ -242,9 +273,13 @@ pub use platform::app_icon::{AppIcon, set_app_icon, set_app_icon_choice};
 pub use platform::desktop_settings::{DesktopSetting, DesktopSettingWatch, desktop_setting};
 #[cfg(any(target_vendor = "apple", target_os = "android", desktop_embed))]
 pub use platform::embed;
+pub use platform::hour_cycle::system_hour_cycle;
 pub use platform::idle_inhibit::{
     KeepAwakeError, KeepAwakeGuard, KeepAwakeScope, keep_awake_supported,
 };
+/// Pure, clock-injected display-link pacing and post-foreground watchdog state machines
+/// (compiled on every target so embedded hosts can drive and unit-test pacing off-device).
+pub use rune_present::pacing::ios as pacing;
 #[cfg(target_os = "ios")]
 pub use platform::ios;
 pub use platform::languages::system_languages;
@@ -254,6 +289,7 @@ pub use platform::macos::{appearance as macos_appearance, panel_bridge as macos_
 pub use platform::preferences::{
     Appearance, SystemContrast, last_appearance, leave_preferences_to_app,
 };
+pub use platform::promote_launch_qos;
 #[doc(hidden)]
 pub use platform::scroll_bars::current_runtime_id;
 pub use platform::scroll_bars::{
@@ -278,7 +314,7 @@ pub use popup_menu::{
     FieldMenuContext, FieldMenuRequest, PopupAnchor, PopupEntry, PopupItem, PopupMenu,
     PopupMenuError, PopupMenuRequest, PopupMenuStyle, popup_menu_supported,
 };
-pub use power::PowerEvent;
+pub use power::{PowerEvent, system_idle_time};
 #[cfg(not(target_arch = "wasm32"))]
 pub use present::ThreadedPresenter;
 pub use present::{
@@ -298,37 +334,44 @@ pub use print::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use quit::exit_deadline;
 pub use quit::{
-    QuitCleanup, QuitCleanupStatus, QuitReason, fast_exit, orderly_exit, quit_reason, quitting,
-    session_ending,
-};
-pub use recorder::{
-    FakeMicrophone, Level, MicPermission, RecordFormat, Recorder, RecorderState, Recording,
+    QuitCleanup, QuitCleanupStatus, QuitReason, fast_exit, fast_exit_hide_after_last, orderly_exit,
+    quit_reason, quitting, session_ending,
 };
 pub use render::gpu_events::{GpuEvent, gpu_ready_instant, on_gpu};
 pub use render::{
     ELEMENT_SHADER_PRELUDE_WGSL, Gpu, GpuLossPolicy, GpuResourceBytes, GpuResourceClass,
-    GpuResourceKind, GpuResourceUsage, MAX_BACKDROP_BLURS, PrewarmEffects, RendererKind,
-    prewarm_gpu, prewarm_gpu_on, prewarm_gpu_with, set_gpu_experimental_features, set_gpu_limits,
-    set_gpu_memory_policy, set_gpu_power_preference, set_pipeline_cache, shutdown_gpu, warm_gpu,
-    warm_gpu_cache, warm_gpu_with,
+    GpuResourceKind, GpuResourceUsage, MAX_BACKDROP_BLURS, PrewarmEffects, RenderTier,
+    RendererKind, prewarm_gpu, prewarm_gpu_on, prewarm_gpu_with, set_gpu_experimental_features,
+    set_gpu_limits, set_gpu_memory_policy, set_gpu_power_preference, set_pipeline_cache,
+    shutdown_gpu, warm_gpu, warm_gpu_cache, warm_gpu_with,
 };
 pub use rune_core::{
-    Affine2, BlendMode, ColorMatrix, Diagnostic, DiagnosticCode, DiagnosticGuard,
-    DiagnosticSeverity, DiagnosticSubsystem, DotLottieAnimationInfo, DotLottieArchive,
-    DotLottieLimits, DotLottieManifest, DotLottieVersion, LottieAnimation, LottieControl,
-    LottieError, LottieImageAsset, LottieLimits, LottieMarker, LottiePlayer, LottieStep,
-    LottieWarning, LottieWarningKind, MAX_DIAGNOSTIC_MESSAGE_BYTES, MorphPath, ResolvedPaint,
-    Selector, SelectorInvalidator, ShapeSink, Track, TrackActivity, TrackEasing, TrackKey,
-    Transform2D, VectorClip, VectorFill, VectorFit, VectorGeometry, VectorGroup, VectorLerp,
-    VectorMatte, VectorMatteMode, VectorNode, VectorPaint, VectorPlayer, VectorScene, VectorShape,
-    VectorSink, VectorStep, VectorStroke, blend_mode, clear_diagnostic_hook, color, color_matrix,
-    diagnostic, dirs, env, gradient, growth, is_dotlottie_bytes, latest, live, machine, marks,
-    on_diagnostic, prefs, selector, shape, sync, tap_diagnostics, task, theme, time, tok, tracked,
-    vector,
+    Affine2, BackGestureEvent, BackSwipeEdge, BlendMode, ColorMatrix, Diagnostic, DiagnosticCode,
+    DiagnosticGuard, DiagnosticSeverity, DiagnosticSubsystem, DotLottieAnimationInfo,
+    DotLottieArchive, DotLottieLimits, DotLottieManifest, DotLottieVersion, HourCycle,
+    LottieAnimation, LottieControl, LottieError, LottieImageAsset, LottieLimits, LottieMarker,
+    LottiePlayer, LottieStep, LottieWarning, LottieWarningKind, MAX_DIAGNOSTIC_MESSAGE_BYTES,
+    MorphPath, NetworkKind, NetworkStatus, ResolvedPaint, Selector, SelectorInvalidator, ShapeSink,
+    Track, TrackActivity, TrackEasing, TrackKey, Transform2D, VectorClip, VectorFill, VectorFit,
+    VectorGeometry, VectorGroup, VectorLerp, VectorMatte, VectorMatteMode, VectorNode, VectorPaint,
+    VectorPlayer, VectorScene, VectorShape, VectorSink, VectorStep, VectorStroke, back_gesture,
+    blend_mode, clear_diagnostic_hook, color, color_matrix, diagnostic, dirs, env, gradient,
+    growth, is_dotlottie_bytes, latest, live, machine, marks, network, on_diagnostic, prefs,
+    selector, shape, sync, tap_diagnostics, task, theme, time, tok, tracked, vector,
 };
 pub use rune_edit as edit;
 pub use rune_image as image;
-pub use rune_media::native_surface;
+#[cfg(feature = "media")]
+pub use rune_media::{
+    AudioBackend, AudioClip, AudioClipError, AudioClipPlayer, AudioEvent, AudioInputCallback,
+    AudioInputConfig, AudioInputDevice, AudioInputError, AudioInputFeeder, AudioInputState,
+    AudioInputStream, AudioLoopBounds, AudioOutput, AudioOutputError, AudioOutputSpec,
+    AudioOutputState, AudioPosition, AudioPushError, AudioRenderCallback, AudioRenderInfo,
+    AudioTrim, ByteStream, FakeMicrophone, Level, MediaInfo, MediaRequest, MediaSource,
+    MediaStream, MicPermission, NativeSurface, Player, PlayerState, RecordFormat, Recorder,
+    RecorderConfig, RecorderState, Recording, SampleFormat, Thumbnail, ThumbnailPrecision,
+    ThumbnailRequest, Thumbnails, Video, list_audio_input_devices, native_surface, probe_media,
+};
 pub use rune_motion::{
     Anim, AnimExt, AnimLoop, AnimPlayback, AnimRate, Beat, Blend, Clock, CubicBezier, Curve, Decay,
     Easing, Edge, Effect, LayoutAnim, LoopKind, LoopSpec, ManualClock, MotionEvent, NodeId,
@@ -348,34 +391,35 @@ pub use runtime::gesture_arena::{
     PinchRotateRecognizer, RecognizerOutput, TapRecognizer,
 };
 pub use runtime::{
-    ClickError, Cx, DISPLAY_FEATURES_ENV, DisplayFeature, DisplayFeatureKind,
-    DisplayFeatureOcclusion, DisplayFeatureOrientation, DisplayFeatureState, DuplicateKey,
-    EdrHeadroom, ElementInfo, Env, FrameSnapshot, HelpLook, HighlightAnchor, HighlightLayout,
-    HighlightLayoutBatch, HighlightLayoutQuery, ImageMenu, LayoutSeed, MatchedHandover,
-    MotionElement, Occluder, PaintCluster, PaintCommand, PaintTextRun, PanicPhase, PanicReport,
-    Pick, Picked, Pose, Provided, ResolvedTextStyle, RoundedBox, Runtime, SceneClock, SelectedText,
-    SelectionChange, SelectionCopyBudget, SelectionCopyInvalidated, SelectionCopyJob,
-    SelectionCopyProgress, SelectionCopyResult, SelectionCopyStep, SnapshotFrame, TextLine,
-    TextMark, TextSelection, TitlebarAction, TouchHandleAnchor, TouchPhase, TouchSelectionHandle,
-    TouchSelectionKind, TouchSelectionSnapshot, UnsupportedPaint, VirtualDocumentCopyRange,
-    VirtualDocumentEndpoint, VirtualEdgeScrollStatus, VirtualEndpointGeometry,
-    VirtualEndpointState, VirtualRangeGeometry, VirtualSelectionAffinity, VirtualSelectionEndpoint,
-    VirtualSelectionHit, VirtualSelectionQuery, VirtualSelectionRange, VirtualSelectionRect, Waker,
-    WheelCurve, commit_generation, gesture_arena, provided, scene_clock, scene_focus, scene_hover,
-    scene_window,
+    CaretKind, ClickError, Cx, DEFAULT_STATIC_HTML_MAX_BYTES, DISPLAY_FEATURES_ENV, DisplayFeature,
+    DisplayFeatureKind, DisplayFeatureOcclusion, DisplayFeatureOrientation, DisplayFeatureState,
+    DuplicateKey, EdrHeadroom, ElementInfo, Env, FrameSnapshot, HelpLook, HighlightAnchor,
+    HighlightLayout, HighlightLayoutBatch, HighlightLayoutQuery, ImageMenu, KeyboardCurve,
+    LargeContentItem, LayoutSeed, MatchedHandover, MotionElement, Occluder, PaintCluster,
+    PaintCommand, PaintTextRun, PanicPhase, PanicReport, PasteRequest, Pick, Picked, Pose,
+    Provided, ResolvedTextStyle, RoundedBox, Runtime, SceneClock, SelectedText, SelectionChange,
+    SelectionCopyBudget, SelectionCopyInvalidated, SelectionCopyJob, SelectionCopyProgress,
+    SelectionCopyResult, SelectionCopyStep, SnapshotFrame, StaticHtmlError, StaticHtmlOptions,
+    StaticHtmlSnapshot, SystemContextMenuTarget, TextLine, TextMark, TextSelection, TitlebarAction,
+    TouchHandleAnchor, TouchPhase, TouchSelectionHandle, TouchSelectionKind,
+    TouchSelectionSnapshot, UnsupportedPaint, VirtualDocumentCopyRange, VirtualDocumentEndpoint,
+    VirtualEdgeScrollStatus, VirtualEndpointGeometry, VirtualEndpointState, VirtualRangeGeometry,
+    VirtualSelectionAffinity, VirtualSelectionEndpoint, VirtualSelectionHit, VirtualSelectionQuery,
+    VirtualSelectionRange, VirtualSelectionRect, Waker, WheelCurve, commit_generation,
+    gesture_arena, provided, scene_clock, scene_focus, scene_hover, scene_window,
 };
 #[doc(hidden)]
 pub use runtime::{
-    child_path, is_live_commit, path_segment, register_thread_rest_hook, runtime_commit_generation,
-    runtime_slot, scroll_watch_state,
+    child_path, is_live_commit, path_segment, register_thread_rest_hook, register_thread_trim_hook,
+    runtime_commit_generation, runtime_slot, runtime_slot_with_trim, scroll_watch_state,
 };
 pub use session_lock::{SessionLockEvent, SessionLockHandle, session_lock_supported};
 pub use shape::{
     Area, DEFAULT_DIAGRAM_PATH_TOLERANCE, DEFAULT_MITER_LIMIT, DiagramPaintKind, DiagramPathKey,
     DiagramPathSpec, DiagramPathTransform, FillRule, Gradient as ShapeGradient, LineCap, LineJoin,
-    Path, PathBackendChoice, PathBudget, PathCommand, PathFallbackReason, Shape, StrokeStyle,
+    Path, PathBackendChoice, PathBudget, PathCommand, PathFallbackReason, PathSample, Shape, StrokeStyle,
 };
-pub use share::{Share, ShareError, ShareResult};
+pub use share::{Share, ShareError, ShareResult, SharedContent};
 pub use shortcuts::{
     DEFAULT_DOUBLE_PRESS_INTERVAL, DoublePress, GlobalShortcutEvent, PhysicalKeyCode, Shortcut,
     ShortcutError, ShortcutId, ShortcutModifier, ShortcutPhase, modifier_keycaps,
@@ -387,13 +431,14 @@ pub use spotlight::{
 };
 pub use states::{StateAccess, StateRef};
 pub use system_material::{
-    MAX_NATIVE_MATERIALS, MaterialDraw, MaterialFrame, MaterialParams, SystemMaterial,
+    MAX_NATIVE_MATERIALS, MacVisualEffectMaterial, MaterialDraw, MaterialFrame, MaterialParams,
+    SystemMaterial,
 };
 pub use taskbar::{Taskbar, TaskbarProgress};
 pub use text::{
-    ColumnPolicy, DecorationLine, DecorationStyle, DynamicIconCache, DynamicIconError,
+    ColorSpan, ColumnPolicy, DecorationLine, DecorationStyle, DynamicIconCache, DynamicIconError,
     DynamicIconId, DynamicIconLimits, FontSmoothing, Icon, IconSource, InlineAlign, InlineBox,
-    LineHeightMode, LineLayout, Link, LinkPaint, MiddleFit, MiddleTruncate, OwnedIcon,
+    LazyFont, LineHeightMode, LineLayout, LineWidgetHeight, Link, LinkPaint, MiddleFit, MiddleTruncate, OwnedIcon,
     PositionedText, ScriptTag, SmoothingSupport, Span, SpanBox, SpanFamily, SpanStyle,
     SubpixelOrder, TextCase, TextColumns, TextDecoration, TextHighlight,
 };
@@ -404,17 +449,14 @@ pub use tok::{Family, OpticalSize, TextStyle};
 pub use tooling::{
     AppSpec, CaptureEncode, CapturedFrame, CapturedGpuFrame, Chrome, FnFrameSink, FrameSink,
     GpuFrameRequest, GpuFrameSink, RELAUNCH_DROPS, capture_color_info, extra_args, frame_sink_fn,
-    is_headless, process_age, run, run_windows, run_windows_with, run_windows_with_args, run_with,
-    set_app_id, try_run_windows_with, try_run_windows_with_args, try_run_windows_with_args_report,
+    is_headless, process_age, run, run_windows, run_windows_with, run_windows_with_args,
+    run_windows_with_cpu_first, run_with, set_app_id, try_run_windows_with,
+    try_run_windows_with_args, try_run_windows_with_args_report, try_run_windows_with_cpu_first,
     try_run_windows_with_report, without_relaunch_drops,
 };
 pub use tracked::{Reads, Tracked, TrackedToken, tracked_reads};
 pub use tray::{Tray, TrayError, TrayEvent, TrayIcon, TrayItem, TraySpec};
 pub use user_presence::{UserPresenceError, UserPresenceOptions, UserPresenceResult};
-pub use video::{
-    ByteStream, MediaInfo, MediaRequest, MediaSource, MediaStream, Player, PlayerState, Thumbnail,
-    ThumbnailPrecision, ThumbnailRequest, Thumbnails, Video, probe_media,
-};
 pub use web_image::{WebImageClip, WebImageDraw};
 /// `wgpu` types for [`Compositor`], [`Frame`] and [`GpuHandle`], so compositors stay on the same
 /// `wgpu` version and features Rune built with.
@@ -427,8 +469,9 @@ pub use window::geometry::WindowGeometry;
 pub use window::heap_trim_test as __heap_trim;
 pub use window::wm_state::{DecorationMode, TiledEdges, WindowActions, WindowManagerState};
 pub use window::{
-    ColorScheme, CpuFirst, FrameLanded, KeyboardDispatch, PointerDispatch, ResizeSync,
-    WideColorBlend, WindowBackdrop, WindowHandle, spec as windows,
+    Attention, ColorScheme, CpuFirst, FrameLanded, KeyboardDispatch, Orientations, PointerDispatch,
+    ResizeSync, ScreenEdges, StatusBarStyle, SystemChrome, WideColorBlend, WideColorDepth,
+    WindowBackdrop, WindowHandle, spec as windows,
 };
 pub use windows::{
     AnyWindowSpec, Display, MacColorSpace, MacTabbingMode, MacWindowOptions, ResizeAnchor,
@@ -461,4 +504,26 @@ macro_rules! android_main {
             }
         };
     };
+}
+
+#[cfg(test)]
+mod color_reexport_tests {
+    #[test]
+    fn crate_root_hex_matches_color_srgb_constructors() {
+        assert_eq!(crate::hex("#000000"), Some(crate::Color::BLACK));
+        assert_eq!(crate::hex("#ffffff"), Some(crate::Color::WHITE));
+        assert_eq!(crate::hex("#808080"), Some(crate::Color::srgb(0x808080)));
+        assert_eq!(
+            crate::hex("#3b63fb"),
+            Some(crate::Color::srgb_u8(0x3b, 0x63, 0xfb))
+        );
+        assert_eq!(
+            crate::hex("#ff880080"),
+            Some(crate::Color::srgba(0xff880080))
+        );
+        assert_eq!(
+            crate::hex("#ff880080"),
+            Some(crate::Color::srgba_u8(0xff, 0x88, 0x00, 0x80))
+        );
+    }
 }

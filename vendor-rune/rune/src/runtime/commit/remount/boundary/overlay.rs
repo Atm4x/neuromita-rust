@@ -9,11 +9,14 @@ use super::{
     node_has_boundary_hazard,
 };
 
+const OVERLAY_PORTAL: RemountBoundaryBlocker =
+    RemountBoundaryBlocker::CrossBoundary(CrossBoundarySubreason::OverlayPortal);
+
 /// Pre-move snapshot of an eligible reused empty exterior `OverlayTarget` leaf, verified before
 /// `EmitCtx::emit_range` replaces moved `self.nodes` entries with `moved_stub`s and re-validated
 /// against the new tree before publishing.
 #[derive(Clone, Debug)]
-pub(super) struct ExteriorOverlayTarget {
+pub(in crate::runtime::commit::remount) struct ExteriorOverlayTarget {
     pub(super) old_idx: usize,
     pub(super) new_idx: Option<usize>,
     pub(super) id: NodeId,
@@ -92,7 +95,7 @@ fn is_oof_fixed_overlay_target_style(st: &CompactStyle, parent_st: &CompactStyle
 #[inline]
 fn leaf_flags_clean(n: &Node) -> bool {
     !n.is_moved_stub()
-        && !n.hidden
+        && !n.hidden()
         && !n.collapsing()
         && !n.in_flow()
         && n.scroll.is_none()
@@ -109,54 +112,56 @@ fn leaf_flags_clean(n: &Node) -> bool {
 fn validate_empty_exterior_overlay_target(
     taffy: &LayoutEngine,
     nodes: &[Node],
+    tables: &types::NodeTables,
     old_scroll_idx: usize,
     old_scroll_end: usize,
     old_idx: usize,
     portal: &crate::el::NodePortalCold,
 ) -> Result<ExteriorOverlayTarget, RemountBoundaryBlocker> {
     let Some(target) = portal.overlay_target.as_ref() else {
-        return Err(RemountBoundaryBlocker::CrossBoundary);
+        return Err(OVERLAY_PORTAL);
     };
     if portal.owns_portal || portal.meta.is_some() || target.name().is_empty() {
-        return Err(RemountBoundaryBlocker::CrossBoundary);
+        return Err(OVERLAY_PORTAL);
     }
     let n = &nodes[old_idx];
     if n.id == NodeId(0) || n.path.is_empty() || !leaf_flags_clean(n) {
-        return Err(RemountBoundaryBlocker::CrossBoundary);
+        return Err(OVERLAY_PORTAL);
     }
     if n.cold.get().is_some_and(|c| c.pixel_aspect.is_some()) {
         return Err(RemountBoundaryBlocker::SizingOrEpoch);
     }
     let Some(old_parent_idx) = n.parent().filter(|&p| p < old_idx) else {
-        return Err(RemountBoundaryBlocker::CrossBoundary);
+        return Err(OVERLAY_PORTAL);
     };
     if (old_scroll_idx..old_scroll_end).contains(&old_parent_idx) {
-        return Err(RemountBoundaryBlocker::CrossBoundary);
+        return Err(OVERLAY_PORTAL);
     }
     let parent = &nodes[old_parent_idx];
     if parent.id == NodeId(0) || parent.is_moved_stub() {
-        return Err(RemountBoundaryBlocker::CrossBoundary);
+        return Err(OVERLAY_PORTAL);
     }
     if nodes
         .get(old_idx + 1)
         .is_some_and(|next| next.parent() == Some(old_idx))
     {
-        return Err(RemountBoundaryBlocker::CrossBoundary);
+        return Err(OVERLAY_PORTAL);
     }
     #[cfg(not(feature = "baseline-taffy"))]
     if !taffy.has_cached_layout(n.taffy) {
         return Err(RemountBoundaryBlocker::SizingOrEpoch);
     }
     let Some(st) = taffy.mounted_style(n.id.0, n.taffy) else {
-        return Err(RemountBoundaryBlocker::CrossBoundary);
+        return Err(OVERLAY_PORTAL);
     };
     let Some(parent_st) = taffy.mounted_style(parent.id.0, parent.taffy) else {
-        return Err(RemountBoundaryBlocker::CrossBoundary);
+        return Err(OVERLAY_PORTAL);
     };
     if !is_oof_fixed_overlay_target_style(st, parent_st) {
-        return Err(RemountBoundaryBlocker::CrossBoundary);
+        return Err(OVERLAY_PORTAL);
     }
     let old_box = taffy.box_layout(n.taffy);
+    let n_inset = tables.node_inset(n);
     let geom_finite = old_box.x.is_finite()
         && old_box.y.is_finite()
         && old_box.w.is_finite()
@@ -167,7 +172,7 @@ fn validate_empty_exterior_overlay_target(
         && n.local.w.is_finite()
         && n.local.h.is_finite()
         && n.target.iter().all(|v| v.is_finite())
-        && n.inset.iter().all(|v| v.is_finite());
+        && n_inset.iter().all(|v| v.is_finite());
     if !geom_finite {
         return Err(RemountBoundaryBlocker::SizingOrEpoch);
     }
@@ -184,7 +189,7 @@ fn validate_empty_exterior_overlay_target(
         old_box,
         old_local: n.local,
         old_target: n.target,
-        old_inset: n.inset,
+        old_inset: n_inset,
     })
 }
 
@@ -196,6 +201,7 @@ fn validate_empty_exterior_overlay_target(
 pub(super) fn validate_exterior_overlay_targets(
     taffy: &LayoutEngine,
     nodes: &[Node],
+    tables: &types::NodeTables,
     on_spine: &[bool],
     old_scroll_idx: usize,
     old_scroll_end: usize,
@@ -210,7 +216,7 @@ pub(super) fn validate_exterior_overlay_targets(
         if let Some(parent_idx) = n.parent()
             && targets.iter().any(|t| t.old_idx == parent_idx)
         {
-            return Err(RemountBoundaryBlocker::CrossBoundary);
+            return Err(OVERLAY_PORTAL);
         }
 
         let Some(portal) = node_portal(n) else {
@@ -223,7 +229,7 @@ pub(super) fn validate_exterior_overlay_targets(
             let name = target.name();
             if name.is_empty() {
                 if !(old_scroll_idx..old_scroll_end).contains(&idx) {
-                    return Err(RemountBoundaryBlocker::CrossBoundary);
+                    return Err(OVERLAY_PORTAL);
                 }
             } else if seen_target_names.contains(&name) {
                 duplicate_target = true;
@@ -241,12 +247,13 @@ pub(super) fn validate_exterior_overlay_targets(
             continue;
         }
         if idx == 0 || on_spine.get(idx).copied().unwrap_or(true) {
-            return Err(RemountBoundaryBlocker::CrossBoundary);
+            return Err(OVERLAY_PORTAL);
         }
 
         let entry = validate_empty_exterior_overlay_target(
             taffy,
             nodes,
+            tables,
             old_scroll_idx,
             old_scroll_end,
             idx,
@@ -257,7 +264,7 @@ pub(super) fn validate_exterior_overlay_targets(
 
     if !targets.is_empty() && (any_portal_owner_or_root || duplicate_target || has_portal_warnings)
     {
-        return Err(RemountBoundaryBlocker::CrossBoundary);
+        return Err(OVERLAY_PORTAL);
     }
 
     Ok(targets)
@@ -418,6 +425,7 @@ pub(super) fn validate_exterior_overlay_targets_post_emit(
 pub(super) fn validate_exterior_overlay_targets_geometry(
     taffy: &LayoutEngine,
     nodes: &[Node],
+    tables: &types::NodeTables,
     targets: &[ExteriorOverlayTarget],
 ) -> Result<(), RemountBoundaryBlocker> {
     for entry in targets {
@@ -450,7 +458,7 @@ pub(super) fn validate_exterior_overlay_targets_geometry(
             || !super::solve::box_layout_bit_exact(taffy.box_layout(n.taffy), entry.old_box)
             || !mrect_bit_exact(n.local, entry.old_local)
             || n.target.map(f32::to_bits) != entry.old_target.map(f32::to_bits)
-            || n.inset.map(f32::to_bits) != entry.old_inset.map(f32::to_bits)
+            || tables.node_inset(n).map(f32::to_bits) != entry.old_inset.map(f32::to_bits)
         {
             return Err(RemountBoundaryBlocker::PostCheck);
         }

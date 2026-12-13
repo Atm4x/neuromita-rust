@@ -4,12 +4,14 @@
 // the LICENSE-MIT file), at your option.
 
 use accesskit::{
-    ActionHandler, ActivationHandler, Live, Node, NodeId, Role, TreeId, TreeInfo, TreeUpdate,
+    Action, ActionHandler, ActionRequest, ActivationHandler, Live, Node, NodeId, Role, TreeId,
+    TreeInfo, TreeUpdate,
 };
 use accesskit_consumer::{FilterResult, FullNodeId, NodeRef, Tree, TreeChangeHandler, TreeState};
 use hashbrown::{HashMap, HashSet};
 use std::fmt::{Debug, Formatter};
 use std::sync::{Arc, OnceLock, atomic::Ordering};
+use std::time::{Duration, Instant};
 use windows::{
     Win32::{
         Foundation::*,
@@ -20,7 +22,10 @@ use windows::{
 };
 
 use crate::{
-    context::{ActionHandlerNoMut, ActionHandlerWrapper, Context},
+    context::{
+        ActionBatchHandler, ActionHandlerNoMut, ActionHandlerWrapper, Context, PartialScrollOffset,
+        ScrollOffsetHandler,
+    },
     filters::filter,
     long_text::long_text,
     node::{NodeWrapper, PlatformNode},
@@ -121,6 +126,187 @@ fn raise_notification_with(
         }
     }
     raise_fallback(element, UIA_LiveRegionChangedEventId)
+}
+
+// Rune (vendor/accesskit_windows.patch): returns true only when `old_node` and `new_node` agree
+// on every non-bounds/non-transform field, share the same focus and parent, are outside any
+// active live region (direct or inherited), do not derive text/name from descendants or
+// relations, and (for ScrollPattern nodes) keep identical viewport dimensions.
+fn is_bounds_or_transform_only_update(old_node: &NodeRef, new_node: &NodeRef) -> bool {
+    if old_node.is_focused() != new_node.is_focused()
+        || old_node.parent_id() != new_node.parent_id()
+    {
+        return false;
+    }
+    // Live-region nodes (direct or inherited from an ancestor) and live-ancestry transitions must
+    // always take the full path so UIA live notifications are never suppressed.
+    if old_node.live() != Live::Off || new_node.live() != Live::Off {
+        return false;
+    }
+    // Nodes with inline text runs or derived names/relations from other nodes take the full path.
+    if old_node.supports_text_ranges() || new_node.supports_text_ranges() {
+        return false;
+    }
+    let old_data = old_node.data();
+    let new_data = new_node.data();
+    if old_node.label_comes_from_value() != new_node.label_comes_from_value()
+        || (new_node.label_comes_from_value() && !new_data.children().is_empty())
+    {
+        return false;
+    }
+    if !old_data.controls().is_empty()
+        || !new_data.controls().is_empty()
+        || !old_data.labelled_by().is_empty()
+        || !new_data.labelled_by().is_empty()
+        || !old_data.described_by().is_empty()
+        || !new_data.described_by().is_empty()
+    {
+        return false;
+    }
+    if (new_data.scroll_x_max().is_some() || new_data.scroll_y_max().is_some())
+        && old_data.bounds().map(|r| (r.width(), r.height()))
+            != new_data.bounds().map(|r| (r.width(), r.height()))
+    {
+        return false;
+    }
+    if (new_node.is_item_like() || new_node.role() == Role::Row)
+        && new_data.size_of_set().is_none()
+        && old_node.size_of_set_from_container(&filter)
+            != new_node.size_of_set_from_container(&filter)
+    {
+        return false;
+    }
+    if matches!(
+        new_node.role(),
+        Role::Cell | Role::GridCell | Role::ColumnHeader | Role::RowHeader
+    ) && old_node
+        .filtered_parent(&filter)
+        .and_then(|p| p.data().row_index())
+        != new_node
+            .filtered_parent(&filter)
+            .and_then(|p| p.data().row_index())
+    {
+        return false;
+    }
+    old_data.role() == new_data.role()
+        && old_data.children() == new_data.children()
+        && old_data.controls() == new_data.controls()
+        && old_data.details() == new_data.details()
+        && old_data.described_by() == new_data.described_by()
+        && old_data.flow_to() == new_data.flow_to()
+        && old_data.labelled_by() == new_data.labelled_by()
+        && old_data.owns() == new_data.owns()
+        && old_data.radio_group() == new_data.radio_group()
+        && old_data.active_descendant() == new_data.active_descendant()
+        && old_data.error_message() == new_data.error_message()
+        && old_data.in_page_link_target() == new_data.in_page_link_target()
+        && old_data.member_of() == new_data.member_of()
+        && old_data.next_on_line() == new_data.next_on_line()
+        && old_data.previous_on_line() == new_data.previous_on_line()
+        && old_data.popup_for() == new_data.popup_for()
+        && old_data.tree_id() == new_data.tree_id()
+        && old_data.is_hidden() == new_data.is_hidden()
+        && old_data.is_multiselectable() == new_data.is_multiselectable()
+        && old_data.is_required() == new_data.is_required()
+        && old_data.is_visited() == new_data.is_visited()
+        && old_data.is_busy() == new_data.is_busy()
+        && old_data.is_live_atomic() == new_data.is_live_atomic()
+        && old_data.is_modal() == new_data.is_modal()
+        && old_data.is_touch_transparent() == new_data.is_touch_transparent()
+        && old_data.is_read_only() == new_data.is_read_only()
+        && old_data.is_disabled() == new_data.is_disabled()
+        && old_data.is_italic() == new_data.is_italic()
+        && old_data.clips_children() == new_data.clips_children()
+        && old_data.is_line_breaking_object() == new_data.is_line_breaking_object()
+        && old_data.is_page_breaking_object() == new_data.is_page_breaking_object()
+        && old_data.is_spelling_error() == new_data.is_spelling_error()
+        && old_data.is_grammar_error() == new_data.is_grammar_error()
+        && old_data.is_search_match() == new_data.is_search_match()
+        && old_data.is_suggestion() == new_data.is_suggestion()
+        && old_data.is_expanded() == new_data.is_expanded()
+        && old_data.is_selected() == new_data.is_selected()
+        && old_node.is_focusable(&filter) == new_node.is_focusable(&filter)
+        && old_node.is_invocable(&filter) == new_node.is_invocable(&filter)
+        && old_node.supports_expand_collapse() == new_node.supports_expand_collapse()
+        && old_node.supports_action(Action::ScrollIntoView, &filter)
+            == new_node.supports_action(Action::ScrollIntoView, &filter)
+        && old_node.supports_action(Action::ScrollLeft, &filter)
+            == new_node.supports_action(Action::ScrollLeft, &filter)
+        && old_node.supports_action(Action::ScrollRight, &filter)
+            == new_node.supports_action(Action::ScrollRight, &filter)
+        && old_node.supports_action(Action::ScrollUp, &filter)
+            == new_node.supports_action(Action::ScrollUp, &filter)
+        && old_node.supports_action(Action::ScrollDown, &filter)
+            == new_node.supports_action(Action::ScrollDown, &filter)
+        && old_node.supports_action(Action::SetScrollOffset, &filter)
+            == new_node.supports_action(Action::SetScrollOffset, &filter)
+        && old_data.label() == new_data.label()
+        && old_data.description() == new_data.description()
+        && old_data.value() == new_data.value()
+        && old_data.access_key() == new_data.access_key()
+        && old_data.author_id() == new_data.author_id()
+        && old_data.class_name() == new_data.class_name()
+        && old_data.font_family() == new_data.font_family()
+        && old_data.html_id() == new_data.html_id()
+        && old_data.html_tag() == new_data.html_tag()
+        && old_data.inner_html() == new_data.inner_html()
+        && old_data.keyboard_shortcut() == new_data.keyboard_shortcut()
+        && old_data.language() == new_data.language()
+        && old_data.placeholder() == new_data.placeholder()
+        && old_data.role_description() == new_data.role_description()
+        && old_data.state_description() == new_data.state_description()
+        && old_data.tooltip() == new_data.tooltip()
+        && old_data.url() == new_data.url()
+        && old_data.row_index_text() == new_data.row_index_text()
+        && old_data.column_index_text() == new_data.column_index_text()
+        && old_data.braille_label() == new_data.braille_label()
+        && old_data.braille_role_description() == new_data.braille_role_description()
+        && old_data.scroll_x() == new_data.scroll_x()
+        && old_data.scroll_x_min() == new_data.scroll_x_min()
+        && old_data.scroll_x_max() == new_data.scroll_x_max()
+        && old_data.scroll_y() == new_data.scroll_y()
+        && old_data.scroll_y_min() == new_data.scroll_y_min()
+        && old_data.scroll_y_max() == new_data.scroll_y_max()
+        && old_data.numeric_value() == new_data.numeric_value()
+        && old_data.min_numeric_value() == new_data.min_numeric_value()
+        && old_data.max_numeric_value() == new_data.max_numeric_value()
+        && old_data.numeric_value_step() == new_data.numeric_value_step()
+        && old_data.numeric_value_jump() == new_data.numeric_value_jump()
+        && old_data.font_size() == new_data.font_size()
+        && old_data.font_weight() == new_data.font_weight()
+        && old_data.row_count() == new_data.row_count()
+        && old_data.column_count() == new_data.column_count()
+        && old_data.row_index() == new_data.row_index()
+        && old_data.column_index() == new_data.column_index()
+        && old_data.row_span() == new_data.row_span()
+        && old_data.column_span() == new_data.column_span()
+        && old_data.level() == new_data.level()
+        && old_data.size_of_set() == new_data.size_of_set()
+        && old_data.position_in_set() == new_data.position_in_set()
+        && old_data.color_value() == new_data.color_value()
+        && old_data.background_color() == new_data.background_color()
+        && old_data.foreground_color() == new_data.foreground_color()
+        && old_data.overline() == new_data.overline()
+        && old_data.strikethrough() == new_data.strikethrough()
+        && old_data.underline() == new_data.underline()
+        && old_data.character_lengths() == new_data.character_lengths()
+        && old_data.word_starts() == new_data.word_starts()
+        && old_data.character_positions() == new_data.character_positions()
+        && old_data.character_widths() == new_data.character_widths()
+        && old_data.invalid() == new_data.invalid()
+        && old_data.toggled() == new_data.toggled()
+        && old_data.live() == new_data.live()
+        && old_data.text_direction() == new_data.text_direction()
+        && old_data.orientation() == new_data.orientation()
+        && old_data.sort_direction() == new_data.sort_direction()
+        && old_data.aria_current() == new_data.aria_current()
+        && old_data.auto_complete() == new_data.auto_complete()
+        && old_data.has_popup() == new_data.has_popup()
+        && old_data.list_style() == new_data.list_style()
+        && old_data.text_align() == new_data.text_align()
+        && old_data.vertical_offset() == new_data.vertical_offset()
+        && old_data.text_selection() == new_data.text_selection()
+        && old_data.custom_actions() == new_data.custom_actions()
 }
 
 fn focus_event(context: &Arc<Context>, node_id: FullNodeId) -> QueuedEvent {
@@ -420,6 +606,13 @@ impl TreeChangeHandler for AdapterChangeHandler<'_> {
             }
             return;
         }
+        // Rune (vendor/accesskit_windows.patch): UIA has no property-changed event for
+        // BoundingRectangle, so skip creating a COM PlatformNode and diffing every UIA property
+        // when only bounds or transform moved (unless a ScrollPattern viewport changed size,
+        // which can affect HorizontalViewSize / VerticalViewSize).
+        if !old_node_was_filtered_out && is_bounds_or_transform_only_update(old_node, new_node) {
+            return;
+        }
         let platform_node = self.context.get_or_create_platform_node(new_node.id());
         let element: IRawElementProviderSimple = platform_node.into_interface();
         let mut old_buffer = StringBuffer::acquire();
@@ -511,8 +704,14 @@ enum State {
         is_window_focused: bool,
         action_handler: Arc<dyn ActionHandlerNoMut + Send + Sync>,
     },
-    Placeholder(Arc<Context>),
-    Active(Arc<Context>),
+    Placeholder {
+        context: Arc<Context>,
+        activated_at: Instant,
+    },
+    Active {
+        context: Arc<Context>,
+        activated_at: Instant,
+    },
 }
 
 impl Debug for State {
@@ -528,8 +727,10 @@ impl Debug for State {
                 .field("is_window_focused", is_window_focused)
                 .field("action_handler", &"ActionHandler")
                 .finish(),
-            State::Placeholder(context) => f.debug_tuple("Placeholder").field(context).finish(),
-            State::Active(context) => f.debug_tuple("Active").field(context).finish(),
+            State::Placeholder { context, .. } => {
+                f.debug_tuple("Placeholder").field(context).finish()
+            }
+            State::Active { context, .. } => f.debug_tuple("Active").field(context).finish(),
         }
     }
 }
@@ -537,6 +738,8 @@ impl Debug for State {
 #[derive(Debug)]
 pub struct Adapter {
     state: State,
+    scroll_offset_handler: Option<ScrollOffsetHandler>,
+    action_batch_handler: Option<ActionBatchHandler>,
 }
 
 impl Adapter {
@@ -577,7 +780,34 @@ impl Adapter {
             is_window_focused,
             action_handler,
         };
-        Self { state }
+        Self {
+            state,
+            scroll_offset_handler: None,
+            action_batch_handler: None,
+        }
+    }
+
+    /// Rune (vendor/accesskit_windows.patch): install a per-axis scroll-offset handler for
+    /// `IScrollProvider::SetScrollPercent` calls carrying `UIA_ScrollPatternNoScroll` (`-1.0`)
+    /// on one axis, so the host runtime leaves the untouched axis at its live offset instead of
+    /// writing back a stale AccessKit snapshot coordinate.
+    pub fn with_scroll_offset_handler(
+        mut self,
+        handler: impl Fn(PartialScrollOffset) + Send + Sync + 'static,
+    ) -> Self {
+        self.scroll_offset_handler = Some(ScrollOffsetHandler::new(handler));
+        self
+    }
+
+    /// Rune (vendor/accesskit_windows.patch): install a batch action handler for multi-action UIA
+    /// calls (such as two-axis `IScrollProvider::Scroll`) so all generated `ActionRequest`s are
+    /// enqueued atomically before waking the host thread, letting one frame drain both axes.
+    pub fn with_action_batch_handler(
+        mut self,
+        handler: impl Fn(Vec<ActionRequest>) + Send + Sync + 'static,
+    ) -> Self {
+        self.action_batch_handler = Some(ActionBatchHandler::new(handler));
+        self
     }
 
     /// If and only if the tree has been initialized, call the provided function
@@ -598,23 +828,33 @@ impl Adapter {
     ) -> Option<QueuedEvents> {
         match &self.state {
             State::Inactive { .. } => None,
-            State::Placeholder(context) => {
+            State::Placeholder {
+                context,
+                activated_at,
+            } => {
+                let activated_at = *activated_at;
                 let is_window_focused = context.read_tree().state().is_host_focused();
                 let tree = Tree::new(update_factory(), is_window_focused);
                 *context.tree.write().unwrap_or_else(|e| e.into_inner()) = tree;
+                context.clear_pending_scroll_offsets();
                 context.is_placeholder.store(false, Ordering::SeqCst);
                 let result = context
                     .read_tree()
                     .state()
                     .focus()
                     .map(|node| QueuedEvents(vec![focus_event(context, node.id())]));
-                self.state = State::Active(Arc::clone(context));
+                let context = Arc::clone(context);
+                self.state = State::Active {
+                    context,
+                    activated_at,
+                };
                 result
             }
-            State::Active(context) => {
+            State::Active { context, .. } => {
                 let mut handler = AdapterChangeHandler::new(context);
                 let mut tree = context.tree.write().unwrap_or_else(|e| e.into_inner());
                 tree.update_and_process_changes(update_factory(), &mut handler);
+                context.clear_pending_scroll_offsets();
                 handler.enqueue_selection_changes(&tree);
                 Some(QueuedEvents(handler.queue))
             }
@@ -637,13 +877,13 @@ impl Adapter {
                 *is_window_focused = is_focused;
                 None
             }
-            State::Placeholder(context) => {
+            State::Placeholder { context, .. } => {
                 let mut handler = AdapterChangeHandler::new(context);
                 let mut tree = context.tree.write().unwrap_or_else(|e| e.into_inner());
                 tree.update_host_focus_state_and_process_changes(is_focused, &mut handler);
                 Some(QueuedEvents(handler.queue))
             }
-            State::Active(context) => {
+            State::Active { context, .. } => {
                 let mut handler = AdapterChangeHandler::new(context);
                 let mut tree = context.tree.write().unwrap_or_else(|e| e.into_inner());
                 tree.update_host_focus_state_and_process_changes(is_focused, &mut handler);
@@ -678,7 +918,8 @@ impl Adapter {
             return None;
         }
 
-        let (hwnd, platform_node) = match &self.state {
+        let now = Instant::now();
+        let (hwnd, platform_node) = match &mut self.state {
             State::Inactive {
                 hwnd,
                 is_window_focused,
@@ -687,10 +928,20 @@ impl Adapter {
                 Some(initial_state) => {
                     let hwnd = *hwnd;
                     let tree = Tree::new(initial_state, *is_window_focused);
-                    let context = Context::new(hwnd, tree, Arc::clone(action_handler), false);
+                    let context = Context::new_with_handlers(
+                        hwnd,
+                        tree,
+                        Arc::clone(action_handler),
+                        self.scroll_offset_handler.clone(),
+                        self.action_batch_handler.clone(),
+                        false,
+                    );
                     let node_id = context.read_tree().state().root_id();
                     let platform_node = context.get_or_create_platform_node(node_id);
-                    self.state = State::Active(context);
+                    self.state = State::Active {
+                        context,
+                        activated_at: now,
+                    };
                     (hwnd, platform_node)
                 }
                 None => {
@@ -702,15 +953,34 @@ impl Adapter {
                         focus: PLACEHOLDER_ROOT_ID,
                     };
                     let placeholder_tree = Tree::new(placeholder_update, *is_window_focused);
-                    let context =
-                        Context::new(hwnd, placeholder_tree, Arc::clone(action_handler), true);
+                    let context = Context::new_with_handlers(
+                        hwnd,
+                        placeholder_tree,
+                        Arc::clone(action_handler),
+                        self.scroll_offset_handler.clone(),
+                        self.action_batch_handler.clone(),
+                        true,
+                    );
                     let platform_node = context.get_or_create_placeholder_root();
-                    self.state = State::Placeholder(context);
+                    self.state = State::Placeholder {
+                        context,
+                        activated_at: now,
+                    };
                     (hwnd, platform_node)
                 }
             },
-            State::Placeholder(context) => (context.hwnd, context.get_or_create_placeholder_root()),
-            State::Active(context) => {
+            State::Placeholder {
+                context,
+                activated_at,
+            } => {
+                *activated_at = now;
+                (context.hwnd, context.get_or_create_placeholder_root())
+            }
+            State::Active {
+                context,
+                activated_at,
+            } => {
+                *activated_at = now;
                 let node_id = context.read_tree().state().root_id();
                 (context.hwnd, context.get_or_create_platform_node(node_id))
             }
@@ -722,6 +992,98 @@ impl Adapter {
             lparam,
             el,
         })
+    }
+
+    /// Returns whether this adapter currently holds a `Placeholder` or `Active` UIA tree context.
+    pub fn is_active(&self) -> bool {
+        !matches!(self.state, State::Inactive { .. })
+    }
+
+    /// Returns whether this adapter is waiting for a full initial tree (`State::Placeholder`).
+    pub fn is_placeholder(&self) -> bool {
+        matches!(self.state, State::Placeholder { .. })
+    }
+
+    /// Returns the number of cached COM `PlatformNode`s currently held by this adapter.
+    #[doc(hidden)]
+    pub fn cached_platform_node_count(&self) -> usize {
+        match &self.state {
+            State::Inactive { .. } => 0,
+            State::Placeholder { context, .. } | State::Active { context, .. } => {
+                context.platform_node_count()
+            }
+        }
+    }
+
+    /// If the adapter is `Placeholder` or `Active` with no live UI Automation clients listening,
+    /// at least `min_idle` elapsed since the most recent `WM_GETOBJECT` activation or probe, and
+    /// no external COM reference or uncached provider remains live, resets to `Inactive` and
+    /// returns a cleanup thunk that disconnects each extracted provider via
+    /// `UiaDisconnectProvider`.
+    ///
+    /// Invoke the returned closure **after** releasing any lock or `RefCell` borrow guarding
+    /// `self`, because `UiaDisconnectProvider` may re-enter window messages.
+    pub fn try_deactivate_idle(&mut self, min_idle: Duration) -> Option<impl FnOnce() + use<>> {
+        let nodes = self.take_idle_nodes(Instant::now(), min_idle, || {
+            // SAFETY: queries UI Automation's process-wide client-listener flag; takes no arguments.
+            unsafe { UiaClientsAreListening() }.as_bool()
+        })?;
+        Some(move || {
+            for node in nodes {
+                disconnect_platform_node(node);
+            }
+        })
+    }
+
+    /// Deterministic seam for headless tests (avoids wall-clock sleeps and host UIA client state).
+    #[doc(hidden)]
+    pub fn try_deactivate_idle_at(
+        &mut self,
+        now: Instant,
+        min_idle: Duration,
+        clients_listening: bool,
+    ) -> Option<impl FnOnce() + use<>> {
+        let nodes = self.take_idle_nodes(now, min_idle, || clients_listening)?;
+        Some(move || {
+            for node in nodes {
+                disconnect_platform_node(node);
+            }
+        })
+    }
+
+    fn take_idle_nodes(
+        &mut self,
+        now: Instant,
+        min_idle: Duration,
+        clients_listening: impl FnOnce() -> bool,
+    ) -> Option<Vec<ComObject<PlatformNode>>> {
+        let (State::Placeholder {
+            context,
+            activated_at,
+        }
+        | State::Active {
+            context,
+            activated_at,
+        }) = &self.state
+        else {
+            return None;
+        };
+        if now.saturating_duration_since(*activated_at) < min_idle {
+            return None;
+        }
+        if clients_listening() {
+            return None;
+        }
+        let nodes = context.try_take_if_unreferenced()?;
+        let hwnd = context.hwnd;
+        let is_window_focused = context.read_tree().state().is_host_focused();
+        let action_handler = Arc::clone(&context.action_handler);
+        self.state = State::Inactive {
+            hwnd,
+            is_window_focused,
+            action_handler,
+        };
+        Some(nodes)
     }
 }
 
@@ -743,7 +1105,8 @@ fn disconnect_platform_node(node: ComObject<PlatformNode>) {
 // `UiaDisconnectProvider` inside `update_if_active` where callers may hold borrows.
 impl Drop for Adapter {
     fn drop(&mut self) {
-        let (State::Placeholder(context) | State::Active(context)) = &self.state else {
+        let (State::Placeholder { context, .. } | State::Active { context, .. }) = &self.state
+        else {
             return;
         };
         context.mark_disconnected();
@@ -1302,5 +1665,108 @@ mod notification_tests {
             resolve_uia_raise_notification_event().is_some(),
             "uiautomationcore.dll on Windows 10 1709+ must export UiaRaiseNotificationEvent"
         );
+    }
+
+    #[test]
+    fn platform_nodes_shrinks_with_2x_hysteresis_after_removals() {
+        let mut root = Node::new(Role::Window);
+        let child_ids: Vec<NodeId> = (1..=256).map(NodeId).collect();
+        root.set_children(child_ids.clone());
+        let mut nodes = Vec::with_capacity(257);
+        nodes.push((NodeId(0), root));
+        for &id in &child_ids {
+            nodes.push((id, Node::new(Role::Label)));
+        }
+        let context = make_context(nodes);
+        let full_ids: Vec<FullNodeId> = {
+            let tree = context.read_tree();
+            tree.state().root().children().map(|n| n.id()).collect()
+        };
+        for &id in &full_ids {
+            let _ = context.get_or_create_platform_node(id);
+        }
+        let peak_cap = context.platform_nodes_capacity();
+        assert!(peak_cap >= 256, "expected peak capacity >= 256, got {peak_cap}");
+
+        // Removing 250 of 256 entries drops len to 6, triggering 2x hysteresis shrink toward floor 64.
+        for &id in &full_ids[..250] {
+            context.remove_platform_node(id);
+        }
+        let shrunk_cap = context.platform_nodes_capacity();
+        assert!(
+            shrunk_cap < peak_cap && shrunk_cap >= 64,
+            "expected shrunk capacity in [64, {peak_cap}), got {shrunk_cap}",
+        );
+    }
+
+    #[test]
+    fn try_deactivate_idle_respects_grace_listener_com_refs_and_reactivates() {
+        struct AsyncActivation;
+        impl ActivationHandler for AsyncActivation {
+            fn request_initial_tree(&mut self) -> Option<TreeUpdate> {
+                None
+            }
+        }
+
+        let mut adapter = Adapter::with_wrapped_action_handler(
+            HWND::default(),
+            true,
+            Arc::new(DummyActionHandler),
+        );
+        let grace = Duration::from_secs(10);
+        let now = Instant::now();
+        assert!(!adapter.is_active());
+        assert!(adapter.try_deactivate_idle_at(now + grace, grace, false).is_none());
+
+        // 1. WM_GETOBJECT transitions Inactive -> Placeholder; drop WmGetObjectResult so no
+        //    external COM ref remains on placeholder_root.
+        let mut act = AsyncActivation;
+        let res = adapter.handle_wm_getobject(WPARAM(0), LPARAM(OBJID_CLIENT.0 as isize), &mut act);
+        assert!(res.is_some());
+        drop(res);
+        assert!(adapter.is_active());
+
+        // 2. Before grace period: must refuse deactivation even when no UIA clients listen.
+        let before_grace = Instant::now() + Duration::from_secs(5);
+        assert!(adapter.try_deactivate_idle_at(before_grace, grace, false).is_none());
+        assert!(adapter.is_active());
+
+        // 3. After grace period while a UIA client listens: must refuse deactivation.
+        let after_grace = Instant::now() + Duration::from_secs(15);
+        assert!(adapter.try_deactivate_idle_at(after_grace, grace, true).is_none());
+        assert!(adapter.is_active());
+
+        // 4. Transition Placeholder -> Active and hold an external COM ref to root via WM_GETOBJECT.
+        drop(adapter.update_if_active(|| TreeUpdate {
+            nodes: vec![(NodeId(0), Node::new(Role::Window))],
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+        }));
+        let held = adapter.handle_wm_getobject(WPARAM(0), LPARAM(OBJID_CLIENT.0 as isize), &mut act);
+        assert!(held.is_some());
+        let after_held = Instant::now() + Duration::from_secs(20);
+        assert!(
+            adapter.try_deactivate_idle_at(after_held, grace, false).is_none(),
+            "held external COM ref must block idle deactivation",
+        );
+        assert!(adapter.is_active());
+
+        // 5. Drop the external COM ref -> idle deactivation succeeds, resets to Inactive, and
+        //    preserves host-focus state across subsequent re-activation.
+        drop(held);
+        let disconnect = adapter
+            .try_deactivate_idle_at(after_held, grace, false)
+            .expect("unreferenced idle adapter must deactivate");
+        assert!(!adapter.is_active());
+        disconnect();
+
+        // 6. Subsequent WM_GETOBJECT cleanly re-activates Inactive -> Placeholder -> Active.
+        let res2 = adapter.handle_wm_getobject(WPARAM(0), LPARAM(OBJID_CLIENT.0 as isize), &mut act);
+        assert!(res2.is_some());
+        drop(res2);
+        assert!(adapter.is_active());
+        let dbg = format!("{adapter:?}");
+        assert!(dbg.contains("is_host_focused: true"), "focus preserved across reactivation: {dbg}");
     }
 }

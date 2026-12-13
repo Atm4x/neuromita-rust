@@ -40,7 +40,7 @@ impl GuideWindow {
             .on_close(|window, _| window.send(GuideAction::Close)));
         handle.update(move |window, _| {
             window.sink = Some(Arc::new(move |generation, action| {
-                main.update(move |s, _| s.guide_window_action(generation, action));
+                main.update_if(move |s, _| s.guide_window_action(generation, action));
             }));
         });
         handle

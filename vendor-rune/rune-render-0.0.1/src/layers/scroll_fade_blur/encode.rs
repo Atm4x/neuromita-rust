@@ -33,6 +33,7 @@ impl Renderer {
             let cap_w = (st.geom.cap_rect[2] - st.geom.cap_rect[0]).max(1.0);
             let cap_h = (st.geom.cap_rect[3] - st.geom.cap_rect[1]).max(1.0);
             {
+                self.frame_draw_counters.add_pass();
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("scroll fade blur capture"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -46,10 +47,12 @@ impl Renderer {
                     })],
                     depth_stencil_attachment: None,
                     timestamp_writes: if *first {
-                        timestamps.map(|t| wgpu::RenderPassTimestampWrites {
-                            query_set: t.query_set,
-                            beginning_of_pass_write_index: t.beginning_of_pass_write_index,
-                            end_of_pass_write_index: None,
+                        timestamps.filter(|t| t.beginning_of_pass_write_index.is_some()).map(|t| {
+                            wgpu::RenderPassTimestampWrites {
+                                query_set: t.query_set,
+                                beginning_of_pass_write_index: t.beginning_of_pass_write_index,
+                                end_of_pass_write_index: None,
+                            }
                         })
                     } else {
                         None
@@ -78,6 +81,7 @@ impl Renderer {
             let tmp_w = (st.geom.tmp_rect[2] - st.geom.tmp_rect[0]).max(1.0);
             let tmp_h = (st.geom.tmp_rect[3] - st.geom.tmp_rect[1]).max(1.0);
             {
+                self.frame_draw_counters.add_pass();
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("scroll fade blur pass1"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -97,6 +101,7 @@ impl Renderer {
                 pass.set_viewport(0.0, 0.0, tmp_w, tmp_h, 0.0, 1.0);
                 pass.set_pipeline(pass1_pipeline);
                 pass.set_bind_group(0, &st.pass1_bind, &[]);
+                self.frame_draw_counters.add_draws(1);
                 pass.draw(0..3, 0..1);
             }
             st.encoded.store(true, Ordering::Release);
@@ -154,6 +159,7 @@ impl Renderer {
                                 pass.set_bind_group(0, bg, &[]);
                                 pass.set_bind_group(1, &cache.bind_group, &[cache.dynamic_offset(mb_idx)]);
                                 pass.set_vertex_buffer(0, quad);
+                                self.frame_draw_counters.add_draws(1);
                                 pass.draw(0..4, 0..1);
                             } else if let Some(mask_idx) = l.mask
                                 && let Some(cache) = self.layers.mask.as_ref()
@@ -163,6 +169,7 @@ impl Renderer {
                                 pass.set_bind_group(0, bg, &[]);
                                 pass.set_bind_group(1, &cache.bind_group, &[cache.dynamic_offset(mask_idx)]);
                                 pass.set_vertex_buffer(0, quad);
+                                self.frame_draw_counters.add_draws(1);
                                 pass.draw(0..4, 0..1);
                             } else if matches!(l.turn, Some(crate::LayerTransform::Affine(_) | crate::LayerTransform::Perspective(_)))
                                 && let Some(p) = self.layers.affine.as_ref().and_then(|a| a.get(format, blend_mode))
@@ -170,6 +177,7 @@ impl Renderer {
                                 pass.set_pipeline(p);
                                 pass.set_bind_group(0, bg, &[]);
                                 pass.set_vertex_buffer(0, quad);
+                                self.frame_draw_counters.add_draws(1);
                                 pass.draw(0..4, 0..1);
                             } else if !l.blend_mode.is_normal()
                                 && let Some((_, _, p)) = self.layers.blend_pipelines.iter().find(|(f, m, _)| *f == format && *m == blend_mode)
@@ -177,15 +185,20 @@ impl Renderer {
                                 pass.set_pipeline(p);
                                 pass.set_bind_group(0, bg, &[]);
                                 pass.set_vertex_buffer(0, quad);
+                                self.frame_draw_counters.add_draws(1);
                                 pass.draw(0..4, 0..1);
                             } else {
                                 let p = self.layer_composite_pipeline(format);
                                 pass.set_pipeline(p);
                                 pass.set_bind_group(0, bg, &[]);
                                 pass.set_vertex_buffer(0, quad);
+                                self.frame_draw_counters.add_draws(1);
                                 pass.draw(0..4, 0..1);
                             }
                         }
+                    }
+                    Disposition::InlineCutout(slot) => {
+                        self.draw_inline_cutout_strip(pass, format, slot, &st.src);
                     }
                     Disposition::Inline => {
                         if l.clip != NO_CLIP {
@@ -207,7 +220,7 @@ impl Renderer {
                             );
                         }
                     }
-                    Disposition::Skip | Disposition::Tiled { .. } | Disposition::ScrollFadeBlur { .. } => {}
+                    Disposition::Skip | Disposition::Tiled { .. } | Disposition::ScrollFadeBlur { .. } | Disposition::BlurAtlas { .. } => {}
                 }
             }
             cursor = l.end + 1;
@@ -234,6 +247,7 @@ impl Renderer {
         let mut pipeline_bound = false;
         let mut bound_group: Option<BatchBind> = None;
         let mut vertex_bound = false;
+        let mut local_draws: u32 = 0;
         let mut batch_idx = self.image_batches.partition_point(|(batch, _)| batch.end <= range.start);
         while batch_idx < self.image_batches.len() {
             let (batch, bind_kind) = &self.image_batches[batch_idx];
@@ -241,6 +255,26 @@ impl Renderer {
                 break;
             }
             let span = batch.start.max(range.start)..batch.end.min(range.end);
+            let bind = match *bind_kind {
+                BatchBind::Image(page) => {
+                    target.images.get(page).and_then(Option::as_ref).unwrap_or(&target.base)
+                }
+                BatchBind::Glyph(page) => {
+                    let Some(b) = crate::draw::runs::resolve_glyph_bind(
+                        target.glyphs.get(page).and_then(Option::as_ref),
+                        &target.base,
+                        crate::draw::runs::span_has_glyph(&self.kinds, span.clone()),
+                        page,
+                    ) else {
+                        if batch.end <= range.end {
+                            batch_idx += 1;
+                            continue;
+                        }
+                        break;
+                    };
+                    b
+                }
+            };
             let mut draw_vis = |vis: Range<u32>| {
                 if !pipeline_bound {
                     pass.set_pipeline(pipeline);
@@ -251,13 +285,10 @@ impl Renderer {
                     vertex_bound = true;
                 }
                 if bound_group != Some(*bind_kind) {
-                    let bind = match *bind_kind {
-                        BatchBind::Image(page) => target.images.get(page).and_then(Option::as_ref).unwrap_or(&target.base),
-                        BatchBind::Glyph(page) => target.glyphs.get(page).and_then(Option::as_ref).unwrap_or(&target.base),
-                    };
                     pass.set_bind_group(0, bind, &[]);
                     bound_group = Some(*bind_kind);
                 }
+                local_draws = local_draws.saturating_add(1);
                 pass.draw(0..4, vis);
             };
             if cull_active {
@@ -271,6 +302,7 @@ impl Renderer {
                 break;
             }
         }
+        self.frame_draw_counters.add_draws(local_draws);
     }
 
     /// Draws a `Disposition::ScrollFadeBlur` scope into `pass`:
@@ -318,6 +350,7 @@ impl Renderer {
                 pass.set_bind_group(0, &st.composite, &[]);
                 pass.set_bind_group(1, &st.pass2_bind, &[]);
                 pass.set_vertex_buffer(0, st.quad.slice(..));
+                self.frame_draw_counters.add_draws(1);
                 pass.draw(0..4, 0..1);
             }
         } else {

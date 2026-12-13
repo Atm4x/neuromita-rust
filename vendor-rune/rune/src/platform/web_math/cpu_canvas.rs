@@ -5,10 +5,184 @@
 use crate::render::cpu_boot::NeedsGpu;
 use crate::window::WebStart;
 
-use super::draw_mode::WebDrawMode;
+use super::draw_mode::{CpuReason, WebDrawMode};
 
-/// Clamped dirty rectangle and its tight row-aligned byte slice inside the `canvas_w x canvas_h`
-/// BGRA framebuffer.
+/// Maximum height (in device pixels) of the reusable JS-heap `ImageData` strip held by
+/// `CpuCanvas`. At `1290 px` width (3x phone viewport), `1290 * 256 * 4 = 1.26 MiB` instead of
+/// `13.76 MiB` for a full `1290 x 2796` viewport `ImageData`.
+pub(crate) const CPU_IMAGE_STRIP_MAX_ROWS: u32 = 256;
+
+/// Maximum device-pixel ratio used for a temporary `CpuReason::PendingGpu` boot canvas backing
+/// buffer. High-DPR displays (such as `2x`/`3x` phones, tablets, or Retina screens) keep CSS
+/// dimensions at `100% x 100%` while painting temporary ~50 ms boot frames at `<= 1.25x` DPR
+/// (and within [`CPU_BOOT_MAX_PIXELS`]), cutting permanent non-shrinking Wasm linear-memory
+/// growth before WebGPU hands over.
+pub(crate) const CPU_BOOT_MAX_DPR: f32 = 1.25;
+
+/// Maximum physical pixel area for a temporary `CpuReason::PendingGpu` boot canvas backing
+/// buffer (`2,000,000` px => `<= 7.63 MiB` BGRA framebuffer in Wasm linear memory), preventing
+/// permanent `22–59 MiB` Safari Wasm memory spikes on iPad Pro, 4K, and 5K displays until WebGPU
+/// hands over or permanent CPU fallback upgrades to full native DPR.
+pub(crate) const CPU_BOOT_MAX_PIXELS: u64 = 2_000_000;
+
+/// Whether `reason` permits capping `CpuCanvas`'s physical backing buffer at [`CPU_BOOT_MAX_DPR`]
+/// and [`CPU_BOOT_MAX_PIXELS`]. Only the temporary initial boot state (`CpuReason::PendingGpu`)
+/// caps backing resolution; `CpuOnly` and permanent fallback or recovery modes render at full
+/// native DPR.
+pub(crate) const fn cpu_reason_caps_boot_dpr(reason: CpuReason) -> bool {
+    reason.awaits_initial_gpu()
+}
+
+/// Effective device-pixel ratio for `CpuCanvas` given `native_scale` and whether the temporary
+/// boot DPR cap is active.
+pub(crate) fn cpu_backing_scale(native_scale: f32, cap_boot_dpr: bool) -> f32 {
+    if cap_boot_dpr && native_scale.is_finite() && native_scale > CPU_BOOT_MAX_DPR {
+        CPU_BOOT_MAX_DPR
+    } else {
+        native_scale
+    }
+}
+
+/// Effective device-pixel ratio for `CpuCanvas` given physical `native_size`, `native_scale`, and
+/// whether the temporary `CpuReason::PendingGpu` boot cap is active.
+///
+/// While `cap_boot_dpr` is true, enforces both [`CPU_BOOT_MAX_DPR`] (`<= 1.25x`) and
+/// [`CPU_BOOT_MAX_PIXELS`] (`<= 2.0M` physical pixels) so Frame 0 never permanently inflates
+/// `WebAssembly.Memory` on iPad Pro, 4K, or 5K screens. When `cap_boot_dpr` is false (permanent
+/// CPU fallback or `CpuOnly`), returns `native_scale` unchanged so the canvas upgrades cleanly
+/// to full target DPR.
+pub(crate) fn cpu_backing_scale_for_size(
+    native_size: (u32, u32),
+    native_scale: f32,
+    cap_boot_dpr: bool,
+) -> f32 {
+    let dpr_scale = cpu_backing_scale(native_scale, cap_boot_dpr);
+    if !cap_boot_dpr || !native_scale.is_finite() || native_scale <= 0.0 {
+        return dpr_scale;
+    }
+    let nw_u32 = native_size.0.max(1);
+    let nh_u32 = native_size.1.max(1);
+    let view_w = nw_u32 as f32 / native_scale;
+    let view_h = nh_u32 as f32 / native_scale;
+    // Check both `cpu_backing_size` and `RuntimeCore::paint_at_scale`'s `(viewport * scale).round()`
+    // so rounding never pushes either computed target above `CPU_BOOT_MAX_PIXELS`.
+    let fits = |s: f32| {
+        let (rw, rh) = cpu_backing_size(native_size, native_scale, s);
+        if u64::from(rw) * u64::from(rh) > CPU_BOOT_MAX_PIXELS {
+            return false;
+        }
+        let pw = (view_w * s).round().max(1.0) as u32;
+        let ph = (view_h * s).round().max(1.0) as u32;
+        u64::from(pw) * u64::from(ph) <= CPU_BOOT_MAX_PIXELS
+    };
+    if fits(dpr_scale) {
+        return dpr_scale;
+    }
+    let est = (f64::from(native_scale)
+        * (CPU_BOOT_MAX_PIXELS as f64 / (f64::from(nw_u32) * f64::from(nh_u32))).sqrt()) as f32;
+    let mut hi = (est * 1.01).min(dpr_scale);
+    if !hi.is_finite() || hi <= 0.0 || fits(hi) {
+        hi = dpr_scale;
+    }
+    let mut lo = (est * 0.99).min(hi);
+    if !lo.is_finite() || lo <= 0.0 {
+        lo = dpr_scale * 0.5;
+    }
+    while lo > f32::MIN_POSITIVE && !fits(lo) {
+        lo *= 0.5;
+    }
+    let mut best = if lo > 0.0 && fits(lo) { lo } else { f32::MIN_POSITIVE };
+    for _ in 0..28 {
+        let mid = lo + (hi - lo) * 0.5;
+        if mid <= lo || mid >= hi {
+            break;
+        }
+        if fits(mid) {
+            best = mid;
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    best
+}
+
+/// Physical pixel backing dimensions for `CpuCanvas` when scaling `native_size` from
+/// `native_scale` to `backing_scale`.
+pub(crate) fn cpu_backing_size(
+    native_size: (u32, u32),
+    native_scale: f32,
+    backing_scale: f32,
+) -> (u32, u32) {
+    let w = native_size.0.max(1);
+    let h = native_size.1.max(1);
+    if !native_scale.is_finite()
+        || native_scale <= 0.0
+        || !backing_scale.is_finite()
+        || backing_scale <= 0.0
+        || backing_scale >= native_scale
+    {
+        return (w, h);
+    }
+    let ratio = backing_scale / native_scale;
+    (
+        ((w as f32) * ratio).round().max(1.0) as u32,
+        ((h as f32) * ratio).round().max(1.0) as u32,
+    )
+}
+
+/// Whether leaving `CpuReason::PendingGpu` for permanent CPU rendering needs an immediate redraw
+/// to upgrade a boot-capped `CpuCanvas` backing buffer (`cpu_size`) to full `native_size`.
+pub(crate) const fn cpu_needs_dpr_upgrade_redraw(
+    cpu_size: (u32, u32),
+    native_size: (u32, u32),
+) -> bool {
+    let nw = if native_size.0 > 0 { native_size.0 } else { 1 };
+    let nh = if native_size.1 > 0 { native_size.1 } else { 1 };
+    cpu_size.0 > 0 && cpu_size.1 > 0 && (cpu_size.0 != nw || cpu_size.1 != nh)
+}
+
+/// Reusable strip `ImageData` height for a canvas of height `canvas_h`: `min(canvas_h, 256)`.
+pub(crate) const fn cpu_strip_height(canvas_h: u32) -> u32 {
+    if canvas_h < CPU_IMAGE_STRIP_MAX_ROWS {
+        canvas_h
+    } else {
+        CPU_IMAGE_STRIP_MAX_ROWS
+    }
+}
+
+/// Backing-store preparation step for `CpuCanvas::paint` given the previously committed size,
+/// the target physical pixel size, and whether a JS `ImageData` strip is currently allocated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CpuBackingPrep {
+    /// Existing canvas, BGRA framebuffer, and JS `ImageData` strip match the target size.
+    Keep,
+    /// Dimensions changed (initial paint, resize, or resume after `give_back(true)`): resize
+    /// the DOM `<canvas>`, restore 2D context defaults, allocate strip + BGRA buffer, and forget
+    /// prior tile hashes.
+    ResizeAndReset,
+    /// Dimensions matched, but the JS `ImageData` strip was missing: reallocate the strip and
+    /// forget prior tile hashes so unchanged tiles are never skipped onto an un-uploaded canvas.
+    ReallocStripAndForget,
+}
+
+/// Selects the backing-store preparation action for `CpuCanvas::paint`.
+pub(crate) const fn plan_cpu_backing_prep(
+    current_size: (u32, u32),
+    target_size: (u32, u32),
+    has_strip: bool,
+) -> CpuBackingPrep {
+    if current_size.0 != target_size.0 || current_size.1 != target_size.1 {
+        CpuBackingPrep::ResizeAndReset
+    } else if !has_strip {
+        CpuBackingPrep::ReallocStripAndForget
+    } else {
+        CpuBackingPrep::Keep
+    }
+}
+
+/// Clamped dirty rectangle (or horizontal strip of one) and its tight row-aligned byte slice inside
+/// the `canvas_w x canvas_h` BGRA framebuffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DirtyRectUpload {
     pub x0: u32,
@@ -42,6 +216,64 @@ pub(crate) fn dirty_rect_row_slice(
     let byte_start = (y0 as usize).checked_mul(row_bytes)?;
     let byte_end = (y1 as usize).checked_mul(row_bytes)?;
     Some(DirtyRectUpload { x0, y0, rw, rh, byte_start, byte_end })
+}
+
+/// Zero-allocation iterator yielding consecutive horizontal strips of height `<= max_strip_rows`
+/// covering a clamped dirty rectangle.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DirtyRectStrips {
+    x0: u32,
+    y_cur: u32,
+    y_end: u32,
+    rw: u32,
+    row_bytes: usize,
+    max_strip_rows: u32,
+}
+
+impl Iterator for DirtyRectStrips {
+    type Item = DirtyRectUpload;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.y_cur >= self.y_end {
+            return None;
+        }
+        let rh = (self.y_end - self.y_cur).min(self.max_strip_rows);
+        let y0 = self.y_cur;
+        let next_y = y0 + rh;
+        self.y_cur = next_y;
+        Some(DirtyRectUpload {
+            x0: self.x0,
+            y0,
+            rw: self.rw,
+            rh,
+            byte_start: (y0 as usize) * self.row_bytes,
+            byte_end: (next_y as usize) * self.row_bytes,
+        })
+    }
+}
+
+/// Clamps `rect` (`[x0, y0, x1, y1)`) to `(canvas_w, canvas_h)` and splits it into horizontal
+/// strips of at most `max_strip_rows` rows so uploads fit inside the bounded reusable `ImageData`.
+pub(crate) fn dirty_rect_strip_slices(
+    canvas_w: u32,
+    canvas_h: u32,
+    rect: [u32; 4],
+    max_strip_rows: u32,
+) -> DirtyRectStrips {
+    if max_strip_rows == 0 {
+        return DirtyRectStrips { x0: 0, y_cur: 0, y_end: 0, rw: 0, row_bytes: 0, max_strip_rows: 0 };
+    }
+    let Some(upload) = dirty_rect_row_slice(canvas_w, canvas_h, rect) else {
+        return DirtyRectStrips { x0: 0, y_cur: 0, y_end: 0, rw: 0, row_bytes: 0, max_strip_rows };
+    };
+    DirtyRectStrips {
+        x0: upload.x0,
+        y_cur: upload.y0,
+        y_end: upload.y0 + upload.rh,
+        rw: upload.rw,
+        row_bytes: (canvas_w as usize) * 4,
+        max_strip_rows,
+    }
 }
 
 /// How the web CPU 2D canvas responds when an exact `CpuPainter::paint` fails with `NeedsGpu`.
@@ -79,6 +311,7 @@ impl NeedsGpuLogMask {
             NeedsGpu::LayerMask => 1 << 11,
             NeedsGpu::LayerMotionBlur => 1 << 12,
             NeedsGpu::ScrollFadeBlur => 1 << 13,
+            NeedsGpu::LayerDropShadow => 1 << 14,
             NeedsGpu::TurnedLayer => 1 << 4,
             NeedsGpu::BackdropBlur => 1 << 5,
             NeedsGpu::Effect => 1 << 6,
@@ -105,6 +338,20 @@ impl NeedsGpuLogMask {
 /// it in degraded fallback mode (different visual output from the GPU by design).
 pub(crate) const fn should_count_handover_drift(cpu_drawn: bool, cpu_degraded: bool) -> bool {
     cpu_drawn && !cpu_degraded
+}
+
+/// Like [`should_count_handover_drift`], and also skips drift comparison when the temporary boot
+/// `CpuCanvas` painted at a capped DPR (`cpu_size != gpu_size`), preventing out-of-bounds slices
+/// against the full-DPR GPU readback buffer.
+pub(crate) const fn should_count_handover_drift_for_size(
+    cpu_drawn: bool,
+    cpu_degraded: bool,
+    cpu_size: (u32, u32),
+    gpu_size: (u32, u32),
+) -> bool {
+    should_count_handover_drift(cpu_drawn, cpu_degraded)
+        && cpu_size.0 == gpu_size.0
+        && cpu_size.1 == gpu_size.1
 }
 
 /// Whether `Browser::gpu_came` may accept a resolved GPU device on a CPU-first or restoring page.

@@ -1,12 +1,19 @@
 //! View environment (`Env`), background wake handle (`Waker`) and view context (`Cx`).
 use super::*;
 
+mod a11y_visual;
+mod clock;
 pub(super) mod display_features;
 pub(super) mod edr_headroom;
+pub(crate) mod keyboard_inset;
 mod keymap;
+mod locale;
+pub(super) mod network_status;
 pub(super) mod provided;
+pub(crate) mod shader_status;
 pub(crate) mod viewport;
 mod window;
+pub(crate) use window::WindowSizeRead;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Env {
@@ -85,16 +92,20 @@ impl PrimaryPointer {
 pub(crate) struct CxCore {
     pub(super) env: Env,
     pub(super) window_key: Option<Rc<str>>,
+    pub(super) current_url: Option<Rc<str>>,
     pub(super) a11y_active: bool,
     pub(super) a11y_read: std::cell::Cell<bool>,
     pub(super) titlebar_inset: f32,
     pub(super) chrome: crate::ChromeInsets,
     pub(super) maximized: bool,
     pub(super) full_screen: bool,
+    pub(super) has_native_menubar: bool,
     pub(super) keep_awake: bool,
+    pub(super) system_chrome: Rc<std::cell::Cell<crate::SystemChrome>>,
     pub(super) window_backdrop: crate::WindowBackdrop,
     pub(super) window_backdrop_supported: u8,
     pub(super) renderer_kind: crate::RendererKind,
+    pub(super) render_tier: Option<crate::RenderTier>,
     /// `Cx::caption_color`, read once the view returns.
     pub(super) caption_color: Option<Color>,
     /// `Cx::foreground` and `Cx::focus_ring`, read once the view returns.
@@ -105,9 +116,15 @@ pub(crate) struct CxCore {
     pub(super) system_contrast: Option<crate::SystemContrast>,
     pub(super) system_increased_contrast: bool,
     pub(super) system_text_scale: f32,
+    pub(super) large_content_viewer_enabled: bool,
     pub(super) system_reduced_transparency: bool,
+    pub(super) system_bold_text: bool,
+    pub(super) system_button_shapes: bool,
+    pub(super) system_differentiate_without_color: bool,
+    pub(super) system_invert_colors: bool,
     pub(super) system_scroll_bars: crate::platform::scroll_bars::SystemScrollBars,
     pub(super) system_languages: Option<Rc<[String]>>,
+    pub(super) system_hour_cycle: Option<crate::HourCycle>,
     pub(super) system_reduced_motion: bool,
     pub(super) pointer_locked: bool,
     pub(super) pointer_mode: crate::PointerMode,
@@ -117,7 +134,7 @@ pub(crate) struct CxCore {
     pub(super) zoom: f32,
     pub(super) window_size: (f32, f32),
     pub(super) viewport_metrics: viewport::ViewportMetrics,
-    pub(super) window_size_read: std::cell::Cell<bool>,
+    pub(super) window_size_read: std::cell::Cell<WindowSizeRead>,
     pub(super) caret: Option<(String, [f32; 4])>,
     pub(super) caret_read: std::cell::Cell<bool>,
     pub(super) wm_state: crate::WindowManagerState,
@@ -129,10 +146,19 @@ pub(crate) struct CxCore {
     pub(super) app_drag_read: std::cell::Cell<u8>,
     pub(super) safe_area: [f32; 4],
     pub(super) keyboard_inset: f32,
+    pub(super) keyboard_inset_target: f32,
+    pub(super) keyboard_inset_read: Rc<std::cell::Cell<bool>>,
     pub(super) popup_fallback_open: Rc<std::cell::Cell<bool>>,
     pub(super) keymap: Rc<input::keymap::KeymapCxCell>,
     pub(super) edr_headroom: Rc<std::cell::Cell<crate::EdrHeadroom>>,
     pub(super) edr_headroom_read: std::cell::Cell<bool>,
+    pub(super) shader_statuses: shader_status::ShaderStatusCell,
+    pub(super) shader_status_reads: std::cell::RefCell<Vec<u64>>,
+    pub(super) network_status: Rc<std::cell::Cell<crate::NetworkStatus>>,
+    pub(super) network_status_read: std::cell::Cell<bool>,
+    pub(super) clock_generation: Rc<std::cell::Cell<u64>>,
+    pub(super) wall_now_ns: Rc<std::cell::Cell<i128>>,
+    pub(super) wall_wake: std::cell::Cell<Option<i128>>,
     pub(super) display_features: Option<Rc<[display_features::DisplayFeature]>>,
     pub(super) layout: layout_read::LayoutRects,
     pub(super) layout_reads: std::cell::RefCell<layout_read::LayoutReads>,
@@ -204,17 +230,29 @@ impl CxCore {
         self.time_scale = other.time_scale;
         self.zoom = other.zoom;
         self.defaults = other.defaults;
+        self.note_window_read(other.window_size_read.get());
         for (dst, src) in [
-            (&self.window_size_read, &other.window_size_read),
             (&self.a11y_read, &other.a11y_read),
             (&self.caret_read, &other.caret_read),
             (&self.wm_state_read, &other.wm_state_read),
             (&self.primary_pointer_read, &other.primary_pointer_read),
             (&self.edr_headroom_read, &other.edr_headroom_read),
+            (&self.network_status_read, &other.network_status_read),
         ] {
             dst.set(dst.get() || src.get());
         }
         self.app_drag_read.set(self.app_drag_read.get() | other.app_drag_read.get());
+        let mut shader_reads = self.shader_status_reads.borrow_mut();
+        for hash in other.shader_status_reads.into_inner() {
+            shader_status::note_shader_read(&mut shader_reads, hash);
+        }
+        if let Some(other_wake) = other.wall_wake.get() {
+            let merged = match self.wall_wake.get() {
+                Some(cur) => cur.min(other_wake),
+                None => other_wake,
+            };
+            self.wall_wake.set(Some(merged));
+        }
         let mut reads = self.layout_reads.borrow_mut();
         for read in other.layout_reads.into_inner() {
             layout_read::note_read_at(&mut reads, &read.key, read.same, read.at);
@@ -226,10 +264,10 @@ impl CxCore {
         self.window_size = size;
         self.viewport_metrics = viewport::ViewportMetrics::from_window_size(size);
     }
-    pub(crate) fn window_size(&self) -> (f32, f32) {
-        self.window_size_read.set(true);
-        crate::memo::read_window_size(self.window_size);
-        self.window_size
+    pub(crate) fn system_chrome(&self) -> crate::SystemChrome {
+        let value = self.system_chrome.get();
+        crate::memo::read_system_chrome(&self.system_chrome, value);
+        value
     }
     pub(crate) fn clear_chrome(&mut self) {
         self.window_key = None;
@@ -238,9 +276,11 @@ impl CxCore {
         self.chrome = crate::ChromeInsets::default();
         self.maximized = false;
         self.full_screen = false;
+        self.has_native_menubar = false;
         self.window_backdrop = crate::WindowBackdrop::None;
         self.window_backdrop_supported = 0;
         self.renderer_kind = crate::RendererKind::Gpu;
+        self.render_tier = None;
     }
 
     cx_core_methods! { @get
@@ -251,16 +291,18 @@ impl CxCore {
         full_screen_top_inset -> f32 => chrome.top;
         is_maximized -> bool => maximized;
         is_full_screen -> bool => full_screen;
+        has_native_menubar -> bool => has_native_menubar;
         keep_awake -> bool => keep_awake;
         window_backdrop -> crate::WindowBackdrop => window_backdrop;
         renderer_kind -> crate::RendererKind => renderer_kind;
+        render_tier -> Option<crate::RenderTier> => render_tier;
         safe_area -> [f32; 4] => safe_area;
-        keyboard_inset -> f32 => keyboard_inset;
         system_contrast -> Option<crate::SystemContrast> => system_contrast;
         system_increased_contrast -> bool => system_increased_contrast;
         system_reduced_transparency -> bool => system_reduced_transparency;
         system_reduced_motion -> bool => system_reduced_motion;
         system_text_scale -> f32 => system_text_scale;
+        large_content_viewer_enabled -> bool => large_content_viewer_enabled;
         pointer_locked -> bool => pointer_locked;
         pointer_mode -> crate::PointerMode => pointer_mode;
         scroll_bars -> crate::ScrollBars => system_scroll_bars.bars;
@@ -286,6 +328,7 @@ impl CxCore {
     cx_core_methods! { @pointer hover_none, touch_controls }
 
     pub(crate) fn window_key(&self) -> Option<&str> { self.window_key.as_deref() }
+    pub(crate) fn current_url(&self) -> Option<&str> { self.current_url.as_deref() }
     pub(crate) fn window_backdrop_supported(&self, backdrop: crate::WindowBackdrop) -> bool {
         backdrop.is_supported_in(self.window_backdrop_supported)
     }
@@ -299,13 +342,6 @@ impl CxCore {
     pub(crate) fn display_features(&self) -> &[display_features::DisplayFeature] {
         self.display_features.as_deref().unwrap_or_else(|| display_features::default_display_features())
     }
-    pub(crate) fn system_languages(&self) -> &[String] {
-        match &self.system_languages {
-            Some(langs) => langs,
-            None => crate::platform::languages::cached(),
-        }
-    }
-    pub(crate) fn locale(&self) -> Option<&str> { self.system_languages().first().map(String::as_str) }
     pub(crate) fn overlay_scroll_bars(&self) -> bool { self.system_scroll_bars.is_overlay() }
     pub(crate) fn reduced_motion(&mut self, on: bool) { self.reduced_motion = on; }
     pub(crate) fn time_scale(&mut self, scale: f32) { self.time_scale = if scale.is_nan() { 1.0 } else { scale.clamp(0.0, 8.0) }; }
@@ -577,9 +613,9 @@ impl<S> Cx<S> {
         /// can extend to the screen edges.
         pub fn safe_area() -> [f32; 4];
         /// Overlay bottom overlap of an on-screen software keyboard in logical points (`0.0` when
-        /// closed, on desktop/headless, or when the host already shrank [`Self::window_size`] under
-        /// `resizes-content` — see [`Self::keyboard_resizes_viewport`]). Populated on Android, iOS,
-        /// and Web (from unzoomed `visualViewport`, ignoring pinch-zoom `scale > 1.01`), or via
+        /// closed, on headless/non-touch desktop, or when the host already shrank [`Self::window_size`]
+        /// under `resizes-content` — see [`Self::keyboard_resizes_viewport`]). Populated on Android,
+        /// iOS, Windows (from `IFrameworkInputPane`), and Web (from `visualViewport`), or via
         /// [`Runtime::set_keyboard_inset`](crate::Runtime::set_keyboard_inset). Kept separate from
         /// [`Self::safe_area`] so [`El::on_edge_drag`](crate::El::on_edge_drag) bands stay fixed;
         /// combine with `cx.safe_area()[2].max(cx.keyboard_inset())`. Changes re-run the view/memos.
@@ -627,6 +663,11 @@ impl<S> Cx<S> {
         /// it with `RUNE_TEXT_SCALE=<factor>`. Apps decide whether to pass this to [`Cx::zoom`] or
         /// scale only their type ramp.
         pub fn system_text_scale() -> f32;
+        /// Whether the iOS Large Content Viewer (`UILargeContentViewerInteraction.isEnabled`) is
+        /// active (true on iOS 13+ at accessibility Dynamic Type sizes; always `false` elsewhere
+        /// unless overridden via [`Runtime::set_large_content_viewer_enabled`]). Re-runs the view
+        /// and its memos when the setting changes.
+        pub fn large_content_viewer_enabled() -> bool;
         /// Whether an element in this window currently holds pointer lock
         /// ([`El::pointer_lock`](crate::El::pointer_lock)).
         ///
@@ -670,60 +711,6 @@ impl<S> Cx<S> {
         /// assert_eq!(rt.state.get(), PointerMode::FREE);
         /// ```
         pub fn pointer_mode() -> crate::PointerMode;
-        /// The user's preferred languages as BCP 47 tags (RFC 5646), most preferred first (for
-        /// example `["ar-EG", "en-US"]`). Queries the platform lazily on first read
-        /// (`HKCU\Control Panel\International\User Profile\Languages` with
-        /// `GetUserPreferredUILanguages` fallback and live `WM_SETTINGCHANGE` `"Intl"` updates on
-        /// Windows, `NSLocale.preferredLanguages` on macOS/iOS, `navigator.languages` on web, and
-        /// POSIX `LANGUAGE`/`LC_ALL`/`LC_MESSAGES`/`LANG` elsewhere), performing no work before the
-        /// first frame. To read the OS list before a `Cx` or window exists (or on a background
-        /// thread), call [`rune::system_languages`](crate::system_languages). Tests and hosts can
-        /// override the list with [`Runtime::set_languages`](crate::Runtime::set_languages).
-        ///
-        /// ```
-        /// use std::cell::RefCell;
-        /// use std::rc::Rc;
-        /// use rune::{Env, Runtime, el};
-        ///
-        /// let seen = Rc::new(RefCell::new(Vec::new()));
-        /// let mut rt = Runtime::new(
-        ///     seen.clone(),
-        ///     |out: &Rc<RefCell<Vec<String>>>, cx| {
-        ///         *out.borrow_mut() = cx.system_languages().to_vec();
-        ///         el()
-        ///     },
-        ///     (200.0, 100.0),
-        ///     Env::default(),
-        /// );
-        /// rt.set_languages(["ar-EG", "en-US"]);
-        /// rt.frame(0.0);
-        /// assert_eq!(*seen.borrow(), vec!["ar-EG", "en-US"]);
-        /// ```
-        pub fn system_languages() -> &[String];
-        /// The user's primary preferred language tag (`Self::system_languages().first()`), as a
-        /// BCP 47 tag (RFC 5646), or `None` when none is configured. Useful for deriving layout
-        /// direction or passing to [`rune::text::set_language`](crate::text::set_language).
-        ///
-        /// ```
-        /// use std::cell::RefCell;
-        /// use std::rc::Rc;
-        /// use rune::{Env, Runtime, el};
-        ///
-        /// let seen = Rc::new(RefCell::new(None));
-        /// let mut rt = Runtime::new(
-        ///     seen.clone(),
-        ///     |out: &Rc<RefCell<Option<String>>>, cx| {
-        ///         *out.borrow_mut() = cx.locale().map(str::to_owned);
-        ///         el()
-        ///     },
-        ///     (200.0, 100.0),
-        ///     Env::default(),
-        /// );
-        /// rt.set_languages(["ar-EG", "en-US"]);
-        /// rt.frame(0.0);
-        /// assert_eq!(seen.borrow().as_deref(), Some("ar-EG"));
-        /// ```
-        pub fn locale() -> Option<&str>;
         /// The user's "Show scroll bars" preference (System Settings › Appearance on macOS;
         /// Settings › Accessibility › Visual effects › "Always show scrollbars" on Windows;
         /// [`ScrollBars::WhenScrolling`](crate::ScrollBars::WhenScrolling) elsewhere and headless).

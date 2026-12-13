@@ -9,6 +9,48 @@ pub(in crate::window) fn composing<S: 'static>(comp: Option<&dyn Compositor<S>>)
     comp.is_some_and(|c| c.animating())
 }
 
+type DigestKey = (u64, u64, u64, usize);
+
+/// Fast 128-bit digest of packed `Instance` bytes, avoiding a full-frame `Vec<Instance>` clone
+/// on every settled or presented frame while detecting any single-bit pixel/layout/colour change.
+fn instances_digest(instances: &[crate::render::Instance]) -> [u64; 2] {
+    const K0: u64 = 0x9e37_79b9_7f4a_7c15;
+    const K1: u64 = 0xbf58_476d_1ce4_e5b9;
+    const K2: u64 = 0x94d0_49bb_1331_11eb;
+    let bytes = bytemuck::cast_slice::<_, u8>(instances);
+    let mut h0 = (bytes.len() as u64).wrapping_mul(K0) ^ K1;
+    let mut h1 = (bytes.len() as u64).wrapping_mul(K2) ^ K0;
+    let mix_chunk = |h0: &mut u64, h1: &mut u64, chunk: &[u8; 16]| {
+        let a = u64::from_ne_bytes(chunk[..8].try_into().unwrap());
+        let b = u64::from_ne_bytes(chunk[8..].try_into().unwrap());
+        *h0 = (*h0 ^ a).rotate_left(27).wrapping_mul(K1).wrapping_add(b);
+        *h1 = (*h1 ^ b)
+            .rotate_left(31)
+            .wrapping_mul(K2)
+            .wrapping_add(a ^ K0);
+    };
+    let (chunks, rem) = bytes.as_chunks::<16>();
+    for chunk in chunks {
+        mix_chunk(&mut h0, &mut h1, chunk);
+    }
+    if !rem.is_empty() {
+        let mut tail = [0u8; 16];
+        tail[..rem.len()].copy_from_slice(rem);
+        mix_chunk(&mut h0, &mut h1, &tail);
+    }
+    let mix = |mut x: u64| {
+        x ^= x >> 30;
+        x = x.wrapping_mul(K1);
+        x ^= x >> 27;
+        x = x.wrapping_mul(K2);
+        x ^ (x >> 31)
+    };
+    [
+        mix(h0 ^ h1.rotate_left(17)),
+        mix(h1 ^ h0.rotate_left(43) ^ K0),
+    ]
+}
+
 /// Host surface presentation state beyond `wgpu::SurfaceConfiguration` that changes output pixels
 /// or swap-chain identity even when `RuntimeCore::instances` are byte-identical.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -23,7 +65,11 @@ pub(crate) struct PresentedSurface {
 
 #[inline]
 fn canon_f32_bits(v: f32) -> u32 {
-    if v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() }
+    if v == 0.0 {
+        0.0f32.to_bits()
+    } else {
+        v.to_bits()
+    }
 }
 
 #[inline]
@@ -40,18 +86,33 @@ fn same_element_shader(
         && a.state_hash == b.state_hash
         && a.spec.content_hash() == b.spec.content_hash()
         && a.param_count == b.param_count
+        && a.pending == b.pending
         && a.logical_size.map(canon_f32_bits) == b.logical_size.map(canon_f32_bits)
         && a.element_rect.map(canon_f32_bits) == b.element_rect.map(canon_f32_bits)
         && canon_f32_bits(a.scale) == canon_f32_bits(b.scale)
         && canon_f32_bits(a.time) == canon_f32_bits(b.time)
-        && a.params.iter().zip(&b.params).all(|(x, y)| x.map(canon_f32_bits) == y.map(canon_f32_bits))
+        && a.params
+            .iter()
+            .zip(&b.params)
+            .all(|(x, y)| x.map(canon_f32_bits) == y.map(canon_f32_bits))
+        && a.textures.iter().zip(&b.textures).all(|(x, y)| {
+            x.page == y.page
+                && x.flags == y.flags
+                && x.content_tag == y.content_tag
+                && x.atlas_uv.map(canon_f32_bits) == y.atlas_uv.map(canon_f32_bits)
+                && x.place_rect.map(canon_f32_bits) == y.place_rect.map(canon_f32_bits)
+                && x.size.map(canon_f32_bits) == y.size.map(canon_f32_bits)
+        })
 }
 
 /// Conservative, fail-closed runtime guard for resting producer-only app invalidations
 /// (`QuietOrigin::App`). Checked both before stepping (when selecting `Gate::QuietTimer`) and
-/// after stepping (inside `WindowFrame::is_unchanged`). Any native surface/material/view/video,
-/// shader/mask/motion-blur, retained output, pending input/live/callback/capture, or dirty
-/// passive/active versioned shape immediately fails closed so the frame draws normally.
+/// after stepping (inside `WindowFrame::is_unchanged`). Any pull-driven video surface, native
+/// material/view, shader/mask/motion-blur, retained output, pending input/live/callback/capture,
+/// or dirty passive/active versioned shape immediately fails closed so the frame draws normally.
+/// Push-driven non-video `NativeSurface`s stay eligible because `Presented::same_shown_surface`
+/// compares `SurfaceDraw::stamp()` (including live `SurfaceStamp::revision`), so a newly pushed
+/// surface frame never falsely reports unchanged.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn resting_app_runtime_eligible(rt: &RuntimeCore) -> bool {
     #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
@@ -77,7 +138,7 @@ pub(crate) fn resting_app_runtime_eligible(rt: &RuntimeCore) -> bool {
         && !rt.has_busy_retained_layers()
         && !rt.has_uncomposited_retained_frame()
         && !rt.paint.has_presenter()
-        && rt.surfaces.is_empty()
+        && !rt.has_pull_video_surface()
         && rt.system_materials().is_empty()
         && rt.native_views().is_empty()
         && rt.paint.host_dot_cycles().is_empty()
@@ -88,6 +149,8 @@ pub(crate) fn resting_app_runtime_eligible(rt: &RuntimeCore) -> bool {
         && rt.element_shaders().is_empty()
         && rt.layer_masks().is_empty()
         && rt.layer_motion_blurs().is_empty()
+        && rt.layer_drop_shadows().is_empty()
+        && rt.backdrop_filters().is_empty()
         && rt.images.pages.iter().all(|p| p.dirty.is_none())
         && rt.images.all_shown_current()
 }
@@ -98,8 +161,19 @@ pub(crate) fn resting_app_runtime_eligible(rt: &RuntimeCore) -> bool {
 /// A compositor's frame lets the window rest but never counts as the same: it may draw
 /// differently from the same instances.
 pub(crate) struct Presented {
+    /// Window settled idle & resting on this frame.
     valid: bool,
-    instances: Vec<crate::render::Instance>,
+    /// Holds the digest and stamps of the most recently presented frame (even while moving on
+    /// macOS, so an unchanged `DisplayTick` can skip acquiring and presenting a duplicate frame).
+    shown: bool,
+    instances_len: usize,
+    instances_digest: [u64; 2],
+    /// Single-entry per-frame digest cache keyed on `(build_gen, paint_count, loop_steps, len)` so
+    /// `unchanged_tick_surface` and `settle_surface` hash each built frame's `rt.instances` at most once.
+    digest_cache: std::cell::Cell<Option<(DigestKey, [u64; 2])>>,
+    #[cfg(test)]
+    digest_computations: std::cell::Cell<u64>,
+    #[cfg(feature = "media")]
     surfaces: Vec<crate::native_surface::SurfaceStamp>,
     materials: Vec<crate::system_material::MaterialDraw>,
     native_views: Vec<crate::native_view::NativeViewStamp>,
@@ -107,6 +181,13 @@ pub(crate) struct Presented {
     element_shaders: Vec<crate::render::ElementShaderDraw>,
     layer_masks: Vec<crate::render::LayerMaskDraw>,
     layer_motion_blurs: Vec<crate::render::LayerMotionBlurDraw>,
+    layer_drop_shadows: Vec<crate::render::LayerDropShadowDraw>,
+    backdrop_filters: Vec<crate::render::BackdropFilterDraw>,
+    meta: PresentedMeta,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct PresentedMeta {
     clear: [f32; 4],
     fade_stops: [u32; 2],
     size: (u32, u32),
@@ -126,13 +207,113 @@ pub(crate) struct Presented {
     outlines_gen: u64,
 }
 
+impl PresentedMeta {
+    #[inline]
+    fn sample(
+        rt: &RuntimeCore,
+        config: &wgpu::SurfaceConfiguration,
+        surface: PresentedSurface,
+        composed: bool,
+    ) -> Self {
+        Self {
+            clear: rt.clear_color_for([config.width as f32, config.height as f32]),
+            fade_stops: fade_stops_bits(rt.fade_stops()),
+            size: (config.width, config.height),
+            format: config.format,
+            alpha_mode: config.alpha_mode,
+            swap: surface.swap,
+            has_alpha: surface.has_alpha,
+            corners_bits: canon_f32_bits(surface.corners),
+            srgb: rt.srgb_blend(),
+            scale: rt.env.scale,
+            window_scale: rt.window_scale(),
+            transparent: rt.transparent,
+            composed,
+            has_compositor_markers: rt.paint.has_compositor_markers(),
+            atlas_rasterized: rt.text.atlas.rasterized(),
+            atlas_resets: rt.text.atlas.resets(),
+            outlines_gen: rt.text.atlas.outlines.generation(),
+        }
+    }
+}
+
 impl Presented {
     /// Whether `this` currently holds a valid resting frame snapshot. An invalidated `Some(_)`
-    /// keeps its `instances`/`surfaces` heap capacity alive for the next idle settle.
+    /// keeps its stamp-vector heap capacity alive for the next idle settle.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline(always)]
     pub(crate) fn is_valid(this: &Option<Self>) -> bool {
         this.as_ref().is_some_and(|p| p.valid)
+    }
+
+    /// Whether `this` holds the digest of the most recently presented frame (resting or active).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline(always)]
+    pub(crate) fn has_shown(this: &Option<Self>) -> bool {
+        this.as_ref().is_some_and(|p| p.shown)
+    }
+
+    /// Promotes an already-shown frame digest to resting (`valid = true`) after an unchanged quiet
+    /// `DisplayTick` confirms all motion has settled.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline(always)]
+    pub(crate) fn mark_valid(this: &mut Option<Self>) {
+        if let Some(p) = this.as_mut()
+            && p.shown
+        {
+            p.valid = true;
+        }
+    }
+
+    /// Clears `valid` while keeping any already-recorded `shown` digest alive when an unchanged
+    /// frame stays active (e.g. active trackpad gesture, pending dirty/live work, or tracing).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline(always)]
+    pub(crate) fn clear_valid(this: &mut Option<Self>) {
+        if let Some(p) = this.as_mut() {
+            p.valid = false;
+        }
+    }
+
+    /// Whether `rt` has no active motion, pending dirty/input/live/async-fallback/capture/host-frame
+    /// work, active video/icon/shader clocks, or display-rate timer demanding another frame.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn runtime_idle(
+        rt: &RuntimeCore,
+        moving: bool,
+        next_tick: Option<crate::time::Instant>,
+    ) -> bool {
+        !(moving
+            || rt.stale()
+            || rt.has_pending_input()
+            || rt.keys_queued()
+            || rt.drag_ends_pending()
+            || rt.live_pending()
+            || rt.text.async_fallbacks_ready()
+            || rt.host.window_frame.is_some()
+            || rt.host.window_opacity.is_some()
+            || rt.has_pending_frame_captures()
+            || rt.has_pending_subtree_captures()
+            || rt.has_pending_after_presented()
+            || rt.paint.shader_clocks_active()
+            || rt.paint.videos_active()
+            || rt.paint.animated_icons()
+            || super::pacing::timer_wants_frame_core(rt, next_tick))
+    }
+
+    #[inline]
+    fn clear_stamps(&mut self) {
+        #[cfg(feature = "media")]
+        self.surfaces.clear();
+        self.materials.clear();
+        self.native_views.clear();
+        self.host_dot_cycles.clear();
+        self.element_shaders.clear();
+        self.layer_masks.clear();
+        self.layer_motion_blurs.clear();
+        self.layer_drop_shadows.clear();
+        self.backdrop_filters.clear();
     }
 
     /// Whether this snapshot is valid, uncomposed, and matches the live surface's swap-chain
@@ -141,28 +322,50 @@ impl Presented {
     #[inline]
     pub(crate) fn matches_surface(&self, surface: PresentedSurface) -> bool {
         self.valid
-            && !self.composed
-            && !self.has_compositor_markers
-            && self.swap == surface.swap
-            && self.has_alpha == surface.has_alpha
-            && self.corners_bits == canon_f32_bits(surface.corners)
+            && !self.meta.composed
+            && !self.meta.has_compositor_markers
+            && self.meta.swap == surface.swap
+            && self.meta.has_alpha == surface.has_alpha
+            && self.meta.corners_bits == canon_f32_bits(surface.corners)
     }
 
-    /// Marks any recorded snapshot invalid while retaining its `instances`/`surfaces` capacity.
+    /// Marks any recorded snapshot invalid while retaining its stamp-vector capacity.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline(always)]
     pub(crate) fn invalidate(this: &mut Option<Self>) {
         if let Some(p) = this.as_mut() {
             p.valid = false;
-            p.instances.clear();
-            p.surfaces.clear();
-            p.materials.clear();
-            p.native_views.clear();
-            p.host_dot_cycles.clear();
-            p.element_shaders.clear();
-            p.layer_masks.clear();
-            p.layer_motion_blurs.clear();
+            p.shown = false;
+            p.instances_len = 0;
+            p.instances_digest = [0; 2];
+            p.digest_cache.set(None);
+            p.clear_stamps();
         }
+    }
+
+    #[inline]
+    fn digest_for(&self, rt: &RuntimeCore) -> [u64; 2] {
+        let key = rt.instances_digest_key();
+        if key.0 != 0
+            && let Some((cached_key, digest)) = self.digest_cache.get()
+            && cached_key == key
+        {
+            return digest;
+        }
+        #[cfg(test)]
+        self.digest_computations
+            .set(self.digest_computations.get() + 1);
+        let digest = instances_digest(&rt.instances);
+        if key.0 != 0 {
+            self.digest_cache.set(Some((key, digest)));
+        }
+        digest
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline(always)]
+    fn should_record_settle(rests: bool, idle: bool, record_moving: bool) -> bool {
+        rests && (idle || record_moving)
     }
 
     /// After a frame: whether the window goes idle, and the frame it rests on until anything
@@ -172,61 +375,177 @@ impl Presented {
     /// a compositor may update or invalidate the state while it draws.
     #[cfg(test)]
     #[inline(always)]
-    pub(in crate::window) fn settle<S: 'static>(this: &mut Option<Self>, rt: &Runtime<S>, config: &wgpu::SurfaceConfiguration,
-        moving: bool, next_tick: Option<crate::time::Instant>, rests: bool, composed: bool) -> bool {
+    pub(in crate::window) fn settle<S: 'static>(
+        this: &mut Option<Self>,
+        rt: &Runtime<S>,
+        config: &wgpu::SurfaceConfiguration,
+        moving: bool,
+        next_tick: Option<crate::time::Instant>,
+        rests: bool,
+        composed: bool,
+    ) -> bool {
         Self::settle_core(this, rt.core(), config, moving, next_tick, rests, composed)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     #[inline(always)]
-    pub(crate) fn settle_core(this: &mut Option<Self>, rt: &RuntimeCore, config: &wgpu::SurfaceConfiguration,
-        moving: bool, next_tick: Option<crate::time::Instant>, rests: bool, composed: bool) -> bool {
-        Self::settle_surface(this, rt, config, PresentedSurface::default(), moving, next_tick, rests, composed)
+    pub(crate) fn settle_core(
+        this: &mut Option<Self>,
+        rt: &RuntimeCore,
+        config: &wgpu::SurfaceConfiguration,
+        moving: bool,
+        next_tick: Option<crate::time::Instant>,
+        rests: bool,
+        composed: bool,
+    ) -> bool {
+        Self::settle_surface(
+            this,
+            rt,
+            config,
+            PresentedSurface::default(),
+            moving,
+            next_tick,
+            rests,
+            composed,
+        )
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn settle_surface(
+        this: &mut Option<Self>,
+        rt: &RuntimeCore,
+        config: &wgpu::SurfaceConfiguration,
+        surface: PresentedSurface,
+        moving: bool,
+        next_tick: Option<crate::time::Instant>,
+        rests: bool,
+        composed: bool,
+    ) -> bool {
+        Self::settle_with_policy(
+            this,
+            rt,
+            config,
+            surface,
+            moving,
+            next_tick,
+            rests,
+            composed,
+            Self::records_active_ticks(false),
+        )
+    }
+
+    /// Windows and Wayland step active redraws before acquire; macOS does so on its display link.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::window) const fn records_active_ticks(is_x11: bool) -> bool {
+        !is_x11
+            && cfg!(any(
+                target_os = "macos",
+                target_os = "windows",
+                all(
+                    unix,
+                    not(target_os = "macos"),
+                    not(target_os = "ios"),
+                    not(target_os = "android")
+                )
+            ))
+    }
+
+    /// Snapshots each mounted `SurfaceDraw`'s mailbox revision right before `prepare_surfaces`
+    /// latches frames for GPU rendering (`Self::surface_revisions_advanced`).
+    #[cfg(all(not(target_arch = "wasm32"), feature = "media"))]
+    #[inline]
+    pub(crate) fn capture_surface_revisions(rt: &RuntimeCore, out: &mut Vec<u64>) {
+        out.clear();
+        out.extend(rt.surfaces.iter().map(|d| d.surface.revision()));
+    }
+
+    /// Whether any mounted `SurfaceDraw`'s mailbox revision advanced past `pre_prepare_revs`
+    /// (sampled right before `prepare_surfaces`), meaning a newer frame arrived while the rendered
+    /// frame was in flight and settle must fail closed (`idle = false`, invalidate `Presented`).
+    #[cfg(all(not(target_arch = "wasm32"), feature = "media"))]
+    #[inline]
+    pub(crate) fn surface_revisions_advanced(rt: &RuntimeCore, pre_prepare_revs: &[u64]) -> bool {
+        rt.surfaces.len() != pre_prepare_revs.len()
+            || rt
+                .surfaces
+                .iter()
+                .zip(pre_prepare_revs)
+                .any(|(d, &rev)| d.surface.revision() != rev)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn settle_surface(this: &mut Option<Self>, rt: &RuntimeCore, config: &wgpu::SurfaceConfiguration,
-        surface: PresentedSurface, moving: bool, next_tick: Option<crate::time::Instant>, rests: bool, composed: bool) -> bool {
-        let idle = !(moving || rt.stale() || rt.live_pending() || rt.text.async_fallbacks_ready() || rt.host.window_frame.is_some() || rt.host.window_opacity.is_some()
-            || rt.has_pending_frame_captures()
-            || rt.has_pending_subtree_captures()
-            || rt.has_pending_after_presented()
-            || rt.paint.shader_clocks_active()
-            || rt.paint.videos_active()
-            || rt.paint.animated_icons()
-            || super::pacing::timer_wants_frame_core(rt, next_tick));
-        if idle && rests { Self::record_surface(this, rt, config, surface, composed) } else { Self::invalidate(this) }
+    pub(crate) fn settle_with_policy(
+        this: &mut Option<Self>,
+        rt: &RuntimeCore,
+        config: &wgpu::SurfaceConfiguration,
+        surface: PresentedSurface,
+        moving: bool,
+        next_tick: Option<crate::time::Instant>,
+        rests: bool,
+        composed: bool,
+        record_moving: bool,
+    ) -> bool {
+        let idle = Self::runtime_idle(rt, moving, next_tick);
+        if Self::should_record_settle(rests, idle, record_moving) {
+            Self::record_surface_inner(this, rt, config, surface, composed, idle);
+        } else {
+            Self::invalidate(this);
+        }
         idle
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
     #[inline(always)]
-    pub(crate) fn record<S: 'static>(this: &mut Option<Self>, rt: &Runtime<S>, config: &wgpu::SurfaceConfiguration, composed: bool) {
+    pub(crate) fn record<S: 'static>(
+        this: &mut Option<Self>,
+        rt: &Runtime<S>,
+        config: &wgpu::SurfaceConfiguration,
+        composed: bool,
+    ) {
         Self::record_core(this, rt.core(), config, composed);
     }
 
     #[inline(always)]
-    pub(crate) fn record_core(this: &mut Option<Self>, rt: &RuntimeCore, config: &wgpu::SurfaceConfiguration, composed: bool) {
+    pub(crate) fn record_core(
+        this: &mut Option<Self>,
+        rt: &RuntimeCore,
+        config: &wgpu::SurfaceConfiguration,
+        composed: bool,
+    ) {
         Self::record_surface(this, rt, config, PresentedSurface::default(), composed);
     }
 
-    pub(crate) fn record_surface(this: &mut Option<Self>, rt: &RuntimeCore, config: &wgpu::SurfaceConfiguration, surface: PresentedSurface, composed: bool) {
-        let (clear, fade_stops, size, srgb, scale, window_scale, transparent) = (
-            rt.clear_color(),
-            fade_stops_bits(rt.fade_stops()),
-            (config.width, config.height),
-            rt.srgb_blend(),
-            rt.env.scale,
-            rt.window_scale(),
-            rt.transparent,
-        );
-        let corners_bits = canon_f32_bits(surface.corners);
-        let has_compositor_markers = rt.paint.has_compositor_markers();
-        let (atlas_rasterized, atlas_resets, outlines_gen) = (rt.text.atlas.rasterized(), rt.text.atlas.resets(), rt.text.atlas.outlines.generation());
+    #[inline(always)]
+    pub(crate) fn record_surface(
+        this: &mut Option<Self>,
+        rt: &RuntimeCore,
+        config: &wgpu::SurfaceConfiguration,
+        surface: PresentedSurface,
+        composed: bool,
+    ) {
+        Self::record_surface_inner(this, rt, config, surface, composed, true);
+    }
+
+    fn record_surface_inner(
+        this: &mut Option<Self>,
+        rt: &RuntimeCore,
+        config: &wgpu::SurfaceConfiguration,
+        surface: PresentedSurface,
+        composed: bool,
+        resting: bool,
+    ) {
+        let meta = PresentedMeta::sample(rt, config, surface, composed);
         let p = this.get_or_insert_with(|| Self {
-            valid: true,
-            instances: Vec::new(),
+            valid: resting,
+            shown: true,
+            instances_len: 0,
+            instances_digest: [0; 2],
+            digest_cache: std::cell::Cell::new(None),
+            #[cfg(test)]
+            digest_computations: std::cell::Cell::new(0),
+            #[cfg(feature = "media")]
             surfaces: Vec::new(),
             materials: Vec::new(),
             native_views: Vec::new(),
@@ -234,61 +553,43 @@ impl Presented {
             element_shaders: Vec::new(),
             layer_masks: Vec::new(),
             layer_motion_blurs: Vec::new(),
-            clear,
-            fade_stops,
-            size,
-            format: config.format,
-            alpha_mode: config.alpha_mode,
-            swap: surface.swap,
-            has_alpha: surface.has_alpha,
-            corners_bits,
-            srgb,
-            scale,
-            window_scale,
-            transparent,
-            composed,
-            has_compositor_markers,
-            atlas_rasterized,
-            atlas_resets,
-            outlines_gen,
+            layer_drop_shadows: Vec::new(),
+            backdrop_filters: Vec::new(),
+            meta,
         });
-        p.valid = true;
-        p.surfaces.clear();
-        p.materials.clear();
-        p.native_views.clear();
-        p.host_dot_cycles.clear();
-        p.element_shaders.clear();
-        p.layer_masks.clear();
-        p.layer_motion_blurs.clear();
+        p.valid = resting;
+        p.shown = true;
+        p.clear_stamps();
         if composed {
-            p.instances.clear();
+            p.instances_len = 0;
+            p.instances_digest = [0; 2];
+            p.digest_cache.set(None);
         } else {
-            p.instances.clone_from(&rt.instances);
-            p.surfaces.extend(rt.surfaces.iter().map(crate::native_surface::SurfaceDraw::stamp));
+            p.instances_len = rt.instances.len();
+            p.instances_digest = p.digest_for(rt);
+            #[cfg(feature = "media")]
+            p.surfaces.extend(
+                rt.surfaces
+                    .iter()
+                    .map(crate::native_surface::SurfaceDraw::stamp),
+            );
             p.materials.extend_from_slice(rt.system_materials());
-            p.native_views.extend(rt.native_views().iter().map(crate::native_view::NativeViewDraw::stamp));
-            p.host_dot_cycles.extend_from_slice(rt.paint.host_dot_cycles());
+            p.native_views.extend(
+                rt.native_views()
+                    .iter()
+                    .map(crate::native_view::NativeViewDraw::stamp),
+            );
+            p.host_dot_cycles
+                .extend_from_slice(rt.paint.host_dot_cycles());
             p.element_shaders.extend_from_slice(rt.element_shaders());
             p.layer_masks.extend_from_slice(rt.layer_masks());
-            p.layer_motion_blurs.extend_from_slice(rt.layer_motion_blurs());
+            p.layer_motion_blurs
+                .extend_from_slice(rt.layer_motion_blurs());
+            p.layer_drop_shadows
+                .extend_from_slice(rt.layer_drop_shadows());
+            p.backdrop_filters.extend_from_slice(rt.backdrop_filters());
         }
-        p.clear = clear;
-        p.fade_stops = fade_stops;
-        p.size = size;
-        p.format = config.format;
-        p.alpha_mode = config.alpha_mode;
-        p.swap = surface.swap;
-        p.has_alpha = surface.has_alpha;
-        p.corners_bits = corners_bits;
-        p.srgb = srgb;
-        p.scale = scale;
-        p.window_scale = window_scale;
-        p.transparent = transparent;
-        p.composed = composed;
-        p.has_compositor_markers = has_compositor_markers;
-        p.atlas_rasterized = atlas_rasterized;
-        p.atlas_resets = atlas_resets;
-        p.outlines_gen = outlines_gen;
+        p.meta = meta;
     }
 
     /// Whether a quiet frame `rt` built before taking a drawable can go without one: nothing
@@ -296,27 +597,91 @@ impl Presented {
     /// what this frame did.
     #[cfg_attr(not(test), allow(dead_code))]
     #[inline(always)]
-    pub(crate) fn unchanged<S: 'static>(&self, rt: &Runtime<S>, config: &wgpu::SurfaceConfiguration, animating: bool,
-        next_tick: Option<crate::time::Instant>) -> bool {
+    pub(crate) fn unchanged<S: 'static>(
+        &self,
+        rt: &Runtime<S>,
+        config: &wgpu::SurfaceConfiguration,
+        animating: bool,
+        next_tick: Option<crate::time::Instant>,
+    ) -> bool {
         self.unchanged_core(rt.core(), config, animating, next_tick)
     }
 
     #[inline(always)]
-    pub(crate) fn unchanged_core(&self, rt: &RuntimeCore, config: &wgpu::SurfaceConfiguration, animating: bool,
-        next_tick: Option<crate::time::Instant>) -> bool {
-        self.unchanged_surface(rt, config, PresentedSurface::default(), animating, next_tick)
+    pub(crate) fn unchanged_core(
+        &self,
+        rt: &RuntimeCore,
+        config: &wgpu::SurfaceConfiguration,
+        animating: bool,
+        next_tick: Option<crate::time::Instant>,
+    ) -> bool {
+        self.unchanged_surface(
+            rt,
+            config,
+            PresentedSurface::default(),
+            animating,
+            next_tick,
+        )
     }
 
-    pub(crate) fn unchanged_surface(&self, rt: &RuntimeCore, config: &wgpu::SurfaceConfiguration, surface: PresentedSurface,
-        animating: bool, next_tick: Option<crate::time::Instant>) -> bool {
-        self.valid && !animating && !rt.has_pending_input() && !rt.keys_queued() && !rt.drag_ends_pending()
-            && !rt.live_pending() && !rt.text.async_fallbacks_ready()
-            && rt.host.window_frame.is_none() && rt.host.window_opacity.is_none()
+    pub(crate) fn unchanged_surface(
+        &self,
+        rt: &RuntimeCore,
+        config: &wgpu::SurfaceConfiguration,
+        surface: PresentedSurface,
+        animating: bool,
+        next_tick: Option<crate::time::Instant>,
+    ) -> bool {
+        self.valid
+            && !animating
+            && !rt.has_pending_input()
+            && !rt.keys_queued()
+            && !rt.drag_ends_pending()
+            && !rt.live_pending()
+            && !rt.text.async_fallbacks_ready()
+            && rt.host.window_frame.is_none()
+            && rt.host.window_opacity.is_none()
             && !rt.has_pending_frame_captures()
             && !rt.has_pending_subtree_captures()
             && !rt.has_pending_after_presented()
+            && !rt.wants_pending_pose_arm()
             && !super::pacing::timer_wants_frame_core(rt, next_tick)
             && self.same_surface(rt, config, surface)
+    }
+
+    /// Whether an active `DisplayTick` frame stepped before acquiring a drawable produced the exact
+    /// same pixels already on screen (0 px movement, no pending work) and can skip acquiring and
+    /// presenting a duplicate frame.
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) fn unchanged_tick_core(
+        &self,
+        rt: &RuntimeCore,
+        config: &wgpu::SurfaceConfiguration,
+    ) -> bool {
+        self.unchanged_tick_surface(rt, config, PresentedSurface::default())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn unchanged_tick_surface(
+        &self,
+        rt: &RuntimeCore,
+        config: &wgpu::SurfaceConfiguration,
+        surface: PresentedSurface,
+    ) -> bool {
+        self.shown
+            && !rt.wants_pending_pose_arm()
+            && !rt.has_pending_input()
+            && !rt.keys_queued()
+            && !rt.drag_ends_pending()
+            && !rt.live_pending()
+            && !rt.text.async_fallbacks_ready()
+            && rt.host.window_frame.is_none()
+            && rt.host.window_opacity.is_none()
+            && !rt.has_pending_frame_captures()
+            && !rt.has_pending_subtree_captures()
+            && !rt.has_pending_after_presented()
+            && self.same_shown_surface(rt, config, surface)
     }
 
     /// Whether `rt`'s built frame draws what this one did: the same instances, `SurfaceDraw`
@@ -325,7 +690,11 @@ impl Presented {
     /// upload waiting, and no compositor drawing outside them.
     #[cfg(test)]
     #[inline(always)]
-    pub(in crate::window) fn same<S: 'static>(&self, rt: &Runtime<S>, config: &wgpu::SurfaceConfiguration) -> bool {
+    pub(in crate::window) fn same<S: 'static>(
+        &self,
+        rt: &Runtime<S>,
+        config: &wgpu::SurfaceConfiguration,
+    ) -> bool {
         self.same_core(rt.core(), config)
     }
 
@@ -335,51 +704,77 @@ impl Presented {
         self.same_surface(rt, config, PresentedSurface::default())
     }
 
-    pub(crate) fn same_surface(&self, rt: &RuntimeCore, config: &wgpu::SurfaceConfiguration, surface: PresentedSurface) -> bool {
+    #[inline(always)]
+    pub(crate) fn same_surface(
+        &self,
+        rt: &RuntimeCore,
+        config: &wgpu::SurfaceConfiguration,
+        surface: PresentedSurface,
+    ) -> bool {
+        self.valid && self.same_shown_surface(rt, config, surface)
+    }
+
+    fn same_shown_surface(
+        &self,
+        rt: &RuntimeCore,
+        config: &wgpu::SurfaceConfiguration,
+        surface: PresentedSurface,
+    ) -> bool {
         let atlas = &rt.text.atlas;
-        self.valid && !self.composed
-            && !self.has_compositor_markers
+        self.shown
+            && !self.meta.composed
+            && !self.meta.has_compositor_markers
             && !rt.paint.has_compositor_markers()
-            && self.size == (config.width, config.height)
-            && self.format == config.format
-            && self.alpha_mode == config.alpha_mode
-            && self.swap == surface.swap
-            && self.has_alpha == surface.has_alpha
-            && self.corners_bits == canon_f32_bits(surface.corners)
-            && self.srgb == rt.srgb_blend()
-            && self.scale == rt.env.scale
-            && self.window_scale == rt.window_scale()
-            && self.clear == rt.clear_color()
-            && self.fade_stops == fade_stops_bits(rt.fade_stops())
-            && self.transparent == rt.transparent
+            && self.meta == PresentedMeta::sample(rt, config, surface, false)
             && !rt.paint.shader_clocks_active()
             && !rt.paint.videos_active()
             && !rt.paint.animated_icons()
             && self.materials.as_slice() == rt.system_materials()
             && self.host_dot_cycles.as_slice() == rt.paint.host_dot_cycles()
             && self.native_views.len() == rt.native_views().len()
-            && self.native_views.iter().zip(rt.native_views()).all(|(shown, draw)| *shown == draw.stamp())
-            && self.surfaces.len() == rt.surfaces.len()
-            && self.surfaces.iter().zip(&rt.surfaces).all(|(shown, draw)| *shown == draw.stamp())
+            && self
+                .native_views
+                .iter()
+                .zip(rt.native_views())
+                .all(|(shown, draw)| *shown == draw.stamp())
+            && {
+                #[cfg(feature = "media")]
+                {
+                    self.surfaces.len() == rt.surfaces.len()
+                        && self
+                            .surfaces
+                            .iter()
+                            .zip(&rt.surfaces)
+                            .all(|(shown, draw)| *shown == draw.stamp())
+                }
+                #[cfg(not(feature = "media"))]
+                {
+                    true
+                }
+            }
             && self.element_shaders.len() == rt.element_shaders().len()
-            && self.element_shaders.iter().zip(rt.element_shaders()).all(|(shown, draw)| same_element_shader(shown, draw))
+            && self
+                .element_shaders
+                .iter()
+                .zip(rt.element_shaders())
+                .all(|(shown, draw)| same_element_shader(shown, draw))
             && self.layer_masks.as_slice() == rt.layer_masks()
             && self.layer_motion_blurs.as_slice() == rt.layer_motion_blurs()
-            && self.atlas_rasterized == atlas.rasterized()
-            && self.atlas_resets == atlas.resets()
-            && self.outlines_gen == atlas.outlines.generation()
+            && self.layer_drop_shadows.as_slice() == rt.layer_drop_shadows()
+            && self.backdrop_filters.as_slice() == rt.backdrop_filters()
             && atlas.dirty.is_none()
             && atlas.pages.iter().all(|p| p.dirty.is_none())
             && !atlas.has_pending_fills()
             && rt.images.pages.iter().all(|p| p.dirty.is_none())
             && rt.images.all_shown_current()
-            && bytemuck::cast_slice::<_, u8>(&self.instances) == bytemuck::cast_slice::<_, u8>(&rt.instances)
+            && self.instances_len == rt.instances.len()
+            && self.instances_digest == self.digest_for(rt)
     }
 }
 
 #[cfg(test)]
-#[path = "presented_tests.rs"]
-mod tests;
-#[cfg(test)]
 #[path = "presented_surface_tests.rs"]
 mod surface_tests;
+#[cfg(all(test, feature = "media"))]
+#[path = "presented_tests.rs"]
+mod tests;

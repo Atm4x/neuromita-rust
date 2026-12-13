@@ -332,6 +332,15 @@ pub struct RemoteVoiceAdminSnapshot {
     pub busy: bool,
 }
 
+/// Coherent configuration and operation state for the trusted desktop editor.
+/// Unlike the watch snapshot, this read contains credentials and is not serializable or Debug.
+pub struct RemoteVoiceConfiguration {
+    pub revision: u64,
+    pub config: RemoteVoiceConfig,
+    pub phase: String,
+    pub busy: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct RemoteVoicePresetSummary {
     pub id: String,
@@ -475,6 +484,16 @@ impl RemoteVoiceAdmin {
             .clone()
     }
 
+    pub fn configuration_snapshot(&self) -> RemoteVoiceConfiguration {
+        let state = self.state.lock().expect("remote voice admin poisoned");
+        RemoteVoiceConfiguration {
+            revision: state.revision,
+            config: state.config.clone(),
+            phase: state.phase.to_owned(),
+            busy: state.preview.is_some(),
+        }
+    }
+
     pub fn observe(&self) -> watch::Receiver<RemoteVoiceAdminSnapshot> {
         self.changes.subscribe()
     }
@@ -577,15 +596,22 @@ impl RemoteVoiceAdmin {
     }
 
     pub fn cancel(&self) -> RemoteVoiceAdminSnapshot {
+        self.cancel_at_revision(None).expect("unconditional cancellation")
+    }
+
+    pub fn cancel_at_revision(&self, expected_revision: Option<u64>) -> Result<RemoteVoiceAdminSnapshot, RemoteVoiceError> {
         let mut state = self.state.lock().expect("remote voice admin poisoned");
-        if let Some(cancel) = state.preview.take() {
+        if expected_revision.is_some_and(|revision| revision != state.revision) {
+            return Err(RemoteVoiceError::InvalidPreset("catalog revision changed".into()));
+        }
+        Ok(if let Some(cancel) = state.preview.take() {
             cancel.cancel();
             state.generation += 1;
             state.phase = "cancelled";
             self.publish(&mut state)
         } else {
             Self::view(&state)
-        }
+        })
     }
 
     /// Start a single preview. A completed older task must never clear or overwrite newer state.

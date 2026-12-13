@@ -35,7 +35,10 @@ alloc-sites = [
     "wgpu/counters",
     "rune-render/alloc-sites",
 ]
-audio-decode = ["rune-media/audio-decode"]
+audio-decode = [
+    "media",
+    "rune-media?/audio-decode",
+]
 avif = ["rune-image/avif"]
 baseline-taffy = ["rune-taffy/baseline-taffy"]
 dbus = [
@@ -53,7 +56,9 @@ default = [
     "hunspell",
     "jspi",
     "macos-media",
+    "media",
     "metal-backend",
+    "pdf-preview",
     "png",
     "svg",
     "wayland-csd-frame",
@@ -63,16 +68,18 @@ default = [
     "rune-core/default",
     "rune-gpu/default",
     "rune-image/default",
-    "rune-media/default",
+    "rune-media?/default",
     "rune-render/default",
     "rune-text/default",
     "rune-transfer/default",
 ]
 embedded-fonts = ["rune-text/embedded-fonts"]
+exr = ["rune-image/exr"]
 frame-profile = [
     "tooling",
     "rune-render/frame-profile",
 ]
+heif = ["rune-image/heif"]
 hot = [
     "dep:subsecond",
     "dep:dioxus-devtools",
@@ -82,10 +89,17 @@ jspi = ["rune-core/jspi"]
 jxl = ["rune-image/jxl"]
 keys-overlay = ["tooling"]
 macos-background-cursor = []
-macos-media = ["rune-media/macos-media"]
+macos-media = [
+    "media",
+    "rune-media?/macos-media",
+]
+media = [
+    "dep:rune-media",
+    "rune-render/media",
+]
 metal-backend = [
     "rune-gpu/metal-backend",
-    "rune-media/metal-backend",
+    "rune-media?/metal-backend",
     "rune-render/metal-backend",
 ]
 native-file-dialog = [
@@ -94,8 +108,9 @@ native-file-dialog = [
 ]
 ogg-audio = [
     "macos-media",
-    "rune-media/ogg-audio",
+    "rune-media?/ogg-audio",
 ]
+pdf-preview = ["rune-image/pdf-preview"]
 png = [
     "rune-image/png",
     "rune-text/png",
@@ -124,7 +139,10 @@ wayland-csd-title = [
     "wayland-csd-frame",
     "winit/wayland-csd-adwaita",
 ]
-web-video = ["rune-media/web-video"]
+web-video = [
+    "media",
+    "rune-media?/web-video",
+]
 webgl = [
     "wgpu/webgl",
     "rune-render/webgl",
@@ -289,6 +307,7 @@ path = "examples/popup_menu.rs"
 [[example]]
 name = "regen_dxbc"
 path = "examples/regen_dxbc.rs"
+required-features = ["media"]
 
 [[example]]
 name = "rewind_cost"
@@ -305,7 +324,10 @@ path = "examples/scroll_anchor.rs"
 [[example]]
 name = "scroll_commits"
 path = "examples/scroll_commits.rs"
-required-features = ["frame-profile"]
+required-features = [
+    "frame-profile",
+    "media",
+]
 
 [[example]]
 name = "scroll_keys"
@@ -406,12 +428,24 @@ path = "tests/macos_harness/main.rs"
 harness = false
 
 [[test]]
+name = "motion_gate_ci"
+path = "tests/motion_gate_ci.rs"
+
+[[test]]
+name = "nested_fold_stability"
+path = "tests/nested_fold_stability.rs"
+
+[[test]]
 name = "pixel_stability"
 path = "tests/pixel_stability.rs"
 
 [[test]]
 name = "public_api"
 path = "tests/public_api/main.rs"
+
+[[test]]
+name = "stationary_fold_paint_stability"
+path = "tests/stationary_fold_paint_stability.rs"
 
 [dependencies]
 accesskit = "0.25.2"
@@ -452,6 +486,7 @@ default-features = false
 
 [dependencies.rune-media]
 path = '..\rune-media'
+optional = true
 default-features = false
 
 [dependencies.rune-motion]
@@ -555,6 +590,8 @@ default-features = false
 
 [dev-dependencies.skrifa]
 version = "0.44"
+features = ["std"]
+default-features = false
 
 [dev-dependencies.zeno]
 version = "0.3.3"
@@ -565,7 +602,7 @@ features = ["vulkan"]
 default-features = false
 
 [target.'cfg(all(unix, not(target_os = "linux")))'.dependencies.libc]
-version = "0.2"
+version = "0.2.190"
 
 [target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))'.dependencies]
 libloading = "0.8"
@@ -604,6 +641,7 @@ features = [
     "xinput",
     "randr",
     "dri3",
+    "shm",
     "allow-unsafe-code",
     "dl-libxcb",
 ]
@@ -733,11 +771,16 @@ optional = true
 default-features = false
 
 [target.'cfg(target_os = "linux")'.dependencies.libc]
-version = "0.2"
+version = "0.2.190"
 
 [target.'cfg(target_os = "linux")'.dependencies.serde]
 version = "1"
 optional = true
+
+[target.'cfg(target_os = "linux")'.dependencies.wgpu]
+version = "~30.0.1"
+features = ["gles"]
+default-features = false
 
 [target.'cfg(target_os = "linux")'.dependencies.zbus]
 version = "5.19"
@@ -759,18 +802,21 @@ features = [
     "std",
     "bitflags",
     "objc2-core-foundation",
+    "objc2-core-graphics",
     "block2",
     "NSAccessibility",
     "NSAccessibilityProtocols",
     "NSAlert",
     "NSAnimation",
     "NSAnimationContext",
+    "NSAppearance",
     "NSApplication",
     "NSButton",
     "NSCell",
     "NSColorSpace",
     "NSControl",
     "NSCursor",
+    "NSDockTile",
     "NSEvent",
     "NSFont",
     "NSFontDescriptor",
@@ -798,6 +844,7 @@ features = [
     "NSStatusBarButton",
     "NSStatusItem",
     "NSView",
+    "NSVisualEffectView",
     "NSWindow",
     "NSWindowRestoration",
     "NSWorkspace",
@@ -823,9 +870,11 @@ default-features = false
 version = "0.3"
 features = [
     "std",
+    "CGColor",
     "CGColorSpace",
     "CGDataProvider",
     "CGImage",
+    "objc2",
 ]
 default-features = false
 
@@ -944,10 +993,14 @@ features = [
     "Win32_System_Power",
     "Win32_System_RemoteDesktop",
     "Win32_System_StationsAndDesktops",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_WindowsProgramming",
     "Win32_System_DataExchange",
     "Win32_System_Memory",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
 ]
 
 [target.'cfg(target_os = "windows")'.dev-dependencies.windows]
@@ -984,7 +1037,9 @@ version = "0.3"
 features = [
     "std",
     "NSArray",
+    "NSDate",
     "NSLocale",
+    "NSNotification",
     "NSString",
 ]
 default-features = false

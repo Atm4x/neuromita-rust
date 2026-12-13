@@ -3,6 +3,7 @@
 //! background requests, launch marks, app directories, and preferences, with no GPU or windowing
 //! dependencies. Apps normally reach these modules and types through `rune`, which re-exports them.
 
+pub mod back_gesture;
 pub mod blend_mode;
 #[doc(hidden)]
 pub mod cold;
@@ -13,15 +14,18 @@ pub mod dirs;
 pub mod env;
 pub mod gradient;
 pub mod growth;
+pub mod hour_cycle;
 #[doc(hidden)]
 pub mod languages;
 pub mod latest;
+pub mod lazy;
 pub mod live;
 pub mod machine;
 #[cfg(target_vendor = "apple")]
 #[doc(hidden)]
 pub mod main_queue;
 pub mod marks;
+pub mod network;
 pub mod prefs;
 pub mod selector;
 pub mod shape;
@@ -33,8 +37,10 @@ pub mod tok;
 pub mod tracked;
 pub mod vector;
 
+pub use back_gesture::{BackGestureEvent, BackSwipeEdge};
 pub use blend_mode::BlendMode;
 pub use color::Color;
+pub use color::hex;
 pub use color::oklch;
 pub use color::oklch_mapped;
 pub use color::oklch_wide;
@@ -50,8 +56,11 @@ pub use gradient::MAX_GRADIENT_STOPS;
 pub use growth::GROWTH;
 pub use growth::StreamEdge;
 pub use growth::edge;
+pub use hour_cycle::HourCycle;
 pub use latest::Latest;
+pub use lazy::{LazyCompleter, LazyEffect, LazyError, LazyOptions, LazySlot, LazyState, LazyStep};
 pub use live::{Live, LiveRev, LiveShape, LiveText, Tween};
+pub use network::{NetworkKind, NetworkStatus};
 pub use selector::Selector;
 pub use selector::SelectorInvalidator;
 pub use shape::Area;

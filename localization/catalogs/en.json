@@ -1521,9 +1521,13 @@
     "source": "Для добавления языка поместите файл <код>.json в каталог локализации. Ключ _name задаёт название языка. Перезапустите приложение.",
     "translation": "To add a language, place <code>.json in the localization directory. The _name key specifies the language name. Restart the application."
   },
-  "settings.language.folder.unavailable": {
-    "source": "Открытие внешней папки пока не подключено к presenter.",
-    "translation": "Opening the external directory is not connected to the presenter yet."
+  "settings.language.folder.load-error": {
+    "source": "Не удалось загрузить пользовательские переводы",
+    "translation": "Could not load custom translations"
+  },
+  "settings.language.folder.error": {
+    "source": "Не удалось открыть папку с языками",
+    "translation": "Could not open the languages folder"
   },
   "settings.models.history-ttl-enable": {
     "source": "Включить TTL-архивирование истории",
@@ -2286,10 +2290,6 @@
   "rune.home.launch-settings": {
     "source": "Настройки запуска",
     "translation": "Launch settings"
-  },
-  "rune.home.launcher-hint": {
-    "source": "Запуск игры и проверка обновлений",
-    "translation": "Launch the game and check for updates"
   },
   "rune.home.more": {
     "source": "Дополнительно",

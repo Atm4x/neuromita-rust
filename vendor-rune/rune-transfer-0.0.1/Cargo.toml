@@ -254,7 +254,7 @@ features = [
 ]
 
 [target."cfg(unix)".dependencies.libc]
-version = "0.2"
+version = "0.2.190"
 
 [lints.clippy]
 assertions_on_constants = "allow"

@@ -72,6 +72,8 @@ pub struct HitEntry {
     pub local_origin: Vec2,
     pub target_generation: TargetGeneration,
     pub layer_generation: TargetGeneration,
+    /// Zero-based index of this target inside its layer's ascending `hit_regions` list.
+    pub local_idx: u32,
     pub hit_test_invisible: bool,
 }
 
@@ -230,14 +232,14 @@ impl SampleWindow {
         let mut sorted = [0.0f64; STAT_WINDOW];
         sorted[..self.len].copy_from_slice(&self.buf[..self.len]);
         let slice = &mut sorted[..self.len];
-        slice.sort_by(f64::total_cmp);
         let q = if p.is_finite() {
             p.clamp(0.0, 1.0)
         } else {
             0.0
         };
-        let idx = (((self.len - 1) as f64) * q).round() as usize;
-        Some(slice[idx.min(self.len - 1)])
+        let idx = ((((self.len - 1) as f64) * q).round() as usize).min(self.len - 1);
+        let (_, &mut val, _) = slice.select_nth_unstable_by(idx, f64::total_cmp);
+        Some(val)
     }
 }
 
@@ -485,6 +487,8 @@ const _: () = {
     assert!(core::mem::size_of::<FrameId>() == 8);
     assert!(core::mem::size_of::<PresentRect>() == 16);
     assert!(core::mem::size_of::<PopulatedRange>() == 16);
-    assert!(core::mem::size_of::<HitEntry>() <= 64);
+    assert!(core::mem::size_of::<DamageRect>() == 20);
+    assert!(core::mem::size_of::<FrameTiming>() <= 40);
+    assert!(core::mem::size_of::<HitEntry>() <= 56);
     assert!(core::mem::size_of::<LayerSample>() <= 192);
 };

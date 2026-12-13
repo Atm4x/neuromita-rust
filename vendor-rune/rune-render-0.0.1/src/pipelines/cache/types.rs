@@ -33,27 +33,27 @@ impl DeviceId {
         #[cfg(target_os = "windows")]
         // SAFETY: borrows the HAL device only to read its heap address as an identity key.
         if let Some(hal) = unsafe { device.as_hal::<wgpu::hal::api::Dx12>() } {
-            return Some(Self::Hal(std::ptr::from_ref(&*hal) as usize));
+            return Some(Self::Hal(std::ptr::from_ref(&*hal).addr()));
         }
         #[cfg(target_vendor = "apple")]
         // SAFETY: borrows the HAL device only to read its heap address as an identity key.
         if let Some(hal) = unsafe { device.as_hal::<wgpu::hal::api::Metal>() } {
-            return Some(Self::Hal(std::ptr::from_ref(&*hal) as usize));
+            return Some(Self::Hal(std::ptr::from_ref(&*hal).addr()));
         }
         #[cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32"), not(target_os = "windows")))]
         // SAFETY: borrows the HAL device only to read its heap address as an identity key.
         if let Some(hal) = unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() } {
-            return Some(Self::Hal(std::ptr::from_ref(&*hal) as usize));
+            return Some(Self::Hal(std::ptr::from_ref(&*hal).addr()));
         }
-        #[cfg(any(target_os = "android", all(target_arch = "wasm32", feature = "webgl")))]
+        #[cfg(any(target_os = "android", target_os = "linux", all(target_arch = "wasm32", feature = "webgl")))]
         // SAFETY: borrows the HAL device only to read its heap address as an identity key.
         if let Some(hal) = unsafe { device.as_hal::<wgpu::hal::api::Gles>() } {
-            return Some(Self::Hal(std::ptr::from_ref(&*hal) as usize));
+            return Some(Self::Hal(std::ptr::from_ref(&*hal).addr()));
         }
         #[cfg(feature = "test-gpu-noop")]
         // SAFETY: borrows the HAL device only to read its heap address as an identity key.
         if let Some(hal) = unsafe { device.as_hal::<wgpu::hal::api::Noop>() } {
-            return Some(Self::Hal(std::ptr::from_ref(&*hal) as usize));
+            return Some(Self::Hal(std::ptr::from_ref(&*hal).addr()));
         }
         #[cfg(target_arch = "wasm32")]
         if device.as_webgpu().is_some() {
@@ -188,13 +188,22 @@ pub struct UberPipelineKey {
     pub blend: Blend,
 }
 
-/// Key for a cached dual-source subpixel LCD `RenderPipeline`.
+/// Key for a cached dual-source subpixel LCD `RenderPipeline` bundle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct LcdPipelineKey {
     pub uber: UberKey,
     pub format: wgpu::TextureFormat,
     pub vertex_entry: &'static str,
     pub precompiled: bool,
+}
+
+/// Cached dual-source subpixel LCD pipelines for one [`LcdPipelineKey`]: `uber` handles
+/// outline RGB/BGR glyphs and unsplit mixed spans; `atlas` handles outline-free ClearType /
+/// Windfoil `lcd_mask` atlas runs (`glyph_lcd_atlas.wgsl`).
+#[derive(Clone)]
+pub struct CachedLcdPipelines {
+    pub uber: wgpu::RenderPipeline,
+    pub atlas: Option<wgpu::RenderPipeline>,
 }
 
 /// Immutable down/up pipelines, bind-group layouts, and sampler for [`crate::backdrop_blur`].
@@ -232,7 +241,7 @@ pub struct BackdropCompositePipelines {
 pub struct DamageBlitBase {
     pub layout: wgpu::BindGroupLayout,
     pub pipeline_layout: wgpu::PipelineLayout,
-    pub module: Option<wgpu::ShaderModule>,
+    pub module: Option<dxbc::TrackedShader>,
 }
 
 /// Immutable bind-group layout, pipeline layout, and shader for `pass::blit::BackdropBlit`.
@@ -240,14 +249,14 @@ pub struct DamageBlitBase {
 pub struct BackdropBlitBase {
     pub layout: wgpu::BindGroupLayout,
     pub pipeline_layout: wgpu::PipelineLayout,
-    pub module: Option<wgpu::ShaderModule>,
+    pub module: Option<dxbc::TrackedShader>,
 }
 
 /// Immutable pipeline layout and shader for `damaged::Clear`.
 #[derive(Clone)]
 pub struct DamageClearBase {
     pub pipeline_layout: wgpu::PipelineLayout,
-    pub module: Option<wgpu::ShaderModule>,
+    pub module: Option<dxbc::TrackedShader>,
 }
 
 /// Immutable bind-group layout, pipeline layout, and shaders for `surface_alpha::AlphaSurface`.
@@ -271,10 +280,26 @@ pub struct ElementShaderPipelineKey {
     pub format: wgpu::TextureFormat,
 }
 
-/// Immutable bind-group layout, pipeline layout, and sampler for custom `El::shader` passes.
+/// Immutable bind-group layout, pipeline layout, sampler, and 1x1 transparent stand-in texture view
+/// for custom `El::shader` passes.
 #[derive(Clone)]
 pub struct ElementShaderBase {
     pub bind_layout: wgpu::BindGroupLayout,
     pub pipeline_layout: wgpu::PipelineLayout,
     pub sampler: wgpu::Sampler,
+    pub _empty_texture: std::sync::Arc<rune_staging::OwnedTexture>,
+    pub empty_view: wgpu::TextureView,
+}
+
+/// Immutable style bind-group layout, pipeline layout, and shader module for the 24 B compact
+/// gray-glyph pipeline (`glyph_compact.wgsl`), keyed per [`UberKey`] because group 0 shares
+/// the uber bind layout (5 entries on Classic, 6 on Windfoil).
+#[derive(Clone)]
+pub struct CompactGlyphBase {
+    pub style_bgl: wgpu::BindGroupLayout,
+    pub pipeline_layout: wgpu::PipelineLayout,
+    pub shaders: Option<dxbc::Shaders>,
+    pub shaders_precompiled: bool,
+    pub lcd_shaders: Option<dxbc::Shaders>,
+    pub lcd_shaders_precompiled: bool,
 }

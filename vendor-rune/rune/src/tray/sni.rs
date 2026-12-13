@@ -1,6 +1,7 @@
 //! StatusNotifierItem (`org.kde.StatusNotifierItem`) with a `com.canonical.dbusmenu` menu, on
 //! its own session-bus connection and thread. The watcher is asked to show the item, again
 //! whenever a new watcher takes the name (a bar that starts later or restarts).
+//! `TraySpec::accept_file_drops` is unsupported on Linux StatusNotifierItem and ignored as a no-op.
 use super::{
     DBUSMENU_ROOT as ROOT, DbusMenu, DbusMenuValue, Handler, MAX_SUBMENU_DEPTH, TrayError,
     TrayEvent, TrayIcon, TrayItem, TraySpec,
@@ -65,13 +66,11 @@ fn pixmaps_from_icon(icon: &TrayIcon) -> Result<Pixmaps, TrayError> {
             .map_err(|_| TrayError::Backend("tray icon width overflow".into()))?;
         let height = i32::try_from(bitmap.height)
             .map_err(|_| TrayError::Backend("tray icon height overflow".into()))?;
-        let argb = bitmap
-            .rgba
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .flat_map(|&[r, g, b, a]| [a, r, g, b])
-            .collect();
+        let chunks = bitmap.rgba.as_chunks::<4>().0;
+        let mut argb = Vec::with_capacity(chunks.len() * 4);
+        for &[r, g, b, a] in chunks {
+            argb.extend_from_slice(&[a, r, g, b]);
+        }
         pixmaps.push((width, height, argb));
     }
     Ok(pixmaps)
@@ -446,7 +445,13 @@ impl Native {
 
 impl Drop for Native {
     fn drop(&mut self) {
-        LIVE.lock().unwrap_or_else(|e| e.into_inner()).retain(|(id, _)| *id != self.id);
+        let removed = {
+            let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+            live.iter()
+                .position(|(id, _)| *id == self.id)
+                .map(|pos| live.swap_remove(pos))
+        };
+        drop(removed);
         self.commands.take();
         if let Some(worker) = self.worker.take() { worker.join().ok(); }
     }

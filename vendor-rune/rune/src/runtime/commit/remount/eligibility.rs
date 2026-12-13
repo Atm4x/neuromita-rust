@@ -21,14 +21,12 @@ pub(in crate::runtime) enum RemountBlocker {
     DirectInGrowth,
     /// Scroll viewport is missing, sets `.growth(..)`, or does not scroll vertically.
     ScrollViewport,
-    /// `virtual_rows` list contains a nested `virtual_items` container.
-    NestedVirtualItems,
     /// `virtual_items` container itself scrolls horizontally (`scroll_x` / `scroll_xy`), so newly
     /// entering items would need `ScrollXChild` style rewrites during `flatten`.
     VirtualItemsScrollX,
     /// `virtual_items` container contains a nested virtual list or `virtual_items` container.
     NestedVirtual,
-    /// Virtual list or `virtual_items` container holds a mounted `RetainedRegion`.
+    /// Virtual list or `virtual_items` container itself is a mounted `RetainedRegion`.
     ContainsRetained,
 }
 
@@ -43,11 +41,23 @@ impl RemountBlocker {
             Self::ListNode => Some("the list element cannot be remounted in place (e.g. it also sets `.scroll(..)`)"),
             Self::DirectInGrowth => Some("it is a direct child of a `.growth(..)` stack; wrap it in a plain container so its rows can remount without rebuilding the view"),
             Self::ScrollViewport => Some("its scroll viewport is missing, sets `.growth(..)`, or does not scroll vertically"),
-            Self::NestedVirtualItems => Some("it contains a nested `.virtual_items(..)` container"),
             Self::VirtualItemsScrollX => Some("the `.virtual_items(..)` container itself scrolls horizontally; put `.virtual_items(..)` on a child inside the scroll viewport so entering items can remount without rebuilding the view"),
             Self::NestedVirtual => Some("the `.virtual_items(..)` container holds a nested virtual list"),
-            Self::ContainsRetained => Some("it contains a mounted `RetainedRegion`; falling back to full rebuild so entering and leaving rows mount and unmount cleanly"),
+            Self::ContainsRetained => Some("it hosted, mounted, or unmounted a `RetainedRegion` during virtual scroll; falling back to full rebuild so retained regions stay synchronized"),
         }
+    }
+
+    /// Emits the debug fallback warning when a scroll-only virtual commit falls back to rebuild.
+    #[inline]
+    pub(in crate::runtime) fn warn_virtual_fallback(self, cause: u16, path: &str) {
+        #[cfg(debug_assertions)]
+        if cause == CommitWhy::VIRTUAL
+            && let Some(reason) = self.warning()
+        {
+            crate::tooling::perf_warn::virtual_remount_fallback(path, reason);
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = (cause, path);
     }
 }
 
@@ -93,12 +103,12 @@ pub(super) fn virtual_list_blocker(
     nodes: &[Node],
     path_ids: &HashMap<types::NodePath, NodeId>,
     node_index: &NodeIndex,
-    virtual_items: &virtual_items::VirtualItemsState,
+    _virtual_items: &virtual_items::VirtualItemsState,
     retained: &crate::memo::retained::RetainedRegistry,
     path: &str,
     v: &crate::el::virtual_list::VirtualList,
 ) -> Option<RemountBlocker> {
-    if retained.has_under(path) {
+    if retained.has_at(path) {
         return Some(RemountBlocker::ContainsRetained);
     }
     if !v.indexed || !v.selection.pins.source().and_then(|s| s.rebuild()).is_some_and(|s| s.count == v.keys.len()) {
@@ -109,7 +119,7 @@ pub(super) fn virtual_list_blocker(
     let Some(list_node) = nodes.get(list_idx) else { return Some(RemountBlocker::ListNode) };
     if !(list_node.id == list_id
         && list_node.path == path
-        && !list_node.hidden
+        && !list_node.hidden()
         && list_node.virtual_list()
         && (list_node.growth.is_some() || !v.uses_growth_rows())
         && list_node.scroll.is_none())
@@ -126,17 +136,12 @@ pub(super) fn virtual_list_blocker(
     if !nodes.get(scroll_idx).is_some_and(|n| {
         n.id == scroll_id
             && n.path == v.scroll_path
-            && !n.hidden
+            && !n.hidden()
             && n.scroll.is_some()
             && if v.horizontal { n.scroll_axes.x() } else { n.scroll_axes.y() }
             && n.growth.is_none()
     }) {
         return Some(RemountBlocker::ScrollViewport);
-    }
-    // Nested `virtual_rows` inside `virtual_rows` remount recursively; `virtual_items` nested
-    // inside `virtual_rows` still fall back to a full rebuild.
-    if has_nested_items(virtual_items, path) {
-        return Some(RemountBlocker::NestedVirtualItems);
     }
     None
 }
@@ -152,13 +157,13 @@ pub(super) fn virtual_items_blocker(
     retained: &crate::memo::retained::RetainedRegistry,
     path: &str,
 ) -> Option<RemountBlocker> {
-    if retained.has_under(path) {
+    if retained.has_at(path) {
         return Some(RemountBlocker::ContainsRetained);
     }
     let Some(&container_id) = path_ids.get(path) else { return Some(RemountBlocker::ListNode) };
     let Some(&container_idx) = node_index.get(&container_id) else { return Some(RemountBlocker::ListNode) };
     let Some(n) = nodes.get(container_idx) else { return Some(RemountBlocker::ListNode) };
-    if !(n.id == container_id && n.path == path && !n.hidden && n.virtual_items() && !n.virtual_list() && n.growth.is_none()) {
+    if !(n.id == container_id && n.path == path && !n.hidden() && n.virtual_items() && !n.virtual_list() && n.growth.is_none()) {
         return Some(RemountBlocker::ListNode);
     }
     if n.scroll.is_some() && n.scroll_axes.x() {

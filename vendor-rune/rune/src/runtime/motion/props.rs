@@ -71,6 +71,9 @@ pub(in crate::runtime) fn prop_name(id: u16) -> &'static str {
         107 => "rotate-y",
         108 => "motion-blur",
         109 => "motion-blur-affine",
+        110 => "conic-angle",
+        111 => "dash-phase",
+        112 => "rotate-x",
         _ => "custom",
     }
 }
@@ -100,10 +103,16 @@ pub(in crate::runtime) const P_LIVE_W: Prop<f32> = Prop::custom(103, PropClass::
 pub(in crate::runtime) const P_LIVE_H: Prop<f32> = Prop::custom(104, PropClass::Shape);
 /// `El::rotate_y` / `El::live_rotate_y`'s presented perspective rotation about Y, in radians.
 pub(in crate::runtime) const P_ROTATE_Y: Prop<f32> = Prop::custom(107, PropClass::Rotation);
+/// `El::rotate_x` / `El::live_rotate_x`'s presented perspective rotation about X, in radians.
+pub(in crate::runtime) const P_ROTATE_X: Prop<f32> = Prop::custom(112, PropClass::Rotation);
 /// `El::live_motion_blur`'s presented directional smear `[dx, dy]` in logical points.
 pub(in crate::runtime) const P_MOTION_BLUR: Prop<rune_motion::Vec2> = Prop::custom(108, PropClass::Other);
 /// `El::live_motion_blur_affine`'s presented affine smear `[dx, dy, d_angle, d_scale]`.
 pub(in crate::runtime) const P_MOTION_BLUR_AFFINE: Prop<rune_motion::Corners> = Prop::custom(109, PropClass::Other);
+/// `El::live_conic_angle`'s presented conic-gradient start angle, in radians.
+pub(in crate::runtime) const P_CONIC_ANGLE: Prop<f32> = Prop::custom(110, PropClass::Rotation);
+/// `El::live_dash_phase`'s presented dashed-border phase, in logical points.
+pub(in crate::runtime) const P_DASH_PHASE: Prop<f32> = Prop::custom(111, PropClass::Spatial);
 /// The first four shadows' geometry: x, y, blur and spread in a rect's lanes.
 pub(in crate::runtime) const P_SHADOW_GEO: [Prop<rune_motion::Rect>; 4] = [
     Prop::custom(90, PropClass::Shape),
@@ -111,11 +120,13 @@ pub(in crate::runtime) const P_SHADOW_GEO: [Prop<rune_motion::Rect>; 4] = [
     Prop::custom(92, PropClass::Shape),
     Prop::custom(93, PropClass::Shape),
 ];
-/// Whether a shadow colour or geometry spring, or an icon's turn, is moving node `id`.
+/// Whether a shadow colour or geometry spring, icon turn/progress, conic angle, or dash phase is moving node `id`.
 pub(in crate::runtime) fn paint_pose_springing(store: &rune_motion::AnimationStore, id: NodeId) -> bool {
     store.is_animating(id, P_ICON_TURN)
         || store.is_animating(id, P_ICON_PROGRESS)
         || store.is_animating(id, P_BRIGHTNESS)
+        || store.is_animating(id, P_CONIC_ANGLE)
+        || store.is_animating(id, P_DASH_PHASE)
         || P_SHADOWS.iter().any(|&p| store.is_animating(id, p))
         || P_SHADOW_GEO.iter().any(|&p| store.is_animating(id, p))
 }
@@ -136,7 +147,7 @@ pub(in crate::runtime) fn set_group_rest(
 ) -> bool {
     let store = scene.store();
     let had = store.has(id, P_GROUP_REST);
-    let motion = motion.unwrap_or(spring.into());
+    let motion = motion.unwrap_or_else(|| spring.into());
     let quiet = quiet || matches!(motion.curve, rune_motion::Curve::Instant);
     let settled = !store.is_animating(id, P_GROUP_REST) && store.get(id, P_GROUP_REST) == Some(1.0);
     let to = group.map_or(1.0, |g| g[0]);
@@ -168,6 +179,46 @@ pub(in crate::runtime) fn land_group_fades(scene: &mut Scene, nodes: &mut [Node]
         nodes[i].set_group_fade(false);
         scene.store_mut().remove(nodes[i].id, P_GROUP_REST);
     }
+}
+
+/// Drops retreating shadows whose colour fade to transparent has settled (or whose node left
+/// the tree), removing their scene tracks and returning the node ids that changed so paint keep
+/// repaints them clean.
+pub(in crate::runtime) fn land_shadow_fades(
+    scene: &mut Scene,
+    retreating: &mut HashMap<NodeId, Vec<super::tracks::RetreatingShadow>>,
+    node_index: &NodeIndex,
+) -> Vec<NodeId> {
+    if retreating.is_empty() {
+        return Vec::new();
+    }
+    let mut changed = Vec::new();
+    retreating.retain(|&id, list| {
+        if !node_index.contains_key(&id) {
+            for rs in list.iter() {
+                let k = rs.slot as usize;
+                scene.store_mut().remove(id, P_SHADOWS[k]);
+                scene.store_mut().remove(id, P_SHADOW_GEO[k]);
+            }
+            return false;
+        }
+        let before = list.len();
+        list.retain(|rs| {
+            let k = rs.slot as usize;
+            if scene.store().is_animating(id, P_SHADOWS[k]) {
+                true
+            } else {
+                scene.store_mut().remove(id, P_SHADOWS[k]);
+                scene.store_mut().remove(id, P_SHADOW_GEO[k]);
+                false
+            }
+        });
+        if list.len() != before {
+            changed.push(id);
+        }
+        !list.is_empty()
+    });
+    changed
 }
 
 /// The opacity factor `El::group_opacity` gives node `n` under a hover group at `group`.

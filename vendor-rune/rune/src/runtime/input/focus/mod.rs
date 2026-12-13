@@ -5,9 +5,21 @@ use crate::edit::Key;
 
 pub(in crate::runtime) mod access_keys;
 mod keys;
+mod back_gesture;
+#[cfg(test)]
+mod back_gesture_tests;
+mod link_focus;
+mod magic_tap;
+#[cfg(test)]
+mod magic_tap_tests;
 mod query;
 mod set;
 mod sync;
+mod virtual_group;
+
+pub(in crate::runtime) use keys::FocusKeyOutcome;
+pub(in crate::runtime) use link_focus::ReportedLinkFocus;
+pub(in crate::runtime) use query::is_menu_modal_node;
 
 /// Groups whose items stack vertically: only Up and Down move between them.
 const VERTICAL_ROLES: [&str; 4] = ["menu", "listbox", "list", "tree"];
@@ -29,9 +41,35 @@ const CLAMPED_ROLES: [&str; 3] = ["list", "tree", "grid"];
 /// links and form controls are, and the items of trees and grids, which a reader moves through
 /// by arrows once their group has focus (`El::focus_group` keeps the group one Tab stop).
 /// Roles F6 cycles between, as a browser's and Windows' pane navigation does.
-const LANDMARK_ROLES: [&str; 6] = ["banner", "navigation", "main", "complementary", "form", "search"];
+const LANDMARK_ROLES: [&str; 6] = ["banner", "complementary", "form", "main", "navigation", "search"];
 
-const PRESSABLE_ROLES: [&str; 9] = ["button", "link", "tab", "checkbox", "switch", "radio", "combobox", "treeitem", "gridcell"];
+const PRESSABLE_ROLES: [&str; 9] = [
+    "button", "checkbox", "combobox", "gridcell", "link", "radio", "switch", "tab", "treeitem",
+];
+
+const fn is_sorted_roles(roles: &[&str]) -> bool {
+    let mut i = 1;
+    while i < roles.len() {
+        let (a, b) = (roles[i - 1].as_bytes(), roles[i].as_bytes());
+        let len = if a.len() < b.len() { a.len() } else { b.len() };
+        let mut j = 0;
+        let mut ordered = a.len() < b.len();
+        while j < len {
+            if a[j] != b[j] {
+                ordered = a[j] < b[j];
+                break;
+            }
+            j += 1;
+        }
+        if !ordered {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const _: () = assert!(is_sorted_roles(&LANDMARK_ROLES) && is_sorted_roles(&PRESSABLE_ROLES));
 
 /// Invalidation stamp for per-build modal bounding boxes and overflow candidate lists.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -67,8 +105,8 @@ pub(in crate::runtime) struct ModalGeomCache {
 pub(in crate::runtime) struct ActiveModal {
     pub(in crate::runtime) index: usize,
     pub(in crate::runtime) host: Option<usize>,
-    pub(in crate::runtime) own: Vec<bool>,
-    pub(in crate::runtime) host_nodes: Option<Vec<bool>>,
+    pub(in crate::runtime) own: Box<[bool]>,
+    pub(in crate::runtime) host_nodes: Option<Box<[bool]>>,
     /// Ascending indices `j != index` in `own` qualifying as surface members (`above`,
     /// `takes_hit`, or `focus.enabled`). `index` itself is tested directly first.
     pub(in crate::runtime) surface_nodes: Vec<usize>,
@@ -82,7 +120,11 @@ pub(in crate::runtime) struct ActiveModal {
 /// Layers are ordered outermost-first; the last entry is the topmost active modal.
 pub(in crate::runtime) struct ModalScope {
     pub(in crate::runtime) layers: Vec<ActiveModal>,
-    pub(in crate::runtime) members: Vec<bool>,
+    pub(in crate::runtime) members: Box<[bool]>,
+    /// Nodes blocked by the topmost active non-menu modal scope beneath an open menu modal
+    /// (e.g. the frontmost dialog under an open menu), so `blocked_only_by_menu_modal` keeps
+    /// what is behind that dialog out without letting shadowed rear dialogs block the front one.
+    pub(in crate::runtime) outer_non_menu_blocked: Option<Box<[bool]>>,
     pub(in crate::runtime) has_window_modal: bool,
     /// `TreeState::nodes_gen` when this scope was built; mismatch falls back to full scan.
     pub(in crate::runtime) nodes_gen: u64,
@@ -115,8 +157,8 @@ fn node_visible(nodes: &[Node], i: usize) -> bool {
     #[cfg(test)]
     note_ancestor_walk();
     let Some(n) = nodes.get(i) else { return false };
-    !n.inert && n.vis.opacity > 0.0
-        && ancestor_indices(nodes, n.parent()).all(|p| !nodes[p].inert && nodes[p].vis.opacity > 0.0)
+    !n.inert() && n.vis.opacity > 0.0
+        && ancestor_indices(nodes, n.parent()).all(|p| !nodes[p].inert() && nodes[p].vis.opacity > 0.0)
 }
 
 /// Whether any ancestor of node `i` in `nodes` is hard-disabled (`El::disabled`, which sets
@@ -217,10 +259,11 @@ fn sync_input_focus(input: &mut crate::el::InputSpec, text_spec: Option<&mut cra
             if spec.is_input_plain_content() {
                 // Copy instead of moving so `input.edit`'s old buffer is wiped by `TextEdit::drop`
                 // below while keeping the shaped layout valid; `redacted = true` wipes this copy on drop.
-                spec.content.clone_from(&input.edit.text);
+                spec.content = crate::el::TextStr::owned_from_str(&input.edit.text);
                 spec.set_input_plain_content(false);
             }
             spec.redacted = true;
+            spec.content.materialize_owned();
             spec.clear_shape();
         }
         // Drop the previous copy whole so `TextEdit::drop` wipes its buffer instead of freeing
@@ -237,11 +280,12 @@ fn sync_input_focus(input: &mut crate::el::InputSpec, text_spec: Option<&mut cra
             if let Some(spec) = text_spec.filter(|t| t.is_input_plain_content()) {
                 // Preserve the pre-sync bytes in `spec.content` so `text_layout` and `shape_key`
                 // remain aligned if the app mutated `edit.text` between commit and focus sync;
-                // keep `text`'s buffer for in-place reuse when `edit.text` fits in its capacity.
+                // copy out of `text` (inline for short strings) when `edit.text` fits in `text`'s
+                // capacity so `text` keeps its buffer for `clone_from` below, otherwise move `text`.
                 spec.content = if edit.text.len() <= text.capacity() {
-                    text.clone()
+                    crate::el::TextStr::from(text.as_str())
                 } else {
-                    std::mem::take(&mut text)
+                    crate::el::TextStr::from(std::mem::take(&mut text))
                 };
                 spec.set_input_plain_content(false);
             }
@@ -249,7 +293,7 @@ fn sync_input_focus(input: &mut crate::el::InputSpec, text_spec: Option<&mut cra
         } else if !input.edit.is_direct_display()
             && let Some(spec) = text_spec.filter(|t| t.is_input_plain_content())
         {
-            spec.content.clone_from(&text);
+            spec.content = crate::el::TextStr::from(text.as_str());
             spec.set_input_plain_content(false);
         }
         input.edit.text = text;
@@ -260,7 +304,8 @@ fn sync_input_focus(input: &mut crate::el::InputSpec, text_spec: Option<&mut cra
 /// Whether node `i` in `nodes` is a landmark F6 cycles between.
 fn is_landmark(nodes: &[Node], i: usize) -> bool {
     let n = &nodes[i];
-    LANDMARK_ROLES.contains(&n.role()) || (n.role() == "region" && n.label.as_deref().is_some_and(|l| !l.trim().is_empty()))
+    LANDMARK_ROLES.binary_search(&n.role()).is_ok()
+        || (n.role() == "region" && n.label.as_deref().is_some_and(|l| !l.trim().is_empty()))
 }
 
 /// Node `j` is node `i` or inside it.
@@ -308,7 +353,7 @@ fn resolve_modal_host(
     let ok = |j: usize| {
         j != modal
             && !node_in_subtree(nodes, j, modal)
-            && !nodes[j].hidden
+            && !nodes[j].hidden()
             && !is_exiting(j)
             && !is_unmounted(j)
             && matches_scope_key(&nodes[j], key, has_slash)
@@ -438,7 +483,7 @@ fn build_own_mask(
     loop {
         let mut changed = false;
         for (i, n) in nodes.iter().enumerate() {
-            if own[i] || n.hidden || is_exiting(i) || is_unmounted(i) { continue; }
+            if own[i] || n.hidden() || is_exiting(i) || is_unmounted(i) { continue; }
             let parent_inside = n.parent().is_some_and(|p| own[p]);
             let anchor_inside = n.above.as_ref().is_some_and(|a| nodes.iter().enumerate()
                 .any(|(j, anchor)| anchor.key.as_deref() == Some(&a.key) && own[j]));
@@ -467,7 +512,7 @@ fn build_host_mask(
     loop {
         let mut changed = false;
         for (i, n) in nodes.iter().enumerate() {
-            if mask[i] || own[i] || n.hidden || is_exiting(i) || is_unmounted(i) || is_window_caption(nodes, n) { continue; }
+            if mask[i] || own[i] || n.hidden() || is_exiting(i) || is_unmounted(i) || is_window_caption(nodes, n) { continue; }
             let parent_inside = n.parent().is_some_and(|p| mask[p]);
             let anchor_inside = n.above.as_ref().is_some_and(|a| nodes.iter().enumerate()
                 .any(|(j, anchor)| anchor.key.as_deref() == Some(&a.key) && mask[j]));
@@ -519,7 +564,7 @@ impl ModalScope {
     fn build(
         nodes: &[Node],
         nodes_gen: u64,
-        paint_order: &[usize],
+        paint_order: &[u32],
         is_exiting: impl Fn(usize) -> bool,
         is_unmounted: impl Fn(usize) -> bool,
     ) -> Option<Self> {
@@ -530,13 +575,13 @@ impl ModalScope {
         nodes: &[Node],
         nodes_gen: u64,
         candidates: impl Iterator<Item = usize>,
-        paint_order: &[usize],
+        paint_order: &[u32],
         is_exiting: impl Fn(usize) -> bool,
         is_unmounted: impl Fn(usize) -> bool,
     ) -> Option<Self> {
         let mut all: Vec<(usize, Option<usize>)> = Vec::new();
         for i in candidates {
-            if nodes[i].hidden || is_exiting(i) || is_unmounted(i) { continue; }
+            if nodes[i].hidden() || is_exiting(i) || is_unmounted(i) { continue; }
             let Some(m) = nodes[i].handlers.get().and_then(|h| h.modal.as_ref()) else { continue };
             let host = m.scope.as_deref().and_then(|k| resolve_modal_host(nodes, i, k, &is_exiting, &is_unmounted));
             all.push((i, host));
@@ -544,7 +589,7 @@ impl ModalScope {
         if all.is_empty() { return None; }
         let paint_ranks: Vec<(usize, usize)> = if all.len() >= 2 && !paint_order.is_empty() {
             all.iter()
-                .map(|&(idx, _)| (idx, paint_order.iter().position(|&p| p == idx).unwrap_or(idx)))
+                .map(|&(idx, _)| (idx, paint_order.iter().position(|&p| p as usize == idx).unwrap_or(idx)))
                 .collect()
         } else {
             Vec::new()
@@ -553,7 +598,8 @@ impl ModalScope {
             paint_ranks.iter().find(|&&(k, _)| k == idx).map_or(idx, |&(_, pos)| pos)
         };
         let window_modal = pick_top_window_modal(nodes, &all, &paint_pos, &is_exiting, &is_unmounted);
-        let mut layers = Vec::new();
+        let by_host = query::resolve_modals_by_host(nodes, &all, &paint_pos, &is_exiting, &is_unmounted);
+        let mut layers = Vec::with_capacity(usize::from(window_modal.is_some()) + by_host.len());
         let (mut members, has_window_modal) = if let Some(w) = window_modal {
             let own = build_own_mask(nodes, w, &is_exiting, &is_unmounted);
             let surface_nodes = collect_surface_nodes(nodes, w, &own);
@@ -561,7 +607,7 @@ impl ModalScope {
             layers.push(ActiveModal {
                 index: w,
                 host: None,
-                own,
+                own: own.into_boxed_slice(),
                 host_nodes: None,
                 surface_nodes,
                 host_surface_nodes: Vec::new(),
@@ -571,21 +617,6 @@ impl ModalScope {
         } else {
             (vec![true; nodes.len()], false)
         };
-        // Per host container, the last (topmost) mounted modal wins; process hosts outermost-first
-        // (ascending DFS pre-order index) so enclosing whole-window or outer-host modals take
-        // precedence over nested or occluded hosts.
-        let mut by_host: Vec<(usize, usize)> = Vec::new();
-        for &(m, h) in &all {
-            let Some(h) = h else { continue };
-            if let Some(slot) = by_host.iter_mut().find(|(eh, _)| *eh == h) {
-                if modal_beats(nodes, m, slot.1, &paint_pos, &is_exiting, &is_unmounted) {
-                    slot.1 = m;
-                }
-            } else {
-                by_host.push((h, m));
-            }
-        }
-        by_host.sort_by_key(|&(h, _)| h);
         for (h, m) in by_host {
             if !members[h] || !members[m] { continue; }
             let own = build_own_mask(nodes, m, &is_exiting, &is_unmounted);
@@ -598,14 +629,28 @@ impl ModalScope {
             layers.push(ActiveModal {
                 index: m,
                 host: Some(h),
-                own,
-                host_nodes: Some(host_nodes),
+                own: own.into_boxed_slice(),
+                host_nodes: Some(host_nodes.into_boxed_slice()),
                 surface_nodes,
                 host_surface_nodes,
                 geom_cache: std::cell::RefCell::new(ModalGeomCache::default()),
             });
         }
-        Some(Self { layers, members, has_window_modal, nodes_gen })
+        let outer_non_menu_blocked = query::outer_non_menu_blocked(
+            nodes,
+            &all,
+            &layers,
+            &paint_pos,
+            &is_exiting,
+            &is_unmounted,
+        );
+        Some(Self {
+            layers,
+            members: members.into_boxed_slice(),
+            outer_non_menu_blocked,
+            has_window_modal,
+            nodes_gen,
+        })
     }
 }
 
@@ -675,10 +720,19 @@ fn count_focus_input_visits<R>(f: impl FnOnce() -> R) -> (R, usize) {
 }
 
 #[cfg(test)]
+mod boundary_exit_tests;
+
+#[cfg(test)]
 mod disabled_request_tests;
 
 #[cfg(test)]
+mod follows_tests;
+
+#[cfg(test)]
 mod keyboard_only_tests;
+
+#[cfg(test)]
+mod landmark_entry_tests;
 
 
 #[cfg(test)]
@@ -692,6 +746,9 @@ mod tab_always_tests;
 
 #[cfg(test)]
 mod type_select_tests;
+
+#[cfg(test)]
+mod virtual_group_tests;
 #[cfg(test)]
 #[path = "../focus_tests.rs"]
 mod tests;

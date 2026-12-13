@@ -8,6 +8,8 @@
 mod scan;
 mod sections;
 
+use std::borrow::Cow;
+
 use crate::runtime::HashSet;
 
 #[cfg(test)]
@@ -27,6 +29,12 @@ use super::{
     SemanticDelta, SemanticSnapshot, TimelineDelta, TimelineElement, TimelineFrame,
     TruncationReport, UnsupportedFeature,
 };
+
+#[cold]
+#[inline(never)]
+fn invalid(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
+}
 
 fn parse_timeline_elements(
     cur: &mut JsonCursor<'_>,
@@ -81,15 +89,15 @@ fn parse_timeline_delta(
             let elem_id = c.parse_u32()?;
             if let Some(known) = declared_ids {
                 if !known.contains(&elem_id) {
-                    return Err(format!(
+                    return Err(invalid(format_args!(
                         "timelineDelta id {elem_id} not declared in timelineElements"
-                    ));
+                    )));
                 }
             } else if !pending_ids.contains(&elem_id) {
                 if pending_ids.len() >= MAX_CAPTURE_ELEMENTS as usize {
-                    return Err(format!(
+                    return Err(invalid(format_args!(
                         "distinct timelineDelta ids exceed MAX_CAPTURE_ELEMENTS ({MAX_CAPTURE_ELEMENTS})"
-                    ));
+                    )));
                 }
                 pending_ids.insert(elem_id);
             }
@@ -179,9 +187,9 @@ fn parse_timeline_frames(
     Ok(frames)
 }
 
-fn parse_observed_event(cur: &mut JsonCursor<'_>) -> Result<ObservedEvent, String> {
+fn parse_observed_event<'a>(cur: &mut JsonCursor<'a>) -> Result<ObservedEvent, String> {
     let mut frame_index: Option<u32> = None;
-    let mut tag: Option<String> = None;
+    let mut tag: Option<Cow<'a, str>> = None;
     let mut arg0: Option<i64> = None;
     let mut arg1: Option<i64> = None;
 
@@ -191,7 +199,7 @@ fn parse_observed_event(cur: &mut JsonCursor<'_>) -> Result<ObservedEvent, Strin
             Ok(())
         }
         1 => {
-            tag = Some(c.parse_string()?);
+            tag = Some(c.parse_str_cow()?);
             Ok(())
         }
         2 => {
@@ -210,7 +218,7 @@ fn parse_observed_event(cur: &mut JsonCursor<'_>) -> Result<ObservedEvent, Strin
     let tag_s = req(tag, "observedEvent.kind")?;
     let a = req(arg0, "observedEvent.arg0")?;
     let b = req(arg1, "observedEvent.arg1")?;
-    let kind = match tag_s.as_str() {
+    let kind = match tag_s.as_ref() {
         "ptr_btn" => ObservedEventKind::PointerButton { pressed: a != 0 },
         "ptr_move" => ObservedEventKind::PointerMove,
         "wheel" => ObservedEventKind::Wheel,
@@ -226,7 +234,7 @@ fn parse_observed_event(cur: &mut JsonCursor<'_>) -> Result<ObservedEvent, Strin
             scale_q: u32::try_from(a).map_err(|_| "bad scale_q".to_owned())?,
         },
         "close_req" => ObservedEventKind::CloseRequested,
-        other => return Err(format!("unknown observedEvent kind {other:?}")),
+        other => return Err(invalid(format_args!("unknown observedEvent kind {other:?}"))),
     };
     Ok(ObservedEvent {
         frame_index: req(frame_index, "observedEvent.frameIndex")?,
@@ -395,9 +403,9 @@ pub(super) fn decode_runecap_payload(bytes: &[u8]) -> Result<Runecap, CaptureErr
         let known = element_ids.as_ref();
         for id in &pending_delta_ids {
             if !known.is_some_and(|set| set.contains(id)) {
-                return Err(CaptureError::InvalidPayload(format!(
+                return Err(CaptureError::InvalidPayload(invalid(format_args!(
                     "timelineDelta id {id} not declared in timelineElements"
-                )));
+                ))));
             }
         }
     }

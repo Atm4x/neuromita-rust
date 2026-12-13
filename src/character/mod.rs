@@ -10,12 +10,13 @@ pub mod state;
 mod variables_access;
 
 pub use accepted_reply::{AcceptedReplyDetails, AcceptedReplyEffect};
-pub(crate) use accepted_reply::project_accepted_replies;
+pub(crate) use accepted_reply::LauncherReplyEffects;
 pub use crate::identity::CharacterId;
 pub(crate) use handler::AcceptanceContext;
 pub(crate) use handler::CharacterRegistry;
 pub(crate) use handler::ReminderBridge;
 pub use handler::{AcceptedResponse, CharacterError, CharacterHandle};
+pub(crate) use model::CharacterConversationView;
 pub use model::{
     CharacterContext, CharacterDefinition, CharacterState, CharacterView, GenerationFocus,
     ReactionCause, character_catalog, character_definition,

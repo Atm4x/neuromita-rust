@@ -7,10 +7,15 @@ pub(crate) mod default_fonts;
 pub mod face_weights;
 pub(crate) mod fallback;
 pub(crate) mod families;
+pub(crate) mod family_features;
 #[doc(hidden)]
 pub mod full_faces;
 pub(crate) mod hidden_axes;
 pub(crate) mod language;
+pub(crate) mod lazy_pua;
+#[doc(hidden)]
+pub mod on_demand;
+pub(crate) mod optical_scale;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 #[doc(hidden)]
 pub mod platform_face;
@@ -41,7 +46,7 @@ pub(crate) fn collection_heap_bytes(collection: &mut parley::fontique::Collectio
         let fonts = family.fonts();
         bytes += std::mem::size_of_val(fonts);
         for font in fonts {
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             if let parley::fontique::SourceKind::Path(path) = &font.source().kind {
                 bytes += path.as_os_str().len() + 32;
             }

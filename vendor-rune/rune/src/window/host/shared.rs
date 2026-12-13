@@ -153,6 +153,7 @@ impl Host {
             fit_content_height,
             open_inactive,
             keep_running,
+            prewarm_shaders,
             on_created,
             on_ready,
             ..
@@ -184,8 +185,10 @@ impl Host {
             },
             emoji_family: defaults.emoji_family.clone(),
             prewarm_effects: defaults.prewarm_effects,
+            prewarm_shaders: defaults.prewarm_shaders.clone(),
             gpu_loss_latch: defaults.gpu_loss_latch.clone(),
         };
+        let prewarm_shaders = prewarm_shaders.unwrap_or_else(|| defaults.prewarm_shaders.clone());
         let geometry = SpecGeometry {
             title: "",
             size,
@@ -204,6 +207,7 @@ impl Host {
             on_open_failed,
             on_close,
             on_rest: None,
+            on_memory_warning: None,
             on_active_trim,
             on_quit: None,
             on_quit_cleanup: None,
@@ -213,6 +217,7 @@ impl Host {
             on_clipboard_change: None,
             on_open_args: None,
             on_spotlight_open: None,
+            on_share: None,
             on_services: Default::default(),
             on_window_event,
             on_geometry: None,
@@ -241,6 +246,7 @@ impl Host {
                 windows_window,
                 exclude_from_capture: None,
                 keep_awake: false,
+                system_chrome: crate::SystemChrome::default(),
                 color_scheme,
                 window_backdrop,
                 resize_anchor,
@@ -248,6 +254,7 @@ impl Host {
                 frame_latency: None,
                 wide_color: false,
                 wide_color_blend: crate::WideColorBlend::Linear,
+                wide_color_depth: crate::WideColorDepth::Float16,
                 vsync,
                 native_handle,
                 hooks,
@@ -269,11 +276,12 @@ impl Host {
                 cpu_first: crate::CpuFirst::Auto,
                 keyboard_dispatch: crate::KeyboardDispatch::Batched,
                 pointer_dispatch: crate::PointerDispatch::Batched,
-                #[cfg(target_os = "windows")]
+                #[cfg(any(target_os = "windows", target_os = "macos"))]
                 resize_sync: crate::ResizeSync::Auto,
                 gpu_loss_policy: defaults.gpu_loss_policy,
                 gpu_loss_latch: defaults.gpu_loss_latch,
                 prewarm_effects: defaults.prewarm_effects,
+                prewarm_shaders,
                 open_at_start: true,
                 fit_height: fit_content_height,
                 float_on_open: false,

@@ -50,6 +50,7 @@ pub(crate) mod remote_notification;
 mod remote_notification_tests;
 mod requests;
 mod run;
+pub(crate) mod saved_state;
 pub(crate) mod service;
 #[cfg(test)]
 mod service_tests;
@@ -61,8 +62,9 @@ pub use handle::AppHandle;
 pub use hooks::CloseResponse;
 pub use quit_request::QuitResponse;
 pub use remote_notification::{RemoteNotificationCompletion, RemoteNotificationFetchResult};
+pub use saved_state::{MAX_SAVED_STATE_BYTES, SavedState, SavedStateRuntime};
 pub use service::ServiceInput;
-pub use web::{GpuFallback, GpuFallbackStage};
+pub use web::{FocusExit, GpuFallback, GpuFallbackStage};
 pub use web_island::{IslandHandle, WebIsland};
 #[cfg(target_arch = "wasm32")]
 pub(crate) use web_island::IslandControl;
@@ -73,6 +75,7 @@ pub(crate) use dev_state::DevState;
 pub(crate) use hooks::TurnScope;
 pub(crate) use quit_request::{QuitCleanupHook, QuitRequestHook};
 pub(crate) use requests::{window_request_order, Activation, Shared, SharedCore, WindowRequest, WindowRequests};
+pub(crate) use saved_state::SavedStateHooks;
 pub(crate) use web::{DEFAULT_TEST_ID_ATTRIBUTE, OnGpuFallback};
 #[cfg(test)]
 pub(crate) use web::normalize_test_id_attribute;
@@ -111,6 +114,9 @@ pub struct App<S: 'static> {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) gpu_loss_latch: Option<Arc<crate::render::loss_latch::GpuLossLatch>>,
     pub(crate) prewarm_effects: crate::PrewarmEffects,
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    pub(crate) prewarm_effects_explicit: bool,
+    pub(crate) prewarm_shaders: Vec<crate::ShaderSpec>,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) accessory: bool,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -129,7 +135,7 @@ pub struct App<S: 'static> {
     pub(crate) on_rest: Option<fn(&mut S, &mut Tx) -> bool>,
     #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
     pub(crate) on_active_trim: Option<fn(&mut S, &mut Tx) -> bool>,
-    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "ios", target_os = "android", test)), allow(dead_code))]
     pub(crate) on_memory_warning: Option<fn(&mut S, &mut Tx) -> bool>,
     pub(crate) on_reopen: Option<fn(&mut S, bool, &mut Tx) -> bool>,
     pub(crate) on_power: Option<crate::power::OnPower<S>>,
@@ -138,6 +144,7 @@ pub struct App<S: 'static> {
     pub(crate) on_open_files: Option<crate::open_url::incoming::OnOpenFiles<S>>,
     pub(crate) on_open_args: Option<crate::open_url::incoming::OnOpenArgs<S>>,
     pub(crate) on_spotlight_open: Option<crate::spotlight::OnSpotlightOpen<S>>,
+    pub(crate) on_share: Option<crate::share::incoming::OnShare<S>>,
     pub(crate) on_services: service::ServiceHandlers<S>,
     #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
     pub(crate) on_remote_notification_token: Option<remote_notification::OnRemoteNotificationToken<S>>,
@@ -192,6 +199,9 @@ pub struct App<S: 'static> {
     pub(crate) windows_window: crate::WindowsWindowOptions,
     pub(crate) exclude_from_capture: Option<bool>,
     pub(crate) keep_awake: bool,
+    pub(crate) system_chrome: crate::SystemChrome,
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) confirm_leave: bool,
     pub(crate) color_scheme: crate::ColorScheme,
     pub(crate) window_backdrop: crate::WindowBackdrop,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -200,6 +210,8 @@ pub struct App<S: 'static> {
     pub(crate) wide_color: bool,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) wide_color_blend: crate::WideColorBlend,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) wide_color_depth: crate::WideColorDepth,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) vsync: bool,
     pub(crate) gpu: Option<crate::render::Gpu>,
@@ -221,6 +233,9 @@ pub struct App<S: 'static> {
     /// `App::font_url_later`'s fonts, which a web app fetches after its first frame.
     #[cfg(target_arch = "wasm32")]
     pub(crate) late_font_urls: Vec<String>,
+    /// `App::font_url_on_demand` / `App::font_url_for` fonts, fetched on web only when needed.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) on_demand_fonts: Vec<crate::text::LazyFont>,
     pub(crate) float_on_open: bool,
     /// `App::app_id`: per-window Wayland `app_id` / X11 `WM_CLASS` override; falls back to `rune::set_app_id`.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -243,9 +258,12 @@ pub struct App<S: 'static> {
     pub(crate) frame_sink: Option<Box<dyn crate::tooling::FrameSink>>,
     #[cfg_attr(any(target_arch = "wasm32", target_os = "android", target_os = "ios", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
     pub(crate) gpu_frame_sink: Option<Box<dyn crate::tooling::GpuFrameSink>>,
+    #[cfg_attr(not(any(target_os = "android", target_os = "ios", test)), allow(dead_code))]
+    pub(crate) inspect_socket: Option<String>,
     #[cfg(debug_assertions)]
     #[cfg_attr(target_os = "android", allow(dead_code))]
     pub(crate) dev_state: Option<DevState<S>>,
+    pub(crate) saved_state: SavedStateHooks<S>,
 }
 
 impl<S: 'static> App<S> {
@@ -270,6 +288,8 @@ impl<S: 'static> App<S> {
             #[cfg(not(target_arch = "wasm32"))]
             gpu_loss_latch: None,
             prewarm_effects: crate::PrewarmEffects::NONE,
+            prewarm_effects_explicit: false,
+            prewarm_shaders: Vec::new(),
             accessory: false,
             standard_menus: false,
             keep_running: false,
@@ -290,6 +310,7 @@ impl<S: 'static> App<S> {
             on_open_files: None,
             on_open_args: None,
             on_spotlight_open: None,
+            on_share: None,
             on_services: service::ServiceHandlers::default(),
             on_remote_notification_token: None,
             on_remote_notification: None,
@@ -328,11 +349,14 @@ impl<S: 'static> App<S> {
             windows_window: crate::WindowsWindowOptions::default(),
             exclude_from_capture: None,
             keep_awake: false,
+            system_chrome: crate::SystemChrome::default(),
+            confirm_leave: false,
             color_scheme: crate::ColorScheme::System,
             window_backdrop: crate::WindowBackdrop::None,
             frame_latency: None,
             wide_color: false,
             wide_color_blend: crate::WideColorBlend::Linear,
+            wide_color_depth: crate::WideColorDepth::Float16,
             vsync: true,
             gpu: None,
             compositor: None,
@@ -350,6 +374,8 @@ impl<S: 'static> App<S> {
             font_urls: Vec::new(),
             #[cfg(target_arch = "wasm32")]
             late_font_urls: Vec::new(),
+            #[cfg(target_arch = "wasm32")]
+            on_demand_fonts: Vec::new(),
             float_on_open: false,
             app_id: None,
             flash_wait: None,
@@ -361,9 +387,22 @@ impl<S: 'static> App<S> {
             settle_ready: None,
             frame_sink: None,
             gpu_frame_sink: None,
+            inspect_socket: None,
             #[cfg(debug_assertions)]
             dev_state: None,
+            saved_state: SavedStateHooks::with_staged_root(),
         }
+    }
+
+    /// Creates an [`App`] from `spec`, building the first state with `init` instead of
+    /// [`AppSpec::init`].
+    ///
+    /// Unlike [`AppSpec::init`] (`fn() -> S`), `init` may capture and move non-`Copy` handles
+    /// created before `App::run` (such as channels, observers, or frame gates) into `S` without
+    /// thread-local globals. Scenes (`--scene`) and saved-state restoration still apply on top.
+    /// Equivalent to `App::new(spec).init(init)`.
+    pub fn new_with(spec: AppSpec<S>, init: impl FnOnce() -> S + 'static) -> Self {
+        Self::new(spec).init(init)
     }
 
     /// Adds a transparent overlay with its own state, hidden until `OverlayHandle::show`.
@@ -382,6 +421,9 @@ impl<S: 'static> App<S> {
             if spec.runtime.script_fallbacks.is_empty() {
                 spec.runtime.script_fallbacks = self.runtime.script_fallbacks.clone();
             }
+            if spec.runtime.family_features.is_empty() {
+                spec.runtime.family_features = self.runtime.family_features.clone();
+            }
             let defaults = crate::overlay::AppOverlayDefaults {
                 font_smoothing: self.runtime.font_smoothing,
                 wheel_glide: self.runtime.wheel_glide,
@@ -392,6 +434,7 @@ impl<S: 'static> App<S> {
             };
             let (mut overlay, handle) = crate::overlay::OverlayHost::new(spec, state, &self.spec, defaults);
             overlay.set_prewarm_effects(self.prewarm_effects);
+            overlay.inherit_prewarm_shaders(&self.prewarm_shaders);
             if let Some(latch) = &self.gpu_loss_latch {
                 overlay.set_gpu_loss_latch(Some(Arc::clone(latch)));
             }
@@ -414,6 +457,7 @@ impl<S: 'static> App<S> {
             families: self.spec.families,
             emoji_family: self.runtime.emoji_family.clone(),
             script_fallbacks: self.runtime.script_fallbacks.clone(),
+            family_features: self.runtime.family_features.clone(),
             font_smoothing: self.runtime.font_smoothing,
             wheel_glide: self.runtime.wheel_glide,
             wheel_curve: self.runtime.wheel_curve,
@@ -541,6 +585,20 @@ impl<S: 'static> App<S> {
     /// blending is active.
     pub fn wide_color_blend(mut self, blend: crate::WideColorBlend) -> Self {
         self.wide_color_blend = blend;
+        self
+    }
+
+    /// Drawable storage format used when [`Self::wide_color`] is enabled (default
+    /// [`WideColorDepth::Float16`](crate::WideColorDepth::Float16)).
+    ///
+    /// Pass [`WideColorDepth::Compact`](crate::WideColorDepth::Compact) to halve opaque native
+    /// Metal drawable memory to 4 bytes per pixel using 10-bit extended-range `BGR10_XR_sRGB`
+    /// (for [`WideColorBlend::Linear`](crate::WideColorBlend::Linear)) or `BGR10_XR` (for
+    /// [`WideColorBlend::Srgb`](crate::WideColorBlend::Srgb)) on Apple GPUs (`Apple3+`).
+    /// Ignored when `wide_color` is `false`, on transparent windows, on `GpuBackend::Wgpu`, and on
+    /// non-Metal backends, all of which keep `Rgba16Float`.
+    pub fn wide_color_depth(mut self, depth: crate::WideColorDepth) -> Self {
+        self.wide_color_depth = depth;
         self
     }
 

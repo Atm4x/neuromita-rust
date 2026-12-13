@@ -201,7 +201,6 @@ impl capture::PointerState {
     }
 
     /// Whether middle-click autoscroll is currently active (held or latched).
-    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     #[inline]
     pub(in crate::runtime) fn autoscroll_active(&self) -> bool {
         matches!(self.autoscroll.state, State::Active { .. })
@@ -394,10 +393,10 @@ impl RuntimeCore {
                 if st.x.offset != before {
                     st.note_source(crate::ScrollSource::Direct);
                     moved_x = true;
-                    self.pointer.scroll_cancels_press(&self.tree, id);
                 }
             }
             if moved_x {
+                self.scroll_cancels_press(id);
                 self.note_continuous_scroll_snap(id, true);
             }
         }
@@ -412,10 +411,11 @@ impl RuntimeCore {
                 if st.offset != before {
                     st.note_source(crate::ScrollSource::Direct);
                     moved_y = true;
-                    self.pointer.scroll_cancels_press(&self.tree, id);
                 }
             }
             if moved_y {
+                self.scroll_cancels_press(id);
+                self.cancel_glide_reveal_for(id);
                 self.note_continuous_scroll_snap(id, false);
             }
         }

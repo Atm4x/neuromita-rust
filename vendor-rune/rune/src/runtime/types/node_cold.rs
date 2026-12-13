@@ -8,7 +8,7 @@
 
 use super::*;
 
-/// Compact per-node cold metadata kept behind `Cold<NodeCold>` so `Node` stays packed at 192
+/// Compact per-node cold metadata kept behind `Cold<NodeCold>` so `Node` stays packed at 160
 /// bytes and common cold nodes (`label`, `help`, `a11y`, `focus`, `elided`, `transition`,
 /// `scroll`, `memo`) fit within `<= 160` bytes on 64-bit without allocating [`NodeRare`].
 #[derive(Clone)]
@@ -30,7 +30,7 @@ pub(crate) struct NodeCold {
     /// `El::time_scale`: this element's own factor; the scene multiplies ancestors' in.
     pub(in crate::runtime) time_scale: f32,
     pub(crate) scroll: Option<ScrollSpec>,
-    pub(in crate::runtime) scroll_axes: crate::el::ScrollAxes,
+    pub(crate) scroll_axes: crate::el::ScrollAxes,
     /// `El::help_when_truncated`.
     pub(crate) help_cut: bool,
     /// `El::help_open`.
@@ -72,6 +72,9 @@ pub(crate) struct NodeRare {
     pub trace_namespace: Option<(&'static str, &'static str)>,
     pub(in crate::runtime) ride_bottom: Option<f32>,
     pub(in crate::runtime) live: Vec<crate::live::Bound>,
+    /// Bitmask of `live_w_frac` / `live_h_frac` tracks kept readable after `retire_removed_nodes`
+    /// clears `live` on an exiting node (`Self::RETIRED_W_FRAC` / `Self::RETIRED_H_FRAC`).
+    pub(in crate::runtime) retired_size_frac: u8,
     /// The run a cell measures and draws from (see `El::advance_in`).
     pub(in crate::runtime) run_layout: Option<Rc<crate::text::RunLayout>>,
     /// Verified tabular-digit glyph substitution for a single-line `LiveText` node.
@@ -125,10 +128,22 @@ pub(crate) struct NodeRare {
     pub(in crate::runtime) help_delay: Option<f64>,
     /// `El::help_anchor`.
     pub(in crate::runtime) help_anchor: Option<String>,
+    /// `El::large_content`.
+    pub(crate) large_content: Option<Box<crate::el::LargeContentSpec>>,
     /// `El::data`.
     pub(in crate::runtime) data: Vec<crate::el::data::ElData>,
     /// Opt-in Phase 1 independently presented retained 2D layer spec (`El::retained_layer`).
     pub(crate) retained_layer: Option<Box<crate::present::RetainedLayerSpec>>,
+    /// `El::window_drag` / `El::no_window_drag` / `El::window_resize` region mode.
+    pub(in crate::runtime) window_drag: crate::el::WindowDrag,
+    /// `El::ime_purpose` content purpose hint (default `ImePurpose::Normal`).
+    pub(in crate::runtime) ime_purpose: crate::ImePurpose,
+    /// Overflow layout spring when `Node::motion_idx == NodeTables::OVERFLOW`.
+    pub(in crate::runtime) motion_overflow: Option<Spring>,
+    /// Overflow `hover_motion_within` pair when `Node::hover_within_idx == NodeTables::OVERFLOW`.
+    pub(in crate::runtime) hover_within_overflow: Option<Box<(Anim, Anim)>>,
+    /// Overflow inset when `Node::inset_idx == NodeTables::OVERFLOW`.
+    pub(in crate::runtime) inset_overflow: Option<[f32; 4]>,
     /// Declarative native scroll-chrome driver registered via `PathBind::native_scroll_chrome`.
     pub(crate) scroll_chrome: Option<Rc<dyn crate::present::ScrollChromeDriver>>,
     #[cfg(debug_assertions)]
@@ -164,6 +179,7 @@ impl crate::cold::Empty for NodeRare {
         trace_namespace: None,
         ride_bottom: None,
         live: Vec::new(),
+        retired_size_frac: 0,
         run_layout: None,
         tabular_layout: None,
         live_text_seen: None,
@@ -192,6 +208,9 @@ impl crate::cold::Empty for NodeRare {
             resize_proportion: false,
             x_wheel: false,
             drag_auto_scroll: None,
+            overscroll_x: crate::el::OverscrollBehavior::Auto,
+            overscroll_y: crate::el::OverscrollBehavior::Auto,
+            keyboard_dismiss: crate::el::KeyboardDismissMode::None,
         },
         wheel_scrolls: None,
         stick_bottom_stop: None,
@@ -208,8 +227,14 @@ impl crate::cold::Empty for NodeRare {
         help_cut_rest: 0,
         help_delay: None,
         help_anchor: None,
+        large_content: None,
         data: Vec::new(),
         retained_layer: None,
+        window_drag: crate::el::WindowDrag::None,
+        ime_purpose: crate::ImePurpose::Normal,
+        motion_overflow: None,
+        hover_within_overflow: None,
+        inset_overflow: None,
         scroll_chrome: None,
         #[cfg(debug_assertions)]
         scroll_source: None,
@@ -262,7 +287,7 @@ impl NodeCold {
         }
         if let Some(f) = self.focus.get()
             && (self.focus.strong_count() == 1
-                || (!memo_active && seen.insert(std::ptr::from_ref(f) as usize)))
+                || (!memo_active && seen.insert(std::ptr::from_ref(f).addr())))
         {
             bytes = bytes
                 .saturating_add(rc_hdr)
@@ -271,7 +296,7 @@ impl NodeCold {
                 .saturating_add(f.return_to.as_ref().map_or(0, String::capacity));
         }
         if let Some(r) = self.rare.get()
-            && (self.rare.strong_count() == 1 || seen.insert(std::ptr::from_ref(r) as usize))
+            && (self.rare.strong_count() == 1 || seen.insert(std::ptr::from_ref(r).addr()))
         {
             bytes = bytes.saturating_add(rc_hdr).saturating_add(r.retained_bytes());
         }
@@ -280,6 +305,11 @@ impl NodeCold {
 }
 
 impl NodeRare {
+    /// Bit in `retired_size_frac` marking a retained `P_W_FRAC` track on an exiting node.
+    pub(in crate::runtime) const RETIRED_W_FRAC: u8 = 1 << 0;
+    /// Bit in `retired_size_frac` marking a retained `P_H_FRAC` track on an exiting node.
+    pub(in crate::runtime) const RETIRED_H_FRAC: u8 = 1 << 1;
+
     /// Retained heap bytes owned by this `NodeRare` box (excluding the enclosing `Rc` header).
     pub(in crate::runtime) fn retained_bytes(&self) -> usize {
         let mut bytes = size_of::<Self>()
@@ -300,8 +330,10 @@ impl NodeRare {
             .saturating_add(vec_cap_bytes(&self.help_icons))
             .saturating_add(self.help_cut_target.as_ref().map_or(0, String::capacity))
             .saturating_add(self.help_anchor.as_ref().map_or(0, String::capacity))
+            .saturating_add(self.large_content.as_deref().map_or(0, crate::el::LargeContentSpec::heap_bytes))
             .saturating_add(vec_cap_bytes(&self.data))
-            .saturating_add(opt_box_bytes(&self.retained_layer));
+            .saturating_add(opt_box_bytes(&self.retained_layer))
+            .saturating_add(opt_box_bytes(&self.hover_within_overflow));
         if let Some(lp) = self.live_placeholder.as_deref() {
             bytes = bytes
                 .saturating_add(size_of_val(lp))
@@ -319,10 +351,14 @@ impl NodeRare {
                 .saturating_add(vec_cap_bytes(&inp.decoration_double_underlines))
                 .saturating_add(vec_cap_bytes(&inp.decoration_overlines))
                 .saturating_add(vec_cap_bytes(&inp.decoration_lines))
+                .saturating_add(vec_cap_bytes(&inp.highlights))
                 .saturating_add(vec_cap_bytes(&inp.line_fills))
                 .saturating_add(vec_cap_bytes(&inp.line_widgets))
                 .saturating_add(vec_cap_bytes(&inp.line_layouts))
                 .saturating_add(vec_cap_bytes(&inp.no_wrap_ranges))
+                .saturating_add(vec_cap_bytes(&inp.span_styles))
+                .saturating_add(inp.span_styles.iter().map(crate::text::SpanStyle::heap_bytes).sum::<usize>())
+                .saturating_add(vec_cap_bytes(&inp.spellcheck_skip))
                 .saturating_add(inp.concealed_override.as_ref().map_or(0, vec_cap_bytes))
                 .saturating_add(inp.replacements_override.as_ref().map_or(0, |v| {
                     vec_cap_bytes(v).saturating_add(v.iter().map(|(_, s)| s.capacity()).sum::<usize>())

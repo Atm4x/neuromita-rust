@@ -177,15 +177,20 @@ version = "0.3"
 features = [
     "Blob",
     "BlobPropertyBag",
+    "CanvasRenderingContext2d",
     "Document",
     "Element",
     "Event",
     "EventTarget",
+    "HtmlCanvasElement",
     "HtmlElement",
     "HtmlMediaElement",
     "HtmlVideoElement",
+    "ImageBitmap",
     "MediaError",
+    "OffscreenCanvas",
     "Url",
+    "VideoFrame",
     "Window",
 ]
 optional = true
@@ -199,7 +204,7 @@ default-features = false
 ash = "0.38"
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies.libc]
-version = "0.2"
+version = "0.2.190"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies.pollster]
 version = "1"
@@ -239,6 +244,8 @@ features = [
     "std",
     "AVAsset",
     "AVAssetImageGenerator",
+    "AVAssetReader",
+    "AVAssetReaderOutput",
     "AVAssetResourceLoader",
     "AVAssetTrack",
     "AVMediaFormat",
@@ -274,6 +281,7 @@ features = [
     "CGBitmapContext",
     "CGColorSpace",
     "CGContext",
+    "CGDataProvider",
     "CGImage",
 ]
 default-features = false
@@ -282,8 +290,13 @@ default-features = false
 version = "0.3"
 features = [
     "std",
+    "CMBase",
     "CMFormatDescription",
+    "CMSampleBuffer",
     "CMTime",
+    "CMTimeRange",
+    "objc2",
+    "objc2-core-video",
 ]
 optional = true
 default-features = false
@@ -302,6 +315,7 @@ features = [
     "CVPixelBufferIOSurface",
     "CVReturn",
     "objc2",
+    "objc2-core-graphics",
     "objc2-io-surface",
     "objc2-metal",
 ]

@@ -98,6 +98,16 @@ pub(super) type IndexedContext = (
 #[derive(Default)]
 pub(super) struct ContextSummaryCache {
     by_character: std::collections::HashMap<CharacterId, (ContextReadVersion, ContextSummary)>,
+    #[cfg(feature = "sqlite-system")]
+    conversation: std::collections::HashMap<CharacterId, ConversationProjection>,
+}
+
+#[cfg(feature = "sqlite-system")]
+struct ConversationProjection {
+    prefix: super::prefix::CommittedPrefix,
+    knowledge_epoch: u64,
+    state: CharacterState,
+    fold: super::domain::MessageIdentityProjection,
 }
 
 impl ContextSummaryCache {
@@ -115,5 +125,50 @@ impl ContextSummaryCache {
         self.by_character
             .insert(version.character, (version, summary.clone()));
         Ok(summary)
+    }
+}
+
+#[cfg(feature = "sqlite-system")]
+impl ContextSummaryCache {
+    /// One current read model per observer, not a second canonical state owner.
+    /// A knowledge epoch change invalidates the subjective identity fold, but
+    /// cannot revoke already committed character state or reply counts.
+    pub(super) fn conversation_view(
+        &mut self,
+        version: ContextReadVersion,
+        prefix: super::prefix::CommittedPrefix,
+        mut certifies: impl FnMut(super::prefix::CommittedPrefix) -> Result<bool, TimelineError>,
+        read_known: impl FnOnce(u64) -> Result<Vec<super::domain::KnownEvent>, TimelineError>,
+        read_state: impl FnOnce(u64) -> Result<(Vec<TimelineFact>, u64), TimelineError>,
+    ) -> Result<crate::character::CharacterConversationView, TimelineError> {
+        let character = version.character;
+        let prior = match self.conversation.get(&character) {
+            Some(prior) if certifies(prior.prefix)? => Some(prior),
+            _ => None,
+        };
+        let state_after = prior.map_or(0, |entry| entry.prefix.anchor.through);
+        let identity_after = prior.filter(|entry| entry.knowledge_epoch == version.knowledge_epoch)
+            .map(|entry| entry.prefix.anchor.through);
+        // Complete all fallible reads and state validation before changing a
+        // cached fold. Both reads share the same repository snapshot.
+        let known = read_known(identity_after.unwrap_or(0))?;
+        let (facts, replies) = read_state(state_after)?;
+        let state = crate::character::projection::advance_character_state(prior.map(|entry| &entry.state), &facts, character, replies)?;
+        let entry = self.conversation.entry(character).or_insert_with(|| ConversationProjection {
+            prefix,
+            knowledge_epoch: version.knowledge_epoch,
+            state: state.clone(),
+            fold: Default::default(),
+        });
+        if identity_after.is_none() {
+            entry.fold = Default::default();
+        }
+        for item in &known {
+            entry.fold.observe(character, item);
+        }
+        entry.prefix = prefix;
+        entry.knowledge_epoch = version.knowledge_epoch;
+        entry.state = state.clone();
+        Ok(crate::character::CharacterConversationView { state, visible_messages: entry.fold.visible().clone() })
     }
 }

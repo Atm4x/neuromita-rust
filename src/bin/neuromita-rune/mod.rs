@@ -12,12 +12,21 @@ mod character_memory_graph;
 mod character_history_actions;
 mod character_inspector;
 mod engine_state;
+mod file_work;
 mod hub_fixture;
 mod game_windows;
+mod gallery_state;
 mod guide_window;
 mod hub_state;
+mod image_policy;
 mod options;
+#[cfg(test)]
+mod paint_probe;
+mod numeric_policy;
 mod resource_state;
+mod release_state;
+mod log_state;
+mod log_reader;
 mod pages;
 mod settings_kit;
 mod settings_state;
@@ -30,6 +39,7 @@ mod standard_state;
 mod state;
 mod strings;
 mod theme;
+mod translations;
 mod voice_state;
 
 use neuromita::{
@@ -41,25 +51,28 @@ use rune::{App, AppSpec, Cx, El, el, row};
 use state::{Page, State};
 use theme::*;
 
-fn view(s: &State, _: &mut Cx<State>) -> El {
+fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
+    let home = pages::home::PlayMenu::tick(s, now, tx);
+    s.poll_resources(now, tx) || home
+}
+
+fn view(s: &State, cx: &mut Cx<State>) -> El {
     if s.onboarding.requires_consent {
         return pages::onboarding::consent(s);
     }
     if s.onboarding.requires_guide {
         return pages::onboarding::guide(s);
     }
-    if s.page == Page::Sandbox {
-        return pages::sandbox::view(s);
-    }
     let page = match s.page {
-        Page::Home => pages::home::view(s),
+        Page::Home => pages::home::view(s, !cx.is_reduced_motion()),
         Page::About => pages::about::view(s),
         Page::Settings => pages::settings::view(s),
         Page::Releases => pages::releases::view(s),
         Page::Gallery => pages::gallery::view(s),
         Page::Logs => pages::logs::view(s),
         Page::AiHub => pages::hub::view(s),
-        other => pages::placeholder(s, other),
+        Page::Wiki => pages::wiki::view(s),
+        Page::Sandbox => return pages::sandbox::view(s),
     };
     rune_kit::root(shell(s, page), std::iter::empty())
 }
@@ -70,7 +83,7 @@ fn shell(s: &State, page: El) -> El {
         .w_full()
         .h_full()
         .fill(c(BACKGROUND))
-        .child(components::sidebar(s))
+        .child(rune::memo("sidebar", (s.page.key(), s.locale.as_str()), || components::sidebar(s)))
         .child(el().w(1.0).h_full().fill(c(BORDER)))
         .child(
             el().key("page-host")
@@ -105,7 +118,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             guide_page: 0,
         },
     };
-    let mut spec = AppSpec::new("NeuroMita", (1440.0, 900.0), State::fixture, view);
+    let mut spec = AppSpec::new("NeuroMita", (1560.0, 920.0), State::fixture, view);
     spec.fonts = &[
         include_bytes!("../../../vendor-rune/rune/assets/Inter-Regular.ttf"),
         include_bytes!("../../../vendor-rune/rune/assets/Inter-Medium.ttf"),
@@ -113,7 +126,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         include_bytes!("../../../assets/fonts/fontawesome6-solid-6.7.2.ttf"),
     ];
     spec.min_size = Some((1120.0, 680.0));
-    spec.poll = Some(State::poll_resources);
+    spec.poll = Some(poll);
     spec.families = (
         "Segoe UI Variable, Segoe UI, Arial, Arimo, Liberation Sans, Inter",
         "ui-monospace",
@@ -152,7 +165,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .init(move || {
             let mut state = State::from_options(options, onboarding, handle);
             state.game_windows = Some(windows);
-            state.guide_window = Some(guide_window);
+            state.bind_guide_window(guide_window);
             state.sync_game_windows();
             if let Some(log) = log_file {
                 state.bind_resources(log);

@@ -72,6 +72,18 @@ impl RuntimeCore {
         self.semantic_view().motion_active()
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_live_size_springs(&self) -> bool {
+        self.frame.live_size_springs
+    }
+
+    /// Whether streaming text growth/reveal (`AnimSource::GROWTH | AnimSource::REVEAL`) is active.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub(crate) fn a11y_streaming_active(&self) -> bool {
+        crate::a11y::tree::streaming_active(self.semantic_view())
+    }
+
     /// `O(1)` check for changes that must flush immediately even while scroll or drag motion runs.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]

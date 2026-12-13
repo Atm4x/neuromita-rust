@@ -104,40 +104,50 @@ pub(super) async fn publish_export(path: std::path::PathBuf, bytes: Vec<u8>, lim
     tokio::task::spawn_blocking(move || neuromita::export_publication::publish(&path, &bytes, limit)).await.map_err(|e|e.to_string())?.map_err(|e|e.to_string())
 }
 
+pub(super) fn save_character_profile(
+    api: &GuiPresenter,
+    character: neuromita::character::CharacterId,
+    revision: u64,
+    edited: neuromita::settings::CharacterSettings,
+) -> Result<u64, String> {
+    if let Some(name) = edited.prompt_set.as_deref() {
+        api.prompts
+            .as_ref()
+            .ok_or("Prompt catalog is not configured")?
+            .resolve_set(character, Some(name))
+            .map_err(|error| error.to_string())?;
+    }
+    for selection in [
+        edited.presets.reply,
+        edited.presets.react,
+        edited.presets.initiate,
+    ] {
+        if let PresetSelection::Specific(id) = selection {
+            api.presets.require(id).map_err(|error| error.to_string())?;
+        }
+    }
+    let expected = api
+        .settings
+        .characters
+        .profile(character)
+        .map_err(|error| error.to_string())?;
+    if expected.revision() != revision {
+        return Err(format!(
+            "Character profile changed: expected revision {revision}, current {}",
+            expected.revision()
+        ));
+    }
+    api.settings
+        .characters
+        .save_profile(&expected, edited)
+        .map(|saved| saved.revision())
+        .map_err(|error| error.to_string())
+}
+
 pub fn execute(api: &GuiPresenter, command: Command) -> Result<(), String> {
     match command {
         Command::SaveCharacterProfile(character, revision, edited) => {
-            if let Some(name) = edited.prompt_set.as_deref() {
-                api.prompts
-                    .as_ref()
-                    .ok_or("Prompt catalog is not configured")?
-                    .resolve_set(character, Some(name))
-                    .map_err(|error| error.to_string())?;
-            }
-            for selection in [
-                edited.presets.reply,
-                edited.presets.react,
-                edited.presets.initiate,
-            ] {
-                if let PresetSelection::Specific(id) = selection {
-                    api.presets.require(id).map_err(|error| error.to_string())?;
-                }
-            }
-            let expected = api
-                .settings
-                .characters
-                .profile(character)
-                .map_err(|error| error.to_string())?;
-            if expected.revision() != revision {
-                return Err(format!(
-                    "Character profile changed: expected revision {revision}, current {}",
-                    expected.revision()
-                ));
-            }
-            api.settings
-                .characters
-                .save_profile(&expected, edited)
-                .map_err(|error| error.to_string())?;
+            save_character_profile(api, character, revision, edited)?;
         }
         Command::RetryCharacterProfileSave(_character) => {
             if !matches!(

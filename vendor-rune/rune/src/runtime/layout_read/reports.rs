@@ -31,11 +31,97 @@ struct DrawnGate {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::runtime) struct VisibleInput {
-    pub(in crate::runtime) drawn: Option<[u32; 4]>,
-    pub(in crate::runtime) clip: [u32; 4],
-    pub(in crate::runtime) opaque: bool,
-    pub(in crate::runtime) root_drawn: Option<[u32; 4]>,
-    pub(in crate::runtime) inter_clip: Option<[u32; 4]>,
+    drawn: [u32; 4],
+    clip: [u32; 4],
+    root_drawn: [u32; 4],
+    inter_clip: [u32; 4],
+    flags: u8,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<VisibleInput>() <= 68);
+
+impl VisibleInput {
+    const FLAG_OPAQUE: u8 = 1 << 0;
+    const FLAG_HAS_DRAWN: u8 = 1 << 1;
+    const FLAG_HAS_ROOT_DRAWN: u8 = 1 << 2;
+    const FLAG_HAS_INTER_CLIP: u8 = 1 << 3;
+
+    #[inline]
+    pub(in crate::runtime) const fn new(
+        drawn: Option<[u32; 4]>,
+        clip: [u32; 4],
+        opaque: bool,
+        root_drawn: Option<[u32; 4]>,
+        inter_clip: Option<[u32; 4]>,
+    ) -> Self {
+        let mut flags = if opaque { Self::FLAG_OPAQUE } else { 0 };
+        let drawn = match drawn {
+            Some(v) => {
+                flags |= Self::FLAG_HAS_DRAWN;
+                v
+            }
+            None => [0; 4],
+        };
+        let root_drawn = match root_drawn {
+            Some(v) => {
+                flags |= Self::FLAG_HAS_ROOT_DRAWN;
+                v
+            }
+            None => [0; 4],
+        };
+        let inter_clip = match inter_clip {
+            Some(v) => {
+                flags |= Self::FLAG_HAS_INTER_CLIP;
+                v
+            }
+            None => [0; 4],
+        };
+        Self {
+            drawn,
+            clip,
+            root_drawn,
+            inter_clip,
+            flags,
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime) const fn drawn(&self) -> Option<[u32; 4]> {
+        if self.flags & Self::FLAG_HAS_DRAWN != 0 {
+            Some(self.drawn)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime) const fn clip(&self) -> [u32; 4] {
+        self.clip
+    }
+
+    #[inline]
+    pub(in crate::runtime) const fn opaque(&self) -> bool {
+        self.flags & Self::FLAG_OPAQUE != 0
+    }
+
+    #[inline]
+    pub(in crate::runtime) const fn root_drawn(&self) -> Option<[u32; 4]> {
+        if self.flags & Self::FLAG_HAS_ROOT_DRAWN != 0 {
+            Some(self.root_drawn)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime) const fn inter_clip(&self) -> Option<[u32; 4]> {
+        if self.flags & Self::FLAG_HAS_INTER_CLIP != 0 {
+            Some(self.inter_clip)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Default)]
@@ -110,7 +196,9 @@ impl RuntimeCore {
     /// so the host draws a frame to deliver them. A window move is outside feedback, like a
     /// scroll, so it reopens layout feedback (see the module docs).
     pub(crate) fn set_window_origin(&mut self, origin: (f32, f32)) -> bool {
-        if !self.host.set_window_origin(origin) { return false; }
+        if !self.host.set_window_origin(origin) {
+            return false;
+        }
         self.commit.step_feedback(FeedbackEvent::Reopened);
         let mut scroll_hash = None;
         self.report_rects(false, true, &mut scroll_hash)
@@ -122,9 +210,13 @@ impl RuntimeCore {
     /// doesn't (a live value) always reports, as scrolling reopens feedback. True when it queued
     /// any.
     pub(in crate::runtime) fn report_drawn(&mut self) -> bool {
-        if !self.tree.has_drawn_layout() && self.commit.drawn_fired_empty() { return false; }
+        if !self.tree.has_drawn_layout() && self.commit.drawn_fired_empty() {
+            return false;
+        }
         let observers = self.node_lists();
-        if observers.on_drawn_layout.is_empty() && self.commit.drawn_fired_empty() { return false; }
+        if observers.on_drawn_layout.is_empty() && self.commit.drawn_fired_empty() {
+            return false;
+        }
         let commit_gen = self.commit.commit_gen();
         let nodes_gen = self.tree.nodes_gen();
         let live_layout_gen = self.frame.live_layout_gen;
@@ -140,26 +232,36 @@ impl RuntimeCore {
                 && gate.scale_bits == scale
                 && gate.quiet == quiet
                 && gate.rects.len() == observers.on_drawn_layout.len()
-                && observers.on_drawn_layout.iter().zip(&gate.rects).all(|(&i, &prev)| {
-                    self.paint.drawn.get(i).map(|r| r.map(f32::to_bits)) == prev
-                })
+                && observers
+                    .on_drawn_layout
+                    .iter()
+                    .zip(&gate.rects)
+                    .all(|(&i, &prev)| self.paint.drawn.get(i).map(|r| r.map(f32::to_bits)) == prev)
             {
                 return false;
             }
         }
         #[cfg(test)]
-        { self.tree.report_gates.drawn_passes += 1; }
+        {
+            self.tree.report_gates.drawn_passes += 1;
+        }
         let mut queued = false;
         let mut any_springing = false;
         let (last, mut fired) = self.commit.take_drawn_fired();
         for &i in &observers.on_drawn_layout {
             let n = &self.tree.nodes[i];
-            if self.subtree_exiting(i) { continue; }
-            let Some(&drawn) = self.paint.drawn.get(i) else { continue };
+            if self.subtree_exiting(i) {
+                continue;
+            }
+            let Some(&drawn) = self.paint.drawn.get(i) else {
+                continue;
+            };
             let id = n.id;
             if self.rect_springing(i) {
                 any_springing = true;
-                if let Some(old) = last.get(&id) { fired.insert(id, *old); }
+                if let Some(old) = last.get(&id) {
+                    fired.insert(id, *old);
+                }
                 continue;
             }
             let laid = self.tree.static_layout(i);
@@ -176,8 +278,12 @@ impl RuntimeCore {
                 continue;
             }
             let path = n.path.clone();
-            self.frame.queue.retain(|a| !matches!(a, Action::DrawnLayout(p, ..) if *p == path));
-            self.frame.queue.push(Action::DrawnLayout(path.to_string(), drawn, external));
+            self.frame
+                .queue
+                .retain(|a| !matches!(a, Action::DrawnLayout(p, ..) if *p == path));
+            self.frame
+                .queue
+                .push(Action::DrawnLayout(path.to_string(), drawn, external));
             fired.insert(id, (drawn, laid, scale));
             queued = true;
         }
@@ -191,9 +297,12 @@ impl RuntimeCore {
         gate.quiet = quiet;
         gate.any_springing = any_springing;
         gate.rects.clear();
-        gate.rects.extend(observers.on_drawn_layout.iter().map(|&i| {
-            self.paint.drawn.get(i).map(|r| r.map(f32::to_bits))
-        }));
+        gate.rects.extend(
+            observers
+                .on_drawn_layout
+                .iter()
+                .map(|&i| self.paint.drawn.get(i).map(|r| r.map(f32::to_bits))),
+        );
         queued
     }
 
@@ -201,17 +310,38 @@ impl RuntimeCore {
     /// moves (scrolls, glides and springs included), with no handler and no commit. True when
     /// one this window binds changed, so the next frame shows what follows it.
     pub(in crate::runtime) fn write_drawn_rects(&mut self) -> bool {
-        if !self.tree.has_drawn_layout() { return false; }
+        if !self.tree.has_drawn_layout() {
+            return false;
+        }
         let lists = self.node_lists();
-        if lists.drawn_rect.is_empty() && lists.reveal_caret.is_empty() { return false; }
+        if lists.drawn_rect.is_empty() && lists.reveal_caret.is_empty() {
+            return false;
+        }
         let mut wrote = false;
         for &i in &lists.drawn_rect {
-            let Some(live) = self.tree.nodes[i].handlers.get().and_then(|h| h.drawn_rect.as_ref()) else { continue };
-            if let Some(&drawn) = self.paint.drawn.get(i) && !self.subtree_exiting(i) { wrote |= live.set(drawn); }
+            let Some(live) = self.tree.nodes[i]
+                .handlers
+                .get()
+                .and_then(|h| h.drawn_rect.as_ref())
+            else {
+                continue;
+            };
+            if let Some(&drawn) = self.paint.drawn.get(i)
+                && !self.subtree_exiting(i)
+            {
+                wrote |= live.set(drawn);
+            }
         }
+        self.sync_captured_drawn_rects_latest();
         for &i in &lists.reveal_caret {
-            let Some(rect) = self.reveal_caret_of_node(i) else { continue };
-            if let Some(live) = self.tree.nodes[i].handlers.get().and_then(|h| h.reveal_caret.as_ref()) {
+            let Some(rect) = self.reveal_caret_of_node(i) else {
+                continue;
+            };
+            if let Some(live) = self.tree.nodes[i]
+                .handlers
+                .get()
+                .and_then(|h| h.reveal_caret.as_ref())
+            {
                 wrote |= live.set(rect);
             }
         }
@@ -222,15 +352,37 @@ impl RuntimeCore {
     pub(in crate::runtime) fn rect_springing(&self, i: usize) -> bool {
         let store = self.scene.store();
         let n = &self.tree.nodes[i];
-        self.motion.flights().iter().any(|f| f.lands(&n.path, n.key.as_deref()))
+        self.motion
+            .flights()
+            .iter()
+            .any(|f| f.lands(&n.path, n.key.as_deref()))
             || anchor_ancestors(&self.tree.nodes, i).any(|p| {
                 let id = self.tree.nodes[p].id;
-                store.is_animating(id, prop::FRAME) || store.is_animating(id, prop::TRAVEL) || store.is_animating(id, prop::PRESENCE)
-                    || store.is_animating(id, prop::OFFSET) || store.is_animating(id, prop::SCALE) || store.is_animating(id, P_PRESS_SCALE) || store.is_animating(id, P_HOVER_SCALE) || store.is_animating(id, P_GROUP_SCALE) || store.is_animating(id, P_PRESS_OX) || store.is_animating(id, P_PRESS_OY)
-                    || store.is_animating(id, P_SCALE) || store.is_animating(id, P_W_FRAC) || store.is_animating(id, P_H_FRAC) || store.is_animating(id, P_LIVE_W) || store.is_animating(id, P_LIVE_H) || store.is_animating(id, prop::ROTATION) || store.is_animating(id, P_ROTATE_Y)
+                store.is_animating(id, prop::FRAME)
+                    || store.is_animating(id, prop::TRAVEL)
+                    || store.is_animating(id, prop::PRESENCE)
+                    || store.is_animating(id, prop::OFFSET)
+                    || store.is_animating(id, prop::SCALE)
+                    || store.is_animating(id, P_PRESS_SCALE)
+                    || store.is_animating(id, P_HOVER_SCALE)
+                    || store.is_animating(id, P_GROUP_SCALE)
+                    || store.is_animating(id, P_PRESS_OX)
+                    || store.is_animating(id, P_PRESS_OY)
+                    || store.is_animating(id, P_SCALE)
+                    || store.is_animating(id, P_W_FRAC)
+                    || store.is_animating(id, P_H_FRAC)
+                    || store.is_animating(id, P_LIVE_W)
+                    || store.is_animating(id, P_LIVE_H)
+                    || store.is_animating(id, prop::ROTATION)
+                    || store.is_animating(id, P_ROTATE_Y)
+                    || store.is_animating(id, P_ROTATE_X)
                     || self.motion.grows.get(&id).is_some_and(|g| g.moving())
                     || self.motion.stacks.get(&id).is_some_and(|s| s.moving)
-                    || self.scroll.scrolls.get(&id).is_some_and(|s| s.slack.height() != 0.0 || s.glide().is_some())
+                    || self
+                        .scroll
+                        .scrolls
+                        .get(&id)
+                        .is_some_and(|s| s.slack.height() != 0.0 || s.glide().is_some())
             })
     }
 
@@ -238,11 +390,22 @@ impl RuntimeCore {
     /// `on_layout`, whose display scale changed); true when it queued any.
     fn report_rects(&mut self, quiet: bool, screen: bool, scroll_hash: &mut Option<u64>) -> bool {
         let observers = self.node_lists();
-        let observers = if screen { &observers.on_screen_layout } else { &observers.on_layout };
-        if observers.is_empty() && self.commit.layout_fired_empty(screen) { return false; }
-        let ((ox, oy), k) = if screen { (self.host.window_origin(), self.host.zoom()) } else { ((0.0, 0.0), 1.0) };
+        let observers = if screen {
+            &observers.on_screen_layout
+        } else {
+            &observers.on_layout
+        };
+        if observers.is_empty() && self.commit.layout_fired_empty(screen) {
+            return false;
+        }
+        let ((ox, oy), k) = if screen {
+            (self.host.window_origin(), self.host.zoom())
+        } else {
+            ((0.0, 0.0), 1.0)
+        };
         let scale = self.env.scale.to_bits();
-        let scroll_hash = *scroll_hash.get_or_insert_with(|| scroll_offsets_hash(&self.scroll.scrolls));
+        let scroll_hash =
+            *scroll_hash.get_or_insert_with(|| scroll_offsets_hash(&self.scroll.scrolls));
         let stamp = LayoutGate {
             commit_gen: self.commit.commit_gen(),
             nodes_gen: self.tree.nodes_gen(),
@@ -254,7 +417,11 @@ impl RuntimeCore {
             viewport_bits: (self.viewport.0.to_bits(), self.viewport.1.to_bits()),
             quiet,
         };
-        let prev_gate = if screen { self.tree.report_gates.screen } else { self.tree.report_gates.layout };
+        let prev_gate = if screen {
+            self.tree.report_gates.screen
+        } else {
+            self.tree.report_gates.layout
+        };
         if prev_gate == Some(stamp) {
             return false;
         }
@@ -268,21 +435,36 @@ impl RuntimeCore {
         let mut queued = false;
         for &i in observers {
             let n = &self.tree.nodes[i];
-            if self.subtree_exiting(i) { continue; }
+            if self.subtree_exiting(i) {
+                continue;
+            }
             let id = n.id;
             let [x, y, w, h] = self.laid_out(&self.tree.nodes, i);
             let r = [x * k + ox, y * k + oy, w * k, h * k];
             let old = last.get(&id).copied();
             let scale_changed = !screen && old.is_some_and(|(_, s)| s != scale);
-            if !quiet && (moved(old.map(|(r, _)| r), Some(r)) || scale_changed) {
+            let rect_changed = if !screen && n.handlers.on_layout_exact {
+                old.is_none_or(|(prev, _)| {
+                    prev.into_iter().zip(r).any(|(a, b)| (a - b).abs() > 0.0)
+                })
+            } else {
+                moved(old.map(|(r, _)| r), Some(r))
+            };
+            if !quiet && (rect_changed || scale_changed) {
                 let path = self.tree.nodes[i].path.clone();
                 queued = true;
                 if screen {
                     // Several moves between frames (a window drag) deliver only the latest.
-                    self.frame.queue.retain(|a| !matches!(a, Action::ScreenLayout(p, _) if *p == path));
-                    self.frame.queue.push(Action::ScreenLayout(path.to_string(), r));
+                    self.frame
+                        .queue
+                        .retain(|a| !matches!(a, Action::ScreenLayout(p, _) if *p == path));
+                    self.frame
+                        .queue
+                        .push(Action::ScreenLayout(path.to_string(), r));
                 } else {
-                    self.frame.queue.retain(|a| !matches!(a, Action::Layout(p, _) if *p == path));
+                    self.frame
+                        .queue
+                        .retain(|a| !matches!(a, Action::Layout(p, _) if *p == path));
                     self.frame.queue.push(Action::Layout(path.to_string(), r));
                 }
             } else if let Some(old) = old.filter(|_| !quiet) {

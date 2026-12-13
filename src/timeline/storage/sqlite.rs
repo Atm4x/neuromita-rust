@@ -16,6 +16,7 @@ use crate::timeline::{
     ContextAnchor, ContextReadVersion, KnowledgeDispatchSource, PersistentTimelineObservation,
     RegenerateAdmissionReceipt,
     context_summary::{ContextSummary, ContextSummaryCache, IndexedContext},
+    prefix::{self, CommittedPrefix, ProjectionPrefixRead},
 };
 
 mod backup;
@@ -528,20 +529,39 @@ impl SqliteTimelineRepository {
         result
     }
 
-    pub(in crate::timeline) fn read_context(
+    pub(in crate::timeline) fn read_projection_prefix(
+        &self,
+        session: SessionId,
+        at: ContextAnchor,
+        previous: Option<CommittedPrefix>,
+    ) -> Result<ProjectionPrefixRead, TimelineError> {
+        self.read_snapshot(|connection| {
+            let branch = BranchId(at.branch_id);
+            let info = branch_info(connection, branch)?;
+            if info.session_id != session || at.through > info.head_sequence {
+                return Err(TimelineError::Invalid("projection prefix is outside the session"));
+            }
+            prefix::read_projection_prefix(session, at, previous, |after, through, limit| {
+                read_page(connection, branch, after, Some(through), limit, None)
+            })
+        })
+    }
+
+    fn read_context_projected<T>(
         &self,
         character: CharacterId,
         at: ContextAnchor,
         require_current_epoch: bool,
-        cache: &mut ContextSummaryCache,
-    ) -> Result<Option<IndexedContext>, TimelineError> {
+        project: impl FnOnce(&IndexedWorld<'_>, ContextReadVersion, SessionId) -> Result<T, TimelineError>,
+    ) -> Result<Option<T>, TimelineError> {
         self.read_snapshot(|connection| {
             let branch = BranchId(at.branch_id);
             let selection = read_selection(connection)?.ok_or(TimelineError::NotFound)?;
             if require_current_epoch && selection.branch_id != branch {
                 return Err(TimelineError::ConcurrentWrite);
             }
-            let head = branch_info(connection, branch)?.head_sequence;
+            let info = branch_info(connection, branch)?;
+            let head = info.head_sequence;
             let world = IndexedWorld::through(connection, branch, Some(at.through))?;
             let epoch = world.latest_reset(character)?;
             if require_current_epoch
@@ -560,16 +580,43 @@ impl SqliteTimelineRepository {
                 selection,
                 Some(revision(connection)?),
             );
-            let summary = cache.get_or_project(version, || {
-                ContextSummary::from_effects(
-                    character,
-                    at,
-                    &world.context_facts(character)?,
-                    world.count_replies(character)?,
-                )
-            })?;
-            Ok(Some((version, summary, world.view(character)?)))
+            Ok(Some(project(&world, version, info.session_id)?))
         })
+    }
+
+    pub(in crate::timeline) fn read_context(
+        &self,
+        character: CharacterId,
+        at: ContextAnchor,
+        require_current_epoch: bool,
+        cache: &mut ContextSummaryCache,
+    ) -> Result<Option<IndexedContext>, TimelineError> {
+        self.read_context_projected(character, at, require_current_epoch, |world, version, _| {
+            let summary = cache.get_or_project(version, || {
+                ContextSummary::from_effects(character, at, &world.context_facts(character)?, world.count_replies(character)?)
+            })?;
+            Ok((version, summary, world.view(character)?))
+        })
+    }
+
+    pub(in crate::timeline) fn read_conversation_context(
+        &self,
+        character: CharacterId,
+        at: ContextAnchor,
+        cache: &mut ContextSummaryCache,
+    ) -> Result<crate::character::CharacterConversationView, TimelineError> {
+        self.read_context_projected(character, at, false, |world, version, session| {
+            let branch = BranchId(at.branch_id);
+            let read = |after, through, limit| read_page(world.connection, branch, after, Some(through), limit, None);
+            let prefix = CommittedPrefix::read(session, at, read)?;
+            cache.conversation_view(
+                version,
+                prefix,
+                |prior| prior.certifies_extension(session, at, read),
+                |after| world.view_after(character, after),
+                |after| Ok((world.state_facts_after(character, after)?, world.count_replies_after(character, after)?)),
+            )
+        })?.ok_or(TimelineError::ConcurrentWrite)
     }
 
     pub(crate) fn observe_changes(
@@ -808,6 +855,10 @@ impl<'a> IndexedWorld<'a> {
     }
 
     fn view(&self, character: CharacterId) -> Result<Vec<KnownEvent>, TimelineError> {
+        self.view_after(character, 0)
+    }
+
+    fn view_after(&self, character: CharacterId, after: u64) -> Result<Vec<KnownEvent>, TimelineError> {
         let reset = self
             .max_position("timeline_resets", character, None)?
             .unwrap_or(0);
@@ -825,7 +876,7 @@ impl<'a> IndexedWorld<'a> {
                 FROM lineage l
                 JOIN timeline_acquisitions a
                   ON a.branch_id=l.branch_id AND a.sequence<=l.cutoff
-                WHERE a.character_id=?2 AND a.sequence>=?3
+                WHERE a.character_id=?2 AND a.sequence>=?3 AND a.sequence>?4
                 GROUP BY a.event_id
              )
              SELECT e.fact_json, a.learned_at
@@ -842,7 +893,7 @@ impl<'a> IndexedWorld<'a> {
                   AND kf.sequence>=a.learned_at
              )
              ORDER BY a.learned_at,k.sequence",
-                &[&lineage, &character.to_string(), &reset.to_string()],
+                &[&lineage, &character.to_string(), &reset.to_string(), &after.to_string()],
             )?
             .into_iter()
             .map(|row| {
@@ -891,13 +942,37 @@ impl<'a> IndexedWorld<'a> {
         Ok(facts)
     }
 
+    fn state_facts_after(&self, character: CharacterId, after: u64) -> Result<Vec<TimelineFact>, TimelineError> {
+        let mut facts = Vec::new();
+        for (branch, cutoff) in &self.lineage {
+            if *cutoff <= after { continue; }
+            for row in self.connection.query(
+                "SELECT fact_json FROM timeline_events
+                 WHERE branch_id=?1 AND sequence<=?2 AND sequence>?4
+                   AND json_extract(fact_json,'$.draft.actor')=?3
+                   AND json_extract(fact_json,'$.draft.actor') IS NOT NULL
+                   AND json_extract(fact_json,'$.draft.kind')='CharacterStateChanged'",
+                &[&branch.0.to_string(), &cutoff.to_string(), character.as_str(), &after.to_string()],
+            )? {
+                facts.push(decode::<TimelineFact>(&row[0])?);
+            }
+        }
+        facts.sort_unstable_by_key(|fact| fact.sequence);
+        Ok(facts)
+    }
+
     fn count_replies(&self, character: CharacterId) -> Result<u64, TimelineError> {
+        self.count_replies_after(character, 0)
+    }
+
+    fn count_replies_after(&self, character: CharacterId, after: u64) -> Result<u64, TimelineError> {
         let mut count = 0_u64;
         for (branch, cutoff) in &self.lineage {
+            if *cutoff <= after { continue; }
             count += self.connection.count_matching_text(
                 "SELECT json_extract(fact_json,'$.draft.payload.request_id')
                  FROM timeline_events
-                 WHERE branch_id=?1 AND sequence<=?2
+                 WHERE branch_id=?1 AND sequence<=?2 AND sequence>?4
                    AND json_extract(fact_json,'$.draft.actor')=?3
                    AND json_extract(fact_json,'$.draft.actor') IS NOT NULL
                    AND json_extract(fact_json,'$.draft.kind')='CharacterMessage'
@@ -906,6 +981,7 @@ impl<'a> IndexedWorld<'a> {
                     &branch.0.to_string(),
                     &cutoff.to_string(),
                     character.as_str(),
+                    &after.to_string(),
                 ],
                 |id| Uuid::parse_str(id).is_ok(),
             )?;

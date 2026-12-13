@@ -6,15 +6,69 @@
 //! shaped `parley::Layout<Ink>` runs and visual clusters, or from provider-measured
 //! [`crate::text::CustomTextLayout`] lines and clusters.
 
+mod atoms;
 mod custom;
 mod deco;
 mod field;
+mod redacted;
 
 use super::*;
 use super::super::*;
 
-/// High bit reserved by `rune-text`'s synthetic-bold pass inside `Ink(u32)`.
-const INK_INDEX_MASK: u32 = 0x7FFF_FFFF;
+/// Low 21 bits carry the layout-span ordinal inside `Ink(u32)`; bits 21..=31 are reserved by
+/// `rune-text` for monospace cell-centering shift (bits 21..=30) and synthetic bold (bit 31).
+const INK_INDEX_MASK: u32 = 0x001F_FFFF;
+
+/// Resolved line-decoration styles covering one cluster or text sub-run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct RunDeco {
+    pub(super) underline: Option<crate::DecorationStyle>,
+    pub(super) strikethrough: Option<crate::DecorationStyle>,
+    pub(super) overline: Option<crate::DecorationStyle>,
+}
+
+fn resolve_byte_deco(
+    spec: &TextSpec,
+    elided: Option<Elision>,
+    link_fx: &selection::links::LinkFx,
+    has_range_decos: bool,
+    cbyte: usize,
+    span_underline: bool,
+) -> RunDeco {
+    let mut out = RunDeco::default();
+    if span_underline || (!link_fx.is_empty() && link_fx.has_underline(cbyte as u32)) {
+        out.underline = Some(crate::DecorationStyle::Solid);
+    }
+    if !has_range_decos {
+        return out;
+    }
+    let contains = |start: u32, end: u32| {
+        let (a, b) = elided.map_or((start as usize, end as usize), |e| e.mark(start as usize, end as usize, false));
+        (a..b).contains(&cbyte)
+    };
+    if spec.cold.double_underlines.iter().any(|&(a, b, _)| contains(a, b)) {
+        out.underline = Some(crate::DecorationStyle::Double);
+    }
+    if spec.cold.strikes.iter().any(|&(a, b, _)| contains(a, b)) {
+        out.strikethrough = Some(crate::DecorationStyle::Solid);
+    }
+    if spec.cold.double_strikes.iter().any(|&(a, b, _)| contains(a, b)) {
+        out.strikethrough = Some(crate::DecorationStyle::Double);
+    }
+    if spec.cold.overlines.iter().any(|&(a, b, _)| contains(a, b)) {
+        out.overline = Some(crate::DecorationStyle::Solid);
+    }
+    for td in &spec.cold.text_decorations {
+        if td.decoration_color().is_none_or(|c| c.a > 0.0) && contains(td.start, td.end) {
+            match td.decoration_line() {
+                crate::text::DecorationLine::Underline => out.underline = Some(td.decoration_style()),
+                crate::text::DecorationLine::Strikethrough => out.strikethrough = Some(td.decoration_style()),
+                crate::text::DecorationLine::Overline => out.overline = Some(td.decoration_style()),
+            }
+        }
+    }
+    out
+}
 
 pub(super) struct SnapshotTextArgs {
     pub(super) i: usize,
@@ -82,27 +136,33 @@ fn clamp_utf8_range(s: &str, start: usize, end: usize) -> std::ops::Range<usize>
     a..b
 }
 
+fn build_whole_display(spec: &TextSpec, content: &str, elided: Option<Elision>) -> Arc<str> {
+    if let Some(e) = elided {
+        let ellipsis = if e.ellipsis_len == 0 {
+            ""
+        } else if e.ascii_ellipsis {
+            Elision::ASCII_ELLIPSIS
+        } else if spec.elide() == crate::el::Elide::Middle
+            && let Some(mt) = spec.cold.get().and_then(|c| c.middle_truncate.as_ref())
+        {
+            mt.ellipsis_str()
+        } else {
+            Elision::ELLIPSIS
+        };
+        let head = content.floor_char_boundary(e.head.min(content.len()));
+        let tail = content.ceil_char_boundary(e.tail.min(content.len())).max(head);
+        let mut out = String::with_capacity(head + ellipsis.len() + (content.len() - tail));
+        out.push_str(&content[..head]);
+        out.push_str(ellipsis);
+        out.push_str(&content[tail..]);
+        return Arc::from(out);
+    }
+    Arc::from(content)
+}
+
 fn build_piece_display(spec: &TextSpec, content: &str, elided: Option<Elision>, piece: &crate::text::Piece<'_>) -> Arc<str> {
     if piece.is_whole() {
-        if let Some(e) = elided {
-            let ellipsis = if e.ellipsis_len == 0 {
-                ""
-            } else if spec.elide() == crate::el::Elide::Middle
-                && let Some(mt) = spec.cold.get().and_then(|c| c.middle_truncate.as_ref())
-            {
-                mt.ellipsis_str()
-            } else {
-                Elision::ELLIPSIS
-            };
-            let head = content.floor_char_boundary(e.head.min(content.len()));
-            let tail = content.ceil_char_boundary(e.tail.min(content.len())).max(head);
-            let mut out = String::with_capacity(head + ellipsis.len() + (content.len() - tail));
-            out.push_str(&content[..head]);
-            out.push_str(ellipsis);
-            out.push_str(&content[tail..]);
-            return Arc::from(out);
-        }
-        return Arc::from(content);
+        return build_whole_display(spec, content, elided);
     }
     let start = content.floor_char_boundary(piece.start.min(content.len()));
     let end = content.ceil_char_boundary(piece.end.min(content.len())).max(start);
@@ -125,6 +185,9 @@ fn run_style_for_span(base: crate::TextStyle, span: Option<&crate::text::Span>, 
             style.italic = true;
         }
         if sp.mono {
+            if !matches!(base.family, crate::tok::Family::Mono | crate::tok::Family::SystemMono) {
+                style.features = "";
+            }
             style.family = crate::tok::Family::Mono;
         }
     }
@@ -136,10 +199,12 @@ pub(super) fn emit_layout_runs(
     rec: &mut SnapshotRecorder,
     layout: &parley::Layout<Ink>,
     vis_lines: std::ops::Range<usize>,
+    base_line: usize,
     origin_px: [f32; 2],
     tk: f32,
     inv_s: f32,
     clip: [f32; 4],
+    element_index: Option<usize>,
     key: &Option<Arc<str>>,
     display: &Arc<str>,
     piece: Option<&crate::text::Piece<'_>>,
@@ -151,10 +216,27 @@ pub(super) fn emit_layout_runs(
     o: f32,
     redacted: bool,
     placeholder: bool,
+    marker: bool,
     color_at_byte: &dyn Fn(usize, Option<Color>) -> Option<Color>,
+    deco_at_byte: &dyn Fn(usize, bool) -> RunDeco,
+    link_at_byte: &dyn Fn(usize) -> Option<Arc<str>>,
 ) {
     let piece_start = piece.map_or(0, |p| if p.is_whole() { 0 } else { p.start });
     let is_whole = piece.is_none_or(crate::text::Piece::is_whole);
+    let layout_spans: Vec<&crate::text::Span> = spans
+        .iter()
+        .filter(|s| {
+            s.start < s.end
+                && (s.weight.is_some()
+                    || s.mono
+                    || s.size.is_some()
+                    || s.italic
+                    || s.bg.is_some()
+                    || s.underline.is_some())
+        })
+        .collect();
+    let has_color_spans = spans.iter().any(|s| s.start < s.end && s.color.is_some());
+    let mut run_atoms = atoms::RunAtoms::new();
     for li in vis_lines {
         let Some(line) = layout.get(li) else { continue };
         let metrics = line.metrics();
@@ -163,14 +245,24 @@ pub(super) fn emit_layout_runs(
         if line_bot < clip[1] || line_top > clip[3] {
             continue;
         }
+        run_atoms.reset_line();
         for item in line.items() {
             let parley::PositionedLayoutItem::GlyphRun(gr) = item else { continue };
-            let run = gr.run();
+            let run = *gr.run();
             if crate::text::is_hidden_size(run.font_size()) {
                 continue;
             }
             let ink_idx = (gr.style().brush.0 & INK_INDEX_MASK) as usize;
-            let span = ink_idx.checked_sub(1).and_then(|idx| spans.get(idx));
+            let gr_style_index = gr.style_index();
+            let baseline_y = (origin_px[1] + gr.baseline() * tk) * inv_s;
+            let run_x_px = origin_px[0] + gr.offset() * tk;
+            let run_adv_px = gr.advance() * tk;
+            let gr_glyph_count = gr.glyphs().count();
+            let (atom_slice, all_clusters) = run_atoms.slice_for(run, gr_style_index, gr_glyph_count);
+            if run_x_px + run_adv_px < clip[0] || run_x_px > clip[2] {
+                continue;
+            }
+            let span = ink_idx.checked_sub(1).and_then(|idx| layout_spans.get(idx).copied());
             let style = run_style_for_span(base_style, span, run.font_size() * inv_s);
             let resolved_family = if span.is_some_and(|sp| sp.mono) {
                 mono_family.clone()
@@ -178,17 +270,15 @@ pub(super) fn emit_layout_runs(
                 base_family.clone()
             };
             let span_color = span.and_then(|sp| sp.color);
+            let span_underline = span.is_some_and(|sp| sp.underline.is_some_and(|c| c.a > 0.0));
             let rtl = run.is_rtl();
-            let baseline_y = (origin_px[1] + gr.baseline() * tk) * inv_s;
-            let run_x_px = origin_px[0] + gr.offset() * tk;
-            let run_adv_px = gr.advance() * tk;
-            if run_x_px + run_adv_px < clip[0] || run_x_px > clip[2] {
-                continue;
-            }
+            let line_index = base_line + li;
 
-            // Collect visual clusters and split into sub-runs when dynamic ink changes mid-run
-            // (selection ink, highlight foreground, hovered link, or streaming word reveal).
-            let mut cur_color: Option<Color> = None;
+            // Collect visual clusters and split into sub-runs when dynamic ink, line decorations,
+            // or link URLs change mid-run (selection ink, highlight foreground, links, decorations,
+            // or reveal).
+            let mut cur_style: Option<(Color, RunDeco)> = None;
+            let mut cur_link: Option<Arc<str>> = None;
             let mut cur_x_px: f32 = run_x_px;
             let mut cur_start: usize = usize::MAX;
             let mut cur_end: usize = 0;
@@ -196,12 +286,17 @@ pub(super) fn emit_layout_runs(
             let mut pen_px: f32 = 0.0;
 
             let flush = |rec: &mut SnapshotRecorder,
-                         cur_color: &mut Option<Color>,
+                         cur_style: &mut Option<(Color, RunDeco)>,
+                         cur_link: &mut Option<Arc<str>>,
                          cur_x_px: f32,
                          cur_start: &mut usize,
                          cur_end: &mut usize,
                          clusters: &mut Vec<PaintCluster>| {
-                let Some(c) = cur_color.take() else { return };
+                let Some((c, deco)) = cur_style.take() else {
+                    *cur_link = None;
+                    return;
+                };
+                let link_url = cur_link.take();
                 if clusters.is_empty() {
                     return;
                 }
@@ -211,64 +306,91 @@ pub(super) fn emit_layout_runs(
                     0..0
                 };
                 rec.push(PaintCommand::Text(PaintTextRun {
+                    element_index,
                     key: key.clone(),
+                    line_index,
                     display: display.clone(),
                     bytes,
                     baseline_origin: [cur_x_px * inv_s, baseline_y],
                     style,
                     resolved_family: resolved_family.clone(),
                     color: c,
+                    underline: deco.underline,
+                    strikethrough: deco.strikethrough,
+                    overline: deco.overline,
+                    link_url,
                     rtl,
                     redacted,
                     placeholder,
+                    marker,
                     clusters: std::mem::take(clusters),
                 }));
                 *cur_start = usize::MAX;
                 *cur_end = 0;
             };
 
-            for cl in run.visual_clusters() {
-                let adv_px = cl.advance() * tk;
-                let shaped_r = cl.text_range();
-                if cl.is_hard_line_break() {
-                    pen_px += adv_px;
+            for atom in atom_slice {
+                let atom_clusters = atom.clusters(all_clusters);
+                if atom_clusters.iter().all(parley::Cluster::is_hard_line_break) {
+                    pen_px += atom_clusters.iter().map(|cl| cl.advance() * tk).sum::<f32>();
                     continue;
                 }
-                let cbyte = piece.map_or(shaped_r.start, |p| p.content(shaped_r.start));
-                let disp_r = if is_whole {
-                    clamp_utf8_range(display, shaped_r.start, shaped_r.end)
+                let atom_byte = atom.first_byte();
+                let cbyte = piece.map_or(atom_byte, |p| p.content(atom_byte));
+                let span_c = if has_color_spans {
+                    let b = atom_byte as u32;
+                    spans
+                        .iter()
+                        .rev()
+                        .find_map(|s| (s.start <= b && b < s.end).then_some(s.color).flatten())
                 } else {
-                    let p = piece.unwrap();
-                    let a = p.content(shaped_r.start).saturating_sub(piece_start);
-                    let b = p.content(shaped_r.end).saturating_sub(piece_start);
-                    clamp_utf8_range(display, a, b)
+                    None
                 };
-                let resolved = color_at_byte(cbyte, span_color.or(Some(base_color)))
+                let resolved = color_at_byte(cbyte, span_c.or(span_color).or(Some(base_color)))
                     .map(|c| scale_color_alpha(c, o));
                 let Some(cl_color) = resolved else {
                     // Hidden by streaming reveal (`alpha <= 0.0`).
-                    flush(rec, &mut cur_color, cur_x_px, &mut cur_start, &mut cur_end, &mut clusters);
-                    pen_px += adv_px;
+                    flush(rec, &mut cur_style, &mut cur_link, cur_x_px, &mut cur_start, &mut cur_end, &mut clusters);
+                    pen_px += atom_clusters.iter().map(|cl| cl.advance() * tk).sum::<f32>();
                     continue;
                 };
-                if cur_color.is_some_and(|prev| prev != cl_color) {
-                    flush(rec, &mut cur_color, cur_x_px, &mut cur_start, &mut cur_end, &mut clusters);
+                let cl_deco = deco_at_byte(cbyte, span_underline);
+                let cl_link = link_at_byte(cbyte);
+                if cur_style.is_some_and(|prev| prev != (cl_color, cl_deco) || cur_link != cl_link) {
+                    flush(rec, &mut cur_style, &mut cur_link, cur_x_px, &mut cur_start, &mut cur_end, &mut clusters);
                 }
-                if cur_color.is_none() {
-                    cur_color = Some(cl_color);
+                if cur_style.is_none() {
+                    cur_style = Some((cl_color, cl_deco));
+                    cur_link = cl_link;
                     cur_x_px = run_x_px + pen_px;
                 }
-                let rel_x_pt = (run_x_px + pen_px - cur_x_px) * inv_s;
-                cur_start = cur_start.min(disp_r.start);
-                cur_end = cur_end.max(disp_r.end);
-                clusters.push(PaintCluster {
-                    bytes: disp_r,
-                    x: rel_x_pt,
-                    advance: adv_px * inv_s,
-                });
-                pen_px += adv_px;
+                for cl in atom_clusters {
+                    let adv_px = cl.advance() * tk;
+                    if cl.is_hard_line_break() {
+                        pen_px += adv_px;
+                        continue;
+                    }
+                    let shaped_r = cl.text_range();
+                    let disp_r = if is_whole {
+                        clamp_utf8_range(display, shaped_r.start, shaped_r.end)
+                    } else {
+                        let p = piece.unwrap();
+                        let a = p.content(shaped_r.start).saturating_sub(piece_start);
+                        let b = p.content(shaped_r.end).saturating_sub(piece_start);
+                        clamp_utf8_range(display, a, b)
+                    };
+                    let rel_x_pt = (run_x_px + pen_px - cur_x_px) * inv_s;
+                    cur_start = cur_start.min(disp_r.start);
+                    cur_end = cur_end.max(disp_r.end);
+                    clusters.push(PaintCluster {
+                        bytes: disp_r,
+                        x: rel_x_pt,
+                        advance: adv_px * inv_s,
+                    });
+                    pen_px += adv_px;
+                }
             }
-            flush(rec, &mut cur_color, cur_x_px, &mut cur_start, &mut cur_end, &mut clusters);
+            flush(rec, &mut cur_style, &mut cur_link, cur_x_px, &mut cur_start, &mut cur_end, &mut clusters);
         }
     }
 }
@@ -312,11 +434,14 @@ impl RuntimeCore {
             self.paint.scale_frame = Some(AnotherFrame);
         }
 
+        let redacted = self.tree.node_is_secure(i);
+        let unmasked_secret = redacted && self.tree.nodes[i].has_unmasked_text_if_secure();
+        let masked = if unmasked_secret { self.build_masked_snapshot_layout(i, s) } else { None };
         let (ins, x0, x1, y0, y1, mut origin, glide, off) = {
             let n = &self.tree.nodes[i];
             let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else { return };
-            let flow = laid.view();
-            let ins = n.inset.map(|v| v * zk * s);
+            let flow = masked.as_ref().map_or_else(|| laid.view(), |m| crate::text::TextFlow::Single(&m.layout));
+            let ins = self.tree.tables.node_inset(n).map(|v| v * zk * s);
             let zr = if cover.is_none()
                 && n.input.is_none()
                 && ((sc - 1.0).abs() <= 1e-5 || moving_to_one)
@@ -344,7 +469,9 @@ impl RuntimeCore {
 
         let (mut clip, mut shown, mut shown_x) = (outer_clip, outer_shown, outer_shown_x);
         let mut pushed_text_clip = false;
-        let single_scroll = {
+        let single_scroll = if let Some(m) = masked.as_ref() {
+            self.masked_single_scroll(i, m, x0, x1, s, tk)
+        } else {
             let n = &self.tree.nodes[i];
             if let (Some(spec), Some(laid), Some(inp)) =
                 (&n.text(), &n.text_layout(), n.input.as_ref().filter(|inp| inp.single_line))
@@ -352,15 +479,9 @@ impl RuntimeCore {
             {
                 let flow = laid.view();
                 let raw_scroll = single_line_scroll(
-                    &mut self.edit.input_scroll,
-                    &n.path,
-                    inp,
-                    spec.display_str(Some(inp)),
-                    flow,
-                    s,
-                    (x1 - x0) / tk.max(1e-4),
+                    &mut self.edit.input_scroll, &n.path, inp, spec.display_str(Some(inp)), flow, s, (x1 - x0) / tk.max(1e-4),
                 );
-                Some((raw_scroll, flow.full_width() * tk > x1 - x0))
+                Some((raw_scroll, flow.full_width() * tk > x1 - x0 || raw_scroll.abs() > 0.0))
             } else {
                 None
             }
@@ -372,6 +493,12 @@ impl RuntimeCore {
                 if clip[2] <= clip[0] || clip[3] <= clip[1] {
                     return;
                 }
+            }
+        } else if let Some(m) = masked.as_ref() {
+            if let Some(tc) = self.masked_trunc_clip(i, m, x0, x1, tk, clip) {
+                if tc[2] <= tc[0] || tc[3] <= tc[1] { return; }
+                clip = tc;
+                shown_x = [shown_x[0].max(tc[0]), shown_x[1].min(tc[2])];
             }
         } else if let Some((tc, _, overflows)) = self.text_clip(i, (r, r_exact), sc, clip) {
             if tc[2] <= tc[0] || tc[3] <= tc[1] {
@@ -402,8 +529,10 @@ impl RuntimeCore {
 
         let rest_origin = [origin[0] - off[0], origin[1] - off[1]];
 
-        // Block backgrounds & line fills.
-        self.snapshot_block_and_line_fills(i, &key, x0, x1, rest_origin, glide, s, inv_s, tk, o, clip);
+        // Block backgrounds, block markers & line fills.
+        if !redacted {
+            self.snapshot_block_and_line_fills(i, &key, x0, x1, rest_origin, glide, s, inv_s, tk, o, color, clip);
+        }
 
         // Field placeholder, selection, composition underlines, spellcheck, extra carets.
         self.paint.extra_carets_scratch.clear();
@@ -413,11 +542,11 @@ impl RuntimeCore {
         let window_focused = self.caret_window_focused();
         self.snapshot_text_field(
             i, &key, r, s, inv_s, now, o, color, tk, ins, x0, x1, y0, y1, origin, glide, off,
-            clip, shown, input_caret, gliding, read_only, window_focused,
+            clip, shown, input_caret, gliding, read_only, window_focused, masked.as_ref(),
             &mut active_caret, &mut selected_ink,
         );
 
-        let rows = {
+        let (rows, has_fx, has_grad, has_path, base_style) = {
             let n = &self.tree.nodes[i];
             let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else {
                 if pushed_text_clip && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
@@ -429,41 +558,28 @@ impl RuntimeCore {
             if let TextLayout::Paragraphs(p) = laid && p.waiting() {
                 self.paint.text_rows.insert(n.id, (rows.start, rows.end));
             }
-            rows
+            (rows, spec.has_glyph_effects(), spec.has_text_gradient(), spec.has_text_path(), spec.style)
         };
 
         // Span backgrounds, highlights, underline/strikethrough/overline decorations, inline icons/images.
-        self.snapshot_text_decorations(
-            i, &key, s, inv_s, o, color, tk, rest_origin, glide, clip, shown, shown_x, &rows, link_fx,
-        );
-
-        // Selectable read-only marks, selection, and browse caret.
-        self.snapshot_selectable_text(
-            i, &key, r, s, inv_s, o, tk, gliding, origin, clip, window_focused,
-            sel_ranges, mark_ranges, &mut active_caret, &mut selected_ink,
-        );
-
-        // Shaped UTF-8 text runs (diagnostics for text effects / gradients).
-        let (has_fx, has_grad, redacted, base_style) = {
-            let n = &self.tree.nodes[i];
-            let Some(spec) = &n.text() else {
-                if pushed_text_clip && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
-                    rec.pop_one();
-                }
-                return;
-            };
-            (
-                spec.has_glyph_effects(),
-                spec.has_text_gradient(),
-                spec.redacted || n.input.as_ref().is_some_and(|inp| inp.edit.is_secure()),
-                spec.style,
-            )
-        };
+        if !redacted {
+            self.snapshot_text_decorations(
+                i, &key, s, inv_s, o, color, tk, rest_origin, glide, clip, shown, shown_x, &rows, link_fx,
+            );
+            // Selectable read-only marks, selection, and browse caret.
+            self.snapshot_selectable_text(
+                i, &key, r, s, inv_s, o, tk, gliding, origin, clip, window_focused,
+                sel_ranges, mark_ranges, &mut active_caret, &mut selected_ink,
+            );
+        }
         if has_fx {
             self.paint.snapshot_warn("text_effect", key.as_deref());
         }
         if has_grad {
             self.paint.snapshot_warn("text_gradient", key.as_deref());
+        }
+        if has_path {
+            self.paint.snapshot_warn("text_path", key.as_deref());
         }
         let base_family: Arc<str> = {
             let n = &self.tree.nodes[i];
@@ -483,11 +599,28 @@ impl RuntimeCore {
                 .unwrap_or(self.text.families().1),
         );
 
+        let element_href: Option<Arc<str>> = if redacted {
+            None
+        } else {
+            std::iter::successors(Some(i), |&idx| self.tree.nodes[idx].parent())
+                .find_map(|idx| {
+                    self.tree.nodes[idx]
+                        .a11y
+                        .more
+                        .as_deref()
+                        .and_then(|m| m.href.as_deref())
+                        .and_then(|u| crate::open_url::check_href(u).ok())
+                })
+                .map(Arc::<str>::from)
+        };
+
         let lands = {
             let n = &self.tree.nodes[i];
             self.motion.flights().iter().any(|f| f.lands(&n.path, n.key.as_deref()))
         };
-        if !lands {
+        if !lands && let Some(m) = masked.as_ref() {
+            self.snapshot_redacted_text_runs(i, &key, m, rest_origin, glide, inv_s, tk, o, color, clip, base_style, &base_family);
+        } else if !lands {
             let n = &self.tree.nodes[i];
             if let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) {
                 let reveal = if spec.cold.advance_in.is_none() {
@@ -497,14 +630,23 @@ impl RuntimeCore {
                 };
                 let node_time = if reveal.is_some() { self.scene.store().node_time(node_id) } else { 0.0 };
                 let has_hl_fg = spec.cold.highlights.iter().any(|h| h.fg.is_some());
-                let em = spec
-                    .spans
-                    .iter()
-                    .filter_map(|sp| sp.size)
-                    .fold(spec.style.size.max(spec.style.line_px()), f32::max);
+                let em = if spec.spans.proof().is_paint_only() {
+                    spec.style.size.max(spec.style.line_px())
+                } else {
+                    spec.spans
+                        .iter()
+                        .filter_map(|sp| sp.size)
+                        .fold(spec.style.size.max(spec.style.line_px()), f32::max)
+                };
                 let elided = n.elided;
                 let color_at = |cbyte: usize, default_c: Option<Color>| -> Option<Color> {
                     let mut c = default_c?;
+                    if spec.spans.is_color_shared() {
+                        let authored = elided.map_or(cbyte, |e| e.content(cbyte));
+                        if let Some(sc) = spec.spans.color_at(authored) {
+                            c = sc;
+                        }
+                    }
                     if let Some((a, b, sel_c)) = selected_ink && (a..b).contains(&cbyte) {
                         c = sel_c;
                     }
@@ -531,10 +673,41 @@ impl RuntimeCore {
                     }
                     Some(c)
                 };
+                let has_range_decos = !spec.cold.double_underlines.is_empty()
+                    || !spec.cold.strikes.is_empty()
+                    || !spec.cold.double_strikes.is_empty()
+                    || !spec.cold.overlines.is_empty()
+                    || !spec.cold.text_decorations.is_empty();
+                let deco_at = |cbyte: usize, span_underline: bool| {
+                    resolve_byte_deco(spec, elided, link_fx, has_range_decos, cbyte, span_underline)
+                };
+                let inline_links: Vec<(usize, usize, Arc<str>)> = if redacted || spec.cold.links.is_empty() {
+                    Vec::new()
+                } else {
+                    spec.cold
+                        .links
+                        .iter()
+                        .filter_map(|l| {
+                            let url = selection::link_menu::link_url(spec, l)?;
+                            let (a, b) = elided.map_or(
+                                (l.start as usize, l.end as usize),
+                                |e| e.mark(l.start as usize, l.end as usize, true),
+                            );
+                            (a < b).then(|| (a, b, Arc::<str>::from(url)))
+                        })
+                        .collect()
+                };
+                let link_at = |cbyte: usize| -> Option<Arc<str>> {
+                    inline_links
+                        .iter()
+                        .find_map(|(a, b, url)| (*a..*b).contains(&cbyte).then(|| url.clone()))
+                        .or_else(|| element_href.clone())
+                };
                 if let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
-                    if let crate::text::TextFlow::Custom(custom) = laid.view() {
+                    let flow = laid.view();
+                    if let crate::text::TextFlow::Custom(custom) = flow {
                         let custom_origin = [rest_origin[0] + glide[0], rest_origin[1] + glide[1]];
-                        let display: Arc<str> = Arc::from(spec.display_str(n.input.as_deref()));
+                        let display = build_whole_display(spec, spec.display_str(n.input.as_deref()), elided);
                         custom::emit_custom_runs(
                             rec,
                             custom,
@@ -543,6 +716,7 @@ impl RuntimeCore {
                             tk,
                             inv_s,
                             clip,
+                            Some(i),
                             &key,
                             &display,
                             base_style,
@@ -552,9 +726,11 @@ impl RuntimeCore {
                             redacted,
                             false,
                             &color_at,
+                            &deco_at,
+                            &link_at,
                         );
                     } else {
-                        for piece in laid.view().pieces_in(rows.start, rows.end) {
+                        for piece in flow.pieces_in(rows.start, rows.end) {
                             let piece_origin = [
                                 rest_origin[0] + piece.x * tk + glide[0],
                                 rest_origin[1] + piece.y * tk + glide[1],
@@ -575,14 +751,17 @@ impl RuntimeCore {
                             let drawn_spans = elided.map(|e| e.spans(&spans_here));
                             let spans = drawn_spans.as_deref().unwrap_or(&spans_here);
                             let display = build_piece_display(spec, spec.display_str(n.input.as_deref()), elided, &piece);
+                            let base_line = flow.piece_line_offset(&piece);
                             emit_layout_runs(
                                 rec,
                                 piece.layout,
                                 vis_lines,
+                                base_line,
                                 piece_origin,
                                 tk,
                                 inv_s,
                                 clip,
+                                Some(i),
                                 &key,
                                 &display,
                                 Some(&piece),
@@ -594,7 +773,10 @@ impl RuntimeCore {
                                 o,
                                 redacted,
                                 false,
+                                false,
                                 &color_at,
+                                &deco_at,
+                                &link_at,
                             );
                         }
                     }
@@ -602,7 +784,10 @@ impl RuntimeCore {
             }
         }
 
-        // Carets (primary, secondary, and browse caret).
+        // Collapsed caret highlights (above glyphs, non-blinking) and editing/browse carets.
+        if !redacted {
+            self.snapshot_highlight_carets(i, &key, r, s, inv_s, o, tk, gliding, origin, clip);
+        }
         self.snapshot_text_carets(i, inv_s, o, color, clip, active_caret);
 
         if pushed_text_clip

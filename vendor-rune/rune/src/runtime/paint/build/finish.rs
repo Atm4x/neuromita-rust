@@ -1,8 +1,17 @@
 //! Frame paint setup, per-node post-primitive inheritance/hit registration, and frame teardown.
 use super::*;
 
+mod frame;
+pub(in crate::runtime) use frame::StickyFrameTable;
+
+#[cfg(feature = "media")]
+pub(super) type VideoClock = crate::video::Clock;
+#[cfg(not(feature = "media"))]
+#[derive(Clone, Copy)]
+pub(super) struct VideoClock;
+
 pub(super) struct PaintFrameInit {
-    pub(super) video_clock: crate::video::Clock,
+    pub(super) video_clock: VideoClock,
     pub(super) video_signature: u64,
     pub(super) n_nodes: usize,
     pub(super) sel_ranges: Vec<(usize, usize, usize)>,
@@ -25,8 +34,10 @@ pub(super) struct NodeFinish<'a> {
     pub(super) s: f32,
     pub(super) p: &'a rune_motion::Presented,
     pub(super) pinh: &'a Inh,
+    pub(super) pinh_clip: [f32; 4],
     pub(super) pcold: &'a InhCold,
     pub(super) parent_cold: u32,
+    pub(super) parent_clip_id: u16,
     pub(super) first_instance: usize,
     pub(super) primitive_start: usize,
     pub(super) surface_start: usize,
@@ -45,6 +56,7 @@ pub(super) struct NodeFinish<'a> {
     pub(super) unscaled: bool,
     pub(super) can_snap: bool,
     pub(super) gliding: bool,
+    pub(super) pos_gliding: bool,
     pub(super) steps: bool,
     pub(super) snap_disabled: bool,
     pub(super) opens_snap_layer: bool,
@@ -102,137 +114,13 @@ pub(super) struct NodeFinish<'a> {
 
 impl RuntimeCore {
     #[inline(always)]
-    pub(super) fn begin_paint_frame(&mut self, s: f32) -> PaintFrameInit {
-        self.begin_retained_paint();
-        self.begin_upload_prefix_frame();
-        self.keep_swap();
-        self.instances.clear();
-        // Quads a text hasn't drawn with for a while go, with the layouts they hold.
-        self.paint.text_quads.begin_frame();
-        self.paint.gradient_glyphs.begin_frame();
-        let mut pinned_pages = self.paint.pinned_retained_glyph_pages();
-        for f in self.motion.flights() {
-            for q in &f.glyphs {
-                if q.params[1] == KIND_GLYPH {
-                    pinned_pages |= 1u32 << (q.params[2] as u32).min(31);
-                }
-            }
-        }
-        if !self.paint.is_snapshot() && let Some(after) = self.text.begin_frame_pinned(pinned_pages) {
-            self.schedule_wakes([after]);
-        }
-        self.marks.clear();
-        self.paint.icon_aprons.clear();
-        if !self.paint.pixel_probes.is_empty() { self.paint.pixel_probes.clear(); }
-        self.surfaces.clear();
-        self.paint.clear_materials();
-        self.paint.clear_web_images();
-        self.paint.clear_native_views();
-        self.paint.clear_dot_cycles();
-        self.hit.clear_frame_hits();
-        self.clear_help_hits();
-        self.clear_drop_hits();
-        self.motion.reset_loops_active();
-        self.paint.scale_frame = None;
-        self.paint.videos_active = false;
-        self.paint.shader_clocks_active = false;
-        self.paint.element_shaders.clear(); self.paint.layer_masks.clear(); self.paint.layer_motion_blurs.clear(); self.paint.layer_scroll_fade_blurs.clear(); self.paint.open_sfb_exempt.clear();
-        self.paint.has_compositor_markers = false;
-        self.paint.animated_icons = false;
-        self.paint.animated_icons_shown = false;
-        self.paint.node_animated_icon = false;
-        self.paint.node_image = paint_keep::NodeImage::None;
-        self.paint.caret_blink_seen = false;
-        self.paint.icon_anim_wake = None;
-        if self.caret_blink_eligible() {
-            self.edit.caret_blink.tick_if_due(self.clock, self.host.system_caret_blink);
-        }
-        let now = crate::time::now();
-        let video_clock = match self.wall_start {
-            None => crate::video::Clock::Virtual(self.clock),
-            Some(_) => crate::video::Clock::Display(self.frame.frame_target().filter(|t| *t > now).unwrap_or(now)),
-        };
-        let video_signature = 0u64;
-        self.motion.clear_loop_wake();
-        self.hit.overlay_hits.clear();
-        let n_nodes = self.tree.nodes.len();
-        self.paint.snapshot_reset_pass(n_nodes);
-        self.paint.inh_scratch.clear();
-        self.paint.inh_cold.clear();
-        self.paint.turn_scratch.clear();
-        self.paint.unturned_drawn.clear();
-        self.paint.self_origin_delta.clear();
-        self.paint.offset_snap_now.clear();
-        self.paint.inh_scratch.resize(n_nodes, Inh::default());
-        self.paint.drawn.clear();
-        self.paint.drawn.resize(n_nodes, [0.0; 4]);
-        self.paint.drawn_scale.clear();
-        self.paint.drawn_scale.resize(n_nodes, 1.0);
-        self.paint.seen.clear();
-        self.paint.seen.resize(n_nodes, false);
-        self.scroll.stuck.clear();
-        self.scroll.sticky_bands.clear();
-        self.scroll.sticky_frame.clear();
-        if self.tree.has_sticky {
-            self.scroll.stuck.resize(n_nodes, [0.0; 2]);
-            self.scroll.sticky_frame.resize(n_nodes, sticky::UNBOUNDED);
-        }
-        let sel_ranges = self.painted_selection_ranges();
-        let mark_ranges = self.mark_ranges();
-        self.ime_area = None;
-        self.edit.ime_option_as_alt = crate::OptionAsAlt::None;
-        self.edit.ime_purpose = crate::ImePurpose::Normal;
-        let now = self.t;
-        let vp = [0.0, 0.0, self.viewport.0 * s, self.viewport.1 * s];
-        let glyph_count = 0usize;
-        let ambient: Option<f32> = None;
-        // Retain scope capacity across frames. Records preserve absolute instance indices
-        // for images, video insertions, retained springs and compositor list ranges.
-        let mut layers = std::mem::take(&mut self.paint.layer_scratch);
-        layers.clear();
-
-        self.begin_versioned_shape_frame();
-        self.prepare_dissolve();
-
-        let default_ring = self.default_ring_owner();
-        let paint_state_hash = self.prepare_cache_layers(&sel_ranges, &mark_ranges, default_ring);
-
-        self.place_growth_rows();
-        if self.tree.has_above { self.tree.prepare_key_index(self.commit.commit_gen(), 0); }
-
-        let flying = !self.motion.flying.is_empty();
-        let tree_order = self.paint.needs_tree_order();
-        self.paint.fast.begin_build(tree_order);
-        self.keep_begin(tree_order, vp, default_ring, &sel_ranges, &mark_ranges);
-        let active_cache: Option<ActiveCache> = None;
-        self.paint.pixel_snap.begin_frame(self.t, [vp[2], vp[3]]);
-        PaintFrameInit {
-            video_clock,
-            video_signature,
-            n_nodes,
-            sel_ranges,
-            mark_ranges,
-            now,
-            vp,
-            glyph_count,
-            ambient,
-            layers,
-            paint_state_hash,
-            flying,
-            tree_order,
-            default_ring,
-            active_cache,
-        }
-    }
-
-    #[inline(always)]
     pub(super) fn finish_node_paint(&mut self, d: NodeFinish<'_>) {
         let NodeFinish {
-            i, n_nodes, s, p, pinh, pcold, parent_cold, first_instance, primitive_start,
+            i, n_nodes, s, p, pinh, pinh_clip, pcold, parent_cold, parent_clip_id, first_instance, primitive_start,
             surface_start, faded_slot, text_start, glyphs_clear, r, r_exact, r_paint_exact, rect_pt,
-            screen_r, sc, scale_target, scale_lands_at_one, p_scale_tracked, unscaled, can_snap, gliding, steps,
+            screen_r, sc, scale_target, scale_lands_at_one, p_scale_tracked, unscaled, can_snap, gliding, pos_gliding, steps,
             snap_disabled, opens_snap_layer, snap_layer, snap_rest, off_d_rest, un_snapped_offset,
-            direct_shape_turn, mut clip, mut fade, mut fade_origin, rounded, layer_round, mut hit_clip,
+            direct_shape_turn, mut clip, mut fade, mut fade_origin, mut rounded, layer_round, mut hit_clip,
             mut hit_fade, mut hit_origin, mark, o, effective_opacity, hit_opacity, kids_fade,
             group, hover_owner, group_hidden, pressed, press_to, press_k, press_anchor,
             hit_press_off, press_off_by, anchor, anchor_to, exact_anchor, blur, m, visible, isolate, in_cache,
@@ -245,7 +133,26 @@ impl RuntimeCore {
                 else { blend::apply_instances_brightness(&mut self.instances[first_instance..], eff_brightness, self.paint.srgb_blend); }
                 self.paint.keep.cycles.drop_slot_for(i);
             }
-            let eff_color_matrix = self.tree.nodes[i].vis.resolve_color_matrix(pcold.color_matrix);
+            let smart_invert_exempt = if self.host.system_invert_colors {
+                self.tree.nodes[i].vis.cold.get().and_then(|c| c.ignores_invert_colors).unwrap_or(pcold.smart_invert_exempt)
+            } else {
+                false
+            };
+            let eff_color_matrix = {
+                let resolved = self.tree.nodes[i].vis.resolve_color_matrix(pcold.color_matrix);
+                if smart_invert_exempt != pcold.smart_invert_exempt {
+                    let inv = crate::color_matrix::ColorMatrix::invert(1.0);
+                    match resolved {
+                        Some(m) => {
+                            let combined = m.then(inv);
+                            (!combined.is_identity()).then_some(combined)
+                        }
+                        None => Some(inv),
+                    }
+                } else {
+                    resolved
+                }
+            };
             if let Some(matrix) = eff_color_matrix {
                 if self.paint.is_snapshot() { self.snapshot_apply_color_matrix(i, matrix); }
                 else { blend::apply_instances_color_matrix(&mut self.instances[first_instance..], matrix, self.paint.srgb_blend); }
@@ -311,13 +218,14 @@ impl RuntimeCore {
                 let outer = [clip, fade, fade_origin];
                 // A sliding window a step moves clips from its anchor's pose (`slide_anchor`).
                 let rs = self.paint.slide_anchor(&self.tree.nodes, &self.motion, &self.scene, s, self.reduced_motion, i, rect_pt, r_paint_exact, r, if unscaled { 1.0 } else { sc });
-                if !skip_retained_root_scroll_clip {
-                    clip = axes.intersect(clip, rs);
-                }
-                let allow_sfb = !skip_paint && !in_cache && !self.paint.is_snapshot() && effective_opacity > 0.001 && o > 0.001;
-                let (own, origin) = self.resolve_scroll_fade_with_blur(i, fade_axes.mask_fade(f), rs, sc * s, p.rect.edges()[3], clip, rounded, allow_sfb, layers);
-                own_child_fade = own;
-                inherit_fade(&mut fade, &mut fade_origin, clip, origin, own);
+                let allow_layer = !skip_paint && effective_opacity > 0.001 && o > 0.001;
+                let allow_sfb = allow_layer && !in_cache && !self.paint.is_snapshot();
+                let bounds = [r[0], r[1], (r[2] - r[0]).max(0.0), (r[3] - r[1]).max(0.0)];
+                own_child_fade = self.apply_child_clip_fade(
+                    i, bounds, axes, fade_axes.mask_fade(f), rs, sc * s, p.rect.edges()[3],
+                    skip_retained_root_scroll_clip, allow_layer, allow_sfb, rounded,
+                    (&mut clip, &mut fade, &mut fade_origin), layers,
+                );
                 if loop_drawn {
                     let root_inh = self.root_inh();
                     self.paint.note_slide(&self.tree.nodes, &self.motion, &self.scene, self.instances.len(), s, self.viewport, self.reduced_motion, root_inh, i, outer, rect_pt, rs, (if unscaled { 1.0 } else { sc }, sc));
@@ -325,20 +233,19 @@ impl RuntimeCore {
             } else if n.collapsing() {
                 clip = intersect(r, clip);
             }
-            if self.paint.row_mask[i] >= 0.0 && self.paint.row_lifts.iter().any(|&(ri, _)| ri == i) {
-                let inset = self.fold_lift_clip_top(i);
-                if inset > 0.0 {
-                    clip[1] = clip[1].max((r[1] + inset * sc * s).floor());
-                }
+            if self.paint.row_mask_at(i) >= 0.0 && self.paint.row_lifts.iter().any(|&(ri, _)| ri == i) {
+                clip[1] = clip[1].max(self.fold_lift_clip_top_px(i, r, sc * s));
             }
+            paint_content::clip::trim_round_mask(&mut clip, &mut rounded, false);
             let n = &self.tree.nodes[i];
             let mut dy = pinh.dy;
-            let snap_off = snap_disabled || turn_index != 0;
+            let snap_off = snap_disabled || (turn_index != 0 && !node_turn.is_some_and(|t| t.axis_aligned_scale));
             let mut next_rigid = pinh.rigid;
             let mut next_cold = *pcold;
             if let Some(crate::el::PaintContain::Origin(o)) = n.vis.cold.get().and_then(|c| c.paint_contain) {
                 next_cold.contain_at(&mut next_rigid, o);
             }
+            let mut scroll_drawn_y = None;
             if n.scroll.is_some()
                 && let Some(st) = self.scroll.scrolls.get(&n.id)
             {
@@ -347,13 +254,18 @@ impl RuntimeCore {
                 let exact_f64 = offset + f64::from(st.slack.height());
                 let pinned = st.pinned();
                 let (drawn, hold) = st.drawn.draw(exact_f64, st.offset, pinned, s);
+                scroll_drawn_y = Some(drawn);
                 let drawn32 = drawn as f32;
                 let wide = drawn != f64::from(drawn32)
                     || drawn.abs() >= crate::el::virtual_list::VIRTUAL_REBASE_THRESHOLD;
                 let id = n.id;
                 let commit_gen = self.commit.commit_gen();
                 let needs = st.snap_phase.needs_sample(commit_gen, pinned, s);
-                let phase_triple = self.step_scroll_snap(i, id, commit_gen, drawn, exact_f64, pinned, held, hold, needs, s);
+                let phase_quad = if self.paint.is_masked_snapshot_pass() {
+                    (0.0, 0.0, 0.0, 0)
+                } else {
+                    self.step_scroll_snap(i, id, commit_gen, drawn, exact_f64, pinned, held, hold, needs, s)
+                };
                 if wide {
                     scroll_pose::add_f64_err(&mut dy, &mut next_cold.scroll_dy_err, -drawn);
                     scroll_pose::add_f64_err(&mut next_rigid[1], &mut next_cold.scroll_rigid_err, -drawn);
@@ -366,15 +278,29 @@ impl RuntimeCore {
                     next_rigid[1] -= drawn32;
                     next_cold.in_scroll = true;
                 }
-                scroll_pose::combine_phase_quad(&mut next_cold, phase_triple);
+                scroll_pose::combine_phase_quad(&mut next_cold, phase_quad);
             }
             let n = &self.tree.nodes[i];
             let (mut scale, mut anchor, mut anchor_to, mut dx) = (sc, anchor, anchor_to, pinh.dx);
-            if n.scroll_axes.x() && let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[i].id) {
-                st.drawn_x = grid(st.x.shift() as f32, s);
-                dx -= st.drawn_x;
-                next_rigid[0] -= st.drawn_x;
+            if n.scroll_axes.x() {
+                if self.paint.is_masked_snapshot_pass() {
+                    if let Some(st) = self.scroll.scrolls.get(&self.tree.nodes[i].id) {
+                        let drawn_x = grid(st.x.shift() as f32, s);
+                        dx -= drawn_x;
+                        next_rigid[0] -= drawn_x;
+                    }
+                } else if let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[i].id) {
+                    st.drawn_x = grid(st.x.shift() as f32, s);
+                    dx -= st.drawn_x;
+                    next_rigid[0] -= st.drawn_x;
+                }
             }
+            let baked_scroll = self.tree.has_retained_layer
+                && self.apply_baked_retained_fallback_scroll(i, s, &mut dx, &mut dy, &mut next_rigid, &mut next_cold);
+            if !baked_scroll {
+                self.step_node_rigid_glide(i, pcold, &mut next_cold, next_rigid, scroll_drawn_y, s);
+            }
+            let n = &self.tree.nodes[i];
             if open_cache && sc > 1e-4 {
                 dx += (r_exact[0] / s - rect_pt[0]) / sc;
                 let off_y = (r_exact[1] / s - rect_pt[1]) / sc;
@@ -390,7 +316,7 @@ impl RuntimeCore {
                 dy += rect_pt[1] - p.rect.y - pinh.dy + c[1] / k;
                 (scale, anchor, anchor_to) = (k, [rect_pt[0], rect_pt[1]], [rect_pt[0], rect_pt[1]]);
                 cover_offset = [dx - plain[0], dy - plain[1]];
-                outer = Some([pinh.clip, pcold.fade, pcold.fade_origin]);
+                outer = Some([pinh_clip, pcold.fade, pcold.fade_origin]);
             }
             if self.paint.is_snapshot() { self.paint.snapshot_push_child_clip(i, n.key.as_deref(), pre_child_clip, clip, own_child_fade, skip_paint, effective_opacity, s); }
             let full_clip = intersect(hit_clip, clip);
@@ -422,6 +348,7 @@ impl RuntimeCore {
             next_cold.blur = blur;
             next_cold.brightness = eff_brightness;
             next_cold.color_matrix = eff_color_matrix;
+            next_cold.smart_invert_exempt = smart_invert_exempt;
             next_cold.cover = cover_offset;
             next_cold.pressed = pressed;
             next_cold.press_to = press_to;
@@ -433,12 +360,18 @@ impl RuntimeCore {
             next_cold.scale_lands_at_one = if cover.is_some() { false } else { scale_lands_at_one };
             next_cold.press_off_by = if cover.is_some() { [0.0; 2] } else { press_off_by };
             next_cold.snap_offset = if cover.is_some() { [0.0; 2] } else { off_d_rest };
+            if cover.is_some() {
+                next_cold.rigid_corr = [0.0; 2];
+                next_cold.rigid_gliding = [false; 2];
+            }
             next_cold.snap_layer = if cover.is_some() { 0 } else { snap_layer };
             next_cold.growth_bottom = growth_bottom;
             next_cold.screen_units = n.vis.resolve_screen_units(pcold.screen_units);
             next_cold.snap_parent = snap_rest.filter(|_| {
                 cover.is_none()
                     && next_rigid == pinh.rigid
+                    && next_cold.rigid_corr == pcold.rigid_corr
+                    && next_cold.rigid_gliding == pcold.rigid_gliding
                     && next_cold.snap_phase == pcold.snap_phase
                     && next_cold.snap_phase_err == pcold.snap_phase_err
                     && next_cold.snap_phase_exact == pcold.snap_phase_exact
@@ -452,6 +385,7 @@ impl RuntimeCore {
                             self.tree.node_index.get(&eid).is_some_and(|&ci| self.tree.nodes[ci].parent() == Some(i))
                         }))
             });
+            let clip_id = self.paint.store_inh_clips(parent_clip_id, full_clip, clip, &mut next_cold);
             let cold_idx = self.paint.store_inh_cold(parent_cold, next_cold);
             self.paint.inh_scratch[i] = Inh {
                 opacity: effective_opacity,
@@ -460,8 +394,6 @@ impl RuntimeCore {
                 scale,
                 dx,
                 dy,
-                clip: full_clip,
-                paint_clip: clip,
                 group,
                 mark,
                 turn: turn_index,
@@ -478,6 +410,7 @@ impl RuntimeCore {
                     steps,
                     pinh.snap_shifted() || un_snapped_offset,
                 ),
+                clip_id,
             };
             // Shown only under its group's hover, it takes presses where the pointer hovers the
             // group: a press in the same frame as the move that reveals it finds it, as a page's
@@ -485,17 +418,33 @@ impl RuntimeCore {
             let (hit_opacity, hit_rect) = if effective_opacity > 0.001 { (effective_opacity, rect_pt) }
                 else if group_hidden { (hit_opacity, intersect(rect_pt, pcold.group_rect)) }
                 else { (hit_opacity, rect_pt) };
-            self.register_node_hits(i, pinh.clip, (hit_opacity, visible), hit_rect, (press_k, press_anchor, hit_press_off));
+            if !self.paint.is_masked_snapshot_pass() {
+                self.register_node_hits(i, pinh_clip, (hit_opacity, visible), hit_rect, (press_k, press_anchor, hit_press_off));
+            }
             if self.tree.has_sticky {
                 self.fade_below_header(i, s);
             }
-            if matches!(self.paint.node_image, paint_keep::NodeImage::Unkeepable) {
-                self.paint.fast.had_unkeepable_image = true;
+            if !self.paint.is_masked_snapshot_pass() {
+                if matches!(self.paint.node_image, paint_keep::NodeImage::Unkeepable) {
+                    self.paint.fast.had_unkeepable_image = true;
+                }
+                // Do not keep nodes inside an `El::rotate` layer: `Inh::turn` hashes a per-frame
+                // `turn_scratch` index (not its affine matrix), and `keep_copy` does not restore
+                // `unturned_drawn`. Inside a scaled layer that has come to rest on the grid
+                // (`to == 1.0`, no fading rest correction, `ScaleMotion::Still`, no active glide), a
+                // box snaps purely from its own rect and layer state, so it can be kept and copied in
+                // place while that layer holds steady (`keep_or_paint`). Guard `press_off_by` and
+                // `pixel_snap.node_gliding` alongside `pos_gliding` because `.motion_snaps()` clears
+                // `pos_gliding` while `build.rs` still feeds offset motion into `pixel_snap.snapped`.
+                let snap_kept = snap_layer == 0
+                    || (scale_motion == ScaleMotion::Still
+                        && !pos_gliding
+                        && press_off_by == [0.0; 2]
+                        && !self.paint.pixel_snap.node_gliding(self.tree.nodes[i].id)
+                        && pcold.snap_parent.is_none_or(|sp| !sp.left_moving())
+                        && self.paint.pixel_snap.layer_settled(snap_layer));
+                self.keep_painted(i, !self.paint.node_animated_icon && own_turn.is_none() && turn_index == 0 && !opens_snap_layer && snap_kept && !in_cache && !skip_paint && cover.is_none() && !is_flight && !raised, Some(paint_keep::ShiftNode { screen_r, r, rect_pt, m, visible, can_snap, gliding, isolate, unmasked: p.mask.is_none(), hover_owner, group_hidden, effective_opacity }));
             }
-            // Do not keep nodes inside an `El::rotate` layer: `Inh::turn` hashes a per-frame
-            // `turn_scratch` index (not its affine matrix), and `keep_copy` does not restore
-            // `unturned_drawn`. Mirrors `!opens_snap_layer && snap_layer == 0`.
-            self.keep_painted(i, !self.paint.node_animated_icon && own_turn.is_none() && turn_index == 0 && !opens_snap_layer && snap_layer == 0 && !in_cache && !skip_paint && cover.is_none() && !is_flight && !raised, Some(paint_keep::ShiftNode { screen_r, r, rect_pt, m, visible, can_snap, gliding, isolate, unmasked: p.mask.is_none(), hover_owner, group_hidden, effective_opacity }));
             if (!self.paint.keep.recording || self.paint.keep.in_lifted)
                 && self.tree.has_retained_layer
                 && let Some(bridge) = self.paint.present.as_deref_mut()
@@ -508,101 +457,6 @@ impl RuntimeCore {
                     bridge.chrome_paint_spans.push((self.tree.nodes[i].id, start, end, opened_layer));
                 }
             }
-    }
-
-    #[inline(always)]
-    pub(super) fn finish_paint_frame(
-        &mut self,
-        mut layers: Vec<(usize, usize, usize)>,
-        mut active_cache: Option<ActiveCache>,
-        mut glyph_count: usize,
-        video_signature: u64,
-        mut ambient: Option<f32>,
-    ) -> bool {
-        if !self.paint.caret_blink_seen {
-            self.edit.caret_blink.deactivate();
-        }
-        if !self.paint.icon_anim_clocks.is_empty() {
-            let tree = &self.tree;
-            self.paint.icon_anim_clocks.retain(|&(id, scope_id, icon_key), _| {
-                let Some(&idx) = tree.node_index.get(&id) else { return false };
-                let n = &tree.nodes[idx];
-                if scope_id == id.0 {
-                    return n.vis.icon.as_ref().is_some_and(|(ic, _)| ic.cache_key() == icon_key);
-                }
-                // Paragraph-split (`ISOLATE`) and middle-elided chip pills paint with shifted byte
-                // offsets in `scope_id`, so retain live pill clocks by `(id, icon_key)`.
-                n.text().is_some_and(|t| {
-                    t.cold.pills.iter().any(|p| {
-                        p.icon.is_some_and(|ic| {
-                            crate::text::IconCacheKey::Static(ic as *const crate::text::Icon as usize) == icon_key
-                        })
-                    })
-                })
-            });
-        }
-        if !self.paint.last_anchor_targets.is_empty() {
-            self.paint.last_anchor_targets.retain(|id, _| self.tree.node_index.contains_key(id));
-        }
-        self.keep_close(None, &mut layers, &mut active_cache, &mut glyph_count);
-        self.keep_end();
-        self.record_scroll_slots([0.0, 0.0, self.viewport.0 * self.env.scale, self.viewport.1 * self.env.scale]);
-        self.prune_versioned_shape_slots();
-        self.finish_versioned_shape_frame();
-        if self.paint.tracks_native_materials()
-            && !self.paint.material_fallbacks.is_empty()
-            && !self.paint.material_fallback_warned
-        {
-            self.paint.material_fallback_warned = true;
-            let fallen = self.paint.material_fallbacks.len();
-            let total = self.paint.materials.len() + fallen;
-            eprintln!("{}", crate::system_material::fallback_notice(fallen, total, self.paint.max_native_materials));
-        }
-        self.close_layers(None, &mut layers, &mut active_cache, &mut glyph_count);
-        self.paint.layer_scratch = layers;
-        self.finish_retained_paint();
-        let was_built = self.tree.built && self.tree.built_matches();
-        let hit_changed = self.update_hit_geom_gens(was_built) || self.paint.has_active_retained_layers();
-        // A moving chip can enter a stationary pointer. Re-evaluate against this frame's
-        // geometry without inventing pointer-move or drag events on animation frames. Tooltips
-        // follow the hold this decides.
-        let skip_interaction = !hit_changed && was_built && !self.needs_build_interaction();
-        let queued = self.frame.queue.len();
-        let held = if skip_interaction {
-            None
-        } else {
-            self.pointer.pos.map(|(x, y)| self.refresh_hover_for_build(x, y))
-        };
-        if !skip_interaction {
-            self.frame.queue.observe_since(queued);
-        }
-        self.update_help();
-        if self.paint.is_snapshot() { self.snapshot_drag_preview(); } else { self.paint_app_drag_preview(); }
-        self.resolve_ca_dot_cycles(&mut ambient);
-        self.tree.built = true;
-        self.tree.build_gen = self.tree.build_gen.wrapping_add(1);
-        self.land_unseen_entrances();
-        self.tree.note_built();
-        if video_signature != self.paint.video_signature {
-            // A video loaded, ended or failed: views reading its state re-run next frame.
-            self.paint.video_signature = video_signature;
-            self.commit.dirty = true;
-            self.paint.videos_active = true;
-        }
-        if self.track_marks { self.marks.resize(self.instances.len(), 0); }
-        self.finish_upload_prefix_frame();
-        self.stats.glyphs = glyph_count;
-        self.ambient = ambient;
-        // A live transform can change hover paint with no handler and no running spring.
-        // Retarget from the new geometry and schedule the frame that samples that paint. A
-        // commit that moved the indices left keyboard focus hover (`El::hover_group`) to
-        // this pass too.
-        let interaction = !skip_interaction
-            && (self.pointer.pos.is_some() || self.kbd.focus.keyboard() || !self.pointer.active_tracks_empty() || self.pointer.captured())
-            && self.update_interaction(held);
-        let build_changed = self.frame.queue.len() > queued || interaction;
-        self.paint.fast.last_build_interaction = build_changed;
-        build_changed
     }
 
     /// Composed `El::brightness` (including animated `P_BRIGHTNESS`, `hover_brightness`, and
@@ -634,7 +488,7 @@ impl RuntimeCore {
         pinh.set_anchor_hidden(true);
         self.paint.inh_scratch[i] = pinh;
         self.paint.drawn[i] = [0.0; 4];
-        self.paint.seen[i] = false;
+        self.paint.seen.set(i, false);
         self.keep_painted(i, false, None);
     }
 }

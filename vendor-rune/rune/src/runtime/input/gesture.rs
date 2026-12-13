@@ -78,8 +78,20 @@ impl RuntimeCore {
             let (dx, dy) = crate::runtime::scroll_x::shift_scroll_delta(ev);
             if self.scroll.wheel_delta(now, dx, dy, ev.mods, pending) { self.trackpad_lost(); }
         }
-        // A notch or not is the run's to decide, not each delta's.
-        let ev = if moved { WheelEvent { notch: self.scroll.wheel_notched(self.now_clock(), ev.notch), ..ev } } else { ev };
+        // A notch or not is the run's to decide, not each delta's: when an active `Precise` run
+        // overrides a mid-swipe notched event, clear `notch` and `ticks` and mark `precise = true`
+        // so downstream routing (`wheel_x_from_vertical` / `El::scroll_x_wheel`) keeps treating it
+        // as part of the trackpad run.
+        let ev = if moved {
+            let notched = self.scroll.wheel_notched(self.now_clock(), ev.notch);
+            if ev.notch && !notched {
+                WheelEvent { notch: false, precise: true, ticks: None, ..ev }
+            } else {
+                WheelEvent { notch: notched, ..ev }
+            }
+        } else {
+            ev
+        };
         if moved || ev.phase != GesturePhase::Moved {
             let ev = WheelEvent { momentum: ev.momentum || self.scroll.wheel_momentum(), ..ev };
             let gesture = self.scroll.wheel_gesture();
@@ -142,7 +154,7 @@ impl RuntimeCore {
                 }
             }
         }
-        self.frame.queue.push(Action::WheelRepost(action::WheelRepost { target, gesture, ev, phased }));
+        self.frame.queue.push(Action::WheelRepost(Box::new(action::WheelRepost { target, gesture, ev, phased })));
         true
     }
 
@@ -644,6 +656,7 @@ impl RuntimeCore {
         let mut held = capture::Held::new(path.to_string(), d, button, (x, y), now, false, None).on_link(link).drag_handler(drag_handler).activation(activation).velocity(self.start_drag_velocity(false));
         held.click_slop = self.tree.nodes[i].handlers.click_slop;
         self.pointer.hold_press(held);
+        self.begin_pressing_observer();
         if prev_pos.is_some_and(|p| p != (x, y)) {
             self.refresh_hover(x, y);
         }

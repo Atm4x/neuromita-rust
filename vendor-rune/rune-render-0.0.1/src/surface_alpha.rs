@@ -6,16 +6,25 @@ pub const WGSL: &str = super::uber_wgsl::SURFACE_ALPHA;
 /// Render targets of `*Srgb` formats hold sRGB-encoded premultiplied linear colour. PNG uses
 /// straight sRGB colour, so un-premultiply in linear light, not in the encoded byte domain.
 pub fn straight_alpha(pixels: &mut [u8]) {
+    let decode = srgb_decode_lut();
     for pixel in pixels.as_chunks_mut::<4>().0 {
         let alpha = f32::from(pixel[3]) / 255.0;
         if alpha == 0.0 {
             pixel[..3].fill(0);
         } else if alpha < 1.0 {
             for c in &mut pixel[..3] {
-                *c = (rune_core::color::srgb_encode((rune_core::color::srgb_decode(f32::from(*c) / 255.0) / alpha).clamp(0.0, 1.0)) * 255.0).round() as u8;
+                let linear = decode[usize::from(*c)] / alpha;
+                *c = (rune_core::color::srgb_encode(linear.clamp(0.0, 1.0)) * 255.0).round() as u8;
             }
         }
     }
+}
+
+/// `srgb_decode(c / 255)` for every byte `c`, built once and bit-identical to the direct call:
+/// a table read replaces a `powf` on each channel of every translucent pixel.
+fn srgb_decode_lut() -> &'static [f32; 256] {
+    static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| std::array::from_fn(|c| rune_core::color::srgb_decode(c as f32 / 255.0)))
 }
 
 /// Converts premultiplied RGBA8/BGRA8 target pixels in place into straight-alpha sRGB RGBA8
@@ -51,7 +60,7 @@ pub struct AlphaSurface {
     pub view: wgpu::TextureView,
     // Keeps the backing texture alive for view/bind; resize() reads its extent on non-wasm32.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    texture: wgpu::Texture,
+    texture: rune_staging::OwnedTexture,
     pipeline: wgpu::RenderPipeline,
     #[cfg(not(target_arch = "wasm32"))]
     layout: wgpu::BindGroupLayout,
@@ -89,23 +98,21 @@ impl AlphaSurface {
             .as_ref()
             .and_then(|c| c.get_surface_alpha(format, precompiled_flag))
             .unwrap_or_else(|| {
-                let make = |shaders: &super::dxbc::Shaders| super::pipelines::fullscreen::fullscreen_pipeline(
-                    device,
-                    super::pipelines::fullscreen::FullscreenPipeline::new(
-                        "straight alpha", &base.pipeline_layout, &shaders.vertex, &shaders.fragment, format,
-                    ),
-                );
+                let make = |shaders: &super::dxbc::Shaders| {
+                    super::pipelines::fullscreen::fullscreen_pipeline(
+                        device,
+                        super::pipelines::fullscreen::FullscreenPipeline::shaders(
+                            "straight alpha", &base.pipeline_layout, shaders, format,
+                        ),
+                    )
+                };
                 let (shaders, pipeline) = if let Some(shaders) = &base.shaders {
                     (shaders.clone(), make(shaders))
                 } else {
                     // DX12 takes the bytecode regen_dxbc compiled from this WGSL; elsewhere, or when
                     // it's stale or refused, the WGSL compiles here.
                     let compile = || {
-                        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                            label: Some("straight alpha"),
-                            source: wgpu::ShaderSource::Wgsl(WGSL.into()),
-                        });
-                        let shaders = super::dxbc::Shaders::one(module);
+                        let shaders = super::dxbc::Shaders::from_wgsl(device, Some("straight alpha"), WGSL);
                         let pipeline = make(&shaders);
                         (shaders, pipeline)
                     };
@@ -143,13 +150,13 @@ impl AlphaSurface {
         }
     }
     fn target(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, format: wgpu::TextureFormat, size: (u32, u32))
-        -> (wgpu::Texture, wgpu::TextureView, wgpu::BindGroup) {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        -> (rune_staging::OwnedTexture, wgpu::TextureView, wgpu::BindGroup) {
+        let texture = rune_staging::OwnedTexture::from(device.create_texture(&wgpu::TextureDescriptor {
             label: Some("premultiplied composition"),
             size: wgpu::Extent3d { width: size.0.max(1), height: size.1.max(1), depth_or_array_layers: 1 },
             mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
             format, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC, view_formats: &[],
-        });
+        }));
         let view = texture.create_view(&Default::default());
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("alpha source"), layout,
@@ -165,12 +172,21 @@ impl AlphaSurface {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub fn texture(&self) -> &wgpu::Texture { &self.texture }
     pub fn draw(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView) {
+        self.draw_timed(encoder, target, None);
+    }
+
+    pub fn draw_timed(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("straight alpha"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: target, depth_slice: None, resolve_target: None,
                 ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
-            })], depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None,
+            })], depth_stencil_attachment: None, timestamp_writes, occlusion_query_set: None,
             multiview_mask: None,
         });
         pass.set_pipeline(&self.pipeline);

@@ -19,7 +19,7 @@ autobins = false
 autoexamples = false
 autotests = false
 autobenches = false
-description = "Platform spell checking for Rune: Windows ISpellChecker, macOS NSSpellChecker, Linux and web Hunspell via spellbook."
+description = "Platform spell checking for Rune: Windows ISpellChecker, macOS NSSpellChecker, Linux Hunspell via spellbook, and lazy browser spell.wasm."
 readme = false
 license = "MIT"
 
@@ -37,6 +37,9 @@ hunspell = [
 [lib]
 name = "rune_spell"
 path = "src/lib.rs"
+
+[dependencies.procwatch]
+path = '..\procwatch'
 
 [dependencies.rune-core]
 path = '..\rune-core'
@@ -65,21 +68,39 @@ optional = true
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies.web-sys]
 version = "0.3"
-features = ["console"]
-optional = true
-
-[target.'cfg(any(target_os = "linux", all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.spellbook]
-version = "0.4"
+features = [
+    "AbortController",
+    "AbortSignal",
+    "console",
+    "Headers",
+    "ReadableStream",
+    "ReadableStreamDefaultReader",
+    "RequestInit",
+    "RequestMode",
+    "Response",
+    "Window",
+]
 optional = true
 
 [target.'cfg(any(target_os = "linux", all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.unicode-segmentation]
 version = "1.13"
 optional = true
 
+[target.'cfg(target_os = "linux")'.dependencies.spellbook]
+version = "0.4"
+optional = true
+
+[target.'cfg(target_os = "macos")'.dependencies.block2]
+version = "0.6"
+
+[target.'cfg(target_os = "macos")'.dependencies.objc2]
+version = "0.6"
+
 [target.'cfg(target_os = "macos")'.dependencies.objc2-app-kit]
 version = "0.3"
 features = [
     "std",
+    "block2",
     "NSSpellChecker",
 ]
 default-features = false
@@ -89,10 +110,15 @@ version = "0.3"
 features = [
     "std",
     "NSArray",
+    "NSDictionary",
     "NSEnumerator",
     "NSObject",
+    "NSOrthography",
     "NSRange",
     "NSString",
+    "NSTextCheckingResult",
+    "NSUserDefaults",
+    "NSValue",
 ]
 default-features = false
 

@@ -150,7 +150,19 @@ fn focus_kind_precedence_and_blur() {
     assert!(tx.requested().blur());
     assert_eq!(
         tx.requested().focus(),
-        Some(FocusRequest { key: "modal-input", ring: true, kind: FocusKind::Focus }),
+        Some(FocusRequest { scope: None, key: "modal-input", ring: true, kind: FocusKind::Focus }),
+    );
+
+    tx.focus_in("row-2", "grip", true);
+    assert_eq!(
+        tx.requested().focus(),
+        Some(FocusRequest { scope: Some("row-2"), key: "grip", ring: true, kind: FocusKind::Focus }),
+    );
+
+    tx.focus_when_shown_in("row-3", "grip", false);
+    assert_eq!(
+        tx.requested().focus(),
+        Some(FocusRequest { scope: Some("row-3"), key: "grip", ring: false, kind: FocusKind::WhenShown }),
     );
 }
 
@@ -342,6 +354,6 @@ fn runtime_clock_and_next_wake_step_poll_cadence() {
 
 #[test]
 fn el_and_tx_sizes_stay_within_budget() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 }

@@ -18,6 +18,7 @@ pub(in crate::runtime) struct ActionResult {
 
 /// Whether node `i` in `nodes` (or its nearest ancestor setting `El::local_only`) is marked
 /// local-only, or its `InputSpec` carries `local_only`.
+#[track_caller]
 pub(in crate::runtime) fn nodes_local_only(nodes: &[Node], i: usize) -> bool {
     if let Some(local) = nodes[i].handlers.get().and_then(|h| h.local_only) {
         return local;
@@ -32,15 +33,22 @@ pub(in crate::runtime) fn nodes_local_only(nodes: &[Node], i: usize) -> bool {
 
 impl RuntimeCore {
     #[inline]
+    #[track_caller]
     pub(in crate::runtime) fn is_node_local_only(&self, i: usize) -> bool {
         nodes_local_only(&self.tree.nodes, i)
     }
 
     pub(in crate::runtime) fn path_local_only(&self, path: &str) -> bool {
-        if let Some(i) = self.node_index(path).or_else(|| self.tree.find_path(path, |_| true)) {
+        if let Some(i) = self
+            .node_index(path)
+            .or_else(|| self.tree.find_path(path, |_| true))
+        {
             return self.is_node_local_only(i);
         }
-        self.commit.virtual_inputs.get(path).is_some_and(|inp| inp.local_only)
+        self.commit
+            .virtual_inputs
+            .get(path)
+            .is_some_and(|inp| inp.local_only)
     }
 
     pub(in crate::runtime) fn focused_input_local_only(&self) -> bool {
@@ -66,7 +74,10 @@ impl RuntimeCore {
             | Action::GrowthSettled(p)
             | Action::AnimComplete { path: Some(p), .. }
             | Action::FarFromBottom(p, _)
+            | Action::NearTop(p, _)
             | Action::VisibleRows(p, _)
+            | Action::FullyVisibleRows(p, _)
+            | Action::VisibleRowsDetail(p, _)
             | Action::Layout(p, _)
             | Action::ScreenLayout(p, _)
             | Action::DrawnLayout(p, ..)
@@ -78,6 +89,7 @@ impl RuntimeCore {
             | Action::Press(p, ..)
             | Action::DoublePress(p, ..)
             | Action::MiddlePress(p, _)
+            | Action::ModifiedPress(p, ..)
             | Action::AnyPress(p, ..)
             | Action::Link(p, ..)
             | Action::LinkSecondary(p, ..)
@@ -93,11 +105,25 @@ impl RuntimeCore {
             | Action::Focus(p, ..)
             | Action::FieldMenu(p, ..)
             | Action::A11y(p, _) => self.path_local_only(p),
+            Action::PressingChange(p, _, id) => {
+                self.path_local_only(self.pointer.pressing_path_for(*id).unwrap_or(p))
+            }
             Action::GestureArena(ev) => self.path_local_only(&ev.path),
             Action::HandleDrag(..) => self.focused_input_local_only(),
+            Action::TextDrag(d) => {
+                self.path_local_only(&d.source_path) && self.path_local_only(&d.target_path)
+            }
             _ => false,
         }
     }
+}
+
+/// Held modifiers and extended modifier/lock state captured for a queued action before a
+/// later modifier transition in the same frame batch overwrites live state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::runtime) struct ModifiersSnapshot {
+    pub(in crate::runtime) mods: crate::Mods,
+    pub(in crate::runtime) key_modifier_state: crate::KeyModifierState,
 }
 
 /// A queued action and when the input that queued it arrived (`Tx::input_time`): the arrival
@@ -109,6 +135,7 @@ pub(in crate::runtime) struct Queued {
     pub(in crate::runtime) input: bool,
     pub(in crate::runtime) press_activation: Option<crate::PressActivation>,
     pub(in crate::runtime) a11y_fence: Option<crate::a11y::semantic::QueuedActionFence>,
+    pub(in crate::runtime) mods_snapshot: Option<ModifiersSnapshot>,
 }
 
 impl Queued {
@@ -116,7 +143,14 @@ impl Queued {
     pub(in crate::runtime) fn new(action: Action) -> Self {
         let at = crate::input::time::current();
         let input = action.is_user_input_by_default() || at.is_some();
-        Self { action, at, input, press_activation: None, a11y_fence: None }
+        Self {
+            action,
+            at,
+            input,
+            press_activation: None,
+            a11y_fence: None,
+            mods_snapshot: None,
+        }
     }
 }
 
@@ -141,11 +175,14 @@ impl Action {
             | Action::Visible(..)
             | Action::Intersection(..)
             | Action::VisibleRows(..)
+            | Action::FullyVisibleRows(..)
+            | Action::VisibleRowsDetail(..)
             | Action::AtBottom(..)
             | Action::ScrollSnap(..)
             | Action::GrowthSettled(..)
             | Action::AnimComplete { .. }
             | Action::FarFromBottom(..)
+            | Action::NearTop(..)
             | Action::SelectionChange(..)
             | Action::WindowFocus(_)
             | Action::FinishIme { reset_ime: true }
@@ -169,9 +206,11 @@ impl Action {
             | Action::PointerLockMotion(..)
             | Action::Hover(_)
             | Action::HoverChange(..)
+            | Action::PressingChange(..)
             | Action::Press(..)
             | Action::DoublePress(..)
             | Action::MiddlePress(..)
+            | Action::ModifiedPress(..)
             | Action::AnyPress(..)
             | Action::Link(..)
             | Action::LinkSecondary(..)
@@ -190,7 +229,7 @@ impl Action {
             | Action::Key { .. }
             | Action::KeyUp(_)
             | Action::Keymap(_)
-            | Action::Wheel { .. }
+            | Action::Wheel(_)
             | Action::ScrimWheelDismiss(_)
             | Action::WheelRepost(_)
             | Action::Gesture(..)
@@ -206,7 +245,9 @@ impl Action {
             | Action::Focus(..)
             | Action::FieldMenu(..)
             | Action::HandleDrag(..)
+            | Action::TextDrag(..)
             | Action::Blur
+            | Action::HostBlur(_)
             | Action::A11y(..) => true,
         }
     }
@@ -218,35 +259,81 @@ impl ActionQueue {
         self.push_press(action, None);
     }
     /// Queues `action` carrying its originating mouse press's [`crate::PressActivation`] verdict.
-    pub(in crate::runtime) fn push_press(&mut self, action: Action, press_activation: Option<crate::PressActivation>) {
+    pub(in crate::runtime) fn push_press(
+        &mut self,
+        action: Action,
+        press_activation: Option<crate::PressActivation>,
+    ) {
         // A host can dispatch input without a timestamp. Layout, observer, and async query-reply
         // callbacks don't become input unless queued inside an active host input scope.
         let at = crate::input::time::current();
         let input = action.is_user_input_by_default() || at.is_some();
-        self.items.push(Queued { action, at, input, press_activation, a11y_fence: None });
+        self.items.push(Queued {
+            action,
+            at,
+            input,
+            press_activation,
+            a11y_fence: None,
+            mods_snapshot: None,
+        });
     }
     /// Queues an accessibility action tagged with its execution-time staleness fence.
-    pub(in crate::runtime) fn push_a11y(&mut self, action: Action, fence: crate::a11y::semantic::QueuedActionFence) {
+    pub(in crate::runtime) fn push_a11y(
+        &mut self,
+        action: Action,
+        fence: crate::a11y::semantic::QueuedActionFence,
+    ) {
         let at = crate::input::time::current();
         let input = action.is_user_input_by_default() || at.is_some();
-        self.items.push(Queued { action, at, input, press_activation: None, a11y_fence: Some(fence) });
+        self.items.push(Queued {
+            action,
+            at,
+            input,
+            press_activation: None,
+            a11y_fence: Some(fence),
+            mods_snapshot: None,
+        });
+    }
+    /// Captures `(mods, key_modifier_state)` on every queued action that has not yet been
+    /// stamped, preserving arrival-time modifier state ahead of a subsequent transition.
+    pub(in crate::runtime) fn snapshot_modifiers(
+        &mut self,
+        mods: crate::Mods,
+        key_modifier_state: crate::KeyModifierState,
+    ) {
+        let snap = ModifiersSnapshot {
+            mods,
+            key_modifier_state,
+        };
+        for q in &mut self.items {
+            q.mods_snapshot.get_or_insert(snap);
+        }
     }
     /// A stationary pointer was re-hit after layout; no pointer event asked for that hover.
     pub(in crate::runtime) fn observe_since(&mut self, start: usize) {
-        for q in &mut self.items[start..] { q.input = false; }
+        for q in &mut self.items[start..] {
+            q.input = false;
+        }
     }
     /// Queues an action again with its own stamp.
-    pub(in crate::runtime) fn push_queued(&mut self, queued: Queued) { self.items.push(queued); }
+    pub(in crate::runtime) fn push_queued(&mut self, queued: Queued) {
+        self.items.push(queued);
+    }
     /// Puts `queued` ahead of everything queued.
     pub(in crate::runtime) fn prepend(&mut self, queued: Vec<Queued>) {
         let added = queued.len();
         self.items.splice(0..0, queued);
-        self.paste_resolved_len = self.paste_resolved_len.saturating_add(added).min(self.items.len());
+        self.paste_resolved_len = self
+            .paste_resolved_len
+            .saturating_add(added)
+            .min(self.items.len());
     }
     /// Splices resolved paste replies and their buffered keystrokes ahead of later queued actions
     /// while preserving strict FIFO order across multiple paste replies in the same turn.
     pub(in crate::runtime) fn insert_paste_resolved(&mut self, queued: Vec<Queued>) {
-        if queued.is_empty() { return; }
+        if queued.is_empty() {
+            return;
+        }
         let at = self.paste_resolved_len.min(self.items.len());
         let added = queued.len();
         self.items.splice(at..at, queued);
@@ -256,13 +343,28 @@ impl ActionQueue {
     pub(in crate::runtime) fn into_deque(self) -> std::collections::VecDeque<Queued> {
         std::collections::VecDeque::from(self.items)
     }
-    pub(in crate::runtime) fn iter(&self) -> impl Iterator<Item = &Action> { self.items.iter().map(|q| &q.action) }
-    pub(in crate::runtime) fn last_mut(&mut self) -> Option<&mut Action> { self.items.last_mut().map(|q| &mut q.action) }
+    pub(in crate::runtime) fn iter(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = &Action> + ExactSizeIterator {
+        self.items.iter().map(|q| &q.action)
+    }
+    pub(in crate::runtime) fn last_mut(&mut self) -> Option<&mut Action> {
+        self.items.last_mut().map(|q| &mut q.action)
+    }
+    pub(in crate::runtime) fn last_queued_mut(&mut self) -> Option<&mut Queued> {
+        self.items.last_mut()
+    }
     /// Whether any of them is the user's input, as the commit's `INPUT` cause counts it: a host
     /// (or headless `Runtime`) may dispatch input without an arrival timestamp.
-    pub(in crate::runtime) fn has_input(&self) -> bool { self.items.iter().any(|q| q.input) }
-    pub(in crate::runtime) fn len(&self) -> usize { self.items.len() }
-    pub(in crate::runtime) fn is_empty(&self) -> bool { self.items.is_empty() }
+    pub(in crate::runtime) fn has_input(&self) -> bool {
+        self.items.iter().any(|q| q.input)
+    }
+    pub(in crate::runtime) fn len(&self) -> usize {
+        self.items.len()
+    }
+    pub(in crate::runtime) fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
     pub(in crate::runtime) fn retain(&mut self, mut keep: impl FnMut(&Action) -> bool) {
         self.items.retain(|q| keep(&q.action));
         self.paste_resolved_len = self.paste_resolved_len.min(self.items.len());
@@ -272,21 +374,42 @@ impl ActionQueue {
         self.paste_resolved_len = self.paste_resolved_len.min(self.items.len());
     }
     pub(in crate::runtime) fn remove(&mut self, index: usize) -> Action {
+        self.remove_queued(index).action
+    }
+    pub(in crate::runtime) fn remove_queued(&mut self, index: usize) -> Queued {
         if index < self.paste_resolved_len {
             self.paste_resolved_len -= 1;
         }
-        self.items.remove(index).action
+        self.items.remove(index)
     }
     pub(in crate::runtime) fn split_off(&mut self, at: usize) -> Vec<Queued> {
         self.paste_resolved_len = self.paste_resolved_len.min(at);
         self.items.split_off(at)
     }
 
+    /// Updates pending `Action::PressingChange` entries whose held press shifted paths during a commit.
+    pub(in crate::runtime) fn rebind_pressing_change(&mut self, id: u64, next: &str) {
+        for q in &mut self.items {
+            if let Action::PressingChange(path, _, qid) = &mut q.action
+                && *qid == id
+            {
+                *path = next.to_owned();
+            }
+        }
+    }
+
     /// Records a same-frame middle-button release on the latest pending `Gesture::Button` so
     /// deferred autoscroll fallback sees the release point if every `on_button` handler declines.
     pub(in crate::runtime) fn note_middle_button_up(&mut self, x: f32, y: f32) {
         for q in self.items.iter_mut().rev() {
-            if let Action::Gesture(_, gesture_dispatch::Gesture::Button { button: crate::PointerButton::Middle, released, .. }) = &mut q.action
+            if let Action::Gesture(
+                _,
+                gesture_dispatch::Gesture::Button {
+                    button: crate::PointerButton::Middle,
+                    released,
+                    ..
+                },
+            ) = &mut q.action
                 && released.is_none()
             {
                 *released = Some((x, y));
@@ -298,24 +421,33 @@ impl ActionQueue {
 
 impl Extend<Action> for ActionQueue {
     fn extend<I: IntoIterator<Item = Action>>(&mut self, actions: I) {
-        for action in actions { self.push(action); }
+        for action in actions {
+            self.push(action);
+        }
     }
 }
 
 impl Extend<Queued> for ActionQueue {
-    fn extend<I: IntoIterator<Item = Queued>>(&mut self, queued: I) { self.items.extend(queued); }
+    fn extend<I: IntoIterator<Item = Queued>>(&mut self, queued: I) {
+        self.items.extend(queued);
+    }
 }
 
 impl FromIterator<Queued> for ActionQueue {
     fn from_iter<I: IntoIterator<Item = Queued>>(queued: I) -> Self {
-        Self { items: queued.into_iter().collect(), paste_resolved_len: 0 }
+        Self {
+            items: queued.into_iter().collect(),
+            paste_resolved_len: 0,
+        }
     }
 }
 
 impl IntoIterator for ActionQueue {
     type Item = Queued;
     type IntoIter = std::vec::IntoIter<Queued>;
-    fn into_iter(self) -> Self::IntoIter { self.items.into_iter() }
+    fn into_iter(self) -> Self::IntoIter {
+        self.items.into_iter()
+    }
 }
 
 /// The handler an event goes to, when its `Tx::live_only` can keep the event from committing.
@@ -333,10 +465,12 @@ pub(in crate::runtime) fn live_only_handler(action: &Action) -> Option<&'static 
         Action::PointerLockMotion(..) => "pointer_lock",
         Action::Hover(_) => "on_hover",
         Action::HoverChange(..) => "on_hover_change",
+        Action::PressingChange(..) => "on_pressing_change",
         Action::SelectionChange(..) => "on_selection_change",
         Action::Press(..) => "on_press",
         Action::DoublePress(..) => "on_double_press",
         Action::MiddlePress(..) => "on_middle_press",
+        Action::ModifiedPress(..) => "on_press_with",
         Action::AnyPress(..) => "on_any_press",
         Action::Link(..) => "on_link",
         Action::LinkSecondary(..) => "on_link_secondary",
@@ -348,10 +482,12 @@ pub(in crate::runtime) fn live_only_handler(action: &Action) -> Option<&'static 
         Action::LongPress(..) => "on_long_press",
         Action::LongPressDrag(..) => "on_long_press_drag",
         Action::EdgeDrag(..) => "on_edge_drag",
-        Action::Key { .. } | Action::Keymap(crate::runtime::input::keymap::KeymapAction::Replay { .. }) => "on_key",
+        Action::Key { .. }
+        | Action::Keymap(crate::runtime::input::keymap::KeymapAction::Replay { .. }) => "on_key",
         Action::Keymap(crate::runtime::input::keymap::KeymapAction::Dispatch(_)) => "on_action",
         Action::KeyUp(_) => "on_key_up",
-        Action::Wheel { .. } | Action::WheelRepost(_)
+        Action::Wheel(_)
+        | Action::WheelRepost(_)
         | Action::Gesture(_, gesture_dispatch::Gesture::TouchWheel(_)) => "on_wheel",
         Action::Gesture(_, gesture_dispatch::Gesture::Magnify(_)) => "on_magnify",
         Action::Gesture(_, gesture_dispatch::Gesture::Rotate(_)) => "on_rotate",
@@ -359,20 +495,54 @@ pub(in crate::runtime) fn live_only_handler(action: &Action) -> Option<&'static 
         Action::Gesture(_, gesture_dispatch::Gesture::Button { .. }) => "on_button",
         Action::Touch(..) => "on_touch",
         Action::GestureArena(..) => "on_gesture_arena",
-        Action::A11y(_, crate::a11y::actions::A11yAct::Delegate { .. }) => "on_a11y_action",
+        Action::A11y(_, crate::a11y::actions::A11yAct::Delegate(_)) => "on_a11y_action",
         Action::A11y(_, crate::a11y::actions::A11yAct::CustomAction(_)) => "a11y_action",
-        Action::AppDrag(app_drag::AppDragAction::HoverMove { .. } | app_drag::AppDragAction::HoverLeave) => "on_payload_hover",
+        Action::AppDrag(ev)
+            if matches!(
+                **ev,
+                app_drag::AppDragAction::HoverMove { .. } | app_drag::AppDragAction::HoverLeave
+            ) =>
+        {
+            "on_payload_hover"
+        }
         _ => return None,
     })
 }
 
-#[cfg(debug_assertions)]
 pub(in crate::runtime) fn action_path(action: &Action) -> Option<&str> {
     match action {
-        Action::PointerMove(path, _) | Action::PointerLockMotion(path, _) | Action::DrawnLayout(path, ..) | Action::Layout(path, _) | Action::ScreenLayout(path, _) | Action::Hover(path) | Action::HoverChange(path, _) | Action::SelectionChange(path, _) | Action::Press(path, ..) | Action::DoublePress(path, ..) | Action::MiddlePress(path, ..) | Action::AnyPress(path, ..)
-        | Action::Link(path, ..) | Action::LinkSecondary(path, ..) | Action::LinkHover(path, ..) | Action::SecondaryPress(path, _) | Action::Drag(path, ..) | Action::DragRepeat(path, ..) | Action::DragStart(path)
-        | Action::DragEnd(path, _) | Action::LongPress(path, _) | Action::LongPressDrag(path, _) | Action::EdgeDrag(path, _) | Action::Visible(path, _) | Action::Intersection(path, _) => Some(path),
-        Action::Wheel { chain, .. } => chain.as_deref().and_then(|c| c.first()).map(String::as_str),
+        Action::PointerMove(path, _)
+        | Action::PointerLockMotion(path, _)
+        | Action::DrawnLayout(path, ..)
+        | Action::Layout(path, _)
+        | Action::ScreenLayout(path, _)
+        | Action::Hover(path)
+        | Action::HoverChange(path, _)
+        | Action::PressingChange(path, ..)
+        | Action::SelectionChange(path, _)
+        | Action::Press(path, ..)
+        | Action::DoublePress(path, ..)
+        | Action::MiddlePress(path, ..)
+        | Action::ModifiedPress(path, ..)
+        | Action::AnyPress(path, ..)
+        | Action::Link(path, ..)
+        | Action::LinkSecondary(path, ..)
+        | Action::LinkHover(path, ..)
+        | Action::SecondaryPress(path, _)
+        | Action::Drag(path, ..)
+        | Action::DragRepeat(path, ..)
+        | Action::DragStart(path)
+        | Action::DragEnd(path, _)
+        | Action::LongPress(path, _)
+        | Action::LongPressDrag(path, _)
+        | Action::EdgeDrag(path, _)
+        | Action::Visible(path, _)
+        | Action::Intersection(path, _) => Some(path),
+        Action::Wheel(w) => w
+            .chain
+            .as_deref()
+            .and_then(|c| c.first())
+            .map(String::as_str),
         Action::Gesture(chain, _) => chain.first().map(String::as_str),
         Action::AnimComplete { path, .. } => path.as_deref(),
         Action::Touch(ev) => ev.path(),
@@ -386,17 +556,26 @@ pub(in crate::runtime) fn action_path(action: &Action) -> Option<&str> {
 pub(super) fn handler_name(action: &Action) -> &'static str {
     live_only_handler(action).unwrap_or(match action {
         Action::Physical(..) => "on_key",
-        Action::FocusControl(_) | Action::HoverFocus(_) | Action::Focus(..) | Action::Blur => "a focus change",
+        Action::FocusControl(_) | Action::HoverFocus(_) | Action::Focus(..) | Action::Blur | Action::HostBlur(_) => {
+            "a focus change"
+        }
         Action::Dismiss(_) | Action::ScrimWheelDismiss(_) => "a modal's dismiss",
         Action::SecondaryRepost { .. } => "a modal's secondary repost",
         Action::AtBottom(..) => "on_at_bottom",
         Action::ScrollSnap(..) => "on_scroll_snap",
         Action::GrowthSettled(..) => "on_growth_settled",
         Action::FarFromBottom(..) => "on_far_from_bottom",
+        Action::NearTop(..) => "on_near_top",
         Action::VisibleRows(..) => "on_visible_rows",
+        Action::FullyVisibleRows(..) => "on_fully_visible_rows",
+        Action::VisibleRowsDetail(..) => "on_visible_rows_detail",
         Action::Files(_) => "on_drop_files",
         Action::AppDrag(_) => "on_payload_drop",
-        Action::Ime(_) | Action::EditCommands(_) | Action::FinishIme { .. } | Action::KeyboardEdit { .. } | Action::KeyboardClosed(_) => "a text input's edit",
+        Action::Ime(_)
+        | Action::EditCommands(_)
+        | Action::FinishIme { .. }
+        | Action::KeyboardEdit { .. }
+        | Action::KeyboardClosed(_) => "a text input's edit",
         Action::Paste(..) => "on_paste",
         Action::ClipboardRead(..) => "a `read_clipboard` callback",
         Action::PrimarySelectionRead(..) => "a `read_primary_selection` callback",
@@ -413,28 +592,73 @@ pub(super) fn handler_name(action: &Action) -> &'static str {
         Action::SubtreeCapture(..) => "a `capture_subtree` callback",
         Action::FieldMenu(..) => "a field menu",
         Action::HandleDrag(..) => "a selection handle drag",
+        Action::TextDrag(..) => "a text selection drag",
         Action::A11y(..) => "an accessibility action",
-        Action::WindowFocus(_) | Action::DrawnLayout(..) | Action::Visible(..) | Action::Intersection(..) | Action::Layout(..) | Action::ScreenLayout(..)
-        | Action::PointerMove(..) | Action::PointerLockMotion(..) | Action::Hover(_) | Action::HoverChange(..)
-        | Action::SelectionChange(..) | Action::Press(..) | Action::DoublePress(..) | Action::MiddlePress(..)
-        | Action::AnimComplete { .. } | Action::AnyPress(..) | Action::Link(..) | Action::LinkSecondary(..) | Action::LinkHover(..)
-        | Action::SecondaryPress(..) | Action::Drag(..) | Action::DragRepeat(..) | Action::DragStart(_)
-        | Action::DragEnd(..) | Action::LongPress(..) | Action::LongPressDrag(..) | Action::EdgeDrag(..) | Action::Key { .. } | Action::KeyUp(_) | Action::Keymap(_)
-        | Action::Wheel { .. } | Action::WheelRepost(_) | Action::Gesture(..) | Action::Touch(..) | Action::GestureArena(..) => "a handler",
+        Action::WindowFocus(_)
+        | Action::DrawnLayout(..)
+        | Action::Visible(..)
+        | Action::Intersection(..)
+        | Action::Layout(..)
+        | Action::ScreenLayout(..)
+        | Action::PointerMove(..)
+        | Action::PointerLockMotion(..)
+        | Action::Hover(_)
+        | Action::HoverChange(..)
+        | Action::PressingChange(..)
+        | Action::SelectionChange(..)
+        | Action::Press(..)
+        | Action::DoublePress(..)
+        | Action::MiddlePress(..)
+        | Action::ModifiedPress(..)
+        | Action::AnimComplete { .. }
+        | Action::AnyPress(..)
+        | Action::Link(..)
+        | Action::LinkSecondary(..)
+        | Action::LinkHover(..)
+        | Action::SecondaryPress(..)
+        | Action::Drag(..)
+        | Action::DragRepeat(..)
+        | Action::DragStart(_)
+        | Action::DragEnd(..)
+        | Action::LongPress(..)
+        | Action::LongPressDrag(..)
+        | Action::EdgeDrag(..)
+        | Action::Key { .. }
+        | Action::KeyUp(_)
+        | Action::Keymap(_)
+        | Action::Wheel(_)
+        | Action::WheelRepost(_)
+        | Action::Gesture(..)
+        | Action::Touch(..)
+        | Action::GestureArena(..) => "a handler",
     })
 }
 
 #[cfg(debug_assertions)]
 pub(super) fn stall_path(action: &Action) -> Option<&str> {
     match action {
-        Action::Dismiss(path) | Action::ScrimWheelDismiss(path) | Action::AtBottom(path, _) | Action::ScrollSnap(path, _) | Action::GrowthSettled(path) | Action::FarFromBottom(path, _) | Action::VisibleRows(path, _)
-        | Action::Layout(path, _) | Action::ScreenLayout(path, _) | Action::Focus(path, ..) | Action::FocusControl(path) => Some(path),
+        Action::Dismiss(path)
+        | Action::ScrimWheelDismiss(path)
+        | Action::AtBottom(path, _)
+        | Action::ScrollSnap(path, _)
+        | Action::GrowthSettled(path)
+        | Action::FarFromBottom(path, _)
+        | Action::NearTop(path, _)
+        | Action::VisibleRows(path, _)
+        | Action::FullyVisibleRows(path, _)
+        | Action::VisibleRowsDetail(path, _)
+        | Action::Layout(path, _)
+        | Action::ScreenLayout(path, _)
+        | Action::Focus(path, ..)
+        | Action::FocusControl(path) => Some(path),
         _ => action_path(action),
     }
 }
 
 pub(crate) fn merge(tx: &mut Tx, one: Tx) {
-    if let Some(one) = one.cold { tx.cold_mut().merge(*one); }
+    if let Some(one) = one.cold {
+        tx.cold_mut().merge(*one);
+    }
     tx.wakes.extend(one.wakes);
     tx.request_poll |= one.request_poll;
     tx.blur |= one.blur;
@@ -443,19 +667,34 @@ pub(crate) fn merge(tx: &mut Tx, one: Tx) {
     tx.asked_motion |= one.asked_motion;
     tx.motion = one.motion.or(tx.motion);
     tx.color_motion = one.color_motion.or(tx.color_motion);
-    if one.pointer_mode_set.is_some() { tx.pointer_mode_set = one.pointer_mode_set; }
+    if one.pointer_mode_set.is_some() {
+        tx.pointer_mode_set = one.pointer_mode_set;
+    }
 }
 
 /// Slots the ends hosts reported since the last frame into this frame's actions. One OS drag
 /// runs at a time and hosts report ends in order, so each belongs to the oldest open drag: it
 /// runs before any later drag's start, and after its own start when both are queued.
-pub(in crate::runtime) fn order_drag_ends(queue: ActionQueue, ended: Vec<(String, crate::DragOutcome)>, open: &mut usize) -> ActionQueue {
-    let mut ended = ended.into_iter().map(|(path, outcome)| Queued { action: Action::DragEnd(path, outcome), at: None, input: true, press_activation: None, a11y_fence: None });
+pub(in crate::runtime) fn order_drag_ends(
+    queue: ActionQueue,
+    ended: Vec<(String, crate::DragOutcome)>,
+    open: &mut usize,
+) -> ActionQueue {
+    let mut ended = ended.into_iter().map(|(path, outcome)| Queued {
+        action: Action::DragEnd(path, outcome),
+        at: None,
+        input: true,
+        press_activation: None,
+        a11y_fence: None,
+        mods_snapshot: None,
+    });
     let mut out = Vec::with_capacity(queue.len() + ended.len());
     for queued in queue {
         match &queued.action {
             Action::DragStart(_) => {
-                while *open > 0 && let Some(end) = ended.next() {
+                while *open > 0
+                    && let Some(end) = ended.next()
+                {
                     out.push(end);
                     *open -= 1;
                 }
@@ -470,5 +709,8 @@ pub(in crate::runtime) fn order_drag_ends(queue: ActionQueue, ended: Vec<(String
         *open = open.saturating_sub(1);
         out.push(end);
     }
-    ActionQueue { items: out, paste_resolved_len: 0 }
+    ActionQueue {
+        items: out,
+        paste_resolved_len: 0,
+    }
 }

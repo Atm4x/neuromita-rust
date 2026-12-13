@@ -212,20 +212,18 @@ pub(crate) fn normalize_margin(raw: [f32; 4]) -> [f32; 4] {
 }
 
 pub(crate) fn normalize_thresholds(raw: &[f32]) -> Vec<f32> {
-    let mut out: Vec<f32> = raw
-        .iter()
-        .copied()
-        .filter(|t| t.is_finite())
-        .map(|t| {
+    let mut out: Vec<f32> = Vec::with_capacity(raw.len().max(1));
+    for &t in raw {
+        if t.is_finite() {
             let c = t.clamp(0.0, 1.0);
-            if c == 0.0 { 0.0 } else { c }
-        })
-        .collect();
+            out.push(if c == 0.0 { 0.0 } else { c });
+        }
+    }
     if out.is_empty() {
         out.push(0.0);
         return out;
     }
-    out.sort_by(f32::total_cmp);
+    out.sort_unstable_by(f32::total_cmp);
     out.dedup_by(|a, b| a.to_bits() == b.to_bits());
     out
 }
@@ -241,9 +239,11 @@ impl El {
     /// view runs again, unless the handler says [`Tx::live_only`] (see [`El::on_layout_tx`]).
     #[track_caller]
     pub fn on_layout<S: 'static>(mut self, f: impl Fn(&mut S, [f32; 4]) + 'static) -> Self {
-        self.handlers.on_layout = Some(Rc::new(move |s, r, _| f(downcast::<S>(s), r)));
+        let h = &mut *self.handlers;
+        h.on_layout = Some(Rc::new(move |s, r, _| f(downcast::<S>(s), r)));
+        h.on_layout_exact = false;
         #[cfg(debug_assertions)]
-        { self.handlers.sites.layout = Some(std::panic::Location::caller()); }
+        { h.sites.layout = Some(std::panic::Location::caller()); }
         self
     }
     /// [`El::on_layout`] with a [`Tx`]. Read [`Tx::scale`] for backing-pixel sizing when the
@@ -263,9 +263,11 @@ impl El {
     /// ```
     #[track_caller]
     pub fn on_layout_tx<S: 'static>(mut self, f: impl Fn(&mut S, [f32; 4], &mut Tx) + 'static) -> Self {
-        self.handlers.on_layout = Some(Rc::new(move |s, r, tx| f(downcast::<S>(s), r, tx)));
+        let h = &mut *self.handlers;
+        h.on_layout = Some(Rc::new(move |s, r, tx| f(downcast::<S>(s), r, tx)));
+        h.on_layout_exact = false;
         #[cfg(debug_assertions)]
-        { self.handlers.sites.layout = Some(std::panic::Location::caller()); }
+        { h.sites.layout = Some(std::panic::Location::caller()); }
         self
     }
     /// Like [`El::on_layout_tx`], but preserves any previously installed layout handler on this
@@ -315,9 +317,26 @@ impl El {
     /// ```
     #[track_caller]
     pub fn on_layout_any(mut self, f: impl Fn([f32; 4], &mut Tx) + 'static) -> Self {
-        self.handlers.on_layout = Some(Rc::new(move |_, r, tx| f(r, tx)));
+        let h = &mut *self.handlers;
+        h.on_layout = Some(Rc::new(move |_, r, tx| f(r, tx)));
+        h.on_layout_exact = false;
         #[cfg(debug_assertions)]
-        { self.handlers.sites.layout = Some(std::panic::Location::caller()); }
+        { h.sites.layout = Some(std::panic::Location::caller()); }
+        self
+    }
+    /// Like [`El::on_layout_any`], but reports any laid-out rect change without the half-point
+    /// deadband (matching [`Cx::layout_size`](crate::Cx::layout_size)'s exact checks).
+    ///
+    /// Use this when sub-half-point resizes can cross a discrete layout boundary, such as soft-wrap
+    /// width driving a line-number gutter. Call [`Tx::live_only`] when the observed dimension did
+    /// not change so unrelated moves or scrolls trigger no commit.
+    #[track_caller]
+    pub fn on_layout_any_exact(mut self, f: impl Fn([f32; 4], &mut Tx) + 'static) -> Self {
+        let h = &mut *self.handlers;
+        h.on_layout = Some(Rc::new(move |_, r, tx| f(r, tx)));
+        h.on_layout_exact = true;
+        #[cfg(debug_assertions)]
+        { h.sites.layout = Some(std::panic::Location::caller()); }
         self
     }
     /// [`El::on_layout`] in global screen points: `[x, y, w, h]` from the top-left of the

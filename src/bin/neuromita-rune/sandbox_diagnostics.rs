@@ -117,8 +117,8 @@ fn highlighted(value:&str,query:&str)->El {
     rune::rich(value,spans).font(TextStyle::new(12.0,400.0)).color(c(TEXT)).wrap_anywhere().selectable(true)
 }
 fn tab(s:&State, section:Section, key:&str, ru:&str, en:&str)->El {
-    sk::button(&format!("diagnostic-tab-{key}"),local(s,ru,en),None,s.sandbox_ui.diagnostics.section==section).grow(1.0).min_w(0.0)
-        .on_press(move|s:&mut State|s.sandbox_ui.diagnostics.select_section(section))
+    sk::button(&format!("diagnostic-tab-{key}"),local(s,ru,en),None,s.sandbox_ui.diagnostics.section==section, |visual| visual.grow(1.0).min_w(0.0))
+        .on_press(move|s:&mut State|s.sandbox_ui.diagnostics.select_section(section)).build()
 }
 fn summary(s:&State,v:&DiagnosticView)->El {
     let actual=v.usage.actual.as_ref().and_then(|v|v.total_tokens).map(|n|n.to_string()).unwrap_or_else(||"—".into());
@@ -126,7 +126,7 @@ fn summary(s:&State,v:&DiagnosticView)->El {
     row().w_full().items_center().gap(12.0)
         .child(label(format!("{} · {} ms",if v.complete{local(s,"Завершён","Complete")}else{local(s,"В процессе","In progress")},v.timing.elapsed_ms),12.0,600.0,TEXT))
         .child(label(format!("{}: {actual} · {}: {estimated}",local(s,"Токены","Tokens"),local(s,"Оценка","Estimate")),12.0,500.0,MUTED).grow(1.0).truncate())
-        .child(sk::button("diagnostic-copy-all",local(s,"JSON целиком","Copy all JSON"),None,false).on_press(|s:&mut State,tx: &mut rune::Tx|if let Some(v)=&s.sandbox_ui.diagnostics.view{tx.copy(json(&**v));}))
+        .child(sk::button("diagnostic-copy-all",local(s,"JSON целиком","Copy all JSON"),None,false, std::convert::identity).on_press(|s:&mut State,tx: &mut rune::Tx|if let Some(v)=&s.sandbox_ui.diagnostics.view{tx.copy(json(&**v));}).build())
 }
 fn viewer(s:&State,ui:&DiagnosticsUi,v:&DiagnosticView)->El {
     let blocks=blocks(s,ui,v);
@@ -135,20 +135,20 @@ fn viewer(s:&State,ui:&DiagnosticsUi,v:&DiagnosticView)->El {
     let current=matches.get(position).and_then(|&i|blocks.get(i));
     let count=matches.len();
     let navigation=row().w_full().items_center().gap(6.0)
-        .child(text_input(&ui.search,TextStyle::new(13.0,450.0)).key("diagnostic-search").single_line().h(36.0).padding(8.0).grow(1.0).min_w(0.0).radius(8.0).fill(c(SETTINGS_FIELD)).color(c(TEXT)).placeholder(local(s,"Поиск по разделу","Search section"),c(MUTED))
+        .child(text_input(&ui.search,TextStyle::new(13.0,450.0)).key("diagnostic-search").label(local(s,"Поиск по разделу","Search section")).single_line().h(36.0).padding(8.0).grow(1.0).min_w(0.0).radius(8.0).fill(c(SETTINGS_FIELD)).color(c(TEXT)).placeholder(local(s,"Поиск по разделу","Search section"),c(MUTED))
             .on_edit(|s:&mut State|&mut s.sandbox_ui.diagnostics.search).on_input_change(|s:&mut State,_|s.sandbox_ui.diagnostics.selected=0))
-        .child(sk::button_enabled("diagnostic-prev","‹".into(),None,false,count>1).on_press(move|s:&mut State|if count>1{s.sandbox_ui.diagnostics.selected=(position+count-1)%count;}))
+        .child(sk::button_enabled("diagnostic-prev","‹".into(),None,false,count>1, std::convert::identity).on_press(move|s:&mut State|if count>1{s.sandbox_ui.diagnostics.selected=(position+count-1)%count;}).build())
         .child(label(format!("{}/{}",if count==0{0}else{position+1},count),12.0,500.0,MUTED))
-        .child(sk::button_enabled("diagnostic-next","›".into(),None,false,count>1).on_press(move|s:&mut State|if count>1{s.sandbox_ui.diagnostics.selected=(position+1)%count;}))
-        .children(matches!(ui.section,Section::Request|Section::Response).then(||sk::button("diagnostic-format",local(s,"Формат JSON","Format JSON"),None,ui.format).on_press(|s:&mut State|{let ui=&mut s.sandbox_ui.diagnostics;ui.format=!ui.format;ui.selected=0;})));
+        .child(sk::button_enabled("diagnostic-next","›".into(),None,false,count>1, std::convert::identity).on_press(move|s:&mut State|if count>1{s.sandbox_ui.diagnostics.selected=(position+1)%count;}).build())
+        .children(matches!(ui.section,Section::Request|Section::Response).then(||sk::button("diagnostic-format",local(s,"Формат JSON","Format JSON"),None,ui.format, std::convert::identity).on_press(|s:&mut State|{let ui=&mut s.sandbox_ui.diagnostics;ui.format=!ui.format;ui.selected=0;}).build()));
     let list=col().key("diagnostic-block-list").w(215.0).shrink().min_h(0.0).gap(4.0).scroll(ScrollSpec::default())
         .children(matches.iter().enumerate().map(|(i,&index)| {
-            sk::button(&format!("diagnostic-block-{i}"),blocks[index].title.clone(),None,i==position).w_full().justify_start().on_press(move|s:&mut State|s.sandbox_ui.diagnostics.selected=i)
+            sk::button(&format!("diagnostic-block-{i}"),blocks[index].title.clone(),None,i==position, |visual| visual.w_full().justify_start()).on_press(move|s:&mut State|s.sandbox_ui.diagnostics.selected=i).build()
         }));
     let body=if let Some(block)=current {
         let copy=block.text.clone();
         col().grow(1.0).min_w(0.0).min_h(0.0).gap(6.0)
-            .child(row().w_full().items_center().gap(8.0).child(label(&block.title,13.0,600.0,TEXT).grow(1.0).truncate()).child(sk::button("diagnostic-copy-block",local(s,"Копировать","Copy"),None,false).on_press(move|_:&mut State,tx: &mut rune::Tx|tx.copy(copy.clone()))))
+            .child(row().w_full().items_center().gap(8.0).child(label(&block.title,13.0,600.0,TEXT).grow(1.0).truncate()).child(sk::button("diagnostic-copy-block",local(s,"Копировать","Copy"),None,false, std::convert::identity).on_press(move|_:&mut State,tx: &mut rune::Tx|tx.copy(copy.clone())).build()))
             .child(col().key(format!("diagnostic-text-{position}")).w_full().grow(1.0).min_h(0.0).padding(10.0).radius(8.0).fill(c(SETTINGS_FIELD)).scroll(ScrollSpec::default())
                 .child(highlighted(&block.text,&ui.search.text)))
     } else {col().grow(1.0).min_w(0.0).child(sk::hint(local(s,"Нет данных или совпадений.","No data or matches.")))};

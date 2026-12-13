@@ -263,10 +263,11 @@ fn effect_warm_is_disabled_by_default_and_one_shot_offscreen_never_warms() {
     let _ = render_offscreen(&gpu, &mut renderer, &target, &mut atlas, &plain);
     renderer.wait_pinned();
     renderer.warm_effects(&gpu.device);
-    let _ = render_offscreen(&gpu, &mut renderer, &target, &mut atlas, &plain);
     assert!(renderer.effect_warm.is_consumed(), "default-off renderer must settle to Consumed without starting background warming");
     assert!(!renderer.has_active_effect_warm_worker());
-    assert!(renderer.shader.is_none(), "default-off renderer must drop startup shader modules once settled");
+    assert!(renderer.shader.is_none(), "default-off renderer must drop startup shader modules immediately when warm_effects settles");
+    let _ = render_offscreen(&gpu, &mut renderer, &target, &mut atlas, &plain);
+    assert!(renderer.shader.is_none(), "subsequent cached-format frame must keep shader dropped");
 
     // One-shot render_runtime_to_offscreen must not trigger background warming even when opted in.
     renderer.set_prewarm_effects(true);
@@ -581,6 +582,8 @@ fn first_effect_frames_reuse_warmed_pipelines_without_synchronous_compilation() 
         "first isolated layer frame must reuse warmed Rgba16Float pipeline and clone composites"
     );
     assert!(renderer.breakers.health(breaker::Feature::Isolation).working());
+    assert!(renderer.layers.affine.is_some(), "ISOLATION prewarm must populate AffinePipelines");
+    assert!(renderer.layers.mask.is_some(), "ISOLATION prewarm must populate MaskPipelines");
     let mid = ((16 * 64 + 24) * 4) as usize;
     assert!((pixels[mid + 3] as i16 - 128).abs() <= 2, "half-opacity layer pixel: {:?}", &pixels[mid..mid + 4]);
 
@@ -601,6 +604,7 @@ fn first_effect_frames_reuse_warmed_pipelines_without_synchronous_compilation() 
     );
     assert!(renderer.breakers.health(breaker::Feature::PlusLighter).working());
     assert!(renderer.breakers.health(breaker::Feature::LayerBlur).working());
+    assert!(renderer.layers.scroll_fade_blur.pipelines.is_some(), "LAYER_BLUR prewarm must populate ScrollFadeBlurPipelines");
     assert!(renderer.effect_warm.is_consumed(), "all warmed pipelines harvested");
     let glow_outside = ((6 * 64 + 24) * 4) as usize;
     assert!(pixels[glow_outside + 3] > 0, "layer blur spreads past rect edge: {:?}", &pixels[glow_outside..glow_outside + 4]);

@@ -170,6 +170,11 @@ pub struct CharacterContext {
     pub(crate) game_guard: Option<crate::identity::EventId>,
 }
 
+pub(crate) struct CharacterConversationView {
+    pub(crate) state: CharacterState,
+    pub(crate) visible_messages: crate::timeline::EventSet,
+}
+
 #[derive(Debug, Clone)]
 pub struct CharacterView {
     pub read_version: ContextReadVersion,

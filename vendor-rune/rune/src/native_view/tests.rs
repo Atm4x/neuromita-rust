@@ -31,7 +31,7 @@ fn shift_tab<S: 'static>(rt: &mut Runtime<S>) {
 
 #[test]
 fn size_and_cold_allocation_invariants_hold() {
-    assert_eq!(size_of::<El>(), 192, "El must remain 192 bytes (3 cache lines)");
+    assert_eq!(size_of::<El>(), 160, "El must remain 160 bytes");
     assert!(size_of::<Tx>() <= 400, "Tx must remain <= 400 bytes, got {}", size_of::<Tx>());
 
     let plain = el().size(10.0, 10.0);
@@ -61,21 +61,35 @@ fn handle_clone_identity_equality_hash_and_support() {
     assert!(dbg.contains("NativeView"));
     assert_eq!(
         NativeView::is_supported(),
-        cfg!(any(target_os = "macos", target_os = "ios", target_os = "windows"))
+        cfg!(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "windows",
+            target_arch = "wasm32",
+            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+        ))
     );
     assert!(!a.in_window());
     assert!(!a.has_subviews());
+    assert!(!a.is_occupied());
+    a.set_occupied(true);
+    assert!(a.is_occupied());
+    assert!(a.has_subviews());
+    a.set_occupied(false);
+    assert!(!a.is_occupied());
+    assert!(!a.has_subviews());
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows", target_arch = "wasm32", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
 #[test]
 fn unsupported_platform_stub_returns_unavailable_window_handle() {
-    use winit::raw_window_handle::{HandleError, HasWindowHandle};
+    use winit::raw_window_handle::{HandleError, HasDisplayHandle, HasWindowHandle};
     let slot = NativeView::new();
     assert!(!slot.is_backed());
     assert!(!slot.in_window());
     assert!(!slot.has_subviews());
     assert!(matches!(slot.window_handle(), Err(HandleError::Unavailable)));
+    assert!(matches!(slot.display_handle(), Err(HandleError::Unavailable)));
 }
 
 #[test]

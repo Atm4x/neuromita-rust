@@ -136,7 +136,7 @@ impl RuntimeCore {
         // live tail (`live_rows`) closes the rows it loses even when no input caused the
         // commit, as it grows the ones it gains: a Retry row clearing glides shut.
         let replaced = list.is_some_and(crate::el::virtual_list::VirtualList::replaced_view);
-        let (mut opened, mut shut) = (Vec::new(), Vec::new());
+        let (mut opened, mut shut) = (apply_scratch::take_cleared(&mut scratch.opened), apply_scratch::take_cleared(&mut scratch.shut));
         let ink = live_rows.is_some() && tx.growth_asked().iter().any(|(k, i)| *i && nodes[c].named(k));
         let mut order = std::mem::take(&mut scratch.order);
         let mut order_seen = std::mem::take(&mut scratch.order_seen);
@@ -167,7 +167,7 @@ impl RuntimeCore {
         let pad_top = rows.first().map_or(stack.pad_top, |&j| nodes[j].target[1] - ctop);
         stack.pad_bottom = rows.last().map_or(nodes[c].target[3] - ctop - pad_top, |&j| nodes[c].target[3] - nodes[j].target[3]);
         stack.pad_top = pad_top;
-        let (mut hidden_cut, mut reopened, mut held_folds) = (0.0, Vec::new(), Vec::new());
+        let (mut hidden_cut, mut reopened, mut held_folds) = (0.0, apply_scratch::take_cleared(&mut scratch.reopened), apply_scratch::take_cleared(&mut scratch.held_folds));
         for &j in rows {
             let id = nodes[j].id;
             let mut h = nodes[j].target[3] - nodes[j].target[1];
@@ -201,13 +201,17 @@ impl RuntimeCore {
                     && let Some(laid) = &nodes[k].text_layout()
                 {
                     let n = &nodes[k];
-                    let width = (n.target[2] - n.target[0] - n.inset[0] - n.inset[2]) * scale;
+                    let ins = self.tree.tables.node_inset(n);
+                    let width = (n.target[2] - n.target[0] - ins[0] - ins[2]) * scale;
                     h = (h - laid.view().stream_height_lag(width, scale)).max(0.0);
                 }
             }
             let (duration, glide) = (tx.motion.map_or(0.0, |m| m.spring().duration * 1.15), nodes[j].glide.map(|s| (s, self.fold_limit(id, j, &mut scratch.old_finder))));
             let hidden = if glide.is_some() { self.fold_hidden_above(nodes, j, h) } else { None };
             if existed && !cut && !nodes[j].virtual_mount() && nodes[j].glide.is_some() && !self.motion.grows.contains_key(&id) { opened.push(id); }
+            let node_k = if self.motion.time_scaled() { f64::from(self.scene.store().node_time_scale(id).max(0.0)) } else { 1.0 };
+            let eff_k = f64::from(self.time_scale.max(0.0)) * node_k;
+            let loop_lead = self.motion.loop_lead();
             let g = self.motion.grows.entry(id).or_insert_with(|| {
                 if existed && (!cut || live) && !nodes[j].virtual_mount() { GrowTrack::settled(0.0).with_duration(duration) } else { GrowTrack::settled(h) }
             });
@@ -215,6 +219,7 @@ impl RuntimeCore {
             let snap_change = ((instant && !live) || resized) && !streaming && (h - g.target).abs() > 1e-4;
             if tx.commit.lands() || !existed || first || self.reduced_motion || snap_change || row_reading {
                 *g = g.restarted(h);
+                g.rested_at = (!g.moving() && g.paced()).then_some(self.clock);
                 stack.pending_heights.remove(&id);
                 stack.slides.land(id);
             } else {
@@ -234,6 +239,15 @@ impl RuntimeCore {
                     if rides_from_end(g) && t > g.target + 1e-4 { reopened.push((j, g.give.is_some(), lifted)); }
                     let before = g.h;
                     let prev_remaining = if g.shutting_fold() { (g.h - g.target).max(0.0) } else { 0.0 };
+                    if (t - g.target).abs() > 1e-4
+                        && !g.moving()
+                        && g.paced()
+                        && let Some(prev) = g.rested_at.take()
+                    {
+                        let post_commit = (loop_lead * node_k).min(eff_k / 30.0);
+                        let idle_dt = ((self.clock - prev).max(0.0) * eff_k - post_commit).max(0.0) as f32;
+                        g.advance_rest(idle_dt);
+                    }
                     g.retarget(t);
                     let shutting_fold = shutting && g.shutting_fold();
                     let fold_hdr = if let Some((above, header)) = hidden.filter(|_| shutting_fold) {
@@ -253,12 +267,15 @@ impl RuntimeCore {
         }
         // A handoff row's `from` was read before this commit retargeted or lifted it. Follow
         // the track's own height, or the row would jump to where it stood two commits ago.
-        if stack.handoff.row() != running_handoff && let row_reorder::handoff::Handoff::Growing { rows, .. } = &mut stack.handoff {
-            for (id, from, _) in rows { if let Some(g) = self.motion.grows.get(id) { *from = g.h; } }
+        if stack.handoff.row() != running_handoff {
+            stack.handoff.sync_row_heights(&self.motion.grows);
         }
         if !tx.commit.lands() && !first && !self.reduced_motion { self.motion.link_growth_runs(&mut stack, &order, &opened, &shut); } else { stack.runs.clear(); }
-        if hidden_cut > 0.0 { self.scroll_by_cut(nodes, c, hidden_cut); }
-        if !held_folds.is_empty() { self.give_way(nodes, c, &std::mem::take(&mut held_folds)); }
+        if hidden_cut > 0.0 {
+            self.cut_enclosing_shutting_folds(nodes, c, hidden_cut);
+            self.scroll_by_cut(nodes, c, hidden_cut);
+        }
+        if !held_folds.is_empty() { self.give_way(nodes, c, &held_folds); }
         if !reopened.is_empty() {
             let stack_h = tracks::MotionState::stack_presented_h(&stack, &order, &self.motion.grows) as f32;
             let mut remaining_spare = self.viewport_spare(nodes, c, stack_h);
@@ -274,9 +291,12 @@ impl RuntimeCore {
         {
             self.scroll.requests.step(requests::Event::NewTail { viewport: &nodes[s].path, key: &nodes[last].path });
         }
-        stack.growing = !stack.pending_heights.is_empty()
-            || order.iter().any(|r| self.motion.grows.get(r).is_some_and(|g| g.target > g.h + 1.0 / 128.0));
-        stack.moving = stack.growing || !stack.closing.is_empty()
+        stack.growing = order.iter().any(|r| {
+            self.motion.grows.get(r).is_some_and(|g| stack.row_growing(r, g))
+        });
+        stack.moving = stack.growing
+            || !stack.pending_heights.is_empty()
+            || !stack.closing.is_empty()
             || order.iter().any(|r| self.motion.grows.get(r).is_some_and(|g| g.moving()));
         // Order holds the rows this commit brought and the ones still closing; no others.
         stack.tops.retain(|id, _| new_set.contains(id) || stack.closing.contains_key(id));
@@ -306,6 +326,8 @@ impl RuntimeCore {
                 self.live_row(&nodes[j], &stack.reorder, ink, joins, v, &range)
             }));
         }
+        opened.clear(); shut.clear(); reopened.clear(); held_folds.clear();
+        (scratch.opened, scratch.shut, scratch.reopened, scratch.held_folds) = (opened, shut, reopened, held_folds);
         scratch.order = std::mem::replace(&mut stack.order, order);
         self.motion.stacks.insert(cid, stack);
     }

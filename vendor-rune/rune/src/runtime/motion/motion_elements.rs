@@ -67,7 +67,7 @@ fn text_hash(text: &str) -> u64 {
 }
 
 fn intent(n: &Node) -> bool {
-    n.live.iter().any(|b| b.enter.is_none() && !b.property.is_color() && !matches!(b.property, crate::live::Property::Blur | crate::live::Property::MotionBlur | crate::live::Property::MotionBlurAffine | crate::live::Property::Trim | crate::live::Property::RangeValue | crate::live::Property::IconProgress))
+    n.live.iter().any(|b| b.enter.is_none() && !b.property.is_color() && !matches!(b.property, crate::live::Property::Blur | crate::live::Property::MotionBlur | crate::live::Property::MotionBlurAffine | crate::live::Property::Trim | crate::live::Property::RangeValue | crate::live::Property::IconProgress | crate::live::Property::ConicAngle | crate::live::Property::DashPhase))
 }
 
 impl RuntimeCore {
@@ -145,7 +145,7 @@ impl RuntimeCore {
             }
             let loop_phase = self.motion.loops.get(&node.id).map_or(f32::NAN, |l| {
                 flags |= MotionElement::LOOP;
-                if self.reduced_motion && !l.is_finite() { 0.0 }
+                if l.held(self.reduced_motion) && !l.is_finite() { 0.0 }
                 else { l.phase(self.scene.store().node_time(node.id)) as f32 }
             });
             let inh = self.paint.inh_scratch.get(i);
@@ -156,7 +156,7 @@ impl RuntimeCore {
                 rect,
                 visible: [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)],
                 opacity: flight.map_or_else(|| inh.map_or(p.opacity, |h| h.opacity), |f| f.target_alpha),
-                scale: if flight.is_some() { 1.0 } else { inh.map_or(p.transform.scale.x, |h| h.scale) },
+                scale: if flight.is_some() { 1.0 } else { self.effective_element_scale(i, p.transform.scale.x) },
                 loop_phase,
                 text_hash,
                 flags,

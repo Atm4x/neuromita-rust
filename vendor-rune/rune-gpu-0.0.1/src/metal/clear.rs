@@ -4,6 +4,7 @@
 #![allow(unsafe_code)]
 
 use std::ops::Range;
+use std::ptr::NonNull;
 use std::sync::Arc;
 
 #[cfg(debug_assertions)]
@@ -11,19 +12,20 @@ use objc2_foundation::NSString;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{
     MTLBlitCommandEncoder, MTLBlitOption, MTLClearColor, MTLCommandBuffer, MTLCommandEncoder,
-    MTLLoadAction, MTLOrigin, MTLRenderPassDescriptor, MTLSize, MTLStoreAction, MTLTexture,
+    MTLLoadAction, MTLOrigin, MTLRegion, MTLRenderPassDescriptor, MTLSize, MTLStoreAction, MTLTexture,
     MTLTextureUsage,
 };
+use parking_lot::Mutex;
 use wgpu::custom::DispatchTexture;
 
-use crate::lazy_init::{Event, SubresourceRange};
+use crate::lazy_init::{Event, Subresource, SubresourceRange};
 use crate::mipmap::{MipmapError, validate_metal_blit};
 use crate::texture_clear::{
     ClearAspect, ClearMode, ClearTarget, buffer_copy_layout, mip_extent, plan_clear_texture,
 };
 
 use super::device::{MetalDevice, Shared};
-use super::encode::{MetalEncoder, ZEROS, clear_on_encoder};
+use super::encode::{MetalEncoder, Rec, ZEROS, texture_block_copy_size};
 use super::resource::{MetalTexture, TextureRaw};
 
 /// Clears the requested `aspect` of one `(mip, layer)` of a `RenderTarget` texture to zero via a
@@ -82,16 +84,240 @@ pub(super) fn clear_subresource_aspect(
     true
 }
 
-fn mark_initialized(tex: &TextureRaw, mips: &Range<u32>, layers: &Range<u32>) {
-    if let Some(lazy) = &tex.lazy_init
+fn range_covers(outer: SubresourceRange, inner: SubresourceRange) -> bool {
+    inner.base_mip >= outer.base_mip
+        && inner.base_mip.saturating_add(inner.mips) <= outer.base_mip.saturating_add(outer.mips)
+        && inner.base_layer >= outer.base_layer
+        && inner.base_layer.saturating_add(inner.layers)
+            <= outer.base_layer.saturating_add(outer.layers)
+}
+
+impl Rec {
+    pub(super) fn record_pending_init(&mut self, tex: &Arc<TextureRaw>, range: SubresourceRange) {
+        self.pending_discards
+            .retain(|(t, s)| !(Arc::ptr_eq(t, tex) && range.contains(*s)));
+        if tex.needs_lazy_view()
+            && !self
+                .pending_inits
+                .iter()
+                .any(|(t, r)| Arc::ptr_eq(t, tex) && range_covers(*r, range))
+        {
+            self.pending_inits.push((tex.clone(), range));
+        }
+    }
+
+    pub(super) fn has_pending_init(&self, tex: &Arc<TextureRaw>, sub: Subresource) -> bool {
+        self.pending_inits
+            .iter()
+            .any(|(t, r)| Arc::ptr_eq(t, tex) && r.contains(sub))
+    }
+
+    pub(super) fn cancel_pending_init(&mut self, tex: &Arc<TextureRaw>, sub: Subresource) {
+        let mut i = 0;
+        while i < self.pending_inits.len() {
+            if Arc::ptr_eq(&self.pending_inits[i].0, tex) && self.pending_inits[i].1.contains(sub) {
+                let (t, r) = self.pending_inits.swap_remove(i);
+                self.pending_inits
+                    .extend(r.without(sub).map(|part| (t.clone(), part)));
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    pub(super) fn record_pending_discard(&mut self, tex: &Arc<TextureRaw>, sub: Subresource) {
+        self.cancel_pending_init(tex, sub);
+        if !self.has_pending_discard(tex, sub) {
+            self.pending_discards.push((tex.clone(), sub));
+        }
+    }
+
+    pub(super) fn has_pending_discard(&self, tex: &Arc<TextureRaw>, sub: Subresource) -> bool {
+        self.pending_discards
+            .iter()
+            .any(|(t, s)| Arc::ptr_eq(t, tex) && *s == sub)
+    }
+
+    /// Defers a shared-texture CPU-zero check to `Queue::submit` for every subresource in `range`
+    /// not already initialized or discarded earlier in this encoder (same-encoder discards are
+    /// cleared in-stream via `flush_pending_discards` or load-action promotion, never pre-submit).
+    pub(super) fn record_pending_cpu_zero(
+        &mut self,
+        tex: &Arc<TextureRaw>,
+        range: SubresourceRange,
+    ) {
+        if range.mips == 0 || range.layers == 0 || !tex.needs_lazy_view() {
+            return;
+        }
+        if !self.pending_inits.iter().any(|(t, _)| Arc::ptr_eq(t, tex))
+            && !self.pending_discards.iter().any(|(t, _)| Arc::ptr_eq(t, tex))
+        {
+            if !self
+                .pending_cpu_zeroes
+                .iter()
+                .any(|(t, r)| Arc::ptr_eq(t, tex) && range_covers(*r, range))
+            {
+                self.pending_cpu_zeroes.push((tex.clone(), range));
+            }
+            return;
+        }
+        let end_layer = range.base_layer.saturating_add(range.layers).min(tex.layers);
+        let end_mip = range.base_mip.saturating_add(range.mips).min(tex.mips);
+        for layer in range.base_layer..end_layer {
+            for mip in range.base_mip..end_mip {
+                let sub = Subresource { mip, layer };
+                if !self.has_pending_init(tex, sub)
+                    && !self.has_pending_discard(tex, sub)
+                    && !self
+                        .pending_cpu_zeroes
+                        .iter()
+                        .any(|(t, r)| Arc::ptr_eq(t, tex) && r.contains(sub))
+                {
+                    self.pending_cpu_zeroes
+                        .push((tex.clone(), SubresourceRange::single(mip, layer)));
+                }
+            }
+        }
+    }
+}
+
+/// Emits ordered in-stream clear-only render passes on `rec`'s current command buffer for every
+/// pending shared-texture `StoreOp::Discard` subresource where `keep_deferred(tex, sub)` returns
+/// `false`, moving each cleared subresource from `pending_discards` into `pending_inits`.
+///
+/// Must only be called when no render or compute command encoder is currently active on `rec`
+/// (before opening the next render or compute pass, or before a copy/mipmap command). Returns
+/// `false` if command-buffer or clear-encoder creation failed and poisoned `rec`.
+pub(super) fn flush_pending_discards(
+    rec: &mut Rec,
+    mut keep_deferred: impl FnMut(&Arc<TextureRaw>, Subresource) -> bool,
+) -> bool {
+    if rec.pending_discards.is_empty() {
+        return true;
+    }
+    let mut to_clear = Vec::new();
+    rec.pending_discards.retain(|(tex, sub)| {
+        if keep_deferred(tex, *sub) {
+            true
+        } else {
+            to_clear.push((tex.clone(), *sub));
+            false
+        }
+    });
+    if to_clear.is_empty() {
+        return true;
+    }
+    let shared = rec.shared_arc();
+    let Some(cb) = rec.pass_buffer() else {
+        return false;
+    };
+    for (tex, sub) in &to_clear {
+        let aspect = ClearAspect::for_format_all(tex.format);
+        if !clear_subresource_aspect(&shared, cb, tex, sub.mip, sub.layer, aspect) {
+            rec.poison("Metal could not create a clear render encoder");
+            return false;
+        }
+    }
+    for (tex, sub) in to_clear {
+        rec.record_pending_init(&tex, SubresourceRange::single(sub.mip, sub.layer));
+        if let Some(uses) = &tex.uses {
+            rec.keep.use_texture(uses);
+        }
+        rec.keep.push(tex);
+    }
+    true
+}
+
+/// Locks `rec`, flushes same-encoder pending shared-texture discards not kept deferred by
+/// `keep_deferred`, and dispatches device loss outside the `Rec` lock if encoder creation failed.
+pub(super) fn flush_pass_pending_discards(
+    rec: &Mutex<Rec>,
+    keep_deferred: impl FnMut(&Arc<TextureRaw>, Subresource) -> bool,
+) -> bool {
+    let (ok, dispatch_lost) = {
+        let mut guard = rec.lock();
+        let ok = flush_pending_discards(&mut guard, keep_deferred);
+        (ok, guard.take_dispatch_lost())
+    };
+    if let Some(shared) = dispatch_lost {
+        shared.dispatch();
+    }
+    ok
+}
+
+/// Zeroes uninitialized subresources in `range` not already covered by `rec.pending_inits`.
+///
+/// `Shared` textures defer their CPU-zero check to `Queue::submit` via `rec.pending_cpu_zeroes`
+/// so an earlier encoder's unsubmitted full write is preserved when submitted first (subresources
+/// discarded earlier in the same encoder clear inline via a render pass so the clear runs after
+/// the discard). Private GPU clear passes defer `lazy_init` publication via `rec.pending_inits`
+/// when `defer_gpu_init` is `true`.
+pub(super) fn lazy_prepare_subresources(
+    rec: &mut Rec,
+    tex: &Arc<TextureRaw>,
+    range: SubresourceRange,
+    defer_gpu_init: bool,
+) -> bool {
+    let Some(lazy) = &tex.lazy_init else { return true };
+    if tex.is_shared() {
+        if !flush_pending_discards(rec, |t, s| !(Arc::ptr_eq(t, tex) && range.contains(s))) {
+            return false;
+        }
+        rec.record_pending_cpu_zero(tex, range);
+        rec.record_pending_init(tex, range);
+        return true;
+    }
+    if !lazy.has_uninit() {
+        return true;
+    }
+    let needed: Vec<Subresource> = lazy
+        .uninit_in(range)
+        .into_iter()
+        .filter(|&sub| !rec.has_pending_init(tex, sub))
+        .collect();
+    if needed.is_empty() {
+        return true;
+    }
+    let shared = rec.shared_arc();
+    let Some(cb) = rec.pass_buffer() else { return false };
+    let aspect = ClearAspect::for_format_all(tex.format);
+    for &sub in &needed {
+        if !clear_subresource_aspect(&shared, cb, tex, sub.mip, sub.layer, aspect) {
+            rec.poison("Metal could not create a clear render encoder");
+            return false;
+        }
+    }
+    for sub in needed {
+        let sub_range = SubresourceRange::single(sub.mip, sub.layer);
+        if defer_gpu_init {
+            rec.record_pending_init(tex, sub_range);
+        } else {
+            let effects = lazy.step(Event::WriteFull(sub_range));
+            debug_assert!(effects.is_empty());
+        }
+    }
+    rec.keep.push(tex.clone());
+    true
+}
+
+fn mark_range_initialized(
+    rec: &mut Rec,
+    tex: &Arc<TextureRaw>,
+    mips: &Range<u32>,
+    layers: &Range<u32>,
+) {
+    let range = SubresourceRange {
+        base_mip: mips.start,
+        mips: mips.end.saturating_sub(mips.start),
+        base_layer: layers.start,
+        layers: layers.end.saturating_sub(layers.start),
+    };
+    if tex.is_shared() {
+        rec.record_pending_init(tex, range);
+    } else if let Some(lazy) = &tex.lazy_init
         && lazy.has_uninit()
     {
-        let effects = lazy.step(Event::WriteFull(SubresourceRange {
-            base_mip: mips.start,
-            mips: mips.end.saturating_sub(mips.start),
-            base_layer: layers.start,
-            layers: layers.end.saturating_sub(layers.start),
-        }));
+        let effects = lazy.step(Event::WriteFull(range));
         debug_assert!(
             effects.is_empty(),
             "Event::WriteFull never emits lazy-clear effects"
@@ -161,7 +387,7 @@ pub(super) fn encode_clear_texture(
                         }
                     }
                 }
-                mark_initialized(&tex, &plan.mips, &plan.layers);
+                mark_range_initialized(rec, &tex, &plan.mips, &plan.layers);
                 rec.drawable |= tex.drawable;
                 if let Some(uses) = &tex.uses {
                     rec.keep.use_texture(uses);
@@ -235,7 +461,7 @@ pub(super) fn encode_clear_texture(
                         }
                     }
                 }
-                mark_initialized(&tex, &plan.mips, &plan.layers);
+                mark_range_initialized(rec, &tex, &plan.mips, &plan.layers);
                 rec.drawable |= tex.drawable;
                 if let Some(uses) = &tex.uses {
                     rec.keep.use_texture(uses);
@@ -320,22 +546,18 @@ pub(super) fn encode_generate_mipmaps(
         return Ok(true);
     }
     enc.with_rec(|rec| {
-        if let Some(lazy) = &tex.lazy_init
-            && lazy.has_uninit()
-        {
-            let effects = lazy.step(Event::Read(SubresourceRange {
-                base_mip: 0,
-                mips: 1,
-                base_layer: 0,
-                layers: tex.layers,
-            }));
-            if !clear_on_encoder(rec, &tex, effects) {
-                return;
-            }
+        let mip0 = SubresourceRange {
+            base_mip: 0,
+            mips: 1,
+            base_layer: 0,
+            layers: tex.layers,
+        };
+        if !lazy_prepare_subresources(rec, &tex, mip0, false) {
+            return;
         }
         let Some(blit) = rec.blit("generate_mipmaps") else { return };
         blit.generateMipmapsForTexture(raw);
-        mark_initialized(&tex, &(1..tex.mips), &(0..tex.layers));
+        mark_range_initialized(rec, &tex, &(1..tex.mips), &(0..tex.layers));
         rec.drawable |= tex.drawable;
         if let Some(uses) = &tex.uses {
             rec.keep.use_texture(uses);
@@ -343,4 +565,181 @@ pub(super) fn encode_generate_mipmaps(
         rec.keep.push(tex.clone());
     });
     Ok(true)
+}
+
+/// Copies rows `0..rows` of mip 0 from idle `MTLStorageMode::Shared` texture `src` into idle
+/// `MTLStorageMode::Shared` texture `dst` via `getBytes` + `replaceRegion`, zeroing any grown
+/// tail rows `rows..dst.height` without `COPY_SRC` or an `MTLBlitCommandEncoder` (#3806, #6107).
+pub(super) fn copy_shared_texture_rows(src: &TextureRaw, dst: &TextureRaw, rows: u32) -> bool {
+    static ZERO_BYTES: [u8; ZEROS] = [0; ZEROS];
+    let (Some(src_raw), Some(dst_raw)) = (&src.raw, &dst.raw) else { return false };
+    let src_mtl = src_raw.pixelFormat();
+    let dst_mtl = dst_raw.pixelFormat();
+    if !src.is_shared()
+        || !dst.is_shared()
+        || src.dimension != wgpu::TextureDimension::D2
+        || dst.dimension != wgpu::TextureDimension::D2
+        || src.sample_count != 1
+        || dst.sample_count != 1
+        || src.format != dst.format
+        || src.mtl_format != dst.mtl_format
+        || src_mtl != dst_mtl
+        || src_mtl != src.mtl_format
+        || super::format::compact_format_of_mtl(src_mtl).is_some()
+        || src.format.block_dimensions() != (1, 1)
+    {
+        return false;
+    }
+    let (Some(src_block), Some(dst_block)) = (texture_block_copy_size(src), texture_block_copy_size(dst)) else {
+        return false;
+    };
+    if src_block != dst_block {
+        return false;
+    }
+    let block = dst_block;
+    let width = src_raw.width().min(dst_raw.width());
+    let copy_h = (rows as usize).min(src_raw.height()).min(dst_raw.height());
+    let dst_h = dst_raw.height();
+    let dst_w = dst_raw.width();
+    if width == 0 || copy_h == 0 || width != dst_w {
+        return false;
+    }
+    let Some(row_bytes) = width.checked_mul(block as usize) else {
+        return false;
+    };
+    if row_bytes == 0 || row_bytes > ZEROS {
+        return false;
+    }
+    let src_uninit = src
+        .lazy_init
+        .as_ref()
+        .is_some_and(|l| !l.uninit_in(SubresourceRange::single(0, 0)).is_empty());
+    let copy_and_zero_tail = || {
+        let zero_ptr = NonNull::new(ZERO_BYTES.as_slice().as_ptr().cast_mut())
+            .expect("static slice pointer is non-null")
+            .cast::<core::ffi::c_void>();
+        let zero_strip = ZEROS / row_bytes;
+        debug_assert!(zero_strip >= 1 && zero_strip * row_bytes <= ZEROS);
+        if src_uninit {
+            for y in (0..dst_h).step_by(zero_strip) {
+                let h = zero_strip.min(dst_h - y);
+                let region = MTLRegion {
+                    origin: MTLOrigin { x: 0, y, z: 0 },
+                    size: MTLSize { width: dst_w, height: h, depth: 1 },
+                };
+                // SAFETY: `region` is within mip 0 and `h * row_bytes <= zero_strip * row_bytes <= ZEROS`.
+                unsafe {
+                    dst_raw.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
+                        region, 0, 0, zero_ptr, row_bytes, 0,
+                    );
+                }
+            }
+            return;
+        }
+        let strip_rows = (ZEROS / row_bytes).clamp(1, 64).min(copy_h);
+        let mut scratch = vec![0u8; row_bytes * strip_rows];
+        let buf_ptr = NonNull::new(scratch.as_mut_ptr())
+            .expect("non-empty Vec pointer is non-null")
+            .cast::<core::ffi::c_void>();
+        for y in (0..copy_h).step_by(strip_rows) {
+            let h = strip_rows.min(copy_h - y);
+            let region = MTLRegion {
+                origin: MTLOrigin { x: 0, y, z: 0 },
+                size: MTLSize { width, height: h, depth: 1 },
+            };
+            // SAFETY: both `src_raw` and `dst_raw` are idle `Shared` 2D textures matching
+            // `row_bytes * h <= scratch.len()`, and `region` is bounded by both extents.
+            unsafe {
+                src_raw.getBytes_bytesPerRow_bytesPerImage_fromRegion_mipmapLevel_slice(
+                    buf_ptr, row_bytes, 0, region, 0, 0,
+                );
+                dst_raw.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
+                    region, 0, 0, buf_ptr, row_bytes, 0,
+                );
+            }
+        }
+        for y in (copy_h..dst_h).step_by(zero_strip) {
+            let h = zero_strip.min(dst_h - y);
+            let region = MTLRegion {
+                origin: MTLOrigin { x: 0, y, z: 0 },
+                size: MTLSize { width: dst_w, height: h, depth: 1 },
+            };
+            // SAFETY: `region` is within mip 0 tail rows and `h * row_bytes <= zero_strip * row_bytes <= ZEROS`.
+            unsafe {
+                dst_raw.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
+                    region, 0, 0, zero_ptr, row_bytes, 0,
+                );
+            }
+        }
+    };
+    if let Some(lazy) = &dst.lazy_init && lazy.has_uninit() {
+        lazy.step_with(Event::WriteFull(SubresourceRange::single(0, 0)), |_| {
+            copy_and_zero_tail();
+        });
+    } else {
+        copy_and_zero_tail();
+    }
+    true
+}
+
+/// Copies a sub-rectangle `[x..x+width, y..y+height)` on mip 0 from a GPU-read-only `Shared`
+/// texture `src` into an idle `Shared` texture `dst` in unified RAM with zero GPU waits and
+/// zero blit encoders.
+pub(super) fn copy_shared_texture_rect(
+    src: &TextureRaw,
+    dst: &TextureRaw,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> bool {
+    let (Some(src_raw), Some(dst_raw)) = (&src.raw, &dst.raw) else { return false };
+    if width == 0 || height == 0 { return true; }
+    if !src.is_shared()
+        || !dst.is_shared()
+        || src.dimension != wgpu::TextureDimension::D2
+        || dst.dimension != wgpu::TextureDimension::D2
+        || src.sample_count != 1
+        || dst.sample_count != 1
+        || src.format != dst.format
+        || src.format.is_compressed()
+        || src.usage.intersects(wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::STORAGE_BINDING)
+    {
+        return false;
+    }
+    if dst.lazy_init.as_ref().is_some_and(|l| l.has_uninit()) {
+        return false;
+    }
+    let Some(block) = texture_block_copy_size(dst) else { return false };
+    let (ux, uy, uw, uh) = (x as usize, y as usize, width as usize, height as usize);
+    if ux.checked_add(uw).is_none_or(|e| e > src_raw.width().min(dst_raw.width()))
+        || uy.checked_add(uh).is_none_or(|e| e > src_raw.height().min(dst_raw.height()))
+    {
+        return false;
+    }
+    let Some(row_bytes) = uw.checked_mul(block as usize) else { return false };
+    if row_bytes == 0 || row_bytes > ZEROS { return false; }
+    let strip_rows = (ZEROS / row_bytes).clamp(1, 64).min(uh);
+    let mut scratch = vec![0u8; row_bytes * strip_rows];
+    let buf_ptr = NonNull::new(scratch.as_mut_ptr())
+        .expect("non-empty Vec pointer is non-null")
+        .cast::<core::ffi::c_void>();
+    for dy in (0..uh).step_by(strip_rows) {
+        let h = strip_rows.min(uh - dy);
+        let region = MTLRegion {
+            origin: MTLOrigin { x: ux, y: uy + dy, z: 0 },
+            size: MTLSize { width: uw, height: h, depth: 1 },
+        };
+        // SAFETY: `src_raw` is GPU-read-only Shared memory, `dst_raw` is idle Shared memory,
+        // `region` is in bounds of both mip-0 extents, and `h * row_bytes <= scratch.len()`.
+        unsafe {
+            src_raw.getBytes_bytesPerRow_bytesPerImage_fromRegion_mipmapLevel_slice(
+                buf_ptr, row_bytes, 0, region, 0, 0,
+            );
+            dst_raw.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
+                region, 0, 0, buf_ptr, row_bytes, 0,
+            );
+        }
+    }
+    true
 }

@@ -59,6 +59,7 @@ impl OverlayCore {
         }
         let more = self.draw_frame(app, event_loop, false);
         self.open_popup(app);
+        self.open_file_dialog(app);
         more
     }
 
@@ -280,7 +281,8 @@ impl OverlayCore {
             Backing::Layer(layer) => {
                 layer.set_secure_focus(app.rt().has_secure_focus());
                 let focused = layer.has_keyboard_focus();
-                sync_layer_ime(app.rt_mut(), &mut self.ime, focused, |step| layer.sync_ime(step))
+                let compose_active = layer.has_pending_compose();
+                sync_layer_ime(app.rt_mut(), &mut self.ime, focused, compose_active, |step| layer.sync_ime(step))
             }
             #[cfg(x11)]
             Backing::Xwayland(_) => false,
@@ -355,7 +357,15 @@ impl OverlayCore {
         force_regions_changed: bool,
         commit_layer: impl FnOnce(&mut Self),
     ) -> bool {
+        if self.take_shell_close(app) {
+            self.take_window_requests(app.rt_mut());
+            self.clipboard.flush_core(app.rt_mut());
+            return false;
+        }
         self.take_window_requests(app.rt_mut());
+        if let (Some(gpu), Some(renderer)) = (self.gpu.as_ref(), self.renderer.as_mut()) {
+            crate::frame::host_step::watch_element_shaders(renderer, gpu, app.rt_mut());
+        }
         self.sync_drop_feedback(app.rt_mut());
         self.clipboard.flush_core(app.rt_mut());
         crate::haptics::flush_live(app.rt_mut(), true);
