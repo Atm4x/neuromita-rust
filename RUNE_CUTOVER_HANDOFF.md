@@ -579,3 +579,7 @@ Linux x86_64, Rust `1.100.0 (0ef1bc386 2026-11-09)`. Offline vendored build. Cor
 ## API voice portrait strip (2026-12-13)
 
 Arrow navigation moves the clipped row and selected contour from a shared 180 ms slide position. Reversals start from the displayed position. Keyboard reveal and resizing land immediately. Five focused Rune tests passed on Windows, including intermediate spacing, reversal, focus, layout capacity, scroll reuse and voice backend navigation. Offline debug build passed with warnings. Native window playback of the transition awaits visual review.
+
+## Worker updates (2026-12-13)
+
+Core exposes one worker per package ID and an update flag. The installer resolves the download and owns staging. Rune keeps the action disabled with a loader until catalog refresh. 10 Core and 21 desktop tests passed. Windows debug build passed with warnings. No live release was installed.

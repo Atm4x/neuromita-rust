@@ -90,6 +90,23 @@ pub(super) fn model_directory(directory: &Path, model: &str) -> Result<PathBuf, 
     Ok(directory.join("resources").join(model.replace('/', "~")))
 }
 
+pub(super) fn discovery_archive(root: &Path, id: &str) -> Result<PathBuf, NativeHttpsError> {
+    Ok(staging(root, id)?.join("discovery.zip"))
+}
+
+pub(super) fn offers(root: &Path, releases: Vec<WorkerPackage>)
+    -> Result<(Vec<WorkerPackage>, std::collections::BTreeSet<String>), NativeHttpsError>
+{
+    let active = active_packages(root)?;
+    let updates = active.iter().filter(|p| p.update_from(&releases).is_some())
+        .map(|p| p.package_id.clone()).collect();
+    let mut by_id = std::collections::BTreeMap::new();
+    for package in releases.into_iter().chain(active) {
+        by_id.insert(package.package_id.clone(), package);
+    }
+    Ok((by_id.into_values().collect(), updates))
+}
+
 pub(super) fn active_packages(root: &Path) -> Result<Vec<WorkerPackage>, NativeHttpsError> {
     if !root.try_exists()? { return Ok(Vec::new()); }
     check_path(root, true)?;
@@ -132,7 +149,7 @@ pub(super) fn remove(
     model_id: Option<&str>,
 ) -> Result<Option<String>, NativeHttpsError> {
     if !is_active(root, expected)? {
-        return Err(NativeHttpsError::Invalid("installed worker revision changed"));
+        return Err(NativeHttpsError::Invalid("installed worker changed"));
     }
     let worker = family(root, &expected.package_id)?;
     let source = if let Some(model_id) = model_id {
@@ -203,7 +220,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn removal_fences_revision_and_keeps_unrelated_resources() {
+    fn removal_checks_active_package_and_keeps_unrelated_resources() {
         let temp = super::super::native_https::DownloadStage::new(&std::env::temp_dir(), "worker-removal").unwrap();
         let root = temp.package.join("WorkerPackages");
         let shared = temp.package.join("WorkerRuntimes");
@@ -246,6 +263,9 @@ mod tests {
         fs::create_dir_all(&candidate).unwrap();
         write_descriptor(&candidate, &next).unwrap();
         assert_eq!(active_packages(root).unwrap(), vec![old.clone()]);
+        let (visible, updates) = offers(root, vec![next.clone()]).unwrap();
+        assert_eq!(visible, vec![old.clone()]);
+        assert!(updates.contains(&old.package_id));
         fs::rename(&active, candidate.parent().unwrap().join("previous")).unwrap();
         recover(root).unwrap();
         assert_eq!(active_packages(root).unwrap(), vec![old.clone()]);
@@ -253,6 +273,9 @@ mod tests {
         write_descriptor(&candidate, &next).unwrap();
         replace(root, &old, &next).unwrap();
         assert_eq!(directory(root, &next).unwrap(), active);
+        let (visible, updates) = offers(root, vec![next.clone()]).unwrap();
+        assert_eq!(visible, vec![next.clone()]);
+        assert!(updates.is_empty());
         assert_eq!(active_packages(root).unwrap(), vec![next.clone()]);
         recover(root).unwrap();
         assert!(!candidate.parent().unwrap().exists());

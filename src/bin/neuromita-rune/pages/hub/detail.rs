@@ -199,8 +199,8 @@ fn model_selector(s: &State, p: &Package, m: &Model, layer: &mut Vec<El>) -> El 
             option
         })
         .collect();
-    let update_available = s.hub.update_for(&p.key).is_some();
-    let install_target = (m.recipe_installable() && !update_available).then_some(m);
+    let update_available = s.hub.update_available(&p.key);
+    let install_target = (m.recipe_installable() && !update_available && !s.hub.verifying_install(&p.key)).then_some(m);
     let select = selector(
         s,
         DetailMenu::Model,
@@ -671,8 +671,10 @@ pub(super) fn view(s: &State, layer: &mut Vec<El>) -> El {
             let mut actions = row().key("hub-detail-actions").w_full().max_w(820.0).gap(8.0).justify_end()
                 .child(button("hub-detail-check-updates", s.t(tr::hub_check_updates()), std::convert::identity).disabled(s.hub.locked())
                     .on_press(State::hub_check_updates).build());
-            if let Some(target) = s.hub.update_for(key) {
-                if let Some(recipe) = s.hub.recipe_for(target).filter(|r| r.stage != super::RecipeStage::Complete) {
+            if s.hub.verifying_install(key) {
+                actions = actions.child(super::verification_button(s, "hub-detail-update"));
+            } else if s.hub.update_available(key) {
+                if let Some(recipe) = s.hub.recipe_for(key).filter(|r| r.stage != super::RecipeStage::Complete) {
                     let target = recipe.key.clone();
                     actions = actions.child(button("hub-detail-update", super::recipe_caption(s, recipe.stage), std::convert::identity)
                         .on_press(move |s: &mut State| s.hub_show_recipe(target.clone())).build());

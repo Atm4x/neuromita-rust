@@ -281,8 +281,8 @@ impl NativeHubApi {
         self.owner.preview_worker_recipe(selection).await
     }
 
-    pub async fn worker_update_models(&self, selection: &crate::ai_runtime::native_worker_recipe::WorkerRecipeSelection) -> Result<Vec<String>, String> {
-        self.owner.worker_update_models(selection).await
+    pub async fn prepare_worker_update(&self, id: &str, digest: &str, cancel: &tokio_util::sync::CancellationToken) -> Result<crate::ai_runtime::native_worker_recipe::WorkerRecipePlan, String> {
+        self.owner.prepare_worker_update(id, digest, cancel).await
     }
 
     pub async fn remove_worker(&self, id: &str, digest: &str, model: Option<&str>) -> Result<Option<String>, String> {

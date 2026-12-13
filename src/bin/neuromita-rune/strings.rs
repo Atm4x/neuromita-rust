@@ -484,6 +484,10 @@ pub fn hub_optional_file() -> LocalizedText {
     i18n("rune.hub.optional-file", "Необязательно")
 }
 
+pub fn hub_verifying_install() -> LocalizedText {
+    i18n("rune.hub.verifying-install", "Проверка установки…")
+}
+
 pub fn hub_install_complete() -> LocalizedText {
     i18n(
         "rune.hub.install-complete",

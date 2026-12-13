@@ -5100,14 +5100,36 @@ exec ffmpeg -hide_banner -nostdin -f lavfi -i color=red:s=64x48 "$@"
         assert!(matches!(commands.try_recv().unwrap(), Command::CheckWorkerUpdates(None)));
         let card = state.hub.cards.iter_mut().find(|card| card.id == "f5-tts").unwrap();
         let old = card.key.clone().unwrap();
-        let mut next = old.clone();
-        next.archive_sha256 = "e".repeat(64);
-        card.update_target = Some(next.clone());
+        card.update_available = true;
         state.hub_update_worker(old.clone(), Some("f5_tts_ru".into()));
         assert!(state.hub.confirmation.is_none());
         assert!(matches!(commands.try_recv().unwrap(),
-            Command::HubWorkerAt(_, HubWorkerAction::Browse(WorkerBrowserCommand::PrepareRecipe { digest, replace_archive: Some(source), .. }))
-            if digest == next.archive_sha256 && source == old.archive_sha256));
+            Command::HubWorkerAt(_, HubWorkerAction::Browse(WorkerBrowserCommand::PrepareRecipe { digest, update: true, .. }))
+            if digest == old.archive_sha256));
+
+        use super::super::hub_state::{Pending, RecipeStage};
+        use crate::desktop_common::runtime::WorkerBrowserUpdate;
+        state.hub.recipe.as_mut().unwrap().transition(RecipeStage::Installing);
+        let ticket = state.hub.fixture_pending(Pending::RecipeInstall);
+        state.apply(UiUpdate::HubWorker(ticket, Ok(WorkerBrowserUpdate::Installed {
+            reused: false, warning: None,
+        })));
+        assert!(state.hub.verifying_install(&old));
+        assert!(state.hub.notice.is_none());
+        assert!(!state.hub.update_available(&old));
+        state.hub_update_worker(old.clone(), None);
+        assert!(commands.try_recv().is_err());
+
+        let mut rt = Runtime::new(state, super::super::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.016);
+        rt.settle_all();
+        rt.frame(0.016);
+        tap(&mut rt, "hub-update-f5-tts");
+        assert!(commands.try_recv().is_err());
+        assert!(rt.state.hub.pending.is_none());
+        rt.update(|s, _| { s.hub.replace_catalog(&IndexedCatalog::default()); });
+        assert!(!rt.state.hub.verifying_install(&old));
+        assert!(rt.state.hub.notice.is_none());
     }
 
     #[test]

@@ -648,24 +648,25 @@ impl AiHubNativeService {
         Ok(self.track_download(&mut state, permit, operation, receiver))
     }
 
-    fn known_worker_packages(&self) -> Result<Vec<WorkerPackage>, String> {
-        let mut packages = self
-            .worker_index
-            .read()
-            .map_err(|_| "Worker index lock poisoned")?
-            .clone()?;
-        for package in
-            InstalledWorkerResource::recorded_packages(&self.worker_package_root())
-                .map_err(|error| error.to_string())?
-        {
-            if !packages.iter().any(|current| {
-                current.package_id == package.package_id
-                    && current.archive.sha256 == package.archive.sha256
-            }) {
-                packages.push(package);
-            }
-        }
-        Ok(packages)
+    fn worker_offers(&self) -> Result<(Vec<WorkerPackage>, std::collections::BTreeSet<String>), String> {
+        let releases = self.worker_index.read().map_err(|_| "Worker index lock poisoned")?.clone()?;
+        worker_store::offers(&self.worker_package_root(), releases).map_err(|e| e.to_string())
+    }
+
+    pub async fn prepare_worker_update(self: &Arc<Self>, id: &str, digest: &str, cancel: &CancellationToken) -> Result<WorkerRecipePlan, String> {
+        let active = worker_store::active_package(&self.worker_package_root(), id)
+            .map_err(|e| e.to_string())?.filter(|p| p.archive.sha256 == digest)
+            .ok_or("Worker changed. Refresh the catalog.")?;
+        let releases = self.worker_index.read().map_err(|_| "Worker index lock poisoned")?.clone()?;
+        let target = active.update_from(&releases).ok_or("No worker update available")?;
+        let mut selection = WorkerRecipeSelection {
+            package_id: id.into(), archive_sha256: target.archive.sha256.clone(),
+            replace_archive: Some(digest.into()), model_ids: Vec::new(), include_rvc: false,
+        };
+        selection.model_ids = self.worker_update_models(&selection).await?;
+        self.install_worker_package_cancellable(id, &selection.archive_sha256, None, cancel).await?;
+        Self::check_recipe_cancel(cancel)?;
+        self.preview_worker_recipe(selection).await
     }
 
     pub async fn start_voice_set_import(self: &Arc<Self>, path: PathBuf) -> Result<Uuid, String> {
@@ -896,7 +897,7 @@ impl AiHubNativeService {
     pub async fn worker_packages(&self) -> Result<Vec<(WorkerPackage, bool)>, String> {
         let root = self.worker_package_root();
         Ok(self
-            .known_worker_packages()?
+            .worker_offers()?.0
             .into_iter()
             .map(|package| {
                 let present = native_worker_package::installed(&root, &package);
@@ -910,7 +911,11 @@ impl AiHubNativeService {
         package_id: &str,
         archive_sha256: &str,
     ) -> Result<WorkerPackage, String> {
-        self.known_worker_packages()?
+        if let Some(active) = worker_store::active_package(&self.worker_package_root(), package_id)
+            .map_err(|e| e.to_string())?.filter(|p| p.archive.sha256 == archive_sha256) {
+            return Ok(active);
+        }
+        self.worker_index.read().map_err(|_| "Worker index lock poisoned")?.clone()?
             .into_iter()
             .find(|p| p.package_id == package_id && p.archive.sha256 == archive_sha256)
             .ok_or_else(|| {
@@ -1053,14 +1058,14 @@ impl AiHubNativeService {
         &self,
     ) -> Result<super::native_worker_package::IndexedCatalog, String> {
         let observed = self.observe_catalog().await?;
-        let published = self.worker_index.read().map_err(|_| "Worker index lock poisoned")?.clone()?;
+        let (offers, updates) = self.worker_offers()?;
         let mut catalog = super::native_worker_package::IndexedCatalog {
-            published,
+            updates,
             cuda_ready: observed.cuda_ready,
             tensorrt_ready: observed.tensorrt.is_some(),
             ..Default::default()
         };
-        for package in self.known_worker_packages()? {
+        for package in offers {
             if !package.is_active(&self.worker_package_root()) || !package.has_retained_archive(&self.worker_package_root()) {
                 if worker_store::active_package(&self.worker_package_root(), &package.package_id).map_err(|e| e.to_string())?.is_none() {
                     catalog.discovered.push(package);
@@ -1094,10 +1099,8 @@ impl AiHubNativeService {
         observed: &CatalogObservation,
     ) -> Result<Vec<WorkerPackagePlan>, String> {
         let mut plans = Vec::new();
-        for package in self
-            .known_worker_packages()?
-            .into_iter()
-            .filter(|package| package.package_id == "rvc-v2" && package.is_active(&self.worker_package_root()) && package.has_retained_archive(&self.worker_package_root()))
+        if let Some(package) = worker_store::active_package(&self.worker_package_root(), "rvc-v2")
+            .map_err(|e| e.to_string())?.filter(|p| p.has_retained_archive(&self.worker_package_root()))
         {
             match self.plan_for_package(package, observed).await {
                 Ok(plan) => plans.push(plan),
@@ -1112,9 +1115,9 @@ impl AiHubNativeService {
         package_id: &str,
         archive_sha256: &str,
     ) -> Result<WorkerPackagePlan, String> {
-        let package = self
-            .resolve_worker_package(package_id, archive_sha256)
-            .await?;
+        let package = self.worker_offers()?.0.into_iter()
+            .find(|p| p.package_id == package_id && p.archive.sha256 == archive_sha256)
+            .ok_or("Worker changed. Refresh the catalog.")?;
         let observed = self.observe_catalog().await?;
         let mut plan = self.plan_for_package(package, &observed).await?;
         if super::voice_set::VoiceRequirements::for_package(package_id, true)
@@ -1410,10 +1413,10 @@ impl AiHubNativeService {
         let mut entries = vec![self.recipe_entry(&plan, &metadata, &model_ids, &requests, preserve_execution, false, false, &mut runtimes)?];
         let mut pending_rvc = None;
         if selection.include_rvc {
-            let package = self.known_worker_packages()?.into_iter().find(|p| p.package_id == "rvc-v2")
+            let package = self.worker_offers()?.0.into_iter().find(|p| p.package_id == "rvc-v2")
                 .ok_or("RVC v2 is absent from the official worker index")?;
             let root = self.worker_package_root();
-            let cached = package.discovery_archive(&root).try_exists().map_err(|e| e.to_string())?;
+            let cached = worker_store::discovery_archive(&root, &package.package_id).map_err(|e| e.to_string())?.try_exists().map_err(|e| e.to_string())?;
             let available = if package.has_retained_archive(&root) {
                 Some(self.observed_package(package.clone(), &observed).await?)
             } else if cached {

@@ -1731,3 +1731,7 @@ The main Windows workspace now contains the Cycle 048 application patch, the loc
 ## API voice portrait navigation (2026-12-13)
 
 See the [Windows strip verification](RUNE_CUTOVER_HANDOFF.md#api-voice-portrait-strip-2026-12-13). Check rapid alternating arrows visually in Settings / Voice / API at fractional display scaling.
+
+## Worker updates (2026-12-13)
+
+See [Worker updates](RUNE_CUTOVER_HANDOFF.md#worker-updates-2026-12-13). Verify the disabled checking state visually on the next live update. Keep archive selection inside the installer.

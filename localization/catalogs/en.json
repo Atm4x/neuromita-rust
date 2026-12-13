@@ -2643,6 +2643,10 @@
     "source": "Необязательно",
     "translation": "Optional"
   },
+  "rune.hub.verifying-install": {
+    "source": "Проверка установки…",
+    "translation": "Verifying installation…"
+  },
   "rune.hub.install-complete": {
     "source": "Установка подтверждена каталогом.",
     "translation": "Installation confirmed by catalog."

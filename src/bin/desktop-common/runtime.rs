@@ -352,7 +352,7 @@ pub enum WorkerBrowserCommand {
         digest: String,
         backend: Option<NativeBackend>,
     },
-    PrepareRecipe { id: String, digest: String, model: Option<String>, replace_archive: Option<String> },
+    PrepareRecipe { id: String, digest: String, model: Option<String>, update: bool },
     DiscoverRecipeRvc { selection: neuromita::ai_runtime::native_worker_recipe::WorkerRecipeSelection, revision: String },
     PreviewRecipe(neuromita::ai_runtime::native_worker_recipe::WorkerRecipeSelection),
     ConfirmRecipe {
@@ -421,7 +421,7 @@ pub enum WorkerBrowserUpdate {
     Plan(Box<WorkerPackagePlan>),
     RecipePrepared {
         already_installed: bool,
-        package: Box<WorkerPackagePlan>,
+        package: Option<Box<WorkerPackagePlan>>,
         selection: neuromita::ai_runtime::native_worker_recipe::WorkerRecipeSelection,
         review: Result<Box<neuromita::ai_runtime::native_worker_recipe::WorkerRecipePlan>, String>,
     },
@@ -481,27 +481,27 @@ impl WorkerBrowserSelection {
                 .install_worker_package(&id, &digest, backend)
                 .await
                 .map(|reused| WorkerBrowserUpdate::Installed { reused, warning: None }),
-            WorkerBrowserCommand::PrepareRecipe { id, digest, model, replace_archive } => {
-                let mut selection = neuromita::ai_runtime::native_worker_recipe::WorkerRecipeSelection {
-                    model_ids: Vec::new(),
-                    include_rvc: false,
-                    replace_archive, package_id: id, archive_sha256: digest,
-                };
-                if selection.replace_archive.is_some() {
-                    selection.model_ids = owner.worker_update_models(&selection).await?;
+            WorkerBrowserCommand::PrepareRecipe { id, digest, model, update } => {
+                if update {
+                    let plan = owner.prepare_worker_update(&id, &digest, &cancel).await?;
+                    return Ok(WorkerBrowserUpdate::RecipePrepared {
+                        package: None, selection: plan.selection.clone(), review: Ok(Box::new(plan)),
+                        already_installed: false,
+                    });
                 }
+                let mut selection = neuromita::ai_runtime::native_worker_recipe::WorkerRecipeSelection {
+                    model_ids: Vec::new(), include_rvc: false,
+                    replace_archive: None, package_id: id, archive_sha256: digest,
+                };
                 owner.prepare_worker_package(&selection.package_id, &selection.archive_sha256, &cancel).await?;
                 if cancel.is_cancelled() { return Err("Installation cancelled".into()); }
                 let package = owner.worker_package_plan(&selection.package_id, &selection.archive_sha256).await?;
-                selection.include_rvc = selection.replace_archive.is_none()
-                    && selection.package_id == "silero-tts" && !package.rvc_available;
-                if selection.replace_archive.is_none() {
-                    selection.model_ids = package.initial_recipe_models(model.as_deref())?;
-                }
+                selection.include_rvc = selection.package_id == "silero-tts" && !package.rvc_available;
+                selection.model_ids = package.initial_recipe_models(model.as_deref())?;
                 let review = owner.preview_worker_recipe(selection.clone()).await.map(Box::new);
                 let already_installed = review.as_ref().is_ok_and(|plan| plan.already_installed(&package));
                 Ok(WorkerBrowserUpdate::RecipePrepared {
-                    package: Box::new(package), selection, review, already_installed,
+                    package: Some(Box::new(package)), selection, review, already_installed,
                 })
             }
             WorkerBrowserCommand::DiscoverRecipeRvc { selection, revision } => owner.discover_recipe_rvc(selection, &revision, &cancel).await.map(|plan| WorkerBrowserUpdate::RecipePlan(Box::new(plan))),
