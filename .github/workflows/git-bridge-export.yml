@@ -50,3 +50,5 @@ jobs:
 # Export install/navigation fixes for integration into Rune cutover.
 
 # Re-export Rune install/navigation HEAD 17781f44 for local Git Bridge checkout (2026-12-02).
+
+# Re-export current branch HEAD for Git Bridge library refresh (2026-12-15).
