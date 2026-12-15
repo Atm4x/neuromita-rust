@@ -525,6 +525,9 @@ fn recipe_review(s: &State, recipe: &RecipeSession, layer: &mut Vec<El>) -> El {
         };
     }
     if let Some(plan) = &recipe.plan {
+        if updating && plan.entries.iter().flat_map(|entry| &entry.models).any(|model| model.bytes > 0) {
+            result = result.child(body(s.t(tr::hub_update_weights())).wrap());
+        }
         let line = |title: String, size: String, installed: bool| {
             row().w_full().min_h(23.0).items_center().gap(8.0).child(label(title,12.0,500.0,TEXT).grow(1.0).wrap())
                 .child(label(if installed { s.t(tr::hub_installed()) } else { size },11.0,450.0,MUTED))

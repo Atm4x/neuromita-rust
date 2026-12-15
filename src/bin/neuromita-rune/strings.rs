@@ -155,7 +155,7 @@ pub fn hub_wait() -> LocalizedText {
     i18n("rune.hub.wait", "Загрузка каталога моделей…")
 }
 pub fn hub_weights() -> LocalizedText {
-    i18n("rune.hub.weights", "Веса проверены")
+    i18n("rune.hub.weights", "Веса установлены")
 }
 pub fn hub_worker() -> LocalizedText {
     i18n("rune.hub.worker", "Воркер установлен")
@@ -2710,6 +2710,9 @@ pub fn hub_removed() -> LocalizedText {
 }
 pub fn hub_stop_worker() -> LocalizedText { i18n("rune.hub.stop-worker", "Остановить воркер") }
 pub fn hub_update_stops_worker() -> LocalizedText { i18n("rune.hub.update-stops-worker", "Обновление остановит работающие модели этого пакета.") }
+pub fn hub_update_weights() -> LocalizedText {
+    i18n("rune.hub.update-weights", "Часть весов отсутствует или отличается от новой поставки. При подтверждении установятся официальные файлы. Сохраните свои изменения перед обновлением.")
+}
 
 pub fn hub_recipe_rvc_optional() -> LocalizedText { i18n("rune.hub.recipe-rvc-optional", "Добавить RVC v2") }
 

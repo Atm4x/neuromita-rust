@@ -71,6 +71,12 @@ struct NativeState {
     indexed_speech: HashMap<NativeSpeechKind, Arc<IndexedSpeechSession>>,
 }
 
+#[derive(Clone, Copy)]
+enum WeightCheck {
+    Presence,
+    Integrity,
+}
+
 struct CatalogObservation {
     hardware: super::system_hardware::SystemHardware,
     settings: Option<AppSettings>,
@@ -1140,13 +1146,14 @@ impl AiHubNativeService {
         package: WorkerPackage,
         observed: &CatalogObservation,
     ) -> Result<WorkerPackagePlan, String> {
-        self.observed_package(package, observed).await.map(|(plan, _)| plan)
+        self.observed_package(package, observed, WeightCheck::Presence).await.map(|(plan, _)| plan)
     }
 
     async fn observed_package(
         &self,
         package: WorkerPackage,
         observed: &CatalogObservation,
+        check: WeightCheck,
     ) -> Result<(WorkerPackagePlan, PackageMetadata), String> {
         let root = self.worker_package_root();
         let (mut plan, metadata) =
@@ -1174,7 +1181,7 @@ impl AiHubNativeService {
                         && record.request.model_id == receipt.model_id
                         && record.service == Some(receipt.service) =>
                 {
-                    self.verify_resource(&metadata, &record)
+                    self.check_resource(&metadata, &record, check)
                         .await
                         .map(|_| ())
                 }
@@ -1203,10 +1210,11 @@ impl AiHubNativeService {
         Ok((plan, metadata))
     }
 
-    async fn verify_resource(
+    async fn check_resource(
         &self,
         metadata: &PackageMetadata,
         record: &InstalledWorkerResource,
+        check: WeightCheck,
     ) -> Result<IndexedWorkerModel, String> {
         let model = metadata
             .installed_model(
@@ -1224,7 +1232,10 @@ impl AiHubNativeService {
             model
                 .weights
                 .directory(&model.storage)
-                .and_then(|directory| model.weights.verify_installed(&directory))
+                .and_then(|directory| match check {
+                    WeightCheck::Presence => model.weights.check_presence(&directory),
+                    WeightCheck::Integrity => model.weights.verify_installed(&directory),
+                })
                 .map_err(|error| error.to_string())?;
             Ok(model)
         })
@@ -1379,7 +1390,7 @@ impl AiHubNativeService {
         if selection.replace_archive.is_none() && !package.is_active(&self.worker_package_root()) {
             return Err("A staged worker requires an explicit update review".into());
         }
-        let (plan, metadata) = self.observed_package(package, &observed).await?;
+        let (plan, metadata) = self.observed_package(package, &observed, WeightCheck::Integrity).await?;
         if !plan.package_verified { return Err("Install and verify the worker first".into()); }
         let mut runtimes = Vec::new();
         let mut requests = BTreeMap::new();
@@ -1421,7 +1432,7 @@ impl AiHubNativeService {
             let root = self.worker_package_root();
             let cached = worker_store::discovery_archive(&root, &package.package_id).map_err(|e| e.to_string())?.try_exists().map_err(|e| e.to_string())?;
             let available = if package.has_retained_archive(&root) {
-                Some(self.observed_package(package.clone(), &observed).await?)
+                Some(self.observed_package(package.clone(), &observed, WeightCheck::Integrity).await?)
             } else if cached {
                 let (mut plan, metadata) = native_worker_package::cached_recipe_plan(&self.sources.workers, &root, package.clone(), &observed.hardware, &self.stop).await.map_err(|e| e.to_string())?;
                 observed.populate_execution(&mut plan);
@@ -1712,7 +1723,7 @@ impl AiHubNativeService {
             if !record.request.local_artifacts.iter().map(|(key, artifact)| (key, &artifact.file)).eq(request.local_artifacts.iter().map(|(key, artifact)| (key, &artifact.file))) {
                 return Err("Updated model inputs changed after review".into());
             }
-            self.verify_resource(&metadata, record).await?;
+            self.check_resource(&metadata, record, WeightCheck::Integrity).await?;
         }
         self.publish_worker_update(&previous, &entry.package, &old, plan.settings_revision, knowledge, cancel).await
     }
@@ -2593,7 +2604,7 @@ impl AiHubNativeService {
         if !plan.package_verified {
             return Err("Installed worker package failed verification".into());
         }
-        let model = self.verify_resource(&metadata, record).await?;
+        let model = self.check_resource(&metadata, record, WeightCheck::Presence).await?;
         Ok((plan, model))
     }
 

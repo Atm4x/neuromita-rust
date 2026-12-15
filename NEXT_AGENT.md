@@ -1743,3 +1743,7 @@ See [Rune refresh](RUNE_CUTOVER_HANDOFF.md#rune-refresh-2026-12-15). Keep upstre
 ## Cycle 069 (2026-12-15)
 
 See [Cycle 069](RUNE_CUTOVER_HANDOFF.md#cycle-069-2026-12-15). Investigate avoiding repeated full weight hashing during catalog refresh while preserving integrity checks before execution. No startup I/O optimization applied.
+
+## Local weights (2026-12-15)
+
+See [Local weights](RUNE_CUTOVER_HANDOFF.md#local-weights-2026-12-15). Weight hashes are checked during installation and update. Preserve local substitutions at launch. Remaining startup I/O includes worker archive, binary and GPU runtime checks.

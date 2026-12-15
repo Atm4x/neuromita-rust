@@ -1549,7 +1549,7 @@ pub(super) async fn launch_model(
         model.verify_package().map_err(|e| e.to_string())?;
         model
             .weights
-            .verify_installed(&weights_dir)
+            .check_presence(&weights_dir)
             .map_err(|e| e.to_string())?;
         if backend == NativeBackend::Cuda {
             args.extend(

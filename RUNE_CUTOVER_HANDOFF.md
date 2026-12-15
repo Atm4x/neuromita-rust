@@ -591,3 +591,7 @@ Pinned upstream dev ea34e641df703271db152fd57aa3d8f016a74680 after 0795787a. Car
 ## Cycle 069 (2026-12-15)
 
 Applied the Cycle 054–069 patch over 71e6aee5. Moved local Hub update handling to contracts and native_jobs. Five architecture checks passed and Core audit found an acyclic order across 59 modules. Offline GUI built and launched. The guide test collided with the running GameLink port. Desktop tests now bind an ephemeral loopback port and the rerun passed alongside three Hub checks. All test targets type-checked. The running EXE predates the test port adjustment. Startup process counters showed 19.49 GB read and 149,983 bytes written. Catalog verification hashes installed weights and index refresh can trigger another pass.
+
+## Local weights (2026-12-15)
+
+Inventory and launch check safe paths and nonempty weight files. Local replacements may differ in size and content. Install, update and reuse still verify SHA-256. Rune warns before downloading replacement weights. The Windows debug build launched and 31 Core and 23 desktop tests passed. Process I/O read counters reached 3.32 GB after 20 seconds versus 19.49 GB in the previous startup observation. These are process counters, not physical disk totals. No personal weights were changed.

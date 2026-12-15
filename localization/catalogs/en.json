@@ -2348,8 +2348,12 @@
     "translation": "Could not load choices"
   },
   "rune.hub.weights": {
-    "source": "Веса проверены",
-    "translation": "Weights verified"
+    "source": "Веса установлены",
+    "translation": "Weights installed"
+  },
+  "rune.hub.update-weights": {
+    "source": "Часть весов отсутствует или отличается от новой поставки. При подтверждении установятся официальные файлы. Сохраните свои изменения перед обновлением.",
+    "translation": "Some weights are missing or differ from the new release. Confirming installs the official files. Back up your changes before updating."
   },
   "rune.hub.worker": {
     "source": "Воркер установлен",
