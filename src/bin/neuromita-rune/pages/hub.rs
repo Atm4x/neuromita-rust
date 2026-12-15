@@ -6,7 +6,7 @@ use super::super::{
     strings as tr,
     theme::*,
 };
-use crate::desktop_common::runtime::{Command, VoiceSetAction};
+use crate::desktop_common::contracts::{Command, VoiceSetAction};
 use neuromita::{
     ai_runtime::{
         native_worker_package::WorkerBackendDependency,

@@ -8,7 +8,7 @@ use super::{ChatPresenter,ChatScope,ChatSelection,ChatSelectionPresenter,Convers
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub enum GroupPhase { Waiting, Running, Completed, Cancelled, Failed(String) }
 
-#[derive(Debug,Clone)]
+#[derive(Debug,Clone,PartialEq,Eq)]
 pub struct GroupTurn {
     pub scope:ChatScope,
     pub timeline:TimelineSelection,

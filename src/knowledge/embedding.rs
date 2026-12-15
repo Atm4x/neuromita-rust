@@ -1,39 +1,6 @@
 use std::{future::Future, pin::Pin, sync::Arc};
 
-use thiserror::Error;
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct EmbeddingSpace {
-    pub backend: String,
-    pub model: String,
-    pub protocol: String,
-    pub dimensions: usize,
-}
-
-impl EmbeddingSpace {
-    pub fn new(
-        backend: &str,
-        model: &str,
-        protocol: &str,
-        dimensions: usize,
-    ) -> Result<Self, EmbeddingError> {
-        if [backend, model, protocol]
-            .iter()
-            .any(|s| s.trim().is_empty())
-            || !(1..=3072).contains(&dimensions)
-        {
-            return Err(EmbeddingError::Configuration(
-                "invalid embedding space".into(),
-            ));
-        }
-        Ok(Self {
-            backend: backend.into(),
-            model: model.into(),
-            protocol: protocol.into(),
-            dimensions,
-        })
-    }
-}
+pub use crate::retrieval_contract::EmbeddingSpace;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EmbeddingPurpose {
@@ -41,24 +8,7 @@ pub enum EmbeddingPurpose {
     Document,
 }
 
-#[derive(Debug, Clone, Error, PartialEq, Eq)]
-pub enum EmbeddingError {
-    #[error("invalid embedding configuration: {0}")]
-    Configuration(String),
-    #[error("embedding transport failure: {0}")]
-    Transport(String),
-    #[error("embedding provider HTTP {0}")]
-    Http(u16),
-    #[error("invalid embedding result: {0}")]
-    Response(String),
-    #[error("embedding model space mismatch: expected {expected:?}, received {actual:?}")]
-    ModelSpaceMismatch {
-        expected: Box<EmbeddingSpace>,
-        actual: Box<EmbeddingSpace>,
-    },
-    #[error("semantic retrieval context has been superseded")]
-    StaleKnowledge,
-}
+pub use crate::retrieval_contract::EmbeddingError;
 
 #[derive(Debug, Clone)]
 pub struct Embedding {

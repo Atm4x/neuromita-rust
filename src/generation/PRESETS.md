@@ -48,16 +48,15 @@ Multimodal parts and native tool histories are outside the present text contract
 
 ## Invariant
 
-`ChatApi::reply`, `ChatApi::react`, and `ChatApi::initiate` express *what to do*, never a provider, model, preset or transport configuration. A pending `GenerationCommand` stores only character, operation, target/instruction, source and audience. It does **not** resolve or retain a preset at admission.
+`ChatApi::reply`, `ChatApi::react`, and `ChatApi::initiate` express *what to do*, never a provider, model, preset or transport configuration. The command carries character, operation, target/instruction, source and audience.
 
-At exactly one point, **after dequeue and immediately before beginning LLM generation**, the generation executor reads the currently configured preset assignment for `(CharacterId, operation)` and the active preset ID. It resolves the ID against the configured preset catalog, **materializes/clones a fully owned `GenerationPreset`**, then supplies that value to `GenerationRequest::new(context, preset, prepared_knowledge)`. No additional preset settings reads or re-resolution occur for that attempt, including retries.
+At admission the request owner captures the settings snapshot, resolves the operation's assigned preset against the catalog and materializes an owned `GenerationPreset`. The admitted request retains that configuration (and the applicable prompt snapshot); execution consumes it without consulting the settings or preset catalog again. Missing configuration fails admission explicitly. This supersedes the earlier dequeue-time resolution rule.
 
-- Queued commands pick up edited assignments and active presets on their eventual execution.
-- A running command retains the preset value selected at its start even if assignments or preset definitions change later.
+- Queued and running requests retain the configuration accepted at admission. Edits affect subsequent admissions.
 - Different operations (`Reply`, `React`, `Initiate`) can have different assigned preset IDs for the same character.
 - `Active` is a tagged selection, not a magic integer ID. A specified but missing ID is an explicit failure; never silently fall back.
-- `Character` and `SessionTimeline` never own or choose presets; this is application configuration and executor policy.
-- Built-in character assignment defaults use an exhaustive `match` on `CharacterId`, so adding a new variant requires compiler-visible maintenance.
+- `Character` and `SessionTimeline` never own or choose presets; this is application configuration and admission policy.
+- Built-in character assignment defaults use an exhaustive `match` on `CharacterId`.
 - No additional version reconciliation, background synchronization or per-request settings subscriptions are required for this selection rule.
 
 ## Scope of initial implementation
@@ -68,9 +67,9 @@ The existing CLI-configured Gemini preset seeds the catalog's default ID. `AppSe
 
 A preset *definition* is a standalone user configuration, not a field in `AppSettings`. `PresetRecord` owns a name and validated provider definition; `PresetCatalog` owns stable IDs and `create/update/delete/list`. The optional `PresetRepository` stores a versioned catalog JSON separate from application settings, and the JSON repository writes via a temporary file and rename. Failed persistence does not publish an in-memory edit. IDs are not reused after deletion.
 
-Gemini definitions store the **name** of an environment variable (`credential_env`) rather than an API key. Credentials are resolved only when materializing the preset for a queued generation. An absent credential fails explicitly; it never becomes a fake request or an implicit fallback to another preset. `EnvironmentPresetCredentials` is the default; an injected `PresetCredentials` allows deterministic tests. Definitions are validated at CRUD boundaries. `PresetCatalog::open(runtime, repository, credentials)` loads persistent definitions and may reserve runtime-only bootstrap entries for the current CLI; runtime bootstrap entries cannot be edited through catalog CRUD.
+Gemini definitions store the **name** of an environment variable (`credential_env`) rather than an API key. Credentials are resolved only when materializing the preset at admission. An absent credential fails explicitly; it never becomes a fake request or an implicit fallback to another preset. `EnvironmentPresetCredentials` is the default; an injected `PresetCredentials` allows deterministic tests. Definitions are validated at CRUD boundaries. `PresetCatalog::open(runtime, repository, credentials)` loads persistent definitions and may reserve runtime-only bootstrap entries for the current CLI; runtime bootstrap entries cannot be edited through catalog CRUD.
 
-`PresetApi` exposes catalog operations to application clients; it does not own character assignments or call `ChatApi`. A running generation continues to hold its cloned `GenerationPreset` after a catalog edit or deletion; a pending generation sees the current catalog on its one resolve point.
+`PresetApi` exposes catalog operations to application clients; it does not own character assignments or call `ChatApi`. An admitted generation (queued or running) continues to hold its owned `GenerationPreset` after a catalog edit or deletion; subsequent admissions resolve against the current catalog.
 
 **2026-11-02, persistent application bootstrap:** `ApplicationConfig::persistent` opens separate `presets.json` and `settings.json` under a configured data directory; CLI uses it instead of `minimal()`. A missing settings file bootstraps an initial profile; corrupt files and read errors fail explicitly. The runtime-only Gemini default (ID 0) remains a bootstrap preset supplied via `--model` and `GEMINI_API_KEY`. Saved user definitions are assigned stable IDs above it. The CLI directory is specified with `--data-dir` or `NEUROMITA_DATA_DIR`, otherwise platform configuration directories are used. This does not make SessionTimeline persistent (its current CLI storage remains transient).
 

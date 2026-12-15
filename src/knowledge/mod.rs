@@ -1,6 +1,7 @@
 //! Deterministic knowledge selection over caller-owned, snapshot-scoped facts.
 //! The embedding port is an abstraction; provider implementations live outside this module.
 
+pub mod actions;
 pub mod document_generation;
 pub mod document_index;
 pub mod embedding;
@@ -9,6 +10,7 @@ pub(crate) mod generation_fusion;
 pub mod graph;
 pub mod graph_retrieval;
 pub mod history_generation;
+pub mod historical_recall;
 pub mod history_retrieval;
 pub mod history_window;
 pub mod maintenance;

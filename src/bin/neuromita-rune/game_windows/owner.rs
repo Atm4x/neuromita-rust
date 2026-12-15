@@ -1,5 +1,5 @@
 //! UI-only game projections and commands. The game rules and durable sessions stay in Core.
-use crate::desktop_common::runtime::{Command, SeaBattleView};
+use crate::desktop_common::contracts::{Command, SeaBattleView};
 use neuromita::{character::CharacterId, games::{UserGameCommand, chess::{ChessDifficulty, ChessProjection, ChessResult}, seabattle::Orientation}, presentation::ChessAction};
 use super::State;
 

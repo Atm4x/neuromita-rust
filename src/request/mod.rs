@@ -1,3 +1,5 @@
+mod game_actions;
+pub use game_actions::{GameActions, GameOutcome};
 mod admission;
 mod diagnostics;
 mod handler;

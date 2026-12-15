@@ -70,7 +70,7 @@ pub(crate) enum PresenterRead {
     },
     NativeWorkerPackages {},
     LegacyModelsPlan {
-        request: crate::migration::legacy_models::LegacyModelsRequest,
+        request: crate::ai_runtime::legacy_models::LegacyModelsRequest,
     },
     VoiceSetPlan {
         selection: crate::ai_runtime::voice_set::VoiceSetReference,
@@ -473,28 +473,6 @@ fn messages_json(
 }
 
 impl PresenterProbe {
-    fn validate_character_profile(
-        &self,
-        character: CharacterId,
-        profile: &CharacterSettings,
-    ) -> Result<(), String> {
-        if let Some(name) = profile.prompt_set.as_deref() {
-            self.prompt_folder.validate_selection(character, name)?;
-        }
-        for selection in [
-            profile.presets.reply,
-            profile.presets.react,
-            profile.presets.initiate,
-        ] {
-            if let PresetSelection::Specific(id) = selection {
-                self.presets
-                    .require(id)
-                    .map_err(|error| error.to_string())?;
-            }
-        }
-        Ok(())
-    }
-
     pub(crate) async fn admin_read(&self, query: PresenterRead) -> Result<Value, String> {
         match query {
             PresenterRead::ChatSelection {} => Ok(json!({"source":"chat_selection_presenter",
@@ -1219,7 +1197,7 @@ impl PresenterProbe {
                     SettingsArea::DocumentGeneration => json!(v.document_generation),
                     SettingsArea::Tts => {
                         json!({"enabled":v.speech.tts.enabled,"backend":v.speech.tts.backend,
-                        "local_model_id":v.speech.tts.local_model_id,"local_language":v.speech.tts.local_language,
+                        "local_model_id":v.speech.selected_model_id(crate::ai_runtime::AiService::Tts).unwrap_or_default(),"local_language":v.speech.tts.local_language,
                         "local_auto_load":v.speech.tts.local_auto_load,"api_model":v.speech.tts.api_model,
                         "preferences":v.speech.tts,"voice_set":v.speech.voice_set,"rvc_model":v.speech.rvc_model,"tts_conversion":v.speech.tts_conversion,
                         "model":v.speech.model_for(crate::ai_runtime::AiService::Tts)})
@@ -1546,18 +1524,12 @@ impl PresenterProbe {
                         .voice
                         .voice
                         .set(serde_json::from_value::<String>(value).map_err(|e| e.to_string())?),
-                    SettingsField::MemoryDedupEnabled => {
-                        let mut s = p.memory.state.get();
-                        s.model_add_dedup_enabled =
-                            serde_json::from_value(value).map_err(|e| e.to_string())?;
-                        p.memory.state.set(s)
-                    }
-                    SettingsField::MemoryDedupThreshold => {
-                        let mut s = p.memory.state.get();
-                        s.threshold_per_mille =
-                            serde_json::from_value(value).map_err(|e| e.to_string())?;
-                        p.memory.state.set(s)
-                    }
+                    SettingsField::MemoryDedupEnabled => p.set_memory_dedup_enabled(
+                        serde_json::from_value(value).map_err(|e| e.to_string())?,
+                    ),
+                    SettingsField::MemoryDedupThreshold => p.set_memory_dedup_threshold(
+                        serde_json::from_value(value).map_err(|e| e.to_string())?,
+                    ),
                     SettingsField::SectionVisibility => {
                         #[derive(Deserialize)]
                         #[serde(deny_unknown_fields)]
@@ -1582,19 +1554,8 @@ impl PresenterProbe {
                 expected_revision,
                 profile,
             } => {
-                let current = self
-                    .settings
-                    .characters
-                    .profile(character)
-                    .map_err(|e| e.to_string())?;
-                if current.revision() != expected_revision {
-                    return Err("stale character settings revision".into());
-                }
-                self.validate_character_profile(character, &profile)?;
-                let saved = self
-                    .settings
-                    .characters
-                    .save_profile(&current, profile)
+                let saved = self.settings.characters
+                    .save_profile_at(character, expected_revision, profile)
                     .map_err(|e| e.to_string())?;
                 Ok(
                     json!({"source":"characters_settings_presenter","character":character,"revision":saved.revision()}),
@@ -1625,7 +1586,6 @@ impl PresenterProbe {
                         edited.presets.initiate = selection;
                     }
                 }
-                self.validate_character_profile(character, &edited)?;
                 let saved = self
                     .settings
                     .characters
@@ -1651,7 +1611,6 @@ impl PresenterProbe {
                 }
                 let mut edited = current.settings().clone();
                 edited.prompt_set = prompt_set;
-                self.validate_character_profile(character, &edited)?;
                 let saved = self
                     .settings
                     .characters

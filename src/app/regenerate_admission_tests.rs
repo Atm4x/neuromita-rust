@@ -230,8 +230,8 @@ async fn successful_request_is_queued_once_on_the_exact_child_admission() {
         record.snapshot().metadata.intent,
         TurnIntent::Reply(fixture.source.original_input)
     );
-    assert!(record.admitted_settings().is_some());
-    assert!(record.admitted_preset().is_some());
+    assert_eq!(record.admitted_settings().revision, fixture.settings_owner.snapshot_all().unwrap().revision);
+    assert_eq!(record.admitted_preset().template().model(), "model");
     assert_eq!(
         owner
             .at_event(fixture.source.original_input)
@@ -2035,8 +2035,8 @@ async fn same_branch_queue_admission_is_one_durable_receipt_and_one_dispatch() {
     );
     assert_eq!(fixture.queue.try_recv().unwrap(), handle.id());
     assert!(fixture.queue.try_recv().is_err());
-    assert!(record.admitted_settings().is_some());
-    assert!(record.admitted_preset().is_some());
+    assert_eq!(record.admitted_settings().revision, fixture.settings_owner.snapshot_all().unwrap().revision);
+    assert_eq!(record.admitted_preset().template().model(), "model");
     let owner = fixture.timeline.lock().unwrap();
     assert_eq!(owner.selection().branch_id, original_branch);
     assert!(owner.anchor().through > fixture.fence.at.through);
@@ -2776,3 +2776,23 @@ mod b83;
 #[cfg(feature = "sqlite-system")]
 #[path = "regenerate_b84_tests.rs"]
 mod b84;
+
+#[tokio::test]
+async fn owned_game_followup_uses_local_admission_and_preserves_origin() {
+    use crate::{games::{GamePolicy, ReactionInvite}, request::RequestSource};
+    let mut f = fixture(TimelineConfig::Transient, 8, true).await;
+    let invite = ReactionInvite {
+        event_id: f.source.original_input,
+        instruction: Arc::from("match follow-up"),
+        auto_gated: true,
+    };
+    let disabled = GamePolicy { auto_reactions: false, ..GamePolicy::default() };
+    assert!(f.api.submit_game_invite(&disabled, f.source.character, invite.clone(), RequestSource::GameFollowUp).is_none());
+    assert!(f.queue.try_recv().is_err());
+    let enabled = GamePolicy::default();
+    let handle = f.api.submit_game_invite(&enabled, f.source.character, invite.clone(), RequestSource::GameFollowUp).unwrap().unwrap();
+    assert_eq!(f.queue.try_recv().unwrap(), handle.id());
+    assert_eq!(handle.snapshot().metadata.source, RequestSource::GameFollowUp);
+    f.api.close();
+    assert!(f.api.submit_game_invite(&enabled, f.source.character, invite, RequestSource::GameFollowUp).unwrap().is_err());
+}

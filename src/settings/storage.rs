@@ -6,7 +6,13 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use super::python_presets::sha256_hex;
+use crate::portable::file_publication::{atomic_replace, writer_lock};
+
+fn storage_error(error: std::io::Error) -> SettingsError {
+    SettingsError::Storage(error.to_string())
+}
+
+use crate::portable::sha256_hex;
 use super::{
     AppSettings, PythonSettingsMigration, PythonSettingsPreview, SettingsError,
     SettingsImportFormat, SettingsInstanceLease, SettingsTransfer, SettingsTransferError,
@@ -20,7 +26,7 @@ pub struct StoredSettings {
 }
 
 pub trait SettingsRepository: Send + Sync + 'static {
-    /// Validates the current document before publishing settings; does not migrate old formats.
+    /// Validates the document before publishing settings; boundary normalization does not write it.
     fn migrate(&self) -> Result<(), SettingsError>;
     fn load(&self) -> Result<StoredSettings, SettingsError>;
     fn save(&self, settings: &StoredSettings) -> Result<(), SettingsError>;
@@ -175,7 +181,7 @@ impl JsonSettingsRepository {
         &self,
         bytes: &[u8],
     ) -> Result<(PythonSettingsPreview, PythonSettingsFileReview), SettingsError> {
-        let _lock = writer_lock(&self.path)?;
+        let _lock = writer_lock(&self.path).map_err(storage_error)?;
         self.python_review_snapshot(bytes)
     }
 
@@ -241,7 +247,7 @@ impl JsonSettingsRepository {
         approved: Option<&PythonSettingsFileReview>,
     ) -> Result<PythonImportOutcome, SettingsError> {
         let _instance = self.maintenance_lock()?;
-        let _lock = writer_lock(&self.path)?;
+        let _lock = writer_lock(&self.path).map_err(storage_error)?;
         let (mut preview, actual) = self.python_review_snapshot(bytes)?;
         if let Some(approved) = approved {
             if actual != *approved {
@@ -274,7 +280,7 @@ impl JsonSettingsRepository {
         } else {
             None
         };
-        atomic_replace(&self.path, &encoded)?;
+        atomic_replace(&self.path, &encoded).map_err(storage_error)?;
         preview.transfer = transfer;
         Ok(PythonImportOutcome {
             preview,
@@ -394,86 +400,13 @@ impl SettingsRepository for LeasedJsonSettingsRepository {
 /// Serializes cooperating writers using a stable sidecar lock, then publishes
 /// one complete file. Directory/power-loss durability is not promised.
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), SettingsError> {
-    let _lock = writer_lock(path)?;
-    atomic_replace(path, bytes)
-}
-
-/// Explicitly releases the OS lock independently of inherited file handles.
-pub(crate) struct SettingsWriterLease {
-    file: std::fs::File,
-}
-
-impl Drop for SettingsWriterLease {
-    fn drop(&mut self) {
-        let _ = self.file.unlock();
-    }
-}
-
-pub(crate) fn writer_lock(path: &Path) -> Result<SettingsWriterLease, SettingsError> {
-    let name = path
-        .file_name()
-        .ok_or_else(|| SettingsError::Storage("settings path has no file name".into()))?;
-    let mut lock_name = name.to_os_string();
-    lock_name.push(".lock");
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path.with_file_name(lock_name))
-        .map_err(|error| SettingsError::Storage(error.to_string()))?;
-    file.lock()
-        .map_err(|error| SettingsError::Storage(error.to_string()))?;
-    Ok(SettingsWriterLease { file })
-}
-
-pub(crate) fn atomic_replace(path: &Path, bytes: &[u8]) -> Result<(), SettingsError> {
-    let name = path
-        .file_name()
-        .ok_or_else(|| SettingsError::Storage("settings path has no file name".into()))?;
-    let mut temporary = name.to_os_string();
-    temporary.push(format!(".{}.tmp", uuid::Uuid::new_v4()));
-    let temporary = path.with_file_name(temporary);
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(&temporary)
-        .map_err(|error| SettingsError::Storage(error.to_string()))?;
-    let result = (|| {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&temporary, path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    result.map_err(|error| SettingsError::Storage(error.to_string()))
+    let _lock = writer_lock(path).map_err(storage_error)?;
+    atomic_replace(path, bytes).map_err(storage_error)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
-    #[test]
-    fn writer_unlocks_while_inherited_descriptor_is_still_open() {
-        let root = std::env::temp_dir().join(format!("settings-lock-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&root).unwrap();
-        let path = root.join("settings.json");
-        let first = writer_lock(&path).unwrap();
-        let inherited = first.file.try_clone().unwrap();
-        drop(first);
-        let second = writer_lock(&path).unwrap();
-        drop(second);
-        drop(inherited);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
     #[test]
     fn rejects_previous_dev_document_without_rewriting() {
         let path =

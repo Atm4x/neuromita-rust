@@ -213,6 +213,7 @@ async fn static_apis_restart_without_crossing_application_lifetimes() {
         Err(ApplicationError::Busy)
     ));
     let old_anchor = app.at();
+    let old_audio = app.presenter().audio_input.clone();
     let old_chat = app.presenter().chat.clone();
     let old_characters = app.presenter().characters.clone();
     let old_volume = app.presenter().settings.voice.volume.clone();
@@ -223,7 +224,7 @@ async fn static_apis_restart_without_crossing_application_lifetimes() {
 
     let accepted = reply("first", "accepted before restart").unwrap();
     let call = next(&mut calls).await;
-    assert_eq!(call.context.history.events.len(), 1);
+    assert_eq!(call.context.view.count(), 1);
     assert_eq!(call.context.view.count(), 1);
     call.reply
         .send(Arc::from("first accepted response"))
@@ -309,6 +310,9 @@ async fn static_apis_restart_without_crossing_application_lifetimes() {
         RequestState::Cancelled
     ));
     assert!(old_chat.snapshot().closed);
+    assert!(matches!(old_audio.devices().await, Err(neuromita::audio::device::DeviceError::Stopped(_))));
+    assert!(matches!(old_audio.start_test("unused", "unused").await, Err(neuromita::audio::device::DeviceError::Stopped(_))));
+    assert!(!old_audio.observe_test().borrow().running);
     assert!(
         old_chat
             .snapshot()
@@ -374,6 +378,7 @@ async fn static_apis_restart_without_crossing_application_lifetimes() {
             .is_err()
     );
     assert!(old_chat.cancel(active.id()).is_err());
+    assert!(matches!(old_audio.start_test("unused", "unused").await, Err(neuromita::audio::device::DeviceError::Stopped(_))));
     assert!(matches!(
         old_volume.set(Volume::new(99).unwrap()),
         Err(SettingsError::Stopped)
@@ -399,7 +404,7 @@ async fn static_apis_restart_without_crossing_application_lifetimes() {
     let request = reply("second", "new application").unwrap();
     let call = next(&mut calls).await;
     assert_eq!(call.model, "second");
-    assert_eq!(call.context.history.events.len(), 1);
+    assert_eq!(call.context.view.count(), 1);
     assert_eq!(call.context.view.count(), 1);
     call.reply
         .send(Arc::from("second accepted response"))

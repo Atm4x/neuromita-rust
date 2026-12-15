@@ -1,6 +1,5 @@
 use super::super::state::State;
-use crate::desktop_common::{runtime::Command,dataset::{Action as DatasetAction,DatasetView}};
-use crate::desktop_common::receipt_task::DatasetOperation;
+use crate::desktop_common::contracts::{Command, DatasetOperation, dataset::{Action as DatasetAction, DatasetView}};
 use rune::TextEdit;
 
 pub(in crate::desktop) struct DatasetDraft {
@@ -101,7 +100,7 @@ impl DatasetUi {
     pub fn observe_query(&mut self, ticket: uuid::Uuid, result: Result<Box<DatasetView>,String>) -> bool {
         if self.operation != Some(DatasetOperation::Query(ticket)) { return false; }
         self.operation=None;
-        self.clear=false;
+        self.clear=self.clear && result.as_ref().is_ok_and(|v|v.active.as_ref().is_some_and(|a|a.clear_revision.is_some()));
         if let Ok(view)=&result { self.draft.observe(view); }
         self.view=Some(result);
         true
@@ -133,14 +132,25 @@ impl State {
             if !s.dataset_ui.finish_folder(ticket,result.ok().flatten()) { tx.live_only(); }
         });
     }
-    pub fn dataset_active(&self)->Option<&crate::desktop_common::dataset::ActiveDataset>{self.dataset_ui.view.as_ref()?.as_ref().ok()?.active.as_ref()}
-    pub fn dataset_query(&mut self,action:DatasetAction,query:crate::desktop_common::dataset::Query){
+    pub fn dataset_active(&self)->Option<&crate::desktop_common::contracts::dataset::ActiveDataset>{self.dataset_ui.view.as_ref()?.as_ref().ok()?.active.as_ref()}
+    pub fn dataset_query(&mut self,action:DatasetAction,query:crate::desktop_common::contracts::dataset::Query){
         let ticket = uuid::Uuid::new_v4();
         if self.engine_live()&&!self.dataset_ui.busy()&&self.dispatch(Command::Dataset(ticket,action,query)){
             self.dataset_ui.begin_query(ticket);
         }
     }
     pub fn dataset_action(&mut self,action:DatasetAction){let query=self.dataset_active().map(|v|v.query.clone()).unwrap_or_default();self.dataset_query(action,query);}
+    pub fn review_dataset_clear(&mut self){
+        if self.dataset_ui.busy(){return;}
+        let Some(active)=self.dataset_active()else{return;};
+        self.dataset_action(DatasetAction::ReviewClear{directory:active.directory.clone()});
+        if self.dataset_ui.busy(){self.dataset_ui.clear=true;}
+    }
+    pub fn confirm_dataset_clear(&mut self,directory:&std::path::Path,revision:&neuromita::finetune::DatasetRevision){
+        if !self.dataset_ui.clear||self.dataset_ui.busy(){return;}
+        if !self.dataset_active().is_some_and(|active|active.directory==directory&&active.clear_revision.as_ref()==Some(revision)){return;}
+        self.dataset_action(DatasetAction::Clear{directory:directory.to_owned(),revision:revision.clone()});
+    }
     pub fn refresh_dataset(&mut self){self.dataset_action(DatasetAction::Refresh);}
     pub fn save_dataset(&mut self){let draft=&self.dataset_ui.draft;if draft.conflict{return;}if let (Some(expected),Ok(next))=(draft.base.clone(),draft.value()){self.dataset_action(DatasetAction::Save{expected,next});}}
     pub fn open_dataset_browser(&mut self){if !self.engine_live()||self.dataset_ui.busy(){return;}if let Some(active)=self.dataset_active(){self.dataset_ui.browser=Some(DatasetBrowser::new(&active.query.filters));self.dataset_ui.clear=false;}}
@@ -150,7 +160,7 @@ impl State {
         self.dataset_action(DatasetAction::Inspect{directory:active.directory.clone(),id});
         if self.dataset_ui.busy(){if let Some(b)=&mut self.dataset_ui.browser{b.preview=Some(id);}}
     }
-    pub fn apply_dataset_filters(&mut self){if let Some(filters)=self.dataset_ui.browser.as_ref().and_then(|b|b.filters().ok()){self.dataset_query(DatasetAction::Refresh,crate::desktop_common::dataset::Query{filters,offset:0});}}
+    pub fn apply_dataset_filters(&mut self){if let Some(filters)=self.dataset_ui.browser.as_ref().and_then(|b|b.filters().ok()){self.dataset_query(DatasetAction::Refresh,crate::desktop_common::contracts::dataset::Query{filters,offset:0});}}
     pub fn export_dataset(&mut self,format:neuromita::finetune::ExportFormat,path:std::path::PathBuf){
         if !self.engine_live()||self.dataset_ui.busy(){return;}
         let Some(active)=self.dataset_active()else{return;};

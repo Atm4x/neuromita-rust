@@ -3,7 +3,7 @@ mod download;
 pub(super) mod choices;
 pub(super) use download::{DownloadUi, DownloadChange};
 use super::{state::State, strings};
-use crate::desktop_common::runtime::{
+use crate::desktop_common::contracts::{
     Command, SpeechSelector, WorkerBrowserCommand, WorkerBrowserUpdate, VoiceSetAction, HubWorkerAction,
 };
 use neuromita::{
@@ -896,8 +896,8 @@ impl Hub {
         true
     }
 
-    pub fn voice_set_result(&mut self, ticket: uuid::Uuid, result: Result<crate::desktop_common::runtime::VoiceSetUpdate, String>) -> bool {
-        use crate::desktop_common::runtime::VoiceSetUpdate;
+    pub fn voice_set_result(&mut self, ticket: uuid::Uuid, result: Result<crate::desktop_common::contracts::VoiceSetUpdate, String>) -> bool {
+        use crate::desktop_common::contracts::VoiceSetUpdate;
         if !self.take_pending(Pending::VoiceSet, ticket) { return false; }
         match result {
             Ok(VoiceSetUpdate::Plan(plan)) => self.confirmation = Some(Confirm::VoiceSet(plan)),

@@ -1861,7 +1861,7 @@ fn command_for_tool(name: &str, mut args: Map<String, Value>) -> Result<Value, E
             let request = args
                 .remove("request")
                 .ok_or_else(|| ErrorData::invalid_params("missing legacy Models request", None))?;
-            serde_json::from_value::<crate::migration::legacy_models::LegacyModelsRequest>(
+            serde_json::from_value::<crate::ai_runtime::legacy_models::LegacyModelsRequest>(
                 request.clone(),
             )
             .map_err(|_| ErrorData::invalid_params("invalid legacy Models request", None))?;

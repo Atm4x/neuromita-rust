@@ -1,6 +1,6 @@
 //! Snapshot-fenced memory editor. Canonical mutation and transfer stay in Core.
 use super::{settings_kit as sk, state::State, theme::*};
-use crate::desktop_common::runtime::{
+use crate::desktop_common::contracts::{
     CharacterMemoryAction as Action, CharacterMemoryOutcome as Outcome, Command,
     MemoryMaintenancePlan as Plan, MemoryMaintenanceRequest as Maintenance,
 };

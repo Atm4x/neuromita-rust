@@ -1,6 +1,6 @@
 //! Local editor drafts; catalog ownership and persistence stay in PresetsPresenter.
 use super::{state::State, strings as tr};
-use crate::desktop_common::runtime::{Command, PresetEditorAction as Action, PresetEditorOutcome};
+use crate::desktop_common::contracts::{Command, PresetEditorAction as Action, PresetEditorOutcome};
 use neuromita::{
     generation::{CredentialReference, MessageTransform, MessageTransformKind, PresetConnectionEdit, PresetGenerationEdit, PresetId, SecretKey},
     presentation::{PresetView, PresetsPresenter, PresetsView, ProviderOption},

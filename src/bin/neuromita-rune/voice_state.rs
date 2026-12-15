@@ -1,6 +1,6 @@
 //! Independent Telegram and cloud-voice editors. Core retains the provider sessions and configuration.
 use super::{settings_state::Edit, state::State};
-use crate::desktop_common::runtime::{Command, RemoteVoiceAction};
+use crate::desktop_common::contracts::{Command, RemoteVoiceAction};
 use neuromita::{
     character::CharacterId,
     remote_voice::{RemoteVoiceConfig, RemoteVoiceConfiguration, RemoteVoicePreset},
@@ -226,7 +226,7 @@ impl CloudVoiceUi {
     }
     pub fn observe(&mut self, snapshot: RemoteVoiceConfiguration) -> bool {
         if self.revision.is_some_and(|revision| revision >= snapshot.revision) { return false; }
-        let status = crate::desktop_common::runtime::remote_message(&snapshot.phase);
+        let status = crate::desktop_common::cloud_tasks::remote_message(&snapshot.phase);
         // The observed revision is part of every mounted action's admission scope.
         // Even a visually identical new revision must refresh those callbacks.
         // A new connection starts a fresh observation epoch. Never rebase against a previous owner.

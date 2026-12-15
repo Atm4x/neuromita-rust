@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
@@ -13,7 +13,7 @@ use crate::{
     games::GamePolicy,
     generation::{
         GenerationError, GenerationObserver, GenerationRequest, LlmConversation, PreparedRequest,
-        PresetCatalog, ProviderReply, ResponseGenerator,
+        ProviderReply, ResponseGenerator,
     },
     interaction::TurnIntent,
     knowledge::{
@@ -29,7 +29,6 @@ use crate::{
         runtime::KnowledgeRuntime,
     },
     settings::HistoryGenerationMode,
-    settings::SettingsOwner,
     timeline::selection::TimelineSelection,
     voice::{VoiceError, VoiceOptions, VoiceProvider},
 };
@@ -55,8 +54,7 @@ pub(crate) struct MessageHandler {
     pub(crate) generator: Arc<ResponseGenerator>,
     pub(crate) knowledge: Arc<KnowledgeRuntime>,
     pub(crate) voice: Arc<dyn VoiceProvider>,
-    pub(crate) settings: Arc<SettingsOwner>,
-    pub(crate) presets: Arc<PresetCatalog>,
+    pub(crate) admission: Weak<ChatApiState>,
     pub(crate) prompt_preparation: super::prompt_preparation::PromptPreparation,
     pub(crate) finetune: Option<FineTuneCollector>,
     pub(crate) selection_updates: watch::Receiver<TimelineSelection>,
@@ -134,22 +132,12 @@ impl MessageHandler {
         stop: CancellationToken,
     ) {
         let id = record.snapshot().metadata.id;
-        let settings = match record
-            .admitted_settings()
-            .map(Ok)
-            .unwrap_or_else(|| self.settings.snapshot_all())
-        {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                record.finish(RequestOutcome::InternalError(
-                    record.failure(error.to_string()),
-                ));
-                return;
-            }
-        };
+        let settings = record.admitted_settings();
         let voice_settings = settings.values.voice.clone();
         let voice_enabled = match message.source() {
-            RequestSource::Presenter | RequestSource::Scheduler => voice_settings.in_launcher,
+            RequestSource::Presenter | RequestSource::Scheduler | RequestSource::GameFollowUp => {
+                voice_settings.in_launcher
+            }
             RequestSource::Client(_) => voice_settings.in_launcher,
             RequestSource::Game(_) => voice_settings.in_game,
         };
@@ -209,29 +197,7 @@ impl MessageHandler {
                 != HistoryGenerationMode::Off,
         };
         record.prepared(context.clone());
-        let preset_id = settings
-            .values
-            .selected_preset(message.character_id(), message.intent());
-        let preset = match record
-            .admitted_preset()
-            .map(Some)
-            .map(Ok)
-            .unwrap_or_else(|| self.presets.get(preset_id))
-        {
-            Ok(Some(preset)) => preset,
-            Ok(None) => {
-                record.finish(RequestOutcome::InternalError(
-                    record.failure(format!("assigned preset {:?} does not exist", preset_id)),
-                ));
-                return;
-            }
-            Err(error) => {
-                record.finish(RequestOutcome::InternalError(
-                    record.failure(error.to_string()),
-                ));
-                return;
-            }
-        };
+        let preset = record.admitted_preset();
         record.set_redaction_values(preset.diagnostic_redaction_values());
         record.set_preset_description(format!("{:?}", preset));
         let mut observer = self
@@ -633,17 +599,12 @@ impl MessageHandler {
             return;
         }
         if let Some(invite) = accepted.game_invite.clone()
-            && (!invite.auto_gated || self.games.auto_reactions)
+            && let Some(admission) = self.admission.upgrade()
+            && let Some(Err(error)) = admission.submit_game_invite(
+                &self.games, message.character_id(), invite, RequestSource::GameFollowUp,
+            )
         {
-            let request = crate::request::ReactRequest::new(
-                message.character_id(),
-                invite.event_id,
-                invite.instruction,
-                RequestSource::Presenter,
-            );
-            if let Err(error) = crate::api::ChatApi::react(request) {
-                tracing::warn!(%error, "game follow-up reaction was not admitted");
-            }
+            tracing::warn!(%error, "game follow-up reaction was not admitted");
         }
         let outcome = match voice_error {
             Some(error) => RequestOutcome::VoiceGenerationFailed {

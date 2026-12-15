@@ -72,7 +72,7 @@ fn rune_reactivity_sandbox_request_projection_ignores_nonvisual_observations() {
     let mut unrelated = request(2, CharacterId::Kind, TurnIntent::Initiate, RequestState::Pending);
     let publish = |rt: &mut Runtime<State>, revision, current: &RequestView, unrelated: &RequestView| {
         let next = snapshot(revision, 0, vec![current.clone(), unrelated.clone()], vec![]);
-        rt.update_if(|s, tx| s.apply_rendered(UiUpdate::Conversation(origin, next), tx));
+        rt.update_if(|s, tx| s.apply_rendered(Update::Snapshot(origin, next), tx));
         frame(rt);
     };
     publish(&mut rt, 1, &current, &unrelated);
@@ -146,8 +146,8 @@ fn rune_reactivity_sandbox_hidden_observations_keep_latest_state_without_root_re
     for revision in 1..=4 {
         let r = Arc::make_mut(&mut current.snapshot); r.revision = revision; r.streamed_text = Some(format!("chunk {revision}").into());
         let next = snapshot(revision, 0, vec![current.clone()], vec![]);
-        rt.update_if(|s, tx| s.apply_rendered(UiUpdate::Conversation(origin, next), tx));
-        rt.update_if(|s, tx| s.apply_rendered(UiUpdate::Draft(SpeechDraftSnapshot { selection, revision, draft: format!("draft {revision}") }), tx));
+        rt.update_if(|s, tx| s.apply_rendered(Update::Snapshot(origin, next), tx));
+        rt.update_if(|s, tx| s.apply_rendered(Update::SpeechDraft(SpeechDraftSnapshot { selection, revision, draft: format!("draft {revision}") }), tx));
         frame(&mut rt);
         assert_eq!(rt.stats.rebuilds, baseline);
         assert_eq!(rt.state.sandbox_ui.conversation.snapshot().unwrap().requests.revision, revision);
@@ -155,7 +155,7 @@ fn rune_reactivity_sandbox_hidden_observations_keep_latest_state_without_root_re
     }
     let foreign = ChatOrigin { selection_revision: origin.selection_revision - 1, ..origin };
     let stale = snapshot(99, 0, vec![], vec![]);
-    rt.update_if(|s, tx| s.apply_rendered(UiUpdate::Conversation(foreign, stale), tx));
+    rt.update_if(|s, tx| s.apply_rendered(Update::Snapshot(foreign, stale), tx));
     frame(&mut rt);
     assert_eq!(rt.state.sandbox_ui.conversation.snapshot().unwrap().requests.revision, 4);
     assert_eq!(rt.stats.rebuilds, baseline);
@@ -203,7 +203,7 @@ fn rune_reactivity_sandbox_projection_reindexes_after_prune_and_acceptance() {
 
 #[test]
 fn rune_reactivity_camera_settings_observe_hidden_conversation_and_send_gate() {
-    use crate::desktop_common::capture::View;
+    use crate::desktop_common::contracts::capture::View;
     use neuromita::settings::SettingsArea;
     use super::super::settings_state::Tab;
     let (mut state, mut commands) = State::fixture_with_command_channel();
@@ -223,35 +223,35 @@ fn rune_reactivity_camera_settings_observe_hidden_conversation_and_send_gate() {
     assert!(!enabled(&rt));
     let baseline = rt.stats.rebuilds;
     let stale = ChatOrigin { selection_revision: 0, ..origin };
-    rt.update_if(|s, tx| s.apply_rendered(UiUpdate::Conversation(stale, snapshot(1, 0, vec![], vec![])), tx));
+    rt.update_if(|s, tx| s.apply_rendered(Update::Snapshot(stale, snapshot(1, 0, vec![], vec![])), tx));
     frame(&mut rt);
     assert_eq!(rt.stats.rebuilds, baseline);
     assert!(!enabled(&rt));
-    rt.update_if(|s, tx| s.apply_rendered(UiUpdate::Conversation(origin, snapshot(1, 0, vec![], vec![])), tx));
+    rt.update_if(|s, tx| s.apply_rendered(Update::Snapshot(origin, snapshot(1, 0, vec![], vec![])), tx));
     frame(&mut rt);
     assert!(rt.state.camera_controls_ready());
     assert!(enabled(&rt));
     assert!(rt.stats.rebuilds > baseline);
     let baseline = rt.stats.rebuilds;
-    rt.update_if(|s, tx| s.apply_rendered(UiUpdate::Conversation(origin, snapshot(2, 0, vec![], vec![])), tx));
+    rt.update_if(|s, tx| s.apply_rendered(Update::Snapshot(origin, snapshot(2, 0, vec![], vec![])), tx));
     frame(&mut rt);
     assert_eq!(rt.stats.rebuilds, baseline);
     rt.update_if(|s, _| { s.navigate(Page::Sandbox); s.sandbox_ui.composer.editor.replace_text("pending send"); s.submit_message(); s.navigate(Page::Settings); true });
     rt.settle_all(); frame(&mut rt);
-    let Command::SubmitChat(ticket,o,crate::desktop_common::runtime::ChatSubmission::Text(text)) = commands.try_recv().unwrap() else { panic!("expected send"); };
+    let Command::SubmitChat(ticket,o,crate::desktop_common::contracts::ChatSubmission::Text(text)) = commands.try_recv().unwrap() else { panic!("expected send"); };
     assert_eq!(o,origin);
     assert_eq!(text,"pending send");
-    rt.update_if(|s, tx| s.apply_rendered(UiUpdate::ChatError(origin,"unrelated chat operation".into()), tx));
+    rt.update_if(|s, tx| s.apply_rendered(Update::ChatError(origin,"unrelated chat operation".into()), tx));
     frame(&mut rt);
     assert!(rt.state.sandbox_ui.message_pending());
     assert!(!rt.state.camera_controls_ready());
     assert!(!enabled(&rt));
     let baseline = rt.stats.rebuilds;
-    rt.update_if(|s, tx| s.apply_rendered(UiUpdate::ChatReceipt(uuid::Uuid::new_v4(),origin,Ok(())), tx));
+    rt.update_if(|s, tx| s.apply_rendered(Update::ChatReceipt(uuid::Uuid::new_v4(),origin,Ok(())), tx));
     frame(&mut rt);
     assert_eq!(rt.stats.rebuilds, baseline);
     assert!(!enabled(&rt));
-    rt.update_if(|s, tx| s.apply_rendered(UiUpdate::ChatReceipt(ticket,origin,Ok(())), tx));
+    rt.update_if(|s, tx| s.apply_rendered(Update::ChatReceipt(ticket,origin,Ok(())), tx));
     frame(&mut rt);
     assert!(rt.state.camera_controls_ready());
     assert!(enabled(&rt));
@@ -273,7 +273,7 @@ fn rune_reactivity_thumbnail_pump_has_explicit_ingress() {
     let mut message = message(1, MessageRole::User);
     message.fields.insert("content".into(), serde_json::to_value(assets.iter().cloned().map(|asset| TimelineMessagePart::Image { asset }).collect::<Vec<_>>()).unwrap());
     let id = message.event_id;
-    assert!(state.apply(UiUpdate::Conversation(origin, snapshot(1, 1, vec![], vec![message]))));
+    assert!(state.apply(Update::Snapshot(origin, snapshot(1, 1, vec![], vec![message]))));
     let selection = state.sandbox_ui.conversation.snapshot().unwrap().selection;
     let key = |part: usize| ThumbnailKey { event: id, part, asset: assets[part].clone() };
     // Queue through actual visibility ingress; only one request can be outstanding.
@@ -284,12 +284,12 @@ fn rune_reactivity_thumbnail_pump_has_explicit_ingress() {
         _ => panic!("expected thumbnail request"),
     };
     for i in 0..4 {
-        state.apply(UiUpdate::GameLinkSessions(Some(i)));
+        state.apply(Update::GameLinkSessions(Some(i)));
         assert!(commands.try_recv().is_err());
     }
-    assert!(!state.apply(UiUpdate::MessageImage(origin, uuid::Uuid::new_v4(), Err("wrong ticket".into()))));
+    assert!(!state.apply(Update::MessageImage(origin, uuid::Uuid::new_v4(), Err("wrong ticket".into()))));
     assert!(commands.try_recv().is_err());
-    assert!(state.apply(UiUpdate::MessageImage(origin, ticket, Err("fixture decode".into()))));
+    assert!(state.apply(Update::MessageImage(origin, ticket, Err("fixture decode".into()))));
     assert!(matches!(commands.try_recv().unwrap(), Command::ReadMessageImage(o, _, e, 1, _) if o == origin && e == id));
     println!("thumbnail pump: four unrelated observations and a stale receipt dispatch nothing; matching receipt advances next visible key");
 }
@@ -321,7 +321,7 @@ fn sandbox_stream_ingress_frame_profile() {
         }).collect();
         let mut current = request(1, CharacterId::Crazy, TurnIntent::Initiate, RequestState::Processing(ProcessingStage::GeneratingText));
         let initial = snapshot(1, count as u64, vec![current.clone()], history);
-        rt.update_if(|s, tx| s.apply_rendered(UiUpdate::Conversation(origin, initial), tx));
+        rt.update_if(|s, tx| s.apply_rendered(Update::Snapshot(origin, initial), tx));
         rt.frame(0.016); rt.settle_all(); frame(&mut rt);
         let before = rt.stats.rebuilds;
         let version = rt.state.sandbox_ui.conversation.history().version(true);
@@ -337,7 +337,7 @@ fn sandbox_stream_ingress_frame_profile() {
             let start = Instant::now();
             let next = request_tick(rt.state.sandbox_ui.conversation.snapshot().unwrap(), tick + 2, vec![current.clone()]);
             let built = Instant::now();
-            rt.update_if(|s, tx| s.apply_rendered(UiUpdate::Conversation(origin, next), tx));
+            rt.update_if(|s, tx| s.apply_rendered(Update::Snapshot(origin, next), tx));
             let admitted = Instant::now();
             rt.frame(0.05);
             let rendered = Instant::now();
@@ -377,7 +377,7 @@ fn stream_runtime(viewport: (f32,f32), scale: f32, count: usize) -> (Runtime<Sta
         m
     }).collect();
     let current = request(1, CharacterId::Crazy, TurnIntent::Initiate, RequestState::Processing(ProcessingStage::GeneratingText));
-    rt.update_if(|s, tx| s.apply_rendered(UiUpdate::Conversation(origin, snapshot(1, count as u64, vec![current.clone()], history)), tx));
+    rt.update_if(|s, tx| s.apply_rendered(Update::Snapshot(origin, snapshot(1, count as u64, vec![current.clone()], history)), tx));
     rt.frame(0.016); rt.settle_all(); rt.frame(0.016);
     (rt, origin, current)
 }
@@ -388,7 +388,7 @@ fn stream_tick(rt: &mut Runtime<State>, origin: ChatOrigin, current: &mut Reques
     r.streamed_text = Some(value.into());
     let revision = r.revision;
     let next = request_tick(rt.state.sandbox_ui.conversation.snapshot().unwrap(), revision, vec![current.clone()]);
-    rt.update_if(|s, tx| s.apply_rendered(UiUpdate::Conversation(origin, next), tx) || force_root);
+    rt.update_if(|s, tx| s.apply_rendered(Update::Snapshot(origin, next), tx) || force_root);
     rt.frame(0.05);
 }
 
@@ -562,7 +562,7 @@ fn sparse_history_scenario(copy: bool, record: bool) -> PaintTrace {
         next.at.through+=1;
         next.actionable_messages=Arc::new(messages.iter().map(|m|m.event_id).collect());
         next.messages=messages;next.participants=markers.clone();
-        rt.update_if(|s,tx|s.apply_rendered(UiUpdate::Conversation(origin,next),tx));
+        rt.update_if(|s,tx|s.apply_rendered(Update::Snapshot(origin,next),tx));
         for _ in 0..16 {rt.frame(0.016);capture(rt);}
     };
     rt.update(|s,_|Arc::make_mut(s.settings.as_mut().unwrap()).values.interface.chat_presentation.show_system_messages=true);
@@ -686,7 +686,7 @@ fn rune_reactivity_confirmation_admits_only_matching_visible_transition() {
     rt.settle_all();frame(&mut rt);
     let before=rt.stats.rebuilds;
     let preview=|rt:&mut Runtime<State>,id,op| {
-        rt.update_if(|s,tx|s.apply_rendered(UiUpdate::ChangePreviewReceipt(id,origin,Ok((op,3))),tx));frame(rt);
+        rt.update_if(|s,tx|s.apply_rendered(Update::ChangePreviewReceipt(id,origin,Ok((op,3))),tx));frame(rt);
     };
     preview(&mut rt,uuid::Uuid::new_v4(),ConversationChange::ClearMessages);
     preview(&mut rt,ticket,ConversationChange::ResetContext);
@@ -698,7 +698,7 @@ fn rune_reactivity_confirmation_admits_only_matching_visible_transition() {
     let before=rt.stats.rebuilds;
     preview(&mut rt,ticket,ConversationChange::ClearMessages);
     let decision=|rt:&mut Runtime<State>,id,owner| {
-        rt.update_if(|s,tx|s.apply_rendered(UiUpdate::ChangeDecisionReceipt(id,owner,Ok(())),tx));frame(rt);
+        rt.update_if(|s,tx|s.apply_rendered(Update::ChangeDecisionReceipt(id,owner,Ok(())),tx));frame(rt);
     };
     decision(&mut rt,uuid::Uuid::new_v4(),origin);
     decision(&mut rt,ticket,ChatOrigin{selection_revision:0,..origin});
@@ -727,7 +727,7 @@ fn rune_reactivity_structured_memo_tracks_payload_expansion_and_scope() {
     reply.fields.insert("content".into(),serde_json::to_value(vec![ResponseSegment{text:"first-segment".into(),emotions:vec!["joy".into()],..Default::default()}]).unwrap());
     let mut next=snapshot(1,101,vec![],vec![reply]);
     Arc::make_mut(&mut next.accepted_replies).insert(id,AcceptedReplyDetails{state_change:None,effects:vec![AcceptedReplyEffect::ReminderToolResult("first-effect".into())]});
-    rt.update_if(|s,tx|s.apply_rendered(UiUpdate::Conversation(origin,next),tx));
+    rt.update_if(|s,tx|s.apply_rendered(Update::Snapshot(origin,next),tx));
     frame(&mut rt);rt.settle_all();frame(&mut rt);
     let key=format!("sandbox-structured-{}",id.0);
     let body=format!("sandbox-structured-body-{}",id.0);
@@ -763,7 +763,7 @@ fn rune_reactivity_structured_memo_tracks_payload_expansion_and_scope() {
     rt.secondary_down(x,y);rt.secondary_up(x,y);frame(&mut rt);rt.settle_all();frame(&mut rt);
     assert!(rt.state.sandbox_ui.messages.menu.is_some_and(|m|m.0==system));
     let mut settings=rt.state.settings.as_deref().unwrap().clone();
-    let update=|settings:&neuromita::settings::SettingsSnapshot|UiUpdate::Settings(Box::new(crate::desktop_common::administration::AdministrationSnapshot{
+    let update=|settings:&neuromita::settings::SettingsSnapshot|Update::Administration(Box::new(crate::desktop_common::contracts::AdministrationSnapshot{
         settings:Arc::new(settings.clone()),presets:neuromita::presentation::PresetsView{revision:20,records:vec![],providers:vec![],parameters:vec![]},prompt_sets:vec![],
     }));
     settings.revision+=1;settings.values.interface.chat_presentation.show_system_messages=false;
@@ -815,7 +815,7 @@ fn mixed_history_workload(count: usize, viewport: (f32,f32), scale: f32) {
     let target_index=(count/2/8)*8;
     let target=key(target_index);
     let mut current=request(1,origin.character,TurnIntent::Initiate,RequestState::Processing(ProcessingStage::GeneratingText));
-    rt.update_if(|s,tx|s.apply_rendered(UiUpdate::Conversation(origin,snapshot(1,count as u64,vec![current.clone()],history)),tx));
+    rt.update_if(|s,tx|s.apply_rendered(Update::Snapshot(origin,snapshot(1,count as u64,vec![current.clone()],history)),tx));
     rt.frame(0.016);rt.settle_all();frame(&mut rt);
     let mut max_mounted=0;
     let mut max_cached=0;
@@ -827,7 +827,7 @@ fn mixed_history_workload(count: usize, viewport: (f32,f32), scale: f32) {
             while let Ok(command)=commands.try_recv() {
                 if let Command::ReadMessageImage(o,_,_,_,ticket)=command {
                     assert_eq!(o,origin);requests+=1;
-                    rt.update_if(|s,tx|s.apply_rendered(UiUpdate::MessageImage(o,ticket,Ok(png.to_vec())),tx));
+                    rt.update_if(|s,tx|s.apply_rendered(Update::MessageImage(o,ticket,Ok(png.to_vec())),tx));
                 }
             }
             clock+=0.016;
@@ -854,7 +854,7 @@ fn mixed_history_workload(count: usize, viewport: (f32,f32), scale: f32) {
         let old=rt.state.sandbox_ui.conversation.snapshot().unwrap();
         let mut next=request_tick(old,old.requests.revision+1,vec![request.clone()]);next.at.through+=1;
         next.actionable_messages=Arc::new(messages.iter().map(|m|m.event_id).collect());next.messages=messages;
-        rt.update_if(|s,tx|s.apply_rendered(UiUpdate::Conversation(origin,next),tx));
+        rt.update_if(|s,tx|s.apply_rendered(Update::Snapshot(origin,next),tx));
     };
     let mut appended=(*original).clone();appended.push(Arc::new(make(count)));
     let appended=Arc::new(appended);
@@ -899,12 +899,12 @@ fn mixed_history_workload(count: usize, viewport: (f32,f32), scale: f32) {
     let request=Arc::make_mut(&mut current.snapshot);
     request.revision+=1;request.durable_resolution=Some(DurableRequestResolution::AcceptedElsewhere(EventId::new()));
     let next=request_tick(rt.state.sandbox_ui.conversation.snapshot().unwrap(),request.revision,vec![current.clone()]);
-    rt.update_if(|s,tx|s.apply_rendered(UiUpdate::Conversation(origin,next),tx));step(&mut rt,16);
+    rt.update_if(|s,tx|s.apply_rendered(Update::Snapshot(origin,next),tx));step(&mut rt,16);
     assert!(rt.state.sandbox_ui.conversation.active_request().is_none());
     assert!(rt.find("sandbox-streamed-label").is_none());
     let mut branch=snapshot(1000,8,vec![],(0..8).map(|i|make(count+10+i)).collect());
     branch.at.branch_id=uuid::Uuid::from_u128(99999);branch.selection=TimelineSelection{branch_id:BranchId(branch.at.branch_id),generation:2};
-    rt.update_if(|s,tx|s.apply_rendered(UiUpdate::Conversation(origin,branch),tx));step(&mut rt,24);
+    rt.update_if(|s,tx|s.apply_rendered(Update::Snapshot(origin,branch),tx));step(&mut rt,24);
     assert_eq!(rt.state.sandbox_ui.conversation.history().len(true),8);
     assert!(rt.state.sandbox_ui.conversation.history().message_index(EventId(uuid::Uuid::from_u128(100+target_index as u128))).is_none());
     assert!(rt.find("sandbox-streamed-label").is_none());
@@ -959,7 +959,7 @@ fn mixed_copy_trace(count: usize, viewport: (f32, f32), scale: f32, copies: bool
     rt.add_font(include_bytes!("../../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
     let history = (0..count).map(mixed_history_message).collect();
     let current = request(1,origin.character,TurnIntent::Initiate,RequestState::Processing(ProcessingStage::GeneratingText));
-    rt.update_if(|s,tx|s.apply_rendered(UiUpdate::Conversation(origin,snapshot(1,count as u64,vec![current],history)),tx));
+    rt.update_if(|s,tx|s.apply_rendered(Update::Snapshot(origin,snapshot(1,count as u64,vec![current],history)),tx));
     rt.frame(0.016); rt.settle_all(); frame(&mut rt);
     let png = include_bytes!("../../../../assets/avatars/crazy.png");
     let mut clock = 0.0;
@@ -967,7 +967,7 @@ fn mixed_copy_trace(count: usize, viewport: (f32, f32), scale: f32, copies: bool
         while let Ok(command) = commands.try_recv() {
             if let Command::ReadMessageImage(o,_,_,_,ticket) = command {
                 assert_eq!(o,origin);
-                rt.update_if(|s,tx|s.apply_rendered(UiUpdate::MessageImage(o,ticket,Ok(png.to_vec())),tx));
+                rt.update_if(|s,tx|s.apply_rendered(Update::MessageImage(o,ticket,Ok(png.to_vec())),tx));
                 // Only the diagnostic synchronizes decode completion before sampling.
                 rt.state.sandbox_ui.messages.thumbnails.wait_cached_decodes();
             }
@@ -1119,19 +1119,19 @@ fn sandbox_mixed_copy_10000_dpi125() { mixed_copy_diagnostic(10000,(1120.0,680.0
 
 #[test]
 fn rune_reactivity_chat_receipts_preserve_hidden_draft_and_shared_error() {
-    use crate::desktop_common::runtime::ChatSubmission;
+    use crate::desktop_common::contracts::ChatSubmission;
     let (mut state, mut commands) = State::fixture_with_command_channel();
     state.connection = Connection::Connected("fixture".into());
     state.settings = Some(crate::desktop::settings_state::fixture());
     state.selection = Some(ChatSelection { character: CharacterId::Crazy, revision: 1 });
     state.navigate(Page::Sandbox);
     let origin = state.origin().unwrap();
-    assert!(state.apply(UiUpdate::Conversation(origin, snapshot(1, 0, vec![], vec![]))));
+    assert!(state.apply(Update::Snapshot(origin, snapshot(1, 0, vec![], vec![]))));
     let mut rt = Runtime::new(state, crate::desktop::view, (1440.0, 900.0), Env::new(true, 1.0));
     rt.add_font(include_bytes!("../../../../assets/fonts/fontawesome6-solid-6.7.2.ttf").as_slice());
     rt.settle_all(); frame(&mut rt);
     let publish = |rt: &mut Runtime<State>, ticket, o, result| {
-        rt.update_if(|s, tx| s.apply_rendered(UiUpdate::ChatReceipt(ticket,o,result), tx));
+        rt.update_if(|s, tx| s.apply_rendered(Update::ChatReceipt(ticket,o,result), tx));
         frame(rt);
     };
     let mut submit = |rt: &mut Runtime<State>, draft: &str, hidden: bool| {

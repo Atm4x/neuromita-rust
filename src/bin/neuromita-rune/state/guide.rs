@@ -2,7 +2,7 @@
 use super::Page;
 use super::State;
 use super::super::{guide_window::GuideWindow, pages::onboarding::{GuideAction, GuideSnapshot}};
-use crate::desktop_common::runtime::Command;
+use crate::desktop_common::contracts::Command;
 use neuromita::onboarding::{self, GuideChange};
 use rune::AppHandle;
 
@@ -170,7 +170,7 @@ mod tests {
     use super::*;
     use neuromita::settings::GuideLevel;
     use rune::{Env, Runtime};
-    use super::super::UiUpdate;
+    use super::super::Update;
 
     #[test]
     fn guide_receipts_are_exact_and_consumed_once() {
@@ -178,19 +178,19 @@ mod tests {
         s.onboarding.requires_guide = true;
         let request = s.guide.begin(GuideChange::Complete).unwrap();
         assert!(s.guide.begin(GuideChange::Page(1)).is_none());
-        assert!(!s.apply(UiUpdate::GuideSaved(request, GuideChange::MarkIncomplete)));
-        assert!(!s.apply(UiUpdate::GuideError(request.wrapping_add(1), "foreign".into())));
+        assert!(!s.apply(Update::GuidePersisted { request_id: request, change: GuideChange::MarkIncomplete }));
+        assert!(!s.apply(Update::GuideFailed { request_id: request.wrapping_add(1), error: "foreign".into() }));
         assert!(s.guide_pending());
-        assert!(s.apply(UiUpdate::GuideSaved(request, GuideChange::Complete)));
+        assert!(s.apply(Update::GuidePersisted { request_id: request, change: GuideChange::Complete }));
         assert!(!s.onboarding.requires_guide);
-        assert!(!s.apply(UiUpdate::GuideSaved(request, GuideChange::MarkIncomplete)));
-        assert!(!s.apply(UiUpdate::GuideError(request, "late".into())));
+        assert!(!s.apply(Update::GuidePersisted { request_id: request, change: GuideChange::MarkIncomplete }));
+        assert!(!s.apply(Update::GuideFailed { request_id: request, error: "late".into() }));
         assert!(s.error.is_none());
         let next = s.guide.begin(GuideChange::Level(GuideLevel::Full)).unwrap();
-        assert!(!s.apply(UiUpdate::GuideSaved(request, GuideChange::Complete)));
-        assert!(s.apply(UiUpdate::GuideError(next, "failed".into())));
+        assert!(!s.apply(Update::GuidePersisted { request_id: request, change: GuideChange::Complete }));
+        assert!(s.apply(Update::GuideFailed { request_id: next, error: "failed".into() }));
         assert!(!s.guide_pending());
-        assert!(!s.apply(UiUpdate::GuideSaved(next, GuideChange::Level(GuideLevel::Full))));
+        assert!(!s.apply(Update::GuidePersisted { request_id: next, change: GuideChange::Level(GuideLevel::Full) }));
         assert_eq!(s.error.as_deref(), Some("failed"));
     }
 
@@ -244,23 +244,23 @@ mod tests {
                 assert!(!rt.elements().iter().find(|e| e.key.as_deref() == Some("sandbox-header-guide") && !e.exiting).unwrap().focusable);
             }
             let before = rt.stats.rebuilds;
-            publish(&mut rt, UiUpdate::GuideSaved(ticket.wrapping_add(1), change.clone()));
+            publish(&mut rt, Update::GuidePersisted { request_id: ticket.wrapping_add(1), change: change.clone() });
             assert!(rt.state.guide_pending());
             assert_eq!(rt.stats.rebuilds,before);
-            publish(&mut rt, UiUpdate::GuideSaved(ticket, change.clone()));
+            publish(&mut rt, Update::GuidePersisted { request_id: ticket, change: change.clone() });
             assert!(!rt.state.guide_pending());
             assert_eq!(rt.stats.rebuilds > before, visible);
             if visible {
                 assert!(rt.elements().iter().find(|e| e.key.as_deref() == Some("sandbox-header-guide") && !e.exiting).unwrap().focusable);
             }
             let before = rt.stats.rebuilds;
-            publish(&mut rt, UiUpdate::GuideSaved(ticket, change));
+            publish(&mut rt, Update::GuidePersisted { request_id: ticket, change });
             assert_eq!(rt.stats.rebuilds,before);
         }
         rt.update(|s,_| { s.page = Page::Home; s.sandbox_ui.inspector_open = false; }); settle(&mut rt);
         let ticket = rt.state.guide.begin(GuideChange::Level(GuideLevel::Full)).unwrap();
         let before = rt.stats.rebuilds;
-        publish(&mut rt, UiUpdate::GuideError(ticket,"guide global error".into()));
+        publish(&mut rt, Update::GuideFailed { request_id: ticket, error: "guide global error".into() });
         assert_eq!(rt.state.error.as_deref(),Some("guide global error"));
         assert!(rt.stats.rebuilds > before);
         assert!(!rt.state.guide_pending());

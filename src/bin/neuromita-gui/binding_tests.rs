@@ -1152,15 +1152,14 @@ fn memory_render_and_contract(window: &AppWindow) {
                 .unwrap();
         })
         .unwrap();
-        let mut absent_dropdown = app.presenter().settings.asr.preferences.get();
-        absent_dropdown.recognizer_id.clear();
+        let absent_dropdown = app.presenter().settings.asr.preferences.get();
         super::super::settings::execute(
             app.presenter(),
             super::super::runtime::Command::SaveAsr(absent_dropdown, None),
         )
         .unwrap();
         assert_eq!(
-            app.presenter().settings.asr.preferences.get().recognizer_id,
+            app.presenter().settings.asr.model.get().unwrap().model_id,
             "whisper"
         );
         let initial_tools = app.presenter().settings.tools.state.get();

@@ -1,4 +1,4 @@
-use super::{Page, State, UiUpdate};
+use super::{Page, State, Update};
 use super::super::settings_state::Tab;
 use neuromita::{ai_runtime::{AiService, runtime_status::{RuntimePhase, RuntimeSnapshot, ServiceRuntimeStatus}}, settings::{SettingsArea, TtsBackend}};
 
@@ -106,7 +106,7 @@ impl State {
         })
     }
 
-    fn capture_visible_change(&self, next: &crate::desktop_common::capture::View) -> bool {
+    fn capture_visible_change(&self, next: &crate::desktop_common::contracts::capture::View) -> bool {
         if self.camera_settings_mounted() {
             // Camera options and callback inventory fence are the mounted dependencies.
             // Capture readiness is compared after admission by apply_rendered.
@@ -128,7 +128,7 @@ impl State {
         if available_changed && (capture.screen_allowed || capture.webcam_allowed) { return true; }
         if !capture.webcam_allowed || !next.available { return false; }
         capture.camera.device_id.as_deref().is_some_and(|id| {
-            let missing = |v: &crate::desktop_common::capture::View| !v.camera_ids.is_empty() && v.camera_index(id).is_none();
+            let missing = |v: &crate::desktop_common::contracts::capture::View| !v.camera_ids.is_empty() && v.camera_index(id).is_none();
             old.is_some_and(missing) != missing(next)
         })
     }
@@ -188,15 +188,15 @@ impl State {
         None
     }
 
-    pub(super) fn hub_settings_observation(&self, event: &UiUpdate) -> Option<HubSettingsObservation> {
+    pub(super) fn hub_settings_observation(&self, event: &Update) -> Option<HubSettingsObservation> {
         if self.page != Page::Settings || self.onboarding.requires_consent || self.onboarding.requires_guide { return None; }
         match event {
-            UiUpdate::HubDownload(..) if self.settings_observe(&[SettingsArea::AiEngine]) || self.knowledge_picker_mounted() => {
+            Update::NativeDownloadStatus { .. } if self.settings_observe(&[SettingsArea::AiEngine]) || self.knowledge_picker_mounted() => {
                 Some(HubSettingsObservation(HubSettingsBefore::Busy(self.hub.busy())))
             }
-            UiUpdate::Inventory(_) | UiUpdate::WorkerCatalogError(_) | UiUpdate::VoiceInventory(_)
-            | UiUpdate::HubWorker(..) | UiUpdate::VoiceSet(..) | UiUpdate::HubSpeech(..)
-            | UiUpdate::HubError(_) | UiUpdate::RvcSelected(..) => {
+            Update::IndexedCatalog(_) | Update::WorkerCatalogError(_) | Update::VoiceSetInventory(_)
+            | Update::WorkerBrowserAt(..) | Update::VoiceSetAt(..) | Update::SpeechSelectionAt(..)
+            | Update::NativeError(_) | Update::RvcSelected(..) => {
                 Some(HubSettingsObservation(HubSettingsBefore::Projection(self.hub_settings_projection())))
             }
             _ => None,
@@ -221,7 +221,7 @@ impl State {
             Page::Sandbox => {
                 let (old, next) = status(AiService::Tts);
                 self.sandbox_voice_observes(TtsBackend::Local)
-                    && self.settings.as_ref().is_some_and(|s| !s.values.speech.tts.local_model_id.is_empty())
+                    && self.settings.as_ref().is_some_and(|s| s.values.speech.tts_model.is_some())
                     && voice_class(phase(old)) != voice_class(phase(next))
             },
             Page::AiHub if self.hub.selected.is_some() => [AiService::Asr, AiService::Tts, AiService::VoiceConversion].into_iter().any(|id| {
@@ -232,68 +232,69 @@ impl State {
         }
     }
 
-    pub(super) fn main_observes_update(&self, update: &UiUpdate) -> bool {
+    pub(super) fn main_observes_update(&self, update: &Update) -> bool {
         if self.onboarding.requires_consent || self.onboarding.requires_guide { return true; }
         use SettingsArea as Area;
         let voice_backend = self.settings.as_ref().map(|v|v.values.speech.tts.backend);
         match update {
             // Administration reports admission and visible invalidation separately after reconciliation.
-            UiUpdate::Settings(_) => true,
-            UiUpdate::PresetChecked(..) => self.settings_observe(&[Area::Api]),
-            UiUpdate::PresetEditor(..) => self.settings_observe(&[Area::Api, Area::Characters]),
-            UiUpdate::CharacterProfileReceipt(..) | UiUpdate::CharacterMemory(..)
-            | UiUpdate::CharacterInspector(..) | UiUpdate::MemoryRecall(..)
-            | UiUpdate::CharacterHistoryAction(..) | UiUpdate::CharacterHistory(..) => self.settings_observe(&[Area::Characters]),
-            UiUpdate::CharacterDebug(..) => self.settings_observe(&[Area::Characters])
+            Update::Administration(_) => true,
+            Update::PresetChecked(..) => self.settings_observe(&[Area::Api]),
+            Update::PresetEditor(..) => self.settings_observe(&[Area::Api, Area::Characters]),
+            Update::CharacterProfileReceipt(..) | Update::CharacterMemory(..)
+            | Update::CharacterInspector(..) | Update::MemoryRecallResult(..)
+            | Update::CharacterHistoryAction(..) | Update::CharacterHistory(..) => self.settings_observe(&[Area::Characters]),
+            Update::CharacterDebug { .. } => self.settings_observe(&[Area::Characters])
                 && self.settings_ui.expanded.get("characters-debug").copied().unwrap_or(false),
-            UiUpdate::GraphCapability(_) => self.settings_observe(&[Area::Characters])
+            Update::GraphCapability(_) => self.settings_observe(&[Area::Characters])
                 && self.characters_ui.memory.as_ref().is_some_and(|d| d.observes_graph_capability()),
-            UiUpdate::RuntimeStatus(next) => self.runtime_visible_change(next),
-            UiUpdate::GameLinkSessions(next) => self.sandbox_session_mounted()
+            Update::RuntimeStatus(next) => self.runtime_visible_change(next),
+            Update::GameLinkSessions(next) => self.sandbox_session_mounted()
                 && self.settings.as_ref().is_some_and(|s| s.values.game_link.enabled)
                 && self.games_ui.link_sessions.map(|n| n != 0) != next.map(|n| n != 0),
-            UiUpdate::SpeechSession(next) => self.settings_observe(&[Area::Asr]) || (self.page == Page::Sandbox && self.asr_ui.session.phase != next.phase),
-            UiUpdate::SpeechDevices(next) => self.settings_observe(&[Area::Asr]) && self.settings.as_ref().is_some_and(|settings| {
+            Update::SpeechSessionStatus(next) => self.settings_observe(&[Area::Asr]) || (self.page == Page::Sandbox && self.asr_ui.session.phase != next.phase),
+            Update::SpeechDevices(next) => self.settings_observe(&[Area::Asr]) && self.settings.as_ref().is_some_and(|settings| {
                 use super::super::asr_state::AudioChoices;
                 let old = &self.asr_ui.devices;
                 let p = &settings.values.speech.asr;
                 old != next && AudioChoices::project(old, p) != AudioChoices::project(next, p)
             }),
-            UiUpdate::TelegramAuth(phase, _) => voice_backend == Some(TtsBackend::Telegram)
+            Update::TelegramAuth { phase, status: _ } => voice_backend == Some(TtsBackend::Telegram)
                 && (self.settings_observe(&[Area::Voice]) || (self.sandbox_voice_observes(TtsBackend::Telegram) && (self.telegram_ui.telegram_phase == 3) != (*phase == 3))),
-            UiUpdate::RemoteVoiceObserved(_) | UiUpdate::RemoteVoiceReceipt(..) => self.settings_observe(&[Area::Voice]) && voice_backend == Some(neuromita::settings::TtsBackend::Api),
+            Update::RemoteVoiceObserved(_) | Update::RemoteVoiceReceipt(..) => self.settings_observe(&[Area::Voice]) && voice_backend == Some(neuromita::settings::TtsBackend::Api),
             // Settings consumers compare the same canonical choice projections used by view after admission.
-            UiUpdate::Inventory(_) | UiUpdate::WorkerCatalogError(_) | UiUpdate::HubWorker(..) | UiUpdate::VoiceSet(..)
-            | UiUpdate::HubSpeech(..) | UiUpdate::HubError(_) | UiUpdate::AdminSaved | UiUpdate::RvcSelected(..)
-            | UiUpdate::VoiceInventory(_) => self.page == Page::AiHub,
-            UiUpdate::HubDownload(..) => self.page == Page::AiHub,
-            UiUpdate::SettingsReceipt(..) => self.page == Page::Settings || self.sandbox_session_mounted(),
-            UiUpdate::Hardware(_) | UiUpdate::RuntimeCleaned(_) => self.settings_observe(&[Area::AiEngine]),
-            UiUpdate::BeatFinished(..) => self.settings_observe(&[Area::Games]),
-            UiUpdate::Mcp(_) => self.page == Page::Settings && self.settings_ui.tab == Tab::Mcp,
-            UiUpdate::Dataset(..) | UiUpdate::DatasetExported(..) => self.settings_observe(&[Area::Datasets]),
-            UiUpdate::NativeUpdateChecked(..) | UiUpdate::NativeUpdateDownloaded(..) => self.settings_observe(&[Area::Updates]),
-            UiUpdate::Releases(next) => self.release_ui.visible_change(next, self.page, self.settings_ui.tab),
-            UiUpdate::Capture(next) => self.capture_visible_change(next),
-            UiUpdate::CaptureReceipt(..) | UiUpdate::DraftEdited(..) | UiUpdate::ChatReceipt(..)
-            | UiUpdate::RosterReceipt(..) | UiUpdate::ChangePreviewReceipt(..) | UiUpdate::ChangeDecisionReceipt(..)
-            | UiUpdate::ConversationDiagnostics(..) => self.page == Page::Sandbox,
-            UiUpdate::Selection(next) => self.page == Page::Sandbox
+            Update::IndexedCatalog(_) | Update::WorkerCatalogError(_) | Update::WorkerBrowserAt(..) | Update::VoiceSetAt(..)
+            | Update::SpeechSelectionAt(..) | Update::NativeError(_) | Update::AdminSaved | Update::RvcSelected(..)
+            | Update::VoiceSetInventory(_) => self.page == Page::AiHub,
+            Update::NativeDownloadStatus { .. } => self.page == Page::AiHub,
+            Update::SettingsReceipt(..) => self.page == Page::Settings || self.sandbox_session_mounted(),
+            Update::Hardware(_) | Update::NativeRuntimeCleaned(_) => self.settings_observe(&[Area::AiEngine]),
+            Update::BeatFinished(..) => self.settings_observe(&[Area::Games]),
+            Update::Mcp(_) => self.page == Page::Settings && self.settings_ui.tab == Tab::Mcp,
+            Update::Dataset(..) | Update::DatasetExported(..) => self.settings_observe(&[Area::Datasets]),
+            Update::NativeUpdateChecked(..) | Update::NativeUpdateDownloaded(..) => self.settings_observe(&[Area::Updates]),
+            Update::Releases(next) => self.release_ui.visible_change(next, self.page, self.settings_ui.tab),
+            Update::VideoCapture(next) => self.capture_visible_change(next),
+            Update::CaptureReceipt(..) | Update::DraftEdited(..) | Update::ChatReceipt(..)
+            | Update::RosterReceipt(..) | Update::ChangePreviewReceipt(..) | Update::ChangeDecisionReceipt(..)
+            | Update::DiagnosticView(..) => self.page == Page::Sandbox,
+            Update::Selection(next) => self.page == Page::Sandbox
                 || (self.settings_observe(&[Area::Characters, Area::Games]) && self.settings.is_some()
                     && self.selection.map(|s| s.character) != Some(next.character)),
-            UiUpdate::SpeechReview(_) | UiUpdate::SpeechReviewResolved(..) => self.page == Page::Sandbox,
-            UiUpdate::MessageImage(..) => self.page == Page::Sandbox,
-            UiUpdate::GuideSaved(_, super::GuideChange::Page(_) | super::GuideChange::Level(_)) => self.sandbox_guide_mounted(),
+            Update::SpeechReview(_) | Update::SpeechReviewResolved(..) => self.page == Page::Sandbox,
+            Update::MessageImage(..) => self.page == Page::Sandbox,
+            Update::GuidePersisted { request_id: _, change: super::GuideChange::Page(_) | super::GuideChange::Level(_) } => self.sandbox_guide_mounted(),
             // These have dedicated admission/live/secondary-window routing; no extra pre-filter.
-            UiUpdate::Chess(_) | UiUpdate::SeaBattle(..) | UiUpdate::BeatProgress(..)
-            | UiUpdate::NativeUpdatePrepared(..) | UiUpdate::Microphone(_) | UiUpdate::Conversation(..)
-            | UiUpdate::SpeechPartial(_) | UiUpdate::Draft(_) => true,
+            Update::Chess(_) | Update::SeaBattle(..) | Update::BeatProgress(..)
+            | Update::NativeUpdatePrepared(..) | Update::MicrophoneTestStatus(_) | Update::Snapshot(..)
+            | Update::SpeechPartial(_) | Update::SpeechDraft(_) => true,
             // Lifecycle, selection, locale, onboarding transitions and shared errors intentionally retain global scope.
-            UiUpdate::Connecting | UiUpdate::Connected(_) | UiUpdate::Stopped | UiUpdate::Failed(_)
-            | UiUpdate::Language(_) | UiUpdate::Error(_) | UiUpdate::LanguageError(_) | UiUpdate::AdminError(_)
-            | UiUpdate::ChatError(..)
-            | UiUpdate::GuideSaved(_, super::GuideChange::Complete | super::GuideChange::MarkIncomplete | super::GuideChange::Language(_))
-            | UiUpdate::GuideError(..) => true,
+            Update::Connecting | Update::Connected(_) | Update::Stopped | Update::Error(_)
+            | Update::InterfaceLanguage(_) | Update::ReleaseError(_) | Update::InterfaceLanguageError(_) | Update::AdminError(_)
+            | Update::ChatError(..)
+            | Update::GuidePersisted { request_id: _, change: super::GuideChange::Complete | super::GuideChange::MarkIncomplete | super::GuideChange::Language(_) }
+            | Update::GuideFailed { .. } | Update::GuideRejected { .. } => true,
+            _ => false,
         }
     }
 }

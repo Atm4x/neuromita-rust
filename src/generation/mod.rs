@@ -42,11 +42,7 @@ pub use provider::{
     ProviderReply, ProviderUsage, ResponseGenerator,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProviderKind {
-    Gemini,
-    OpenAi,
-}
+pub use crate::generation_contract::ProviderKind;
 
 #[derive(Debug, Clone)]
 pub enum ProviderTemplate {

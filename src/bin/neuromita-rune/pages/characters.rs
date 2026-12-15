@@ -1,6 +1,6 @@
 //! Character settings workspace: PyQt library, splitter and detail sections.
 use super::super::{characters_state::Choice, settings_kit as sk, state::State, strings, theme::*};
-use crate::desktop_common::runtime::Command;
+use crate::desktop_common::contracts::Command;
 use neuromita::{
     character::{CharacterId, character_definition},
     localization::i18n,

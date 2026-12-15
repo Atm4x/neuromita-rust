@@ -7,9 +7,8 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
-    api::GraphMaintenanceApi,
     character::CharacterId,
-    knowledge::maintenance::{GraphMaintenanceMode, GraphMaintenancePreview},
+    knowledge::{actions::MemoryActions, maintenance::{GraphMaintenanceMode, GraphMaintenancePreview}},
     memory::MemoryId,
 };
 
@@ -22,6 +21,7 @@ struct PendingGraph {
 #[derive(Clone)]
 pub struct GraphMaintenancePresenter {
     pending: Arc<Mutex<Option<PendingGraph>>>,
+    actions: MemoryActions,
     stop: CancellationToken,
 }
 
@@ -34,15 +34,19 @@ pub struct GraphReview {
 }
 
 impl GraphMaintenancePresenter {
-    pub fn new(stop: CancellationToken) -> Self {
+    pub(crate) fn new(
+        actions: MemoryActions,
+        stop: CancellationToken,
+    ) -> Self {
         Self {
             pending: Arc::new(Mutex::new(None)),
+            actions,
             stop,
         }
     }
 
     pub fn reindex_available(&self) -> Result<bool, String> {
-        GraphMaintenanceApi::reindex_available().map_err(|error| error.to_string())
+        self.actions.reindex_available().map_err(|e| e.to_string())
     }
 
     pub async fn preview(
@@ -58,7 +62,7 @@ impl GraphMaintenancePresenter {
             return Err("application is stopping".into());
         }
         if mode == GraphMaintenanceMode::Reindex
-            && !GraphMaintenanceApi::reindex_available().map_err(|e| e.to_string())?
+            && !self.reindex_available()?
         {
             return Err("Graph Reindex backend is unavailable".into());
         }
@@ -68,7 +72,7 @@ impl GraphMaintenancePresenter {
             .as_millis()
             .try_into()
             .unwrap_or(u64::MAX);
-        let plan = GraphMaintenanceApi::preview(character, &[memory_id], as_of_unix_ms, mode)
+        let plan = self.actions.preview_graph(character, &[memory_id], as_of_unix_ms, mode)
             .await
             .map_err(|e| e.to_string())?;
         if self.stop.is_cancelled() {
@@ -99,7 +103,8 @@ impl GraphMaintenancePresenter {
                 _ => return Err("Graph preview is missing or belongs to another selection".into()),
             }
         };
-        GraphMaintenanceApi::apply_confirmed(character, plan, true, &self.stop)
+        if self.stop.is_cancelled() { return Err("application is stopping".into()); }
+        self.actions.apply_graph(character, plan, true, &self.stop)
             .await
             .map(|_| ())
             .map_err(|e| e.to_string())

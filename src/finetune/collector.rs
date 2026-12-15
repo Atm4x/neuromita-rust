@@ -4,12 +4,12 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::{
-    generation::{
+    generation_contract::{
         GenerationError, GenerationObserver, PreparedRequest, PromptRole, ProviderKind,
         ProviderReply, ProviderUsage,
     },
-    request::{RequestId, RequestSource, TurnIntent},
-    timeline::EventId,
+    identity::{RequestId, EventId},
+    interaction::{RequestSource, TurnIntent},
 };
 
 #[derive(Debug, Clone)]
@@ -123,6 +123,9 @@ impl FineTuneCollector {
         accepted_event_id: Option<EventId>,
         outcome: SampleOutcome,
     ) -> Result<(), FineTuneError> {
+        if !self.enabled {
+            return Err(FineTuneError::CollectorDisabled);
+        }
         self.delivery.outcome(OutcomeRecord {
             sample_id,
             request_id: Some(request_id),
@@ -150,7 +153,7 @@ impl FineTuneCollector {
         self.enabled
     }
 
-    pub fn store(&self) -> &FineTuneStore {
+    pub(super) fn store(&self) -> &FineTuneStore {
         &self.store
     }
 
@@ -168,8 +171,8 @@ impl FineTuneCollector {
         }
     }
 
-    pub fn rate(&self, sample_id: SampleId, rating: Rating) -> Result<RatingUpdate, FineTuneError> {
-        self.store.set_rating(sample_id, rating)
+    pub fn administration(&self) -> DatasetAdministration {
+        DatasetAdministration::new(self.clone())
     }
 }
 
@@ -238,6 +241,7 @@ fn build_sample(
     sample.source = Some(match scope.source {
         RequestSource::Presenter => "presenter".into(),
         RequestSource::Scheduler => "scheduler".into(),
+        RequestSource::GameFollowUp => "game_follow_up".into(),
         RequestSource::Client(id) => format!("client:{id}"),
         RequestSource::Game(id) => format!("game:{id}"),
     });

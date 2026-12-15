@@ -185,7 +185,7 @@ impl LiveSpeechRuntime {
             .ok_or("Native model revision missing")?;
         let expected = ServiceModel {
             service,
-            model: model.clone().into(),
+            model: model.clone(),
         };
         if self
             .registry
@@ -263,7 +263,7 @@ impl LiveSpeechRuntime {
             Ok(Some(model)) if !desired.preload && !explicit => {
                 let expected = ServiceModel {
                     service,
-                    model: model.clone().into(),
+                    model: model.clone(),
                 };
                 let execution_changed = applied.as_ref().is_some_and(|current| {
                     current.model == desired.model && current.execution != desired.execution
@@ -382,7 +382,7 @@ impl LiveSpeechRuntime {
                 if let Some(session) = snapshot.service_workers.into_iter().find(|session| {
                     session.service == Self::kind(service)
                         && session.choice.model_id == model.model_id
-                        && self.registry.active(service).is_ok_and(|active| active.is_some_and(|active| active.model == model.clone().into()))
+                        && self.registry.active(service).is_ok_and(|active| active.is_some_and(|active| active.model == *model))
                 }) && let Some(worker) = session.worker
                 {
                     self.publish_worker(
@@ -497,6 +497,27 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn presenter_observation_follows_owner_and_clears_on_drop() {
+        let root = std::env::temp_dir().join(format!("runtime-observer-{}", uuid::Uuid::new_v4()));
+        let native = AiHubNativeService::new(root);
+        let live = Arc::new(LiveSpeechRuntime::new(native.clone(), ServiceWorkerRegistry::new()));
+        let presenter = crate::presentation::RuntimeStatePresenter::new(Arc::downgrade(&live));
+        let mut observed = presenter.observe();
+        assert_eq!(observed.sample(), Some(RuntimeSnapshot::default()));
+        let status = ServiceRuntimeStatus { phase: RuntimePhase::Starting, pending_model: Some("fixture".into()), ..Default::default() };
+        live.set_status(AiService::Asr, status.clone());
+        assert_eq!(observed.changed().await.service(AiService::Asr), status);
+        assert_eq!(observed.sample(), None);
+        live.set_status(AiService::Asr, ServiceRuntimeStatus { phase: RuntimePhase::Failed, last_error: Some("fixture".into()), ..Default::default() });
+        assert!(observed.sample().is_some());
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(10), observed.changed()).await.is_err());
+        drop(live);
+        assert_eq!(observed.changed().await, RuntimeSnapshot::default());
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(10), observed.changed()).await.is_err());
+        native.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn stale_model_selection_cannot_restore_an_old_worker() {
         use crate::settings::{AppSettings, MemorySettingsRepository, SettingsConfig, SettingsLifecycle, SettingsSource};
 
@@ -597,7 +618,6 @@ mod tests {
     fn legacy_selection_is_not_activated_or_substituted() {
         let mut speech = SpeechSettings::default();
         speech.asr.enabled = true;
-        speech.asr.recognizer_id = "legacy".into();
         assert!(
             Selection::read(&speech, AiService::Asr)
                 .native_model()

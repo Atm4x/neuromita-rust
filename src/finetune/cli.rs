@@ -92,7 +92,8 @@ fn config(parsed: &Parsed) -> Result<(), CliError> {
         .first()
         .cloned()
         .ok_or_else(|| usage("config subcommand is required"))?;
-    let mut settings = FineTuneSettings::load(&path)?;
+    let expected = FineTuneSettings::load(&path)?;
+    let mut settings = expected.clone();
     match subcommand.as_str() {
         "show" => {
             parsed.expect_positional(1)?;
@@ -130,11 +131,15 @@ fn config(parsed: &Parsed) -> Result<(), CliError> {
         }
         other => return Err(usage(format!("unknown config subcommand: {other}"))),
     }
-    settings.save(&path)?;
+    let retention = if subcommand == "max" {
+        Some(settings.save_and_apply_retention_if_current(&path, &expected)?)
+    } else {
+        settings.save_if_current(&path, Some(&expected))?;
+        None
+    };
     println!("Updated {}", path.display());
-    if subcommand == "max" {
-        let store = FineTuneStore::open(settings.data_dir.clone())?;
-        let outcome = store.enforce_retention(settings.retention)?;
+    if let Some(retention) = retention {
+        let outcome = retention?;
         println!(
             "Retention applied: removed {} sample(s), {} file(s), kept {}; preserved {} unreadable line(s).",
             outcome.removed_samples,

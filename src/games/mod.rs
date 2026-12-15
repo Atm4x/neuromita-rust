@@ -4,12 +4,9 @@
 //! inside a `CharacterHandler`; this module only defines typed commands,
 //! sanitized public facts and the read-only projections handed to the model.
 
-pub mod api;
 pub mod chess;
 pub mod seabattle;
 mod session;
-
-pub use api::{GameApi, GameOutcome};
 
 use std::fmt;
 use std::sync::Arc;
@@ -18,41 +15,14 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::identity::EventId;
-use crate::timeline::domain::BranchId;
+use crate::identity::BranchId;
 use seabattle::{Coordinate, Orientation, Phase, ShotResult, Side};
 
 pub use session::{GameError, GameReceipt, GameReply, GameSlot, InviteCause, PendingInvite};
 
 pub type GameSessionId = Uuid;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum GameId {
-    SeaBattle,
-    Chess,
-}
-
-impl GameId {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::SeaBattle => "seabattle",
-            Self::Chess => "chess",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "seabattle" => Some(Self::SeaBattle),
-            "chess" => Some(Self::Chess),
-            _ => None,
-        }
-    }
-}
-
-impl fmt::Display for GameId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
+pub use crate::identity::GameId;
 
 /// Session identity plus the accepted-action revision the model saw. Any
 /// change (or a close/recreate) invalidates a pending generation.
@@ -84,24 +54,6 @@ impl Default for GamePolicy {
             enabled: true,
             auto_reactions: true,
         }
-    }
-}
-
-/// Live start permissions sampled by the character owner at admission.
-#[derive(Clone)]
-pub(crate) struct GameStartGate {
-    pub(crate) settings: Arc<crate::settings::SettingsOwner>,
-    pub(crate) game_link: Option<crate::game_link::GameLinkHandle>,
-}
-
-impl GameStartGate {
-    pub(crate) fn check(&self, game: GameId) -> Result<(), GameError> {
-        let permissions = self.settings.snapshot::<crate::settings::MinigameSettings>()
-            .map_err(|_| GameError::Unavailable)?.value;
-        let connected = self.game_link.as_ref().is_some_and(|link| link.connected_sessions() != 0);
-        if permissions.permits_start(game, connected) { Ok(()) }
-        else if permissions.permits_start(game, false) && connected { Err(GameError::UnityConnected) }
-        else { Err(GameError::Disabled) }
     }
 }
 

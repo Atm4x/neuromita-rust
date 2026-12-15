@@ -587,3 +587,7 @@ Core exposes one worker per package ID and an update flag. The installer resolve
 ## Rune refresh (2026-12-15)
 
 Pinned upstream dev ea34e641df703271db152fd57aa3d8f016a74680 after 0795787a. Cargo regenerated 35 Rune packages and verified all 8,083 file hashes. No local PaintKeep exception. Strict stroke reproduction, repeated wheel copies (1,024 frames) and exact-offset roundtrips passed at 1.0 and 1.25 scale. No differing fields or count mismatches, maximum deviation 0 device px across all phases, no drift. Offline Windows debug EXE built without an application PDB. Dev and test disable debug info, with /DEBUG:NONE for MSVC package targets. Cargo build helpers can still emit symbols. Strict Clippy stops at duplicate localization/id.rs inclusion. Workspace fmt check reports existing differences starting in cozy-chess.
+
+## Cycle 069 (2026-12-15)
+
+Applied the Cycle 054–069 patch over 71e6aee5. Moved local Hub update handling to contracts and native_jobs. Five architecture checks passed and Core audit found an acyclic order across 59 modules. Offline GUI built and launched. The guide test collided with the running GameLink port. Desktop tests now bind an ephemeral loopback port and the rerun passed alongside three Hub checks. All test targets type-checked. The running EXE predates the test port adjustment. Startup process counters showed 19.49 GB read and 149,983 bytes written. Catalog verification hashes installed weights and index refresh can trigger another pass.

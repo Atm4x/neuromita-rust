@@ -1,7 +1,7 @@
 //! Request-local presentation; accepted messages still come exclusively from Timeline.
 use super::{icon_button, local, character_avatar};
 use crate::desktop::{sandbox_projection::RequestPhase, settings_kit as sk, state::State, strings, theme::*};
-use crate::desktop_common::runtime::Command;
+use crate::desktop_common::contracts::Command;
 use neuromita::{character::character_definition, presentation::{ConversationSnapshot, GroupPhase}};
 use rune::{El, LoopSpec, Transition, col, el, row};
 

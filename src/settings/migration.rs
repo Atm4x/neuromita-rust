@@ -9,7 +9,7 @@ use serde::{
 };
 use std::{collections::BTreeMap, fmt, sync::Arc};
 
-/// Strict current Rust settings decoder, not a historical upgrade chain.
+/// Strict settings decoder with a single boundary conversion for retired speech IDs.
 pub struct RustSettingsMigration;
 impl Migration<&[u8]> for RustSettingsMigration {
     type Output = StoredSettings;
@@ -27,13 +27,82 @@ impl Migration<&[u8]> for RustSettingsMigration {
                 )));
             }
         }
-        let stored: StoredSettings = serde_json::from_slice(bytes)
-            .map_err(|e| SettingsTransferError::InvalidEnvelope(e.to_string()))?;
+        let speech = &document["settings"]["speech"];
+        let has_retired_ids = speech["tts"].get("local_model_id").is_some()
+            || speech["asr"].get("recognizer_id").is_some();
+        let stored: StoredSettings = if has_retired_ids {
+            let UniqueJson(mut document) = serde_json::from_slice(bytes)
+                .map_err(|e| SettingsTransferError::InvalidEnvelope(e.to_string()))?;
+            normalize_speech_ids(&mut document)?;
+            serde_json::from_value(document)
+        } else {
+            serde_json::from_slice(bytes)
+        }.map_err(|e| SettingsTransferError::InvalidEnvelope(e.to_string()))?;
         stored
             .settings
             .validate()
             .map_err(|e| SettingsTransferError::InvalidValue(e.to_string()))?;
         Ok(stored)
+    }
+}
+
+fn normalize_speech_ids(document: &mut serde_json::Value) -> Result<(), SettingsTransferError> {
+    let speech = &mut document["settings"]["speech"];
+    for (preferences, retired, selection) in [
+        ("tts", "local_model_id", "tts_model"),
+        ("asr", "recognizer_id", "asr_model"),
+    ] {
+        let Some(value) = speech[preferences].as_object_mut().and_then(|object| object.remove(retired)) else {
+            continue;
+        };
+        let id = value.as_str().filter(|id| id.len() <= 128).ok_or_else(||
+            SettingsTransferError::InvalidValue(format!("invalid retired speech identifier {retired}")))?;
+        if !speech[selection].is_null() {
+            if speech[selection]["model_id"].as_str() != Some(id) {
+                return Err(SettingsTransferError::InvalidValue(format!("speech model identity conflicts with retired {retired}")));
+            }
+        } else if !id.is_empty() {
+            // A bare ID never identified a runnable worker. Preserve None, not an inferred selection.
+            tracing::warn!(service = preferences, "Retired speech model label has no typed selection; select an installed model explicitly");
+        }
+    }
+    Ok(())
+}
+
+/// The boundary rewrite must not hide duplicate fields that the typed decoder would reject.
+struct UniqueJson(serde_json::Value);
+impl<'de> Deserialize<'de> for UniqueJson {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::SeqAccess;
+        use serde_json::Value;
+        struct Unique;
+        impl<'de> Visitor<'de> for Unique {
+            type Value = UniqueJson;
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("JSON without duplicate object keys")
+            }
+            fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Self::Value, E> { Ok(UniqueJson(Value::Bool(value))) }
+            fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> { Ok(UniqueJson(value.into())) }
+            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> { Ok(UniqueJson(value.into())) }
+            fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> { Ok(UniqueJson(value.into())) }
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> { Ok(UniqueJson(value.into())) }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok(UniqueJson(Value::Null)) }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
+                let mut values = Vec::new();
+                while let Some(UniqueJson(value)) = access.next_element()? { values.push(value); }
+                Ok(UniqueJson(Value::Array(values)))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
+                let mut values = serde_json::Map::new();
+                while let Some((key, UniqueJson(value))) = access.next_entry::<String, UniqueJson>()? {
+                    if values.insert(key.clone(), value).is_some() {
+                        return Err(serde::de::Error::custom(format!("duplicate JSON field {key}")));
+                    }
+                }
+                Ok(UniqueJson(Value::Object(values)))
+            }
+        }
+        deserializer.deserialize_any(Unique)
     }
 }
 
@@ -170,7 +239,7 @@ impl PythonSettingsMigration {
                 }
                 _ if key.starts_with("PROMPT_SET_") => {
                     let character_name = &key["PROMPT_SET_".len()..];
-                    if let Some(character) = crate::character::CharacterId::parse(character_name) {
+                    if let Some(character) = crate::identity::CharacterId::parse(character_name) {
                         let set = if value.is_null() {
                             ""
                         } else {
@@ -185,7 +254,7 @@ impl PythonSettingsMigration {
                                 .for_character_mut(character)
                                 .prompt_set = None;
                         } else {
-                            crate::prompts::PromptCatalog::validate_set_name(set)
+                            crate::prompt_contract::validate_set_name(set)
                                 .map_err(|_| invalid_python(key, "invalid prompt-set name"))?;
                             proposed
                                 .settings

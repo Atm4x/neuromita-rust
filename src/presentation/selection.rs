@@ -4,7 +4,8 @@ use std::{path::PathBuf};
 
 use tokio::sync::{Mutex, watch};
 
-use crate::{app::SharedSpeechCapture, character::CharacterId};
+use super::speech_capture::SharedSpeechCapture;
+use crate::identity::CharacterId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct ChatSelection {

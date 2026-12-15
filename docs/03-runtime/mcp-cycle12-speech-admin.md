@@ -37,3 +37,5 @@ This cycle starts from 34 complete / 11 partial / 23 missing GUI `Command` varia
 3. Continue Knowledge Graph, remote voice and launcher parity using their established presenters and typed fences. Direct Core mutation remains separately gated by `--core-debug`.
 
 See [PR #446](https://github.com/Atm4x/neuromita-rust/pull/446) and [full-stack acceptance issue #442](https://github.com/Atm4x/neuromita-rust/issues/442).
+
+**Cycle 058 contract update:** model selection is exclusively the typed `SpeechModelReference`. `save_asr` and `save_tts` preferences no longer include the retired `recognizer_id`/`local_model_id`; the current selection is not modified by parameter edits. See `docs/05-architecture/speech-and-context-single-representation.md` for the settings document conversion and current read-side contract.

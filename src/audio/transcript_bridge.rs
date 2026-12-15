@@ -11,7 +11,7 @@ use super::{
     session::{SpeechConversation, SpeechFuture},
     ticket::SpeechTicket,
 };
-use crate::{ai_runtime::speech::Transcript, character::CharacterId, voice::AudioArtifact};
+use crate::{ai_contract::speech::Transcript, character::CharacterId, voice::AudioArtifact};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoutedTranscript {

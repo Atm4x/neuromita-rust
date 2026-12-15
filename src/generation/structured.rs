@@ -1,44 +1,20 @@
 use std::sync::Arc;
 
-use crate::reminders::{MAX_TEXT_BYTES, ReminderRequest, ReminderToolCommand, parse_repeat};
-use crate::turn::object_or_json_string;
-pub use crate::turn::{ResponseSegment, SegmentIntent};
+use crate::reminder_contract::{MAX_TEXT_BYTES, ReminderRequest, ReminderToolCommand, parse_repeat};
+use crate::generation_contract::object_or_json_string;
+pub use crate::generation_contract::{ResponseSegment, SegmentIntent};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::{GenerationError, ResponseEffect};
 use crate::games::ModelGameAction;
-pub use crate::timeline::domain::CharacterWorkingState as WorkingState;
-use crate::timeline::domain::{CharacterStateDelta, MemoryCommand, MemoryId, MemoryPriority};
+pub use crate::character_state::CharacterWorkingState as WorkingState;
+use crate::{character_state::CharacterStateDelta, memory::{MemoryCommand, MemoryId, MemoryPriority}};
 use uuid::Uuid;
 
 pub const RESPONSE_PROTOCOL_VERSION: u32 = 3;
 
-/// Selected by the request owner before converting model-proposed memory writes.
-/// The manual editor and prompt seeding do not use this policy.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum ModelMemoryAddPolicy {
-    #[default]
-    Ordinary,
-    Lexical {
-        threshold_per_mille: u16,
-    },
-}
-
-impl ModelMemoryAddPolicy {
-    pub(crate) fn validate(self) -> Result<(), GenerationError> {
-        if let Self::Lexical {
-            threshold_per_mille,
-        } = self
-            && !(500..=1000).contains(&threshold_per_mille)
-        {
-            return Err(GenerationError::Response(
-                "model memory dedup threshold must be 500..1000 per mille".into(),
-            ));
-        }
-        Ok(())
-    }
-}
+pub use crate::generation_contract::ModelMemoryAddPolicy;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]

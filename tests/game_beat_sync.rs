@@ -251,3 +251,32 @@ async fn profile_beat_scope_live_settings_shared_index_and_tcp() {
     drop(write);
     app.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopped_game_link_revokes_fixed_beat_scope_and_clears_connected_sessions() {
+    let root = Temp::new();
+    std::fs::create_dir_all(root.0.join("music")).unwrap();
+    std::fs::write(root.0.join("music/song.wav"), wav_fixture()).unwrap();
+    let app = ApplicationLifecycle::start(config(&root)).await.unwrap();
+    let owner = app.game_link().unwrap().clone();
+    let mut observed = owner.observe_connections();
+    let (read, mut write) = TcpStream::connect(owner.address()).await.unwrap().into_split();
+    let mut reader = BufReader::new(read);
+    send(&mut write, json!({"command":"hello","command_id":Uuid::new_v4()})).await;
+    let hello = response(&mut reader).await;
+    let session = Uuid::parse_str(hello["session_id"].as_str().unwrap()).unwrap();
+    assert_eq!(owner.connected_sessions(), 1);
+    observed.borrow_and_update();
+    assert!(owner.beat_cache_view().unwrap().ready);
+    app.shutdown().await.unwrap();
+    assert_eq!(owner.connected_sessions(), 0);
+    assert_eq!(owner.inspection(Some(session), None)["session"]["connected"], false);
+    assert!(observed.has_changed().unwrap());
+    assert!(owner.beat_cache_view().is_err());
+    assert!(owner.index_beats(&tokio_util::sync::CancellationToken::new(), |_| panic!("stopped owner must not index")).is_err());
+    assert!(!root.0.join("cache").exists());
+    timeout(Duration::from_secs(2), async {
+        let mut line = String::new();
+        while reader.read_line(&mut line).await.unwrap() != 0 { line.clear(); }
+    }).await.unwrap();
+}

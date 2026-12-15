@@ -1,6 +1,6 @@
 //! Explicit confirmation of changes to the viewed, character-scoped Timeline prefix.
 use super::{characters_state::HistoryPending, settings_kit as sk, state::State, strings as tr, theme::*};
-use crate::desktop_common::runtime::{
+use crate::desktop_common::contracts::{
     CharacterHistoryAction as Action, CharacterHistoryOutcome as Outcome, Command,
 };
 use neuromita::{

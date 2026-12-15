@@ -69,7 +69,6 @@ struct NativeState {
     recent_downloads: VecDeque<NativeDownloadStatus>,
     claims: HashMap<NativeSpeechKind, WorkerClaim>,
     indexed_speech: HashMap<NativeSpeechKind, Arc<IndexedSpeechSession>>,
-    indexed_semantic: HashMap<AiService, Arc<IndexedSemanticWorker>>,
 }
 
 struct CatalogObservation {
@@ -167,7 +166,9 @@ pub struct AiHubNativeService {
     root: PathBuf,
     state: Mutex<NativeState>,
     indexed_worker: Mutex<Option<IndexedWorkerSession>>,
-    rvc: Mutex<Option<super::native_worker_rvc::RvcSession>>,
+    rvc: super::native_worker_rvc::RvcOwner,
+    indexed_semantic: std::sync::RwLock<HashMap<AiService, Arc<IndexedSemanticWorker>>>,
+    auxiliary_changed: watch::Sender<()>,
     knowledge_transition: Mutex<()>,
     worker_transaction: Arc<Mutex<()>>,
     stop: CancellationToken,
@@ -712,11 +713,11 @@ impl AiHubNativeService {
 
     pub async fn preview_legacy_models(
         &self,
-        request: crate::migration::legacy_models::LegacyModelsRequest,
-    ) -> Result<crate::migration::legacy_models::LegacyModelsPlan, String> {
+        request: crate::ai_runtime::legacy_models::LegacyModelsRequest,
+    ) -> Result<crate::ai_runtime::legacy_models::LegacyModelsPlan, String> {
         let stop = self.stop.clone();
         tokio::task::spawn_blocking(move || {
-            crate::migration::legacy_models::LegacyModelsMigration::scan(request, &stop)
+            crate::ai_runtime::legacy_models::LegacyModelsMigration::scan(request, &stop)
         })
         .await
         .map_err(|error| error.to_string())?
@@ -725,7 +726,7 @@ impl AiHubNativeService {
 
     pub async fn start_legacy_models_migration(
         self: &Arc<Self>,
-        request: crate::migration::legacy_models::LegacyModelsRequest,
+        request: crate::ai_runtime::legacy_models::LegacyModelsRequest,
         confirmation: String,
     ) -> Result<Uuid, String> {
         let plan = self.preview_legacy_models(request).await?;
@@ -932,26 +933,27 @@ impl AiHubNativeService {
         worker_store::active_package(&self.worker_package_root(), id).ok().flatten().map(|package| package.archive.sha256)
     }
 
-    /// Observe only auxiliary services owned by this runtime. A busy owner is
-    /// unobserved, not stopped; reading never starts or replaces a process.
+    pub(crate) fn observe_auxiliary_runtime(&self) -> watch::Receiver<()> {
+        self.auxiliary_changed.subscribe()
+    }
+
+    /// Read committed auxiliary ownership and owner-published lifecycle status.
+    /// A busy worker is not stopped; reading never starts or replaces a process.
     pub(crate) fn auxiliary_runtime_snapshot(&self) -> super::runtime_status::RuntimeSnapshot {
         use super::runtime_status::{RuntimeSnapshot, ServiceRuntimeStatus};
         let mut result = RuntimeSnapshot::default();
         if self.stop.is_cancelled() { return result; }
-        if let Ok(_transition) = self.knowledge_transition.try_lock()
-            && let Ok(state) = self.state.try_lock()
         {
+            let workers = self.indexed_semantic.read().expect("semantic owner map poisoned");
             for service in [AiService::Embedding, AiService::Reranker] {
-                let status = state.indexed_semantic.get(&service).and_then(|worker| {
+                let status = workers.get(&service).and_then(|worker| {
                     let (identity, observed) = worker.observed();
                     observed.map(|worker| ServiceRuntimeStatus::from_native(&worker, identity.model.source_key().map(str::to_owned)))
                 }).unwrap_or_default();
                 result.services.insert(service, status);
             }
         }
-        if let Ok(mut session) = self.rvc.try_lock() {
-            result.services.insert(AiService::VoiceConversion, session.as_mut().map(|session| session.runtime_status()).unwrap_or_default());
-        }
+        result.services.insert(AiService::VoiceConversion, self.rvc.snapshot());
         result
     }
 
@@ -996,18 +998,19 @@ impl AiHubNativeService {
                 );
             }
         }
-        for (&service, session) in &state.indexed_semantic {
+        drop(state);
+        let semantic = self.indexed_semantic.read().expect("semantic owner map poisoned");
+        for (&service, session) in semantic.iter() {
             let (identity, observation) = session.observed();
             if observation.is_some_and(|worker| worker.phase == NativePhase::Ready) {
                 ready.insert(service, identity.model.clone());
             }
         }
-        drop(state);
-        if let Ok(mut slot) = self.rvc.try_lock()
-            && let Some(session) = slot.as_mut()
-            && session.poll_ready()
+        drop(semantic);
+        if let Some(model) = self.rvc.snapshot().active_model
+            && let Some(source) = model.asset_revision
         {
-            ready.insert(AiService::VoiceConversion, session.identity());
+            ready.insert(AiService::VoiceConversion, AiModelIdentity::rust(model.plugin_id, source));
         }
         Ok(CatalogObservation {
             hardware,
@@ -2069,6 +2072,7 @@ impl AiHubNativeService {
         sources: crate::download_sources::ChannelSources,
     ) -> Arc<Self> {
         let (download_status, _) = watch::channel(NativeDownloadStatus::default());
+        let (auxiliary_changed, _) = watch::channel(());
         let worker_index = worker_store::recover(&root.join("AIData/WorkerPackages"))
             .and_then(|_| {
                 if sources.workers == crate::download_sources::ChannelSources::default().workers {
@@ -2087,10 +2091,11 @@ impl AiHubNativeService {
                 recent_downloads: VecDeque::new(),
                 claims: HashMap::new(),
                 indexed_speech: HashMap::new(),
-                indexed_semantic: HashMap::new(),
             }),
             indexed_worker: Mutex::new(None),
-            rvc: Mutex::new(None),
+            rvc: super::native_worker_rvc::RvcOwner::new(auxiliary_changed.clone()),
+            indexed_semantic: std::sync::RwLock::new(HashMap::new()),
+            auxiliary_changed,
             knowledge_transition: Mutex::new(()),
             worker_transaction: Arc::new(Mutex::new(())),
             stop: CancellationToken::new(),
@@ -2336,7 +2341,7 @@ impl AiHubNativeService {
             .registry
             .claim(ServiceModel {
                 service: service_id,
-                model: model.into(),
+                model,
             })
             .map_err(|e| e.to_string())?;
         let (session, snapshot) = prepared.start().await.map_err(|e| e.to_string())?;
@@ -2430,7 +2435,7 @@ impl AiHubNativeService {
         let digest = prepared.model.content_digest().map_err(|e| e.to_string())?;
         let claim = self.registry.claim(ServiceModel {
             service: service_id,
-            model: crate::settings::SpeechModelReference::rust(model_id, package_id).into(),
+            model: crate::settings::SpeechModelReference::rust(model_id, package_id),
         }).map_err(|error| error.to_string())?;
         let (worker, snapshot) = tokio::time::timeout(
             INDEXED_WORKER_START_DEADLINE,
@@ -2803,7 +2808,7 @@ impl AiHubNativeService {
             || voice_set != context.voice_set
             || rvc != context.model
             || !self.registry.active(AiService::Tts).is_ok_and(|active| {
-                active.is_some_and(|active| active.model == source.clone().into())
+                active.is_some_and(|active| active.model == source)
             })
         {
             return Err("Speech selection changed before voice conversion".into());
@@ -2830,7 +2835,7 @@ impl AiHubNativeService {
         let keep = slot.as_mut().is_some_and(|session| {
             desired.as_ref().is_ok_and(|(source, _, rvc, execution)| {
                 self.registry.active(AiService::Tts).is_ok_and(|active| {
-                    active.is_some_and(|active| active.model == source.clone().into())
+                    active.is_some_and(|active| active.model == *source)
                 }) && session.matches(rvc, *execution)
                     && session.poll_ready()
             })
@@ -2860,7 +2865,9 @@ impl AiHubNativeService {
         if slot.as_mut().is_some_and(|session| {
             !session.matches(&context.model, execution) || !session.poll_ready()
         }) {
-            slot.take().unwrap().stop().await?;
+            let previous = slot.take().unwrap();
+            slot.publish();
+            previous.stop().await?;
         }
         if slot
             .as_ref()
@@ -2906,6 +2913,7 @@ impl AiHubNativeService {
                 context.voice.clone(),
                 claim,
             ));
+            slot.publish();
         }
         let result = if self
             .current_rvc_execution(&context)
@@ -3017,14 +3025,15 @@ impl AiHubNativeService {
             model.clone(),
             backend,
             content,
-            Arc::new(IndexedSemanticWorker::new(worker, model, claim)),
+            Arc::new(IndexedSemanticWorker::new(worker, model, claim, self.auxiliary_changed.clone())),
         ))
     }
 
     async fn stop_semantic_workers(&self) -> Result<(), String> {
         let _embedding = self.registry.transition_gate(AiService::Embedding).await;
         let _reranker = self.registry.transition_gate(AiService::Reranker).await;
-        let workers = std::mem::take(&mut self.state.lock().await.indexed_semantic);
+        let workers = std::mem::take(&mut *self.indexed_semantic.write().expect("semantic owner map poisoned"));
+        self.auxiliary_changed.send_replace(());
         let mut failure = None;
         for (service, worker) in workers {
             if let Err(error) = worker.stop().await {
@@ -3078,7 +3087,8 @@ impl AiHubNativeService {
         }
         .await;
         if result.is_ok() {
-            self.state.lock().await.indexed_semantic.extend(workers);
+            self.indexed_semantic.write().expect("semantic owner map poisoned").extend(workers);
+            self.auxiliary_changed.send_replace(());
         } else {
             for (service, worker) in workers {
                 let _gate = self.registry.transition_gate(service).await;
@@ -3845,6 +3855,7 @@ impl AiHubNativeService {
 
     pub(crate) fn begin_shutdown(&self) {
         self.stop.cancel();
+        self.auxiliary_changed.send_replace(());
     }
 
     pub async fn shutdown(&self) {
@@ -3979,7 +3990,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn auxiliary_snapshot_observes_idle_owners_but_never_invents_busy_states() {
+    async fn auxiliary_snapshot_is_stable_under_owner_contention() {
         use super::super::runtime_status::RuntimePhase;
         let root = std::env::temp_dir().join(format!("native-observe-{}", Uuid::new_v4()));
         let owner = AiHubNativeService::new(root.clone());
@@ -3990,7 +4001,9 @@ mod tests {
         assert!(!snapshot.services.contains_key(&AiService::Beats));
         let transition = owner.knowledge_transition.lock().await;
         let rvc = owner.rvc.lock().await;
-        assert!(owner.auxiliary_runtime_snapshot().services.is_empty());
+        let state = owner.state.lock().await;
+        assert_eq!(owner.auxiliary_runtime_snapshot(), snapshot);
+        drop(state);
         drop(rvc); drop(transition);
         owner.shutdown().await;
         assert!(owner.auxiliary_runtime_snapshot().services.is_empty());

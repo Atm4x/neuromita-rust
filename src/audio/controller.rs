@@ -81,6 +81,8 @@ impl Default for SpeechSessionSnapshot {
 
 #[derive(Debug, Error)]
 pub enum SpeechCaptureError {
+    #[error("application speech capture owner stopped")]
+    Stopped,
     #[error("speech session is already running")]
     AlreadyRunning,
     #[error("speech session is not running")]

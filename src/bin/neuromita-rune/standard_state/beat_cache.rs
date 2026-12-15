@@ -1,6 +1,6 @@
 //! UI projection of the Core-owned DSP cache operation. A ticket belongs to exactly one phase.
 use super::State;
-use crate::desktop_common::runtime::Command;
+use crate::desktop_common::contracts::Command;
 use neuromita::{game_link::BeatCacheView, music::batch::BatchSummary};
 use rune::LiveText;
 use uuid::Uuid;

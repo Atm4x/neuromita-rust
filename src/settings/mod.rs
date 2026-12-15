@@ -3,9 +3,6 @@ mod mcp;
 mod migration;
 mod model;
 pub use mcp::McpSettings;
-mod preset_activation;
-mod python_presets;
-mod python_schemas;
 mod speech;
 pub(crate) mod storage;
 mod transfer;
@@ -16,23 +13,11 @@ pub use worker_inference::{
     WorkerInferenceSettings, WorkerVoiceConversionEdit, silero_speakers,
 };
 
-pub use crate::generation::PresetId;
+pub use crate::generation_contract::PresetId;
 pub(crate) use instance_lease::SettingsInstanceLease;
 pub(crate) use migration::SettingsStartupMigration;
 pub use migration::{PythonSettingsMigration, PythonSettingsPreview, RustSettingsMigration};
 pub use model::*;
-pub use preset_activation::{
-    PresetActivation, PresetActivationError, PresetRecovery, PresetStorageLease,
-    PythonSettingsImportReview,
-};
-pub use python_presets::{
-    PythonPresetPreferencesReview, PythonPresetStage, PythonPresetStageError,
-    PythonPresetStagePreview,
-};
-pub use python_schemas::{
-    PythonSchemaAuditError, PythonSchemaDirectoryReview, PythonSchemaFileKind,
-    PythonSchemaFileReview,
-};
 pub use speech::*;
 pub(crate) use storage::LeasedJsonSettingsRepository;
 pub use storage::*;
@@ -72,6 +57,12 @@ pub enum SettingsError {
     Validation(String),
     #[error("settings storage: {0}")]
     Storage(String),
+}
+
+impl From<crate::voice::VolumeError> for SettingsError {
+    fn from(error: crate::voice::VolumeError) -> Self {
+        Self::Validation(error.to_string())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -306,7 +297,7 @@ impl SettingsOwner {
 
     pub(crate) fn commit_speech_selection(
         &self,
-        service: crate::ai_runtime::AiService,
+        service: crate::ai_contract::AiService,
         expected: Option<SpeechModelReference>,
         model: Option<SpeechModelReference>,
         suggestion: Option<(String, WorkerExecutionPreference)>,
@@ -576,7 +567,7 @@ mod tests {
         }).await.unwrap();
         let owner = lifecycle.owner();
         let revision = owner.snapshot_all().unwrap().revision;
-        let preference = WorkerExecutionPreference { backend: crate::ai_runtime::native_model::NativeBackend::Wgpu, gpu: None };
+        let preference = WorkerExecutionPreference { backend: crate::ai_contract::NativeBackend::Wgpu, gpu: None };
         let edits = vec![WorkerInferenceEdit::Parameter(InferenceParameter::Steps, 20), WorkerInferenceEdit::Parameter(InferenceParameter::Seed, 123)];
         let tts = SpeechModelReference::rust("f5_tts_ru", "f5-tts");
         let rvc = InstalledWorkerReference { model_id: "rvc_v2".into(), package_id: "rvc-v2".into() };
@@ -621,7 +612,7 @@ mod tests {
             package_id: "rvc-v2".into(),
         };
         let preference = WorkerExecutionPreference {
-            backend: crate::ai_runtime::native_model::NativeBackend::Cpu,
+            backend: crate::ai_contract::NativeBackend::Cpu,
             gpu: None,
         };
         lifecycle

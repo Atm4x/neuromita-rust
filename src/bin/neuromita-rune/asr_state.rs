@@ -249,7 +249,7 @@ impl State {
         self.live_speech_partial()
     }
 
-    pub(super) fn speech_review_scope(&self) -> Option<(crate::desktop_common::runtime::ChatOrigin, u64, u64)> {
+    pub(super) fn speech_review_scope(&self) -> Option<(crate::desktop_common::contracts::ChatOrigin, u64, u64)> {
         if self.page != super::state::Page::Sandbox { return None; }
         let review = self.asr_ui.review.as_ref().filter(|r| !r.pending)?;
         Some((self.origin()?, review.revision, self.navigation_epoch()))
@@ -260,8 +260,8 @@ impl State {
             && self.asr_ui.review.as_ref().is_some_and(|r| !r.text.text.trim().is_empty())
     }
 
-    pub(super) fn resolve_speech_review(&mut self, scope: Option<(crate::desktop_common::runtime::ChatOrigin, u64, u64)>, confirm: bool) {
-        use crate::desktop_common::runtime::Command;
+    pub(super) fn resolve_speech_review(&mut self, scope: Option<(crate::desktop_common::contracts::ChatOrigin, u64, u64)>, confirm: bool) {
+        use crate::desktop_common::contracts::Command;
         if scope.is_none() || self.speech_review_scope() != scope || !self.sandbox_live() || (confirm && !self.can_confirm_speech_review()) { return; }
         let Some((origin, _, _)) = scope else { return; };
         let Some(review) = self.asr_ui.review.as_ref().filter(|r| !r.pending) else { return; };

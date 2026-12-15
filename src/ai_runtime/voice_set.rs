@@ -17,18 +17,8 @@ pub(crate) const MAX_REFERENCE: u64 = 8 * 1024 * 1024;
 pub(crate) const MAX_TRANSCRIPT: u64 = 128 * 1024;
 pub(crate) const MAX_VOICE_WEIGHT: u64 = 2 * 1024 * 1024 * 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct VoiceSetReference {
-    pub id: String,
-    pub revision: String,
-}
-
-impl VoiceSetReference {
-    pub(crate) fn valid(&self) -> bool {
-        valid_set_id(&self.id) && canonical_digest(&self.revision)
-    }
-}
+pub use crate::ai_contract::VoiceSetReference;
+use crate::ai_contract::{portable_component, valid_set_id};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -160,13 +150,6 @@ pub enum VoiceSetError {
     Integrity(#[from] super::native_registry::NativeRegistryError),
 }
 
-fn canonical_digest(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
 pub(super) fn digest(bytes: &[u8]) -> String {
     ring::digest::digest(&ring::digest::SHA256, bytes)
         .as_ref()
@@ -177,23 +160,6 @@ pub(super) fn digest(bytes: &[u8]) -> String {
 
 fn valid_text(value: &str, limit: usize) -> bool {
     !value.trim().is_empty() && value.len() <= limit && !value.chars().any(char::is_control)
-}
-
-fn portable_component(value: &str) -> bool {
-    let stem = value
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_uppercase();
-    !value.ends_with('.')
-        && !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        && !((stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.len() == 4
-            && stem.as_bytes()[3].is_ascii_digit())
-}
-
-fn valid_set_id(value: &str) -> bool {
-    super::native_registry::valid_identifier(value) && portable_component(value)
 }
 
 fn validate_file<'a>(
@@ -214,7 +180,7 @@ fn validate_file<'a>(
             .and_then(|ext| ext.to_str())
             != Some(extension)
         || !(1..=limit).contains(&file.size_bytes)
-        || !canonical_digest(&file.sha256)
+        || !crate::ai_contract::model_identity::is_manifest_key(&file.sha256)
     {
         return Err(VoiceSetError::Invalid(
             "unsafe or unsupported resource declaration",

@@ -15,7 +15,10 @@ use tokio::{
     task::JoinHandle,
 };
 
+use tokio_util::sync::CancellationToken;
+
 pub struct AudioInputOwner {
+    lifetime: CancellationToken,
     media_root: Option<PathBuf>,
     monitor: Mutex<MicrophoneMonitor>,
     capture: Arc<Mutex<SpeechSessionController>>,
@@ -26,9 +29,14 @@ pub struct AudioInputOwner {
 }
 
 impl AudioInputOwner {
-    pub fn new(capture: Arc<Mutex<SpeechSessionController>>, media_root: Option<PathBuf>) -> Self {
+    pub(crate) fn new(
+        capture: Arc<Mutex<SpeechSessionController>>,
+        media_root: Option<PathBuf>,
+        lifetime: CancellationToken,
+    ) -> Self {
         let monitor = MicrophoneMonitor::default();
         Self {
+            lifetime,
             media_root,
             updates: monitor.observe(),
             monitor: Mutex::new(monitor),
@@ -36,6 +44,14 @@ impl AudioInputOwner {
             suspended: Arc::new(Mutex::new(None)),
             operation: Arc::new(Mutex::new(())),
             watcher: Mutex::new(None),
+        }
+    }
+
+    fn ensure_live(&self) -> Result<(), DeviceError> {
+        if self.lifetime.is_cancelled() {
+            Err(DeviceError::Stopped("application audio owner stopped".into()))
+        } else {
+            Ok(())
         }
     }
 
@@ -51,8 +67,11 @@ impl AudioInputOwner {
         &self,
         ffmpeg: Option<&Path>,
     ) -> Result<Vec<AudioInputDevice>, DeviceError> {
+        self.ensure_live()?;
         let managed = self.ffmpeg();
-        AudioInputCatalog::discover(ffmpeg.or(managed.as_deref())).await
+        let devices = AudioInputCatalog::discover(ffmpeg.or(managed.as_deref())).await?;
+        self.ensure_live()?;
+        Ok(devices)
     }
 
     pub fn observe(&self) -> watch::Receiver<MonitorSnapshot> {
@@ -67,6 +86,10 @@ impl AudioInputOwner {
     }
 
     async fn restore(&self) -> Result<(), DeviceError> {
+        if self.lifetime.is_cancelled() {
+            self.suspended.lock().await.take();
+            return self.ensure_live();
+        }
         if let Some(session) = self.suspended.lock().await.take() {
             self.capture
                 .lock()
@@ -80,6 +103,7 @@ impl AudioInputOwner {
 
     pub async fn start_test(&self, backend: &str, identity: &str) -> Result<(), DeviceError> {
         let _operation = self.operation.lock().await;
+        self.ensure_live()?;
         let ffmpeg = self.ffmpeg();
         if !self
             .devices(ffmpeg.as_deref())
@@ -96,6 +120,7 @@ impl AudioInputOwner {
         if let Some(session) = self.capture.lock().await.suspend().await {
             *self.suspended.lock().await = Some(session);
         }
+        self.ensure_live()?;
         if let Err(error) = self
             .monitor
             .lock()
@@ -106,7 +131,13 @@ impl AudioInputOwner {
             self.restore().await?;
             return Err(error);
         }
+        if self.lifetime.is_cancelled() {
+            self.monitor.lock().await.stop().await;
+            self.suspended.lock().await.take();
+            return self.ensure_live();
+        }
         let mut updates = self.observe();
+        let lifetime = self.lifetime.clone();
         let operation = self.operation.clone();
         let suspended = self.suspended.clone();
         let capture = self.capture.clone();
@@ -115,14 +146,16 @@ impl AudioInputOwner {
                 if !updates.borrow_and_update().running {
                     let _operation = operation.lock().await;
                     if let Some(session) = suspended.lock().await.take()
+                        && !lifetime.is_cancelled()
                         && let Err(error) = capture.lock().await.resume(session).await
                     {
                         tracing::error!(%error, "failed to resume recognition after microphone test");
                     }
                     break;
                 }
-                if updates.changed().await.is_err() {
-                    break;
+                tokio::select! {
+                    _ = lifetime.cancelled() => break,
+                    changed = updates.changed() => if changed.is_err() { break; },
                 }
             }
         }));
@@ -136,9 +169,15 @@ impl AudioInputOwner {
         config: super::controller::SpeechCaptureConfig,
     ) -> Result<(), super::controller::SpeechCaptureError> {
         let _operation = self.operation.lock().await;
+        if self.lifetime.is_cancelled() || stop.is_cancelled() {
+            return Err(super::controller::SpeechCaptureError::Stopped);
+        }
         self.stop_watcher().await;
         self.monitor.lock().await.stop().await;
         self.suspended.lock().await.take();
+        if self.lifetime.is_cancelled() || stop.is_cancelled() {
+            return Err(super::controller::SpeechCaptureError::Stopped);
+        }
         self.capture.lock().await.start(handler, stop, config).await
     }
 
@@ -152,6 +191,7 @@ impl AudioInputOwner {
 
     pub async fn stop_test(&self, resume: bool) -> Result<(), DeviceError> {
         let _operation = self.operation.lock().await;
+        self.ensure_live()?;
         self.stop_watcher().await;
         self.monitor.lock().await.stop().await;
         if resume {

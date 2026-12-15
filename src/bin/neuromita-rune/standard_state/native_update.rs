@@ -1,5 +1,5 @@
 use super::super::state::State;
-use crate::desktop_common::{runtime::Command, receipt_task::NativeUpdateOperation};
+use crate::desktop_common::contracts::{Command, NativeUpdateOperation};
 use neuromita::updater::check::{NativeDownloadResult as Download,NativeUpdateResult as Check};
 use uuid::Uuid;
 

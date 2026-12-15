@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::{request::RequestId, timeline::EventId};
+use crate::identity::{RequestId, EventId};
 
 const SECONDS_PER_DAY: i64 = 86_400;
 const NANOS_PER_SECOND: u32 = 1_000_000_000;
@@ -1030,6 +1030,16 @@ pub enum FineTuneError {
     ManagedOutput(PathBuf),
     #[error("no samples match the selected filters")]
     NoMatchingSamples,
+    #[error("Dataset changed; refresh and confirm again")]
+    DatasetChanged,
+    #[error("Disable collection and restart Core before deleting records")]
+    CollectorActive,
+    #[error("Dataset collector is disabled")]
+    CollectorDisabled,
+    #[error("Dataset collector is stopped")]
+    CollectorStopped,
+    #[error("Dataset configuration changed; refresh before saving")]
+    SettingsChanged,
     #[error("clear requires explicit confirmation")]
     ConfirmationRequired,
     #[error("fine-tune settings file not found: {0}")]

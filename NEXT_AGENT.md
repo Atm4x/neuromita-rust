@@ -1739,3 +1739,7 @@ See [Worker updates](RUNE_CUTOVER_HANDOFF.md#worker-updates-2026-12-13). Verify 
 ## Rune refresh (2026-12-15)
 
 See [Rune refresh](RUNE_CUTOVER_HANDOFF.md#rune-refresh-2026-12-15). Keep upstream PaintKeep unmodified. Debug EXE and scroll tests linked without PDBs. Recheck both on the next pin.
+
+## Cycle 069 (2026-12-15)
+
+See [Cycle 069](RUNE_CUTOVER_HANDOFF.md#cycle-069-2026-12-15). Investigate avoiding repeated full weight hashing during catalog refresh while preserving integrity checks before execution. No startup I/O optimization applied.

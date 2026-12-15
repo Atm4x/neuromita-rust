@@ -52,3 +52,12 @@ pub enum TurnIntent {
     React(EventId),
     Initiate,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum RequestSource {
+    Presenter,
+    Scheduler,
+    GameFollowUp,
+    Client(uuid::Uuid),
+    Game(uuid::Uuid),
+}

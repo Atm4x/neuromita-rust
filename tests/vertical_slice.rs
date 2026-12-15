@@ -43,13 +43,25 @@ async fn explicit_prompt_set_requires_a_catalog_before_provider_invocation() {
     ))
     .await
     .unwrap();
-    app.presenter()
-        .settings
-        .characters
-        .for_character(CharacterId::Crazy)
-        .prompt_set
-        .set(Some("Default".into()))
-        .unwrap();
+    use neuromita::settings::{CharactersSettings, SettingsApi, SettingsError};
+
+    let settings = &app.presenter().settings.characters;
+    let before = settings.profile(CharacterId::Crazy).unwrap();
+    assert!(matches!(
+        settings.for_character(CharacterId::Crazy).prompt_set.set(Some("Default".into())),
+        Err(SettingsError::Validation(_))
+    ));
+    assert_eq!(settings.profile(CharacterId::Crazy).unwrap(), before);
+    let mut invalid = before.settings().clone();
+    invalid.prompt_set = Some("Default".into());
+    assert!(matches!(settings.save_profile(&before, invalid), Err(SettingsError::Validation(_))));
+    assert_eq!(settings.profile(CharacterId::Crazy).unwrap(), before);
+
+    // A low-level or persisted configuration can still refer to a missing catalog.
+    // Admission must independently reject it, not fall back to built-in prompts.
+    SettingsApi::edit::<CharactersSettings>(|settings| {
+        settings.crazy.prompt_set = Some("Default".into());
+    }).unwrap();
     let result = app
         .presenter()
         .conversation
@@ -627,7 +639,10 @@ async fn conversation_retry_reuses_input_event_and_rejects_duplicate_or_stale_at
         ))
     ));
     let call = server.next().await;
-    assert_eq!(user_texts(&call.body), ["Retry me"]);
+    assert_eq!(user_texts(&call.body), [
+        "Retry me",
+        "Текущая задача — ответить на исходное сообщение с учётом известного контекста.",
+    ]);
     call.respond.send(Reply::Text("Recovered reply")).unwrap();
     assert!(matches!(
         finished(&retry).await.state,
@@ -1256,7 +1271,7 @@ async fn accepted_structured_segments_keep_emotions_and_order_in_canonical_timel
         context.view.messages().last().unwrap().content,
         "Hello How are you?"
     );
-    assert_eq!(context.history.events.last().unwrap().id, accepted.event_id);
+    assert_eq!(context.view.messages().last().unwrap().event_id, accepted.event_id);
 
     let second = app
         .presenter()

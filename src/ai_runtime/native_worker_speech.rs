@@ -181,14 +181,14 @@ impl IndexedSpeechSession {
         fn transport(error: super::native_model::NativeModelError) -> Error {
             use super::native_model::NativeModelError as Native;
             match error {
-                Native::Timeout { .. } | Native::Io(_) | Native::Exited | Native::Protocol | Native::Phase => Error::AsrTransport(error),
+                Native::Timeout { .. } | Native::Io(_) | Native::Exited | Native::Protocol | Native::Phase => Error::asr_transport(error),
                 other => Error::Asr(other.to_string()),
             }
         }
         self.check(model_id, revision).map_err(Error::Asr)?;
         let capability = self.asr_capabilities.and_then(|caps| caps.streaming).ok_or_else(|| Error::Asr("Selected ASR worker does not advertise streaming".into()))?;
         let mut guard = self.worker.lock().await;
-        let worker = guard.as_mut().ok_or_else(|| Error::AsrTransport(super::native_model::NativeModelError::Phase))?;
+        let worker = guard.as_mut().ok_or_else(|| Error::asr_transport(super::native_model::NativeModelError::Phase))?;
         if stop.is_cancelled() { return Err(Error::Asr("ASR streaming cancelled".into())); }
         let start = match worker.asr_stream_command("stream_start", json!({"gigaam_version":1,"word_timestamps":false})).await {
             Ok(start) => start,
@@ -198,7 +198,7 @@ impl IndexedSpeechSession {
         let Some(id) = id.filter(|_| start["next_packet_index"] == 0) else {
             worker.invalidate_asr_stream().await;
             self.observed.send_replace(worker.snapshot());
-            return Err(Error::AsrTransport(super::native_model::NativeModelError::Protocol));
+            return Err(Error::asr_transport(super::native_model::NativeModelError::Protocol));
         };
         let mut sequence = 0u64;
         let mut samples = 0usize;
@@ -211,13 +211,13 @@ impl IndexedSpeechSession {
                         if pcm.is_empty() || pcm.len() > capability.max_packet_samples || samples.saturating_add(pcm.len()) > capability.max_utterance_samples { return Err(Error::Asr("Invalid ASR PCM packet length".into())); }
                         samples += pcm.len();
                         let reply = worker.asr_stream_packet(json!({"stream_id":id,"packet_index":sequence}), &pcm).await.map_err(transport)?;
-                        append_stream_reply(&reply, id, sequence, samples, false, &mut text).map_err(|_| Error::AsrTransport(super::native_model::NativeModelError::Protocol))?;
+                        append_stream_reply(&reply, id, sequence, samples, false, &mut text).map_err(|_| Error::asr_transport(super::native_model::NativeModelError::Protocol))?;
                         sequence += 1;
                         partial.send_replace(text.clone());
                     }
                     Some(AsrStreamInput::Finish) => {
                         let reply = worker.asr_stream_command("stream_finish", json!({"stream_id":id,"packet_index":sequence})).await.map_err(transport)?;
-                        append_stream_reply(&reply, id, sequence, samples, true, &mut text).map_err(|_| Error::AsrTransport(super::native_model::NativeModelError::Protocol))?;
+                        append_stream_reply(&reply, id, sequence, samples, true, &mut text).map_err(|_| Error::asr_transport(super::native_model::NativeModelError::Protocol))?;
                         partial.send_replace(text.clone());
                         return Ok(Transcript { text, language: None });
                     }

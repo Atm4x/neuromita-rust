@@ -3,7 +3,7 @@ use super::{
     domain::{CharacterMemories, CharacterWorkingState, TimelineError, TimelineFact},
 };
 use crate::{
-    character::CharacterState,
+    character_state::CharacterState,
     games::GameSlot,
     identity::{CharacterId, EventId},
 };
@@ -47,7 +47,7 @@ impl ContextReadVersion {
 #[derive(Clone)]
 pub(super) struct ContextSummary {
     pub state: CharacterState,
-    pub accepted_state_changes: std::sync::Arc<crate::character::projection::AcceptedStateChanges>,
+    pub accepted_state_changes: std::sync::Arc<crate::timeline::character_projection::AcceptedStateChanges>,
     pub working_state: CharacterWorkingState,
     pub variables: std::collections::BTreeMap<String, serde_json::Value>,
     pub memories: CharacterMemories,
@@ -71,7 +71,7 @@ impl ContextSummary {
         facts: &[TimelineFact],
         replies: u64,
     ) -> Result<Self, TimelineError> {
-        use crate::character::projection;
+        use crate::timeline::character_projection as projection;
         let (game, game_token) = SessionTimeline::game_from_facts(character, at, facts)
             .map_err(TimelineError::Storage)?;
         let (state, accepted_state_changes) = projection::character_state_projection(facts, character, replies)?;
@@ -140,7 +140,7 @@ impl ContextSummaryCache {
         mut certifies: impl FnMut(super::prefix::CommittedPrefix) -> Result<bool, TimelineError>,
         read_known: impl FnOnce(u64) -> Result<Vec<super::domain::KnownEvent>, TimelineError>,
         read_state: impl FnOnce(u64) -> Result<(Vec<TimelineFact>, u64), TimelineError>,
-    ) -> Result<crate::character::CharacterConversationView, TimelineError> {
+    ) -> Result<crate::timeline::CharacterConversationView, TimelineError> {
         let character = version.character;
         let prior = match self.conversation.get(&character) {
             Some(prior) if certifies(prior.prefix)? => Some(prior),
@@ -153,7 +153,7 @@ impl ContextSummaryCache {
         // cached fold. Both reads share the same repository snapshot.
         let known = read_known(identity_after.unwrap_or(0))?;
         let (facts, replies) = read_state(state_after)?;
-        let state = crate::character::projection::advance_character_state(prior.map(|entry| &entry.state), &facts, character, replies)?;
+        let state = crate::timeline::character_projection::advance_character_state(prior.map(|entry| &entry.state), &facts, character, replies)?;
         let entry = self.conversation.entry(character).or_insert_with(|| ConversationProjection {
             prefix,
             knowledge_epoch: version.knowledge_epoch,
@@ -169,6 +169,11 @@ impl ContextSummaryCache {
         entry.prefix = prefix;
         entry.knowledge_epoch = version.knowledge_epoch;
         entry.state = state.clone();
-        Ok(crate::character::CharacterConversationView { state, visible_messages: entry.fold.visible().clone() })
+        Ok(crate::timeline::CharacterConversationView { state, visible_messages: entry.fold.visible().clone() })
     }
+}
+
+pub(crate) struct CharacterConversationView {
+    pub(crate) state: CharacterState,
+    pub(crate) visible_messages: crate::timeline::EventSet,
 }

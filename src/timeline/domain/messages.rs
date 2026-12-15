@@ -342,6 +342,10 @@ impl CharacterMessageProjection {
             .any(|id| self.fold.known[id].message_id == message_id)
     }
 
+    pub fn message_by_event(&self, id: EventId) -> Option<&ProjectedMessage> {
+        self.fold.visible.contains(&id).then(|| &self.fold.known[&id])
+    }
+
     pub fn messages(&self) -> Vec<ProjectedMessage> {
         self.fold.messages()
     }

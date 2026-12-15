@@ -1,22 +1,10 @@
-use std::future::Future;
+use std::{collections::HashMap, future::Future};
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
-use super::runtime::{Update, VoiceSetUpdate, WorkerBrowserUpdate};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DatasetOperation {
-    Query(Uuid),
-    Export(Uuid),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum NativeUpdateOperation {
-    Check(Uuid),
-    Download(Uuid),
-    #[cfg(feature = "rune-ui")]
-    Prepare(Uuid),
-}
+use super::contracts::{
+    DatasetOperation, NativeUpdateOperation, Update, VoiceSetUpdate, WorkerBrowserUpdate,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct PresetProbeOperation(pub u64);
@@ -27,9 +15,13 @@ pub(super) struct WorkerOperation(pub Uuid);
 impl WorkerOperation {
     pub(super) fn finish(self, result: Result<WorkerBrowserUpdate, String>) -> Update {
         #[cfg(feature = "rune-ui")]
-        { Update::WorkerBrowserAt(self.0, result) }
+        {
+            Update::WorkerBrowserAt(self.0, result)
+        }
         #[cfg(not(feature = "rune-ui"))]
-        { Update::WorkerBrowser(result) }
+        {
+            Update::WorkerBrowser(result)
+        }
     }
 }
 
@@ -39,9 +31,13 @@ pub(super) struct VoiceSetOperation(pub Uuid);
 impl VoiceSetOperation {
     pub(super) fn finish(self, result: Result<VoiceSetUpdate, String>) -> Update {
         #[cfg(feature = "rune-ui")]
-        { Update::VoiceSetAt(self.0, result) }
+        {
+            Update::VoiceSetAt(self.0, result)
+        }
         #[cfg(not(feature = "rune-ui"))]
-        { Update::VoiceSet(result) }
+        {
+            Update::VoiceSet(result)
+        }
     }
 }
 
@@ -50,15 +46,21 @@ pub(super) trait ReceiptKey: Copy + Eq {
 }
 
 impl ReceiptKey for PresetProbeOperation {
-    fn failed(self, error: String) -> Update { Update::PresetChecked(self.0, Err(error)) }
+    fn failed(self, error: String) -> Update {
+        Update::PresetChecked(self.0, Err(error))
+    }
 }
 
 impl ReceiptKey for WorkerOperation {
-    fn failed(self, error: String) -> Update { self.finish(Err(error)) }
+    fn failed(self, error: String) -> Update {
+        self.finish(Err(error))
+    }
 }
 
 impl ReceiptKey for VoiceSetOperation {
-    fn failed(self, error: String) -> Update { self.finish(Err(error)) }
+    fn failed(self, error: String) -> Update {
+        self.finish(Err(error))
+    }
 }
 
 impl ReceiptKey for DatasetOperation {
@@ -90,14 +92,19 @@ pub(super) struct ReceiptTask<K> {
 
 impl<K: ReceiptKey> ReceiptTask<K> {
     pub(super) fn new() -> Self {
-        Self { active: None, tasks: JoinSet::new() }
+        Self {
+            active: None,
+            tasks: JoinSet::new(),
+        }
     }
 
     pub(super) fn busy(&self) -> bool {
         self.active.is_some()
     }
 
-    pub(super) fn active(&self) -> Option<K> { self.active }
+    pub(super) fn active(&self) -> Option<K> {
+        self.active
+    }
 
     /// Returns an immediate terminal receipt for a conflicting command. An identical in-flight
     /// command has already been admitted and must not prematurely complete its original receipt.
@@ -134,12 +141,21 @@ pub(super) struct LatestTask<K> {
 }
 
 impl<K: ReceiptKey> LatestTask<K> {
-    pub(super) fn new() -> Self { Self { active: None, tasks: JoinSet::new() } }
+    pub(super) fn new() -> Self {
+        Self {
+            active: None,
+            tasks: JoinSet::new(),
+        }
+    }
 
-    pub(super) fn busy(&self) -> bool { !self.tasks.is_empty() }
+    pub(super) fn busy(&self) -> bool {
+        !self.tasks.is_empty()
+    }
 
     pub(super) fn start(&mut self, key: K, work: impl Future<Output = Update> + Send + 'static) {
-        if self.active.is_some_and(|(active, _)| active == key) { return; }
+        if self.active.is_some_and(|(active, _)| active == key) {
+            return;
+        }
         self.tasks.abort_all();
         let task = self.tasks.spawn(work);
         self.active = Some((key, task.id()));
@@ -154,11 +170,19 @@ impl<K: ReceiptKey> LatestTask<K> {
 
     pub(super) async fn complete(&mut self) -> Option<Update> {
         let result = self.tasks.join_next_with_id().await?;
-        let id = match &result { Ok((id, _)) => *id, Err(error) => error.id() };
+        let id = match &result {
+            Ok((id, _)) => *id,
+            Err(error) => error.id(),
+        };
         let (key, active) = self.active?;
-        if id != active { return None; }
+        if id != active {
+            return None;
+        }
         self.active = None;
-        Some(match result { Ok((_, update)) => update, Err(error) => key.failed(error.to_string()) })
+        Some(match result {
+            Ok((_, update)) => update,
+            Err(error) => key.failed(error.to_string()),
+        })
     }
 }
 
@@ -172,62 +196,105 @@ mod tests {
         let first = Uuid::new_v4();
         let second = Uuid::new_v4();
         let (send, receive) = tokio::sync::oneshot::channel();
-        assert!(slot.start(DatasetOperation::Query(first), async move {
-            receive.await.unwrap();
-            Update::Dataset(first, Err("actual completion".into()))
-        }).is_none());
-        assert!(slot.start(DatasetOperation::Query(first), async {
-            panic!("duplicate must not run")
-        }).is_none());
-        assert!(matches!(slot.start(DatasetOperation::Export(second), async {
+        assert!(
+            slot.start(DatasetOperation::Query(first), async move {
+                receive.await.unwrap();
+                Update::Dataset(first, Err("actual completion".into()))
+            })
+            .is_none()
+        );
+        assert!(
+            slot.start(DatasetOperation::Query(first), async {
+                panic!("duplicate must not run")
+            })
+            .is_none()
+        );
+        assert!(
+            matches!(slot.start(DatasetOperation::Export(second), async {
             panic!("conflict must not run")
-        }), Some(Update::DatasetExported(ticket, Err(_))) if ticket == second));
+        }), Some(Update::DatasetExported(ticket, Err(_))) if ticket == second)
+        );
         assert!(slot.busy());
         send.send(()).unwrap();
-        assert!(matches!(slot.complete().await, Some(Update::Dataset(ticket, Err(e))) if ticket == first && e == "actual completion"));
+        assert!(
+            matches!(slot.complete().await, Some(Update::Dataset(ticket, Err(e))) if ticket == first && e == "actual completion")
+        );
         assert!(!slot.busy());
-        assert!(slot.start(DatasetOperation::Export(second), async move {
-            Update::DatasetExported(second, Err("next operation".into()))
-        }).is_none());
-        assert!(matches!(slot.complete().await, Some(Update::DatasetExported(ticket, Err(e))) if ticket == second && e == "next operation"));
+        assert!(
+            slot.start(DatasetOperation::Export(second), async move {
+                Update::DatasetExported(second, Err("next operation".into()))
+            })
+            .is_none()
+        );
+        assert!(
+            matches!(slot.complete().await, Some(Update::DatasetExported(ticket, Err(e))) if ticket == second && e == "next operation")
+        );
     }
 
     #[tokio::test]
     async fn receipt_task_panic_and_cancellation_produce_matching_terminal_receipt() {
         let mut slot = ReceiptTask::new();
         let first = Uuid::new_v4();
-        assert!(slot.start(NativeUpdateOperation::Check(first), async {
-            panic!("worker panicked")
-        }).is_none());
-        assert!(matches!(slot.complete().await, Some(Update::NativeUpdateChecked(ticket, Err(e))) if ticket == first && e.contains("panicked")));
+        assert!(
+            slot.start(NativeUpdateOperation::Check(first), async {
+                panic!("worker panicked")
+            })
+            .is_none()
+        );
+        assert!(
+            matches!(slot.complete().await, Some(Update::NativeUpdateChecked(ticket, Err(e))) if ticket == first && e.contains("panicked"))
+        );
         assert!(!slot.busy());
         let second = Uuid::new_v4();
-        assert!(slot.start(NativeUpdateOperation::Download(second), std::future::pending()).is_none());
-        assert!(tokio::time::timeout(std::time::Duration::from_millis(1), slot.complete()).await.is_err());
+        assert!(
+            slot.start(
+                NativeUpdateOperation::Download(second),
+                std::future::pending()
+            )
+            .is_none()
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(1), slot.complete())
+                .await
+                .is_err()
+        );
         assert!(slot.busy());
         slot.tasks.abort_all();
-        assert!(matches!(slot.complete().await, Some(Update::NativeUpdateDownloaded(ticket, Err(e))) if ticket == second && e.contains("cancelled")));
+        assert!(
+            matches!(slot.complete().await, Some(Update::NativeUpdateDownloaded(ticket, Err(e))) if ticket == second && e.contains("cancelled"))
+        );
         assert!(!slot.busy());
     }
     #[tokio::test]
     async fn latest_probe_ignores_retired_joins_and_stale_cancel_and_resolves_panic() {
         let mut slot = LatestTask::new();
         slot.start(PresetProbeOperation(1), std::future::pending());
-        slot.start(PresetProbeOperation(2), async { panic!("current probe panicked") });
+        slot.start(PresetProbeOperation(2), async {
+            panic!("current probe panicked")
+        });
         slot.cancel(PresetProbeOperation(1));
         let mut terminal = 0;
         while slot.busy() {
             if let Some(update) = slot.complete().await {
-                assert!(matches!(update, Update::PresetChecked(2, Err(error)) if error.contains("panicked")));
+                assert!(
+                    matches!(update, Update::PresetChecked(2, Err(error)) if error.contains("panicked"))
+                );
                 terminal += 1;
             }
         }
         assert_eq!(terminal, 1);
         slot.start(PresetProbeOperation(3), std::future::pending());
         slot.cancel(PresetProbeOperation(3));
-        while slot.busy() { assert!(slot.complete().await.is_none()); }
-        slot.start(PresetProbeOperation(4), async { Update::PresetChecked(4, Ok(vec![])) });
-        assert!(matches!(slot.complete().await, Some(Update::PresetChecked(4, Ok(_)))));
+        while slot.busy() {
+            assert!(slot.complete().await.is_none());
+        }
+        slot.start(PresetProbeOperation(4), async {
+            Update::PresetChecked(4, Ok(vec![]))
+        });
+        assert!(matches!(
+            slot.complete().await,
+            Some(Update::PresetChecked(4, Ok(_)))
+        ));
     }
 
     #[cfg(feature = "rune-ui")]
@@ -238,12 +305,67 @@ mod tests {
         let a = Uuid::new_v4();
         let b = Uuid::new_v4();
         let c = Uuid::new_v4();
-        assert!(worker.start(WorkerOperation(a), async { panic!("worker panicked") }).is_none());
-        assert!(matches!(worker.start(WorkerOperation(b), std::future::pending()), Some(Update::WorkerBrowserAt(ticket, Err(_))) if ticket == b));
-        assert!(voice.start(VoiceSetOperation(c), async { panic!("voice panicked") }).is_none());
-        assert!(matches!(worker.complete().await, Some(Update::WorkerBrowserAt(ticket, Err(e))) if ticket == a && e.contains("panicked")));
-        assert!(matches!(voice.complete().await, Some(Update::VoiceSetAt(ticket, Err(e))) if ticket == c && e.contains("panicked")));
+        assert!(
+            worker
+                .start(WorkerOperation(a), async { panic!("worker panicked") })
+                .is_none()
+        );
+        assert!(
+            matches!(worker.start(WorkerOperation(b), std::future::pending()), Some(Update::WorkerBrowserAt(ticket, Err(_))) if ticket == b)
+        );
+        assert!(
+            voice
+                .start(VoiceSetOperation(c), async { panic!("voice panicked") })
+                .is_none()
+        );
+        assert!(
+            matches!(worker.complete().await, Some(Update::WorkerBrowserAt(ticket, Err(e))) if ticket == a && e.contains("panicked"))
+        );
+        assert!(
+            matches!(voice.complete().await, Some(Update::VoiceSetAt(ticket, Err(e))) if ticket == c && e.contains("panicked"))
+        );
         assert!(!worker.busy() && !voice.busy());
     }
+}
 
+/// Concurrent admitted work; completion carries the exact key registered at spawn.
+/// Dropping the owner aborts outstanding async tasks through JoinSet.
+pub(super) struct TicketTasks<K, T> {
+    tasks: JoinSet<Result<T, String>>,
+    keys: HashMap<tokio::task::Id, K>,
+}
+impl<K, T: Send + 'static> Default for TicketTasks<K, T> {
+    fn default() -> Self {
+        Self {
+            tasks: JoinSet::new(),
+            keys: HashMap::new(),
+        }
+    }
+}
+impl<K, T: Send + 'static> TicketTasks<K, T> {
+    pub(super) fn keys(&self) -> impl Iterator<Item = &K> {
+        self.keys.values()
+    }
+    pub(super) fn busy(&self) -> bool {
+        !self.tasks.is_empty()
+    }
+    pub(super) fn start(
+        &mut self,
+        key: K,
+        work: impl Future<Output = Result<T, String>> + Send + 'static,
+    ) {
+        let id = self.tasks.spawn(work).id();
+        assert!(self.keys.insert(id, key).is_none(), "live task ID reused");
+    }
+    pub(super) async fn complete(&mut self) -> Option<(K, Result<T, String>)> {
+        let (id, result) = match self.tasks.join_next_with_id().await? {
+            Ok((id, result)) => (id, result),
+            Err(error) => (error.id(), Err(error.to_string())),
+        };
+        let key = self
+            .keys
+            .remove(&id)
+            .expect("owned task must have an exact receipt key");
+        Some((key, result))
+    }
 }

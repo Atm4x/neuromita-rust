@@ -1,3 +1,5 @@
+mod administration;
+pub use administration::{DatasetAdministration, DatasetPage};
 pub mod cli;
 mod collector;
 mod delivery;
@@ -12,4 +14,4 @@ pub use collector::{
 };
 pub use model::*;
 pub use settings::FineTuneSettings;
-pub use store::{AppendOutcome, ClearConfirmation, FineTuneStore, RatingUpdate};
+pub use store::{AppendOutcome, ClearConfirmation, DatasetRevision, FineTuneStore, RatingUpdate};

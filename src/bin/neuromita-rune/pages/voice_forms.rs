@@ -3,7 +3,7 @@ use super::super::{
     settings_kit as sk, settings_state::Edit, state::State, strings as tr, theme::*,
     voice_state::Field,
 };
-use crate::desktop_common::runtime::{Command, RemoteVoiceAction};
+use crate::desktop_common::contracts::{Command, RemoteVoiceAction};
 use neuromita::{
     character::{CharacterId, character_catalog, character_definition},
     settings::AppSettings,

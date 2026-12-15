@@ -1,4 +1,4 @@
-pub mod historical_recall;
+pub use crate::knowledge::historical_recall;
 pub mod standalone;
 
 use std::{
@@ -20,7 +20,6 @@ pub use crate::runtime::ApplicationStatus;
 
 use crate::{
     ai_runtime::{
-        AiService,
         installation_owner::InstallationOwner,
         live_speech::{LiveSpeechRuntime, watch_speech_settings},
         native_service::AiHubNativeService,
@@ -41,6 +40,7 @@ use crate::{
     lifecycle::Lifecycle,
     migration::{MigrationError, StartupMigrationError, StartupMigrations},
     presentation::{
+        speech_capture::SharedSpeechCapture,
         CharactersPresenter, ConnectionsPresenter, ConversationPresenter, GuiPresenter,
         PresenterRunner, PresetsPresenter, ReleasesPresenter, SettingsPresenter,
     },
@@ -73,7 +73,7 @@ use crate::{
 // the generation domain never needs to know about lock files.
 struct LeasedPresetRepository {
     inner: JsonPresetRepository,
-    _lease: crate::settings::PresetStorageLease,
+    _lease: crate::preset_transfer::PresetStorageLease,
 }
 
 impl PresetRepository for LeasedPresetRepository {
@@ -234,7 +234,7 @@ impl ApplicationConfig {
             SettingsInstanceLease::acquire(data_directory)
                 .map_err(|error| SettingsError::Storage(error.to_string()))?,
         );
-        let preset_lease = crate::settings::PresetActivation::runtime_lease(data_directory)?;
+        let preset_lease = crate::preset_transfer::PresetActivation::runtime_lease(data_directory)?;
         let settings_path = data_directory.join("settings.json");
         let source = match std::fs::metadata(&settings_path) {
             Ok(_) => SettingsSource::Stored,
@@ -298,7 +298,7 @@ pub enum ApplicationError {
     #[error(transparent)]
     Presets(#[from] PresetCatalogError),
     #[error(transparent)]
-    PresetActivation(#[from] crate::settings::PresetActivationError),
+    PresetActivation(#[from] crate::preset_transfer::PresetActivationError),
     #[error(transparent)]
     FineTune(#[from] FineTuneError),
     #[error(transparent)]
@@ -311,117 +311,12 @@ pub enum ApplicationError {
     Server(#[from] std::io::Error),
 }
 
-/// Shared application speech capture administration for GUI and MCP clients.
-/// Neither interface owns a separate ASR worker, controller, or transcript queue.
-#[derive(Clone)]
-pub(crate) struct SharedSpeechCapture {
-    settings: Arc<SettingsPresenter>,
-    runtime: crate::presentation::RuntimeStatePresenter,
-    recognizer: Option<Arc<dyn crate::audio::session::SpeechTranscriber>>,
-    audio_input: Arc<crate::audio::input_owner::AudioInputOwner>,
-    controller: Arc<tokio::sync::Mutex<crate::audio::controller::SpeechSessionController>>,
-    transcripts: Arc<crate::audio::transcript_bridge::SpeechTranscriptHub>,
-    stop: CancellationToken,
-}
-
-impl SharedSpeechCapture {
-    pub(crate) fn transcripts(&self) -> Arc<crate::audio::transcript_bridge::SpeechTranscriptHub> {
-        Arc::clone(&self.transcripts)
-    }
-
-    pub(crate) async fn start(
-        &self,
-        character: CharacterId,
-        selection_revision: u64,
-        ffmpeg: std::path::PathBuf,
-        ffplay: std::path::PathBuf,
-        voice_activity: bool,
-    ) -> Result<(), String> {
-        if self.stop.is_cancelled() {
-            return Err("application is stopping".into());
-        }
-        let settings = self
-            .settings
-            .snapshot()
-            .map_err(|error| error.to_string())?;
-        let preferences = &settings.values.speech.asr;
-        if !preferences.enabled {
-            return Err("Включите распознавание речи в настройках".into());
-        }
-        let runtime = self.runtime.refresh_status().await;
-        if runtime.service(AiService::Asr).phase
-            != crate::ai_runtime::runtime_status::RuntimePhase::ModelReady
-        {
-            return Err("ASR model must be initialized before capture".into());
-        }
-        let recognizer = self
-            .recognizer
-            .as_ref()
-            .ok_or("ASR worker has not been activated")?;
-        let ffmpeg = if ffmpeg.as_os_str().is_empty() {
-            self.audio_input.ffmpeg().unwrap_or_default()
-        } else {
-            ffmpeg
-        };
-        let ffplay = if ffplay.as_os_str().is_empty() {
-            self.audio_input.ffplay().unwrap_or_default()
-        } else {
-            ffplay
-        };
-        let devices = self
-            .audio_input
-            .devices(Some(&ffmpeg))
-            .await
-            .map_err(|error| error.to_string())?;
-        if !devices.iter().any(|device| {
-            device.id == preferences.device_id && device.backend == preferences.audio_backend
-        }) {
-            return Err("selected recording device is unavailable for configured backend".into());
-        }
-        let config = crate::audio::controller::SpeechCaptureConfig::from_preferences(
-            preferences,
-            ffmpeg,
-            ffplay,
-        )
-        .map_err(|error| error.to_string())?;
-        let config = if voice_activity {
-            config.with_voice_activity()
-        } else {
-            config
-        };
-        let handler = crate::audio::session::SpeechInputHandler::new(
-            Arc::clone(recognizer),
-            self.transcripts.destination(character, selection_revision),
-            crate::audio::controller::playback(&config),
-        );
-        self.audio_input
-            .start_capture(handler, self.stop.child_token(), config)
-            .await
-            .map_err(|error| error.to_string())
-    }
-
-    pub(crate) async fn stop(&self) {
-        let _ = self.controller.lock().await.press(false).await;
-        self.audio_input.stop_capture().await;
-    }
-
-    pub(crate) async fn press(&self, pressed: bool) -> Result<(), String> {
-        self.controller
-            .lock()
-            .await
-            .press(pressed)
-            .await
-            .map_err(|error| error.to_string())
-    }
-}
-
 pub struct ApplicationLifecycle {
     #[cfg(feature = "mcp")]
-    mcp: crate::mcp::McpRuntime,
+    mcp_status: tokio::sync::watch::Receiver<crate::mcp::McpStatus>,
     bindings: Arc<ApiBindings>,
     timeline: Arc<Mutex<SessionTimeline>>,
     presenter: GuiPresenter,
-    download_sources: crate::download_sources::DownloadSources,
     server: ServerHandle,
     game_link: Option<GameLinkHandle>,
     finetune: Option<FineTuneCollector>,
@@ -457,7 +352,7 @@ fn reconcile_semantic_knowledge(
     if anchor.through != turn.context_head {
         return Err("Timeline moved while reconciling knowledge".into());
     }
-    let memories = crate::character::projection::character_memories_at(&world, character)
+    let memories = crate::timeline::character_projection::character_memories_at(&world, character)
         .map_err(|error| error.to_string())?
         .all();
     let after = timeline
@@ -860,6 +755,10 @@ impl RequestIngress for TimelineRequestIngress {
 }
 
 struct ApplicationOwner {
+    #[cfg(feature = "mcp")]
+    mcp: Option<crate::mcp::McpRuntime>,
+    speech_capture: SharedSpeechCapture,
+    updater: Option<crate::updater::application::ApplicationUpdater>,
     finetune: Option<FineTuneCollector>,
     releases_task: Option<JoinHandle<Result<(), std::convert::Infallible>>>,
     bindings: Arc<ApiBindings>,
@@ -989,10 +888,13 @@ impl ApplicationLifecycle {
         migrated?;
         let settings = SettingsLifecycle::prepare(settings).await?;
         let settings_owner = settings.owner();
+        let updater_root = download_sources_root.as_deref()
+            .map(|root| crate::portable::PortableDataRoot::resolve(Some(root))).transpose()?;
         let (download_sources, release_feed) = if let Some(root) = download_sources_root {
             let sources = tokio::task::spawn_blocking(move || crate::download_sources::DownloadSources::open(&root))
                 .await
-                .map_err(|error| ApplicationError::Task(error.to_string()))??;
+                .map_err(|error| ApplicationError::Task(error.to_string()))?
+                .map_err(|error| SettingsError::Storage(error.to_string()))?;
             let feed: Arc<dyn crate::releases::ReleaseFeed> = Arc::new(
                 crate::releases::GithubReleaseFeed::new(sources.active().application_repository.clone()),
             );
@@ -1139,9 +1041,11 @@ impl ApplicationLifecycle {
                 clock: Arc::clone(&reminders_config.clock),
             },
             games,
-            crate::games::GameStartGate {
+            crate::character::GameStartGate {
                 settings: Arc::clone(&settings_owner),
-                game_link: game_link.as_ref().map(|(_, handle)| handle.clone()),
+                unity_presence: game_link.as_ref().map(|(_, handle)| {
+                    Arc::new(handle.clone()) as Arc<dyn crate::character::UnityConnectionPresence>
+                }),
             },
         );
         #[cfg(feature = "sqlite-system")]
@@ -1183,22 +1087,34 @@ impl ApplicationLifecycle {
         });
         let dispatch_fence: Arc<dyn ProviderDispatchFence> = shared_ingress.clone();
         let mut handlers = HashMap::new();
-        let mut workers = Vec::new();
+        let mut queues = Vec::new();
         for id in CharacterId::ALL {
             let (send, receive) = mpsc::channel(limits.request_queue.get());
             handlers.insert(id, send);
+            queues.push((id, receive));
+        }
+        let ingress: Arc<dyn RequestIngress> = shared_ingress;
+        let api = Arc::new(ChatApiState::new(
+            registry,
+            handlers,
+            ingress,
+            Arc::clone(&settings_owner),
+            Arc::clone(&presets),
+            prompts.clone(),
+        ));
+        let mut workers = Vec::new();
+        for (id, receive) in queues {
             let context_updates = timeline
                 .lock()
                 .expect("timeline lock poisoned")
                 .observe_context_epoch(id);
             let worker = MessageHandler {
                 character: characters.get(id).expect("hardcoded character exists"),
-                registry: Arc::clone(&registry),
+                registry: Arc::clone(&api.registry),
                 generator: Arc::clone(&generator),
                 knowledge: Arc::clone(&knowledge),
                 voice: Arc::clone(&voice),
-                settings: Arc::clone(&settings_owner),
-                presets: Arc::clone(&presets),
+                admission: Arc::downgrade(&api),
                 prompt_preparation: crate::request::prompt_preparation::PromptPreparation::new(),
                 finetune: finetune.clone(),
                 selection_updates: selection_updates.clone(),
@@ -1211,15 +1127,6 @@ impl ApplicationLifecycle {
                 worker.run_queue(receive, workers_stop.clone()),
             ));
         }
-        let ingress: Arc<dyn RequestIngress> = shared_ingress;
-        let api = Arc::new(ChatApiState::new(
-            registry,
-            handlers,
-            ingress,
-            Arc::clone(&settings_owner),
-            Arc::clone(&presets),
-            prompts.clone(),
-        ));
         let reminders_stop = CancellationToken::new();
         let (reminders, reminders_task) = ReminderService::start(
             Arc::clone(&timeline),
@@ -1238,12 +1145,16 @@ impl ApplicationLifecycle {
         );
         let presenter_task = Some(tokio::spawn(runner.run(presenter_stop.clone())));
         let settings_presenter = Arc::new(
-            SettingsPresenter::new(Arc::clone(&settings_owner))
+            SettingsPresenter::new(Arc::clone(&settings_owner), Arc::clone(&presets), prompts.clone())
                 .with_knowledge_runtime(Arc::clone(&knowledge)),
         );
         let settings_stop = CancellationToken::new();
         let settings_task = Some(tokio::spawn(settings.run(settings_stop.clone())));
         let server_stop = CancellationToken::new();
+        let game_actions = crate::request::GameActions::new(characters.clone(), Arc::clone(&api), Arc::clone(&games));
+        let memory_actions = crate::knowledge::actions::MemoryActions::new(
+            characters.clone(), graph_extractor.as_ref().map(Arc::downgrade), server_stop.clone(),
+        );
         let bindings = Arc::new(ApiBindings {
             core_instance_id: id,
             chat: api,
@@ -1251,19 +1162,17 @@ impl ApplicationLifecycle {
             timeline_assets: timeline_assets.clone(),
             characters,
             knowledge: Arc::clone(&knowledge),
-            graph_extractor,
+            memory: memory_actions,
+            _graph_extractor: graph_extractor,
             settings: settings_owner,
             presets: Arc::clone(&presets),
-            games: Arc::clone(&games),
+            games: game_actions,
             game_link: game_link.as_ref().map(|(_, handle)| handle.clone()),
             reminders,
         });
-        let ai_runtime_status = if let Some(live) = &live_speech {
-            crate::presentation::RuntimeStatePresenter::new(Some(live.observe()))
-                .with_live_speech(Arc::downgrade(live))
-        } else {
-            crate::presentation::RuntimeStatePresenter::new(None)
-        };
+        let ai_runtime_status = crate::presentation::RuntimeStatePresenter::new(
+            live_speech.as_ref().map(Arc::downgrade).unwrap_or_default(),
+        );
         let ai_runtime_status = ai_runtime_status.with_native_owner(
             ai_hub_native.as_ref().map(Arc::downgrade).unwrap_or_default(),
             Arc::downgrade(&knowledge),
@@ -1274,18 +1183,20 @@ impl ApplicationLifecycle {
         let speech_view = crate::presentation::SpeechSessionPresenter::new(
             speech_controller.lock().await.observe(),
         );
+        let stop = CancellationToken::new();
         let audio_input = Arc::new(crate::audio::input_owner::AudioInputOwner::new(
             Arc::clone(&speech_controller),
             audio_media_root,
+            stop.child_token(),
         ));
         let speech_capture = SharedSpeechCapture {
-            settings: Arc::clone(&settings_presenter),
+            settings: Arc::clone(&bindings.settings),
             runtime: ai_runtime_status.clone(),
             recognizer: speech.clone(),
             audio_input: Arc::clone(&audio_input),
             controller: Arc::clone(&speech_controller),
             transcripts: Arc::new(crate::audio::transcript_bridge::SpeechTranscriptHub::default()),
-            stop: owners_stop.child_token(),
+            stop: stop.child_token(),
         };
         let speech_watch_task = live_speech.as_ref().map(|live| {
             tokio::spawn(watch_speech_settings(
@@ -1299,6 +1210,10 @@ impl ApplicationLifecycle {
         let game_link_handle = game_link.as_ref().map(|(_, handle)| handle.clone());
         let installation_view = installation.clone();
         let mut owner = ApplicationOwner {
+            #[cfg(feature = "mcp")]
+            mcp: None,
+            speech_capture: speech_capture.clone(),
+            updater: None,
             finetune: finetune.clone(),
             releases_task: Some(releases_task),
             bindings: Arc::clone(&bindings),
@@ -1325,21 +1240,28 @@ impl ApplicationLifecycle {
         owner.lease.publish(Arc::clone(&bindings));
         if let Some((lifecycle, _handle)) = game_link {
             owner.game_link_task = Some(tokio::spawn(
-                lifecycle.run_with_api(owner.server_stop.clone(), Arc::clone(&bindings)),
+                lifecycle.run_with_api(owner.server_stop.clone(), Arc::new(crate::game_link::GameLinkServices {
+                    settings: Arc::clone(&bindings.settings),
+                    timeline: Arc::clone(&bindings.timeline),
+                    timeline_assets: bindings.timeline_assets.clone(),
+                    chat: Arc::clone(&bindings.chat),
+                })),
             ));
         }
         let conversation_presenter = ConversationPresenter::new(
             chat.clone(),
-            CharactersPresenter::new(bindings.characters.clone()),
+            CharactersPresenter::new(bindings.characters.clone(), Arc::downgrade(&knowledge), owner.server_stop.clone()),
             Arc::clone(&timeline),
             Arc::clone(&bindings.settings),
             Arc::clone(&presets),
+            settings_presenter.voice.volume.clone(),
+            Arc::downgrade(&knowledge),
         )
         .with_attachment_store(timeline_assets.clone())
         .with_video_capture(video_capture);
         let presets_presenter = PresetsPresenter::new(Arc::clone(&presets));
         let graph_presenter =
-            crate::presentation::GraphMaintenancePresenter::new(owner.server_stop.clone());
+            crate::presentation::GraphMaintenancePresenter::new(bindings.memory.clone(), owner.server_stop.clone());
         let guide_persistence = crate::presentation::GuidePersistencePresenter::new();
         let prompt_folder = crate::presentation::PromptFolderPresenter::new(
             prompts.clone(),
@@ -1380,7 +1302,14 @@ impl ApplicationLifecycle {
         let native_hub_presenter = ai_hub_native
             .as_ref()
             .map(|owner| crate::presentation::NativeHubApi::new(Arc::clone(owner)));
+        let updater = updater_root.map(|root| crate::updater::application::ApplicationUpdater::new(
+            root, download_sources.active().application_repository.clone(), stop.child_token(),
+        ));
+        owner.updater = updater.clone();
         let presenter = GuiPresenter {
+            updater,
+            games: bindings.games.clone(),
+            memory: bindings.memory.clone(),
             native_hub: native_hub_presenter,
             selection: selection_presenter,
             audio_input: crate::presentation::AudioInputPresenter::new(Arc::clone(&audio_input)),
@@ -1389,12 +1318,12 @@ impl ApplicationLifecycle {
             speech_chat: speech_chat_presenter,
             ai_runtime: ai_runtime_status,
             releases,
-            connections: ConnectionsPresenter::new(server.clone()),
+            connections: ConnectionsPresenter::new(server.observe()),
             conversation: conversation_presenter,
             chat,
             settings: settings_presenter,
             presets: presets_presenter,
-            characters: CharactersPresenter::new(bindings.characters.clone()),
+            characters: CharactersPresenter::new(bindings.characters.clone(), Arc::downgrade(&knowledge), owner.server_stop.clone()),
             graph: graph_presenter,
             guide_persistence,
             prompt_folder,
@@ -1409,13 +1338,16 @@ impl ApplicationLifecycle {
                 speech_capture.clone(),
             )),
         )));
-        let stop = CancellationToken::new();
         #[cfg(feature = "mcp")]
         let mcp = crate::mcp::McpRuntime::start(
             server.address(),
             presenter.settings.observe()?,
             stop.clone(),
         );
+        #[cfg(feature = "mcp")]
+        let mcp_status = mcp.observe();
+        #[cfg(feature = "mcp")]
+        { owner.mcp = Some(mcp); }
         let stopped = stop.clone();
         let (completed, completion) = oneshot::channel();
         tokio::spawn(async move {
@@ -1425,9 +1357,8 @@ impl ApplicationLifecycle {
         });
         Ok(Self {
             #[cfg(feature = "mcp")]
-            mcp,
+            mcp_status,
             presenter,
-            download_sources,
             bindings,
             timeline,
             server,
@@ -1559,9 +1490,6 @@ impl ApplicationLifecycle {
         &self.presenter
     }
 
-    pub fn download_sources(&self) -> &crate::download_sources::DownloadSources {
-        &self.download_sources
-    }
     pub fn game_link(&self) -> Option<&GameLinkHandle> {
         self.game_link.as_ref()
     }
@@ -1569,6 +1497,10 @@ impl ApplicationLifecycle {
     pub fn server(&self) -> &ServerHandle {
         &self.server
     }
+    pub fn dataset_administration(&self) -> Option<crate::finetune::DatasetAdministration> {
+        self.finetune.as_ref().map(FineTuneCollector::administration)
+    }
+
     pub fn finetune(&self) -> Option<&FineTuneCollector> {
         self.finetune.as_ref()
     }
@@ -1766,9 +1698,6 @@ impl ApplicationLifecycle {
 
     pub async fn shutdown(mut self) -> Result<(), ApplicationError> {
         self.request_stop();
-        #[cfg(feature = "mcp")]
-        self.mcp.shutdown().await;
-        self.stop_speech_capture().await;
         self.completion
             .take()
             .expect("application owns its completion")
@@ -1778,7 +1707,7 @@ impl ApplicationLifecycle {
 
     #[cfg(feature = "mcp")]
     pub fn mcp_status(&self) -> tokio::sync::watch::Receiver<crate::mcp::McpStatus> {
-        self.mcp.observe()
+        self.mcp_status.clone()
     }
 
     fn request_stop(&self) {
@@ -1805,6 +1734,16 @@ impl ApplicationOwner {
         let mut failure = None;
         let shutdown_started = std::time::Instant::now();
         tracing::debug!("application shutdown started");
+        #[cfg(feature = "mcp")]
+        if let Some(mut mcp) = self.mcp.take() {
+            mcp.shutdown().await;
+        }
+        self.speech_capture.stop().await;
+        if let Some(updater) = self.updater.take()
+            && let Err(error) = updater.shutdown().await
+        {
+            failure = Some(ApplicationError::Task(error.to_string()));
+        }
         self.server_stop.cancel();
         if let Some(task) = self.game_link_task.take() {
             match task.await {

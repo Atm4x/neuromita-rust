@@ -5,7 +5,7 @@ use crate::{
     identity::CharacterId,
     interaction::TurnIntent,
     timeline::{
-        ContextAnchor, ContextReadVersion, EventId, HistoryView,
+        ContextAnchor, ContextReadVersion, EventId,
         domain::{CharacterWorkingState, EventKind, MemoryRecord},
         selection::TimelineTurn,
         view::MitaView,
@@ -96,14 +96,7 @@ pub fn character_catalog() -> impl ExactSizeIterator<Item = CharacterDefinition>
     CharacterId::ALL.into_iter().map(character_definition)
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct CharacterState {
-    pub accepted_replies: u64,
-    pub revision: u64,
-    pub attitude: f64,
-    pub boredom: f64,
-    pub stress: f64,
-}
+use crate::character_state::CharacterState;
 
 pub(crate) struct Character {
     pub(super) id: CharacterId,
@@ -119,13 +112,7 @@ impl Character {
             id,
             description: Arc::from(definition.description),
             prompt: Arc::from(definition.prompt),
-            state: CharacterState {
-                accepted_replies: 0,
-                revision: 0,
-                attitude: 60.0,
-                boredom: 10.0,
-                stress: 5.0,
-            },
+            state: CharacterState::default(),
         }
     }
 }
@@ -156,23 +143,17 @@ pub struct CharacterContext {
     pub memories: Vec<MemoryRecord>,
     pub memory_relations: Vec<crate::memory::MemoryRelation>,
     pub memory_islands: Vec<MemoryRecord>,
-    pub history: HistoryView,
     pub view: MitaView,
     /// Role-limited board projection for this character only.
     pub game: Option<GameProjection>,
     /// Own active reminders of the selected branch; never another character's.
-    pub reminders: Vec<crate::reminders::ReminderPrompt>,
+    pub reminders: Vec<crate::reminder_contract::ReminderPrompt>,
     pub current_input: Arc<str>,
     pub focus: GenerationFocus,
     pub anchor: ContextAnchor,
     pub(crate) turn: TimelineTurn,
     pub(crate) game_key: Option<crate::identity::EventId>,
     pub(crate) game_guard: Option<crate::identity::EventId>,
-}
-
-pub(crate) struct CharacterConversationView {
-    pub(crate) state: CharacterState,
-    pub(crate) visible_messages: crate::timeline::EventSet,
 }
 
 #[derive(Debug, Clone)]
@@ -188,6 +169,5 @@ pub struct CharacterView {
     pub memories: Vec<MemoryRecord>,
     pub memory_relations: Vec<crate::memory::MemoryRelation>,
     pub memory_islands: Vec<MemoryRecord>,
-    pub history: HistoryView,
     pub view: MitaView,
 }

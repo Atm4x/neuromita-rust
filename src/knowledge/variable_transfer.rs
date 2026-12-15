@@ -130,7 +130,7 @@ impl VariableImportPreview {
 
 fn validate_variables(values: &BTreeMap<String, Value>) -> Result<(), VariableTransferError> {
     if !values.is_empty() {
-        crate::character::projection::validate_character_variables(values)
+        crate::timeline::character_projection::validate_character_variables(values)
             .map_err(VariableTransferError::InvalidVariable)?;
     }
     Ok(())

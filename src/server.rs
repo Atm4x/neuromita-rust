@@ -3,7 +3,7 @@ use std::{
     io,
     net::SocketAddr,
     num::NonZeroUsize,
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
 use serde::{Deserialize, Serialize};
@@ -28,8 +28,8 @@ use crate::{
     },
     request::{
         DiagnosticLookupError, DiagnosticScope, DiagnosticSection, InitiateRequest,
-        ProcessingStage, ReactRequest, ReplyRequest, RequestHandle, RequestId, RequestOutcome,
-        RequestSnapshot, RequestSource, RequestState, SubmitError,
+        ReactRequest, ReplyRequest, RequestHandle, RequestId,
+        RequestSnapshot, RequestSource, SubmitError,
     },
     runtime::{self, ApiBindings},
     settings::{PresetSettings, SettingsError, VoiceSettings, Volume},
@@ -56,23 +56,14 @@ impl ServerConfig {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct ServerSnapshot {
-    pub running: bool,
-    pub connected_clients: usize,
-    pub accepted_connections: u64,
-    pub last_error: Option<Arc<str>>,
-}
+pub use crate::presentation::ServerSnapshot;
 
 struct ServerState {
-    snapshot: Mutex<ServerSnapshot>,
     updates: watch::Sender<Arc<ServerSnapshot>>,
 }
 impl ServerState {
     fn change(&self, edit: impl FnOnce(&mut ServerSnapshot)) {
-        let mut snapshot = self.snapshot.lock().expect("server state poisoned");
-        edit(&mut snapshot);
-        self.updates.send_replace(Arc::new(snapshot.clone()));
+        self.updates.send_modify(|snapshot| edit(Arc::make_mut(snapshot)));
     }
 }
 
@@ -114,11 +105,8 @@ impl ServerLifecycle {
             accepted_connections: 0,
             last_error: None,
         };
-        let (updates, _) = watch::channel(Arc::new(snapshot.clone()));
-        let state = Arc::new(ServerState {
-            snapshot: Mutex::new(snapshot),
-            updates,
-        });
+        let (updates, _) = watch::channel(Arc::new(snapshot));
+        let state = Arc::new(ServerState { updates });
         Ok((
             Self {
                 listener,
@@ -707,7 +695,7 @@ async fn client(
                 }
                 Command::PresenterInspect { surface, character } => {
                     let response = match &presenter {
-                        Some(presenter) => match presenter.inspect(surface, character, &server) {
+                        Some(presenter) => match presenter.inspect(surface, character) {
                             Ok(snapshot) => json!({"type":"presenter_inspect",
                                 "command_id":envelope.command_id,"surface":surface,
                                 "evidence_level":"core_ipc_only", "snapshot":snapshot}),
@@ -1021,66 +1009,5 @@ async fn client(
 }
 
 pub fn status(snapshot: &RequestSnapshot) -> Value {
-    status_with_audio(snapshot, true)
-}
-
-pub(crate) fn status_with_audio(snapshot: &RequestSnapshot, include_audio: bool) -> Value {
-    let mut message = json!({"type":"request_status","request_id":snapshot.metadata.id.0,"character":snapshot.metadata.character_id.to_string(),"revision":snapshot.revision,"can_cancel":snapshot.can_cancel()});
-    message["dataset_sample_id"] = json!(snapshot.dataset.sample_id);
-    if let Some(warning) = &snapshot.dataset.warning {
-        message["dataset_warning"] = json!(warning);
-    }
-    match &snapshot.state {
-        RequestState::Pending => message["state"] = json!("pending"),
-        RequestState::Processing(stage) => {
-            message["state"] = json!("processing");
-            match stage {
-                ProcessingStage::GeneratingText => message["stage"] = json!("text"),
-                ProcessingStage::TextReady { .. } => message["stage"] = json!("text_ready"),
-                ProcessingStage::GeneratingVoice { .. } => message["stage"] = json!("voice"),
-                ProcessingStage::Accepting { .. } => message["stage"] = json!("accepting"),
-            }
-            if let Some(text) = snapshot.provisional_text() {
-                message["text"] = json!(text);
-                message["provisional"] = json!(true);
-            }
-            if let Some(partial) = &snapshot.streamed_json {
-                message["streamed_bytes"] = json!(partial.len());
-                if let Some(text) = &snapshot.streamed_text {
-                    message["preview_text"] = json!(text);
-                    message["provisional"] = json!(true);
-                }
-            }
-        }
-        RequestState::Cancelled => message["state"] = json!("cancelled"),
-        RequestState::Finished(outcome) => {
-            message["state"] = json!("finished");
-            match outcome {
-                RequestOutcome::Success(response) => {
-                    message["outcome"] = json!("success");
-                    message["text"] = json!(response.text);
-                    message["event_id"] = json!(response.event_id);
-                    if include_audio && let Some(audio) = &response.audio {
-                        message["audio"] = json!({"format":"wave","bytes":audio.bytes.as_ref()});
-                    }
-                }
-                RequestOutcome::VoiceGenerationFailed { response, error } => {
-                    message["outcome"] = json!("voice_error");
-                    message["text"] = json!(response.text);
-                    message["event_id"] = json!(response.event_id);
-                    message["error"] = json!(error.to_string());
-                }
-                RequestOutcome::TextGenerationFailed(error) => {
-                    message["outcome"] = json!("text_error");
-                    message["error"] = json!(error.to_string());
-                }
-                RequestOutcome::InternalError(error) => {
-                    message["outcome"] = json!("internal_error");
-                    message["error"] = json!(error.message);
-                    message["partial_text"] = json!(error.partial_text);
-                }
-            }
-        }
-    }
-    message
+    crate::request_wire::status_with_audio(snapshot, true)
 }

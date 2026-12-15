@@ -8,7 +8,7 @@ use super::{
     ReactionInvite, UserGameCommand, chess, seabattle,
 };
 use crate::identity::EventId;
-use crate::timeline::domain::BranchId;
+use crate::identity::BranchId;
 
 const START_INSTRUCTION: &str = "[Sea Battle] The player started a Sea Battle match with you. \
 React briefly in character to the invitation. Do not start or end a game in this reply.";

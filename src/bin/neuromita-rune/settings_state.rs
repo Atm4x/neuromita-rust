@@ -1,6 +1,6 @@
 //! Settings navigation and typed user intents. Live settings stay owned by the Core.
 use super::{state::State, strings as tr};
-use crate::desktop_common::runtime::{Command, SettingsMutation};
+use crate::desktop_common::contracts::{Command, SettingsMutation};
 use neuromita::{
     ai_runtime::{AiService, voice_set::VoiceSetReference},
     localization::LocalizedText,
@@ -161,10 +161,7 @@ impl Edit {
                 }
             }
             Self::AsrLanguage(language) => {
-                let model = v.speech.asr.recognizer_id.clone();
-                if model.is_empty() {
-                    return Err("No ASR model selected".into());
-                }
+                let model = v.speech.selected_model_id(AiService::Asr).ok_or("No ASR model selected")?.to_owned();
                 v.speech.asr.model_languages.insert(model, language.clone());
             }
             Self::AsrNumbers(values) => {
@@ -198,8 +195,8 @@ impl Edit {
             Self::VoiceInChat(on) => M::VoiceInLauncher(*on),
             Self::VoiceInGame(on) => M::VoiceInGame(*on),
             Self::Volume(n) => M::Volume(*n),
-            Self::Model(service, reference) => return Command::SpeechSelectAt(ticket, crate::desktop_common::runtime::SpeechSelector::Model(*service, reference.clone())),
-            Self::VoiceSet(reference) => return Command::SpeechSelectAt(ticket, crate::desktop_common::runtime::SpeechSelector::VoiceSet(reference.clone())),
+            Self::Model(service, reference) => return Command::SpeechSelectAt(ticket, crate::desktop_common::contracts::SpeechSelector::Model(*service, reference.clone())),
+            Self::VoiceSet(reference) => return Command::SpeechSelectAt(ticket, crate::desktop_common::contracts::SpeechSelector::VoiceSet(reference.clone())),
             Self::AsrEnabled(on) => M::AsrEnabled(*on),
             Self::InputMode(_)
             | Self::RecognitionMode(_)
@@ -233,7 +230,7 @@ pub struct SettingsUi {
     pub asr_combo: ComboboxState,
     pub voice_set_combo: ComboboxState,
     pub pending: Option<PendingEdit>,
-    pending_selectors: Vec<(uuid::Uuid, crate::desktop_common::runtime::SpeechSelector)>,
+    pending_selectors: Vec<(uuid::Uuid, crate::desktop_common::contracts::SpeechSelector)>,
     pub volume_draft: Option<u8>,
     pub tab_scroll: std::rc::Rc<std::cell::Cell<rune::ScrollPos>>,
     pub expanded: std::collections::BTreeMap<&'static str, bool>,
@@ -241,7 +238,7 @@ pub struct SettingsUi {
 }
 impl SettingsUi {
     pub fn pending_speech_model(&self, service: AiService) -> Option<&SpeechModelReference> {
-        use crate::desktop_common::runtime::SpeechSelector;
+        use crate::desktop_common::contracts::SpeechSelector;
         self.pending_selectors.iter().find_map(|(_, selector)| match selector {
             SpeechSelector::Model(pending, model) if *pending == service => Some(model),
             _ => None,
@@ -249,19 +246,19 @@ impl SettingsUi {
     }
 
     pub fn pending_voice_set(&self) -> Option<&VoiceSetReference> {
-        use crate::desktop_common::runtime::SpeechSelector;
+        use crate::desktop_common::contracts::SpeechSelector;
         self.pending_selectors.iter().find_map(|(_, selector)| match selector {
             SpeechSelector::VoiceSet(reference) => Some(reference),
             _ => None,
         })
     }
 
-    pub fn begin_speech_selection(&mut self, ticket: uuid::Uuid, selector: crate::desktop_common::runtime::SpeechSelector) {
+    pub fn begin_speech_selection(&mut self, ticket: uuid::Uuid, selector: crate::desktop_common::contracts::SpeechSelector) {
         debug_assert!(!self.pending_selectors.iter().any(|(_, pending)| selector.same_picker(pending)));
         self.pending_selectors.push((ticket, selector));
     }
 
-    pub fn finish_speech_selection(&mut self, ticket: uuid::Uuid, selector: &crate::desktop_common::runtime::SpeechSelector) -> bool {
+    pub fn finish_speech_selection(&mut self, ticket: uuid::Uuid, selector: &crate::desktop_common::contracts::SpeechSelector) -> bool {
         let Some(index) = self.pending_selectors.iter().position(|(id, pending)| *id == ticket && pending == selector) else { return false; };
         self.pending_selectors.swap_remove(index);
         true
@@ -329,7 +326,7 @@ impl State {
             || self.settings.is_none()
     }
     pub fn edit_settings(&mut self, edit: Edit) {
-        use crate::desktop_common::runtime::SpeechSelector;
+        use crate::desktop_common::contracts::SpeechSelector;
         if matches!(edit,Edit::Standard(_))&&!self.standard_editable(){return;}
         let selector = match &edit {
             Edit::Model(service, model) => Some(SpeechSelector::Model(*service, model.clone())),
@@ -427,7 +424,7 @@ mod tests {
 
     #[test]
     fn model_and_voice_selections_do_not_lock_unrelated_settings() {
-        use crate::desktop_common::runtime::SpeechSelector;
+        use crate::desktop_common::contracts::SpeechSelector;
 
         let (mut state, mut commands) = State::fixture_with_command_channel();
         state.settings = Some(fixture());
@@ -481,7 +478,7 @@ mod tests {
     #[test]
     fn asr_language_and_numeric_edits_preserve_selection() {
         let initial = fixture();
-        let model = initial.values.speech.asr.recognizer_id.clone();
+        let model = initial.values.speech.selected_model_id(AiService::Asr).unwrap().to_owned();
         let next = Edit::AsrLanguage("en".into())
             .candidate(&initial.values)
             .unwrap();

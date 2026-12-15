@@ -1,7 +1,7 @@
 use super::{image_policy::{physical_side, static_limits}, sandbox_projection::{ComposerUi, ConversationUi}, state::{Connection, Page, State}};
 use crate::desktop_common::{
-    capture::{Action, View},
-    runtime::{ChatOrigin, ChatSubmission, Command},
+    contracts::capture::{Action, View},
+    contracts::{ChatOrigin, ChatSubmission, Command},
 };
 use neuromita::{presentation::ConversationChange, request::TimelineFence, timeline::{EventId, domain::MessageRole}};
 use rune::{AppHandle, Image, ImageCache};

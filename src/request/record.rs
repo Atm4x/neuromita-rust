@@ -15,17 +15,14 @@ pub(crate) struct RequestRecord {
     pub(crate) cancellation: CancellationToken,
     registry: Weak<RegistryInner>,
     admission: TimelineAdmission,
-    settings_snapshot: Option<Arc<crate::settings::SettingsSnapshot>>,
-    admitted_preset: Option<crate::generation::GenerationPreset>,
-    admitted_prompt: Option<Arc<crate::prompts::PromptSetSnapshot>>,
+    configuration: AdmittedConfiguration,
     cancel_ingress: Option<Arc<dyn super::RegenerateCancellation>>,
     regenerate_protocol: Option<RegenerateProtocol>,
 }
 
-#[derive(Default)]
 pub(crate) struct AdmittedConfiguration {
-    pub settings: Option<Arc<crate::settings::SettingsSnapshot>>,
-    pub preset: Option<crate::generation::GenerationPreset>,
+    pub settings: Arc<crate::settings::SettingsSnapshot>,
+    pub preset: crate::generation::GenerationPreset,
     pub prompt: Option<Arc<crate::prompts::PromptSetSnapshot>>,
 }
 
@@ -177,9 +174,7 @@ impl RequestRecord {
             cancellation: CancellationToken::new(),
             registry,
             admission,
-            settings_snapshot: configuration.settings,
-            admitted_preset: configuration.preset,
-            admitted_prompt: configuration.prompt,
+            configuration,
             cancel_ingress,
             regenerate_protocol,
         })
@@ -232,15 +227,15 @@ impl RequestRecord {
         }
     }
 
-    pub(crate) fn admitted_settings(&self) -> Option<Arc<crate::settings::SettingsSnapshot>> {
-        self.settings_snapshot.clone()
+    pub(crate) fn admitted_settings(&self) -> Arc<crate::settings::SettingsSnapshot> {
+        self.configuration.settings.clone()
     }
-    pub(crate) fn admitted_preset(&self) -> Option<crate::generation::GenerationPreset> {
-        self.admitted_preset.clone()
+    pub(crate) fn admitted_preset(&self) -> crate::generation::GenerationPreset {
+        self.configuration.preset.clone()
     }
 
     pub(crate) fn admitted_prompt(&self) -> Option<Arc<crate::prompts::PromptSetSnapshot>> {
-        self.admitted_prompt.clone()
+        self.configuration.prompt.clone()
     }
 
     pub(crate) fn admission(&self) -> TimelineAdmission {

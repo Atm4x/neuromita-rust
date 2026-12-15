@@ -1,14 +1,11 @@
 //! Dataset administration over the existing live collector and its startup configuration.
-use neuromita::finetune::{ClearConfirmation, DeliveryStatus, FineTuneCollector, FineTuneSettings, ListOutcome, Rating, SampleId, SampleFilters, Stats};
-use std::path::{Path,PathBuf};
+use neuromita::finetune::{ClearConfirmation, DatasetAdministration, FineTuneSettings};
+use std::path::Path;
+#[cfg(test)]
+use neuromita::finetune::Rating;
 
-pub const PAGE_SIZE: usize = 20;
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Query { pub filters: SampleFilters, pub offset: usize }
+use super::contracts::dataset::*;
 
-pub struct SamplePreview {
-    pub id: SampleId, pub text: String, pub truncated: bool, pub omitted_parts: usize,
-}
 impl SamplePreview {
     fn new(sample: &neuromita::finetune::FineTuneSample) -> Self {
         use std::fmt::Write;
@@ -25,34 +22,14 @@ impl SamplePreview {
     }
 }
 
-pub struct ActiveDataset {
-    pub query: Query, pub preview: Option<SamplePreview>,
-    pub enabled:bool,pub directory:PathBuf,pub stats:Stats,pub delivery:DeliveryStatus,pub samples:ListOutcome,
-}
-pub struct DatasetView {
-    pub config:Option<FineTuneSettings>,pub default_directory:PathBuf,pub active:Option<ActiveDataset>,
-}
-#[derive(Debug)]
-pub enum Action {
-    Refresh,
-    Save{expected:Option<FineTuneSettings>,next:FineTuneSettings},
-    Rate{directory:PathBuf,id:SampleId,rating:Rating},
-    Clear{directory:PathBuf,total:usize},
-    Delete{directory:PathBuf,id:SampleId},
-    Inspect{directory:PathBuf,id:SampleId},
-}
-fn read(path:&Path)->Result<Option<FineTuneSettings>,String>{
-    match FineTuneSettings::load(path){Ok(v)=>Ok(Some(v)),Err(neuromita::finetune::FineTuneError::SettingsNotFound(_))=>Ok(None),Err(e)=>Err(e.to_string())}
-}
-pub fn execute(profile:&Path,collector:Option<&FineTuneCollector>,action:Action,mut query:Query)->Result<Box<DatasetView>,String>{
+pub fn execute(profile:&Path,collector:Option<&DatasetAdministration>,action:Action,mut query:Query)->Result<Box<DatasetView>,String>{
     let path=profile.join("finetune.json");
     let mut preview=None;
+    let mut review_clear=false;
     match action {
         Action::Refresh=>{},
         Action::Save{expected,next}=>{
-            next.validate().map_err(|e|e.to_string())?;
-            if read(&path)?!=expected{return Err("Dataset configuration changed; refresh before saving".into());}
-            if expected.is_some(){next.save(&path)}else{FineTuneSettings::create_new(&path,&next)}.map_err(|e|e.to_string())?;
+            next.save_if_current(&path,expected.as_ref()).map_err(|e|e.to_string())?;
         },
         Action::Rate{directory,id,rating}=>{
             let owner=collector.filter(|o|o.data_dir()==directory).ok_or("The active collector changed")?;
@@ -60,34 +37,94 @@ pub fn execute(profile:&Path,collector:Option<&FineTuneCollector>,action:Action,
         },
         Action::Inspect{directory,id}=>{
             let owner=collector.filter(|o|o.data_dir()==directory).ok_or("The active collector changed")?;
-            preview=Some(SamplePreview::new(&owner.store().read_sample(id).map_err(|e|e.to_string())?));
+            preview=Some(SamplePreview::new(&owner.inspect(id).map_err(|e|e.to_string())?));
         },
         Action::Delete{directory,id}=>{
             let owner=collector.filter(|o|o.data_dir()==directory).ok_or("The active collector changed")?;
-            if owner.enabled()||owner.delivery_status().pending!=0{return Err("Disable collection and restart Core before deleting records".into());}
-            owner.store().delete_sample(id,ClearConfirmation::confirmed()).map_err(|e|e.to_string())?;
+            owner.delete_sample(id,ClearConfirmation::confirmed()).map_err(|e|e.to_string())?;
         },
-        Action::Clear{directory,total}=>{
+        Action::ReviewClear{directory}=>{
+            collector.filter(|o|o.data_dir()==directory).ok_or("The active collector changed")?;
+            review_clear=true;
+        },
+        Action::Clear{directory,revision}=>{
             let owner=collector.filter(|o|o.data_dir()==directory).ok_or("The active collector changed")?;
-            if owner.enabled()||owner.delivery_status().pending!=0{return Err("Disable collection and restart Core before clearing the dataset".into());}
-            if owner.store().stats().map_err(|e|e.to_string())?.total!=total{return Err("Dataset changed; refresh and confirm again".into());}
-            let result=owner.store().clear(ClearConfirmation::confirmed()).map_err(|e|e.to_string())?;
+            let result=owner.clear_reviewed(&revision,ClearConfirmation::confirmed()).map_err(|e|e.to_string())?;
             if !result.failures.is_empty(){return Err(result.failures.iter().map(|f|format!("{}: {}",f.path.display(),f.message)).collect::<Vec<_>>().join("\n"));}
         },
     }
-    let config=read(&path)?;
+    let config=FineTuneSettings::load_optional(&path).map_err(|e|e.to_string())?;
     let active=collector.map(|o|->Result<ActiveDataset,String>{
-        let mut samples=o.store().list_page(&query.filters,query.offset,PAGE_SIZE).map_err(|e|e.to_string())?;
-        if query.offset>0&&samples.rows.is_empty(){query.offset=samples.matched.saturating_sub(1)/PAGE_SIZE*PAGE_SIZE;samples=o.store().list_page(&query.filters,query.offset,PAGE_SIZE).map_err(|e|e.to_string())?;}
-        Ok(ActiveDataset{query,preview,enabled:o.enabled(),directory:o.data_dir().to_owned(),stats:o.store().stats().map_err(|e|e.to_string())?,delivery:o.delivery_status(),samples})
+        let page=o.page(&query.filters,query.offset,PAGE_SIZE,review_clear).map_err(|e|e.to_string())?;
+        query.offset=page.offset;
+        Ok(ActiveDataset{query,preview,enabled:page.enabled,directory:o.data_dir().to_owned(),stats:page.stats,clear_revision:page.clear_revision,delivery:page.delivery,samples:page.samples})
     }).transpose()?;
     Ok(Box::new(DatasetView{config,default_directory:profile.join("datasets"),active}))
+}
+
+pub(super) struct DatasetJobs {
+    profile: std::path::PathBuf,
+    tasks: super::receipt_task::ReceiptTask<super::contracts::DatasetOperation>,
+}
+
+impl DatasetJobs {
+    pub(super) fn new(profile: &Path) -> Self {
+        Self { profile: profile.to_owned(), tasks: super::receipt_task::ReceiptTask::new() }
+    }
+
+    pub(super) fn busy(&self) -> bool { self.tasks.busy() }
+
+    pub(super) async fn complete(&mut self) -> Option<super::contracts::Update> { self.tasks.complete().await }
+
+    pub(super) fn query(&mut self, ticket: uuid::Uuid, owner: Option<DatasetAdministration>, action: Action, query: Query) -> Option<super::contracts::Update> {
+        use super::contracts::{DatasetOperation, Update};
+        let profile = self.profile.clone();
+        self.tasks.start(DatasetOperation::Query(ticket), async move {
+            let result = tokio::task::spawn_blocking(move || execute(&profile, owner.as_ref(), action, query)).await
+                .map_err(|e| e.to_string()).and_then(|r| r);
+            Update::Dataset(ticket, result)
+        })
+    }
+
+    pub(super) fn export(&mut self, ticket: uuid::Uuid, owner: Option<DatasetAdministration>, format: neuromita::finetune::ExportFormat, path: std::path::PathBuf, directory: std::path::PathBuf, filters: neuromita::finetune::SampleFilters) -> Option<super::contracts::Update> {
+        use super::contracts::{DatasetOperation, Update};
+        self.tasks.start(DatasetOperation::Export(ticket), async move {
+            let result = tokio::task::spawn_blocking(move || {
+                let owner = owner.filter(|o| o.data_dir() == directory).ok_or("The active collector changed")?;
+                owner.export(&filters, format, &path).map_err(|e| e.to_string())
+            }).await.map_err(|e| e.to_string()).and_then(|r| r);
+            Update::DatasetExported(ticket, result)
+        })
+    }
+
+    pub(super) async fn shutdown(&mut self) {
+        // Blocking dataset writes cannot be aborted; finish the admitted operation before Core stops.
+        if self.busy() { let _ = self.complete().await; }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neuromita::finetune::{FineTuneSample, UtcTimestamp, SampleMessage, MessageRole, Retention, ExportFormat};
+    use neuromita::finetune::{FineTuneCollector, FineTuneStore, FineTuneSample, UtcTimestamp, SampleMessage, MessageRole, Retention, ExportFormat};
+    #[tokio::test]
+    async fn dataset_jobs_drain_admitted_work_without_stealing_receipt() {
+        use super::super::contracts::Update;
+        let root = std::env::temp_dir().join(format!("dataset-jobs-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let mut jobs = DatasetJobs::new(&root);
+        let first = uuid::Uuid::new_v4();
+        let other = uuid::Uuid::new_v4();
+        let config = FineTuneSettings::new(root.join("records"), false, Retention::Unlimited).unwrap();
+        assert!(jobs.query(first, None, Action::Save { expected: None, next: config.clone() }, Query::default()).is_none());
+        assert!(jobs.query(first, None, Action::Refresh, Query::default()).is_none());
+        assert!(matches!(jobs.export(other, None, ExportFormat::ShareGpt, root.join("out.jsonl"), root.join("records"), Default::default()), Some(Update::DatasetExported(id, Err(_))) if id == other));
+        jobs.shutdown().await;
+        assert!(!jobs.busy());
+        assert_eq!(FineTuneSettings::load(&root.join("finetune.json")).unwrap(), config);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn configuration_and_active_collector_operations() {
         let root=std::env::temp_dir().join(format!("rune-dataset-{}",uuid::Uuid::new_v4()));
@@ -99,13 +136,17 @@ mod tests {
         assert_eq!(saved.config,Some(config.clone()));assert!(saved.active.is_none());
         assert!(execute(&root,None,Action::Save{expected:None,next:config.clone()},Query::default()).is_err());
         let collector=FineTuneCollector::from_settings(&config).unwrap();
+        let admin=collector.administration();
         let sample=FineTuneSample::new(UtcTimestamp::now(),"Crazy",Some("fixture".into()),vec![SampleMessage::text(MessageRole::User,"input")],"output");
-        collector.store().append_sample(&sample,Retention::Unlimited).unwrap();
-        let view=execute(&root,Some(&collector),Action::Refresh,Query::default()).unwrap().active.unwrap();assert_eq!(view.stats.total,1);
-        let rated=execute(&root,Some(&collector),Action::Rate{directory:directory.clone(),id:sample.id,rating:Rating::Positive},Query::default()).unwrap().active.unwrap();assert_eq!(rated.stats.rated,1);
-        let output=root.join("export.jsonl");assert_eq!(collector.store().export(&Default::default(),ExportFormat::ShareGpt,&output).unwrap().written,1);
-        assert!(execute(&root,Some(&collector),Action::Clear{directory:directory.clone(),total:2},Query::default()).is_err());
-        assert_eq!(execute(&root,Some(&collector),Action::Clear{directory,total:1},Query::default()).unwrap().active.unwrap().stats.total,0);
+        FineTuneStore::open(directory.clone()).unwrap().append_sample(&sample,Retention::Unlimited).unwrap();
+        let view=execute(&root,Some(&admin),Action::Refresh,Query::default()).unwrap().active.unwrap();assert_eq!(view.stats.total,1);assert!(view.clear_revision.is_none());
+        let review=execute(&root,Some(&admin),Action::ReviewClear{directory:directory.clone()},Query::default()).unwrap().active.unwrap();
+        let rated=execute(&root,Some(&admin),Action::Rate{directory:directory.clone(),id:sample.id,rating:Rating::Positive},Query::default()).unwrap().active.unwrap();assert_eq!(rated.stats.rated,1);
+        let output=root.join("export.jsonl");assert_eq!(admin.export(&Default::default(),ExportFormat::ShareGpt,&output).unwrap().written,1);
+        assert!(execute(&root,Some(&admin),Action::Clear{directory:directory.clone(),revision:review.clear_revision.unwrap()},Query::default()).is_err());
+        let review=execute(&root,Some(&admin),Action::ReviewClear{directory:directory.clone()},Query::default()).unwrap().active.unwrap();
+        assert_eq!(execute(&root,Some(&admin),Action::Clear{directory,revision:review.clear_revision.unwrap()},Query::default()).unwrap().active.unwrap().stats.total,0);
+        drop(admin);
         drop(collector);std::fs::remove_dir_all(root).unwrap();
     }
 }

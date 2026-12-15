@@ -266,6 +266,7 @@ pub struct ConversationPresenter {
     settings: Arc<SettingsOwner>,
     presets: Arc<PresetCatalog>,
     volume: BoundProperty<Volume>,
+    knowledge: std::sync::Weak<crate::knowledge::runtime::KnowledgeRuntime>,
     assets: Option<Arc<crate::timeline::storage::assets::TimelineAssetStore>>,
     video_capture: Option<VideoCapture>,
     launcher_history: Arc<Mutex<LauncherHistoryCache>>,
@@ -381,10 +382,9 @@ impl ConversationPresenter {
         timeline: Arc<Mutex<SessionTimeline>>,
         settings: Arc<SettingsOwner>,
         presets: Arc<PresetCatalog>,
+        volume: super::BoundProperty<Volume>,
+        knowledge: std::sync::Weak<crate::knowledge::runtime::KnowledgeRuntime>,
     ) -> Self {
-        let volume = super::SettingsPresenter::new(Arc::clone(&settings))
-            .voice
-            .volume;
         Self {
             chat,
             characters,
@@ -392,6 +392,7 @@ impl ConversationPresenter {
             settings,
             presets,
             volume,
+            knowledge,
             assets: None,
             video_capture: None,
             launcher_history: Arc::new(Mutex::new(LauncherHistoryCache::default())),
@@ -519,9 +520,9 @@ impl ConversationPresenter {
                 if !roster.contains(preview.character) || preview.fence != fence {
                     return Err("Capture belongs to another audience or is stale".into());
                 }
-                use crate::vision::{self, ImageInput, Perspective, Trigger};
+                use crate::{timeline::visual_assets, vision::{ImageInput, Perspective, Trigger}};
                 let frames = preview.frames.iter().map(|frame| ImageInput { media_type: "image/jpeg", bytes: frame.bytes() }).collect::<Vec<_>>();
-                let prepared = vision::prepare(assets, preview.source, Perspective::Player, Trigger::ExplicitSend, &frames)
+                let prepared = visual_assets::prepare(assets, preview.source, Perspective::Player, Trigger::ExplicitSend, &frames)
                     .map_err(|error| error.to_string())?;
                 let parts = prepared.assets.into_iter().map(|asset| TimelineMessagePart::Image { asset }).collect();
                 (preview.character, parts, Some(prepared.provenance))
@@ -861,6 +862,12 @@ impl ConversationPresenter {
         self.presets.observe()
     }
 
+    pub fn observe_timeline_commits(&self) -> Result<watch::Receiver<()>, ConversationError> {
+        Ok(self.timeline.lock()
+            .map_err(|_| ConversationError::TimelineUnavailable)?
+            .observe_commits())
+    }
+
     pub fn observe_selection(
         &self,
     ) -> Result<watch::Receiver<TimelineSelection>, ConversationError> {
@@ -914,7 +921,8 @@ impl ConversationPresenter {
         if variables.anchor() != fence.at { return Err(ConversationError::StalePreview); }
         let captured = self.characters.context(character, fence.at).await?;
         let messages = captured.view.messages();
-        let cache = crate::api::KnowledgeCacheApi::preview().map_err(|e| e.to_string());
+        let cache = self.knowledge.upgrade().ok_or_else(|| "application is unavailable".to_owned())
+            .and_then(|knowledge| knowledge.preview_cache().ok_or_else(|| "semantic embedding cache is not configured".to_owned()));
         let result = super::character_inspector::InspectorSnapshot::new(variables, fence, &messages, cache);
         self.require_history_fence(fence)?;
         Ok(result)

@@ -1,6 +1,6 @@
 //! AI Engine observes the existing desktop owners; only UI request state lives here.
 use super::state::{Connection, State};
-use crate::desktop_common::runtime::Command;
+use crate::desktop_common::contracts::Command;
 use neuromita::{ai_runtime::{AiService, runtime_status::{RuntimeSnapshot, ServiceRuntimeStatus}}, presentation::hardware::HardwareView};
 
 #[derive(Default)]

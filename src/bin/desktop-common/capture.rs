@@ -1,49 +1,20 @@
 use std::{
     future::{Future, pending},
     pin::Pin,
-    sync::Arc,
 };
 
 use neuromita::{
     presentation::{CapturePreview, ChatSelection, ConversationPresenter, SpeechChatPresenter},
-    video_capture::{CameraDevice, CapturedJpeg, VideoSource},
+    video_capture::{CameraDevice, VideoSource},
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::runtime::ChatOrigin;
-
-#[derive(Clone)]
-pub enum Action {
-    ListCameras,
-    Screen(u8),
-    #[cfg(feature = "gui")]
-    Camera(Uuid, usize, u8),
-    #[cfg(feature = "rune-ui")]
-    SelectedCamera,
-    Discard,
-    Commit(Uuid, String),
-    #[cfg(feature = "gui")]
-    Save(String),
-}
-
-pub struct View {
-    pub available: bool,
-    pub cameras: Vec<String>,
-    pub camera_ids: Vec<String>,
-    pub camera_inventory: Uuid,
-    pub busy: bool,
-    pub frames: Arc<[CapturedJpeg]>,
-    pub preview_id: Option<Uuid>,
-    pub preview_origin: Option<ChatOrigin>,
-    pub status: String,
-}
-
-impl View {
-    pub fn camera_index(&self, id: &str) -> Option<usize> {
-        self.camera_ids.iter().position(|candidate| candidate == id).filter(|&i| i < self.cameras.len())
-    }
-}
+use super::contracts::ChatOrigin;
+#[cfg(feature = "rune-ui")]
+use super::contracts::capture::{Action, View};
+#[cfg(not(feature = "rune-ui"))]
+pub use super::contracts::capture::{Action, View};
 
 enum ResultKind {
     Cameras(Result<Vec<CameraDevice>, String>),

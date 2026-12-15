@@ -7,7 +7,7 @@ use super::super::{
     strings as tr,
     theme::*,
 };
-use crate::desktop_common::runtime::Command;
+use crate::desktop_common::contracts::Command;
 use neuromita::{
     ai_runtime::{
         AiService, runtime_status::RuntimePhase, speech_languages::asr_language_capability,
@@ -567,10 +567,11 @@ pub(super) fn streaming_support(s: &State) -> Option<bool> {
 }
 
 fn recognition(s: &State, p: &AsrPreferences, available: bool, layer: &mut Vec<El>) -> El {
-    let capability = asr_language_capability(&p.recognizer_id);
+    let model_id = s.settings.as_ref().and_then(|settings| settings.values.speech.selected_model_id(AiService::Asr)).unwrap_or_default();
+    let capability = asr_language_capability(model_id);
     let current = capability.map(|c| {
         p.model_languages
-            .get(&p.recognizer_id)
+            .get(model_id)
             .cloned()
             .unwrap_or_else(|| c.default.clone())
     });

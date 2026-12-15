@@ -1,6 +1,6 @@
 use super::{local, icon_button, character_avatar};
 use crate::desktop::{sandbox_state::{ChangeKind, InspectorTab}, settings_kit as sk, settings_state::{Edit, Tab}, state::{Page, State}, theme::*};
-use crate::desktop_common::runtime::Command;
+use crate::desktop_common::contracts::Command;
 use neuromita::{character::{CharacterId, character_definition}, audio::controller::SpeechSessionPhase, ai_runtime::{AiService, runtime_status::RuntimePhase}, settings::{SettingsArea, TtsBackend, HistoryGenerationMode}};
 use rune::{Align, El, ScrollSpec, Side, col, el, row};
 
@@ -286,7 +286,7 @@ fn status(s: &State) -> El {
         Some(_) if !voice_on => off(),
         Some(p) if !p.enabled => (local(s, "Включите озвучку в настройках", "Enable TTS in settings"), Action),
         Some(p) => match p.backend {
-            TtsBackend::Local if p.local_model_id.is_empty() =>
+            TtsBackend::Local if values.is_none_or(|v| v.speech.tts_model.is_none()) =>
                 (local(s, "Выберите модель", "Choose a model"), Action),
             TtsBackend::Local => match s.engine_ui.service(AiService::Tts).phase {
                 RuntimePhase::ModelReady => (local(s, "Готово", "Ready"), Ready),

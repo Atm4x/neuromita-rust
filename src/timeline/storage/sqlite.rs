@@ -185,9 +185,24 @@ fn encode<T: serde::Serialize>(value: &T) -> Result<String, TimelineError> {
 #[derive(Clone)]
 pub struct SqliteTimelineRepository {
     path: PathBuf,
+    commit_updates: Option<tokio::sync::watch::Sender<()>>,
 }
 
 impl SqliteTimelineRepository {
+    pub(crate) fn attach_commit_observer(&mut self, updates: tokio::sync::watch::Sender<()>) {
+        self.commit_updates = Some(updates);
+    }
+
+    /// Notify only after SQLite acknowledges the transaction. Detached readers,
+    /// schema maintenance and failed transactions never publish logical changes.
+    fn commit_observed(&self, connection: &Connection, changed: bool) -> Result<(), TimelineError> {
+        connection.exec("COMMIT")?;
+        if changed && let Some(updates) = &self.commit_updates {
+            updates.send_replace(());
+        }
+        Ok(())
+    }
+
     pub fn open_or_create_session(&mut self) -> Result<(SessionId, BranchId), TimelineError> {
         self.with_write(|connection, store| {
             let selected = read_selection(connection)?;
@@ -218,6 +233,7 @@ impl SqliteTimelineRepository {
         }
         let repo = Self {
             path: path.to_path_buf(),
+            commit_updates: None,
         };
         let conn = repo.connection()?;
         conn.exec("PRAGMA journal_mode = WAL")?;
@@ -455,7 +471,7 @@ impl SqliteTimelineRepository {
                     .iter()
                     .any(|source| matches!(source, KnowledgeDispatchSource::History(..)));
                 let memories = if needs_memories {
-                    crate::character::projection::character_memories_at(
+                    crate::timeline::character_projection::character_memories_at(
                         &store.world(turn.selection.branch_id)?,
                         turn.character,
                     )?
@@ -604,7 +620,7 @@ impl SqliteTimelineRepository {
         character: CharacterId,
         at: ContextAnchor,
         cache: &mut ContextSummaryCache,
-    ) -> Result<crate::character::CharacterConversationView, TimelineError> {
+    ) -> Result<crate::timeline::CharacterConversationView, TimelineError> {
         self.read_context_projected(character, at, false, |world, version, session| {
             let branch = BranchId(at.branch_id);
             let read = |after, through, limit| read_page(world.connection, branch, after, Some(through), limit, None);
@@ -659,7 +675,7 @@ impl SqliteTimelineRepository {
             Ok(value)
         })();
         if result.is_ok() {
-            connection.exec("COMMIT")?;
+            self.commit_observed(&connection, true)?;
         } else {
             connection.exec("ROLLBACK")?;
         }
@@ -1355,7 +1371,7 @@ impl SqliteTimelineRepository {
             if let Some(row) = rows.first() {
                 let receipt: Receipt = decode(&row[0])?;
                 return if receipt.matches(&command, &drafts) {
-                    Ok(receipt.result().to_vec())
+                    Ok((receipt.result().to_vec(), false))
                 } else {
                     Err(TimelineError::Conflict)
                 };
@@ -1400,11 +1416,11 @@ impl SqliteTimelineRepository {
             let receipt = Receipt::new(command, drafts, facts.clone());
             save_indexed_append(&connection, branch, expected_head, key, &receipt)?;
             advance_revision(&connection, current_revision)?;
-            Ok(facts)
+            Ok((facts, true))
         })();
         match result {
-            Ok(facts) => {
-                connection.exec("COMMIT")?;
+            Ok((facts, changed)) => {
+                self.commit_observed(&connection, changed)?;
                 Ok(facts)
             }
             Err(error) => {
@@ -1741,7 +1757,7 @@ impl TimelineSelectionRepository for SqliteTimelineRepository {
         connection.exec("BEGIN IMMEDIATE")?;
         let result = select_branch_in_transaction(&connection, branch, expected);
         if result.is_ok() {
-            connection.exec("COMMIT")?;
+            self.commit_observed(&connection, true)?;
         } else {
             connection.exec("ROLLBACK")?;
         }
@@ -1769,6 +1785,45 @@ mod tests {
                 let _ = std::fs::remove_file(format!("{}{}", self.0.display(), suffix));
             }
         }
+    }
+
+    #[test]
+    fn commit_observation_covers_append_selection_and_fork_after_success_only() {
+        let db = TestDb::new();
+        let mut owner = SqliteTimelineRepository::open(&db.0).unwrap();
+        let (send, mut updates) = tokio::sync::watch::channel(());
+        owner.attach_commit_observer(send);
+        let parent = BranchId::new();
+        owner.create_session(SessionId::new(), parent).unwrap();
+        assert!(updates.has_changed().unwrap());
+        updates.borrow_and_update();
+        let mut selection_owner = owner.clone();
+        let selected = selection_owner.select_branch(parent, None).unwrap();
+        assert!(updates.has_changed().unwrap());
+        updates.borrow_and_update();
+        let mark = checkpoint();
+        let checkpoint_id = mark.id;
+        owner.append(parent, 0, "mark", json!({}), vec![mark.clone()]).unwrap();
+        assert!(updates.has_changed().unwrap());
+        updates.borrow_and_update();
+        owner.append(parent, 0, "mark", json!({}), vec![mark]).unwrap();
+        assert!(!updates.has_changed().unwrap());
+        assert!(owner.append(parent, 0, "stale", json!({}), vec![checkpoint()]).is_err());
+        assert!(!updates.has_changed().unwrap());
+        let connection = Connection::open(&db.0).unwrap();
+        connection.exec("CREATE TRIGGER deny_observed_commit BEFORE INSERT ON timeline_events BEGIN SELECT RAISE(ABORT, 'injected'); END").unwrap();
+        assert!(owner.append(parent, 1, "fail", json!({}), vec![checkpoint()]).is_err());
+        assert!(!updates.has_changed().unwrap());
+        connection.exec("DROP TRIGGER deny_observed_commit").unwrap();
+        let child = BranchId::new();
+        let next = selection_owner.fork_and_select_checkpoint(parent, 1, checkpoint_id, child, selected).unwrap();
+        assert!(updates.has_changed().unwrap());
+        updates.borrow_and_update();
+        assert_eq!(owner.selection().unwrap(), Some(next));
+        assert!(selection_owner.select_branch(parent, Some(selected)).is_err());
+        assert!(!updates.has_changed().unwrap());
+        owner.rebuild_derived_indexes().unwrap();
+        assert!(!updates.has_changed().unwrap());
     }
 
     #[test]

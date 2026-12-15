@@ -15,6 +15,9 @@ pub use crate::identity::EventId;
 #[cfg(test)]
 mod context_read_tests;
 mod context_summary;
+pub(crate) use context_summary::CharacterConversationView;
+pub(crate) mod character_projection;
+pub(crate) mod reminder;
 mod event_index;
 mod message_history;
 pub use message_history::MessageHistory;
@@ -23,6 +26,7 @@ pub(crate) mod prefix;
 pub mod conversation;
 pub mod domain;
 pub mod file_attachments;
+pub(crate) mod visual_assets;
 #[cfg(test)]
 mod historical_input_fork_tests;
 pub mod ingress;
@@ -179,14 +183,6 @@ pub struct TimelineEvent {
     pub content: EventContent,
 }
 
-#[derive(Debug, Clone)]
-pub struct HistoryView {
-    pub at: ContextAnchor,
-    pub events: Vec<TimelineEvent>,
-}
-
-/// Two read models bound to the same immutable timeline prefix.
-/// The legacy view is retained for clients that have not migrated yet.
 pub(crate) struct GameCommit {
     pub state: crate::games::GameSlot,
     pub expected_head: u64,
@@ -204,15 +200,14 @@ pub(crate) struct GeneratedReply {
 
 pub(crate) struct TimelineContextSnapshot {
     pub(crate) read_version: ContextReadVersion,
-    pub(crate) accepted_state_changes: std::sync::Arc<crate::character::projection::AcceptedStateChanges>,
-    pub(crate) state: crate::character::CharacterState,
+    pub(crate) accepted_state_changes: std::sync::Arc<crate::timeline::character_projection::AcceptedStateChanges>,
+    pub(crate) state: crate::character_state::CharacterState,
     pub(crate) variables: std::collections::BTreeMap<String, serde_json::Value>,
     pub(crate) working_state: CharacterWorkingState,
     pub(crate) memories: CharacterMemories,
     pub(crate) known: Vec<domain::KnownEvent>,
     pub(crate) game: crate::games::GameSlot,
     pub(crate) game_token: Option<EventId>,
-    pub(crate) history: HistoryView,
     pub(crate) view: MitaView,
 }
 
@@ -266,6 +261,7 @@ pub(crate) struct SessionTimeline {
     store: Box<dyn TimelineRepository + Send>,
     workspace: SessionWorkspace,
     selection_updates: watch::Sender<TimelineSelection>,
+    commit_updates: watch::Sender<()>,
     context_updates: HashMap<CharacterId, watch::Sender<u64>>,
     memory_updates: HashMap<CharacterId, watch::Sender<u64>>,
     context_summaries: RefCell<ContextSummaryCache>,
@@ -297,9 +293,12 @@ impl SessionTimeline {
             .expect("fresh branch exists");
         let context_updates =
             Self::context_channels(&store, branch).expect("fresh branch context epochs exist");
+        let commit_updates = watch::channel(()).0;
+        store.attach_commit_observer(commit_updates.clone());
         Self {
             branch,
             store: Box::new(store),
+            commit_updates,
             selection_updates: watch::channel(workspace.selected().expect("selection set")).0,
             context_updates,
             memory_updates: Self::memory_channels(),
@@ -341,7 +340,9 @@ impl SessionTimeline {
                 use storage::SqliteTimelineRepository;
                 let mut store = SqliteTimelineRepository::open(&database)?;
                 store.create_session(session, root)?;
-                let mut selection_repository = SqliteTimelineRepository::open(database)?;
+                let commit_updates = watch::channel(()).0;
+                store.attach_commit_observer(commit_updates.clone());
+                let mut selection_repository = store.clone();
                 let selection = match selection_repository.selection()? {
                     Some(selection) => selection,
                     None => selection_repository.select_branch(root, None)?,
@@ -353,6 +354,7 @@ impl SessionTimeline {
                 Ok(Self {
                     branch: selection.branch_id,
                     store: Box::new(store),
+                    commit_updates,
                     workspace: SessionWorkspace::from_selection(selection),
                     selection_updates: watch::channel(selection).0,
                     context_updates,
@@ -579,6 +581,12 @@ impl SessionTimeline {
         Ok(operation)
     }
 
+    /// Invalidation, not a second version of the Timeline. Read the owner
+    /// after waking; watch may coalesce commits while a projection is busy.
+    pub(crate) fn observe_commits(&self) -> watch::Receiver<()> {
+        self.commit_updates.subscribe()
+    }
+
     pub(crate) fn observe_selection(&self) -> watch::Receiver<TimelineSelection> {
         self.selection_updates.subscribe()
     }
@@ -613,6 +621,8 @@ impl SessionTimeline {
                 sender.send_replace(epoch);
             }
         }
+        // Independent connections/processes do not share the local watch.
+        self.commit_updates.send_replace(());
         Ok(Some(observed))
     }
 
@@ -1872,7 +1882,7 @@ impl SessionTimeline {
         self.assert_selection(expected)?;
         let head = self.anchor().through;
         let facts = self.store.world(self.branch)?;
-        let memories = crate::character::projection::character_memories_at(&facts, character)?;
+        let memories = crate::timeline::character_projection::character_memories_at(&facts, character)?;
         let changes = memories.resolve_expirations(as_of_unix_ms);
         if changes.is_empty() {
             return Ok(0);
@@ -2008,7 +2018,7 @@ impl SessionTimeline {
         &self,
         character: CharacterId,
         at: ContextAnchor,
-    ) -> Result<crate::character::CharacterConversationView, String> {
+    ) -> Result<crate::timeline::CharacterConversationView, String> {
         #[cfg(feature = "sqlite-system")]
         if let Some(repository) = &self.selection_repository {
             self.inspection_branch(at).map_err(|error| error.to_string())?;
@@ -2017,7 +2027,7 @@ impl SessionTimeline {
         }
         let (_, summary, known) = self.read_context_parts(character, at, false)
             .map_err(|error| error.to_string())?;
-        Ok(crate::character::CharacterConversationView {
+        Ok(crate::timeline::CharacterConversationView {
             state: summary.state,
             visible_messages: domain::character_visible_message_ids(character, &known),
         })
@@ -2031,13 +2041,6 @@ impl SessionTimeline {
     ) -> Result<TimelineContextSnapshot, ContextCaptureError> {
         let (read_version, summary, known) = self.read_context_parts(character, at, require_current_epoch)?;
         let branch = BranchId(at.branch_id);
-        let history = HistoryView {
-            at,
-            events: known
-                .iter()
-                .filter_map(|item| legacy_event(&item.fact, character))
-                .collect(),
-        };
         let view = MitaView::from_known(branch, at.through, character, &known);
         let ContextSummary {
             state,
@@ -2054,7 +2057,6 @@ impl SessionTimeline {
             variables,
             game,
             game_token,
-            history,
             view,
             state,
             working_state,
@@ -2115,14 +2117,14 @@ impl SessionTimeline {
         character: CharacterId,
     ) -> Result<std::collections::BTreeMap<String, serde_json::Value>, domain::TimelineError> {
         let facts = self.read_prefix(self.anchor())?;
-        let state = crate::character::projection::character_state(&facts, character)?;
+        let state = crate::timeline::character_projection::character_state(&facts, character)?;
         let mut variables = std::collections::BTreeMap::from([
             ("attitude".into(), json!(state.attitude)),
             ("boredom".into(), json!(state.boredom)),
             ("stress".into(), json!(state.stress)),
             ("ACCEPTED_REPLIES".into(), json!(state.accepted_replies)),
         ]);
-        variables.extend(crate::character::projection::character_variables_at(
+        variables.extend(crate::timeline::character_projection::character_variables_at(
             &facts, character,
         )?);
         Ok(variables)
@@ -2132,8 +2134,8 @@ impl SessionTimeline {
         &self,
         character: CharacterId,
         at: ContextAnchor,
-    ) -> Result<crate::character::CharacterState, domain::TimelineError> {
-        crate::character::projection::character_state(&self.read_prefix(at)?, character)
+    ) -> Result<crate::character_state::CharacterState, domain::TimelineError> {
+        crate::timeline::character_projection::character_state(&self.read_prefix(at)?, character)
     }
 
     pub(crate) fn read_prefix(
@@ -2289,7 +2291,7 @@ impl SessionTimeline {
         character: CharacterId,
         at: ContextAnchor,
     ) -> Result<CharacterBehavior, domain::TimelineError> {
-        crate::character::projection::character_behavior_at(&self.read_prefix(at)?, character)
+        crate::timeline::character_projection::character_behavior_at(&self.read_prefix(at)?, character)
     }
 
     #[cfg(all(test, feature = "sqlite-system"))]
@@ -2298,7 +2300,7 @@ impl SessionTimeline {
         character: CharacterId,
         at: ContextAnchor,
     ) -> Result<CharacterWorkingState, domain::TimelineError> {
-        crate::character::projection::character_working_state_at(&self.read_prefix(at)?, character)
+        crate::timeline::character_projection::character_working_state_at(&self.read_prefix(at)?, character)
     }
 
     #[cfg(all(test, feature = "sqlite-system"))]
@@ -2307,7 +2309,7 @@ impl SessionTimeline {
         character: CharacterId,
         at: ContextAnchor,
     ) -> Result<CharacterMemories, domain::TimelineError> {
-        crate::character::projection::character_memories_at(&self.read_prefix(at)?, character)
+        crate::timeline::character_projection::character_memories_at(&self.read_prefix(at)?, character)
     }
 
     /// Find only a committed character reply in an immutable branch prefix.
@@ -2391,44 +2393,6 @@ impl SessionTimeline {
         through: Option<u64>,
     ) -> Result<bool, domain::TimelineError> {
         self.store.knows(self.branch, character, event, through)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn history(&self, character: CharacterId) -> HistoryView {
-        self.history_at(character, self.anchor())
-            .expect("current branch anchor is valid")
-    }
-
-    #[cfg(test)]
-    pub(crate) fn history_at(
-        &self,
-        character: CharacterId,
-        at: ContextAnchor,
-    ) -> Result<HistoryView, String> {
-        if at.branch_id != self.branch.0 {
-            return Err("invalid timeline position".into());
-        }
-        self.history_on_branch(character, self.branch, at)
-    }
-
-    #[cfg(test)]
-    fn history_on_branch(
-        &self,
-        character: CharacterId,
-        branch: BranchId,
-        at: ContextAnchor,
-    ) -> Result<HistoryView, String> {
-        let known = self
-            .store
-            .view(branch, character, Some(at.through))
-            .map_err(|error| error.to_string())?;
-        Ok(HistoryView {
-            at,
-            events: known
-                .iter()
-                .filter_map(|item| legacy_event(&item.fact, character))
-                .collect(),
-        })
     }
 
     pub(crate) fn observe(
@@ -2704,7 +2668,7 @@ impl SessionTimeline {
         let draft = message.into_draft()?;
         let mut drafts = vec![draft];
         let mut changes_memory = false;
-        let occurred_at = crate::reminders::UtcInstant::from_unix_micros(
+        let occurred_at = crate::reminder_contract::UtcInstant::from_unix_micros(
             i64::try_from(drafts[0].occurred_at_unix_ms)
                 .ok()
                 .and_then(|time| time.checked_mul(1000))
@@ -2800,14 +2764,14 @@ impl SessionTimeline {
                     drafts.push(game);
                 }
                 AppliedEffect::ReminderChanged(change) => {
-                    let reminder = crate::reminders::change_draft(&change, Some(id), occurred_at)
+                    let reminder = self::reminder::change_draft(&change, Some(id), occurred_at)
                         .map_err(|_| {
                         domain::TimelineError::Invalid("invalid reminder change")
                     })?;
                     drafts.push(reminder);
                 }
                 AppliedEffect::ReminderToolResult(content) => {
-                    let result = crate::reminders::tool_result_draft(
+                    let result = self::reminder::tool_result_draft(
                         character,
                         &content,
                         Some(id),
@@ -2975,6 +2939,57 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn transient_commit_observation_follows_new_facts_not_replay_or_detached_clone() {
+        let mut timeline = SessionTimeline::new();
+        let mut updates = timeline.observe_commits();
+        let branch = timeline.branch;
+        let draft = EventDraft::new(EventKind::UnityEvent);
+        assert!(!updates.has_changed().unwrap());
+        timeline.store.append(branch, 0, "first", json!({}), vec![draft.clone()]).unwrap();
+        assert!(updates.has_changed().unwrap());
+        updates.borrow_and_update();
+        assert_eq!(timeline.anchor().through, 1);
+        timeline.store.append(branch, 0, "first", json!({}), vec![draft.clone()]).unwrap();
+        assert!(!updates.has_changed().unwrap());
+        assert!(timeline.store.append(branch, 0, "stale", json!({}), vec![EventDraft::new(EventKind::UnityEvent)]).is_err());
+        assert!(!updates.has_changed().unwrap());
+
+        let mut store = TimelineStore::new();
+        store.create_session(SessionId::new(), branch).unwrap();
+        store.attach_commit_observer(timeline.commit_updates.clone());
+        let mut detached = store.clone();
+        detached.append(branch, 0, "detached", json!({}), vec![draft]).unwrap();
+        assert!(!updates.has_changed().unwrap());
+    }
+
+    #[cfg(feature = "sqlite-system")]
+    #[test]
+    fn persistent_commit_observation_reconciles_independent_writer() {
+        let database = std::env::temp_dir().join(format!("neuromita-commit-observation-{}.db", Uuid::new_v4()));
+        let mut timeline = SessionTimeline::from_config(TimelineConfig::Persistent { database: database.clone() }).unwrap();
+        let initial = timeline.refresh_persistent_timeline(None).unwrap().unwrap();
+        let mut updates = timeline.observe_commits();
+        let branch = timeline.branch;
+        let mut foreign = storage::SqliteTimelineRepository::open(&database).unwrap();
+        foreign.append(branch, 0, "foreign", json!({}), vec![EventDraft::new(EventKind::UnityEvent)]).unwrap();
+        assert!(!updates.has_changed().unwrap());
+        let observed = timeline.refresh_persistent_timeline(Some((initial.selection, initial.revision))).unwrap().unwrap();
+        assert_eq!(timeline.anchor().through, 1);
+        assert!(updates.has_changed().unwrap());
+        updates.borrow_and_update();
+        assert!(timeline.refresh_persistent_timeline(Some((observed.selection, observed.revision))).unwrap().is_none());
+        assert!(!updates.has_changed().unwrap());
+        timeline.publish_player_message(CharacterId::Crazy, EventId::new(), Arc::from("local")).unwrap();
+        assert!(updates.has_changed().unwrap());
+        assert_eq!(timeline.anchor().through, 2);
+        drop(foreign);
+        drop(timeline);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", database.display(), suffix));
+        }
+    }
 
     #[test]
     fn transient_checkpoint_fork_preserves_original_and_excludes_downstream_reset() {
@@ -3185,7 +3200,7 @@ mod tests {
         let captured = timeline
             .capture_context(CharacterId::Crazy, ContextPosition::Latest)
             .unwrap();
-        let at = captured.history.at;
+        let at = captured.read_version.anchor;
         assert_eq!(captured.view.messages()[0].content, "original");
 
         let pin = timeline
@@ -3227,8 +3242,8 @@ mod tests {
         let at = timeline
             .capture_context(CharacterId::Crazy, ContextPosition::Latest)
             .unwrap()
-            .history
-            .at;
+            .read_version
+            .anchor;
         timeline
             .publish_player_message(CharacterId::Crazy, EventId::new(), Arc::from("later"))
             .unwrap();
@@ -3260,8 +3275,8 @@ mod tests {
         let at = timeline
             .capture_context(CharacterId::Crazy, ContextPosition::Latest)
             .unwrap()
-            .history
-            .at;
+            .read_version
+            .anchor;
         let pin = timeline
             .capture_turn(CharacterId::Crazy, Some(original), at)
             .unwrap();
@@ -3530,7 +3545,7 @@ mod tests {
             .unwrap();
         assert_eq!(timeline.store.world(timeline.branch).unwrap().len(), 1);
         assert_eq!(timeline.events().len(), 1);
-        assert_eq!(timeline.history(CharacterId::Crazy).events.len(), 1);
-        assert!(timeline.history(CharacterId::Kind).events.is_empty());
+        assert_eq!(timeline.capture_context(CharacterId::Crazy, ContextPosition::Latest).unwrap().view.count(), 1);
+        assert_eq!(timeline.capture_context(CharacterId::Kind, ContextPosition::Latest).unwrap().view.count(), 0);
     }
 }

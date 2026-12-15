@@ -30,29 +30,7 @@ const MAX_WORKER_ERROR_CHARS: usize = 2048;
 pub(crate) const WORKER_PRECOMPILE_DEADLINE: Duration = Duration::from_secs(180);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NativeBackend {
-    Cpu,
-    Cuda,
-    Wgpu,
-    Onnx,
-    Flex,
-    Trt,
-}
-
-impl NativeBackend {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Cpu => "cpu",
-            Self::Cuda => "cuda",
-            Self::Wgpu => "wgpu",
-            Self::Onnx => "onnx",
-            Self::Flex => "flex",
-            Self::Trt => "trt",
-        }
-    }
-}
+pub use crate::ai_contract::NativeBackend;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativePhase {

@@ -8,7 +8,7 @@ use super::{
     model::{EventKind, TimelineFact},
 };
 use crate::{
-    character::state::{CharacterBehavior, CharacterWorkingState},
+    character_state::{CharacterBehavior, CharacterWorkingState},
     memory::{CharacterMemories, MemoryChange},
 };
 
@@ -172,7 +172,7 @@ impl<'a> AppendIndex<'a> {
             EventKind::CharacterVariablesChanged => {
                 let vars: std::collections::BTreeMap<String, serde_json::Value> =
                     payload(draft, "variables")?;
-                crate::character::projection::validate_character_variables(&vars)
+                crate::timeline::character_projection::validate_character_variables(&vars)
                     .map_err(TimelineError::Invalid)?;
             }
             EventKind::CharacterMemoryChanged => {
@@ -189,7 +189,7 @@ impl<'a> AppendIndex<'a> {
                     .map_err(TimelineError::Invalid)?;
             }
             EventKind::ReminderScheduled | EventKind::ReminderUpdated => {
-                let record: crate::reminders::ReminderRecord = payload(draft, "reminder")?;
+                let record: crate::reminder_contract::ReminderRecord = payload(draft, "reminder")?;
                 record
                     .validate()
                     .map_err(|_| TimelineError::Invalid("invalid reminder record"))?;
@@ -200,10 +200,10 @@ impl<'a> AppendIndex<'a> {
                 }
             }
             EventKind::ReminderDeleted => {
-                let _: crate::reminders::ReminderDeletion = payload(draft, "deleted")?;
+                let _: crate::reminder_contract::ReminderDeletion = payload(draft, "deleted")?;
             }
             EventKind::ReminderFired => {
-                let fired: crate::reminders::FiredOccurrence = payload(draft, "fired")?;
+                let fired: crate::reminder_contract::FiredOccurrence = payload(draft, "fired")?;
                 if fired.character != character {
                     return Err(TimelineError::Invalid(
                         "fired reminder belongs to another character",
@@ -211,13 +211,13 @@ impl<'a> AppendIndex<'a> {
                 }
             }
             EventKind::ReminderDeliveryFailed => {
-                let _: crate::reminders::DeliveryFailure = payload(draft, "failure")?;
+                let _: crate::reminder_contract::DeliveryFailure = payload(draft, "failure")?;
             }
             EventKind::ReminderDeliverySettled => {
-                let _: crate::reminders::DeliverySettlement = payload(draft, "settlement")?;
+                let _: crate::reminder_contract::DeliverySettlement = payload(draft, "settlement")?;
             }
             EventKind::ReminderDeliveryRetried => {
-                let _: crate::reminders::DeliveryRetry = payload(draft, "retry")?;
+                let _: crate::reminder_contract::DeliveryRetry = payload(draft, "retry")?;
             }
             EventKind::ReminderToolResult => {
                 let content: String = payload(draft, "content")?;

@@ -1,6 +1,6 @@
 //! Local data inspector. History and memory delegate to their existing editors.
 use super::{image_policy::{physical_side, static_limits}, settings_kit as sk, state::State, theme::*};
-use crate::desktop_common::runtime::{Command, InspectorAction, InspectorOutcome};
+use crate::desktop_common::contracts::{Command, InspectorAction, InspectorOutcome};
 use neuromita::{character::{CharacterId, character_definition}, presentation::character_inspector::{InspectorFilter, InspectorKind, InspectorQuery, InspectorRow, InspectorSnapshot}};
 use rune::{AppHandle, El, FileDialogOptions, Image, ImageCache, ScrollSpec, SurfaceFit, TextEdit, col, el, row};
 use rune_kit::{Combobox, ComboboxOption, ComboboxState, Dialog};

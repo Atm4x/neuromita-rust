@@ -5,37 +5,10 @@ use std::{
 };
 
 use super::{SettingsError, SpeechSettings};
-use crate::generation::{ModelMemoryAddPolicy, PresetId, ToolSettings};
-use crate::reminders::{LocalTimePolicy, TimeZoneId};
+use crate::generation_contract::{ModelMemoryAddPolicy, PresetId, ToolSettings};
+use crate::reminder_contract::{LocalTimePolicy, TimeZoneId};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "u8", into = "u8")]
-pub struct Volume(u8);
-
-impl Volume {
-    pub fn new(value: u8) -> Result<Self, SettingsError> {
-        if value > 100 {
-            return Err(SettingsError::Validation(
-                "volume must be between 0 and 100".into(),
-            ));
-        }
-        Ok(Self(value))
-    }
-    pub fn get(self) -> u8 {
-        self.0
-    }
-}
-impl TryFrom<u8> for Volume {
-    type Error = SettingsError;
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-impl From<Volume> for u8 {
-    fn from(value: Volume) -> Self {
-        value.0
-    }
-}
+pub use crate::voice::Volume;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -321,34 +294,34 @@ pub struct CharactersSettings {
 }
 
 impl CharactersSettings {
-    pub fn for_character(&self, id: crate::character::CharacterId) -> &CharacterSettings {
+    pub fn for_character(&self, id: crate::identity::CharacterId) -> &CharacterSettings {
         match id {
-            crate::character::CharacterId::Crazy => &self.crazy,
-            crate::character::CharacterId::Kind => &self.kind,
-            crate::character::CharacterId::Cappie => &self.cappie,
-            crate::character::CharacterId::ShortHair => &self.short_hair,
-            crate::character::CharacterId::Mila => &self.mila,
-            crate::character::CharacterId::Sleepy => &self.sleepy,
-            crate::character::CharacterId::Ghost => &self.ghost,
-            crate::character::CharacterId::Creepy => &self.creepy,
-            crate::character::CharacterId::GameMaster => &self.game_master,
+            crate::identity::CharacterId::Crazy => &self.crazy,
+            crate::identity::CharacterId::Kind => &self.kind,
+            crate::identity::CharacterId::Cappie => &self.cappie,
+            crate::identity::CharacterId::ShortHair => &self.short_hair,
+            crate::identity::CharacterId::Mila => &self.mila,
+            crate::identity::CharacterId::Sleepy => &self.sleepy,
+            crate::identity::CharacterId::Ghost => &self.ghost,
+            crate::identity::CharacterId::Creepy => &self.creepy,
+            crate::identity::CharacterId::GameMaster => &self.game_master,
         }
     }
 
     pub fn for_character_mut(
         &mut self,
-        id: crate::character::CharacterId,
+        id: crate::identity::CharacterId,
     ) -> &mut CharacterSettings {
         match id {
-            crate::character::CharacterId::Crazy => &mut self.crazy,
-            crate::character::CharacterId::Kind => &mut self.kind,
-            crate::character::CharacterId::Cappie => &mut self.cappie,
-            crate::character::CharacterId::ShortHair => &mut self.short_hair,
-            crate::character::CharacterId::Mila => &mut self.mila,
-            crate::character::CharacterId::Sleepy => &mut self.sleepy,
-            crate::character::CharacterId::Ghost => &mut self.ghost,
-            crate::character::CharacterId::Creepy => &mut self.creepy,
-            crate::character::CharacterId::GameMaster => &mut self.game_master,
+            crate::identity::CharacterId::Crazy => &mut self.crazy,
+            crate::identity::CharacterId::Kind => &mut self.kind,
+            crate::identity::CharacterId::Cappie => &mut self.cappie,
+            crate::identity::CharacterId::ShortHair => &mut self.short_hair,
+            crate::identity::CharacterId::Mila => &mut self.mila,
+            crate::identity::CharacterId::Sleepy => &mut self.sleepy,
+            crate::identity::CharacterId::Ghost => &mut self.ghost,
+            crate::identity::CharacterId::Creepy => &mut self.creepy,
+            crate::identity::CharacterId::GameMaster => &mut self.game_master,
         }
     }
 }
@@ -595,10 +568,10 @@ impl Default for MinigameSettings {
 }
 
 impl MinigameSettings {
-    pub fn permits_start(self, game: crate::games::GameId, unity_connected: bool) -> bool {
+    pub fn permits_start(self, game: crate::identity::GameId, unity_connected: bool) -> bool {
         self.enabled && (!unity_connected || self.allow_with_unity) && match game {
-            crate::games::GameId::Chess => self.chess,
-            crate::games::GameId::SeaBattle => self.sea_battle,
+            crate::identity::GameId::Chess => self.chess,
+            crate::identity::GameId::SeaBattle => self.sea_battle,
         }
     }
 }
@@ -669,7 +642,7 @@ impl AppSettings {
             onboarding: OnboardingSettings::default(),
             characters: CharactersSettings::default(),
             voice: VoiceSettings {
-                volume: Volume(80),
+                volume: Volume::new(80).expect("valid default volume"),
                 in_launcher: false,
                 in_game: false,
                 voice: "default".into(),
@@ -707,7 +680,7 @@ impl AppSettings {
     }
     pub fn selected_preset(
         &self,
-        character: crate::character::CharacterId,
+        character: crate::identity::CharacterId,
         intent: crate::interaction::TurnIntent,
     ) -> PresetId {
         let assigned = &self.characters.for_character(character).presets;
@@ -725,9 +698,9 @@ impl AppSettings {
     pub fn validate(&self) -> Result<(), SettingsError> {
         self.beats.validate()?;
         self.mcp.validate()?;
-        for character in crate::character::CharacterId::ALL {
+        for character in crate::identity::CharacterId::ALL {
             if let Some(name) = &self.characters.for_character(character).prompt_set {
-                crate::prompts::PromptCatalog::validate_set_name(name)
+                crate::prompt_contract::validate_set_name(name)
                     .map_err(|error| SettingsError::Validation(error.to_string()))?;
             }
         }

@@ -42,6 +42,7 @@ mod releases;
 mod runtime;
 mod settings;
 mod speech;
+pub(crate) mod speech_capture;
 mod speech_chat;
 pub use speech_chat::{SpeechChatPresenter, SpeechDraftSnapshot, SpeechReview};
 
@@ -52,7 +53,7 @@ pub use characters::{
 pub(crate) use chat::PresenterRunner;
 pub use chat::{ChatModel, ChatPresenter, PresenterError, RequestView};
 pub use chess::ChessAction;
-pub use connections::ConnectionsPresenter;
+pub use connections::{ConnectionsPresenter, ServerSnapshot};
 pub use conversation::{
     CapturePreview, ConversationChange, ConversationChangePreview, ConversationError,
     ConversationHistoryPage, ConversationPresenter, ConversationSnapshot, RegeneratePreview,
@@ -65,15 +66,18 @@ pub use presets::{
 pub use releases::{
     ReleaseCommandError, ReleaseLoadState, ReleasesLifecycle, ReleasesPresenter, ReleasesSnapshot,
 };
-pub use runtime::RuntimeStatePresenter;
+pub use runtime::{RuntimeObservation, RuntimeStatePresenter};
 pub use settings::{
     AsrSettingsPresenter, BoundProperty, CharacterSettingsPresenter, CharactersSettingsPresenter,
-    InterfaceSettingsPresenter, OnboardingSettingsPresenter, PresetSlot, PresetsSettingsPresenter,
-    PropertyObserver, SettingsPresenter, StandardSettingsEdit, TtsSettingsPresenter, VoiceSettingsPresenter,
+    InterfaceSettingsPresenter, ObservedProperty, OnboardingSettingsPresenter, PresetSlot, PresetsSettingsPresenter,
+    PropertyObserver, SettingsPresenter, StandardSettingsEdit, ToolOption, TtsSettingsPresenter, VoiceSettingsPresenter,
 };
 pub use speech::SpeechSessionPresenter;
 
 pub struct GuiPresenter {
+    pub updater: Option<crate::updater::application::ApplicationUpdater>,
+    pub games: crate::request::GameActions,
+    pub memory: crate::knowledge::actions::MemoryActions,
     pub native_hub: Option<NativeHubApi>,
     pub selection: std::sync::Arc<ChatSelectionPresenter>,
     pub audio_input: AudioInputPresenter,

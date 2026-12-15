@@ -45,8 +45,15 @@ impl ClearConfirmation {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatasetRevision {
+    instance: Uuid,
+    digest: [u8; 32],
+}
+
 #[derive(Clone)]
 pub struct FineTuneStore {
+    instance: Uuid,
     cancellation: tokio_util::sync::CancellationToken,
     root: Arc<PathBuf>,
     io_lock: Arc<Mutex<()>>,
@@ -63,6 +70,7 @@ impl FineTuneStore {
         }
         fs::create_dir_all(&root).map_err(|error| io_error(&root, error))?;
         Ok(Self {
+            instance: Uuid::new_v4(),
             cancellation: tokio_util::sync::CancellationToken::new(),
             root: Arc::new(root),
             io_lock: Arc::new(Mutex::new(())),
@@ -109,10 +117,21 @@ impl FineTuneStore {
 
     pub fn stats(&self) -> Result<Stats, FineTuneError> {
         let _guard = self.guard()?;
+        self.stats_locked(true)
+    }
+
+    pub fn clear_snapshot(&self) -> Result<(Stats, DatasetRevision), FineTuneError> {
+        let _guard = self.guard()?;
+        let stats = self.stats_locked(false)?;
+        let revision = self.revision_locked()?;
+        Ok((stats, revision))
+    }
+
+    fn stats_locked(&self, cache_allowed: bool) -> Result<Stats, FineTuneError> {
         let files = self.sample_files()?;
         let outcome_files = self.outcome_files()?;
         let signature = signature(files.iter().chain(outcome_files.iter()));
-        if let Some(signature) = signature.as_ref() {
+        if cache_allowed && let Some(signature) = signature.as_ref() {
             let cache = self
                 .stats_cache
                 .lock()
@@ -358,8 +377,44 @@ impl FineTuneStore {
         }
     }
 
+    fn revision_locked(&self) -> Result<DatasetRevision, FineTuneError> {
+        use ring::digest::{Context, SHA256};
+        let mut digest = Context::new(&SHA256);
+        let mut buffer = [0u8; 64 * 1024];
+        for path in self.sample_files()?.into_iter().chain(self.outcome_files()?) {
+            let name = path.file_name().expect("managed filename").as_encoded_bytes();
+            digest.update(&(name.len() as u64).to_le_bytes());
+            digest.update(name);
+            let mut file = File::open(&path).map_err(|e| io_error(&path, e))?;
+            let mut content = Context::new(&SHA256);
+            loop {
+                let size = file.read(&mut buffer).map_err(|e| io_error(&path, e))?;
+                if size == 0 { break; }
+                content.update(&buffer[..size]);
+            }
+            digest.update(content.finish().as_ref());
+        }
+        Ok(DatasetRevision {
+            instance: self.instance,
+            digest: digest.finish().as_ref().try_into().expect("SHA-256 digest"),
+        })
+    }
+
+    pub fn clear_reviewed(&self, revision: &DatasetRevision, _confirmation: ClearConfirmation) -> Result<ClearOutcome, FineTuneError> {
+        let _guard = self.guard()?;
+        if revision.instance != self.instance || &self.revision_locked()? != revision {
+            return Err(FineTuneError::DatasetChanged);
+        }
+        self.clear_locked()
+    }
+
+    /// Explicit offline maintenance, without an interactive snapshot.
     pub fn clear(&self, _confirmation: ClearConfirmation) -> Result<ClearOutcome, FineTuneError> {
         let _guard = self.guard()?;
+        self.clear_locked()
+    }
+
+    fn clear_locked(&self) -> Result<ClearOutcome, FineTuneError> {
         let mut outcome = ClearOutcome::default();
         for path in self
             .sample_files()?

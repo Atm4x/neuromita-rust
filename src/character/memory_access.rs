@@ -85,12 +85,12 @@ pub(crate) fn read_memory_snapshot(
     character: CharacterId,
 ) -> Result<CharacterMemorySnapshot, TimelineError> {
     let (selection, anchor, world) = timeline.selected_world_snapshot()?;
-    let projection = super::projection::character_memories_at(&world, character)?;
+    let projection = crate::timeline::character_projection::character_memories_at(&world, character)?;
     let records = projection.all();
     let relations = projection.relations();
     let explicit_relations = projection.explicit_relations().cloned().collect();
     let extracted_relations = projection.extracted_relations_at(0);
-    let memory_revision = super::projection::character_memory_revision_at(&world, character);
+    let memory_revision = crate::timeline::character_projection::character_memory_revision_at(&world, character);
     let context_epoch = timeline.admission(character, selection)?.context_epoch;
     let source_revisions = projection.source_revisions();
     Ok(CharacterMemorySnapshot {
@@ -136,12 +136,12 @@ pub(crate) fn edit_memory_snapshot(
     {
         return Err(TimelineError::ConcurrentWrite);
     }
-    let memories = super::projection::character_memories_at(&world, character)?;
+    let memories = crate::timeline::character_projection::character_memories_at(&world, character)?;
     if memories.all() != expected.records
         || memories.relations() != expected.relations
         || memories.explicit_relations().ne(expected.explicit_relations.iter())
         || memories.extracted_relations_at(0) != expected.extracted_relations
-        || super::projection::character_memory_revision_at(&world, character)
+        || crate::timeline::character_projection::character_memory_revision_at(&world, character)
             != expected.memory_revision
         || memories.source_revisions() != expected.source_revisions
     {

@@ -2,11 +2,11 @@ use std::{collections::HashSet, num::NonZeroUsize, time::Duration};
 
 use neuromita::{
     UserInput,
-    api::{CharacterApi, ChatApi},
+    api::{CharacterApi, ChatApi, GameApi},
     app::{ApplicationConfig, ApplicationLifecycle, RuntimeLimits},
     character::{CharacterError, CharacterId},
     games::{
-        GameApi, GameError, GamePolicy,
+        GameError, GamePolicy,
         seabattle::{Coordinate, Orientation},
     },
     generation::{
@@ -323,7 +323,7 @@ async fn model_commands_commit_privately_and_follow_the_real_turn() {
         .get_context(app.at())
         .await
         .unwrap();
-    let other_history = format!("{:?}", other.history.events);
+    let other_history = format!("{:?}", other.view.context_entries());
     assert!(!other_history.contains("SEA BATTLE"), "{other_history}");
     assert!(!other_history.contains("J10"), "{other_history}");
 

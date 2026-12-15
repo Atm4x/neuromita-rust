@@ -4,7 +4,7 @@ use super::super::{
     state::{Page, State},
     theme::*,
 };
-use crate::desktop_common::{capture::Action, runtime::Command};
+use crate::desktop_common::contracts::{capture::Action, Command};
 use neuromita::character::{CharacterId, character_definition};
 use rune::{El, ScrollFade, ScrollSpec, SurfaceFit, TextStyle, col, el, row, text_input};
 mod inspector;

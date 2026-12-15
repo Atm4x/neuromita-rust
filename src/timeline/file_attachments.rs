@@ -8,13 +8,14 @@ use thiserror::Error;
 
 use crate::{
     identity::CharacterId,
-    vision::{self, ImageInput, Perspective, Trigger, VisualProvenance, VisualSource},
+    vision::{ImageInput, Perspective, Trigger, VisualProvenance, VisualSource},
 };
 
 use super::{
     conversation::{ConversationAudience, ConversationMessage, ConversationSpeaker},
     domain::TimelineMessagePart,
     storage::assets::{TimelineAssetError, TimelineAssetStore},
+    visual_assets::{self, VisualError},
 };
 
 #[derive(Debug, Error)]
@@ -68,8 +69,8 @@ pub(crate) fn prepare_local_file(
     let media_type = file_media_type(path);
     let file = File::open(path)?;
     if media_type.starts_with("image/") {
-        let bytes = vision::read_visual_file(store, file).map_err(visual_error)?;
-        let mut prepared = vision::prepare(
+        let bytes = visual_assets::read_visual_file(store, file).map_err(visual_error)?;
+        let mut prepared = visual_assets::prepare(
             store,
             VisualSource::File,
             Perspective::Player,
@@ -95,11 +96,11 @@ pub(crate) fn prepare_local_file(
     Ok((part, None))
 }
 
-fn visual_error(error: vision::VisualError) -> LocalAttachmentError {
+fn visual_error(error: VisualError) -> LocalAttachmentError {
     match error {
-        vision::VisualError::Asset(error) => LocalAttachmentError::Asset(error),
-        vision::VisualError::Io(error) => LocalAttachmentError::Io(error),
-        vision::VisualError::Invalid(reason) => LocalAttachmentError::InvalidImage(reason),
+        VisualError::Asset(error) => LocalAttachmentError::Asset(error),
+        VisualError::Io(error) => LocalAttachmentError::Io(error),
+        VisualError::Invalid(reason) => LocalAttachmentError::InvalidImage(reason),
     }
 }
 

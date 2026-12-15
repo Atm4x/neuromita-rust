@@ -4,14 +4,14 @@ use std::{collections::{BTreeMap, BTreeSet, HashMap}, sync::Arc};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    character::state::{CharacterBehavior, CharacterStateDelta},
+    character_state::{CharacterBehavior, CharacterStateDelta},
     identity::{CharacterId, EventId},
     memory::MemoryChange,
-    reminders::{ReminderDeletion, ReminderRecord},
+    reminder_contract::{ReminderDeletion, ReminderRecord},
     timeline::domain::{self, CausalRelation, EventKind, KnownEvent, ProjectedMessage, MessageRole, TimelineError},
 };
 
-use super::projection::{AcceptedStateChanges, behavior_delta, committed_behavior};
+use crate::timeline::character_projection::{AcceptedStateChanges, behavior_delta, committed_behavior};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
@@ -224,7 +224,8 @@ mod tests {
     fn committed_disclosures_survive_sqlite_reopen_and_follow_message_visibility() {
         use crate::{
             identity::RequestId, interaction::TurnIntent,
-            reminders::{DueSpec, LocalDateTime, LocalTimePolicy, ReminderChange, ReminderKind, ReminderProjection, RepeatRule, TimeZoneId, UtcInstant},
+            timeline::reminder::ReminderProjection,
+            reminder_contract::{DueSpec, LocalDateTime, LocalTimePolicy, ReminderChange, ReminderKind, RepeatRule, TimeZoneId, UtcInstant},
             timeline::{GeneratedReply, SessionTimeline, TimelineConfig, conversation::ConversationAudience, domain::{AppliedEffect, CharacterBehavior}, message_actions::MessageAction},
         };
         let who=CharacterId::Crazy;

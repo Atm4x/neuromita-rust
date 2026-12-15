@@ -2,23 +2,31 @@ use std::sync::Arc;
 
 use tokio::sync::watch;
 
-use crate::server::{ServerHandle, ServerSnapshot};
+#[derive(Debug, Clone)]
+pub struct ServerSnapshot {
+    pub running: bool,
+    pub connected_clients: usize,
+    pub accepted_connections: u64,
+    pub last_error: Option<Arc<str>>,
+}
 
 #[derive(Clone)]
 pub struct ConnectionsPresenter {
-    server: ServerHandle,
+    updates: watch::Receiver<Arc<ServerSnapshot>>,
 }
 
 impl ConnectionsPresenter {
-    pub(crate) fn new(server: ServerHandle) -> Self {
-        Self { server }
+    pub(crate) fn new(updates: watch::Receiver<Arc<ServerSnapshot>>) -> Self {
+        Self { updates }
     }
 
     pub fn snapshot(&self) -> Arc<ServerSnapshot> {
-        self.server.snapshot()
+        Arc::clone(&self.updates.borrow())
     }
 
     pub fn observe(&self) -> watch::Receiver<Arc<ServerSnapshot>> {
-        self.server.observe()
+        let mut updates = self.updates.clone();
+        updates.borrow_and_update();
+        updates
     }
 }

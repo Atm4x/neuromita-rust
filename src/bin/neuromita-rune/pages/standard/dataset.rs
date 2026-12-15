@@ -1,10 +1,10 @@
 use super::{button,local,note,sk,State,El,col,row};
 use super::super::super::theme::*;
-use crate::desktop_common::dataset::Action;
+use crate::desktop_common::contracts::dataset::Action;
 use neuromita::finetune::{ExportFormat,Rating,RatingFilter,OutcomeFilter};
 use rune::{FileDialogOptions,ScrollSpec,el};
 use rune_kit::{Combobox,ComboboxOption,Dialog};
-use crate::desktop_common::dataset::{Query,PAGE_SIZE};
+use crate::desktop_common::contracts::dataset::{Query,PAGE_SIZE};
 
 pub(super) fn view(s:&State)->El{
     let u=&s.dataset_ui;let ready=s.engine_live()&&!u.busy();
@@ -33,7 +33,7 @@ pub(super) fn view(s:&State)->El{
     body=body.child(row().gap(8.0).child(sk::button_enabled("dataset-browser-open",local(s,"Записи и экспорт…","Records and export…"),Some('\u{f56e}'),true,ready, std::convert::identity).on_press(|s:&mut State|s.open_dataset_browser()).build()));
     if let Some(r)=&u.export{body=body.child(sk::hint(match r{Ok(r)=>format!("{}: {} · {}",local(s,"Экспортировано","Exported"),r.written,r.output.display()),Err(e)=>e.clone()}));}
     let clear=ready&&!v.enabled&&v.delivery.pending==0&&v.stats.total>0;
-    if u.clear{let directory=v.directory.clone();let total=v.stats.total;body=body.child(panel().padding(12.0).gap(8.0).child(label(format!("{}: {total}",local(s,"Удалить все записи и оценки","Delete all records and ratings")),13.0,650.0,DANGER)).child(row().gap(8.0).child(button(s,"dataset-clear-cancel",local(s,"Отмена","Cancel"),ready,|s|s.dataset_ui.clear=false)).child(sk::button_enabled("dataset-clear-confirm",local(s,"Удалить","Delete"),None,true,clear, std::convert::identity).on_press(move|s:&mut State|s.dataset_action(Action::Clear{directory:directory.clone(),total})).build())));}else{body=body.child(button(s,"dataset-clear",local(s,"Очистить набор данных","Clear dataset"),clear,|s|s.dataset_ui.clear=true));}
+    if u.clear && let Some(revision)=v.clear_revision.clone(){let directory=v.directory.clone();let total=v.stats.total;body=body.child(panel().padding(12.0).gap(8.0).child(label(format!("{}: {total}",local(s,"Удалить все записи и оценки","Delete all records and ratings")),13.0,650.0,DANGER)).child(row().gap(8.0).child(button(s,"dataset-clear-cancel",local(s,"Отмена","Cancel"),ready,|s|s.dataset_ui.clear=false)).child(sk::button_enabled("dataset-clear-confirm",local(s,"Удалить","Delete"),None,true,clear, std::convert::identity).on_press(move|s:&mut State|s.confirm_dataset_clear(&directory,&revision)).build())));}else{body=body.child(button(s,"dataset-clear",local(s,"Очистить набор данных","Clear dataset"),clear,|s|s.review_dataset_clear()));}
     body.children((v.enabled||v.delivery.pending>0).then(||note(s,"Чтобы очистить данные, сначала выключите сбор и перезапустите приложение.","Before clearing data, turn off collection and restart the app.")))
 }
 

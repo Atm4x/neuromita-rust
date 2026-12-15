@@ -2,7 +2,7 @@
 use super::super::{
     api_state::{Field, Flag, Target}, settings_kit as sk, state::State, strings as tr, theme::*,
 };
-use crate::desktop_common::runtime::PresetEditorAction as Action;
+use crate::desktop_common::contracts::PresetEditorAction as Action;
 use neuromita::{generation::PresetId, presentation::{PresetView, PresetsPresenter, ProviderOption}};
 use rune::{El, ScrollSpec, TextStyle, col, el, row, text_input};
 use rune_kit::{Menu, MenuItem, TextInput, headless::Button};

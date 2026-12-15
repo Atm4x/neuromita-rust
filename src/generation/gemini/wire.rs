@@ -885,7 +885,7 @@ mod tests {
             character::{CharacterState, GenerationFocus},
             identity::CharacterId,
             timeline::{
-                ContextAnchor, HistoryView,
+                ContextAnchor,
                 domain::{BranchId, EventDraft, EventKind, SessionId, TimelineStore},
                 selection::{TimelineSelection, TimelineTurn},
                 view::TimelineMessageQueries,
@@ -930,13 +930,6 @@ mod tests {
             memories: Vec::new(),
             memory_islands: Vec::new(),
             reminders: Vec::new(),
-            history: HistoryView {
-                at: ContextAnchor {
-                    branch_id: branch.0,
-                    through: 3,
-                },
-                events: vec![],
-            },
             view,
             current_input: Arc::from("old question"),
             focus: GenerationFocus {
@@ -1056,7 +1049,7 @@ mod tests {
             character::{CharacterState, GenerationFocus, ReactionCause},
             identity::CharacterId,
             timeline::{
-                ContextAnchor, HistoryView,
+                ContextAnchor,
                 domain::{BranchId, EventDraft, EventKind, SessionId, TimelineStore},
                 selection::{TimelineSelection, TimelineTurn},
                 view::TimelineMessageQueries,
@@ -1111,13 +1104,6 @@ mod tests {
             memories: Vec::new(),
             memory_islands: Vec::new(),
             reminders: Vec::new(),
-            history: HistoryView {
-                at: ContextAnchor {
-                    branch_id: branch.0,
-                    through: 3,
-                },
-                events: vec![],
-            },
             view,
             current_input: Arc::from("Comment on the event"),
             focus: GenerationFocus {

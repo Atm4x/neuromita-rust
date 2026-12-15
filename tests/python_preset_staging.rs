@@ -1,4 +1,4 @@
-use neuromita::settings::{PythonPresetStage, PythonPresetStageError};
+use neuromita::preset_transfer::{PythonPresetStage, PythonPresetStageError};
 use serde_json::{Value, json};
 use std::path::Path;
 

@@ -1,6 +1,6 @@
 use super::*;
 use crate::desktop::state::Connection;
-use crate::desktop_common::runtime::{Command, SeaBattleView};
+use crate::desktop_common::contracts::{Command, SeaBattleView};
 use neuromita::{character::CharacterId, games::seabattle::Orientation};
 use rune::{Runtime, Env};
 

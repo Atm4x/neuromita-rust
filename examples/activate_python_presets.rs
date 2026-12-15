@@ -1,7 +1,6 @@
 //! Explicit offline activation and recovery of reviewed Python preset data.
-use neuromita::settings::{
-    PresetActivation, PresetRecovery, PythonSchemaDirectoryReview, PythonUnmappedPolicy,
-};
+use neuromita::preset_transfer::{PresetActivation, PresetRecovery, PythonSchemaDirectoryReview};
+use neuromita::settings::PythonUnmappedPolicy;
 use std::{path::PathBuf, process::ExitCode};
 
 fn main() -> ExitCode {

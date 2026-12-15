@@ -91,7 +91,6 @@ fn read(window: &AppWindow) -> Result<TtsPreferences, String> {
             .get_telegram_interval()
             .parse()
             .map_err(|_| "Некорректный интервал Telegram")?,
-        local_model_id: ui.get_selected_model_id().into(),
         local_language: ui.get_local_language().into(),
         local_auto_load: ui.get_local_auto_load(),
         local_lazy_init: ui.get_local_lazy_init(),

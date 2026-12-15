@@ -1,6 +1,6 @@
 use super::{Page, State};
 use super::super::settings_state::Tab;
-use crate::desktop_common::administration::AdministrationSnapshot;
+use crate::desktop_common::contracts::AdministrationSnapshot;
 use neuromita::settings::{PersistenceState, SettingsArea, SettingsSnapshot};
 
 pub(super) struct AdministrationChange {

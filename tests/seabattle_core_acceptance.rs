@@ -1,11 +1,11 @@
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
 use neuromita::{
-    api::{CharacterApi, ChatApi},
+    api::{CharacterApi, ChatApi, GameApi},
     app::{ApplicationConfig, ApplicationLifecycle, RuntimeLimits},
     character::CharacterId,
     games::{
-        GameApi, GameError, GamePolicy, UserGameCommand,
+        GameError, GamePolicy, UserGameCommand,
         chess::{ChessDifficulty, ChessUserCommand},
         seabattle::{Coordinate, Orientation},
     },
@@ -285,5 +285,23 @@ async fn live_minigame_permissions_gate_owner_and_model_starts_without_closing_m
     drop(client);
     timeout(Duration::from_secs(5),async {while link.connected_sessions()!=0 {tokio::time::sleep(Duration::from_millis(10)).await;}}).await.unwrap();
     GameApi::start(character,false).await.unwrap();
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn presenter_and_static_api_share_game_owner_and_exact_revision() {
+    let (app, _calls) = start(GamePolicy { enabled: true, auto_reactions: false }).await;
+    let character = CharacterId::Crazy;
+    let games = &app.presenter().games;
+    let opened = games.command_at(character, None, UserGameCommand::Start { auto_reactions: false }).await.unwrap();
+    let initial = opened.receipt.key.unwrap();
+    assert_eq!(GameApi::view(character).await.unwrap().key, Some(initial));
+    let placed = GameApi::place_ship(character, Coordinate::parse("A1").unwrap(), 4, Orientation::Horizontal).await.unwrap();
+    let current = placed.receipt.key.unwrap();
+    assert_eq!(games.view(character).await.unwrap().key, Some(current));
+    assert!(matches!(games.command_at(character, Some(initial), UserGameCommand::Close).await, Err(GameError::StaleState)));
+    assert_eq!(GameApi::view(character).await.unwrap().key, Some(current));
+    assert!(games.command_at(character, Some(current), UserGameCommand::Close).await.unwrap().receipt.view.is_none());
+    assert!(GameApi::view(character).await.unwrap().view.is_none());
     app.shutdown().await.unwrap();
 }

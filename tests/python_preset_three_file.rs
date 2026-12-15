@@ -1,8 +1,6 @@
 use neuromita::generation::PresetId;
-use neuromita::settings::{
-    AppSettings, PresetActivation, PresetActivationError, PresetRecovery, PythonPresetStage,
-    PythonSchemaDirectoryReview, PythonUnmappedPolicy, SettingsTransfer, StoredSettings,
-};
+use neuromita::preset_transfer::{PresetActivation, PresetActivationError, PresetRecovery, PythonPresetStage, PythonSchemaDirectoryReview};
+use neuromita::settings::{AppSettings, PythonUnmappedPolicy, SettingsTransfer, StoredSettings};
 use serde_json::json;
 use std::{
     fs,

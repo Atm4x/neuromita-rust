@@ -718,7 +718,7 @@ impl RequestTrace {
         self.context_summary = Some(ContextSummary {
             branch_id: context.anchor.branch_id,
             through: context.anchor.through,
-            history_events: context.history.events.len(),
+            history_events: context.view.context_entry_count(),
             memories: context.memories.len(),
             memory_islands: context.memory_islands.len(),
             accepted_replies: context.state.accepted_replies,
@@ -1152,18 +1152,7 @@ fn ingress_text(context: &CharacterContext) -> Option<&str> {
         TurnIntent::Reply(id) | TurnIntent::React(id) => id,
         TurnIntent::Initiate => return None,
     };
-    context
-        .history
-        .events
-        .iter()
-        .find(|event| event.id == event_id)
-        .map(|event| match &event.content {
-            crate::timeline::EventContent::PlayerMessage { text }
-            | crate::timeline::EventContent::Observation { text }
-            | crate::timeline::EventContent::Reaction { text, .. }
-            | crate::timeline::EventContent::Initiation { text }
-            | crate::timeline::EventContent::CharacterReply { text, .. } => text.as_ref(),
-        })
+    context.view.message_by_event(event_id).map(|event| event.content.as_str())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

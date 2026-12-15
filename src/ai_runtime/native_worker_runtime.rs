@@ -7,7 +7,7 @@ use std::{
 };
 
 use reqwest::Url;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tokio::{io::AsyncWriteExt, sync::mpsc};
 use tokio_util::sync::CancellationToken;
 
@@ -29,48 +29,19 @@ pub(super) const TENSORRT_REVISION: &str =
     "28defeb3aca647646308d00f9fe32e91da37920fb1b121f1c5adbd774cd52358";
 pub const TENSORRT_LICENSE_URL: &str =
     "https://docs.nvidia.com/deeplearning/tensorrt-rtx/latest/reference/sla.html";
-const MAX_TENSORRT_DLL_BYTES: u64 = 512 * 1024 * 1024;
 pub(super) const REVISION: &str =
     "a63302a077f0248a743a1a7caa7dbd80d0fac56c6cfa9c41fa05fac9b7e5eda5";
 const LICENSE_HASH: &str = "e2c71babfd18a8e69542dd7e9ca018f9caa438094001a58e6bc4d8c999bf0d07";
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TensorRtRuntime {
-    pub library: NativeFileRef,
-    pub cuda_runtime: NativeFileRef,
-}
+pub use crate::ai_contract::TensorRtRuntime;
 
 impl TensorRtRuntime {
-    pub(crate) fn revision(&self) -> Result<String, NativeHttpsError> {
-        if !matches!(
-            self.library.path.as_str(),
-            "tensorrt_rtx_1_7.dll" | "tensorrt_rtx.dll"
-        ) || self.cuda_runtime.path != "cudart64_12.dll"
-        {
-            return Err(NativeHttpsError::Invalid(
-                "expected TensorRT-RTX 1.7 and CUDA 12 runtime DLLs",
-            ));
-        }
-        for file in [&self.library, &self.cuda_runtime] {
-            if !(1..=MAX_TENSORRT_DLL_BYTES).contains(&file.size_bytes) {
-                return Err(NativeHttpsError::Invalid(
-                    "invalid TensorRT runtime file size",
-                ));
-            }
-            parse_sha256(&file.sha256)?;
-        }
-        let fields = serde_json::to_vec(self)?;
-        let hash = ring::digest::digest(&ring::digest::SHA256, &fields);
-        Ok(hash
-            .as_ref()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect())
-    }
-
     fn directory(&self, root: &Path) -> Result<PathBuf, NativeHttpsError> {
-        Ok(root.join("tensorrt-rtx").join(self.revision()?))
+        Ok(root.join("tensorrt-rtx").join(self.revision().map_err(|error| match error {
+            crate::ai_contract::TensorRtReferenceError::Invalid(detail) => NativeHttpsError::Invalid(detail),
+            crate::ai_contract::TensorRtReferenceError::Digest(detail) => NativeHttpsError::Registry(super::native_registry::NativeRegistryError::Invalid(detail)),
+            crate::ai_contract::TensorRtReferenceError::Json(error) => NativeHttpsError::Json(error),
+        })?))
     }
 
     fn verify(&self, directory: &Path) -> Result<(), NativeHttpsError> {

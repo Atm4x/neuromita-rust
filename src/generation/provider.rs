@@ -3,11 +3,9 @@ use std::{
     future::Future,
     pin::Pin,
     sync::Arc,
-    time::{Duration, SystemTime},
 };
 
 use serde_json::Value;
-use thiserror::Error;
 
 use super::{
     GenerationPreset, ModelMemoryAddPolicy, ProviderKind, ProviderTemplate, StructuredResponse,
@@ -16,23 +14,7 @@ use super::{
 use crate::prompts::PostDslProgram;
 use crate::{character::CharacterContext, knowledge::history_window::HistoryWindow};
 
-#[derive(Debug, Clone, Error, PartialEq, Eq)]
-pub enum GenerationError {
-    #[error("provider is not registered: {0:?}")]
-    Unavailable(ProviderKind),
-    #[error("provider is registered twice: {0:?}")]
-    Duplicate(ProviderKind),
-    #[error("transport error: {0}")]
-    Transport(String),
-    #[error("LLM request deadline exceeded")]
-    DeadlineExceeded,
-    #[error("provider returned HTTP {0}")]
-    Http(u16),
-    #[error("invalid provider response: {0}")]
-    Response(String),
-    #[error("structured response has no spoken segments")]
-    EmptySpoken,
-}
+pub use crate::generation_contract::GenerationError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedPrompt {
@@ -159,78 +141,7 @@ pub(crate) struct NativeToolExchange {
     pub result: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PromptRole {
-    System,
-    User,
-    Assistant,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PromptMessage {
-    pub role: PromptRole,
-    pub text: Arc<str>,
-}
-
-/// Provider-reported token counts. Missing values stay missing; this type is
-/// never populated from a local estimate or a previous response.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ProviderUsage {
-    pub input_tokens: Option<u64>,
-    pub output_tokens: Option<u64>,
-    pub total_tokens: Option<u64>,
-}
-
-#[derive(Debug, Clone)]
-pub struct PreparedRequest {
-    pub protocol: Arc<str>,
-    pub dialect: Arc<str>,
-    pub provider: ProviderKind,
-    pub model: Arc<str>,
-    /// Endpoint without credentials, query or fragment.
-    pub endpoint: Arc<str>,
-    pub temperature: Option<f32>,
-    pub max_output_tokens: Option<u32>,
-    /// The provider-neutral prompt used to produce `payload_json`.
-    pub prompt: Arc<[PromptMessage]>,
-    /// Exact request JSON for text-only requests. Media payloads are redacted
-    /// before passing into observers to prevent retaining binary attachments.
-    pub payload_json: Arc<str>,
-    pub captured_at: SystemTime,
-}
-
-#[derive(Debug, Clone)]
-pub struct ProviderReply {
-    pub status: Option<u16>,
-    /// Body received before provider decoding or application validation.
-    pub raw_body: Arc<str>,
-    /// Provider answer text before application validation, excluding thought parts.
-    pub answer_text: Option<Arc<str>>,
-    /// False when transport stopped or the bounded response limit was hit.
-    pub complete: bool,
-    pub finish_reason: Option<Arc<str>>,
-    pub usage: Option<ProviderUsage>,
-    pub elapsed: Duration,
-}
-
-/// Best-effort synchronous observation at the provider boundary. Observer
-/// failures are not represented here and cannot change the generation result.
-pub trait GenerationObserver: Send {
-    fn request_prepared(&mut self, _request: PreparedRequest) {}
-    fn response_received(&mut self, _response: ProviderReply) {}
-    fn stream_body_started(&mut self) {}
-    fn stream_delta(&mut self, _delta: &str) {}
-    fn stream_reset(&mut self) {}
-    fn tool_started(
-        &mut self,
-        _name: &str,
-        _args: &serde_json::Map<String, serde_json::Value>,
-        _spoken: &str,
-    ) {
-    }
-    fn tool_finished(&mut self) {}
-    fn failed(&mut self, _error: &GenerationError) {}
-}
+pub use crate::generation_contract::{GenerationObserver, PreparedRequest, PromptMessage, PromptRole, ProviderReply, ProviderUsage};
 
 impl std::ops::Deref for GenerationInput {
     type Target = CharacterContext;
@@ -483,7 +394,8 @@ impl ResponseGenerator {
         };
         let (structured, post_variables) = match post_dsl {
             Some(program) => {
-                let output = match program.apply(structured, &context_variables) {
+                let mut structured = structured;
+                let output = match program.apply(std::mem::take(&mut structured.segments), structured.custom_fields.take(), &context_variables) {
                     Ok(output) => output,
                     Err(error) => {
                         let failure = GenerationError::Response(format!("post-DSL: {error}"));
@@ -494,7 +406,8 @@ impl ResponseGenerator {
                 for message in &output.logs {
                     tracing::debug!(target: "neuromita::prompts::post_dsl", %message, "post-DSL LOG");
                 }
-                (output.response, output.variables)
+                structured.segments = output.segments;
+                (structured, output.variables)
             }
             None => (structured, Default::default()),
         };

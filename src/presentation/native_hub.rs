@@ -185,14 +185,14 @@ impl NativeHubApi {
     }
     pub async fn preview_legacy_models(
         &self,
-        request: crate::migration::legacy_models::LegacyModelsRequest,
-    ) -> Result<crate::migration::legacy_models::LegacyModelsPlan, String> {
+        request: crate::ai_runtime::legacy_models::LegacyModelsRequest,
+    ) -> Result<crate::ai_runtime::legacy_models::LegacyModelsPlan, String> {
         self.owner.preview_legacy_models(request).await
     }
 
     pub async fn start_legacy_models_migration(
         &self,
-        request: crate::migration::legacy_models::LegacyModelsRequest,
+        request: crate::ai_runtime::legacy_models::LegacyModelsRequest,
         confirmation: String,
     ) -> Result<uuid::Uuid, String> {
         self.owner

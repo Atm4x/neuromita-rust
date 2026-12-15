@@ -4,7 +4,7 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 use crate::{
-    character::CharacterRegistry, games::GamePolicy, generation::PresetCatalog,
+    character::CharacterRegistry, generation::PresetCatalog,
     request::ChatApiState, settings::SettingsOwner,
 };
 
@@ -23,10 +23,11 @@ pub(crate) struct ApiBindings {
     pub(crate) timeline_assets: Option<Arc<crate::timeline::storage::assets::TimelineAssetStore>>,
     pub(crate) characters: CharacterRegistry,
     pub(crate) knowledge: Arc<crate::knowledge::runtime::KnowledgeRuntime>,
-    pub(crate) graph_extractor: Option<Arc<dyn crate::knowledge::graph::GraphExtractor>>,
+    pub(crate) memory: crate::knowledge::actions::MemoryActions,
+    pub(crate) _graph_extractor: Option<Arc<dyn crate::knowledge::graph::GraphExtractor>>,
     pub(crate) settings: Arc<SettingsOwner>,
     pub(crate) presets: Arc<PresetCatalog>,
-    pub(crate) games: Arc<GamePolicy>,
+    pub(crate) games: crate::request::GameActions,
     pub(crate) game_link: Option<crate::game_link::GameLinkHandle>,
     pub(crate) reminders: Arc<crate::reminders::RemindersHandle>,
 }

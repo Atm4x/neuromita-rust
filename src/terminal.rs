@@ -8,13 +8,13 @@ use std::{
 
 use neuromita::{
     api::{
-        ChatApi, GraphMaintenanceApi, HistoricalRecallApi, HistorySearchApi, KnowledgeCacheApi,
+        ChatApi, GameApi, GraphMaintenanceApi, HistoricalRecallApi, HistorySearchApi, KnowledgeCacheApi,
         MemoryTransferApi, PortableTransferApi, VariableTransferApi,
     },
     app::ApplicationLifecycle,
     character::CharacterId,
     games::{
-        GameApi, GameReceipt,
+        GameReceipt,
         seabattle::{Coordinate, Orientation, Side},
     },
     knowledge::{

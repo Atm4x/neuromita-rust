@@ -11,7 +11,7 @@ use std::collections::HashSet;
 /// event ID. The same selection can survive a trip to another page.
 #[derive(Clone, Copy)]
 pub(super) struct MessageScope {
-    origin: Option<crate::desktop_common::runtime::ChatOrigin>,
+    origin: Option<crate::desktop_common::contracts::ChatOrigin>,
     selection: neuromita::timeline::selection::TimelineSelection,
     navigation: u64,
 }

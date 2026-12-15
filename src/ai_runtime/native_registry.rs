@@ -41,13 +41,7 @@ pub enum NativeRegistryError {
     Incompatible,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct NativeFileRef {
-    pub path: String,
-    pub size_bytes: u64,
-    pub sha256: String,
-}
+pub use crate::ai_contract::NativeFileRef;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -233,27 +227,10 @@ pub(super) fn safe_relative(path: &str) -> bool {
 }
 
 pub(super) fn parse_sha256(value: &str) -> Result<[u8; 32], NativeRegistryError> {
-    let bytes = value.as_bytes();
-    if bytes.len() != 64 || !bytes.iter().all(u8::is_ascii_hexdigit) {
-        return Err(NativeRegistryError::Invalid("invalid sha256 encoding"));
-    }
-    let mut digest = [0; 32];
-    for (i, value) in digest.iter_mut().enumerate() {
-        let pair = std::str::from_utf8(&bytes[i * 2..i * 2 + 2])
-            .map_err(|_| NativeRegistryError::Invalid("invalid digest"))?;
-        *value = u8::from_str_radix(pair, 16)
-            .map_err(|_| NativeRegistryError::Invalid("invalid digest"))?;
-    }
-    Ok(digest)
+    crate::ai_contract::parse_sha256(value).map_err(NativeRegistryError::Invalid)
 }
 
-pub(super) fn valid_identifier(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 128
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-}
+pub(super) use crate::ai_contract::valid_identifier;
 
 fn valid_version(value: &str) -> bool {
     !value.is_empty()

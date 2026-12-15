@@ -70,12 +70,10 @@ fn mode_name(id: &str) -> String {
 
 fn read(window: &AppWindow) -> Result<(AsrPreferences, Option<String>), String> {
     let ui = window.global::<AsrUi>();
-    let model = ui.get_selected_model_id().into();
     let options = AsrPreferences {
         recognition_mode: Default::default(),
         confirm_streamed_text: false,
         enabled: ui.get_worker_enabled(),
-        recognizer_id: model,
         device_id: ui.get_device().into(),
         audio_backend: ui.get_audio_backend().into(),
         instant_send: ui.get_instant_send(),
@@ -280,6 +278,7 @@ pub fn render(window: &AppWindow, speech: &neuromita::settings::SpeechSettings) 
     );
     reconcile_choice(&ui);
     let available = ui.get_recognition_available();
+    let model_id = speech.selected_model_id(AiService::Asr).unwrap_or_default();
     ui.set_device(settings.device_id.clone().into());
     ui.set_audio_backend(settings.audio_backend.clone().into());
     refresh_device_choices(&ui);
@@ -290,7 +289,7 @@ pub fn render(window: &AppWindow, speech: &neuromita::settings::SpeechSettings) 
     ui.set_send_delay(format!("{:.2}", settings.send_delay_ms as f64 / 1000.0).into());
     ui.set_input_mode(mode_name(&settings.input_mode).into());
     let capability = if available {
-        asr_language_capability(&settings.recognizer_id)
+        asr_language_capability(model_id)
     } else {
         None
     };
@@ -308,11 +307,11 @@ pub fn render(window: &AppWindow, speech: &neuromita::settings::SpeechSettings) 
     let default_language = capability.map_or("", |capability| capability.default.as_str());
     let language = settings
         .model_languages
-        .get(&settings.recognizer_id)
+        .get(model_id)
         .map(String::as_str)
         .unwrap_or(default_language);
     ui.set_language(if available {
-        language_label(&settings.recognizer_id, language).into()
+        language_label(model_id, language).into()
     } else {
         "".into()
     });

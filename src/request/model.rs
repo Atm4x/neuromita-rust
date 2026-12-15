@@ -2,7 +2,6 @@ use std::{fmt, sync::Arc};
 
 use serde::Serialize;
 use thiserror::Error;
-use uuid::Uuid;
 
 use crate::{
     character::{AcceptedResponse, CharacterId},
@@ -18,13 +17,7 @@ use crate::{
     voice::VoiceError,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub enum RequestSource {
-    Presenter,
-    Scheduler,
-    Client(Uuid),
-    Game(Uuid),
-}
+pub use crate::interaction::RequestSource;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RegenerateProtocol {

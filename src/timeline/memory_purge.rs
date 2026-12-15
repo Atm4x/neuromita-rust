@@ -80,7 +80,7 @@ impl SessionTimeline {
         }
         let head = self.anchor();
         let world = self.store.world(self.branch)?;
-        let memories = crate::character::projection::character_memories_at(&world, character)?;
+        let memories = crate::timeline::character_projection::character_memories_at(&world, character)?;
         let mut records = Vec::with_capacity(ids.len());
         for id in selected {
             let record = memories
@@ -113,7 +113,7 @@ impl SessionTimeline {
         }
         let world = self.store.world(self.branch)?;
         let memories =
-            crate::character::projection::character_memories_at(&world, preview.character)?;
+            crate::timeline::character_projection::character_memories_at(&world, preview.character)?;
         for record in &preview.records {
             if memories.get(record.id) != Some(record)
                 || record.state != MemoryState::Deleted
@@ -191,11 +191,11 @@ impl SessionTimeline {
             through: backup.through,
         })?;
         let past =
-            crate::character::projection::character_memories_at(&historical, backup.character)?;
+            crate::timeline::character_projection::character_memories_at(&historical, backup.character)?;
         let head = self.anchor().through;
         let current = self.store.world(self.branch)?;
         let mut next =
-            crate::character::projection::character_memories_at(&current, backup.character)?;
+            crate::timeline::character_projection::character_memories_at(&current, backup.character)?;
         let mut drafts = Vec::with_capacity(backup.records.len());
         for record in &backup.records {
             if !unique.insert(record.id)

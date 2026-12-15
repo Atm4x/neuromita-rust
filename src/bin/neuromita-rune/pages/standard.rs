@@ -1,6 +1,6 @@
 //! Standard settings pages; all writable controls address the existing Core owners.
 use super::super::{settings_kit as sk, standard_state::Number, settings_state::Edit, state::{Page,State}, strings, theme::*};
-use crate::desktop_common::{capture,runtime::Command};
+use crate::desktop_common::contracts::{capture,Command};
 use neuromita::{localization::i18n, presentation::{StandardSettingsEdit as Section,ReleaseLoadState}, settings::{AppSettings,HistoryGenerationMode}, updater::check::{NativeUpdateResult as U,NativeDownloadResult as D}};
 use rune::{El,col,row};
 mod reminders;
@@ -177,7 +177,7 @@ pub fn images(s:&State,v:&AppSettings,layer:&mut Vec<El>)->El{
 fn update_status(s:&State,r:&Result<U,String>)->String{match r{Ok(U::NotPublished)=>local(s,"Обновление пока не опубликовано.","No update has been published."),Ok(U::UnsupportedPlatform)=>local(s,"Платформа не поддерживается.","Unsupported platform."),Ok(U::NoCompatibleArtifact{tag})=>format!("{tag}: {}",local(s,"нет проверяемого пакета для этой платформы","no verifiable package for this platform")),Ok(U::UncomparableVersion{tag})=>format!("{tag}: {}",local(s,"версия несопоставима","version cannot be compared")),Ok(U::Current{tag})=>format!("{tag}: {}",local(s,"версия актуальна","up to date")),Ok(U::OlderPublished{tag})=>format!("{tag}: {}",local(s,"релиз старее установленного","published release is older")),Ok(U::Available{tag,asset_name})=>format!("{tag} · {asset_name}"),Err(e)=>e.clone()}}
 pub fn updates(s:&State)->El{
     let epoch=s.navigation_epoch();
-    use crate::desktop_common::receipt_task::NativeUpdateOperation as Operation;
+    use crate::desktop_common::contracts::NativeUpdateOperation as Operation;
     let u=&s.update_ui;let busy=s.update_busy();let ready=s.engine_live()&&!busy;
     let status=if matches!(u.pending(),Some(Operation::Prepare(_))){local(s,"Подготовка проверенного пакета…","Preparing verified package…")}else if matches!(u.pending(),Some(Operation::Check(_))){local(s,"Проверка релиза…","Checking release…")}else if matches!(u.pending(),Some(Operation::Download(_))){local(s,"Проверенное скачивание…","Downloading and verifying…")}else{u.checked.as_ref().map(|r|update_status(s,r)).unwrap_or_else(||local(s,"Проверка ещё не выполнялась.","Not checked yet."))};
     let mut native=col().gap(8.0).child(sk::value_row(local(s,"Установленная версия","Installed version"),format!("v{}",neuromita::version::VERSION))).child(sk::operation_feedback("updates-check-feedback", Some((status, MUTED)))).child(row().gap(8.0).child(button(s,"updates-check",local(s,"Проверить обновления","Check for updates"),ready,|s|s.check_update())).child(button(s,"updates-download",local(s,"Скачать","Download"),ready&&matches!(u.checked,Some(Ok(U::Available{..}))),|s|s.download_update())));

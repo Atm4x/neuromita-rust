@@ -6,7 +6,7 @@ use super::super::{
     strings as tr,
     theme::*,
 };
-use crate::desktop_common::runtime::Command;
+use crate::desktop_common::contracts::Command;
 use neuromita::{
     ai_runtime::{AiService, runtime_status::RuntimePhase},
     settings::{AppSettings, PersistenceState, SettingsArea, TtsBackend},

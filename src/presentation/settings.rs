@@ -17,10 +17,36 @@ use crate::{
 type PropertyReader<T> = Arc<dyn Fn(&AppSettings) -> T + Send + Sync>;
 type PropertyWriter<T> = Arc<dyn Fn(&SettingsOwner, T) -> Result<(), SettingsError> + Send + Sync>;
 
-pub struct BoundProperty<T> {
-    owner: Arc<SettingsOwner>,
+pub struct ObservedProperty<T> {
     source: watch::Receiver<Arc<SettingsSnapshot>>,
     project: PropertyReader<T>,
+}
+
+impl<T> Clone for ObservedProperty<T> {
+    fn clone(&self) -> Self {
+        Self { source: self.source.clone(), project: Arc::clone(&self.project) }
+    }
+}
+
+impl<T: Clone + PartialEq> ObservedProperty<T> {
+    fn new(owner: &SettingsOwner, project: impl Fn(&AppSettings) -> T + Send + Sync + 'static) -> Self {
+        Self { source: owner.subscribe(), project: Arc::new(project) }
+    }
+    pub fn get(&self) -> T {
+        (self.project)(&self.source.borrow().values)
+    }
+    pub fn observe(&self) -> PropertyObserver<T> {
+        PropertyObserver {
+            source: self.source.clone(),
+            project: Arc::clone(&self.project),
+            previous: None,
+        }
+    }
+}
+
+pub struct BoundProperty<T> {
+    owner: Arc<SettingsOwner>,
+    read: ObservedProperty<T>,
     write: PropertyWriter<T>,
 }
 
@@ -28,8 +54,7 @@ impl<T: Clone> Clone for BoundProperty<T> {
     fn clone(&self) -> Self {
         Self {
             owner: Arc::clone(&self.owner),
-            source: self.source.clone(),
-            project: Arc::clone(&self.project),
+            read: self.read.clone(),
             write: Arc::clone(&self.write),
         }
     }
@@ -42,24 +67,19 @@ impl<T: Clone + PartialEq> BoundProperty<T> {
         write: impl Fn(&SettingsOwner, T) -> Result<(), SettingsError> + Send + Sync + 'static,
     ) -> Self {
         Self {
-            source: owner.subscribe(),
+            read: ObservedProperty::new(&owner, project),
             owner,
-            project: Arc::new(project),
             write: Arc::new(write),
         }
     }
     pub fn get(&self) -> T {
-        (self.project)(&self.source.borrow().values)
+        self.read.get()
     }
     pub fn set(&self, value: T) -> Result<(), SettingsError> {
         (self.write)(&self.owner, value)
     }
     pub fn observe(&self) -> PropertyObserver<T> {
-        PropertyObserver {
-            source: self.source.clone(),
-            project: Arc::clone(&self.project),
-            previous: None,
-        }
+        self.read.observe()
     }
 }
 
@@ -110,17 +130,56 @@ pub struct AsrSettingsPresenter {
     pub preferences: BoundProperty<AsrPreferences>,
 }
 
+impl AsrSettingsPresenter {
+    /// A preference edit does not replace the independently selected model.
+    /// The caller explicitly requests an enabled-state edit or leaves it unchanged.
+    pub fn save_preferences(
+        &self,
+        mut value: AsrPreferences,
+        language: Option<String>,
+        enabled: Option<bool>,
+    ) -> Result<(), SettingsError> {
+        if language.as_ref().is_some_and(|language| language.len() > 32) {
+            return Err(SettingsError::Validation("invalid ASR model language".into()));
+        }
+        self.preferences.owner.edit_checked::<SpeechSettings>(|settings| {
+            value.enabled = enabled.unwrap_or(settings.asr.enabled);
+            value.model_languages = std::mem::take(&mut settings.asr.model_languages);
+            if let Some(language) = language
+                && let Some(model) = settings.model_ref(crate::ai_contract::AiService::Asr)
+            {
+                value.model_languages.insert(model.model_id.clone(), language);
+            }
+            settings.asr = value;
+            Ok(())
+        }).map(|_| ())
+    }
+}
+
 impl TtsSettingsPresenter {
     pub fn save_preferences(&self, mut value: TtsPreferences) -> Result<(), SettingsError> {
         self.owner
             .edit_checked::<SpeechSettings>(|settings| {
-                value
-                    .local_model_id
-                    .clone_from(&settings.tts.local_model_id);
+                value.default_voice_id = std::mem::take(&mut settings.tts.default_voice_id);
+                value.character_voice_ids = std::mem::take(&mut settings.tts.character_voice_ids);
                 settings.tts = value;
                 Ok(())
             })
             .map(|_| ())
+    }
+
+    pub fn save_character_voice(&self, character: Option<CharacterId>, voice_id: String) -> Result<(), SettingsError> {
+        if voice_id.len() > 512 {
+            return Err(SettingsError::Validation("invalid voice ID".into()));
+        }
+        self.owner.edit_checked::<SpeechSettings>(|settings| {
+            if let Some(character) = character {
+                settings.tts.character_voice_ids.insert(character, voice_id);
+            } else {
+                settings.tts.default_voice_id = voice_id;
+            }
+            Ok(())
+        }).map(|_| ())
     }
 }
 
@@ -136,12 +195,22 @@ impl PresetsSettingsPresenter {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolOption {
+    Enabled,
+    Calculator,
+    MemorySearch,
+    WebSearch,
+    WebReader,
+}
+
 pub struct ToolsSettingsPresenter {
-    pub state: BoundProperty<ToolSettings>,
+    pub state: ObservedProperty<ToolSettings>,
 }
 
 pub struct MemorySettingsPresenter {
-    pub state: BoundProperty<MemorySettings>,
+    pub state: ObservedProperty<MemorySettings>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -159,76 +228,89 @@ pub struct CharacterSettingsPresenter {
     pub initiate: BoundProperty<PresetSelection>,
 }
 
+#[derive(Clone)]
+struct CharacterProfileOperation {
+    owner: Arc<SettingsOwner>,
+    presets: Arc<crate::generation::PresetCatalog>,
+    prompts: Option<Arc<crate::prompts::PromptCatalog>>,
+}
+
+impl CharacterProfileOperation {
+    fn profile(&self, character: CharacterId) -> Result<CharacterProfileSnapshot, SettingsError> {
+        let snapshot = self.owner.snapshot::<CharactersSettings>()?;
+        Ok(CharacterProfileSnapshot {
+            character,
+            revision: snapshot.revision,
+            settings: snapshot.value.for_character(character).clone(),
+        })
+    }
+
+    fn validate(&self, character: CharacterId, profile: &CharacterSettings) -> Result<(), SettingsError> {
+        if let Some(name) = profile.prompt_set.as_deref() {
+            self.prompts.as_ref()
+                .ok_or_else(|| SettingsError::Validation("Prompt catalog is not configured".into()))?
+                .resolve_set(character, Some(name))
+                .map_err(|error| SettingsError::Validation(error.to_string()))?;
+        }
+        for selection in [profile.presets.reply, profile.presets.react, profile.presets.initiate] {
+            if let PresetSelection::Specific(id) = selection
+                && !self.presets.contains(id)
+            {
+                return Err(SettingsError::Validation(
+                    crate::generation::PresetCatalogError::NotFound(id).to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn change(
+        &self,
+        character: CharacterId,
+        expected_revision: Option<u64>,
+        edit: impl FnOnce(&mut CharacterSettings),
+    ) -> Result<CharacterProfileSnapshot, SettingsError> {
+        let snapshot = self.owner.snapshot::<CharactersSettings>()?;
+        if let Some(expected) = expected_revision
+            && snapshot.revision != expected
+        {
+            return Err(SettingsError::Conflict { expected, actual: snapshot.revision });
+        }
+        let mut values = snapshot.value;
+        let edited = values.for_character_mut(character);
+        edit(edited);
+        self.validate(character, edited)?;
+        let saved = self.owner.replace::<CharactersSettings>(snapshot.revision, values)?;
+        Ok(CharacterProfileSnapshot {
+            character,
+            revision: saved.revision,
+            settings: saved.value.for_character(character).clone(),
+        })
+    }
+
+    fn property<T: Clone + PartialEq + 'static>(
+        &self,
+        character: CharacterId,
+        read: impl Fn(&CharacterSettings) -> T + Send + Sync + 'static,
+        write: impl Fn(&mut CharacterSettings, T) + Send + Sync + 'static,
+    ) -> BoundProperty<T> {
+        let operation = self.clone();
+        BoundProperty::new(
+            Arc::clone(&self.owner),
+            move |settings| read(settings.characters.for_character(character)),
+            move |_, value| operation.change(character, None, |profile| write(profile, value)).map(|_| ()),
+        )
+    }
+}
+
 impl CharacterSettingsPresenter {
-    fn new(owner: Arc<SettingsOwner>, character: CharacterId) -> Self {
+    fn new(operation: &CharacterProfileOperation, character: CharacterId) -> Self {
         Self {
-            prompt_set: BoundProperty::new(
-                Arc::clone(&owner),
-                move |settings| {
-                    settings
-                        .characters
-                        .for_character(character)
-                        .prompt_set
-                        .clone()
-                },
-                move |owner, value| {
-                    owner
-                        .edit::<CharactersSettings>(|settings| {
-                            settings.for_character_mut(character).prompt_set = value;
-                        })
-                        .map(|_| ())
-                },
-            ),
-            assignments: BoundProperty::new(
-                Arc::clone(&owner),
-                move |settings| settings.characters.for_character(character).presets,
-                move |owner, value| {
-                    owner
-                        .edit::<CharactersSettings>(|settings| {
-                            settings.for_character_mut(character).presets = value
-                        })
-                        .map(|_| ())
-                },
-            ),
-            reply: BoundProperty::new(
-                Arc::clone(&owner),
-                move |settings| settings.characters.for_character(character).presets.reply,
-                move |owner, value| {
-                    owner
-                        .edit::<CharactersSettings>(|settings| {
-                            settings.for_character_mut(character).presets.reply = value;
-                        })
-                        .map(|_| ())
-                },
-            ),
-            react: BoundProperty::new(
-                Arc::clone(&owner),
-                move |settings| settings.characters.for_character(character).presets.react,
-                move |owner, value| {
-                    owner
-                        .edit::<CharactersSettings>(|settings| {
-                            settings.for_character_mut(character).presets.react = value;
-                        })
-                        .map(|_| ())
-                },
-            ),
-            initiate: BoundProperty::new(
-                owner,
-                move |settings| {
-                    settings
-                        .characters
-                        .for_character(character)
-                        .presets
-                        .initiate
-                },
-                move |owner, value| {
-                    owner
-                        .edit::<CharactersSettings>(|settings| {
-                            settings.for_character_mut(character).presets.initiate = value;
-                        })
-                        .map(|_| ())
-                },
-            ),
+            prompt_set: operation.property(character, |s| s.prompt_set.clone(), |s, v| s.prompt_set = v),
+            assignments: operation.property(character, |s| s.presets, |s, v| s.presets = v),
+            reply: operation.property(character, |s| s.presets.reply, |s, v| s.presets.reply = v),
+            react: operation.property(character, |s| s.presets.react, |s, v| s.presets.react = v),
+            initiate: operation.property(character, |s| s.presets.initiate, |s, v| s.presets.initiate = v),
         }
     }
 }
@@ -257,65 +339,43 @@ impl CharacterProfileSnapshot {
 }
 
 pub struct CharactersSettingsPresenter {
-    owner: Arc<SettingsOwner>,
+    operation: CharacterProfileOperation,
     characters: BTreeMap<CharacterId, CharacterSettingsPresenter>,
 }
 
 impl CharactersSettingsPresenter {
-    fn new(owner: Arc<SettingsOwner>) -> Self {
-        Self {
-            characters: CharacterId::ALL
-                .into_iter()
-                .map(|id| (id, CharacterSettingsPresenter::new(Arc::clone(&owner), id)))
-                .collect(),
-            owner,
-        }
+    fn new(operation: CharacterProfileOperation) -> Self {
+        let characters = CharacterId::ALL.into_iter()
+            .map(|id| (id, CharacterSettingsPresenter::new(&operation, id)))
+            .collect();
+        Self { operation, characters }
     }
 
     pub fn for_character(&self, character: CharacterId) -> &CharacterSettingsPresenter {
         &self.characters[&character]
     }
 
-    /// Capture an editable per-character profile from the canonical settings snapshot.
-    pub fn profile(
-        &self,
-        character: CharacterId,
-    ) -> Result<CharacterProfileSnapshot, SettingsError> {
-        let snapshot = self.owner.snapshot::<CharactersSettings>()?;
-        Ok(CharacterProfileSnapshot {
-            character,
-            revision: snapshot.revision,
-            settings: snapshot.value.for_character(character).clone(),
-        })
+    pub fn profile(&self, character: CharacterId) -> Result<CharacterProfileSnapshot, SettingsError> {
+        self.operation.profile(character)
     }
 
-    /// Commit all supported profile fields together, or none of them.
-    ///
-    /// A concurrent edit to any settings area yields Conflict instead of
-    /// overwriting it. Storage acknowledgement is observed separately through
-    /// SettingsPresenter::observe / PersistenceState.
+    /// Validate resource assignments and commit one complete profile against its original revision.
     pub fn save_profile(
         &self,
         expected: &CharacterProfileSnapshot,
         edited: CharacterSettings,
     ) -> Result<CharacterProfileSnapshot, SettingsError> {
-        let snapshot = self.owner.snapshot::<CharactersSettings>()?;
-        if snapshot.revision != expected.revision {
-            return Err(SettingsError::Conflict {
-                expected: expected.revision,
-                actual: snapshot.revision,
-            });
-        }
-        let mut values = snapshot.value;
-        *values.for_character_mut(expected.character) = edited;
-        let saved = self
-            .owner
-            .replace::<CharactersSettings>(expected.revision, values)?;
-        Ok(CharacterProfileSnapshot {
-            character: expected.character,
-            revision: saved.revision,
-            settings: saved.value.for_character(expected.character).clone(),
-        })
+        self.operation.change(expected.character, Some(expected.revision), |profile| *profile = edited)
+    }
+
+    /// Commit against the caller's displayed revision without constructing a second profile snapshot.
+    pub fn save_profile_at(
+        &self,
+        character: CharacterId,
+        revision: u64,
+        edited: CharacterSettings,
+    ) -> Result<CharacterProfileSnapshot, SettingsError> {
+        self.operation.change(character, Some(revision), |profile| *profile = edited)
     }
 }
 
@@ -407,6 +467,36 @@ impl SettingsPresenter {
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<crate::ai_runtime::native_worker_recipe::WorkerRecipeInstallOutcome, String> {
         native.install_reviewed_worker_recipe(selection, revision, license_accepted, cancel, self.knowledge_runtime.as_deref()).await
+    }
+
+    pub fn set_tool_option(&self, option: ToolOption, enabled: bool) -> Result<(), SettingsError> {
+        self.owner.edit::<ToolSettings>(|settings| {
+            match option {
+                ToolOption::Enabled => settings.enabled = enabled,
+                ToolOption::Calculator => settings.calculator = enabled,
+                ToolOption::MemorySearch => settings.memory_search = enabled,
+                ToolOption::WebSearch => settings.web.search_enabled = enabled,
+                ToolOption::WebReader => settings.web.reader_enabled = enabled,
+            }
+            if matches!(option, ToolOption::WebSearch | ToolOption::WebReader) {
+                settings.web.enabled = settings.web.search_enabled || settings.web.reader_enabled;
+            }
+        }).map(|_| ())
+    }
+
+    pub fn set_tool_depth(&self, depth: u8) -> Result<(), SettingsError> {
+        if !(1..=5).contains(&depth) {
+            return Err(SettingsError::Validation("Tool chain depth must be between 1 and 5".into()));
+        }
+        self.owner.edit::<ToolSettings>(|settings| settings.max_depth = depth).map(|_| ())
+    }
+
+    pub fn set_memory_dedup_enabled(&self, enabled: bool) -> Result<(), SettingsError> {
+        self.owner.edit::<MemorySettings>(|settings| settings.model_add_dedup_enabled = enabled).map(|_| ())
+    }
+
+    pub fn set_memory_dedup_threshold(&self, threshold: u16) -> Result<(), SettingsError> {
+        self.owner.edit::<MemorySettings>(|settings| settings.threshold_per_mille = threshold).map(|_| ())
     }
 
     pub fn set_asr_enabled(&self, enabled: bool) -> Result<(), SettingsError> {
@@ -640,7 +730,26 @@ impl SettingsPresenter {
         Ok(())
     }
 
-    pub(crate) fn new(owner: Arc<SettingsOwner>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn for_test(owner: Arc<SettingsOwner>) -> Self {
+        Self::new(owner, Self::test_presets(), None)
+    }
+
+    #[cfg(test)]
+    fn test_presets() -> Arc<crate::generation::PresetCatalog> {
+        use crate::generation::{GenerationPreset, ProviderTemplate, PresetCatalog, gemini::{GeminiTemplate, GenerationSettings}};
+        let preset = GenerationPreset::new(ProviderTemplate::Gemini(GeminiTemplate::google(
+            "settings-fixture", "fixture-key", GenerationSettings::new(0.0, 100, std::time::Duration::from_secs(5)).unwrap(),
+        ).unwrap()));
+        Arc::new(PresetCatalog::new([0, 5, 7, 9, 42].into_iter()
+            .map(|id| (PresetId(id), preset.clone())).collect()))
+    }
+
+    pub(crate) fn new(
+        owner: Arc<SettingsOwner>,
+        presets: Arc<crate::generation::PresetCatalog>,
+        prompts: Option<Arc<crate::prompts::PromptCatalog>>,
+    ) -> Self {
         Self {
             owner: Arc::clone(&owner),
             knowledge_runtime: None,
@@ -725,28 +834,14 @@ impl SettingsPresenter {
                 ),
             },
             tools: ToolsSettingsPresenter {
-                state: BoundProperty::new(
-                    Arc::clone(&owner),
-                    |settings| settings.tools.clone(),
-                    |owner, value| {
-                        owner
-                            .edit::<ToolSettings>(|settings| *settings = value)
-                            .map(|_| ())
-                    },
-                ),
+                state: ObservedProperty::new(&owner, |settings| settings.tools.clone()),
             },
             memory: MemorySettingsPresenter {
-                state: BoundProperty::new(
-                    Arc::clone(&owner),
-                    |settings| settings.memory,
-                    |owner, value| {
-                        owner
-                            .edit::<MemorySettings>(|settings| *settings = value)
-                            .map(|_| ())
-                    },
-                ),
+                state: ObservedProperty::new(&owner, |settings| settings.memory),
             },
-            characters: CharactersSettingsPresenter::new(Arc::clone(&owner)),
+            characters: CharactersSettingsPresenter::new(CharacterProfileOperation {
+                owner: Arc::clone(&owner), presets, prompts,
+            }),
             tts: TtsSettingsPresenter {
                 owner: Arc::clone(&owner),
                 model: BoundProperty::new(
@@ -893,7 +988,7 @@ mod tests {
         .await
         .unwrap();
         let owner = lifecycle.owner();
-        let presenter = SettingsPresenter::new(Arc::clone(&owner));
+        let presenter = SettingsPresenter::for_test(Arc::clone(&owner));
         let mut observed = presenter.onboarding.guide_level.observe();
         assert_eq!(observed.next().await.unwrap(), GuideLevel::Basic);
         presenter
@@ -928,7 +1023,7 @@ mod tests {
         .await
         .unwrap();
         let owner = lifecycle.owner();
-        let presenter = SettingsPresenter::new(Arc::clone(&owner));
+        let presenter = SettingsPresenter::for_test(Arc::clone(&owner));
         assert!(!presenter.onboarding.guide_completed.get());
         assert_eq!(presenter.onboarding.guide_page.get(), 0);
         presenter
@@ -967,7 +1062,7 @@ mod tests {
         let stop = CancellationToken::new();
         let cancelled = stop.clone();
         let task = tokio::spawn(async move { lifecycle.run(cancelled).await });
-        let presenter = SettingsPresenter::new(Arc::clone(&owner));
+        let presenter = SettingsPresenter::for_test(Arc::clone(&owner));
         presenter
             .onboarding
             .guide_level
@@ -1013,7 +1108,7 @@ mod tests {
         let stop = CancellationToken::new();
         let cancelled = stop.clone();
         let task = tokio::spawn(async move { lifecycle.run(cancelled).await });
-        let presenter = SettingsPresenter::new(Arc::clone(&owner));
+        let presenter = SettingsPresenter::for_test(Arc::clone(&owner));
         presenter
             .onboarding
             .guide_level
@@ -1071,7 +1166,7 @@ mod tests {
         let stop = CancellationToken::new();
         let cancelled = stop.clone();
         let task = tokio::spawn(async move { lifecycle.run(cancelled).await });
-        let presenter = SettingsPresenter::new(Arc::clone(&owner));
+        let presenter = SettingsPresenter::for_test(Arc::clone(&owner));
         let mut observed = presenter.interface.language.observe();
         assert_eq!(observed.next().await.unwrap(), Language::Russian);
         let revision = owner.snapshot_all().unwrap().revision;
@@ -1105,7 +1200,7 @@ mod tests {
         .await
         .unwrap();
         let owner = lifecycle.owner();
-        let presenter = SettingsPresenter::new(Arc::clone(&owner));
+        let presenter = SettingsPresenter::for_test(Arc::clone(&owner));
         let mut tts_updates = presenter.tts.preferences.observe();
         let mut asr_updates = presenter.asr.preferences.observe();
         assert_eq!(tts_updates.next().await.unwrap(), TtsPreferences::default());
@@ -1113,14 +1208,12 @@ mod tests {
 
         let mut tts = presenter.tts.preferences.get();
         tts.backend = crate::settings::TtsBackend::Local;
-        tts.local_model_id = "f5_tts_ru".into();
         tts.character_voice_ids
             .insert(CharacterId::ShortHair, "voice3".into());
         presenter.tts.preferences.set(tts.clone()).unwrap();
         assert_eq!(tts_updates.next().await.unwrap(), tts);
 
         let mut asr = presenter.asr.preferences.get();
-        asr.recognizer_id = "whisper".into();
         asr.model_languages.insert("whisper".into(), "en".into());
         asr.model_languages.insert("gigaam".into(), "ru".into());
         presenter.asr.preferences.set(asr.clone()).unwrap();
@@ -1144,7 +1237,12 @@ mod tests {
         .await
         .unwrap();
         let owner = lifecycle.owner();
-        let presenter = SettingsPresenter::new(Arc::clone(&owner));
+        let root = std::env::temp_dir().join(format!("profile-test-{}", uuid::Uuid::new_v4()));
+        let prompt_path = root.join("Crazy/Default");
+        std::fs::create_dir_all(&prompt_path).unwrap();
+        std::fs::write(prompt_path.join("main_template.txt"), "fixture").unwrap();
+        let catalog = Arc::new(crate::prompts::PromptCatalog::new(&root));
+        let presenter = SettingsPresenter::new(Arc::clone(&owner), SettingsPresenter::test_presets(), Some(catalog));
         let original = presenter.characters.profile(CharacterId::Crazy).unwrap();
 
         let mut edited = original.settings().clone();
@@ -1171,6 +1269,14 @@ mod tests {
             .save_profile(&original, CharacterSettings::default())
             .unwrap_err();
         assert!(matches!(error, SettingsError::Conflict { .. }));
+
+        let bindings = presenter.characters.for_character(CharacterId::Crazy);
+        assert!(matches!(bindings.reply.set(PresetSelection::Specific(PresetId(24))), Err(SettingsError::Validation(_))));
+        assert!(matches!(bindings.prompt_set.set(Some("Missing".into())), Err(SettingsError::Validation(_))));
+        let mut missing_preset = accepted.settings().clone();
+        missing_preset.presets.reply = PresetSelection::Specific(PresetId(24));
+        assert!(matches!(presenter.characters.save_profile_at(CharacterId::Crazy, accepted.revision(), missing_preset), Err(SettingsError::Validation(_))));
+        assert_eq!(presenter.characters.profile(CharacterId::Crazy).unwrap(), accepted);
 
         let mut invalid = accepted.settings().clone();
         invalid.prompt_set = Some("../invalid".into());
@@ -1200,7 +1306,8 @@ mod tests {
         })
         .await
         .unwrap();
-        let restored = SettingsPresenter::new(restored.owner());
+        let restored = SettingsPresenter::for_test(restored.owner());
+        std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(
             restored
                 .characters
@@ -1228,21 +1335,60 @@ mod tests {
         .await
         .unwrap();
         let owner = lifecycle.owner();
-        let presenter = SettingsPresenter::new(Arc::clone(&owner));
+        let presenter = SettingsPresenter::for_test(Arc::clone(&owner));
         let mut observer = presenter.memory.state.observe();
         assert_eq!(observer.next().await.unwrap(), MemorySettings::default());
 
-        let mut enabled = presenter.memory.state.get();
-        enabled.model_add_dedup_enabled = true;
-        enabled.threshold_per_mille = 920;
-        presenter.memory.state.set(enabled).unwrap();
+        presenter.set_memory_dedup_enabled(true).unwrap();
+        presenter.set_memory_dedup_threshold(920).unwrap();
+        let enabled = MemorySettings { model_add_dedup_enabled: true, threshold_per_mille: 920 };
         assert_eq!(observer.next().await.unwrap(), enabled);
         assert_eq!(owner.snapshot_all().unwrap().values.memory, enabled);
 
-        let mut invalid = enabled;
-        invalid.threshold_per_mille = 1001;
-        assert!(presenter.memory.state.set(invalid).is_err());
+        assert!(presenter.set_memory_dedup_threshold(1001).is_err());
         assert_eq!(owner.snapshot_all().unwrap().values.memory, enabled);
+    }
+
+    #[tokio::test]
+    async fn concurrent_field_edits_preserve_unrelated_values_and_fence_section_drafts() {
+        let lifecycle = SettingsLifecycle::prepare(SettingsConfig {
+            source: SettingsSource::initial(AppSettings::initial_profile()),
+            repository: Arc::new(MemorySettingsRepository::new()),
+        }).await.unwrap();
+        let owner = lifecycle.owner();
+        let presenter = SettingsPresenter::for_test(Arc::clone(&owner));
+        let second = SettingsPresenter::for_test(Arc::clone(&owner));
+        for _ in 0..12 {
+            presenter.set_memory_dedup_enabled(false).unwrap();
+            presenter.set_memory_dedup_threshold(800).unwrap();
+            presenter.set_tool_option(ToolOption::Calculator, false).unwrap();
+            presenter.set_tool_depth(2).unwrap();
+            let base = presenter.snapshot().unwrap();
+            let barrier = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                let left = scope.spawn(|| {
+                    barrier.wait();
+                    presenter.set_memory_dedup_enabled(true).unwrap();
+                    presenter.set_tool_option(ToolOption::Calculator, true).unwrap();
+                });
+                let right = scope.spawn(|| {
+                    barrier.wait();
+                    second.set_memory_dedup_threshold(920).unwrap();
+                    second.set_tool_depth(4).unwrap();
+                });
+                left.join().unwrap();
+                right.join().unwrap();
+            });
+            let actual = presenter.snapshot().unwrap();
+            assert!(actual.values.memory.model_add_dedup_enabled);
+            assert_eq!(actual.values.memory.threshold_per_mille, 920);
+            assert!(actual.values.tools.calculator);
+            assert_eq!(actual.values.tools.max_depth, 4);
+            assert!(matches!(presenter.save_standard(base.revision, StandardSettingsEdit::Memory(base.values.memory)).await, Err(SettingsError::Conflict { .. })));
+            assert!(presenter.set_tool_depth(0).is_err());
+            assert!(presenter.set_tool_option(ToolOption::WebSearch, true).is_err());
+            assert_eq!(presenter.snapshot().unwrap().values, actual.values);
+        }
     }
 
     #[tokio::test]
@@ -1254,7 +1400,7 @@ mod tests {
         .await
         .unwrap();
         let owner = lifecycle.owner();
-        let presenter = SettingsPresenter::new(Arc::clone(&owner));
+        let presenter = SettingsPresenter::for_test(Arc::clone(&owner));
 
         let react = &presenter.characters.for_character(CharacterId::Crazy).react;
         let mut updates = react.observe();

@@ -422,7 +422,7 @@ struct DraftStage<'a> {
     directory: &'a Path,
     stop: &'a CancellationToken,
     assets: BTreeSet<PathBuf>,
-    expected: Option<&'a crate::migration::legacy_models::LegacyModelsPlan>,
+    expected: Option<&'a crate::ai_runtime::legacy_models::LegacyModelsPlan>,
     progress: Option<&'a mpsc::UnboundedSender<NativeTransferProgress>>,
     transferred: u64,
 }
@@ -553,7 +553,7 @@ pub(super) fn create(
 /// admission as archive import, without writing a temporary portable archive.
 pub(super) fn publish_migration(
     root: &Path,
-    plan: crate::migration::legacy_models::LegacyModelsPlan,
+    plan: crate::ai_runtime::legacy_models::LegacyModelsPlan,
     stop: &CancellationToken,
     progress: &mpsc::UnboundedSender<NativeTransferProgress>,
 ) -> Result<NativePackageInstallResult> {
@@ -674,7 +674,7 @@ mod tests {
 
     #[test]
     fn legacy_models_publish_all_representations_and_reuse_revision() {
-        use crate::migration::legacy_models::{LegacyModelsMigration, LegacyModelsRequest};
+        use crate::ai_runtime::legacy_models::{LegacyModelsMigration, LegacyModelsRequest};
         let fixture = Fixture::new();
         let source = fixture.0.join("Models");
         let root = fixture.0.join("VoiceSets");

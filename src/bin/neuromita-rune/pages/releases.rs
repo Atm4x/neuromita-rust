@@ -4,7 +4,7 @@ use super::super::{
     state::{Page, State},
     theme::*,
 };
-use crate::desktop_common::runtime::Command;
+use crate::desktop_common::contracts::Command;
 use neuromita::presentation::ReleaseLoadState;
 use rune::{El, ScrollSpec, col, row};
 pub fn view(s: &State) -> El {

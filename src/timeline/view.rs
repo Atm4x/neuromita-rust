@@ -124,6 +124,15 @@ impl MitaView {
         self.projection.count()
     }
 
+    pub fn context_entry_count(&self) -> usize {
+        self.projection.count() + self.world.count()
+    }
+
+    /// Lookup uses the same visibility and revision fold as provider messages.
+    pub fn message_by_event(&self, id: crate::identity::EventId) -> Option<&ProjectedMessage> {
+        self.projection.message_by_event(id)
+    }
+
     pub fn contains(&self, message_id: &str) -> bool {
         self.projection.contains(message_id)
     }

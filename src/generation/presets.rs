@@ -16,11 +16,7 @@ use super::{
     gemini::{GeminiTemplate, GenerationSettings},
 };
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
-)]
-#[serde(transparent)]
-pub struct PresetId(pub u32);
+pub use crate::generation_contract::PresetId;
 
 #[derive(Debug, Error)]
 pub enum PresetCatalogError {

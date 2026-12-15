@@ -1,6 +1,5 @@
 use std::collections::BTreeSet;
 
-use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::{
@@ -10,66 +9,7 @@ use crate::{
 
 use super::GenerationError;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct ToolSettings {
-    pub enabled: bool,
-    pub calculator: bool,
-    pub memory_search: bool,
-    pub max_depth: u8,
-    pub web: super::web_tools::WebToolSettings,
-}
-
-impl Default for ToolSettings {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            calculator: false,
-            memory_search: true,
-            max_depth: 2,
-            web: super::web_tools::WebToolSettings::default(),
-        }
-    }
-}
-
-impl ToolSettings {
-    pub fn validate(&self) -> Result<(), GenerationError> {
-        if self.max_depth > 5 {
-            return Err(GenerationError::Response(
-                "tool depth cannot exceed five".into(),
-            ));
-        }
-        self.web.validate()?;
-        Ok(())
-    }
-
-    pub fn supports(&self, name: &str) -> bool {
-        self.enabled
-            && self.max_depth > 0
-            && match name {
-                "calculator" => self.calculator,
-                "memory_search" => self.memory_search,
-                "web_search" => {
-                    self.web.enabled
-                        && self.web.search_enabled
-                        && self.web.search_endpoint.is_some()
-                }
-                "web_reader" => {
-                    self.web.enabled
-                        && self.web.reader_enabled
-                        && !self.web.reader_allowed_hosts.is_empty()
-                }
-                _ => false,
-            }
-    }
-
-    pub fn available_names(&self) -> Vec<&'static str> {
-        ["calculator", "memory_search", "web_search", "web_reader"]
-            .into_iter()
-            .filter(|name| self.supports(name))
-            .collect()
-    }
-}
+pub use crate::generation_contract::ToolSettings;
 
 pub(crate) fn response_schema(settings: &ToolSettings) -> Value {
     let mut schema = super::structured::gemini_message_schema();

@@ -1,6 +1,6 @@
 //! Revision-fenced editing projection for the independently selected character.
 use super::state::{Connection, State};
-use crate::desktop_common::runtime::Command;
+use crate::desktop_common::contracts::Command;
 use neuromita::{
     character::CharacterId,
     presentation::{CharacterDebugField, ConversationHistoryPage},
